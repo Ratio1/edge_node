@@ -17,12 +17,16 @@ from urllib.parse import parse_qsl, urlencode, unquote, urljoin, urlsplit, urlun
 import requests
 
 from ..constants import (
+  GRAYBOX_ANON_ACTION_KEYS,
+  GRAYBOX_ANON_ACTION_PATTERNS,
+  GRAYBOX_ANON_DEFAULT_CAP,
+  GRAYBOX_ANON_METHODS,
   GRAYBOX_BACKOFF_DEADLINE,
   GRAYBOX_HTTP_TIMEOUT,
   GRAYBOX_RETRY_AFTER_MAX,
   GRAYBOX_RETRY_MAX,
 )
-from .budget import RequestBudgetExhausted
+from .budget import RequestBudgetExhausted, RequestRefused
 
 _RETRYABLE_METHODS = ("GET", "HEAD", "OPTIONS")
 
@@ -43,6 +47,15 @@ def _retry_after_seconds(value):
     except (TypeError, ValueError, IndexError, OverflowError):
       return None
   return seconds if seconds >= 0 else None  # negative or NaN: invalid
+
+
+class AnonymousRefused(RequestRefused):
+  """Refused before sending under auth_mode `none`; `reason` is method_not_allowed,
+  body_not_allowed, action_pattern or query_not_allowed."""
+
+  def __init__(self, reason):
+    self.reason = reason
+    super().__init__(reason)
 
 
 class GrayboxScopeError(requests.RequestException):
@@ -379,7 +392,14 @@ class GrayboxHttpClient:
     safety=None,
     execution_binding=None,
     allow_private_targets=False,
+    auth_mode="required",
   ):
+    if auth_mode not in ("required", "none"):
+      raise ValueError(f"unknown auth_mode: {auth_mode!r}")
+    # `none`: read-only anonymous rules and capped reads in `request` (RM-273 Phase 3c).
+    self.auth_mode = auth_mode
+    self._row = {"scenario_id": "", "cap": GRAYBOX_ANON_DEFAULT_CAP, "allow_query": False}
+    self._record = {"refusals": [], "cuts": [], "crawl_refused": 0}
     # Imported lazily: asset validation itself uses this module's path helper.
     from ..tenancy.execution import binding_value
     binding = binding_value(execution_binding)
@@ -645,7 +665,136 @@ class GrayboxHttpClient:
       return None
     return wait
 
+  # ── auth_mode none: rules, capped reads, record (RM-273 Phase 3c) ──────
+
+  def set_row(self, scenario_id, cap_bytes=GRAYBOX_ANON_DEFAULT_CAP, allow_query=False):
+    """The active runner-table row: its read cap (0 = header-only) and whether a query is allowed."""
+    self._row = {"scenario_id": scenario_id, "cap": int(cap_bytes), "allow_query": bool(allow_query)}
+
+  def record(self):
+    """Refusals {scenario_id, reason, method, path}, cuts {scenario_id, cap_bytes, bytes_read}, crawl_refused."""
+    return {"refusals": list(self._record["refusals"]), "cuts": list(self._record["cuts"]),
+            "crawl_refused": self._record["crawl_refused"]}
+
+  def reset_record(self):
+    self._record = {"refusals": [], "cuts": [], "crawl_refused": 0}
+
+  def note_crawl_refused(self):
+    self._record["crawl_refused"] += 1
+
+  @staticmethod
+  def _action_segments(path):
+    segments = _decode_repeated(str(path or "")).split("/")
+    return segments, [i for i, seg in enumerate(segments) if any(
+      pattern in seg.lower().replace("-", "").replace("_", "").replace(".", "")
+      for pattern in GRAYBOX_ANON_ACTION_PATTERNS)]
+
+  @classmethod
+  def action_hit(cls, path, query_keys=()):
+    """True when a path segment or query key names a state-changing action."""
+    return bool(cls._action_segments(path)[1]) or any(
+      str(key).strip().lower().removesuffix("[]") in GRAYBOX_ANON_ACTION_KEYS
+      for key in query_keys)
+
+  @staticmethod
+  def _param_keys(params):
+    """Query keys of a `params` value; None when it is not a mapping, a query string or pairs."""
+    if not params:
+      return []
+    if isinstance(params, (str, bytes)):
+      text = params.decode("latin-1") if isinstance(params, bytes) else params
+      return [key for key, _ in parse_qsl(text, keep_blank_values=True)]
+    name = lambda key: key.decode("latin-1") if isinstance(key, bytes) else str(key)  # requests sends a bytes key as text
+    if isinstance(params, Mapping):
+      return [name(key) for key in params]
+    try:
+      pairs = [tuple(pair) for pair in params]
+    except TypeError:
+      return None
+    return [name(pair[0]) for pair in pairs] if all(len(pair) == 2 for pair in pairs) else None
+
+  def _anon_check(self, method, url, kwargs=None):
+    """Refuse before sending; evaluated on the caller's request and again on each redirect hop."""
+    kwargs = kwargs if kwargs is not None else {}
+    params = kwargs.get("params")
+    if params is not None and not isinstance(params, (str, bytes, Mapping, list, tuple)):
+      try:  # a one-shot iterator: checked and sent as the same list
+        kwargs["params"] = list(params)
+      except TypeError:
+        pass
+    parts = urlsplit(url)
+    keys = [key for key, _ in parse_qsl(parts.query, keep_blank_values=True)]
+    extra = self._param_keys(kwargs.get("params"))
+    keys += extra or []
+    path = parts.path
+    if method.upper() not in GRAYBOX_ANON_METHODS:
+      reason = "method_not_allowed"
+    elif any(kwargs.get(name) is not None for name in ("data", "json", "files")):
+      reason = "body_not_allowed"
+    elif self.action_hit(path, keys):
+      reason = "action_pattern"
+      segments, hits = self._action_segments(path)
+      if hits:  # keep up to the matched segment: later ones may hold a reset token
+        path = "/".join(segments[:hits[0] + 1]) + ("/…" if hits[0] + 1 < len(segments) else "")
+    elif extra is None or (keys and not self._row["allow_query"]):
+      reason = "query_not_allowed"
+    else:
+      if self._request_budget is not None and self._request_budget.bytes_remaining <= 0:
+        raise RequestBudgetExhausted()
+      return
+    # simplicity: the refusal list is bounded, later ones are dropped; revisit when a report needs all
+    if len(self._record["refusals"]) < 200:
+      self._record["refusals"].append({
+        "scenario_id": self._row["scenario_id"], "reason": reason,
+        "method": method.upper(), "path": path})
+    raise AnonymousRefused(reason)
+
+  def _cap_body(self, resp):
+    """Keep at most the smaller of the row cap and the job bytes left; `.text/.json/.content` see only that."""
+    if not isinstance(resp, requests.Response):
+      return
+    cap = self._row["cap"]
+    if self._request_budget is not None:
+      cap = min(cap, self._request_budget.bytes_remaining)
+    cap = max(0, cap)
+    chunks, done, probe, spilled = [], False, b"", 0
+    try:
+      if resp._content is not False:  # a non-streaming transport already read it
+        full = resp._content or b""
+        chunks, cut = [full[:cap]], len(full) > cap
+      else:
+        got, surplus = 0, False
+        while got < cap:
+          chunk = next(resp.iter_content(min(cap - got, 8192)), b"")
+          if not chunk:
+            break
+          surplus = len(chunk) > cap - got  # a decoder that returned more than asked: the body is cut
+          spilled += max(0, len(chunk) - (cap - got))  # read off the wire, not kept: still charged
+          chunks.append(chunk[:cap - got])
+          got += len(chunks[-1])
+        # One decoded byte past the cap decides a cut, whatever Content-Length or encoding says.
+        probe = next(resp.iter_content(1), b"") if got >= cap > 0 and not surplus else b""
+        cut = got >= cap > 0 and (bool(probe) or surplus)
+      done = True
+    finally:
+      resp.close()
+      body = b"".join(chunks)
+      if not done:  # a read that raised: the bytes taken still count, and the body counts as cut
+        cut = True
+      if self._request_budget is not None:
+        self._request_budget.consume_bytes(len(body) + len(probe) + spilled)  # the probe byte was read off the wire too
+      if cut and 200 <= resp.status_code < 300:
+        self._record["cuts"].append({
+          "scenario_id": self._row["scenario_id"], "cap_bytes": cap, "bytes_read": len(body)})
+    resp._content, resp._content_consumed = body, True
+
   def request(self, session, method, url, **kwargs):
+    response = self._request(session, method, url, **kwargs)
+    if self.auth_mode == "none":
+      self._cap_body(response)
+    return response
+
+  def _request(self, session, method, url, **kwargs):
     allow_redirects = bool(kwargs.pop("allow_redirects", False))
     # Rollback traffic is exempt from the refusal (still charged): budget
     # exhaustion must never prevent an undo from completing.
@@ -662,6 +811,10 @@ class GrayboxHttpClient:
     if self._bound_target is not None:
       self._validate_bound_headers(session.headers)
       self._validate_bound_headers(kwargs.get("headers"))
+    if self.auth_mode == "none":
+      # Before gateway parameters merge; `stream` is forced so every hop is read capped.
+      self._anon_check(method, safe_url, kwargs)
+      kwargs["stream"] = True
     kwargs = self._with_protected_gateway_auth(kwargs)
     if self._protected_params:
       safe_url = self._without_protected_query_values(safe_url, self._protected_params)
@@ -742,4 +895,8 @@ class GrayboxHttpClient:
         method = "GET"
         kwargs.pop("data", None)
         kwargs.pop("json", None)
+      if self.auth_mode == "none" and hop < max_hops:  # a Location never sent is not evaluated
+        response.close()
+        response._content, response._content_consumed = b"", True
+        self._anon_check(method, current_url)
     return _with_history(response, history)

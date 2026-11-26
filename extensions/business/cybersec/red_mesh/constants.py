@@ -43,6 +43,18 @@ GRAYBOX_SESSION_MAX_AGE = 1800
 # requests would otherwise wait forever on a target that accepts and never answers.
 GRAYBOX_HTTP_TIMEOUT = (10, 30)
 GRAYBOX_REAUTH_MAX = 3  # mid-family re-logins per principal; every login counts toward lockout
+# RM-273 Phase 3c, client rules under auth_mode `none` (design graybox-unauthenticated-mode.md 5.3).
+# Read caps per row; the 1 MiB cap is for robots, sitemap, OpenAPI fetches and PT-OAPI9-01 rows.
+GRAYBOX_ANON_DEFAULT_CAP = 64 * 1024
+GRAYBOX_ANON_LIST_CAP = 1024 * 1024
+GRAYBOX_ANON_JOB_BYTES = 16 * 1024 * 1024
+GRAYBOX_ANON_METHODS = ("GET", "HEAD", "OPTIONS")
+# Substring match on a path segment lowercased with `- _ .` removed; over-refusal is accepted.
+GRAYBOX_ANON_ACTION_PATTERNS = (
+  "logout", "signout", "delete", "remove", "destroy", "unsubscribe", "cancel",
+  "confirm", "activate", "approve", "reset",
+)
+GRAYBOX_ANON_ACTION_KEYS = ("action", "do")  # exact, lowercase query keys
 
 
 FEATURE_CATALOG = [

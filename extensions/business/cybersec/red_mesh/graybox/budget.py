@@ -25,6 +25,8 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass, field
 
+from ..constants import GRAYBOX_ANON_JOB_BYTES
+
 
 class RequestRefused(RuntimeError):
   """A request was refused (and not sent); `reason` names why (budget_exhausted | target_throttled)."""
@@ -65,6 +67,8 @@ class RequestBudget:
   remaining: int
   total: int
   exhausted_count: int = 0
+  # Response bytes still readable in the job; only a client under auth_mode `none` charges it.
+  bytes_remaining: int = GRAYBOX_ANON_JOB_BYTES
   _lock: threading.Lock = field(default_factory=threading.Lock,
                                   init=False, repr=False, compare=False)
 
@@ -85,6 +89,10 @@ class RequestBudget:
         return False
       self.remaining -= n
       return True
+
+  def consume_bytes(self, n: int) -> None:
+    with self._lock:
+      self.bytes_remaining = max(0, self.bytes_remaining - n)
 
   def snapshot(self) -> dict:
     """Return a JSON-friendly snapshot for worker outcome / metrics."""
