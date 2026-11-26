@@ -197,6 +197,8 @@ def _graybox_status(idx):
     # RM-164: roe_strict transport refusals (count summed, reasons merged).
     "transport_refused": idx + 1,
     "transport_refused_reasons": ["deny_list"] if idx == 0 else ["out_of_scope"],
+    "detected_apps": [{"worker": f"RM-{idx}", "product": "custom", "version": None,
+                       "framework": None, "evidence": {"markers": []}}],
   }
 
 
@@ -239,7 +241,7 @@ class TestFieldMapContract(unittest.TestCase):
     elif func is list:
       for value in values:
         for item in value:
-          if isinstance(item, dict):
+          if isinstance(item, dict) and "title" in item:
             self.assertIn(item["title"], [o["title"] for o in out if isinstance(o, dict)], name)
           else:
             self.assertIn(item, out, name)

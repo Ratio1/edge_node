@@ -22,7 +22,7 @@ from .findings import (
 )
 from .evidence_mask import MASKING_FAILED
 from ..data_minimisation import minimise_finding
-from . import anonymous_runner
+from . import anonymous_runner, app_detection
 from .auth import AuthManager
 from .discovery import DiscoveryModule
 from .budget import RequestRefused
@@ -102,6 +102,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
     self.job_config = job_config
     self.auth_mode = getattr(job_config, "auth_mode", "required")
     self.anonymous_results = {}  # per-row raw results of the anonymous runner table (RM-273 3d2 reads them)
+    self.app_detector = app_detection.detect_application  # RM-166's detector; tests inject a fake
     if self.auth_mode not in ("required", "none"):
       raise ValueError(f"unknown auth_mode: {self.auth_mode!r}")
     # RM-164: the profile and the one effective credential rule (the snapshot holds `auth_only` under roe_strict;
@@ -219,6 +220,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
         self.assignment.to_dict() if self.assignment.is_valid else {}
       ),
       "rollback_journal": [],
+      # RM-279: one detected_app record per worker; the job record is derived at aggregation.
+      "detected_apps": [],
     }
     self.rollback_journal = RollbackJournalRepository(
       job_id=job_id,
@@ -343,6 +346,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
         return
 
       self._run_lockout_checks(discovery_result)
+      if self._check_stopped():
+        return
+
+      self._run_detection_pass()
 
     except GrayboxAbort as exc:
       if exc.reason_class == "stopped":
@@ -364,12 +371,25 @@ class GrayboxLocalWorker(BaseLocalWorker):
            self._phase or "unknown", exc.reason_class),
         color='y',
       )
+      # After a failed login the pass still runs, anonymously; abort_phase stays authentication.
+      if exc.reason_class == "auth_failed" and not self._check_stopped():
+        try:
+          self._run_detection_pass()
+        except GrayboxAbort as second:
+          # The job stays aborted at authentication (the first abort state); the second
+          # safety event is still attested, and the pass stored its record.
+          self.P(
+            "[ABORT-ATTESTATION] job=%s worker=%s phase=detection reason_class=%s"
+            % (self.job_id, self.local_worker_id, second.reason_class),
+            color='y',
+          )
     except Exception as exc:
       self._record_fatal(self._sanitize_error(str(exc)))
     finally:
       if execution_authorized:
         self._store_not_run()  # on every end of the job, after whatever ran (the lockout checks included)
         self._safe_cleanup()
+        self._store_missing_detection_record()  # a job refused before execution sent nothing: no record
       if self._phase_open and self._phase:
         self.metrics.phase_end(self._phase)
         self._phase_open = False
@@ -655,6 +675,65 @@ class GrayboxLocalWorker(BaseLocalWorker):
     except Exception as exc:
       self._record_probe_error(store_key, exc)
       self.metrics.record_probe(store_key, "failed")
+
+  def _run_detection_pass(self):
+    """Detect the application through the graybox client (design §12).
+
+    Raises only a GrayboxAbort that is not a stop, after storing the record.
+    """
+    if self.request_budget is not None and self.request_budget.remaining <= 0:
+      self._store_detection_record(app_detection.build_record(None, None, "budget"))  # skipped
+      return
+    # Before _set_phase, which resets the breaker: a target that is throttling us gets no pass.
+    if getattr(self.safety, "breaker_open", False) is True:
+      self._store_detection_record(app_detection.build_record(None, None, "blocked"))
+      return
+    self._set_phase("detection")
+    self.metrics.phase_start("detection")
+    self._phase_open = True
+    fetch, result, reason, abort = None, None, None, None
+    try:
+      if self.auth_mode == "none":
+        self.http_client.set_row(app_detection.DETECTION_ROW)
+      # POST and query strings fail closed: only an explicit `required` job with roe_strict False.
+      writes_allowed = (getattr(self.job_config, "auth_mode", None) == "required"
+                        and getattr(self.job_config, "roe_strict", None) is False)
+      fetch = app_detection.DetectionFetch(
+        self.auth.make_anonymous_session, self.target_url, self.request_budget,
+        self._check_stopped, writes_allowed)
+      result = self.app_detector(fetch)
+    except GrayboxAbort as exc:
+      reason = "stopped" if exc.reason_class == "stopped" else "aborted"
+      abort = None if exc.reason_class == "stopped" else exc
+    except Exception as exc:
+      self.P("[GRAYBOX] detection pass failed: %s" % self._sanitize_error(str(exc)), color='y')
+      reason = "error"
+    finally:
+      try:
+        if fetch is not None:
+          fetch.close()
+        if self.auth_mode == "none":
+          self.http_client.set_row("")
+      except Exception:
+        pass
+      self.metrics.phase_end("detection")
+      self._phase_open = False
+    self._store_detection_record(app_detection.build_record(result, fetch, reason))
+    if abort is not None:
+      raise abort
+
+  def _store_missing_detection_record(self):
+    """A job that ended before the pass still gets its record, with the reason."""
+    try:
+      if not self.state.get("detected_apps"):
+        self._store_detection_record(app_detection.build_record(
+          None, None, "stopped" if self._check_stopped() else
+          "aborted" if self.state.get("aborted") else "error"))
+    except Exception as exc:  # runs in the job's finally: never mask the job's own outcome
+      self.P("[GRAYBOX] detection record failed: %s" % self._sanitize_error(str(exc)), color='y')
+
+  def _store_detection_record(self, record):
+    self.state["detected_apps"] = [dict(record, worker=self.local_worker_id)]
 
   def _store_not_run(self):
     """One row, with its reason, for each enabled id that was not called (design §5.3 piece 3).
@@ -1037,6 +1116,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "correlation_findings": list,
       "scan_metrics": dict,
       "ports_scanned": list,
+      "detected_apps": list,
       **ABORT_RESULT_FIELDS,
       **TRANSPORT_RESULT_FIELDS,
     }

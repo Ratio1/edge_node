@@ -16,6 +16,7 @@ from ..worker.correlation import apply_host_honeypot_verdict
 from .live_progress import _LiveProgressMixin
 from ..models import UiAggregate
 from ..llm_input_builder import anonymous_coverage_note
+from ..graybox.app_detection import job_level_record
 from ..cve_view import apply_triage, drop_closed, filter_listed
 from ..models.finding_identity import (
   worker_attribution_fields as _worker_attribution_fields,
@@ -664,6 +665,9 @@ class _ReportMixin:
           str(status.get("local_worker_id") or key) for key, status in local_jobs.items()
         )
         dct_aggregated_report.pop("local_worker_id", None)
+        # RM-279: never carried from an earlier merge; recomputed from the merged list.
+        if "detected_apps" in dct_aggregated_report:
+          dct_aggregated_report["detected_app"] = job_level_record(dct_aggregated_report["detected_apps"])
         self.P(f"Report aggregation done.")
       # endif we have local jobs
     except Exception as exc:
