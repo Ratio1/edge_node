@@ -182,6 +182,29 @@ def test_endpoint_admission_refuses_an_incomplete_selector_after_one_account_rea
   service._resolve_execution_admission_for_account.assert_not_called()
 
 
+def test_a_none_launch_naming_no_engagement_is_anonymous_not_allowed_not_engagement_required():
+  """RM-273 Phase 3 (design 5.6): `anonymous_not_allowed`, and the activation gate answers first while it is off."""
+  from .test_api import TestPhase1ConfigCID
+  TestPhase1ConfigCID._mock_plugin_modules()
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  from extensions.business.cybersec.red_mesh.services import launch_api
+  from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
+  account = AccountView("creator", True, tenant_memberships=(TenantMembership("super_tenant_admin", None),))
+  owner = SimpleNamespace(_resolve_launch_actor=MagicMock(return_value=(account, None)),
+    _execution_service=MagicMock, cfg_instance_id="deployment")
+  for gate, reason in ((False, "anonymous_mode_unavailable"), (True, "anonymous_not_allowed")):
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate):
+      _, admission, error = PentesterApi01Plugin._admit_execution(owner, {}, "tn_x", None, "ea_1", auth_mode="none")
+      assert (error["error"], error["status_code"], admission) == (reason, 400, None)
+      error = PentesterApi01Plugin._admit_execution(owner, {}, "tn_x", None, "ea_1", auth_mode="required")[2]
+      assert error["error"] == "engagement_required"
+  # A non-webapp launch_test naming auth_mode is a validation_error before admission, whatever the engagement.
+  owner._validation_error = lambda message: {"error": "validation_error", "message": message, "status_code": 400}
+  for value in ("none", "bogus", None):
+    error = PentesterApi01Plugin.launch_test(owner, scan_type="network", target="10.0.0.1", auth_mode=value)
+    assert error["error"] == "validation_error" and owner._resolve_launch_actor.call_count == 4
+
+
 def test_bound_manual_analysis_is_denied_before_report_reads_or_executor_admission():
   from .test_api import TestPhase1ConfigCID
   TestPhase1ConfigCID._mock_plugin_modules()

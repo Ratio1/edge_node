@@ -194,6 +194,14 @@ class TestModelTestingCapability(unittest.TestCase):
       list(COMPARISON_GRAYBOX_BUNDLE_FEATURE_IDS),
     )
 
+  def test_capability_status_reports_the_anonymous_mode_activation_gate(self):
+    # RM-273 Phase 3a: the flag says only "this backend has the feature"; it follows the launch constant.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    owner = _owner(cfg_model_testing={"ENABLED": False})
+    self.assertIs(get_capability_status(owner)["graybox_scan"]["anonymous_auth_enabled"], False)
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", True):
+      self.assertIs(get_capability_status(owner)["graybox_scan"]["anonymous_auth_enabled"], True)
+
   def test_capability_status_omits_llm_evaluator_without_credentials_when_enabled(self):
     owner = _owner(cfg_model_testing={
       "ENABLED": True,

@@ -1116,10 +1116,11 @@ def _launch_scope_error(owner, execution_context, engagement, *, scan_type, targ
   return scope_exceeded(owner, execution_context, scan_type, target, ports=stray_ports, tests=stray_tests)
 
 
-def _roe_unavailable(owner, execution_context, engagement, scan_type, target):
+def _roe_unavailable(owner, execution_context, engagement, scan_type, target, auth_mode="required"):
   """RM-281 temporary guard, removed by RM-164 Phase 2: a launch on an `auth_only` asset is refused (400), audited
   as `launch_refused`, until the workers enforce the key."""
-  if not roe_blocks_scan(engagement.get("credential_attempts")):
+  # RM-273 Phase 3: `auth_mode none` implies `auth_only`, whatever the asset key says.
+  if not roe_blocks_scan("auth_only" if auth_mode == "none" else engagement.get("credential_attempts")):
     return None
   facts = execution_context.to_dict()
   log_launch_refusal(owner, reason=ROE_ENFORCEMENT_UNAVAILABLE, scan_type=scan_type, target=target,
@@ -1127,6 +1128,49 @@ def _roe_unavailable(owner, execution_context, engagement, scan_type, target):
     engagement_asset_id=facts["engagement_asset_id"], actor=facts["actor_id"])
   return {"error": ROE_ENFORCEMENT_UNAVAILABLE, "status_code": 400,
           "message": "The asset allows credential attempts only with authentication, which this node cannot enforce yet."}
+
+
+# RM-273 Phase 3 activation gate: a `none` launch is refused `anonymous_mode_unavailable` while this is False. The last
+# slice of the phase flips it, after the worker, client rules and evidence masking all land and the RM-268 check ran.
+ANONYMOUS_MODE_ENABLED = False
+
+
+def _anonymous_refusal(owner, execution_context, reason, message, target):
+  """RM-273 Phase 3: refuse an `auth_mode none` launch (400), audited as `launch_refused` like `_roe_unavailable`."""
+  facts = execution_context.to_dict() if execution_context is not None else {}   # none: empty selectors
+  log_launch_refusal(owner, reason=reason, scan_type=ScanType.WEBAPP.value, target=target,
+    tenant_id=facts.get("tenant_id"), engagement_id=facts.get("engagement_id"),
+    engagement_asset_id=facts.get("engagement_asset_id"), actor=facts.get("actor_id"))
+  return {"error": reason, "status_code": 400, "message": message}
+
+
+def anonymous_admission_error(auth_mode):
+  """RM-273 Phase 3: a `none` launch that names no engagement is `anonymous_not_allowed` (the gate answers first)."""
+  if auth_mode != "none":
+    return None
+  return {"error": "anonymous_not_allowed" if ANONYMOUS_MODE_ENABLED else "anonymous_mode_unavailable",
+          "status_code": 400, "success": False}
+
+
+_ANONYMOUS_CREDENTIALS_MESSAGE = "An unauthenticated scan takes no application credentials."
+
+
+def _anonymous_launch_error(owner, execution_context, engagement, target, credentials):
+  """RM-273 Phase 3: the refusals of an `auth_mode none` launch, in order: an engagement asset that does not allow
+  it, then any app credential parameter (gateway secrets are not one)."""
+  if engagement is None or engagement.get("allow_unauthenticated") is not True:
+    return _anonymous_refusal(owner, execution_context, "anonymous_not_allowed",
+      "The engagement asset does not allow an unauthenticated scan.", target)
+  if any(credentials):
+    return _anonymous_refusal(owner, execution_context, "anonymous_credentials_refused",
+      _ANONYMOUS_CREDENTIALS_MESSAGE, target)
+  return None
+
+
+def _typed_config_has_credentials(typed_config):
+  """RM-273 Phase 3: whether a target_config carries token-issuance credentials (jwt_endpoints, token_request_body)."""
+  jwt = typed_config.misconfig.jwt_endpoints
+  return bool(jwt.username or jwt.password or typed_config.api_security.token_endpoints.token_request_body)
 
 
 def _redmesh_release(console_version, report_pipeline_version):
@@ -1206,6 +1250,7 @@ def announce_launch(
   timeout_profile=TIMEOUT_PROFILE_STANDARD,
   console_version="",
   report_pipeline_version="",
+  auth_mode="required",
 ):
   """Persist immutable config, announce job in CStore, and return launch response."""
   redmesh_release, release_error = _redmesh_release(console_version, report_pipeline_version)
@@ -1254,7 +1299,7 @@ def announce_launch(
       enabled_features=enabled_features)
     if scope_error:
       return scope_error
-    roe_error = _roe_unavailable(owner, execution_context, engagement, scan_type, target or target_url)
+    roe_error = _roe_unavailable(owner, execution_context, engagement, scan_type, target or target_url, auth_mode)
     if roe_error:
       return roe_error
     if not workers:
@@ -1322,6 +1367,7 @@ def announce_launch(
     target_config=target_config,
     allow_stateful_probes=allow_stateful_probes,
     graybox_assignment_strategy=graybox_assignment_strategy,
+    auth_mode=auth_mode,
     # The engagement snapshot (RM-095): reports and exports keep reading these fields.
     **({"engagement": engagement["context"],
         "authorization": engagement["authorization"], "engagement_id": engagement["engagement_id"],
@@ -1739,6 +1785,7 @@ def launch_webapp_scan(
   comparison_mode=False,
   console_version="",
   report_pipeline_version="",
+  auth_mode="required",
 ):
   """Launch a graybox webapp scan using webapp-specific validation and mirrored worker assignment.
 
@@ -1753,6 +1800,15 @@ def launch_webapp_scan(
   through the same R1FS secret payload as ``official_password`` and are
   blanked from the persisted JobConfig before archive write.
   """
+  # RM-273 Phase 3: `none` is refused outright while the activation gate is off, before anything else is checked.
+  if auth_mode not in ("required", "none"):
+    return validation_error("auth_mode must be 'required' or 'none'")
+  if auth_mode == "none" and not ANONYMOUS_MODE_ENABLED:
+    return _anonymous_refusal(owner, execution_context, "anonymous_mode_unavailable",
+      "Unauthenticated scans are not available on this node.", target_url)
+  if auth_mode == "none" and execution_context is None:   # no engagement to authorize it: refused before the target
+    return _anonymous_refusal(owner, None, "anonymous_not_allowed",
+      "Unauthenticated scans need an engagement asset that allows them.", target_url)
   try:
     requested_target = target_url
     target_url = resolve_launch_target(execution_context, "webapp", target_url)
@@ -1764,6 +1820,13 @@ def launch_webapp_scan(
   engagement, engagement_error = require_engagement(execution_context)
   if engagement_error:
     return engagement_error
+  if auth_mode == "none":
+    anonymous_error = _anonymous_launch_error(owner, execution_context, engagement, target_url, (
+      official_username, official_password, regular_username, regular_password, bearer_token, api_key,
+      bearer_refresh_token, regular_bearer_token, regular_api_key, regular_bearer_refresh_token,
+      weak_candidates, target_config_secrets))
+    if anonymous_error:
+      return anonymous_error
   max_weak_attempts, numeric_error = _parse_positive_int(
     max_weak_attempts, "max_weak_attempts", default=5,
   )
@@ -1782,6 +1845,9 @@ def launch_webapp_scan(
   )
   if config_error:
     return config_error
+  if auth_mode == "none" and _typed_config_has_credentials(typed_target_config):
+    return _anonymous_refusal(owner, execution_context, "anonymous_credentials_refused",
+      _ANONYMOUS_CREDENTIALS_MESSAGE, target_url)
 
   confirmation_ids, confirmation_error = _parse_confirmation_ids(unsafe_launch_confirmations)
   if confirmation_error:
@@ -1791,7 +1857,9 @@ def launch_webapp_scan(
   # auth mode. Admin/privileged credentials are optional comparison context.
   auth_desc = typed_target_config.api_security.auth
   auth_type = auth_desc.auth_type
-  if auth_type == "form":
+  if auth_mode == "none":
+    pass  # `auth_type` is ignored: nothing logs in
+  elif auth_type == "form":
     if not regular_username or not regular_password:
       return validation_error("regular credentials required for webapp form auth")
     if bool(official_username) != bool(official_password):
@@ -1804,7 +1872,7 @@ def launch_webapp_scan(
       return validation_error("regular_api_key required when auth_type='api_key'")
   else:
     return validation_error(f"unknown auth_type: {auth_type!r}")
-  auth_validation_error = _validate_api_auth_descriptor(auth_desc)
+  auth_validation_error = None if auth_mode == "none" else _validate_api_auth_descriptor(auth_desc)
   if auth_validation_error:
     return auth_validation_error
   gateway_auth_desc = typed_target_config.api_security.gateway_auth
@@ -1821,7 +1889,7 @@ def launch_webapp_scan(
       return validation_error(
         "gateway_bearer_token required when api_security.gateway_auth.auth_type='bearer'"
       )
-  carrier_error = _validate_layered_auth_carriers(gateway_auth_desc, auth_desc)
+  carrier_error = None if auth_mode == "none" else _validate_layered_auth_carriers(gateway_auth_desc, auth_desc)
   if carrier_error:
     return carrier_error
 
@@ -1883,7 +1951,7 @@ def launch_webapp_scan(
     verify_tls=verify_tls,
     allow_stateful_probes=allow_stateful_probes,
     allow_mirror_stateful=allow_mirror_stateful,
-    auth_desc=auth_desc,
+    auth_desc=None if auth_mode == "none" else auth_desc,   # ignored under none
   )
   confirmation_error = _validate_unsafe_confirmations(
     required_ids=required_confirmation_ids,
@@ -2003,6 +2071,7 @@ def launch_webapp_scan(
     comparison_mode=comparison_mode,
     console_version=console_version,
     report_pipeline_version=report_pipeline_version,
+    auth_mode=auth_mode,
   )
 
 
@@ -2065,6 +2134,7 @@ def launch_test(
   timeout_profile=TIMEOUT_PROFILE_STANDARD,
   console_version="",
   report_pipeline_version="",
+  auth_mode="required",
 ):
   """Compatibility shim that routes to scan-type-specific launch endpoints."""
   try:
@@ -2072,6 +2142,8 @@ def launch_test(
   except ValueError:
     return validation_error(f"Invalid scan_type: {scan_type}. Valid: {[e.value for e in ScanType]}")
 
+  if scan_type_enum != ScanType.WEBAPP and auth_mode != "required":
+    return validation_error("auth_mode applies to webapp scans only")
   if execution_context is not None:
     unused_target = target if scan_type_enum == ScanType.WEBAPP else target_url
     if unused_target not in (None, ""):
@@ -2130,6 +2202,7 @@ def launch_test(
       comparison_mode=comparison_mode,
       console_version=console_version,
       report_pipeline_version=report_pipeline_version,
+      auth_mode=auth_mode,
     )
 
   return launch_network_scan(

@@ -197,6 +197,8 @@ class ProbeBase:
   requires_auth: bool = True
   requires_regular_session: bool = False
   is_stateful: bool = False
+  # RM-273 Phase 3: the job's `auth_mode`; the worker sets it on the instance (slice 3b) when it is `none`.
+  auth_mode: str = "required"
 
   def __init__(self, target_url, auth_manager, target_config, safety,
                discovered_routes=None, discovered_forms=None,
@@ -331,6 +333,8 @@ class ProbeBase:
 
   def _api_auth_unverified(self) -> bool:
     """Return True when API auth was explicitly accepted without validation."""
+    if self.auth_mode == "none":
+      return False   # RM-273 Phase 3: `auth_type` is ignored under `auth_mode none`
     api_security = getattr(self.target_config, "api_security", None)
     if api_security is None:
       return False

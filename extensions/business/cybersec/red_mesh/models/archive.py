@@ -23,6 +23,13 @@ from extensions.business.cybersec.red_mesh.constants import (
 )
 
 
+def _auth_mode(value):
+  """RM-273 Phase 3: `auth_mode` reads `required` or `none` only; anything else fails the read."""
+  if value not in ("required", "none"):
+    raise ValueError(f"unknown auth_mode: {value!r}")
+  return value
+
+
 @dataclass(frozen=True)
 class JobConfig:
   """
@@ -118,6 +125,8 @@ class JobConfig:
   target_config: dict = None          # GrayboxTargetConfig.to_dict()
   allow_stateful_probes: bool = False # gate for A06 workflow probes
   graybox_assignment_strategy: str = "MIRROR"
+  # RM-273 Phase 3: `required` (default; an old config without the field) or `none` (never log in).
+  auth_mode: str = "required"
   assigned_scenario_ids: list = None
   assigned_request_budget: int = 0
   budget_scope: str = ""
@@ -233,6 +242,7 @@ class JobConfig:
       target_config=d.get("target_config"),
       allow_stateful_probes=d.get("allow_stateful_probes", False),
       graybox_assignment_strategy=d.get("graybox_assignment_strategy", "MIRROR"),
+      auth_mode=_auth_mode(d.get("auth_mode", "required")),
       assigned_scenario_ids=d.get("assigned_scenario_ids"),
       assigned_request_budget=d.get("assigned_request_budget", 0),
       budget_scope=d.get("budget_scope", ""),

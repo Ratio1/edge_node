@@ -655,6 +655,123 @@ class TestPhase1ConfigCID(unittest.TestCase):
     for value in ("false", "true", 1, {}):
       self.assertIs(JobConfig.from_dict(dict(config, engagement_allow_unauthenticated=value)).engagement_allow_unauthenticated, False)
 
+  # RM-273 Phase 3a: `auth_mode`.
+  def _anonymous_launch(self, gate=True, roe=True, allow=True, **kwargs):
+    """A webapp launch with `auth_mode none` and no credentials; `gate` patches the activation constant, `roe` keeps
+    the temporary `auth_only` guard (effective under `none`) on."""
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    plugin = self._build_mock_plugin(job_id="anon")
+    kwargs = {"official_username": "", "official_password": "", "regular_username": "", "regular_password": "",
+              "auth_mode": "none", **kwargs}
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate), \
+         patch.object(launch_api, "roe_blocks_scan", launch_api.roe_blocks_scan if roe else (lambda value: False)):
+      result = self._launch_webapp(plugin, engagement=self._scoped(allow_unauthenticated=True) if allow else self._scoped(),
+                                   **kwargs)
+    return plugin, result
+
+  def _audited_reason(self, plugin):
+    self.assertEqual(plugin._log_audit_event.call_args.args[0], "launch_refused")
+    return plugin._log_audit_event.call_args.args[1]["reason"]
+
+  def test_a_none_launch_is_refused_while_the_activation_gate_is_off_before_anything_else_is_checked(self):
+    # The constant ships False. Credentials, a missing asset key and a bad target are all behind it.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    self.assertIs(launch_api.ANONYMOUS_MODE_ENABLED, False)
+    for kwargs in ({}, {"allow": False}, {"regular_username": "u", "regular_password": "p"}, {"target_url": "ftp://x"}):
+      with self.subTest(kwargs):
+        plugin, result = self._anonymous_launch(gate=False, **kwargs)
+        self._refused(plugin, result, "anonymous_mode_unavailable")
+        self.assertEqual(self._audited_reason(plugin), "anonymous_mode_unavailable")
+
+  def test_a_none_launch_needs_an_engagement_asset_that_allows_it_and_no_app_credentials(self):
+    plugin, result = self._anonymous_launch(allow=False)
+    self._refused(plugin, result, "anonymous_not_allowed")
+    self.assertEqual(self._audited_reason(plugin), "anonymous_not_allowed")
+    for name, value in (("official_username", "a"), ("official_password", "a"), ("regular_username", "a"),
+                        ("regular_password", "a"), ("bearer_token", "a"), ("api_key", "a"),
+                        ("bearer_refresh_token", "a"), ("regular_bearer_token", "a"), ("regular_api_key", "a"),
+                        ("regular_bearer_refresh_token", "a"), ("weak_candidates", ["a"]),
+                        ("target_config_secrets", {"ref": "a"}),
+                        ("target_config", {"misconfig": {"jwt_endpoints": {"username": "a"}}}),
+                        ("target_config", {"misconfig": {"jwt_endpoints": {"password": "a"}}}),
+                        ("target_config", {"api_security": {"token_endpoints": {"token_request_body": {"k": "v"}}}})):
+      with self.subTest(name, value=value):
+        plugin, result = self._anonymous_launch(**{name: value})
+        self._refused(plugin, result, "anonymous_credentials_refused")
+        self.assertEqual(self._audited_reason(plugin), "anonymous_credentials_refused")
+
+  def test_a_non_tenant_none_launch_is_refused_and_audited(self):
+    # No execution context (so no engagement): `anonymous_not_allowed` behind the gate, audited with empty selectors.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    for gate, reason in ((False, "anonymous_mode_unavailable"), (True, "anonymous_not_allowed")):
+      plugin = self._build_mock_plugin(job_id="anon-none-ctx")
+      with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate):
+        for target in ("https://example.com/app", ""):   # refused before the target is checked
+          result = launch_api.launch_webapp_scan(plugin, execution_context=None, target_url=target,
+                                                 authorized=True, auth_mode="none")
+          self.assertEqual((result["error"], result["status_code"]), (reason, 400))
+          self.assertEqual(self._audited_reason(plugin), reason)
+      plugin.r1fs.add_json.assert_not_called()
+
+  def test_a_none_launch_does_not_need_the_unverified_auth_confirmation(self):
+    # `auth_type` and its descriptor are ignored under none, so `allow_unverified_auth` adds no unsafe confirmation.
+    target_config = {"api_security": {"auth": {"auth_type": "bearer", "allow_unverified_auth": True}}}
+    plugin, result = self._anonymous_launch(roe=False, target_config=target_config)
+    self.assertNotIn("error", result, result)
+    plugin = self._build_mock_plugin(job_id="anon-required")
+    result = self._launch_webapp(plugin, regular_bearer_token="t", regular_username="", regular_password="",
+                                 target_config=target_config)
+    self.assertIn("confirmation", result["message"])
+
+  def test_a_none_launch_is_refused_roe_enforcement_unavailable_until_the_workers_enforce_auth_only(self):
+    plugin, result = self._anonymous_launch()
+    self._refused(plugin, result, "roe_enforcement_unavailable")
+    self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+
+  def test_a_none_launch_ignores_auth_type_allows_gateway_secrets_and_snapshots_auth_mode(self):
+    # With the RoE guard stubbed off: no credential-required block, `auth_type` bearer with no token is fine.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    plugin, result = self._anonymous_launch(
+      roe=False, gateway_api_key="GW", target_config={"api_security": {
+        "auth": {"auth_type": "bearer"},
+        "gateway_auth": {"auth_type": "api_key", "api_key_location": "header", "api_key_header_name": "X-Gw"}}})
+    self.assertNotIn("error", result, result)
+    config = self._latest_job_config(plugin)
+    self.assertEqual(config["auth_mode"], "none")
+    self.assertEqual(JobConfig.from_dict(config).auth_mode, "none")
+    self.assertIs(config["engagement_allow_unauthenticated"], True)
+
+  def test_the_auth_mode_parameter_reads_none_or_required_only_and_defaults_to_required(self):
+    plugin = self._build_mock_plugin(job_id="anon-default")
+    self.assertNotIn("error", self._launch_webapp(plugin))
+    self.assertEqual(self._latest_job_config(plugin)["auth_mode"], "required")
+    for value in ("bogus", "None", "optional", 1):
+      plugin = self._build_mock_plugin(job_id="anon-bad")
+      self.assertEqual(self._launch_webapp(plugin, auth_mode=value)["error"], "validation_error")
+      plugin.r1fs.add_json.assert_not_called()
+    # A non-webapp launch_test refuses any value but `required`: nothing there reads it.
+    for value in ("none", "bogus"):
+      plugin = self._build_mock_plugin(job_id="anon-net")
+      self.assertEqual(self._launch(plugin, auth_mode=value)["error"], "validation_error")
+      plugin.r1fs.add_json.assert_not_called()
+    # The compatibility shim forwards it.
+    plugin = self._build_mock_plugin(job_id="anon-shim")
+    result = self._launch(plugin, scan_type="webapp", target="", target_url="https://example.com/app",
+                          regular_username="user", regular_password="pass", auth_mode="none")
+    self._refused(plugin, result, "anonymous_mode_unavailable")
+
+  def test_job_config_auth_mode_absent_reads_required_and_anything_but_the_two_values_fails(self):
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    plugin = self._build_mock_plugin(job_id="anon-cfg")
+    self.assertNotIn("error", self._launch_network(plugin))
+    config = self._latest_job_config(plugin)
+    old = {key: value for key, value in config.items() if key != "auth_mode"}
+    self.assertEqual(JobConfig.from_dict(old).auth_mode, "required")
+    self.assertEqual(JobConfig.from_dict(dict(config, auth_mode="none")).to_dict()["auth_mode"], "none")
+    for value in ("bogus", "", None, 0, "None"):
+      with self.assertRaises(ValueError, msg=repr(value)):
+        JobConfig.from_dict(dict(config, auth_mode=value))
+
   def test_an_unknown_request_exclusion_is_refused_by_name_on_every_launch_path(self):
     # I-185: catalogue ids such as `graybox` are not feature names; no alias, no silent drop.
     for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
