@@ -21,6 +21,7 @@ from .findings import (
   evidence_content_sha256,
 )
 from .evidence_mask import MASKING_FAILED
+from . import anonymous_runner
 from .auth import AuthManager
 from .discovery import DiscoveryModule
 from .budget import RequestRefused
@@ -99,6 +100,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
     self.target_url = target_url.rstrip("/")
     self.job_config = job_config
     self.auth_mode = getattr(job_config, "auth_mode", "required")
+    self.anonymous_results = {}  # per-row raw results of the anonymous runner table (RM-273 3d2 reads them)
     if self.auth_mode not in ("required", "none"):
       raise ValueError(f"unknown auth_mode: {self.auth_mode!r}")
     self._execution_identity = execution_identity
@@ -541,7 +543,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
       graybox_excluded = "graybox" in excluded_features
 
       if self.auth_mode == "none":
-        pass  # RM-273 slice 3d1 plugs the anonymous runner table in here; no family run() under none
+        # The table's methods only, never a family run(); 3d2 maps these raw per-row results to outcomes.
+        self.anonymous_results = anonymous_runner.run_anonymous_rows(self, probe_context, excluded_features)
       elif not graybox_excluded:
         for probe_def in self._iter_probe_definitions():
           if self._check_stopped():

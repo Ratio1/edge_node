@@ -96,12 +96,13 @@ class MisconfigProbes(ProbeBase):
     # Many apps only set CORS headers on API routes, so we must test those too.
     test_paths = ["/"]
     # Add configured endpoints (IDOR, admin, workflow) — these are known API paths
-    for ep in self.target_config.access_control.idor_endpoints:
-      test_paths.append(ep.path.replace("{id}", "1"))
-    for ep in self.target_config.access_control.admin_endpoints:
-      test_paths.append(ep.path)
-    for ep in self.target_config.business_logic.workflow_endpoints:
-      test_paths.append(ep.path.replace("{id}", "1"))
+    # Under auth_mode none only "/" and discovered API routes (RM-273 3d1): no configured endpoint.
+    configured = [] if self.auth_mode == "none" else [
+      *(ep.path.replace("{id}", "1") for ep in self.target_config.access_control.idor_endpoints),
+      *(ep.path for ep in self.target_config.access_control.admin_endpoints),
+      *(ep.path.replace("{id}", "1") for ep in self.target_config.business_logic.workflow_endpoints),
+    ]
+    test_paths.extend(configured)
     # Add discovered API-like routes
     for route in self.discovered_routes:
       if "/api/" in route.lower():
