@@ -156,6 +156,7 @@ class TestDispatch(unittest.TestCase):
     worker = _none_worker()
     _FakeProbe.calls, _FakeProbe.fail_on = [], None
     worker.http_client = MagicMock(auth_mode="none")
+    worker.http_client.record.return_value = {"refusals": [], "cuts": [], "crawl_refused": 0}
     original = _FakeProbe._test_cors
     _FakeProbe._test_cors = lambda self: (_ for _ in ()).throw(GrayboxAbort("stop"))
     try:
@@ -165,7 +166,8 @@ class TestDispatch(unittest.TestCase):
     finally:
       _FakeProbe._test_cors = original
     stored = worker.state["graybox_results"][worker._port_key]
-    self.assertEqual([f["scenario_id"] for f in stored["_graybox_misconfig"]["findings"]], ["PT-A02-01"])
+    self.assertEqual([f["scenario_id"] for f in stored["_graybox_misconfig"]["findings"]],
+                     ["PT-A02-01", "PT-A02-02"])  # 3d2: the interrupted row ends `no_result`
 
   def test_excluded_family_is_skipped(self):
     worker = _none_worker()
@@ -203,7 +205,8 @@ class TestFixRound1(unittest.TestCase):
     self._run(worker, importer)
     self.assertEqual(_FakeProbe.calls, ["PT-A02-01", "PT-A02-02", "PT-A02-03", "PT-OAPI9-01"])
     stored = worker.state["graybox_results"][worker._port_key]
-    self.assertEqual([f["scenario_id"] for f in stored["_graybox_api_access"]["findings"]], ["ERR-_graybox_api_access"])
+    self.assertEqual([f["scenario_id"] for f in stored["_graybox_api_access"]["findings"]],
+                     ["PT-OAPI5-02", "ERR-_graybox_api_access"])  # 3d2: the called scenario ends `no_result`
 
   def test_row_error_survives_the_family_store(self):
     worker = self._worker()
@@ -211,7 +214,8 @@ class TestFixRound1(unittest.TestCase):
     with patch.object(type(worker), "_import_probe", staticmethod(lambda path: _FakeProbe)):
       worker._run_probe_phase(DiscoveryResult())
     ids = [f["scenario_id"] for f in worker.state["graybox_results"][worker._port_key]["_graybox_misconfig"]["findings"]]
-    self.assertEqual(ids, ["PT-A02-01", "PT-A02-03", "ERR-_graybox_misconfig"])
+    # the failed row is a called scenario with no row: 3d2 adds `inconclusive: no_result` beside the ERR row
+    self.assertEqual(ids, ["PT-A02-01", "PT-A02-02", "PT-A02-03", "ERR-_graybox_misconfig"])
 
   def test_client_row_is_reset_after_the_table(self):
     worker = self._worker()

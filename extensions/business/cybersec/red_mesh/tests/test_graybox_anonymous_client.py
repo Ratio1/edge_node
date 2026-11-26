@@ -187,7 +187,7 @@ class TestAnonymousReads(unittest.TestCase):
     self.assertEqual(len(resp.text), cap)
     self.assertEqual(len(resp.content), cap)
     self.assertEqual(client.record()["cuts"],
-                     [{"scenario_id": "PT-X", "cap_bytes": cap, "bytes_read": cap}])
+                     [{"scenario_id": "PT-X", "cap_bytes": cap, "bytes_read": cap, "path": "/page"}])
 
   def test_cut_is_found_by_reading_past_the_cap_whatever_the_headers_say(self):
     cap = 1000

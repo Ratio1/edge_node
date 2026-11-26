@@ -672,7 +672,7 @@ class GrayboxHttpClient:
     self._row = {"scenario_id": scenario_id, "cap": int(cap_bytes), "allow_query": bool(allow_query)}
 
   def record(self):
-    """Refusals {scenario_id, reason, method, path}, cuts {scenario_id, cap_bytes, bytes_read}, crawl_refused."""
+    """Refusals {scenario_id, reason, method, path}, cuts {scenario_id, cap_bytes, bytes_read, path}, crawl_refused."""
     return {"refusals": list(self._record["refusals"]), "cuts": list(self._record["cuts"]),
             "crawl_refused": self._record["crawl_refused"]}
 
@@ -785,7 +785,8 @@ class GrayboxHttpClient:
         self._request_budget.consume_bytes(len(body) + len(probe) + spilled)  # the probe byte was read off the wire too
       if cut and 200 <= resp.status_code < 300:
         self._record["cuts"].append({
-          "scenario_id": self._row["scenario_id"], "cap_bytes": cap, "bytes_read": len(body)})
+          "scenario_id": self._row["scenario_id"], "cap_bytes": cap, "bytes_read": len(body),
+          "path": urlsplit(resp.url or "").path})
     resp._content, resp._content_consumed = body, True
 
   def request(self, session, method, url, **kwargs):

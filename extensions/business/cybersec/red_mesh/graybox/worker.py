@@ -353,6 +353,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self._record_fatal(self._sanitize_error(str(exc)))
     finally:
       if execution_authorized:
+        self._store_anonymous_not_run()  # on every end of a `none` job, after whatever ran
         self._safe_cleanup()
       if self._phase_open and self._phase:
         self.metrics.phase_end(self._phase)
@@ -635,6 +636,19 @@ class GrayboxLocalWorker(BaseLocalWorker):
     except Exception as exc:
       self._record_probe_error(store_key, exc)
       self.metrics.record_probe(store_key, "failed")
+
+  def _store_anonymous_not_run(self):
+    """Under `none`: one row, with its reason, for each enabled id that was not called (design §5.3 piece 3)."""
+    if self.auth_mode != "none":
+      return
+    try:
+      rows = anonymous_runner.not_run_rows(
+        getattr(self.job_config, "assigned_scenario_ids", None), set(self.job_config.excluded_features or []),
+        self.anonymous_results)
+      if rows:
+        self._store_findings("_graybox_not_run", rows)
+    except Exception as exc:  # runs in the job's finally: never mask the job's own outcome
+      self.P("[GRAYBOX] not-run rows failed: %s" % self._sanitize_error(str(exc)), color='y')
 
   def _keep_partial(self, key, probe):
     """A stop (or abort) interrupted a probe: keep the findings it had collected."""
