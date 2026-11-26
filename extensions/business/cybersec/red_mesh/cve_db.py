@@ -697,9 +697,12 @@ def check_cves(
   findings = []
   seen_cves = set()
   reader = _VULNDB_READER
+  lookup = norm_cpanel(version, product)  # the form the rows are in; findings keep the banner's `version`
+  if inferred_span:
+    inferred_span = tuple(norm_cpanel(v, product) for v in inferred_span)
   if reader is not None:
     # `generated`: the reader returns one row per CVE, strongest first, so no `seen_cves` here.
-    for match in reader.query(product, version, inferred_span):
+    for match in reader.query(product, lookup, inferred_span):
       if applicability and (CLIENT_APPLICABILITY if match.client_side else SERVER_APPLICABILITY) != applicability:
         if match.client_side:
           _record_not_applicable(match, product, version, package, NOT_APPLICABLE_CLIENT_SIDE)
@@ -715,7 +718,7 @@ def check_cves(
         continue
       findings.append(_build_finding(match, product, version, dynamic_cache, backport_status=status, reader=reader,
                                      banner_verified=banner_verified, distro=verdict))
-    oldest = reader.unsupported(product, version) if applicability in ("", SERVER_APPLICABILITY) else None
+    oldest = reader.unsupported(product, lookup) if applicability in ("", SERVER_APPLICABILITY) else None
     if oldest:
       findings.append(_unsupported_finding(product, version, oldest, reader))
     return findings
@@ -724,7 +727,7 @@ def check_cves(
       continue
     # Range first, so an entry skipped below is one the version did match and
     # the skip can be recorded as a judgement rather than a non-match.
-    if not _matches_constraint(version, entry.constraint, product):
+    if not _matches_constraint(lookup, entry.constraint, product):
       continue
     if applicability and entry_applicability(entry) != applicability:
       if entry_applicability(entry) == CLIENT_APPLICABILITY:
@@ -741,6 +744,32 @@ def check_cves(
       continue
     findings.append(_build_finding(entry, product, version, dynamic_cache, backport_status=status, banner_verified=banner_verified))
   return findings
+
+
+# RM-282: the `cve_data` state of a product finding, so "no CVE data" never reads as "no known vulnerability".
+CVE_DATA_ROWS = "rows"                        # the version was looked up against the key's rows
+CVE_DATA_VERSION_UNKNOWN = "version_unknown"  # no version visible, or a rolling-series key: not looked up
+CVE_DATA_NO_FEED_DATA = "no_feed_data"        # the product is ruled a feed gap, or this node holds no row for the key
+# Keys ruled `no_feed_data`, one `Ruling:` line each in RM-282. Phase 0 (2026-11-26) ruled none.
+NO_FEED_DATA_PRODUCTS = frozenset()
+# Rolling series (RM-282 ruling R1): the version is a series plus a build date the matcher drops, so no row is matched.
+ROLLING_SERIES_PRODUCTS = frozenset({"odoo"})
+
+
+def product_cves(product: str, version, **check_kwargs) -> tuple:
+  """`(cve_data, findings)` of a product a probe identified: the state for its product finding, and the CVE findings.
+
+  Only `rows` calls `check_cves`, with `check_kwargs` (the arguments the probe passes). A key ruled `no_feed_data`, a key
+  the node's data (the loaded build, or `CVE_DATABASE` under `static`) has no row for, a rolling-series key or an empty
+  version is not looked up: a version the probe cannot see is never guessed.
+  """
+  reader = _VULNDB_READER
+  held = reader.has_product(product) if reader is not None else any(e.product == product for e in CVE_DATABASE)
+  if product in NO_FEED_DATA_PRODUCTS or not held:
+    return CVE_DATA_NO_FEED_DATA, []
+  if not version or product in ROLLING_SERIES_PRODUCTS:
+    return CVE_DATA_VERSION_UNKNOWN, []
+  return CVE_DATA_ROWS, check_cves(product, version, **check_kwargs)
 
 
 def set_vulndb_reader(reader) -> None:
@@ -1201,3 +1230,25 @@ def _check_single(parsed, expr: str, product: str = "") -> bool:
   elif op == "==":
     return c == 0
   return False
+
+
+_CPANEL_PARENT = re.compile(r"11\.(\d+)((?:\.\d+)*)$")
+
+
+def norm_cpanel(version: str, product: str = "") -> str:
+  """The one lookup form of a cPanel & WHM version, for row bounds (``nvd.norm_ver``) and banners alike.
+
+  A version is ``parent.major.minor.build`` or ``major.minor.build``; the parent value ``11`` was deprecated
+  in 11.52 (https://docs.cpanel.net/knowledge-base/cpanel-product/product-versions-and-the-release-process/,
+  fetched 2026-11-26), so ``11.110.0.143`` and ``110.0.143`` are one release. ``11.N`` with N >= 52 drops the
+  parent; older ``11.N`` stays, and sorts below every major from 52 on. Like ``_parse_version`` it reads the first
+  number run of the string, so a banner such as ``cPanel 11.110.0.5`` is normalised too. Other products pass unchanged.
+  Copy of redmesh-vulndb ``versions.norm_cpanel`` (74e294c), which the builder applies to row bounds (RM-282).
+  """
+  if product != "cpanel" or not isinstance(version, str):
+    return version
+  run = re.search(r"\d+(?:\.\d+)*", version[:128])
+  m = _CPANEL_PARENT.match(run.group(0)) if run else None
+  if not m or int(m.group(1)) < 52:
+    return version
+  return version[:run.start()] + m.group(1) + m.group(2) + version[run.end():]

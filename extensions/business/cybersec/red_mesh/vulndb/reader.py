@@ -283,6 +283,10 @@ class VulndbReader:
       return "not_affected", "", rows[0][4]
     return None
 
+  def has_product(self, product):
+    """True when the build holds at least one parsed `affected` row for `product`."""
+    return product in self._ranges or any(key[0] == product for key in self._exact)
+
   def unsupported(self, product, version):
     """The `oldest_supported` text when `version` is older than it, else None (no `eol` row: None)."""
     entry = self._eol.get(product)

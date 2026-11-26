@@ -203,6 +203,8 @@ class Finding:
   # RM-283, exposure findings: where the title, severity, CWE and remediation came from, `generated` (the database's
   # `exposure` table) or `code` (the node's own definition). Not a content field.
   catalog_source: str = ""
+  # RM-282, product findings: `rows`, `version_unknown` or `no_feed_data`, from `cve_db.product_cves`. Empty elsewhere.
+  cve_data: str = ""
 
   # Metadata
   ai_generated: bool = False             # P12 invariant — must stay False for finding data
@@ -633,7 +635,7 @@ def _finding_to_jsonable(f: Finding) -> dict:
     if isinstance(d.get(k), tuple):
       d[k] = list(d[k])
   # Absent unless set, so a finding with no CVE keeps its shape (report-findings.md, Per-finding fields).
-  for k in ("confidence_reason", "vulndb_build_id", "cvss", "product", "version", "catalog_source"):
+  for k in ("confidence_reason", "vulndb_build_id", "cvss", "product", "version", "catalog_source", "cve_data"):
     if not d.get(k):
       d.pop(k, None)
   return d

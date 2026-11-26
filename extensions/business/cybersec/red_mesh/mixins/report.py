@@ -50,6 +50,8 @@ _DEDUP_EXCLUDE_FIELDS = frozenset(
   | {"vulndb_build_id"}
   # RM-283: a node without the database gives the code's definition of an exposure; with equal words it is one finding.
   | {"catalog_source"}
+  # RM-282: a node whose build has no row for the key says `no_feed_data` for the product another node says `rows` for.
+  | {"cve_data"}
 )
 
 
