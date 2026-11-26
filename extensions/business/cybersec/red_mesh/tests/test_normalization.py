@@ -619,6 +619,7 @@ class TestLaunchValidation(unittest.TestCase):
         with patch("extensions.business.cybersec.red_mesh.graybox.worker.DiscoveryModule"):
           cfg = MagicMock()
           cfg.execution_binding = None
+          cfg.auth_mode = "required"
           cfg.target_url = "http://test.local:8000"
           cfg.target_config = None
           cfg.verify_tls = True
@@ -646,6 +647,7 @@ class TestLaunchValidation(unittest.TestCase):
         with patch(f"{worker_module}.DiscoveryModule"):
           cfg = MagicMock()
           cfg.execution_binding = None
+          cfg.auth_mode = "required"
           cfg.engagement_credential_attempts = None
           cfg.target_url = "http://test.local:8000"
           cfg.target_config = None

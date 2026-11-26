@@ -195,6 +195,12 @@ class AuthManager:
       self.cleanup()
     return auth_ok
 
+  def start_anonymous(self):
+    """auth_mode `none`: the anonymous session and nothing else; no login, no credential read."""
+    self.anon_session = self._make_session()
+    self._official_configured = False
+    return True
+
   def authenticate(self, official_creds, regular_creds=None):
     """Create fresh sessions for all configured users."""
     self.anon_session = self._make_session()

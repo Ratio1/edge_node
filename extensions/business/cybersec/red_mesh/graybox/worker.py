@@ -8,6 +8,8 @@ Preflight → Authentication → Route Discovery → Probes → Weak Auth → Cl
 import importlib
 from urllib.parse import urlparse
 
+import requests
+
 from ..tenancy.engagements import ROE_ENFORCEMENT_UNAVAILABLE, roe_blocks_scan
 from ..worker.base import ABORT_RESULT_FIELDS, BaseLocalWorker, first_non_empty_str as _first_non_empty_str
 from ..constants import GRAYBOX_PROBE_REGISTRY
@@ -28,6 +30,7 @@ from .rollback import RollbackJournalRepository
 from .scenario_runtime import GrayboxWorkerAssignment
 from .models import (
   DiscoveryResult,
+  GrayboxCredential,
   GrayboxCredentialSet,
   GrayboxProbeContext,
   GrayboxProbeDefinition,
@@ -95,6 +98,9 @@ class GrayboxLocalWorker(BaseLocalWorker):
 
     self.target_url = target_url.rstrip("/")
     self.job_config = job_config
+    self.auth_mode = getattr(job_config, "auth_mode", "required")
+    if self.auth_mode not in ("required", "none"):
+      raise ValueError(f"unknown auth_mode: {self.auth_mode!r}")
     self._execution_identity = execution_identity
     self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
     self._port_key = str(self._port)
@@ -147,6 +153,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
         isinstance(getattr(job_config, "engagement", None), dict)
         and job_config.engagement.get("allow_private_targets") is True),
       execution_binding=getattr(job_config, "execution_binding", None),
+      auth_mode=self.auth_mode,
     )
 
     # Modules (composition)
@@ -207,7 +214,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
     # its owning method already closed explicitly.
     self._phase = ""
     self._phase_open = False
-    self._credentials = GrayboxCredentialSet.from_job_config(job_config)
+    # Under none the worker reads no credential field of the job config.
+    self._credentials = (
+      GrayboxCredentialSet(official=GrayboxCredential()) if self.auth_mode == "none"
+      else GrayboxCredentialSet.from_job_config(job_config))
 
   @classmethod
   def get_feature_prefixes(cls):
@@ -281,6 +291,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
     execution_authorized = False
     self.metrics.start_scan(1)
     try:
+      # Fail closed: a client with another mode would apply the wrong request rules to this job.
+      if self.http_client.auth_mode != self.auth_mode:
+        self._set_phase("admission")
+        self._abort("Graybox client auth_mode does not match the job.", reason_class="auth_mode_mismatch")
       # RM-281 temporary guard, removed by RM-164 Phase 2 (which enforces the key): no scan unless the value is
       # absent or `allowed`. Before the execution guard, so a mixed-version job keeps its evidence.
       if roe_blocks_scan(self.job_config.engagement_credential_attempts):
@@ -376,7 +390,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
   def _abort_refused(self, exc, where):
     """Abort the scan because a request was refused (budget spent or target throttling)."""
     what = ("Request budget exhausted" if exc.reason == "budget_exhausted"
-            else "Target kept throttling requests")
+            else "Target kept throttling requests" if exc.reason == "target_throttled"
+            else f"Request refused ({exc.reason})")
     self._abort(f"{what} during {where}.", reason_class=exc.reason)
 
   def _run_preflight_phase(self):
@@ -398,7 +413,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
         self._abort(target_error, reason_class="unauthorized_target")
 
       try:
-        preflight_error = self.auth.preflight_check()
+        preflight_error = (
+          self._anonymous_preflight() if self.auth_mode == "none" else self.auth.preflight_check())
       except RequestRefused as exc:
         self._abort_refused(exc, "preflight")
       if preflight_error:
@@ -427,15 +443,29 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self.metrics.phase_end("preflight")
       self._phase_open = False
 
+  def _anonymous_preflight(self):
+    """Reachability only: one HEAD, no redirect followed; any HTTP response counts as reachable."""
+    session = self.auth.make_anonymous_session()
+    self.http_client.set_row("PREFLIGHT", 0)
+    try:
+      # throttle_retry=False: exactly one HEAD; a 429/503 reply is still a reply, so the target is reachable.
+      session.head(self.target_url, allow_redirects=False, timeout=10, throttle_retry=False)
+    except requests.RequestException:
+      return "Target is not reachable."
+    finally:
+      session.close()
+      self.http_client.set_row("")  # back to the default row for discovery
+    return None
+
   def _run_authentication_phase(self):
     self._set_phase("authentication")
     self.metrics.phase_start("authentication")
     self._phase_open = True
     try:
       try:
-        auth_ok = self.auth.authenticate(
-          self._credentials.official, self._credentials.regular,
-        )
+        auth_ok = (
+          self.auth.start_anonymous() if self.auth_mode == "none"
+          else self.auth.authenticate(self._credentials.official, self._credentials.regular))
       except RequestRefused as exc:
         self._abort_refused(exc, "authentication")
       self._store_auth_results()
@@ -510,7 +540,9 @@ class GrayboxLocalWorker(BaseLocalWorker):
       excluded_features = set(self.job_config.excluded_features or [])
       graybox_excluded = "graybox" in excluded_features
 
-      if not graybox_excluded:
+      if self.auth_mode == "none":
+        pass  # RM-273 slice 3d1 plugs the anonymous runner table in here; no family run() under none
+      elif not graybox_excluded:
         for probe_def in self._iter_probe_definitions():
           if self._check_stopped():
             break
@@ -532,6 +564,9 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self._phase_open = False
 
   def _run_weak_auth_phase(self, discovery_result: DiscoveryResult):
+    if self.auth_mode == "none":  # nothing is sent; the phase still completes
+      self.state["completed_tests"].append("graybox_weak_auth")
+      return
     # Single source of truth for the weak-auth gate — shared with
     # live-progress so the UI never reports "done" while weak-auth
     # still has work ahead.
@@ -583,7 +618,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
     lockout they trigger would make any later session refresh fail.
     """
     excluded = set(self.job_config.excluded_features or [])
-    if "graybox" in excluded or "_graybox_misconfig" in excluded:
+    if self.auth_mode == "none" or "graybox" in excluded or "_graybox_misconfig" in excluded:
       return
     store_key = "_graybox_lockout_checks"
     probe = None
@@ -675,6 +710,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     an authenticated session. Callers should NOT swallow the exception;
     it propagates to execute_job's single handler.
     """
+    if self.auth_mode == "none":  # the anonymous session is the only one; nothing re-authenticates
+      return True
     try:
       auth_ok = self.auth.ensure_sessions(
         self._credentials.official,
@@ -851,6 +888,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "auth_diagnostics": list(getattr(self.auth, "_auth_diagnostics", [])),
       "findings": [],
     }
+    if self.auth_mode == "none":
+      # login_path / username_field: the operator's values, printed by the coverage note (PT-OAPI5-02).
+      port_info["_graybox_auth"].update(
+        auth_mode="none", auth_outcome="anonymous_by_policy",
+        login_path=self.target_config.login_path, username_field=self.target_config.username_field)
 
   def _store_discovery_results(self, routes, forms, fetch_failures=0):
     port_info = self.state["service_info"].setdefault(self._port_key, {})
@@ -858,9 +900,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "routes": routes,
       "forms": forms,
       "fetch_failures": fetch_failures,
-      "crawled_as": self.auth.primary_principal,
+      "crawled_as": "anonymous" if self.auth_mode == "none" else self.auth.primary_principal,
       "coverage_note": (
-        "Crawled as the regular user; admin-only pages not reached."
+        "Crawled anonymously; pages behind a login not reached." if self.auth_mode == "none"
+        else "Crawled as the regular user; admin-only pages not reached."
         if self.auth.admin_context == "absent" else ""
       ),
       "findings": [],
