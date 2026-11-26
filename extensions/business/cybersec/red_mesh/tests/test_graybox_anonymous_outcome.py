@@ -165,6 +165,11 @@ class TestNotRunRows(unittest.TestCase):
 
 
 class TestWorkerWiring(unittest.TestCase):
+  # RM-164 Phase 2 lifts the worker's `auth_only` guard (effective value under `none`); until then a full job is refused.
+  def setUp(self):
+    patcher = patch("extensions.business.cybersec.red_mesh.graybox.worker.roe_blocks_scan", return_value=False)
+    patcher.start()
+    self.addCleanup(patcher.stop)
 
   def _run(self, worker):
     worker.http_client = MagicMock(auth_mode="none")

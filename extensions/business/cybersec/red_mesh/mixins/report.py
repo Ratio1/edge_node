@@ -15,6 +15,7 @@ from ..connection_metrics import RESPONSIVE_CONNECTION_OUTCOMES
 from ..worker.correlation import apply_host_honeypot_verdict
 from .live_progress import _LiveProgressMixin
 from ..models import UiAggregate
+from ..llm_input_builder import anonymous_coverage_note
 from ..cve_view import apply_triage, drop_closed, filter_listed
 from ..models.finding_identity import (
   worker_attribution_fields as _worker_attribution_fields,
@@ -423,7 +424,7 @@ class _ReportMixin:
       deduped.append(item)
     return deduped
 
-  def _extract_graybox_ui_stats(self, aggregated, latest_pass=None):
+  def _extract_graybox_ui_stats(self, aggregated, latest_pass=None, job_config=None):
     """Extract graybox-specific archive summary values from aggregated data."""
     latest_pass = latest_pass or {}
     scan_metrics = latest_pass.get("scan_metrics") or {}
@@ -457,8 +458,8 @@ class _ReportMixin:
     for probes in graybox_results.values():
       if not isinstance(probes, dict):
         continue
-      for probe_data in probes.values():
-        if not isinstance(probe_data, dict):
+      for probe_key, probe_data in probes.items():
+        if not isinstance(probe_data, dict) or probe_key == "_graybox_not_run":  # not run is not tested
           continue
         for finding in probe_data.get("findings", []):
           if not isinstance(finding, dict):
@@ -477,6 +478,11 @@ class _ReportMixin:
         scan_metrics.get("scenarios_vulnerable", 0) or 0,
       )
 
+    # The job's mode (config, else the worker's report) holds even when the job aborted before auth.
+    anonymous = ((job_config or {}).get("auth_mode") or aggregated.get("auth_mode")) == "none"
+    if anonymous:
+      coverage_notes.append(anonymous_coverage_note(aggregated))  # partial coverage, never "the app is clean"
+
     return {
       "total_routes_discovered": len(self._dedupe_items(routes)),
       "total_forms_discovered": len(self._dedupe_items(forms)),
@@ -485,6 +491,8 @@ class _ReportMixin:
       "graybox_coverage_note": " ".join(coverage_notes),
       "graybox_admin_context": admin_context,
       "graybox_primary_principal": primary_principal,
+      "graybox_auth_mode": "none" if anonymous else "required",
+      "graybox_auth_outcome": "anonymous_by_policy" if anonymous else "authenticated",
     }
 
   def _local_node_address(self):
@@ -1124,9 +1132,11 @@ class _ReportMixin:
       "graybox_coverage_note": "",
       "graybox_admin_context": "",
       "graybox_primary_principal": "",
+      "graybox_auth_mode": "required",
+      "graybox_auth_outcome": "authenticated",
     }
     if scan_type == "webapp":
-      graybox_stats = self._extract_graybox_ui_stats(agg, latest)
+      graybox_stats = self._extract_graybox_ui_stats(agg, latest, job_config)
 
     # RM-200: `total_findings` and `findings_count` below exclude tentative CVE findings (an unconfirmed version
     # match); they are counted once in `unconfirmed_version_matches`. The raw findings stay in the archive.
@@ -1236,4 +1246,6 @@ class _ReportMixin:
       graybox_coverage_note=graybox_stats["graybox_coverage_note"],
       graybox_admin_context=graybox_stats["graybox_admin_context"],
       graybox_primary_principal=graybox_stats["graybox_primary_principal"],
+      graybox_auth_mode=graybox_stats["graybox_auth_mode"],
+      graybox_auth_outcome=graybox_stats["graybox_auth_outcome"],
     )

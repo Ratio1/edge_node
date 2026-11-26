@@ -455,6 +455,8 @@ class UiAggregate:
   graybox_coverage_note: str = ""           # webapp: discovery coverage (regular-only scan states what it could not reach)
   graybox_admin_context: str = ""           # webapp: "provided" or "absent"
   graybox_primary_principal: str = ""       # webapp: "official" or "regular", the principal the scan ran as
+  graybox_auth_mode: str = "required"       # webapp: "required" or "none" (anonymous); old archives read "required"
+  graybox_auth_outcome: str = "authenticated"  # webapp: "authenticated" or "anonymous_by_policy"
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -483,6 +485,8 @@ class UiAggregate:
       graybox_coverage_note=d.get("graybox_coverage_note", ""),
       graybox_admin_context=d.get("graybox_admin_context", ""),
       graybox_primary_principal=d.get("graybox_primary_principal", ""),
+      graybox_auth_mode=d.get("graybox_auth_mode", "required"),
+      graybox_auth_outcome=d.get("graybox_auth_outcome", "authenticated"),
     )
 
 

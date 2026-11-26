@@ -177,6 +177,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "initiator": initiator,
       "target": parsed.hostname,
       "scan_type": "webapp",
+      "auth_mode": self.auth_mode,  # top level, so a job that aborts before auth still reports its mode
       "target_url": self.target_url,
       "open_ports": [self._port],
       "ports_scanned": [self._port],
@@ -299,7 +300,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
         self._abort("Graybox client auth_mode does not match the job.", reason_class="auth_mode_mismatch")
       # RM-281 temporary guard, removed by RM-164 Phase 2 (which enforces the key): no scan unless the value is
       # absent or `allowed`. Before the execution guard, so a mixed-version job keeps its evidence.
-      if roe_blocks_scan(self.job_config.engagement_credential_attempts):
+      # Under `none` the effective value is `auth_only` (RM-164 rule), whatever the snapshot says.
+      if roe_blocks_scan("auth_only" if self.auth_mode == "none" else self.job_config.engagement_credential_attempts):
         self._set_phase("admission")
         self._abort(ROE_ENFORCEMENT_UNAVAILABLE, reason_class=ROE_ENFORCEMENT_UNAVAILABLE)
       guard = getattr(self.owner, "_require_worker_execution", None)
@@ -506,6 +508,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self.state["completed_tests"].append("graybox_discovery")
       return result
     finally:
+      self._publish_crawl_refused()  # also after a stop or an abort mid-crawl
       self.metrics.phase_end("discovery")
       self._phase_open = False
 
@@ -926,6 +929,12 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "findings": [],
     }
 
+  def _publish_crawl_refused(self):
+    """Under `none`: this worker's refused crawl URLs, under its own key (the deep merge keeps one per worker)."""
+    if self.auth_mode == "none":
+      block = self.state["service_info"].setdefault(self._port_key, {}).setdefault("_graybox_discovery", {})
+      block.setdefault("crawl_refused_by_worker", {})[self.local_worker_id] = self.http_client.record()["crawl_refused"]
+
   def _record_fatal(self, message):
     """Record unrecoverable error as a GrayboxFinding."""
     self._store_findings("_graybox_fatal", [GrayboxFinding(
@@ -971,6 +980,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     }
     for port_key, probes in self.state["graybox_results"].items():
       for probe_key, probe_data in probes.items():
+        if probe_key == "_graybox_not_run":  # rows that were not run are not tested scenarios
+          continue
         for finding in probe_data.get("findings", []):
           status = finding.get("status", "")
           if not status:

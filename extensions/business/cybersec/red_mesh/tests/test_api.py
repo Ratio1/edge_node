@@ -3719,8 +3719,8 @@ class TestPhase4UiAggregate(unittest.TestCase):
     Plugin = self._get_plugin_class()
     plugin._count_services = lambda si: Plugin._count_services(plugin, si)
     plugin._dedupe_items = lambda items: Plugin._dedupe_items(items)
-    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None: Plugin._extract_graybox_ui_stats(
-      plugin, aggregated, latest_pass
+    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None, job_config=None: Plugin._extract_graybox_ui_stats(
+      plugin, aggregated, latest_pass, job_config
     )
     plugin._compute_ui_aggregate = lambda passes, agg, job_config=None, triage=None: Plugin._compute_ui_aggregate(
       plugin, passes, agg, job_config=job_config, triage=triage
@@ -4135,8 +4135,8 @@ class TestPhase3Archive(unittest.TestCase):
     )
     plugin._count_services = lambda si: Plugin._count_services(plugin, si)
     plugin._dedupe_items = lambda items: Plugin._dedupe_items(items)
-    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None: Plugin._extract_graybox_ui_stats(
-      plugin, aggregated, latest_pass
+    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None, job_config=None: Plugin._extract_graybox_ui_stats(
+      plugin, aggregated, latest_pass, job_config
     )
     plugin.SEVERITY_ORDER = Plugin.SEVERITY_ORDER
     plugin.CONFIDENCE_ORDER = Plugin.CONFIDENCE_ORDER

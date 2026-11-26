@@ -181,6 +181,7 @@ def build_llm_input(
   engagement: dict | None = None,
   max_findings: int = MAX_FINDINGS_INCLUDED,
   triage: dict | None = None,
+  job_config: dict | None = None,
 ) -> LlmInput:
   """Construct the LLM context payload.
 
@@ -240,6 +241,8 @@ def build_llm_input(
 
   out_findings = [_sanitize_finding(f) for f in truncated]
 
+  if isinstance(job_config, dict) and job_config.get("auth_mode"):  # the job's mode wins, as in the report
+    aggregated_report = {**(aggregated_report or {}), "auth_mode": job_config["auth_mode"]}
   scan_summary = _summarize_scan(
     aggregated_report,
     # All three from one list, so they cannot disagree. Fixing only
@@ -285,6 +288,41 @@ def _summarize_engagement(engagement: dict | None) -> dict:
   }
 
 
+def anonymous_coverage_note(aggregated: dict) -> str:
+  """Coverage note of an `auth_mode none` run (design 5.5), from the whole aggregated report: every worker and
+  key, each scenario counted once per outcome, so it reads one job rather than the last worker merged."""
+  ran, not_run, inconclusive = set(), {}, {}  # not_run: id -> reason, one per id by precedence
+  rank = {r: i for i, r in enumerate(("login_probe_suppressed_by_roe", "anonymous_read_only", "requires_auth", "interrupted"))}
+  for port in (aggregated.get("graybox_results") or {}).values():
+    for key, data in (port if isinstance(port, dict) else {}).items():
+      for f in (data.get("findings") if isinstance(data, dict) else None) or []:
+        sid = str(f.get("scenario_id", ""))
+        if sid.startswith(("FATAL", "PREFLIGHT-", "SKIP-", "ERR-")):
+          continue  # outside the catalogue
+        reason = next((e[7:] for e in f.get("evidence") or [] if isinstance(e, str) and e.startswith("reason=")),
+                      "unspecified")
+        if key == "_graybox_not_run":
+          if rank.get(reason, 9) < rank.get(not_run.get(sid), 9) or sid not in not_run:
+            not_run[sid] = reason
+        else:
+          ran.add(sid)
+          if f.get("status") == "inconclusive":
+            inconclusive.setdefault(reason, set()).add(sid)
+  by_reason = {}
+  for sid, reason in not_run.items():
+    if sid not in ran:  # another worker may have called it
+      by_reason.setdefault(reason, set()).add(sid)
+  not_run = by_reason
+  # Each worker keeps its own count under its own key; they crawl the same site, so the max, not the sum.
+  refused = max([int(n or 0) for m in (aggregated.get("service_info") or {}).values() if isinstance(m, dict)
+                 and isinstance(m.get("_graybox_discovery"), dict)
+                 for n in (m["_graybox_discovery"].get("crawl_refused_by_worker") or {}).values()], default=0)
+  fmt = lambda sets: ", ".join(f"{k} {len(v)}" for k, v in sorted(sets.items())) or "none"
+  return (f"Anonymous scan, partial coverage: not a clean result. {len(ran)} scenarios ran; "
+          f"{sum(len(v) for v in not_run.values())} did not ({fmt(not_run)}). Inconclusive: {fmt(inconclusive)}. "
+          f"{refused} crawl URLs refused.")
+
+
 def _summarize_scan(
   aggregated: dict | None,
   *,
@@ -305,6 +343,9 @@ def _summarize_scan(
     "scan_type": "",
     "discovery_coverage_note": "",
     "admin_context": "",
+    "auth_mode": "required",  # old data carries neither
+    "auth_outcome": "authenticated",
+    "anonymous_coverage_note": "",
   }
   if not isinstance(aggregated, dict):
     return out
@@ -329,6 +370,9 @@ def _summarize_scan(
         out["discovery_coverage_note"] = _sanitize(discovery.get("coverage_note", ""), 200)
 
   out["scan_type"] = _sanitize(aggregated.get("scan_type", ""), 32)
+  if aggregated.get("auth_mode") == "none":  # the job's own mode, set by the worker before anything can abort
+    out["auth_mode"], out["auth_outcome"] = "none", "anonymous_by_policy"
+    out["anonymous_coverage_note"] = _sanitize(anonymous_coverage_note(aggregated), 400)
 
   # Graybox-specific count fields
   graybox = aggregated.get("graybox_results") or {}

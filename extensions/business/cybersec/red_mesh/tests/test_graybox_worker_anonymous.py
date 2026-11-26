@@ -150,6 +150,11 @@ class TestNoCredentialsUnderNone(unittest.TestCase):
 
 
 class TestAnonymousJob(unittest.TestCase):
+  # RM-164 Phase 2 lifts the worker's `auth_only` guard (effective value under `none`); until then a full job is refused.
+  def setUp(self):
+    patcher = patch(f"{WORKER}.roe_blocks_scan", return_value=False)
+    patcher.start()
+    self.addCleanup(patcher.stop)
 
   def test_no_login_no_refresh_no_probe_family_nothing_sent(self):
     worker = _none_worker()
