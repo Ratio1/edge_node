@@ -182,3 +182,15 @@ class TestUiAggregateAuthFields(unittest.TestCase):
     self.assertEqual((old.graybox_auth_mode, old.graybox_auth_outcome), ("required", "authenticated"))
     new = UiAggregate.from_dict({"graybox_auth_mode": "none", "graybox_auth_outcome": "anonymous_by_policy"})
     self.assertEqual(new.to_dict()["graybox_auth_mode"], "none")
+
+  def test_stats_carry_the_aggregated_detected_app_or_none(self):
+    rec = {"product": "custom", "version": None, "framework": None, "evidence": {"markers": []}}
+    self.assertEqual(_stats({**_aggregated(None), "detected_app": rec})["graybox_detected_app"], rec)
+    self.assertIsNone(_stats(_aggregated(None))["graybox_detected_app"])
+
+  def test_detected_app_round_trips_and_old_archives_read_none(self):
+    from extensions.business.cybersec.red_mesh.models.archive import UiAggregate
+    self.assertIsNone(UiAggregate.from_dict({}).graybox_detected_app)
+    self.assertNotIn("graybox_detected_app", UiAggregate.from_dict({}).to_dict())
+    rec = {"product": "wordpress", "version": "6.4", "framework": None, "evidence": {"markers": ["wp-login"]}}
+    self.assertEqual(UiAggregate.from_dict({"graybox_detected_app": rec}).to_dict()["graybox_detected_app"], rec)

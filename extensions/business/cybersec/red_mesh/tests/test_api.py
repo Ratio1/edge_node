@@ -3964,8 +3964,10 @@ class TestPhase4UiAggregate(unittest.TestCase):
       "scenarios_vulnerable": 1,
     }
     agg = self._make_webapp_aggregated()
+    agg["detected_app"] = {"product": "odoo", "version": None, "framework": None, "evidence": {"markers": ["web/login"]}}
 
     result = plugin._compute_ui_aggregate([p], agg, job_config={"scan_type": "webapp"}).to_dict()
+    self.assertEqual(result["graybox_detected_app"], agg["detected_app"])
     self.assertEqual(result["scan_type"], "webapp")
     self.assertEqual(result["total_routes_discovered"], 2)
     self.assertEqual(result["total_forms_discovered"], 2)

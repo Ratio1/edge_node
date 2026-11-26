@@ -494,6 +494,7 @@ class _ReportMixin:
       "graybox_primary_principal": primary_principal,
       "graybox_auth_mode": "none" if anonymous else "required",
       "graybox_auth_outcome": "anonymous_by_policy" if anonymous else "authenticated",
+      "graybox_detected_app": aggregated.get("detected_app"),  # RM-279; None on old jobs
     }
 
   def _local_node_address(self):
@@ -1138,6 +1139,7 @@ class _ReportMixin:
       "graybox_primary_principal": "",
       "graybox_auth_mode": "required",
       "graybox_auth_outcome": "authenticated",
+      "graybox_detected_app": None,
     }
     if scan_type == "webapp":
       graybox_stats = self._extract_graybox_ui_stats(agg, latest, job_config)
@@ -1252,4 +1254,5 @@ class _ReportMixin:
       graybox_primary_principal=graybox_stats["graybox_primary_principal"],
       graybox_auth_mode=graybox_stats["graybox_auth_mode"],
       graybox_auth_outcome=graybox_stats["graybox_auth_outcome"],
+      graybox_detected_app=graybox_stats["graybox_detected_app"],
     )

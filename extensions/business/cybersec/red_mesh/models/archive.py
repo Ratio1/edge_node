@@ -468,6 +468,7 @@ class UiAggregate:
   graybox_primary_principal: str = ""       # webapp: "official" or "regular", the principal the scan ran as
   graybox_auth_mode: str = "required"       # webapp: "required" or "none" (anonymous); old archives read "required"
   graybox_auth_outcome: str = "authenticated"  # webapp: "authenticated" or "anonymous_by_policy"
+  graybox_detected_app: dict = None         # webapp: {product, version, framework, evidence}; old archives read None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -498,6 +499,7 @@ class UiAggregate:
       graybox_primary_principal=d.get("graybox_primary_principal", ""),
       graybox_auth_mode=d.get("graybox_auth_mode", "required"),
       graybox_auth_outcome=d.get("graybox_auth_outcome", "authenticated"),
+      graybox_detected_app=d.get("graybox_detected_app"),
     )
 
 
