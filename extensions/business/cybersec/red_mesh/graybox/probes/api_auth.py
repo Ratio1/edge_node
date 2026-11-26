@@ -250,7 +250,7 @@ class ApiAuthProbes(ProbeBase):
           "PT-OAPI2-02", title,
           "HIGH", owasp, ["CWE-327", "CWE-521"],
           [f"weak_secret_was=<redacted:len={len(secret)}>",
-           f"token_prefix={real_token[:8]}",
+           f"token_len={len(real_token)}",
            "verification=local_HS256_compare"],
           remediation=(
             "Rotate the JWT signing secret to a high-entropy value (≥32 "
@@ -262,7 +262,7 @@ class ApiAuthProbes(ProbeBase):
     self.emit_clean(
       "PT-OAPI2-02", title, owasp,
       [f"candidates_tested={len(candidates)}",
-       f"token_prefix={real_token[:8]}"],
+       f"token_len={len(real_token)}"],
     )
 
   # ── PT-OAPI2-03 — Logout doesn't invalidate (STATEFUL) ───────────

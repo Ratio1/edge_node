@@ -18,6 +18,7 @@ from .findings import (
   evidence_blob,
   evidence_content_sha256,
 )
+from .evidence_mask import MASKING_FAILED
 from .auth import AuthManager
 from .discovery import DiscoveryModule
 from .budget import RequestRefused
@@ -741,6 +742,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
           {"graybox_results": {self._port_key: {key: {"findings": flats}}}}
         )
         redacted_flats = redacted["graybox_results"][self._port_key][key]["findings"]
+        if len(redacted_flats) != len(flats) or any(
+          len(f.get("evidence_artifacts") or []) != len(r.get("evidence_artifacts") or [])
+          for f, r in zip(flats, redacted_flats)
+        ):
+          raise ValueError("redactor changed the finding or artifact count")
         for flat, red in zip(flats, redacted_flats):
           for artifact, red_artifact in zip(
             flat.get("evidence_artifacts") or [], red.get("evidence_artifacts") or [],
@@ -749,8 +755,13 @@ class GrayboxLocalWorker(BaseLocalWorker):
               for field_name in ("summary", "request_snapshot", "response_snapshot"):
                 artifact[field_name] = red_artifact.get(field_name, "")
       except Exception as exc:
-        # Fail closed: nothing unredacted is hashed or stored.
+        # Fail closed: no snapshot is kept, hashed or stored (RM-273 3e).
         self.P(f"Evidence redaction failed: {self._sanitize_error(exc)}", color='y')
+        for artifact in targets:
+          artifact.update(
+            summary="", request_snapshot="", response_snapshot=MASKING_FAILED,
+            content_sha256="", raw_evidence_cid="",
+          )
         return flats
     for artifact in targets:
       request = artifact.get("request_snapshot") or ""

@@ -7,9 +7,11 @@ sessions or credentials themselves.
 """
 
 import dataclasses
+from urllib.parse import urlsplit
 
 import requests
 
+from ..evidence_mask import mask_body
 from ..budget import RequestRefused
 from ..safety import GrayboxAbort
 from ..findings import (
@@ -122,7 +124,7 @@ def _curl_reproduction(response, scrub):
   return " ".join(parts)
 
 
-def _artifact_from_response(response, scrub):
+def _artifact_from_response(response, scrub, secret_paths=()):
   """Build a redacted evidence artifact from the response that triggered a finding.
 
   `GrayboxEvidenceArtifact` was dead schema — zero constructions outside tests —
@@ -141,7 +143,13 @@ def _artifact_from_response(response, scrub):
   request_body = getattr(request, "body", None)
   status = getattr(response, "status_code", "")
   response_headers = _string_items(getattr(response, "headers", None))
-  body = _as_text(getattr(response, "text", ""))
+  # Evidence rule (RM-273 3e): the body is masked, or keys only on a secret path, before it is kept.
+  # A redirect hop that was a secret path makes the final body one too.
+  history = getattr(response, "history", None)
+  hops = [getattr(h, "url", "") for h in history] if isinstance(history, (list, tuple)) else []
+  body = mask_body(
+    _as_text(getattr(response, "text", "")), [url, *hops], secret_paths, _SCRUB_WINDOW_CHARS, scrub,
+  )
 
   # Scrub over a window wider than what is kept, then truncate. Cutting first
   # split secrets that straddle the boundary, leaving a prefix the pattern no
@@ -930,13 +938,21 @@ class ProbeBase:
       sanitized = self.safety.sanitize_error(str(value))
     return self._scrub_for_emission(sanitized)
 
+  def _secret_paths(self):
+    """`debug_paths`: bodies from these are stored as key names only."""
+    paths = getattr(getattr(getattr(self, "target_config", None), "misconfig", None), "debug_paths", ()) or ()
+    # The probe GETs target_url + path, so the match is on that URL path (query dropped).
+    return [urlsplit(f"{getattr(self, 'target_url', '')}{p}").path for p in paths]
+
   def evidence_from(self, response):
     """Evidence artifacts for a finding built directly with `GrayboxFinding`.
 
     Same artifact `emit_vulnerable(response=...)` builds, without changing how
     the finding itself is constructed. Empty when there is no response.
     """
-    built = _best_effort(_artifact_from_response, response, self._scrub_for_emission)
+    built = _best_effort(
+      _artifact_from_response, response, self._scrub_for_emission, self._secret_paths(),
+    )
     return self._scrub_for_emission([built]) if built is not None else []
 
   def emit_vulnerable(self, scenario_id, title, severity, owasp, cwe,
@@ -968,7 +984,9 @@ class ProbeBase:
     # finding carries real request/response evidence rather than only a
     # free-text summary. `evidence_artifacts` remains available for probes that
     # construct their own.
-    built = _best_effort(_artifact_from_response, response, self._scrub_for_emission)
+    built = _best_effort(
+      _artifact_from_response, response, self._scrub_for_emission, self._secret_paths(),
+    )
     if built is not None:
       artifacts.append(built)
     steps = list(replay_steps or [])
