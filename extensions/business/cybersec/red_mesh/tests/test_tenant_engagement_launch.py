@@ -50,7 +50,7 @@ class TestTenantEngagementLaunch(unittest.TestCase):
     self.assertEqual(context["engagement"], {
       "engagement_id": self.engagement["engagementId"], "engagement_hash": self.engagement["engagementHash"],
       "contract_sha256": CONTRACT_SHA256, "authorized_ports": "all", "authorized_tests": "all",
-      "credential_attempts": "allowed", "context": self.engagement["context"],
+      "credential_attempts": "allowed", "allow_unauthenticated": False, "context": self.engagement["context"],
       # RM-107: the signed basis is the tenant contract and its legal signer; the consents are
       # named by the titles of the engagement's third-party consent documents.
       "authorization": {
@@ -68,6 +68,13 @@ class TestTenantEngagementLaunch(unittest.TestCase):
     facts = lambda asset: self.admit(asset=asset, engagement_id=created["engagementId"]).to_dict()["engagement"]
     self.assertEqual([facts(asset)["credential_attempts"] for asset in ("ea_1", "ea_2", "ea_3")],
                      ["allowed", "auth_only", "allowed"])
+
+  def test_the_facts_carry_the_targeted_assets_allow_unauthenticated(self):
+    # RM-281 Phase 2: true only on a webapp entry that holds the key.
+    created = self.create(request_id=str(uuid4()), assets=[
+      pick(self.net), dict(pick(self.web), allow_unauthenticated=True), pick(self.model)])["data"]
+    facts = lambda asset: self.admit(asset=asset, engagement_id=created["engagementId"]).to_dict()["engagement"]
+    self.assertEqual([facts(asset)["allow_unauthenticated"] for asset in ("ea_1", "ea_2", "ea_3")], [False, True, False])
 
   def test_an_engagement_without_consents_names_none(self):
     self.request = str(uuid4())
@@ -118,6 +125,15 @@ class TestTenantEngagementLaunch(unittest.TestCase):
     # A context without the key (a caller that predates RM-131) still builds; the launch reads it as prod.
     value.pop("asset_environment")
     ResolvedExecutionContext(value)
+
+  def test_the_context_refuses_a_non_boolean_allow_unauthenticated(self):
+    # RM-281 Phase 2: only a bool rides on the facts; a truthy string would widen a later gate.
+    from extensions.business.cybersec.red_mesh.tenancy.execution import ResolvedExecutionContext
+    value = self.admit().to_dict()
+    for bad in ("false", "true", 1, None):
+      with self.subTest(bad=bad), self.assertRaises(ValueError):
+        ResolvedExecutionContext({**value, "engagement": {**value["engagement"], "allow_unauthenticated": bad}})
+    ResolvedExecutionContext({**value, "engagement": {**value["engagement"], "allow_unauthenticated": True}})
 
   def test_admission_carries_the_scope_of_the_asset_it_targets_and_the_gate_holds_each_launch_to_it(self):
     # RM-277: two network assets of one engagement, each launch held to its own ports and tests.

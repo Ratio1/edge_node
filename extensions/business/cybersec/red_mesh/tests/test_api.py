@@ -639,6 +639,22 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertEqual(JobConfig.from_dict({**config, "engagement_credential_attempts": "auth_only"}).to_dict()[
       "engagement_credential_attempts"], "auth_only")
 
+  def test_the_job_config_snapshots_allow_unauthenticated_and_it_survives_from_dict(self):
+    # RM-281 Phase 2: false for an engagement without the key, true when the targeted asset holds it.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for engagement, expected in ((self._scoped(), False), (self._scoped(allow_unauthenticated=True), True)):
+      plugin = self._build_mock_plugin(job_id="unauth-snapshot")
+      self.assertNotIn("error", self._launch_network(plugin, engagement=engagement))
+      config = self._latest_job_config(plugin)
+      self.assertIs(config["engagement_allow_unauthenticated"], expected)
+      self.assertIs(JobConfig.from_dict(config).engagement_allow_unauthenticated, expected)
+    # An archive from before the key reads false.
+    old = {key: value for key, value in config.items() if key != "engagement_allow_unauthenticated"}
+    self.assertIs(JobConfig.from_dict(old).engagement_allow_unauthenticated, False)
+    # Only a real true widens a scan: a truthy non-bool reads false.
+    for value in ("false", "true", 1, {}):
+      self.assertIs(JobConfig.from_dict(dict(config, engagement_allow_unauthenticated=value)).engagement_allow_unauthenticated, False)
+
   def test_an_unknown_request_exclusion_is_refused_by_name_on_every_launch_path(self):
     # I-185: catalogue ids such as `graybox` are not feature names; no alias, no silent drop.
     for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):

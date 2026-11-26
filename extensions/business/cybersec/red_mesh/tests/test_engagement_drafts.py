@@ -78,7 +78,9 @@ class _EngagementDraftCase(_ActivationCase):
       name: entry[key] for key, name in (("authorized_ports", "authorizedPorts"), ("authorized_tests", "authorizedTests"))
       if entry.get(key, "all") != "all"},
       # RM-281: the pack prints the value for every network or webapp asset, `allowed` included.
-      **({"credentialAttempts": entry.get("credential_attempts", "allowed")} if entry["kind"] != "model" else {})}
+      **({"credentialAttempts": entry.get("credential_attempts", "allowed")} if entry["kind"] != "model" else {}),
+      # RM-281 Phase 2: a webapp asset prints the flag, false when absent.
+      **({"allowUnauthenticated": entry.get("allow_unauthenticated", False)} if entry["kind"] == "webapp" else {})}
       for entry in row.get("assets", [])])
     if extra["assets"] is None:
       del extra["assets"]  # a snapshot with no list at all
@@ -1227,6 +1229,49 @@ class TestEngagementReplacement(_EngagementDraftCase):
     self.generate_pack(draft_id)
     self.assertEqual(self.stored_child(draft_id)["pack_scope"], {net: ["all", "all", {"credential_attempts": "auth_only"}]})
     self.assertFalse(stale())
+
+  def test_the_pack_scope_holds_allow_unauthenticated_beside_the_other_key_and_a_pack_at_the_phase_1_version_is_not_stale(self):
+    # RM-281 Phase 2: the key joins the third element only when true; a webapp pack that prints false reads as absent.
+    parent = self.tenant_id
+    draft_id = self.child(parent)["engagement_draft_id"]
+    web = self.asset_in(parent, WEBAPP)
+    self.fill(draft_id, assets=[pick(web)])
+    stale = lambda: "item:engagement_pack_stale" in ok(
+      self, self.plugin.get_engagement_draft(self.actor, draft_id))["completeness"]["missing"]
+    # A pack from Phase 1 prints no `allowUnauthenticated`; one from this phase prints false.
+    for printed in ({"assetId": web, "credentialAttempts": "allowed"},
+                    {"assetId": web, "credentialAttempts": "allowed", "allowUnauthenticated": False}):
+      self.generate_pack(draft_id, snapshot=self.pack_snapshot(draft_id, assets=[printed]))
+      self.assertEqual(self.stored_child(draft_id)["pack_scope"], {web: ["all", "all"]})
+      self.assertFalse(stale())
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), allow_unauthenticated=True)]}))
+    self.assertTrue(stale())
+    refused(self, self.generate_pack_raw(draft_id, self.pack_snapshot(draft_id, assets=[
+      {"assetId": web, "credentialAttempts": "allowed"}])), 409, "draft_changed")
+    self.generate_pack(draft_id)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"], {web: ["all", "all", {"allow_unauthenticated": True}]})
+    self.assertFalse(stale())
+    # A held `true` stays when the request does not name it, and `false` clears it.
+    held = ok(self, self.update_child(draft_id, {"assets": [{"asset_id": web}]}))
+    self.assertIs(held["assets"][0]["allow_unauthenticated"], True)
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), allow_unauthenticated=False)]}))
+    self.assertNotIn("allow_unauthenticated", self.stored_child(draft_id)["assets"][0])
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), allow_unauthenticated=True)]}))
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), credential_attempts="auth_only")]}))
+    self.generate_pack(draft_id)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"],
+                     {web: ["all", "all", {"credential_attempts": "auth_only", "allow_unauthenticated": True}]})
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertIs(self.engagement("en_" + draft_id[4:])["assets"][0]["allow_unauthenticated"], True)
+
+  def test_a_draft_refuses_allow_unauthenticated_on_a_network_or_model_asset(self):
+    # RM-281 Phase 2.
+    parent = self.tenant_id
+    draft_id = self.child(parent)["engagement_draft_id"]
+    for kind in (NETWORK, MODEL):
+      refused(self, self.update_child(draft_id, {"assets": [
+        dict(pick(self.asset_in(parent, kind)), allow_unauthenticated=True)]}), 400, "allow_unauthenticated_invalid")
 
   def test_a_draft_with_a_pack_generated_or_signed_at_448b9fe_is_not_stale_and_activates(self):
     # RM-281: the old pack scope (`[ports, tests]`, no key) is what an unchanged `allowed` asset prints.

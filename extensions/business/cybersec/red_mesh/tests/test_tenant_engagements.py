@@ -298,6 +298,21 @@ class TestTenantEngagements(unittest.TestCase):
     self.assertEqual([entry.get("credential_attempts") for entry in stored["assets"]], ["auth_only", None, None])
     self.assertEqual([entry.get("credentialAttempts") for entry in created["assets"]], ["auth_only", "allowed", None])
 
+  def test_a_create_stores_allow_unauthenticated_on_a_webapp_asset_only_when_true_and_refuses_it_elsewhere(self):
+    # RM-281 Phase 2: the view prints it on every webapp entry (false when absent) and on no other kind.
+    for assets in ([dict(pick(self.net), allow_unauthenticated=True)], [dict(pick(self.model), allow_unauthenticated=True)],
+                   [dict(pick(self.net), allow_unauthenticated=False)], [dict(pick(self.model), allow_unauthenticated=False)],
+                   [dict(pick(self.web), allow_unauthenticated="true")]):
+      self.refused(self.create(request_id=str(uuid4()), assets=assets), 400, "allow_unauthenticated_invalid")
+    created = self.create(request_id=str(uuid4()), assets=[
+      pick(self.net), dict(pick(self.web), allow_unauthenticated=True), pick(self.model)])["data"]
+    stored = self.store.get("engagement", self.tenant, created["engagementId"])
+    self.assertEqual([entry.get("allow_unauthenticated") for entry in stored["assets"]], [None, True, None])
+    self.assertEqual([entry.get("allowUnauthenticated") for entry in created["assets"]], [None, True, None])
+    plain = self.create(request_id=str(uuid4()), assets=[pick(self.web)])["data"]
+    self.assertIs(plain["assets"][0]["allowUnauthenticated"], False)
+    self.assertNotIn("allow_unauthenticated", self.store.get("engagement", self.tenant, plain["engagementId"])["assets"][0])
+
   def test_a_replayed_create_from_before_the_key_answers_replayed_and_a_changed_key_conflicts(self):
     first = self.view(self.create(assets=[pick(self.net), pick(self.web)]))
     # The pre-RM-281 request names no key: `allowed` is dropped before the replay intent, so it is the same creation.

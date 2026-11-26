@@ -143,6 +143,8 @@ class JobConfig:
   engagement_authorized_tests: str | list = None
   # RM-281: the targeted asset's `credential_attempts` at launch; None before the key existed.
   engagement_credential_attempts: str = None
+  # RM-281 Phase 2: the targeted asset's `allow_unauthenticated` at launch; False before the key existed.
+  engagement_allow_unauthenticated: bool = False
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -249,6 +251,7 @@ class JobConfig:
       engagement_authorized_ports=d.get("engagement_authorized_ports"),
       engagement_authorized_tests=d.get("engagement_authorized_tests"),
       engagement_credential_attempts=d.get("engagement_credential_attempts"),
+      engagement_allow_unauthenticated=d.get("engagement_allow_unauthenticated") is True,   # only a real true widens a scan
     )
 
   # -- Phase 3 PR-3.3: convenience accessors for the typed shape --

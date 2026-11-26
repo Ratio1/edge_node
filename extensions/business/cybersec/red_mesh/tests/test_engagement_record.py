@@ -8,7 +8,7 @@ from extensions.business.cybersec.red_mesh.services.scan_strategy import SCAN_ST
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.assets import canonical_digest
 from extensions.business.cybersec.red_mesh.tenancy.engagements import (
-  EngagementInvalid, build_engagement_assets, check_credential_attempts, engagement_hash, normalize_asset_requests, feature_ids_for_kind, normalize_context, normalize_document_labels,
+  EngagementInvalid, asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, engagement_hash, normalize_asset_requests, feature_ids_for_kind, normalize_context, normalize_document_labels,
   normalize_authorized_ports, normalize_authorized_tests, normalize_engagement_assets, normalize_instant,
   normalize_window, ports_outside, scope_of, validate_engagement)
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
@@ -545,6 +545,66 @@ class TestCredentialAttempts(unittest.TestCase):
       with self.subTest(raw), self.assertRaises(EngagementInvalid) as caught:
         check_credential_attempts(raw, assets)
       self.assertEqual(caught.exception.code, code)
+
+
+class TestAllowUnauthenticated(unittest.TestCase):
+  """RM-281 Phase 2: `allow_unauthenticated` on a webapp asset entry, stored only as `true`."""
+
+  def with_key(self, value=True, index=1):
+    row = TestEngagementScope.scoped()
+    row["assets"][index]["allow_unauthenticated"] = value
+    row["engagement_hash"] = engagement_hash(row)
+    return row
+
+  @staticmethod
+  def model_with_key():
+    model = {"engagement_asset_id": "ea_1", "asset_id": ASSET_3, "display_name": "Support bot", "kind": "model",
+             "target": MODEL_TARGET, "target_digest": canonical_digest(MODEL_TARGET), "authorized_tests": "all",
+             "allow_unauthenticated": True}
+    return record(assets=[model])
+
+  def test_a_webapp_entry_may_hold_true_and_any_other_kind_or_value_is_refused(self):
+    plain = TestEngagementScope.scoped()
+    validate_engagement(self.with_key(), (TENANT, ENGAGEMENT))
+    # Both keys together; a row without the key keeps the hash pinned in TestCredentialAttempts.
+    both = self.with_key()
+    both["assets"][1]["credential_attempts"] = "auth_only"
+    both["engagement_hash"] = engagement_hash(both)
+    validate_engagement(both, (TENANT, ENGAGEMENT))
+    self.assertNotEqual(self.with_key()["engagement_hash"], plain["engagement_hash"])
+    for name, bad in (("network", self.with_key(index=0)), ("explicit false", self.with_key(False)),
+                      ("another value", self.with_key("yes")), ("model", self.model_with_key())):
+      with self.subTest(name), self.assertRaises(ValueError):
+        validate_engagement(bad, (TENANT, ENGAGEMENT))
+
+  def test_a_request_keeps_true_refuses_the_rest_and_the_copy_stores_it_for_a_webapp_only(self):
+    ask = lambda value, asset=ASSET_2: normalize_asset_requests([{"asset_id": asset, "allow_unauthenticated": value}], keep_all=True)
+    self.assertEqual(ask(True), [{"asset_id": ASSET_2, "allow_unauthenticated": True}])
+    # `false` is the default: kept by a draft update (it resets a held `true`), dropped otherwise.
+    self.assertEqual(ask(False), [{"asset_id": ASSET_2, "allow_unauthenticated": False}])
+    self.assertEqual(normalize_asset_requests([{"asset_id": ASSET_2, "allow_unauthenticated": False}]), [{"asset_id": ASSET_2}])
+    for bad in ("true", 1, None):
+      with self.subTest(bad), self.assertRaises(EngagementInvalid) as caught:
+        ask(bad)
+      self.assertEqual(caught.exception.code, "allow_unauthenticated_invalid")
+    held = build_engagement_assets([{"asset_id": ASSET_2, "allow_unauthenticated": True}], library().get)
+    self.assertIs(held[0]["allow_unauthenticated"], True)
+    self.assertTrue(asset_allows_unauthenticated(held[0]))
+    self.assertFalse(asset_allows_unauthenticated(build_engagement_assets([{"asset_id": ASSET_2}], library().get)[0]))
+    # A held draft entry keeps it when the request does not name it.
+    self.assertIs(build_engagement_assets([{"asset_id": ASSET_2}], {ASSET_2: held[0]}.get)[0]["allow_unauthenticated"], True)
+    # An explicit `false` clears it; the stored form drops the key.
+    self.assertNotIn("allow_unauthenticated", build_engagement_assets(
+      [{"asset_id": ASSET_2, "allow_unauthenticated": False}], {ASSET_2: held[0]}.get)[0])
+    assets = build_engagement_assets([{"asset_id": asset} for asset in (ASSET_1, ASSET_3)], library().get)
+    for asset in (ASSET_1, ASSET_3):
+      with self.subTest("raw " + asset), self.assertRaises(EngagementInvalid) as caught:
+        check_credential_attempts([{"asset_id": asset, "credential_attempts": "allowed", "allow_unauthenticated": False}], assets)
+      self.assertEqual(caught.exception.code, "allow_unauthenticated_invalid")
+    for asset in (ASSET_1, ASSET_3):
+      with self.subTest(asset), self.assertRaises(EngagementInvalid) as caught:
+        build_engagement_assets([{"asset_id": asset, "allow_unauthenticated": True}], library().get)
+      self.assertEqual(caught.exception.code, "allow_unauthenticated_invalid")
 
 
 class TestEngagementStoreKind(unittest.TestCase):

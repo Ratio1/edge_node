@@ -1330,7 +1330,8 @@ def announce_launch(
         "engagement_authorized_ports": engagement["authorized_ports"],
         "engagement_authorized_tests": engagement["authorized_tests"],
         # RM-281: beside the scope; RM-164 Phase 2 makes it the effective value.
-        "engagement_credential_attempts": engagement.get("credential_attempts", "allowed")} if engagement is not None else {}),
+        "engagement_credential_attempts": engagement.get("credential_attempts", "allowed"),
+        "engagement_allow_unauthenticated": engagement.get("allow_unauthenticated", False)} if engagement is not None else {}),
     # OWASP API Top 10 (Subphase 1.5 commit #8): runtime-only secret
     # fields. Blanked by `_blank_graybox_secret_fields` before persistence;
     # `has_bearer_token` / `has_api_key` capability flags are set on the

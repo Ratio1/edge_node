@@ -26,7 +26,7 @@ from .integrations import integration_ids, valid_integration_id
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
                           engagement_id_for, normalize_asset_requests,
                           normalize_context, asset_scope, with_scope,
-                          build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, normalize_window, valid_doc_ref, valid_engagement_id)
+                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, normalize_window, valid_doc_ref, valid_engagement_id)
 from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
                supporting_documents, tenant_assets, tenant_contracts)
 
@@ -891,6 +891,7 @@ class TenantAdministrationService:
       **dict(zip(("authorized_ports", "authorized_tests"), asset_scope(row, entry) if entry else ("all", "all"))),
       # RM-281: the key of the targeted asset (`allowed` when it names none).
       "credential_attempts": credential_attempts_of(entry) if entry else "allowed",
+      "allow_unauthenticated": asset_allows_unauthenticated(entry) if entry else False,
       # `AuthorizationRef` shape, so reports, exports and SIEM hooks read the job snapshot as
       # before. The signed basis is the engagement's contract, signed by the tenant's legal signer. No
       # document reference: the job is readable under `reports:view`, while the contract itself is
@@ -1156,7 +1157,9 @@ class TenantAdministrationService:
                "authorizedTests": asset_scope(row, entry)[1],
                **({"authorizedPorts": asset_scope(row, entry)[0]} if entry["kind"] == "network" else {}),
                # RM-281: a model asset takes no such key.
-               **({"credentialAttempts": credential_attempts_of(entry)} if entry["kind"] != "model" else {})}
+               **({"credentialAttempts": credential_attempts_of(entry)} if entry["kind"] != "model" else {}),
+               # RM-281 Phase 2: a webapp entry prints the flag, false when absent.
+               **({"allowUnauthenticated": asset_allows_unauthenticated(entry)} if entry["kind"] == "webapp" else {})}
               for entry in row["assets"]]
     return {
       "tenantId": row["tenant_id"], "engagementId": row["engagement_id"],
@@ -3207,8 +3210,10 @@ class TenantAdministrationService:
       return None
     # RM-281: a printed `allowed` reads as absent; any other value is the third element, as the draft's own.
     printed_scope = {entry["assetId"]: [entry.get("authorizedPorts", "all"), entry.get("authorizedTests", "all"),
-                                        *([{"credential_attempts": entry["credentialAttempts"]}]
-                                          if entry.get("credentialAttempts", "allowed") != "allowed" else [])]
+                                        *filter(None, [{**({"credential_attempts": entry["credentialAttempts"]}
+                                                           if entry.get("credentialAttempts", "allowed") != "allowed" else {}),
+                                                        **({"allow_unauthenticated": True}
+                                                           if entry.get("allowUnauthenticated") is True else {})}])]
                      for entry in entries}
     return {entry["asset_id"]: printed_scope[entry["asset_id"]] for entry in row["assets"]}
 
