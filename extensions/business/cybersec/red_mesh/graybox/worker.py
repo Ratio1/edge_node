@@ -8,7 +8,8 @@ Preflight → Authentication → Route Discovery → Probes → Weak Auth → Cl
 import importlib
 from urllib.parse import urlparse
 
-from ..worker.base import BaseLocalWorker
+from ..tenancy.engagements import ROE_ENFORCEMENT_UNAVAILABLE, roe_blocks_scan
+from ..worker.base import ABORT_RESULT_FIELDS, BaseLocalWorker, first_non_empty_str as _first_non_empty_str
 from ..constants import GRAYBOX_PROBE_REGISTRY
 from .findings import (
   FindingRedactionContext,
@@ -46,20 +47,6 @@ from .probes.misconfig import MisconfigProbes
 PROBE_LEVEL_SKIP_OWASP = {
   "_graybox_business_logic": "A04:2021",
 }
-
-
-def _first_non_empty_str(values):
-  """Aggregation helper: return the first truthy string in values.
-
-  Used by get_worker_specific_result_fields() to merge top-level
-  string fields (abort_reason, abort_phase) across multiple workers.
-  Empty strings from non-aborted workers should not overwrite a real
-  reason from an aborted peer.
-  """
-  for value in values or []:
-    if isinstance(value, str) and value:
-      return value
-  return ""
 
 
 # GrayboxAbort lives in graybox.safety (the HTTP gate raises it); re-exported here.
@@ -293,6 +280,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
     execution_authorized = False
     self.metrics.start_scan(1)
     try:
+      # RM-281 temporary guard, removed by RM-164 Phase 2 (which enforces the key): no scan unless the value is
+      # absent or `allowed`. Before the execution guard, so a mixed-version job keeps its evidence.
+      if roe_blocks_scan(self.job_config.engagement_credential_attempts):
+        self._set_phase("admission")
+        self._abort(ROE_ENFORCEMENT_UNAVAILABLE, reason_class=ROE_ENFORCEMENT_UNAVAILABLE)
       guard = getattr(self.owner, "_require_worker_execution", None)
       if not callable(guard):
         raise ValueError("Execution unavailable")
@@ -932,15 +924,5 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "correlation_findings": list,
       "scan_metrics": dict,
       "ports_scanned": list,
-      # Abort state aggregation (Phase 1):
-      #   aborted:      OR across workers — any aborted → aggregate aborted
-      #   abort_reason: first non-empty wins
-      #   abort_phase:  first non-empty wins
-      # These are top-level strings/bools, so _get_aggregated_report
-      # dispatches them to the else-branch which calls the callable
-      # with [existing, new]; the callables below encode the merge rule.
-      "aborted": any,
-      "abort_reason": _first_non_empty_str,
-      "abort_phase": _first_non_empty_str,
-      "abort_reason_class": _first_non_empty_str,
+      **ABORT_RESULT_FIELDS,
     }

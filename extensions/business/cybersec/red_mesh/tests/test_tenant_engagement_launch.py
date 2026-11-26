@@ -50,7 +50,7 @@ class TestTenantEngagementLaunch(unittest.TestCase):
     self.assertEqual(context["engagement"], {
       "engagement_id": self.engagement["engagementId"], "engagement_hash": self.engagement["engagementHash"],
       "contract_sha256": CONTRACT_SHA256, "authorized_ports": "all", "authorized_tests": "all",
-      "context": self.engagement["context"],
+      "credential_attempts": "allowed", "context": self.engagement["context"],
       # RM-107: the signed basis is the tenant contract and its legal signer; the consents are
       # named by the titles of the engagement's third-party consent documents.
       "authorization": {
@@ -60,6 +60,14 @@ class TestTenantEngagementLaunch(unittest.TestCase):
         "document_size_bytes": len(CONTRACT_PDF), "document_sha256": CONTRACT_SHA256,
         "document_uploaded_at": "2026-09-27T12:00:00Z"},
     })
+
+  def test_the_facts_carry_the_targeted_assets_credential_attempts(self):
+    # RM-281: per asset; an entry without the key reads `allowed`.
+    created = self.create(request_id=str(uuid4()), assets=[
+      pick(self.net), dict(pick(self.web), credential_attempts="auth_only"), pick(self.model)])["data"]
+    facts = lambda asset: self.admit(asset=asset, engagement_id=created["engagementId"]).to_dict()["engagement"]
+    self.assertEqual([facts(asset)["credential_attempts"] for asset in ("ea_1", "ea_2", "ea_3")],
+                     ["allowed", "auth_only", "allowed"])
 
   def test_an_engagement_without_consents_names_none(self):
     self.request = str(uuid4())

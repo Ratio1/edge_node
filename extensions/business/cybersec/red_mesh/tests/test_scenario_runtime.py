@@ -125,6 +125,7 @@ def _make_worker(*, assigned_scenario_ids=None):
   owner = MagicMock()
   cfg = MagicMock()
   cfg.execution_binding = None
+  cfg.engagement_credential_attempts = None
   cfg.scan_type = "webapp"
   cfg.target_url = "http://testapp.local:8000"
   cfg.target_config = None

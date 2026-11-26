@@ -14,7 +14,7 @@ from .drafts import ITEM_STATES, _UUID, _nonempty_text, valid_draft_id, valid_ge
 from .engagements import (EngagementInvalid, asset_scope, MAX_ENGAGEMENT_ASSETS, _asset_entry_valid, _legacy_scope_valid,
                           _scope_uniform, derive_scope, normalize_context, normalize_engagement_assets,
                           normalize_instant, normalize_window,
-                          scope_of, valid_doc_ref, valid_engagement_id, with_scope)
+                          roe_of, scope_of, valid_doc_ref, valid_engagement_id, with_scope)
 from .tenant_contracts import FIRST_CONTRACT_ID, valid_contract_id
 
 # The `create_engagement` argument set, in the order `missing[]` reports them.
@@ -114,8 +114,10 @@ _EMPTY = {"display_name": "", "valid_from": "", "valid_until": "", "context": No
 
 
 def scope(row):
-  """The draft's scope by asset: `{asset_id: [authorized_ports, authorized_tests]}`."""
-  return {entry["asset_id"]: list(scope_of(entry)) for entry in row["assets"]}
+  """The draft's scope by asset: `{asset_id: [authorized_ports, authorized_tests]}`. RM-281: an asset with
+  a non-default rules-of-engagement key has it as a third element (an object), so a pack printed before the key
+  existed still compares equal."""
+  return {entry["asset_id"]: [*scope_of(entry), *filter(None, [roe_of(entry)])] for entry in row["assets"]}
 
 
 def _check_window(row):
@@ -251,9 +253,9 @@ def document_refs(row):
 
 def asset_requests(assets):
   """The stored entries as the public `create_engagement` request form (RM-125 phase 2b); RM-277: with
-  each restricted scope key."""
+  each restricted scope key and RM-281 each non-default rules-of-engagement key."""
   return [{"asset_id": entry["asset_id"], **{key: value for key, value in zip(
-    ("authorized_ports", "authorized_tests"), scope_of(entry)) if value != "all"}} for entry in assets]
+    ("authorized_ports", "authorized_tests"), scope_of(entry)) if value != "all"}, **roe_of(entry)} for entry in assets]
 
 
 def completeness(row):

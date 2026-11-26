@@ -43,7 +43,7 @@ from ..graybox.scenario_runtime import (
 from .config import get_graybox_budgets_config
 from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
-from ..tenancy.engagements import SCAN_MODES, feature_ids_for_kind, ports_outside
+from ..tenancy.engagements import ROE_ENFORCEMENT_UNAVAILABLE, SCAN_MODES, roe_blocks_scan, feature_ids_for_kind, ports_outside
 from ..tenancy.tenant_assets import ENVIRONMENT_POLICY, launch_environment
 from .soc_export_policy import required_soc_launch_error
 
@@ -1116,6 +1116,19 @@ def _launch_scope_error(owner, execution_context, engagement, *, scan_type, targ
   return scope_exceeded(owner, execution_context, scan_type, target, ports=stray_ports, tests=stray_tests)
 
 
+def _roe_unavailable(owner, execution_context, engagement, scan_type, target):
+  """RM-281 temporary guard, removed by RM-164 Phase 2: a launch on an `auth_only` asset is refused (400), audited
+  as `launch_refused`, until the workers enforce the key."""
+  if not roe_blocks_scan(engagement.get("credential_attempts")):
+    return None
+  facts = execution_context.to_dict()
+  log_launch_refusal(owner, reason=ROE_ENFORCEMENT_UNAVAILABLE, scan_type=scan_type, target=target,
+    tenant_id=facts["tenant_id"], engagement_id=facts["engagement_id"],
+    engagement_asset_id=facts["engagement_asset_id"], actor=facts["actor_id"])
+  return {"error": ROE_ENFORCEMENT_UNAVAILABLE, "status_code": 400,
+          "message": "The asset allows credential attempts only with authentication, which this node cannot enforce yet."}
+
+
 def _redmesh_release(console_version, report_pipeline_version):
   """The job's release record: this backend, plus what the launching console reports.
 
@@ -1241,6 +1254,9 @@ def announce_launch(
       enabled_features=enabled_features)
     if scope_error:
       return scope_error
+    roe_error = _roe_unavailable(owner, execution_context, engagement, scan_type, target or target_url)
+    if roe_error:
+      return roe_error
     if not workers:
       return validation_error("Empty execution assignment")
     if scan_type == ScanType.NETWORK.value:
@@ -1312,7 +1328,9 @@ def announce_launch(
         "engagement_hash": engagement["engagement_hash"],
         "contract_sha256": engagement["contract_sha256"],
         "engagement_authorized_ports": engagement["authorized_ports"],
-        "engagement_authorized_tests": engagement["authorized_tests"]} if engagement is not None else {}),
+        "engagement_authorized_tests": engagement["authorized_tests"],
+        # RM-281: beside the scope; RM-164 Phase 2 makes it the effective value.
+        "engagement_credential_attempts": engagement.get("credential_attempts", "allowed")} if engagement is not None else {}),
     # OWASP API Top 10 (Subphase 1.5 commit #8): runtime-only secret
     # fields. Blanked by `_blank_graybox_secret_fields` before persistence;
     # `has_bearer_token` / `has_api_key` capability flags are set on the

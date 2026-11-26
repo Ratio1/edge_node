@@ -41,6 +41,7 @@ def _make_job_config(**overrides):
   cfg.scan_max_delay = 0.0
   cfg.authorized = True
   cfg.execution_binding = None
+  cfg.engagement_credential_attempts = None  # RM-281: a job from before the key
   assignments, error = build_graybox_worker_assignments(["node-1"])
   if error is None:
     for key, value in assignments["node-1"].items():

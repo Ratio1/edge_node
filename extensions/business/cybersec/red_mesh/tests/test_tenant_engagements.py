@@ -278,6 +278,35 @@ class TestTenantEngagements(unittest.TestCase):
     self.refused(self.create(assets=assets([[1, 1024]], ["web_discovery"])), 409, "conflict")
     self.refused(self.create(assets=[pick(self.net), pick(self.web)]), 409, "conflict")
 
+  def test_a_create_names_credential_attempts_on_each_network_or_webapp_asset_and_never_on_a_model_asset(self):
+    # RM-281: no silent default on a newly picked asset; the raw request is checked against the copied kinds.
+    bare = lambda *ids: [{"asset_id": asset_id} for asset_id in ids]
+    for assets in (bare(self.net), bare(self.web), [pick(self.net), {"asset_id": self.web}]):
+      with self.subTest(assets=assets):
+        self.refused(self.create(request_id=str(uuid4()), assets=assets), 400, "credential_attempts_required")
+    # A model asset with no key passes, and naming the key there (even the default) is refused.
+    self.assertTrue(self.create(request_id=str(uuid4()), assets=bare(self.model))["success"])
+    for value in ("allowed", "auth_only"):
+      self.refused(self.create(request_id=str(uuid4()), assets=[{"asset_id": self.model, "credential_attempts": value}]),
+                   400, "credential_attempts_invalid")
+    self.refused(self.create(request_id=str(uuid4()), assets=[dict(pick(self.net), credential_attempts="never")]),
+                 400, "credential_attempts_invalid")
+    # `auth_only` is stored and shown; `allowed` is dropped before storage and shows as the default.
+    created = self.create(request_id=str(uuid4()), assets=[dict(pick(self.net), credential_attempts="auth_only"),
+                                                          pick(self.web), pick(self.model)])["data"]
+    stored = self.store.get("engagement", self.tenant, created["engagementId"])
+    self.assertEqual([entry.get("credential_attempts") for entry in stored["assets"]], ["auth_only", None, None])
+    self.assertEqual([entry.get("credentialAttempts") for entry in created["assets"]], ["auth_only", "allowed", None])
+
+  def test_a_replayed_create_from_before_the_key_answers_replayed_and_a_changed_key_conflicts(self):
+    first = self.view(self.create(assets=[pick(self.net), pick(self.web)]))
+    # The pre-RM-281 request names no key: `allowed` is dropped before the replay intent, so it is the same creation.
+    old = [{"asset_id": self.net}, {"asset_id": self.web}]
+    replayed = self.create(assets=old)
+    self.assertIs(replayed["data"]["replayed"], True)
+    self.assertEqual(self.view(replayed), first)
+    self.refused(self.create(assets=[dict(pick(self.net), credential_attempts="auth_only"), pick(self.web)]), 409, "conflict")
+
   def test_roles(self):
     self.owner.account("platform-pentester", memberships=[{"role": "super_pentester", "tenant_id": None}])
     self.owner.account("scoped-pentester", memberships=[{"role": "super_pentester", "tenant_id": self.tenant}])
@@ -499,7 +528,8 @@ class TestEngagementTargetGrammar(unittest.TestCase):
     if not registered["success"]:
       return registered
     return self.service.create_engagement(**self.fields(
-      request_id=str(uuid4()), assets=[pick(registered["data"]["asset"]["asset_id"])],
+      request_id=str(uuid4()), assets=[pick(registered["data"]["asset"]["asset_id"]) if target["kind"] != "model"
+                                       else {"asset_id": registered["data"]["asset"]["asset_id"]}],
       documents=[]))
 
   def created_target(self, target):

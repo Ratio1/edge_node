@@ -611,6 +611,34 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertEqual((config["engagement_authorized_ports"], config["engagement_authorized_tests"]),
                      ([[1, 1024]], "all"))
 
+  def test_a_launch_on_an_auth_only_asset_is_refused_and_audited_with_no_job_persisted(self):
+    # RM-281 temporary guard (removed with RM-164 Phase 2): both launch paths, before `persist_job_config_with_secrets`.
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      with self.subTest(name):
+        plugin = self._build_mock_plugin(job_id="roe-guard")
+        result = launch(plugin, engagement=self._scoped(credential_attempts="auth_only"))
+        self._refused(plugin, result, "roe_enforcement_unavailable")
+        plugin.chainstore_hset.assert_not_called()
+        self.assertEqual(plugin._log_audit_event.call_args.args[0], "launch_refused")
+        self.assertEqual(plugin._log_audit_event.call_args.args[1]["reason"], "roe_enforcement_unavailable")
+
+  def test_a_launch_with_an_unknown_credential_attempts_value_is_refused_too(self):
+    # RM-281 guard allow-list: only an absent value or `allowed` launches.
+    plugin = self._build_mock_plugin(job_id="roe-unknown")
+    self._refused(plugin, self._launch_network(plugin, engagement=self._scoped(credential_attempts="bogus")),
+                  "roe_enforcement_unavailable")
+
+  def test_the_job_config_snapshots_the_credential_attempts_beside_the_scope_and_it_survives_from_dict(self):
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for engagement, expected in ((self._scoped(), "allowed"), (self._scoped(credential_attempts="allowed"), "allowed")):
+      plugin = self._build_mock_plugin(job_id="roe-snapshot")
+      self.assertNotIn("error", self._launch_network(plugin, engagement=engagement))
+      config = self._latest_job_config(plugin)
+      self.assertEqual(config["engagement_credential_attempts"], expected)
+      self.assertEqual(JobConfig.from_dict(config).engagement_credential_attempts, expected)
+    self.assertEqual(JobConfig.from_dict({**config, "engagement_credential_attempts": "auth_only"}).to_dict()[
+      "engagement_credential_attempts"], "auth_only")
+
   def test_an_unknown_request_exclusion_is_refused_by_name_on_every_launch_path(self):
     # I-185: catalogue ids such as `graybox` are not feature names; no alias, no silent drop.
     for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):

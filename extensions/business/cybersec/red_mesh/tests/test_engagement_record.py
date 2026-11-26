@@ -8,7 +8,7 @@ from extensions.business.cybersec.red_mesh.services.scan_strategy import SCAN_ST
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.assets import canonical_digest
 from extensions.business.cybersec.red_mesh.tenancy.engagements import (
-  EngagementInvalid, build_engagement_assets, engagement_hash, normalize_asset_requests, feature_ids_for_kind, normalize_context, normalize_document_labels,
+  EngagementInvalid, build_engagement_assets, check_credential_attempts, engagement_hash, normalize_asset_requests, feature_ids_for_kind, normalize_context, normalize_document_labels,
   normalize_authorized_ports, normalize_authorized_tests, normalize_engagement_assets, normalize_instant,
   normalize_window, ports_outside, scope_of, validate_engagement)
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
@@ -471,6 +471,80 @@ class TestEngagementScope(unittest.TestCase):
   def test_ports_outside_names_the_uncovered_ranges(self):
     self.assertEqual(ports_outside({22, 80, 443, 9000}, [[1, 100], [443, 443]]), [[9000, 9000]])
     self.assertEqual(ports_outside({101, 102, 103, 200}, [[1, 100]]), [[101, 103], [200, 200]])
+
+
+class TestCredentialAttempts(unittest.TestCase):
+  """RM-281: `credential_attempts` on a network or webapp asset entry, stored only as `auth_only`."""
+
+  def with_key(self, value="auth_only", index=0):
+    row = TestEngagementScope.scoped()
+    row["assets"][index]["credential_attempts"] = value
+    row["engagement_hash"] = engagement_hash(row)
+    return row
+
+  def test_a_stored_row_without_the_key_validates_with_its_hash_unchanged_and_an_explicit_allowed_is_refused(self):
+    row = TestEngagementScope.scoped()
+    validate_engagement(row, (TENANT, ENGAGEMENT))
+    # Pinned from the code before the key (base 19b10fe5): `hashed_fields` hashes the stored assets whole.
+    self.assertEqual(row["engagement_hash"], "48881f1a6c735f11b00376d42eff440d19c386533baa059a5e7647321d155257")
+    validate_engagement(self.with_key(), (TENANT, ENGAGEMENT))
+    validate_engagement(self.with_key(index=1), (TENANT, ENGAGEMENT))
+    self.assertNotEqual(self.with_key()["engagement_hash"], row["engagement_hash"])
+    for name, bad in (("explicit allowed", self.with_key("allowed")), ("another value", self.with_key("no")),
+                      ("no scope keys (a /4 entry)", self.without_scope())):
+      with self.subTest(name), self.assertRaises(ValueError):
+        validate_engagement(bad, (TENANT, ENGAGEMENT))
+
+  @staticmethod
+  def without_scope():
+    row = record()
+    row["assets"][0]["credential_attempts"] = "auth_only"
+    row["engagement_hash"] = engagement_hash(row)
+    return row
+
+  def test_a_model_entry_takes_no_key(self):
+    model = {"engagement_asset_id": "ea_1", "asset_id": ASSET_3, "display_name": "Support bot", "kind": "model",
+             "target": MODEL_TARGET, "target_digest": canonical_digest(MODEL_TARGET), "authorized_tests": "all"}
+    validate_engagement(record(assets=[model]), (TENANT, ENGAGEMENT))
+    with self.assertRaises(ValueError):
+      validate_engagement(record(assets=[{**model, "credential_attempts": "auth_only"}]), (TENANT, ENGAGEMENT))
+
+  def test_a_request_drops_allowed_keeps_auth_only_and_refuses_another_value(self):
+    ask = lambda value, **kw: normalize_asset_requests([{"asset_id": ASSET_1, "credential_attempts": value}], **kw)
+    self.assertEqual(ask("allowed"), [{"asset_id": ASSET_1}])
+    self.assertEqual(ask("auth_only"), [{"asset_id": ASSET_1, "credential_attempts": "auth_only"}])
+    # A draft update keeps an explicit `allowed` until the copy, where it resets a held `auth_only`.
+    self.assertEqual(ask("allowed", keep_all=True), [{"asset_id": ASSET_1, "credential_attempts": "allowed"}])
+    for bad in ("denied", None, ["auth_only"], True):
+      with self.subTest(bad), self.assertRaises(EngagementInvalid) as caught:
+        ask(bad)
+      self.assertEqual(caught.exception.code, "credential_attempts_invalid")
+
+  def test_the_copy_keeps_a_held_value_an_explicit_allowed_resets_it_and_a_model_entry_refuses_it(self):
+    held = build_engagement_assets([{"asset_id": ASSET_1, "credential_attempts": "auth_only"}], library().get)
+    self.assertEqual(held[0]["credential_attempts"], "auth_only")
+    again = lambda request: build_engagement_assets([{"asset_id": ASSET_1, **request}], {ASSET_1: held[0]}.get)
+    self.assertEqual(again({})[0]["credential_attempts"], "auth_only")
+    self.assertNotIn("credential_attempts", again({"credential_attempts": "allowed"})[0])
+    self.assertNotIn("credential_attempts", build_engagement_assets([{"asset_id": ASSET_1}], library().get)[0])
+    with self.assertRaises(EngagementInvalid) as caught:
+      build_engagement_assets([{"asset_id": ASSET_3, "credential_attempts": "allowed"}], library().get)
+    self.assertEqual(caught.exception.code, "credential_attempts_invalid")
+
+  def test_each_new_network_or_webapp_entry_must_name_the_key_and_a_model_entry_must_not(self):
+    assets = build_engagement_assets([{"asset_id": ASSET_1}, {"asset_id": ASSET_2}, {"asset_id": ASSET_3}], library().get)
+    named = [{"asset_id": ASSET_1, "credential_attempts": "allowed"}, {"asset_id": ASSET_2, "credential_attempts": "auth_only"},
+             {"asset_id": ASSET_3}]
+    check_credential_attempts(named, assets)
+    # A model asset with no key passes; a held asset need not name it again.
+    check_credential_attempts(named[2:], assets[2:])
+    check_credential_attempts([{"asset_id": ASSET_1}], assets[:1], held={ASSET_1})
+    for raw, code in (([{"asset_id": ASSET_1}], "credential_attempts_required"),
+                      ([{"asset_id": ASSET_2}], "credential_attempts_required"),
+                      ([{"asset_id": ASSET_3, "credential_attempts": "allowed"}], "credential_attempts_invalid")):
+      with self.subTest(raw), self.assertRaises(EngagementInvalid) as caught:
+        check_credential_attempts(raw, assets)
+      self.assertEqual(caught.exception.code, code)
 
 
 class TestEngagementStoreKind(unittest.TestCase):

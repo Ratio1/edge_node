@@ -107,6 +107,11 @@ def normalize_authorized_tests(value, kinds=None):
 
 
 _SCOPE_KEYS = ("authorized_ports", "authorized_tests")
+# RM-281: a rules-of-engagement key of an asset entry. Stored only when not the default (`allowed`).
+CREDENTIAL_ATTEMPTS = "credential_attempts"
+_CREDENTIAL_VALUES = ("allowed", "auth_only")
+# Temporary guards (launcher, network and graybox worker) share this reason until RM-164 Phase 2 enforces the key.
+ROE_ENFORCEMENT_UNAVAILABLE = "roe_enforcement_unavailable"
 
 
 def scope_keys(kind):
@@ -117,6 +122,21 @@ def scope_keys(kind):
 def scope_of(entry):
   """RM-277: `(authorized_ports, authorized_tests)` of an asset entry; a `/4` entry (no scope keys) is `all`."""
   return entry.get("authorized_ports", "all"), entry.get("authorized_tests", "all")
+
+
+def credential_attempts_of(entry):
+  """RM-281: the credential attempts an asset entry allows, `allowed` when it does not name the key."""
+  return entry.get(CREDENTIAL_ATTEMPTS, "allowed")
+
+
+def roe_blocks_scan(value):
+  """RM-281 temporary guards: an allow-list. Only an absent value (a job from before the key) or `allowed` may scan."""
+  return value not in (None, "allowed")
+
+
+def roe_of(entry):
+  """RM-281: the non-default rules-of-engagement keys of an asset entry (the pack's third scope element)."""
+  return {CREDENTIAL_ATTEMPTS: entry[CREDENTIAL_ATTEMPTS]} if CREDENTIAL_ATTEMPTS in entry else {}
 
 
 def derive_scope(ports, tests, kind):
@@ -304,6 +324,7 @@ def normalize_asset_requests(value, keep_all=False):
   """RM-125 phase 2b: the public request form, each entry `{asset_id}` and, RM-277, the asset's
   `authorized_ports` and `authorized_tests` (shape only, kept when restricted, so an "all" request
   replays as before the scope; `keep_all`: an explicit "all" stays, a draft's reset of a held asset).
+  RM-281: `credential_attempts` follows the same rule (`allowed` is its default).
 
   Pure (no store read): this is what the replay intent covers. The target, name and kind are never
   sent; `build_engagement_assets` copies them from the registered asset at write time.
@@ -312,10 +333,15 @@ def normalize_asset_requests(value, keep_all=False):
     raise EngagementInvalid("engagement_asset_invalid")
   requests = []
   for entry in value:
-    if (not isinstance(entry, dict) or "asset_id" not in entry or not set(entry) <= {"asset_id", *_SCOPE_KEYS}
+    if (not isinstance(entry, dict) or "asset_id" not in entry or not set(entry) <= {"asset_id", *_SCOPE_KEYS, CREDENTIAL_ATTEMPTS}
         or not valid_asset_id(entry["asset_id"])):
       raise EngagementInvalid("engagement_asset_invalid")
     request = {"asset_id": entry["asset_id"]}
+    if CREDENTIAL_ATTEMPTS in entry:
+      if entry[CREDENTIAL_ATTEMPTS] not in _CREDENTIAL_VALUES:
+        raise EngagementInvalid("credential_attempts_invalid")
+      if keep_all or entry[CREDENTIAL_ATTEMPTS] != "allowed":
+        request[CREDENTIAL_ATTEMPTS] = entry[CREDENTIAL_ATTEMPTS]
     for key, normalize in zip(_SCOPE_KEYS, (normalize_authorized_ports, normalize_authorized_tests)):
       if key in entry and (keep_all or normalize(entry[key]) != "all"):
         request[key] = normalize(entry[key])
@@ -338,16 +364,33 @@ def build_engagement_assets(requests, lookup):
     target = row["target"]
     if "authorized_ports" in request and target["kind"] != "network":
       raise EngagementInvalid("authorized_ports_invalid")
+    if CREDENTIAL_ATTEMPTS in request and target["kind"] == "model":
+      raise EngagementInvalid("credential_attempts_invalid")
     assets.append({
       "engagement_asset_id": engagement_asset_id_for(index), "asset_id": row["asset_id"],
       "display_name": row["display_name"], "kind": target["kind"], "target": target,
       "target_digest": row["target_digest"],
       # A held draft entry keeps its stored scope unless the request names it; a registered asset starts "all".
-      **{key: request.get(key, row.get(key, "all")) for key in scope_keys(target["kind"])}})
+      **{key: request.get(key, row.get(key, "all")) for key in scope_keys(target["kind"])},
+      # RM-281: the same, stored only when not `allowed`.
+      **({CREDENTIAL_ATTEMPTS: "auth_only"} if request.get(CREDENTIAL_ATTEMPTS, credential_attempts_of(row)) == "auth_only" else {})})
     normalize_authorized_tests(assets[-1]["authorized_tests"], {target["kind"]})
   if len({entry["target_digest"] for entry in assets}) != len(assets):
     raise EngagementInvalid("engagement_asset_invalid")
   return assets
+
+
+def check_credential_attempts(raw, assets, held=()):
+  """RM-281: no silent default on a newly picked asset. `raw` is the validated request entries and `assets`
+  their copies (the request has no kind, and the normal form drops `allowed`). Each network or webapp entry
+  must name the key unless its asset is in `held` (a draft keeps a held copy); a model entry must not."""
+  kinds = {entry["asset_id"]: entry["kind"] for entry in assets}
+  for entry in raw:
+    if kinds[entry["asset_id"]] == "model":
+      if CREDENTIAL_ATTEMPTS in entry:
+        raise EngagementInvalid("credential_attempts_invalid")
+    elif CREDENTIAL_ATTEMPTS not in entry and entry["asset_id"] not in held:
+      raise EngagementInvalid("credential_attempts_required")
 
 
 def normalize_engagement_assets(value):
@@ -386,8 +429,12 @@ def _asset_entry_valid(index, entry, empty_tests=False):
     return False
   kind = entry["kind"]
   base = {"engagement_asset_id", "asset_id", "display_name", "kind", "target", "target_digest"}
-  # RM-277: the scope keys of its kind, or none (a `/4` entry).
-  if kind not in ENGAGEMENT_ASSET_KINDS or set(entry) not in (base, base | set(scope_keys(kind))):
+  # RM-277: the scope keys of its kind, or none (a `/4` entry). RM-281: and `credential_attempts` on a scoped
+  # network or webapp entry, stored only as `auth_only`.
+  if kind not in ENGAGEMENT_ASSET_KINDS or set(entry) - {CREDENTIAL_ATTEMPTS} not in (base, base | set(scope_keys(kind))):
+    return False
+  if CREDENTIAL_ATTEMPTS in entry and (
+      kind == "model" or "authorized_tests" not in entry or entry[CREDENTIAL_ATTEMPTS] != "auth_only"):
     return False
   try:
     ports, tests = scope_of(entry)

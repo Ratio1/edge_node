@@ -26,7 +26,7 @@ from .integrations import integration_ids, valid_integration_id
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
                           engagement_id_for, normalize_asset_requests,
                           normalize_context, asset_scope, with_scope,
-                          build_engagement_assets, normalize_engagement_assets, normalize_window, valid_doc_ref, valid_engagement_id)
+                          build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, normalize_window, valid_doc_ref, valid_engagement_id)
 from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
                supporting_documents, tenant_assets, tenant_contracts)
 
@@ -889,6 +889,8 @@ class TenantAdministrationService:
       "context": row["context"],
       # RM-251, RM-277: the scope of the asset the launch targets; a `/4` entry reads as "all".
       **dict(zip(("authorized_ports", "authorized_tests"), asset_scope(row, entry) if entry else ("all", "all"))),
+      # RM-281: the key of the targeted asset (`allowed` when it names none).
+      "credential_attempts": credential_attempts_of(entry) if entry else "allowed",
       # `AuthorizationRef` shape, so reports, exports and SIEM hooks read the job snapshot as
       # before. The signed basis is the engagement's contract, signed by the tenant's legal signer. No
       # document reference: the job is readable under `reports:view`, while the contract itself is
@@ -1152,7 +1154,9 @@ class TenantAdministrationService:
                "targetDigest": entry["target_digest"],
                # RM-277: the asset's scope; a `/4` entry reads as "all", only a network asset has ports.
                "authorizedTests": asset_scope(row, entry)[1],
-               **({"authorizedPorts": asset_scope(row, entry)[0]} if entry["kind"] == "network" else {})}
+               **({"authorizedPorts": asset_scope(row, entry)[0]} if entry["kind"] == "network" else {}),
+               # RM-281: a model asset takes no such key.
+               **({"credentialAttempts": credential_attempts_of(entry)} if entry["kind"] != "model" else {})}
               for entry in row["assets"]]
     return {
       "tenantId": row["tenant_id"], "engagementId": row["engagement_id"],
@@ -1326,8 +1330,9 @@ class TenantAdministrationService:
           or existing["created_by"] != account.account_id):
         raise AdministrationDenied(409, "conflict")
       return {**self._engagement_row(existing, tenant), "replayed": True}
-    assets = self._engagement_assets(request["assets"], {"tenant_id": tenant_id})
-    record = self._with_assets(record, assets)
+    stored = self._engagement_assets(request["assets"], {"tenant_id": tenant_id})
+    self._roe_checked(assets, stored)
+    record = self._with_assets(record, stored)
     self.store.put("engagement", tenant_id, engagement_id, record=record)
     # `replayed` says whether this call wrote, decided under the lock (the plugin audits on it).
     return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant),
@@ -1349,6 +1354,14 @@ class TenantAdministrationService:
       return row
     try:
       return build_engagement_assets(requests, lookup)
+    except EngagementInvalid as exc:
+      raise AdministrationDenied(400, exc.code) from None
+
+  @staticmethod
+  def _roe_checked(raw, stored, held=()):
+    """RM-281: `check_credential_attempts` as an administration refusal (`raw` is the request as sent)."""
+    try:
+      check_credential_attempts(raw, stored, held)
     except EngagementInvalid as exc:
       raise AdministrationDenied(400, exc.code) from None
 
@@ -2882,11 +2895,15 @@ class TenantAdministrationService:
     therefore never reaches the draft (contract: remove and re-pick to take a newer copy)."""
     if requests == []:
       return []
+    raw = requests
     try:
       requests = normalize_asset_requests(requests, keep_all=True)
     except EngagementInvalid as exc:
       raise AdministrationDenied(400, exc.code) from None
-    return self._engagement_assets(requests, parent, previous)
+    stored = self._engagement_assets(requests, parent, previous)
+    # RM-281: a newly picked asset names `credential_attempts`; a held one keeps its stored value.
+    self._roe_checked(raw, stored, {entry["asset_id"] for entry in previous})
+    return stored
 
   @_endpoint
   def authorize_engagement_draft_upload(self, actor, engagement_draft_id):
@@ -3188,7 +3205,10 @@ class TenantAdministrationService:
         or len({entry["assetId"] for entry in entries}) != len(entries)
         or {entry["assetId"] for entry in entries} != {entry["asset_id"] for entry in row["assets"]}):
       return None
-    printed_scope = {entry["assetId"]: [entry.get("authorizedPorts", "all"), entry.get("authorizedTests", "all")]
+    # RM-281: a printed `allowed` reads as absent; any other value is the third element, as the draft's own.
+    printed_scope = {entry["assetId"]: [entry.get("authorizedPorts", "all"), entry.get("authorizedTests", "all"),
+                                        *([{"credential_attempts": entry["credentialAttempts"]}]
+                                          if entry.get("credentialAttempts", "allowed") != "allowed" else [])]
                      for entry in entries}
     return {entry["asset_id"]: printed_scope[entry["asset_id"]] for entry in row["assets"]}
 

@@ -14,6 +14,33 @@ from abc import ABC, abstractmethod
 from .metrics_collector import MetricsCollector
 
 
+def first_non_empty_str(values):
+  """Aggregation helper: return the first truthy string in values.
+
+  Used by get_worker_specific_result_fields() to merge top-level
+  string fields (abort_reason, abort_phase) across multiple workers.
+  Empty strings from non-aborted workers should not overwrite a real
+  reason from an aborted peer.
+  """
+  for value in values or []:
+    if isinstance(value, str) and value:
+      return value
+  return ""
+
+
+# Abort state aggregation, shared by the graybox and the network worker:
+#   aborted: OR across workers (any aborted -> the aggregate is aborted)
+#   the three strings: first non-empty wins
+# These are top-level strings/bools, so _get_aggregated_report dispatches them to the
+# else-branch which calls the callable with [existing, new].
+ABORT_RESULT_FIELDS = {
+  "aborted": any,
+  "abort_reason": first_non_empty_str,
+  "abort_phase": first_non_empty_str,
+  "abort_reason_class": first_non_empty_str,
+}
+
+
 class BaseLocalWorker(ABC):
   """
   Abstract base class for scan workers.
