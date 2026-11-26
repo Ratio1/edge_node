@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from .cve_catalog_expansion import EXPANDED_CVE_ROWS
 from .cve_cvss_vectors import CVE_CVSS_VECTORS
 from .cvss import cvss31_base_score
+from .exposure_catalog import CODE_EXPOSURE_BY_ID
 from .findings import Finding, Remediation, Severity, _template_band_agrees, current_probe_port
 from .references import cwe_to_owasp
 
@@ -749,6 +750,26 @@ def set_vulndb_reader(reader) -> None:
   """
   global _VULNDB_READER
   _VULNDB_READER = reader
+
+
+def exposure(exposure_id: str):
+  """`(ExposureRow, catalog_source)` of an exposure finding (RM-283): the generated database row, else the code's definition.
+
+  `generated` when the loaded build holds a valid `exposure` row for the id. `code` when the node runs `static`, the file is
+  missing or did not load, the build has no `exposure` table or it does not read, or it holds no valid row for the id.
+  Raises KeyError for an id with no code definition: every exposure a probe reports must have one.
+  """
+  code = CODE_EXPOSURE_BY_ID[exposure_id]
+  lookup = getattr(_VULNDB_READER, "exposure_row", None)
+  row = lookup(exposure_id) if lookup else None
+  return (row, "generated") if row is not None else (code, "code")
+
+
+def exposure_finding(exposure_id: str, *, description: str, evidence: str = "", **fields) -> Finding:
+  """A Finding whose title, severity, CWE and remediation come from the exposure catalog; the probe gives the rest."""
+  row, source = exposure(exposure_id)
+  return Finding(severity=Severity(row.severity), title=row.title, description=description, evidence=evidence,
+                 remediation=row.remediation, cwe_id=row.cwe or "", catalog_source=source, **fields)
 
 
 # Database product keys a probe passes as `product_hint` for a CVE the build lists under several products (RM-263).

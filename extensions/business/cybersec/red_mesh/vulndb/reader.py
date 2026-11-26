@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..cve_db import _compare_debian_revision, _compare_versions, _parse_version
 from ..cvss_entries import cvss_v4_nomenclature
+from ..exposure_catalog import ExposureRow, row_problems
 from .models import SUPPORTED_MODELS
 
 DB_PATH = Path(__file__).resolve().parent / "vulndb.sqlite"
@@ -114,18 +115,25 @@ def _holds(op, cmp):
 
 
 class VulndbReader:
-  def __init__(self, vulns, rows, build_id, schema, cvss=None, eol=None, built_at=None, distro=None):
+  def __init__(self, vulns, rows, build_id, schema, cvss=None, eol=None, built_at=None, distro=None, exposure=None):
     """`vulns`: cve_id -> vuln fields (title .. cvss_source); `rows`: affected rows in `Match` order.
 
     `cvss`: cve_id -> tuple of `{version, vector, score, source}` sorted by `(version, source, vector)`;
     `eol`: product -> oldest supported version; `built_at`: pin `built_at`, None for a local build.
     `distro`: `distro_fix` rows `(distro, release, product, package, cve_id, status, fixed_version, source)`; None or empty
     means the file has no distribution data, which is not the same as "no fixes" (see `distro_status`).
+    `exposure`: `exposure` table rows `(id, product, title, severity, cwe, remediation)`; a row that breaks the builder's
+    row rules is dropped, so `cve_db.exposure` falls back to the code's definition for its id.
     """
     self.build_id = build_id
     self.schema = schema
     self.built_at = built_at
     self.eol = dict(eol or {})
+    self._exposure = {}
+    for r in exposure or ():
+      row = ExposureRow(*r)
+      if not row_problems(row):
+        self._exposure[row.id] = row
     self._cvss = cvss or {}
     self.dropped = 0
     self.row_count = 0
@@ -178,6 +186,14 @@ class VulndbReader:
     """KEV flag of `cve_id` in this build; None when the build has no `vuln` row for it."""
     vuln = self._vulns.get(cve_id)
     return None if vuln is None else bool(vuln[Match._fields.index("kev") - Match._fields.index("title")])
+
+  def exposure_rows(self):
+    """`{id: ExposureRow}` of the valid `exposure` rows of this build; empty for a build without the table."""
+    return dict(self._exposure)
+
+  def exposure_row(self, exposure_id):
+    """The valid `exposure` row for `exposure_id` in this build, or None."""
+    return self._exposure.get(exposure_id)
 
   def probe_record(self, cve_id):
     """`(epss, cvss, products)` of `cve_id` in this build, for a finding a probe confirmed itself; None when the build
@@ -358,12 +374,13 @@ _AFFECTED = (
 )
 _CVSS = "SELECT cve_id, version, vector, score, source FROM cvss ORDER BY cve_id, version, source, vector"
 _EOL = "SELECT product, oldest_supported FROM eol"
+_EXPOSURE = "SELECT id, product, title, severity, cwe, remediation FROM exposure ORDER BY id"
 _DISTRO_FIX = ("SELECT distro, release, product, package, cve_id, status, fixed_version, source FROM distro_fix "
                "ORDER BY distro, release, product, cve_id, package")
 
 
 def _optional(conn, sql):
-  """Rows of a table the file may not have: an older ADDITION lacks `eol`, a tiny test file lacks `cvss`."""
+  """Rows of a table the file may not have: an older ADDITION lacks `eol` or `exposure`, a tiny test file lacks `cvss`."""
   try:
     return conn.execute(sql).fetchall()
   except sqlite3.OperationalError:
@@ -418,9 +435,11 @@ def load_reader(db_path=DB_PATH, pin_path=PIN_PATH):
       eol = dict(_optional(conn, _EOL))
       # A file without the snapshot key of a distribution, or without the table (schema 1.0.0), has no data for it.
       distro = [r for r in _optional(conn, _DISTRO_FIX) if _DISTRO_SNAPSHOT.get(r[0]) in meta]
+      # Schema 1.0.2; an older file, or a table whose columns do not read, gives no rows: the code's definitions stand.
+      exposure = _optional(conn, _EXPOSURE)
       origin = pin.get("origin")
       reader = VulndbReader(vulns, rows, build_id, schema, cvss, eol, None if origin == "local" else pin.get("built_at"),
-                            distro)
+                            distro, exposure)
     finally:
       conn.close()
   except VulndbError:

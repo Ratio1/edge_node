@@ -48,6 +48,8 @@ _DEDUP_EXCLUDE_FIELDS = frozenset(
   # RM-169: per database build, so one finding seen by two workers on different pins still collapses;
   # `_reconcile_volatile_fields` gives the survivor the build of the newer freshness.
   | {"vulndb_build_id"}
+  # RM-283: a node without the database gives the code's definition of an exposure; with equal words it is one finding.
+  | {"catalog_source"}
 )
 
 
