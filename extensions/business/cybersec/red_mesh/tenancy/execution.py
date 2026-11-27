@@ -65,7 +65,11 @@ def _validate_engagement(value):
   # Imported here: `engagements` loads the models package, which imports this module.
   from .engagements import valid_engagement_id
   # RM-281: `credential_attempts` rides on the facts of an RM-281 launch; the other fields are all required.
-  if (not isinstance(value, dict) or not _ENGAGEMENT_FIELDS <= set(value) <= _ENGAGEMENT_FIELDS | {"credential_attempts", "allow_unauthenticated", *_ENGAGEMENT_ROE_FIELDS}
+  # RM-165: `stop_all_generation` rides on the facts of an engagement that saw a stop-all.
+  if (not isinstance(value, dict)
+      or not _ENGAGEMENT_FIELDS <= set(value) <= _ENGAGEMENT_FIELDS | {"credential_attempts", "allow_unauthenticated",
+                                                                        "stop_all_generation", *_ENGAGEMENT_ROE_FIELDS}
+      or not (type(value.get("stop_all_generation", 1)) is int and value.get("stop_all_generation", 1) >= 1)
       or not valid_engagement_id(value["engagement_id"]) or not valid_digest(value["engagement_hash"])
       or not valid_digest(value["contract_sha256"])
       or not isinstance(value["context"], dict) or not isinstance(value["authorization"], dict)

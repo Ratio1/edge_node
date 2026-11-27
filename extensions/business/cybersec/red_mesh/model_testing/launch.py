@@ -601,6 +601,8 @@ def launch_model_test(
     blockchain_attestation_enabled=bool(blockchain_attestation_enabled),
     start_attestation_required=bool(blockchain_attestation_enabled),
     end_attestation_required=bool(blockchain_attestation_enabled),
+    # RM-165 stop-all: the generation this launch runs under, read by every node's tick (absent when 0).
+    engagement_stop_generation=(engagement or {}).get("stop_all_generation"),
     execution_binding=execution_binding,
   ).to_dict()
   if blockchain_attestation_enabled:

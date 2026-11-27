@@ -747,7 +747,12 @@ class RedMeshOWASPTests(unittest.TestCase):
         self.sent = data
 
       def recvfrom(self, size):
-        response = bytes.fromhex("302e020103300702010304067075626c6963a0190400")
+        # RM-165: only an SNMP GetResponse with the request id sent is a reply.
+        from extensions.business.cybersec.red_mesh.worker import udp_discovery as udp
+        request_id = udp.parse_snmp_response(self.sent)["request_id"]
+        varbind = udp.ber_tlv(0x30, udp.ber_tlv(0x06, udp.ber_oid(udp.SNMP_SYS_DESCR)) + udp.ber_tlv(0x04, b"Linux"))
+        pdu = udp.ber_tlv(0xA2, udp.ber_int(request_id) + udp.ber_int(0) + udp.ber_int(0) + udp.ber_tlv(0x30, varbind))
+        response = udp.ber_tlv(0x30, udp.ber_int(1) + udp.ber_tlv(0x04, b"public") + pdu)
         return response, ("example.com", 161)
 
       def close(self):

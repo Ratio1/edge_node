@@ -28,7 +28,7 @@ from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, Engageme
                           normalize_context, asset_scope, with_scope,
                           asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, valid_doc_ref, valid_engagement_id,
                           ROE_RECORD_KEYS, check_conditional_cleared, is_conditional, normalize_declared_source_ips, normalize_exclusions,
-                          normalize_local_window, normalize_window_tz, target_excluded)
+                          normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded)
 from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
                supporting_documents, tenant_assets, tenant_contracts)
 
@@ -904,6 +904,8 @@ class TenantAdministrationService:
       "allow_unauthenticated": asset_allows_unauthenticated(entry) if entry else False,
       # RM-165: the engagement's exclusions and declared source IPs, each only when the row has them.
       **{key: row[key] for key in ("exclusions", "declared_source_ips") if key in row},
+      # RM-165 stop-all: the generation the job is launched under; absent when the engagement was never stopped.
+      **({"stop_all_generation": stop_all_generation(row)} if stop_all_generation(row) else {}),
       # `AuthorizationRef` shape, so reports, exports and SIEM hooks read the job snapshot as
       # before. The signed basis is the engagement's contract, signed by the tenant's legal signer. No
       # document reference: the job is readable under `reports:view`, while the contract itself is
@@ -1028,7 +1030,19 @@ class TenantAdministrationService:
     """
     if not valid_engagement_id(engagement_id):
       return "engagement_not_found"
-    row = self.store.get("engagement", tenant_id, engagement_id)
+    return self._end_reason(tenant_id, self.store.get("engagement", tenant_id, engagement_id))
+
+  def engagement_stop_state(self, tenant_id, engagement_id):
+    """RM-165 stop-all, RM-164 (I-116): one row read for the per-node tick, `{generation, stop_all_at, ended}`.
+
+    System-internal like `engagement_end_reason`; a store it cannot read raises `TenantStoreError`, so an
+    outage is never read as a stop-all or an end.
+    """
+    row = self.store.get("engagement", tenant_id, engagement_id) if valid_engagement_id(engagement_id) else None
+    return {"generation": stop_all_generation(row) if row is not None else 0,
+            "stop_all_at": row.get("stop_all_at") if row is not None else None, "ended": self._end_reason(tenant_id, row)}
+
+  def _end_reason(self, tenant_id, row):
     if row is None:
       return "engagement_not_found"
     if row["active"] is not True:
@@ -1210,6 +1224,9 @@ class TenantAdministrationService:
       **({"resumedBy": row["resumed_by"], "resumedAt": row["resumed_at"]} if "resumed_by" in row else {}),
       **({"revokedBy": row["revoked_by"], "revokedAt": row["revoked_at"],
           "revokeReason": row["revoke_reason"]} if not row["active"] else {}),
+      # RM-165 stop-all: never the request id.
+      **({"stopAllAt": row["stop_all_at"], "stopAllBy": row["stop_all_by"],
+          "stopAllReason": row["stop_all_reason"]} if "stop_all_at" in row else {}),
     }
 
   @staticmethod
@@ -1525,6 +1542,47 @@ class TenantAdministrationService:
   @_endpoint
   def resume_engagement(self, actor, tenant_id, engagement_id, reason):
     return self._change_suspension(actor, tenant_id, engagement_id, reason, False)
+
+  @_endpoint
+  def stop_engagement_jobs(self, actor, tenant_id, engagement_id, request_id, reason):
+    """RM-165 stop-all (contracts/roe-targeting-and-reach.md): one row write sets the RM-248 suspend and the
+    stop-all marker. `tasks:stop`, not `engagements:revoke`: a tester halts, only a Super-Tenant Admin resumes.
+
+    The row is re-read just before the write and read back after it; success only when the read-back carries
+    this request id, so no suspend lands without its marker. Replay-safe on `request_id`. A revoked engagement
+    takes the marker without a suspend (its single-pass jobs are not stopped by the revoke).
+    """
+    _, account = self._authorized_tenant(actor, tenant_id, "tasks:stop")
+    engagement_id = self._engagement_id(engagement_id)
+    request_id = _request_id(request_id)
+    try:
+      reason = normalize_name(reason, 500)
+    except (ValueError, TypeError):
+      raise AdministrationDenied(400, "invalid_request") from None
+    row = self.store.get("engagement", tenant_id, engagement_id)
+    if row is None:
+      raise AdministrationDenied(404, "not_found")
+    if row.get("stop_all_request_id") != request_id:
+      row = self.store.get("engagement", tenant_id, engagement_id)
+      if row is None:
+        raise AdministrationDenied(404, "not_found")
+      now = datetime.now(timezone.utc).isoformat()
+      record = dict(row)
+      if row["active"] and row.get("suspended") is not True:
+        record = {**{key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS},
+                  "suspended": True, "suspended_by": account.account_id, "suspended_at": now, "suspend_reason": reason}
+      record.update(stop_all_generation=stop_all_generation(row) + 1, stop_all_at=now,
+                    stop_all_by=account.account_id, stop_all_reason=reason, stop_all_request_id=request_id)
+      self.store.put("engagement", tenant_id, engagement_id, record=record)
+      row = self.store.get("engagement", tenant_id, engagement_id)
+      if row is None or row.get("stop_all_request_id") != request_id:
+        raise TenantStoreError("Stop-all read-back is unavailable")
+      replayed = False
+    else:
+      replayed = True
+    return {"tenantId": tenant_id, "engagementId": engagement_id, "stopAllAt": row["stop_all_at"],
+            "stopAllGeneration": row["stop_all_generation"], "stopAllReason": row["stop_all_reason"],
+            "requestId": request_id, "actor": account.account_id, "replayed": replayed}
 
   @_endpoint
   def engagement_document_ref(self, actor, tenant_id, engagement_id, document_id):

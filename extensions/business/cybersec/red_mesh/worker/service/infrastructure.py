@@ -12,6 +12,12 @@ from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
 from ._base import _ServiceProbeBase
+from ..udp_discovery import (SNMP_SYS_DESCR, STATE_OPEN, UDP_MIN_INTERVAL, ber_int, receive_reply, snmp_response_to,
+                             snmp_v2c_get)
+
+
+class _WalkStopped(Exception):
+  """The worker was stopped mid-walk; the walk returns what it read so far."""
 
 
 class _ServiceInfraMixin(_ServiceProbeBase):
@@ -195,9 +201,8 @@ class _ServiceInfraMixin(_ServiceProbeBase):
   @register_probe(
     display_name="SNMP service detection",
     description=(
-      "SNMP v1/v2c/v3 detection with the default community probe "
-      "(public), sent only when active_auth is on. Walks system MIB to detect ICS/SCADA "
-      "indicators and leaked interface IPs."
+      "SNMPv2c GET of sysDescr with the default community (public) on UDP 161, run by UDP discovery and "
+      "sent only when active_auth is on. Walks system MIB to detect ICS/SCADA indicators and leaked interface IPs."
     ),
     category=CATEGORY_SERVICE_INFO,
     default_cwe=(287, 200),
@@ -207,6 +212,9 @@ class _ServiceInfraMixin(_ServiceProbeBase):
   def _service_info_snmp(self, target, port):  # default port: 161
     """
     Attempt SNMP community string disclosure using 'public'.
+
+    RM-165 (I-224): a well-formed SNMPv2c GET, the reply decoded as BER. UDP discovery runs it on UDP 161
+    (`raw_data["udp_state"]` is `open` on any reply); it is never dispatched on a TCP port.
 
     Parameters
     ----------
@@ -225,17 +233,23 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     findings = []
     raw = {"banner": None}
     sock = None
+    sent = False
     try:
       sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
       sock.settimeout(self._target_timeout(2))
-      packet = bytes.fromhex(
-        "302e020103300702010304067075626c6963a019020405f5e10002010002010030100406082b060102010101000500"
-      )
-      sock.sendto(packet, (target, port))
-      data, _ = sock.recvfrom(512)
-      readable = ''.join(chr(b) if 32 <= b < 127 else '.' for b in data)
-      if 'public' in readable.lower():
-        raw["banner"] = readable.strip()[:120]
+      request_id = random.randint(1, 0x7FFFFFFF)
+      sock.sendto(snmp_v2c_get("public", request_id=request_id), (target, port))
+      sent = True
+      # A reply counts only from the target, and only as a GetResponse with our request id.
+      data = receive_reply(sock, target, lambda data: snmp_response_to(data, request_id) is not None)
+      if data is None:
+        raise socket.timeout()
+      reply = snmp_response_to(data, request_id)
+      raw["udp_state"] = STATE_OPEN
+      # A v1/v2c agent drops a request with a wrong community, so a GetResponse is the acceptance.
+      if reply["community"] == b"public" and not reply["error_status"]:
+        descr = next((value for oid, value in reply["values"] if oid == SNMP_SYS_DESCR), b"")
+        raw["banner"] = ''.join(chr(b) if 32 <= b < 127 else '.' for b in descr).strip()[:120] or None
         findings.append(Finding(
           severity=Severity.HIGH,
           title="SNMP default community string 'public' accepted",
@@ -243,7 +257,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
                       "allowing unauthenticated read access to device configuration and network data.",
           # The raw response bytes are per-request data; they are preserved in
           # raw_data. Evidence states the stable fact the finding rests on.
-          evidence="SNMP GET with community string 'public' returned a valid response.",
+          evidence="SNMPv2c GET with community string 'public' returned a valid response.",
           remediation="Change the community string from 'public' to a strong value; migrate to SNMPv3.",
           owasp_id="A07:2021",
           cwe_id="CWE-798",
@@ -256,6 +270,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
           raw.update(sys_info)
           findings.extend(mib_result.get("findings", []))
       else:
+        readable = ''.join(chr(b) if 32 <= b < 127 else '.' for b in data)
         raw["banner"] = readable.strip()[:120]
         findings.append(Finding(
           severity=Severity.INFO,
@@ -268,6 +283,8 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     except socket.timeout:
       return probe_error(target, port, "SNMP", Exception("timed out"))
     except Exception as e:
+      if isinstance(e, OSError) and not sent:
+        raise  # nothing went out (a transport-guard refusal): UDP discovery records no port state
       return probe_error(target, port, "SNMP", e)
     finally:
       if sock is not None:
@@ -307,7 +324,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     oid_tlv = bytes([0x06, len(oid_body)]) + oid_body
     varbind = bytes([0x30, len(oid_tlv) + 2]) + oid_tlv + b"\x05\x00"
     varbind_seq = bytes([0x30, len(varbind)]) + varbind
-    req_id = bytes([0x02, 0x01, request_id & 0xFF])
+    req_id = ber_int(request_id)
     err_status = b"\x02\x01\x00"
     err_index = b"\x02\x01\x00"
     pdu_body = req_id + err_status + err_index + varbind_seq
@@ -408,11 +425,15 @@ class _ServiceInfraMixin(_ServiceProbeBase):
         oid = prefix
         results = []
         for _ in range(20):
-          pkt = self._snmp_build_getnext("public", oid)
-          sock.sendto(pkt, (target, port))
-          try:
-            resp, _ = sock.recvfrom(1024)
-          except socket.timeout:
+          # RM-165: the UDP rate cap between GETNEXTs; a stop ends the whole walk.
+          stop_event = getattr(self, "stop_event", None)
+          if stop_event is not None and stop_event.wait(UDP_MIN_INTERVAL):
+            raise _WalkStopped()
+          request_id = random.randint(1, 0x7FFFFFFF)
+          sock.sendto(self._snmp_build_getnext("public", oid, request_id), (target, port))
+          # Only the target's reply to this GETNEXT: a foreign or stale datagram is skipped (bounded reads).
+          resp = receive_reply(sock, target, lambda data: snmp_response_to(data, request_id) is not None)
+          if resp is None:
             break
           resp_oid, resp_val = self._snmp_parse_response(resp)
           if resp_oid is None or not resp_oid.startswith(prefix + "."):

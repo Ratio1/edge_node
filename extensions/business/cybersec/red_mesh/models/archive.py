@@ -172,6 +172,8 @@ class JobConfig:
   target_pin_ip: str = None
   target_vhosts: list = None
   target_hosts: list = None
+  # RM-165 stop-all: the engagement's `stop_all_generation` at launch; None (absent) when it was 0.
+  engagement_stop_generation: int = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -286,6 +288,7 @@ class JobConfig:
       target_pin_ip=d.get("target_pin_ip"),
       target_vhosts=d.get("target_vhosts"),
       target_hosts=d.get("target_hosts"),
+      engagement_stop_generation=d.get("engagement_stop_generation"),
     )
 
   # -- Phase 3 PR-3.3: convenience accessors for the typed shape --

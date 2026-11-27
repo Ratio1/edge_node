@@ -705,6 +705,32 @@ def _suspend_state_valid(row):
   return not any(key in row for key in RESUME_FIELDS) or _valid_attribution(row, "resumed_by", "resumed_at")
 
 
+# RM-165 (contracts/roe-targeting-and-reach.md, stop-all): the stop-all marker, outside the hash; all five keys
+# or none, allowed on a revoked row. Every write path rebuilds the row from a fresh read and keeps them.
+STOP_ALL_KEYS = ("stop_all_generation", "stop_all_at", "stop_all_by", "stop_all_reason", "stop_all_request_id")
+
+
+def _stop_all_state_valid(row):
+  present = [key in row for key in STOP_ALL_KEYS]
+  if not any(present):
+    return True
+  if not all(present):
+    return False
+  try:
+    canonical_uuid(row["stop_all_request_id"])
+    reason_valid = normalize_name(row["stop_all_reason"], 500) == row["stop_all_reason"]
+  except (ValueError, TypeError):
+    return False
+  generation = row["stop_all_generation"]
+  return (type(generation) is int and generation >= 1 and reason_valid
+          and _valid_attribution(row, "stop_all_by", "stop_all_at"))
+
+
+def stop_all_generation(row):
+  """The engagement's stop-all generation; 0 when it was never stopped."""
+  return row.get("stop_all_generation", 0)
+
+
 def validate_engagement(row, ids):
   """Refuse any stored engagement that creation and revoke could not have written.
 
@@ -756,4 +782,6 @@ def validate_engagement(row, ids):
     raise ValueError("Invalid engagement revoke")
   if not _suspend_state_valid(row):
     raise ValueError("Invalid engagement suspend state")
+  if not _stop_all_state_valid(row):
+    raise ValueError("Invalid engagement stop-all state")
   canonical_digest(row)

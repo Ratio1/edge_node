@@ -31,6 +31,7 @@ from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
 from .config import get_attestation_config
 from .control import stop_monitoring
+from .engagement_stop import STOP_ALL_REASON, engagement_stop_state, halt_reason, overdue_nodes
 from .engagement_ledger import port_ranges
 from .engagement_ledger_store import EngagementLedgerRecorder
 from .config import get_llm_agent_config
@@ -254,6 +255,43 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
   })
   owner.P(f"[CONTINUOUS] Job {job_id} stopped: its engagement ended ({reason})", color='y')
   return True
+
+
+def stop_for_stop_all(owner, job_specs, state):
+  """RM-165 stop-all, launcher side: hard-stop the job as an operator's HARD stop does, with the `stopped`
+  event's reason `engagement_stop_all`. True when it was stopped."""
+  job_id = job_specs.get("job_id")
+  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs,
+                           system_meta={"reason": STOP_ALL_REASON, "stop_all_at": state["stop_all_at"]})
+  if not isinstance(result, dict) or result.get("error"):
+    return False
+  binding = job_specs.get("execution_binding") or {}
+  owner._log_audit_event("job_stopped_engagement_stop_all", {
+    "job_id": job_id, "engagement_id": binding.get("engagement_id"), "generation": state["generation"]})
+  owner.P(f"[STOP-ALL] Job {job_id} stopped: its engagement was stopped", color='y')
+  return True
+
+
+def _stop_if_engagement_halted(owner, job_specs, *, fresh):
+  """The launcher's reading of the per-node engagement state (`engagement_stop.halt_reason`): a newer stop-all
+  hard-stops any job; an ended engagement hard-stops a `roe_strict` single-pass job (RM-164, I-116), on the
+  stop-all read cadence instead of waiting for the running-pass check."""
+  state = engagement_stop_state(owner, job_specs, fresh=fresh)
+  reason = halt_reason(job_specs, state)
+  if reason == STOP_ALL_REASON:
+    return stop_for_stop_all(owner, job_specs, state)
+  return reason is not None and _stop_if_engagement_ended(owner, job_specs, due=True)
+
+
+def _record_stop_all_overdue(owner, job_key, job_specs):
+  """RM-165: one `stop_all_overdue` event naming the participants still open 60 s after the stop-all."""
+  if job_specs.get("job_cid"):
+    return
+  nodes = overdue_nodes(owner, job_specs)
+  if nodes:
+    owner._emit_timeline_event(job_specs, "stop_all_overdue", "Stop-all not acknowledged by every node",
+                               meta={"nodes": nodes})
+    _write_job_record(owner, job_key, job_specs, context="stop_all_overdue")
 
 
 def _all_workers_finished_with_reports(workers):
@@ -610,6 +648,7 @@ def maybe_finalize_pass(owner):
     elif isinstance(automatic_completion, dict):
       continue
     if is_terminal_job_status(job_status):
+      _record_stop_all_overdue(owner, job_key, job_specs)
       if not job_specs.get("job_cid") and job_specs.get("pass_reports"):
         owner.P(f"[STUCK RECOVERY] {job_id} is {job_status} but has no job_cid — retrying archive build", color='y')
         owner._build_job_archive(job_id, job_specs)
@@ -622,6 +661,13 @@ def maybe_finalize_pass(owner):
       job_status = job_specs.get("job_status", JOB_STATUS_COLLECTING)
 
     new_pass_due = bool(all_finished and next_pass_at and owner.time() >= next_pass_at)
+    # RM-165 stop-all (any run mode) and RM-164 (a roe_strict single-pass job's end): read fresh before a pass would
+    # finalize, so a pass whose nodes halted before this node's cached read saw why ends STOPPED, not completed.
+    # A pass whose workers all finished normally is never halted: it finalizes and keeps its report.
+    finished_clean = (all_finished and next_pass_at is None
+                      and not any(worker.get("canceled") for worker in workers.values()))
+    if not finished_clean and _stop_if_engagement_halted(owner, job_specs, fresh=all_finished and next_pass_at is None):
+      continue
     if (run_mode == RUN_MODE_CONTINUOUS_MONITORING and not (all_finished and next_pass_at is None)
         # RM-248: a held pass is checked on the running-pass cadence, not on every tick.
         and _stop_if_engagement_ended(owner, job_specs, due=new_pass_due and job_id not in (

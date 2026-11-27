@@ -207,6 +207,7 @@ def _network_status(idx):
   s["catch_all_withheld"] = {str(20 + idx): {"reason": f"r{idx}"}}
   s["cves_not_applicable"] = {f"CVE-2000-{idx}": {"why": "synthetic"}}
   s["port_banners"] = {str(20 + idx): f"banner-{idx}"}
+  s["udp_ports"] = {str(53 + idx): "open"}  # RM-165
   # RM-281: the abort state of an aborted network worker (emitted only then), merged as the graybox worker's.
   s.update(aborted=idx == 1, abort_reason="" if idx == 0 else f"reason-{idx}", abort_phase="" if idx == 0 else "admission",
            abort_reason_class="" if idx == 0 else f"class-{idx}")
@@ -245,6 +246,10 @@ class TestFieldMapContract(unittest.TestCase):
             self.assertIn(item["title"], [o["title"] for o in out if isinstance(o, dict)], name)
           else:
             self.assertIn(item, out, name)
+    elif getattr(func, "merges_containers", False):  # RM-165 `udp_ports`: every port kept
+      for value in values:
+        for key in value:
+          self.assertIn(key, out, f"{name}.{key}")
     elif func is dict:
       for value in values:
         for key in value:
