@@ -183,37 +183,76 @@ class TestAnonymousReads(unittest.TestCase):
     client.set_row("PT-X", cap)
     resp = session.get("/start", allow_redirects=True)  # no `stream` passed
     self.assertEqual(adapter.streams, [True, True])
-    self.assertLessEqual(_CountingRaw.taken, cap + 1)  # one probe byte decides the cut
+    self.assertEqual(_CountingRaw.taken, cap)  # each redirect hop is closed unread; the final body gives the cap
     self.assertEqual(len(resp.text), cap)
     self.assertEqual(len(resp.content), cap)
     self.assertEqual(client.record()["cuts"],
                      [{"scenario_id": "PT-X", "cap_bytes": cap, "bytes_read": cap, "path": "/page"}])
 
-  def test_cut_is_found_by_reading_past_the_cap_whatever_the_headers_say(self):
+  def test_a_body_of_cap_plus_one_takes_at_most_the_cap_and_is_cut(self):
     cap = 1000
-    comp = gzip.compress(b"A" * 200000)
+    client, session, _ = _setup({"/p": (200, {}, b"a" * (cap + 1))})
+    client.set_row("PT-X", cap)
+    resp = session.get("/p")
+    self.assertEqual((_CountingRaw.taken, len(resp.content)), (cap, cap))
+    self.assertEqual(client.record()["cuts"],
+                     [{"scenario_id": "PT-X", "cap_bytes": cap, "bytes_read": cap, "path": "/p"}])
+
+  def test_a_body_of_exactly_the_cap_with_its_length_is_not_cut(self):
+    cap = 1000
+    client, session, _ = _setup({"/p": (200, {"Content-Length": str(cap)}, b"a" * cap)})
+    client.set_row("PT-X", cap)
+    self.assertEqual((len(session.get("/p").content), _CountingRaw.taken), (cap, cap))
+    self.assertEqual(client.record()["cuts"], [])
+
+  def test_cut_is_found_whatever_the_headers_say(self):
+    cap = 1000
     cases = {
-      "gzip": (comp, {"Content-Encoding": "gzip", "Content-Length": str(len(comp))}, True),
       "understated": (b"a" * 5000, {"Content-Length": "10"}, True),
-      "exact": (b"a" * cap, {}, False),
     }
     for name, (body, headers, is_cut) in cases.items():
       with self.subTest(name):
         client, session, adapter = _setup({"/p": (200, headers, body)})
         client.set_row("PT-X", cap)
-        if name == "gzip":
-          from urllib3.response import HTTPResponse
-          orig = adapter.send
-
-          def send(request, _o=orig, **kw):
-            r = _o(request, **kw)
-            r.raw = HTTPResponse(body=io.BytesIO(comp), headers=headers,
-                                 preload_content=False, decode_content=True)
-            return r
-          adapter.send = send
-        resp = session.get("/p")
-        self.assertEqual(len(resp.content), cap)
+        self.assertEqual(len(session.get("/p").content), cap)
         self.assertEqual(len(client.record()["cuts"]), 1 if is_cut else 0)
+
+  def test_a_preloaded_answer_is_charged_in_full_and_an_encoded_one_is_kept_empty(self):
+    import requests
+    cap = 1000
+    for name, (headers, body, kept) in {"plain": ({}, b"a" * 3000, cap), "gzip": ({"Content-Encoding": "gzip"}, b"z" * 300, 0)}.items():
+      with self.subTest(name):
+        budget = RequestBudget(remaining=50, total=50, bytes_remaining=10000)
+        client, session, adapter = _setup({}, budget=budget)
+        client.set_row("PT-X", cap)
+        resp = requests.Response()
+        resp.status_code, resp._content, resp.headers = 200, body, requests.structures.CaseInsensitiveDict(headers)
+        resp._content_consumed = True
+        client._cap_body(resp)
+        self.assertEqual((len(resp.content), budget.bytes_remaining), (kept, 10000 - len(body)))
+        self.assertEqual(len(client.record()["cuts"]), 1)
+
+  def test_an_encoded_answer_takes_at_most_the_cap_in_wire_bytes_and_is_kept_empty(self):
+    from urllib3.response import HTTPResponse
+    cap = 1000
+    comp = gzip.compress(b"A" * 200000)
+    headers = {"Content-Encoding": "gzip", "Content-Length": str(len(comp))}
+    budget = RequestBudget(remaining=50, total=50, bytes_remaining=10000)
+    client, session, adapter = _setup({"/p": (200, headers, comp)}, budget=budget)
+    client.set_row("PT-X", cap)
+    orig = adapter.send
+
+    def send(request, **kw):  # a transport that decodes, as urllib3 does, and counts the wire bytes
+      r = orig(request, **kw)
+      r.raw = HTTPResponse(body=_CountingRaw(comp), headers=headers, preload_content=False, decode_content=True)
+      return r
+    adapter.send = send
+    resp = session.get("/p")
+    self.assertEqual(adapter.sent[0].headers["Accept-Encoding"], "identity")
+    self.assertLessEqual(_CountingRaw.taken, cap)
+    self.assertEqual((resp.content, 10000 - budget.bytes_remaining), (b"", _CountingRaw.taken))
+    self.assertEqual(client.record()["cuts"],
+                     [{"scenario_id": "PT-X", "cap_bytes": cap, "bytes_read": 0, "path": "/p"}])
 
   def test_read_error_charges_bytes_and_records_cut(self):
     class Boom(io.BytesIO):
@@ -263,22 +302,12 @@ class TestAnonymousReads(unittest.TestCase):
     session.get("/ok", params=iter([("q", "1")]))
     self.assertTrue(adapter.sent[0].url.endswith("/ok?q=1"))
 
-  def test_the_probe_byte_is_charged_to_the_job_budget(self):
+  def test_only_the_bytes_taken_are_charged_to_the_job_budget(self):
     budget = RequestBudget(remaining=50, total=50, bytes_remaining=10000)
     client, session, adapter = _setup({"/p": (200, {}, b"a" * 5000)}, budget=budget)
     client.set_row("PT-X", 1000)
     session.get("/p")
-    self.assertEqual(budget.bytes_remaining, 10000 - 1001)
-
-  def test_bytes_a_decoder_returns_past_the_cap_are_charged(self):
-    budget = RequestBudget(remaining=50, total=50, bytes_remaining=10000)
-    client, session, adapter = _setup({"/p": (200, {}, b"a" * 5000)}, budget=budget)
-    client.set_row("PT-X", 1000)
-    oversized = lambda self, chunk_size=1, decode_unicode=False: iter([b"a" * 1100])
-    with patch.object(requests.Response, "iter_content", oversized):
-      self.assertEqual(len(session.get("/p").content), 1000)
-    self.assertEqual(budget.bytes_remaining, 10000 - 1100)
-    self.assertEqual(client.record()["cuts"][0]["bytes_read"], 1000)
+    self.assertEqual(budget.bytes_remaining, 10000 - 1000)
 
   def test_job_byte_budget_stops_reads_then_refuses(self):
     budget = RequestBudget(remaining=50, total=50, bytes_remaining=100)

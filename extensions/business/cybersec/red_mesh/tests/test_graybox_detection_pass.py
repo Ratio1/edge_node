@@ -12,6 +12,7 @@ import requests
 
 from extensions.business.cybersec.red_mesh.graybox import app_detection
 from extensions.business.cybersec.red_mesh.graybox.budget import RequestBudget
+from extensions.business.cybersec.red_mesh.worker.web import app_detection_rules as rules
 from extensions.business.cybersec.red_mesh.graybox.models import DiscoveryResult
 from extensions.business.cybersec.red_mesh.graybox.worker import GrayboxLocalWorker
 from extensions.business.cybersec.red_mesh.models.reports import AggregatedScanData
@@ -76,6 +77,14 @@ def _detector(paths, product=None, version=None, markers=(), blocked=False, meth
   return detect
 
 
+def _detector_posts(posts):
+  def detect(fetch):
+    for path, data in posts:
+      fetch(path, method="POST", data=data)
+    return {"product": None, "version": None, "markers": [], "blocked": False}
+  return detect
+
+
 def _record(worker):
   records = worker.state["detected_apps"]
   assert len(records) == 1, records
@@ -123,6 +132,10 @@ class TestFetchWrapper(unittest.TestCase):
         query[0]._run_detection_pass()
         self.assertEqual(adapter.sent, [("POST", "/xmlrpc.php")] if allowed else [])
         self.assertEqual(query[1].sent, [("GET", "/?rest_route=/")] if allowed else [])
+        fixed = _worker(**overrides)  # the read-only POSTs of RM-166 (xmlrpc, Odoo) are fixed bodies, not writes
+        fixed[0].app_detector = _detector_posts(list(rules.READONLY_POSTS))
+        fixed[0]._run_detection_pass()
+        self.assertEqual(len(fixed[1].sent) > 0, overrides.get("auth_mode") != "none")
 
   def test_an_out_of_scope_path_is_refused_not_sent(self):
     worker, adapter = _worker()

@@ -800,24 +800,26 @@ class GrayboxHttpClient:
     if self._request_budget is not None:
       cap = min(cap, self._request_budget.bytes_remaining)
     cap = max(0, cap)
-    chunks, done, probe, spilled = [], False, b"", 0
+    chunks, done, spilled = [], False, 0  # spilled: wire bytes taken but not kept
     try:
       if resp._content is not False:  # a non-streaming transport already read it
         full = resp._content or b""
-        chunks, cut = [full[:cap]], len(full) > cap
+        chunks, cut, spilled = [full[:cap]], len(full) > cap, max(0, len(full) - cap)  # all of it was taken
       else:
-        got, surplus = 0, False
-        while got < cap:
-          chunk = next(resp.iter_content(min(cap - got, 8192)), b"")
+        got = 0
+        while got < cap:  # raw wire bytes, never decoded: a decoder reads ahead of what it returns
+          chunk = resp.raw.read(min(cap - got, 8192), decode_content=False)
           if not chunk:
             break
-          surplus = len(chunk) > cap - got  # a decoder that returned more than asked: the body is cut
-          spilled += max(0, len(chunk) - (cap - got))  # read off the wire, not kept: still charged
-          chunks.append(chunk[:cap - got])
-          got += len(chunks[-1])
-        # One decoded byte past the cap decides a cut, whatever Content-Length or encoding says.
-        probe = next(resp.iter_content(1), b"") if got >= cap > 0 and not surplus else b""
-        cut = got >= cap > 0 and (bool(probe) or surplus)
+          chunks.append(chunk)
+          got += len(chunk)
+        # Never read past the cap. A body that reached it is cut unless Content-Length says it ends exactly here.
+        length = str(resp.headers.get("Content-Length", "")).strip()
+        cut = got >= cap > 0 and length != str(got)
+      encoding = str(resp.headers.get("Content-Encoding", "")).strip().lower()
+      if encoding not in ("", "identity") and any(chunks):  # compressed bytes are not the body: keep nothing, the verdict is inconclusive
+        spilled += len(b"".join(chunks))
+        chunks, cut = [], True
       done = True
     finally:
       resp.close()
@@ -825,7 +827,7 @@ class GrayboxHttpClient:
       if not done:  # a read that raised: the bytes taken still count, and the body counts as cut
         cut = True
       if self._request_budget is not None:
-        self._request_budget.consume_bytes(len(body) + len(probe) + spilled)  # the probe byte was read off the wire too
+        self._request_budget.consume_bytes(len(body) + spilled)
       if cut and 200 <= resp.status_code < 300:
         self._record["cuts"].append({
           "scenario_id": self._row["scenario_id"], "cap_bytes": cap, "bytes_read": len(body),
@@ -860,6 +862,7 @@ class GrayboxHttpClient:
       # Before gateway parameters merge; `stream` is forced so every hop is read capped.
       self._anon_check(method, safe_url, kwargs)
       kwargs["stream"] = True
+      kwargs["headers"] = {**(kwargs.get("headers") or {}), "Accept-Encoding": "identity"}  # wire bytes = body bytes
     kwargs = self._with_protected_gateway_auth(kwargs)
     if self._protected_params:
       safe_url = self._without_protected_query_values(safe_url, self._protected_params)
