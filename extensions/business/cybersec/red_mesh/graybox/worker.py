@@ -513,7 +513,6 @@ class GrayboxLocalWorker(BaseLocalWorker):
       # the operator's values stay (RM-273).
       if self.auth_mode != "none":
         self.target_config = self.auth.target_config
-        self.http_client.use_login_path(self.target_config.login_path)  # the auth_only rule guards the found page
       self._store_auth_results()
       self.state["completed_tests"].append("graybox_auth")
     finally:

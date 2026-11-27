@@ -469,10 +469,12 @@ RULES = (
 )
 
 
-# Products named only by a JSON (or Docker `/_ping`) answer of a fixed shape, which an HTML page served on every path
-# cannot give: tried on a catch-all host too (Streamlit serves its app on any path). No stage 2 and no server stage there.
-CATCH_ALL_RULES = (_jupyter, _streamlit, _mailpit, _docker)
-CATCH_ALL_API_PATHS = ("/api", "/_stcore/host-config", "/_stcore/health", "/api/v1/info", "/_ping", "/version")
+# Streamlit serves its app on every path, so its host is a catch-all; it is still named because its rule needs two
+# different answers (host-config JSON with allowedOrigins, health "ok"), which a host giving one body everywhere cannot
+# give. Products with a one-response JSON rule (Jupyter, Mailpit) answer 404 on unknown paths and are not tried here:
+# a catch-all echoing one fixed object would match them. No stage 2 and no server stage on a catch-all host.
+CATCH_ALL_RULES = (_streamlit,)
+CATCH_ALL_API_PATHS = ("/_stcore/host-config", "/_stcore/health")
 
 
 # --- the server stage: nginx and IIS, after the application's own checks, inside the host's total ---
@@ -569,7 +571,8 @@ def _server(reader, root):
 def detect_application(fetch):
   """`{product, version, markers, blocked, counts, exposures, facts}` for the host `fetch` reaches.
 
-  The first request is the catch-all canary: a host that answers 200 to it names no product. `blocked` is a 403 or 429 on a stage 1 request. `product` is None when none is found.
+  The first request is the catch-all canary: a host that answers 200 to it names no product, except Streamlit
+  (CATCH_ALL_RULES). `blocked` is a 403 or 429 on a stage 1 request. `product` is None when none is found.
   """
   reader = _Reader(fetch)
   result = {"product": None, "version": None, "markers": [], "blocked": False, "counts": {}, "exposures": [], "facts": {}}

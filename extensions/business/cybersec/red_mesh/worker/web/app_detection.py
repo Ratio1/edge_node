@@ -293,7 +293,7 @@ class _WebAppDetectionMixin:
 
   @register_probe(category=CATEGORY_WEB_TEST, **_REGISTRY_META)
   def _web_test_app_detection(self, target, port):
-    """Detect a data app on `port`; a catch-all host names no product."""
+    """Detect a data app on `port`; a catch-all host names no product, except Streamlit (rules.CATCH_ALL_RULES)."""
     base_url = web_base_url(target, port, web_scheme(self, port))
     # The catch-all canary is the rules' own, sent through the bounded fetch: `_host_is_catch_all` follows redirects.
     found = rules.detect_application(BoundedFetch(base_url, self._target_timeout(3), self.stop_event.is_set))

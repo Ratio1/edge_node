@@ -470,6 +470,18 @@ class TestFormSearch(unittest.TestCase):
     self.assertEqual(mgr._auth_diagnostics[-1]["stage"], "authenticated_probe_redirect")
 
 
+class TestLoginTargetRebind(unittest.TestCase):
+  def test_every_found_login_page_rebinds_the_client_auth_only_rule(self):
+    # RM-164: a search on re-authentication can find another page; the client must guard that one.
+    client = SimpleNamespace(paths=[], set_session_recovery=lambda fn: None)
+    client.use_login_path = client.paths.append
+    mgr = AuthManager(HOST, GrayboxTargetConfig(), verify_tls=False, http_client=client)
+    for page in ("/signin", "/account/login"):
+      found = SimpleNamespace(page_url=HOST + page, username_field="u", password_field="p")
+      mgr._remember_login_target(SimpleNamespace(search_found_nothing=False, found_login_target=found))
+    self.assertEqual(client.paths, ["/signin", "/account/login"])
+
+
 class TestFormPreflight(unittest.TestCase):
 
   def _preflight(self, cfg, status):

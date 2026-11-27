@@ -547,6 +547,8 @@ class AuthManager:
     self.target_config = dataclasses.replace(
       self.target_config, login_path=path,
       username_field=found.username_field, password_field=found.password_field)
+    if self.http_client is not None:  # the auth_only rule guards the found page, at every search (RM-164)
+      self.http_client.use_login_path(path)
 
   def _authenticated_probe_path(self) -> str:
     api_security = getattr(self.target_config, "api_security", None)

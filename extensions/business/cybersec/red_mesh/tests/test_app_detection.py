@@ -159,12 +159,15 @@ class TestRules(unittest.TestCase):
     self.assertEqual(everything.calls[0], ("GET", rules.CANARY_PATH))
     self.assertLessEqual({path for _, path in everything.calls[1:]}, set(rules.CATCH_ALL_API_PATHS))
 
-  def test_an_app_serving_its_page_on_every_path_is_named_by_its_json_api(self):
-    for routes, key in ((STREAMLIT, "streamlit"), (MAILPIT, "mailpit"), (JUPYTER, "jupyter_server"), (DOCKER, "docker")):
-      with self.subTest(key):
-        got = rules.detect_application(Host(routes, default=200))  # Streamlit's SPA answers 200 on the canary
-        self.assertEqual(got["product"], key)
-        self.assertIn("catch-all host", got["markers"])
+  def test_streamlit_serving_its_page_on_every_path_is_still_streamlit(self):
+    got = rules.detect_application(Host(STREAMLIT, default=200))  # its SPA answers 200 on the canary
+    self.assertEqual((got["product"], got["markers"][0]), ("streamlit", "catch-all host"))
+
+  def test_a_catch_all_echoing_one_json_object_names_no_product(self):
+    for body in ({"version": "1.0.0"}, {"Version": "1.2", "DatabaseSize": 1, "Messages": 3}, {"allowedOrigins": []}):
+      with self.subTest(body):
+        everything = Host({p: js(body) for p in rules.DETECTION_PATHS})
+        self.assertIsNone(rules.detect_application(everything)["product"])
 
   def test_a_block_on_stage_1_is_reported_and_one_on_stage_2_is_not(self):
     self.assertTrue(rules.detect_application(Host(default=429))["blocked"])
