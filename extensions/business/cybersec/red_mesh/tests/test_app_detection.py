@@ -80,7 +80,7 @@ class TestPathList(unittest.TestCase):
     keys = set()
     for routes in (JUPYTER, STREAMLIT, MAILPIT, DOCKER, SEAWEED_MASTER):
       keys.add(rules.detect_application(Host(routes))["product"])
-    self.assertEqual(keys, set(rules.PRODUCT_KEYS))
+    self.assertEqual(keys, set(rules.PRODUCT_KEYS) - {"wordpress", "laravel", "october"})  # the CMS keys: test_app_detection_cms
     for found_exposure in (e for r in (JUPYTER, STREAMLIT, MAILPIT, SEAWEED_FILER_S3, SEAWEED_MASTER)
                            for e in rules.detect_application(Host(r))["exposures"]):
       self.assertIn(found_exposure, CODE_EXPOSURE_BY_ID)
@@ -457,17 +457,6 @@ class TestProbe(unittest.TestCase):
     for f in result["findings"]:
       self.assertRegex(f["evidence"], r"^web_test_app_detection \[bytes=\d+ sha256=[0-9a-f]{16}\]$")
       self.assertNotIn("192.0.2.10", f["description"])
-
-  def test_the_legacy_cms_probe_findings_are_unchanged(self):
-    worker = _worker()
-    html = '<html><head><meta name="generator" content="WordPress 6.4.2"></head></html>'
-    resp = MagicMock(ok=True, status_code=200, text=html, headers={})
-    with patch("requests.get", return_value=resp):
-      before = [f["title"] for f in worker._web_test_cms_fingerprint("192.0.2.10", 80)["findings"]]
-    self.assertIn("WordPress 6.4.2 detected", before)
-    # The new probe on the same host names none of them: a WordPress host is not a data app.
-    result, _ = self.run_probe({"/": Resp(200, html)})
-    self.assertEqual(result["findings"], [])
 
 
 if __name__ == "__main__":

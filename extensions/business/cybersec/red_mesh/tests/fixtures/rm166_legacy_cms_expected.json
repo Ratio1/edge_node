@@ -1,0 +1,672 @@
+{
+ "laravel": [
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 7.5,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    489
+   ],
+   "cwe_id": "CWE-489",
+   "description": "/_ignition/health-check is accessible, indicating Laravel's debug error handler is enabled in production.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "GET http://192.0.2.10:8888/_ignition/health-check \u2192 200",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "dbb9e54b17dba25fd3f1d94aa1fc3570076a48f1d7ffd6af6ea4007c3e121116",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A05:2021",
+   "owasp_top10": [
+    "A05:2021"
+   ],
+   "references": [],
+   "remediation": "Set APP_DEBUG=false in production; remove Ignition package.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Set APP_DEBUG=false in production; remove Ignition package."
+   },
+   "severity": "HIGH",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "Laravel Ignition debug endpoint exposed",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "firm",
+   "created_by": "",
+   "cve": [
+    "CVE-2021-3129"
+   ],
+   "cvss_data_freshness": "",
+   "cvss_score": 9.8,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    94
+   ],
+   "cwe_id": "CWE-94",
+   "description": "/_ignition/execute-solution accepts POST requests. With Ignition < 2.5.2, this enables unauthenticated RCE via file_put_contents abuse.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "POST http://192.0.2.10:8888/_ignition/execute-solution \u2192 500",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "b1f3fd3d12fc2b9ed322b4333dc0db96ca441b0d105a03f9b1cb7ae8cfbf8fbb",
+   "impact": "",
+   "kev": null,
+   "owasp_id": "A06:2021",
+   "owasp_top10": [
+    "A06:2021"
+   ],
+   "references": [],
+   "remediation": "Upgrade Ignition to >= 2.5.2; set APP_DEBUG=false.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Upgrade Ignition to >= 2.5.2; set APP_DEBUG=false."
+   },
+   "severity": "CRITICAL",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "CVE-2021-3129: Laravel Ignition RCE endpoint accessible",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 3.7,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    1104,
+    200
+   ],
+   "cwe_id": "CWE-1104",
+   "description": "Laravel framework identified on 192.0.2.10:8888.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Detection via Ignition endpoint or error page markers.",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "a850c9b70945e1fea7d90d9de244574fae22989ed851dc552c3f616e7bac227f",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A06:2021",
+   "owasp_top10": [
+    "A06:2021"
+   ],
+   "references": [],
+   "remediation": "Keep Laravel and dependencies updated.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Keep Laravel and dependencies updated."
+   },
+   "severity": "LOW",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "Laravel framework detected",
+   "triage_state": "new",
+   "verified_by": ""
+  }
+ ],
+ "wordpress": [
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 3.7,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    1104,
+    200
+   ],
+   "cwe_id": "CWE-1104",
+   "description": "WordPress 4.7.0 identified on 192.0.2.10:8888.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Detection via generator tag or wp-content paths.",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "f94b213805efc87c92e0dc3926bff50f7dc59bcd81f04cc67bb6dda32939db2b",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A06:2021",
+   "owasp_top10": [
+    "A06:2021"
+   ],
+   "references": [],
+   "remediation": "Keep WordPress updated to the latest version.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Keep WordPress updated to the latest version."
+   },
+   "severity": "LOW",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "WordPress 4.7.0 detected",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 8.1,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    1104
+   ],
+   "cwe_id": "CWE-1104",
+   "description": "This WordPress version no longer receives security patches.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Version: 4.7.0, EOL: 2018",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "139d229096dc542f4a3ce1df62f174f26eb419d8689c03c0565f73433d9ab01d",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A06:2021",
+   "owasp_top10": [
+    "A06:2021"
+   ],
+   "references": [],
+   "remediation": "Upgrade to the latest supported WordPress version.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Upgrade to the latest supported WordPress version."
+   },
+   "severity": "HIGH",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "WordPress 4.7.0 is end-of-life (EOL since 2018)",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "unknown_no_package",
+   "confidence": "tentative",
+   "confidence_reason": "banner_only",
+   "created_by": "",
+   "cve": [
+    "CVE-2016-10033"
+   ],
+   "cvss_data_freshness": "",
+   "cvss_score": 9.8,
+   "cvss_score_env": null,
+   "cvss_source": "nvd",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    78
+   ],
+   "cwe_id": "CWE-78",
+   "description": "wordpress 4.7.0 is vulnerable to CVE-2016-10033. No distribution package was announced in the banner, so backport status could not be assessed. NOTE: Linux distributions backport security fixes without changing the upstream version number \u2014 this may be a false positive.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Detected version: 4.7.0, affected: <4.7.1",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "84da52544e6be1a0b6bbf70bca78223131f213d73ac847edc4cf9894abd258d5",
+   "impact": "",
+   "kev": null,
+   "owasp_id": "A03:2021",
+   "owasp_top10": [
+    "A03:2021"
+   ],
+   "references": [
+    "https://nvd.nist.gov/vuln/detail/CVE-2016-10033"
+   ],
+   "remediation": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor.",
+   "remediation_structured": {
+    "compensating": "Use host or network controls to reduce exploitability for the affected service.",
+    "mitigation": "Restrict exposure to trusted networks until patch status is confirmed.",
+    "primary": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor."
+   },
+   "severity": "CRITICAL",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "CVE-2016-10033: PHPMailer RCE via wp_mail() (wordpress 4.7.0)",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "unknown_no_package",
+   "confidence": "tentative",
+   "confidence_reason": "banner_only",
+   "created_by": "",
+   "cve": [
+    "CVE-2017-8295"
+   ],
+   "cvss_data_freshness": "",
+   "cvss_score": 5.9,
+   "cvss_score_env": null,
+   "cvss_source": "nvd",
+   "cvss_vector": "CVSS:3.0/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:H/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.0",
+   "cwe": [
+    640
+   ],
+   "cwe_id": "CWE-640",
+   "description": "wordpress 4.7.0 is vulnerable to CVE-2017-8295. No distribution package was announced in the banner, so backport status could not be assessed. NOTE: Linux distributions backport security fixes without changing the upstream version number \u2014 this may be a false positive.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Detected version: 4.7.0, affected: <4.7.4",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "34e26db7eb0d10e42f2bf5e4f7378280e3ca841f9b9d7f123cd4e443f7ccb9b4",
+   "impact": "",
+   "kev": null,
+   "owasp_id": "A07:2021",
+   "owasp_top10": [
+    "A07:2021"
+   ],
+   "references": [
+    "https://nvd.nist.gov/vuln/detail/CVE-2017-8295"
+   ],
+   "remediation": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor.",
+   "remediation_structured": {
+    "compensating": "Use host or network controls to reduce exploitability for the affected service.",
+    "mitigation": "Restrict exposure to trusted networks until patch status is confirmed.",
+    "primary": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor."
+   },
+   "severity": "MEDIUM",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "CVE-2017-8295: Host header password reset hijack (wordpress 4.7.0)",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "unknown_no_package",
+   "confidence": "tentative",
+   "confidence_reason": "banner_only",
+   "created_by": "",
+   "cve": [
+    "CVE-2017-1001000"
+   ],
+   "cvss_data_freshness": "",
+   "cvss_score": 7.5,
+   "cvss_score_env": null,
+   "cvss_source": "nvd",
+   "cvss_vector": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.0",
+   "cwe": [
+    284
+   ],
+   "cwe_id": "CWE-284",
+   "description": "wordpress 4.7.0 is vulnerable to CVE-2017-1001000. No distribution package was announced in the banner, so backport status could not be assessed. NOTE: Linux distributions backport security fixes without changing the upstream version number \u2014 this may be a false positive.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Detected version: 4.7.0, affected: >=4.7.0,<4.7.2",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "3d732ac0bb7132a995122d5f61d74050987bcb0581b2cba3e8bfec738d0bb5d7",
+   "impact": "",
+   "kev": null,
+   "owasp_id": "A01:2021",
+   "owasp_top10": [
+    "A01:2021"
+   ],
+   "references": [
+    "https://nvd.nist.gov/vuln/detail/CVE-2017-1001000"
+   ],
+   "remediation": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor.",
+   "remediation_structured": {
+    "compensating": "Use host or network controls to reduce exploitability for the affected service.",
+    "mitigation": "Restrict exposure to trusted networks until patch status is confirmed.",
+    "primary": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor."
+   },
+   "severity": "HIGH",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "CVE-2017-1001000: REST API content injection (wordpress 4.7.0)",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "unknown_no_package",
+   "confidence": "tentative",
+   "confidence_reason": "banner_only",
+   "created_by": "",
+   "cve": [
+    "CVE-2026-87902"
+   ],
+   "cvss_data_freshness": "",
+   "cvss_score": 8.1,
+   "cvss_score_env": null,
+   "cvss_source": "nvd",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    98
+   ],
+   "cwe_id": "CWE-98",
+   "description": "wordpress 4.7.0 is vulnerable to CVE-2026-87902. No distribution package was announced in the banner, so backport status could not be assessed. NOTE: Linux distributions backport security fixes without changing the upstream version number \u2014 this may be a false positive.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Detected version: 4.7.0, affected: <4.7.37",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "971789f6ea0bd1701b989a1339a01aa9ed1cfaaacc8cf6c3c31f5d1dcae39c73",
+   "impact": "",
+   "kev": null,
+   "owasp_id": "A06:2021",
+   "owasp_top10": [
+    "A06:2021"
+   ],
+   "references": [
+    "https://nvd.nist.gov/vuln/detail/CVE-2026-87902"
+   ],
+   "remediation": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor.",
+   "remediation_structured": {
+    "compensating": "Use host or network controls to reduce exploitability for the affected service.",
+    "mitigation": "Restrict exposure to trusted networks until patch status is confirmed.",
+    "primary": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor."
+   },
+   "severity": "HIGH",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "CVE-2026-87902: get_page_template local PHP file inclusion (wordpress 4.7.0)",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "unknown_no_package",
+   "confidence": "tentative",
+   "confidence_reason": "banner_only",
+   "created_by": "",
+   "cve": [
+    "CVE-2026-119977"
+   ],
+   "cvss_data_freshness": "",
+   "cvss_score": 8.1,
+   "cvss_score_env": null,
+   "cvss_source": "nvd",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    367
+   ],
+   "cwe_id": "CWE-367",
+   "description": "wordpress 4.7.0 is vulnerable to CVE-2026-119977. No distribution package was announced in the banner, so backport status could not be assessed. NOTE: Linux distributions backport security fixes without changing the upstream version number \u2014 this may be a false positive.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Detected version: 4.7.0, affected: >=4.7,<4.7.39",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "ee4b5e09efc59798da064b2733dee32602e61b7ac652654e680956f87f340613",
+   "impact": "",
+   "kev": null,
+   "owasp_id": "A06:2021",
+   "owasp_top10": [
+    "A06:2021"
+   ],
+   "references": [
+    "https://nvd.nist.gov/vuln/detail/CVE-2026-119977"
+   ],
+   "remediation": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor.",
+   "remediation_structured": {
+    "compensating": "Use host or network controls to reduce exploitability for the affected service.",
+    "mitigation": "Restrict exposure to trusted networks until patch status is confirmed.",
+    "primary": "Upgrade wordpress to a patched version, or verify backport status with the OS vendor."
+   },
+   "severity": "HIGH",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "CVE-2026-119977: Predictable core upgrade staging path leads to RCE (wordpress 4.7.0)",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 3.7,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    200
+   ],
+   "cwe_id": "CWE-200",
+   "description": "Plugin Contact Form 7 detected via readme.txt. Version disclosure aids targeted exploit search.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "GET http://192.0.2.10:8888/wp-content/plugins/contact-form-7/readme.txt \u2192 Stable tag: 5.3.1",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "bd5a42d8f0ff42c3e77f852b9f4ced936f78c4c50b26b861bb4c01a510affe21",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A06:2021",
+   "owasp_top10": [
+    "A06:2021"
+   ],
+   "references": [],
+   "remediation": "Block access to plugin readme.txt files.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Block access to plugin readme.txt files."
+   },
+   "severity": "LOW",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "WordPress plugin version exposed: Contact Form 7 5.3.1",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 5.3,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    200
+   ],
+   "cwe_id": "CWE-200",
+   "description": "WordPress XML-RPC \u2014 brute-force amplification vector",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "GET http://192.0.2.10:8888/xmlrpc.php \u2192 HTTP 200",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "8a1859b20c4a22068d76570ac922866ab1397e95b0d4507d863e3d309d1c2c4d",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A05:2021",
+   "owasp_top10": [
+    "A05:2021"
+   ],
+   "references": [],
+   "remediation": "Block access to /xmlrpc.php via web server configuration.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Block access to /xmlrpc.php via web server configuration."
+   },
+   "severity": "MEDIUM",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "WordPress /xmlrpc.php exposed",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 5.3,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    200
+   ],
+   "cwe_id": "CWE-200",
+   "description": "WordPress REST API user enumeration",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "GET http://192.0.2.10:8888/wp-json/wp/v2/users \u2192 HTTP 200",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "38ff1307be7c97bb31c0c5507d89b1f91da59de74d890241e25ccf3776fc459a",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A05:2021",
+   "owasp_top10": [
+    "A05:2021"
+   ],
+   "references": [],
+   "remediation": "Block access to /wp-json/wp/v2/users via web server configuration.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Block access to /wp-json/wp/v2/users via web server configuration."
+   },
+   "severity": "MEDIUM",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "WordPress /wp-json/wp/v2/users exposed",
+   "triage_state": "new",
+   "verified_by": ""
+  }
+ ]
+}

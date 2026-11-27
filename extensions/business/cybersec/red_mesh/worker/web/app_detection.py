@@ -5,6 +5,7 @@ holds what is blackbox only: the bounded fetch and the findings built from the r
 """
 
 import time
+from urllib.parse import urlsplit
 import zlib
 
 import requests
@@ -22,7 +23,33 @@ _METHODS = ("GET", "HEAD", "OPTIONS")
 
 _NAMES = {
   "jupyter_server": "Jupyter Server", "streamlit": "Streamlit", "mailpit": "Mailpit",
-  "docker": "Docker Engine", "seaweedfs": "SeaweedFS",
+  "docker": "Docker Engine", "seaweedfs": "SeaweedFS", "wordpress": "WordPress", "laravel": "Laravel",
+  "october": "October CMS",
+}
+# Products the legacy `_web_test_cms_fingerprint` also reports as "<name> <version> detected": a different title keeps
+# the two findings apart. Its CVE findings are the same rows, which `_compute_risk_and_findings` keeps once per CVE.
+_PROFILED = ("wordpress", "laravel")
+
+# simplicity: no RM-283 catalog row for these yet; revisit when RM-283 adds rows.
+# flag -> (title, severity, CWE, CVSS vector, evidence, description, remediation); constant text, no value, no count.
+_UNCATALOGUED = {
+  "xmlrpc": ("WordPress XML-RPC lists multicall or pingback methods", Severity.MEDIUM, "CWE-288",
+             V.BRUTE_FORCE_UNTHROTTLED, "/xmlrpc.php lists {}",
+             "The XML-RPC endpoint answers a method listing that includes methods that amplify password guessing or "
+             "make the server send requests.",
+             "Disable XML-RPC (or block system.multicall and pingback.ping) when no client needs it."),
+  "telescope": ("Laravel Telescope dashboard answers with no login", Severity.HIGH, "CWE-306",
+                V.SENSITIVE_DATA_EXPOSED, "/telescope/requests answered with the Telescope page",
+                "The Telescope debug dashboard is open to anonymous requests; it records requests, queries and mail.",
+                "Set APP_ENV=production and gate the Telescope dashboard behind authentication."),
+  "horizon": ("Laravel Horizon API answers with no login", Severity.HIGH, "CWE-306",
+              V.SENSITIVE_DATA_EXPOSED, "/horizon/api/stats answered with the queue statistics",
+              "The Horizon queue API is open to anonymous requests; it exposes queue and job data.",
+              "Set APP_ENV=production and gate the Horizon dashboard behind authentication."),
+  "env_keys": ("Environment file readable from the web root", Severity.HIGH, "CWE-538",
+               V.SENSITIVE_DATA_EXPOSED, "/.env answered with KEY=VALUE lines",
+               "The application's environment file is readable from the web; it holds the application's secrets.",
+               "Serve the application from public/ only and deny dotfiles; rotate every secret the file held."),
 }
 
 
@@ -89,6 +116,7 @@ class BoundedFetch:
 
   def __init__(self, base_url, timeout, stopped=lambda: False):
     self._base_url, self._timeout, self._stopped = base_url.rstrip("/"), timeout, stopped
+    self.host = urlsplit(self._base_url).hostname  # for the rules' asset check
 
   def __call__(self, path, method="GET", data=None):
     method = str(method).upper()
@@ -99,10 +127,15 @@ class BoundedFetch:
         return None
     elif method not in _METHODS or data is not None:
       return None
+    headers = {"Accept-Encoding": "identity"}
+    if path in rules.JSON_PATHS:
+      headers["Accept"] = "application/json"
+    if method == "POST":
+      headers["Content-Type"] = "text/xml"  # the only listed POST is the xmlrpc call
     response = None
     try:
       response = requests.request(method, self._base_url + path, data=data, timeout=self._timeout, verify=False,
-                                  allow_redirects=False, stream=True, headers={"Accept-Encoding": "identity"})
+                                  allow_redirects=False, stream=True, headers=headers)
       body = _read_capped(response, READ_SECONDS, self._timeout)
       return _Bounded(response.status_code, response.headers, body.decode("utf-8", "replace"))
     except (requests.RequestException, OSError):
@@ -129,16 +162,17 @@ class _WebAppDetectionMixin:
   def _web_test_app_detection(self, target, port):
     """Detect a data app on `port`; a catch-all host names no product."""
     base_url = web_base_url(target, port, web_scheme(self, port))
-    raw = {"product": None, "version": None, "markers": [], "counts": {}}
+    raw = {"product": None, "version": None, "markers": [], "counts": {}, "facts": {}}
     # The catch-all canary is the rules' own, sent through the bounded fetch: `_host_is_catch_all` follows redirects.
     found = rules.detect_application(BoundedFetch(base_url, self._target_timeout(3), self.stop_event.is_set))
     key, version = found["product"], found["version"]
-    raw.update(product=key, version=version, markers=found["markers"], counts=found["counts"])
+    raw.update(product=key, version=version, markers=found["markers"], counts=found["counts"], facts=found["facts"])
     if key is None:
       return probe_result(raw_data=raw, findings=[])
     name = _NAMES[key]
     cve_data, cve_findings = product_cves(key, version)
-    title = f"{name} {title_value(self, version, 'version')} detected" if version else f"{name} detected"
+    verb = "profile" if key in _PROFILED else "detected"
+    title = f"{name} {title_value(self, version, 'version')} {verb}" if version else f"{name} {verb}"
     evidence = "Matched: " + "; ".join(found["markers"])
     findings = [Finding(
       severity=Severity.LOW, cvss_vector=V.INFO_DISCLOSURE_LOW, title=title,
@@ -151,6 +185,18 @@ class _WebAppDetectionMixin:
       findings.append(exposure_finding(
         exposure_id, description=f"{name} on {target}:{port} answers an unauthenticated request.",
         evidence=evidence, confidence="certain", product=key, version=version or ""))
+    facts = found["facts"]
+    present = {"xmlrpc": any((facts.get("xmlrpc") or {}).values()), "telescope": facts.get("telescope"),
+               "horizon": facts.get("horizon"), "env_keys": facts.get("env_keys")}
+    for flag, (label, severity, cwe, vector, signal, text, remediation) in _UNCATALOGUED.items():
+      if present[flag]:
+        if flag == "xmlrpc":
+          signal = signal.format(" and ".join(m for m, on in (("system.multicall", facts["xmlrpc"]["multicall"]),
+                                                             ("pingback.ping", facts["xmlrpc"]["pingback"])) if on))
+        findings.append(Finding(
+          severity=severity, cvss_vector=vector, title=label, description=f"{text} Seen on {target}:{port}.",
+          evidence=signal, remediation=remediation, cwe_id=cwe, confidence="certain", product=key,
+          version=version or ""))
     if key == "docker":
       # simplicity: no RM-283 catalog row yet for the Docker API; revisit when RM-283 adds EXP-docker-api-noauth.
       findings.append(Finding(

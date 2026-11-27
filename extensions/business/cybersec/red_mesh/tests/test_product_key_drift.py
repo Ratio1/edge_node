@@ -37,6 +37,8 @@ ALLOWED_WITHOUT_CATALOG_ROW = {
   "seaweedfs": "RM-282 product table key (seaweedfs:seaweedfs); no static catalog row",
   "mailpit": "RM-282 product table key (axllent:mailpit); no static catalog row",
   "docker": "Docker API probe key; not in the RM-282 table, so product_cves reports no_feed_data",
+  "laravel": "RM-166 key for the framework; Ignition has no anonymous version, so product_cves reports no_feed_data",
+  "october": "RM-282 product table key (october); no static catalog row",
 }
 
 

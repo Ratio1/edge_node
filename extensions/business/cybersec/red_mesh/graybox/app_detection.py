@@ -6,6 +6,7 @@ public names the graybox worker uses. The framework hints (§12.2) come with a l
 """
 
 import re
+from urllib.parse import urlsplit
 
 import requests
 
@@ -44,6 +45,7 @@ class DetectionFetch:
                ceiling=DETECTION_CEILING):
     self._session_factory = session_factory
     self._base_url = base_url.rstrip("/")
+    self.host = urlsplit(self._base_url).hostname  # for the rules' asset check
     self._budget = budget
     self._stopped = stopped
     self._writes_allowed = bool(writes_allowed)
@@ -74,8 +76,9 @@ class DetectionFetch:
     if self._session is None:
       self._session = self._session_factory()
     try:
+      extra = {"headers": {"Accept": "application/json"}} if path in rules.JSON_PATHS else {}
       response = self._session.request(
-        method, self._base_url + path, data=data, allow_redirects=False, throttle_retry=False)
+        method, self._base_url + path, data=data, allow_redirects=False, throttle_retry=False, **extra)
     except RequestBudgetExhausted:
       self.cut = "budget"
       return None
