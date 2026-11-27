@@ -40,8 +40,8 @@ class _ServiceProbeBase:
       sock.sendall(payload)
       return self._recv_by(sock, size, self._deadline_in(self._target_timeout(seconds)))
 
-  def _ntlm_allowed(self):
-    """An NTLM NEGOTIATE exchange is an authentication exchange (RM-166 ruling): none is sent under `auth_only`."""
+  def _auth_exchange_allowed(self):
+    """An NTLM NEGOTIATE or SSH USERAUTH request is an authentication exchange (RM-166, I-283): none is sent under `auth_only`."""
     return getattr(self, "credential_attempts", "allowed") != "auth_only"
 
   @staticmethod

@@ -65,7 +65,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     # A port the fingerprint left "unknown" is taken for RDP only when it answers a valid X.224 Connection Confirm.
     expected = ((getattr(self, "state", None) or {}).get("port_protocols") or {}).get(port, "rdp") == "rdp"
     try:
-      reply, ntlm = self._rdp_x224(target, port, self._RDP_OFFER_ALL, ntlm=self._ntlm_allowed())
+      reply, ntlm = self._rdp_x224(target, port, self._RDP_OFFER_ALL, ntlm=self._auth_exchange_allowed())
     except Exception as e:
       return probe_error(target, port, "RDP", e) if expected else None
     if reply is None and not expected:
@@ -83,7 +83,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
       raw["selected_protocol"] = self._RDP_PROTOCOLS.get(selected, f"0x{selected:x}")
       if ntlm:
         raw["ntlm"] = ntlm  # version and domain-joined flag only. Samba/xrdp advertise a Windows version: not an OS claim
-      elif selected in (2, 8) and not self._ntlm_allowed():
+      elif selected in (2, 8) and not self._auth_exchange_allowed():
         raw["ntlm"] = ntlmssp.SKIPPED
       nla_required = None
       if selected in (0, 1):  # CredSSP was offered and not chosen
@@ -311,7 +311,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
       evidence = f"{via} answered 401 from HTTP.sys with a WWW-Authenticate header."
       description = f"WinRM answers on {target}:{port} and offers {', '.join(schemes)} authentication."
       if "Negotiate" in schemes and answer is first:
-        if not self._ntlm_allowed():
+        if not self._auth_exchange_allowed():
           raw["ntlm"] = ntlmssp.SKIPPED
         else:
           token = base64.b64encode(ntlmssp.NEGOTIATE).decode()
@@ -1337,7 +1337,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
           # Security mode: offset 70
           security_mode = struct.unpack_from("<H", resp_data, 70)[0]
           raw["signing_required"] = bool(security_mode & 0x02)
-        ntlm = self._smb_ntlm_info(target, port) if self._ntlm_allowed() else ntlmssp.SKIPPED
+        ntlm = self._smb_ntlm_info(target, port) if self._auth_exchange_allowed() else ntlmssp.SKIPPED
         if ntlm:
           raw["ntlm"] = ntlm  # version and domain-joined flag only; Samba advertises a Windows version, so no OS claim
       else:

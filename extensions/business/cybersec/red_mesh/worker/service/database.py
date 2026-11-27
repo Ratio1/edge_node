@@ -15,6 +15,8 @@ from ...models.finding_schema import AUTHENTICATED_ACTION_NOT_APPLICABLE
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
 from ._base import _ServiceProbeBase
 
+PG_AUTH_TYPE_SKIPPED = "skipped: credential_attempts auth_only"  # raw `auth_type` value when no StartupMessage is sent
+
 
 # Common per-probe metadata reused below (kept as module-level for
 # clarity; each probe still passes its own values to @register_probe).
@@ -833,6 +835,10 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
     """
     findings = []
     raw = {"auth_type": None, "version": None}
+    if not self._auth_exchange_allowed():
+      # A StartupMessage names a user and starts authentication (trust logs in): none under `auth_only`, so no version either (I-283).
+      raw["auth_type"] = PG_AUTH_TYPE_SKIPPED
+      return probe_result(raw_data=raw, findings=findings)
     try:
       sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
       sock.settimeout(self._target_timeout(3))

@@ -25,6 +25,8 @@ from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
 from ._base import _ServiceProbeBase
 from ..web.discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
 
+SSH_AUTH_METHODS_SKIPPED = "skipped: credential_attempts auth_only"  # raw `auth_methods_skipped` value when no USERAUTH request is sent
+
 
 CONTROL_REJECTED = "rejected"
 CONTROL_ACCEPTED = "accepted"
@@ -1214,19 +1216,23 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       return probe_error(target, port, "SSH", e)
 
     # --- 2. Auth method enumeration via paramiko Transport ---
-    try:
-      transport = paramiko.Transport((target, port))
-      transport.connect()
+    # `auth_none` is a USERAUTH request that sshd logs as a failed login: none under `auth_only` (I-283).
+    if not self._auth_exchange_allowed():
+      result["auth_methods_skipped"] = SSH_AUTH_METHODS_SKIPPED  # list stays empty: no method finding without a list
+    else:
       try:
-        transport.auth_none("")
-      except paramiko.BadAuthenticationType as e:
-        result["auth_methods"] = list(e.allowed_types)
-      except paramiko.AuthenticationException:
-        result["auth_methods"] = ["unknown"]
-      finally:
-        transport.close()
-    except Exception as e:
-      self.P(f"SSH auth enumeration failed on {target}:{port}: {e}", color='y')
+        transport = paramiko.Transport((target, port))
+        transport.connect()
+        try:
+          transport.auth_none("")
+        except paramiko.BadAuthenticationType as e:
+          result["auth_methods"] = list(e.allowed_types)
+        except paramiko.AuthenticationException:
+          result["auth_methods"] = ["unknown"]
+        finally:
+          transport.close()
+      except Exception as e:
+        self.P(f"SSH auth enumeration failed on {target}:{port}: {e}", color='y')
 
     if "password" in result["auth_methods"]:
       findings.append(Finding(
