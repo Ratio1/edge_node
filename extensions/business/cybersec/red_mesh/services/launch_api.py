@@ -333,13 +333,13 @@ def _validate_graybox_numeric_fields(canonical: dict | None):
 
 def _validate_api_auth_descriptor(auth_desc):
   auth_type = getattr(auth_desc, "auth_type", "form") or "form"
-  if auth_type not in ("bearer", "api_key"):
+  if auth_type not in ("bearer", "api_key", "basic"):
     return None
   probe_path = (getattr(auth_desc, "authenticated_probe_path", "") or "").strip()
   allow_unverified = bool(getattr(auth_desc, "allow_unverified_auth", False))
   if not probe_path and not allow_unverified:
     return validation_error(
-      "api_security.auth.authenticated_probe_path is required for bearer/api_key "
+      "api_security.auth.authenticated_probe_path is required for bearer/api_key/basic "
       "auth unless allow_unverified_auth=true"
     )
   if not probe_path:
@@ -367,6 +367,8 @@ def _auth_descriptor_carrier(auth_desc, *, default_auth_type="form"):
   if auth_type == "bearer":
     header_name = getattr(auth_desc, "bearer_token_header_name", "Authorization")
     return ("header", _normalize_carrier_name(header_name), header_name or "Authorization")
+  if auth_type == "basic":
+    return ("header", "authorization", "Authorization")
   if auth_type == "api_key":
     location = _normalize_carrier_name(getattr(auth_desc, "api_key_location", "header")) or "header"
     if location == "query":
@@ -1903,7 +1905,7 @@ def launch_webapp_scan(
   auth_type = auth_desc.auth_type
   if auth_mode == "none":
     pass  # `auth_type` is ignored: nothing logs in
-  elif auth_type == "form":
+  elif auth_type in ("form", "basic"):
     if not regular_username or not regular_password:
       return validation_error("regular credentials required for webapp form auth")
     if bool(official_username) != bool(official_password):

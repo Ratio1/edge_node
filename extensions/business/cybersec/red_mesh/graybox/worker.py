@@ -509,6 +509,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
           else self.auth.authenticate(self._credentials.official, self._credentials.regular))
       except RequestRefused as exc:
         self._abort_refused(exc, "authentication")
+      # Probes read the login page and field names the form search detected. Under `none` no search runs:
+      # the operator's values stay (RM-273).
+      if self.auth_mode != "none":
+        self.target_config = self.auth.target_config
       self._store_auth_results()
       self.state["completed_tests"].append("graybox_auth")
     finally:

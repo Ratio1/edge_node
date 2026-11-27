@@ -30,6 +30,8 @@ MAX_SEEDED_ENTRIES = 500
 # Largest body read from a discovery fetch; more counts as a failed fetch.
 MAX_BODY_BYTES = 5 * 1024 * 1024
 MAX_REDIRECTS = 3
+MAX_JSON_DEPTH = 6
+MAX_JSON_STRINGS = 500
 _SKIP_INPUT_TYPES = {"submit", "button", "image", "reset", "hidden", "password",
                      "file", "checkbox", "radio"}
 
@@ -82,6 +84,7 @@ class DiscoveryModule:
     self.auth = auth_manager
     self.safety = safety
     self._target_host = urlparse(target_url).netloc
+    self._target_scheme = urlparse(target_url).scheme
     # Paths in the crawl queue are origin-absolute — `_normalize` resolves every
     # link against the target's base and returns the whole path — so requests
     # are built on the origin. Building them on `target_url` instead appended a
@@ -97,6 +100,9 @@ class DiscoveryModule:
     self.routes = []
     self.forms = []
     self.fetch_failures = 0
+    self.pages_visited = 0  # paths fetched or tried: what max_pages counts, failed fetches included
+    # Per-request timeout of a discovery fetch; a network scan sets its own.
+    self.fetch_timeout = 10
     api = getattr(target_config, "api_security", None)
     inv = getattr(api, "inventory_paths", None)
     self._openapi_paths = list(getattr(inv, "openapi_candidates", []) or [])
@@ -209,6 +215,7 @@ class DiscoveryModule:
 
     all_routes = set()
     all_forms = set()
+    post_forms = set()
     candidates = {}
     self.fetch_failures = 0
     self._seed(to_visit, candidates)
@@ -243,7 +250,18 @@ class DiscoveryModule:
 
       all_routes.add(path)
 
-      if "text/html" not in resp.headers.get("Content-Type", ""):
+      content_type = resp.headers.get("Content-Type", "")
+      if "json" in content_type.lower():
+        # A JSON response contributes its same-origin link strings and their
+        # query parameters, like an HTML page's links.
+        for link in self._json_links(resp):
+          normalized = self._normalize(link)
+          if depth < self._max_depth and normalized and normalized not in visited \
+              and self._in_scope(normalized):
+            to_visit.append((normalized, depth + 1))
+          self._add_query_candidates(normalized, candidates, link)
+        continue
+      if "text/html" not in content_type:
         continue
 
       parser = _RouteParser()
@@ -269,17 +287,40 @@ class DiscoveryModule:
       for link in parser.links:
         self._add_query_candidates(self._normalize(link), candidates, link)
       for spec in parser.form_specs:
-        if spec["method"] != "get":
-          continue
         target = self._normalize(spec["action"]) if spec["action"] else path
+        if spec["method"] != "get":
+          if target and self._in_scope(target) and not self._is_logout(target):
+            post_forms.add(target)
+          continue
         for name in spec["inputs"]:
           self._add_candidate(target, name, candidates)
 
+    self.pages_visited = len(visited)
     self.routes = sorted(all_routes)
     self.forms = sorted(all_forms)
     return DiscoveryResult(
       routes=self.routes, forms=self.forms,
-      candidates=list(candidates.values()), fetch_failures=self.fetch_failures)
+      candidates=list(candidates.values()), fetch_failures=self.fetch_failures,
+      post_forms=sorted(post_forms))
+
+  @staticmethod
+  def _json_links(resp):
+    """Same-origin link strings of a JSON body: depth <= 6, <= 500 strings."""
+    try:
+      stack, links, seen = [(resp.json(), 0)], [], 0
+    except (ValueError, RecursionError):
+      return []
+    while stack and seen < MAX_JSON_STRINGS:
+      node, depth = stack.pop()
+      if isinstance(node, str):
+        seen += 1
+        if node.startswith(("/", "http://", "https://")):
+          links.append(node)
+      elif depth < MAX_JSON_DEPTH and isinstance(node, dict):
+        stack.extend((v, depth + 1) for v in node.values())
+      elif depth < MAX_JSON_DEPTH and isinstance(node, list):
+        stack.extend((v, depth + 1) for v in node)
+    return links
 
   # ── seeds: robots.txt, sitemap.xml, OpenAPI ──────────────────────────
 
@@ -302,13 +343,15 @@ class DiscoveryModule:
     if anon:
       anon.set_row("discovery", cap)
     for _ in range(MAX_REDIRECTS + 1):
-      resp = session.get(url, timeout=10, allow_redirects=False, stream=True)
+      resp = session.get(url, timeout=self.fetch_timeout, allow_redirects=False, stream=True)
       if resp.status_code in (301, 302, 303, 307, 308):
         url = urljoin(url, resp.headers.get("Location", ""))
         resp.close()
         hop = urlparse(url)
         hop_path = hop.path or "/"
-        if (hop.netloc != self._target_host or self._is_logout(hop_path)
+        # Scheme too: http://h/ -> https://h/ is port 443, outside the job's port list.
+        if (hop.netloc != self._target_host or hop.scheme != self._target_scheme
+            or self._is_logout(hop_path)
             or not self._in_scope(hop_path)):
           return None
         continue
@@ -458,8 +501,10 @@ class DiscoveryModule:
         continue
       self._seeded += 1
       to_visit.append((path, 0))
-      params = get.get("parameters")
-      for prm in params if isinstance(params, list) else []:
+      shared, own = item.get("parameters"), get.get("parameters")
+      params = [*(shared if isinstance(shared, list) else []),
+                *(own if isinstance(own, list) else [])]
+      for prm in params:
         name = prm.get("name") if isinstance(prm, dict) else None
         if isinstance(name, str) and name and prm.get("in") == "query":
           self._add_candidate(path, name, candidates)

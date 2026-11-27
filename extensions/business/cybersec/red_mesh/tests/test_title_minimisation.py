@@ -37,6 +37,7 @@ ALLOWLIST = {
   ("worker/service/common.py", "port"): "a port",
   ("worker/service/database.py", "cred_str"): _CREDENTIAL,
   ("worker/service/database.py", "username"): _CREDENTIAL,
+  ("worker/service/database.py", "product"): "a probe constant ('MariaDB' or 'MySQL')",
   ("worker/service/infrastructure.py", "port"): "a port",
   ("worker/service/tls.py", "label"): _CONSTANT,
   ("worker/service/tls.py", "proto"): "ssl.SSLSocket.version(): a protocol name from our TLS library",
@@ -74,6 +75,7 @@ ALLOWLIST = {
   ("worker/web/injection.py", "cgi_path"): _CONSTANT,
   ("worker/web/injection.py", "path"): _CONSTANT,
   ("worker/web/injection.py", "path_prefix"): _CONSTANT,
+  ("worker/web/injection.py", "technique"): "a probe constant ('error', 'boolean' or 'time')",
 }
 
 
