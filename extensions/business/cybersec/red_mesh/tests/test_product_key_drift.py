@@ -43,6 +43,7 @@ ALLOWED_WITHOUT_CATALOG_ROW = {
   "cpanel": "RM-282 product table key (cpanel); the login page shows no build, so product_cves reports version_unknown",
   "roundcube": "RM-282 product table key (roundcube); no static catalog row",
   "cockpit": "RM-282 product table key (cockpit); the login page shows no version, so no CVE lookup runs",
+  "dovecot": "RM-282 product table key (dovecot:dovecot); no static catalog row, and the greeting seldom names a version",
 }
 
 

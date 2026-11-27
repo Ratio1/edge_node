@@ -1,7 +1,11 @@
+import base64
 import random
 import re as _re
 import socket
+import ssl
 import struct
+import time
+import uuid
 
 import requests
 
@@ -12,8 +16,14 @@ from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
 from ._base import _ServiceProbeBase
+from . import ntlmssp
+from .. import transport_guard
+from ..web.discovery import web_scheme
 from ..udp_discovery import (SNMP_SYS_DESCR, STATE_OPEN, UDP_MIN_INTERVAL, ber_int, receive_reply, snmp_response_to,
                              snmp_v2c_get)
+
+
+BASIC_OVER_HTTP_TITLE = "WinRM offers Basic authentication over HTTP"
 
 
 class _WalkStopped(Exception):
@@ -52,22 +62,356 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     """
     findings = []
     raw = {"banner": None}
+    # A port the fingerprint left "unknown" is taken for RDP only when it answers a valid X.224 Connection Confirm.
+    expected = ((getattr(self, "state", None) or {}).get("port_protocols") or {}).get(port, "rdp") == "rdp"
     try:
-      sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-      sock.settimeout(self._target_timeout(2))
-      sock.connect((target, port))
-      raw["banner"] = "RDP service open"
-      findings.append(Finding(
-        severity=Severity.INFO,
-        title="RDP service detected",
-        description=f"RDP port {port} is open on {target}, no further enumeration performed.",
-        evidence=f"TCP connect to {target}:{port} succeeded.",
-        confidence="certain",
-      ))
-      sock.close()
+      reply, ntlm = self._rdp_x224(target, port, self._RDP_OFFER_ALL, ntlm=self._ntlm_allowed())
     except Exception as e:
-      return probe_error(target, port, "RDP", e)
+      return probe_error(target, port, "RDP", e) if expected else None
+    if reply is None and not expected:
+      return None
+    raw["banner"] = "RDP service open"
+    findings.append(Finding(
+      severity=Severity.INFO,
+      title="RDP service detected",
+      description=f"RDP port {port} is open on {target}.",
+      evidence=f"TCP connect to {target}:{port} succeeded.",
+      confidence="certain",
+    ))
+    if reply and reply[0] == "selected":  # an X.224 Connection Confirm: a server that speaks RDP
+      selected = reply[1]
+      raw["selected_protocol"] = self._RDP_PROTOCOLS.get(selected, f"0x{selected:x}")
+      if ntlm:
+        raw["ntlm"] = ntlm  # version and domain-joined flag only. Samba/xrdp advertise a Windows version: not an OS claim
+      elif selected in (2, 8) and not self._ntlm_allowed():
+        raw["ntlm"] = ntlmssp.SKIPPED
+      nla_required = None
+      if selected in (0, 1):  # CredSSP was offered and not chosen
+        nla_required = False
+      elif selected in (2, 8):  # CredSSP chosen: does a TLS-only request still get through?
+        again = self._rdp_x224(target, port, self._RDP_OFFER_TLS)[0]
+        if again and again[0] == "failure" and again[1] == 5:  # HYBRID_REQUIRED_BY_SERVER
+          nla_required = True
+        elif again and again[0] == "selected" and again[1] in (0, 1):
+          nla_required = False
+      if nla_required is not None:
+        raw["nla_required"] = nla_required
+      if nla_required is False:
+        findings.append(Finding(
+          severity=Severity.MEDIUM,
+          cvss_vector=V.INFO_DISCLOSURE_MEDIUM,
+          title="RDP does not require Network Level Authentication",
+          description=f"RDP on {target}:{port} accepts a connection without CredSSP, so the login screen and the "
+                      "pre-authentication RDP stack are reachable by anyone who can connect.",
+          evidence="The X.224 negotiation was accepted without CredSSP (Network Level Authentication).",
+          remediation="Require Network Level Authentication on the server and restrict the RDP port to administration networks.",
+          owasp_id="A07:2021",
+          cwe_id="CWE-287",
+          confidence="certain",
+        ))
+    elif reply and reply[0] == "failure":
+      raw["negotiation_failure"] = reply[1]
     return probe_result(raw_data=raw, findings=findings)
+
+  # RDP_NEG_REQ requestedProtocols: standard RDP security 0, TLS 1, CredSSP 2, CredSSP-EX 8.
+  _RDP_OFFER_ALL, _RDP_OFFER_TLS = 0x0B, 0x01
+  _RDP_PROTOCOLS = {0: "RDP", 1: "TLS", 2: "CredSSP", 8: "CredSSP-EX"}
+  # TPKT (length 19) and an X.224 Connection Request (length indicator 14) with no cookie, then the RDP_NEG_REQ.
+  _RDP_REQUEST = b"\x03\x00\x00\x13\x0e\xe0\x00\x00\x00\x00\x00" + struct.pack("<BBH", 1, 0, 8)
+
+  @staticmethod
+  def _rdp_confirm(data):
+    """`("selected" | "failure", value)` of a well-formed X.224 Connection Confirm, else None.
+
+    TPKT version 3 whose length is the whole message, a length indicator that fills it, the CC code 0xD0 and either no
+    negotiation (standard RDP security) or one 8-byte RDP_NEG_RSP (type 2) or RDP_NEG_FAILURE (type 3).
+    """
+    if (len(data) < 11 or data[0] != 3 or data[1] != 0 or struct.unpack_from(">H", data, 2)[0] != len(data)
+        or data[4] != len(data) - 5 or data[5] != 0xD0):
+      return None
+    if data[4] == 6:
+      return "selected", 0
+    if data[4] != 14 or data[11] not in (2, 3) or struct.unpack_from("<H", data, 13)[0] != 8:
+      return None
+    return ("selected" if data[11] == 2 else "failure"), struct.unpack_from("<I", data, 15)[0]
+
+  def _rdp_x224(self, target, port, protocols, ntlm=False):
+    """`((kind, value) | None, ntlm info | None)` from one X.224 negotiation offering `protocols`.
+
+    kind is `selected` (an RDP_NEG_RSP: the protocol chosen) or `failure` (an RDP_NEG_FAILURE: its code); None when the
+    answer is not a well-formed X.224 Connection Confirm. With `ntlm`, a CredSSP choice continues in TLS with one NTLM
+    NEGOTIATE (no AUTHENTICATE) and the CHALLENGE's version is returned. One deadline holds the whole connection,
+    the handshake included. A connect error propagates; a later read error ends the read.
+    """
+    deadline = self._deadline_in(self._target_timeout(6))
+    reply = None
+    with self._tcp(target, port, 2) as sock:  # a connect error propagates
+      try:
+        sock.sendall(self._RDP_REQUEST + struct.pack("<I", protocols))
+        data = b""
+        while len(data) < 4 or len(data) < min(struct.unpack_from(">H", data, 2)[0], 64):  # until the TPKT is complete
+          more = self._recv_by(sock, 64 - len(data), deadline)
+          if not more:
+            break
+          data += more
+        reply = self._rdp_confirm(data)
+        if not (ntlm and reply and reply[0] == "selected" and reply[1] in (2, 8)):
+          return reply, None
+        sock.settimeout(max(0.05, deadline - time.monotonic()))  # a handshake call is bounded as a whole by this
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        with context.wrap_socket(sock) as tls:
+          tls.sendall(ntlmssp.credssp_request())
+          info = ntlmssp.parse_challenge(self._recv_by(tls, 4096, deadline))
+        return reply, (info if time.monotonic() <= deadline else None)
+      except (OSError, ssl.SSLError):  # a timeout, a reset or a failed handshake: what was read stands
+        return reply, None
+
+  _WINRM_PORTS = (5985, 5986)
+  _WINRM_SCHEMES = {name.lower(): name for name in ("Basic", "Negotiate", "Kerberos", "NTLM", "CredSSP", "Digest")}
+  _WINRM_HEADER_CAP = 8192
+  _WINRM_IDENTIFY = (
+    b'<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+    b'xmlns:wsmid="http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd"><s:Header/><s:Body><wsmid:Identify/>'
+    b'</s:Body></s:Envelope>')
+
+  @staticmethod
+  def _winrm_body(headers, rest, cap):
+    """The body (at most `cap` bytes) once `rest` holds all of it, None while more bytes are needed, b"" when malformed.
+
+    Chunked is strict: hex sizes, CRLF after each chunk, a final 0-size chunk. Content-Length must be digits.
+    Neither header: what has arrived.
+    """
+    header = dict(headers)
+    if "chunked" in header.get("transfer-encoding", "").lower():
+      out = b""
+      while len(out) < cap:
+        line, found, rest = rest.partition(b"\r\n")
+        if not found:
+          return None
+        size = line.split(b";")[0]
+        if not _re.fullmatch(rb"[0-9a-fA-F]{1,6}", size):
+          return b""
+        if int(size, 16) == 0:
+          return out
+        size = int(size, 16)
+        if len(rest) < size + 2:
+          return None
+        if rest[size:size + 2] != b"\r\n":
+          return b""
+        out, rest = out + rest[:size], rest[size + 2:]
+      return out
+    if "content-length" in header:
+      if not _re.fullmatch(r"\d{1,9}", header["content-length"]):
+        return b""
+      size = min(int(header["content-length"]), cap)
+      return rest[:size] if len(rest) >= size else None
+    return rest[:cap]
+
+  def _winrm_exchange(self, target, port, tls, request, deadline, body_cap=0):
+    """`(status, [(lowercase header name, value)], body)` of one HTTP/1.1 request, or None.
+
+    One reader, one deadline: the header block is capped at `_WINRM_HEADER_CAP` bytes and the body (Identify only) at
+    `body_cap`; a response that does not finish inside them, or the deadline, gives None.
+    """
+    try:
+      with self._tcp(target, port, 3, deadline=deadline) as sock:
+        if tls:
+          context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+          context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+          sock.settimeout(max(0.05, deadline - time.monotonic()))
+          sock = context.wrap_socket(sock)
+        sock.sendall(request)
+        buf = b""
+        while len(buf) <= self._WINRM_HEADER_CAP + body_cap + 64:
+          head, found, rest = buf.partition(b"\r\n\r\n")
+          if found:
+            lines = head.decode("latin-1").split("\r\n")
+            status = _re.match(r"HTTP/1\.[01] (\d{3})", lines[0])
+            if not status or len(head) > self._WINRM_HEADER_CAP:
+              return None
+            headers = [(n.strip().lower(), v.strip()) for n, _, v in (line.partition(":") for line in lines[1:])]
+            body = self._winrm_body(headers, rest, body_cap) if body_cap else b""
+            if body is not None:
+              return int(status.group(1)), headers, body
+          elif len(buf) > self._WINRM_HEADER_CAP:
+            return None
+          more = self._recv_by(sock, 4096, deadline)
+          if not more:
+            break
+          buf += more
+    except (OSError, ssl.SSLError):
+      pass
+    return None
+
+  @register_probe(
+    display_name="WinRM service detection",
+    description=(
+      "GET /wsman with no credential to read the authentication schemes of a WinRM listener (HTTP.sys); a listener "
+      "that does not answer 401 gets the fixed anonymous WS-Management Identify request. Basic offered over plain "
+      "HTTP is High. A Negotiate scheme gets one NTLM NEGOTIATE for the Windows build (never under auth_only); "
+      "no AUTHENTICATE message is sent."
+    ),
+    category=CATEGORY_SERVICE_INFO,
+    default_cwe=(319, 200),
+    default_owasp=("A02:2021", "A07:2021"),
+    cvss_template="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+  )
+  def _service_info_winrm(self, target, port):  # default ports: 5985 (HTTP), 5986 (HTTPS)
+    """
+    Read the authentication schemes of `GET /wsman` on a WinRM port, or the anonymous Identify answer.
+
+    Sent, all on one total deadline: `GET /wsman` with no credential; then, only when that was not a 401 with an
+    allow-listed scheme, `POST /wsman-anon/identify` with the constant Identify body (no Authorization header); and,
+    only when Negotiate was offered and `credential_attempts` is not `auth_only`, one `GET /wsman` with
+    `Authorization: Negotiate <NTLM NEGOTIATE>`. A host is WinRM when the 401 comes with `Server: Microsoft-HTTPAPI`, or
+    the Identify answer is an IdentifyResponse from Microsoft. Only allow-listed scheme names, the vendor and the
+    version digits are kept.
+    """
+    if port not in self._WINRM_PORTS:
+      return None
+    tls = port == 5986 or web_scheme(self, port) == "https"
+    deadline = self._deadline_in(self._target_timeout(8))
+    policy = transport_guard.current()
+    ua = getattr(self, "scanner_user_agent", "") or (policy.user_agent if policy else "") or ""
+    ua = "" if "\r" in ua or "\n" in ua else ua  # a header value never carries a line break
+
+    def schemes_of(headers):
+      found = []
+      for name, value in headers:
+        token = self._WINRM_SCHEMES.get(value.split()[0].lower()) if name == "www-authenticate" and value.split() else None
+        if token and token not in found and len(found) < 6:
+          found.append(token)
+      return found
+
+    def request(method, path, extra="", body=b""):
+      length = f"Content-Length: {len(body)}\r\nContent-Type: application/soap+xml;charset=UTF-8\r\n" if body else ""
+      head = (f"{method} {path} HTTP/1.1\r\nHost: {target}:{port}\r\n" + (f"User-Agent: {ua}\r\n" if ua else "")
+              + f"Connection: close\r\n{extra}{length}\r\n")
+      return head.encode("latin-1", "replace") + body
+
+    empty = probe_result(raw_data={"banner": None}, findings=[])
+    answer = first = self._winrm_exchange(target, port, tls, request("GET", "/wsman"), deadline)
+    if first is None:
+      return empty
+    if not (first[0] == 401 and schemes_of(first[1])):  # no usable 401 (a 405, say): the anonymous Identify request
+      for path in ("/wsman-anon/identify", "/wsman"):  # the task's read limits list it; at most two POSTs
+        answer = self._winrm_exchange(target, port, tls, request("POST", path, body=self._WINRM_IDENTIFY), deadline,
+                                      body_cap=16384)
+        if not (answer and answer[0] == 404):  # a 404 on the anonymous path tries the same body on /wsman
+          break
+      if not answer:
+        return empty
+    status, headers, body = answer
+    schemes = schemes_of(headers)
+    raw, findings = {"banner": "WinRM answers on /wsman"}, []
+    if status == 401 and schemes and "microsoft-httpapi" in dict(headers).get("server", "").lower():
+      raw["auth_schemes"] = schemes
+      via = "GET /wsman" if answer is first else "The Identify POST"
+      evidence = f"{via} answered 401 from HTTP.sys with a WWW-Authenticate header."
+      description = f"WinRM answers on {target}:{port} and offers {', '.join(schemes)} authentication."
+      if "Negotiate" in schemes and answer is first:
+        if not self._ntlm_allowed():
+          raw["ntlm"] = ntlmssp.SKIPPED
+        else:
+          token = base64.b64encode(ntlmssp.NEGOTIATE).decode()
+          second = self._winrm_exchange(target, port, tls, request("GET", "/wsman", f"Authorization: Negotiate {token}\r\n"),
+                                        deadline)
+          parts = next((v.split() for n, v in (second[1] if second else ()) if n == "www-authenticate"
+                        and v.split()[:1] == ["Negotiate"]), [])
+          try:
+            raw["ntlm"] = ntlmssp.parse_challenge(base64.b64decode(parts[1] + "==")) if len(parts) == 2 else None
+          except ValueError:  # a token that is not base64: no build, the schemes stand
+            pass
+          if raw.get("ntlm") is None:
+            raw.pop("ntlm", None)
+    elif status == 200 and b"IdentifyResponse" in body and _re.search(rb"ProductVendor>\s*Microsoft", body):
+      schemes = []
+      version = _re.search(rb"ProductVersion>\s*OS:\s*(\d+\.\d+\.\d+)", body)
+      raw["identify"] = {"vendor": "Microsoft", "version": version.group(1).decode() if version else None}
+      evidence = "The anonymous WS-Management Identify request was answered with an IdentifyResponse from Microsoft."
+      description = f"WinRM answers the anonymous Identify request on {target}:{port}."
+    else:
+      return empty
+    findings.append(Finding(
+      severity=Severity.INFO, title="WinRM service detected", description=description, evidence=evidence,
+      confidence="certain"))
+    if "Basic" in schemes and not tls:
+      findings.append(Finding(
+        severity=Severity.HIGH, cvss_vector=V.SENSITIVE_DATA_EXPOSED, title=BASIC_OVER_HTTP_TITLE,
+        description=f"WinRM on {target}:{port} accepts Basic authentication on a plain HTTP listener, so a password "
+                    "crosses the network as readable text. No login was attempted.",
+        evidence="WinRM over http answered with a Basic scheme in WWW-Authenticate.",
+        remediation="Turn off Basic authentication and unencrypted traffic for WinRM, or use the HTTPS listener only.",
+        owasp_id="A02:2021", cwe_id="CWE-319", confidence="certain"))
+    return probe_result(raw_data=raw, findings=findings)
+
+  # DCE/RPC bind (72 bytes) to the endpoint mapper interface (e1af8308-...-08002b14a0fa v3) with NDR transfer syntax.
+  _MSRPC_BIND = (
+    struct.pack("<BBBBBBBBHHI", 5, 0, 11, 3, 0x10, 0, 0, 0, 72, 0, 1)
+    + struct.pack("<HHIBBH", 4280, 4280, 0, 1, 0, 0) + struct.pack("<HBB", 0, 1, 0)
+    + uuid.UUID("e1af8308-5d1f-11c9-91a4-08002b14a0fa").bytes_le + struct.pack("<I", 3)
+    + uuid.UUID("8a885d04-1ceb-11c9-9fe8-08002b104860").bytes_le + struct.pack("<I", 2))
+
+  @register_probe(
+    display_name="MSRPC endpoint mapper detection",
+    description=(
+      "One DCE/RPC bind to the endpoint mapper interface; a bind_ack or bind_nak proves the service. "
+      "No request PDU is sent, so no endpoint is listed."
+    ),
+    category=CATEGORY_SERVICE_INFO,
+    default_cwe=(200,),
+    default_owasp=("A05:2021",),
+    cvss_template="CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+  )
+  def _service_info_msrpc(self, target, port):  # default port: 135
+    """Presence of an MSRPC endpoint mapper: the bind answer's PDU type (12 bind_ack or 13 bind_nak) is the whole result."""
+    try:
+      reply = self._ask(target, port, self._MSRPC_BIND, 5)
+    except Exception as e:
+      return probe_error(target, port, "MSRPC", e)
+    if len(reply) < 16 or reply[0] != 5 or reply[2] not in (12, 13):
+      return probe_result(raw_data={"banner": None}, findings=[])
+    return probe_result(raw_data={"banner": "MSRPC endpoint mapper"}, findings=[Finding(
+      severity=Severity.LOW, cvss_vector=V.INFO_DISCLOSURE_LOW, title="MSRPC endpoint mapper is reachable",
+      description=f"The RPC endpoint mapper on {target}:{port} answers a DCE/RPC bind. It lists the services a host "
+                  "offers and is a lateral-movement surface; no endpoint was listed.",
+      evidence="A DCE/RPC bind to the endpoint mapper interface was answered with a bind_ack or bind_nak PDU.",
+      remediation="Block TCP 135 from untrusted networks.", cwe_id="CWE-200", confidence="certain")])
+
+  _H2C_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"  # preface, empty SETTINGS
+
+  @register_probe(
+    display_name="Cleartext HTTP/2 endpoint detection",
+    description=(
+      "Sends the HTTP/2 client preface and an empty SETTINGS frame to a port no other probe identified. A SETTINGS "
+      "answer proves a cleartext HTTP/2 (gRPC) listener; no HEADERS frame and no call is sent, and no product is named."
+    ),
+    category=CATEGORY_SERVICE_INFO,
+    default_cwe=(306, 319),
+    default_owasp=("A05:2021",),
+    cvss_template="CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+  )
+  def _service_info_h2c(self, target, port):  # runs only on ports whose protocol is "unknown"
+    """A cleartext HTTP/2 listener: a SETTINGS frame (type 4, stream 0) in answer to the preface is the whole proof."""
+    try:
+      reply = self._ask(target, port, self._H2C_PREFACE, 5)
+    except OSError:
+      reply = b""
+    if len(reply) < 9 or reply[3] != 4 or reply[5:9] != b"\x00\x00\x00\x00" or reply[4] & 1:
+      return probe_result(raw_data={"banner": None}, findings=[])
+    raw = {"banner": "HTTP/2 cleartext (h2c) SETTINGS frame"}
+    if port == 1234:
+      raw["port_convention"] = "buildkit"  # the usual BuildKit TCP port: a hint for the reader, not an identification
+    return probe_result(raw_data=raw, findings=[Finding(
+      severity=Severity.LOW, cvss_vector=V.INFO_DISCLOSURE_LOW,
+      title="Cleartext HTTP/2 (gRPC) endpoint answers without TLS or login",
+      description=f"{target}:{port} answers the HTTP/2 client preface with a SETTINGS frame and no TLS. Control APIs "
+                  "such as container build daemons use this transport; no request was made, so what it serves "
+                  "and whether it needs authentication was not tested.",
+      evidence="The HTTP/2 client preface was answered with a SETTINGS frame on a plain TCP connection.",
+      remediation="Bind the service to a local socket or a private interface, or require mutual TLS.",
+      cwe_id="CWE-319", confidence="firm")])
 
   @register_probe(
     display_name="VNC service detection",
@@ -575,6 +919,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
                 if txt:
                   raw["dns_version"] = txt
                   raw["banner"] = f"DNS version: {txt}"
+                  _dns_product, _dns_version = self._dns_identify_product(txt)
                   findings.append(Finding(
                     severity=Severity.LOW,
                     cvss_vector=V.INFO_DISCLOSURE_LOW,
@@ -585,12 +930,13 @@ class _ServiceInfraMixin(_ServiceProbeBase):
                     owasp_id="A05:2021",
                     cwe_id="CWE-200",
                     confidence="certain",
+                    product=_dns_product or "",
+                    version=_dns_version or "",
                   ))
                   parsed = True
                   # CVE check — only for the product the answer names. Any
                   # server answers version.bind; dnsmasq, PowerDNS and Unbound
                   # must not be matched against BIND CVEs.
-                  _dns_product, _dns_version = self._dns_identify_product(txt)
                   if _dns_product and _dns_version:
                     findings += check_cves(_dns_product, _dns_version)
 
@@ -991,6 +1337,9 @@ class _ServiceInfraMixin(_ServiceProbeBase):
           # Security mode: offset 70
           security_mode = struct.unpack_from("<H", resp_data, 70)[0]
           raw["signing_required"] = bool(security_mode & 0x02)
+        ntlm = self._smb_ntlm_info(target, port) if self._ntlm_allowed() else ntlmssp.SKIPPED
+        if ntlm:
+          raw["ntlm"] = ntlm  # version and domain-joined flag only; Samba advertises a Windows version, so no OS claim
       else:
         raw["banner"] = f"Unknown SMB response: {protocol_id.hex()}"
 
@@ -1118,6 +1467,32 @@ class _ServiceInfraMixin(_ServiceProbeBase):
       self.P(f"SMB share enumeration on {target}:{port}: {raw['shares_error']}", color='y')
 
     return probe_result(raw_data=raw, findings=findings)
+
+  @staticmethod
+  def _smb2_message(command, message_id, body):
+    """A NetBIOS-framed SMB2 message: 64-byte header (no signature, no session) and `body`."""
+    header = b"\xfeSMB" + struct.pack("<HHIHHIIQIIQ16s", 64, 0, 0, command, 31, 0, 0, message_id, 0, 0, 0, bytes(16))
+    return struct.pack(">I", 64 + len(body)) + header + body
+
+  def _smb_ntlm_info(self, target, port):
+    """`ntlmssp.parse_challenge` of a new SMB2 connection's SESSION_SETUP carrying only an NTLM NEGOTIATE, else None.
+
+    The server answers STATUS_MORE_PROCESSING_REQUIRED with its CHALLENGE; the connection is then closed, so no
+    AUTHENTICATE message and no credential is ever sent.
+    """
+    deadline = self._deadline_in(self._target_timeout(6))
+    negotiate = struct.pack("<HHHHI16sQH", 36, 1, 1, 0, 0, bytes(16), 0, 0x0202)  # one dialect: SMB 2.0.2
+    blob = ntlmssp.spnego_init()
+    setup = struct.pack("<HBBIIHHQ", 25, 0, 1, 0, 0, 88, len(blob), 0) + blob
+    try:
+      with self._tcp(target, port, 4) as sock:
+        sock.sendall(self._smb2_message(0, 0, negotiate))
+        if self._recv_by(sock, 4096, deadline)[4:8] != b"\xfeSMB":
+          return None
+        sock.sendall(self._smb2_message(1, 1, setup))
+        return ntlmssp.parse_challenge(self._recv_by(sock, 4096, deadline))
+    except Exception:  # best effort on top of a finished negotiation: any failure leaves the result without the build
+      return None
 
   @staticmethod
   def _smb_recv_exact(sock, nbytes):

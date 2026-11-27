@@ -1,3 +1,4 @@
+import contextlib
 import socket
 import time
 
@@ -20,6 +21,28 @@ class _ServiceProbeBase:
     return resolve_target_response_timeout(
       getattr(self, "timeout_profile", None), standard_timeout,
     )
+
+  @contextlib.contextmanager
+  def _tcp(self, target, port, seconds, deadline=None):
+    """A TCP connection to `target:port` (connect wait `seconds`, profile-scaled, never past `deadline`), closed on exit."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+      wait = self._target_timeout(seconds)
+      sock.settimeout(wait if deadline is None else max(0.05, min(wait, deadline - time.monotonic())))
+      sock.connect((target, port))
+      yield sock
+    finally:
+      sock.close()
+
+  def _ask(self, target, port, payload, seconds, size=64):
+    """Send `payload` on a new connection and return the first `size` bytes of the answer (one deadline of `seconds`)."""
+    with self._tcp(target, port, 3) as sock:
+      sock.sendall(payload)
+      return self._recv_by(sock, size, self._deadline_in(self._target_timeout(seconds)))
+
+  def _ntlm_allowed(self):
+    """An NTLM NEGOTIATE exchange is an authentication exchange (RM-166 ruling): none is sent under `auth_only`."""
+    return getattr(self, "credential_attempts", "allowed") != "auth_only"
 
   @staticmethod
   def _deadline_in(seconds):

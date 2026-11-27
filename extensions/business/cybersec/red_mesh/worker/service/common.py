@@ -15,7 +15,7 @@ from ...findings import Finding, Severity, probe_result, probe_error
 from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import (
-  BANNER_NOT_ASSESSABLE, NOT_APPLICABLE_BEHAVIOUR_CLEARED, check_cves, clear_cve, confirm_cve, parse_distro_package, probe_cve_fields,
+  BANNER_NOT_ASSESSABLE, NOT_APPLICABLE_BEHAVIOUR_CLEARED, check_cves, clear_cve, confirm_cve, parse_distro_package, probe_cve_fields, product_cves,
   withdraw_not_applicable,
 )
 from ...models.finding_schema import (
@@ -362,6 +362,16 @@ def _ssh_terrapin(kexinit):
   if strict:
     return False, f"KEXINIT offers {_SSH_STRICT_KEX}"
   return False, "KEXINIT offers neither chacha20-poly1305 nor a CBC cipher with an -etm MAC"
+
+
+def _auth_before_tls_finding(title, protocol, command, evidence):
+  """The finding for a mail service that lists a cleartext login in its plain-text capability reply while it offers TLS."""
+  return Finding(
+    severity=Severity.MEDIUM, cvss_vector=V.WEAK_TRANSPORT, title=title,
+    description=f"A {protocol} client can log in before the connection is encrypted: the server offers {command} but "
+                "does not require it before authentication, so credentials can cross the network in cleartext.",
+    evidence=evidence, remediation=f"Hide the authentication mechanisms until {command} has completed (disable plaintext auth).",
+    owasp_id="A02:2021", cwe_id="CWE-319", confidence="certain")
 
 
 def _smtp_banner_verdict(mta, ehlo_features):
@@ -1785,6 +1795,10 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         confidence="certain",
       ))
 
+    if starttls_supported and {m.upper() for m in result["auth_methods"]} & {"PLAIN", "LOGIN"}:  # plain EHLO reply only: no AUTH sent
+      findings.append(_auth_before_tls_finding("SMTP offers authentication before STARTTLS", "SMTP", "STARTTLS",
+                                               "The EHLO reply sent before STARTTLS lists a cleartext AUTH mechanism (PLAIN or LOGIN)."))
+
     # --- 4. AUTH without credentials (RM-164: an auth exchange, never sent under `auth_only`) ---
     if result["auth_methods"] and getattr(self, "credential_attempts", "allowed") != "auth_only":
       try:
@@ -1824,7 +1838,11 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       except Exception:
         smtp = None
 
-    if smtp:
+    # Mailpit is a mail catcher: it accepts every recipient and keeps the mail, so an accepted RCPT TO is no relay.
+    sink = "mailpit" if _re.match(r"220\s+\S+\s+Mailpit\b[^\r\n]*\bESMTP\b", banner_text) else None  # "220 <host> Mailpit ESMTP Service ready"
+    if sink:
+      result["smtp_sink"] = sink
+    if smtp and not sink:
       try:
         code_from, _ = smtp.docmd(f"MAIL FROM:<probe@{identity}>")
         if code_from == 250:
@@ -1871,6 +1889,102 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         pass
 
     return probe_result(raw_data=result, findings=findings)
+
+  _MAIL_READ_CAP = 4096
+  # The only capability names kept in raw data; any other token (a vendor extension, a host name) is dropped.
+  _MAIL_KNOWN_CAPS = ("AUTH=LOGIN", "AUTH=PLAIN", "AUTH-RESP-CODE", "ENABLE", "ID", "IDLE", "IMAP4rev1", "IMAP4rev2",
+                      "LITERAL+", "LOGINDISABLED", "PIPELINING", "RESP-CODES", "SASL", "SASL-IR", "STARTTLS", "STLS",
+                      "TOP", "UIDL", "USER")
+  _DOVECOT_VERSION = _re.compile(r"Dovecot[^0-9\]\r\n]{0,24}?(\d+\.\d+(?:\.\d+)*)")
+  _IMAP_TAG_LINE = _re.compile(rb"(?:^|\r\n)a1 (?:OK|NO|BAD)")
+
+  def _mail_read(self, sock, deadline, finished):
+    """Bytes read until `finished(data)`, `_MAIL_READ_CAP` bytes or the deadline; a timeout or reset ends the read."""
+    data = b""
+    try:
+      while len(data) < self._MAIL_READ_CAP and not finished(data):
+        chunk = self._recv_by(sock, self._MAIL_READ_CAP - len(data), deadline)
+        if not chunk:
+          break
+        data += chunk
+    except OSError:
+      pass
+    return data
+
+  @register_probe(
+    display_name="IMAP / POP3 service detection",
+    description=(
+      "Reads the IMAP or POP3 greeting and sends one CAPABILITY (IMAP) or CAPA (POP3) command, never a login. "
+      "Names Dovecot only when the greeting and the capability reply agree; flags a cleartext login offered "
+      "before STARTTLS."
+    ),
+    category=CATEGORY_SERVICE_INFO,
+    default_cwe=(200, 319),
+    default_owasp=("A02:2021", "A05:2021"),
+    cvss_template="CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+  )
+  def _service_info_mail(self, target, port):  # default ports: 143 (IMAP), 110 (POP3)
+    """
+    Detect Dovecot and a cleartext login before STARTTLS on an IMAP or POP3 port.
+
+    Sends only `a1 CAPABILITY` and `a2 LOGOUT` (IMAP) or `CAPA` and `QUIT` (POP3): no LOGIN, USER, PASS, AUTHENTICATE
+    or STARTTLS. Each read is capped at 4096 bytes and bounded by one deadline.
+    """
+    raw, findings = {"banner": None}, []
+    deadline = self._deadline_in(self._target_timeout(8))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+      sock.settimeout(self._target_timeout(3))
+      sock.connect((target, port))
+      greeting = self._mail_read(sock, deadline, lambda data: b"\n" in data).decode("utf-8", errors="replace")
+      imap, pop3 = greeting.startswith("* OK"), greeting.startswith("+OK")
+      if not (imap or pop3):
+        return probe_result(raw_data=raw, findings=[])
+      raw["banner"] = "IMAP service" if imap else "POP3 service"  # constant: the greeting text is never kept
+      if imap:
+        sock.sendall(b"a1 CAPABILITY\r\n")
+        reply = self._mail_read(sock, deadline, lambda data: bool(self._IMAP_TAG_LINE.search(data)))
+        lines = reply.decode("utf-8", errors="replace").splitlines()
+        caps = next((line.split()[2:] for line in lines if line.upper().startswith("* CAPABILITY ")), [])
+        well_formed = any(line.startswith("a1 OK") for line in lines) and bool(caps)
+        sock.sendall(b"a2 LOGOUT\r\n")
+      else:
+        sock.sendall(b"CAPA\r\n")
+        reply = self._mail_read(sock, deadline, lambda data: data.endswith(b"\r\n.\r\n") or data.startswith(b"-ERR"))
+        lines = reply.decode("utf-8", errors="replace").splitlines()
+        well_formed = bool(lines) and lines[0].startswith("+OK") and lines[-1] == "."
+        caps = [line for line in lines[1:-1] if line] if well_formed else []
+        sock.sendall(b"QUIT\r\n")
+    except Exception as e:
+      return probe_error(target, port, "IMAP/POP3", e)
+    finally:
+      sock.close()
+    name, starttls = ("IMAP", "STARTTLS") if imap else ("POP3", "STLS")
+    upper = [cap.upper() for cap in caps]
+    seen = {token.upper() for cap in caps for token in cap.split()[:1 if pop3 else None]}
+    raw["capabilities"] = [name for name in self._MAIL_KNOWN_CAPS if name.upper() in seen]
+    if well_formed and "dovecot" in greeting.lower() and (
+        {"IMAP4REV1"} & set(upper) or {"RESP-CODES", "PIPELINING"} <= set(upper)):
+      match = self._DOVECOT_VERSION.search(greeting)
+      version = match.group(1) if match else ""
+      cve_data, cve_findings = product_cves("dovecot", version)
+      findings.append(Finding(
+        severity=Severity.LOW, cvss_vector=V.INFO_DISCLOSURE_LOW,
+        title=f"Dovecot {name} {title_value(self, version, 'version')} detected" if version else f"Dovecot {name} detected",
+        description=f"Dovecot answers as an {name} server on {target}:{port}.",
+        evidence=f"The {name} greeting names Dovecot and the capability reply is well formed.",
+        remediation="Keep Dovecot updated and do not expose it to untrusted networks.",
+        cwe_id="CWE-200", confidence="certain", product="dovecot", version=version, cve_data=cve_data))
+      findings += cve_findings
+    if imap:  # LOGIN works unless LOGINDISABLED is listed; AUTH=PLAIN and AUTH=LOGIN are cleartext too
+      cleartext = bool({"AUTH=PLAIN", "AUTH=LOGIN"} & set(upper)) or "LOGINDISABLED" not in upper
+    else:
+      cleartext = "USER" in upper or any(cap.startswith("SASL") and {"PLAIN", "LOGIN"} & set(cap.split()[1:]) for cap in upper)
+    if well_formed and starttls in upper and cleartext:
+      findings.append(_auth_before_tls_finding(
+        f"{name} offers authentication before {starttls}", name, starttls,
+        f"The {name} capability reply sent before {starttls} lists a cleartext login."))
+    return probe_result(raw_data=raw, findings=findings)
 
   @register_probe(
     display_name="Telnet service detection",

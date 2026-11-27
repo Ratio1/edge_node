@@ -31,6 +31,7 @@ ALLOWLIST = {
   ("worker/service/common.py", "key_bits"): "a key size (a count)",
   ("worker/service/common.py", "cipher_list"): "the intersection with the probe's weak-cipher constant set",
   ("worker/service/common.py", "kex_list"): "the intersection with the probe's weak-kex constant set",
+  ("worker/service/common.py", "name"): "IMAP or POP3: a protocol name chosen by the probe from the greeting's first token",
   ("worker/service/common.py", "mta"): "regex-bounded: a fixed MTA name alternation plus [0-9.]*",
   ("worker/service/common.py", "cmd_name"): _CONSTANT,
   ("worker/service/common.py", "port"): "a port",
