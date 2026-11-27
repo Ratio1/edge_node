@@ -621,8 +621,10 @@ class TestRepublishFromMarker(_Fixture):
     plugin._PentesterApi01Plugin__last_checked_jobs = 0
     plugin.time.return_value = 1000.0
     plugin._get_worker_entry = lambda job_id, spec: self.Plugin._get_worker_entry(plugin, job_id, spec)
+    # RM-152: a soft-stopped job still gets the finished slice republished; the RUNNING gate comes after it.
     spec = self.spec(
       launcher="node-L", launcher_alias="rm1", execution_binding=binding_payload(),
+      job_status="SCHEDULED_FOR_STOP",
       workers={ME: {"start_port": 1, "end_port": 10, "assignment_revision": 1}},
     )
     plugin.chainstore_hgetall.return_value = {"job1": spec}

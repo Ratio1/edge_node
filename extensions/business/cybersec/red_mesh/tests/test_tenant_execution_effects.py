@@ -399,6 +399,42 @@ def test_discovery_carries_captured_identity_and_does_not_start_stale_work(kind,
   assert "execution_identity" not in config
 
 
+@pytest.mark.parametrize("status, run_mode, closed, launched", [
+  ("STOPPED", "SINGLEPASS", False, False),
+  ("SCHEDULED_FOR_STOP", "SINGLEPASS", False, False),
+  ("STOPPED", "CONTINUOUS_MONITORING", True, False),
+  ("RUNNING", "CONTINUOUS_MONITORING", True, True),
+  ("RUNNING", "SINGLEPASS", False, True),
+])
+def test_launch_loop_starts_only_running_jobs(status, run_mode, closed, launched):
+  """RM-152: a non-RUNNING job whose worker entry is still unfinished is skipped every tick, never logged
+  as `Starting job` nor refused at the execution guard; a RUNNING job, single-pass or a continuous-monitoring
+  next pass, still starts."""
+  plugin, owner, config, record, artifacts = _worker_identity_fixture("network")
+  record.update(job_status=status, run_mode=run_mode)
+  record["workers"]["node-1"]["finished"] = False
+  owner.chainstore_hgetall.return_value = {"job": record}
+  owner._normalize_job_record.side_effect = lambda key, specs, **kwargs: (key, specs)
+  owner._get_worker_entry.side_effect = lambda job, specs: specs["workers"].get(owner.ee_addr)
+  owner._PentesterApi01Plugin__last_checked_jobs = 0
+  owner.cfg_check_jobs_each = 0
+  owner.scan_jobs, owner.completed_jobs_reports = {}, ({"job": {}} if closed else {})
+  owner.lst_completed_jobs = []
+  owner._get_job_config = lambda *args, **kwargs: plugin._get_job_config(owner, *args, **kwargs)
+  guard = MagicMock(side_effect=owner._require_worker_execution)
+  owner._require_worker_execution = guard
+  with patch.object(plugin, "_get_artifact_repository", return_value=artifacts), \
+       patch("extensions.business.cybersec.red_mesh.pentester_api_01.resolve_job_config_secrets", return_value=config), \
+       patch("extensions.business.cybersec.red_mesh.pentester_api_01.launch_local_jobs",
+             return_value={"worker": MagicMock()}) as launch:
+    plugin._maybe_launch_jobs(owner)
+  started = [c for c in owner.P.call_args_list if str(c.args[0]).startswith("Starting job")]
+  assert len(started) == int(launched)
+  assert guard.called is launched
+  assert launch.called is launched
+  assert not [c for c in owner.P.call_args_list if str(c.args[0]).startswith("Skipping job")]
+
+
 def test_network_start_checks_actual_range_from_same_fresh_read():
   from extensions.business.cybersec.red_mesh.services.launch import launch_local_jobs
   _plugin, owner, config, record, _artifacts = _worker_identity_fixture("network")
