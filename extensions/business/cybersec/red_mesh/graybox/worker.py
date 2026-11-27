@@ -22,6 +22,7 @@ from .findings import (
 )
 from .evidence_mask import MASKING_FAILED
 from ..data_minimisation import minimise_finding
+from ..worker.web.app_detection import detection_result
 from . import anonymous_runner, app_detection
 from .auth import AuthManager
 from .discovery import DiscoveryModule
@@ -720,9 +721,31 @@ class GrayboxLocalWorker(BaseLocalWorker):
         pass
       self.metrics.phase_end("detection")
       self._phase_open = False
-    self._store_detection_record(app_detection.build_record(result, fetch, reason))
+    record = app_detection.build_record(result, fetch, reason)
+    self._store_detection_record(record)
+    self._store_product_checks(result, record)
     if abort is not None:
       raise abort
+
+  def _store_product_checks(self, result, record):
+    """The findings and CVE rows of a detector result (RM-166 builders, shared with the blackbox probe) under `web_tests_info`.
+
+    A named product stores everything; `custom` and `unknown` store only the `server` stage's issues, never a product
+    finding or a CVE lookup. The rows are blackbox `Finding` objects (design §12.1).
+    """
+    if not isinstance(result, dict):
+      return
+    if record["product"] in ("custom", "unknown"):
+      if not result.get("server"):
+        return
+      result = dict(result, product=None)
+    try:
+      info = detection_result(self, result, self.state["target"], self._port, probe_id=app_detection.DETECTION_ROW)
+      if self.roe_strict:  # RM-164: the data-minimisation rule, with the blackbox probe's descriptor
+        info["findings"] = [minimise_finding(flat, "web_test_app_detection") for flat in info["findings"]]
+      self.state["web_tests_info"].setdefault(self._port_key, {})[app_detection.DETECTION_ROW] = info
+    except Exception as exc:  # the record is stored: the job goes on
+      self.P("[GRAYBOX] product checks failed: %s" % self._sanitize_error(str(exc)), color='y')
 
   def _store_missing_detection_record(self):
     """A job that ended before the pass still gets its record, with the reason."""

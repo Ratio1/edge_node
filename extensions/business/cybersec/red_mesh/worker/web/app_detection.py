@@ -14,7 +14,7 @@ from ... import cvss_vectors as V
 from ...cve_db import ROLLING_SERIES_PRODUCTS, eol_finding, exposure_finding, product_cves
 from ...data_minimisation import title_value
 from ...findings import Finding, Severity, probe_result
-from ..probe_registry import register_probe, CATEGORY_WEB_TEST
+from ..probe_registry import register_probe, CATEGORY_GRAYBOX, CATEGORY_WEB_TEST
 from . import app_detection_rules as rules
 from .discovery import web_base_url, web_scheme
 
@@ -173,84 +173,97 @@ class BoundedFetch:
         response.close()
 
 
+def app_findings(worker, found, target, port):
+  key, version = found["product"], found["version"]
+  name = _NAMES[key]
+  cve_data, cve_findings = product_cves(key, version)
+  verb = "profile" if key in _PROFILED else "detected"
+  title = f"{name} {title_value(worker, version, 'version')} {verb}" if version else f"{name} {verb}"
+  evidence = "Matched: " + "; ".join(found["markers"])
+  findings = [Finding(
+    severity=Severity.LOW, cvss_vector=V.INFO_DISCLOSURE_LOW, title=title,
+    description=f"{name} identified on {target}:{port}.", evidence=evidence,
+    remediation=f"Keep {name} updated and do not expose it to untrusted networks.",
+    confidence="certain", product=key, version=version or "", cve_data=cve_data,
+  )]
+  findings += cve_findings
+  eol = eol_finding(key, version) if key in ROLLING_SERIES_PRODUCTS and version else None
+  if eol:  # no CVE match on a rolling series, but its end of life is the series'
+    findings.append(eol)
+  return findings + issue_findings(worker, found, target, port, evidence)
+
+
+def issue_findings(worker, found, target, port, evidence):
+  """The exposure, uncatalogued and Docker findings of a result (an application, or the `server` section)."""
+  key, version, facts = found["product"], found["version"], found["facts"]
+  name = _NAMES[key]
+  findings = []
+  for exposure_id in found["exposures"]:
+    findings.append(exposure_finding(
+      exposure_id, description=f"{name} on {target}:{port} answers an unauthenticated request.",
+      evidence=evidence, confidence="certain", product=key, version=version or ""))
+  for flag, (label, severity, cwe, vector, signal, text, remediation) in _UNCATALOGUED.items():
+    present = facts.get(flag)
+    if any(present.values()) if isinstance(present, dict) else present:
+      if flag == "xmlrpc":
+        signal = signal.format(" and ".join(m for m, on in (("system.multicall", facts["xmlrpc"]["multicall"]),
+                                                           ("pingback.ping", facts["xmlrpc"]["pingback"])) if on))
+      findings.append(Finding(
+        severity=severity, cvss_vector=vector, title=label, description=f"{text} Seen on {target}:{port}.",
+        evidence=signal, remediation=remediation, cwe_id=cwe, confidence="certain", product=key,
+        version=version or ""))
+  if key == "docker":
+    # simplicity: no RM-283 catalog row yet for the Docker API; revisit when RM-283 adds EXP-docker-api-noauth.
+    findings.append(Finding(
+      severity=Severity.HIGH, cvss_vector=V.RCE_UNCONFIRMED,
+      title="Docker Engine API answers without login",
+      description=(f"The Docker Engine API on {target}:{port} answers its read-only version routes without "
+                   "authentication. Control routes were not called, so a socket proxy or an authorization "
+                   "plugin may still refuse them."),
+      evidence=evidence, remediation="Do not expose the Docker API over TCP; require TLS client certificates.",
+      cwe_id="CWE-306", confidence="firm", product=key, version=version or ""))
+  return findings
+
+
+def detection_result(worker, found, target, port, probe_id=None):
+  """The probe result of one detector result: the raw data and the findings. Shared by the blackbox probe and the graybox pass."""
+  key = found["product"]
+  raw = {"product": key, "version": found["version"], "markers": found["markers"], "counts": found["counts"],
+         "facts": found["facts"]}
+  findings = app_findings(worker, found, target, port) if key is not None else []
+  server = found.get("server")
+  if server:  # nginx or IIS: raw data and its own issues only, no product finding and no CVE lookup
+    raw["server"] = {k: server[k] for k in ("product", "version", "markers", "counts", "facts")}
+    findings += issue_findings(worker, server, target, port, "Matched: " + "; ".join(server["markers"]))
+  return probe_result(raw_data=raw, findings=findings, probe_id=probe_id)
+
+
+# The registry metadata of the probe, also given to the graybox pass's rows (RM-279), so both stamp the same CWE and OWASP.
+_REGISTRY_META = dict(
+  display_name="Application detection",
+  description=(
+    "Name the product behind a web port from a few constant read-only requests (Jupyter Server, Streamlit, "
+    "SeaweedFS, Mailpit, Docker API, WordPress, Laravel, October CMS, Odoo, cPanel, Roundcube, Cockpit; nginx and "
+    "IIS when no application is found), its version when visible, and whether its API answers with no login."
+  ),
+  default_cwe=(200, 306),
+  default_owasp=("A05:2021",),
+  cvss_template="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+)
+
+
+@register_probe(category=CATEGORY_GRAYBOX, **_REGISTRY_META)
+def _graybox_detect_app():
+  """Registry row of the graybox pass's findings (probe id `_graybox_detect_app`); the pass is `graybox.worker`."""
+
+
 class _WebAppDetectionMixin:
   """Product detection of the data apps, CMSs, Odoo, cPanel, Roundcube, Cockpit, and the nginx and IIS server stage."""
 
-  @register_probe(
-    display_name="Application detection",
-    description=(
-      "Name the product behind a web port from a few constant read-only requests (Jupyter Server, Streamlit, "
-      "SeaweedFS, Mailpit, Docker API, WordPress, Laravel, October CMS, Odoo, cPanel, Roundcube, Cockpit; nginx and "
-      "IIS when no application is found), its version when visible, and whether its API answers with no login."
-    ),
-    category=CATEGORY_WEB_TEST,
-    default_cwe=(200, 306),
-    default_owasp=("A05:2021",),
-    cvss_template="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
-  )
+  @register_probe(category=CATEGORY_WEB_TEST, **_REGISTRY_META)
   def _web_test_app_detection(self, target, port):
     """Detect a data app on `port`; a catch-all host names no product."""
     base_url = web_base_url(target, port, web_scheme(self, port))
-    raw = {"product": None, "version": None, "markers": [], "counts": {}, "facts": {}}
     # The catch-all canary is the rules' own, sent through the bounded fetch: `_host_is_catch_all` follows redirects.
     found = rules.detect_application(BoundedFetch(base_url, self._target_timeout(3), self.stop_event.is_set))
-    key, version = found["product"], found["version"]
-    raw.update(product=key, version=version, markers=found["markers"], counts=found["counts"], facts=found["facts"])
-    findings = []
-    if key is not None:
-      findings = self._app_findings(found, target, port)
-    server = found.get("server")
-    if server:  # nginx or IIS: raw data and its own issues only, no product finding and no CVE lookup
-      raw["server"] = {k: server[k] for k in ("product", "version", "markers", "counts", "facts")}
-      findings += self._issue_findings(server, target, port, "Matched: " + "; ".join(server["markers"]))
-    return probe_result(raw_data=raw, findings=findings)
-
-  def _app_findings(self, found, target, port):
-    key, version = found["product"], found["version"]
-    name = _NAMES[key]
-    cve_data, cve_findings = product_cves(key, version)
-    verb = "profile" if key in _PROFILED else "detected"
-    title = f"{name} {title_value(self, version, 'version')} {verb}" if version else f"{name} {verb}"
-    evidence = "Matched: " + "; ".join(found["markers"])
-    findings = [Finding(
-      severity=Severity.LOW, cvss_vector=V.INFO_DISCLOSURE_LOW, title=title,
-      description=f"{name} identified on {target}:{port}.", evidence=evidence,
-      remediation=f"Keep {name} updated and do not expose it to untrusted networks.",
-      confidence="certain", product=key, version=version or "", cve_data=cve_data,
-    )]
-    findings += cve_findings
-    eol = eol_finding(key, version) if key in ROLLING_SERIES_PRODUCTS and version else None
-    if eol:  # no CVE match on a rolling series, but its end of life is the series'
-      findings.append(eol)
-    return findings + self._issue_findings(found, target, port, evidence)
-
-  def _issue_findings(self, found, target, port, evidence):
-    """The exposure, uncatalogued and Docker findings of a result (an application, or the `server` section)."""
-    key, version, facts = found["product"], found["version"], found["facts"]
-    name = _NAMES[key]
-    findings = []
-    for exposure_id in found["exposures"]:
-      findings.append(exposure_finding(
-        exposure_id, description=f"{name} on {target}:{port} answers an unauthenticated request.",
-        evidence=evidence, confidence="certain", product=key, version=version or ""))
-    for flag, (label, severity, cwe, vector, signal, text, remediation) in _UNCATALOGUED.items():
-      present = facts.get(flag)
-      if any(present.values()) if isinstance(present, dict) else present:
-        if flag == "xmlrpc":
-          signal = signal.format(" and ".join(m for m, on in (("system.multicall", facts["xmlrpc"]["multicall"]),
-                                                             ("pingback.ping", facts["xmlrpc"]["pingback"])) if on))
-        findings.append(Finding(
-          severity=severity, cvss_vector=vector, title=label, description=f"{text} Seen on {target}:{port}.",
-          evidence=signal, remediation=remediation, cwe_id=cwe, confidence="certain", product=key,
-          version=version or ""))
-    if key == "docker":
-      # simplicity: no RM-283 catalog row yet for the Docker API; revisit when RM-283 adds EXP-docker-api-noauth.
-      findings.append(Finding(
-        severity=Severity.HIGH, cvss_vector=V.RCE_UNCONFIRMED,
-        title="Docker Engine API answers without login",
-        description=(f"The Docker Engine API on {target}:{port} answers its read-only version routes without "
-                     "authentication. Control routes were not called, so a socket proxy or an authorization "
-                     "plugin may still refuse them."),
-        evidence=evidence, remediation="Do not expose the Docker API over TCP; require TLS client certificates.",
-        cwe_id="CWE-306", confidence="firm", product=key, version=version or ""))
-    return findings
+    return detection_result(self, found, target, port)
