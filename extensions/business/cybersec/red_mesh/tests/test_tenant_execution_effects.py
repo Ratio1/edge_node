@@ -402,6 +402,8 @@ def test_discovery_carries_captured_identity_and_does_not_start_stale_work(kind,
 @pytest.mark.parametrize("status, run_mode, closed, launched", [
   ("STOPPED", "SINGLEPASS", False, False),
   ("SCHEDULED_FOR_STOP", "SINGLEPASS", False, False),
+  ("FAILED", "SINGLEPASS", False, False),
+  (None, "SINGLEPASS", False, False),
   ("STOPPED", "CONTINUOUS_MONITORING", True, False),
   ("RUNNING", "CONTINUOUS_MONITORING", True, True),
   ("RUNNING", "SINGLEPASS", False, True),
@@ -412,6 +414,8 @@ def test_launch_loop_starts_only_running_jobs(status, run_mode, closed, launched
   next pass, still starts."""
   plugin, owner, config, record, artifacts = _worker_identity_fixture("network")
   record.update(job_status=status, run_mode=run_mode)
+  if status is None:
+    del record["job_status"]
   record["workers"]["node-1"]["finished"] = False
   owner.chainstore_hgetall.return_value = {"job": record}
   owner._normalize_job_record.side_effect = lambda key, specs, **kwargs: (key, specs)
