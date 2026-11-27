@@ -256,7 +256,8 @@ class TestNegativesAndBudget(unittest.TestCase):
   def test_a_catch_all_host_gives_nothing(self):
     everything = {p: Resp(200, "ok") for p in rules.DETECTION_PATHS}
     got, host = detect(everything)
-    self.assertEqual((got["product"], len(host.calls)), (None, 1))
+    self.assertIsNone(got["product"])
+    self.assertLessEqual({path for _, path in host.calls[1:]}, set(rules.CATCH_ALL_API_PATHS))  # the canary, then JSON paths
     wp_like = {p: Resp(200, WP_ROOT + XMLRPC) for p in rules.DETECTION_PATHS}  # T-Pot style: one answer for every path
     self.assertIsNone(detect(wp_like)[0]["product"])
 
@@ -318,7 +319,8 @@ class TestProbe(unittest.TestCase):
 
   def test_a_catch_all_host_has_no_finding(self):
     result, request = self.run_probe({p: Resp(200, WP_ROOT) for p in rules.DETECTION_PATHS})
-    self.assertEqual((result["findings"], request.call_count), ([], 1))
+    self.assertEqual(result["findings"], [])
+    self.assertLessEqual(request.call_count, 1 + len(rules.CATCH_ALL_API_PATHS))
 
 
 # --- the overlap with the legacy `_web_test_cms_fingerprint` ---

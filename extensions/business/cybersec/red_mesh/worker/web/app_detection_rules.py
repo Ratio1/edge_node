@@ -469,6 +469,12 @@ RULES = (
 )
 
 
+# Products named only by a JSON (or Docker `/_ping`) answer of a fixed shape, which an HTML page served on every path
+# cannot give: tried on a catch-all host too (Streamlit serves its app on any path). No stage 2 and no server stage there.
+CATCH_ALL_RULES = (_jupyter, _streamlit, _mailpit, _docker)
+CATCH_ALL_API_PATHS = ("/api", "/_stcore/host-config", "/_stcore/health", "/api/v1/info", "/_ping", "/version")
+
+
 # --- the server stage: nginx and IIS, after the application's own checks, inside the host's total ---
 
 def _same(a, b, a_path, b_path):
@@ -572,8 +578,12 @@ def detect_application(fetch):
     cockpit = _cockpit(reader, canary)  # cockpit-ws serves its login page on every path: that is not a catch-all host
     if cockpit:
       result.update(cockpit)
-    else:
-      result["markers"].append("catch-all host")
+      return result
+    found = next(filter(None, (detect(reader, None) for detect in CATCH_ALL_RULES)), None)
+    if found:
+      result.update(found)
+    result["markers"] = ["catch-all host", *result["markers"]]
+    result["blocked"] = reader.blocked
     return result
   root = reader.get("/")
   found, check = None, None

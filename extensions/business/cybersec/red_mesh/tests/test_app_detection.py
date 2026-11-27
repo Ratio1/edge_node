@@ -155,7 +155,16 @@ class TestRules(unittest.TestCase):
     everything = Host({p: Resp(200, "ok") for p in rules.DETECTION_PATHS})
     got = rules.detect_application(everything)
     self.assertEqual((got["product"], got["markers"]), (None, ["catch-all host"]))
-    self.assertEqual(everything.calls, [("GET", rules.CANARY_PATH)])
+    # Only the canary and the fixed-shape JSON paths an HTML catch-all page cannot answer.
+    self.assertEqual(everything.calls[0], ("GET", rules.CANARY_PATH))
+    self.assertLessEqual({path for _, path in everything.calls[1:]}, set(rules.CATCH_ALL_API_PATHS))
+
+  def test_an_app_serving_its_page_on_every_path_is_named_by_its_json_api(self):
+    for routes, key in ((STREAMLIT, "streamlit"), (MAILPIT, "mailpit"), (JUPYTER, "jupyter_server"), (DOCKER, "docker")):
+      with self.subTest(key):
+        got = rules.detect_application(Host(routes, default=200))  # Streamlit's SPA answers 200 on the canary
+        self.assertEqual(got["product"], key)
+        self.assertIn("catch-all host", got["markers"])
 
   def test_a_block_on_stage_1_is_reported_and_one_on_stage_2_is_not(self):
     self.assertTrue(rules.detect_application(Host(default=429))["blocked"])
@@ -441,10 +450,12 @@ class TestProbe(unittest.TestCase):
     self.assertTrue(request.call_args_list[0].args[1].endswith(rules.CANARY_PATH))
     self.assertFalse([c for c in request.call_args_list if "elsewhere" in c.args[1]])
 
-  def test_a_catch_all_host_names_no_product_after_one_request(self):
+  def test_a_catch_all_host_names_no_product_and_asks_only_the_json_paths(self):
     result, request = self.run_probe({p: Resp(200, "ok") for p in rules.DETECTION_PATHS})
     self.assertEqual((result["findings"], result["product"]), ([], None))
-    request.assert_called_once()
+    asked = [c.args[1] for c in request.call_args_list]
+    self.assertTrue(asked[0].endswith(rules.CANARY_PATH))
+    self.assertTrue(all(any(u.endswith(p) for p in rules.CATCH_ALL_API_PATHS) for u in asked[1:]), asked)
 
   def test_an_unknown_host_has_no_finding(self):
     result, request = self.run_probe({})

@@ -181,7 +181,8 @@ class TestRecord(unittest.TestCase):
     # RM-166: the default detector sends only the module's constant paths; a catch-all host names no product.
     worker, adapter = _worker()
     worker._run_detection_pass()
-    self.assertEqual(adapter.sent, [("GET", app_detection.rules.CANARY_PATH)])
+    self.assertEqual(adapter.sent[0], ("GET", app_detection.rules.CANARY_PATH))
+    self.assertLessEqual({path for _, path in adapter.sent[1:]}, set(app_detection.rules.CATCH_ALL_API_PATHS))
     self.assertEqual(_record(worker)["product"], "custom")
     worker, adapter = _worker(_Adapter(default=404))
     worker._run_detection_pass()

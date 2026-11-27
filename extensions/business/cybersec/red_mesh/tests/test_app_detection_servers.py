@@ -245,7 +245,8 @@ class TestNginx(unittest.TestCase):
 
   def test_a_catch_all_host_runs_no_server_check(self):
     got, host = detect({p: Resp(200, "ok", {"Server": "nginx"}) for p in rules.DETECTION_PATHS})
-    self.assertEqual(("server" in got, len(host.calls)), (False, 1))
+    self.assertNotIn("server", got)
+    self.assertLessEqual({path for _, path in host.calls[1:]}, set(rules.CATCH_ALL_API_PATHS))
 
   def test_git_head_env_and_backups_are_content_verified_and_no_content_is_kept(self):
     _, server, _ = self.server()
