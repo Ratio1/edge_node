@@ -4,6 +4,7 @@ from ...constants import AUTH_SKIPPED
 from ...findings import Finding, Severity, probe_result, probe_error
 from ... import cvss_vectors as V
 from ..probe_registry import register_probe, CATEGORY_WEB_TEST
+from .discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
 
 
 class _WebApiExposureMixin:
@@ -40,10 +41,8 @@ class _WebApiExposureMixin:
       Structured findings on GraphQL introspection exposure.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     graphql_url = base_url.rstrip("/") + "/graphql"
     try:
       payload = {"query": "{__schema{types{name}}}"}
@@ -97,10 +96,8 @@ class _WebApiExposureMixin:
       Structured findings on metadata endpoint exposure.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # (path, provider, extra_headers)
     metadata_paths = [
@@ -182,8 +179,8 @@ class _WebApiExposureMixin:
       Structured findings.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     ssrf_payload = "http://169.254.169.254/latest/meta-data/"
     candidate_paths = ["/", "/api/", "/webhook"]
@@ -252,10 +249,8 @@ class _WebApiExposureMixin:
       Structured findings related to auth bypass behavior.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     candidate_paths = ["/api/", "/api/health", "/api/status"]
     if self._host_is_catch_all(base_url):
       # "Accepts invalid token" is inferred from a 2xx alone; a catch-all host

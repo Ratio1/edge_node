@@ -237,6 +237,7 @@ def test_worker_fresh_boundary_denies_unknown_authority_and_binding_swap():
   record = {"job_id": "job", "job_pass": 1, "execution_binding": binding, "job_status": "RUNNING",
             "workers": {"node-1": {"assignment_revision": 1}}}
   repo, service = MagicMock(), MagicMock()
+  service.engagement_snapshot_facts.return_value = {}  # RM-165: an engagement with no RoE keys
   repo.get_job.return_value = record
   owner = SimpleNamespace(_get_job_state_repository=lambda: repo, _execution_service=lambda: service,
     ee_addr="node-1", cfg_instance_id="instance")
@@ -286,6 +287,7 @@ def test_stale_worker_context_denies_before_secret_read_and_local_start(mutation
   else:
     current["job_pass"] = True
   repo, artifacts, service = MagicMock(), MagicMock(), MagicMock()
+  service.engagement_snapshot_facts.return_value = {}  # RM-165: an engagement with no RoE keys
   repo.get_job.return_value = current
   artifacts.get_job_config_model.return_value.to_dict.return_value = config
   owner = SimpleNamespace(_get_job_state_repository=lambda: repo, _execution_service=lambda: service,
@@ -337,6 +339,7 @@ def test_bound_model_worker_cannot_load_another_jobs_credentials_with_same_bindi
   record = {"job_id": "requested-job", "job_type": "model_test", "execution_binding": binding,
             "job_status": "RUNNING", "workers": {"node-1": {}}}
   repo, service = MagicMock(), MagicMock()
+  service.engagement_snapshot_facts.return_value = {}  # RM-165: an engagement with no RoE keys
   repo.get_job.return_value = record
   owner = SimpleNamespace(_get_job_state_repository=lambda: repo, _execution_service=lambda: service,
     ee_addr="node-1", cfg_instance_id="instance")
@@ -370,6 +373,7 @@ def _worker_identity_fixture(kind):
     "job_type": scan_type, "scan_type": scan_type, "target": config["target"], "launcher": "launcher",
     "execution_binding": binding, "workers": {"node-1": {"assignment_revision": 3, "start_port": 10, "end_port": 20}}}
   repo, artifacts, service = MagicMock(), MagicMock(), MagicMock()
+  service.engagement_snapshot_facts.return_value = {}  # RM-165: an engagement with no RoE keys
   repo.get_job.return_value = record
   artifacts.get_job_config.return_value = config
   artifacts.get_job_config_model.return_value.to_dict.return_value = config

@@ -7,6 +7,12 @@ probes all end. A destination is refused when it lies in the deny-list (link-loc
 Azure wire server) or is not one of the job target's addresses, so a redirect off target fails at its
 connect (closes I-121 under the profile). Threads without a policy (every other job, the node itself)
 are not touched. The patch is installed on the first policy, process-wide and once.
+
+RM-165: a policy may also pin names (curl `--resolve`: `socket.getaddrinfo` and the connect check answer the
+pinned IP and never ask DNS for that name), bound the scope to a host list (a CIDR asset's expansion) and carry
+the engagement exclusions, refused on the name before resolution and on every resolved IP. A job with a pin,
+vhosts, hosts or exclusions runs under a policy even outside `roe_strict`; `scoped=False` (an unpinned hostname
+outside `roe_strict`) checks the deny-list and the exclusions only.
 """
 
 import errno
@@ -17,10 +23,13 @@ from contextlib import contextmanager
 
 import requests.sessions
 
+from ..tenancy.engagements import host_excluded
+
 # Deny-list defaults (pending owner confirmation; RM-165 adds the engagement exclusions).
 DENY_NETWORKS = (ipaddress.ip_network("169.254.0.0/16"), ipaddress.ip_network("168.63.129.16/32"))
 _MAX_REFUSALS = 200
 
+_real_getaddrinfo = socket.getaddrinfo
 _local = threading.local()
 _install_lock = threading.Lock()
 _installed = False
@@ -44,8 +53,15 @@ def denied_address(ip):
 class TransportPolicy:
   """The destinations one worker thread may reach: the target's addresses minus the deny-list."""
 
-  def __init__(self, target, user_agent=""):
-    self.allowed = frozenset(_canonical(ip) for ip in _resolve(target) if not denied_address(ip))
+  def __init__(self, target, user_agent="", *, pins=None, hosts=(), exclusions=None, scoped=True):
+    self.pins = {_name(name): ip for name, ip in (pins or {}).items()}
+    self.exclusions = exclusions
+    self.scoped = scoped
+    sources = ([target] if target else []) + list(hosts)
+    self.allowed = frozenset(
+      _canonical(ip) for host in sources for ip in ([self.pins[_name(host)]] if _name(host) in self.pins
+                                                   else _resolve(host))
+      if not denied_address(ip) and not host_excluded(_canonical(ip), exclusions))
     self.user_agent = user_agent
     self.refused = []  # {"address", "reason"}, bounded; the address is an IP, never a hostname
     self.refused_count = 0
@@ -62,14 +78,41 @@ class TransportPolicy:
       address = (host,) + address[1:] if isinstance(address, tuple) else host
     if not isinstance(host, str):
       self._refuse("", "unsupported_address")
-    resolved = _resolve(host, family)
+    self._check_name(host)
+    resolved = [self.pins[_name(host)]] if _name(host) in self.pins else _resolve(host, family)
     if not resolved:
       self._refuse("", "unresolved")
     for ip in resolved:
-      reason = "deny_list" if denied_address(ip) else None if _canonical(ip) in self.allowed else "out_of_scope"
+      reason = ("deny_list" if denied_address(ip) else "exclusion" if host_excluded(_canonical(ip), self.exclusions)
+                else None if not self.scoped or _canonical(ip) in self.allowed else "out_of_scope")
       if reason:
         self._refuse(ip, reason)
     return (resolved[0],) + address[1:] if isinstance(address, tuple) else address
+
+  def _check_name(self, host):
+    """Refuse an excluded name before any DNS question or packet (an IP is checked after resolution)."""
+    if not _is_ip(host) and host_excluded(_name(host), self.exclusions):
+      self._refuse("", "exclusion")
+
+  def answer(self, host, port, family, type_, proto):
+    """The `getaddrinfo` answer for a pinned name, None for any other host (asked as usual); an excluded name is
+    refused here, so it never reaches DNS."""
+    if isinstance(host, (bytes, bytearray)):
+      host = bytes(host).decode("ascii", "replace")
+    if not isinstance(host, str):
+      return None
+    self._check_name(host)
+    ip = self.pins.get(_name(host))
+    if ip is None:
+      return None
+    if family not in (0, socket.AF_INET):
+      raise socket.gaierror(socket.EAI_FAMILY, "roe: a pinned name is IPv4 only")
+    if port is None:
+      port = 0
+    elif isinstance(port, (str, bytes)):
+      port = port.decode("ascii") if isinstance(port, bytes) else port
+      port = int(port) if port.isdigit() else socket.getservbyname(port)
+    return [(socket.AF_INET, type_ or socket.SOCK_STREAM, proto, "", (ip, port))]
 
   def report_fields(self):
     """The refusals for the worker status: a count and the distinct reasons, no target text."""
@@ -85,6 +128,18 @@ class TransportPolicy:
     raise TransportDenied(errno.EACCES, f"roe_strict: {reason}")
 
 
+def _name(host):
+  return host.lower().rstrip(".") if isinstance(host, str) else host
+
+
+def _is_ip(host):
+  try:
+    ipaddress.ip_address(host.split("%", 1)[0])
+  except ValueError:
+    return False
+  return True
+
+
 def _resolve(host, family=0):
   """The addresses `host` names, in resolver order, without duplicates; empty when it does not resolve."""
   try:
@@ -96,6 +151,42 @@ def _resolve(host, family=0):
     return list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None, family)))
   except OSError:
     return []
+
+
+def policy_for(config, target, *, roe_strict, user_agent=""):
+  """RM-165: the policy of one job, from its snapshot (`config`: a dict or a `JobConfig`), or None for a lax job
+  with no pin, vhost, host list or exclusion, which runs exactly as before.
+
+  The connect IP is the pin, or the IPv4 address; the address name and every vhost are pinned to it, so each is
+  sent as Host and SNI while DNS is never asked. Vhosts on an unpinned hostname follow the name's one resolution.
+  A CIDR job is scoped to its expanded hosts. The identifying User-Agent stays a `roe_strict` rule."""
+  read = config.get if isinstance(config, dict) else (lambda key: getattr(config, key, None))
+
+  def get(key, kind):
+    # The snapshot was checked against the binding before any worker starts (`validate_effective_config`);
+    # a value of another type is a stand-in config (a test double), never a pin.
+    value = read(key)
+    return value if isinstance(value, kind) else None
+  pin, vhosts, hosts = get("target_pin_ip", str), list(get("target_vhosts", list) or ()), list(get("target_hosts", list) or ())
+  exclusions = get("engagement_exclusions", dict) or None
+  if not (roe_strict or pin or vhosts or hosts or exclusions):
+    return None
+  if hosts:
+    return TransportPolicy(None, user_agent if roe_strict else "", hosts=hosts, exclusions=exclusions)
+  connect_ip = pin or (target if _is_ip(target) else None)
+  if connect_ip is None and vhosts:
+    resolved = _resolve(target)
+    connect_ip = resolved[0] if resolved else None
+  names = ([] if _is_ip(target) else [target]) + vhosts
+  pins = {name: connect_ip for name in names} if connect_ip else {}
+  return TransportPolicy(target, user_agent if roe_strict else "", pins=pins, exclusions=exclusions,
+                         scoped=bool(roe_strict or pin or vhosts))
+
+
+def may_ask_dns(host):
+  """RM-165: whether a probe may hand `host` to the resolver itself (outside `socket.getaddrinfo`): an IP
+  always, a hostname only on a thread without a policy."""
+  return current() is None or _is_ip(str(host))
 
 
 def current():
@@ -165,6 +256,13 @@ def _install():
       return real_sendto(self, data, *args)
 
     cls.connect, cls.connect_ex, cls.sendto = connect, connect_ex, sendto
+
+    def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+      policy = current()
+      answer = policy.answer(host, port, family, type, proto) if policy is not None else None
+      return answer if answer is not None else _real_getaddrinfo(host, port, family, type, proto, flags)
+
+    socket.getaddrinfo = getaddrinfo
     real_default_headers = requests.sessions.default_headers
 
     def default_headers():

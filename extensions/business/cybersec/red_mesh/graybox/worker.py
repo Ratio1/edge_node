@@ -114,10 +114,12 @@ class GrayboxLocalWorker(BaseLocalWorker):
     self.suppressed_ids = (
       (anonymous_runner.ROE_SUPPRESSED if self.credential_attempts == "auth_only" else frozenset())
       | (anonymous_runner.ROE_STRICT_OFF if self.roe_strict else frozenset()))
-    if self.roe_strict:
-      from ..worker.transport_guard import TransportPolicy
-      self.transport_policy = TransportPolicy(
-        parsed.hostname, user_agent=getattr(job_config, "scanner_user_agent", "") or f"RedMesh (job {job_id})")
+    # RM-165: a pinned URL host or engagement exclusions also run under a policy (no `roe_strict`); the URL host
+    # stays the Host header and SNI while the socket goes to the pin.
+    from ..worker.transport_guard import policy_for
+    self.transport_policy = policy_for(
+      job_config, parsed.hostname, roe_strict=self.roe_strict,
+      user_agent=getattr(job_config, "scanner_user_agent", "") or f"RedMesh (job {job_id})")
     self._execution_identity = execution_identity
     self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
     self._port_key = str(self._port)

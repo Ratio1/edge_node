@@ -32,7 +32,7 @@ from ..graybox.models.target_config import (
 from ..graybox.http_client import validate_target_config_paths
 from ..graybox.safety import SafetyControls
 from ..repositories import JobStateRepository
-from ..tenancy.effective_targets import resolve_launch_target, validate_effective_config
+from ..tenancy.effective_targets import resolve_launch_target, target_snapshot, validate_effective_config
 from ..graybox.scenario_runtime import (
   GRAYBOX_ASSIGNMENT_MIRROR,
   GRAYBOX_ASSIGNMENT_SLICE,
@@ -1388,7 +1388,13 @@ def announce_launch(
         "contract_sha256": engagement["contract_sha256"],
         "engagement_authorized_ports": engagement["authorized_ports"],
         "engagement_authorized_tests": engagement["authorized_tests"],
-        "engagement_allow_unauthenticated": engagement.get("allow_unauthenticated", False)} if engagement is not None else {}),
+        "engagement_allow_unauthenticated": engagement.get("allow_unauthenticated", False),
+        # RM-165: the exclusions and declared source IPs, each only when the engagement has them.
+        **{"engagement_" + key: engagement[key] for key in ("exclusions", "declared_source_ips") if key in engagement},
+        } if engagement is not None else {}),
+    # RM-165: the bound target's pin, vhosts and CIDR expansion (after the exclusions) for the workers.
+    **(target_snapshot(execution_context.to_dict()["asset_target"], (engagement or {}).get("exclusions"))
+       if execution_context is not None else {}),
     # RM-281: beside the scope. RM-164: under roe_strict the effective value (`auth_only`), with or without an
     # engagement, so an RM-281 Phase 1 worker aborts the job; under `none` the asset value (the worker derives
     # `auth_only`).
@@ -1413,7 +1419,8 @@ def announce_launch(
     end_attestation_required=bool(blockchain_attestation_enabled),
   )
 
-  validate_effective_config(job_config.to_dict(), target=target)
+  validate_effective_config(job_config.to_dict(), target=target,
+                            engagement=engagement if execution_context is not None else None)
   persisted_config, job_config_cid = persist_job_config_with_secrets(
     owner,
     job_id=job_id,
@@ -1933,7 +1940,10 @@ def launch_webapp_scan(
     return auth_error
   # RM-273 (D30): a private-range target needs the engagement's allow_private_targets.
   allow_private = ((engagement or {}).get("context") or {}).get("allow_private_targets") is True
-  private_reason = None if allow_private else SafetyControls.private_target_reason(target)
+  # RM-165: a pinned URL host is checked on its pin, never resolved through DNS.
+  pin = execution_context.to_dict()["asset_target"].get("pinIp") if execution_context is not None else None
+  private_reason = None if allow_private else SafetyControls.private_target_reason(
+    target, resolver=(lambda host, port: [(None, None, None, "", (pin, 0))]) if pin else None)
   if private_reason:
     return validation_error(private_reason)
   path_scope_errors = validate_target_config_paths(

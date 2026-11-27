@@ -164,6 +164,14 @@ class JobConfig:
   engagement_credential_attempts: str = None
   # RM-281 Phase 2: the targeted asset's `allow_unauthenticated` at launch; False before the key existed.
   engagement_allow_unauthenticated: bool = False
+  # RM-165: the engagement's exclusions and declared source IPs at launch, and the bound target's pin, vhosts
+  # and (a CIDR asset) expanded hosts after exclusions; each None when absent. `validate_effective_config`
+  # refuses a target field that differs from the binding.
+  engagement_exclusions: dict = None
+  engagement_declared_source_ips: list = None
+  target_pin_ip: str = None
+  target_vhosts: list = None
+  target_hosts: list = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -273,6 +281,11 @@ class JobConfig:
       engagement_authorized_tests=d.get("engagement_authorized_tests"),
       engagement_credential_attempts=d.get("engagement_credential_attempts"),
       engagement_allow_unauthenticated=d.get("engagement_allow_unauthenticated") is True,   # only a real true widens a scan
+      engagement_exclusions=d.get("engagement_exclusions"),
+      engagement_declared_source_ips=d.get("engagement_declared_source_ips"),
+      target_pin_ip=d.get("target_pin_ip"),
+      target_vhosts=d.get("target_vhosts"),
+      target_hosts=d.get("target_hosts"),
     )
 
   # -- Phase 3 PR-3.3: convenience accessors for the typed shape --

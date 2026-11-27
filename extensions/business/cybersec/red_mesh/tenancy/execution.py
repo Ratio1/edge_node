@@ -22,6 +22,8 @@ _ENGAGEMENT_ASSET_ID = re.compile(r"ea_[1-9][0-9]*")
 _POLICY_FIELDS = frozenset({"engagement", "asset_environment"})
 _ENGAGEMENT_FIELDS = frozenset({"engagement_id", "engagement_hash", "context", "authorization",
                                 "contract_sha256", "authorized_ports", "authorized_tests"})
+# RM-165: the engagement's exclusions and declared source IPs ride on the facts only when the row has them.
+_ENGAGEMENT_ROE_FIELDS = ("exclusions", "declared_source_ips")
 
 
 def _validate_facts(value, *, failure_policy=True):
@@ -63,11 +65,12 @@ def _validate_engagement(value):
   # Imported here: `engagements` loads the models package, which imports this module.
   from .engagements import valid_engagement_id
   # RM-281: `credential_attempts` rides on the facts of an RM-281 launch; the other fields are all required.
-  if (not isinstance(value, dict) or not _ENGAGEMENT_FIELDS <= set(value) <= _ENGAGEMENT_FIELDS | {"credential_attempts", "allow_unauthenticated"}
+  if (not isinstance(value, dict) or not _ENGAGEMENT_FIELDS <= set(value) <= _ENGAGEMENT_FIELDS | {"credential_attempts", "allow_unauthenticated", *_ENGAGEMENT_ROE_FIELDS}
       or not valid_engagement_id(value["engagement_id"]) or not valid_digest(value["engagement_hash"])
       or not valid_digest(value["contract_sha256"])
       or not isinstance(value["context"], dict) or not isinstance(value["authorization"], dict)
-      or not isinstance(value.get("allow_unauthenticated", False), bool)):
+      or not isinstance(value.get("allow_unauthenticated", False), bool)
+      or not isinstance(value.get("exclusions", {}), dict) or not isinstance(value.get("declared_source_ips", []), list)):
     raise ValueError("Invalid execution engagement")
 
 
@@ -200,7 +203,8 @@ def triage_scope(binding):
     return None
   target = facts["asset_target"]
   if target["kind"] == "network":
-    return facts["tenant_id"], target["address"]
+    # RM-165: a CIDR asset's key is the CIDR text until findings are keyed per expanded host.
+    return facts["tenant_id"], target.get("address", target.get("cidr"))
   if target["kind"] == "webapp":
     match = _URL_AUTHORITY.match(target["url"])
     return (facts["tenant_id"], match[1].lower()) if match else None

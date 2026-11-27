@@ -26,7 +26,9 @@ from .integrations import integration_ids, valid_integration_id
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
                           engagement_id_for, normalize_asset_requests,
                           normalize_context, asset_scope, with_scope,
-                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, normalize_window, valid_doc_ref, valid_engagement_id)
+                          asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, valid_doc_ref, valid_engagement_id,
+                          ROE_RECORD_KEYS, check_conditional_cleared, is_conditional, normalize_declared_source_ips, normalize_exclusions,
+                          normalize_local_window, normalize_window_tz, target_excluded)
 from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
                supporting_documents, tenant_assets, tenant_contracts)
 
@@ -810,6 +812,9 @@ class TenantAdministrationService:
     peers = self._configured_peers()
     fixed = bool(listed)
     considered = listed if fixed else sorted(address for address, assignment in assigned.items() if assignment["active"])
+    # RM-165: with declared source IPs, a node's published egress IP must be one of them (self-reported, O3).
+    declared = row.get("declared_source_ips")
+    directory = self._node_directory(considered) if declared else {}
 
     def reason(address):
       assignment = assigned.get(address)
@@ -817,7 +822,12 @@ class TenantAdministrationService:
         return "not_assigned"
       if assignment.get("draining"):
         return "draining"
-      return None if address in peers else "not_a_peer"
+      if address not in peers:
+        return "not_a_peer"
+      if declared:
+        egress = named_entry(directory, address)["ip"]
+        return "egress_unknown" if egress is None else None if egress in declared else "egress_not_declared"
+      return None
     return LaunchSet(considered, {address: reason(address) for address in considered}, fixed,
                      {address for address, assignment in assigned.items() if assignment["active"]}, peers)
 
@@ -892,6 +902,8 @@ class TenantAdministrationService:
       # RM-281: the key of the targeted asset (`allowed` when it names none).
       "credential_attempts": credential_attempts_of(entry) if entry else "allowed",
       "allow_unauthenticated": asset_allows_unauthenticated(entry) if entry else False,
+      # RM-165: the engagement's exclusions and declared source IPs, each only when the row has them.
+      **{key: row[key] for key in ("exclusions", "declared_source_ips") if key in row},
       # `AuthorizationRef` shape, so reports, exports and SIEM hooks read the job snapshot as
       # before. The signed basis is the engagement's contract, signed by the tenant's legal signer. No
       # document reference: the job is readable under `reports:view`, while the contract itself is
@@ -930,6 +942,8 @@ class TenantAdministrationService:
     tenant, account, row, entry = self._execution_entry_for_account(
       account, tenant_id, engagement_id, engagement_asset_id)
     engagement = self._execution_engagement(tenant, row, entry)
+    if is_conditional(entry):  # RM-165: after check 11b; a superseding engagement clears it
+      raise AdministrationDenied(400, "asset_conditional")
     launch = self._engagement_launch_set(tenant, row)
     eligible = {address for address, reason in launch.reasons.items() if reason is None}
     if selected_peers is not None and (not isinstance(selected_peers, list)
@@ -994,6 +1008,15 @@ class TenantAdministrationService:
         "eligible_nodes": eligible})
     except (ValueError, TypeError, RecursionError) as exc:
       raise TenantStoreError("Invalid current execution facts") from exc
+
+  def engagement_snapshot_facts(self, binding):
+    """RM-165: the RoE facts a worker checks its job config against: the bound engagement row's `exclusions` and
+    `declared_source_ips`, each only when the row has it. The row must still be the bound one (same hash)."""
+    saved = (binding if isinstance(binding, ExecutionBinding) else ExecutionBinding(binding)).to_dict()
+    row = self.store.get("engagement", saved["tenant_id"], saved["engagement_id"])
+    if row is None or row["engagement_hash"] != saved["engagement_hash"]:
+      raise AdministrationDenied(409, "invalid_execution_binding")
+    return {key: row[key] for key in ("exclusions", "declared_source_ips") if key in row}
 
   def engagement_end_reason(self, tenant_id, engagement_id):
     """Why an admitted job's engagement no longer covers it, or None while it does.
@@ -1159,7 +1182,9 @@ class TenantAdministrationService:
                # RM-281: a model asset takes no such key.
                **({"credentialAttempts": credential_attempts_of(entry)} if entry["kind"] != "model" else {}),
                # RM-281 Phase 2: a webapp entry prints the flag, false when absent.
-               **({"allowUnauthenticated": asset_allows_unauthenticated(entry)} if entry["kind"] == "webapp" else {})}
+               **({"allowUnauthenticated": asset_allows_unauthenticated(entry)} if entry["kind"] == "webapp" else {}),
+               # RM-165: present only on a conditional entry.
+               **({"conditional": True} if is_conditional(entry) else {})}
               for entry in row["assets"]]
     return {
       "tenantId": row["tenant_id"], "engagementId": row["engagement_id"],
@@ -1171,6 +1196,9 @@ class TenantAdministrationService:
                      **self._engagement_document(document)} for document in row["documents"]],
       "supersedes": row.get("supersedes"), "supersededBy": row.get("superseded_by"), "context": row["context"],
       "assets": assets, "engagementHash": row["engagement_hash"],
+      # RM-165: each only when the row has it.
+      **{camel: row[key] for key, camel in (("exclusions", "exclusions"), ("window_tz", "windowTz"),
+                                            ("declared_source_ips", "declaredSourceIps")) if key in row},
       # No registry function anchors an arbitrary hash yet (owner, 2026-09-28): always pending.
       "anchor": {"status": "pending"},
       "active": row["active"], "createdBy": row["created_by"], "createdAt": row["created_at"],
@@ -1266,18 +1294,24 @@ class TenantAdministrationService:
 
   @staticmethod
   def _engagement_request(display_name, valid_from, valid_until, context, assets,
-                          documents, supersedes, creator, contract_id=None):
+                          documents, supersedes, creator, contract_id=None, roe=None):
     """The request as sent, normalized without any store read: the replay intent. RM-109 phase 4:
     `creator` None skips the uploader rule (an engagement draft's packs are checked for the platform
     role instead, by `activate_engagement_draft`). RM-133: `contract_id` enters the intent only when
-    it was sent, so a request made before the pick existed replays unchanged."""
+    it was sent, so a request made before the pick existed replays unchanged. RM-165: `roe` holds the
+    engagement-level `exclusions`, `window_tz` and `declared_source_ips` as sent; each enters the intent only
+    when not its default, and the window may be local time in `window_tz` (the intent holds the UTC instants)."""
     try:
       display_name = normalize_name(display_name)
     except (ValueError, TypeError):
       raise AdministrationDenied(400, "invalid_request") from None
+    roe = roe or {}
     try:
-      valid_from, valid_until = normalize_window(valid_from, valid_until)
+      window_tz = normalize_window_tz(roe.get("window_tz"))
+      valid_from, valid_until = normalize_local_window(valid_from, valid_until, window_tz)
       context = normalize_context(context)
+      keys = {"exclusions": normalize_exclusions(roe.get("exclusions")), "window_tz": window_tz,
+              "declared_source_ips": normalize_declared_source_ips(roe.get("declared_source_ips"))}
     except EngagementInvalid as exc:
       raise AdministrationDenied(400, exc.code) from None
     # The plugin verified every document; the uploader rule is re-checked here (phase-1 precedent).
@@ -1303,11 +1337,13 @@ class TenantAdministrationService:
             "documents": [[document[key] for key in ("kind", "sha256", "title", "comment")]
                           for document in documents],
             "supersedes": supersedes, "assets": assets,
-            **({"contract_id": contract_id} if contract_id is not None else {})}
+            **({"contract_id": contract_id} if contract_id is not None else {}),
+            **{key: value for key, value in keys.items() if value is not None}}
 
   @_endpoint
   def create_engagement(self, actor, tenant_id, request_id, display_name, valid_from,
-                        valid_until, context, assets, documents=None, supersedes=None, contract_id=None):
+                        valid_until, context, assets, documents=None, supersedes=None, contract_id=None,
+                        exclusions=None, window_tz=None, declared_source_ips=None):
     """`documents` are the references `services.engagement_documents.resolve_engagement_document`
     verified outside this lock, in the order they are numbered (`ed_1`, `ed_2`, ...). RM-133:
     `contract_id` picks one of the tenant's contracts; absent, `c_1` as before. RM-248: a replacement
@@ -1324,7 +1360,8 @@ class TenantAdministrationService:
     documents = [] if documents is None else documents
     request = self._engagement_request(
       display_name, valid_from, valid_until, context, assets, documents,
-      supersedes, account.account_id, contract_id)
+      supersedes, account.account_id, contract_id,
+      roe={"exclusions": exclusions, "window_tz": window_tz, "declared_source_ips": declared_source_ips})
     record = self._engagement_record(account, tenant_id, request_id, request, contract_sha256, documents, supersedes)
     # Replay is decided on the request alone.
     existing = self.store.get("engagement", tenant_id, engagement_id)
@@ -1335,6 +1372,7 @@ class TenantAdministrationService:
       return {**self._engagement_row(existing, tenant), "replayed": True}
     stored = self._engagement_assets(request["assets"], {"tenant_id": tenant_id})
     self._roe_checked(assets, stored)
+    self._exclusions_checked(stored, request.get("exclusions"))
     record = self._with_assets(record, stored)
     self.store.put("engagement", tenant_id, engagement_id, record=record)
     # `replayed` says whether this call wrote, decided under the lock (the plugin audits on it).
@@ -1369,6 +1407,12 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, exc.code) from None
 
   @staticmethod
+  def _exclusions_checked(stored, exclusions):
+    """RM-165: an entry whose whole target is excluded (address, pin, vhost, URL host; every host of a CIDR)."""
+    if any(target_excluded(entry["target"], exclusions) for entry in stored):
+      raise AdministrationDenied(400, "asset_excluded")
+
+  @staticmethod
   def _with_assets(record, assets):
     return {**record, "assets": assets, "engagement_hash": engagement_hash({**record, "assets": assets})}
 
@@ -1388,6 +1432,7 @@ class TenantAdministrationService:
       **({"supersedes": supersedes} if supersedes is not None else {}),
       "context": request["context"],
       "assets": request["assets"],
+      **{key: request[key] for key in ROE_RECORD_KEYS if key in request},
       "active": True, "created_by": account.account_id,
       "created_at": datetime.now(timezone.utc).isoformat(),
       "create_intent_digest": canonical_digest(intent),
@@ -3417,6 +3462,15 @@ class TenantAdministrationService:
     request = self._engagement_request(
       row["display_name"], row["valid_from"], row["valid_until"],
       row["context"], engagement_drafts.asset_requests(row["assets"]), packs, supersedes, None)
+    if supersedes is not None:
+      # RM-165: clearing a conditional flag needs a new `agreement`. The signed pack is not that confirmation,
+      # and a draft can add no agreement (its added documents are consents or other files) until slice 2, so a
+      # draft keeps every flag it holds.
+      try:
+        check_conditional_cleared(row["assets"], self.store.get("engagement", tenant_id, supersedes) or {},
+                                  engagement_drafts.added_refs(row))
+      except EngagementInvalid as exc:
+        raise AdministrationDenied(400, exc.code) from None
     if preflight:
       return None
     record = self._engagement_record(account, tenant_id, request_id, request, contract_sha256, packs, supersedes)

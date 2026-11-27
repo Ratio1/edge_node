@@ -261,7 +261,7 @@ def resolve_host(host, timeout=None, ordered=False):
       except Exception as exc:
         result.put((None, exc))
 
-    threading.Thread(target=_lookup, daemon=True).start()
+    threading.Thread(target=transport_guard.inherit(_lookup), daemon=True).start()  # RM-165: pins answer here too
     try:
       infos, error = result.get(timeout=timeout)
     except queue.Empty:

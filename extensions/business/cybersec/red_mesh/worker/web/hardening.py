@@ -10,6 +10,7 @@ from ...findings import AffectedAsset, Finding, Severity, probe_result, probe_er
 from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ..probe_registry import register_probe, CATEGORY_WEB_TEST
+from .discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
 
 
 class _WebHardeningMixin:
@@ -43,10 +44,8 @@ class _WebHardeningMixin:
       Structured findings on cookie flags and directory listing.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp_main = requests.get(base_url, timeout=self._target_timeout(3), verify=False)
@@ -157,10 +156,8 @@ class _WebHardeningMixin:
       Structured findings about security headers presence.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     _HEADER_META = {
       "Content-Security-Policy": (Severity.MEDIUM, "CWE-693", "A05:2021",
@@ -226,10 +223,8 @@ class _WebHardeningMixin:
       Structured findings related to CORS policy.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     try:
       malicious_origin = "https://attacker.example"
       resp = requests.get(
@@ -320,10 +315,8 @@ class _WebHardeningMixin:
       Structured findings about open redirects.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     try:
       payload = "https://attacker.example"
       redirect_url = base_url.rstrip("/") + f"/login?next={quote(payload, safe=':/')}"
@@ -385,10 +378,8 @@ class _WebHardeningMixin:
       Structured findings related to allowed HTTP methods.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     try:
       resp = requests.options(base_url, timeout=self._target_timeout(3), verify=False)
       allow = resp.headers.get("Allow", "")
@@ -465,10 +456,8 @@ class _WebHardeningMixin:
       Structured findings about missing CSRF protection.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # One finding per page + normalised action: two forms whose actions differ
     # only in a query or fragment would otherwise print two findings under one
@@ -592,8 +581,8 @@ class _WebHardeningMixin:
     if not self._login_attempts_allowed():
       return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)})
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     login_paths = ["/login", "/api/login", "/auth/login"]
     fake_user = f"nonexistent_user_{_secrets.token_hex(6)}"
@@ -690,8 +679,8 @@ class _WebHardeningMixin:
     if not self._login_attempts_allowed():
       return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)})
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     login_paths = ["/login", "/api/login", "/auth/login"]
     password = "WrongPassword123!"
@@ -792,8 +781,8 @@ class _WebHardeningMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp = requests.get(base_url, timeout=self._target_timeout(4), verify=False)
@@ -868,7 +857,7 @@ class _WebHardeningMixin:
     """
     Detect HTTPS pages loading resources over plain HTTP.
 
-    Only runs on HTTPS ports (443, 8443). Active mixed content (scripts) is
+    Only runs on HTTPS ports (443, 8443, or TLS seen by the fingerprint). Active mixed content (scripts) is
     HIGH; passive (images, stylesheets, iframes) is MEDIUM.
 
     Parameters
@@ -881,7 +870,7 @@ class _WebHardeningMixin:
     dict
     """
     findings_list = []
-    if port not in (443, 8443):
+    if web_scheme(self, port) != "https":
       return probe_result(findings=findings_list)
 
     base_url = f"https://{target}" if port == 443 else f"https://{target}:{port}"

@@ -1,6 +1,6 @@
 """Strict target, port-scope and digest values shared by engagements and execution; no runtime target requests."""
 from hashlib import sha256
-from ipaddress import IPv4Address, IPv6Address
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 import json
 import re
 from uuid import UUID
@@ -106,21 +106,96 @@ def _normalize_url(value, *, https_only=False):
   return f"{scheme}://{host}{':' + port if port else ''}{path}", decoded_path
 
 
+MAX_VHOSTS = 32
+CIDR_PREFIXES = (24, 30)  # RM-165: one CIDR asset is at most a /24 (254 hosts), at least a /30
+
+
+def is_ipv4(host):
+  try:
+    IPv4Address(host)
+  except ValueError:
+    return False
+  return True
+
+
+def normalize_ipv4(value):
+  """Canonical dotted-decimal IPv4 or ValueError (no IPv6: the scanner is IPv4)."""
+  if not isinstance(value, str) or not is_ipv4(value) or str(IPv4Address(value)) != value:
+    raise ValueError("Invalid IPv4")
+  return value
+
+
+def normalize_cidr(value, prefixes=CIDR_PREFIXES):
+  """Canonical IPv4 network `a.b.c.d/p` with `prefixes[0] <= p <= prefixes[1]` and zero host bits."""
+  if not isinstance(value, str) or "/" not in value:
+    raise ValueError("Invalid CIDR")
+  normalize_ipv4(value.split("/", 1)[0])
+  network = IPv4Network(value, strict=True)  # host bits set: ValueError
+  if str(network) != value or not prefixes[0] <= network.prefixlen <= prefixes[1]:
+    raise ValueError("Invalid CIDR")
+  return value
+
+
+def cidr_hosts(cidr):
+  """The usable hosts of a canonical CIDR (network and broadcast removed), in address order."""
+  return [str(host) for host in IPv4Network(cidr).hosts()]
+
+
+def _normalize_vhosts(value, address):
+  if not isinstance(value, list) or not 1 <= len(value) <= MAX_VHOSTS:
+    raise ValueError("Invalid vhosts")
+  vhosts = [_normalize_host(vhost) if isinstance(vhost, str) else None for vhost in value]
+  if (None in vhosts or any(is_ipv4(vhost) for vhost in vhosts) or address in vhosts
+      or len(set(vhosts)) != len(vhosts)):
+    raise ValueError("Invalid vhosts")
+  return sorted(vhosts)
+
+
+def target_hosts(target):
+  """RM-165: every host name or IPv4 a target names (address, pin, vhosts, URL host); a CIDR names none here."""
+  if target["kind"] == "network":
+    hosts = [target["address"]] if "address" in target else []
+  elif target["kind"] == "webapp":
+    hosts = [re.fullmatch(r"https?://(\[[^\]]+\]|[^/:]+).*", target["url"])[1]]
+  else:
+    return []
+  return hosts + ([target["pinIp"]] if "pinIp" in target else []) + list(target.get("vhosts", ()))
+
+
 def normalize_target(value):
+  """The stored target. RM-165: a network target may pin a hostname (`pinIp`), add name-based `vhosts` on the
+  same IP, or be one IPv4 `cidr`; a webapp may pin its DNS host. An absent key is "not set", so every target
+  written before keeps its shape and `target_digest`."""
   if not isinstance(value, dict):
     raise ValueError("Invalid target")
-  if value.get("kind") == "network" and set(value) == {"kind", "address"}:
+  if value.get("kind") == "network" and set(value) == {"kind", "cidr"}:
+    return {"kind": "network", "cidr": normalize_cidr(value["cidr"])}
+  if value.get("kind") == "network" and {"kind", "address"} <= set(value) <= {"kind", "address", "pinIp", "vhosts"}:
     address = value["address"]
-    # One host per job: canonical IPv4 or a lowercase hostname each worker resolves at scan time.
+    # Canonical IPv4 or a lowercase hostname; a hostname is resolved at scan time unless pinned.
     if not isinstance(address, str) or _normalize_host(address) != address:
       raise ValueError("Invalid target")
-    return {"kind": "network", "address": address}
-  if value.get("kind") == "webapp" and set(value) == {"kind", "url", "allowedPathPrefix"}:
+    target = {"kind": "network", "address": address}
+    if "pinIp" in value:
+      if is_ipv4(address):
+        raise ValueError("Invalid target")
+      target["pinIp"] = normalize_ipv4(value["pinIp"])
+    if "vhosts" in value:
+      target["vhosts"] = _normalize_vhosts(value["vhosts"], address)
+    return target
+  if value.get("kind") == "webapp" and {"kind", "url", "allowedPathPrefix"} <= set(value) <= {
+      "kind", "url", "allowedPathPrefix", "pinIp"}:
     url, path = _normalize_url(value["url"])
     prefix = _validated_path(value["allowedPathPrefix"], encoded=False).rstrip("/") or "/"
     if not path_in_scope(path, prefix):
       raise ValueError("Target outside allowed prefix")
-    return {"kind": "webapp", "url": url, "allowedPathPrefix": prefix}
+    target = {"kind": "webapp", "url": url, "allowedPathPrefix": prefix}
+    if "pinIp" in value:
+      host = target_hosts(target)[0]
+      if host.startswith("[") or is_ipv4(host):
+        raise ValueError("Invalid target")
+      target["pinIp"] = normalize_ipv4(value["pinIp"])
+    return target
   if value.get("kind") == "model" and set(value) == {"kind", "adapter", "endpointUrl", "model"}:
     endpoint, _ = _normalize_url(value["endpointUrl"], https_only=True)
     if value["adapter"] != "openai_compatible" or not endpoint.endswith("/chat/completions"):

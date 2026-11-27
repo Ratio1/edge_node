@@ -9,9 +9,12 @@ row: until a registry function exists every engagement's anchor is `pending`, an
 keeps it in its own record so an anchor write can never race a revoke.
 """
 from datetime import datetime, timezone
+from ipaddress import IPv4Address, IPv4Network
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .assets import canonical_digest, canonical_uuid, normalize_name, normalize_target, valid_digest
+from .assets import (_normalize_host, canonical_digest, canonical_uuid, cidr_hosts, is_ipv4, normalize_cidr,
+                     normalize_ipv4, normalize_name, normalize_target, target_hosts, valid_digest)
 from .contacts import valid_email, valid_phone
 from .identity import canonical_account_id
 from ..constants import FEATURE_CATALOG, GRAYBOX_PROBE_REGISTRY
@@ -117,6 +120,161 @@ ROE_ENFORCEMENT_UNAVAILABLE = "roe_enforcement_unavailable"
 # RM-164: the one safety profile a launch may name (absent = none); `roe_strict` is the whole RoE profile.
 ROE_STRICT = "roe_strict"
 SAFETY_PROFILES = ("", ROE_STRICT)
+
+
+# RM-165: an asset entry named in the engagement but not launchable until a superseding engagement clears it.
+# Stored only as `true` (absent = false).
+CONDITIONAL = "conditional"
+# RM-165: the engagement-level RoE keys, each absent at its default and hashed only when present (`/6` rows only).
+ROE_RECORD_KEYS = ("exclusions", "window_tz", "declared_source_ips")
+EXCLUSION_KINDS = ("cidrs", "domains", "hosts")
+MAX_EXCLUSIONS = 256
+MAX_DECLARED_SOURCE_IPS = 32
+_EXCLUSION_CIDR_PREFIXES = (8, 32)
+# UTC itself is the absent default; its aliases are refused so the zone the client signed is never ambiguous.
+_UTC_ALIASES = ("Etc/UTC", "Etc/UCT", "Etc/Universal", "Etc/Zulu", "UCT", "Universal", "Zulu", "GMT", "GMT0",
+                "GMT+0", "GMT-0", "Greenwich", "Etc/GMT", "Etc/GMT0", "Etc/GMT+0", "Etc/GMT-0", "Etc/Greenwich")
+_LOCAL_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+
+
+def normalize_exclusions(value):
+  """RM-165: `{hosts?, domains?, cidrs?}` sorted and unique, empty lists dropped; None when nothing is excluded
+  (the absent default). `hosts` are exact IPv4 or hostnames, `domains` DNS names (each with its subdomains),
+  `cidrs` canonical IPv4 networks /8 to /32; at most 256 entries in total."""
+  if value is None:
+    return None
+  if not isinstance(value, dict) or not set(value) <= set(EXCLUSION_KINDS) or any(
+      not isinstance(entries, list) for entries in value.values()):
+    raise EngagementInvalid("exclusions_invalid")
+  if sum(len(entries) for entries in value.values()) > MAX_EXCLUSIONS:
+    raise EngagementInvalid("exclusions_invalid")
+  rules = {}
+  try:
+    for kind in EXCLUSION_KINDS:
+      entries = value.get(kind) or []
+      if any(not isinstance(entry, str) for entry in entries):
+        raise ValueError("Invalid exclusion")
+      if kind == "cidrs":
+        entries = [normalize_cidr(entry, _EXCLUSION_CIDR_PREFIXES) for entry in entries]
+      else:
+        entries = [_normalize_host(entry) for entry in entries]
+        if kind == "domains" and any(is_ipv4(entry) for entry in entries):
+          raise ValueError("Invalid exclusion")
+      if entries:
+        rules[kind] = sorted(set(entries))
+  except (ValueError, UnicodeError):
+    raise EngagementInvalid("exclusions_invalid") from None
+  return rules or None
+
+
+def host_excluded(host, exclusions):
+  """RM-165: whether `host` (an IPv4 or a lowercase name) is excluded; `domains` match on a label boundary."""
+  if not exclusions:
+    return False
+  host = host.lower()
+  if host in exclusions.get("hosts", ()):
+    return True
+  if is_ipv4(host):
+    address = IPv4Address(host)
+    return any(address in IPv4Network(cidr) for cidr in exclusions.get("cidrs", ()))
+  return any(host == domain or host.endswith("." + domain) for domain in exclusions.get("domains", ()))
+
+
+def cidr_expansion(cidr, exclusions):
+  """RM-165: the hosts a CIDR asset scans: its usable hosts minus every excluded one, in address order."""
+  return [host for host in cidr_hosts(cidr) if not host_excluded(host, exclusions)]
+
+
+def target_excluded(target, exclusions):
+  """RM-165 write check: an address, pin, vhost or URL host that is excluded, or a CIDR wholly excluded."""
+  if "cidr" in target:
+    return not cidr_expansion(target["cidr"], exclusions)
+  return any(host_excluded(host, exclusions) for host in target_hosts(target))
+
+
+def normalize_window_tz(value):
+  """RM-165: an IANA zone name, None for the absent default (`UTC`, or nothing). UTC aliases are refused."""
+  if value in (None, "", "UTC"):
+    return None
+  if (not isinstance(value, str) or len(value) > 64 or value in _UTC_ALIASES
+      or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9_+-]+){0,2}", value)):
+    raise EngagementInvalid("window_tz_invalid")
+  try:
+    ZoneInfo(value)
+  except (ZoneInfoNotFoundError, ValueError, OSError):
+    raise EngagementInvalid("window_tz_invalid") from None
+  return value
+
+
+def _local_instant(value, zone):
+  """A `Z` instant as `normalize_instant`; with a zone, a local wall time converted to UTC, refused when the
+  DST change makes it not exist (gap) or exist twice (fold)."""
+  if zone is None or not isinstance(value, str) or not _LOCAL_TIME.fullmatch(value):
+    return normalize_instant(value)
+  try:
+    naive = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
+  except ValueError:
+    raise EngagementInvalid("window_invalid") from None
+  first, second = naive.replace(tzinfo=zone, fold=0), naive.replace(tzinfo=zone, fold=1)
+  instant = first.astimezone(timezone.utc)
+  if first.utcoffset() != second.utcoffset() or instant.astimezone(zone).replace(tzinfo=None) != naive:
+    raise EngagementInvalid("window_local_time_invalid")
+  return instant.strftime(_INSTANT)
+
+
+def normalize_local_window(valid_from, valid_until, window_tz):
+  """RM-165: `normalize_window` where, with `window_tz` (normalized), each end may be a local wall time."""
+  zone = ZoneInfo(window_tz) if window_tz else None
+  start, end = _local_instant(valid_from, zone), _local_instant(valid_until, zone)
+  return normalize_window(start, end)
+
+
+def normalize_declared_source_ips(value):
+  """RM-165: 1-32 canonical global IPv4 addresses in address order; None (no source check) when empty."""
+  if value is None or value == []:
+    return None
+  try:
+    if not isinstance(value, list) or len(value) > MAX_DECLARED_SOURCE_IPS or len(set(value)) != len(value):
+      raise ValueError("Invalid source IPs")
+    addresses = [normalize_ipv4(entry) for entry in value]
+    if not all(IPv4Address(entry).is_global for entry in addresses):
+      raise ValueError("Invalid source IPs")
+  except (ValueError, TypeError):
+    raise EngagementInvalid("declared_source_ips_invalid") from None
+  return sorted(addresses, key=IPv4Address)
+
+
+_ROE_NORMALIZERS = {"exclusions": normalize_exclusions, "window_tz": normalize_window_tz,
+                    "declared_source_ips": normalize_declared_source_ips}
+
+
+def _roe_keys_valid(row):
+  """RM-165: the engagement RoE keys only on a `/6` row, each in its stored (never default) form."""
+  present = [key for key in ROE_RECORD_KEYS if key in row]
+  if not present:
+    return True
+  if "authorized_tests" in row or not all("authorized_tests" in entry for entry in row["assets"]):
+    return False
+  try:
+    return all(row[key] is not None and _ROE_NORMALIZERS[key](row[key]) == row[key] for key in present)
+  except EngagementInvalid:
+    return False
+
+
+def is_conditional(entry):
+  """RM-165: whether an engagement asset entry waits for a confirmation; absent is false."""
+  return entry.get(CONDITIONAL) is True
+
+
+def check_conditional_cleared(assets, superseded, documents):
+  """RM-165: an entry the superseded engagement held conditional may drop the flag only when `documents` carry
+  an `agreement` whose SHA-256 the superseded engagement does not hold (the recorded confirmation)."""
+  held = {entry["asset_id"] for entry in superseded.get("assets", ()) if is_conditional(entry)}
+  if not any(entry["asset_id"] in held and not is_conditional(entry) for entry in assets):
+    return
+  known = {document["sha256"] for document in superseded.get("documents", ())}
+  if not any(document["kind"] == "agreement" and document["sha256"] not in known for document in documents):
+    raise EngagementInvalid("confirmation_document_required")
 
 
 def scope_keys(kind):
@@ -349,7 +507,7 @@ def normalize_asset_requests(value, keep_all=False):
     raise EngagementInvalid("engagement_asset_invalid")
   requests = []
   for entry in value:
-    if (not isinstance(entry, dict) or "asset_id" not in entry or not set(entry) <= {"asset_id", *_SCOPE_KEYS, CREDENTIAL_ATTEMPTS, ALLOW_UNAUTHENTICATED}
+    if (not isinstance(entry, dict) or "asset_id" not in entry or not set(entry) <= {"asset_id", *_SCOPE_KEYS, CREDENTIAL_ATTEMPTS, ALLOW_UNAUTHENTICATED, CONDITIONAL}
         or not valid_asset_id(entry["asset_id"])):
       raise EngagementInvalid("engagement_asset_invalid")
     request = {"asset_id": entry["asset_id"]}
@@ -363,6 +521,11 @@ def normalize_asset_requests(value, keep_all=False):
         raise EngagementInvalid("allow_unauthenticated_invalid")
       if keep_all or entry[ALLOW_UNAUTHENTICATED]:
         request[ALLOW_UNAUTHENTICATED] = entry[ALLOW_UNAUTHENTICATED]
+    if CONDITIONAL in entry:  # RM-165: the same rule, `false` its default
+      if not isinstance(entry[CONDITIONAL], bool):
+        raise EngagementInvalid("conditional_invalid")
+      if keep_all or entry[CONDITIONAL]:
+        request[CONDITIONAL] = entry[CONDITIONAL]
     for key, normalize in zip(_SCOPE_KEYS, (normalize_authorized_ports, normalize_authorized_tests)):
       if key in entry and (keep_all or normalize(entry[key]) != "all"):
         request[key] = normalize(entry[key])
@@ -397,7 +560,9 @@ def build_engagement_assets(requests, lookup):
       **{key: request.get(key, row.get(key, "all")) for key in scope_keys(target["kind"])},
       # RM-281: the same, stored only when not `allowed`.
       **({CREDENTIAL_ATTEMPTS: "auth_only"} if request.get(CREDENTIAL_ATTEMPTS, credential_attempts_of(row)) == "auth_only" else {}),
-      **({ALLOW_UNAUTHENTICATED: True} if request.get(ALLOW_UNAUTHENTICATED, row.get(ALLOW_UNAUTHENTICATED)) is True else {})})
+      **({ALLOW_UNAUTHENTICATED: True} if request.get(ALLOW_UNAUTHENTICATED, row.get(ALLOW_UNAUTHENTICATED)) is True else {}),
+      # RM-165: a held copy keeps `conditional` unless the request clears it.
+      **({CONDITIONAL: True} if request.get(CONDITIONAL, row.get(CONDITIONAL)) is True else {})})
     normalize_authorized_tests(assets[-1]["authorized_tests"], {target["kind"]})
   if len({entry["target_digest"] for entry in assets}) != len(assets):
     raise EngagementInvalid("engagement_asset_invalid")
@@ -458,7 +623,7 @@ def _asset_entry_valid(index, entry, empty_tests=False):
   base = {"engagement_asset_id", "asset_id", "display_name", "kind", "target", "target_digest"}
   # RM-277: the scope keys of its kind, or none (a `/4` entry). RM-281: and `credential_attempts` on a scoped
   # network or webapp entry, stored only as `auth_only`.
-  if kind not in ENGAGEMENT_ASSET_KINDS or set(entry) - {CREDENTIAL_ATTEMPTS, ALLOW_UNAUTHENTICATED} not in (base, base | set(scope_keys(kind))):
+  if kind not in ENGAGEMENT_ASSET_KINDS or set(entry) - {CREDENTIAL_ATTEMPTS, ALLOW_UNAUTHENTICATED, CONDITIONAL} not in (base, base | set(scope_keys(kind))):
     return False
   if CREDENTIAL_ATTEMPTS in entry and (
       kind == "model" or "authorized_tests" not in entry or entry[CREDENTIAL_ATTEMPTS] != "auth_only"):
@@ -466,6 +631,9 @@ def _asset_entry_valid(index, entry, empty_tests=False):
   # RM-281 Phase 2: `allow_unauthenticated` on a scoped webapp entry, stored only as `true`.
   if ALLOW_UNAUTHENTICATED in entry and (
       kind != "webapp" or "authorized_tests" not in entry or entry[ALLOW_UNAUTHENTICATED] is not True):
+    return False
+  # RM-165: `conditional` on a scoped entry, stored only as `true`.
+  if CONDITIONAL in entry and ("authorized_tests" not in entry or entry[CONDITIONAL] is not True):
     return False
   try:
     ports, tests = scope_of(entry)
@@ -499,6 +667,8 @@ def hashed_fields(record):
     # In stored order: `ea_<n>` is positional, and launches and reports name assets by it.
     "context": record["context"], "assets": record["assets"],
     **({"authorized_ports": record["authorized_ports"], "authorized_tests": record["authorized_tests"]} if legacy else {}),
+    # RM-165: each only when the row has it, so a row without them hashes exactly as before.
+    **{key: record[key] for key in ROE_RECORD_KEYS if key in record},
   }
 
 
@@ -569,6 +739,7 @@ def validate_engagement(row, ids):
       or len({entry["asset_id"] for entry in assets}) != len(assets)
       or not valid_digest(row.get("create_intent_digest"))
       or not _row_scope_valid(row)
+      or not _roe_keys_valid(row)
       or row.get("engagement_hash") != engagement_hash(row)):
     raise ValueError("Invalid engagement")
   if not row.get("created_by") or canonical_account_id(row["created_by"]) != row["created_by"]:

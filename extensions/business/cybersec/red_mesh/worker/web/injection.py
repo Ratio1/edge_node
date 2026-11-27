@@ -12,6 +12,7 @@ from ...cve_db import HINT_SPRING_FRAMEWORK, HINT_STRUTS2, probe_cve_fields
 from ..response_fingerprint import sanitize_excerpt
 from ... import cvss_vectors as V
 from ..probe_registry import register_probe, CATEGORY_WEB_TEST
+from .discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
 
 
 # Top-level keys a Spring Boot Actuator response carries, per endpoint.
@@ -123,8 +124,8 @@ class _InjectionTestBase:
     Iterate params x payloads, call check_fn(response, needle) for each,
     create findings via finding_factory(param, payload, response, url).
     """
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     findings = []
 
     for param in params:
@@ -175,8 +176,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     """
     findings_list = []
     request_errors = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     unix_needles = ("root:x:", "root:*:", "daemon:")
     win_needles = ("[boot loader]", "[operating systems]", "[fonts]")
@@ -288,8 +289,8 @@ class _WebInjectionMixin(_InjectionTestBase):
       Structured findings.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     xss_payloads = [
       ('<img src=x onerror=alert(1)>', 'onerror=alert'),
@@ -378,8 +379,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     """
     findings_list = []
     raw = {}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     sql_error_keywords = [
       "sql", "syntax", "mysql", "psql", "postgres", "sqlite", "ora-",
@@ -515,8 +516,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     ssti_payloads = [
       ("{{71*73}}", "5183", "Jinja2/Twig"),
@@ -626,8 +627,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     marker = "REDMESH_SHELLSHOCK_DETECT"
     shellshock_payload = f'() {{ :; }}; echo; echo {marker}'
@@ -709,8 +710,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. PHP 8.1.0-dev backdoor (User-Agentt header) ---
     try:
@@ -830,8 +831,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # S2-045: OGNL injection via Content-Type header
     # The payload evaluates a math expression; if Struts2 processes it,
@@ -952,8 +953,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     deser_endpoints = [
       {
@@ -1064,8 +1065,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. Actuator endpoints ---
     actuator_paths = [
@@ -1336,8 +1337,8 @@ class _WebInjectionMixin(_InjectionTestBase):
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     for path_prefix, resource in self._IDOR_PATHS:
       if findings_list:

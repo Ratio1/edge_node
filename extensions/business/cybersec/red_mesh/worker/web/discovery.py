@@ -42,10 +42,23 @@ def is_catch_all_title(title):
   )
 
 
-def web_base_url(target, port):
-  """The scheme://host[:port] every web probe builds for `port`."""
-  scheme = "https" if port in (443, 8443) else "http"
-  if port in (80, 443):
+def web_scheme(worker, port):
+  """RM-165: the scheme the fingerprint saw on `port` (`port_protocols` "https" or "http"), on any port; 80 stays
+  http. A port the fingerprint did not identify keeps the old rule: https on 443 and 8443, else http."""
+  if port == 80:
+    return "http"
+  protocols = (getattr(worker, "state", None) or {}).get("port_protocols") or {}
+  seen = protocols.get(port, protocols.get(str(port)))
+  if seen in ("http", "https"):
+    return seen
+  return "https" if port in (443, 8443) else "http"
+
+
+def web_base_url(target, port, scheme=None):
+  """The scheme://host[:port] every web probe builds for `port` (`scheme`: `web_scheme`, else the old rule); the
+  port is left out only when it is the scheme's default."""
+  scheme = scheme or ("https" if port in (443, 8443) else "http")
+  if port == (443 if scheme == "https" else 80):
     return f"{scheme}://{target}"
   return f"{scheme}://{target}:{port}"
 
@@ -225,7 +238,7 @@ class _WebDiscoveryMixin:
       Structured findings from endpoint checks.
     """
     findings_list = []
-    base_url = web_base_url(target, port)
+    base_url = web_base_url(target, port, web_scheme(self, port))
 
     # --- Catch-all detection: 200-for-all ---
     catch_all = self._host_is_catch_all(base_url)
@@ -377,10 +390,8 @@ class _WebDiscoveryMixin:
       Structured findings from homepage inspection.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     _MARKER_META = {
       # (severity, title, owasp_id) — private key is A08 (integrity), rest is A01 (access control)
@@ -443,8 +454,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"server": None, "powered_by": None, "generator": None, "technologies": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp = requests.get(base_url, timeout=self._target_timeout(4), verify=False)
@@ -565,8 +576,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"vpn_endpoints": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     vpn_checks = [
       {
@@ -656,10 +667,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"cms": None, "version": None}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- WordPress detection ---
     wp_version = None
@@ -1043,8 +1052,8 @@ class _WebDiscoveryMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. Trigger a 404 and inspect the error page ---
     try:
@@ -1164,8 +1173,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"java_server": None, "version": None, "framework": None}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. WebLogic detection ---
     weblogic_version = None
@@ -1561,8 +1570,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"js_libraries": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp = requests.get(base_url, timeout=self._target_timeout(4), verify=False)

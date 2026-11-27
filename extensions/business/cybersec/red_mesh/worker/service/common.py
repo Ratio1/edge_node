@@ -23,6 +23,7 @@ from ...models.finding_schema import (
 )
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
 from ._base import _ServiceProbeBase
+from ..web.discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
 
 
 CONTROL_REJECTED = "rejected"
@@ -412,8 +413,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     import re as _re
 
     findings = []
-    scheme = "https" if port in (443, 8443) else "http"
-    url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    url = web_base_url(target, port, scheme)
 
     result = {
       "banner": None,
@@ -791,8 +792,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)}, findings=[])
     findings = []
     raw = {"basic_auth_detected": False, "tested": 0, "accepted": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # Probe / and /admin for 401 + Basic auth
     auth_url = None

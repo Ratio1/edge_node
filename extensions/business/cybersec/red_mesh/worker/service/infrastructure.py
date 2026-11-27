@@ -633,9 +633,13 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     """
     candidates = set()
 
-    # 1. Reverse DNS of target → extract domain
+    # 1. Reverse DNS of target → extract domain. RM-165: never for a hostname under a transport policy (a
+    # pinned name must not reach DNS; `gethostbyaddr` resolves a name forward first).
     try:
       import socket as _socket
+      from ..transport_guard import may_ask_dns
+      if not may_ask_dns(target):
+        raise LookupError("pinned or policy-bound name")
       hostname, _, _ = _socket.gethostbyaddr(target)
       parts = hostname.split(".")
       if len(parts) >= 2:
