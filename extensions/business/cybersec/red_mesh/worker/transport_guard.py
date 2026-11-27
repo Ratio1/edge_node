@@ -162,13 +162,13 @@ def policy_for(config, target, *, roe_strict, user_agent=""):
   A CIDR job is scoped to its expanded hosts. The identifying User-Agent stays a `roe_strict` rule."""
   read = config.get if isinstance(config, dict) else (lambda key: getattr(config, key, None))
 
-  def get(key, kind):
+  def field(key, kind):
     # The snapshot was checked against the binding before any worker starts (`validate_effective_config`);
     # a value of another type is a stand-in config (a test double), never a pin.
     value = read(key)
     return value if isinstance(value, kind) else None
-  pin, vhosts, hosts = get("target_pin_ip", str), list(get("target_vhosts", list) or ()), list(get("target_hosts", list) or ())
-  exclusions = get("engagement_exclusions", dict) or None
+  pin, vhosts, hosts = field("target_pin_ip", str), list(field("target_vhosts", list) or ()), list(field("target_hosts", list) or ())
+  exclusions = field("engagement_exclusions", dict) or None
   if not (roe_strict or pin or vhosts or hosts or exclusions):
     return None
   if hosts:
