@@ -42,7 +42,9 @@ class DetectionFetch:
   """
 
   def __init__(self, session_factory, base_url, budget, stopped, writes_allowed,
-               ceiling=DETECTION_CEILING):
+               ceiling=DETECTION_CEILING, anonymous=False):
+    self.anonymous = bool(anonymous)  # auth_mode none: the fixed POSTs are answered as absent here, no client call
+    self._stage1 = None  # (blocked, cut) when the detector's stage 1 ended
     self._session_factory = session_factory
     self._base_url = base_url.rstrip("/")
     self.host = urlsplit(self._base_url).hostname  # for the rules' asset check
@@ -62,7 +64,10 @@ class DetectionFetch:
     if (method not in _METHODS or not isinstance(path, str) or not path.startswith("/")
         or path.startswith("//") or (data is not None and method != "POST")):
       return None
-    if (method == "POST" or "?" in path) and not self._writes_allowed:
+    if method == "POST" and self.anonymous:
+      return None
+    fixed_post = method == "POST" and (path, data) in rules.READONLY_POSTS  # §11's read-only RPC calls
+    if (method == "POST" or "?" in path) and not (self._writes_allowed or fixed_post):
       return None
     if self.cut:
       return None
@@ -76,7 +81,12 @@ class DetectionFetch:
     if self._session is None:
       self._session = self._session_factory()
     try:
-      extra = {"headers": {"Accept": "application/json"}} if path in rules.JSON_PATHS else {}
+      headers = {"Accept": "application/json"} if path in rules.JSON_PATHS else {}
+      if fixed_post:
+        headers["Content-Type"] = rules.READONLY_POSTS[(path, data)]
+      if path in rules.BACKUPS:
+        headers["Range"] = rules.RANGE_HEADER  # the client reads the whole answer; the header asks the server for 64 bytes
+      extra = {"headers": headers} if headers else {}
       response = self._session.request(
         method, self._base_url + path, data=data, allow_redirects=False, throttle_retry=False, **extra)
     except RequestBudgetExhausted:
@@ -99,6 +109,10 @@ class DetectionFetch:
       if status == 429:  # the target asks us to slow down: the pass ends here
         self.cut = "budget"
     return response
+
+  def end_stage_1(self):
+    """The detector's stage 1 is over: a block or cut after this point is not the record's to read."""
+    self._stage1 = (self.blocked, self.cut)
 
   def close(self):
     if self._session is not None:
@@ -141,12 +155,14 @@ def build_record(result, fetch, reason=None):
     return _unknown("error", markers)
   if malformed:
     return _unknown("error", markers, refused)
+  # A 403 or 429 on a stage 2 or server stage path is the product's own answer, not a block of the detection.
+  blocked, cut = getattr(fetch, "_stage1", None) or (fetch.blocked, fetch.cut)
   if fetch.cut == "stopped":
     return _unknown("stopped", markers, refused)
-  if fetch.blocked or result.get("blocked") is True:
+  if blocked or result.get("blocked") is True:
     return _unknown("blocked", markers, refused)
-  if fetch.cut:
-    return _unknown(fetch.cut, markers, refused)
+  if cut:
+    return _unknown(cut, markers, refused)
   if not fetch.answered:
     return _unknown("no_response", markers, refused)
   return {"product": "custom", "version": None, "framework": None, "evidence": evidence}

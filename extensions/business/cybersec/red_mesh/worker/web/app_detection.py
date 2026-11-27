@@ -11,7 +11,7 @@ import zlib
 import requests
 
 from ... import cvss_vectors as V
-from ...cve_db import exposure_finding, product_cves
+from ...cve_db import ROLLING_SERIES_PRODUCTS, eol_finding, exposure_finding, product_cves
 from ...data_minimisation import title_value
 from ...findings import Finding, Severity, probe_result
 from ..probe_registry import register_probe, CATEGORY_WEB_TEST
@@ -24,7 +24,8 @@ _METHODS = ("GET", "HEAD", "OPTIONS")
 _NAMES = {
   "jupyter_server": "Jupyter Server", "streamlit": "Streamlit", "mailpit": "Mailpit",
   "docker": "Docker Engine", "seaweedfs": "SeaweedFS", "wordpress": "WordPress", "laravel": "Laravel",
-  "october": "October CMS",
+  "october": "October CMS", "odoo": "Odoo", "cpanel": "cPanel", "roundcube": "Roundcube", "cockpit": "Cockpit",
+  "nginx": "nginx", "iis": "IIS",
 }
 # Products the legacy `_web_test_cms_fingerprint` also reports as "<name> <version> detected": a different title keeps
 # the two findings apart. Its CVE findings are the same rows, which `_compute_risk_and_findings` keeps once per CVE.
@@ -50,6 +51,29 @@ _UNCATALOGUED = {
                V.SENSITIVE_DATA_EXPOSED, "/.env answered with KEY=VALUE lines",
                "The application's environment file is readable from the web; it holds the application's secrets.",
                "Serve the application from public/ only and deny dotfiles; rotate every secret the file held."),
+  "git_head": ("Git repository metadata readable from the web root", Severity.HIGH, "CWE-538",
+               V.SENSITIVE_DATA_EXPOSED, "/.git/HEAD answered with a ref line",
+               "The repository's HEAD file is readable from the web; the rest of the repository usually is too, with the "
+               "source code and its history.",
+               "Deny the .git directory in the web server and deploy from a build that carries no repository."),
+  "aspnet": ("ASP.NET version disclosed in a response header", Severity.LOW, "CWE-200",
+             V.INFO_DISCLOSURE_LOW, "The X-AspNet-Version header is present",
+             "The response names the ASP.NET version, which narrows the search for a matching vulnerability.",
+             "Set enableVersionHeader to false in the ASP.NET configuration, or remove the header."),
+  "webdav": ("WebDAV answers an OPTIONS request", Severity.MEDIUM, "CWE-749",
+             V.INFO_DISCLOSURE_MEDIUM, "OPTIONS / listed WebDAV methods or sent a DAV header",
+             "The server advertises WebDAV methods. They are not called; if file-write methods are enabled, "
+             "anonymous users may change content.",
+             "Remove the WebDAV module when no client needs it, and require authentication on it otherwise."),
+  "detailed_errors": ("IIS detailed error pages are enabled", Severity.MEDIUM, "CWE-209",
+                      V.INFO_DISCLOSURE_MEDIUM, "A 404 page showed the module, handler and physical path",
+                      "Error pages shown to remote users name the handler and the path of the site on disk.",
+                      "Set errorMode to DetailedLocalOnly or Custom for remote requests."),
+  "tilde": ("IIS answers 8.3 short-name requests", Severity.MEDIUM, "CWE-200",
+            V.INFO_DISCLOSURE_MEDIUM, "A short-name wildcard answered 404 and a control wildcard answered 400",
+            "The server answers differently when a path wildcard matches an 8.3 short name, which lets file and "
+            "folder names be guessed. Only the presence test was sent; no name was enumerated.",
+            "Disable 8.3 name creation (fsutil 8dot3name set 1) and recreate the site files, or block the tilde requests."),
 }
 
 
@@ -64,8 +88,8 @@ def _socket_of(raw):
   return None
 
 
-def _read_capped(response, max_seconds, read_timeout):
-  """The body of a streamed response, at most `MAX_BODY` decoded bytes, reading at most `MAX_BODY + 1` wire bytes.
+def _read_capped(response, max_seconds, read_timeout, limit=rules.MAX_BODY):
+  """The body of a streamed response, at most `limit` decoded bytes, reading at most `limit + 1` wire bytes.
 
   Reads the wire bytes (`decode_content=False`; `read1` returns what has arrived) one bounded pull at a time. A read that fails or stalls ends the
   read: the bytes already in hand are a partial body, not an error. If the server sent gzip or deflate despite
@@ -76,10 +100,10 @@ def _read_capped(response, max_seconds, read_timeout):
   deadline = time.monotonic() + max_seconds
   sock = _socket_of(raw)
   try:
-    while total <= rules.MAX_BODY and time.monotonic() < deadline:
+    while total <= limit and time.monotonic() < deadline:
       if sock is not None:  # a read waits for the time left, never longer than the request timeout
         sock.settimeout(max(0.05, min(read_timeout, deadline - time.monotonic())))
-      size = rules.MAX_BODY - total + 1
+      size = limit - total + 1
       piece = pull(size, decode_content=False)  # http.client undoes the chunk framing itself
       if not isinstance(piece, bytes) or not piece:  # EOF, or not a stream
         break
@@ -90,11 +114,11 @@ def _read_capped(response, max_seconds, read_timeout):
   body = b"".join(wire)
   encoding = str(response.headers.get("Content-Encoding", "")).strip().lower()
   if encoding in ("", "identity"):
-    return body[:rules.MAX_BODY]
+    return body[:limit]
   if encoding in ("gzip", "x-gzip", "deflate"):
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS if "gzip" in encoding else zlib.MAX_WBITS)
     try:
-      return decoder.decompress(body, rules.MAX_BODY)
+      return decoder.decompress(body, limit)
     except zlib.error:
       return b""
   return b""
@@ -111,7 +135,8 @@ class BoundedFetch:
   """`fetch(path, method="GET", data=None)` for the blackbox worker, under the §11 read limits.
 
   Refuses (returns None, sends nothing) a path outside `DETECTION_PATHS`, a method other than GET, HEAD or OPTIONS, and
-  a POST that is not one of `READONLY_POSTS`. Follows no redirect, streams the answer and reads at most 64 KB.
+  a POST that is not one of `READONLY_POSTS`. Follows no redirect, streams the answer and reads at most 64 KB (64 bytes
+  for a backup file, which is asked with a Range header).
   """
 
   def __init__(self, base_url, timeout, stopped=lambda: False):
@@ -131,12 +156,15 @@ class BoundedFetch:
     if path in rules.JSON_PATHS:
       headers["Accept"] = "application/json"
     if method == "POST":
-      headers["Content-Type"] = "text/xml"  # the only listed POST is the xmlrpc call
+      headers["Content-Type"] = rules.READONLY_POSTS[(path, data)]
+    limit = rules.MAX_BODY
+    if path in rules.BACKUPS:
+      headers["Range"], limit = rules.RANGE_HEADER, 64
     response = None
     try:
       response = requests.request(method, self._base_url + path, data=data, timeout=self._timeout, verify=False,
                                   allow_redirects=False, stream=True, headers=headers)
-      body = _read_capped(response, READ_SECONDS, self._timeout)
+      body = _read_capped(response, READ_SECONDS, self._timeout, limit)
       return _Bounded(response.status_code, response.headers, body.decode("utf-8", "replace"))
     except (requests.RequestException, OSError):
       return None
@@ -146,13 +174,14 @@ class BoundedFetch:
 
 
 class _WebAppDetectionMixin:
-  """Product detection of the data apps (Jupyter, Streamlit, SeaweedFS, Mailpit, Docker API)."""
+  """Product detection of the data apps, CMSs, Odoo, cPanel, Roundcube, Cockpit, and the nginx and IIS server stage."""
 
   @register_probe(
     display_name="Application detection",
     description=(
       "Name the product behind a web port from a few constant read-only requests (Jupyter Server, Streamlit, "
-      "SeaweedFS, Mailpit, Docker API), its version when visible, and whether its API answers with no login."
+      "SeaweedFS, Mailpit, Docker API, WordPress, Laravel, October CMS, Odoo, cPanel, Roundcube, Cockpit; nginx and "
+      "IIS when no application is found), its version when visible, and whether its API answers with no login."
     ),
     category=CATEGORY_WEB_TEST,
     default_cwe=(200, 306),
@@ -167,8 +196,17 @@ class _WebAppDetectionMixin:
     found = rules.detect_application(BoundedFetch(base_url, self._target_timeout(3), self.stop_event.is_set))
     key, version = found["product"], found["version"]
     raw.update(product=key, version=version, markers=found["markers"], counts=found["counts"], facts=found["facts"])
-    if key is None:
-      return probe_result(raw_data=raw, findings=[])
+    findings = []
+    if key is not None:
+      findings = self._app_findings(found, target, port)
+    server = found.get("server")
+    if server:  # nginx or IIS: raw data and its own issues only, no product finding and no CVE lookup
+      raw["server"] = {k: server[k] for k in ("product", "version", "markers", "counts", "facts")}
+      findings += self._issue_findings(server, target, port, "Matched: " + "; ".join(server["markers"]))
+    return probe_result(raw_data=raw, findings=findings)
+
+  def _app_findings(self, found, target, port):
+    key, version = found["product"], found["version"]
     name = _NAMES[key]
     cve_data, cve_findings = product_cves(key, version)
     verb = "profile" if key in _PROFILED else "detected"
@@ -181,15 +219,23 @@ class _WebAppDetectionMixin:
       confidence="certain", product=key, version=version or "", cve_data=cve_data,
     )]
     findings += cve_findings
+    eol = eol_finding(key, version) if key in ROLLING_SERIES_PRODUCTS and version else None
+    if eol:  # no CVE match on a rolling series, but its end of life is the series'
+      findings.append(eol)
+    return findings + self._issue_findings(found, target, port, evidence)
+
+  def _issue_findings(self, found, target, port, evidence):
+    """The exposure, uncatalogued and Docker findings of a result (an application, or the `server` section)."""
+    key, version, facts = found["product"], found["version"], found["facts"]
+    name = _NAMES[key]
+    findings = []
     for exposure_id in found["exposures"]:
       findings.append(exposure_finding(
         exposure_id, description=f"{name} on {target}:{port} answers an unauthenticated request.",
         evidence=evidence, confidence="certain", product=key, version=version or ""))
-    facts = found["facts"]
-    present = {"xmlrpc": any((facts.get("xmlrpc") or {}).values()), "telescope": facts.get("telescope"),
-               "horizon": facts.get("horizon"), "env_keys": facts.get("env_keys")}
     for flag, (label, severity, cwe, vector, signal, text, remediation) in _UNCATALOGUED.items():
-      if present[flag]:
+      present = facts.get(flag)
+      if any(present.values()) if isinstance(present, dict) else present:
         if flag == "xmlrpc":
           signal = signal.format(" and ".join(m for m, on in (("system.multicall", facts["xmlrpc"]["multicall"]),
                                                              ("pingback.ping", facts["xmlrpc"]["pingback"])) if on))
@@ -207,4 +253,4 @@ class _WebAppDetectionMixin:
                      "plugin may still refuse them."),
         evidence=evidence, remediation="Do not expose the Docker API over TCP; require TLS client certificates.",
         cwe_id="CWE-306", confidence="firm", product=key, version=version or ""))
-    return probe_result(raw_data=raw, findings=findings)
+    return findings

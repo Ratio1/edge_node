@@ -39,6 +39,10 @@ ALLOWED_WITHOUT_CATALOG_ROW = {
   "docker": "Docker API probe key; not in the RM-282 table, so product_cves reports no_feed_data",
   "laravel": "RM-166 key for the framework; Ignition has no anonymous version, so product_cves reports no_feed_data",
   "october": "RM-282 product table key (october); no static catalog row",
+  "odoo": "RM-282 product table key (odoo); a rolling series (R1), so product_cves looks no row up; its eol row is used",
+  "cpanel": "RM-282 product table key (cpanel); the login page shows no build, so product_cves reports version_unknown",
+  "roundcube": "RM-282 product table key (roundcube); no static catalog row",
+  "cockpit": "RM-282 product table key (cockpit); the login page shows no version, so no CVE lookup runs",
 }
 
 

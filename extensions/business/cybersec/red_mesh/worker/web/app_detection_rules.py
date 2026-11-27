@@ -10,6 +10,7 @@ nothing is POSTed (`READONLY_POSTS` is the fixed list for the families that need
 object or message body.
 """
 
+import hashlib
 import json
 import re
 
@@ -22,13 +23,38 @@ CANARY_PATH = "/redmesh-canary-7c1e9a"  # a path no product serves: a 200 here m
 XMLRPC_PATH = "/xmlrpc.php"
 # WordPress `system.listMethods`: a list of method names, no login attempt. Never `system.multicall` or `pingback.ping`.
 XMLRPC_BODY = '<?xml version="1.0"?><methodCall><methodName>system.listMethods</methodName><params></params></methodCall>'
-# (path, fixed body) of the read-only RPC POSTs a family may send; any other POST is refused.
-READONLY_POSTS = frozenset({(XMLRPC_PATH, XMLRPC_BODY)})
+# Odoo JSON-RPC: `version_info` (the series) and `database/list` (counted, never kept). Both take the same empty call.
+ODOO_VERSION_PATH, ODOO_LIST_PATH = "/web/webclient/version_info", "/web/database/list"
+ODOO_RPC_BODY = '{"jsonrpc":"2.0","method":"call","params":{}}'
+# (path, fixed body) -> content type, of the read-only RPC POSTs a family may send; any other POST is refused. Both
+# workers send exactly these, with this content type (§11 permits them; the graybox worker needs no `writes_allowed`).
+READONLY_POSTS = {(XMLRPC_PATH, XMLRPC_BODY): "text/xml", (ODOO_VERSION_PATH, ODOO_RPC_BODY): "application/json",
+                  (ODOO_LIST_PATH, ODOO_RPC_BODY): "application/json"}
 # A constant 404 path asked with `Accept: application/json`: Laravel answers a debug trace to it when APP_DEBUG is on.
 JSON_404_PATH = "/redmesh-json-404-5d2b"
 JSON_PATHS = frozenset({JSON_404_PATH})
 
-PRODUCT_KEYS = ("jupyter_server", "streamlit", "mailpit", "docker", "seaweedfs", "wordpress", "laravel", "october")
+PRODUCT_KEYS = ("jupyter_server", "streamlit", "mailpit", "docker", "seaweedfs", "wordpress", "laravel", "october",
+                "odoo", "cpanel", "roundcube", "cockpit")
+# Web servers: named in the result's `server` section only, never as the application (a custom app behind nginx stays
+# `custom`), and with no CVE lookup here (the legacy service probe owns nginx CVEs, with its distro backport rules).
+SERVER_KEYS = ("nginx", "iis")
+# One total for a host, the graybox DETECTION_CEILING, applied in both workers. The server stage takes what stage 1 and the
+# application's stage 2 left, in a fixed order, and names in `facts.skipped` what the cap kept it from running.
+TOTAL_MAX = 32
+
+# IIS 8.3 short-name presence test: the 6 requests of research 04 (3 methods x a wildcard path and a constant control).
+# A presence test only: never the enumeration of names. Only the methods design §11 permits.
+TILDE_PATHS = ("/*~1*/a.aspx", "/redmesh7c1e9a*~1*/a.aspx")
+TILDE_METHODS = ("GET", "HEAD", "OPTIONS")
+# nginx: `alias` off by a slash. `/static/` is the location; `/static../static/` reaches the same directory when it is.
+# The control has the same shape under a prefix no location has: it must answer unlike the dotted path.
+ALIAS_PATHS = ("/static/", "/static../static/", "/redmesh-5d2b../static/")
+RANGE_HEADER = "bytes=0-63"  # a backup check needs the file's first bytes only
+GIT_HEAD = "/.git/HEAD"
+# Constant backup names, each checked by its file signature; the content is never kept.
+BACKUPS = {"/backup.zip": "zip", "/site.zip": "zip", "/www.zip": "zip", "/backup.tar.gz": "gzip",
+           "/backup.sql": "sql", "/dump.sql": "sql"}
 
 # Constant lists: a plugin or theme is only looked for by these slugs, never by a name read from a page.
 WP_PLUGINS = ("elementor", "contact-form-7", "woocommerce", "wordpress-seo", "wordfence", "wpforms-lite",
@@ -53,6 +79,9 @@ DETECTION_PATHS = (
   JSON_404_PATH, "/_ignition/health-check",  # Laravel stage 1
   "/telescope/requests", "/horizon/api/stats", "/.env",  # Laravel stage 2
   "/backend", "/admin",                      # October stage 2
+  "/web/login", ODOO_VERSION_PATH, ODOO_LIST_PATH, "/web/database/manager",  # Odoo
+  "/installer/",                             # Roundcube stage 2
+  *TILDE_PATHS, *ALIAS_PATHS, GIT_HEAD, *BACKUPS,  # server stage (`/.env` is Laravel's)
 )
 
 _VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}$")
@@ -67,6 +96,18 @@ _THEME_VERSION = re.compile(r"^\s*Version:\s*(\S+)", re.I | re.M)
 _OCTOBER = re.compile(r"""name=["']generator["'][^>]+content=["']OctoberCMS|(?:src|href)=["'][^"']*/modules/system/assets/""", re.I)
 _LARAVEL_EXCEPTIONS = ("Symfony\\Component\\HttpKernel\\Exception\\", "Illuminate\\")
 _ENV_KEY = re.compile(r"^([A-Z][A-Z0-9_]{1,63})=", re.M)
+_ODOO = re.compile(r"""<meta[^>]+name=["']generator["'][^>]+content=["']Odoo["']|odoo\.__session_info__""", re.I)
+_ODOO_REDIRECT = re.compile(r"/web/database/(?:selector|manager)(?:[?#]|$)")
+_ODOO_SERIES = re.compile(r"^(\d+\.\d+)")
+_CPANEL = re.compile(r"<title>\s*(cPanel|WHM|Webmail)\s+Login\s*</title>", re.I)
+_RCVERSION = re.compile(r'"rcversion"\s*:\s*(\d{5})\b')
+# A relative Cockpit login asset: a hotlink to another host proves nothing.
+_COCKPIT = re.compile(r"""(?:href|src)=["'](?!https?:|//)[^"']*cockpit/static/login\.(?:css|js)""", re.I)
+_COCKPIT_OS = re.compile(r'"os-release"\s*:\s*(\{[^{}]*\})')
+_SERVER = re.compile(r"^(nginx|Microsoft-IIS)(?:/(\d+(?:\.\d+)*))?(?:\s|$)", re.I)
+_MAGIC = {"zip": lambda b: b.startswith("PK\x03\x04"),
+          "gzip": lambda b: b[:1] == "\x1f" and b[1:2] in ("\x8b", "\ufffd"),  # 0x8b is U+FFFD once decoded
+          "sql": lambda b: b.lstrip().startswith(("-- MySQL dump", "-- PostgreSQL database dump", "-- phpMyAdmin SQL Dump"))}
 
 
 class _Reply:
@@ -94,20 +135,27 @@ class _Reader:
 
   def __init__(self, fetch):
     self._fetch, self._replies, self.blocked = fetch, {}, False
+    self.posts_skipped = False  # a fetch that sends no POST (graybox auth_mode none): those facts are absent, not negative
     self.host = getattr(fetch, "host", None)  # the target host, when the fetch knows it
 
   def get(self, path, method="GET", data=None):
-    if path not in self._replies:
+    key = (method, path)
+    self.posts_skipped = self.posts_skipped or (method == "POST" and getattr(self._fetch, "anonymous", False))
+    if key not in self._replies:
       response = self._fetch(path) if method == "GET" else self._fetch(path, method, data)
       reply = _Reply(response) if response is not None else None
       self.blocked = self.blocked or (reply is not None and reply.status in BLOCK_STATUSES)
-      self._replies[path] = reply
-    return self._replies[path]
+      self._replies[key] = reply
+    return self._replies[key]
 
   def data(self, path):
     """The parsed JSON of a 200 answer, else None."""
     reply = self.get(path)
     return reply.json() if reply is not None and reply.ok else None
+
+  def missing(self, keys):
+    """How many of these (method, path) requests are not yet asked: what a check would add to `sent`."""
+    return sum(1 for key in keys if key not in self._replies)
 
   @property
   def sent(self):
@@ -139,10 +187,11 @@ def _jupyter(reader, root):
 
 
 def _streamlit(reader, root):
-  health = reader.get("/_stcore/health")
   data = reader.data("/_stcore/host-config")
-  if health is not None and health.ok and health.body.strip() == "ok" and isinstance(data, dict) \
-     and "allowedOrigins" in data:
+  if not (isinstance(data, dict) and "allowedOrigins" in data):
+    return None
+  health = reader.get("/_stcore/health")  # asked second: a stage 1 slot saved for Odoo
+  if health is not None and health.ok and health.body.strip() == "ok":
     return _found("streamlit", None, ["streamlit health ok", "streamlit host-config"], ["EXP-streamlit-host-config"])
   return None
 
@@ -233,6 +282,51 @@ def _laravel(reader, root):
                 facts={"ignition_can_execute": health["can_execute_commands"] if ignition else None})
 
 
+def _odoo(reader, root):
+  page = reader.get("/web/login")  # the one Odoo stage 1 request: its login page names itself
+  if page is not None and page.ok and _ODOO.search(page.body):
+    return _found("odoo", None, ["odoo login page"])
+  if page is not None and page.status in (302, 303) and _ODOO_REDIRECT.search(page.headers.get("location", "")):
+    return _found("odoo", None, ["odoo login redirect to the database page"])  # never followed: the marker is this answer
+  return None
+
+
+def _cpanel(reader, root):
+  """cPanel (2083), WHM (2087) or webmail (2096): the login page title, from the root already fetched."""
+  match = _CPANEL.search(root.body) if root is not None and root.ok else None
+  surface = match.group(1).lower() if match else None
+  if surface and (surface != "webmail" or root.headers.get("server", "").startswith("cpsrvd")):  # a generic title needs cpsrvd
+    return _found("cpanel", None, [f"{surface} login page"], facts={"surface": surface})
+  return None
+
+
+def _roundcube(reader, root):
+  """The login page's inline env: `"rcversion":10612` is 1.6.12 (major*10000 + minor*100 + patch)."""
+  match = _RCVERSION.search(root.body) if root is not None and root.ok else None
+  if match and "rcmail" in root.body:  # the key alone, outside a Roundcube page, names nothing
+    n = int(match.group(1))
+    return _found("roundcube", f"{n // 10000}.{n // 100 % 100}.{n % 100}", ["roundcube rcversion"])
+  return None
+
+
+def _cockpit(reader, root):
+  """The Cockpit login page; its `os-release` object names the OS: `ID` and `VERSION_ID` through the version charset
+  (a free-text name or the host name never passes)."""
+  if root is None or not root.ok or not _COCKPIT.search(root.body):
+    return None
+  found = _found("cockpit", None, ["cockpit login page"])
+  match = _COCKPIT_OS.search(root.body)
+  try:
+    release = json.loads(match.group(1)) if match else {}
+  except ValueError:
+    release = {}
+  os_id, os_version = (_version(release.get(key)) for key in ("ID", "VERSION_ID"))
+  if os_id:
+    found["facts"] = {"os": os_id, **({"os_version": os_version} if os_version else {})}
+    found["exposures"].append("EXP-cockpit-login-os-leak")
+  return found
+
+
 # --- stage 2: that product's own checks, on a found product ---
 
 def _jupyter_checks(reader, found):
@@ -300,6 +394,14 @@ def _wordpress_checks(reader, found):
   counts["plugins"], counts["themes"] = len(facts["plugins"]), len(facts["themes"])
 
 
+def _env_keys(reader, found):
+  env = reader.get("/.env")  # KEY names only: the values stay in the 64 KB read and are never kept
+  keys = _ENV_KEY.findall(env.body) if env is not None and env.ok else []
+  if len(keys) >= 2:
+    found["facts"]["env_keys"] = keys[:50]
+    found["counts"]["env_keys"] = len(keys)
+
+
 def _laravel_checks(reader, found):
   facts = found["facts"]
   page = reader.get("/telescope/requests")
@@ -308,11 +410,7 @@ def _laravel_checks(reader, found):
   stats = reader.data("/horizon/api/stats")
   if isinstance(stats, dict) and {"jobsPerMinute", "processes"} <= set(stats):
     facts["horizon"] = True
-  env = reader.get("/.env")  # KEY names only: the values stay in the 64 KB read and are never kept
-  keys = _ENV_KEY.findall(env.body) if env is not None and env.ok else []
-  if len(keys) >= 2:
-    facts["env_keys"] = keys[:50]
-    found["counts"]["env_keys"] = len(keys)
+  _env_keys(reader, found)
 
 
 def _october_checks(reader, found):
@@ -325,12 +423,141 @@ def _october_checks(reader, found):
   _laravel_checks(reader, found)
 
 
+def _rpc_result(reader, path):
+  """The `result` of a 200 JSON-RPC answer to the fixed call, else None (an `error` object has none)."""
+  reply = reader.get(path, "POST", ODOO_RPC_BODY)
+  data = reply.json() if reply is not None and reply.ok else None
+  return data.get("result") if isinstance(data, dict) else None
+
+
+def _odoo_checks(reader, found):
+  facts = found["facts"]
+  info = _rpc_result(reader, ODOO_VERSION_PATH)
+  if isinstance(info, dict):  # the series only: the build date after it is rolling and matches no row
+    series = _ODOO_SERIES.match(str(info.get("server_version", "")))
+    found["version"] = _version(series.group(1)) if series else None
+    if "+e" in str(info.get("server_version", "")):
+      facts["edition"] = "enterprise"
+  names = _rpc_result(reader, ODOO_LIST_PATH)
+  if isinstance(names, list):  # the count only: the database names are never read out of the list
+    found["counts"]["databases"] = len(names)
+    found["exposures"].append("EXP-odoo-db-list-open")
+  manager = reader.get("/web/database/manager")  # a GET and a text match: no password is sent, no action is called
+  text = manager.body.lower() if manager is not None and manager.ok else None
+  facts["db_manager"] = ("absent" if text is None else "unprotected" if "database manager is not protected" in text
+                         else "disabled" if "disabled by the administrator" in text else "reachable")
+  if facts["db_manager"] == "unprotected":
+    found["exposures"].append("EXP-odoo-db-manager-open")
+  # One port per call: the report compares the same product's rows per port. A port answering as Werkzeug is the
+  # application itself (direct); one answering as a proxy shows the vhost. `db_manager` differing between them is the finding.
+  root = reader.get("/")
+  facts["direct"] = bool(root is not None and root.headers.get("server", "").startswith("Werkzeug/"))
+
+
+def _roundcube_checks(reader, found):
+  page = reader.get("/installer/")
+  if page is not None and page.ok and "Roundcube Webmail Installer" in page.body:
+    found["exposures"].append("EXP-roundcube-installer-exposed")
+
+
 # (stage 1, stage 2 or None), in the order tried: the ones that read only the root page first
 RULES = (
-  (_wordpress_root, _wordpress_checks), (_october, _october_checks),
+  (_wordpress_root, _wordpress_checks), (_october, _october_checks), (_cpanel, None), (_roundcube, _roundcube_checks),
+  (_cockpit, None),
   (_jupyter, _jupyter_checks), (_streamlit, None), (_mailpit, None), (_docker, None), (_seaweedfs, _seaweedfs_checks),
-  (_laravel, _laravel_checks), (_wordpress_login, _wordpress_checks),
+  (_laravel, _laravel_checks), (_odoo, _odoo_checks), (_wordpress_login, _wordpress_checks),
 )
+
+
+# --- the server stage: nginx and IIS, after the application's own checks, inside the host's total ---
+
+def _same(a, b, a_path, b_path):
+  """Both answered alike once each one's own request path is taken out (an autoindex page echoes the URI)."""
+  return a is not None and b is not None and a.status == b.status and a.body.replace(a_path, "") == b.body.replace(b_path, "")
+
+
+def _step(reader, found, name, keys, run):
+  """Run one server check if its uncached requests fit in what the total leaves. The first one that does not fit stops
+  the stage: it and every later check are named in `facts.skipped`."""
+  skipped = found["facts"].setdefault("skipped", [])
+  if skipped or reader.sent + reader.missing(keys) > TOTAL_MAX:
+    skipped.append(name)
+  else:
+    run()
+
+
+def _alias(reader, found):
+  canary, plain, dotted, control = (reader.get(p) for p in (CANARY_PATH, *ALIAS_PATHS))
+  # A finding needs a 200 on the dotted path alike the plain directory answer, a control that answers unlike it, and the
+  # plain answer unlike the host's answer to a path nothing serves. Two 403s are a shared denial: no finding.
+  if (plain is not None and plain.status == 200 and not _same(plain, canary, ALIAS_PATHS[0], CANARY_PATH)
+      and _same(plain, dotted, ALIAS_PATHS[0], ALIAS_PATHS[1]) and not _same(dotted, control, ALIAS_PATHS[1], ALIAS_PATHS[2])):
+    found["exposures"].append("EXP-nginx-alias-traversal")
+    found["markers"].append("nginx alias reaches the parent directory")
+
+
+def _git_head(reader, found):
+  head = reader.get(GIT_HEAD)
+  if head is not None and head.ok and head.body.lstrip().startswith("ref: refs/"):
+    found["facts"]["git_head"] = True
+
+
+def _backups(reader, found):
+  found["facts"]["backups"] = []
+  for path, kind in BACKUPS.items():
+    reply = reader.get(path)  # asked with a Range header: the first bytes only
+    if reply is not None and reply.status in (200, 206) and _MAGIC[kind](reply.body):  # the signature only, never kept
+      found["facts"]["backups"].append(path)
+  if found["facts"]["backups"]:
+    found["exposures"].append("EXP-any-backup-file")
+
+
+def _nginx_checks(reader, root, found):
+  if root is not None:  # for the vhost comparison: the same fact from the IP pass and each name pass is one default vhost
+    found["facts"]["default_vhost"] = f"{root.status}:{hashlib.sha256(root.body.encode()).hexdigest()[:12]}"
+  _step(reader, found, "alias", [("GET", p) for p in (CANARY_PATH, *ALIAS_PATHS)], lambda: _alias(reader, found))
+  _step(reader, found, "git_head", [("GET", GIT_HEAD)], lambda: _git_head(reader, found))
+  _step(reader, found, "env_keys", [("GET", "/.env")], lambda: _env_keys(reader, found))
+  _step(reader, found, "backups", [("GET", p) for p in BACKUPS], lambda: _backups(reader, found))
+  if not found["facts"]["skipped"]:
+    del found["facts"]["skipped"]
+
+
+def _webdav(reader, found):
+  options = reader.get("/", "OPTIONS")
+  if options is not None and ("PROPFIND" in options.headers.get("allow", "").upper() or "dav" in options.headers):
+    found["facts"]["webdav"] = True
+
+
+def _tilde(reader, found):
+  # IIS answers 404 for a wildcard that matches an 8.3 short name and 400 for one that matches none.
+  hits = []
+  for method in TILDE_METHODS:
+    match, control = (reader.get(path, method) for path in TILDE_PATHS)
+    if match is not None and control is not None and (match.status, control.status) == (404, 400):
+      hits.append(method)
+  if hits:
+    found["facts"]["tilde"] = hits
+
+
+def _iis_checks(reader, root, found):
+  found["facts"]["aspnet"] = _version(root.headers.get("x-aspnet-version"))
+  canary = reader.get(CANARY_PATH)  # already asked: IIS's detailed 404 page names the module, handler and physical path
+  if canary is not None and all(m in canary.body for m in ("HTTP Error 404", "Handler", "Physical Path")):
+    found["facts"]["detailed_errors"] = True
+  _step(reader, found, "webdav", [("OPTIONS", "/")], lambda: _webdav(reader, found))
+  _step(reader, found, "tilde", [(m, p) for m in TILDE_METHODS for p in TILDE_PATHS], lambda: _tilde(reader, found))
+  found["facts"] = {k: v for k, v in found["facts"].items() if v}
+
+
+def _server(reader, root):
+  match = _SERVER.match(root.headers.get("server", "")) if root is not None else None
+  if not match:
+    return None
+  iis = match.group(1).lower() != "nginx"
+  found = _found("iis" if iis else "nginx", match.group(2), ["iis Server header" if iis else "nginx Server header"])
+  (_iis_checks if iis else _nginx_checks)(reader, root, found)
+  return found
 
 
 def detect_application(fetch):
@@ -342,16 +569,29 @@ def detect_application(fetch):
   result = {"product": None, "version": None, "markers": [], "blocked": False, "counts": {}, "exposures": [], "facts": {}}
   canary = reader.get(CANARY_PATH)
   if canary is not None and canary.ok:
-    result["markers"].append("catch-all host")
-  else:
-    root = reader.get("/")
-    for detect, check in RULES:
-      found = detect(reader, root)
-      if found:
-        found["blocked"] = reader.blocked  # stage 1 only: a 403 on a stage 2 path is the product's own login
-        if check:
-          check(reader, found)
-        result.update(found)
-        return result
-    result["blocked"] = reader.blocked
+    cockpit = _cockpit(reader, canary)  # cockpit-ws serves its login page on every path: that is not a catch-all host
+    if cockpit:
+      result.update(cockpit)
+    else:
+      result["markers"].append("catch-all host")
+    return result
+  root = reader.get("/")
+  found, check = None, None
+  for detect, check in RULES:
+    found = detect(reader, root)
+    if found:
+      break
+  result["blocked"] = reader.blocked  # stage 1 only: a 403 on a stage 2 or server path is not a block of the detection
+  getattr(fetch, "end_stage_1", lambda: None)()
+  if found:
+    found["blocked"] = result["blocked"]
+    if check:
+      check(reader, found)
+    if reader.posts_skipped:
+      found["facts"]["posts_skipped"] = "anonymous"
+    result.update(found)
+  if not result["blocked"]:  # a host that blocked us is not asked more
+    server = _server(reader, root)
+    if server:
+      result["server"] = server
   return result

@@ -69,7 +69,7 @@ def detect(routes):
 
 class TestPaths(unittest.TestCase):
   def test_the_only_post_is_the_fixed_xmlrpc_list_methods_call(self):
-    self.assertEqual(rules.READONLY_POSTS, {(rules.XMLRPC_PATH, rules.XMLRPC_BODY)})
+    self.assertIn((rules.XMLRPC_PATH, rules.XMLRPC_BODY), rules.READONLY_POSTS)  # the Odoo calls: test_app_detection_servers
     self.assertEqual(rules.XMLRPC_BODY.count("<methodName>"), 1)
     self.assertIn("<methodName>system.listMethods</methodName>", rules.XMLRPC_BODY)
     for denied in (*DENY, "system.multicall", "pingback.ping", "wp.getUsersBlogs"):

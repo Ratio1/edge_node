@@ -80,7 +80,7 @@ class TestPathList(unittest.TestCase):
     keys = set()
     for routes in (JUPYTER, STREAMLIT, MAILPIT, DOCKER, SEAWEED_MASTER):
       keys.add(rules.detect_application(Host(routes))["product"])
-    self.assertEqual(keys, set(rules.PRODUCT_KEYS) - {"wordpress", "laravel", "october"})  # the CMS keys: test_app_detection_cms
+    self.assertEqual(keys, set(rules.PRODUCT_KEYS) - {"wordpress", "laravel", "october", "odoo", "cpanel", "roundcube", "cockpit"})  # test_app_detection_cms and _servers
     for found_exposure in (e for r in (JUPYTER, STREAMLIT, MAILPIT, SEAWEED_FILER_S3, SEAWEED_MASTER)
                            for e in rules.detect_application(Host(r))["exposures"]):
       self.assertIn(found_exposure, CODE_EXPOSURE_BY_ID)
@@ -212,7 +212,7 @@ class TestBoundedFetch(unittest.TestCase):
 
   def test_a_listed_post_is_sent(self):
     with patch(f"{APP}.requests.request", return_value=_stream([b"{}"])) as request, \
-         patch.object(rules, "READONLY_POSTS", frozenset({("/api", "{}")})):
+         patch.object(rules, "READONLY_POSTS", {("/api", "{}"): "application/json"}):
       self.assertEqual(self.fetch()("/api", method="POST", data="{}").status_code, 200)
     self.assertEqual(request.call_args.args[0], "POST")
 

@@ -1,0 +1,157 @@
+{
+ "common": [
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 7.5,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    538
+   ],
+   "cwe_id": "CWE-538",
+   "description": "Environment file may contain database passwords, API keys, and secrets.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "GET http://192.0.2.10:8888/.env returned 200 OK.",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "04c8809a1479cacf2a6391bd3b1daa52ef5c4a8b997afefb8e937dcf207ba0f7",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A05:2021",
+   "owasp_top10": [
+    "A05:2021"
+   ],
+   "references": [
+    "https://owasp.org/www-project-web-security-testing-guide/v42/"
+   ],
+   "remediation": "Restrict access to /.env or remove it from production.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Restrict access to /.env or remove it from production."
+   },
+   "severity": "HIGH",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "Accessible resource: /.env",
+   "triage_state": "new",
+   "verified_by": ""
+  },
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 7.5,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    538
+   ],
+   "cwe_id": "CWE-538",
+   "description": "Git repository exposed \u2014 source code, credentials, and history downloadable.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "GET http://192.0.2.10:8888/.git/HEAD returned 200 OK.",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "81d9c08c82028fca1d74d678215dfa597f1edbe0eb20c2d45c009d9a7fd06aea",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A01:2021",
+   "owasp_top10": [
+    "A01:2021"
+   ],
+   "references": [
+    "https://owasp.org/www-project-web-security-testing-guide/v42/"
+   ],
+   "remediation": "Restrict access to /.git/ or remove it from production.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Restrict access to /.git/ or remove it from production."
+   },
+   "severity": "HIGH",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "Accessible resource: /.git/",
+   "triage_state": "new",
+   "verified_by": ""
+  }
+ ],
+ "methods": [
+  {
+   "affected_assets": [],
+   "ai_generated": false,
+   "authenticated_action": "",
+   "backport_status": "",
+   "confidence": "certain",
+   "created_by": "",
+   "cve": [],
+   "cvss_data_freshness": "",
+   "cvss_score": 6.5,
+   "cvss_score_env": null,
+   "cvss_source": "",
+   "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+   "cvss_vector_env": "",
+   "cvss_version": "3.1",
+   "cwe": [
+    749
+   ],
+   "cwe_id": "CWE-749",
+   "description": "OPTIONS response lists dangerous methods on http://192.0.2.10:8888.",
+   "ease_of_resolution": "",
+   "epss_score": null,
+   "evidence": "Allow: GET, PUT, DELETE, PROPFIND",
+   "evidence_items": [],
+   "exploitability_status": "",
+   "finding_signature": "3b4d14f8dab54921d100c345a66c9cb45919f111a443dcda87eaf463d13dc1bf",
+   "impact": "",
+   "kev": false,
+   "owasp_id": "A05:2021",
+   "owasp_top10": [
+    "A05:2021"
+   ],
+   "references": [],
+   "remediation": "Disable risky HTTP methods in the web server configuration.",
+   "remediation_structured": {
+    "compensating": "",
+    "mitigation": "",
+    "primary": "Disable risky HTTP methods in the web server configuration."
+   },
+   "severity": "MEDIUM",
+   "severity_justification": "",
+   "severity_source": "cvss",
+   "source": "automated",
+   "steps_to_reproduce": [],
+   "tags": [],
+   "title": "Risky HTTP methods enabled: PUT, DELETE",
+   "triage_state": "new",
+   "verified_by": ""
+  }
+ ]
+}

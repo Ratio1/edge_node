@@ -1105,6 +1105,17 @@ def _unsupported_finding(product: str, version: str, oldest: str, reader):
   return _stamp_identity(finding, product, version, "eol")
 
 
+def eol_finding(product: str, version):
+  """The unsupported-series finding for `version`, or None (`static`, no `eol` row, or a supported series).
+
+  For a rolling-series product (Odoo) `product_cves` looks no row up, but the series' end of life still holds. This asks the
+  reader's `unsupported` lookup only: no CVE query, no not-applicable entry.
+  """
+  reader = _VULNDB_READER
+  oldest = reader.unsupported(product, norm_cpanel(version, product)) if reader is not None else None
+  return _unsupported_finding(product, version, oldest, reader) if oldest else None
+
+
 def _parse_cwe_int(cwe_str: str) -> int:
   """Extract the integer CWE id from a string like 'CWE-22' or 'CWE-639'.
 
