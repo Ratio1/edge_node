@@ -407,10 +407,8 @@ class GrayboxHttpClient:
     # principal-login marker is set (only the supplied principals' own login sets it).
     self.credential_attempts = credential_attempts
     self._principal_login = False
-    login_path = getattr(target_config, "login_path", "") if target_config is not None else ""
-    # Base-path aware like `ProbeBase._login_url_path`.
-    self._login_path = _login_key(urlsplit(target_url).path.rstrip("/") + "/" + login_path.lstrip("/")) \
-      if isinstance(login_path, str) and login_path else ""
+    self._base_path = urlsplit(target_url).path.rstrip("/")
+    self.use_login_path(getattr(target_config, "login_path", "") if target_config is not None else "")
     # `none`: read-only anonymous rules and capped reads in `request` (RM-273 Phase 3c).
     self.auth_mode = auth_mode
     self._row = {"scenario_id": "", "cap": GRAYBOX_ANON_DEFAULT_CAP, "allow_query": False}
@@ -690,6 +688,12 @@ class GrayboxHttpClient:
       yield
     finally:
       self._principal_login = held
+
+  def use_login_path(self, login_path):
+    """The login path the `auth_only` rule guards: the operator's, then the one the form search found (RM-274).
+    Base-path aware like `ProbeBase._login_url_path`."""
+    self._login_path = _login_key(self._base_path + "/" + login_path.lstrip("/")) \
+      if isinstance(login_path, str) and login_path else ""
 
   def _login_check(self, method, url, kwargs, hop=False):
     """Refuse, and record, a body or query (credentials in `params`) sent to `login_path` under `auth_only`

@@ -54,6 +54,14 @@ class TestClientLoginPathRule(unittest.TestCase):
       session.post(LOGIN, data={"username": "u", "password": "p"})
     self.assertEqual([r.method for r in _to_login(adapter)], ["GET", "POST"])
 
+  def test_the_rule_follows_the_login_page_the_form_search_found(self):
+    client, _ = _client(login_path="/account/login")
+    session, adapter = _session(client)
+    client.use_login_path("/auth/login/")  # RM-274: the search found another page
+    with self.assertRaises(RequestRefused):
+      session.post(LOGIN, data={"username": "u", "password": "guess"})
+    self.assertEqual(_to_login(adapter), [])
+
   def test_a_redirect_that_keeps_the_body_to_login_path_is_refused_too(self):
     client, _ = _client()
     session, adapter = _session(client)

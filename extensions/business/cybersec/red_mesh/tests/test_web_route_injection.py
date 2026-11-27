@@ -223,6 +223,14 @@ class SqliTests(RouteInjectionBase):
     self.assertEqual(f["confidence"], "tentative")
     self.assertTrue(all(c["timeout"] >= sqli_mod.TIME_DELAY + 1 for c in self.ep.calls))
 
+  def test_sqli_sends_no_sleep_payload_under_roe_strict(self):
+    self.worker.roe_strict = True  # RM-164: the time technique is off
+    result = self.run_probe("_web_test_sql_injection", sqli_handler(sleep_on="q", clock=[0.0]))
+    self.assertEqual(self.titled(result, "SQL injection"), [])
+    sent = [v for c in self.ep.calls for v in c["params"].values()]
+    self.assertTrue(sent)
+    self.assertFalse([v for v in sent if "SLEEP(" in v.upper() or "WAITFOR" in v.upper()])
+
   def test_sqli_boolean_hit_on_page_that_echoes_query_stays_firm(self):
     real = sqli_handler(boolean_on="term")
 

@@ -553,7 +553,9 @@ class _WebInjectionMixin:
         break
       if left["s"] < TIME_DELAY:  # the shared time allowance is spent: detect_sqli skips its time technique
         coverage["time_skipped"].append(label(cand))
-      res = detect_sqli(lambda v: fetch(cand.path, cand.param, v), time_left=left, cap=cap)
+      # RM-164: no sleep payload under roe_strict, as in the graybox probe.
+      res = detect_sqli(lambda v: fetch(cand.path, cand.param, v), time_left=left, cap=cap,
+                        allow_time=not getattr(self, "roe_strict", False))
       outcome = res["outcome"]
       if outcome in ("capped", "rate_limited"):
         coverage["inconclusive"][label(cand)] = outcome
