@@ -108,11 +108,10 @@ class TestFetchWrapper(unittest.TestCase):
 
   def test_no_post_and_no_query_unless_the_rules_allow_one(self):
     cases = (
-      ({}, False),  # MagicMock config: roe_strict is not literally False
+      ({}, True),  # the default test job: auth_mode "required", no safety profile
       ({"auth_mode": "none"}, False),
-      ({"roe_strict": True}, False),
-      ({"roe_strict": False}, True),
-      ({"auth_mode": "none", "roe_strict": False}, False),
+      ({"auth_mode": "required", "safety_profile": "roe_strict"}, False),  # RM-164: no write under roe_strict
+      ({"auth_mode": "required", "safety_profile": None}, True),
     )
     for overrides, allowed in cases:
       with self.subTest(overrides=overrides):

@@ -695,9 +695,9 @@ class GrayboxLocalWorker(BaseLocalWorker):
     try:
       if self.auth_mode == "none":
         self.http_client.set_row(app_detection.DETECTION_ROW)
-      # POST and query strings fail closed: only an explicit `required` job with roe_strict False.
+      # POST and query strings fail closed: only an explicit `required` job outside roe_strict (RM-164).
       writes_allowed = (getattr(self.job_config, "auth_mode", None) == "required"
-                        and getattr(self.job_config, "roe_strict", None) is False)
+                        and self.roe_strict is False)
       fetch = app_detection.DetectionFetch(
         self.auth.make_anonymous_session, self.target_url, self.request_budget,
         self._check_stopped, writes_allowed)
