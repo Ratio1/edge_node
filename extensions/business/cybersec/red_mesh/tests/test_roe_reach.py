@@ -516,7 +516,7 @@ class TestFailedHostAtFinalization(unittest.TestCase):
     self.assertEqual((pass_report["aborted"], pass_report["abort_reason_class"]), (True, "host_failed"))
     archived = next(c[0][0] for c in plugin.r1fs.add_json.call_args_list if "open_ports" in c[0][0])
     self.assertEqual(archived["hosts"]["127.0.0.2"]["failed"], "RuntimeError")
-    self.assertEqual(archived["hosts"]["127.0.0.1"]["port_banners"], {80: "b"})
+    self.assertEqual(archived["hosts"]["127.0.0.1"]["port_banners"], {"80": "b"})  # written as JSON keys (I-286)
 
 
 class TestLedgerAfterAFailedHost(unittest.TestCase):

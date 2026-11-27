@@ -2997,6 +2997,37 @@ class TestPhase16ScanMetrics(unittest.TestCase):
     self.assertEqual(live_writes[-1]["report_cid"], "QmReport123")
     self.assertEqual(live_writes[-1]["finished"], True)
 
+  def test_close_job_stores_a_report_with_an_open_udp_port(self):
+    """I-286: R1FS writes JSON with sorted keys, so an integer TCP port key beside `161/udp` must still store."""
+    import json
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+
+    plugin = MagicMock()
+    plugin.cfg_instance_id = "test-instance"
+    plugin.ee_addr = "node-A"
+    plugin.global_shmem = {"location_data": {"ip": "203.0.113.5", "country_code": "ro"}}
+    worker = MagicMock()
+    worker.get_status.return_value = {"open_ports": [80], "service_info": {}, "scan_metrics": {}}
+    plugin.scan_jobs = {"job-1": {"t1": worker}}
+    plugin._get_aggregated_report = MagicMock(return_value={
+      "open_ports": [80], "service_info": {80: {"_service_info_http": {}}, "161/udp": {"_service_info_snmp": {}}},
+    })
+    plugin._merge_worker_metrics = PentesterApi01Plugin._merge_worker_metrics
+    stored = []
+    plugin.r1fs.add_json.side_effect = lambda data, show_logs=False: stored.append(
+      json.loads(json.dumps(data, sort_keys=True))) or "QmReport123"
+    job_specs = {"job_id": "job-1", "target": "10.0.0.1", "workers": {}}
+    plugin.chainstore_hget.return_value = job_specs
+    plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+    plugin._get_job_config = MagicMock(return_value={"redact_credentials": False})
+    plugin._redact_report = MagicMock(side_effect=lambda r: r)
+
+    PentesterApi01Plugin._close_job(plugin, "job-1")
+
+    self.assertEqual(set(stored[0]["service_info"]), {"80", "161/udp"})
+    self.assertEqual(job_specs["workers"]["node-A"]["report_cid"], "QmReport123")
+
   def test_finalize_pass_attaches_pass_metrics(self):
     """16c: _maybe_finalize_pass merges node metrics into PassReport.scan_metrics."""
     mock_plugin_modules()

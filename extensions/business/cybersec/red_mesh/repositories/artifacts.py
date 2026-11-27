@@ -1,4 +1,16 @@
+import json
+
 from ..models import JobArchive, JobConfig, PassReport
+
+
+def json_document(payload):
+  """I-286: `payload` as the JSON document R1FS stores. R1FS writes with sorted keys, which fails on an integer
+  port key beside a string one (`80` beside `161/udp` or `443/<vhost>`); JSON keys are strings either way, so the
+  round trip changes nothing a reader sees. A payload JSON cannot hold goes unchanged, for R1FS to refuse."""
+  try:
+    return json.loads(json.dumps(payload))
+  except (TypeError, ValueError):
+    return payload
 
 
 def _coerce_job_config_dict(payload):
@@ -24,6 +36,7 @@ class ArtifactRepository:
     return self.owner.r1fs.get_json(cid, **kwargs)
 
   def put_json(self, payload, *, show_logs=False, secret=None):
+    payload = json_document(payload)
     if secret:
       return self.owner.r1fs.add_json(payload, show_logs=show_logs, secret=secret)
     return self.owner.r1fs.add_json(payload, show_logs=show_logs)

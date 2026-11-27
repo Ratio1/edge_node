@@ -267,6 +267,17 @@ class TestArtifactRepository(unittest.TestCase):
     repo.put_json({"job_id": "job-1"}, show_logs=False)
     owner.r1fs.add_json.assert_called_once_with({"job_id": "job-1"}, show_logs=False)
 
+  def test_artifact_repository_writes_mixed_port_keys_as_json_keys(self):
+    """I-286: R1FS sorts keys, so integer and `<port>/udp` keys go as the string keys JSON stores anyway."""
+    import json
+    owner = self._make_owner()
+    owner.r1fs.add_json.side_effect = lambda data, show_logs=False: json.dumps(data, sort_keys=True) and "QmCID"
+
+    cid = ArtifactRepository(owner).put_json({"service_info": {80: {}, "161/udp": {}}})
+
+    self.assertEqual(cid, "QmCID")
+    owner.r1fs.add_json.assert_called_once_with({"service_info": {"80": {}, "161/udp": {}}}, show_logs=False)
+
   def test_artifact_repository_passes_secret_for_protected_json(self):
     owner = self._make_owner()
     repo = ArtifactRepository(owner)
