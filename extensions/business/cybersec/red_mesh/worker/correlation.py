@@ -10,6 +10,7 @@ import ipaddress
 
 from ..cve_view import FOLD_REASON, _subject, is_view_finding
 from ..findings import epss_band, Finding, Severity, probe_result
+from ..data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from .. import cvss_vectors as V
 from ..models.finding_identity import content_hash
 from .probe_registry import register_probe, CATEGORY_CORRELATION
@@ -184,10 +185,9 @@ class _CorrelationMixin:
 
     if findings:
       self.P(f"Correlation engine produced {len(findings)} findings.")
-    self.state["correlation_findings"] = probe_result(
-      findings=findings,
-      probe_id="_post_scan_correlate",
-    )["findings"]
+    result = probe_result(findings=findings, probe_id="_post_scan_correlate")
+    self._minimise(result, "_post_scan_correlate")  # RM-164: the store rule every probe result passes
+    self.state["correlation_findings"] = result["findings"]
 
   @register_probe(
     display_name="Honeypot indicator (port-open ratio)",
@@ -255,7 +255,7 @@ class _CorrelationMixin:
       evidence_parts = [f"{family}: {', '.join(sources)}" for family, sources in families.items()]
       findings.append(Finding(
         severity=Severity.HIGH,
-        title=f"Honeypot indicator: OS mismatch across services ({', '.join(families.keys())})",
+        title=f"Honeypot indicator: OS mismatch across services ({', '.join(title_value(self, family, 'version') for family in families)})",
         description="Different services on this host report conflicting operating systems. "
                     "This is a strong honeypot indicator — real hosts run a single OS.",
         evidence="; ".join(evidence_parts),

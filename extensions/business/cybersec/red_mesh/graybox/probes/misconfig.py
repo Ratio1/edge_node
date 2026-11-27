@@ -1015,7 +1015,8 @@ class MisconfigProbes(ProbeBase):
 
     # Step 1 — issue a baseline token.
     try:
-      resp = session.post(token_url, json=issue_creds, timeout=10)
+      with self.issuer_login(jwt_cfg.token_path):  # RM-164: one POST, the supplied issuer's authentication
+        resp = session.post(token_url, json=issue_creds, timeout=10)
     except Exception:
       session.close()
       return

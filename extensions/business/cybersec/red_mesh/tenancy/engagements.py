@@ -112,8 +112,11 @@ CREDENTIAL_ATTEMPTS = "credential_attempts"
 _CREDENTIAL_VALUES = ("allowed", "auth_only")
 # RM-281 Phase 2: webapp entries only; stored only as `true` (absent = false).
 ALLOW_UNAUTHENTICATED = "allow_unauthenticated"
-# Temporary guards (launcher, network and graybox worker) share this reason until RM-164 Phase 2 enforces the key.
+# RM-281 launcher refusal, kept by RM-164 for the rollout (`ROE_ENFORCEMENT_ROLLED_OUT`).
 ROE_ENFORCEMENT_UNAVAILABLE = "roe_enforcement_unavailable"
+# RM-164: the one safety profile a launch may name (absent = none); `roe_strict` is the whole RoE profile.
+ROE_STRICT = "roe_strict"
+SAFETY_PROFILES = ("", ROE_STRICT)
 
 
 def scope_keys(kind):
@@ -136,9 +139,14 @@ def asset_allows_unauthenticated(entry):
   return entry.get(ALLOW_UNAUTHENTICATED) is True
 
 
-def roe_blocks_scan(value):
-  """RM-281 temporary guards: an allow-list. Only an absent value (a job from before the key) or `allowed` may scan."""
-  return value not in (None, "allowed")
+def effective_credential_attempts(safety_profile, auth_mode, asset_value):
+  """RM-164: `auth_only` under `roe_strict` or `auth_mode none`; else the asset key; else `allowed`.
+
+  The stricter source wins. Fail closed: a value this node does not know reads as `auth_only`.
+  """
+  if safety_profile == ROE_STRICT or auth_mode == "none":
+    return "auth_only"
+  return "allowed" if asset_value in (None, "allowed") else "auth_only"
 
 
 def roe_of(entry):

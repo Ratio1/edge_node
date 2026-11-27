@@ -6,6 +6,7 @@ Probes receive fully initialized collaborators — they don't manage
 sessions or credentials themselves.
 """
 
+import contextlib
 import dataclasses
 from urllib.parse import urlsplit
 
@@ -207,6 +208,18 @@ class ProbeBase:
   is_stateful: bool = False
   # RM-273 Phase 3: the job's `auth_mode`; the worker sets it on the instance (slice 3b) when it is `none`.
   auth_mode: str = "required"
+  # RM-164: the worker sets these on the instance. A suppressed scenario is not called; `roe_strict` turns the
+  # intrusive variants off (time-based SQLi above 2 s).
+  suppressed_ids: frozenset = frozenset()
+  roe_strict: bool = False
+  credential_attempts: str = "allowed"
+  # The legacy family methods that carry a suppressible scenario id (`run_safe` names them by method only).
+  LEGACY_RUN_IDS = {
+    "login_rate_limiting": "PT-A02-07", "account_enumeration_timing": "PT-A02-17",
+    "account_enumeration": "PT-A07-04", "login_injection": "PT-A05-01",
+    "password_reset_token": "PT-A07-02", "password_reset_token_reuse": "PT-A02-18",
+    "csrf_bypass": "PT-A02-05", "authenticated_injection": "PT-A03-01",
+  }
 
   def __init__(self, target_url, auth_manager, target_config, safety,
                discovered_routes=None, discovered_forms=None,
@@ -249,6 +262,8 @@ class ProbeBase:
     families, so every worker would repeat them; only slice index 0 runs them.
     """
     if not owns_legacy_families(getattr(self, "allowed_scenario_ids", None)):
+      return
+    if self.LEGACY_RUN_IDS.get(probe_name) in self.suppressed_ids:
       return
     self._run_guarded(probe_name, probe_fn)
 
@@ -379,7 +394,7 @@ class ProbeBase:
 
   def run_safe_scenario(self, scenario_id: str, probe_name: str, probe_fn):
     """Run a scenario only when the worker assignment permits it."""
-    if not self.scenario_enabled(scenario_id):
+    if not self.scenario_enabled(scenario_id) or scenario_id in self.suppressed_ids:
       return
     if self._is_api_security_scenario(scenario_id) and self._api_auth_unverified():
       self._emit_auth_unverified(scenario_id)
@@ -622,6 +637,17 @@ class ProbeBase:
     ``inconclusive`` / ``budget_exhausted`` instead of sending half of it.
     """
     return self.request_budget is None or self.request_budget.remaining >= n
+
+  def issuer_login(self, path):
+    """RM-164: a token issuance to `login_path` is the supplied principal's login; elsewhere no marker is needed."""
+    from urllib.parse import urlparse
+    from ..http_client import _login_key
+    client = getattr(self.auth, "http_client", None)
+    login = self._login_url_path()  # compared as the client does: base path, case, `;params`
+    if (client is not None and login and isinstance(path, str) and path
+        and _login_key(urlparse(self.target_url + "/" + path.lstrip("/")).path) == _login_key(login)):
+      return client.principal_login()
+    return contextlib.nullcontext()
 
   def request(self, session, method: str, url: str, **kwargs):
     """Probe-facing HTTP helper.

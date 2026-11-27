@@ -92,6 +92,12 @@ def _normalize_path(path: str) -> str:
   return normalized if normalized.startswith("/") else "/" + normalized
 
 
+def _login_key(path: str) -> str:
+  """RM-164: a path compared to `login_path`: normalized, `;params` cut from each segment, lower case."""
+  path = "/".join(part.split(";", 1)[0] for part in _normalize_path(path).split("/"))
+  return path.rstrip("/").lower() or "/"
+
+
 def _split_target(target_url: str):
   parsed = urlsplit(target_url)
   scheme = parsed.scheme or "http"
@@ -393,9 +399,18 @@ class GrayboxHttpClient:
     execution_binding=None,
     allow_private_targets=False,
     auth_mode="required",
+    credential_attempts="allowed",
   ):
     if auth_mode not in ("required", "none"):
       raise ValueError(f"unknown auth_mode: {auth_mode!r}")
+    # RM-164: under effective `auth_only` a request with a body to `login_path` is refused unless the
+    # principal-login marker is set (only the supplied principals' own login sets it).
+    self.credential_attempts = credential_attempts
+    self._principal_login = False
+    login_path = getattr(target_config, "login_path", "") if target_config is not None else ""
+    # Base-path aware like `ProbeBase._login_url_path`.
+    self._login_path = _login_key(urlsplit(target_url).path.rstrip("/") + "/" + login_path.lstrip("/")) \
+      if isinstance(login_path, str) and login_path else ""
     # `none`: read-only anonymous rules and capped reads in `request` (RM-273 Phase 3c).
     self.auth_mode = auth_mode
     self._row = {"scenario_id": "", "cap": GRAYBOX_ANON_DEFAULT_CAP, "allow_query": False}
@@ -667,6 +682,34 @@ class GrayboxHttpClient:
 
   # ── auth_mode none: rules, capped reads, record (RM-273 Phase 3c) ──────
 
+  @contextlib.contextmanager
+  def principal_login(self):
+    """The supplied principal's own login (or the token call to `login_path`): the `auth_only` rule lets it pass."""
+    held, self._principal_login = self._principal_login, True
+    try:
+      yield
+    finally:
+      self._principal_login = held
+
+  def _login_check(self, method, url, kwargs, hop=False):
+    """Refuse, and record, a body or query (credentials in `params`) sent to `login_path` under `auth_only`
+    outside the principal login. On a redirect `hop` the URL query is the server's Location, not the caller's."""
+    if self.credential_attempts == "allowed" or self._principal_login or not self._login_path:
+      return
+    params = kwargs.get("params")
+    if hop and params and self._protected_params:  # a hop carries the merged gateway keys: only the caller's count
+      params = {k: v for k, v in self._coerce_mapping(params).items() if k not in self._protected_params}
+    if not (any(kwargs.get(name) is not None for name in ("data", "json", "files"))
+            or params or (urlsplit(url).query and not hop)):
+      return
+    if _login_key(urlsplit(url).path) != self._login_path:
+      return
+    if len(self._record["refusals"]) < 200:
+      self._record["refusals"].append({
+        "scenario_id": self._row["scenario_id"], "reason": "login_probe_suppressed_by_roe",
+        "method": method.upper(), "path": urlsplit(url).path})
+    raise AnonymousRefused("login_probe_suppressed_by_roe")
+
   def set_row(self, scenario_id, cap_bytes=GRAYBOX_ANON_DEFAULT_CAP, allow_query=False):
     """The active runner-table row: its read cap (0 = header-only) and whether a query is allowed."""
     self._row = {"scenario_id": scenario_id, "cap": int(cap_bytes), "allow_query": bool(allow_query)}
@@ -812,6 +855,7 @@ class GrayboxHttpClient:
     if self._bound_target is not None:
       self._validate_bound_headers(session.headers)
       self._validate_bound_headers(kwargs.get("headers"))
+    self._login_check(method, safe_url, kwargs)
     if self.auth_mode == "none":
       # Before gateway parameters merge; `stream` is forced so every hop is read capped.
       self._anon_check(method, safe_url, kwargs)
@@ -896,6 +940,8 @@ class GrayboxHttpClient:
         method = "GET"
         kwargs.pop("data", None)
         kwargs.pop("json", None)
+      if hop < max_hops:  # a 307/308 keeps the body: the hop to `login_path` is checked as well
+        self._login_check(method, current_url, kwargs, hop=True)
       if self.auth_mode == "none" and hop < max_hops:  # a Location never sent is not evaluated
         response.close()
         response._content, response._content_consumed = b"", True

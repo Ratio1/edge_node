@@ -8,6 +8,7 @@ from dataclasses import replace
 import requests
 
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields, _stamp_identity
 from ..response_fingerprint import dial_within_budget
@@ -87,8 +88,8 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     findings += self._tls_check_expiry(raw)
     findings += self._tls_check_default_cn(raw)
 
-    # Pass 4: Heartbleed (CVE-2014-0160)
-    heartbleed = self._tls_check_heartbleed(target, port, raw=raw)
+    # Pass 4: Heartbleed (CVE-2014-0160). RM-164: a memory read, off under roe_strict (version-only).
+    heartbleed = None if getattr(self, "roe_strict", False) else self._tls_check_heartbleed(target, port, raw=raw)
     if heartbleed:
       findings.append(heartbleed)
       # Behavioral version inference: a positive Heartbleed leak proves the
@@ -114,7 +115,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     findings += self._tls_check_downgrade(target, port)
 
     if not findings:
-      findings.append(Finding(Severity.INFO, f"TLS {proto} {cipher}", "TLS configuration adequate."))
+      findings.append(Finding(Severity.INFO, f"TLS {proto} {title_value(self, cipher)}", "TLS configuration adequate."))
 
     return probe_result(raw_data=raw, findings=findings)
 
@@ -158,7 +159,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.HIGH,
         cvss_vector=V.WEAK_CRYPTO_BREAKABLE,
-        title=f"Weak TLS cipher: {cipher}",
+        title=f"Weak TLS cipher: {title_value(self, cipher, 'version')}",
         description=f"Cipher {cipher} is considered cryptographically weak.",
         evidence=f"cipher={cipher}",
         remediation="Disable weak ciphers (RC4, DES, NULL, EXPORT).",
@@ -277,7 +278,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.CERT_HYGIENE,
-        title=f"TLS certificate placeholder CN: {cn}",
+        title=f"TLS certificate placeholder CN: {title_value(self, cn)}",
         description="Certificate uses a default/placeholder common name.",
         evidence=f"CN={cn}",
         remediation="Replace with a certificate bearing the correct hostname.",
@@ -320,7 +321,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.MEDIUM,
           cvss_vector=V.WEAK_TRANSPORT,
-          title=f"TLS certificate signed with weak algorithm: {algo_name}",
+          title=f"TLS certificate signed with weak algorithm: {title_value(self, algo_name, 'version')}",
           description=f"The certificate uses {algo_name} for its signature, which is cryptographically weak.",
           evidence=f"signature_algorithm={algo_name}",
           remediation="Replace with a certificate using SHA-256 or stronger.",

@@ -867,6 +867,16 @@ def _confidence_reason(backport_status: str, match, product: str, banner_verifie
   return match.confidence, match.reason
 
 
+def _shown_version(version):
+  """The version a CVE or end-of-life finding prints. Under roe_strict (a transport policy active on this thread) a
+  banner that is not a bare version token is `[withheld]` (RM-164 data minimisation); lax prints it as given."""
+  from .worker import transport_guard
+  if transport_guard.current() is None:
+    return version
+  from .data_minimisation import _VERSION, WITHHELD
+  return version if isinstance(version, str) and _VERSION.fullmatch(version) else WITHHELD
+
+
 def _build_finding(entry, product: str, version: str, dynamic_cache, backport_status: str = "", reader=None,
                    banner_verified=BANNER_NOT_ASSESSABLE, distro=None):
   """Construct a Finding for a matched CveEntry, optionally enriched
@@ -986,9 +996,9 @@ def _build_finding(entry, product: str, version: str, dynamic_cache, backport_st
 
   finding = Finding(
     severity=severity,
-    title=f"{entry.cve_id}: {entry.title} ({product} {version})",
-    description=f"{product} {version} is vulnerable to {entry.cve_id}.{backport_note}",
-    evidence=f"Detected version: {version}, affected: {entry.constraint}",
+    title=f"{entry.cve_id}: {entry.title} ({product} {_shown_version(version)})",
+    description=f"{product} {_shown_version(version)} is vulnerable to {entry.cve_id}.{backport_note}",
+    evidence=f"Detected version: {_shown_version(version)}, affected: {entry.constraint}",
     remediation=f"Upgrade {product} to a patched version, or verify backport status with the OS vendor.",
     cwe_id=_static_cwe_id(entry.cve_id) if generated else entry.cwe_id,
     confidence=confidence,
@@ -1032,9 +1042,9 @@ def _unsupported_finding(product: str, version: str, oldest: str, reader):
   """
   finding = Finding(
     severity=Severity.HIGH,
-    title=f"Unsupported version: {product} {version} (oldest supported {oldest})",
-    description=f"{product} {version} is older than the oldest supported branch ({oldest}); it no longer receives security fixes.",
-    evidence=f"Detected version: {version}, oldest supported: {oldest}",
+    title=f"Unsupported version: {product} {_shown_version(version)} (oldest supported {oldest})",
+    description=f"{product} {_shown_version(version)} is older than the oldest supported branch ({oldest}); it no longer receives security fixes.",
+    evidence=f"Detected version: {_shown_version(version)}, oldest supported: {oldest}",
     remediation=f"Upgrade {product} to a supported release (>= {oldest}).",
     confidence="firm",
     confidence_reason="eol",

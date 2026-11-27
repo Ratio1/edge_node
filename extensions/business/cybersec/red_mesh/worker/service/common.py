@@ -12,6 +12,7 @@ import paramiko
 
 from ...constants import AUTH_SKIPPED
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import (
   BANNER_NOT_ASSESSABLE, NOT_APPLICABLE_BEHAVIOUR_CLEARED, check_cves, clear_cve, confirm_cve, parse_distro_package, probe_cve_fields,
@@ -562,7 +563,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     # that 200s a random path they prove nothing and are withheld like the web
     # phase's bare-200 checks. The canary is memoised, so the web phase reuses
     # this verdict (job 6d342bab had PUT/DELETE HIGH and "certain" on port 80).
-    methods = ("TRACE", "PUT", "DELETE")
+    # RM-164: PUT and DELETE are off under roe_strict (intrusive); TRACE stays.
+    methods = ("TRACE",) if getattr(self, "roe_strict", False) else ("TRACE", "PUT", "DELETE")
     dangerous = []
     statuses = {}
     host_is_catch_all = getattr(self, "_host_is_catch_all", None)
@@ -737,7 +739,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
           findings += check_cves("openssl", _ssl_m.group(1))
       findings.append(Finding(
         severity=Severity.INFO,
-        title=f"HTTPS service detected ({resp.status_code} {resp.reason})",
+        title=f"HTTPS service detected ({resp.status_code} {title_value(self, resp.reason)})",
         description=f"HTTPS service on {target}:{port}.",
         evidence=f"Server: {raw['server'] or 'not disclosed'}",
         confidence="certain",
@@ -785,6 +787,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     dict or None
       Structured findings, or None if no Basic Auth detected.
     """
+    if getattr(self, "credential_attempts", "allowed") == "auth_only":  # RM-164: also when called directly
+      return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)}, findings=[])
     findings = []
     raw = {"basic_auth_detected": False, "tested": 0, "accepted": []}
     scheme = "https" if port in (443, 8443) else "http"
@@ -942,6 +946,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
 
     # --- 2. Anonymous login ---
     try:
+      if not getattr(self, "_guest_sessions_allowed", lambda: True)():
+        raise PermissionError("RM-164: no anonymous login under credential_attempts auth_only")
       resp = ftp.login()
       result["anonymous_access"] = True
       findings.append(Finding(
@@ -998,7 +1004,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
                 self._emit_metadata("internal_ips", {"ip": pasv_ip, "source": f"ftp_pasv:{port}"})
                 findings.append(Finding(
                   severity=Severity.MEDIUM,
-                  title=f"FTP PASV leaks internal IP: {pasv_ip}",
+                  title=f"FTP PASV leaks internal IP: {title_value(self, pasv_ip)}",
                   description=f"PASV response reveals RFC1918 address {pasv_ip}, different from target {target}.",
                   evidence=f"PASV response: {pasv_resp}",
                   remediation="Configure FTP passive address masquerading to use the public IP.",
@@ -1721,7 +1727,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"SMTP hostname leaks container ID: {hostname} (infrastructure disclosure).",
+          title=f"SMTP hostname leaks container ID: {title_value(self, hostname)} (infrastructure disclosure).",
           description="The EHLO response reveals a container ID or internal hostname.",
           evidence=f"Hostname: {hostname}",
           remediation="Configure the SMTP server to use a proper FQDN instead of the container ID.",
@@ -1734,7 +1740,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"SMTP hostname matches Kubernetes pod name pattern: {hostname}",
+          title=f"SMTP hostname matches Kubernetes pod name pattern: {title_value(self, hostname)}",
           description="The EHLO hostname resembles a Kubernetes pod name (deployment-replicaset-podid).",
           evidence=f"Hostname: {hostname}",
           remediation="Configure the SMTP server to use a proper FQDN instead of the pod name.",
@@ -1747,7 +1753,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"SMTP hostname uses cloud-internal DNS suffix: {hostname}",
+          title=f"SMTP hostname uses cloud-internal DNS suffix: {title_value(self, hostname)}",
           description="The EHLO hostname ends with '.internal', indicating AWS/GCP internal DNS.",
           evidence=f"Hostname: {hostname}",
           remediation="Configure the SMTP server to use a public FQDN instead of internal DNS.",
@@ -1778,8 +1784,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         confidence="certain",
       ))
 
-    # --- 4. AUTH without credentials ---
-    if result["auth_methods"]:
+    # --- 4. AUTH without credentials (RM-164: an auth exchange, never sent under `auth_only`) ---
+    if result["auth_methods"] and getattr(self, "credential_attempts", "allowed") != "auth_only":
       try:
         code, msg = smtp.docmd("AUTH LOGIN")
         if code == 235:
@@ -1797,7 +1803,13 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       except Exception:
         pass
 
-    # --- 5. Open relay test ---
+    # --- 5. Open relay test (RM-164: off under roe_strict, with step 6) ---
+    if getattr(self, "roe_strict", False):
+      try:
+        smtp.quit()
+      except Exception:
+        pass
+      return probe_result(raw_data=result, findings=findings)
     try:
       smtp.rset()
     except Exception:
@@ -2222,7 +2234,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     findings.append(Finding(
       severity=Severity.LOW,
       cvss_vector=V.INFO_DISCLOSURE_LOW,
-      title=f"Rsync service detected (protocol {proto_version})",
+      title=f"Rsync service detected (protocol {title_value(self, proto_version, 'version')})",
       description=f"Rsync daemon is running on {target}:{port}.",
       evidence="The rsync daemon greeting advertises its protocol version.",
       remediation="Restrict rsync access to trusted networks; require authentication for all modules.",
@@ -2265,7 +2277,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.MEDIUM,
           cvss_vector=V.INFO_DISCLOSURE_MEDIUM,
-          title=f"Rsync module enumeration successful: {mod_names}",
+          title=f"Rsync module enumeration successful: {title_value(self, mod_names)}",
           description=f"Rsync on {target}:{port} exposes {len(modules)} module(s). "
                       "Exposed modules may allow file read/write.",
           evidence=f"Modules: {mod_names}",
@@ -2297,7 +2309,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
           findings.append(Finding(
             severity=Severity.CRITICAL,
             cvss_vector=V.UNAUTHENTICATED_READ_WRITE,
-            title=f"Rsync module '{mod['name']}' accessible without authentication",
+            title=f"Rsync module '{title_value(self, mod['name'])}' accessible without authentication",
             description=f"Module '{mod['name']}' on {target}:{port} allows unauthenticated access. "
                         "An attacker can read or write arbitrary files within this module.",
             evidence=f"Connected to module '{mod['name']}', received @RSYNCD: OK",

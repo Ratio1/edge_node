@@ -27,6 +27,8 @@ import time
 
 import requests
 from requests.adapters import DEFAULT_POOLBLOCK, HTTPAdapter
+
+from . import transport_guard
 from requests.compat import urljoin, urlparse
 from requests.models import DEFAULT_REDIRECT_LIMIT
 from urllib3.connection import HTTPConnection, HTTPSConnection
@@ -606,7 +608,8 @@ def request_within_deadline(session, url, sockets, max_seconds, **kwargs):
   # exhaustion, where it is self-amplifying: every later probe donates another
   # immortal watchdog.
   try:
-    threading.Thread(target=_issue, daemon=True).start()
+    # RM-164: the request runs under the scan thread's roe_strict transport policy, if it has one.
+    threading.Thread(target=transport_guard.inherit(_issue), daemon=True).start()
   except Exception:
     finished.set()
     raise

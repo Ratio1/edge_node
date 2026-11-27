@@ -7,6 +7,7 @@ from urllib.parse import quote, urlsplit
 
 from ...constants import AUTH_SKIPPED
 from ...findings import AffectedAsset, Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ..probe_registry import register_probe, CATEGORY_WEB_TEST
 
@@ -70,7 +71,7 @@ class _WebHardeningMixin:
           if "Secure" not in cookie:
             findings_list.append(Finding(
               severity=Severity.MEDIUM,
-              title=f"Cookie missing Secure flag: {cookie_name}",
+              title=f"Cookie missing Secure flag: {title_value(self, cookie_name, 'key')}",
               description=f"Cookie will be sent over unencrypted HTTP connections.",
               # The raw Set-Cookie value is a live session token: archiving it is
               # a credential leak, and a per-request value in `evidence` breaks
@@ -84,7 +85,7 @@ class _WebHardeningMixin:
           if "HttpOnly" not in cookie:
             findings_list.append(Finding(
               severity=Severity.MEDIUM,
-              title=f"Cookie missing HttpOnly flag: {cookie_name}",
+              title=f"Cookie missing HttpOnly flag: {title_value(self, cookie_name, 'key')}",
               description=f"Cookie is accessible to JavaScript, enabling theft via XSS.",
               # The raw Set-Cookie value is a live session token: archiving it is
               # a credential leak, and a per-request value in `evidence` breaks
@@ -98,7 +99,7 @@ class _WebHardeningMixin:
           if "SameSite" not in cookie:
             findings_list.append(Finding(
               severity=Severity.MEDIUM,
-              title=f"Cookie missing SameSite flag: {cookie_name}",
+              title=f"Cookie missing SameSite flag: {title_value(self, cookie_name, 'key')}",
               description=f"Cookie may be sent with cross-site requests, enabling CSRF.",
               # The raw Set-Cookie value is a live session token: archiving it is
               # a credential leak, and a per-request value in `evidence` breaks

@@ -446,7 +446,16 @@ class AuthManager:
       if value not in (None, "", False)
     })
 
+  def _principal_login(self):
+    """RM-164: the marker under which the client lets a principal's own login body reach `login_path`."""
+    marker = getattr(self.http_client, "principal_login", None)
+    return marker() if callable(marker) else contextlib.nullcontext()
+
   def _try_login_with_retry(self, principal, creds):
+    with self._principal_login():
+      return self._try_login_with_retry_marked(principal, creds)
+
+  def _try_login_with_retry_marked(self, principal, creds):
     retryable_failure = False
     for attempt in range(1, self.MAX_AUTH_ATTEMPTS + 1):
       session, retryable_failure = self._try_login_attempt(creds)
@@ -831,10 +840,11 @@ class AuthManager:
     if creds is None or auth_type not in ("form", "bearer"):
       return False
     self._reauth_count[principal] = self._reauth_count.get(principal, 0) + 1
-    if auth_type == "form":
-      fresh, _ = self._try_login_attempt(creds)
-    else:
-      fresh = self._bearer_refreshed_session(principal, creds)
+    with self._principal_login():  # the re-authentication of the supplied principal's stale session
+      if auth_type == "form":
+        fresh, _ = self._try_login_attempt(creds)
+      else:
+        fresh = self._bearer_refreshed_session(principal, creds)
     if fresh is None:
       return False
     raw, new_raw = getattr(wrapper, "_session", wrapper), getattr(fresh, "_session", fresh)

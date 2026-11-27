@@ -194,6 +194,9 @@ def _graybox_status(idx):
     "abort_reason": "" if idx == 0 else f"reason-{idx}",
     "abort_phase": "" if idx == 0 else f"phase-{idx}",
     "abort_reason_class": "" if idx == 0 else f"class-{idx}",
+    # RM-164: roe_strict transport refusals (count summed, reasons merged).
+    "transport_refused": idx + 1,
+    "transport_refused_reasons": ["deny_list"] if idx == 0 else ["out_of_scope"],
   }
 
 
@@ -205,6 +208,7 @@ def _network_status(idx):
   # RM-281: the abort state of an aborted network worker (emitted only then), merged as the graybox worker's.
   s.update(aborted=idx == 1, abort_reason="" if idx == 0 else f"reason-{idx}", abort_phase="" if idx == 0 else "admission",
            abort_reason_class="" if idx == 0 else f"class-{idx}")
+  s.update(transport_refused=idx + 1, transport_refused_reasons=["deny_list"] if idx == 0 else ["out_of_scope"])  # RM-164
   return s
 
 

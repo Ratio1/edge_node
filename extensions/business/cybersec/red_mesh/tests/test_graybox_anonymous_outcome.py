@@ -165,19 +165,13 @@ class TestNotRunRows(unittest.TestCase):
 
 
 class TestWorkerWiring(unittest.TestCase):
-  # RM-164 Phase 2 lifts the worker's `auth_only` guard (effective value under `none`); until then a full job is refused.
-  def setUp(self):
-    patcher = patch("extensions.business.cybersec.red_mesh.graybox.worker.roe_blocks_scan", return_value=False)
-    patcher.start()
-    self.addCleanup(patcher.stop)
-
   def _run(self, worker):
     worker.http_client = MagicMock(auth_mode="none")
     worker.http_client.record.return_value = {"refusals": [], "cuts": [], "crawl_refused": 0}
     _FakeProbe.calls, _FakeProbe.fail_on = [], None
     with patch.object(type(worker), "_import_probe", staticmethod(lambda path: _FakeProbe)):
       worker._run_probe_phase(DiscoveryResult())
-    worker._store_anonymous_not_run()
+    worker._store_not_run()
     return worker.state["graybox_results"].get(worker._port_key, {})
 
   def test_map_rewrites_family_rows_and_stores_not_run_once(self):
@@ -252,7 +246,7 @@ class TestWorkerWiring(unittest.TestCase):
   def test_required_job_stores_no_not_run_rows(self):
     from .test_worker import _make_worker
     worker = _make_worker()
-    worker._store_anonymous_not_run()
+    worker._store_not_run()
     self.assertEqual(worker.state["graybox_results"], {})
 
 

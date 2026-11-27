@@ -35,16 +35,10 @@ def _stats(aggregated, job_config=None):
 class TestCredentialAttemptsUnderNone(unittest.TestCase):
 
   def test_none_job_is_effectively_auth_only_at_the_worker(self):
-    worker = _none_worker(engagement_credential_attempts="allowed")
-    worker.execute_job()
-    self.assertTrue(worker.state["aborted"])
-    self.assertEqual(worker.state["abort_reason_class"], "roe_enforcement_unavailable")
+    self.assertEqual(_none_worker(engagement_credential_attempts="allowed").credential_attempts, "auth_only")
 
-  def test_required_job_with_allowed_is_not_blocked(self):
-    worker = _make_worker(engagement_credential_attempts="allowed")
-    worker.safety.validate_target.return_value = None
-    worker.execute_job()
-    self.assertNotEqual(worker.state.get("abort_reason_class"), "roe_enforcement_unavailable")
+  def test_required_job_with_allowed_keeps_allowed(self):
+    self.assertEqual(_make_worker(engagement_credential_attempts="allowed").credential_attempts, "allowed")
 
 
 class TestWorkerPublishes(unittest.TestCase):
@@ -160,8 +154,7 @@ class TestSection57Gaps(unittest.TestCase):
     session = _head_session(200)
     session.get.return_value = MagicMock(status_code=404, headers={})
     worker.auth.make_anonymous_session.return_value = session
-    with patch(f"{WORKER}.roe_blocks_scan", return_value=False):  # RM-164 Phase 2 lifts the guard
-      worker.execute_job()
+    worker.execute_job()
     self.assertFalse(worker.state["aborted"], worker.state["abort_reason"])
     self.assertIn("graybox_probes", worker.state["completed_tests"])
     self.assertNotIn("/signin", str(session.head.call_args_list))

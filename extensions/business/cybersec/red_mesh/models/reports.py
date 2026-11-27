@@ -190,6 +190,10 @@ class AggregatedScanData:
   abort_reason: str = None
   abort_phase: str = None
   abort_reason_class: str = None
+  # RM-164: roe_strict transport refusals (count, distinct reasons), merged by TRANSPORT_RESULT_FIELDS; None
+  # (stripped) on a pass with none.
+  transport_refused: int = None
+  transport_refused_reasons: list = None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -217,4 +221,6 @@ class AggregatedScanData:
       abort_reason=d.get("abort_reason") or None,
       abort_phase=d.get("abort_phase") or None,
       abort_reason_class=d.get("abort_reason_class") or None,
+      transport_refused=d.get("transport_refused") or None,
+      transport_refused_reasons=d.get("transport_refused_reasons") or None,
     )

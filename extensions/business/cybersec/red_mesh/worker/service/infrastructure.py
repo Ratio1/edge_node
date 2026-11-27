@@ -7,6 +7,7 @@ import requests
 
 from ...constants import AUTH_SKIPPED
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
@@ -452,7 +453,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
           walk_findings.append(Finding(
             severity=Severity.MEDIUM,
             cvss_vector=V.INFO_DISCLOSURE_MEDIUM,
-            title=f"SNMP leaks internal IP address {addr}",
+            title=f"SNMP leaks internal IP address {title_value(self, addr)}",
             description="Interface IP from ipAddrTable is RFC1918, revealing internal topology.",
             evidence=f"ipAddrEntry={resp_val}",
             remediation="Restrict SNMP read access; filter sensitive MIBs.",
@@ -556,7 +557,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
                   findings.append(Finding(
                     severity=Severity.LOW,
                     cvss_vector=V.INFO_DISCLOSURE_LOW,
-                    title=f"DNS version disclosure: {txt}",
+                    title=f"DNS version disclosure: {title_value(self, txt)}",
                     description=f"CHAOS TXT version.bind query reveals DNS software version.",
                     evidence=f"version.bind TXT: {txt}",
                     remediation="Disable version.bind responses in the DNS server configuration.",
@@ -603,6 +604,12 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     finally:
       if sock is not None:
         sock.close()
+
+    # RM-164: AXFR (guessed zones) and the open-recursion query (an external name) are held under roe_strict
+    # until the RoE owner rules.
+    if getattr(self, "roe_strict", False):
+      raw["roe_strict_held"] = ["axfr", "open_recursion"]
+      return probe_result(raw_data=raw, findings=findings)
 
     # --- DNS zone transfer (AXFR) test ---
     axfr_findings = self._dns_test_axfr(target, port, raw=raw)
@@ -732,7 +739,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
             findings.append(Finding(
               severity=Severity.HIGH,
               cvss_vector=V.SENSITIVE_DATA_EXPOSED,
-              title=f"DNS zone transfer (AXFR) allowed for {domain}",
+              title=f"DNS zone transfer (AXFR) allowed for {title_value(self, domain)}",
               description=f"DNS on {target}:{port} permits zone transfers for '{domain}'. "
                           "This leaks all DNS records — hostnames, IPs, mail servers, internal infrastructure.",
               evidence=f"The AXFR query returned the full record set for {domain}.",
@@ -981,7 +988,11 @@ class _ServiceInfraMixin(_ServiceProbeBase):
       return probe_error(target, port, "SMB", e)
 
     # --- 2. Null session for Samba version extraction ---
-    samba_version = self._smb_try_null_session(target, port)
+    # RM-164: a null session is a credential submission; under `auth_only` none is attempted.
+    guest_sessions = getattr(self, "_guest_sessions_allowed", lambda: True)()
+    if not guest_sessions:
+      raw["null_session"] = "skipped: credential_attempts auth_only"
+    samba_version = self._smb_try_null_session(target, port) if guest_sessions else None
     if samba_version:
       raw["samba_version"] = samba_version
       raw["server_os"] = f"Samba {samba_version}"
@@ -989,7 +1000,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"Samba version disclosed: {samba_version}",
+        title=f"Samba version disclosed: {title_value(self, samba_version, 'version')}",
         description=f"Samba {samba_version} detected on {target}:{port}.",
         evidence=f"Samba version: {samba_version}",
         remediation="Hide Samba version string if possible.",
@@ -1001,7 +1012,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
       findings += check_cves("samba", samba_version)
 
     # Share enumeration via null session
-    shares = self._smb_enum_shares(target, port)
+    shares = self._smb_enum_shares(target, port) if guest_sessions else []
     if shares:
       raw["shares"] = shares
       share_names = [s["name"] for s in shares]
@@ -1011,7 +1022,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.MEDIUM,
           cvss_vector=V.INFO_DISCLOSURE_MEDIUM,
-          title=f"SMB admin shares listed via null session: {', '.join(admin_shares)}",
+          title=f"SMB admin shares listed via null session: {title_value(self, ', '.join(admin_shares))}",
           description="An anonymous session lists administrative shares; access to them was not tested.",
           evidence=f"Shares: {share_names}",
           remediation="Disable null session access; restrict admin shares.",
@@ -2110,7 +2121,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
             findings.append(Finding(
               severity=Severity.MEDIUM,
               cvss_vector=V.INFO_DISCLOSURE_MEDIUM,
-              title=f"Elasticsearch leaks real public IP: {', '.join(sorted(public_ips)[:3])}",
+              title=f"Elasticsearch leaks real public IP: {title_value(self, ', '.join(sorted(public_ips)[:3]))}",
               description="The _nodes endpoint exposes public IP addresses, potentially revealing "
                           "the real infrastructure behind NAT/VPN/honeypot.",
               evidence=f"Public IPs: {', '.join(sorted(public_ips))}",
@@ -2150,7 +2161,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
                   findings.append(Finding(
                     severity=Severity.MEDIUM,
                     cvss_vector=V.UNSUPPORTED_SOFTWARE,
-                    title=f"Elasticsearch running on EOL JVM: Java {jvm_version}",
+                    title=f"Elasticsearch running on EOL JVM: Java {title_value(self, jvm_version, 'version')}",
                     description=f"Java {jvm_version} is end-of-life and no longer receives security patches.",
                     evidence=f"jvm.version={jvm_version}",
                     remediation="Upgrade to a supported Java LTS release (17+).",

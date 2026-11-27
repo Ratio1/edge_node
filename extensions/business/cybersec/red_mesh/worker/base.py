@@ -40,6 +40,12 @@ ABORT_RESULT_FIELDS = {
   "abort_reason_class": first_non_empty_str,
 }
 
+# RM-164: transport refusals under roe_strict (count summed, distinct reasons merged), only on a worker that had one.
+TRANSPORT_RESULT_FIELDS = {
+  "transport_refused": sum,
+  "transport_refused_reasons": list,
+}
+
 
 class BaseLocalWorker(ABC):
   """
@@ -130,8 +136,20 @@ class BaseLocalWorker(ABC):
     Called by pentester_api_01.py after construction.
     """
     self.stop_event = threading.Event()
-    self.thread = threading.Thread(target=self.execute_job, daemon=True)
+    self.thread = threading.Thread(target=self._execute_guarded, daemon=True)
     self.thread.start()
+
+  # RM-164: a subclass sets this under `roe_strict`; the job thread then runs inside the transport guard.
+  transport_policy = None
+
+  def _execute_guarded(self):
+    """Run execute_job on this thread, under the worker's transport policy when it has one."""
+    from . import transport_guard
+    transport_guard.activate(self.transport_policy)
+    try:
+      self.execute_job()
+    finally:
+      transport_guard.activate(None)
 
   def stop(self):
     """

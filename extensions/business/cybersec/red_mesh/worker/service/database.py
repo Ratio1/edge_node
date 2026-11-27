@@ -8,6 +8,7 @@ import requests
 
 from ...constants import AUTH_SKIPPED
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields
 from ...models.finding_schema import AUTHENTICATED_ACTION_NOT_APPLICABLE
@@ -74,7 +75,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
           findings.append(Finding(
             severity=Severity.LOW,
             cvss_vector=V.INFO_DISCLOSURE_LOW,
-            title=f"MySQL version disclosed: {version}",
+            title=f"MySQL version disclosed: {title_value(self, version, 'version')}",
             description=f"MySQL {version} handshake received on {target}:{port}.",
             evidence=f"version={version}, auth_plugin={raw['auth_plugin']}",
             remediation="Restrict MySQL to trusted networks; consider disabling version disclosure.",
@@ -179,6 +180,8 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
     """
     import hashlib
 
+    if getattr(self, "credential_attempts", "allowed") == "auth_only":  # RM-164: also when called directly
+      return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)}, findings=[])
     findings = []
     raw = {"tested_credentials": 0, "accepted_credentials": []}
     creds = [("root", ""), ("root", "root"), ("root", "password")]
@@ -615,7 +618,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"Redis version disclosed: {raw['version']}",
+        title=f"Redis version disclosed: {title_value(self, raw['version'], 'version')}",
         description=f"Redis {raw['version']} on {raw['os'] or 'unknown OS'}.",
         evidence=f"version={raw['version']}, os={raw['os']}",
         remediation="Restrict INFO command access or rename it.",
@@ -953,7 +956,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"PostgreSQL version disclosed: {pg_version}",
+          title=f"PostgreSQL version disclosed: {title_value(self, pg_version, 'version')}",
           description=f"PostgreSQL on {target}:{port} reports version {pg_version}.",
           evidence=f"server_version parameter: {pg_version}",
           remediation="Restrict network access to the PostgreSQL port.",
@@ -999,6 +1002,8 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
     dict
       Structured findings.
     """
+    if getattr(self, "credential_attempts", "allowed") == "auth_only":  # RM-164: also when called directly
+      return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)}, findings=[])
     findings = []
     raw = {"tested_credentials": 0, "accepted_credentials": []}
     creds = [("postgres", ""), ("postgres", "postgres"), ("postgres", "password")]
@@ -1207,7 +1212,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
             findings.append(Finding(
               severity=Severity.LOW,
               cvss_vector=V.INFO_DISCLOSURE_LOW,
-              title=f"PostgreSQL version disclosed: {val}",
+              title=f"PostgreSQL version disclosed: {title_value(self, val, 'version')}",
               description=f"PostgreSQL reports version {val} (via authenticated session).",
               evidence=f"server_version parameter: {val}",
               remediation="Restrict network access to the PostgreSQL port.",
@@ -1266,7 +1271,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"Memcached version disclosed: {raw['version']}",
+          title=f"Memcached version disclosed: {title_value(self, raw['version'], 'version')}",
           description=f"Memcached on {target}:{port} reveals version via VERSION command.",
           evidence=f"VERSION {raw['version']}",
           remediation="Restrict access to memcached to trusted networks.",
@@ -1369,7 +1374,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
           findings.append(Finding(
             severity=Severity.LOW,
             cvss_vector=V.INFO_DISCLOSURE_LOW,
-            title=f"MongoDB version disclosed: {mongo_version}",
+            title=f"MongoDB version disclosed: {title_value(self, mongo_version, 'version')}",
             description=f"MongoDB on {target}:{port} reports version {mongo_version}.",
             evidence=f"buildInfo version: {mongo_version}",
             remediation="Restrict network access to the MongoDB port.",
@@ -1467,7 +1472,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"CouchDB version disclosed: {raw['version']}",
+        title=f"CouchDB version disclosed: {title_value(self, raw['version'], 'version')}",
         description=f"CouchDB on {target}:{port} reports version {raw['version']}.",
         evidence=f"GET / → version={raw['version']}",
         remediation="Restrict network access to the CouchDB port.",
@@ -1572,7 +1577,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"InfluxDB version disclosed: {version}",
+        title=f"InfluxDB version disclosed: {title_value(self, version, 'version')}",
         description=f"InfluxDB on {target}:{port} reports version {version}.",
         evidence=f"X-Influxdb-Version: {version}",
         remediation="Restrict network access to the InfluxDB port.",

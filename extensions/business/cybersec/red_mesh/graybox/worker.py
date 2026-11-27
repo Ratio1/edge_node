@@ -10,8 +10,8 @@ from urllib.parse import urlparse
 
 import requests
 
-from ..tenancy.engagements import ROE_ENFORCEMENT_UNAVAILABLE, roe_blocks_scan
-from ..worker.base import ABORT_RESULT_FIELDS, BaseLocalWorker, first_non_empty_str as _first_non_empty_str
+from ..tenancy.engagements import ROE_STRICT, effective_credential_attempts
+from ..worker.base import ABORT_RESULT_FIELDS, TRANSPORT_RESULT_FIELDS, BaseLocalWorker, first_non_empty_str as _first_non_empty_str
 from ..constants import GRAYBOX_PROBE_REGISTRY
 from .findings import (
   FindingRedactionContext,
@@ -21,6 +21,7 @@ from .findings import (
   evidence_content_sha256,
 )
 from .evidence_mask import MASKING_FAILED
+from ..data_minimisation import minimise_finding
 from . import anonymous_runner
 from .auth import AuthManager
 from .discovery import DiscoveryModule
@@ -103,6 +104,19 @@ class GrayboxLocalWorker(BaseLocalWorker):
     self.anonymous_results = {}  # per-row raw results of the anonymous runner table (RM-273 3d2 reads them)
     if self.auth_mode not in ("required", "none"):
       raise ValueError(f"unknown auth_mode: {self.auth_mode!r}")
+    # RM-164: the profile and the one effective credential rule (the snapshot holds `auth_only` under roe_strict;
+    # under `none` the worker derives it).
+    self.roe_strict = getattr(job_config, "safety_profile", None) == ROE_STRICT
+    self.credential_attempts = effective_credential_attempts(
+      getattr(job_config, "safety_profile", None), self.auth_mode,
+      getattr(job_config, "engagement_credential_attempts", None))
+    self.suppressed_ids = (
+      (anonymous_runner.ROE_SUPPRESSED if self.credential_attempts == "auth_only" else frozenset())
+      | (anonymous_runner.ROE_STRICT_OFF if self.roe_strict else frozenset()))
+    if self.roe_strict:
+      from ..worker.transport_guard import TransportPolicy
+      self.transport_policy = TransportPolicy(
+        parsed.hostname, user_agent=getattr(job_config, "scanner_user_agent", "") or f"RedMesh (job {job_id})")
     self._execution_identity = execution_identity
     self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
     self._port_key = str(self._port)
@@ -156,6 +170,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
         and job_config.engagement.get("allow_private_targets") is True),
       execution_binding=getattr(job_config, "execution_binding", None),
       auth_mode=self.auth_mode,
+      credential_attempts=self.credential_attempts,
     )
 
     # Modules (composition)
@@ -277,6 +292,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     # remain available in both running and aggregation-facing
     # snapshots so finalization and live-progress can distinguish
     # safety aborts from clean completion.
+    if self.transport_policy is not None:
+      status.update(self.transport_policy.report_fields())
 
     return status
 
@@ -298,16 +315,12 @@ class GrayboxLocalWorker(BaseLocalWorker):
       if self.http_client.auth_mode != self.auth_mode:
         self._set_phase("admission")
         self._abort("Graybox client auth_mode does not match the job.", reason_class="auth_mode_mismatch")
-      # RM-281 temporary guard, removed by RM-164 Phase 2 (which enforces the key): no scan unless the value is
-      # absent or `allowed`. Before the execution guard, so a mixed-version job keeps its evidence.
-      # Under `none` the effective value is `auth_only` (RM-164 rule), whatever the snapshot says.
-      if roe_blocks_scan("auth_only" if self.auth_mode == "none" else self.job_config.engagement_credential_attempts):
-        self._set_phase("admission")
-        self._abort(ROE_ENFORCEMENT_UNAVAILABLE, reason_class=ROE_ENFORCEMENT_UNAVAILABLE)
       guard = getattr(self.owner, "_require_worker_execution", None)
       if not callable(guard):
         raise ValueError("Execution unavailable")
-      guard(self.job_id, self.job_config.to_dict(), execution_identity=self._execution_identity)
+      from ..worker.transport_guard import exempt
+      with exempt():  # the node's own record read, not scan traffic
+        guard(self.job_id, self.job_config.to_dict(), execution_identity=self._execution_identity)
       execution_authorized = True
       self._run_preflight_phase()
       if self._check_stopped():
@@ -355,7 +368,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self._record_fatal(self._sanitize_error(str(exc)))
     finally:
       if execution_authorized:
-        self._store_anonymous_not_run()  # on every end of a `none` job, after whatever ran
+        self._store_not_run()  # on every end of the job, after whatever ran (the lockout checks included)
         self._safe_cleanup()
       if self._phase_open and self._phase:
         self.metrics.phase_end(self._phase)
@@ -523,7 +536,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       discovered_forms=discovery_result.forms,
       discovered_candidates=discovery_result.candidates,
       regular_username=self._credentials.regular.username if self._credentials.regular else "",
-      allow_stateful=self.job_config.allow_stateful_probes,
+      allow_stateful=self.job_config.allow_stateful_probes and not self.roe_strict,  # RM-164: hard-off
       request_budget=self.request_budget,
       allowed_scenario_ids=(
         None if allowed_scenario_ids is None else tuple(allowed_scenario_ids)
@@ -571,7 +584,9 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self._phase_open = False
 
   def _run_weak_auth_phase(self, discovery_result: DiscoveryResult):
-    if self.auth_mode == "none":  # nothing is sent; the phase still completes
+    # Under `none` or the effective `auth_only` (RM-164: a supplied candidate list is still spraying) nothing is
+    # sent; the phase still completes and PT-A07-01 gets its suppressed row.
+    if self.auth_mode == "none" or self.credential_attempts == "auth_only":
       self.state["completed_tests"].append("graybox_weak_auth")
       return
     # Single source of truth for the weak-auth gate — shared with
@@ -625,7 +640,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     lockout they trigger would make any later session refresh fail.
     """
     excluded = set(self.job_config.excluded_features or [])
-    if self.auth_mode == "none" or "graybox" in excluded or "_graybox_misconfig" in excluded:
+    if (self.auth_mode == "none" or self.credential_attempts == "auth_only"  # RM-164: rows from _store_not_run
+        or "graybox" in excluded or "_graybox_misconfig" in excluded):
       return
     store_key = "_graybox_lockout_checks"
     probe = None
@@ -640,18 +656,29 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self._record_probe_error(store_key, exc)
       self.metrics.record_probe(store_key, "failed")
 
-  def _store_anonymous_not_run(self):
-    """Under `none`: one row, with its reason, for each enabled id that was not called (design §5.3 piece 3)."""
-    if self.auth_mode != "none":
+  def _store_not_run(self):
+    """One row, with its reason, for each enabled id that was not called (design §5.3 piece 3).
+
+    Under `none` every not-called id; under `required` with the effective `auth_only` (RM-164) the suppressed ids,
+    with the client's login-path refusal record read into them.
+    """
+    if self.auth_mode != "none" and self.credential_attempts != "auth_only":
       return
     try:
-      rows = anonymous_runner.not_run_rows(
-        getattr(self.job_config, "assigned_scenario_ids", None), set(self.job_config.excluded_features or []),
-        self.anonymous_results)
+      assigned = getattr(self.job_config, "assigned_scenario_ids", None)
+      excluded = set(self.job_config.excluded_features or [])
+      rows = (anonymous_runner.not_run_rows(assigned, excluded, self.anonymous_results) if self.auth_mode == "none"
+              else anonymous_runner.suppressed_rows(assigned, excluded, self.http_client.record()))
       if rows:
         self._store_findings("_graybox_not_run", rows)
     except Exception as exc:  # runs in the job's finally: never mask the job's own outcome
       self.P("[GRAYBOX] not-run rows failed: %s" % self._sanitize_error(str(exc)), color='y')
+
+  def _apply_profile(self, probe):
+    """RM-164: the job's suppressed ids, profile and credential rule, on a probe instance before it runs."""
+    probe.suppressed_ids = self.suppressed_ids
+    probe.roe_strict = self.roe_strict
+    probe.credential_attempts = self.credential_attempts
 
   def _keep_partial(self, key, probe):
     """A stop (or abort) interrupted a probe: keep the findings it had collected."""
@@ -713,6 +740,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
         probe = from_context(probe_context)
       else:
         probe = probe_cls(**probe_context.to_kwargs())
+      self._apply_profile(probe)
       run_result = self._normalize_probe_run_result(probe.run())
       self._store_findings(store_key, run_result)
       self.metrics.record_probe(store_key, run_result.outcome)
@@ -760,10 +788,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
     with FindingRedactionContext(
       secret_field_names=self._configured_secret_field_names(),
     ):
+      flats = self._attach_evidence_cids([f.to_dict() for f in run_result.findings], key)
+      if getattr(self, "roe_strict", False):  # RM-164: the data-minimisation rule at the finding boundary
+        flats = [minimise_finding(flat) for flat in flats]
       port_results[key] = {
-        "findings": self._attach_evidence_cids(
-          [f.to_dict() for f in run_result.findings], key,
-        ),
+        "findings": flats,
         "artifacts": [
           GrayboxEvidenceArtifact.from_value(artifact).to_dict()
           for artifact in run_result.artifacts
@@ -824,7 +853,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       request = artifact.get("request_snapshot") or ""
       response = artifact.get("response_snapshot") or ""
       artifact["content_sha256"] = evidence_content_sha256(request, response)
-      if not artifact.get("raw_evidence_cid"):
+      if not artifact.get("raw_evidence_cid") and not getattr(self, "roe_strict", False):  # RM-164: hash, no blob
         artifact["raw_evidence_cid"] = self._store_evidence_blob(
           request, response, artifact["content_sha256"],
         )
@@ -850,9 +879,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
         "content_sha256": digest,
         **evidence_blob(request, response),
       }
-      cid = self.owner._get_artifact_repository().put_json(
-        payload, show_logs=False, secret=secret_key,
-      )
+      from ..worker.transport_guard import exempt
+      with exempt():  # the node's own store, not scan traffic
+        cid = self.owner._get_artifact_repository().put_json(
+          payload, show_logs=False, secret=secret_key,
+        )
     except Exception as exc:
       self.P(f"Evidence storage failed: {self._sanitize_error(exc)}", color='y')
       return ""
@@ -1007,4 +1038,5 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "scan_metrics": dict,
       "ports_scanned": list,
       **ABORT_RESULT_FIELDS,
+      **TRANSPORT_RESULT_FIELDS,
     }

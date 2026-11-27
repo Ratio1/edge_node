@@ -166,6 +166,8 @@ class CStoreJobRunning:
   model_test_summary: dict = None
   model_test_node_selection: dict = None
   model_test_raw_evidence: dict = None
+  # RM-164: the job's safety profile, so the tick can re-check a `roe_strict` single-pass job's engagement.
+  safety_profile: str = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -227,6 +229,7 @@ class CStoreJobRunning:
       model_test_raw_evidence=_sanitize_raw_evidence_if_present(
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata")
       ),
+      safety_profile=d.get("safety_profile"),
     )
 
 

@@ -43,9 +43,13 @@ LEGACY_IDS = {
                          "PT-A03-07", "PT-A03-12", "PT-A03-15", "PT-A05-01"),
   "_graybox_business_logic": ("PT-A06-01", "PT-A06-02", "PT-A06-04", "PT-A07-01"),
 }
-# design §4.6 plus PT-OAPI2-03: the effective credential_attempts under `none` is `auth_only` (RM-164 rule),
-# so these are always suppressed here; RM-164 Phase 2 makes it depend on the engagement for `required`.
+# design §4.6 plus PT-OAPI2-03: not called under the effective `auth_only` (RM-164 rule; always under `none`),
+# each with one `login_probe_suppressed_by_roe` row.
 ROE_SUPPRESSED = frozenset({"PT-A02-07", "PT-A02-17", "PT-A07-04", "PT-A07-01", "PT-A05-01", "PT-OAPI2-03"})
+# design §4.6b: also off under `roe_strict` (password reset, logout, flow abuse, load-shaped, and the form-write
+# probes CSRF bypass and authenticated injection); not called, no row.
+ROE_STRICT_OFF = frozenset({"PT-A07-02", "PT-A02-18", "PT-OAPI2-03", "PT-OAPI6-01", "PT-OAPI6-02", "PT-OAPI4-02",
+                            "PT-OAPI4-03", "PT-A02-05", "PT-A03-01"})
 ANONYMOUS_READ_ONLY = frozenset({"PT-A07-02", "PT-A02-18", "PT-A02-12", "PT-A02-05", "PT-API7-01"})
 # A `vulnerable` row that rests on what a body does not hold. Not probes.base.ABSENCE_VERDICT_SCENARIOS: that set
 # is the required-scan ids whose verdict is withdrawn after a refusal; the table runs none of them, and PT-OAPI5-02
@@ -130,6 +134,18 @@ def not_run_rows(assigned, excluded, called):
   return rows
 
 
+def suppressed_rows(assigned, excluded, client_record):
+  """RM-164, a `required` job under the effective `auth_only`: one row per enabled suppressed id.
+
+  The client's login-path refusals (a probe that reached the client past the dispatch checks) are counted on
+  every row: under `required` the client does not know which scenario sent them.
+  """
+  refused = sum(1 for entry in client_record.get("refusals") or []
+                if entry.get("reason") == "login_probe_suppressed_by_roe")
+  evidence = ["reason=login_probe_suppressed_by_roe"] + ([f"client_refusals={refused}"] if refused else [])
+  return [_inconclusive(sid, list(evidence)) for sid in sorted(enabled_ids(assigned, excluded) & ROE_SUPPRESSED)]
+
+
 def run_anonymous_rows(worker, context, excluded):
   """Call each table row's method alone; return {scenario_id | "discovery": {"findings", "record"}} for the outcome map.
 
@@ -160,6 +176,7 @@ def run_anonymous_rows(worker, context, excluded):
         if probe is None:
           probe = worker._import_probe(paths[row.probe_key]).from_context(context)
           probe.auth_mode = "none"
+          getattr(worker, "_apply_profile", lambda _probe: None)(probe)
           probes[row.probe_key] = probe
         mark = len(probe.findings)
         client.set_row(row.scenario_id, row.cap_bytes, row.allow_query)

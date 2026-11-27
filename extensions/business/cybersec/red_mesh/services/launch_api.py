@@ -43,7 +43,8 @@ from ..graybox.scenario_runtime import (
 from .config import get_graybox_budgets_config
 from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
-from ..tenancy.engagements import ROE_ENFORCEMENT_UNAVAILABLE, SCAN_MODES, roe_blocks_scan, feature_ids_for_kind, ports_outside
+from ..tenancy.engagements import (ROE_ENFORCEMENT_UNAVAILABLE, ROE_STRICT, SAFETY_PROFILES, SCAN_MODES,
+                                   effective_credential_attempts, feature_ids_for_kind, ports_outside)
 from ..tenancy.tenant_assets import ENVIRONMENT_POLICY, launch_environment
 from .soc_export_policy import required_soc_launch_error
 
@@ -1116,18 +1117,19 @@ def _launch_scope_error(owner, execution_context, engagement, *, scan_type, targ
   return scope_exceeded(owner, execution_context, scan_type, target, ports=stray_ports, tests=stray_tests)
 
 
-def _roe_unavailable(owner, execution_context, engagement, scan_type, target, auth_mode="required"):
-  """RM-281 temporary guard, removed by RM-164 Phase 2: a launch on an `auth_only` asset is refused (400), audited
-  as `launch_refused`, until the workers enforce the key."""
-  # RM-273 Phase 3: `auth_mode none` implies `auth_only`, whatever the asset key says.
-  if not roe_blocks_scan("auth_only" if auth_mode == "none" else engagement.get("credential_attempts")):
+def _roe_unavailable(owner, execution_context, effective, scan_type, target):
+  """RM-281 launcher refusal, kept by RM-164 for the rollout: a launch whose effective `credential_attempts` is
+  `auth_only` is refused (400), audited as `launch_refused`, until the node config sets
+  `ROE_ENFORCEMENT_ROLLED_OUT` (an older worker would run the job lax)."""
+  if effective != "auth_only" or getattr(owner, "cfg_roe_enforcement_rolled_out", False) is True:
     return None
-  facts = execution_context.to_dict()
+  facts = execution_context.to_dict() if execution_context is not None else {}
   log_launch_refusal(owner, reason=ROE_ENFORCEMENT_UNAVAILABLE, scan_type=scan_type, target=target,
-    tenant_id=facts["tenant_id"], engagement_id=facts["engagement_id"],
-    engagement_asset_id=facts["engagement_asset_id"], actor=facts["actor_id"])
+    tenant_id=facts.get("tenant_id"), engagement_id=facts.get("engagement_id"),
+    engagement_asset_id=facts.get("engagement_asset_id"), actor=facts.get("actor_id"))
   return {"error": ROE_ENFORCEMENT_UNAVAILABLE, "status_code": 400,
-          "message": "The asset allows credential attempts only with authentication, which this node cannot enforce yet."}
+          "message": "The asset allows credential attempts only with authentication, which this network cannot "
+                     "enforce yet."}
 
 
 # RM-273 Phase 3 activation gate: a `none` launch is refused `anonymous_mode_unavailable` while this is False. The last
@@ -1251,11 +1253,17 @@ def announce_launch(
   console_version="",
   report_pipeline_version="",
   auth_mode="required",
+  safety_profile=None,
 ):
   """Persist immutable config, announce job in CStore, and return launch response."""
   redmesh_release, release_error = _redmesh_release(console_version, report_pipeline_version)
   if release_error:
     return release_error
+  safety_profile = safety_profile or None
+  if (safety_profile or "") not in SAFETY_PROFILES:
+    return validation_error("safety_profile must be 'roe_strict' or absent")
+  if safety_profile == ROE_STRICT:
+    allow_stateful_probes = False  # RM-164: stateful graybox probes are hard-off under roe_strict
   comparison_mode = bool(comparison_mode)
   feature_error = unknown_feature_error(owner, excluded_features)
   if feature_error:
@@ -1299,9 +1307,6 @@ def announce_launch(
       enabled_features=enabled_features)
     if scope_error:
       return scope_error
-    roe_error = _roe_unavailable(owner, execution_context, engagement, scan_type, target or target_url, auth_mode)
-    if roe_error:
-      return roe_error
     if not workers:
       return validation_error("Empty execution assignment")
     if scan_type == ScanType.NETWORK.value:
@@ -1314,8 +1319,15 @@ def announce_launch(
       binding = execution_context.build_binding(owner.ee_addr, list(workers))
     except ValueError:
       return validation_error("Invalid execution assignment")
+  credential_attempts = effective_credential_attempts(
+    safety_profile, auth_mode, engagement.get("credential_attempts") if engagement is not None else None)
+  roe_error = _roe_unavailable(owner, execution_context, credential_attempts, scan_type, target or target_url)
+  if roe_error:
+    return roe_error
 
   job_id = owner.uuid(8)
+  if safety_profile == ROE_STRICT:
+    scanner_user_agent = f"RedMesh/{REDMESH_BACKEND_VERSION} (job {job_id})"  # RM-164: names RedMesh and the job
   owner.P(f"Launching {job_id=} {target=} with {exceptions=}")
   owner.P(f"Announcing pentest to workers (instance_id {owner.cfg_instance_id})...")
 
@@ -1368,6 +1380,7 @@ def announce_launch(
     allow_stateful_probes=allow_stateful_probes,
     graybox_assignment_strategy=graybox_assignment_strategy,
     auth_mode=auth_mode,
+    safety_profile=safety_profile,
     # The engagement snapshot (RM-095): reports and exports keep reading these fields.
     **({"engagement": engagement["context"],
         "authorization": engagement["authorization"], "engagement_id": engagement["engagement_id"],
@@ -1375,9 +1388,13 @@ def announce_launch(
         "contract_sha256": engagement["contract_sha256"],
         "engagement_authorized_ports": engagement["authorized_ports"],
         "engagement_authorized_tests": engagement["authorized_tests"],
-        # RM-281: beside the scope; RM-164 Phase 2 makes it the effective value.
-        "engagement_credential_attempts": engagement.get("credential_attempts", "allowed"),
         "engagement_allow_unauthenticated": engagement.get("allow_unauthenticated", False)} if engagement is not None else {}),
+    # RM-281: beside the scope. RM-164: under roe_strict the effective value (`auth_only`), with or without an
+    # engagement, so an RM-281 Phase 1 worker aborts the job; under `none` the asset value (the worker derives
+    # `auth_only`).
+    **({"engagement_credential_attempts": "auth_only" if safety_profile == ROE_STRICT
+        else engagement.get("credential_attempts", "allowed")} if engagement is not None or safety_profile == ROE_STRICT
+       else {}),
     # OWASP API Top 10 (Subphase 1.5 commit #8): runtime-only secret
     # fields. Blanked by `_blank_graybox_secret_fields` before persistence;
     # `has_bearer_token` / `has_api_key` capability flags are set on the
@@ -1435,6 +1452,7 @@ def announce_launch(
     blockchain_attestation_enabled=bool(blockchain_attestation_enabled),
     start_attestation_required=bool(blockchain_attestation_enabled),
     end_attestation_required=bool(blockchain_attestation_enabled),
+    safety_profile=safety_profile,
   ).to_dict()
   owner._emit_timeline_event(
     job_specs, "created",
@@ -1565,6 +1583,7 @@ def launch_network_scan(
   scan_mode="connect",
   console_version="",
   report_pipeline_version="",
+  safety_profile=None,
 ):
   """Launch a network scan using network-specific validation and worker slicing."""
   try:
@@ -1726,6 +1745,7 @@ def launch_network_scan(
     timeout_profile=timeout_profile,
     console_version=console_version,
     report_pipeline_version=report_pipeline_version,
+    safety_profile=safety_profile,
   )
 
 
@@ -1786,6 +1806,7 @@ def launch_webapp_scan(
   console_version="",
   report_pipeline_version="",
   auth_mode="required",
+  safety_profile=None,
 ):
   """Launch a graybox webapp scan using webapp-specific validation and mirrored worker assignment.
 
@@ -2072,6 +2093,7 @@ def launch_webapp_scan(
     console_version=console_version,
     report_pipeline_version=report_pipeline_version,
     auth_mode=auth_mode,
+    safety_profile=safety_profile,
   )
 
 
@@ -2135,6 +2157,7 @@ def launch_test(
   console_version="",
   report_pipeline_version="",
   auth_mode="required",
+  safety_profile=None,
 ):
   """Compatibility shim that routes to scan-type-specific launch endpoints."""
   try:
@@ -2203,6 +2226,7 @@ def launch_test(
       console_version=console_version,
       report_pipeline_version=report_pipeline_version,
       auth_mode=auth_mode,
+      safety_profile=safety_profile,
     )
 
   return launch_network_scan(
@@ -2237,4 +2261,5 @@ def launch_test(
     timeout_profile=timeout_profile,
     console_version=console_version,
     report_pipeline_version=report_pipeline_version,
+    safety_profile=safety_profile,
   )

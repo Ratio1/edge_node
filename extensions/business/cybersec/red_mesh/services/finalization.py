@@ -627,6 +627,11 @@ def maybe_finalize_pass(owner):
         and _stop_if_engagement_ended(owner, job_specs, due=new_pass_due and job_id not in (
           getattr(owner, "_pass_holds", None) or {}))):
       continue
+    # RM-164 (closes I-116 for the profile): a running `roe_strict` single-pass job re-checks its engagement's
+    # window and revocation on the running-pass cadence, and hard-stops when it ended.
+    if (run_mode != RUN_MODE_CONTINUOUS_MONITORING and job_specs.get("safety_profile") == "roe_strict"
+        and not all_finished and _stop_if_engagement_ended(owner, job_specs, due=False)):
+      continue
 
     if all_finished and next_pass_at is None:
       pass_date_started = owner._get_timeline_date(job_specs, "pass_started") or owner._get_timeline_date(job_specs, "created")

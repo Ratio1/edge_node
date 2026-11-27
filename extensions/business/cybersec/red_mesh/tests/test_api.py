@@ -256,6 +256,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin.cfg_monitor_interval = 60
     plugin.cfg_scanner_identity = ""
     plugin.cfg_scanner_user_agent = ""
+    plugin.cfg_roe_enforcement_rolled_out = False
     plugin.cfg_nr_local_workers = 2
     plugin.cfg_scan_target_allowlist = []
     plugin.cfg_network_concurrency_warning_threshold = 16
@@ -611,22 +612,50 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertEqual((config["engagement_authorized_ports"], config["engagement_authorized_tests"]),
                      ([[1, 1024]], "all"))
 
-  def test_a_launch_on_an_auth_only_asset_is_refused_and_audited_with_no_job_persisted(self):
-    # RM-281 temporary guard (removed with RM-164 Phase 2): both launch paths, before `persist_job_config_with_secrets`.
+  def test_until_rollout_an_auth_only_or_roe_strict_launch_is_refused_and_audited_with_no_job_persisted(self):
+    # RM-281 launcher refusal, kept by RM-164 behind `ROE_ENFORCEMENT_ROLLED_OUT` (default False): an old worker in
+    # a mixed-version network would run the job lax. Before `persist_job_config_with_secrets`.
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      for engagement, profile in ((self._scoped(credential_attempts="auth_only"), None), (self._scoped(), "roe_strict"),
+                                  (self._scoped(credential_attempts="bogus"), None)):
+        with self.subTest(name, profile=profile):
+          plugin = self._build_mock_plugin(job_id="roe-guard")
+          self._refused(plugin, launch(plugin, engagement=engagement, safety_profile=profile),
+                        "roe_enforcement_unavailable")
+          plugin.chainstore_hset.assert_not_called()
+          self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+    plugin = self._build_mock_plugin(job_id="lax")
+    self.assertNotIn("error", self._launch_network(plugin, engagement=self._scoped()))  # a lax launch: as today
+
+  def test_a_launch_on_an_auth_only_asset_runs_and_snapshots_the_asset_value(self):
+    # With the rollout flag on, the workers enforce the key.
     for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
       with self.subTest(name):
-        plugin = self._build_mock_plugin(job_id="roe-guard")
-        result = launch(plugin, engagement=self._scoped(credential_attempts="auth_only"))
-        self._refused(plugin, result, "roe_enforcement_unavailable")
-        plugin.chainstore_hset.assert_not_called()
-        self.assertEqual(plugin._log_audit_event.call_args.args[0], "launch_refused")
-        self.assertEqual(plugin._log_audit_event.call_args.args[1]["reason"], "roe_enforcement_unavailable")
+        plugin = self._build_mock_plugin(job_id="roe-enforced")
+        plugin.cfg_roe_enforcement_rolled_out = True
+        self.assertNotIn("error", launch(plugin, engagement=self._scoped(credential_attempts="auth_only")))
+        config = self._latest_job_config(plugin)
+        self.assertEqual((config["engagement_credential_attempts"], config.get("safety_profile")), ("auth_only", None))
 
-  def test_a_launch_with_an_unknown_credential_attempts_value_is_refused_too(self):
-    # RM-281 guard allow-list: only an absent value or `allowed` launches.
-    plugin = self._build_mock_plugin(job_id="roe-unknown")
-    self._refused(plugin, self._launch_network(plugin, engagement=self._scoped(credential_attempts="bogus")),
-                  "roe_enforcement_unavailable")
+  def test_a_roe_strict_launch_snapshots_the_effective_value_stateful_off_and_an_identifying_user_agent(self):
+    # RM-164: the launcher writes `auth_only` (so an RM-281 Phase 1 worker aborts the job too), whatever the asset says.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      with self.subTest(name):
+        plugin = self._build_mock_plugin(job_id="roe-strict")
+        plugin.cfg_roe_enforcement_rolled_out = True
+        result = launch(plugin, engagement=self._scoped(), safety_profile="roe_strict")
+        self.assertNotIn("error", result, result)
+        config = self._latest_job_config(plugin)
+        self.assertEqual((config["safety_profile"], config["engagement_credential_attempts"]), ("roe_strict", "auth_only"))
+        self.assertIs(config.get("allow_stateful_probes", False), False)
+        self.assertRegex(config["scanner_user_agent"], r"^RedMesh/\S+ \(job \S+\)$")
+        self.assertEqual(JobConfig.from_dict(config).safety_profile, "roe_strict")
+    plugin = self._build_mock_plugin(job_id="roe-bogus")
+    self.assertEqual(self._launch_network(plugin, engagement=self._scoped(), safety_profile="lax")["error"],
+                     "validation_error")
+    with self.assertRaises(ValueError):  # a node that does not know a profile does not run it lax
+      JobConfig.from_dict({**config, "safety_profile": "lax"})
 
   def test_the_job_config_snapshots_the_credential_attempts_beside_the_scope_and_it_survives_from_dict(self):
     from extensions.business.cybersec.red_mesh.models.archive import JobConfig
@@ -658,13 +687,13 @@ class TestPhase1ConfigCID(unittest.TestCase):
   # RM-273 Phase 3a: `auth_mode`.
   def _anonymous_launch(self, gate=True, roe=True, allow=True, **kwargs):
     """A webapp launch with `auth_mode none` and no credentials; `gate` patches the activation constant, `roe` keeps
-    the temporary `auth_only` guard (effective under `none`) on."""
+    the `auth_only` launcher refusal (effective under `none`) on, as `ROE_ENFORCEMENT_ROLLED_OUT` False does."""
     from extensions.business.cybersec.red_mesh.services import launch_api
     plugin = self._build_mock_plugin(job_id="anon")
+    plugin.cfg_roe_enforcement_rolled_out = not roe
     kwargs = {"official_username": "", "official_password": "", "regular_username": "", "regular_password": "",
               "auth_mode": "none", **kwargs}
-    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate), \
-         patch.object(launch_api, "roe_blocks_scan", launch_api.roe_blocks_scan if roe else (lambda value: False)):
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate):
       result = self._launch_webapp(plugin, engagement=self._scoped(allow_unauthenticated=True) if allow else self._scoped(),
                                    **kwargs)
     return plugin, result
@@ -723,13 +752,30 @@ class TestPhase1ConfigCID(unittest.TestCase):
                                  target_config=target_config)
     self.assertIn("confirmation", result["message"])
 
-  def test_a_none_launch_is_refused_roe_enforcement_unavailable_until_the_workers_enforce_auth_only(self):
+  def test_a_none_launch_is_refused_roe_enforcement_unavailable_until_the_rollout_flag_is_on(self):
     plugin, result = self._anonymous_launch()
     self._refused(plugin, result, "roe_enforcement_unavailable")
     self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
 
+  def test_a_roe_strict_launch_with_no_engagement_snapshots_auth_only(self):
+    # A launch with no execution context fails the binding check today; the snapshot rule still must not depend on it.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    self._mock_plugin_modules()
+    for rolled_out in (False, True):
+      plugin = self._build_mock_plugin(job_id="roe-no-engagement")
+      self._bind_launch_helpers(plugin)
+      plugin.cfg_roe_enforcement_rolled_out = rolled_out
+      with patch.object(launch_api, "validate_effective_config"):
+        result = launch_api.launch_network_scan(plugin, execution_context=None, target="192.0.2.10", start_port=1,
+                                                end_port=10, authorized=True, safety_profile="roe_strict")
+      if not rolled_out:
+        self._refused(plugin, result, "roe_enforcement_unavailable")
+        continue
+      self.assertNotIn("error", result, result)
+      self.assertEqual(self._latest_job_config(plugin)["engagement_credential_attempts"], "auth_only")
+
   def test_a_none_launch_ignores_auth_type_allows_gateway_secrets_and_snapshots_auth_mode(self):
-    # With the RoE guard stubbed off: no credential-required block, `auth_type` bearer with no token is fine.
+    # With the RoE refusal off: no credential-required block, `auth_type` bearer with no token is fine.
     from extensions.business.cybersec.red_mesh.models.archive import JobConfig
     plugin, result = self._anonymous_launch(
       roe=False, gateway_api_key="GW", target_config={"api_security": {

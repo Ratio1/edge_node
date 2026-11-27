@@ -30,6 +30,13 @@ def _auth_mode(value):
   return value
 
 
+def _safety_profile(value):
+  """RM-164: `safety_profile` reads absent or `roe_strict` only; a profile this node does not know fails the read."""
+  if value not in (None, "roe_strict"):
+    raise ValueError(f"unknown safety_profile: {value!r}")
+  return value
+
+
 @dataclass(frozen=True)
 class JobConfig:
   """
@@ -127,6 +134,8 @@ class JobConfig:
   graybox_assignment_strategy: str = "MIRROR"
   # RM-273 Phase 3: `required` (default; an old config without the field) or `none` (never log in).
   auth_mode: str = "required"
+  # RM-164: a launch parameter; `roe_strict` is the whole RoE profile (absent = none).
+  safety_profile: str = None
   assigned_scenario_ids: list = None
   assigned_request_budget: int = 0
   budget_scope: str = ""
@@ -151,6 +160,7 @@ class JobConfig:
   engagement_authorized_ports: str | list = None
   engagement_authorized_tests: str | list = None
   # RM-281: the targeted asset's `credential_attempts` at launch; None before the key existed.
+  # RM-164: under `roe_strict` the launcher writes the effective value (`auth_only`) here.
   engagement_credential_attempts: str = None
   # RM-281 Phase 2: the targeted asset's `allow_unauthenticated` at launch; False before the key existed.
   engagement_allow_unauthenticated: bool = False
@@ -243,6 +253,7 @@ class JobConfig:
       allow_stateful_probes=d.get("allow_stateful_probes", False),
       graybox_assignment_strategy=d.get("graybox_assignment_strategy", "MIRROR"),
       auth_mode=_auth_mode(d.get("auth_mode", "required")),
+      safety_profile=_safety_profile(d.get("safety_profile")),
       assigned_scenario_ids=d.get("assigned_scenario_ids"),
       assigned_request_budget=d.get("assigned_request_budget", 0),
       budget_scope=d.get("budget_scope", ""),
