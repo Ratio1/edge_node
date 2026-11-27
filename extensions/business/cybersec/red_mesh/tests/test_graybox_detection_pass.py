@@ -195,6 +195,9 @@ class TestRecord(unittest.TestCase):
     worker, _ = _worker(_Adapter(default=404, headers={"Server": "Werkzeug/3.0.6 Python/3.12.7"}))
     worker._run_detection_pass()
     self.assertEqual((_record(worker)["product"], _record(worker)["framework"]), ("custom", "flask"))
+    worker, _ = _worker(_Adapter(default=403, headers={"Server": "Werkzeug/3.0.6 Python/3.12.7"}))
+    worker._run_detection_pass()  # a blocked host is `unknown`: the hint is dropped with the product
+    self.assertEqual((_record(worker)["product"], _record(worker)["framework"]), ("unknown", None))
 
   def test_product_from_the_detector(self):
     worker, _ = _worker()

@@ -187,9 +187,12 @@ class TestRules(unittest.TestCase):
 
   def test_a_shared_marker_or_a_named_product_gives_no_framework_hint(self):
     from .test_app_detection_servers import ODOO  # Odoo answers as Werkzeug: a product, not a hint
-    for headers in ({"Set-Cookie": "session=x"}, {"Set-Cookie": "XSRF-TOKEN=x"}, {"Server": "gunicorn"}):
+    for headers in ({"Set-Cookie": "session=x"}, {"Set-Cookie": "XSRF-TOKEN=x"}, {"Server": "gunicorn"},
+                    {"Server": "WSGIServer/0.2 CPython/3.12.7"}):
       with self.subTest(headers):
         self.assertIsNone(rules.detect_application(Host({"/": Resp(200, "", headers)})).get("framework"))
+    openapi = Host({"/": Resp(200, ""), "/openapi.json": js({"openapi": "3.1.0", "paths": {}})})
+    self.assertIsNone(rules.detect_application(openapi).get("framework"))
     got = rules.detect_application(Host(ODOO))
     self.assertEqual((got["product"], got.get("framework")), ("odoo", None))
 
