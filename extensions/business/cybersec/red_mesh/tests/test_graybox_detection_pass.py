@@ -164,12 +164,17 @@ class TestFetchWrapper(unittest.TestCase):
 
 class TestRecord(unittest.TestCase):
 
-  def test_default_detector_sends_nothing_and_reads_unknown(self):
+  def test_default_detector_is_the_shared_rules_over_the_client(self):
+    # RM-166: the default detector sends only the module's constant paths; a catch-all host names no product.
     worker, adapter = _worker()
     worker._run_detection_pass()
-    self.assertEqual(adapter.sent, [])
-    self.assertEqual(_record(worker)["product"], "unknown")
-    worker.auth.make_anonymous_session.assert_not_called()
+    self.assertEqual(adapter.sent, [("GET", app_detection.rules.CANARY_PATH)])
+    self.assertEqual(_record(worker)["product"], "custom")
+    worker, adapter = _worker(_Adapter(default=404))
+    worker._run_detection_pass()
+    self.assertLessEqual(len(adapter.sent), 12)
+    self.assertTrue({path for _, path in adapter.sent} <= set(app_detection.DETECTION_PATHS))
+    self.assertEqual(_record(worker)["product"], "custom")
 
   def test_product_from_the_detector(self):
     worker, _ = _worker()

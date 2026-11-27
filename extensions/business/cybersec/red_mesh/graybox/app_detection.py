@@ -1,15 +1,15 @@
 """Graybox application detection: the fetch wrapper, the `detected_app` record, the job record (RM-279).
 
 Design: `graybox-application-profiles.md` §12. The detection functions and their path list
-are RM-166's module (`detect_application(fetch) -> {product, version, markers, blocked}`,
-`DETECTION_PATHS`). Until it lands, the stand-in below sends nothing and names no product,
-so every record reads `unknown`. The framework hints (§12.2) also come with that module.
+are RM-166's module (`worker/web/app_detection_rules.py`), which both workers call; this file keeps the
+public names the graybox worker uses. The framework hints (§12.2) come with a later phase.
 """
 
 import re
 
 import requests
 
+from ..worker.web import app_detection_rules as rules
 from .budget import RequestBudgetExhausted, RequestRefused, TargetThrottled
 from .http_client import GrayboxScopeError
 
@@ -24,12 +24,12 @@ _VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}$")
 _PRINTABLE = re.compile(r"^[\x20-\x7e]+$")
 _METHODS = ("GET", "HEAD", "OPTIONS", "POST")
 
-DETECTION_PATHS = ()
+DETECTION_PATHS = rules.DETECTION_PATHS
 
 
 def detect_application(fetch):
-  """Stand-in for the RM-166 detector: sends nothing, names no product."""
-  return {"product": None, "version": None, "markers": [], "blocked": False}
+  """The RM-166 detector over this worker's fetch wrapper; the catch-all canary counts in its 12 requests."""
+  return rules.detect_application(fetch)
 
 
 class DetectionFetch:
