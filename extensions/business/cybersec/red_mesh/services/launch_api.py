@@ -459,6 +459,9 @@ def _host_in_allowlist(hostname: str, entries) -> bool:
   if not hostname:
     return False
   hosts, _ = _split_allowlist_entries(entries)
+  if "/" in hostname:
+    # RM-165: a CIDR is listed as that exact string; a suffix or an empty host list can never admit a range.
+    return hostname in hosts
   if not hosts:
     return True
   return any(hostname == entry or hostname.endswith("." + entry) for entry in hosts)
@@ -555,6 +558,12 @@ def normalize_graybox_target_config(target_config, target_config_secrets=None):
   return typed_config, canonical, None
 
 
+def _pinned_hosts(execution_context):
+  """RM-165: the pin and the vhosts of the bound target, which the allowlist checks beside its address."""
+  target = execution_context.to_dict()["asset_target"] if execution_context is not None else {}
+  return tuple(([target["pinIp"]] if "pinIp" in target else []) + list(target.get("vhosts", ())))
+
+
 def _validate_authorization_context(
   owner,
   *,
@@ -563,8 +572,10 @@ def _validate_authorization_context(
   authorized: bool,
   target_confirmation: str,
   target_config,
+  extra_hosts=(),
 ):
-  """The launch confirmation and the node's configured target allowlist.
+  """The launch confirmation and the node's configured target allowlist. RM-165: `extra_hosts` (a pinned
+  target's IP and its vhosts) are checked beside the target host.
 
   RM-095 removed the request-fed context (`scope_id`, `authorization_ref`,
   `engagement_metadata`, `target_allowlist`): the engagement carries it now.
@@ -580,10 +591,12 @@ def _validate_authorization_context(
     )
 
   normalized_allowlist = _normalize_allowlist(getattr(owner, "cfg_scan_target_allowlist", []))
-  if normalized_allowlist and not _host_in_allowlist(normalized_host, normalized_allowlist):
-    return None, validation_error(
-      f"Target {normalized_host} is outside the configured allowlist."
-    )
+  if normalized_allowlist:
+    for host in (normalized_host, *extra_hosts):
+      if not _host_in_allowlist(host, normalized_allowlist):
+        return None, validation_error(
+          f"Target {(host or '').strip().lower()} is outside the configured allowlist."
+        )
 
   scope_prefix = _extract_scope_prefix(target_config)
   if scan_type == ScanType.WEBAPP.value and scope_prefix and normalized_allowlist:
@@ -1676,6 +1689,7 @@ def launch_network_scan(
     authorized=authorized,
     target_confirmation=target_confirmation,
     target_config=None,
+    extra_hosts=_pinned_hosts(execution_context),
   )
   if auth_error:
     return auth_error
@@ -1937,6 +1951,7 @@ def launch_webapp_scan(
     authorized=authorized,
     target_confirmation=target_confirmation,
     target_config=target_config,
+    extra_hosts=_pinned_hosts(execution_context),
   )
   if auth_error:
     return auth_error

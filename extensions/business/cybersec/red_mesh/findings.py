@@ -287,6 +287,9 @@ class Finding:
       # The port the worker is probing (`probe_port_scope`). Identity is
       # location-aware by port: one weakness on 80 and on 443 is two findings.
       "port": current_probe_port(),
+      # RM-165: the vhost a probe pass ran under or the CIDR host it scanned; absent outside both, so every
+      # existing finding keeps its identity.
+      **({"view": view} if (view := current_probe_view()) else {}),
     }
 
   def compute_dedup_key(
@@ -412,6 +415,24 @@ def probe_port_scope(port):
     yield
   finally:
     _CURRENT_PROBE_PORT.reset(token)
+
+
+_CURRENT_PROBE_VIEW: ContextVar = ContextVar("redmesh_probe_view", default=None)
+
+
+@contextmanager
+def probe_view_scope(view):
+  """RM-165: run a probe pass with `view` (a vhost, or a CIDR host) as part of its findings' identity: one weakness
+  seen under two vhosts, or on two hosts, is two findings."""
+  token = _CURRENT_PROBE_VIEW.set(view)
+  try:
+    yield
+  finally:
+    _CURRENT_PROBE_VIEW.reset(token)
+
+
+def current_probe_view():
+  return _CURRENT_PROBE_VIEW.get()
 
 
 def current_probe_port():

@@ -3054,7 +3054,7 @@ class TenantAdministrationService:
     previous = self._unlocked_engagement_draft(engagement_draft_id)
     self._refuse_added_upload(previous)
     held = engagement_drafts.carried(previous)
-    if (not valid_doc_ref(document, labels=True) or document["kind"] not in engagement_drafts.CARRIED_KINDS
+    if (not valid_doc_ref(document, labels=True) or document["kind"] not in engagement_drafts.ADDED_KINDS
         or document["uploaded_by"] != account.account_id or len(held) + 1 + 2 > MAX_ENGAGEMENT_DOCUMENTS):
       raise AdministrationDenied(400, "document_invalid")
     number = max([int(entry["document_id"][3:]) for entry in engagement_drafts.added_documents(previous)] or [0]) + 1
@@ -3294,10 +3294,23 @@ class TenantAdministrationService:
     source = self._pack_source(row)
     self._refuse_archived_source(row, source[0])
     scope = self._snapshot_scope(row, printed)
+    roe = self._snapshot_roe(printed)
     if (contract_id != source[0] or (source[1] is not None and nodes != source[1])
-        or scope != engagement_drafts.scope(row)):
+        or scope != engagement_drafts.scope(row) or roe != engagement_drafts.roe(row)):
       raise AdministrationDenied(409, "draft_changed")
-    return {"contractId": contract_id, "nodes": nodes, "scope": scope}
+    return {"contractId": contract_id, "nodes": nodes, "scope": scope, "roe": roe}
+
+  @staticmethod
+  def _snapshot_roe(printed):
+    """RM-165: the engagement-level RoE keys the pack printed (`exclusions`, `windowTz`, `declaredSourceIps`) in
+    the draft's stored form; one that does not normalize answers None, which no draft holds."""
+    try:
+      keys = {"exclusions": printed.get("exclusions"), "window_tz": printed.get("windowTz"),
+              "declared_source_ips": printed.get("declaredSourceIps")}
+      normalized = {key: engagement_drafts._ROE_NORMALIZERS[key](value) for key, value in keys.items()}
+    except EngagementInvalid:
+      return None
+    return {key: value for key, value in normalized.items() if value is not None}
 
   @staticmethod
   def _snapshot_scope(row, printed):
@@ -3316,7 +3329,8 @@ class TenantAdministrationService:
                                         *filter(None, [{**({"credential_attempts": entry["credentialAttempts"]}
                                                            if entry.get("credentialAttempts", "allowed") != "allowed" else {}),
                                                         **({"allow_unauthenticated": True}
-                                                           if entry.get("allowUnauthenticated") is True else {})}])]
+                                                           if entry.get("allowUnauthenticated") is True else {}),
+                                                        **({"conditional": True} if entry.get("conditional") is True else {})}])]
                      for entry in entries}
     return {entry["asset_id"]: printed_scope[entry["asset_id"]] for entry in row["assets"]}
 
@@ -3334,7 +3348,7 @@ class TenantAdministrationService:
   @_endpoint
   def attach_generated_document(self, actor, draft_id, engagement_draft_id, document_kind, document, snapshot_sha256,
                                 generated_at, nodes=None, tenant_id=None, contract_id=None, note=None,
-                                pack_contract=None, pack_scope=None):
+                                pack_contract=None, pack_scope=None, pack_roe=None):
     """Write the `generated` block (the stored ref plus the baseline stamps; `uploaded_by` and
     `generated_by` are the generating admin) and set the item `generated`, from `missing`,
     `generated` or `awaiting_signature` (never from `signed`). Answers the row and the ref of the
@@ -3361,7 +3375,7 @@ class TenantAdministrationService:
       source = self._pack_source(previous)
       self._refuse_archived_source(previous, source[0])
       if (pack_contract != source[0] or (source[1] is not None and nodes != source[1])
-          or pack_scope != engagement_drafts.scope(previous)):
+          or pack_scope != engagement_drafts.scope(previous) or pack_roe != engagement_drafts.roe(previous)):
         raise AdministrationDenied(409, "draft_changed")
     if with_nodes and (nodes != previous["nodes"] or (contract_id and note != previous.get("note"))):
       raise AdministrationDenied(409, "draft_changed")
@@ -3374,8 +3388,9 @@ class TenantAdministrationService:
     else:
       # RM-252: the pack is stored with the contract and nodes its snapshot printed.
       row = self._write_engagement_out(
-        {**previous, engagement_drafts.PACK_PICK: pack_contract, engagement_drafts.PACK_NODES: nodes,
-         engagement_drafts.PACK_SCOPE: pack_scope,
+        {**{key: value for key, value in previous.items() if key != engagement_drafts.PACK_ROE},
+         engagement_drafts.PACK_PICK: pack_contract, engagement_drafts.PACK_NODES: nodes,
+         engagement_drafts.PACK_SCOPE: pack_scope, **({engagement_drafts.PACK_ROE: pack_roe} if pack_roe else {}),
          "document": {**slot, "state": "generated", "generated": generated}}, account)
     return {"draft": row, "replaced": replaced}
 
@@ -3519,11 +3534,10 @@ class TenantAdministrationService:
     packs += engagement_drafts.carried_refs(row)
     request = self._engagement_request(
       row["display_name"], row["valid_from"], row["valid_until"],
-      row["context"], engagement_drafts.asset_requests(row["assets"]), packs, supersedes, None)
+      row["context"], engagement_drafts.asset_requests(row["assets"]), packs, supersedes, None,
+      roe=engagement_drafts.roe(row))
     if supersedes is not None:
-      # RM-165: clearing a conditional flag needs a new `agreement`. The signed pack is not that confirmation,
-      # and a draft can add no agreement (its added documents are consents or other files) until slice 2, so a
-      # draft keeps every flag it holds.
+      # RM-165: clearing a conditional flag needs a new `agreement` added to the draft; the signed pack is not one.
       try:
         check_conditional_cleared(row["assets"], self.store.get("engagement", tenant_id, supersedes) or {},
                                   engagement_drafts.added_refs(row))
@@ -3533,7 +3547,9 @@ class TenantAdministrationService:
       return None
     record = self._engagement_record(account, tenant_id, request_id, request, contract_sha256, packs, supersedes)
     # The draft's own copies (already validated by `completeness`); the library is not read.
-    record = self._with_assets(record, normalize_engagement_assets([with_scope(entry) for entry in row["assets"]]))
+    stored = normalize_engagement_assets([with_scope(entry) for entry in row["assets"]])
+    self._exclusions_checked(stored, request.get("exclusions"))
+    record = self._with_assets(record, stored)
     if supersedes is not None:
       record["revoke_superseded"] = revoke_superseded
     self.store.put("engagement", tenant_id, engagement_id, record=record)

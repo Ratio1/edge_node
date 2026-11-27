@@ -198,6 +198,8 @@ class AggregatedScanData:
   # `_get_aggregated_report`. Same round-trip caveat: undeclared here means dropped.
   detected_apps: list = None
   detected_app: dict = None
+  # RM-165: a CIDR job's results by host (open ports, protocols, banners, a failed host's error class).
+  hosts: dict = None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -229,4 +231,5 @@ class AggregatedScanData:
       transport_refused_reasons=d.get("transport_refused_reasons") or None,
       detected_apps=d.get("detected_apps") or None,
       detected_app=d.get("detected_app") or None,
+      hosts=d.get("hosts") or None,
     )

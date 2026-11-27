@@ -13,7 +13,7 @@ import requests
 import json
 from typing import Optional
 
-from ..constants import RUN_MODE_SINGLEPASS
+from ..constants import RUN_MODE_SINGLEPASS, port_key_order
 from ..services.config import get_llm_agent_config
 from ..services.resilience import run_bounded_retry
 
@@ -220,7 +220,7 @@ class _RedMeshLlmAgentMixin(object):
     limits = self._get_llm_payload_limits(analysis_type)
     total_services = len(service_info)
 
-    for raw_port, raw_entry in sorted(service_info.items(), key=lambda item: int(item[0]) if str(item[0]).isdigit() else str(item[0])):
+    for raw_port, raw_entry in sorted(service_info.items(), key=lambda item: port_key_order(item[0])):
       if not isinstance(raw_entry, dict):
         continue
       entry = {

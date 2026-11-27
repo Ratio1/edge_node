@@ -8,12 +8,14 @@ Its id (`ted_<uuid>`) is never a tenant or an engagement id; activation creates 
 `en_<uuid>` with the same uuid, which is what makes a replay recognizable.
 """
 import re
+from zoneinfo import ZoneInfo
 
 from .assets import normalize_name
 from .drafts import ITEM_STATES, _UUID, _nonempty_text, valid_draft_id, valid_generated
-from .engagements import (EngagementInvalid, asset_scope, MAX_ENGAGEMENT_ASSETS, _asset_entry_valid, _legacy_scope_valid,
+from .engagements import (EngagementInvalid, asset_scope, MAX_ENGAGEMENT_ASSETS, ROE_RECORD_KEYS, _ROE_NORMALIZERS,
+                          _asset_entry_valid, _legacy_scope_valid, _local_instant, _roe_keys_valid,
                           _scope_uniform, derive_scope, normalize_context, normalize_engagement_assets,
-                          normalize_instant, normalize_window,
+                          normalize_window,
                           roe_of, scope_of, valid_doc_ref, valid_engagement_id, with_scope)
 from .tenant_contracts import FIRST_CONTRACT_ID, valid_contract_id
 
@@ -36,6 +38,8 @@ PACK_NODES = "pack_nodes"
 # RM-251, RM-277: the `{asset_id: [authorized_ports, authorized_tests]}` the pack printed; a row without it printed "all".
 PACK_SCOPE = "pack_scope"
 SOURCE_NODES = "pack_source_nodes"
+# RM-165: the engagement-level RoE keys the pack printed (`roe(row)` at that time); a row without it printed none.
+PACK_ROE = "pack_roe"
 # RM-248: a draft that replaces an engagement names it (`supersedes`, set at creation only) and carries
 # its third-party consent and other documents, stored as on the engagement (`ed_<n>` of the old one).
 # A row without the keys reads as no replacement and no carried document.
@@ -44,6 +48,8 @@ CARRIED = "carried_documents"
 # RM-261: a carried supporting document names the `sd_<uuid>` row it was copied from.
 SOURCE = "supporting_source"
 CARRIED_KINDS = ("third_party_consent", "other")
+# RM-165: a document added to the draft may also be an `agreement`, the confirmation that clears a conditional asset.
+ADDED_KINDS = (*CARRIED_KINDS, "agreement")
 # The title activation gives the generated pack; an old engagement's generated pack is not carried.
 GENERATED_PACK_TITLE = "Generated engagement pack (unsigned)"
 # The signed pack's comment names the generated pack it was signed from (activation writes it).
@@ -93,10 +99,12 @@ def _display_name(value):
   return _refused(normalize_name, value, "invalid_request")
 
 
-def _instant(value):
+def _instant(value, window_tz=None):
+  """RM-165: with the draft's `window_tz`, a local wall time is converted to its UTC instant."""
   if value == "":
     return ""
-  return _refused(normalize_instant, value, "window_invalid")
+  zone = ZoneInfo(window_tz) if window_tz else None
+  return _refused(lambda text: _local_instant(text, zone), value, "window_invalid")
 
 
 def _assets(value):
@@ -118,6 +126,11 @@ def scope(row):
   a non-default rules-of-engagement key has it as a third element (an object), so a pack printed before the key
   existed still compares equal."""
   return {entry["asset_id"]: [*scope_of(entry), *filter(None, [roe_of(entry)])] for entry in row["assets"]}
+
+
+def roe(row):
+  """RM-165: the engagement-level RoE keys the draft holds (each stored only when not its default)."""
+  return {key: row[key] for key in ROE_RECORD_KEYS if key in row}
 
 
 def _check_window(row):
@@ -161,7 +174,7 @@ def replacing(row, engagement, supporting=()):
                if document["kind"] == "agreement" and document["comment"].startswith(BASELINE_PREFIX)}
   top = max([int(document["document_id"][3:]) for document in documents] or [0])
   # RM-251, RM-277: a replacement keeps each asset's scope, never widens it (a `/4` entry reads as "all").
-  return {**row, SUPERSEDES: engagement["engagement_id"], "assets": [with_scope(entry, asset_scope(engagement, entry)) for entry in engagement["assets"]],
+  return {**row, **roe(engagement), SUPERSEDES: engagement["engagement_id"], "assets": [with_scope(entry, asset_scope(engagement, entry)) for entry in engagement["assets"]],
           CARRIED: [dict(document) for document in documents if document["kind"] in CARRIED_KINDS
                     and not (document["title"] == GENERATED_PACK_TITLE and document["sha256"] in baselines)]
                    + [{"document_id": "ed_%d" % (top + number), SOURCE: source, **entry}
@@ -214,13 +227,19 @@ def apply_changes(row, changes):
   keeps `generated`), `awaiting_signature` only without a file; `signed` is set by an upload alone
   and `generated` by `store_generated_document` alone.
   """
-  if not isinstance(changes, dict) or any(key not in (*FIELDS, "document", CONTRACT_PICK, CARRIED) for key in changes):
+  if not isinstance(changes, dict) or any(
+      key not in (*FIELDS, "document", CONTRACT_PICK, CARRIED, *ROE_RECORD_KEYS) for key in changes):
     raise EngagementDraftInvalid()
   row = {**row, "document": dict(row["document"])}
   dropped = []
+  for key in ROE_RECORD_KEYS:  # first: `window_tz` reads the window's local times
+    if key in changes:
+      value = _refused(_ROE_NORMALIZERS[key], changes[key], "invalid_request")
+      row = {name: kept for name, kept in row.items() if name != key} | ({} if value is None else {key: value})
   for field in FIELDS:
     if field in changes:
-      row[field] = _NORMALIZE[field](changes[field])
+      row[field] = (_instant(changes[field], row.get("window_tz")) if field in ("valid_from", "valid_until")
+                    else _NORMALIZE[field](changes[field]))
   if CONTRACT_PICK in changes:
     row[CONTRACT_PICK] = _contract_pick(changes[CONTRACT_PICK])
   if CARRIED in changes:
@@ -296,13 +315,14 @@ def completeness(row):
       or (PACK_NODES in row and source_nodes is not None and row[PACK_NODES] != source_nodes))
   # RM-251: any generated pack, older ones too (no stored keys at all), printed "all" unless it stored a scope.
   printed = row.get(PACK_SCOPE, {entry["asset_id"]: ["all", "all"] for entry in row["assets"]})
-  if stale or (row["document"]["generated"] is not None and printed != scope(row)):
+  if stale or (row["document"]["generated"] is not None
+               and (printed != scope(row) or row.get(PACK_ROE, {}) != roe(row))):
     missing.append(f"item:{DOCUMENT_KIND}_stale")
   return {"complete": not missing, "missing": missing, "reasons": reasons}
 
 
 def draft_dto(row):
-  return {**{key: row[key] for key in DTO_FIELDS},
+  return {**{key: row[key] for key in DTO_FIELDS}, **roe(row),
           CONTRACT_PICK: contract_pick(row),
           SUPERSEDES: row.get(SUPERSEDES), CARRIED: carried(row), "completeness": completeness(row)}
 
@@ -337,7 +357,8 @@ def _stored_assets_valid(assets):
 def _carried_valid(documents):
   # As stored on the old engagement (a removal leaves gaps in its `ed_<n>` ids), or RM-261 added to the draft.
   return (isinstance(documents, list)
-          and all(isinstance(document, dict) and document.get("kind") in CARRIED_KINDS
+          and all(isinstance(document, dict)
+                  and document.get("kind") in (ADDED_KINDS if document.get("added") else CARRIED_KINDS)
                   and isinstance(document.get("document_id"), str) and _DOCUMENT_ID.fullmatch(document["document_id"])
                   and ("added" not in document or document["added"] is True)
                   and document["document_id"].startswith("ad_") == (document.get("added") is True)
@@ -372,7 +393,7 @@ def validate_engagement_draft(row, ids):
       or not valid_generated(slot["generated"])
       or not (contract_pick(row) is None or valid_contract_id(contract_pick(row)))
       or not (row.get(SUPERSEDES) is None or valid_engagement_id(row[SUPERSEDES]))
-      or not _carried_valid(carried(row))
+      or not _carried_valid(carried(row)) or not _roe_keys_valid(row)
       or not all(_nonempty_text(row.get(key)) for key in ("created_by", "created_at", "updated_by", "updated_at"))):
     raise ValueError("Invalid engagement draft record")
   try:

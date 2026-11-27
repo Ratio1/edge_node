@@ -1060,6 +1060,10 @@ def maybe_finalize_pass(owner):
         abort_state=abort_state, job_config=job_config,
       )
 
+      # RM-165: a partial abort (a CIDR host that failed) finishes the job; the event says the scan was not clean.
+      partial_meta = ({"meta": {"aborted": True, "abort_phase": abort_state["abort_phase"],
+                                "abort_reason_class": abort_state["abort_reason_class"]}}
+                      if abort_state and not empty_abort else {})
       if empty_abort and job_pass <= 1:
         phase = abort_state["abort_phase"] or "unknown"
         _mark_job_failed(
@@ -1087,7 +1091,7 @@ def maybe_finalize_pass(owner):
 
       if run_mode == RUN_MODE_SINGLEPASS:
         set_job_status(job_specs, JOB_STATUS_FINALIZED)
-        owner._emit_timeline_event(job_specs, "scan_completed", "Scan completed")
+        owner._emit_timeline_event(job_specs, "scan_completed", "Scan completed", **partial_meta)
         if redmesh_test_attestation is not None:
           owner._emit_timeline_event(
             job_specs, "blockchain_submit",
@@ -1104,7 +1108,7 @@ def maybe_finalize_pass(owner):
 
       if job_status == JOB_STATUS_SCHEDULED_FOR_STOP:
         set_job_status(job_specs, JOB_STATUS_STOPPED)
-        owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})")
+        owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
         emit_lifecycle_event(
           owner,
           job_specs,
@@ -1133,7 +1137,7 @@ def maybe_finalize_pass(owner):
 
       if job_pass >= MAX_CONTINUOUS_PASSES:
         set_job_status(job_specs, JOB_STATUS_STOPPED)
-        owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})")
+        owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
         emit_lifecycle_event(
           owner,
           job_specs,

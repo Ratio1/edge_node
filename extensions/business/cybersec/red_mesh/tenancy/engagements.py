@@ -308,8 +308,9 @@ def effective_credential_attempts(safety_profile, auth_mode, asset_value):
 
 
 def roe_of(entry):
-  """RM-281: the non-default rules-of-engagement keys of an asset entry (the pack's third scope element)."""
-  return {key: entry[key] for key in (CREDENTIAL_ATTEMPTS, ALLOW_UNAUTHENTICATED) if key in entry}
+  """RM-281: the non-default rules-of-engagement keys of an asset entry (the pack's third scope element).
+  RM-165: `conditional` too, so the pack binds it and a draft passes it on to activation."""
+  return {key: entry[key] for key in (CREDENTIAL_ATTEMPTS, ALLOW_UNAUTHENTICATED, CONDITIONAL) if key in entry}
 
 
 def derive_scope(ports, tests, kind):

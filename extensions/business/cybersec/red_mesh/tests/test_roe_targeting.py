@@ -670,8 +670,8 @@ class TestPinnedWiring(unittest.TestCase):
 
 
 class TestConditionalReplacement(_EngagementDraftCase):
-  """RM-165: a superseding engagement clears `conditional` only with a recorded confirmation. A draft can add no
-  `agreement` until slice 2 (its added documents are consents or other files), so a draft keeps the flag."""
+  """RM-165: a superseding engagement clears `conditional` only with a recorded confirmation: an `agreement` added
+  to the draft (tests/test_roe_reach.py); the signed pack is not one."""
 
   def setUp(self):
     super().setUp()
