@@ -441,6 +441,11 @@ GRAYBOX_PHASE_ORDER = [
 ]
 
 
+# RM-279 §12.2: the framework hints a `custom` application record can carry. A hint, never a product key: it is
+# never used for CVE matching.
+FRAMEWORK_HINTS = ("flask", "express", "django", "laravel")
+
+
 def port_key_order(key):
   """RM-165: sort key of a report port key (`443`, `443/<vhost>`, `443/<host>`, `53/udp`): the port, then the suffix."""
   head, _, tail = str(key).partition("/")

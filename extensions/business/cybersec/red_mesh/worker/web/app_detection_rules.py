@@ -14,6 +14,8 @@ import hashlib
 import json
 import re
 
+from ...constants import FRAMEWORK_HINTS
+
 MAX_BODY = 64 * 1024
 STAGE1_MAX = 12
 STAGE2_MAX = 20
@@ -568,8 +570,32 @@ def _server(reader, root):
   return found
 
 
+FLASK, EXPRESS, DJANGO, LARAVEL = FRAMEWORK_HINTS
+_EXPRESS_404 = re.compile(r"<pre>\s*Cannot GET /")
+_LARAVEL_COOKIE = re.compile(r"(?:^|[,;]\s*)laravel_session=")
+
+
+def _framework(root, canary):
+  """RM-279 §12.2: the framework hint of a host no product rule names, from the root and catch-all answers the
+  detection already holds (no request of its own). A hint, never a product; None when no marker is seen."""
+  replies = [reply for reply in (root, canary) if reply is not None]
+  header = lambda name: [reply.headers.get(name, "") for reply in replies]
+  body = canary.body if canary is not None else ""
+  if any(value.startswith("Werkzeug/") for value in header("server")) or (
+      "The requested URL was not found on the server" in body):
+    return FLASK
+  if any(value.strip() == "Express" for value in header("x-powered-by")) or _EXPRESS_404.search(body):
+    return EXPRESS
+  if "Using the URLconf defined in" in body:
+    return DJANGO
+  if any(_LARAVEL_COOKIE.search(value) for value in header("set-cookie")):
+    return LARAVEL
+  return None
+
+
 def detect_application(fetch):
-  """`{product, version, markers, blocked, counts, exposures, facts}` for the host `fetch` reaches.
+  """`{product, version, markers, blocked, counts, exposures, facts}` for the host `fetch` reaches, plus
+  `framework` (a §12.2 hint or None) when no product is named.
 
   The first request is the catch-all canary: a host that answers 200 to it names no product, except Streamlit
   (CATCH_ALL_RULES). `blocked` is a 403 or 429 on a stage 1 request. `product` is None when none is found.
@@ -585,6 +611,8 @@ def detect_application(fetch):
     found = next(filter(None, (detect(reader, None) for detect in CATCH_ALL_RULES)), None)
     if found:
       result.update(found)
+    else:
+      result["framework"] = _framework(None, canary)
     result["markers"] = ["catch-all host", *result["markers"]]
     result["blocked"] = reader.blocked
     return result
@@ -603,6 +631,8 @@ def detect_application(fetch):
     if reader.posts_skipped:
       found["facts"]["posts_skipped"] = "anonymous"
     result.update(found)
+  else:
+    result["framework"] = _framework(root, canary)
   if not result["blocked"]:  # a host that blocked us is not asked more
     server = _server(reader, root)
     if server:

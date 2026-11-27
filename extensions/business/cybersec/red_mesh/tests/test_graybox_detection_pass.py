@@ -190,6 +190,12 @@ class TestRecord(unittest.TestCase):
     self.assertTrue({path for _, path in adapter.sent} <= set(app_detection.DETECTION_PATHS))
     self.assertEqual(_record(worker)["product"], "custom")
 
+  def test_custom_carries_the_framework_hint_and_a_product_none(self):
+    # RM-279 §12.2 over the real client: a Flask host's Server header names the hint of a `custom` record.
+    worker, _ = _worker(_Adapter(default=404, headers={"Server": "Werkzeug/3.0.6 Python/3.12.7"}))
+    worker._run_detection_pass()
+    self.assertEqual((_record(worker)["product"], _record(worker)["framework"]), ("custom", "flask"))
+
   def test_product_from_the_detector(self):
     worker, _ = _worker()
     worker.app_detector = _detector(["/", "/wp-json/"], product="wordpress", version="6.4.2",

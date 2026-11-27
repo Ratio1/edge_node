@@ -169,6 +169,30 @@ class TestRules(unittest.TestCase):
         everything = Host({p: js(body) for p in rules.DETECTION_PATHS})
         self.assertIsNone(rules.detect_application(everything)["product"])
 
+  def test_a_host_no_rule_names_gets_the_framework_hint_of_its_answers(self):
+    # RM-279 §12.2: one marker names a hint, read from the root and catch-all answers the detection already holds.
+    canary = rules.CANARY_PATH
+    cases = {
+      "flask": [{"/": Resp(200, "<h1>Portal</h1>", {"Server": "Werkzeug/3.0.6 Python/3.12.7"})},
+                {canary: Resp(404, "<p>The requested URL was not found on the server. If you entered the URL manually")}],
+      "express": [{"/": Resp(200, "", {"X-Powered-By": "Express"})}, {canary: Resp(404, f"<pre>Cannot GET {canary}</pre>")}],
+      "django": [{canary: Resp(404, "Using the URLconf defined in poc.urls, Django tried these URL patterns")}],
+      "laravel": [{"/": Resp(200, "", {"Set-Cookie": "laravel_session=abc; path=/; httponly"})}],
+    }
+    for hint, route_sets in cases.items():
+      for routes in route_sets:
+        with self.subTest(hint=hint, routes=list(routes)):
+          got = rules.detect_application(Host(routes))
+          self.assertEqual((got["product"], got.get("framework")), (None, hint))
+
+  def test_a_shared_marker_or_a_named_product_gives_no_framework_hint(self):
+    from .test_app_detection_servers import ODOO  # Odoo answers as Werkzeug: a product, not a hint
+    for headers in ({"Set-Cookie": "session=x"}, {"Set-Cookie": "XSRF-TOKEN=x"}, {"Server": "gunicorn"}):
+      with self.subTest(headers):
+        self.assertIsNone(rules.detect_application(Host({"/": Resp(200, "", headers)})).get("framework"))
+    got = rules.detect_application(Host(ODOO))
+    self.assertEqual((got["product"], got.get("framework")), ("odoo", None))
+
   def test_a_block_on_stage_1_is_reported_and_one_on_stage_2_is_not(self):
     self.assertTrue(rules.detect_application(Host(default=429))["blocked"])
     self.assertFalse(rules.detect_application(Host({"/api": JUPYTER["/api"], "/api/status": Resp(403)}))["blocked"])

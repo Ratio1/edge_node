@@ -2,7 +2,7 @@
 
 Design: `graybox-application-profiles.md` §12. The detection functions and their path list
 are RM-166's module (`worker/web/app_detection_rules.py`), which both workers call; this file keeps the
-public names the graybox worker uses. The framework hints (§12.2) come with a later phase.
+public names the graybox worker uses. A `custom` record carries the module's framework hint (§12.2).
 """
 
 import re
@@ -165,7 +165,9 @@ def build_record(result, fetch, reason=None):
     return _unknown(cut, markers, refused)
   if not fetch.answered:
     return _unknown("no_response", markers, refused)
-  return {"product": "custom", "version": None, "framework": None, "evidence": evidence}
+  framework = result.get("framework")
+  return {"product": "custom", "version": None,
+          "framework": framework if framework in rules.FRAMEWORK_HINTS else None, "evidence": evidence}
 
 
 def job_level_record(records):
