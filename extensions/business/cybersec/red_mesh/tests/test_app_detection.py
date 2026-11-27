@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
@@ -16,10 +17,12 @@ import requests
 from extensions.business.cybersec.red_mesh import cve_db, cvss_vectors
 from extensions.business.cybersec.red_mesh.exposure_catalog import CODE_EXPOSURE_BY_ID
 from extensions.business.cybersec.red_mesh.graybox import app_detection as graybox_detection
+from extensions.business.cybersec.red_mesh.vulndb.reader import load_vulndb
 from extensions.business.cybersec.red_mesh.worker.web import app_detection_rules as rules
 from extensions.business.cybersec.red_mesh.worker.web.app_detection import BoundedFetch
 
 from .conftest import DummyOwner, PentestLocalWorker
+from .test_exposure_catalog import build
 
 APP = "extensions.business.cybersec.red_mesh.worker.web.app_detection"
 # The deny patterns of design §11: a path that matches one is never requested.
@@ -447,6 +450,18 @@ class TestProbe(unittest.TestCase):
     result, request = self.run_probe({})
     self.assertEqual(result["findings"], [])
     self.assertLessEqual(request.call_count, rules.STAGE1_MAX)
+
+  def test_the_exposure_title_comes_from_the_generated_row_or_the_code(self):
+    code = CODE_EXPOSURE_BY_ID["EXP-mailpit-info-noauth"]
+    cases = {"generated": ({"rows": [(code.id, "mailpit", "Fixture title", "LOW", None, "Fix.")]}, "Fixture title"),
+             "code": ({"ddl": None}, code.title)}  # a build with no exposure table
+    for source, (kw, title) in cases.items():
+      with self.subTest(source), tempfile.TemporaryDirectory() as tmp:
+        self.addCleanup(cve_db.set_vulndb_reader, None)
+        cve_db.set_vulndb_reader(load_vulndb("generated", *build(tmp, **kw))[0])
+        result, _ = self.run_probe(MAILPIT)
+        exposure = [f for f in result["findings"] if f["title"] == title]
+        self.assertEqual([f["catalog_source"] for f in exposure], [source])
 
   def test_roe_strict_titles_are_fixed_text_and_a_bare_version(self):
     worker = _worker(strict=True)

@@ -1,13 +1,17 @@
 """RM-279 Phase 2: product findings and CVE rows of a named product in a graybox job (design §12.1)."""
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh import cve_db
+from extensions.business.cybersec.red_mesh.exposure_catalog import CODE_EXPOSURE_BY_ID
 from extensions.business.cybersec.red_mesh.graybox import app_detection
+from extensions.business.cybersec.red_mesh.vulndb.reader import load_vulndb
 from extensions.business.cybersec.red_mesh.worker.web import app_detection as blackbox
 
 from .test_app_detection import _worker as _blackbox_worker
+from .test_exposure_catalog import build
 from .test_app_detection_servers import FakeSession, ODOO
 from .test_graybox_detection_pass import _worker
 
@@ -38,6 +42,18 @@ class TestProductChecks(unittest.TestCase):
     info = _stored(_run(_found("wordpress", "6.4.2")))
     self.assertTrue({r.title for r in rows} <= {f["title"] for f in info["findings"]})
     self.assertEqual(info["findings"][0]["cve_data"], cve_db.CVE_DATA_ROWS)
+
+  def test_the_exposure_title_comes_from_the_generated_row_or_the_code(self):
+    code = CODE_EXPOSURE_BY_ID["EXP-mailpit-info-noauth"]
+    cases = {"generated": ({"rows": [(code.id, "mailpit", "Fixture title", "LOW", None, "Fix.")]}, "Fixture title"),
+             "code": ({"ddl": None}, code.title)}  # a build with no exposure table
+    for source, (kw, title) in cases.items():
+      with self.subTest(source), tempfile.TemporaryDirectory() as tmp:
+        self.addCleanup(cve_db.set_vulndb_reader, None)
+        cve_db.set_vulndb_reader(load_vulndb("generated", *build(tmp, **kw))[0])
+        info = _stored(_run(_found("mailpit", "1.27.11", exposures=[code.id])))
+        exposure = [f for f in info["findings"] if f["title"] == title]
+        self.assertEqual([f["catalog_source"] for f in exposure], [source])
 
   def test_version_unknown_stores_no_cve_row_and_says_so(self):
     info = _stored(_run(_found("wordpress", None)))

@@ -448,10 +448,10 @@ def _odoo_checks(reader, found):
                          else "disabled" if "disabled by the administrator" in text else "reachable")
   if facts["db_manager"] == "unprotected":
     found["exposures"].append("EXP-odoo-db-manager-open")
-  # One port per call: the report compares the same product's rows per port. A port answering as Werkzeug is the
-  # application itself (direct); one answering as a proxy shows the vhost. `db_manager` differing between them is the finding.
+  # One port per call. A port answering as Werkzeug is the application itself (direct); one answering as a proxy is not.
+  # `apply_odoo_direct_port` (app_detection.py) compares the ports of a merged job report: a direct port next to a proxied one.
   root = reader.get("/")
-  facts["direct"] = bool(root is not None and root.headers.get("server", "").startswith("Werkzeug/"))
+  facts["direct"] = None if root is None else root.headers.get("server", "").startswith("Werkzeug/")  # None: not observed
 
 
 def _roundcube_checks(reader, found):

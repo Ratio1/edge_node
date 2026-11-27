@@ -4,11 +4,12 @@ import json
 import pathlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from extensions.business.cybersec.red_mesh import cve_db
 from extensions.business.cybersec.red_mesh import cvss_vectors as V
 from extensions.business.cybersec.red_mesh.exposure_catalog import CODE_EXPOSURE_BY_ID
+from extensions.business.cybersec.red_mesh.mixins.report import get_host_aggregated_report
 from extensions.business.cybersec.red_mesh.findings import _template_band_agrees
 from extensions.business.cybersec.red_mesh.worker.web import app_detection_rules as rules
 from extensions.business.cybersec.red_mesh.worker.web.app_detection import BoundedFetch, _UNCATALOGUED
@@ -103,6 +104,34 @@ class TestOdoo(unittest.TestCase):
     got, _ = detect(routes)
     self.assertEqual((got["facts"]["direct"], got["facts"]["db_manager"]), (False, "absent"))
     self.assertEqual(got["exposures"], ["EXP-odoo-db-list-open"])
+
+  def test_the_direct_port_is_reported_only_next_to_a_proxied_one(self):
+    def entry(direct):
+      facts = {} if direct is None else {"direct": direct}
+      return {"_web_test_app_detection": {"product": "odoo", "facts": facts, "vulnerabilities": [], "findings": [
+        {"title": "Odoo detected", "_source_worker_id": "w-%s" % direct, "_source_node_addr": "node-1"}]}}
+    code = CODE_EXPOSURE_BY_ID["EXP-odoo-direct-port-open"]
+    cases = {"both": ({8069: entry(True), 443: entry(False)}, [8069]), "direct alone": ({8069: entry(True)}, []),
+             "proxied alone": ({443: entry(False)}, []), "two direct": ({8069: entry(True), 8070: entry(True)}, []),
+             "proxy not observed": ({8069: entry(True), 8070: entry(None)}, []),
+             "two direct and a proxy": ({8069: entry(True), 8070: entry(True), 443: entry(False)}, [8069, 8070])}
+    for name, (tests, reported) in cases.items():
+      with self.subTest(name):
+        report = {"web_tests_info": tests}
+        owner = MagicMock()
+        owner._get_aggregated_report.return_value = report
+        get_host_aggregated_report(owner, {"n": {}})  # the merge that every finalization goes through
+        get_host_aggregated_report(owner, {"n": {}})  # idempotent
+        new = {p: [f for f in m["_web_test_app_detection"]["findings"] if f["title"] == code.title]
+               for p, m in tests.items()}
+        self.assertEqual({p: len(f) for p, f in new.items() if f}, {p: 1 for p in reported})
+        ids = [f["finding_id"] for fs in new.values() for f in fs]
+        self.assertEqual(len(set(ids)), len(ids))  # the port is part of the id
+        for fs in new.values():
+          for f in fs:  # the source of the port's own worker, and the entry's vulnerabilities list
+            self.assertEqual((f["_source_worker_id"], f["_source_node_addr"]), ("w-True", "node-1"))
+        for p in reported:
+          self.assertEqual(tests[p]["_web_test_app_detection"]["vulnerabilities"], [code.title])
 
   def test_list_disabled_and_a_protected_manager_give_no_exposure(self):
     routes = {**ODOO, rules.ODOO_LIST_PATH: js({"error": {"data": {"name": "odoo.exceptions.AccessDenied"}}}),

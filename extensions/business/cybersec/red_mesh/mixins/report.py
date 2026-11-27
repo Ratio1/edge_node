@@ -13,6 +13,7 @@ import struct as _struct
 from ..worker import PentestLocalWorker
 from ..connection_metrics import RESPONSIVE_CONNECTION_OUTCOMES
 from ..worker.correlation import apply_host_honeypot_verdict
+from ..worker.web.app_detection import apply_odoo_direct_port
 from .live_progress import _LiveProgressMixin
 from ..models import UiAggregate
 from ..llm_input_builder import anonymous_coverage_note
@@ -359,6 +360,10 @@ def get_host_aggregated_report(owner, node_reports, worker_cls=None, log_details
     kwargs["log_details"] = False
   aggregated = owner._get_aggregated_report(node_reports, **kwargs)
   if isinstance(aggregated, dict) and aggregated:
+    try:
+      apply_odoo_direct_port(aggregated)
+    except Exception as exc:
+      owner.P(f"Odoo direct-port check failed: {type(exc).__name__}", color='y')
     try:
       verdict = apply_host_honeypot_verdict(aggregated)
       if verdict:

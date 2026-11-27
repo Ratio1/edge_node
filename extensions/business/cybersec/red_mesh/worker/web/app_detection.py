@@ -13,7 +13,7 @@ import requests
 from ... import cvss_vectors as V
 from ...cve_db import ROLLING_SERIES_PRODUCTS, eol_finding, exposure_finding, product_cves
 from ...data_minimisation import title_value
-from ...findings import Finding, Severity, probe_result
+from ...findings import Finding, Severity, probe_port_scope, probe_result
 from ..probe_registry import register_probe, CATEGORY_GRAYBOX, CATEGORY_WEB_TEST
 from . import app_detection_rules as rules
 from .discovery import web_base_url, web_scheme
@@ -236,6 +236,37 @@ def detection_result(worker, found, target, port, probe_id=None):
     raw["server"] = {k: server[k] for k in ("product", "version", "markers", "counts", "facts")}
     findings += issue_findings(worker, server, target, port, "Matched: " + "; ".join(server["markers"]))
   return probe_result(raw_data=raw, findings=findings, probe_id=probe_id)
+
+
+def apply_odoo_direct_port(report):
+  """Report `EXP-odoo-direct-port-open` on the direct Odoo port of a merged job report (RM-166, RM-283).
+
+  Needs two ports of one target: Odoo answering as Werkzeug (`facts["direct"]`) and Odoo on another port that does not,
+  so a proxy fronts it. A lone direct port reports nothing. Idempotent: the finding is added once.
+  simplicity: skipped on a CIDR job (`hosts`), whose per-host keys are not compared; revisit when a CIDR job runs Odoo.
+  """
+  if report.get("hosts"):
+    return
+  odoo = {port: info for port, methods in (report.get("web_tests_info") or {}).items()
+          for info in [(methods or {}).get("_web_test_app_detection")]
+          if isinstance(info, dict) and info.get("product") == "odoo"}
+  direct = lambda info: (info.get("facts") or {}).get("direct")  # None (GET / failed or no fact) is neither side
+  if not any(direct(info) is False for info in odoo.values()):
+    return
+  for port, info in odoo.items():
+    if direct(info) is True and "/" not in str(port):
+      description = f"Odoo on port {port} answers directly (Werkzeug) while another port serves it behind a proxy."
+      found = info.setdefault("findings", [])
+      if description not in [f.get("description") for f in found]:
+        # The port's Odoo product finding is always there and stamped by its worker; its stamp is this finding's source.
+        stamped = next((f for f in found if f.get("_source_node_addr")), {})
+        source = {k: v for k, v in stamped.items() if k in ("_source_worker_id", "_source_node_addr")}
+        with probe_port_scope(int(port)):  # the port is part of the finding id
+          new = probe_result(findings=[exposure_finding(
+            "EXP-odoo-direct-port-open", description=description, evidence="Server: Werkzeug on port %s" % port,
+            confidence="certain", product="odoo")], probe_id="_web_test_app_detection")
+        found.extend(dict(f, **source) for f in new["findings"])
+        info["vulnerabilities"] = [*(info.get("vulnerabilities") or []), *new["vulnerabilities"]]
 
 
 # The registry metadata of the probe, also given to the graybox pass's rows (RM-279), so both stamp the same CWE and OWASP.
