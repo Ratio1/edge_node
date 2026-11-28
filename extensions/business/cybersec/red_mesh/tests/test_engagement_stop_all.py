@@ -457,7 +457,7 @@ class TestServingNode(unittest.TestCase):
     self.assertEqual(owner.job["job_status"], "STOPPED")
     self.assertIn(("engagement_stop_all", {"tenant_id": binding["tenant_id"], "engagement_id": binding["engagement_id"],
                                            "reason": "Client called stop", "actor": "creator", "job_count": 2,
-                                           "request_id": data["requestId"], "replayed": False}),
+                                           "request_id": data["requestId"], "replayed": False, "confirmed": True}),
                   owner.audit)
 
   def stop_all_data(self, owner, **changes):

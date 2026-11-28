@@ -150,7 +150,8 @@ def serve_stop_all(owner, data):
             for job in jobs]
   owner._log_audit_event("engagement_stop_all", {
     "tenant_id": data["tenantId"], "engagement_id": data["engagementId"], "reason": data["stopAllReason"],
-    "actor": data["actor"], "job_count": len(listed), "request_id": data["requestId"], "replayed": data["replayed"]})
+    "actor": data["actor"], "job_count": len(listed), "request_id": data["requestId"], "replayed": data["replayed"],
+    "confirmed": data.get("confirmed", True)})
   state = {"generation": data["stopAllGeneration"], "stop_all_at": data["stopAllAt"]}
   for job in jobs:
     if job.get("launcher") == getattr(owner, "ee_addr", None) and stop_all_due(job, state):

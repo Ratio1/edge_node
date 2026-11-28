@@ -97,6 +97,14 @@ class TestLegacyVersions(unittest.TestCase):
   def test_the_version_the_default_handshake_already_reported_is_not_repeated(self):
     self.assertNotIn("Obsolete TLS protocol: TLSv1", self._titles(ssl.TLSVersion.TLSv1, negotiated="TLSv1"))
 
+  def test_the_first_handshake_reads_a_server_that_accepts_only_a_legacy_version(self):
+    for version, label in ((ssl.TLSVersion.TLSv1, "TLSv1"), (ssl.TLSVersion.TLSv1_2, "TLSv1.2")):
+      server = _Server(version)
+      try:
+        self.assertEqual(_probe()._tls_unverified_connect("127.0.0.1", server.port)[0], label)
+      finally:
+        server.close()
+
 
 if __name__ == "__main__":
   unittest.main()

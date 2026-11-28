@@ -136,6 +136,9 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
       ctx.check_hostname = False
       ctx.verify_mode = ssl.CERT_NONE
+      # I-288: offer TLS 1.0 and 1.1 too, so a server that accepts nothing newer is still read (OpenSSL 3 needs level 0)
+      ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+      ctx.minimum_version = ssl.TLSVersion.TLSv1
       with dial_within_budget(dial_host or target, port, self._target_timeout(3)) as sock:
         with ctx.wrap_socket(sock, server_hostname=target) as ssock:
           proto = ssock.version()
@@ -637,7 +640,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     findings = []
 
     # --- POODLE: Test SSLv3 acceptance ---
-    accepted = self._tls_legacy_handshake(target, port, ssl.TLSVersion.SSLv3)
+    accepted = ssl.HAS_SSLv3 and self._tls_legacy_handshake(target, port, ssl.TLSVersion.SSLv3)
     if accepted and accepted[0] and "SSL" in accepted[0]:
       findings.append(Finding(
         severity=Severity.LOW,
