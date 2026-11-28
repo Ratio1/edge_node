@@ -11,7 +11,7 @@ from collections import namedtuple
 from dataclasses import replace
 from urllib.parse import unquote, urlsplit
 
-from ..constants import GRAYBOX_ANON_DEFAULT_CAP, GRAYBOX_ANON_LIST_CAP
+from ..constants import GRAYBOX_ANON_CUT_PATH_CHARS, GRAYBOX_ANON_DEFAULT_CAP, GRAYBOX_ANON_LIST_CAP
 from .findings import GrayboxFinding
 from .safety import GrayboxAbort
 from .scenario_catalog import graybox_scenario
@@ -77,7 +77,9 @@ def _inconclusive(sid, evidence):
 
 def _evidence(entry):
   if "cap_bytes" in entry:
-    return ["reason=response_truncated", f"cap_bytes={entry['cap_bytes']}", f"bytes_read={entry['bytes_read']}"]
+    # path: the lab scorer matches a cut row to the target's request log (RM-280); a redirect path is cut short
+    path = [f"path={str(entry['path'])[:GRAYBOX_ANON_CUT_PATH_CHARS]}"] if entry.get("path") else []
+    return ["reason=response_truncated", f"cap_bytes={entry['cap_bytes']}", f"bytes_read={entry['bytes_read']}", *path]
   return [f"reason={entry.get('reason', 'refused')}"]
 
 

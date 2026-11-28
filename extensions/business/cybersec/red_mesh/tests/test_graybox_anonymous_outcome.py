@@ -47,6 +47,8 @@ class TestCalledRows(unittest.TestCase):
     (row,) = out["PT-OAPI9-01"]
     self.assertEqual(row.status, "inconclusive")
     self.assertEqual(row.evidence, ["reason=response_truncated", "cap_bytes=65536", "bytes_read=65536"])
+    (row,) = ar.map_called_rows({"PT-OAPI9-01": _res([], cuts=[{**CUT, "path": "/openapi.json"}])})["PT-OAPI9-01"]
+    self.assertEqual(row.evidence[-1], "path=/openapi.json")
 
   def test_vulnerable_on_bytes_read_survives_a_cut(self):
     vuln = _f("PT-OAPI9-01", "vulnerable")
