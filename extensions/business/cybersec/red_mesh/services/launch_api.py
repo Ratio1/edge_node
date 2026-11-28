@@ -1147,9 +1147,9 @@ def _roe_unavailable(owner, execution_context, effective, scan_type, target):
                      "enforce yet."}
 
 
-# RM-273 Phase 3 activation gate: a `none` launch is refused `anonymous_mode_unavailable` while this is False. The last
-# slice of the phase flips it, after the worker, client rules and evidence masking all land and the RM-268 check ran.
-ANONYMOUS_MODE_ENABLED = False
+# RM-273 Phase 3 activation gate: a `none` launch is refused `anonymous_mode_unavailable` while this is False. On since
+# RM-276 lab step 7 (worker, client rules and evidence masking landed; the RM-268 regression ran on the final tree).
+ANONYMOUS_MODE_ENABLED = True
 
 
 def _anonymous_refusal(owner, execution_context, reason, message, target):

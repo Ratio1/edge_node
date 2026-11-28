@@ -198,9 +198,9 @@ class TestModelTestingCapability(unittest.TestCase):
     # RM-273 Phase 3a: the flag says only "this backend has the feature"; it follows the launch constant.
     from extensions.business.cybersec.red_mesh.services import launch_api
     owner = _owner(cfg_model_testing={"ENABLED": False})
-    self.assertIs(get_capability_status(owner)["graybox_scan"]["anonymous_auth_enabled"], False)
-    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", True):
-      self.assertIs(get_capability_status(owner)["graybox_scan"]["anonymous_auth_enabled"], True)
+    self.assertIs(get_capability_status(owner)["graybox_scan"]["anonymous_auth_enabled"], True)
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", False):
+      self.assertIs(get_capability_status(owner)["graybox_scan"]["anonymous_auth_enabled"], False)
 
   def test_capability_status_omits_llm_evaluator_without_credentials_when_enabled(self):
     owner = _owner(cfg_model_testing={

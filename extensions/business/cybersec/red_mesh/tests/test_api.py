@@ -703,9 +703,9 @@ class TestPhase1ConfigCID(unittest.TestCase):
     return plugin._log_audit_event.call_args.args[1]["reason"]
 
   def test_a_none_launch_is_refused_while_the_activation_gate_is_off_before_anything_else_is_checked(self):
-    # The constant ships False. Credentials, a missing asset key and a bad target are all behind it.
+    # The constant ships True (RM-276 lab step 7); off, credentials, a missing asset key and a bad target are all behind it.
     from extensions.business.cybersec.red_mesh.services import launch_api
-    self.assertIs(launch_api.ANONYMOUS_MODE_ENABLED, False)
+    self.assertIs(launch_api.ANONYMOUS_MODE_ENABLED, True)
     for kwargs in ({}, {"allow": False}, {"regular_username": "u", "regular_password": "p"}, {"target_url": "ftp://x"}):
       with self.subTest(kwargs):
         plugin, result = self._anonymous_launch(gate=False, **kwargs)
@@ -800,10 +800,12 @@ class TestPhase1ConfigCID(unittest.TestCase):
       plugin = self._build_mock_plugin(job_id="anon-net")
       self.assertEqual(self._launch(plugin, auth_mode=value)["error"], "validation_error")
       plugin.r1fs.add_json.assert_not_called()
-    # The compatibility shim forwards it.
+    # The compatibility shim forwards it: with the gate off, the gate's refusal shows `none` arrived.
+    from extensions.business.cybersec.red_mesh.services import launch_api
     plugin = self._build_mock_plugin(job_id="anon-shim")
-    result = self._launch(plugin, scan_type="webapp", target="", target_url="https://example.com/app",
-                          regular_username="user", regular_password="pass", auth_mode="none")
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", False):
+      result = self._launch(plugin, scan_type="webapp", target="", target_url="https://example.com/app",
+                            regular_username="user", regular_password="pass", auth_mode="none")
     self._refused(plugin, result, "anonymous_mode_unavailable")
 
   def test_job_config_auth_mode_absent_reads_required_and_anything_but_the_two_values_fails(self):
