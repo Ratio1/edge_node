@@ -108,6 +108,7 @@ class _RiskScoringMixin:
       and flat_findings is a list of enriched finding dicts.
     """
     flat_findings = []
+    flat_views = {}  # RM-165: index -> the vhost or CIDR host of the service_info key ("443/www.x"), when it names one
     schema_violations = []
 
     port_protocols = aggregated_report.get("port_protocols") or {}
@@ -118,7 +119,7 @@ class _RiskScoringMixin:
       or ""
     )
 
-    def process_findings(findings_list, port, probe_name, category):
+    def process_findings(findings_list, port, probe_name, category, view=""):
       # Production only. This walk used to score as it produced, in parallel
       # with a post-dedup recount — three copies of one loop, and their drift
       # caused real defects twice (coverage rescored after dedup; a padded
@@ -128,6 +129,8 @@ class _RiskScoringMixin:
         if not isinstance(finding, dict):
           continue
         protocol = port_protocols.get(str(port), "unknown")
+        if view:
+          flat_views[len(flat_findings)] = view
         flat_findings.append(
           normalize_flat_finding(finding, port, protocol, probe_name, category)
         )
@@ -317,10 +320,12 @@ class _RiskScoringMixin:
       if not isinstance(probes, dict):
         continue
       port = parse_port(port_key)
+      view = str(port_key).partition("/")[2]
+      view = "" if view in ("tcp", "udp") else view
       for probe_name, probe_data in probes.items():
         if not isinstance(probe_data, dict):
           continue
-        process_findings(probe_data.get("findings", []), port, probe_name, "service")
+        process_findings(probe_data.get("findings", []), port, probe_name, "service", view)
 
     # Walk web_tests_info
     web_tests_info = aggregated_report.get("web_tests_info", {})
@@ -479,7 +484,8 @@ class _RiskScoringMixin:
       # arrival order. A locationless asset canonicalises to "", so the
       # fallback's purpose — merging reworded records of one locationless CVE —
       # is unchanged.
-      key = (cve_id, port, _canonical_asset_string(f.get("affected_assets")))
+      # RM-165: one CVE seen on two vhosts of one port (BEAST per SNI name, lab step 9) is two findings.
+      key = (cve_id, port, _canonical_asset_string(f.get("affected_assets")), flat_views.get(idx, ""))
       # `finding_rank` — severity first, then confidence — the same ordering the
       # signature loop above uses. Ranking on confidence alone let a LOW banner
       # observation marked `certain` evict a CRITICAL RCE marked `tentative`,

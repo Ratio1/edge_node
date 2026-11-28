@@ -769,3 +769,19 @@ class TestRowsWrittenBeforeRm165(_EngagementDraftCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestCveRowPerVhost(unittest.TestCase):
+  """Lab step 9: one CVE row on three vhost keys of one port (BEAST on 2083) kept one row in the flat findings."""
+
+  def test_a_cve_row_on_each_vhost_of_one_port_stays_one_finding_per_vhost(self):
+    from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin
+    row = {"title": "TLS 1.0 with CBC cipher — BEAST risk (CVE-2011-3389)", "severity": "MEDIUM",
+           "description": "TLS on 198.51.100.7:2083 accepts TLS 1.0", "evidence": "Negotiated TLSv1",
+           "finding_signature": "s", "confidence": "certain"}
+    report = {"target": "roe-lab.test", "port_protocols": {"2083": "https"}, "service_info": {
+      f"2083/{vhost}": {"_service_info_tls": {"findings": [dict(row, finding_signature=f"s-{vhost}")]}}
+      for vhost in ("www.roe-lab.test", "app.roe-lab.test")}}
+    report["service_info"]["2083"] = {"_service_info_tls": {"findings": [dict(row, finding_signature="s-bare")]}}
+    _risk, flat = type("Host", (_RiskScoringMixin,), {})()._compute_risk_and_findings(report)
+    self.assertEqual(sum("CVE-2011-3389" in f["title"] for f in flat), 3)
