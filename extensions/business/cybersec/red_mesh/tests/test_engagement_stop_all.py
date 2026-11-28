@@ -98,15 +98,20 @@ class TestEngagementStopAllService(unittest.TestCase):
                      [(request_id, False), (request_id, True)])
     self.assertEqual(len(self.owner.writes), writes)  # serving writes no row
 
-  def test_a_failed_write_or_read_back_answers_unavailable(self):
+  def test_a_failed_write_or_read_back_answers_unconfirmed_with_the_marker_it_wrote(self):
+    # I-290: the serving node still stops its own jobs on this answer, then answers 503 for a retry.
     self.owner.fail_write = len(self.owner.writes) + 1
-    self.refused(self.stop(), 503, "unavailable")
+    result = self.stop()
+    self.assertTrue(result["success"], result)
+    self.assertEqual((result["data"]["confirmed"], result["data"]["stopAllGeneration"], result["data"]["replayed"]),
+                     (False, 1, False))
     self.owner.fail_write = None
     self.assertNotIn("suspended", self.row())
     real_put = self.store.put
     self.store.put = lambda *args, **kwargs: None  # the write is lost: the read-back has no marker
-    self.refused(self.stop(), 503, "unavailable")
+    self.assertFalse(self.stop()["data"]["confirmed"])
     self.store.put = real_put
+    self.assertTrue(self.stop()["data"]["confirmed"])
 
   def test_refusals(self):
     self.refused(self.stop(reason=" "), 400, "invalid_request")
@@ -493,6 +498,21 @@ class TestStopAllEndpoint(unittest.TestCase):
     self.assertTrue(answer["success"], answer)
     self.assertEqual(set(answer["data"]), {"engagementId", "stopAllAt", "replayed", "jobs"})
     self.assertEqual([event for event, _ in self.events], ["engagement_stop_all"])
+
+  def test_an_unconfirmed_write_stops_the_own_jobs_then_answers_unavailable(self):
+    # I-290: a read-back lost under load must not leave the serving node's workers running.
+    engagement = self.create()["data"]
+    served = []
+    with patch.object(self.plugin, "_call_tenant_administration", return_value={"success": True, "data": {
+          "tenantId": self.tenant, "engagementId": engagement["engagementId"], "stopAllAt": "2026-10-15T00:00:00+00:00",
+          "stopAllGeneration": 1, "stopAllReason": "r", "requestId": "x", "actor": "a", "replayed": False,
+          "confirmed": False}}), \
+         patch("extensions.business.cybersec.red_mesh.pentester_api_01.serve_stop_all", side_effect=lambda owner, data: served.append(data) or {}), \
+         patch.object(self.plugin, "P"):
+      answer = self.call_json("stop_engagement_jobs", actor={"account_id": "platform-pentester"}, tenant_id=self.tenant,
+                              engagement_id=engagement["engagementId"], request_id=str(uuid4()), reason="r")
+    self.assertEqual((answer.get("success"), answer.get("status_code"), answer.get("error")), (False, 503, "unavailable"))
+    self.assertEqual(len(served), 1)
 
 
 if __name__ == "__main__":

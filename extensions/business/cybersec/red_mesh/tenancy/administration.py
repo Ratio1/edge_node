@@ -1548,9 +1548,11 @@ class TenantAdministrationService:
     """RM-165 stop-all (contracts/roe-targeting-and-reach.md): one row write sets the RM-248 suspend and the
     stop-all marker. `tasks:stop`, not `engagements:revoke`: a tester halts, only a Super-Tenant Admin resumes.
 
-    The row is re-read just before the write and read back after it; success only when the read-back carries
-    this request id, so no suspend lands without its marker. Replay-safe on `request_id`. A revoked engagement
-    takes the marker without a suspend (its single-pass jobs are not stopped by the revoke).
+    The row is re-read just before the write and read back after it; `confirmed` only when the read-back carries
+    this request id, so no suspend lands without its marker. I-290: a write or read-back that fails answers the
+    marker it wrote with `confirmed: False`, so the serving node still stops its own jobs, then answers 503 for a
+    retry. Replay-safe on `request_id`. A revoked engagement takes the marker without a suspend (its single-pass jobs
+    are not stopped by the revoke).
     """
     _, account = self._authorized_tenant(actor, tenant_id, "tasks:stop")
     engagement_id = self._engagement_id(engagement_id)
@@ -1573,16 +1575,19 @@ class TenantAdministrationService:
                   "suspended": True, "suspended_by": account.account_id, "suspended_at": now, "suspend_reason": reason}
       record.update(stop_all_generation=stop_all_generation(row) + 1, stop_all_at=now,
                     stop_all_by=account.account_id, stop_all_reason=reason, stop_all_request_id=request_id)
-      self.store.put("engagement", tenant_id, engagement_id, record=record)
-      row = self.store.get("engagement", tenant_id, engagement_id)
-      if row is None or row.get("stop_all_request_id") != request_id:
-        raise TenantStoreError("Stop-all read-back is unavailable")
+      try:
+        self.store.put("engagement", tenant_id, engagement_id, record=record)
+        back = self.store.get("engagement", tenant_id, engagement_id)
+      except TenantStoreError:
+        back = None
+      confirmed = back is not None and back.get("stop_all_request_id") == request_id
+      row = back if confirmed else record
       replayed = False
     else:
-      replayed = True
+      replayed, confirmed = True, True
     return {"tenantId": tenant_id, "engagementId": engagement_id, "stopAllAt": row["stop_all_at"],
             "stopAllGeneration": row["stop_all_generation"], "stopAllReason": row["stop_all_reason"],
-            "requestId": request_id, "actor": account.account_id, "replayed": replayed}
+            "requestId": request_id, "actor": account.account_id, "replayed": replayed, "confirmed": confirmed}
 
   @_endpoint
   def engagement_document_ref(self, actor, tenant_id, engagement_id, document_id):
