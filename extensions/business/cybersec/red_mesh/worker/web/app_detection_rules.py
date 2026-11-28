@@ -137,12 +137,14 @@ class _Reader:
 
   def __init__(self, fetch):
     self._fetch, self._replies, self.blocked = fetch, {}, False
-    self.posts_skipped = False  # a fetch that sends no POST (graybox auth_mode none): those facts are absent, not negative
+    self.posts_skipped = False  # why a fetch sends no POST (graybox `anonymous` or `roe_strict`): those facts are absent, not negative
     self.host = getattr(fetch, "host", None)  # the target host, when the fetch knows it
 
   def get(self, path, method="GET", data=None):
     key = (method, path)
-    self.posts_skipped = self.posts_skipped or (method == "POST" and getattr(self._fetch, "anonymous", False))
+    if method == "POST" and not self.posts_skipped:
+      self.posts_skipped = ("anonymous" if getattr(self._fetch, "anonymous", False)
+                            else "roe_strict" if getattr(self._fetch, "roe_strict", False) else False)
     if key not in self._replies:
       response = self._fetch(path) if method == "GET" else self._fetch(path, method, data)
       reply = _Reply(response) if response is not None else None
@@ -629,7 +631,7 @@ def detect_application(fetch):
     if check:
       check(reader, found)
     if reader.posts_skipped:
-      found["facts"]["posts_skipped"] = "anonymous"
+      found["facts"]["posts_skipped"] = reader.posts_skipped
     result.update(found)
   else:
     result["framework"] = _framework(root, canary)

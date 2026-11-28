@@ -434,6 +434,9 @@ class TestOneModuleBothWorkers(unittest.TestCase):
     self.assertEqual((record["product"], record["version"]), ("odoo", None))
     got, _, _ = self.record(WORDPRESS, anonymous=True)
     self.assertEqual(got["facts"]["posts_skipped"], "anonymous")
+    got, _, session = self.record(ODOO, roe_strict=True)  # roe_strict: none sent either, and the fact says why
+    self.assertEqual([m for m, _, _ in session.sent if m == "POST"], [])
+    self.assertEqual((got["product"], got["version"], got["facts"]["posts_skipped"]), ("odoo", None, "roe_strict"))
     got, _, session = self.record(ODOO)  # an ordinary job sends them and says nothing
     self.assertNotIn("posts_skipped", got["facts"])
 
