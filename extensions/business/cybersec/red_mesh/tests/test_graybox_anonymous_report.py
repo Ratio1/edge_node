@@ -72,7 +72,9 @@ class TestWorkerPublishes(unittest.TestCase):
   def test_past_the_kept_paths_the_count_stays_whole_and_each_path_is_cut_to_length(self):
     published = self._publish_cuts(*[f"/p{n:02d}" for n in range(25)], "/" + "a" * 5000)
     self.assertEqual((published["count"], len(published["paths"])), (26, 20))
-    self.assertTrue(all(len(p) <= 200 for p in self._publish_cuts("/" + "a" * 5000)["paths"]))
+    long_paths = self._publish_cuts("/" + "a" * 5000, "/" + "a" * 4999 + "b")
+    self.assertEqual(long_paths["count"], 2)  # counted before the length cut
+    self.assertTrue(all(len(p) <= 200 for p in long_paths["paths"]))
 
   def test_an_abort_mid_crawl_keeps_the_count(self):
     worker = _none_worker()

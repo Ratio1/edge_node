@@ -1075,10 +1075,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
       block = self.state["service_info"].setdefault(self._port_key, {}).setdefault("_graybox_discovery", {})
       record = self.http_client.record()
       block.setdefault("crawl_refused_by_worker", {})[self.local_worker_id] = record["crawl_refused"]
-      # A path comes from the target (a redirect), so each is cut to GRAYBOX_ANON_CUT_PATH_CHARS.
-      cut = sorted({(entry.get("path") or "/")[:GRAYBOX_ANON_CUT_PATH_CHARS] for entry in record["cuts"]})
+      # Counted whole; a listed path comes from the target (a redirect), so each is cut to GRAYBOX_ANON_CUT_PATH_CHARS.
+      cut = sorted({entry.get("path") or "/" for entry in record["cuts"]})
       block.setdefault("crawl_cut_by_worker", {})[self.local_worker_id] = {
-        "count": len(cut), "paths": cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]}
+        "count": len(cut), "paths": [path[:GRAYBOX_ANON_CUT_PATH_CHARS] for path in cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]]}
 
   def _record_fatal(self, message):
     """Record unrecoverable error as a GrayboxFinding."""
