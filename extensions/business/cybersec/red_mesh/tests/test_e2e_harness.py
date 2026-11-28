@@ -353,3 +353,27 @@ def test_launch_blackbox_sends_every_confirmation_launch_requires():
       ics_safe_mode=payload["ics_safe_mode"], verify_tls=True, allow_stateful_probes=False,
     )
     assert required <= set(payload["unsafe_launch_confirmations"]), (threads, required)
+
+
+def test_pass_coverage_flags_pass_ports_scanned_below_node_sum():
+  # A node with no open ports leaves the open-port union unchanged, so only the counts show it.
+  archive = _coverage_archive(**{"passes/0/scan_metrics": {"coverage": {"ports_scanned": 20}}})
+  failures = assert_pass_coverage(archive)
+  assert failures == ["pass scan_metrics ports_scanned 20 < node sum 30"]
+  archive = _coverage_archive(**{"passes/0/scan_metrics": {"coverage": {"ports_scanned": 30}}})
+  assert assert_pass_coverage(archive) == []
+
+
+def test_pass_coverage_flags_findings_dropped_from_the_pass():
+  archive = _coverage_archive(**{"passes/0/worker_reports/node-A/nr_findings": 2})
+  assert assert_pass_coverage(archive) == ["aggregate lists no findings but node reports count 2"]
+  archive["passes"][0]["findings"] = [{"finding_id": "f1", "severity": "LOW"}]
+  assert assert_pass_coverage(archive) == []
+
+
+def test_pass_coverage_skips_thread_count_checks_with_port_exceptions():
+  archive = _coverage_archive(**{"job_config/nr_local_workers": 3})
+  assert len(assert_pass_coverage(archive)) == 2  # 1 thread metrics, 3 expected, on both nodes
+  archive["job_config"]["exceptions"] = [80, 443]
+  del archive["passes"][0]["worker_scan_metrics"]["node-B"]
+  assert assert_pass_coverage(archive) == []

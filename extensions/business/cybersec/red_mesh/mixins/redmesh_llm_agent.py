@@ -29,6 +29,7 @@ from ..services.llm_structured import (
   resolve_prompt_profile,
 )
 
+_SLOW_REPORT_READ_SECONDS = 10  # an R1FS read slower than this is final: the miss is a timeout, not a blip
 _NON_RETRYABLE_HTTP_STATUSES = {400, 401, 403, 404, 409, 410, 413, 422}
 _NON_RETRYABLE_PROVIDER_STATUSES = _NON_RETRYABLE_HTTP_STATUSES
 _LLM_EVIDENCE_MAX_CHARS = 240
@@ -1203,11 +1204,25 @@ class _RedMeshLlmAgentMixin(object):
 
       # Try to fetch from R1FS first
       if report_cid:
-        try:
-          report = self.r1fs.get_json(report_cid)
+        # Three reads per CID: a transient R1FS miss must not drop a node from the pass. A read that
+        # already burned the R1FS timeout (None after ~90 s) is final: retrying would stall the plugin loop.
+        slow = {"final": False}
+
+        def read(cid=report_cid):
+          started = self.time()
+          try:
+            return self.r1fs.get_json(cid)
+          finally:
+            slow["final"] = self.time() - started > _SLOW_REPORT_READ_SECONDS
+
+        report = run_bounded_retry(
+          self, f"report read worker={addr} cid={report_cid}", 3, read,
+          is_success=lambda value: bool(value) or slow["final"],
+        )
+        if report:
           self.Pd(f"Fetched report from R1FS for worker {addr}: CID {report_cid}")
-        except Exception as e:
-          self.P(f"Failed to fetch report from R1FS for {addr}: {e}", color='y')
+        else:
+          self.P(f"Failed to fetch report from R1FS for {addr}: CID {report_cid}", color='y')
 
       # Fallback to direct result
       if not report:

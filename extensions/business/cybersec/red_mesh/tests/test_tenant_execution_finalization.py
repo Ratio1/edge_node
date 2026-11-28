@@ -351,3 +351,125 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     maybe_finalize_pass(owner)
     self.assertEqual(len(owner.executor.submissions), 0)
     self.assertEqual(owner.job["job_status"], "FINALIZED")
+
+
+class FlakyArtifacts(MemoryArtifacts):
+  """get_json raises `failures[cid]` times before it serves the value."""
+
+  def __init__(self, values, failures):
+    super().__init__(values)
+    self.failures = dict(failures)
+
+  def get_json(self, cid, **kwargs):
+    if self.failures.get(cid, 0) > 0:
+      self.failures[cid] -= 1
+      raise RuntimeError("r1fs unavailable")
+    return super().get_json(cid, **kwargs)
+
+
+def _two_worker_owner(failures=None):
+  owner = FinalizationOwner()
+  report = owner.r1fs.values["worker-report"]
+  owner.job["workers"] = {
+    addr: {"finished": True, "report_cid": f"report-{addr}", "start_port": 443, "end_port": 443}
+    for addr in ("node-a", "node-b")
+  }
+  owner.r1fs = FlakyArtifacts(
+    {**owner.r1fs.values, "report-node-a": report, "report-node-b": report}, failures or {})
+  return owner
+
+
+class TestMissingWorkerReport(unittest.TestCase):
+  def assert_failed_without_pass(self, owner, missing):
+    self.assertEqual(owner.job["job_status"], "FAILED")
+    self.assertEqual(owner.job["failure_class"], "worker_report_missing")
+    self.assertTrue(owner.job["failure_message"])
+    self.assertEqual(owner.job["pass_reports"], [])
+    self.assertNotIn("job_cid", owner.job)
+    self.assertEqual(owner.r1fs.writes, [])
+    event = [e for e in owner.job["timeline"] if e["type"] == "worker_report_missing"][0]
+    self.assertEqual(event["meta"]["missing_workers"], missing)
+    for entry in owner.job["workers"].values():
+      self.assertTrue(entry["report_cid"])  # the record keeps every CID
+
+  def test_one_unreadable_report_fails_the_job_instead_of_a_partial_pass(self):
+    owner = _two_worker_owner({"report-node-b": 99})
+
+    maybe_finalize_pass(owner)
+
+    self.assert_failed_without_pass(owner, ["node-b"])
+    self.assertEqual(owner.r1fs.reads.count("report-node-a"), 1)
+
+  def test_a_transient_read_failure_is_retried(self):
+    owner = _two_worker_owner({"report-node-b": 2})
+
+    maybe_finalize_pass(owner)
+
+    self.assertEqual(owner.job["job_status"], "ANALYZING")
+    self.assertEqual(owner.r1fs.reads.count("report-node-b"), 1)
+
+  def test_no_report_from_any_finished_worker_fails_the_job(self):
+    owner = _two_worker_owner()
+    owner.job["workers"]["node-a"].pop("report_cid")
+    owner.job["workers"]["node-b"]["report_cid"] = "gone"
+
+    maybe_finalize_pass(owner)
+
+    self.assertEqual(owner.job["job_status"], "FAILED")
+    self.assertEqual(owner.job["failure_class"], "worker_report_missing")
+    self.assertEqual(owner.job["pass_reports"], [])
+
+  def test_an_inline_result_counts_as_loaded(self):
+    owner = _two_worker_owner({"report-node-b": 99})
+    owner.job["workers"]["node-b"]["result"] = deepcopy(owner.r1fs.values["worker-report"])
+
+    maybe_finalize_pass(owner)
+
+    self.assertNotEqual(owner.job["job_status"], "FAILED")
+
+  def test_canceled_and_unreachable_workers_are_not_expected(self):
+    owner = _two_worker_owner({"report-node-b": 99})
+    owner.job["workers"]["node-b"]["canceled"] = True
+    owner.job["workers"]["node-c"] = {"finished": True, "terminal_reason": "unreachable"}
+
+    maybe_finalize_pass(owner)
+
+    self.assertNotEqual(owner.job["job_status"], "FAILED")
+
+  def test_a_raw_per_thread_map_is_not_a_node_report(self):
+    owner = _two_worker_owner()
+    owner.r1fs.values["report-node-b"] = {
+      "1": {"local_worker_id": "RM-1", "open_ports": [443]},
+      "2": {"local_worker_id": "RM-2", "open_ports": []},
+    }
+
+    maybe_finalize_pass(owner)
+
+    self.assert_failed_without_pass(owner, ["node-b"])
+
+  def test_a_thread_map_with_an_extra_key_is_still_not_a_node_report(self):
+    from extensions.business.cybersec.red_mesh.services.finalization import _is_node_report
+    owner = FinalizationOwner()
+    node_report = {**owner.r1fs.values["worker-report"], "thread_scan_metrics": {
+      "RM-1": {"scan_metrics": {}, "ports_scanned": 1, "open_ports": [443]}}}
+    self.assertTrue(_is_node_report(node_report))
+    self.assertFalse(_is_node_report({"1": {"local_worker_id": "RM-1"}, "job_id": "job-1"}))
+
+  def test_a_slow_empty_read_is_final_and_a_fast_one_is_retried_three_times(self):
+    for elapsed, reads in ((0, 3), (11, 1)):
+      with self.subTest(elapsed=elapsed):
+        owner = FinalizationOwner()
+        clock = {"now": 0}
+        owner.time = lambda: clock["now"]
+
+        class SlowNone:
+          count = 0
+
+          def get_json(self, cid, **kwargs):
+            self.count += 1
+            clock["now"] += elapsed
+            return None
+
+        owner.r1fs = SlowNone()
+        self.assertEqual(owner._collect_node_reports({"node-a": {"report_cid": "gone"}}), {})
+        self.assertEqual(owner.r1fs.count, reads)

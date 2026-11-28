@@ -423,6 +423,23 @@ def _mark_job_failed(owner, job_key, job_specs, *, job_id, pass_nr, failure_clas
   owner._clear_live_progress(job_id, list((job_specs.get("workers") or {}).keys()))
 
 
+def _is_node_report(report):
+  """A node report is a non-empty dict that is not a raw per-thread map (any top-level value carrying `local_worker_id`)."""
+  if not isinstance(report, dict) or not report:
+    return False
+  return not any(isinstance(v, dict) and "local_worker_id" in v for v in report.values())
+
+
+def _missing_worker_reports(workers, node_reports):
+  """Addresses of finished workers (not canceled, not unreachable) with no usable node report."""
+  return sorted(
+    addr for addr, entry in workers.items()
+    if isinstance(entry, dict) and entry.get("finished") and not entry.get("canceled")
+    and entry.get("terminal_reason") != "unreachable"
+    and not _is_node_report((node_reports or {}).get(addr))
+  )
+
+
 def _pass_abort_state(aggregated, node_reports):
   """
   The graybox abort state of a pass, or None when no worker aborted.
@@ -656,6 +673,18 @@ def maybe_finalize_pass(owner):
         worker_cls = strategy.worker_cls
       except Exception:
         worker_cls = None
+      missing_workers = _missing_worker_reports(workers, node_reports)
+      if missing_workers:
+        # A partial pass is never scored: the node would be lost silently (RM-214, at the R1FS read step).
+        _record_skipped_ledger_pass(
+          owner, job_specs, job_id=job_id, pass_nr=job_pass, date_completed=pass_date_completed)
+        _mark_job_failed(
+          owner, job_key, job_specs, job_id=job_id, pass_nr=job_pass,
+          failure_class="worker_report_missing",
+          message=f"{len(missing_workers)} finished worker report(s) could not be loaded",
+          meta={"missing_workers": missing_workers},
+        )
+        continue
       aggregated = (
         owner._get_aggregated_report(node_reports, worker_cls=worker_cls)
         if node_reports else {}

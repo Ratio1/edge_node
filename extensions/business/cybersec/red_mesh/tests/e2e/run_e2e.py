@@ -381,7 +381,9 @@ def assert_pass_coverage(archive: dict) -> list[str]:
   assigned = set((archive.get("job_config") or {}).get("selected_peers") or [])  # a node missing from both maps
   failures += [f"{addr}: assigned but no node report" for addr in sorted(assigned - set(nodes) - set(threads_by_node))]
   requested = (archive.get("job_config") or {}).get("nr_local_workers")  # a thread missing from both sides
-  if isinstance(requested, int):
+  # Port exceptions can empty a batch, and an empty batch launches no thread: the thread-count checks do not apply.
+  has_exceptions = bool((archive.get("job_config") or {}).get("exceptions"))
+  if isinstance(requested, int) and not has_exceptions:
     for a, t in sorted(threads_by_node.items()):
       ports = (nodes.get(a) or {}).get("ports_scanned")
       nr_ports = len(ports) if isinstance(ports, list) else ports
@@ -390,7 +392,7 @@ def assert_pass_coverage(archive: dict) -> list[str]:
         failures.append(f"{a}: {len(t)} thread metrics, {expected} threads expected")
   for addr, node in sorted(nodes.items()):
     threads = threads_by_node.get(addr)
-    if not threads and isinstance(requested, int):
+    if not threads and isinstance(requested, int) and not has_exceptions:
       failures.append(f"{addr}: node report but no thread metrics")
       continue
     if not threads:
@@ -403,6 +405,15 @@ def assert_pass_coverage(archive: dict) -> list[str]:
     union = {p for t in threads.values() for p in t.get("open_ports", [])}
     if set(node.get("open_ports", [])) != union:
       failures.append(f"{addr}: open_ports {sorted(node.get('open_ports', []))} != thread union {sorted(union)}")
+  scanned_counts = [n.get("ports_scanned") for n in nodes.values()]
+  # The archive holds the pass-level figure only in scan_metrics.coverage (the aggregated report is a separate CID).
+  pass_scanned = ((pr.get("scan_metrics") or {}).get("coverage") or {}).get("ports_scanned")
+  if all(isinstance(c, int) for c in scanned_counts) and isinstance(pass_scanned, int):
+    if pass_scanned < sum(scanned_counts):  # below only: the metric can count a port twice, a lost node lowers it
+      failures.append(f"pass scan_metrics ports_scanned {pass_scanned} < node sum {sum(scanned_counts)}")
+  node_findings = sum(n.get("nr_findings") for n in nodes.values() if isinstance(n.get("nr_findings"), int))
+  if node_findings and not pr.get("findings"):  # dedup can shrink the list, never empty it
+    failures.append(f"aggregate lists no findings but node reports count {node_findings}")
   node_union = {p for n in nodes.values() for p in n.get("open_ports", [])}
   ui_ports = set((archive.get("ui_aggregate") or {}).get("total_open_ports", []))
   if ui_ports != node_union:
