@@ -57,15 +57,22 @@ class TestWorkerPublishes(unittest.TestCase):
     self.assertEqual(found["crawl_refused_by_worker"], {worker.local_worker_id: 2})
     self.assertEqual(found["routes"], [])  # the discovery result is kept
 
-  def test_the_cut_discovery_paths_are_published_once_each_under_the_worker_key(self):
+  def _publish_cuts(self, *paths):
     worker = _none_worker()
-    cuts = [{"scenario_id": "discovery", "cap_bytes": 65536, "bytes_read": 65536, "path": p}
-            for p in ("/openapi.json", "/big", "/openapi.json")]
+    cuts = [{"scenario_id": "discovery", "cap_bytes": 65536, "bytes_read": 65536, "path": p} for p in paths]
     worker._store_discovery_results([], [])
     with patch.object(worker.http_client, "record", return_value={"refusals": [], "cuts": cuts, "crawl_refused": 0}):
       worker._publish_crawl_refused()
-    found = worker.state["service_info"]["8000"]["_graybox_discovery"]
-    self.assertEqual(found["crawl_cut_by_worker"], {worker.local_worker_id: ["/big", "/openapi.json"]})
+    return worker.state["service_info"]["8000"]["_graybox_discovery"]["crawl_cut_by_worker"][worker.local_worker_id]
+
+  def test_the_cut_discovery_paths_are_published_once_each_under_the_worker_key(self):
+    self.assertEqual(self._publish_cuts("/openapi.json", "/big", "/openapi.json"),
+                     {"count": 2, "paths": ["/big", "/openapi.json"]})
+
+  def test_past_the_kept_paths_the_count_stays_whole_and_each_path_is_cut_to_length(self):
+    published = self._publish_cuts(*[f"/p{n:02d}" for n in range(25)], "/" + "a" * 5000)
+    self.assertEqual((published["count"], len(published["paths"])), (26, 20))
+    self.assertTrue(all(len(p) <= 200 for p in self._publish_cuts("/" + "a" * 5000)["paths"]))
 
   def test_an_abort_mid_crawl_keeps_the_count(self):
     worker = _none_worker()
@@ -110,7 +117,7 @@ class TestReportAndLlmInput(unittest.TestCase):
     note = _stats(self._aggregated())["graybox_coverage_note"]
     for part in ("Anonymous scan, partial coverage", "not a clean result", "3 scenarios ran",
                  "3 did not (anonymous_read_only 1, requires_auth 2)",
-                 "Inconclusive: response_truncated 1, unspecified 1", "3 crawl URLs refused; 0 crawl pages cut."):
+                 "Inconclusive: response_truncated 1, unspecified 1", "3 crawl URLs refused"):
       self.assertIn(part, note)
 
   def test_the_crawl_count_is_the_max_over_workers_and_one_id_is_not_run_once(self):
@@ -123,12 +130,21 @@ class TestReportAndLlmInput(unittest.TestCase):
     self.assertIn("2 did not (login_probe_suppressed_by_roe 1, requires_auth 1)", note)
     self.assertIn("5 crawl URLs refused", note)
 
-  def test_the_cut_pages_are_the_union_over_workers_with_their_paths(self):
+  def _note_with_cuts(self, cuts):
     aggregated = _aggregated(graybox={}, crawl_refused=2)
-    aggregated["service_info"]["8000"]["_graybox_discovery"]["crawl_cut_by_worker"] = {
-      "w1": ["/big", "/openapi.json"], "w2": ["/big"]}
-    self.assertIn("2 crawl URLs refused; 2 crawl pages cut (/big, /openapi.json).",
-                  _stats(aggregated)["graybox_coverage_note"])
+    aggregated["service_info"]["8000"]["_graybox_discovery"]["crawl_cut_by_worker"] = cuts
+    return _stats(aggregated)["graybox_coverage_note"]
+
+  def test_the_cut_pages_are_the_max_count_over_workers_with_the_union_of_paths(self):
+    note = self._note_with_cuts({"w1": {"count": 2, "paths": ["/big", "/openapi.json"]},
+                                 "w2": {"count": 1, "paths": ["/big"]}})
+    self.assertIn("2 crawl URLs refused; 2 crawl pages cut (/big, /openapi.json).", note)
+
+  def test_a_count_past_the_listed_paths_says_more_were_cut(self):
+    self.assertIn("26 crawl pages cut (/a, /b, ...).", self._note_with_cuts({"w1": {"count": 26, "paths": ["/a", "/b"]}}))
+
+  def test_a_report_without_the_cut_record_says_not_recorded_not_zero(self):
+    self.assertIn("3 crawl URLs refused; Crawl pages cut: not recorded.", _stats(self._aggregated())["graybox_coverage_note"])
 
   def test_llm_input_takes_the_mode_from_the_job_config_first(self):
     summary = build_llm_input(findings=[], aggregated_report=_aggregated(None), job_config={"auth_mode": "none"}

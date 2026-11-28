@@ -50,6 +50,7 @@ GRAYBOX_ANON_LIST_CAP = 1024 * 1024
 GRAYBOX_ANON_JOB_BYTES = 16 * 1024 * 1024
 GRAYBOX_ANON_METHODS = ("GET", "HEAD", "OPTIONS")
 GRAYBOX_ANON_CUT_PATHS_KEPT = 20  # I-287: cut discovery paths a worker publishes for the coverage note
+GRAYBOX_ANON_CUT_PATH_CHARS = 200  # each of those paths, cut to this length
 # Substring match on a path segment lowercased with `- _ .` removed; over-refusal is accepted.
 GRAYBOX_ANON_ACTION_PATTERNS = (
   "logout", "signout", "delete", "remove", "destroy", "unsubscribe", "cancel",

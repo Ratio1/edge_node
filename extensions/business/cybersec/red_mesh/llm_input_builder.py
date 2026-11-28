@@ -46,6 +46,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .constants import GRAYBOX_ANON_CUT_PATHS_KEPT
 from .cvss_entries import cvss_entries, is_cvss_vector
 from .credential_redaction import redact_credential_text
 from .cve_view import apply_triage, build_cve_view, drop_closed, effective_kev, filter_listed, summarize_view
@@ -317,13 +318,17 @@ def anonymous_coverage_note(aggregated: dict) -> str:
   blocks = [m["_graybox_discovery"] for m in (aggregated.get("service_info") or {}).values()
             if isinstance(m, dict) and isinstance(m.get("_graybox_discovery"), dict)]
   refused = max([int(n or 0) for b in blocks for n in (b.get("crawl_refused_by_worker") or {}).values()], default=0)
-  # I-287: the discovery reads a worker cut, by path; workers crawl the same site, so the union.
-  cut = sorted({str(p) for b in blocks for paths in (b.get("crawl_cut_by_worker") or {}).values()
-                if isinstance(paths, list) for p in paths})
+  # I-287: the discovery reads each worker cut; workers crawl the same site, so the max count and the listed paths'
+  # union. A report from before I-287 has no key: its cuts were not recorded, which is not a zero.
+  cuts = [c for b in blocks for c in (b.get("crawl_cut_by_worker") or {}).values() if isinstance(c, dict)]
+  count = max([int(c.get("count") or 0) for c in cuts], default=0)
+  paths = sorted({str(p) for c in cuts for p in c.get("paths") or []})[:GRAYBOX_ANON_CUT_PATHS_KEPT]
+  listed = f" ({', '.join(paths)}{', ...' if count > len(paths) else ''})" if paths else ""
+  cut_note = f"{count} crawl pages cut{listed}." if cuts else "Crawl pages cut: not recorded."
   fmt = lambda sets: ", ".join(f"{k} {len(v)}" for k, v in sorted(sets.items())) or "none"
   return (f"Anonymous scan, partial coverage: not a clean result. {len(ran)} scenarios ran; "
           f"{sum(len(v) for v in not_run.values())} did not ({fmt(not_run)}). Inconclusive: {fmt(inconclusive)}. "
-          f"{refused} crawl URLs refused; {len(cut)} crawl pages cut" + (f" ({', '.join(cut)})." if cut else "."))
+          f"{refused} crawl URLs refused; {cut_note}")
 
 
 def _summarize_scan(
