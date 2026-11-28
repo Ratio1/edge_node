@@ -75,8 +75,9 @@ class TestWorkerPublishes(unittest.TestCase):
     long_paths = self._publish_cuts("/" + "a" * 5000, "/" + "a" * 4999 + "b")
     self.assertEqual((long_paths["count"], len(set(long_paths["ids"]))), (2, 2))  # counted before the length cut
     self.assertTrue(all(len(p) <= 200 for p in long_paths["paths"]))
-    deep = self._publish_cuts("/x" * 150)   # short segments, nothing masked: the length cut alone applies
-    self.assertEqual(deep["paths"], [("/x" * 150)[:200]])
+    deep = self._publish_cuts("/" + "x" * 15 + "/y" * 150)   # one kept segment, then masked ones: the length cut applies
+    self.assertEqual(deep["paths"], [("/" + "x" * 15 + "/<masked>" * 150)[:200]])
+    self.assertEqual(self._publish_cuts("/reset/abc123def456ghi")["paths"], ["/reset/<masked>"])   # a token is never stored
 
   def test_an_abort_mid_crawl_keeps_the_count(self):
     worker = _none_worker()
