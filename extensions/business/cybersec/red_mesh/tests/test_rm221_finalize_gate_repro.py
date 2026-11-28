@@ -310,6 +310,23 @@ def test_a_failed_marker_write_submits_nothing():
   assert (job["attestation_status"], job["attestation_failure_reason"]) == ("failed", "submit_failed")
 
 
+def test_a_marker_write_the_store_refuses_submits_nothing():
+  """`chainstore_hset` answers False: the marker is not stored, so nothing may be submitted."""
+  owner = _attesting_owner()
+  real_hset = owner.chainstore_hset
+
+  def hset(hkey, key, value, **kwargs):
+    if isinstance(value, dict) and value.get("attestation_status") == "submitting":
+      return False
+    return real_hset(hkey, key, value, **kwargs)
+
+  owner.chainstore_hset = hset
+  finalization.maybe_finalize_pass(owner)
+  job = owner.job
+  assert owner.attestations == [] and job["job_status"] == "FINALIZED"
+  assert (job["attestation_status"], job["attestation_failure_reason"]) == ("failed", "submit_failed")
+
+
 def test_a_failed_outcome_write_keeps_the_transaction_and_audits_it():
   owner = _owner_whose_write_fails("finalize_attestation_submitted")
   finalization.maybe_finalize_pass(owner)

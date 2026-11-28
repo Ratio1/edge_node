@@ -58,10 +58,10 @@ def _artifact_repo(owner):
   return ArtifactRepository(owner)
 
 
-def _write_job_record(owner, job_key, job_specs, context):
+def _write_job_record(owner, job_key, job_specs, context, **kwargs):
   write_job_record = getattr(type(owner), "_write_job_record", None)
   if callable(write_job_record):
-    return write_job_record(owner, job_key, job_specs, context=context)
+    return write_job_record(owner, job_key, job_specs, context=context, **kwargs)
   return job_specs
 
 
@@ -868,7 +868,9 @@ def maybe_finalize_pass(owner):
         else:
           job_specs["attestation_status"] = "submitting"
           job_specs["redmesh_test_attestation"] = {"pass_nr": job_pass}
-          marked = _write_job_record(owner, job_key, job_specs, context="finalize_attestation_submitting")
+          # The store must confirm the marker: an unstored marker would let a recovered pass submit again.
+          marked = _write_job_record(
+            owner, job_key, job_specs, context="finalize_attestation_submitting", require_confirmed=True)
           if isinstance(marked, dict) and marked.get("attestation_status") == "submitting":
             job_specs = marked
           else:

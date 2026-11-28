@@ -147,9 +147,12 @@ class JobStateRepository:
   def list_jobs(self):
     return self.owner.chainstore_hgetall(hkey=self._jobs_hkey)
 
-  def put_job(self, job_id, value):
+  def put_job(self, job_id, value, confirmed=False):
+    """Store a job record. With `confirmed`, return None when the store reports the write as failed."""
     payload = self._coerce_job_payload(value)
-    self.owner.chainstore_hset(hkey=self._jobs_hkey, key=job_id, value=payload)
+    stored = self.owner.chainstore_hset(hkey=self._jobs_hkey, key=job_id, value=payload)
+    if confirmed and stored is False:
+      return None
     return payload
 
   def put_running_job(self, job):
