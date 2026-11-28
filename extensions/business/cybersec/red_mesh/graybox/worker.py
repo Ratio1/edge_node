@@ -13,7 +13,7 @@ import requests
 
 from ..tenancy.engagements import ROE_STRICT, effective_credential_attempts
 from ..worker.base import ABORT_RESULT_FIELDS, TRANSPORT_RESULT_FIELDS, BaseLocalWorker, first_non_empty_str as _first_non_empty_str
-from ..constants import GRAYBOX_ANON_CUT_PATH_CHARS, GRAYBOX_ANON_CUT_PATHS_KEPT, GRAYBOX_PROBE_REGISTRY
+from ..constants import GRAYBOX_ANON_CUT_PATHS_KEPT, GRAYBOX_PROBE_REGISTRY
 from .findings import (
   FindingRedactionContext,
   GrayboxEvidenceArtifact,
@@ -1076,11 +1076,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
       block = self.state["service_info"].setdefault(self._port_key, {}).setdefault("_graybox_discovery", {})
       record = self.http_client.record()
       block.setdefault("crawl_refused_by_worker", {})[self.local_worker_id] = record["crawl_refused"]
-      # Counted whole; a listed path comes from the target (a redirect), so each is cut to GRAYBOX_ANON_CUT_PATH_CHARS.
+      # Counted whole; a listed path comes from the target (a redirect), so each is masked and cut (`masked_path`).
       cut = sorted({entry.get("path") or "/" for entry in record["cuts"]})
       # `ids`: a short digest of each full path, so the note counts the union over workers exactly.
       block.setdefault("crawl_cut_by_worker", {})[self.local_worker_id] = {
-        "count": len(cut), "paths": [path[:GRAYBOX_ANON_CUT_PATH_CHARS] for path in cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]],
+        "count": len(cut), "paths": [anonymous_runner.masked_path(path) for path in cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]],
         "ids": sorted(hashlib.sha256(path.encode("utf-8", "replace")).hexdigest()[:12] for path in cut)}
 
   def _record_fatal(self, message):

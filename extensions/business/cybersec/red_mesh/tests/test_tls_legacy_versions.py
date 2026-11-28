@@ -11,6 +11,7 @@ import ssl
 import tempfile
 import threading
 import unittest
+import unittest.mock
 
 from extensions.business.cybersec.red_mesh.worker.service.tls import _ServiceTlsMixin
 
@@ -96,6 +97,13 @@ class TestLegacyVersions(unittest.TestCase):
 
   def test_the_version_the_default_handshake_already_reported_is_not_repeated(self):
     self.assertNotIn("Obsolete TLS protocol: TLSv1", self._titles(ssl.TLSVersion.TLSv1, negotiated="TLSv1"))
+
+  def test_the_sslv3_leg_is_not_dialled_when_this_client_cannot_offer_it(self):
+    probe, versions = _probe(), []
+    probe._tls_legacy_handshake = lambda target, port, version: versions.append(version)
+    with unittest.mock.patch.object(ssl, "HAS_SSLv3", False):
+      probe._tls_check_downgrade("127.0.0.1", 1)
+    self.assertEqual(versions, [ssl.TLSVersion.TLSv1, ssl.TLSVersion.TLSv1_1])
 
   def test_the_first_handshake_reads_a_server_that_accepts_only_a_legacy_version(self):
     for version, label in ((ssl.TLSVersion.TLSv1, "TLSv1"), (ssl.TLSVersion.TLSv1_2, "TLSv1.2")):

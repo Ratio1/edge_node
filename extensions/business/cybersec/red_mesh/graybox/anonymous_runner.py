@@ -75,10 +75,16 @@ def _inconclusive(sid, evidence):
                         owasp=entry.get("owasp", ""), evidence=evidence)
 
 
+def masked_path(path):
+  """A cut path for stored evidence: cut to GRAYBOX_ANON_CUT_PATH_CHARS; a segment of 16 or more characters (a reset
+  token, a session id) becomes `<masked>`. Matching on the record keeps the full path; only what is stored is masked."""
+  return re.sub(r"(?<=/)[^/]{16,}", "<masked>", str(path))[:GRAYBOX_ANON_CUT_PATH_CHARS]
+
+
 def _evidence(entry):
   if "cap_bytes" in entry:
     # path: the lab scorer matches a cut row to the target's request log (RM-280); a redirect path is cut short
-    path = [f"path={str(entry['path'])[:GRAYBOX_ANON_CUT_PATH_CHARS]}"] if entry.get("path") else []
+    path = [f"path={masked_path(entry['path'])}"] if entry.get("path") else []
     return ["reason=response_truncated", f"cap_bytes={entry['cap_bytes']}", f"bytes_read={entry['bytes_read']}", *path]
   return [f"reason={entry.get('reason', 'refused')}"]
 

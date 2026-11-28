@@ -767,10 +767,6 @@ class TestRowsWrittenBeforeRm165(_EngagementDraftCase):
     return server.hosts
 
 
-if __name__ == "__main__":
-  unittest.main()
-
-
 class TestCveRowPerVhost(unittest.TestCase):
   """Lab step 9: one CVE row on three vhost keys of one port (BEAST on 2083) kept one row in the flat findings."""
 
@@ -783,5 +779,15 @@ class TestCveRowPerVhost(unittest.TestCase):
       f"2083/{vhost}": {"_service_info_tls": {"findings": [dict(row, finding_signature=f"s-{vhost}")]}}
       for vhost in ("www.roe-lab.test", "app.roe-lab.test")}}
     report["service_info"]["2083"] = {"_service_info_tls": {"findings": [dict(row, finding_signature="s-bare")]}}
-    _risk, flat = type("Host", (_RiskScoringMixin,), {})()._compute_risk_and_findings(report)
-    self.assertEqual(sum("CVE-2011-3389" in f["title"] for f in flat), 3)
+    host = type("Host", (_RiskScoringMixin,), {})()
+    self.assertEqual(sum("CVE-2011-3389" in f["title"] for f in host._compute_risk_and_findings(report)[1]), 3)
+    # the same row with one signature on every key (content dedup runs first), and on the web walk
+    same = {f"80/{vhost}": {"_web_test_x": {"findings": [dict(row)]}} for vhost in ("www.x.test", "app.x.test")}
+    report = {"target": "x.test", "port_protocols": {"80": "http"}, "service_info": dict(same), "web_tests_info": {}}
+    self.assertEqual(sum("CVE-2011-3389" in f["title"] for f in host._compute_risk_and_findings(report)[1]), 2)
+    report = {"target": "x.test", "port_protocols": {"80": "http"}, "service_info": {}, "web_tests_info": same}
+    self.assertEqual(sum("CVE-2011-3389" in f["title"] for f in host._compute_risk_and_findings(report)[1]), 2)
+
+
+if __name__ == "__main__":
+  unittest.main()

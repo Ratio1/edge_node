@@ -307,6 +307,11 @@ class _RiskScoringMixin:
           out.append(text)
       return tuple(out)
 
+    def port_view(port_key):
+      """RM-165: the vhost or CIDR host part of a port key ("443/www.x", "80/10.0.0.1"); "" for "80" and "80/tcp"."""
+      view = str(port_key).partition("/")[2]
+      return "" if view in ("tcp", "udp") else view
+
     def parse_port(port_key):
       """Extract integer port from keys like '80/tcp' or '80'."""
       try:
@@ -320,8 +325,7 @@ class _RiskScoringMixin:
       if not isinstance(probes, dict):
         continue
       port = parse_port(port_key)
-      view = str(port_key).partition("/")[2]
-      view = "" if view in ("tcp", "udp") else view
+      view = port_view(port_key)
       for probe_name, probe_data in probes.items():
         if not isinstance(probe_data, dict):
           continue
@@ -336,7 +340,7 @@ class _RiskScoringMixin:
       for test_name, test_data in tests.items():
         if not isinstance(test_data, dict):
           continue
-        process_findings(test_data.get("findings", []), port, test_name, "web")
+        process_findings(test_data.get("findings", []), port, test_name, "web", port_view(port_key))
 
     # Walk correlation_findings
     correlation_findings = aggregated_report.get("correlation_findings", [])
@@ -448,7 +452,7 @@ class _RiskScoringMixin:
       signature = f.get("finding_signature")
       if not signature:
         continue
-      key = (signature, f.get("port", 0))
+      key = (signature, f.get("port", 0), flat_views.get(idx, ""))
       if key in signature_best:
         prev_idx = signature_best[key]
         if finding_rank(f) > finding_rank(flat_findings[prev_idx]):

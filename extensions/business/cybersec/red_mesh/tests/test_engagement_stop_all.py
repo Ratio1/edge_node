@@ -459,6 +459,8 @@ class TestServingNode(unittest.TestCase):
                                            "reason": "Client called stop", "actor": "creator", "job_count": 2,
                                            "request_id": data["requestId"], "replayed": False, "confirmed": True}),
                   owner.audit)
+    serve_stop_all(owner, dict(data, confirmed=False))   # I-290: an unconfirmed write is audited as such
+    self.assertFalse(owner.audit[-1][1]["confirmed"])
 
   def stop_all_data(self, owner, **changes):
     binding = owner.job["execution_binding"]
