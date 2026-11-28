@@ -194,6 +194,19 @@ class TestModelTestingCapability(unittest.TestCase):
       list(COMPARISON_GRAYBOX_BUNDLE_FEATURE_IDS),
     )
 
+  def test_capability_status_reports_whether_the_node_can_attest(self):
+    # RM-210: the launch form warns when a launch requiring attestation would be refused.
+    cases = [
+      ({"ENABLED": True, "PRIVATE_KEY": "0xsecretkey"}, True),
+      ({"ENABLED": False, "PRIVATE_KEY": "0xsecretkey"}, False),
+      ({"ENABLED": True, "PRIVATE_KEY": "  "}, False),
+    ]
+    for block, available in cases:
+      with self.subTest(block=block):
+        status = get_capability_status(_owner(cfg_model_testing={"ENABLED": False}, cfg_attestation=block))
+        self.assertEqual(status["blockchain_attestation"], {"available": available})
+        self.assertNotIn("0xsecretkey", str(status))
+
   def test_capability_status_omits_llm_evaluator_without_credentials_when_enabled(self):
     owner = _owner(cfg_model_testing={
       "ENABLED": True,

@@ -39,7 +39,7 @@ from ..graybox.scenario_runtime import (
   build_graybox_worker_assignments,
   summarize_graybox_worker_assignments,
 )
-from .config import get_graybox_budgets_config
+from .config import get_attestation_config, get_graybox_budgets_config
 from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
 from ..tenancy.engagements import SCAN_MODES, feature_ids_for_kind, ports_outside
@@ -1253,6 +1253,18 @@ def announce_launch(
     except ValueError:
       return validation_error("Invalid execution assignment")
 
+  if blockchain_attestation_enabled and not get_attestation_config(owner)["ENABLED"]:
+    # Refuse before any side effect: no R1FS config, no event, no job record (RM-210).
+    # A blank key on an enabled node is not refused here: it keeps the `attestation_failed` path.
+    return {
+      "error": "attestation_disabled",
+      "status_code": 409,
+      "message": (
+        "Blockchain attestation is required for this launch but is disabled on this node. "
+        "Nothing was launched."
+      ),
+    }
+
   job_id = owner.uuid(8)
   owner.P(f"Launching {job_id=} {target=} with {exceptions=}")
   owner.P(f"Announcing pentest to workers (instance_id {owner.cfg_instance_id})...")
@@ -1399,7 +1411,8 @@ def announce_launch(
       ):
         return {
           "error": "attestation_failed",
-          "message": "Required job-start blockchain attestation was not submitted",
+          "status_code": 409,
+          "message": "Required job-start blockchain attestation was not submitted. No job was launched.",
         }
       job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
       owner._emit_timeline_event(
@@ -1434,7 +1447,8 @@ def announce_launch(
       )
       return {
         "error": "attestation_failed",
-        "message": "Required job-start blockchain attestation failed",
+        "status_code": 409,
+        "message": "Required job-start blockchain attestation failed. No job was launched.",
       }
 
   write_job_record = getattr(type(owner), "_write_job_record", None)

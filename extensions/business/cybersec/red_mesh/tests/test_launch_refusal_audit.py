@@ -180,3 +180,35 @@ def test_tenant_audit_read_returns_only_that_tenants_refusals():
     assert result["audit_log"] == [{"job_id": "job-1", "event": "visible"}, mine]
     assert result["total"] == 2
 
+
+def _attesting(owner, **block):
+  owner.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0xkey", **block}
+  owner.r1fs.add_json.reset_mock()
+
+
+def _nothing_written(owner):
+  assert not owner.r1fs.add_json.called
+  assert not owner.chainstore_hset.called
+  assert not owner._emit_timeline_event.called
+
+
+def test_required_attestation_on_a_node_with_attestation_disabled_is_refused_before_any_side_effect():
+  with launch_fixture() as fixture:
+    owner = fixture.owner_plugin
+    _attesting(owner, ENABLED=False)
+    owner._submit_redmesh_job_start_attestation = lambda **kw: (_ for _ in ()).throw(AssertionError("submitted"))
+    result = launch(fixture, blockchain_attestation_enabled=True)
+    assert result["error"] == "attestation_disabled" and result["status_code"] == 409, result
+    assert "attestation" in result["message"].lower() and "nothing was launched" in result["message"].lower()
+    _nothing_written(owner)
+
+
+def test_a_failed_start_attestation_is_a_typed_409_naming_attestation():
+  for outcome in (lambda **kw: None, lambda **kw: (_ for _ in ()).throw(RuntimeError("chain offline"))):
+    with launch_fixture() as fixture:
+      owner = fixture.owner_plugin
+      _attesting(owner)
+      owner._submit_redmesh_job_start_attestation = outcome
+      result = launch(fixture, blockchain_attestation_enabled=True)
+      assert result["error"] == "attestation_failed" and result["status_code"] == 409, result
+      assert "attestation" in result["message"].lower() and "no job was launched" in result["message"].lower()
