@@ -135,6 +135,18 @@ def test_a_settle_failure_after_a_submit_still_returns_and_audits_the_tx_hash():
     assert plugin._log_audit_event.call_args.args[1]["tx_hash"] == "0xretry"
 
 
+def test_a_claim_the_store_does_not_confirm_submits_nothing():
+  """RM-231: `chainstore_hset` answers False for the claim, so the stub may still read `failed`."""
+  case, stub = _stub()
+  Plugin, plugin, actor = _plugin(case, stub)
+  plugin._write_job_record = lambda job_id, value, **kwargs: Plugin._write_job_record(
+    plugin, job_id, value, **kwargs)
+  plugin.chainstore_hset = MagicMock(return_value=False)
+  assert _retry(Plugin, plugin, actor, case) == {"success": False, "error": "conflict", "status_code": 409}
+  assert plugin.chainstore_hset.call_args.kwargs["value"]["attestation_status"] == "submitting"
+  plugin._submit_redmesh_test_attestation.assert_not_called()
+
+
 def test_a_model_test_retry_attests_the_stub_worker_count():
   case, stub = _stub(job_type="model_test", scan_type="model_test", worker_count=1)
   Plugin, plugin, actor = _plugin(
