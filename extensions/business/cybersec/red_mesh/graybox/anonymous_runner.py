@@ -76,9 +76,14 @@ def _inconclusive(sid, evidence):
 
 
 def masked_path(path):
-  """A cut path for stored evidence: cut to GRAYBOX_ANON_CUT_PATH_CHARS; a segment of 16 or more characters (a reset
-  token, a session id) becomes `<masked>`. Matching on the record keeps the full path; only what is stored is masked."""
-  return re.sub(r"(?<=/)[^/]{16,}", "<masked>", str(path))[:GRAYBOX_ANON_CUT_PATH_CHARS]
+  """A cut path for stored evidence: cut to GRAYBOX_ANON_CUT_PATH_CHARS; a segment that may be a token (16 or more
+  characters, or 8 or more with letters and digits mixed) becomes `<masked>`. Matching on the record keeps the full
+  path; only what is stored is masked."""
+  def mask(m):
+    seg = m.group(0)
+    token = len(seg) >= 16 or (len(seg) >= 8 and re.search(r"\d", seg) and re.search(r"[A-Za-z]", seg))
+    return "<masked>" if token else seg
+  return re.sub(r"(?<=/)[^/]+", mask, str(path))[:GRAYBOX_ANON_CUT_PATH_CHARS]
 
 
 def _evidence(entry):

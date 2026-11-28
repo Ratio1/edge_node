@@ -108,7 +108,7 @@ class _RiskScoringMixin:
       and flat_findings is a list of enriched finding dicts.
     """
     flat_findings = []
-    flat_views = {}  # RM-165: index -> the vhost or CIDR host of the service_info key ("443/www.x"), when it names one
+    flat_views = {}  # RM-165: index -> the vhost or CIDR host of the service_info or web_tests_info key ("443/www.x")
     schema_violations = []
 
     port_protocols = aggregated_report.get("port_protocols") or {}
