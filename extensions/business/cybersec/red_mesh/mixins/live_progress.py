@@ -310,6 +310,7 @@ class _LiveProgressMixin:
       first_seen_live_at = live_meta.get("first_seen_live_at", started_at)
       last_seen_at = now
       assignment_revision_seen = live_meta.get("assignment_revision_seen", assignment_revision)
+      pass_nr = live_meta.get("pass_nr", pass_nr)
 
       # Merge metrics from all local threads
       merged_metrics = worker_metrics[0] if len(worker_metrics) == 1 else self._merge_worker_metrics(worker_metrics)
@@ -372,6 +373,7 @@ class _LiveProgressMixin:
     started_at = live_meta.get("started_at", now)
     first_seen_live_at = live_meta.get("first_seen_live_at", started_at)
     assignment_revision_seen = live_meta.get("assignment_revision_seen", assignment_revision)
+    pass_nr = live_meta.get("pass_nr", pass_nr)
 
     total_scanned = 0
     total_ports = 0

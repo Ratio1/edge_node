@@ -882,3 +882,65 @@ class TestMaybeLaunchJobsResume(unittest.TestCase):
   def test_no_checkpoints_launches_as_before(self):
     kwargs = self._launch([])
     self.assertNotIn("restored", kwargs)
+
+
+class TestCloseJobPublishesOwnIdentity(unittest.TestCase):
+  """A worker's close rows carry the pass and revision captured at its start."""
+
+  def _close(self):
+    """Close a pass-1/revision-1 worker after the record moved to pass 2/revision 2."""
+    if "extensions.business.cybersec.red_mesh.pentester_api_01" not in sys.modules:
+      mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin as Plugin
+
+    record = {
+      "job_id": "job-1", "job_pass": 1, "job_status": "RUNNING", "launcher": "launcher-A",
+      "workers": {"worker-A": {"start_port": 1, "end_port": 10, "assignment_revision": 1}},
+      "timeline": [],
+    }
+    published = []
+    repo = MagicMock()
+    repo.get_job.side_effect = lambda _job_id: record
+    repo.put_live_progress_model.side_effect = published.append
+
+    plugin = MagicMock()
+    plugin.ee_addr = "worker-A"
+    plugin.time.return_value = 100.0
+    plugin._active_execution_identities = {}
+    plugin._execution_live_meta = {}
+    plugin._get_aggregated_report.return_value = {}  # no report: terminal error row
+    plugin._normalize_job_record.side_effect = lambda job_id, payload: (job_id, payload)
+    plugin._forget_execution_identity = lambda job_id: Plugin._forget_execution_identity(plugin, job_id)
+    local = MagicMock()
+    local.state = {}
+    local.initial_ports = []
+    plugin.scan_jobs = {"job-1": {"RM-1": local}}
+    Plugin._remember_execution_identity(plugin, "job-1", ("job-1", 1, "worker-A", 1), 90.0)
+    record["job_pass"] = 2
+    record["workers"]["worker-A"]["assignment_revision"] = 2
+    with patch.object(Plugin, "_get_job_state_repository", return_value=repo):
+      Plugin._close_job(plugin, "job-1")
+    return published
+
+  def test_close_rows_carry_captured_pass_and_revision(self):
+    published = self._close()
+    self.assertEqual([p.phase for p in published], ["done", "failed"])
+    self.assertEqual({(p.pass_nr, p.assignment_revision_seen) for p in published}, {(1, 1)})
+
+  def test_close_after_reannounce_is_ignored_by_reconcile(self):
+    published = self._close()
+    # Same pass, newer revision: only the revision tells the old worker from the new one.
+    record = {
+      "job_id": "job-1", "job_pass": 1, "job_status": "RUNNING", "launcher": "launcher-A",
+      "workers": {"worker-A": {"start_port": 1, "end_port": 10, "assignment_revision": 2}},
+      "timeline": [],
+    }
+    owner = MagicMock()
+    owner.ee_addr = "launcher-A"
+    repo = owner._get_job_state_repository.return_value
+    repo.get_job.return_value = record
+    repo.list_live_progress.return_value = {"job-1:worker-A": published[-1].to_dict()}  # last write wins
+    owner._normalize_job_record.return_value = ("job-1", record)
+    self.assertFalse(reconcile_workers_from_live(owner, "job-1"))
+    self.assertEqual(record["job_status"], "RUNNING")
+    self.assertFalse(record["workers"]["worker-A"].get("finished"))

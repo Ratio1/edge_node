@@ -256,3 +256,39 @@ class TestProbeBreakdownMergeOrderIndependence(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+
+class TestPublishersUseCapturedPass(unittest.TestCase):
+  """The record's pass moves on (next pass); a worker still publishes its own."""
+
+  def _plugin(self):
+    plugin = MagicMock()
+    plugin.ee_addr = "worker-A"
+    plugin.cfg_instance_id = "inst"
+    plugin.time.return_value = 100.0
+    plugin._last_progress_publish = 0
+    plugin._get_progress_publish_interval = lambda: 0
+    plugin._execution_live_meta = {"job-1": {"pass_nr": 1, "assignment_revision_seen": 1}}
+    record = {"job_pass": 2, "workers": {"worker-A": {"assignment_revision": 2}}}
+    plugin.chainstore_hget.return_value = record
+    worker = MagicMock()
+    worker.state = {"ports_scanned": [], "open_ports": []}
+    worker.initial_ports = []
+    worker.metrics.build.return_value.to_dict.return_value = {}
+    plugin.scan_jobs = {"job-1": {"RM-1": worker}}
+    return plugin
+
+  def _published(self, plugin):
+    return plugin.chainstore_hset.call_args.kwargs["value"]
+
+  def test_periodic_publisher_uses_captured_pass(self):
+    plugin = self._plugin()
+    _LiveProgressMixin._publish_live_progress(plugin)
+    row = self._published(plugin)
+    self.assertEqual((row["pass_nr"], row["assignment_revision_seen"]), (1, 1))
+
+  def test_final_publisher_uses_captured_pass(self):
+    plugin = self._plugin()
+    _LiveProgressMixin._publish_live_progress_final(plugin, "job-1", "QmAAA", local_workers=plugin.scan_jobs["job-1"])
+    row = self._published(plugin)
+    self.assertEqual((row["pass_nr"], row["assignment_revision_seen"]), (1, 1))
