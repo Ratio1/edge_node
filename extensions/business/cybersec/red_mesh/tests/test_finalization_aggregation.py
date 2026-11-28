@@ -777,3 +777,48 @@ class TestAggregatedCountsAndCoverage(unittest.TestCase):
     agg = self._aggregate(worker)
     self.assertEqual(agg["nr_open_ports"], 1)
     self.assertEqual(agg["scan_metrics"], worker["scan_metrics"])
+
+
+class TestPerThreadFieldMerge(unittest.TestCase):
+  """RM-215 item 4: a field that varies by thread is merged, not first-wins."""
+
+  def _merge(self, *statuses, worker_cls=None):
+    host = _Host()
+    report = host._get_aggregated_report(
+      {f"RM-{i}": s for i, s in enumerate(statuses)}, worker_cls=worker_cls,
+    )
+    self.assertTrue(report, "merge returned no report")
+    return report
+
+  def test_exceptions_of_every_thread_survive(self):
+    # A thread whose ports miss the exceptions list reports [] (pentest_worker constructor).
+    report = self._merge({"exceptions": []}, {"exceptions": [22, 80]}, {"exceptions": [80, 443]})
+    self.assertEqual(report["exceptions"], [22, 80, 443])
+
+  def test_flags_any_all(self):
+    # Pins the rule choice for both workers: canceled is any, done is all, web_tested (network only) is any.
+    for cls in (PentestLocalWorker, GrayboxLocalWorker):
+      with self.subTest(worker=cls.__name__):
+        report = self._merge({"canceled": False, "done": True}, {"canceled": True, "done": False}, worker_cls=cls)
+        self.assertIs(report["canceled"], True)
+        self.assertIs(report["done"], False)
+        report = self._merge({"canceled": False, "done": True}, {"canceled": False, "done": True}, worker_cls=cls)
+        self.assertIs(report["canceled"], False)
+        self.assertIs(report["done"], True)
+    report = self._merge({"web_tested": False}, {"web_tested": True})
+    self.assertIs(report["web_tested"], True)
+
+  def test_container_rules_fail_the_merge_on_a_value_of_the_wrong_shape(self):
+    host = _Host()
+    for field, good, bad in (
+      ("rollback_journal", [{"record_id": "a"}], {"record_id": "b"}),
+      ("rollback_journal", [{"record_id": "a"}], "abc"),
+      ("scenario_stats", {"total": 1}, ["total"]),
+      ("scenario_stats", {"total": 1}, {"total": "x"}),
+    ):
+      for order in ((good, bad), (bad, good)):
+        with self.subTest(field=field, bad=bad, order=order[0] is bad):
+          report = host._get_aggregated_report(
+            {"RM-0": {field: order[0]}, "RM-1": {field: order[1]}}, worker_cls=GrayboxLocalWorker,
+          )
+          self.assertEqual(report, {})
