@@ -844,9 +844,35 @@ def maybe_finalize_pass(owner):
           should_submit_attestation = False
 
       attestation_failure_reason = None
+      # RM-231: the end attestation is a paid transaction and the registry accepts duplicates. The record is
+      # marked `submitting` with this pass before the submit and gets the outcome right after it, so this pass
+      # run again (report store failed, node restarted) reuses its transaction, terminal or not (a recovered soft
+      # stop), and never submits again. A marker without an outcome may have landed: a terminal pass ends failed
+      # for the operator retry. The marker of another pass is ignored and overwritten.
+      recorded = job_specs.get("redmesh_test_attestation")
+      ours = isinstance(recorded, dict) and recorded.get("pass_nr") == job_pass
+      if ours and required_attestation and job_specs.get("attestation_status") == "submitted" and recorded.get("tx_hash"):
+        redmesh_test_attestation = recorded
+        should_submit_attestation = False
+      elif ours and should_submit_attestation:
+        should_submit_attestation = False
+        attestation_failure_reason = "submit_unconfirmed"
       if should_submit_attestation:
         attestation_failure_reason = _check_execution(
           owner, job_specs, operation="attestation", pass_nr=job_pass)
+      if should_submit_attestation and attestation_failure_reason is None:
+        # Nothing can be sent with attestation off or no key: no marker, so no false `submit_unconfirmed`.
+        unsendable = attestation_unsubmitted_reason(owner)
+        if unsendable in ("attestation_disabled", "no_tenant_key"):
+          attestation_failure_reason = unsendable
+        else:
+          job_specs["attestation_status"] = "submitting"
+          job_specs["redmesh_test_attestation"] = {"pass_nr": job_pass}
+          marked = _write_job_record(owner, job_key, job_specs, context="finalize_attestation_submitting")
+          if isinstance(marked, dict) and marked.get("attestation_status") == "submitting":
+            job_specs = marked
+          else:
+            attestation_failure_reason = "submit_failed"
       if should_submit_attestation and attestation_failure_reason is None:
         try:
           attestation_node_ips = [
@@ -896,6 +922,21 @@ def maybe_finalize_pass(owner):
             network=owner.REDMESH_ATTESTATION_NETWORK,
             pass_nr=job_pass,
           )
+        if isinstance(redmesh_test_attestation, dict):
+          # The same dict, with its pass, goes on the record and in the pass report; a recovered pass reuses it.
+          redmesh_test_attestation = {**redmesh_test_attestation, "pass_nr": job_pass}
+          job_specs["attestation_status"] = "submitted"
+          job_specs["redmesh_test_attestation"] = redmesh_test_attestation
+          settled = _write_job_record(owner, job_key, job_specs, context="finalize_attestation_submitted")
+          if isinstance(settled, dict):
+            job_specs = settled
+          else:
+            # The submit landed: keep the evidence for manual reconciliation of the `submitting` record.
+            tx_hash = redmesh_test_attestation.get("tx_hash")
+            owner.P(f"[ATTESTATION] Outcome write failed for job {job_id} (tx: {tx_hash})", color='r')
+            log_audit_event = getattr(owner, "_log_audit_event", None)
+            if callable(log_audit_event):
+              log_audit_event("attestation_outcome_write_failed", {"job_id": job_id, "tx_hash": tx_hash})
       if required_attestation and terminal_after_pass and not empty_abort and not (
         isinstance(redmesh_test_attestation, dict) and redmesh_test_attestation.get("tx_hash")
       ):
@@ -915,8 +956,6 @@ def maybe_finalize_pass(owner):
           job_specs, "attestation_failed", "End attestation was not submitted",
           actor_type="system", meta={"pass_nr": job_pass, "reason": attestation_failure_reason},
         )
-      elif required_attestation and terminal_after_pass and not empty_abort:
-        job_specs["attestation_status"] = "submitted"
 
       worker_scan_metrics = {}
       for addr, report in node_reports.items():

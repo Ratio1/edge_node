@@ -204,6 +204,121 @@ def test_an_allowed_pass_logs_no_denial_and_submits_the_attestation():
   assert job["attestation_status"] == "submitted"
 
 
+def _attesting_owner(cls=RealStoreOwner, **record):
+  """No analysis, all workers finished; each submit returns a new transaction (tx-1, tx-2, ...)."""
+  owner = cls()
+  owner.cfg_llm_agent["ENABLED"] = False
+  owner.audits = []
+  owner._log_audit_event = lambda event, payload: owner.audits.append((event, payload))
+
+  def submit(**kwargs):
+    owner.attestations.append(kwargs)
+    return {"tx_hash": f"tx-{len(owner.attestations)}"}
+
+  owner._submit_redmesh_test_attestation = submit
+  owner.job = {**owner.job, **record}
+  _finish_via_live(owner, [WORKERS])
+  return owner
+
+
+def _fail_the_first_pass_report_store(owner):
+  add_json, failed = owner.r1fs.add_json, []
+
+  def add_json_failing_the_first_pass_report(value, **kwargs):
+    if "worker_reports" in value and not failed:
+      failed.append(value)
+      return None
+    return add_json(value, **kwargs)
+
+  owner.r1fs.add_json = add_json_failing_the_first_pass_report
+  return failed
+
+
+def test_a_recovered_first_pass_reuses_the_end_attestation_it_submitted():
+  """RM-231: the pass-report store fails once after the submit; the recovered pass must not submit again."""
+  owner = _attesting_owner()
+  failed = _fail_the_first_pass_report_store(owner)
+  finalization.maybe_finalize_pass(owner)
+  assert failed and owner.job["job_status"] == "COLLECTING" and not owner.job["pass_reports"]
+  finalization.maybe_finalize_pass(owner)
+  job = owner.job
+  assert len(owner.attestations) == 1
+  assert (job["job_status"], job["attestation_status"]) == ("FINALIZED", "submitted")
+  assert _pass_report(owner)["redmesh_test_attestation"] == {"tx_hash": "tx-1", "pass_nr": 1}
+
+
+def test_the_marker_of_an_earlier_pass_does_not_answer_for_the_last_pass():
+  """A monitor soft-stopped on pass 1 is recovered as running; its real last pass submits its own."""
+  owner = _attesting_owner(run_mode="CONTINUOUS_MONITORING", job_status="SCHEDULED_FOR_STOP")
+  failed = _fail_the_first_pass_report_store(owner)
+  finalization.maybe_finalize_pass(owner)
+  finalization.maybe_finalize_pass(owner)
+  assert failed and (owner.job["job_pass"], owner.job["job_status"]) == (1, "RUNNING")
+  # The recovered pass 1 is no longer terminal, but its paid transaction stays in its report.
+  assert _pass_report(owner)["redmesh_test_attestation"] == {"tx_hash": "tx-1", "pass_nr": 1}
+  # Pass 2 ran to the end and was soft-stopped again.
+  workers = {w: {**e, "finished": True, "report_cid": f"report-{w}"} for w, e in owner.job["workers"].items()}
+  owner.job = {**owner.job, "job_pass": 2, "next_pass_at": None, "job_status": "SCHEDULED_FOR_STOP",
+               "workers": workers}
+  finalization.maybe_finalize_pass(owner)
+  assert len(owner.attestations) == 2 and owner.job["attestation_status"] == "submitted"
+  assert _pass_report(owner)["redmesh_test_attestation"] == {"tx_hash": "tx-2", "pass_nr": 2}
+
+
+def test_a_submitting_record_without_an_outcome_is_not_resubmitted():
+  """A crash between the marker and the outcome write: the operator decides with the retry."""
+  owner = _attesting_owner(attestation_status="submitting", redmesh_test_attestation={"pass_nr": 1})
+  finalization.maybe_finalize_pass(owner)
+  job = owner.job
+  assert owner.attestations == [] and job["job_status"] == "FINALIZED"
+  assert (job["attestation_status"], job["attestation_failure_reason"]) == ("failed", "submit_unconfirmed")
+
+
+def test_attestation_switched_off_writes_no_marker():
+  """Nothing can be sent, so a recovered pass reports why instead of `submit_unconfirmed`."""
+  owner = _attesting_owner()
+  owner.cfg_attestation = {"ENABLED": False}
+  failed = _fail_the_first_pass_report_store(owner)
+  finalization.maybe_finalize_pass(owner)
+  assert failed and not owner.job.get("attestation_status")
+  finalization.maybe_finalize_pass(owner)
+  job = owner.job
+  assert owner.attestations == []
+  assert (job["attestation_status"], job["attestation_failure_reason"]) == ("failed", "attestation_disabled")
+
+
+class _RecordWriteFails(RealStoreOwner):
+  failing_context = None
+
+  def _write_job_record(self, key, value, **kwargs):
+    if kwargs.get("context") == self.failing_context:
+      return None
+    return super()._write_job_record(key, value, **kwargs)
+
+
+def _owner_whose_write_fails(context):
+  owner = _attesting_owner(_RecordWriteFails)
+  owner.failing_context = context
+  return owner
+
+
+def test_a_failed_marker_write_submits_nothing():
+  owner = _owner_whose_write_fails("finalize_attestation_submitting")
+  finalization.maybe_finalize_pass(owner)
+  job = owner.job
+  assert owner.attestations == [] and job["job_status"] == "FINALIZED"
+  assert (job["attestation_status"], job["attestation_failure_reason"]) == ("failed", "submit_failed")
+
+
+def test_a_failed_outcome_write_keeps_the_transaction_and_audits_it():
+  owner = _owner_whose_write_fails("finalize_attestation_submitted")
+  finalization.maybe_finalize_pass(owner)
+  job = owner.job
+  assert (job["job_status"], job["attestation_status"]) == ("FINALIZED", "submitted")
+  assert _pass_report(owner)["redmesh_test_attestation"]["tx_hash"] == "tx-1"
+  assert ("attestation_outcome_write_failed", {"job_id": "job-1", "tx_hash": "tx-1"}) in owner.audits
+
+
 class _ReasonOwner:
   ee_addr = "node-a"
 

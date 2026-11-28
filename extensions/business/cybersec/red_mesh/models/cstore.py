@@ -162,6 +162,7 @@ class CStoreJobRunning:
   # RM-221: end-attestation outcome of a finished scan: submitted | failed | submitting.
   attestation_status: str = None
   attestation_failure_reason: str = None
+  redmesh_test_attestation: dict = None  # RM-231: the end attestation this job submitted, reused on recovery
   job_type: str = None
   model_test_summary: dict = None
   model_test_node_selection: dict = None
@@ -221,6 +222,7 @@ class CStoreJobRunning:
       failure_message=d.get("failure_message", ""),
       attestation_status=d.get("attestation_status"),
       attestation_failure_reason=d.get("attestation_failure_reason"),
+      redmesh_test_attestation=d.get("redmesh_test_attestation"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),
       model_test_node_selection=d.get("model_test_node_selection"),
