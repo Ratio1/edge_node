@@ -66,14 +66,14 @@ class TestWorkerPublishes(unittest.TestCase):
     return worker.state["service_info"]["8000"]["_graybox_discovery"]["crawl_cut_by_worker"][worker.local_worker_id]
 
   def test_the_cut_discovery_paths_are_published_once_each_under_the_worker_key(self):
-    self.assertEqual(self._publish_cuts("/openapi.json", "/big", "/openapi.json"),
-                     {"count": 2, "paths": ["/big", "/openapi.json"]})
+    published = self._publish_cuts("/openapi.json", "/big", "/openapi.json")
+    self.assertEqual((published["count"], published["paths"], len(published["ids"])), (2, ["/big", "/openapi.json"], 2))
 
   def test_past_the_kept_paths_the_count_stays_whole_and_each_path_is_cut_to_length(self):
     published = self._publish_cuts(*[f"/p{n:02d}" for n in range(25)], "/" + "a" * 5000)
     self.assertEqual((published["count"], len(published["paths"])), (26, 20))
     long_paths = self._publish_cuts("/" + "a" * 5000, "/" + "a" * 4999 + "b")
-    self.assertEqual(long_paths["count"], 2)  # counted before the length cut
+    self.assertEqual((long_paths["count"], len(set(long_paths["ids"]))), (2, 2))  # counted before the length cut
     self.assertTrue(all(len(p) <= 200 for p in long_paths["paths"]))
 
   def test_an_abort_mid_crawl_keeps_the_count(self):
@@ -141,6 +141,10 @@ class TestReportAndLlmInput(unittest.TestCase):
     note = self._note_with_cuts({"w1": {"count": 2, "paths": ["/big", "/openapi.json"]},
                                  "w2": {"count": 1, "paths": ["/big"]}})
     self.assertIn("2 crawl URLs refused; 2 crawl pages cut (/big, /openapi.json).", note)
+
+  def test_workers_whose_long_paths_share_the_listed_prefix_count_by_their_digests(self):
+    self.assertIn("2 crawl pages cut", self._note_with_cuts({"w1": {"count": 1, "paths": ["/a"], "ids": ["x1"]},
+                                                            "w2": {"count": 1, "paths": ["/a"], "ids": ["x2"]}}))
 
   def test_workers_that_cut_different_pages_count_at_least_their_union(self):
     self.assertIn("2 crawl pages cut (/a, /b).", self._note_with_cuts({"w1": {"count": 1, "paths": ["/a"]},

@@ -5,6 +5,7 @@ Inherits from BaseLocalWorker (Phase 0) and orchestrates:
 Preflight → Authentication → Route Discovery → Probes → Weak Auth → Cleanup.
 """
 
+import hashlib
 import importlib
 from urllib.parse import urlparse
 
@@ -1077,8 +1078,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
       block.setdefault("crawl_refused_by_worker", {})[self.local_worker_id] = record["crawl_refused"]
       # Counted whole; a listed path comes from the target (a redirect), so each is cut to GRAYBOX_ANON_CUT_PATH_CHARS.
       cut = sorted({entry.get("path") or "/" for entry in record["cuts"]})
+      # `ids`: a short digest of each full path, so the note counts the union over workers exactly.
       block.setdefault("crawl_cut_by_worker", {})[self.local_worker_id] = {
-        "count": len(cut), "paths": [path[:GRAYBOX_ANON_CUT_PATH_CHARS] for path in cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]]}
+        "count": len(cut), "paths": [path[:GRAYBOX_ANON_CUT_PATH_CHARS] for path in cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]],
+        "ids": sorted(hashlib.sha256(path.encode("utf-8", "replace")).hexdigest()[:12] for path in cut)}
 
   def _record_fatal(self, message):
     """Record unrecoverable error as a GrayboxFinding."""
