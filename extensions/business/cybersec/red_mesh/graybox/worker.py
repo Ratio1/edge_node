@@ -12,7 +12,7 @@ import requests
 
 from ..tenancy.engagements import ROE_STRICT, effective_credential_attempts
 from ..worker.base import ABORT_RESULT_FIELDS, TRANSPORT_RESULT_FIELDS, BaseLocalWorker, first_non_empty_str as _first_non_empty_str
-from ..constants import GRAYBOX_PROBE_REGISTRY
+from ..constants import GRAYBOX_ANON_CUT_PATHS_KEPT, GRAYBOX_PROBE_REGISTRY
 from .findings import (
   FindingRedactionContext,
   GrayboxEvidenceArtifact,
@@ -1069,10 +1069,14 @@ class GrayboxLocalWorker(BaseLocalWorker):
     }
 
   def _publish_crawl_refused(self):
-    """Under `none`: this worker's refused crawl URLs, under its own key (the deep merge keeps one per worker)."""
+    """Under `none`: this worker's refused crawl URLs and the paths of the discovery reads it cut, under its own key
+    (the deep merge keeps one per worker). I-287: the cut paths feed the coverage note (design §5.3)."""
     if self.auth_mode == "none":
       block = self.state["service_info"].setdefault(self._port_key, {}).setdefault("_graybox_discovery", {})
-      block.setdefault("crawl_refused_by_worker", {})[self.local_worker_id] = self.http_client.record()["crawl_refused"]
+      record = self.http_client.record()
+      block.setdefault("crawl_refused_by_worker", {})[self.local_worker_id] = record["crawl_refused"]
+      cut = sorted({entry.get("path") or "/" for entry in record["cuts"]})
+      block.setdefault("crawl_cut_by_worker", {})[self.local_worker_id] = cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]
 
   def _record_fatal(self, message):
     """Record unrecoverable error as a GrayboxFinding."""

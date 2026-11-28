@@ -314,13 +314,16 @@ def anonymous_coverage_note(aggregated: dict) -> str:
       by_reason.setdefault(reason, set()).add(sid)
   not_run = by_reason
   # Each worker keeps its own count under its own key; they crawl the same site, so the max, not the sum.
-  refused = max([int(n or 0) for m in (aggregated.get("service_info") or {}).values() if isinstance(m, dict)
-                 and isinstance(m.get("_graybox_discovery"), dict)
-                 for n in (m["_graybox_discovery"].get("crawl_refused_by_worker") or {}).values()], default=0)
+  blocks = [m["_graybox_discovery"] for m in (aggregated.get("service_info") or {}).values()
+            if isinstance(m, dict) and isinstance(m.get("_graybox_discovery"), dict)]
+  refused = max([int(n or 0) for b in blocks for n in (b.get("crawl_refused_by_worker") or {}).values()], default=0)
+  # I-287: the discovery reads a worker cut, by path; workers crawl the same site, so the union.
+  cut = sorted({str(p) for b in blocks for paths in (b.get("crawl_cut_by_worker") or {}).values()
+                if isinstance(paths, list) for p in paths})
   fmt = lambda sets: ", ".join(f"{k} {len(v)}" for k, v in sorted(sets.items())) or "none"
   return (f"Anonymous scan, partial coverage: not a clean result. {len(ran)} scenarios ran; "
           f"{sum(len(v) for v in not_run.values())} did not ({fmt(not_run)}). Inconclusive: {fmt(inconclusive)}. "
-          f"{refused} crawl URLs refused.")
+          f"{refused} crawl URLs refused; {len(cut)} crawl pages cut" + (f" ({', '.join(cut)})." if cut else "."))
 
 
 def _summarize_scan(
