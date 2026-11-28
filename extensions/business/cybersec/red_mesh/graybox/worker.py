@@ -708,7 +708,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
                         and self.roe_strict is False)
       fetch = app_detection.DetectionFetch(
         self.auth.make_anonymous_session, self.target_url, self.request_budget,
-        self._check_stopped, writes_allowed, anonymous=self.auth_mode == "none")
+        self._check_stopped, writes_allowed, anonymous=self.auth_mode == "none", roe_strict=self.roe_strict)
       result = self.app_detector(fetch)
     except GrayboxAbort as exc:
       reason = "stopped" if exc.reason_class == "stopped" else "aborted"

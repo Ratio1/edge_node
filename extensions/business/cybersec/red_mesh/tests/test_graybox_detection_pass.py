@@ -135,7 +135,7 @@ class TestFetchWrapper(unittest.TestCase):
         fixed = _worker(**overrides)  # the read-only POSTs of RM-166 (xmlrpc, Odoo) are fixed bodies, not writes
         fixed[0].app_detector = _detector_posts(list(rules.READONLY_POSTS))
         fixed[0]._run_detection_pass()
-        self.assertEqual(len(fixed[1].sent) > 0, overrides.get("auth_mode") != "none")
+        self.assertEqual(len(fixed[1].sent) > 0, allowed)   # none and roe_strict: not even the read-only POSTs
 
   def test_an_out_of_scope_path_is_refused_not_sent(self):
     worker, adapter = _worker()

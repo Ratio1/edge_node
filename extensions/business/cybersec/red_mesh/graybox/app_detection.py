@@ -42,8 +42,9 @@ class DetectionFetch:
   """
 
   def __init__(self, session_factory, base_url, budget, stopped, writes_allowed,
-               ceiling=DETECTION_CEILING, anonymous=False):
+               ceiling=DETECTION_CEILING, anonymous=False, roe_strict=False):
     self.anonymous = bool(anonymous)  # auth_mode none: the fixed POSTs are answered as absent here, no client call
+    self._roe_strict = bool(roe_strict)  # RM-164/RM-279: no POST at all, the fixed read-only ones included
     self._stage1 = None  # (blocked, cut) when the detector's stage 1 ended
     self._session_factory = session_factory
     self._base_url = base_url.rstrip("/")
@@ -64,7 +65,7 @@ class DetectionFetch:
     if (method not in _METHODS or not isinstance(path, str) or not path.startswith("/")
         or path.startswith("//") or (data is not None and method != "POST")):
       return None
-    if method == "POST" and self.anonymous:
+    if method == "POST" and (self.anonymous or self._roe_strict):
       return None
     fixed_post = method == "POST" and (path, data) in rules.READONLY_POSTS  # §11's read-only RPC calls
     if (method == "POST" or "?" in path) and not (self._writes_allowed or fixed_post):
