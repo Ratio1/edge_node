@@ -1,6 +1,8 @@
-from ..constants import JOB_STATUS_STOPPED
+from ..constants import JOB_STATUS_FAILED
 from ..models import WorkerProgress
 from .config import resolve_config_block
+from .event_hooks import emit_lifecycle_event
+from .state_machine import can_transition_job_status, set_job_status
 
 DEFAULT_LIVE_HSYNC_INTERVAL_SECONDS = 90.0
 
@@ -165,6 +167,26 @@ def _stats_inc_once(stats, key, identity):
   _stats_inc(stats, key)
 
 
+def _fail_job_on_worker_error(owner, job_specs, worker_addr, error_class, pass_nr):
+  """FAILED with the worker's error class, like `_mark_job_failed` but without the archive (the caller writes once).
+
+  Returns True when this call failed the job.
+  """
+  if job_specs.get("failure_class") or not can_transition_job_status(job_specs.get("job_status"), JOB_STATUS_FAILED):
+    return False  # first error wins; a job already stopped or finalized keeps its status
+  message = f"Worker {worker_addr} ended with {error_class}"
+  job_specs["failure_class"] = error_class
+  job_specs["failure_message"] = message
+  set_job_status(job_specs, JOB_STATUS_FAILED)
+  emit = getattr(owner, "_emit_timeline_event", None)
+  if callable(emit):
+    emit(
+      job_specs, error_class, message, actor_type="system",
+      meta={"pass_nr": pass_nr, "failure_class": error_class, "worker": worker_addr},
+    )
+  return True
+
+
 def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, stats=None):
   """
   Repair launcher-owned durable worker completion state from ``:live`` rows.
@@ -201,6 +223,7 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
 
   pass_nr = _safe_int(job_specs.get("job_pass", 1), 1)
   changed_workers = []
+  failed = False
 
   for worker_addr, worker_entry in workers.items():
     if not isinstance(worker_entry, dict):
@@ -236,7 +259,7 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       worker_entry["terminal_reason"] = live.error_class
       worker_entry["error_class"] = live.error_class
       worker_entry["result"] = None
-      job_specs["job_status"] = JOB_STATUS_STOPPED
+      failed = _fail_job_on_worker_error(owner, job_specs, worker_addr, live.error_class, pass_nr) or failed
       changed_workers.append(worker_addr)
       continue
 
@@ -263,11 +286,20 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       },
     )
 
+  # The execution gate reads the stored record, which is terminal once written: ask before the write.
+  from .finalization import _execution_operation_allowed  # module-level import is circular: finalization -> control -> checkpoint -> reconciliation
+  announce = failed and _execution_operation_allowed(owner, job_specs)
   writer = getattr(owner, "_write_job_record", None)
   if callable(writer):
-    writer(normalized_key, job_specs, context="reconcile_from_live")
+    written = writer(normalized_key, job_specs, context="reconcile_from_live")
   else:
     repo.put_job(normalized_key, job_specs)
+    written = job_specs
+  if announce and written is not None:
+    emit_lifecycle_event(
+      owner, job_specs, event_type="redmesh.job.failed", event_action="failed",
+      event_outcome="failure", pass_nr=pass_nr,
+    )
   _stats_inc(stats, "changed_workers", len(changed_workers))
   return True
 

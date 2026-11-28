@@ -1884,6 +1884,32 @@ class TestPhase14Purge(unittest.TestCase):
     ]
     self.assertEqual(len(tombstone_calls), 1)
 
+  def _failed_job_with_unfinished_sibling(self, plugin):
+    job_specs = {
+      "job_id": "job-1",
+      "job_status": "FAILED",
+      "workers": {"node-A": {"finished": True, "error_class": "report_unavailable"}, "node-B": {"finished": False}},
+    }
+    plugin.chainstore_hget.return_value = job_specs
+    plugin.chainstore_hgetall.return_value = {}
+    plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+    return job_specs
+
+  def test_failed_job_with_unfinished_sibling_is_purgeable(self):
+    plugin = self._make_plugin()
+    plugin.scan_jobs = {}
+    self._failed_job_with_unfinished_sibling(plugin)
+    result = _purge_job_service(plugin, "job-1")
+    self.assertEqual(result["status"], "success")
+
+  def test_stop_and_delete_of_failed_job_deletes_without_a_stop_transition(self):
+    plugin = self._make_plugin()
+    plugin.scan_jobs = {}
+    job_specs = self._failed_job_with_unfinished_sibling(plugin)
+    result = _stop_and_delete_service(plugin, "job-1")
+    self.assertEqual(result["status"], "success")
+    self.assertEqual(job_specs["job_status"], "FAILED")
+
   def test_stop_and_delete_delegates_to_purge(self):
     """stop_and_delete_job marks job stopped then delegates to purge_job."""
     Plugin = self._get_plugin_class()

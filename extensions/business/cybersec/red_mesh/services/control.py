@@ -2,6 +2,7 @@ import json
 from contextlib import ExitStack
 
 from ..constants import (
+  JOB_STATUS_FAILED,
   JOB_STATUS_FINALIZED,
   JOB_STATUS_RUNNING,
   JOB_STATUS_SCHEDULED_FOR_STOP,
@@ -131,16 +132,17 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
         worker_entry["cancel_requested"] = True
         if is_model_test_job(job_specs):
           worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
-    set_job_status(job_specs, JOB_STATUS_STOPPED)
-    owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
-    emit_lifecycle_event(
-      owner,
-      job_specs,
-      event_type="redmesh.job.stopped",
-      event_action="stopped",
-      event_outcome="success",
-      pass_nr=job_specs.get("job_pass"),
-    )
+    if job_specs.get("job_status") != JOB_STATUS_FAILED:  # FAILED is terminal: nothing to stop, only to delete
+      set_job_status(job_specs, JOB_STATUS_STOPPED)
+      owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
+      emit_lifecycle_event(
+        owner,
+        job_specs,
+        event_type="redmesh.job.stopped",
+        event_action="stopped",
+        event_outcome="success",
+        pass_nr=job_specs.get("job_pass"),
+      )
     _write_job_record(owner, job_id, job_specs, context="stop_and_delete")
     # The workers are stopped and the SOC has been told. A later raise inside the purge must not
     # reach the caller as "nothing happened" -- a retry would stop an already-stopped job and
@@ -194,7 +196,7 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
 
   job_status = job_specs.get("job_status", "")
   workers = job_specs.get("workers", {})
-  if job_status not in (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED):
+  if job_status not in (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED, JOB_STATUS_FAILED):
     if workers and any(not w.get("finished") for w in workers.values()):
       return {"status": "error", "message": "Cannot purge a running job. Stop it first."}
 
@@ -572,7 +574,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
       row["message"] = str(message)
     outcomes.append(row)
 
-  terminal_statuses = (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED)
+  terminal_statuses = (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED, JOB_STATUS_FAILED)
   for job_id, raw_payload in job_entries:
     owner_error = _foreign_launcher_error(owner, job_id, raw_payload, "purge_all")
     if owner_error:
