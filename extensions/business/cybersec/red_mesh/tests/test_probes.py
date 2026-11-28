@@ -441,6 +441,9 @@ class RedMeshOWASPTests(unittest.TestCase):
       check_hostname = True
       verify_mode = None
 
+      def set_ciphers(self, ciphers):  # the legacy-version handshakes lower the security level (I-288)
+        pass
+
       def wrap_socket(self, sock, server_hostname=None):
         return DummySSLUnverified()
 
@@ -503,6 +506,9 @@ class RedMeshOWASPTests(unittest.TestCase):
     class DummyContextUnverified:
       check_hostname = True
       verify_mode = None
+
+      def set_ciphers(self, ciphers):  # the legacy-version handshakes lower the security level (I-288)
+        pass
 
       def wrap_socket(self, sock, server_hostname=None):
         return DummySSLUnverified()

@@ -48,7 +48,7 @@ def _heartbleed_positive_probe():
   probe._tls_check_certificate = lambda t, p, raw: []
   probe._tls_check_expiry = lambda raw: []
   probe._tls_check_default_cn = lambda raw: []
-  probe._tls_check_downgrade = lambda t, p: []
+  probe._tls_check_downgrade = lambda t, p, negotiated=None: []
   probe._tls_check_heartbleed = lambda t, p, raw=None: Finding(
     severity=Severity.CRITICAL,
     title="TLS Heartbleed vulnerability (CVE-2014-0160)",
