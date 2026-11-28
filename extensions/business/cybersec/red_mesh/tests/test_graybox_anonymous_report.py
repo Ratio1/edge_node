@@ -140,6 +140,10 @@ class TestReportAndLlmInput(unittest.TestCase):
                                  "w2": {"count": 1, "paths": ["/big"]}})
     self.assertIn("2 crawl URLs refused; 2 crawl pages cut (/big, /openapi.json).", note)
 
+  def test_workers_that_cut_different_pages_count_at_least_their_union(self):
+    self.assertIn("2 crawl pages cut (/a, /b).", self._note_with_cuts({"w1": {"count": 1, "paths": ["/a"]},
+                                                                      "w2": {"count": 1, "paths": ["/b"]}}))
+
   def test_a_count_past_the_listed_paths_says_more_were_cut(self):
     self.assertIn("26 crawl pages cut (/a, /b, ...).", self._note_with_cuts({"w1": {"count": 26, "paths": ["/a", "/b"]}}))
 

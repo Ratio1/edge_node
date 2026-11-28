@@ -321,8 +321,9 @@ def anonymous_coverage_note(aggregated: dict) -> str:
   # I-287: the discovery reads each worker cut; workers crawl the same site, so the max count and the listed paths'
   # union. A report from before I-287 has no key: its cuts were not recorded, which is not a zero.
   cuts = [c for b in blocks for c in (b.get("crawl_cut_by_worker") or {}).values() if isinstance(c, dict)]
-  count = max([int(c.get("count") or 0) for c in cuts], default=0)
-  paths = sorted({str(p) for c in cuts for p in c.get("paths") or []})[:GRAYBOX_ANON_CUT_PATHS_KEPT]
+  union = sorted({str(p) for c in cuts for p in c.get("paths") or []})
+  count = max([int(c.get("count") or 0) for c in cuts] + [len(union)])  # a worker stopped early lists fewer
+  paths = union[:GRAYBOX_ANON_CUT_PATHS_KEPT]
   listed = f" ({', '.join(paths)}{', ...' if count > len(paths) else ''})" if paths else ""
   cut_note = f"{count} crawl pages cut{listed}." if cuts else "Crawl pages cut: not recorded."
   fmt = lambda sets: ", ".join(f"{k} {len(v)}" for k, v in sorted(sets.items())) or "none"
