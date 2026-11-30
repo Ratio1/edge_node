@@ -49,6 +49,7 @@ ALLOWLIST = {
   ("worker/web/api_exposure.py", "path"): _CONSTANT,
   ("worker/web/app_detection.py", "name"): _CONSTANT,
   ("worker/web/app_detection.py", "verb"): _CONSTANT,
+  ("worker/web/app_detection.py", "path"): "a constant path of the detection rules (RM-166 I-310)",
   ("worker/web/discovery.py", "CATCH_ALL_ERROR_TITLE_PREFIX"): _CONSTANT,
   ("worker/web/discovery.py", "CATCH_ALL_ERROR_TITLE_SUFFIX"): _CONSTANT,
   ("worker/web/discovery.py", "error_status"): "an HTTP status code (a count)",

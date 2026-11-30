@@ -4944,8 +4944,10 @@ class TestBatch4JavaGapFixes(unittest.TestCase):
       resp = MagicMock()
       resp.ok = False
       resp.status_code = 404
-      resp.text = ""
-      resp.headers = {"Content-Type": "text/html"}
+      # RM-166 I-276: the Spring Boot JSON 404 the vulhub app answers; the SpEL POST needs a Spring marker
+      resp.text = json.dumps({"timestamp": "2026-11-30T19:00:00.000+00:00", "status": 404, "error": "Not Found",
+                              "path": url.split("7109", 1)[1]})
+      resp.headers = {"Content-Type": "application/json"}
       return resp
 
     def fake_post(url, **kwargs):

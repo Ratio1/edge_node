@@ -55,6 +55,8 @@ TILDE_METHODS = ("GET", "HEAD", "OPTIONS")
 ALIAS_PATHS = ("/static/", "/static../static/", "/redmesh-5d2b../static/")
 RANGE_HEADER = "bytes=0-63"  # a backup check needs the file's first bytes only
 GIT_HEAD = "/.git/HEAD"
+# Constant directory names checked for an autoindex page (RM-166 I-310); only the page's title is read.
+LISTING_PATHS = ("/files/", "/uploads/")
 # Constant backup names, each checked by its file signature; the content is never kept.
 BACKUPS = {"/backup.zip": "zip", "/site.zip": "zip", "/www.zip": "zip", "/backup.tar.gz": "gzip",
            "/backup.sql": "sql", "/dump.sql": "sql"}
@@ -84,7 +86,7 @@ DETECTION_PATHS = (
   "/backend", "/admin",                      # October stage 2
   "/web/login", ODOO_VERSION_PATH, ODOO_LIST_PATH, "/web/database/manager",  # Odoo
   "/installer/",                             # Roundcube stage 2
-  *TILDE_PATHS, *ALIAS_PATHS, GIT_HEAD, *BACKUPS,  # server stage (`/.env` is Laravel's)
+  *TILDE_PATHS, *ALIAS_PATHS, GIT_HEAD, *BACKUPS, *LISTING_PATHS,  # server stage (`/.env` is Laravel's)
 )
 
 _VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}$")
@@ -97,6 +99,7 @@ _PHP_LOG = re.compile(r"\[\d{1,2}-[A-Za-z]{3}-\d{4} ")
 _STABLE_TAG = re.compile(r"^Stable tag:\s*(\S+)", re.I | re.M)
 _THEME_VERSION = re.compile(r"^\s*Version:\s*(\S+)", re.I | re.M)
 _OCTOBER = re.compile(r"""name=["']generator["'][^>]+content=["']OctoberCMS|(?:src|href)=["'][^"']*/modules/system/assets/""", re.I)
+_AUTOINDEX = re.compile(r"<title>Index of /[^<]*</title>", re.I)
 _LARAVEL_EXCEPTIONS = ("Symfony\\Component\\HttpKernel\\Exception\\", "Illuminate\\")
 _ENV_KEY = re.compile(r"^([A-Z][A-Z0-9_]{1,63})=", re.M)
 _ODOO = re.compile(r"""<meta[^>]+name=["']generator["'][^>]+content=["']Odoo["']|odoo\.__session_info__""", re.I)
@@ -164,7 +167,7 @@ class _Reader:
 
   @property
   def sent(self):
-    return len(self._replies)
+    return len(self._replies) + getattr(self._fetch, "retry_reserved", 0)  # the fetch's one retry counts (RM-166 I-295)
 
 
 def _version(value):
@@ -235,12 +238,16 @@ def _seaweedfs(reader, root):
   return None
 
 
+def _origin(host):
+  """The optional scheme, target host and port before an asset path: a link to another host never matches."""
+  return rf"(?:(?:https?:)?//{re.escape(host)}(?::\d+)?)?" if host else ""
+
+
 def _wp_asset(host):
   """An asset link under wp-content or wp-includes on this site: a relative path, or an absolute URL on the target
   host. A hotlinked asset on another host proves nothing, nor does wp-content inside a query string: the leading
   path segments (a WordPress in a subdirectory) are plain names."""
-  origin = rf"(?:(?:https?:)?//{re.escape(host)}(?::\d+)?)?" if host else ""
-  return re.compile(rf"""(?:src|href)=["']{origin}/(?:[\w.~-]+/)*wp-(?:content|includes)/""", re.I)
+  return re.compile(rf"""(?:src|href)=["']{_origin(host)}/(?:[\w.~-]+/)*wp-(?:content|includes)/""", re.I)
 
 
 def _wordpress_root(reader, root):
@@ -265,7 +272,11 @@ def _wordpress_login(reader, root):
 
 def _october(reader, root):
   if root is not None and (_OCTOBER.search(root.body) or "october_session" in root.headers.get("set-cookie", "")):
-    return _found("october", None, ["october generator, assets or session cookie"])  # a `?v=` build hint is not a version
+    # RM-166 I-294: v1 stamps its core build on its own system assets (`framework.js?v=471`), so the version is
+    # 1.0.<build>; a theme's `?v=` or another host's asset is not October's build.
+    asset = rf"""(?:src|href)=["']{_origin(reader.host)}/modules/system/assets/[^"'?]*\?v=(\d{{1,6}})["']"""
+    build = re.search(asset, root.body)
+    return _found("october", build and f"1.0.{build.group(1)}", ["october generator, assets or session cookie"])
   return None
 
 
@@ -534,6 +545,13 @@ def _backups(reader, found):
     found["exposures"].append("EXP-any-backup-file")
 
 
+def _listing(reader, found):
+  listed = [path for path in LISTING_PATHS if (reply := reader.get(path)) is not None and reply.ok
+            and _AUTOINDEX.search(reply.body[:2000])]
+  if listed:
+    found["facts"]["listing"] = listed
+
+
 def _nginx_checks(reader, root, found):
   if root is not None:  # for the vhost comparison: the same fact from the IP pass and each name pass is one default vhost
     found["facts"]["default_vhost"] = f"{root.status}:{hashlib.sha256(root.body.encode()).hexdigest()[:12]}"
@@ -541,6 +559,7 @@ def _nginx_checks(reader, root, found):
   _step(reader, found, "git_head", [("GET", GIT_HEAD)], lambda: _git_head(reader, found))
   _step(reader, found, "env_keys", [("GET", "/.env")], lambda: _env_keys(reader, found))
   _step(reader, found, "backups", [("GET", p) for p in BACKUPS], lambda: _backups(reader, found))
+  _step(reader, found, "listing", [("GET", p) for p in LISTING_PATHS], lambda: _listing(reader, found))
   if not found["facts"]["skipped"]:
     del found["facts"]["skipped"]
 

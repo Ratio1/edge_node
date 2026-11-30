@@ -32,6 +32,8 @@ def _error_page_shape(text, path):
 
 # Statuses a healthy server answers for a path that does not exist.
 _NORMAL_MISSING_STATUSES = (404, 410)
+# Struts2 in a page: its error page, its utils object, or a `<s:head/>` asset under `/struts/` (RM-166 I-275).
+_STRUTS_PAGE = _re.compile(r"""Struts Problem Report|StrutsUtils|(?:src|href)=["'][^"']*/struts/[^"']+\.(?:js|css)""")
 
 
 def is_catch_all_title(title):
@@ -1447,25 +1449,27 @@ class _WebDiscoveryMixin:
       ))
 
     # --- 5. Struts2 detection ---
+    # RM-166 (I-275): a Struts body marker; never a path that merely answers, nor `.action`/`.do` text.
     struts_detected = False
     struts_evidence = ""
     # 5a. Check /struts/utils.js — present in all Struts2 apps using <s:head/> tag
-    try:
-      resp = requests.get(base_url + "/struts/utils.js", timeout=self._target_timeout(3), verify=False)
-      if resp.ok and len(resp.text) > 50:
-        struts_detected = True
-        struts_evidence = "/struts/utils.js present"
-    except Exception:
-      pass
-    # 5b. Check homepage for .action/.do URLs or Struts indicators
+    if self._host_is_catch_all(base_url):
+      self._withhold_on_catch_all(base_url, "_web_test_java_servers", "/struts/utils.js")
+    else:
+      try:
+        resp = requests.get(base_url + "/struts/utils.js", timeout=self._target_timeout(3), verify=False)
+        if resp.ok and "StrutsUtils" in resp.text:
+          struts_detected = True
+          struts_evidence = "/struts/utils.js present"
+      except Exception:
+        pass
+    # 5b. Check homepage for a Struts error page or Struts tag assets
     if not struts_detected:
       try:
         resp = requests.get(base_url, timeout=self._target_timeout(3), verify=False)
-        body = resp.text[:10000]
-        struts_indicators = [".action", ".do", "struts", "Struts Problem Report"]
-        if any(ind in body for ind in struts_indicators):
+        if _STRUTS_PAGE.search(resp.text[:10000]):
           struts_detected = True
-          struts_evidence = ".action/.do URLs or Struts indicators in page"
+          struts_evidence = "Struts error page or Struts tag assets in page"
       except Exception:
         pass
     if struts_detected:

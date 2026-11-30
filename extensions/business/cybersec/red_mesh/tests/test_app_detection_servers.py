@@ -283,7 +283,7 @@ class TestNginx(unittest.TestCase):
     self.assertLessEqual(len(host.calls), rules.TOTAL_MAX)
     self.assertIn("EXP-nginx-alias-traversal", server["exposures"])  # the order: alias, .git/HEAD, .env first
     self.assertTrue(server["facts"]["git_head"] and server["facts"]["env_keys"])
-    self.assertEqual(server["facts"]["skipped"], ["backups"])
+    self.assertEqual(server["facts"]["skipped"], ["backups", "listing"])
     self.assertNotIn(("GET", "/backup.zip"), host.calls)
 
   def test_odoo_behind_iis_gets_the_iis_checks(self):
@@ -304,7 +304,8 @@ class TestNginx(unittest.TestCase):
     found = rules._found("nginx", None)
     rules._nginx_checks(reader, root, found)
     facts = found["facts"]
-    self.assertEqual(facts["skipped"], ["git_head", "env_keys", "backups"])  # stop at the cap, in order, no skipping ahead
+    # stop at the cap, in order, no skipping ahead
+    self.assertEqual(facts["skipped"], ["git_head", "env_keys", "backups", "listing"])
     self.assertNotIn("git_head", facts)
     self.assertNotIn("env_keys", facts)
     self.assertLessEqual(reader.sent, rules.TOTAL_MAX)
@@ -532,10 +533,10 @@ class TestProbe(unittest.TestCase):
 
   def test_roe_strict_titles_stay_fixed_text_and_a_bare_version(self):
     worker = _worker(strict=True)
-    with patch(f"{APP}.requests.request", side_effect=serve(ODOO)):
+    with patch(f"{APP}.requests.request", side_effect=serve(ROUNDCUBE)):  # a GET version: roe_strict sends no Odoo RPC
       result = worker._web_test_app_detection("192.0.2.10", 8069)
     worker._minimise(result, "_web_test_app_detection")
-    self.assertIn("Odoo 17.0 detected", {f["title"] for f in result["findings"]})
+    self.assertIn("Roundcube 1.6.12 detected", {f["title"] for f in result["findings"]})
     for f in result["findings"]:
       self.assertRegex(f["evidence"], r"^web_test_app_detection \[bytes=\d+ sha256=[0-9a-f]{16}\]$")
 

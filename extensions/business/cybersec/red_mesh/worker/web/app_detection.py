@@ -19,6 +19,9 @@ from . import app_detection_rules as rules
 from .discovery import web_base_url, web_scheme
 
 READ_SECONDS = 5
+# RM-166 I-295: a just-started app (Mailpit) can take longer than the 3 s request timeout to send its first answer; one
+# request of a host's detection that times out so is asked again with this timeout, once.
+COLD_START_SECONDS = 10
 _METHODS = ("GET", "HEAD", "OPTIONS")
 
 _NAMES = {
@@ -74,6 +77,16 @@ _UNCATALOGUED = {
             "The server answers differently when a path wildcard matches an 8.3 short name, which lets file and "
             "folder names be guessed. Only the presence test was sent; no name was enumerated.",
             "Disable 8.3 name creation (fsutil 8dot3name set 1) and recreate the site files, or block the tilde requests."),
+  "listing": ("Directory listing enabled", Severity.MEDIUM, "CWE-548", V.INFO_DISCLOSURE_MEDIUM,
+              "A constant directory path answered with an autoindex page",
+              "The web server lists the files of a directory to anonymous requests.",
+              "Disable directory listing (autoindex off in nginx) or put an index page in the directory."),
+}
+# RM-166 I-310: an endpoint a detection fact shows answering, under the legacy path check's title. fact -> (path, or
+# None for the fact's own value, one of the rules' constant paths; severity, CWE, CVSS vector, evidence, description).
+_RESOURCES = {
+  "backend": (None, Severity.LOW, "CWE-200", V.INFO_DISCLOSURE_LOW, "{} answered with the October backend sign-in",
+              "October CMS backend sign-in is reachable — confirms the deployment and its admin login."),
 }
 
 
@@ -135,12 +148,15 @@ class BoundedFetch:
   """`fetch(path, method="GET", data=None)` for the blackbox worker, under the §11 read limits.
 
   Refuses (returns None, sends nothing) a path outside `DETECTION_PATHS`, a method other than GET, HEAD or OPTIONS, and
-  a POST that is not one of `READONLY_POSTS`. Follows no redirect, streams the answer and reads at most 64 KB (64 bytes
-  for a backup file, which is asked with a Range header).
+  a POST that is not one of `READONLY_POSTS` (under `roe_strict`, every POST). Follows no redirect, streams the answer
+  and reads at most 64 KB (64 bytes for a backup file, which is asked with a Range header).
   """
 
-  def __init__(self, base_url, timeout, stopped=lambda: False):
+  def __init__(self, base_url, timeout, stopped=lambda: False, retry_timeout=None, roe_strict=False):
     self._base_url, self._timeout, self._stopped = base_url.rstrip("/"), timeout, stopped
+    self._retry_timeout = retry_timeout  # spent on the first read timeout of a GET, HEAD or OPTIONS (RM-166 I-295)
+    self.retry_reserved = 1 if retry_timeout else 0  # the retry's slot, charged to TOTAL_MAX up front
+    self.roe_strict = bool(roe_strict)  # RM-164/RM-166 I-311: no POST, the fixed read-only ones included
     self.host = urlsplit(self._base_url).hostname  # for the rules' asset check
 
   def __call__(self, path, method="GET", data=None):
@@ -148,7 +164,7 @@ class BoundedFetch:
     if path not in rules.DETECTION_PATHS or self._stopped():
       return None
     if method == "POST":
-      if not isinstance(data, (bytes, str)) or (path, data) not in rules.READONLY_POSTS:
+      if self.roe_strict or not isinstance(data, (bytes, str)) or (path, data) not in rules.READONLY_POSTS:
         return None
     elif method not in _METHODS or data is not None:
       return None
@@ -162,8 +178,15 @@ class BoundedFetch:
       headers["Range"], limit = rules.RANGE_HEADER, 64
     response = None
     try:
-      response = requests.request(method, self._base_url + path, data=data, timeout=self._timeout, verify=False,
-                                  allow_redirects=False, stream=True, headers=headers)
+      try:
+        response = requests.request(method, self._base_url + path, data=data, timeout=self._timeout, verify=False,
+                                    allow_redirects=False, stream=True, headers=headers)
+      except requests.ReadTimeout:
+        if not self._retry_timeout or method == "POST":  # never send a POST twice
+          raise
+        timeout, self._retry_timeout = self._retry_timeout, None
+        response = requests.request(method, self._base_url + path, data=data, timeout=timeout, verify=False,
+                                    allow_redirects=False, stream=True, headers=headers)
       body = _read_capped(response, READ_SECONDS, self._timeout, limit)
       return _Bounded(response.status_code, response.headers, body.decode("utf-8", "replace"))
     except (requests.RequestException, OSError):
@@ -202,6 +225,13 @@ def issue_findings(worker, found, target, port, evidence):
     findings.append(exposure_finding(
       exposure_id, description=f"{name} on {target}:{port} answers an unauthenticated request.",
       evidence=evidence, confidence="certain", product=key, version=version or ""))
+  for flag, (path, severity, cwe, vector, signal, text) in _RESOURCES.items():
+    if flag in facts:
+      path = path or facts[flag]
+      findings.append(Finding(
+        severity=severity, cvss_vector=vector, title=f"Accessible resource: {path}", description=text,
+        evidence=signal.format(path), remediation=f"Restrict access to {path} or remove it from production.",
+        owasp_id="A01:2021", cwe_id=cwe, confidence="certain", product=key, version=version or ""))
   for flag, (label, severity, cwe, vector, signal, text, remediation) in _UNCATALOGUED.items():
     present = facts.get(flag)
     if any(present.values()) if isinstance(present, dict) else present:
@@ -296,5 +326,8 @@ class _WebAppDetectionMixin:
     """Detect a data app on `port`; a catch-all host names no product, except Streamlit (rules.CATCH_ALL_RULES)."""
     base_url = web_base_url(target, port, web_scheme(self, port))
     # The catch-all canary is the rules' own, sent through the bounded fetch: `_host_is_catch_all` follows redirects.
-    found = rules.detect_application(BoundedFetch(base_url, self._target_timeout(3), self.stop_event.is_set))
+    fetch = BoundedFetch(base_url, self._target_timeout(3), self.stop_event.is_set,
+                         retry_timeout=self._target_timeout(COLD_START_SECONDS),
+                         roe_strict=getattr(self, "roe_strict", False))
+    found = rules.detect_application(fetch)
     return detection_result(self, found, target, port)
