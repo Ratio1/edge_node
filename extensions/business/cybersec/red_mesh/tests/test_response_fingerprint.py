@@ -14,6 +14,7 @@ import socket
 import ssl
 import threading
 import tracemalloc
+import json
 import unittest
 import time
 from unittest.mock import MagicMock, patch
@@ -1238,6 +1239,18 @@ class TestRealSocketCapture(unittest.TestCase):
     self.assertIsNotNone(http["body_sha256"])
     self.assertEqual(http["title"], "Acme Home")
     self.assertIn("hello world", excerpt)
+
+  def test_roe_strict_keeps_no_page_text(self):
+    # RM-164 data minimisation: the archive keeps no target page text under roe_strict; the hashes still compare.
+    peer = _Peer.serving(b"<html><title>Quarterly roadmap</title>Quarterly roadmap details</html>")
+    self.addCleanup(peer.close)
+    worker = _make_worker(target="127.0.0.1", comparison_ports=[peer.port])
+    worker.roe_strict = True
+    http, excerpt = worker._fingerprint_http("http", peer.port)
+    self.assertIsNone(excerpt)
+    self.assertNotIn("Quarterly", json.dumps(http))
+    self.assertRegex(http["title"], r"^\[sha256=[0-9a-f]{8}\]$")
+    self.assertIsNotNone(http["body_sha256"])
 
   def test_oversized_response_is_truncated_without_a_hash(self):
     http, _excerpt = self._capture(b"a" * (RESPONSE_BODY_MAX_BYTES + 5000))

@@ -969,6 +969,10 @@ class _ResponseFingerprintMixin:
       }
 
       excerpt = sanitize_excerpt(body_text) if excerpt_allowed(content_type) else None
+      if getattr(self, "roe_strict", False):  # RM-164 data minimisation: no page text in the archive; hashes compare
+        excerpt = None
+        if http["title"]:
+          http["title"] = f"[sha256={hashlib.sha256(http['title'].encode('utf-8', 'replace')).hexdigest()[:8]}]"
       return http, excerpt
     except Exception as exc:
       # Reading and reducing the body must not end the scan. This block is no
