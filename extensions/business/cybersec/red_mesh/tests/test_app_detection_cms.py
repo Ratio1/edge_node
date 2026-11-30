@@ -183,6 +183,8 @@ class TestLaravelAndOctober(unittest.TestCase):
     self.assertEqual((got["product"], got["version"]), ("october", None))
     self.assertEqual(got["facts"]["backend"], "/backend")
     self.assertEqual(got["facts"]["env_keys"], ["APP_NAME", "APP_KEY", "DB_PASSWORD"])
+    off_host = dict(OCTOBER, **{"/backend": Resp(302, "", {"Location": "https://other.example/backend/auth"})})
+    self.assertNotIn("backend", detect(off_host)[0]["facts"])  # another host's login route is not October's
     admin = {"/": OCTOBER["/"], "/admin": Resp(200, "<html>October CMS backend/auth/signin</html>")}
     self.assertEqual(detect(admin)[0]["facts"]["backend"], "/admin")
 

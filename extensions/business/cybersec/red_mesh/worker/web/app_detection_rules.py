@@ -13,6 +13,7 @@ object or message body.
 import hashlib
 import json
 import re
+from urllib.parse import urlsplit
 
 from ...constants import FRAMEWORK_HINTS
 
@@ -417,10 +418,19 @@ def _laravel_checks(reader, found):
   _env_keys(reader, found)
 
 
+def _own_backend_auth(page, host):
+  """A 3xx to this host's `.../backend/auth` (October's first hop); a redirect to another host proves nothing."""
+  location = page.headers.get("location", "")
+  if page.status not in (301, 302, 303, 307, 308) or "/backend/auth" not in urlsplit(location).path:
+    return False
+  netloc = urlsplit(location).hostname
+  return netloc is None or (host is not None and netloc == host.lower())  # no host known: only a relative path counts
+
+
 def _october_checks(reader, found):
   for path in ("/backend", "/admin"):  # v1 and v3 default backend URIs
     page = reader.get(path)
-    if page is not None and ("/backend/auth" in page.headers.get("location", "")  # first hop: .../backend/auth
+    if page is not None and (_own_backend_auth(page, reader.host)
                              or (page.ok and "october" in page.body.lower() and "auth/signin" in page.body.lower())):
       found["facts"]["backend"] = path
       break
