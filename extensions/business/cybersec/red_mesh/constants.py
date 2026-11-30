@@ -42,6 +42,9 @@ GRAYBOX_SESSION_MAX_AGE = 1800
 # RM-273 Phase 2b: (connect, read) seconds for a graybox request whose caller passes no timeout;
 # requests would otherwise wait forever on a target that accepts and never answers.
 GRAYBOX_HTTP_TIMEOUT = (10, 30)
+# RM-273 G: seconds for one scan connect (lookup plus every address) when the caller set no connect timeout;
+# the graybox connect default, so an unbounded request costs no more than a graybox one. No scan call omits it today.
+SCAN_CONNECT_TIMEOUT = GRAYBOX_HTTP_TIMEOUT[0]
 GRAYBOX_REAUTH_MAX = 3  # mid-family re-logins per principal; every login counts toward lockout
 # RM-273 Phase 3c, client rules under auth_mode `none` (design graybox-unauthenticated-mode.md 5.3).
 # Read caps per row; the 1 MiB cap is for robots, sitemap, OpenAPI fetches and PT-OAPI9-01 rows.

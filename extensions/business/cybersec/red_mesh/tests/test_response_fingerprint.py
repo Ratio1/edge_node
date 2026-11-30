@@ -1642,7 +1642,8 @@ class TestDnsMultiplicityBound(unittest.TestCase):
           elapsed, self.CONNECT_TIMEOUT * 3,
           f"{count} A-records held one port probe for {elapsed:.1f}s",
         )
-        self.assertFalse(entry["reachable"])  # no record answered within the budget
+        # RM-273 G: each record gets a fair share of the budget, so the live one behind them still answers.
+        self.assertTrue(entry["reachable"])
 
   def test_both_tls_connects_are_bounded_whatever_the_address_count(self):
     peer = _Peer.serving(b"ok")

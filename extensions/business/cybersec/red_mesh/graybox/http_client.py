@@ -98,10 +98,21 @@ def _login_key(path: str) -> str:
   return path.rstrip("/").lower() or "/"
 
 
+def _dial_host(hostname):
+  """RM-273 G: `hostname` as requests dials it: a non-ASCII name IDNA (UTS46) encoded, as `PreparedRequest` does."""
+  if not hostname or hostname.isascii():
+    return hostname
+  import idna
+  try:
+    return idna.encode(hostname, uts46=True).decode("ascii")
+  except idna.IDNAError as exc:
+    raise GrayboxScopeError("graybox host is not a valid IDNA name") from exc
+
+
 def _split_target(target_url: str):
   parsed = urlsplit(target_url)
   scheme = parsed.scheme or "http"
-  hostname = (parsed.hostname or "").lower()
+  hostname = _dial_host((parsed.hostname or "").lower())  # RM-273 G: a prepared URL carries the IDNA form
   port = parsed.port or (443 if scheme == "https" else 80)
   return parsed, scheme, hostname, port
 
@@ -112,7 +123,7 @@ def normalize_request_url(target_url: str, url_or_path: str) -> str:
   parsed = urlsplit(raw)
   if parsed.scheme or parsed.netloc:
     req_scheme = parsed.scheme or scheme
-    req_host = (parsed.hostname or "").lower()
+    req_host = _dial_host((parsed.hostname or "").lower())
     req_port = parsed.port or (443 if req_scheme == "https" else 80)
     if req_host != hostname or req_port != port or req_scheme != scheme:
       raise GrayboxScopeError(f"cross-origin graybox request blocked: {raw}")
@@ -189,7 +200,10 @@ def path_scopes_from_allowlist(target_url: str, entries) -> list[str]:
     parsed = urlsplit(raw)
     if parsed.scheme or parsed.netloc:
       req_scheme = parsed.scheme or scheme
-      req_host = (parsed.hostname or "").lower()
+      try:
+        req_host = _dial_host((parsed.hostname or "").lower())
+      except GrayboxScopeError:
+        continue  # an entry with an invalid IDN host matches nothing; it must not break every launch
       req_port = parsed.port or (443 if req_scheme == "https" else 80)
       if req_scheme == scheme and req_host == hostname and req_port == port and parsed.path:
         scopes.append(_normalize_path(parsed.path))
@@ -284,7 +298,10 @@ def collect_target_config_paths(config: dict) -> list[str]:
 
 
 def validate_target_config_paths(target_url: str, target_config: dict, allowlist) -> list[str]:
-  scopes = path_scopes_from_allowlist(target_url, allowlist)
+  try:
+    scopes = path_scopes_from_allowlist(target_url, allowlist)
+  except GrayboxScopeError as exc:  # an invalid IDN target host: a launch error, not an exception
+    return [str(exc)]
   if not scopes:
     return []
   errors = []
@@ -308,12 +325,16 @@ class _ScopedAdapter(requests.adapters.BaseAdapter):
     self._client = client
 
   def send(self, request, **kwargs):
+    from ..worker.transport_guard import pin_connects
     self._client._validate_bound_url(request.url)
     self._client._validate_bound_headers(request.headers)
-    self._client.validate_url(request.url)
+    # RM-273 G: `request.url` is prepared (IDNA host), the name urllib3 dials. Inside `_request`'s pin the check
+    # reuses the approved addresses (one lookup per hop); a raw send or an auth-hook resend is pinned here.
+    _url, pin = self._client._check_url(request.url, kwargs.get("timeout"))
     # Not charged: an auth object or hook that resends here bypasses `_admit`. No caller
     # supplies one today; RM-273 P4.4 (Digest/NTLM) must charge here.
-    response = self._adapter.send(request, **kwargs)
+    with pin_connects(pin):
+      response = self._adapter.send(request, **kwargs)
     # Requests auth hooks can retry through response.connection.send directly.
     response.connection = self
     return response
@@ -330,9 +351,10 @@ class ScopedSession:
     object.__setattr__(self, "_client", client)
 
   def __getattr__(self, name):
-    if (self._client._bound_target is not None
-        and name in {"get_adapter", "adapters", "resolve_redirects"}):
-      raise GrayboxScopeError("bound graybox sessions do not expose raw transport")
+    # RM-273 G: an unbound client that checks private targets guards its transport too.
+    guarded = self._client._bound_target is not None or not self._client._allow_private_targets
+    if guarded and name in {"get_adapter", "adapters", "resolve_redirects"}:
+      raise GrayboxScopeError("guarded graybox sessions do not expose raw transport")
     return getattr(self._session, name)
 
   def __setattr__(self, name, value):
@@ -342,9 +364,7 @@ class ScopedSession:
       setattr(self._session, name, value)
 
   def __enter__(self):
-    if self._client._bound_target is not None:
-      return self
-    return self._session.__enter__()
+    return self  # RM-273 G: never the raw session, or a `with` block would skip the check and the pin
 
   def __exit__(self, *args):
     self.close()
@@ -355,6 +375,7 @@ class ScopedSession:
   def send(self, request, **kwargs):
     if self._client._bound_target is not None:
       raise GrayboxScopeError("bound graybox sessions require the scoped request interface")
+    self._client._guard_transport(self._session)  # RM-273 G: a raw send is checked and pinned too
     return self._session.send(request, **kwargs)
 
   def get(self, url, **kwargs):
@@ -558,30 +579,62 @@ class GrayboxHttpClient:
     return ScopedSession(session, self)
 
   def _guard_transport(self, session):
-    if self._bound_target is None:
+    # RM-273 G: an unbound client mounts the adapter too while it checks private targets, so every send is pinned.
+    if self._bound_target is None and self._allow_private_targets:
       return
     while isinstance(session, ScopedSession):
       session = session._session
     if not isinstance(session, requests.Session):
+      if self._bound_target is None:
+        return  # a stand-in session (a test double) has no transport to pin
       raise GrayboxScopeError("bound graybox requests require a guarded requests session")
     for prefix, adapter in list(session.adapters.items()):
       if not isinstance(adapter, _ScopedAdapter) or adapter._client is not self:
         session.mount(prefix, _ScopedAdapter(adapter, self))
 
   def validate_url(self, url_or_path: str) -> str:
+    return self._check_url(url_or_path)[0]
+
+  def _check_url(self, url_or_path, timeout=None):
+    """`validate_url`, also returning the connect pin for the URL's host: `(host as urllib3 dials it, approved
+    addresses, seconds of the connect timeout its lookup left)`, or None when nothing was resolved (a literal IP,
+    or `allow_private_targets`)."""
     url = normalize_request_url(self.target_url, url_or_path)
     self._validate_bound_url(url)
+    pin = None
     if not self._allow_private_targets:
       from .safety import SafetyControls
-      # Re-checked on every request and fail-closed on a resolve error; connect-time pinning
-      # (closing the check-to-connect gap) is RM-273 Phase G.
-      reason = SafetyControls.private_target_reason(urlsplit(url).hostname, fail_closed=True)
+      from ..worker.response_fingerprint import resolve_host
+      from ..worker.transport_guard import connect_pin
+      host = _dial_host(urlsplit(url).hostname)
+      connect = timeout[0] if isinstance(timeout, tuple) else timeout
+      connect = connect if isinstance(connect, (int, float)) else GRAYBOX_HTTP_TIMEOUT[0]
+      approved, budget = [], connect
+
+      def resolve(name, _port):
+        # RM-273 G: inside a pinned hop (the adapter's re-check) the approved addresses answer, so one hop
+        # resolves once; otherwise one lookup bounded by the connect timeout, whose rest the connect gets.
+        nonlocal budget
+        pinned = connect_pin(name)
+        if pinned is not None:
+          addresses, budget = pinned
+        else:
+          started = time.monotonic()
+          addresses, error = resolve_host(name, timeout=connect, ordered=True)
+          if error or not addresses:
+            raise OSError(error or "no address")
+          budget = connect - (time.monotonic() - started)
+        approved.extend(addresses)
+        return [(None, None, None, "", (address, 0)) for address in addresses]
+      # Re-checked on every request and fail-closed on a resolve error.
+      reason = SafetyControls.private_target_reason(host, resolver=resolve, fail_closed=True)
       if reason:
         raise GrayboxScopeError(reason)
+      pin = (host, approved, budget) if approved else None
     path = urlsplit(url).path
     if self.scopes and not any(path_in_scope(path, scope) for scope in self.scopes):
       raise GrayboxScopeError(f"out-of-scope graybox request blocked: {path}")
-    return url
+    return url, pin
 
   def _validate_bound_url(self, url):
     if self._bound_target is None:
@@ -853,10 +906,11 @@ class GrayboxHttpClient:
     throttle_min_delay = kwargs.pop("throttle_min_delay", None)
     # A caller whose verdict reads the 429 itself opts out of the backoff retry.
     throttle_retry = bool(kwargs.pop("throttle_retry", True))
+    from ..worker.transport_guard import pin_connects
     deadline = time.time() + GRAYBOX_BACKOFF_DEADLINE
     if kwargs.get("timeout") is None:
       kwargs["timeout"] = GRAYBOX_HTTP_TIMEOUT
-    safe_url = self.validate_url(url)
+    safe_url, pin = self._check_url(url, kwargs["timeout"])
     self._guard_transport(session)
     if self._bound_target is not None:
       self._validate_bound_headers(session.headers)
@@ -903,7 +957,10 @@ class GrayboxHttpClient:
         self._validate_bound_headers(kwargs.get("headers"))
       # Last gate before the wire, after every validation: a charged hop is a sent hop.
       self._admit(budget_exempt, throttle_min_delay)
-      response = session.request(method, current_url, allow_redirects=False, **kwargs)
+      # RM-273 G: the connect goes to the addresses this hop's check approved, not a second lookup's answer.
+      # Not pinned: `allow_private_targets` (nothing checked) and a proxied request (the proxy resolves the target).
+      with pin_connects(pin):
+        response = session.request(method, current_url, allow_redirects=False, **kwargs)
       if self._safety is not None:
         self._safety.record_response(response.status_code)
       status = response.status_code
@@ -941,7 +998,7 @@ class GrayboxHttpClient:
       previous_url = getattr(response, "url", None)
       if not isinstance(previous_url, str) or not previous_url:
         previous_url = current_url
-      current_url = self.validate_url(urljoin(previous_url, location))
+      current_url, pin = self._check_url(urljoin(previous_url, location), kwargs["timeout"])
       hop += 1
       if response.status_code in (301, 302, 303) and method != "HEAD":
         method = "GET"

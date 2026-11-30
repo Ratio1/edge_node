@@ -145,7 +145,7 @@ class BaseLocalWorker(ABC):
   def _execute_guarded(self):
     """Run execute_job on this thread, under the worker's transport policy when it has one."""
     from . import transport_guard
-    transport_guard.activate(self.transport_policy)
+    transport_guard.activate(self.transport_policy, scan=True)  # RM-273 G: its urllib3 connects are bounded
     try:
       self.execute_job()
     finally:

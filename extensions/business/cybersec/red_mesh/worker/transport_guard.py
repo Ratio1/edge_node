@@ -23,6 +23,7 @@ from contextlib import contextmanager
 
 import requests.sessions
 
+from ..constants import SCAN_CONNECT_TIMEOUT
 from ..tenancy.engagements import host_excluded
 
 # Deny-list defaults (pending owner confirmation; RM-165 adds the engagement exclusions).
@@ -33,6 +34,7 @@ _real_getaddrinfo = socket.getaddrinfo
 _local = threading.local()
 _install_lock = threading.Lock()
 _installed = False
+_connect_installed = False
 
 
 class TransportDenied(ConnectionRefusedError):
@@ -193,37 +195,67 @@ def current():
   return getattr(_local, "policy", None)
 
 
-def activate(policy):
-  """Bind `policy` to the calling thread (None clears it)."""
+def scanning():
+  """RM-273 G: whether the calling thread sends scan traffic (a worker's job thread), so its urllib3 connects are
+  bounded like `dial_within_budget`."""
+  return getattr(_local, "scan", False)
+
+
+def activate(policy, scan=False):
+  """Bind `policy` to the calling thread (None clears it); `scan` marks the thread's traffic as scan traffic."""
   if policy is not None:
     _install()
-  _local.policy = policy
+  if scan:
+    _install_connect_bound()
+  _local.policy, _local.scan = policy, scan
 
 
 @contextmanager
 def exempt():
   """Lift the calling thread's policy for a request that is not scan traffic (a CVE reference lookup)."""
-  policy = current()
-  _local.policy = None
+  policy, scan = current(), scanning()
+  _local.policy, _local.scan = None, False
   try:
     yield
   finally:
-    _local.policy = policy
+    _local.policy, _local.scan = policy, scan
 
 
 def inherit(fn):
-  """Wrap a thread target so it runs under the policy of the thread that created it."""
-  policy = current()
-  if policy is None:
+  """Wrap a thread target so it runs under the policy and scan mark of the thread that created it."""
+  policy, scan = current(), scanning()
+  if policy is None and not scan:
     return fn
 
   def run(*args, **kwargs):
-    activate(policy)
+    activate(policy, scan)
     try:
       return fn(*args, **kwargs)
     finally:
       activate(None)
   return run
+
+
+def connect_pin(host):
+  """RM-273 G: `(addresses, budget)` the calling thread's check approved for `host` (`budget`: seconds of the hop's
+  connect timeout its lookup left), or None when it has no pin."""
+  return getattr(_local, "connect_pins", {}).get(_name(host)) if isinstance(host, str) else None
+
+
+@contextmanager
+def pin_connects(pin):
+  """RM-273 G: `pin` is `(host, addresses, budget)` or None (no-op). Within this block a urllib3 connect to `host`
+  (the name as urllib3 dials it, IDNA for a non-ASCII name) dials only `addresses`, the ones a scope check
+  approved, within `budget` seconds, never a second lookup's answer. Host and SNI keep the name."""
+  previous = getattr(_local, "connect_pins", {})
+  if pin:
+    host, addresses, budget = pin
+    _install_connect_bound()
+    _local.connect_pins = {**previous, _name(host): (list(addresses), budget)}
+  try:
+    yield
+  finally:
+    _local.connect_pins = previous
 
 
 def _install():
@@ -274,3 +306,42 @@ def _install():
 
     requests.sessions.default_headers = default_headers
     _installed = True
+
+
+def _install_connect_bound():
+  """RM-273 G: route urllib3's connection creation (every `requests` connect, redirect hops included) through
+  `dial_within_budget` on a scan thread or for a pinned name: one deadline covers the lookup and all address
+  attempts, and a pinned name dials only its approved addresses. Only the socket is replaced, so urllib3 still
+  sends the name as Host and SNI and verifies the certificate against it. Other threads (the node's own traffic)
+  connect as before. Installed once, process-wide."""
+  global _connect_installed
+  with _install_lock:
+    if _connect_installed:
+      return
+    import urllib3.util.connection as urllib3_connection
+    real_create = urllib3_connection.create_connection
+
+    def create_connection(address, *args, **kwargs):
+      timeout = args[0] if args else kwargs.get("timeout")
+      host, port = address[0].strip("[]"), address[1]
+      pin = connect_pin(host)
+      if pin is None and not scanning():
+        return real_create(address, *args, **kwargs)
+      kwargs.pop("timeout", None)
+      bounded = isinstance(timeout, (int, float))
+      # A scan connect with no connect timeout would wait for the OS (minutes) on every blackholed record.
+      budget = timeout if bounded else SCAN_CONNECT_TIMEOUT
+      addresses = None
+      if pin is not None:
+        addresses, budget = pin[0], min(budget, pin[1])
+
+      def dial(target, timeout):
+        return real_create(target, timeout, *args[1:], **kwargs)
+      from .response_fingerprint import dial_within_budget
+      sock = dial_within_budget(host, port, budget, addresses=addresses, connect=dial)
+      # The attempt's share of the budget must not become the TLS handshake's timeout: restore the one asked for.
+      sock.settimeout(timeout if bounded or timeout is None else socket.getdefaulttimeout())
+      return sock
+
+    urllib3_connection.create_connection = create_connection
+    _connect_installed = True
