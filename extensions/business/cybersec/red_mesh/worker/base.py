@@ -145,6 +145,8 @@ class BaseLocalWorker(ABC):
   def _execute_guarded(self):
     """Run execute_job on this thread, under the worker's transport policy when it has one."""
     from . import transport_guard
+    if self.transport_policy is not None and self.stop_event is not None:
+      self.transport_policy.stop_event = self.stop_event  # RM-164: a stop ends a rate-cap wait at once
     transport_guard.activate(self.transport_policy, scan=True)  # RM-273 G: its urllib3 connects are bounded
     try:
       self.execute_job()

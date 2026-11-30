@@ -13,17 +13,23 @@ pinned IP and never ask DNS for that name), bound the scope to a host list (a CI
 the engagement exclusions, refused on the name before resolution and on every resolved IP. A job with a pin,
 vhosts, hosts or exclusions runs under a policy even outside `roe_strict`; `scoped=False` (an unpinned hostname
 outside `roe_strict`) checks the deny-list and the exclusions only.
+
+RM-164 rate cap: under `roe_strict` every checked connect or datagram also waits for a slot of its target
+address's token bucket, one per address per node, shared by every job thread on the node. The node's share is the
+cap divided by the job's nodes, so the cap holds across nodes without coordination. A stop ends the wait at once.
 """
 
 import errno
 import ipaddress
 import socket
 import threading
+import time
+import weakref
 from contextlib import contextmanager
 
 import requests.sessions
 
-from ..constants import SCAN_CONNECT_TIMEOUT
+from ..constants import ROE_STRICT_TARGET_RATE, SCAN_CONNECT_TIMEOUT
 from ..tenancy.engagements import host_excluded
 
 # Deny-list defaults (pending owner confirmation; RM-165 adds the engagement exclusions).
@@ -35,10 +41,41 @@ _local = threading.local()
 _install_lock = threading.Lock()
 _installed = False
 _connect_installed = False
+_clock = time.monotonic
+_buckets = weakref.WeakValueDictionary()  # target IP -> its _TokenBucket; alive while a policy holds it
+_buckets_lock = threading.Lock()
 
 
 class TransportDenied(ConnectionRefusedError):
   """A destination refused by the policy; an OSError, so callers handle it as a failed connect."""
+
+
+class _TokenBucket:
+  """RM-164: one target address's connect slots on this node: `rate` per second, a burst of one second's worth."""
+
+  def __init__(self, rate):
+    self.rate, self.burst, self.lock = rate, max(1.0, rate), threading.Lock()
+    self.tokens, self.stamp = self.burst, _clock()
+
+  def reserve(self):
+    """Take the next slot; return the seconds until it is due (0 when one is free now)."""
+    with self.lock:
+      now = _clock()
+      self.tokens = min(self.burst, self.tokens + (now - self.stamp) * self.rate) - 1
+      self.stamp = now
+      return max(0.0, -self.tokens / self.rate)
+
+
+def _bucket(ip, rate):
+  """The node's bucket for `ip`; two jobs on one target share it at the lower of their shares."""
+  with _buckets_lock:
+    bucket = _buckets.get(ip)
+    if bucket is None:
+      bucket = _buckets[ip] = _TokenBucket(rate)
+    elif rate < bucket.rate:
+      with bucket.lock:
+        bucket.rate, bucket.burst = rate, max(1.0, rate)
+    return bucket
 
 
 def _canonical(ip):
@@ -55,7 +92,11 @@ def denied_address(ip):
 class TransportPolicy:
   """The destinations one worker thread may reach: the target's addresses minus the deny-list."""
 
-  def __init__(self, target, user_agent="", *, pins=None, hosts=(), exclusions=None, scoped=True):
+  def __init__(self, target, user_agent="", *, pins=None, hosts=(), exclusions=None, scoped=True, rate=None):
+    # RM-164: {"per_target", "node_share"} connects per second under roe_strict; None: no cap.
+    self.rate = rate
+    self.stop_event = threading.Event()  # the worker binds its own (`BaseLocalWorker._execute_guarded`)
+    self._held = {}  # IP -> bucket: keeps this policy's buckets in the weak registry
     self.pins = {_name(name): ip for name, ip in (pins or {}).items()}
     self.exclusions = exclusions
     self.scoped = scoped
@@ -91,6 +132,18 @@ class TransportPolicy:
         self._refuse(ip, reason)
     return (resolved[0],) + address[1:] if isinstance(address, tuple) else address
 
+  def pace(self, address, family=0):
+    """RM-164: wait for the checked `address`'s slot under the rate cap; a stop ends the wait and refuses the send."""
+    if self.rate is None or family == getattr(socket, "AF_UNIX", None):
+      return
+    if self.stop_event.is_set():  # a free slot must not let a send through after a stop
+      raise TransportDenied(errno.ECANCELED, "roe_strict: stopped")
+    ip = _canonical(address[0] if isinstance(address, tuple) else address)
+    bucket = self._held.get(ip) or self._held.setdefault(ip, _bucket(ip, self.rate["node_share"]))
+    delay = bucket.reserve()
+    if delay > 0 and self.stop_event.wait(delay):
+      raise TransportDenied(errno.ECANCELED, "roe_strict: stopped")
+
   def _check_name(self, host):
     """Refuse an excluded name before any DNS question or packet (an IP is checked after resolution)."""
     if not _is_ip(host) and host_excluded(_name(host), self.exclusions):
@@ -117,11 +170,15 @@ class TransportPolicy:
     return [(socket.AF_INET, type_ or socket.SOCK_STREAM, proto, "", (ip, port))]
 
   def report_fields(self):
-    """The refusals for the worker status: a count and the distinct reasons, no target text."""
-    if not self.refused_count:
-      return {}
-    return {"transport_refused": self.refused_count,
-            "transport_refused_reasons": sorted({entry["reason"] for entry in self.refused})}
+    """The refusals for the worker status: a count and the distinct reasons, no target text; the rate cap if any."""
+    fields = {}
+    if self.rate:  # the share applied: a job on the same target with a lower share lowers the shared bucket
+      applied = min([self.rate["node_share"]] + [bucket.rate for bucket in list(self._held.values())])
+      fields["transport_rate_cap"] = {**self.rate, "node_share": applied}
+    if self.refused_count:
+      fields.update(transport_refused=self.refused_count,
+                    transport_refused_reasons=sorted({entry["reason"] for entry in self.refused}))
+    return fields
 
   def _refuse(self, address, reason):
     self.refused_count += 1
@@ -173,8 +230,11 @@ def policy_for(config, target, *, roe_strict, user_agent=""):
   exclusions = field("engagement_exclusions", dict) or None
   if not (roe_strict or pin or vhosts or hosts or exclusions):
     return None
+  # RM-164: the per-target cap, split evenly over the job's nodes (`selected_peers`, every node it may run on).
+  nodes = max(1, len(field("selected_peers", list) or ()))
+  rate = {"per_target": ROE_STRICT_TARGET_RATE, "node_share": ROE_STRICT_TARGET_RATE / nodes} if roe_strict else None
   if hosts:
-    return TransportPolicy(None, user_agent if roe_strict else "", hosts=hosts, exclusions=exclusions)
+    return TransportPolicy(None, user_agent if roe_strict else "", hosts=hosts, exclusions=exclusions, rate=rate)
   connect_ip = pin or (target if _is_ip(target) else None)
   if connect_ip is None and vhosts:
     resolved = _resolve(target)
@@ -182,7 +242,7 @@ def policy_for(config, target, *, roe_strict, user_agent=""):
   names = ([] if _is_ip(target) else [target]) + vhosts
   pins = {name: connect_ip for name in names} if connect_ip else {}
   return TransportPolicy(target, user_agent if roe_strict else "", pins=pins, exclusions=exclusions,
-                         scoped=bool(roe_strict or pin or vhosts))
+                         scoped=bool(roe_strict or pin or vhosts), rate=rate)
 
 
 def may_ask_dns(host):
@@ -270,6 +330,8 @@ def _install():
       policy = current()
       if policy is not None:
         address = policy.check(address, self.family)
+        if self.type != socket.SOCK_DGRAM:  # a UDP connect sends no packet (the SYN scan's route pick)
+          policy.pace(address, self.family)
       return real_connect(self, address)
 
     def connect_ex(self, address):
@@ -277,14 +339,18 @@ def _install():
       if policy is not None:
         try:
           address = policy.check(address, self.family)
-        except TransportDenied:
-          return errno.EACCES
+          if self.type != socket.SOCK_DGRAM:
+            policy.pace(address, self.family)
+        except TransportDenied as exc:
+          return exc.errno
       return real_connect_ex(self, address)
 
     def sendto(self, data, *args):
       policy = current()
       if policy is not None and args:
-        args = args[:-1] + (policy.check(args[-1], self.family),)
+        address = policy.check(args[-1], self.family)
+        policy.pace(address, self.family)
+        args = args[:-1] + (address,)
       return real_sendto(self, data, *args)
 
     cls.connect, cls.connect_ex, cls.sendto = connect, connect_ex, sendto

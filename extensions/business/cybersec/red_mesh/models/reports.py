@@ -194,6 +194,8 @@ class AggregatedScanData:
   # (stripped) on a pass with none.
   transport_refused: int = None
   transport_refused_reasons: list = None
+  # RM-164: the roe_strict rate cap, {"per_target", "node_share"} connects per second; None (stripped) when lax.
+  transport_rate_cap: dict = None
   # RM-279: the per-worker detected_app records and the job record derived from them in
   # `_get_aggregated_report`. Same round-trip caveat: undeclared here means dropped.
   detected_apps: list = None
@@ -229,6 +231,7 @@ class AggregatedScanData:
       abort_reason_class=d.get("abort_reason_class") or None,
       transport_refused=d.get("transport_refused") or None,
       transport_refused_reasons=d.get("transport_refused_reasons") or None,
+      transport_rate_cap=d.get("transport_rate_cap") or None,
       detected_apps=d.get("detected_apps") or None,
       detected_app=d.get("detected_app") or None,
       hosts=d.get("hosts") or None,
