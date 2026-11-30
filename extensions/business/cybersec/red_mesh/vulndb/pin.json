@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "repo": "Ratio1/redmesh-vulndb",
-  "build_id": "vulndb-cad0d0bad0bc",
-  "built_at": "2026-11-26T12:23:49Z",
+  "build_id": "vulndb-728e34af257a",
+  "built_at": "2026-11-30T12:57:51Z",
   "asset": "vulndb.sqlite.zst",
-  "sha256": "5eb28a9b9eeb640532cfdf9107fd77b13f6400481ab6f3a06803baecc4caf8b3",
-  "size_zst": 573299,
-  "sha256_sqlite": "179501101dfe1998c41a8013060ba1946ddb647f10a21fd988fbf8ccde64b26a",
-  "size": 6234112,
-  "content_hash": "a5d48f871839e7d5ed059e22f1dc5a6dd21242f7233d27bf9ab6cf04aeebacee"
+  "sha256": "a7d36e5551c799c53bd2af217859a2c2477a530fc1e551d1967aca9c3cea79de",
+  "size_zst": 631376,
+  "sha256_sqlite": "6e7350c3723115a26a4295fe40002b60e689f01df5045c554d4b137e2945f596",
+  "size": 6713344,
+  "content_hash": "dcd448dcff19c36ad7548f35ae78bfd4e290f580c4d420ca5403c5ddf2a6a4d1"
 }
