@@ -113,6 +113,16 @@ class TestVersions(unittest.TestCase):
     self.assertEqual((result["product"], result["version"]), ("october", "1.0.471"))
     self.assertIn("October CMS 1.0.471 detected", _titles(result))
 
+  def test_october_build_number_from_its_own_sign_in_page(self):
+    # Lab 13: the root page shows no build; v1's sign-in page does (`storm.css?v=471`), one fixed GET after `/backend`.
+    signin = '<html><link href="http://192.0.2.10:8888/modules/system/assets/ui/storm.css?v=471" rel="stylesheet">'
+    site = {**OCTOBER_HERE, "/backend/backend/auth/signin": Resp(200, signin)}
+    result, request = _probe(site)
+    self.assertEqual((result["product"], result["version"]), ("october", "1.0.471"))
+    self.assertIn("/backend/backend/auth/signin", [c.args[1].split("8888", 1)[1] for c in request.call_args_list])
+    elsewhere = {**OCTOBER_HERE, "/backend/backend/auth/signin": Resp(200, signin.replace("192.0.2.10:8888", "cdn.example"))}
+    self.assertEqual(_probe(elsewhere)[0]["version"], None)  # another host's asset is not this site's build
+
   def test_a_theme_or_off_host_build_number_is_not_the_version(self):
     for asset in ("/themes/demo/assets/a.js?v=471", "https://cdn.example/modules/system/assets/js/framework.js?v=471"):
       page = f'<html><meta name="generator" content="OctoberCMS"><script src="{asset}"></script></html>'

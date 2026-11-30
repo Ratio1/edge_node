@@ -67,6 +67,8 @@ WP_PLUGINS = ("elementor", "contact-form-7", "woocommerce", "wordpress-seo", "wo
 WP_THEMES = ("twentytwentyfive", "twentytwentyfour", "twentytwentythree")
 _PLUGIN_PATH, _THEME_PATH = "/wp-content/plugins/{}/readme.txt", "/wp-content/themes/{}/style.css"
 
+OCTOBER_SIGNIN = ("/backend/auth/signin", "/backend/backend/auth/signin")  # v1 sign-in, default URI and 1.0.471's guest redirect
+
 # Every path a detection of this module may request. Never `/api/contents/`, `/api/terminals`, `/api/v1/messages`,
 # `/api/v1/message/`, `/dir/assign`, `/vol/*` or the filer tree.
 DETECTION_PATHS = (
@@ -83,7 +85,7 @@ DETECTION_PATHS = (
   *(_PLUGIN_PATH.format(slug) for slug in WP_PLUGINS), *(_THEME_PATH.format(slug) for slug in WP_THEMES),  # WordPress
   JSON_404_PATH, "/_ignition/health-check",  # Laravel stage 1
   "/telescope/requests", "/horizon/api/stats", "/.env",  # Laravel stage 2
-  "/backend", "/admin",                      # October stage 2
+  "/backend", "/admin", *OCTOBER_SIGNIN,     # October stage 2
   "/web/login", ODOO_VERSION_PATH, ODOO_LIST_PATH, "/web/database/manager",  # Odoo
   "/installer/",                             # Roundcube stage 2
   *TILDE_PATHS, *ALIAS_PATHS, GIT_HEAD, *BACKUPS, *LISTING_PATHS,  # server stage (`/.env` is Laravel's)
@@ -270,13 +272,16 @@ def _wordpress_login(reader, root):
   return None
 
 
+def _october_build(host, body):
+  """RM-166 I-294: v1 stamps its core build on its own system assets (`framework.js?v=471`), so the version is
+  1.0.<build>; a theme's `?v=` or another host's asset is not October's build."""
+  build = re.search(rf"""(?:src|href)=["']{_origin(host)}/modules/system/assets/[^"'?]*\?v=(\d{{1,6}})["']""", body)
+  return build and f"1.0.{build.group(1)}"
+
+
 def _october(reader, root):
   if root is not None and (_OCTOBER.search(root.body) or "october_session" in root.headers.get("set-cookie", "")):
-    # RM-166 I-294: v1 stamps its core build on its own system assets (`framework.js?v=471`), so the version is
-    # 1.0.<build>; a theme's `?v=` or another host's asset is not October's build.
-    asset = rf"""(?:src|href)=["']{_origin(reader.host)}/modules/system/assets/[^"'?]*\?v=(\d{{1,6}})["']"""
-    build = re.search(asset, root.body)
-    return _found("october", build and f"1.0.{build.group(1)}", ["october generator, assets or session cookie"])
+    return _found("october", _october_build(reader.host, root.body), ["october generator, assets or session cookie"])
   return None
 
 
@@ -444,6 +449,11 @@ def _october_checks(reader, found):
     if page is not None and (_own_backend_auth(page, reader.host)
                              or (page.ok and "october" in page.body.lower() and "auth/signin" in page.body.lower())):
       found["facts"]["backend"] = path
+      # I-294: a v1 site whose root page shows no build shows it on its sign-in page, at the fixed path its redirect names
+      signin = urlsplit(page.headers.get("location", "")).path + "/signin"
+      if not found["version"] and signin in OCTOBER_SIGNIN:
+        page = reader.get(signin)
+        found["version"] = _version(page is not None and page.ok and _october_build(reader.host, page.body) or None)
       break
   _laravel_checks(reader, found)
 
