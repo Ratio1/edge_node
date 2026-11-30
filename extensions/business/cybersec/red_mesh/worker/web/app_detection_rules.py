@@ -88,7 +88,7 @@ DETECTION_PATHS = (
 
 _VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}$")
 _SEAWEED_SERVER = re.compile(r"^SeaweedFS(?: \S+GB)?(?: (\d+(?:\.\d+)*))?$")
-_SEAWEED_STATUS_VERSION = re.compile(r"(\d+(?:\.\d+)+)$")
+_SEAWEED_STATUS_VERSION = re.compile(r"(?:^|\s)(\d+(?:\.\d+)+)(?:\s|$)")  # "30GB 3.97 <commit>": Version() + " " + COMMIT
 _WP_GENERATOR = re.compile(r"""<meta[^>]+name=["']generator["'][^>]+content=["']WordPress ([0-9.]+)""", re.I)
 _WP_VER_HINT = re.compile(r"""/wp-(?:includes|content)/[^"']*\?ver=([0-9.]+)""")
 _WP_FEED = re.compile(r"<generator>https?://wordpress\.org/\?v=([0-9.]+)</generator>")
@@ -420,7 +420,7 @@ def _laravel_checks(reader, found):
 def _october_checks(reader, found):
   for path in ("/backend", "/admin"):  # v1 and v3 default backend URIs
     page = reader.get(path)
-    if page is not None and ("/auth/signin" in page.headers.get("location", "")
+    if page is not None and ("/backend/auth" in page.headers.get("location", "")  # first hop: .../backend/auth
                              or (page.ok and "october" in page.body.lower() and "auth/signin" in page.body.lower())):
       found["facts"]["backend"] = path
       break

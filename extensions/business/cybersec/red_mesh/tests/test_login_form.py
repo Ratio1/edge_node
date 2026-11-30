@@ -223,7 +223,8 @@ class TestFormSearch(unittest.TestCase):
                '<input type="hidden" name="_session_key" value="k"><input name="login">'
                '<input type="password" name="password"></form>')
     site = FakeSite({
-      "/backend": (302, "", {"Location": "/backend/backend/auth/signin"}),
+      "/backend": (302, "", {"Location": "/backend/backend/auth"}),  # October 1.0.471: guest, then index
+      "/backend/backend/auth": (302, "", {"Location": "/backend/backend/auth/signin"}),
       "/backend/backend/auth/signin": (200, october), "/dashboard": DASHBOARD})
     mgr, session = self._login(site)
     self.assertIsNotNone(session)

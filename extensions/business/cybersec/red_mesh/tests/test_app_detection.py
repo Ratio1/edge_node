@@ -61,7 +61,7 @@ S3_ONLY = {"/": Resp(200, "<ListAllMyBucketsResult><Buckets><Bucket><Name>x</Nam
 SEAWEED_FILER_S3 = {"/": Resp(200, S3_ONLY["/"].text, {"Server": "SeaweedFS 30GB 3.97", "X-Amz-Request-Id": "1"})}
 SEAWEED_FILER = {"/": Resp(200, "<html>filer</html>", {"Server": "SeaweedFS 30GB 3.97"})}
 SEAWEED_MASTER = {"/cluster/status": js({"IsLeader": True, "Leader": "m:9333"}),
-                  "/dir/status": js({"Version": "30GB 3.97", "Topology": {}})}
+                  "/dir/status": js({"Version": "30GB 3.97 0b8ea2f", "Topology": {}})}
 
 
 class TestPathList(unittest.TestCase):

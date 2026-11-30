@@ -45,7 +45,7 @@ LARAVEL = {
 }
 OCTOBER = {
   "/": Resp(200, '<html><head><meta name="generator" content="OctoberCMS"></head></html>'),
-  "/backend": Resp(302, "", {"Location": "http://x/backend/backend/auth/signin"}),
+  "/backend": Resp(302, "", {"Location": "http://x/backend/backend/auth"}),  # October 1.0.471: redirectGuest
   "/.env": LARAVEL["/.env"],
 }
 
