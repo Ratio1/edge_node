@@ -99,6 +99,56 @@ class R1fsSecretStore:
     self.last_key_metadata = dict(key_metadata or {})
     return secret_key, dict(key_metadata or {})
 
+  @staticmethod
+  def _valid_host_scope(tenant_id, engagement_id, asset_id):
+    return all(isinstance(value, str) and value.strip() for value in (tenant_id, engagement_id, asset_id))
+
+  def save_host_credentials(self, *, tenant_id: str, engagement_id: str, asset_id: str, payload: dict) -> str:
+    if not self._valid_host_scope(tenant_id, engagement_id, asset_id):
+      raise ValueError("host_credential_scope_invalid")
+    if not isinstance(payload, dict) or not payload:
+      raise ValueError("host_credential_payload_invalid")
+    key, metadata = self.resolve_secret_store_key()
+    doc = {
+      "kind": "redmesh_host_credentials",
+      "storage_mode": "encrypted_r1fs_json_v1",
+      "tenant_id": tenant_id,
+      "engagement_id": engagement_id,
+      "asset_id": asset_id,
+      "key_id": metadata["key_id"],
+      "key_version": metadata["key_version"],
+      "key_source": metadata["key_source"],
+      "unsafe_key_fallback": metadata["unsafe_fallback"],
+      "payload": payload,
+    }
+    try:
+      ref = _artifact_repo(self.owner).put_json(doc, show_logs=False, secret=key)
+    except Exception:
+      raise ValueError("host_credential_store_failed") from None
+    if not isinstance(ref, str) or not ref.strip():
+      raise ValueError("host_credential_store_failed")
+    return ref
+
+  def load_host_credentials(self, secret_ref: str, *, tenant_id: str, engagement_id: str, asset_id: str) -> dict | None:
+    if not secret_ref or not self._valid_host_scope(tenant_id, engagement_id, asset_id):
+      return None
+    key, _ = self.resolve_secret_store_key()
+    try:
+      doc = _artifact_repo(self.owner).get_json(secret_ref, secret=key)
+    except Exception:
+      return None
+    if not isinstance(doc, dict):
+      return None
+    # The shared default key is accepted for now (owner, 2026-12-02; per-deployment keys postponed).
+    if (doc.get("kind") != "redmesh_host_credentials"
+        or doc.get("storage_mode") != "encrypted_r1fs_json_v1"
+        or doc.get("tenant_id") != tenant_id
+        or doc.get("engagement_id") != engagement_id
+        or doc.get("asset_id") != asset_id):
+      return None
+    payload = doc.get("payload")
+    return payload if isinstance(payload, dict) and payload else None
+
   def save_graybox_credentials(self, job_id: str, payload: dict) -> str:
     secret_key, key_metadata = self._resolve_secret_store_key()
     self.last_key_metadata = dict(key_metadata or {})
