@@ -176,12 +176,13 @@ class TestWordPress(unittest.TestCase):
     proxied = Resp(200, '<script src="/proxy?path=/wp-includes/js/a.js"></script>')
     self.assertIsNone(detect({"/": proxied})[0]["product"])
     subdir = Resp(200, '<script src="/blog/wp-includes/js/a.js"></script>')
-
+    self.assertEqual(detect({"/": subdir})[0]["product"], "wordpress")
 
   def test_an_empty_or_blank_debug_log_is_no_exposure(self):
     for body in ("", "  \n"):
       got, _ = detect({**WORDPRESS, "/wp-content/debug.log": Resp(200, body, {"Content-Length": str(len(body))})})
       self.assertNotIn("EXP-wordpress-debug-log", got["exposures"], repr(body))
+      self.assertNotIn("debug_log", got["facts"])
 
 
 class TestLaravelAndOctober(unittest.TestCase):
