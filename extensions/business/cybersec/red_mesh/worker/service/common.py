@@ -23,10 +23,10 @@ from ...models.finding_schema import (
   AUTHENTICATED_ACTION_ATTEMPTED, AUTHENTICATED_ACTION_PERFORMED,
 )
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
-from ._base import _ServiceProbeBase
+from ._base import AUTH_ONLY_SKIPPED, _ServiceProbeBase
 from ..web.discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
 
-SSH_AUTH_METHODS_SKIPPED = "skipped: credential_attempts auth_only"  # raw `auth_methods_skipped` value when no USERAUTH request is sent
+SSH_AUTH_METHODS_SKIPPED = AUTH_ONLY_SKIPPED  # raw `auth_methods_skipped` value when no USERAUTH request is sent
 
 
 CONTROL_REJECTED = "rejected"

@@ -91,6 +91,16 @@ DETECTION_PATHS = (
   *TILDE_PATHS, *ALIAS_PATHS, GIT_HEAD, *BACKUPS, *LISTING_PATHS,  # server stage (`/.env` is Laravel's)
 )
 
+
+def request_headers(path, method, data):
+  headers = {"Accept": "application/json"} if path in JSON_PATHS else {}
+  if method == "POST" and (path, data) in READONLY_POSTS:
+    headers["Content-Type"] = READONLY_POSTS[(path, data)]
+  if path in BACKUPS:
+    headers["Range"] = RANGE_HEADER  # the client reads the whole answer; the header asks the server for 64 bytes
+  return headers
+
+
 _VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}$")
 _SEAWEED_SERVER = re.compile(r"^SeaweedFS(?: \S+GB)?(?: (\d+(?:\.\d+)*))?$")
 _SEAWEED_STATUS_VERSION = re.compile(r"(?:^|\s)(\d+(?:\.\d+)+)(?:\s|$)")  # "30GB 3.97 <commit>": Version() + " " + COMMIT

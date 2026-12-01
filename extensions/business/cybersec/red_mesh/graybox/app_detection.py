@@ -1,8 +1,7 @@
 """Graybox application detection: the fetch wrapper, the `detected_app` record, the job record (RM-279).
 
 Design: `graybox-application-profiles.md` §12. The detection functions and their path list
-are RM-166's module (`worker/web/app_detection_rules.py`), which both workers call; this file keeps the
-public names the graybox worker uses. A `custom` record carries the module's framework hint (§12.2).
+are RM-166's module (`worker/web/app_detection_rules.py`), which both workers call. A `custom` record carries the module's framework hint (§12.2).
 """
 
 import re
@@ -15,22 +14,15 @@ from .budget import RequestBudgetExhausted, RequestRefused, TargetThrottled
 from .http_client import GrayboxScopeError
 
 # 12 requests for the detection stage plus 20 for a confirmed product's checks (§12.1).
-DETECTION_CEILING = 32
+DETECTION_CEILING = rules.TOTAL_MAX
 DETECTION_ROW = "_graybox_detect_app"  # the client's row under auth_mode none
-BLOCK_STATUSES = (403, 429)
+BLOCK_STATUSES = rules.BLOCK_STATUSES
 MAX_MARKERS = 20
 MAX_MARKER_LEN = 200
 _PRODUCT_KEY = re.compile(r"^[a-z0-9_]{1,64}$")
-_VERSION = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}$")
+_VERSION = rules._VERSION
 _PRINTABLE = re.compile(r"^[\x20-\x7e]+$")
 _METHODS = ("GET", "HEAD", "OPTIONS", "POST")
-
-DETECTION_PATHS = rules.DETECTION_PATHS
-
-
-def detect_application(fetch):
-  """The RM-166 detector over this worker's fetch wrapper; the catch-all canary counts in its 12 requests."""
-  return rules.detect_application(fetch)
 
 
 class DetectionFetch:
@@ -82,11 +74,7 @@ class DetectionFetch:
     if self._session is None:
       self._session = self._session_factory()
     try:
-      headers = {"Accept": "application/json"} if path in rules.JSON_PATHS else {}
-      if fixed_post:
-        headers["Content-Type"] = rules.READONLY_POSTS[(path, data)]
-      if path in rules.BACKUPS:
-        headers["Range"] = rules.RANGE_HEADER  # the client reads the whole answer; the header asks the server for 64 bytes
+      headers = rules.request_headers(path, method, data)
       extra = {"headers": headers} if headers else {}
       response = self._session.request(
         method, self._base_url + path, data=data, allow_redirects=False, throttle_retry=False, **extra)
@@ -152,9 +140,7 @@ def build_record(result, fetch, reason=None):
             "framework": None, "evidence": evidence}
   if reason:
     return _unknown(reason, markers, refused)
-  if fetch is None:
-    return _unknown("error", markers)
-  if malformed:
+  if fetch is None or malformed:
     return _unknown("error", markers, refused)
   # A 403 or 429 on a stage 2 or server stage path is the product's own answer, not a block of the detection.
   blocked, cut = getattr(fetch, "_stage1", None) or (fetch.blocked, fetch.cut)

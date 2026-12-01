@@ -640,12 +640,11 @@ class ProbeBase:
 
   def issuer_login(self, path):
     """RM-164: a token issuance to `login_path` is the supplied principal's login; elsewhere no marker is needed."""
-    from urllib.parse import urlparse
     from ..http_client import _login_key
     client = getattr(self.auth, "http_client", None)
     login = self._login_url_path()  # compared as the client does: base path, case, `;params`
     if (client is not None and login and isinstance(path, str) and path
-        and _login_key(urlparse(self.target_url + "/" + path.lstrip("/")).path) == _login_key(login)):
+        and _login_key(urlsplit(self.target_url + "/" + path.lstrip("/")).path) == _login_key(login)):
       return client.principal_login()
     return contextlib.nullcontext()
 

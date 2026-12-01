@@ -6,6 +6,8 @@ from ...findings import Finding, Severity, probe_result, probe_error
 from ...cve_db import check_cves
 from ...constants import resolve_target_response_timeout
 
+AUTH_ONLY_SKIPPED = "skipped: credential_attempts auth_only"
+
 
 class _ServiceProbeBase:
   """

@@ -27,6 +27,7 @@ from ..models import (
 )
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
+from ..tenancy.engagements import ROE_STRICT
 from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
 from .config import get_attestation_config
@@ -910,7 +911,7 @@ def maybe_finalize_pass(owner):
       continue
     # RM-164 (closes I-116 for the profile): a running `roe_strict` single-pass job re-checks its engagement's
     # window and revocation on the running-pass cadence, and hard-stops when it ended.
-    if (run_mode != RUN_MODE_CONTINUOUS_MONITORING and job_specs.get("safety_profile") == "roe_strict"
+    if (run_mode != RUN_MODE_CONTINUOUS_MONITORING and job_specs.get("safety_profile") == ROE_STRICT
         and not all_finished and _stop_if_engagement_ended(owner, job_specs, due=False)):
       continue
 

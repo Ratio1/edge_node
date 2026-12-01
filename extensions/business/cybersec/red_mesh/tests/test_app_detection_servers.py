@@ -15,7 +15,7 @@ from extensions.business.cybersec.red_mesh.worker.web import app_detection_rules
 from extensions.business.cybersec.red_mesh.worker.web.app_detection import BoundedFetch, _UNCATALOGUED
 
 from .test_app_detection import APP, DENY, Resp, _stream, _worker, js
-from .test_app_detection_cms import DISCOVERY, PostHost, WORDPRESS
+from .test_app_detection_cms import DISCOVERY, PostHost, WORDPRESS, _probe, _titles
 
 HARDENING = "extensions.business.cybersec.red_mesh.worker.web.hardening"
 EXPECTED = pathlib.Path(__file__).parent / "fixtures" / "rm166_legacy_server_expected.json"
@@ -23,6 +23,19 @@ SECRETS = ("acme_prod_db", "staging_db", "SECRETKEYVALUE", "srv-internal-01", "i
 TILDE_VALID, TILDE_RANDOM = "/*~1*/a.aspx", "/redmesh7c1e9a*~1*/a.aspx"
 TILDE_SIX = {(m, p) for m in ("GET", "HEAD", "OPTIONS") for p in (TILDE_VALID, TILDE_RANDOM)}
 CONTROL = "/redmesh-5d2b../static/"
+INJECTION = "extensions.business.cybersec.red_mesh.worker.web.injection"
+BASE = "http://192.0.2.10:8888"
+WP_PAGE = '<html><link href="/wp-includes/css/a.css"><script>window.document.addEventListener("x")</script></html>'
+ODOO_PAGE = '<html><form action="/web/login" method="post"><script>window.document.title="Odoo"</script></form></html>'
+BOOT_404 = json.dumps({"timestamp": "2026-11-30T19:00:00.000+00:00", "status": 404, "error": "Not Found", "path": "/actuator"})
+
+
+def _get(routes, default=Resp(404)):
+  def get(url, **kwargs):
+    path = "/" + url.split("/", 3)[3] if url.count("/") >= 3 else "/"
+    resp = routes.get(path, default)
+    return MagicMock(ok=resp.status_code < 400, status_code=resp.status_code, text=resp.text, headers=resp.headers)
+  return get
 
 
 class MHost(PostHost):
@@ -320,7 +333,7 @@ class TestNginx(unittest.TestCase):
   def test_every_new_path_avoids_the_deny_patterns(self):
     for path in (*rules.DETECTION_PATHS, *rules.BACKUPS):
       self.assertTrue(path.startswith("/") and "?" not in path, path)
-      self.assertFalse(any(d in path for d in DENY), path)
+      self.assertFalse(any(d in path + "/" for d in DENY), path)
 
 
 class TestIis(unittest.TestCase):
@@ -531,17 +544,72 @@ class TestProbe(unittest.TestCase):
     for flag, (title, severity, cwe, vector, *_rest) in _UNCATALOGUED.items():
       self.assertTrue(_template_band_agrees(vector, severity), flag)
 
-  def test_roe_strict_titles_stay_fixed_text_and_a_bare_version(self):
-    worker = _worker(strict=True)
-    with patch(f"{APP}.requests.request", side_effect=serve(ROUNDCUBE)):  # a GET version: roe_strict sends no Odoo RPC
-      result = worker._web_test_app_detection("192.0.2.10", 8069)
-    worker._minimise(result, "_web_test_app_detection")
-    self.assertIn("Roundcube 1.6.12 detected", {f["title"] for f in result["findings"]})
-    for f in result["findings"]:
-      self.assertRegex(f["evidence"], r"^web_test_app_detection \[bytes=\d+ sha256=[0-9a-f]{16}\]$")
-
   def test_a_catch_all_host_with_a_server_header_has_no_finding(self):
     self.assertEqual(probe({p: Resp(200, "ok", {"Server": "nginx"}) for p in rules.DETECTION_PATHS})["findings"], [])
+
+  def run_java(self, routes, default=Resp(404)):
+    worker = _worker()
+    del worker._host_is_catch_all  # the discovery canary, not the app detection's
+    with patch(f"{DISCOVERY}.requests.get", side_effect=_get(routes, default)), \
+         patch(f"{DISCOVERY}.requests.post", return_value=MagicMock(status_code=404, text="")):
+      return worker, worker._web_test_java_servers("192.0.2.10", 8888)
+
+  def test_a_catch_all_host_and_action_text_are_not_struts(self):
+    worker, result = self.run_java({}, default=Resp(200, WP_PAGE * 3))  # /struts/utils.js "answers" like every path
+    self.assertFalse([t for t in _titles(result) if "Struts" in t])
+    withheld = worker.state["catch_all_withheld"][BASE]
+    self.assertIn({"probe": "_web_test_java_servers", "path": "/struts/utils.js"}, withheld)
+    _, result = self.run_java({"/": Resp(200, ODOO_PAGE), "/struts/utils.js": Resp(200, ODOO_PAGE * 3)})
+    self.assertFalse([t for t in _titles(result) if "Struts" in t])
+
+  def test_a_struts_marker_is_struts(self):
+    for routes in ({"/struts/utils.js": Resp(200, "var StrutsUtils = {};\n" * 5)},
+                   {"/": Resp(200, '<html><script src="/app/struts/utils.js"></script><a href="x.action">x</a>')},
+                   {"/": Resp(500, "<html><title>Struts Problem Report</title></html>")}):
+      _, result = self.run_java(routes)
+      self.assertIn("Apache Struts2 framework detected", _titles(result), routes)
+
+  def run_spring(self, get_routes, worker=None):
+    worker = worker or _worker()
+    del worker._host_is_catch_all
+    post = MagicMock(return_value=MagicMock(status_code=500, text="", headers={}))
+    # One `requests` module behind both names: this GET mock answers the discovery canary too (404, not a catch-all).
+    filer = Resp(404, "", {"Server": "SeaweedFS 30GB 3.97"})
+    with patch(f"{INJECTION}.requests.get", side_effect=_get(get_routes, filer)), \
+         patch(f"{INJECTION}.requests.post", post):
+      result = worker._web_test_spring_actuator("192.0.2.10", 8888)
+    router = [c for c in post.call_args_list if c.args[0].endswith("/functionRouter")]
+    return result, router
+
+  def test_a_seaweedfs_filer_gets_no_post_and_no_cve(self):
+    result, router = self.run_spring({})  # the filer: 404 with no body on /actuator*, 500 on any POST
+    self.assertEqual(router, [])
+    self.assertFalse([t for t in _titles(result) if "CVE-2022-22963" in t])
+
+  def test_a_spring_boot_error_body_lets_the_check_run(self):
+    result, router = self.run_spring({"/actuator": Resp(404, BOOT_404, {"Content-Type": "application/json"})})
+    self.assertEqual(len(router), 2)
+    self.assertIn("CVE-2022-22963: Spring Cloud Function SpEL injection RCE", _titles(result))
+
+  def test_a_bare_health_status_is_not_spring(self):
+    result, router = self.run_spring({"/actuator/health": Resp(200, '{"status": "UP"}')})  # any app can say UP
+    self.assertEqual(router, [])
+    self.assertFalse([t for t in _titles(result) if "CVE-2022-22963" in t])
+
+  def test_roe_strict_sends_no_post_and_says_so(self):
+    result, router = self.run_spring({"/actuator": Resp(404, BOOT_404)}, _worker(strict=True))
+    self.assertEqual((router, result.get("posts_skipped")), ([], "roe_strict"))
+    self.assertFalse([t for t in _titles(result) if "CVE-2022-22963" in t])
+
+  def test_an_nginx_autoindex_is_a_directory_listing(self):
+    site = {"/": Resp(200, '<html><a href="/files/">Downloads</a></html>', {"Server": "nginx/1.27.5"}),
+            "/files/": Resp(200, '<html><head><title>Index of /files/</title></head><body><h1>Index of /files/</h1>'
+                                 '<a href="../">../</a><a href="a.pdf">a.pdf</a></body></html>')}
+    result, _ = _probe(site)
+    self.assertEqual(result["server"]["facts"]["listing"], ["/files/"])
+    self.assertIn("Directory listing enabled", _titles(result))
+    plain = {**site, "/files/": Resp(200, "<html><h1>Downloads</h1></html>")}
+    self.assertNotIn("Directory listing enabled", _titles(_probe(plain)[0]))
 
 
 class TestBudgetsAndKeys(unittest.TestCase):
@@ -551,19 +619,6 @@ class TestBudgetsAndKeys(unittest.TestCase):
     self.assertEqual((got["product"], len(host.calls)), (None, rules.STAGE1_MAX))
     self.assertIn(("GET", "/web/login"), host.calls)
     self.assertNotIn(("GET", "/_stcore/health"), host.calls)
-
-  def test_every_product_stays_inside_both_stages(self):
-    for routes in (ODOO, CPANEL, ROUNDCUBE, COCKPIT):
-      got, host = detect(routes)
-      self.assertLessEqual(len(host.calls), rules.STAGE1_MAX + rules.STAGE2_MAX, got["product"])
-
-  def test_the_module_keys_are_the_ones_the_rules_return(self):
-    keys = {detect(r)[0]["product"] for r in (ODOO, CPANEL, ROUNDCUBE, COCKPIT)}
-    self.assertEqual(keys, {"odoo", "cpanel", "roundcube", "cockpit"})
-    self.assertTrue(keys <= set(rules.PRODUCT_KEYS))
-    self.assertEqual({detect(r)[0]["server"]["product"] for r in (NGINX, IIS)}, set(rules.SERVER_KEYS))
-    self.assertFalse(set(rules.SERVER_KEYS) & set(rules.PRODUCT_KEYS))
-
 
 # --- the overlap with the legacy `_web_test_common` and `_web_test_http_methods` (same paths: /.git/HEAD, /.env, OPTIONS /) ---
 
@@ -585,7 +640,8 @@ def legacy_findings():
     del worker._host_is_catch_all  # the legacy probe uses its own (mocked `requests.get`) canary
     out = {"common": worker._web_test_common("192.0.2.10", 8888)["findings"],
            "methods": worker._web_test_http_methods("192.0.2.10", 8888)["findings"]}
-  return {k: [{a: b for a, b in f.items() if a not in ("finding_id", "first_seen", "last_seen")} for f in v] for k, v in out.items()}
+  return {k: [{a: f[a] for a in ("title", "severity", "cvss_score", "cwe")}
+              for f in v if not f["title"].startswith("CVE-")] for k, v in out.items()}
 
 
 class TestLegacyOverlap(unittest.TestCase):

@@ -16,15 +16,16 @@ import requests
 
 from extensions.business.cybersec.red_mesh import cve_db, cvss_vectors
 from extensions.business.cybersec.red_mesh.exposure_catalog import CODE_EXPOSURE_BY_ID
-from extensions.business.cybersec.red_mesh.graybox import app_detection as graybox_detection
 from extensions.business.cybersec.red_mesh.vulndb.reader import load_vulndb
 from extensions.business.cybersec.red_mesh.worker.web import app_detection_rules as rules
 from extensions.business.cybersec.red_mesh.worker.web.app_detection import BoundedFetch
+from extensions.business.cybersec.red_mesh.worker.web import app_detection
 
 from .conftest import DummyOwner, PentestLocalWorker
 from .test_exposure_catalog import build
 
 APP = "extensions.business.cybersec.red_mesh.worker.web.app_detection"
+BASE = "http://192.0.2.10:8888"
 # The deny patterns of design §11: a path that matches one is never requested.
 DENY = ("/api/v1/messages", "/api/v1/message/", "/api/contents/", "/_ignition/execute-solution", "/dir/assign", "/vol/",
         "/api/terminals")
@@ -65,28 +66,55 @@ SEAWEED_MASTER = {"/cluster/status": js({"IsLeader": True, "Leader": "m:9333"}),
 
 
 class TestPathList(unittest.TestCase):
-  def test_no_path_matches_a_deny_pattern(self):
-    for path in rules.DETECTION_PATHS:
-      self.assertTrue(path.startswith("/") and "?" not in path, path)
-      for pattern in DENY:
-        self.assertNotIn(pattern, path + "/" if not path.endswith("/") else path, (path, pattern))
-
-  def test_every_requested_path_is_in_the_list_and_nothing_is_posted(self):
-    for routes in (JUPYTER, STREAMLIT, MAILPIT, DOCKER, SEAWEED_FILER_S3, SEAWEED_MASTER, {}):
-      host = Host(routes)
-      rules.detect_application(host)
-      self.assertTrue({p for _, p in host.calls} <= set(rules.DETECTION_PATHS), host.calls)
-      self.assertEqual({m for m, _ in host.calls}, {"GET"})
-      self.assertEqual(len(host.calls), len(set(host.calls)), "a path was requested twice")
-
-  def test_the_module_keys_are_the_ones_the_rules_return(self):
-    keys = set()
-    for routes in (JUPYTER, STREAMLIT, MAILPIT, DOCKER, SEAWEED_MASTER):
-      keys.add(rules.detect_application(Host(routes))["product"])
-    self.assertEqual(keys, set(rules.PRODUCT_KEYS) - {"wordpress", "laravel", "october", "odoo", "cpanel", "roundcube", "cockpit"})  # test_app_detection_cms and _servers
-    for found_exposure in (e for r in (JUPYTER, STREAMLIT, MAILPIT, SEAWEED_FILER_S3, SEAWEED_MASTER)
-                           for e in rules.detect_application(Host(r))["exposures"]):
-      self.assertIn(found_exposure, CODE_EXPOSURE_BY_ID)
+  def test_all_products_use_listed_paths_once_within_budget_and_known_keys(self):
+    from . import test_app_detection_cms as cms, test_app_detection_servers as servers
+    cases = (
+      [(name, routes, Host) for name, routes in (
+        ("jupyter_server", JUPYTER), ("streamlit", STREAMLIT), ("mailpit", MAILPIT),
+        ("docker", DOCKER), ("seaweedfs", SEAWEED_MASTER), ("seaweedfs", SEAWEED_FILER_S3))] +
+      [(name, routes, cms.PostHost) for name, routes in (
+        ("wordpress", cms.WORDPRESS), ("laravel", cms.LARAVEL), ("october", cms.OCTOBER),
+        ("cms_overlap", {**cms.LARAVEL, **cms.OCTOBER}))] +
+      [(name, routes, servers.MHost) for name, routes in (
+        ("odoo", servers.ODOO), ("cpanel", servers.CPANEL),
+        ("roundcube", servers.ROUNDCUBE), ("cockpit", servers.COCKPIT))]
+    )
+    products = set()
+    for name, routes, host_type in cases:
+      with self.subTest(product=name):
+        host = host_type(routes)
+        got = rules.detect_application(host)
+        if name != "cms_overlap":
+          self.assertEqual(got["product"], name)
+          products.add(name)
+        self.assertTrue({p for _, p in host.calls} <= set(rules.DETECTION_PATHS), host.calls)
+        self.assertEqual(len(host.calls), len(set(host.calls)), "a request was repeated")
+        self.assertLessEqual(len(host.calls), rules.STAGE1_MAX + rules.STAGE2_MAX)
+        posts = [path for method, path in host.calls if method == "POST"]
+        if name == "wordpress":
+          self.assertEqual(posts, [rules.XMLRPC_PATH])
+        elif name != "odoo":
+          self.assertEqual(posts, [])
+        self.assertTrue(all(method in ("GET", "POST") for method, _ in host.calls))
+        for exposure in got["exposures"]:
+          self.assertIn(exposure, CODE_EXPOSURE_BY_ID)
+    self.assertEqual(products, set(rules.PRODUCT_KEYS))
+    servers_seen = set()
+    for routes in (servers.NGINX, servers.IIS):
+      host = servers.MHost(routes)
+      got = rules.detect_application(host)
+      servers_seen.add(got["server"]["product"])
+      self.assertTrue({path for _, path in host.calls} <= set(rules.DETECTION_PATHS))
+      self.assertEqual(len(host.calls), len(set(host.calls)))
+      self.assertLessEqual(len(host.calls), rules.STAGE1_MAX + rules.STAGE2_MAX)
+    self.assertEqual(servers_seen, set(rules.SERVER_KEYS))
+    self.assertFalse(servers_seen & products)
+    self.assertEqual(len(rules.DETECTION_PATHS), len(set(rules.DETECTION_PATHS)))
+    empty = Host()
+    rules.detect_application(empty)
+    self.assertLessEqual(len(empty.calls), rules.STAGE1_MAX)
+    self.assertTrue({path for _, path in empty.calls} <= set(rules.DETECTION_PATHS))
+    self.assertEqual(len(empty.calls), len(set(empty.calls)))
 
 
 class TestRules(unittest.TestCase):
@@ -200,22 +228,6 @@ class TestRules(unittest.TestCase):
     self.assertTrue(rules.detect_application(Host(default=429))["blocked"])
     self.assertFalse(rules.detect_application(Host({"/api": JUPYTER["/api"], "/api/status": Resp(403)}))["blocked"])
 
-  def test_request_budget(self):
-    nothing = Host()
-    rules.detect_application(nothing)
-    self.assertLessEqual(len(nothing.calls), rules.STAGE1_MAX)
-    for routes in (JUPYTER, STREAMLIT, MAILPIT, DOCKER, SEAWEED_FILER_S3, SEAWEED_MASTER):
-      host = Host(routes)
-      rules.detect_application(host)
-      self.assertLessEqual(len(host.calls), rules.STAGE1_MAX + rules.STAGE2_MAX)
-    self.assertEqual(len(graybox_detection.DETECTION_PATHS), len(set(graybox_detection.DETECTION_PATHS)))
-    self.assertIs(graybox_detection.DETECTION_PATHS, rules.DETECTION_PATHS)
-
-  def test_the_graybox_detector_is_the_shared_one(self):
-    got = graybox_detection.detect_application(Host(MAILPIT))
-    self.assertEqual(got["product"], "mailpit")
-
-
 class _Raw:
   """The raw stream of a canned response: `read1` returns what is left, up to the size asked."""
   chunked = False
@@ -280,6 +292,37 @@ class TestBoundedFetch(unittest.TestCase):
     import requests
     with patch(f"{APP}.requests.request", side_effect=requests.ConnectionError("x")):
       self.assertIsNone(self.fetch()("/api"))
+
+  def test_a_cold_mailpit_is_named_on_the_retry(self):
+    info = Resp(200, json.dumps({"Version": "v1.27.11", "DatabaseSize": 1, "Messages": 0}))
+    asked = []
+
+    def request(method, url, **kwargs):
+      asked.append((url.split("8888", 1)[1], kwargs["timeout"]))
+      if url.endswith("/api/v1/info") and len([a for a in asked if a[0] == "/api/v1/info"]) == 1:
+        raise requests.ReadTimeout("cold")
+      return _serve({"/api/v1/info": info})(method, url, **kwargs)
+    with patch(f"{APP}.requests.request", side_effect=request):
+      result = _worker()._web_test_app_detection("192.0.2.10", 8888)
+    self.assertEqual((result["product"], result["version"]), ("mailpit", "v1.27.11"))
+    first, second = [t for p, t in asked if p == "/api/v1/info"]
+    self.assertGreater(second, first)
+
+  def test_the_retry_is_spent_once_per_host(self):
+    with patch(f"{APP}.requests.request", side_effect=requests.ReadTimeout("slow")) as request:
+      result = _worker()._web_test_app_detection("192.0.2.10", 8888)
+    self.assertIsNone(result["product"])
+    paths = [c.args[1] for c in request.call_args_list]
+    self.assertEqual(len(paths) - len(set(paths)), 1)  # one path asked twice, every other once
+
+  def test_the_retry_slot_counts_against_the_budget_and_a_post_is_never_resent(self):
+    fetch = app_detection.BoundedFetch(BASE, 3, retry_timeout=10)
+    self.assertEqual(rules._Reader(fetch).sent, 1)  # reserved before any request, so the wire never passes TOTAL_MAX
+    self.assertEqual(rules._Reader(app_detection.BoundedFetch(BASE, 3)).sent, 0)
+    path, data = next(iter(rules.READONLY_POSTS))
+    with patch(f"{APP}.requests.request", side_effect=requests.ReadTimeout("slow")) as request:
+      self.assertIsNone(fetch(path, "POST", data))
+    self.assertEqual(request.call_count, 1)
 
 
 class Peer:
@@ -505,6 +548,7 @@ class TestProbe(unittest.TestCase):
         self.assertEqual([f["catalog_source"] for f in exposure], [source])
 
   def test_roe_strict_titles_are_fixed_text_and_a_bare_version(self):
+    from . import test_app_detection_cms as cms, test_app_detection_servers as servers
     worker = _worker(strict=True)
     result, _ = self.run_probe({**SEAWEED_MASTER, **MAILPIT}, worker)
     worker._minimise(result, "_web_test_app_detection")
@@ -513,6 +557,15 @@ class TestProbe(unittest.TestCase):
     for f in result["findings"]:
       self.assertRegex(f["evidence"], r"^web_test_app_detection \[bytes=\d+ sha256=[0-9a-f]{16}\]$")
       self.assertNotIn("192.0.2.10", f["description"])
+    for routes, title in ((cms.WORDPRESS, "WordPress 6.8.3 profile"),
+                          (servers.ROUNDCUBE, "Roundcube 1.6.12 detected")):
+      with self.subTest(title=title):
+        worker = _worker(strict=True)
+        result, _ = self.run_probe(routes, worker)
+        worker._minimise(result, "_web_test_app_detection")
+        self.assertIn(title, {f["title"] for f in result["findings"]})
+        for finding in result["findings"]:
+          self.assertRegex(finding["evidence"], r"^web_test_app_detection \[bytes=\d+ sha256=[0-9a-f]{16}\]$")
 
 
 if __name__ == "__main__":

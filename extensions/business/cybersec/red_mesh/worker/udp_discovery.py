@@ -88,11 +88,11 @@ def ber_oid(value):
   return bytes(body)
 
 
-def snmp_v2c_get(community, oid=SNMP_SYS_DESCR, request_id=1):
-  """A well-formed SNMPv2c GetRequest for one OID (I-224: the old packet was malformed BER)."""
+def snmp_v2c_get(community, oid=SNMP_SYS_DESCR, request_id=1, pdu_tag=0xA0, version=1):
+  """A well-formed SNMP request for one OID; the MIB walk keeps its v1 GetNextRequest."""
   varbind = ber_tlv(0x30, ber_tlv(0x06, ber_oid(oid)) + b"\x05\x00")
-  pdu = ber_tlv(0xA0, ber_int(request_id) + ber_int(0) + ber_int(0) + ber_tlv(0x30, varbind))
-  return ber_tlv(0x30, ber_int(1) + ber_tlv(0x04, community.encode()) + pdu)
+  pdu = ber_tlv(pdu_tag, ber_int(request_id) + ber_int(0) + ber_int(0) + ber_tlv(0x30, varbind))
+  return ber_tlv(0x30, ber_int(version) + ber_tlv(0x04, community.encode()) + pdu)
 
 
 def snmp_v3_discovery(request_id=1):
@@ -128,8 +128,8 @@ def _oid_text(value):
   return ".".join(str(part) for part in parts)
 
 
-def parse_snmp_response(data):
-  """A v1/v2c message as `{version, community, pdu, error_status, values: [(oid, raw value)]}`, or None."""
+def parse_snmp_response(data, include_value_tags=False):
+  """A v1/v2c message with raw values (or tagged values when requested), or None."""
   try:
     [(tag, body)] = _ber_items(data)
     (version_tag, version), (community_tag, community), (pdu, pdu_body) = _ber_items(body)
@@ -138,8 +138,8 @@ def parse_snmp_response(data):
     (_, request_id), (_, error_status), _, (list_tag, varbinds) = _ber_items(pdu_body)
     values = []
     for _, varbind in _ber_items(varbinds):
-      (oid_tag, oid), (_, value) = _ber_items(varbind)
-      values.append((_oid_text(oid), value))
+      (oid_tag, oid), (value_tag, value) = _ber_items(varbind)
+      values.append((_oid_text(oid), value_tag, value) if include_value_tags else (_oid_text(oid), value))
     return {"version": int.from_bytes(version, "big"), "community": community, "pdu": pdu,
             "request_id": int.from_bytes(request_id, "big", signed=True), "error_status": int.from_bytes(error_status, "big"), "values": values}
   except (ValueError, IndexError, TypeError):

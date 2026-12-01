@@ -450,11 +450,18 @@ class TestCveTitles(unittest.TestCase):
       transport_guard.activate(None)
 
   def test_banner_text_withheld_under_roe_strict_and_kept_lax(self):
-    strict = self._titles(transport_guard.TransportPolicy("127.0.0.1", user_agent="RedMesh (job t)"))
+    strict = self._titles(transport_guard.policy_for({}, "127.0.0.1", roe_strict=True))
     self.assertTrue(strict, "the seeded version must still match a CVE")
     self.assertFalse([t for t in strict if "seed-redis-host" in t], strict)
     self.assertTrue(all("[withheld]" in t for t in strict), strict)
     self.assertTrue(all("seed-redis-host" in t for t in self._titles(None)))
+
+  def test_banner_text_kept_for_lax_job_with_transport_policy(self):
+    policy = transport_guard.policy_for({"target_pin_ip": "127.0.0.1"}, "redis.example", roe_strict=False)
+    self.assertIsNone(policy.rate)
+    titles = self._titles(policy)
+    self.assertTrue(titles, "the seeded version must still match a CVE")
+    self.assertTrue(all("seed-redis-host" in title for title in titles), titles)
 
 
 class TestCorrelationFindings(unittest.TestCase):

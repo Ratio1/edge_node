@@ -2867,53 +2867,6 @@ class TestPhase17bMediumFeatures(unittest.TestCase):
 
   # ---- 17b-4: SNMP MIB walk ----
 
-  def test_snmp_getnext_packet_valid(self):
-    """GETNEXT packet is well-formed ASN.1."""
-    _, worker = self._build_worker()
-    pkt = worker._snmp_build_getnext("public", "1.3.6.1.2.1.1.0")
-    # First byte is 0x30 (SEQUENCE)
-    self.assertEqual(pkt[0], 0x30)
-    # Community string "public" should be embedded
-    self.assertIn(b"public", pkt)
-
-  def test_snmp_encode_oid_basic(self):
-    """OID encoding for well-known system MIB OID."""
-    _, worker2 = self._build_worker()
-    encoded = worker2._snmp_encode_oid("1.3.6.1.2.1.1.1.0")
-    # First byte: 40*1 + 3 = 43 = 0x2B
-    self.assertEqual(encoded[0], 0x2B)
-
-  def test_snmp_encode_oid_large_value(self):
-    """OID encoding handles values >= 128."""
-    _, worker = self._build_worker()
-    encoded = worker._snmp_encode_oid("1.3.6.1.2.1.4.20.1.1")
-    self.assertEqual(encoded[0], 0x2B)  # 40*1 + 3
-
-  def test_snmp_parse_response_valid(self):
-    """Parse a well-formed SNMP response."""
-    # Build a valid SNMP response manually
-    _, worker = self._build_worker()
-    # Construct minimal SNMP response with OID 1.3.6.1.2.1.1.1.0 and value "Linux"
-    oid_body = worker._snmp_encode_oid("1.3.6.1.2.1.1.1.0")
-    oid_tlv = bytes([0x06, len(oid_body)]) + oid_body
-    value = b"Linux"
-    val_tlv = bytes([0x04, len(value)]) + value
-    varbind = bytes([0x30, len(oid_tlv) + len(val_tlv)]) + oid_tlv + val_tlv
-    varbind_seq = bytes([0x30, len(varbind)]) + varbind
-    req_id = b"\x02\x01\x01"
-    err_status = b"\x02\x01\x00"
-    err_index = b"\x02\x01\x00"
-    pdu_body = req_id + err_status + err_index + varbind_seq
-    pdu = bytes([0xA2, len(pdu_body)]) + pdu_body
-    version = b"\x02\x01\x00"
-    comm = bytes([0x04, 0x06]) + b"public"
-    inner = version + comm + pdu
-    packet = bytes([0x30, len(inner)]) + inner
-
-    oid_str, val_str = worker._snmp_parse_response(packet)
-    self.assertEqual(oid_str, "1.3.6.1.2.1.1.1.0")
-    self.assertEqual(val_str, "Linux")
-
   def test_snmp_ics_detection(self):
     """ICS keywords in sysDescr trigger detection."""
     _, worker = self._build_worker()

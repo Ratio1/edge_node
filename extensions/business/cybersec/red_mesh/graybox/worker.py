@@ -24,6 +24,7 @@ from .findings import (
 from .evidence_mask import MASKING_FAILED
 from ..data_minimisation import minimise_finding
 from ..worker.web.app_detection import detection_result
+from ..worker.web import app_detection_rules as rules
 from . import anonymous_runner, app_detection
 from .auth import AuthManager
 from .discovery import DiscoveryModule
@@ -104,7 +105,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
     self.job_config = job_config
     self.auth_mode = getattr(job_config, "auth_mode", "required")
     self.anonymous_results = {}  # per-row raw results of the anonymous runner table (RM-273 3d2 reads them)
-    self.app_detector = app_detection.detect_application  # RM-166's detector; tests inject a fake
+    self.app_detector = rules.detect_application  # RM-166's detector; tests inject a fake
     if self.auth_mode not in ("required", "none"):
       raise ValueError(f"unknown auth_mode: {self.auth_mode!r}")
     # RM-164: the profile and the one effective credential rule (the snapshot holds `auth_only` under roe_strict;

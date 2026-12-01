@@ -145,6 +145,15 @@ class TestSnmpPackets(unittest.TestCase):
     [(_, [(oid_tag, oid_value), (null_tag, null_value)])] = varbinds
     self.assertEqual((oid_tag, oid(oid_value), null_tag, null_value), (0x06, SYS_DESCR, 0x05, b""))
 
+  def test_getnext_packet_and_large_oid_use_shared_codec(self):
+    requested_oid = "1.3.6.1.2.1.4.20.1.128"
+    [(_, message)] = ber(udp_discovery.snmp_v2c_get("public", requested_oid, 7, pdu_tag=0xA1, version=0))
+    self.assertEqual(integer(message[0][1]), 0)
+    self.assertEqual(message[2][0], 0xA1)
+    [(_, [(oid_tag, encoded_oid), (null_tag, null_value)])] = message[2][1][-1][1]
+    self.assertEqual((oid_tag, oid(encoded_oid), null_tag, null_value),
+                     (0x06, requested_oid, 0x05, b""))
+
   def test_the_v3_discovery_is_well_formed_and_carries_no_community(self):
     packet = udp_discovery.snmp_v3_discovery(request_id=7)
     self.assertNotIn(b"public", packet)
@@ -335,7 +344,8 @@ class TestUdpDiscovery(unittest.TestCase):
     foreign = (lambda request_id: get_response(descr=ics, request_id=request_id), "198.51.100.7")
     stale = (lambda request_id: get_response(descr=ics, request_id=request_id + 1), TARGET)
     self.assertIsNone(walk(foreign, stale))  # no system metadata, no ICS finding
-    echoed = (lambda request_id: w._snmp_build_getnext("public", SYS_DESCR, request_id), TARGET)  # a GETNEXT, 0xA1
+    echoed = (lambda request_id: udp_discovery.snmp_v2c_get("public", SYS_DESCR, request_id,
+                                                             pdu_tag=0xA1, version=0), TARGET)  # a GETNEXT, 0xA1
     self.assertIsNone(walk(echoed))
     w._emit_metadata.assert_not_called()
     # Skipped, not ended: the target's reply with this GETNEXT's id after them still counts.

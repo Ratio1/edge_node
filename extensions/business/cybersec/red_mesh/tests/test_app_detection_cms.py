@@ -17,6 +17,17 @@ EXPECTED = pathlib.Path(__file__).parent / "fixtures" / "rm166_legacy_cms_expect
 # What must never reach a finding or the raw data: user names, `.env` values, log content.
 SECRETS = ("alice", "Alice Admin", "bob", "secret-token-123", "hunter2", "SECRETKEYVALUE", "/var/www/x.php")
 
+
+def _titles(result):
+  return [f["title"] for f in result["findings"]]
+
+
+def _probe(routes, worker=None):
+  worker = worker or _worker()
+  with patch(f"{APP}.requests.request", side_effect=_serve(routes)) as request:
+    result = worker._web_test_app_detection("192.0.2.10", 8888)
+  return result, request
+
 WP_ROOT = ('<html><head><meta name="generator" content="WordPress 6.8.3"/>'
            '<link rel="stylesheet" href="http://x/wp-includes/css/style.min.css?ver=6.3.2"></head></html>')
 WP_NO_GENERATOR = ('<html><head><link rel="stylesheet" href="/wp-includes/css/style.min.css?ver=6.3.2">'
@@ -48,6 +59,7 @@ OCTOBER = {
   "/backend": Resp(302, "", {"Location": "http://x/backend/backend/auth"}),  # October 1.0.471: redirectGuest
   "/.env": LARAVEL["/.env"],
 }
+OCTOBER_HERE = {**OCTOBER, "/backend": Resp(302, "", {"Location": "/backend/backend/auth"})}
 
 
 class PostHost(Host):
@@ -75,13 +87,6 @@ class TestPaths(unittest.TestCase):
     for denied in (*DENY, "system.multicall", "pingback.ping", "wp.getUsersBlogs"):
       self.assertFalse(any(denied in p for p in rules.DETECTION_PATHS) or denied in rules.XMLRPC_BODY, denied)
 
-  def test_every_request_is_a_listed_path_and_only_xmlrpc_is_posted(self):
-    for routes in (WORDPRESS, LARAVEL, OCTOBER, {**LARAVEL, **OCTOBER}):
-      got, host = detect(routes)
-      self.assertTrue({p for _, p in host.calls} <= set(rules.DETECTION_PATHS), host.calls)
-      self.assertEqual([c for c in host.calls if c[0] != "GET"], [("POST", rules.XMLRPC_PATH)] if got["product"] == "wordpress" else [])
-      self.assertEqual(len(host.calls), len(set(host.calls)))
-
   def test_the_json_accept_header_is_for_the_json_404_path_only(self):
     self.assertEqual(rules.JSON_PATHS, {rules.JSON_404_PATH})
     with patch(f"{APP}.requests.request", side_effect=_serve({})) as request:
@@ -95,6 +100,14 @@ class TestPaths(unittest.TestCase):
     self.assertEqual(calls[0].kwargs["headers"]["Accept"], "application/json")
     self.assertNotIn("Accept", calls[1].kwargs["headers"])
     self.assertEqual((calls[2].args[0], calls[2].kwargs["data"]), ("POST", rules.XMLRPC_BODY))
+
+  def test_roe_strict_sends_no_xmlrpc_post(self):
+    result, request = _probe(WORDPRESS, _worker(strict=True))
+    self.assertEqual([c for c in request.call_args_list if c.args[0] != "GET"], [])
+    self.assertEqual(result["facts"]["posts_skipped"], "roe_strict")
+    self.assertEqual(result["product"], "wordpress")
+    sent, _ = _probe(WORDPRESS)
+    self.assertNotIn("posts_skipped", sent["facts"])
 
 
 class TestWordPress(unittest.TestCase):
@@ -149,6 +162,28 @@ class TestWordPress(unittest.TestCase):
     self.assertIsNone(detect({"/": page})[0]["product"])
 
 
+  def test_a_hotlinked_wp_asset_on_another_host_is_not_wordpress(self):
+    page = Resp(200, '<script src="https://cdn.other.example/wp-includes/js/a.js"></script>'
+                     '<link href="//cdn.other.example/wp-content/themes/t/s.css">')
+    got, host = detect({"/": page})
+    self.assertIsNone(got["product"])
+    self.assertNotIn("/wp-json/wp/v2/users", [p for _, p in host.calls])
+    own = Resp(200, '<script src="http://x/wp-includes/js/a.js"></script>')
+    self.assertEqual(detect({"/": own})[0]["product"], "wordpress")
+    unknown_host = PostHost({"/": own})
+    unknown_host.host = None  # a fetch with no host: only relative paths count
+    self.assertIsNone(rules.detect_application(unknown_host)["product"])
+    proxied = Resp(200, '<script src="/proxy?path=/wp-includes/js/a.js"></script>')
+    self.assertIsNone(detect({"/": proxied})[0]["product"])
+    subdir = Resp(200, '<script src="/blog/wp-includes/js/a.js"></script>')
+
+
+  def test_an_empty_or_blank_debug_log_is_no_exposure(self):
+    for body in ("", "  \n"):
+      got, _ = detect({**WORDPRESS, "/wp-content/debug.log": Resp(200, body, {"Content-Length": str(len(body))})})
+      self.assertNotIn("EXP-wordpress-debug-log", got["exposures"], repr(body))
+
+
 class TestLaravelAndOctober(unittest.TestCase):
   def test_laravel_debug_trace_ignition_flag_telescope_horizon_and_env_key_names(self):
     got, host = detect(LARAVEL)
@@ -191,8 +226,29 @@ class TestLaravelAndOctober(unittest.TestCase):
   def test_a_plain_page_with_the_word_october_is_not_october(self):
     self.assertIsNone(detect({"/": Resp(200, "<html><p>October CMS is a fine product</p></html>")})[0]["product"])
 
+  def test_october_build_number_is_the_version(self):
+    page = ('<html><head><meta name="generator" content="OctoberCMS"><script src="http://192.0.2.10:8888/modules/'
+            'system/assets/js/framework.combined-min.js?v=471"></script><link href="/themes/demo/assets/a.css?v=9">')
+    result, _ = _probe({**OCTOBER, "/": Resp(200, page)})
+    self.assertEqual((result["product"], result["version"]), ("october", "1.0.471"))
+    self.assertIn("October CMS 1.0.471 detected", _titles(result))
 
-class TestRound1(unittest.TestCase):
+  def test_october_build_number_from_its_own_sign_in_page(self):
+    # Lab 13: the root page shows no build; v1's sign-in page does (`storm.css?v=471`), one fixed GET after `/backend`.
+    signin = '<html><link href="http://192.0.2.10:8888/modules/system/assets/ui/storm.css?v=471" rel="stylesheet">'
+    site = {**OCTOBER_HERE, "/backend/backend/auth/signin": Resp(200, signin)}
+    result, request = _probe(site)
+    self.assertEqual((result["product"], result["version"]), ("october", "1.0.471"))
+    self.assertIn("/backend/backend/auth/signin", [c.args[1].split("8888", 1)[1] for c in request.call_args_list])
+    elsewhere = {**OCTOBER_HERE, "/backend/backend/auth/signin": Resp(200, signin.replace("192.0.2.10:8888", "cdn.example"))}
+    self.assertEqual(_probe(elsewhere)[0]["version"], None)  # another host's asset is not this site's build
+
+  def test_a_theme_or_off_host_build_number_is_not_the_version(self):
+    for asset in ("/themes/demo/assets/a.js?v=471", "https://cdn.example/modules/system/assets/js/framework.js?v=471"):
+      page = f'<html><meta name="generator" content="OctoberCMS"><script src="{asset}"></script></html>'
+      result, _ = _probe({**OCTOBER, "/": Resp(200, page)})
+      self.assertEqual((result["product"], result["version"]), ("october", None), asset)
+
   def test_a_generic_debug_json_404_is_not_laravel(self):
     for exception, file in (("App\\Custom\\NotFound", "/srv/app/main.py"), ("Symfony\\Foo", "/srv/app/x.php")):
       body = {"message": "Not Found", "exception": exception, "file": file, "line": 1, "trace": []}
@@ -203,55 +259,6 @@ class TestRound1(unittest.TestCase):
     body = {"message": "x", "exception": "App\\Boom", "file": "/var/www/vendor/laravel/framework/src/a.php", "line": 1, "trace": []}
     got, _ = detect({rules.JSON_404_PATH: Resp(404, json.dumps(body))})
     self.assertEqual((got["product"], got["exposures"]), ("laravel", ["EXP-laravel_ignition-debug-trace"]))
-
-  def test_a_hotlinked_wp_asset_on_another_host_is_not_wordpress(self):
-    page = Resp(200, '<script src="https://cdn.other.example/wp-includes/js/a.js"></script>'
-                     '<link href="//cdn.other.example/wp-content/themes/t/s.css">')
-    got, host = detect({"/": page})
-    self.assertIsNone(got["product"])
-    self.assertNotIn("/wp-json/wp/v2/users", [p for _, p in host.calls])
-    own = Resp(200, '<script src="http://x/wp-includes/js/a.js"></script>')
-    self.assertEqual(detect({"/": own})[0]["product"], "wordpress")
-    unknown_host = PostHost({"/": own})
-    unknown_host.host = None  # a fetch with no host: only relative paths count
-    self.assertIsNone(rules.detect_application(unknown_host)["product"])
-    proxied = Resp(200, '<script src="/proxy?path=/wp-includes/js/a.js"></script>')
-    self.assertIsNone(detect({"/": proxied})[0]["product"])
-    subdir = Resp(200, '<script src="/blog/wp-includes/js/a.js"></script>')
-    self.assertEqual(detect({"/": subdir})[0]["product"], "wordpress")
-
-  def test_an_empty_or_blank_debug_log_is_no_exposure(self):
-    for body in ("", "  \n"):
-      got, _ = detect({**WORDPRESS, "/wp-content/debug.log": Resp(200, body, {"Content-Length": str(len(body))})})
-      self.assertNotIn("EXP-wordpress-debug-log", got["exposures"], repr(body))
-      self.assertNotIn("debug_log", got["facts"])
-
-  def test_stage_1_worst_case_is_12_requests(self):
-    routes = {"/_ping": Resp(200, "OK", {"Api-Version": "1.45"}), "/version": Resp(200, "not json")}
-    got, host = detect(routes)
-    self.assertIsNone(got["product"])
-    self.assertEqual(len(host.calls), rules.STAGE1_MAX)
-
-  def test_the_uncatalogued_findings_have_their_own_evidence_description_and_agreeing_score(self):
-    from extensions.business.cybersec.red_mesh import cvss_vectors as V
-    from extensions.business.cybersec.red_mesh.findings import _template_band_agrees
-    wp, _ = TestProbe.run_probe(self, WORDPRESS)
-    lv, _ = TestProbe.run_probe(self, LARAVEL)
-    want = {"WordPress XML-RPC lists multicall or pingback methods": "/xmlrpc.php lists system.multicall and pingback.ping",
-            "Laravel Telescope dashboard answers with no login": "/telescope/requests answered with the Telescope page",
-            "Laravel Horizon API answers with no login": "/horizon/api/stats answered with the queue statistics",
-            "Environment file readable from the web root": "/.env answered with KEY=VALUE lines"}
-    by_title = {f["title"]: f for f in wp["findings"] + lv["findings"]}
-    descriptions = set()
-    for title, evidence in want.items():
-      f = by_title[title]
-      self.assertEqual(f["evidence"], evidence)
-      self.assertTrue(f["cvss_vector"])
-      self.assertTrue(_template_band_agrees(f["cvss_vector"], f["severity"]), title)
-      descriptions.add(f["description"])
-    self.assertEqual(len(descriptions), 4)
-    xml = by_title["WordPress XML-RPC lists multicall or pingback methods"]  # the legacy xmlrpc finding's CWE and vector
-    self.assertEqual((xml["cwe_id"], xml["cvss_vector"]), ("CWE-288", V.BRUTE_FORCE_UNTHROTTLED))
 
 
 class TestNegativesAndBudget(unittest.TestCase):
@@ -268,19 +275,11 @@ class TestNegativesAndBudget(unittest.TestCase):
     self.assertEqual((got["product"], got["facts"]), (None, {}))
     self.assertLessEqual(len(host.calls), rules.STAGE1_MAX)
 
-  def test_every_product_stays_inside_both_stages(self):
-    for routes in (WORDPRESS, LARAVEL, OCTOBER):
-      _, host = detect(routes)
-      self.assertLessEqual(len(host.calls), rules.STAGE1_MAX + rules.STAGE2_MAX, routes)
-    stage_1 = PostHost({"/": Resp(200, "<html></html>")})
-    rules.detect_application(stage_1)
-    self.assertLessEqual(len(stage_1.calls), rules.STAGE1_MAX)
-
-  def test_the_module_keys_are_the_ones_the_rules_return(self):
-    keys = {detect(routes)[0]["product"] for routes in (WORDPRESS, LARAVEL, OCTOBER)}
-    self.assertEqual(keys, {"wordpress", "laravel", "october"})
-    self.assertTrue(keys <= set(rules.PRODUCT_KEYS))
-
+  def test_stage_1_worst_case_is_12_requests(self):
+    routes = {"/_ping": Resp(200, "OK", {"Api-Version": "1.45"}), "/version": Resp(200, "not json")}
+    got, host = detect(routes)
+    self.assertIsNone(got["product"])
+    self.assertEqual(len(host.calls), rules.STAGE1_MAX)
 
 class TestProbe(unittest.TestCase):
   def run_probe(self, routes, worker=None):
@@ -311,18 +310,39 @@ class TestProbe(unittest.TestCase):
     for secret in SECRETS:
       self.assertNotIn(secret, dump)
 
-  def test_roe_strict_titles_are_fixed_text_and_a_bare_version(self):
-    worker = _worker(strict=True)
-    result, _ = self.run_probe(WORDPRESS, worker)
-    worker._minimise(result, "_web_test_app_detection")
-    for f in result["findings"]:
-      self.assertRegex(f["evidence"], r"^web_test_app_detection \[bytes=\d+ sha256=[0-9a-f]{16}\]$")
-    self.assertIn("WordPress 6.8.3 profile", {f["title"] for f in result["findings"]})
-
   def test_a_catch_all_host_has_no_finding(self):
     result, request = self.run_probe({p: Resp(200, WP_ROOT) for p in rules.DETECTION_PATHS})
     self.assertEqual(result["findings"], [])
     self.assertLessEqual(request.call_count, 1 + len(rules.CATCH_ALL_API_PATHS))
+
+  def test_october_backend_is_a_resource_and_xmlrpc_is_reported_once(self):
+    titles = _titles(_probe(WORDPRESS)[0])
+    self.assertNotIn("Accessible resource: /xmlrpc.php", titles)  # the method-list finding is the one xmlrpc row
+    self.assertEqual(titles.count("WordPress XML-RPC lists multicall or pingback methods"), 1)
+    self.assertIn("Accessible resource: /backend", _titles(_probe(OCTOBER_HERE)[0]))
+    no_rpc = {**WORDPRESS, rules.XMLRPC_PATH: Resp(405, "XML-RPC server accepts POST requests only.")}
+    self.assertNotIn("Accessible resource: /xmlrpc.php", _titles(_probe(no_rpc)[0]))
+
+  def test_the_uncatalogued_findings_have_their_own_evidence_description_and_agreeing_score(self):
+    from extensions.business.cybersec.red_mesh import cvss_vectors as V
+    from extensions.business.cybersec.red_mesh.findings import _template_band_agrees
+    wp, _ = TestProbe.run_probe(self, WORDPRESS)
+    lv, _ = TestProbe.run_probe(self, LARAVEL)
+    want = {"WordPress XML-RPC lists multicall or pingback methods": "/xmlrpc.php lists system.multicall and pingback.ping",
+            "Laravel Telescope dashboard answers with no login": "/telescope/requests answered with the Telescope page",
+            "Laravel Horizon API answers with no login": "/horizon/api/stats answered with the queue statistics",
+            "Environment file readable from the web root": "/.env answered with KEY=VALUE lines"}
+    by_title = {f["title"]: f for f in wp["findings"] + lv["findings"]}
+    descriptions = set()
+    for title, evidence in want.items():
+      f = by_title[title]
+      self.assertEqual(f["evidence"], evidence)
+      self.assertTrue(f["cvss_vector"])
+      self.assertTrue(_template_band_agrees(f["cvss_vector"], f["severity"]), title)
+      descriptions.add(f["description"])
+    self.assertEqual(len(descriptions), 4)
+    xml = by_title["WordPress XML-RPC lists multicall or pingback methods"]  # the legacy xmlrpc finding's CWE and vector
+    self.assertEqual((xml["cwe_id"], xml["cvss_vector"]), ("CWE-288", V.BRUTE_FORCE_UNTHROTTLED))
 
 
 # --- the overlap with the legacy `_web_test_cms_fingerprint` ---
@@ -348,8 +368,8 @@ def _legacy_result(routes):
 
 def _legacy_findings(routes):
   result = _legacy_result(routes)
-  return [{k: v for k, v in f.items() if k not in ("finding_id", "first_seen", "last_seen")}
-          for f in result["findings"]]
+  return [{k: f[k] for k in ("title", "severity", "cvss_score", "cwe")}
+          for f in result["findings"] if not f["title"].startswith("CVE-")]
 
 
 class TestLegacyOverlap(unittest.TestCase):

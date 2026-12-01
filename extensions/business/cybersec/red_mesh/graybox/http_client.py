@@ -761,11 +761,14 @@ class GrayboxHttpClient:
       return
     if _login_key(urlsplit(url).path) != self._login_path:
       return
+    self._refuse("login_probe_suppressed_by_roe", method, urlsplit(url).path)
+
+  def _refuse(self, reason, method, path):
     if len(self._record["refusals"]) < 200:
       self._record["refusals"].append({
-        "scenario_id": self._row["scenario_id"], "reason": "login_probe_suppressed_by_roe",
-        "method": method.upper(), "path": urlsplit(url).path})
-    raise AnonymousRefused("login_probe_suppressed_by_roe")
+        "scenario_id": self._row["scenario_id"], "reason": reason,
+        "method": method.upper(), "path": path})
+    raise AnonymousRefused(reason)
 
   def set_row(self, scenario_id, cap_bytes=GRAYBOX_ANON_DEFAULT_CAP, allow_query=False):
     """The active runner-table row: its read cap (0 = header-only) and whether a query is allowed."""
@@ -843,11 +846,7 @@ class GrayboxHttpClient:
         raise RequestBudgetExhausted()
       return
     # simplicity: the refusal list is bounded, later ones are dropped; revisit when a report needs all
-    if len(self._record["refusals"]) < 200:
-      self._record["refusals"].append({
-        "scenario_id": self._row["scenario_id"], "reason": reason,
-        "method": method.upper(), "path": path})
-    raise AnonymousRefused(reason)
+    self._refuse(reason, method, path)
 
   def _cap_body(self, resp):
     """Keep at most the smaller of the row cap and the job bytes left; `.text/.json/.content` see only that."""

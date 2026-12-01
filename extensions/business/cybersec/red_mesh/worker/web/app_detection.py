@@ -168,14 +168,10 @@ class BoundedFetch:
         return None
     elif method not in _METHODS or data is not None:
       return None
-    headers = {"Accept-Encoding": "identity"}
-    if path in rules.JSON_PATHS:
-      headers["Accept"] = "application/json"
-    if method == "POST":
-      headers["Content-Type"] = rules.READONLY_POSTS[(path, data)]
+    headers = {"Accept-Encoding": "identity", **rules.request_headers(path, method, data)}
     limit = rules.MAX_BODY
     if path in rules.BACKUPS:
-      headers["Range"], limit = rules.RANGE_HEADER, 64
+      limit = 64
     response = None
     try:
       try:

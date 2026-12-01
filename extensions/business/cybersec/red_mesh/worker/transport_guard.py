@@ -201,11 +201,8 @@ def _is_ip(host):
 
 def _resolve(host, family=0):
   """The addresses `host` names, in resolver order, without duplicates; empty when it does not resolve."""
-  try:
-    ipaddress.ip_address(host.split("%", 1)[0])
+  if _is_ip(host):
     return [host]
-  except ValueError:
-    pass
   try:
     return list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None, family)))
   except OSError:

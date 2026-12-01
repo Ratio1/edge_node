@@ -5,8 +5,9 @@ here, so no credential can be sent (the engagement bans credential attempts). Fr
 version and a domain-joined flag are kept; the target and AV_PAIR names are target text and are never returned.
 """
 import struct
+from ._base import AUTH_ONLY_SKIPPED
 
-SKIPPED = "skipped: credential_attempts auth_only"  # raw `ntlm` value when the exchange is not sent
+SKIPPED = AUTH_ONLY_SKIPPED  # raw `ntlm` value when the exchange is not sent
 SIGNATURE = b"NTLMSSP\x00"
 MAX_MESSAGE = 2048
 # NEGOTIATE (type 1): UNICODE, OEM, REQUEST_TARGET, NTLM, ALWAYS_SIGN, NTLM2, TARGET_INFO, VERSION, 128, KEY_EXCH, 56.

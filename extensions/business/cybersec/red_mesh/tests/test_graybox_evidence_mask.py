@@ -64,6 +64,43 @@ class TestSecretPathKeysOnly(unittest.TestCase):
     self.assertNotIn("MIIEvQ", out)
     self.assertNotIn("abcdEFGH", out)
 
+  def test_continuation_and_value_like_keys_dropped(self):
+    names = evidence_mask.key_names("SECRET_KEY=\nZXlKaGJHY2lPaUpJVXpJMU5pSjk=\nOK_NAME=1\n")
+    self.assertEqual(names, ["SECRET_KEY", "OK_NAME"])
+
+  def test_redirect_from_secret_path_is_keys_only(self):
+    hop = MagicMock()
+    hop.url = "http://t/.env"
+    r = _resp("http://t/page", '{"value":"hunter2"}', "application/json")
+    r.history = [hop]
+    out = _artifact_from_response(r, scrub_graybox_secrets, DEBUG).response_snapshot
+    self.assertNotIn("hunter2", out)
+    self.assertIn("value", out)
+
+  def test_continuation_lines_after_empty_value_dropped(self):
+    for text in ("SECRET_KEY=\nmysupersecretpassword123=\n", "TOKEN=\nZXlKaGJHY2lPaUpJ=\n"):
+      self.assertEqual(len(evidence_mask.key_names(text)), 1, text)
+    self.assertEqual(evidence_mask.key_names("EMPTY=\nNEXT_KEY=1\n"), ["EMPTY", "NEXT_KEY"])
+
+  def test_no_multi_line_value_is_read_as_a_name(self):
+    # Reviewer repros (3e re-review 2): upper-case and padded wraps, quoted, backslash and indented forms.
+    cases = {
+      "SECRET_KEY=\nPASSWORD1234567890=\n": ["SECRET_KEY"],
+      "TOTP_SEED=\nJBSWY3DPEHPK3PXP=\n": ["TOTP_SEED"],
+      "OTP_SECRET=\nJBSWY3DPEHPK3PXPJBSWY3DP====\n": ["OTP_SECRET"],
+      "X=\nAKIAIOSFODNN7EXAMPLE=\n": ["X"],
+      'SECRET_KEY="\nmysupersecretpassword123=\n"\nNEXT=1\n': ["SECRET_KEY", "NEXT"],
+      'KEY="line1\nAbC12xyz="\n': ["KEY"],
+      "SECRET_KEY=\\\nmysupersecretpassword123=\nNEXT=1\n": ["SECRET_KEY", "NEXT"],
+      "SECRET_KEY=\n  mysupersecretpassword123=\n": ["SECRET_KEY"],
+      "parent:\n  child: value\n": ["parent", "child"],
+      'SECRET_KEY="line1\nescaped \\" quote\nPASSWORD1234567890=abc\n"\n': ["SECRET_KEY"],
+      "APP_NAME=\nDB_PASSWORD=\n": ["APP_NAME", "DB_PASSWORD"],
+      "APP=\nDEBUG=\n": ["APP", "DEBUG"],
+    }
+    for text, expected in cases.items():
+      self.assertEqual(evidence_mask.key_names(text), expected, text)
+
 
 class TestOrdinaryBodyMasked(unittest.TestCase):
   def test_pem_block_masked(self):
@@ -108,6 +145,22 @@ class TestOrdinaryBodyMasked(unittest.TestCase):
     out = _artifact_from_response(r, scrub_graybox_secrets, DEBUG).response_snapshot
     self.assertNotIn("hunter2", out)
 
+  def test_c1_controls_count_as_binary(self):
+    raw = bytes(range(0x80, 0xa0)) * 10 + b"abcdefghij" * 10
+    out = _body("http://t/page", raw.decode("latin-1"))
+    self.assertIn("binary", out)
+
+  def test_ordinary_env_body_credential_patterns(self):
+    out = _body("http://t/page",
+                "MAIL_PASS=pw12345678\nKEY=sk_live_abcdefgh12345\nDSN=postgres://u:dbpw123456@h/db\n")
+    for leak in ("pw12345678", "sk_live_abcdefgh", "dbpw123456"):
+      self.assertNotIn(leak, out)
+
+  def test_dsn_userinfo_with_at_in_password(self):
+    out = _body("http://t/page", "u=postgres://u:p@ssword99@h/db")
+    self.assertNotIn("ssword99", out)
+    self.assertIn("@h/db", out)
+
 
 class TestProbeWiring(unittest.TestCase):
   def test_a02_01_snapshot_has_keys_only(self):
@@ -132,68 +185,6 @@ class TestProbeWiring(unittest.TestCase):
     probe = _make_probe(debug_paths=["/.env"], anon_session=sess)
     probe._test_debug_exposure()
     self.assertEqual(probe.findings[0].status, "not_vulnerable")
-
-
-class _Worker(GrayboxLocalWorker):
-  def __init__(self, redactor):
-    self.job_config = MagicMock(redact_credentials=True)
-    self.owner = MagicMock()
-    self.owner._redact_report = redactor
-    self._port_key = "8000"
-    self.stored = []
-    self.logs = []
-
-  def P(self, msg, **kw):
-    self.logs.append(msg)
-
-  def _sanitize_error(self, value):
-    return str(value)
-
-  def _store_evidence_blob(self, request, response, digest):
-    self.stored.append(response)
-    return "cid-1"
-
-
-class TestAttachEvidenceFailsClosed(unittest.TestCase):
-  def _flat(self):
-    return {"status": "vulnerable", "evidence_artifacts": [{
-      "summary": "GET http://t/?token=abc -> HTTP 200",
-      "request_snapshot": "GET http://t/?token=abc",
-      "response_snapshot": "password=hunter2hunter2",
-      "content_sha256": "old", "raw_evidence_cid": "",
-    }]}
-
-  def test_redaction_failure_drops_snapshots_and_stores_nothing(self):
-    def boom(_):
-      raise RuntimeError("redact broke")
-    w = _Worker(boom)
-    flats = w._attach_evidence_cids([self._flat()], "k")
-    art = flats[0]["evidence_artifacts"][0]
-    self.assertNotIn("hunter2", art["response_snapshot"])
-    self.assertEqual(art["request_snapshot"], "")
-    self.assertEqual(art["raw_evidence_cid"], "")
-    self.assertIn("evidence_masking_failed", art["response_snapshot"])
-    self.assertEqual(w.stored, [])
-
-  def test_redaction_success_still_stores(self):
-    w = _Worker(lambda report: report)
-    flats = w._attach_evidence_cids([self._flat()], "k")
-    self.assertEqual(flats[0]["evidence_artifacts"][0]["raw_evidence_cid"], "cid-1")
-
-
-class TestEvidenceStrings(unittest.TestCase):
-  def test_bounded_masks_and_cuts(self):
-    out = evidence_mask.bounded("x password=hunter2hunter2 " + "y" * 500, 100)
-    self.assertNotIn("hunter2", out)
-    self.assertLessEqual(len(out), 100)
-
-
-if __name__ == "__main__":
-  unittest.main()
-
-
-class TestRound1(unittest.TestCase):
-  """Fix round 1: marker, prefixed and query debug paths, redactor shape, value-like keys, C1, wiring."""
 
   def _probe(self, paths, url, text, target="http://testapp.local:8000"):
     resp = _mock_response(200, text)
@@ -227,34 +218,6 @@ class TestRound1(unittest.TestCase):
                     '{"config":{"value":"s3cr3tvalue"}}')
     self.assertNotIn("s3cr3tvalue", f.evidence_artifacts[0].response_snapshot)
 
-  def test_continuation_and_value_like_keys_dropped(self):
-    names = evidence_mask.key_names("SECRET_KEY=\nZXlKaGJHY2lPaUpJVXpJMU5pSjk=\nOK_NAME=1\n")
-    self.assertEqual(names, ["SECRET_KEY", "OK_NAME"])
-
-  def test_c1_controls_count_as_binary(self):
-    raw = bytes(range(0x80, 0xa0)) * 10 + b"abcdefghij" * 10
-    out = _body("http://t/page", raw.decode("latin-1"))
-    self.assertIn("binary", out)
-
-  def test_ordinary_env_body_credential_patterns(self):
-    out = _body("http://t/page",
-                "MAIL_PASS=pw12345678\nKEY=sk_live_abcdefgh12345\nDSN=postgres://u:dbpw123456@h/db\n")
-    for leak in ("pw12345678", "sk_live_abcdefgh", "dbpw123456"):
-      self.assertNotIn(leak, out)
-
-  def test_attach_fails_closed_when_redactor_drops_findings(self):
-    flat = TestAttachEvidenceFailsClosed()._flat()
-    w = _Worker(lambda report: {"graybox_results": {"8000": {"k": {"findings": []}}}})
-    art = w._attach_evidence_cids([flat], "k")[0]["evidence_artifacts"][0]
-    self.assertEqual(art["response_snapshot"], evidence_mask.MASKING_FAILED)
-    self.assertEqual(w.stored, [])
-
-  def test_attach_fails_closed_when_redactor_drops_artifacts(self):
-    flat = TestAttachEvidenceFailsClosed()._flat()
-    w = _Worker(lambda report: {"graybox_results": {"8000": {"k": {"findings": [{"evidence_artifacts": []}]}}}})
-    art = w._attach_evidence_cids([flat], "k")[0]["evidence_artifacts"][0]
-    self.assertEqual(art["response_snapshot"], evidence_mask.MASKING_FAILED)
-
   def test_api_access_owner_value_wiring(self):
     from extensions.business.cybersec.red_mesh.tests import test_probes_api_access as m
     from extensions.business.cybersec.red_mesh.graybox.models.target_config import ApiObjectEndpoint
@@ -276,13 +239,7 @@ class TestRound1(unittest.TestCase):
     f = next(x for x in probe.findings if x.scenario_id == "PT-A02-12" and x.status == "vulnerable")
     self.assertNotIn("AAAAZZZZ", " ".join(f.evidence))
 
-  def test_mass_assignment_owner_is_cut(self):
-    from extensions.business.cybersec.red_mesh.tests.test_probes_access import TestMassAssignmentOwnershipPTA0402 as T
-    t = T()
-    probe = t._setup(before_owner="alice", after_owner="Z" * 400)
-    probe._test_mass_assignment_ownership()
-    f = next(x for x in probe.findings if x.scenario_id == "PT-A04-02")
-    self.assertTrue(all(len(e) < 300 for e in f.evidence), f.evidence)
+
 
   def test_weak_hmac_stores_no_token_characters(self):
     from extensions.business.cybersec.red_mesh.tests.test_probes_api_auth import (
@@ -295,11 +252,6 @@ class TestRound1(unittest.TestCase):
     p.run_safe("api_jwt_weak_hmac", p._test_jwt_weak_hmac)
     ev = " ".join(p.findings[0].evidence)
     self.assertNotIn(real[:8], ev)
-
-
-class TestRound2(unittest.TestCase):
-  """Fix round 2: exact marker, redirect from a secret path, continuation lines, DSN userinfo, wiring."""
-  _probe = TestRound1._probe
 
   def test_spa_with_inline_style_is_not_vulnerable(self):
     html = ('<!doctype html><html><head><style>body { margin: 0; }\nhtml {\n  color: red;\n}</style>'
@@ -319,56 +271,90 @@ class TestRound2(unittest.TestCase):
                     "<table><tr><th>DEBUG</th><td>True</td></tr></table>")
     self.assertEqual(f.status, "vulnerable")
 
-  def test_redirect_from_secret_path_is_keys_only(self):
-    hop = MagicMock()
-    hop.url = "http://t/.env"
-    r = _resp("http://t/page", '{"value":"hunter2"}', "application/json")
-    r.history = [hop]
-    out = _artifact_from_response(r, scrub_graybox_secrets, DEBUG).response_snapshot
-    self.assertNotIn("hunter2", out)
-    self.assertIn("value", out)
-
-  def test_continuation_lines_after_empty_value_dropped(self):
-    for text in ("SECRET_KEY=\nmysupersecretpassword123=\n", "TOKEN=\nZXlKaGJHY2lPaUpJ=\n"):
-      self.assertEqual(len(evidence_mask.key_names(text)), 1, text)
-    self.assertEqual(evidence_mask.key_names("EMPTY=\nNEXT_KEY=1\n"), ["EMPTY", "NEXT_KEY"])
-
-  def test_no_multi_line_value_is_read_as_a_name(self):
-    # Reviewer repros (3e re-review 2): upper-case and padded wraps, quoted, backslash and indented forms.
-    cases = {
-      "SECRET_KEY=\nPASSWORD1234567890=\n": ["SECRET_KEY"],
-      "TOTP_SEED=\nJBSWY3DPEHPK3PXP=\n": ["TOTP_SEED"],
-      "OTP_SECRET=\nJBSWY3DPEHPK3PXPJBSWY3DP====\n": ["OTP_SECRET"],
-      "X=\nAKIAIOSFODNN7EXAMPLE=\n": ["X"],
-      'SECRET_KEY="\nmysupersecretpassword123=\n"\nNEXT=1\n': ["SECRET_KEY", "NEXT"],
-      'KEY="line1\nAbC12xyz="\n': ["KEY"],
-      "SECRET_KEY=\\\nmysupersecretpassword123=\nNEXT=1\n": ["SECRET_KEY", "NEXT"],
-      "SECRET_KEY=\n  mysupersecretpassword123=\n": ["SECRET_KEY"],
-      "parent:\n  child: value\n": ["parent", "child"],
-      'SECRET_KEY="line1\nescaped \\" quote\nPASSWORD1234567890=abc\n"\n': ["SECRET_KEY"],
-      "APP_NAME=\nDB_PASSWORD=\n": ["APP_NAME", "DB_PASSWORD"],
-      "APP=\nDEBUG=\n": ["APP", "DEBUG"],
-    }
-    for text, expected in cases.items():
-      self.assertEqual(evidence_mask.key_names(text), expected, text)
-
-  def test_dsn_userinfo_with_at_in_password(self):
-    out = _body("http://t/page", "u=postgres://u:p@ssword99@h/db")
-    self.assertNotIn("ssword99", out)
-    self.assertIn("@h/db", out)
-
   def _a0105(self, owner):
     from extensions.business.cybersec.red_mesh.tests.test_probes_access import TestOwnershipUpdatePTA0105 as T
     probe = T()._setup(before_owner=owner, after_title="redmesh-pt-a01-05-probe-marker")
     probe._test_ownership_update()
     return next(x for x in probe.findings if x.scenario_id == "PT-A01-05")
 
-  def test_pta0105_owner_is_cut(self):
-    self.assertTrue(all(len(e) < 300 for e in self._a0105("Q" * 400).evidence))
 
-  def test_pta0106_owner_is_cut(self):
-    from extensions.business.cybersec.red_mesh.tests.test_probes_access import TestOwnershipDeletePTA0106 as T
-    probe = T()._setup(before_owner="Q" * 400, followup_status=404)
-    probe._test_ownership_delete()
-    f = next(x for x in probe.findings if x.scenario_id == "PT-A01-06")
-    self.assertTrue(all(len(e) < 300 for e in f.evidence))
+
+
+
+  def test_owner_values_are_cut_across_access_probes(self):
+    from extensions.business.cybersec.red_mesh.tests.test_probes_access import (
+      TestMassAssignmentOwnershipPTA0402, TestOwnershipDeletePTA0106,
+    )
+    mass = TestMassAssignmentOwnershipPTA0402()._setup(before_owner="alice", after_owner="Z" * 400)
+    mass._test_mass_assignment_ownership()
+    cases = [("PT-A04-02", next(x for x in mass.findings if x.scenario_id == "PT-A04-02")),
+             ("PT-A01-05", self._a0105("Q" * 400))]
+    deleted = TestOwnershipDeletePTA0106()._setup(before_owner="Q" * 400, followup_status=404)
+    deleted._test_ownership_delete()
+    cases.append(("PT-A01-06", next(x for x in deleted.findings if x.scenario_id == "PT-A01-06")))
+    for scenario_id, finding in cases:
+      with self.subTest(scenario_id=scenario_id):
+        self.assertTrue(all(len(e) < 300 for e in finding.evidence), finding.evidence)
+
+class _Worker(GrayboxLocalWorker):
+  def __init__(self, redactor):
+    self.job_config = MagicMock(redact_credentials=True)
+    self.owner = MagicMock()
+    self.owner._redact_report = redactor
+    self._port_key = "8000"
+    self.stored = []
+    self.logs = []
+
+  def P(self, msg, **kw):
+    self.logs.append(msg)
+
+  def _sanitize_error(self, value):
+    return str(value)
+
+  def _store_evidence_blob(self, request, response, digest):
+    self.stored.append(response)
+    return "cid-1"
+
+
+class TestAttachEvidenceFailsClosed(unittest.TestCase):
+  def _flat(self):
+    return {"status": "vulnerable", "evidence_artifacts": [{
+      "summary": "GET http://t/?token=abc -> HTTP 200",
+      "request_snapshot": "GET http://t/?token=abc",
+      "response_snapshot": "password=hunter2hunter2",
+      "content_sha256": "old", "raw_evidence_cid": "",
+    }]}
+
+  def test_attach_fails_closed_for_redactor_errors_and_missing_data(self):
+    def boom(_):
+      raise RuntimeError("redact broke")
+    cases = (
+      ("error", boom),
+      ("missing_findings", lambda report: {"graybox_results": {"8000": {"k": {"findings": []}}}}),
+      ("missing_artifacts", lambda report: {"graybox_results": {"8000": {"k": {"findings": [{"evidence_artifacts": []}]}}}}),
+    )
+    for name, redact in cases:
+      with self.subTest(name=name):
+        w = _Worker(redact)
+        art = w._attach_evidence_cids([self._flat()], "k")[0]["evidence_artifacts"][0]
+        self.assertNotIn("hunter2", art["response_snapshot"])
+        self.assertEqual(art["request_snapshot"], "")
+        self.assertEqual(art["raw_evidence_cid"], "")
+        self.assertEqual(art["response_snapshot"], evidence_mask.MASKING_FAILED)
+        self.assertEqual(w.stored, [])
+
+  def test_redaction_success_still_stores(self):
+    w = _Worker(lambda report: report)
+    flats = w._attach_evidence_cids([self._flat()], "k")
+    self.assertEqual(flats[0]["evidence_artifacts"][0]["raw_evidence_cid"], "cid-1")
+
+
+class TestEvidenceStrings(unittest.TestCase):
+  def test_bounded_masks_and_cuts(self):
+    out = evidence_mask.bounded("x password=hunter2hunter2 " + "y" * 500, 100)
+    self.assertNotIn("hunter2", out)
+    self.assertLessEqual(len(out), 100)
+
+
+if __name__ == "__main__":
+  unittest.main()

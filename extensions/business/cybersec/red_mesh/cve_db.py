@@ -918,10 +918,11 @@ def _confidence_reason(backport_status: str, match, product: str, banner_verifie
 
 
 def _shown_version(version):
-  """The version a CVE or end-of-life finding prints. Under roe_strict (a transport policy active on this thread) a
+  """The version a CVE or end-of-life finding prints. Under roe_strict (a rate-capped transport policy) a
   banner that is not a bare version token is `[withheld]` (RM-164 data minimisation); lax prints it as given."""
   from .worker import transport_guard
-  if transport_guard.current() is None:
+  policy = transport_guard.current()
+  if policy is None or policy.rate is None:
     return version
   from .data_minimisation import _VERSION, WITHHELD
   return version if isinstance(version, str) and _VERSION.fullmatch(version) else WITHHELD

@@ -15,12 +15,12 @@ from ...data_minimisation import title_value  # RM-164: target values in titles,
 from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
-from ._base import _ServiceProbeBase
+from ._base import AUTH_ONLY_SKIPPED, _ServiceProbeBase
 from . import ntlmssp
 from .. import transport_guard
 from ..web.discovery import web_scheme
-from ..udp_discovery import (SNMP_SYS_DESCR, STATE_OPEN, UDP_MIN_INTERVAL, ber_int, receive_reply, snmp_response_to,
-                             snmp_v2c_get)
+from ..udp_discovery import (SNMP_SYS_DESCR, STATE_OPEN, UDP_MIN_INTERVAL, parse_snmp_response, receive_reply,
+                             snmp_response_to, snmp_v2c_get)
 
 
 BASIC_OVER_HTTP_TITLE = "WinRM offers Basic authentication over HTTP"
@@ -646,108 +646,6 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     lower = text.lower()
     return any(kw in lower for kw in self._ICS_KEYWORDS)
 
-  @staticmethod
-  def _snmp_encode_oid(oid_str):
-    parts = [int(p) for p in oid_str.split(".")]
-    body = bytes([40 * parts[0] + parts[1]])
-    for v in parts[2:]:
-      if v < 128:
-        body += bytes([v])
-      else:
-        chunks = []
-        chunks.append(v & 0x7F)
-        v >>= 7
-        while v:
-          chunks.append(0x80 | (v & 0x7F))
-          v >>= 7
-        body += bytes(reversed(chunks))
-    return body
-
-  def _snmp_build_getnext(self, community, oid_str, request_id=1):
-    oid_body = self._snmp_encode_oid(oid_str)
-    oid_tlv = bytes([0x06, len(oid_body)]) + oid_body
-    varbind = bytes([0x30, len(oid_tlv) + 2]) + oid_tlv + b"\x05\x00"
-    varbind_seq = bytes([0x30, len(varbind)]) + varbind
-    req_id = ber_int(request_id)
-    err_status = b"\x02\x01\x00"
-    err_index = b"\x02\x01\x00"
-    pdu_body = req_id + err_status + err_index + varbind_seq
-    pdu = bytes([0xA1, len(pdu_body)]) + pdu_body
-    version = b"\x02\x01\x00"
-    comm = bytes([0x04, len(community)]) + community.encode()
-    inner = version + comm + pdu
-    return bytes([0x30, len(inner)]) + inner
-
-  @staticmethod
-  def _snmp_parse_response(data):
-    try:
-      pos = 0
-      if data[pos] != 0x30:
-        return None, None
-      pos += 2  # skip SEQUENCE tag + length
-      # skip version
-      if data[pos] != 0x02:
-        return None, None
-      pos += 2 + data[pos + 1]
-      # skip community
-      if data[pos] != 0x04:
-        return None, None
-      pos += 2 + data[pos + 1]
-      # response PDU (0xA2)
-      if data[pos] != 0xA2:
-        return None, None
-      pos += 2
-      # skip request-id, error-status, error-index (3 integers)
-      for _ in range(3):
-        pos += 2 + data[pos + 1]
-      # varbind list SEQUENCE
-      pos += 2  # skip SEQUENCE tag + length
-      # first varbind SEQUENCE
-      pos += 2  # skip SEQUENCE tag + length
-      # OID
-      if data[pos] != 0x06:
-        return None, None
-      oid_len = data[pos + 1]
-      oid_bytes = data[pos + 2: pos + 2 + oid_len]
-      # decode OID
-      parts = [str(oid_bytes[0] // 40), str(oid_bytes[0] % 40)]
-      i = 1
-      while i < len(oid_bytes):
-        if oid_bytes[i] < 128:
-          parts.append(str(oid_bytes[i]))
-          i += 1
-        else:
-          val = 0
-          while i < len(oid_bytes) and oid_bytes[i] & 0x80:
-            val = (val << 7) | (oid_bytes[i] & 0x7F)
-            i += 1
-          if i < len(oid_bytes):
-            val = (val << 7) | oid_bytes[i]
-            i += 1
-          parts.append(str(val))
-      oid_str = ".".join(parts)
-      pos += 2 + oid_len
-      # value
-      val_tag = data[pos]
-      val_len = data[pos + 1]
-      val_raw = data[pos + 2: pos + 2 + val_len]
-      if val_tag == 0x04:  # OCTET STRING
-        value = val_raw.decode("utf-8", errors="replace")
-      elif val_tag == 0x02:  # INTEGER
-        value = str(int.from_bytes(val_raw, "big", signed=True))
-      elif val_tag == 0x43:  # TimeTicks
-        value = str(int.from_bytes(val_raw, "big"))
-      elif val_tag == 0x40:  # IpAddress (APPLICATION 0)
-        if len(val_raw) == 4:
-          value = ".".join(str(b) for b in val_raw)
-        else:
-          value = val_raw.hex()
-      else:
-        value = val_raw.hex()
-      return oid_str, value
-    except Exception:
-      return None, None
-
   _SYSTEM_OID_NAMES = {
     "1.3.6.1.2.1.1.1": "sysDescr",
     "1.3.6.1.2.1.1.3": "sysUpTime",
@@ -774,12 +672,31 @@ class _ServiceInfraMixin(_ServiceProbeBase):
           if stop_event is not None and stop_event.wait(UDP_MIN_INTERVAL):
             raise _WalkStopped()
           request_id = random.randint(1, 0x7FFFFFFF)
-          sock.sendto(self._snmp_build_getnext("public", oid, request_id), (target, port))
+          sock.sendto(snmp_v2c_get("public", oid, request_id, pdu_tag=0xA1, version=0), (target, port))
           # Only the target's reply to this GETNEXT: a foreign or stale datagram is skipped (bounded reads).
-          resp = receive_reply(sock, target, lambda data: snmp_response_to(data, request_id) is not None)
-          if resp is None:
+          reply = None
+          def accepts(data):
+            nonlocal reply
+            parsed = parse_snmp_response(data, include_value_tags=True)
+            if parsed is None or parsed["pdu"] != 0xA2 or parsed["request_id"] != request_id:
+              return False
+            reply = parsed
+            return True
+          if receive_reply(sock, target, accepts) is None:
             break
-          resp_oid, resp_val = self._snmp_parse_response(resp)
+          if not reply["values"]:
+            break
+          resp_oid, value_tag, raw_value = reply["values"][0]
+          if value_tag == 0x04:  # OCTET STRING
+            resp_val = raw_value.decode("utf-8", errors="replace")
+          elif value_tag == 0x02:  # INTEGER
+            resp_val = str(int.from_bytes(raw_value, "big", signed=True))
+          elif value_tag == 0x43:  # TimeTicks
+            resp_val = str(int.from_bytes(raw_value, "big"))
+          elif value_tag == 0x40 and len(raw_value) == 4:  # IpAddress
+            resp_val = ".".join(str(byte) for byte in raw_value)
+          else:
+            resp_val = raw_value.hex()
           if resp_oid is None or not resp_oid.startswith(prefix + "."):
             break
           results.append((resp_oid, resp_val))
@@ -1365,7 +1282,7 @@ class _ServiceInfraMixin(_ServiceProbeBase):
     # RM-164: a null session is a credential submission; under `auth_only` none is attempted.
     guest_sessions = getattr(self, "_guest_sessions_allowed", lambda: True)()
     if not guest_sessions:
-      raw["null_session"] = "skipped: credential_attempts auth_only"
+      raw["null_session"] = AUTH_ONLY_SKIPPED
     samba_version = self._smb_try_null_session(target, port) if guest_sessions else None
     if samba_version:
       raw["samba_version"] = samba_version

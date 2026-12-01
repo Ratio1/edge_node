@@ -13,9 +13,9 @@ from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields
 from ...models.finding_schema import AUTHENTICATED_ACTION_NOT_APPLICABLE
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
-from ._base import _ServiceProbeBase
+from ._base import AUTH_ONLY_SKIPPED, _ServiceProbeBase
 
-PG_AUTH_TYPE_SKIPPED = "skipped: credential_attempts auth_only"  # raw `auth_type` value when no StartupMessage is sent
+PG_AUTH_TYPE_SKIPPED = AUTH_ONLY_SKIPPED  # raw `auth_type` value when no StartupMessage is sent
 
 
 # Common per-probe metadata reused below (kept as module-level for

@@ -109,7 +109,7 @@ class TestProductChecks(unittest.TestCase):
     worker, _ = _worker(auth_mode="none")
     session = FakeSession(ODOO)
     worker.auth.make_anonymous_session.side_effect = lambda: session
-    worker.app_detector = app_detection.detect_application
+    worker.app_detector = blackbox.rules.detect_application
     worker._run_detection_pass()
     info = _stored(worker)
     self.assertEqual([m for m, _, _ in session.sent if m == "POST"], [])

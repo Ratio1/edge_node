@@ -810,11 +810,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
 
   def test_job_config_auth_mode_absent_reads_required_and_anything_but_the_two_values_fails(self):
     from extensions.business.cybersec.red_mesh.models.archive import JobConfig
-    plugin = self._build_mock_plugin(job_id="anon-cfg")
-    self.assertNotIn("error", self._launch_network(plugin))
-    config = self._latest_job_config(plugin)
-    old = {key: value for key, value in config.items() if key != "auth_mode"}
-    self.assertEqual(JobConfig.from_dict(old).auth_mode, "required")
+    config = {"target": "192.0.2.10", "start_port": 80, "end_port": 80}
+    self.assertEqual(JobConfig.from_dict(config).auth_mode, "required")
     self.assertEqual(JobConfig.from_dict(dict(config, auth_mode="none")).to_dict()["auth_mode"], "none")
     for value in ("bogus", "", None, 0, "None"):
       with self.assertRaises(ValueError, msg=repr(value)):

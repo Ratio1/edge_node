@@ -11,11 +11,11 @@ from datetime import datetime
 
 from ..constants import JOB_STATUS_RUNNING, JOB_STATUS_SCHEDULED_FOR_STOP, RUN_MODE_CONTINUOUS_MONITORING
 from ..repositories import JobStateRepository
+from ..tenancy.engagements import ROE_STRICT
 
 STOP_ALL_REASON = "engagement_stop_all"
 STOP_ALL_READ_SECONDS = 15
 STOP_ALL_OVERDUE_SECONDS = 60
-ROE_STRICT = "roe_strict"
 
 
 def _job_repo(owner):

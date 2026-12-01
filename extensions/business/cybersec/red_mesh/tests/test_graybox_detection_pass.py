@@ -187,7 +187,7 @@ class TestRecord(unittest.TestCase):
     worker, adapter = _worker(_Adapter(default=404))
     worker._run_detection_pass()
     self.assertLessEqual(len(adapter.sent), 12)
-    self.assertTrue({path for _, path in adapter.sent} <= set(app_detection.DETECTION_PATHS))
+    self.assertTrue({path for _, path in adapter.sent} <= set(rules.DETECTION_PATHS))
     self.assertEqual(_record(worker)["product"], "custom")
 
   def test_custom_carries_the_framework_hint_and_a_product_none(self):
