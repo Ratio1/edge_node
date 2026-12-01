@@ -1,0 +1,30 @@
+{
+  "common": [
+    {
+      "title": "Accessible resource: /.env",
+      "severity": "HIGH",
+      "cvss_score": 7.5,
+      "cwe": [
+        538
+      ]
+    },
+    {
+      "title": "Accessible resource: /.git/",
+      "severity": "HIGH",
+      "cvss_score": 7.5,
+      "cwe": [
+        538
+      ]
+    }
+  ],
+  "methods": [
+    {
+      "title": "Risky HTTP methods enabled: PUT, DELETE",
+      "severity": "MEDIUM",
+      "cvss_score": 6.5,
+      "cwe": [
+        749
+      ]
+    }
+  ]
+}

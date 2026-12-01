@@ -4,6 +4,7 @@ import uuid as _uuid
 import requests
 
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...constants import AUTH_SKIPPED
 from ...cve_db import check_cves, probe_cve_fields
@@ -31,6 +32,8 @@ def _error_page_shape(text, path):
 
 # Statuses a healthy server answers for a path that does not exist.
 _NORMAL_MISSING_STATUSES = (404, 410)
+# Struts2 in a page: its error page, its utils object, or a `<s:head/>` asset under `/struts/` (RM-166 I-275).
+_STRUTS_PAGE = _re.compile(r"""Struts Problem Report|StrutsUtils|(?:src|href)=["'][^"']*/struts/[^"']+\.(?:js|css)""")
 
 
 def is_catch_all_title(title):
@@ -41,10 +44,23 @@ def is_catch_all_title(title):
   )
 
 
-def web_base_url(target, port):
-  """The scheme://host[:port] every web probe builds for `port`."""
-  scheme = "https" if port in (443, 8443) else "http"
-  if port in (80, 443):
+def web_scheme(worker, port):
+  """RM-165: the scheme the fingerprint saw on `port` (`port_protocols` "https" or "http"), on any port; 80 stays
+  http. A port the fingerprint did not identify keeps the old rule: https on 443 and 8443, else http."""
+  if port == 80:
+    return "http"
+  protocols = (getattr(worker, "state", None) or {}).get("port_protocols") or {}
+  seen = protocols.get(port, protocols.get(str(port)))
+  if seen in ("http", "https"):
+    return seen
+  return "https" if port in (443, 8443) else "http"
+
+
+def web_base_url(target, port, scheme=None):
+  """The scheme://host[:port] every web probe builds for `port` (`scheme`: `web_scheme`, else the old rule); the
+  port is left out only when it is the scheme's default."""
+  scheme = scheme or ("https" if port in (443, 8443) else "http")
+  if port == (443 if scheme == "https" else 80):
     return f"{scheme}://{target}"
   return f"{scheme}://{target}:{port}"
 
@@ -224,7 +240,7 @@ class _WebDiscoveryMixin:
       Structured findings from endpoint checks.
     """
     findings_list = []
-    base_url = web_base_url(target, port)
+    base_url = web_base_url(target, port, web_scheme(self, port))
 
     # --- Catch-all detection: 200-for-all ---
     catch_all = self._host_is_catch_all(base_url)
@@ -376,10 +392,8 @@ class _WebDiscoveryMixin:
       Structured findings from homepage inspection.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     _MARKER_META = {
       # (severity, title, owasp_id) — private key is A08 (integrity), rest is A01 (access control)
@@ -442,8 +456,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"server": None, "powered_by": None, "generator": None, "technologies": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp = requests.get(base_url, timeout=self._target_timeout(4), verify=False)
@@ -456,7 +470,7 @@ class _WebDiscoveryMixin:
         findings_list.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"Server header disclosed: {server}",
+          title=f"Server header disclosed: {title_value(self, server)}",
           description=f"Server header reveals software: {server}.",
           evidence=f"Server: {server}",
           remediation="Remove or obfuscate the Server header.",
@@ -473,7 +487,7 @@ class _WebDiscoveryMixin:
         findings_list.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"X-Powered-By disclosed: {powered_by}",
+          title=f"X-Powered-By disclosed: {title_value(self, powered_by)}",
           description=f"X-Powered-By header reveals technology: {powered_by}.",
           evidence=f"X-Powered-By: {powered_by}",
           remediation="Remove X-Powered-By header.",
@@ -495,7 +509,7 @@ class _WebDiscoveryMixin:
         findings_list.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"Generator meta tag: {generator}",
+          title=f"Generator meta tag: {title_value(self, generator)}",
           description=f"HTML meta generator reveals CMS/framework: {generator}.",
           evidence=f'<meta name="generator" content="{generator}">',
           remediation="Remove the generator meta tag.",
@@ -515,7 +529,7 @@ class _WebDiscoveryMixin:
           if cms in gen_lower and expected_tech not in srv_lower:
             findings_list.append(Finding(
               severity=Severity.MEDIUM,
-              title=f"Technology mismatch: {raw['generator']} on {raw['server']}",
+              title=f"Technology mismatch: {title_value(self, raw['generator'])} on {title_value(self, raw['server'])}",
               description=f"{raw['generator']} typically runs on {expected_tech}, "
                           f"but server is {raw['server']}. Possible reverse proxy or misconfiguration.",
               evidence=f"Generator={raw['generator']}, Server={raw['server']}",
@@ -564,8 +578,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"vpn_endpoints": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     vpn_checks = [
       {
@@ -655,10 +669,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"cms": None, "version": None}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- WordPress detection ---
     wp_version = None
@@ -707,7 +719,7 @@ class _WebDiscoveryMixin:
       findings_list.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"WordPress {wp_version} detected",
+        title=f"WordPress {title_value(self, wp_version, 'version')} detected",
         description=f"WordPress {wp_version} identified on {target}:{port}.",
         evidence="Detection via generator tag or wp-content paths.",
         remediation="Keep WordPress updated to the latest version.",
@@ -781,7 +793,7 @@ class _WebDiscoveryMixin:
       findings_list.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"Drupal {drupal_version} detected",
+        title=f"Drupal {title_value(self, drupal_version, 'version')} detected",
         description=f"Drupal {drupal_version} identified on {target}:{port}.",
         evidence="Detection via CHANGELOG.txt or generator tag.",
         remediation="Keep Drupal updated to the latest version.",
@@ -815,7 +827,7 @@ class _WebDiscoveryMixin:
       findings_list.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"Joomla {joomla_version} detected",
+        title=f"Joomla {title_value(self, joomla_version, 'version')} detected",
         description=f"Joomla {joomla_version} identified on {target}:{port}.",
         evidence="Detection via /administrator/ page.",
         remediation="Keep Joomla updated to the latest version.",
@@ -888,7 +900,8 @@ class _WebDiscoveryMixin:
       except Exception:
         pass
 
-    if ignition_detected:
+    # RM-164: under roe_strict the GET health-check above is the whole test; the POST is not sent.
+    if ignition_detected and not getattr(self, "roe_strict", False):
       # CVE-2021-3129: check execute-solution endpoint
       try:
         resp = requests.post(
@@ -942,7 +955,7 @@ class _WebDiscoveryMixin:
       findings.append(Finding(
         severity=Severity.HIGH,
         cvss_vector=V.RCE_UNCONFIRMED,
-        title=f"{cms_name} {version} is end-of-life (EOL since {eol_date})",
+        title=f"{cms_name} {title_value(self, version, 'version')} is end-of-life (EOL since {eol_date})",
         description=f"This {cms_name} version no longer receives security patches.",
         evidence=f"Version: {version}, EOL: {eol_date}",
         remediation=f"Upgrade to the latest supported {cms_name} version.",
@@ -979,7 +992,7 @@ class _WebDiscoveryMixin:
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"WordPress plugin version exposed: {name} {version}",
+          title=f"WordPress plugin version exposed: {name} {title_value(self, version, 'version')}",
           description=f"Plugin {name} detected via readme.txt. "
                       "Version disclosure aids targeted exploit search.",
           evidence=f"GET {url} → Stable tag: {version}",
@@ -1041,8 +1054,8 @@ class _WebDiscoveryMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. Trigger a 404 and inspect the error page ---
     try:
@@ -1162,8 +1175,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"java_server": None, "version": None, "framework": None}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. WebLogic detection ---
     weblogic_version = None
@@ -1200,7 +1213,7 @@ class _WebDiscoveryMixin:
       raw["version"] = weblogic_version
       findings_list.append(Finding(
         severity=Severity.MEDIUM,
-        title=f"WebLogic Server {weblogic_version} detected",
+        title=f"WebLogic Server {title_value(self, weblogic_version, 'version')} detected",
         description=f"Oracle WebLogic Server {weblogic_version} identified on {target}:{port}.",
         evidence="Detection via /console/login/LoginForm.jsp or error page.",
         remediation="Restrict access to the WebLogic console; keep WebLogic patched.",
@@ -1289,7 +1302,7 @@ class _WebDiscoveryMixin:
       findings_list.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"Apache Tomcat {tomcat_version} detected",
+        title=f"Apache Tomcat {title_value(self, tomcat_version, 'version')} detected",
         description=f"Apache Tomcat {tomcat_version} identified on {target}:{port}.",
         evidence="Detection via default page, error page, or Server header.",
         remediation="Keep Tomcat updated; remove default applications.",
@@ -1344,7 +1357,7 @@ class _WebDiscoveryMixin:
       findings_list.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"{raw['java_server']} {jboss_version} detected",
+        title=f"{raw['java_server']} {title_value(self, jboss_version, 'version')} detected",
         description=f"{raw['java_server']} {jboss_version} identified on {target}:{port}.",
         evidence=f"Detection via X-Powered-By header or welcome page.",
         remediation="Keep application server updated; restrict management interfaces.",
@@ -1358,7 +1371,7 @@ class _WebDiscoveryMixin:
           findings_list.append(Finding(
             severity=Severity.HIGH,
             cvss_vector=V.RCE_UNCONFIRMED,
-            title=f"JBoss AS {jboss_version} is end-of-life (EOL since {eol_date})",
+            title=f"JBoss AS {title_value(self, jboss_version, 'version')} is end-of-life (EOL since {eol_date})",
             description=f"JBoss AS {jboss_version} no longer receives security patches.",
             evidence=f"Version: {jboss_version}, EOL: {eol_date}",
             remediation="Migrate to WildFly or JBoss EAP.",
@@ -1436,25 +1449,27 @@ class _WebDiscoveryMixin:
       ))
 
     # --- 5. Struts2 detection ---
+    # RM-166 (I-275): a Struts body marker; never a path that merely answers, nor `.action`/`.do` text.
     struts_detected = False
     struts_evidence = ""
     # 5a. Check /struts/utils.js — present in all Struts2 apps using <s:head/> tag
-    try:
-      resp = requests.get(base_url + "/struts/utils.js", timeout=self._target_timeout(3), verify=False)
-      if resp.ok and len(resp.text) > 50:
-        struts_detected = True
-        struts_evidence = "/struts/utils.js present"
-    except Exception:
-      pass
-    # 5b. Check homepage for .action/.do URLs or Struts indicators
+    if self._host_is_catch_all(base_url):
+      self._withhold_on_catch_all(base_url, "_web_test_java_servers", "/struts/utils.js")
+    else:
+      try:
+        resp = requests.get(base_url + "/struts/utils.js", timeout=self._target_timeout(3), verify=False)
+        if resp.ok and "StrutsUtils" in resp.text:
+          struts_detected = True
+          struts_evidence = "/struts/utils.js present"
+      except Exception:
+        pass
+    # 5b. Check homepage for a Struts error page or Struts tag assets
     if not struts_detected:
       try:
         resp = requests.get(base_url, timeout=self._target_timeout(3), verify=False)
-        body = resp.text[:10000]
-        struts_indicators = [".action", ".do", "struts", "Struts Problem Report"]
-        if any(ind in body for ind in struts_indicators):
+        if _STRUTS_PAGE.search(resp.text[:10000]):
           struts_detected = True
-          struts_evidence = ".action/.do URLs or Struts indicators in page"
+          struts_evidence = "Struts error page or Struts tag assets in page"
       except Exception:
         pass
     if struts_detected:
@@ -1498,7 +1513,7 @@ class _WebDiscoveryMixin:
         findings_list.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"Eclipse Jetty {jetty_version} detected",
+          title=f"Eclipse Jetty {title_value(self, jetty_version, 'version')} detected",
           description=f"Jetty {jetty_version} identified on {target}:{port} via Server header.",
           evidence=f"Server: {srv}",
           remediation="Keep Jetty updated; remove Server header in production.",
@@ -1559,8 +1574,8 @@ class _WebDiscoveryMixin:
     """
     findings_list = []
     raw = {"js_libraries": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp = requests.get(base_url, timeout=self._target_timeout(4), verify=False)
@@ -1595,7 +1610,7 @@ class _WebDiscoveryMixin:
         if eol_note:
           findings_list.append(Finding(
             severity=Severity.MEDIUM,
-            title=f"End-of-life JS library: {lib_name} {version}",
+            title=f"End-of-life JS library: {lib_name} {title_value(self, version, 'version')}",
             description=f"{lib_name} {version} is {eol_note}. "
                         "No security patches are available.",
             evidence=f"Detected {lib_name} {version} in page source.",
@@ -1607,7 +1622,7 @@ class _WebDiscoveryMixin:
         else:
           findings_list.append(Finding(
             severity=Severity.INFO,
-            title=f"JS library detected: {lib_name} {version}",
+            title=f"JS library detected: {lib_name} {title_value(self, version, 'version')}",
             description=f"{lib_name} {version} detected in page source.",
             evidence=f"Version {version} found via script tag analysis.",
             remediation="Keep client-side libraries updated.",

@@ -4,6 +4,7 @@ import re
 
 import requests
 
+from ..evidence_mask import bounded
 from .base import ProbeBase
 from ... import cvss_vectors as V
 
@@ -175,6 +176,9 @@ class ApiAccessProbes(ProbeBase):
 
     owner_value = str(data.get(ep.owner_field)) if owner_present else ""
     tenant_value = str(data.get(tenant_field)) if tenant_present else ""
+    # Response-derived text kept in evidence: masked and cut (RM-273 3e).
+    shown_owner = bounded(owner_value, 80, self._scrub_for_emission)
+    shown_tenant = bounded(tenant_value, 80, self._scrub_for_emission)
     owner_mismatch = bool(owner_present and expected_owner
                             and owner_value != expected_owner)
     tenant_mismatch = bool(
@@ -196,20 +200,20 @@ class ApiAccessProbes(ProbeBase):
         "response_status=200",
         "content_type=application/json",
         f"owner_field={ep.owner_field}",
-        f"owner_value={owner_value}",
+        f"owner_value={shown_owner}",
         f"expected_owner={expected_owner}",
         f"test_id={test_id}",
       ]
       if tenant_mismatch:
         evidence.append(f"tenant_field={tenant_field}")
-        evidence.append(f"tenant_value={tenant_value}")
+        evidence.append(f"tenant_value={shown_tenant}")
         evidence.append(f"expected_tenant={expected_tenant}")
       if sensitive_fields:
         evidence.append("pii_fields=" + ",".join(sorted(sensitive_fields)))
       replay = [
         "Authenticate as the regular (low-privileged) user.",
         f"GET {url}",
-        f"Observe the response carries {ep.owner_field}={owner_value!r} "
+        f"Observe the response carries {ep.owner_field}={shown_owner!r} "
         "even though the requester is not the owner.",
       ]
       self.emit_vulnerable(
@@ -229,7 +233,7 @@ class ApiAccessProbes(ProbeBase):
       "PT-OAPI1-01", title, owasp,
       [f"endpoint={url}", "response_status=200",
        f"owner_field={ep.owner_field}",
-       f"owner_value={owner_value}",
+       f"owner_value={shown_owner}",
        f"expected_owner={expected_owner}"],
     )
     return "clean"

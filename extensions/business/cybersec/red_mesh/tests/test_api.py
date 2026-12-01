@@ -256,6 +256,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin.cfg_monitor_interval = 60
     plugin.cfg_scanner_identity = ""
     plugin.cfg_scanner_user_agent = ""
+    plugin.cfg_roe_enforcement_rolled_out = False
     plugin.cfg_nr_local_workers = 2
     plugin.cfg_scan_target_allowlist = []
     plugin.cfg_network_concurrency_warning_threshold = 16
@@ -610,6 +611,211 @@ class TestPhase1ConfigCID(unittest.TestCase):
     config = self._latest_job_config(plugin)
     self.assertEqual((config["engagement_authorized_ports"], config["engagement_authorized_tests"]),
                      ([[1, 1024]], "all"))
+
+  def test_until_rollout_an_auth_only_or_roe_strict_launch_is_refused_and_audited_with_no_job_persisted(self):
+    # RM-281 launcher refusal, kept by RM-164 behind `ROE_ENFORCEMENT_ROLLED_OUT` (default False): an old worker in
+    # a mixed-version network would run the job lax. Before `persist_job_config_with_secrets`.
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      for engagement, profile in ((self._scoped(credential_attempts="auth_only"), None), (self._scoped(), "roe_strict"),
+                                  (self._scoped(credential_attempts="bogus"), None)):
+        with self.subTest(name, profile=profile):
+          plugin = self._build_mock_plugin(job_id="roe-guard")
+          self._refused(plugin, launch(plugin, engagement=engagement, safety_profile=profile),
+                        "roe_enforcement_unavailable")
+          plugin.chainstore_hset.assert_not_called()
+          self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+    plugin = self._build_mock_plugin(job_id="lax")
+    self.assertNotIn("error", self._launch_network(plugin, engagement=self._scoped()))  # a lax launch: as today
+
+  def test_a_launch_on_an_auth_only_asset_runs_and_snapshots_the_asset_value(self):
+    # With the rollout flag on, the workers enforce the key.
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      with self.subTest(name):
+        plugin = self._build_mock_plugin(job_id="roe-enforced")
+        plugin.cfg_roe_enforcement_rolled_out = True
+        self.assertNotIn("error", launch(plugin, engagement=self._scoped(credential_attempts="auth_only")))
+        config = self._latest_job_config(plugin)
+        self.assertEqual((config["engagement_credential_attempts"], config.get("safety_profile")), ("auth_only", None))
+
+  def test_a_roe_strict_launch_snapshots_the_effective_value_stateful_off_and_an_identifying_user_agent(self):
+    # RM-164: the launcher writes `auth_only` (so an RM-281 Phase 1 worker aborts the job too), whatever the asset says.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      with self.subTest(name):
+        plugin = self._build_mock_plugin(job_id="roe-strict")
+        plugin.cfg_roe_enforcement_rolled_out = True
+        result = launch(plugin, engagement=self._scoped(), safety_profile="roe_strict")
+        self.assertNotIn("error", result, result)
+        config = self._latest_job_config(plugin)
+        self.assertEqual((config["safety_profile"], config["engagement_credential_attempts"]), ("roe_strict", "auth_only"))
+        self.assertIs(config.get("allow_stateful_probes", False), False)
+        self.assertRegex(config["scanner_user_agent"], r"^RedMesh/\S+ \(job \S+\)$")
+        self.assertEqual(JobConfig.from_dict(config).safety_profile, "roe_strict")
+    plugin = self._build_mock_plugin(job_id="roe-bogus")
+    self.assertEqual(self._launch_network(plugin, engagement=self._scoped(), safety_profile="lax")["error"],
+                     "validation_error")
+    with self.assertRaises(ValueError):  # a node that does not know a profile does not run it lax
+      JobConfig.from_dict({**config, "safety_profile": "lax"})
+
+  def test_the_job_config_snapshots_the_credential_attempts_beside_the_scope_and_it_survives_from_dict(self):
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for engagement, expected in ((self._scoped(), "allowed"), (self._scoped(credential_attempts="allowed"), "allowed")):
+      plugin = self._build_mock_plugin(job_id="roe-snapshot")
+      self.assertNotIn("error", self._launch_network(plugin, engagement=engagement))
+      config = self._latest_job_config(plugin)
+      self.assertEqual(config["engagement_credential_attempts"], expected)
+      self.assertEqual(JobConfig.from_dict(config).engagement_credential_attempts, expected)
+    self.assertEqual(JobConfig.from_dict({**config, "engagement_credential_attempts": "auth_only"}).to_dict()[
+      "engagement_credential_attempts"], "auth_only")
+
+  def test_the_job_config_snapshots_allow_unauthenticated_and_it_survives_from_dict(self):
+    # RM-281 Phase 2: false for an engagement without the key, true when the targeted asset holds it.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for engagement, expected in ((self._scoped(), False), (self._scoped(allow_unauthenticated=True), True)):
+      plugin = self._build_mock_plugin(job_id="unauth-snapshot")
+      self.assertNotIn("error", self._launch_network(plugin, engagement=engagement))
+      config = self._latest_job_config(plugin)
+      self.assertIs(config["engagement_allow_unauthenticated"], expected)
+      self.assertIs(JobConfig.from_dict(config).engagement_allow_unauthenticated, expected)
+    # An archive from before the key reads false.
+    old = {key: value for key, value in config.items() if key != "engagement_allow_unauthenticated"}
+    self.assertIs(JobConfig.from_dict(old).engagement_allow_unauthenticated, False)
+    # Only a real true widens a scan: a truthy non-bool reads false.
+    for value in ("false", "true", 1, {}):
+      self.assertIs(JobConfig.from_dict(dict(config, engagement_allow_unauthenticated=value)).engagement_allow_unauthenticated, False)
+
+  # RM-273 Phase 3a: `auth_mode`.
+  def _anonymous_launch(self, gate=True, roe=True, allow=True, **kwargs):
+    """A webapp launch with `auth_mode none` and no credentials; `gate` patches the activation constant, `roe` keeps
+    the `auth_only` launcher refusal (effective under `none`) on, as `ROE_ENFORCEMENT_ROLLED_OUT` False does."""
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    plugin = self._build_mock_plugin(job_id="anon")
+    plugin.cfg_roe_enforcement_rolled_out = not roe
+    kwargs = {"official_username": "", "official_password": "", "regular_username": "", "regular_password": "",
+              "auth_mode": "none", **kwargs}
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate):
+      result = self._launch_webapp(plugin, engagement=self._scoped(allow_unauthenticated=True) if allow else self._scoped(),
+                                   **kwargs)
+    return plugin, result
+
+  def _audited_reason(self, plugin):
+    self.assertEqual(plugin._log_audit_event.call_args.args[0], "launch_refused")
+    return plugin._log_audit_event.call_args.args[1]["reason"]
+
+  def test_a_none_launch_is_refused_while_the_activation_gate_is_off_before_anything_else_is_checked(self):
+    # The constant ships True (RM-276 lab step 7); off, credentials, a missing asset key and a bad target are all behind it.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    self.assertIs(launch_api.ANONYMOUS_MODE_ENABLED, True)
+    for kwargs in ({}, {"allow": False}, {"regular_username": "u", "regular_password": "p"}, {"target_url": "ftp://x"}):
+      with self.subTest(kwargs):
+        plugin, result = self._anonymous_launch(gate=False, **kwargs)
+        self._refused(plugin, result, "anonymous_mode_unavailable")
+        self.assertEqual(self._audited_reason(plugin), "anonymous_mode_unavailable")
+
+  def test_a_none_launch_needs_an_engagement_asset_that_allows_it_and_no_app_credentials(self):
+    plugin, result = self._anonymous_launch(allow=False)
+    self._refused(plugin, result, "anonymous_not_allowed")
+    self.assertEqual(self._audited_reason(plugin), "anonymous_not_allowed")
+    for name, value in (("official_username", "a"), ("official_password", "a"), ("regular_username", "a"),
+                        ("regular_password", "a"), ("bearer_token", "a"), ("api_key", "a"),
+                        ("bearer_refresh_token", "a"), ("regular_bearer_token", "a"), ("regular_api_key", "a"),
+                        ("regular_bearer_refresh_token", "a"), ("weak_candidates", ["a"]),
+                        ("target_config_secrets", {"ref": "a"}),
+                        ("target_config", {"misconfig": {"jwt_endpoints": {"username": "a"}}}),
+                        ("target_config", {"misconfig": {"jwt_endpoints": {"password": "a"}}}),
+                        ("target_config", {"api_security": {"token_endpoints": {"token_request_body": {"k": "v"}}}})):
+      with self.subTest(name, value=value):
+        plugin, result = self._anonymous_launch(**{name: value})
+        self._refused(plugin, result, "anonymous_credentials_refused")
+        self.assertEqual(self._audited_reason(plugin), "anonymous_credentials_refused")
+
+  def test_a_non_tenant_none_launch_is_refused_and_audited(self):
+    # No execution context (so no engagement): `anonymous_not_allowed` behind the gate, audited with empty selectors.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    for gate, reason in ((False, "anonymous_mode_unavailable"), (True, "anonymous_not_allowed")):
+      plugin = self._build_mock_plugin(job_id="anon-none-ctx")
+      with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate):
+        for target in ("https://example.com/app", ""):   # refused before the target is checked
+          result = launch_api.launch_webapp_scan(plugin, execution_context=None, target_url=target,
+                                                 authorized=True, auth_mode="none")
+          self.assertEqual((result["error"], result["status_code"]), (reason, 400))
+          self.assertEqual(self._audited_reason(plugin), reason)
+      plugin.r1fs.add_json.assert_not_called()
+
+  def test_a_none_launch_does_not_need_the_unverified_auth_confirmation(self):
+    # `auth_type` and its descriptor are ignored under none, so `allow_unverified_auth` adds no unsafe confirmation.
+    target_config = {"api_security": {"auth": {"auth_type": "bearer", "allow_unverified_auth": True}}}
+    plugin, result = self._anonymous_launch(roe=False, target_config=target_config)
+    self.assertNotIn("error", result, result)
+    plugin = self._build_mock_plugin(job_id="anon-required")
+    result = self._launch_webapp(plugin, regular_bearer_token="t", regular_username="", regular_password="",
+                                 target_config=target_config)
+    self.assertIn("confirmation", result["message"])
+
+  def test_a_none_launch_is_refused_roe_enforcement_unavailable_until_the_rollout_flag_is_on(self):
+    plugin, result = self._anonymous_launch()
+    self._refused(plugin, result, "roe_enforcement_unavailable")
+    self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+
+  def test_a_roe_strict_launch_with_no_engagement_snapshots_auth_only(self):
+    # A launch with no execution context fails the binding check today; the snapshot rule still must not depend on it.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    self._mock_plugin_modules()
+    for rolled_out in (False, True):
+      plugin = self._build_mock_plugin(job_id="roe-no-engagement")
+      self._bind_launch_helpers(plugin)
+      plugin.cfg_roe_enforcement_rolled_out = rolled_out
+      with patch.object(launch_api, "validate_effective_config"):
+        result = launch_api.launch_network_scan(plugin, execution_context=None, target="192.0.2.10", start_port=1,
+                                                end_port=10, authorized=True, safety_profile="roe_strict")
+      if not rolled_out:
+        self._refused(plugin, result, "roe_enforcement_unavailable")
+        continue
+      self.assertNotIn("error", result, result)
+      self.assertEqual(self._latest_job_config(plugin)["engagement_credential_attempts"], "auth_only")
+
+  def test_a_none_launch_ignores_auth_type_allows_gateway_secrets_and_snapshots_auth_mode(self):
+    # With the RoE refusal off: no credential-required block, `auth_type` bearer with no token is fine.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    plugin, result = self._anonymous_launch(
+      roe=False, gateway_api_key="GW", target_config={"api_security": {
+        "auth": {"auth_type": "bearer"},
+        "gateway_auth": {"auth_type": "api_key", "api_key_location": "header", "api_key_header_name": "X-Gw"}}})
+    self.assertNotIn("error", result, result)
+    config = self._latest_job_config(plugin)
+    self.assertEqual(config["auth_mode"], "none")
+    self.assertEqual(JobConfig.from_dict(config).auth_mode, "none")
+    self.assertIs(config["engagement_allow_unauthenticated"], True)
+
+  def test_the_auth_mode_parameter_reads_none_or_required_only_and_defaults_to_required(self):
+    plugin = self._build_mock_plugin(job_id="anon-default")
+    self.assertNotIn("error", self._launch_webapp(plugin))
+    self.assertEqual(self._latest_job_config(plugin)["auth_mode"], "required")
+    for value in ("bogus", "None", "optional", 1):
+      plugin = self._build_mock_plugin(job_id="anon-bad")
+      self.assertEqual(self._launch_webapp(plugin, auth_mode=value)["error"], "validation_error")
+      plugin.r1fs.add_json.assert_not_called()
+    # A non-webapp launch_test refuses any value but `required`: nothing there reads it.
+    for value in ("none", "bogus"):
+      plugin = self._build_mock_plugin(job_id="anon-net")
+      self.assertEqual(self._launch(plugin, auth_mode=value)["error"], "validation_error")
+      plugin.r1fs.add_json.assert_not_called()
+    # The compatibility shim forwards it: with the gate off, the gate's refusal shows `none` arrived.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    plugin = self._build_mock_plugin(job_id="anon-shim")
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", False):
+      result = self._launch(plugin, scan_type="webapp", target="", target_url="https://example.com/app",
+                            regular_username="user", regular_password="pass", auth_mode="none")
+    self._refused(plugin, result, "anonymous_mode_unavailable")
+
+  def test_job_config_auth_mode_absent_reads_required_and_anything_but_the_two_values_fails(self):
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    config = {"target": "192.0.2.10", "start_port": 80, "end_port": 80}
+    self.assertEqual(JobConfig.from_dict(config).auth_mode, "required")
+    self.assertEqual(JobConfig.from_dict(dict(config, auth_mode="none")).to_dict()["auth_mode"], "none")
+    for value in ("bogus", "", None, 0, "None"):
+      with self.assertRaises(ValueError, msg=repr(value)):
+        JobConfig.from_dict(dict(config, auth_mode=value))
 
   def test_an_unknown_request_exclusion_is_refused_by_name_on_every_launch_path(self):
     # I-185: catalogue ids such as `graybox` are not feature names; no alias, no silent drop.
@@ -3768,8 +3974,8 @@ class TestPhase4UiAggregate(unittest.TestCase):
     Plugin = self._get_plugin_class()
     plugin._count_services = lambda si: Plugin._count_services(plugin, si)
     plugin._dedupe_items = lambda items: Plugin._dedupe_items(items)
-    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None: Plugin._extract_graybox_ui_stats(
-      plugin, aggregated, latest_pass
+    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None, job_config=None: Plugin._extract_graybox_ui_stats(
+      plugin, aggregated, latest_pass, job_config
     )
     plugin._compute_ui_aggregate = lambda passes, agg, job_config=None, triage=None: Plugin._compute_ui_aggregate(
       plugin, passes, agg, job_config=job_config, triage=triage
@@ -3967,8 +4173,10 @@ class TestPhase4UiAggregate(unittest.TestCase):
       "scenarios_vulnerable": 1,
     }
     agg = self._make_webapp_aggregated()
+    agg["detected_app"] = {"product": "odoo", "version": None, "framework": None, "evidence": {"markers": ["web/login"]}}
 
     result = plugin._compute_ui_aggregate([p], agg, job_config={"scan_type": "webapp"}).to_dict()
+    self.assertEqual(result["graybox_detected_app"], agg["detected_app"])
     self.assertEqual(result["scan_type"], "webapp")
     self.assertEqual(result["total_routes_discovered"], 2)
     self.assertEqual(result["total_forms_discovered"], 2)
@@ -4184,8 +4392,8 @@ class TestPhase3Archive(unittest.TestCase):
     )
     plugin._count_services = lambda si: Plugin._count_services(plugin, si)
     plugin._dedupe_items = lambda items: Plugin._dedupe_items(items)
-    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None: Plugin._extract_graybox_ui_stats(
-      plugin, aggregated, latest_pass
+    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None, job_config=None: Plugin._extract_graybox_ui_stats(
+      plugin, aggregated, latest_pass, job_config
     )
     plugin.SEVERITY_ORDER = Plugin.SEVERITY_ORDER
     plugin.CONFIDENCE_ORDER = Plugin.CONFIDENCE_ORDER

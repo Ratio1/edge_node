@@ -6,10 +6,13 @@ Probes receive fully initialized collaborators — they don't manage
 sessions or credentials themselves.
 """
 
+import contextlib
 import dataclasses
+from urllib.parse import urlsplit
 
 import requests
 
+from ..evidence_mask import mask_body
 from ..budget import RequestRefused
 from ..safety import GrayboxAbort
 from ..findings import (
@@ -122,7 +125,7 @@ def _curl_reproduction(response, scrub):
   return " ".join(parts)
 
 
-def _artifact_from_response(response, scrub):
+def _artifact_from_response(response, scrub, secret_paths=()):
   """Build a redacted evidence artifact from the response that triggered a finding.
 
   `GrayboxEvidenceArtifact` was dead schema — zero constructions outside tests —
@@ -141,7 +144,13 @@ def _artifact_from_response(response, scrub):
   request_body = getattr(request, "body", None)
   status = getattr(response, "status_code", "")
   response_headers = _string_items(getattr(response, "headers", None))
-  body = _as_text(getattr(response, "text", ""))
+  # Evidence rule (RM-273 3e): the body is masked, or keys only on a secret path, before it is kept.
+  # A redirect hop that was a secret path makes the final body one too.
+  history = getattr(response, "history", None)
+  hops = [getattr(h, "url", "") for h in history] if isinstance(history, (list, tuple)) else []
+  body = mask_body(
+    _as_text(getattr(response, "text", "")), [url, *hops], secret_paths, _SCRUB_WINDOW_CHARS, scrub,
+  )
 
   # Scrub over a window wider than what is kept, then truncate. Cutting first
   # split secrets that straddle the boundary, leaving a prefix the pattern no
@@ -197,6 +206,20 @@ class ProbeBase:
   requires_auth: bool = True
   requires_regular_session: bool = False
   is_stateful: bool = False
+  # RM-273 Phase 3: the job's `auth_mode`; the worker sets it on the instance (slice 3b) when it is `none`.
+  auth_mode: str = "required"
+  # RM-164: the worker sets these on the instance. A suppressed scenario is not called; `roe_strict` turns the
+  # intrusive variants off (time-based SQLi above 2 s).
+  suppressed_ids: frozenset = frozenset()
+  roe_strict: bool = False
+  credential_attempts: str = "allowed"
+  # The legacy family methods that carry a suppressible scenario id (`run_safe` names them by method only).
+  LEGACY_RUN_IDS = {
+    "login_rate_limiting": "PT-A02-07", "account_enumeration_timing": "PT-A02-17",
+    "account_enumeration": "PT-A07-04", "login_injection": "PT-A05-01",
+    "password_reset_token": "PT-A07-02", "password_reset_token_reuse": "PT-A02-18",
+    "csrf_bypass": "PT-A02-05", "authenticated_injection": "PT-A03-01",
+  }
 
   def __init__(self, target_url, auth_manager, target_config, safety,
                discovered_routes=None, discovered_forms=None,
@@ -239,6 +262,8 @@ class ProbeBase:
     families, so every worker would repeat them; only slice index 0 runs them.
     """
     if not owns_legacy_families(getattr(self, "allowed_scenario_ids", None)):
+      return
+    if self.LEGACY_RUN_IDS.get(probe_name) in self.suppressed_ids:
       return
     self._run_guarded(probe_name, probe_fn)
 
@@ -331,6 +356,8 @@ class ProbeBase:
 
   def _api_auth_unverified(self) -> bool:
     """Return True when API auth was explicitly accepted without validation."""
+    if self.auth_mode == "none":
+      return False   # RM-273 Phase 3: `auth_type` is ignored under `auth_mode none`
     api_security = getattr(self.target_config, "api_security", None)
     if api_security is None:
       return False
@@ -367,7 +394,7 @@ class ProbeBase:
 
   def run_safe_scenario(self, scenario_id: str, probe_name: str, probe_fn):
     """Run a scenario only when the worker assignment permits it."""
-    if not self.scenario_enabled(scenario_id):
+    if not self.scenario_enabled(scenario_id) or scenario_id in self.suppressed_ids:
       return
     if self._is_api_security_scenario(scenario_id) and self._api_auth_unverified():
       self._emit_auth_unverified(scenario_id)
@@ -610,6 +637,16 @@ class ProbeBase:
     ``inconclusive`` / ``budget_exhausted`` instead of sending half of it.
     """
     return self.request_budget is None or self.request_budget.remaining >= n
+
+  def issuer_login(self, path):
+    """RM-164: a token issuance to `login_path` is the supplied principal's login; elsewhere no marker is needed."""
+    from ..http_client import _login_key
+    client = getattr(self.auth, "http_client", None)
+    login = self._login_url_path()  # compared as the client does: base path, case, `;params`
+    if (client is not None and login and isinstance(path, str) and path
+        and _login_key(urlsplit(self.target_url + "/" + path.lstrip("/")).path) == _login_key(login)):
+      return client.principal_login()
+    return contextlib.nullcontext()
 
   def request(self, session, method: str, url: str, **kwargs):
     """Probe-facing HTTP helper.
@@ -926,13 +963,21 @@ class ProbeBase:
       sanitized = self.safety.sanitize_error(str(value))
     return self._scrub_for_emission(sanitized)
 
+  def _secret_paths(self):
+    """`debug_paths`: bodies from these are stored as key names only."""
+    paths = getattr(getattr(getattr(self, "target_config", None), "misconfig", None), "debug_paths", ()) or ()
+    # The probe GETs target_url + path, so the match is on that URL path (query dropped).
+    return [urlsplit(f"{getattr(self, 'target_url', '')}{p}").path for p in paths]
+
   def evidence_from(self, response):
     """Evidence artifacts for a finding built directly with `GrayboxFinding`.
 
     Same artifact `emit_vulnerable(response=...)` builds, without changing how
     the finding itself is constructed. Empty when there is no response.
     """
-    built = _best_effort(_artifact_from_response, response, self._scrub_for_emission)
+    built = _best_effort(
+      _artifact_from_response, response, self._scrub_for_emission, self._secret_paths(),
+    )
     return self._scrub_for_emission([built]) if built is not None else []
 
   def emit_vulnerable(self, scenario_id, title, severity, owasp, cwe,
@@ -964,7 +1009,9 @@ class ProbeBase:
     # finding carries real request/response evidence rather than only a
     # free-text summary. `evidence_artifacts` remains available for probes that
     # construct their own.
-    built = _best_effort(_artifact_from_response, response, self._scrub_for_emission)
+    built = _best_effort(
+      _artifact_from_response, response, self._scrub_for_emission, self._secret_paths(),
+    )
     if built is not None:
       artifacts.append(built)
     steps = list(replay_steps or [])

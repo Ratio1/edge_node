@@ -5,11 +5,15 @@ Inherits from BaseLocalWorker (Phase 0) and orchestrates:
 Preflight → Authentication → Route Discovery → Probes → Weak Auth → Cleanup.
 """
 
+import hashlib
 import importlib
 from urllib.parse import urlparse
 
-from ..worker.base import BaseLocalWorker
-from ..constants import GRAYBOX_PROBE_REGISTRY
+import requests
+
+from ..tenancy.engagements import ROE_STRICT, effective_credential_attempts
+from ..worker.base import ABORT_RESULT_FIELDS, TRANSPORT_RESULT_FIELDS, BaseLocalWorker, first_non_empty_str as _first_non_empty_str
+from ..constants import GRAYBOX_ANON_CUT_PATHS_KEPT, GRAYBOX_PROBE_REGISTRY
 from .findings import (
   FindingRedactionContext,
   GrayboxEvidenceArtifact,
@@ -17,6 +21,11 @@ from .findings import (
   evidence_blob,
   evidence_content_sha256,
 )
+from .evidence_mask import MASKING_FAILED
+from ..data_minimisation import minimise_finding
+from ..worker.web.app_detection import detection_result
+from ..worker.web import app_detection_rules as rules
+from . import anonymous_runner, app_detection
 from .auth import AuthManager
 from .discovery import DiscoveryModule
 from .budget import RequestRefused
@@ -26,6 +35,7 @@ from .rollback import RollbackJournalRepository
 from .scenario_runtime import GrayboxWorkerAssignment
 from .models import (
   DiscoveryResult,
+  GrayboxCredential,
   GrayboxCredentialSet,
   GrayboxProbeContext,
   GrayboxProbeDefinition,
@@ -46,20 +56,6 @@ from .probes.misconfig import MisconfigProbes
 PROBE_LEVEL_SKIP_OWASP = {
   "_graybox_business_logic": "A04:2021",
 }
-
-
-def _first_non_empty_str(values):
-  """Aggregation helper: return the first truthy string in values.
-
-  Used by get_worker_specific_result_fields() to merge top-level
-  string fields (abort_reason, abort_phase) across multiple workers.
-  Empty strings from non-aborted workers should not overwrite a real
-  reason from an aborted peer.
-  """
-  for value in values or []:
-    if isinstance(value, str) and value:
-      return value
-  return ""
 
 
 # GrayboxAbort lives in graybox.safety (the HTTP gate raises it); re-exported here.
@@ -107,6 +103,26 @@ class GrayboxLocalWorker(BaseLocalWorker):
 
     self.target_url = target_url.rstrip("/")
     self.job_config = job_config
+    self.auth_mode = getattr(job_config, "auth_mode", "required")
+    self.anonymous_results = {}  # per-row raw results of the anonymous runner table (RM-273 3d2 reads them)
+    self.app_detector = rules.detect_application  # RM-166's detector; tests inject a fake
+    if self.auth_mode not in ("required", "none"):
+      raise ValueError(f"unknown auth_mode: {self.auth_mode!r}")
+    # RM-164: the profile and the one effective credential rule (the snapshot holds `auth_only` under roe_strict;
+    # under `none` the worker derives it).
+    self.roe_strict = getattr(job_config, "safety_profile", None) == ROE_STRICT
+    self.credential_attempts = effective_credential_attempts(
+      getattr(job_config, "safety_profile", None), self.auth_mode,
+      getattr(job_config, "engagement_credential_attempts", None))
+    self.suppressed_ids = (
+      (anonymous_runner.ROE_SUPPRESSED if self.credential_attempts == "auth_only" else frozenset())
+      | (anonymous_runner.ROE_STRICT_OFF if self.roe_strict else frozenset()))
+    # RM-165: a pinned URL host or engagement exclusions also run under a policy (no `roe_strict`); the URL host
+    # stays the Host header and SNI while the socket goes to the pin.
+    from ..worker.transport_guard import policy_for
+    self.transport_policy = policy_for(
+      job_config, parsed.hostname, roe_strict=self.roe_strict,
+      user_agent=getattr(job_config, "scanner_user_agent", "") or f"RedMesh (job {job_id})")
     self._execution_identity = execution_identity
     self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
     self._port_key = str(self._port)
@@ -159,6 +175,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
         isinstance(getattr(job_config, "engagement", None), dict)
         and job_config.engagement.get("allow_private_targets") is True),
       execution_binding=getattr(job_config, "execution_binding", None),
+      auth_mode=self.auth_mode,
+      credential_attempts=self.credential_attempts,
     )
 
     # Modules (composition)
@@ -180,6 +198,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "initiator": initiator,
       "target": parsed.hostname,
       "scan_type": "webapp",
+      "auth_mode": self.auth_mode,  # top level, so a job that aborts before auth still reports its mode
       "target_url": self.target_url,
       "open_ports": [self._port],
       "ports_scanned": [self._port],
@@ -206,6 +225,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
         self.assignment.to_dict() if self.assignment.is_valid else {}
       ),
       "rollback_journal": [],
+      # RM-279: one detected_app record per worker; the job record is derived at aggregation.
+      "detected_apps": [],
     }
     self.rollback_journal = RollbackJournalRepository(
       job_id=job_id,
@@ -219,7 +240,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
     # its owning method already closed explicitly.
     self._phase = ""
     self._phase_open = False
-    self._credentials = GrayboxCredentialSet.from_job_config(job_config)
+    # Under none the worker reads no credential field of the job config.
+    self._credentials = (
+      GrayboxCredentialSet(official=GrayboxCredential()) if self.auth_mode == "none"
+      else GrayboxCredentialSet.from_job_config(job_config))
 
   @classmethod
   def get_feature_prefixes(cls):
@@ -276,6 +300,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     # remain available in both running and aggregation-facing
     # snapshots so finalization and live-progress can distinguish
     # safety aborts from clean completion.
+    if self.transport_policy is not None:
+      status.update(self.transport_policy.report_fields())
 
     return status
 
@@ -293,10 +319,16 @@ class GrayboxLocalWorker(BaseLocalWorker):
     execution_authorized = False
     self.metrics.start_scan(1)
     try:
+      # Fail closed: a client with another mode would apply the wrong request rules to this job.
+      if self.http_client.auth_mode != self.auth_mode:
+        self._set_phase("admission")
+        self._abort("Graybox client auth_mode does not match the job.", reason_class="auth_mode_mismatch")
       guard = getattr(self.owner, "_require_worker_execution", None)
       if not callable(guard):
         raise ValueError("Execution unavailable")
-      guard(self.job_id, self.job_config.to_dict(), execution_identity=self._execution_identity)
+      from ..worker.transport_guard import exempt
+      with exempt():  # the node's own record read, not scan traffic
+        guard(self.job_id, self.job_config.to_dict(), execution_identity=self._execution_identity)
       execution_authorized = True
       self._run_preflight_phase()
       if self._check_stopped():
@@ -319,6 +351,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
         return
 
       self._run_lockout_checks(discovery_result)
+      if self._check_stopped():
+        return
+
+      self._run_detection_pass()
 
     except GrayboxAbort as exc:
       if exc.reason_class == "stopped":
@@ -340,11 +376,25 @@ class GrayboxLocalWorker(BaseLocalWorker):
            self._phase or "unknown", exc.reason_class),
         color='y',
       )
+      # After a failed login the pass still runs, anonymously; abort_phase stays authentication.
+      if exc.reason_class == "auth_failed" and not self._check_stopped():
+        try:
+          self._run_detection_pass()
+        except GrayboxAbort as second:
+          # The job stays aborted at authentication (the first abort state); the second
+          # safety event is still attested, and the pass stored its record.
+          self.P(
+            "[ABORT-ATTESTATION] job=%s worker=%s phase=detection reason_class=%s"
+            % (self.job_id, self.local_worker_id, second.reason_class),
+            color='y',
+          )
     except Exception as exc:
       self._record_fatal(self._sanitize_error(str(exc)))
     finally:
       if execution_authorized:
+        self._store_not_run()  # on every end of the job, after whatever ran (the lockout checks included)
         self._safe_cleanup()
+        self._store_missing_detection_record()  # a job refused before execution sent nothing: no record
       if self._phase_open and self._phase:
         self.metrics.phase_end(self._phase)
         self._phase_open = False
@@ -383,7 +433,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
   def _abort_refused(self, exc, where):
     """Abort the scan because a request was refused (budget spent or target throttling)."""
     what = ("Request budget exhausted" if exc.reason == "budget_exhausted"
-            else "Target kept throttling requests")
+            else "Target kept throttling requests" if exc.reason == "target_throttled"
+            else f"Request refused ({exc.reason})")
     self._abort(f"{what} during {where}.", reason_class=exc.reason)
 
   def _run_preflight_phase(self):
@@ -405,7 +456,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
         self._abort(target_error, reason_class="unauthorized_target")
 
       try:
-        preflight_error = self.auth.preflight_check()
+        preflight_error = (
+          self._anonymous_preflight() if self.auth_mode == "none" else self.auth.preflight_check())
       except RequestRefused as exc:
         self._abort_refused(exc, "preflight")
       if preflight_error:
@@ -434,19 +486,35 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self.metrics.phase_end("preflight")
       self._phase_open = False
 
+  def _anonymous_preflight(self):
+    """Reachability only: one HEAD, no redirect followed; any HTTP response counts as reachable."""
+    session = self.auth.make_anonymous_session()
+    self.http_client.set_row("PREFLIGHT", 0)
+    try:
+      # throttle_retry=False: exactly one HEAD; a 429/503 reply is still a reply, so the target is reachable.
+      session.head(self.target_url, allow_redirects=False, timeout=10, throttle_retry=False)
+    except requests.RequestException:
+      return "Target is not reachable."
+    finally:
+      session.close()
+      self.http_client.set_row("")  # back to the default row for discovery
+    return None
+
   def _run_authentication_phase(self):
     self._set_phase("authentication")
     self.metrics.phase_start("authentication")
     self._phase_open = True
     try:
       try:
-        auth_ok = self.auth.authenticate(
-          self._credentials.official, self._credentials.regular,
-        )
+        auth_ok = (
+          self.auth.start_anonymous() if self.auth_mode == "none"
+          else self.auth.authenticate(self._credentials.official, self._credentials.regular))
       except RequestRefused as exc:
         self._abort_refused(exc, "authentication")
-      # Probes read the login page and field names the form search detected.
-      self.target_config = self.auth.target_config
+      # Probes read the login page and field names the form search detected. Under `none` no search runs:
+      # the operator's values stay (RM-273).
+      if self.auth_mode != "none":
+        self.target_config = self.auth.target_config
       self._store_auth_results()
       self.state["completed_tests"].append("graybox_auth")
     finally:
@@ -482,6 +550,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self.state["completed_tests"].append("graybox_discovery")
       return result
     finally:
+      self._publish_crawl_refused()  # also after a stop or an abort mid-crawl
       self.metrics.phase_end("discovery")
       self._phase_open = False
 
@@ -496,7 +565,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       discovered_forms=discovery_result.forms,
       discovered_candidates=discovery_result.candidates,
       regular_username=self._credentials.regular.username if self._credentials.regular else "",
-      allow_stateful=self.job_config.allow_stateful_probes,
+      allow_stateful=self.job_config.allow_stateful_probes and not self.roe_strict,  # RM-164: hard-off
       request_budget=self.request_budget,
       allowed_scenario_ids=(
         None if allowed_scenario_ids is None else tuple(allowed_scenario_ids)
@@ -519,7 +588,10 @@ class GrayboxLocalWorker(BaseLocalWorker):
       excluded_features = set(self.job_config.excluded_features or [])
       graybox_excluded = "graybox" in excluded_features
 
-      if not graybox_excluded:
+      if self.auth_mode == "none":
+        # The table's methods only, never a family run(); 3d2 maps these raw per-row results to outcomes.
+        self.anonymous_results = anonymous_runner.run_anonymous_rows(self, probe_context, excluded_features)
+      elif not graybox_excluded:
         for probe_def in self._iter_probe_definitions():
           if self._check_stopped():
             break
@@ -541,6 +613,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self._phase_open = False
 
   def _run_weak_auth_phase(self, discovery_result: DiscoveryResult):
+    # Under `none` or the effective `auth_only` (RM-164: a supplied candidate list is still spraying) nothing is
+    # sent; the phase still completes and PT-A07-01 gets its suppressed row.
+    if self.auth_mode == "none" or self.credential_attempts == "auth_only":
+      self.state["completed_tests"].append("graybox_weak_auth")
+      return
     # Single source of truth for the weak-auth gate — shared with
     # live-progress so the UI never reports "done" while weak-auth
     # still has work ahead.
@@ -592,7 +669,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     lockout they trigger would make any later session refresh fail.
     """
     excluded = set(self.job_config.excluded_features or [])
-    if "graybox" in excluded or "_graybox_misconfig" in excluded:
+    if (self.auth_mode == "none" or self.credential_attempts == "auth_only"  # RM-164: rows from _store_not_run
+        or "graybox" in excluded or "_graybox_misconfig" in excluded):
       return
     store_key = "_graybox_lockout_checks"
     probe = None
@@ -606,6 +684,111 @@ class GrayboxLocalWorker(BaseLocalWorker):
     except Exception as exc:
       self._record_probe_error(store_key, exc)
       self.metrics.record_probe(store_key, "failed")
+
+  def _run_detection_pass(self):
+    """Detect the application through the graybox client (design §12).
+
+    Raises only a GrayboxAbort that is not a stop, after storing the record.
+    """
+    if self.request_budget is not None and self.request_budget.remaining <= 0:
+      self._store_detection_record(app_detection.build_record(None, None, "budget"))  # skipped
+      return
+    # Before _set_phase, which resets the breaker: a target that is throttling us gets no pass.
+    if getattr(self.safety, "breaker_open", False) is True:
+      self._store_detection_record(app_detection.build_record(None, None, "blocked"))
+      return
+    self._set_phase("detection")
+    self.metrics.phase_start("detection")
+    self._phase_open = True
+    fetch, result, reason, abort = None, None, None, None
+    try:
+      if self.auth_mode == "none":
+        self.http_client.set_row(app_detection.DETECTION_ROW)
+      # POST and query strings fail closed: only an explicit `required` job outside roe_strict (RM-164).
+      writes_allowed = (getattr(self.job_config, "auth_mode", None) == "required"
+                        and self.roe_strict is False)
+      fetch = app_detection.DetectionFetch(
+        self.auth.make_anonymous_session, self.target_url, self.request_budget,
+        self._check_stopped, writes_allowed, anonymous=self.auth_mode == "none", roe_strict=self.roe_strict)
+      result = self.app_detector(fetch)
+    except GrayboxAbort as exc:
+      reason = "stopped" if exc.reason_class == "stopped" else "aborted"
+      abort = None if exc.reason_class == "stopped" else exc
+    except Exception as exc:
+      self.P("[GRAYBOX] detection pass failed: %s" % self._sanitize_error(str(exc)), color='y')
+      reason = "error"
+    finally:
+      try:
+        if fetch is not None:
+          fetch.close()
+        if self.auth_mode == "none":
+          self.http_client.set_row("")
+      except Exception:
+        pass
+      self.metrics.phase_end("detection")
+      self._phase_open = False
+    record = app_detection.build_record(result, fetch, reason)
+    self._store_detection_record(record)
+    self._store_product_checks(result, record)
+    if abort is not None:
+      raise abort
+
+  def _store_product_checks(self, result, record):
+    """The findings and CVE rows of a detector result (RM-166 builders, shared with the blackbox probe) under `web_tests_info`.
+
+    A named product stores everything; `custom` and `unknown` store only the `server` stage's issues, never a product
+    finding or a CVE lookup. The rows are blackbox `Finding` objects (design §12.1).
+    """
+    if not isinstance(result, dict):
+      return
+    if record["product"] in ("custom", "unknown"):
+      if not result.get("server"):
+        return
+      result = dict(result, product=None)
+    try:
+      info = detection_result(self, result, self.state["target"], self._port, probe_id=app_detection.DETECTION_ROW)
+      if self.roe_strict:  # RM-164: the data-minimisation rule, with the blackbox probe's descriptor
+        info["findings"] = [minimise_finding(flat, "web_test_app_detection") for flat in info["findings"]]
+      self.state["web_tests_info"].setdefault(self._port_key, {})[app_detection.DETECTION_ROW] = info
+    except Exception as exc:  # the record is stored: the job goes on
+      self.P("[GRAYBOX] product checks failed: %s" % self._sanitize_error(str(exc)), color='y')
+
+  def _store_missing_detection_record(self):
+    """A job that ended before the pass still gets its record, with the reason."""
+    try:
+      if not self.state.get("detected_apps"):
+        self._store_detection_record(app_detection.build_record(
+          None, None, "stopped" if self._check_stopped() else
+          "aborted" if self.state.get("aborted") else "error"))
+    except Exception as exc:  # runs in the job's finally: never mask the job's own outcome
+      self.P("[GRAYBOX] detection record failed: %s" % self._sanitize_error(str(exc)), color='y')
+
+  def _store_detection_record(self, record):
+    self.state["detected_apps"] = [dict(record, worker=self.local_worker_id)]
+
+  def _store_not_run(self):
+    """One row, with its reason, for each enabled id that was not called (design §5.3 piece 3).
+
+    Under `none` every not-called id; under `required` with the effective `auth_only` (RM-164) the suppressed ids,
+    with the client's login-path refusal record read into them.
+    """
+    if self.auth_mode != "none" and self.credential_attempts != "auth_only":
+      return
+    try:
+      assigned = getattr(self.job_config, "assigned_scenario_ids", None)
+      excluded = set(self.job_config.excluded_features or [])
+      rows = (anonymous_runner.not_run_rows(assigned, excluded, self.anonymous_results) if self.auth_mode == "none"
+              else anonymous_runner.suppressed_rows(assigned, excluded, self.http_client.record()))
+      if rows:
+        self._store_findings("_graybox_not_run", rows)
+    except Exception as exc:  # runs in the job's finally: never mask the job's own outcome
+      self.P("[GRAYBOX] not-run rows failed: %s" % self._sanitize_error(str(exc)), color='y')
+
+  def _apply_profile(self, probe):
+    """RM-164: the job's suppressed ids, profile and credential rule, on a probe instance before it runs."""
+    probe.suppressed_ids = self.suppressed_ids
+    probe.roe_strict = self.roe_strict
+    probe.credential_attempts = self.credential_attempts
 
   def _keep_partial(self, key, probe):
     """A stop (or abort) interrupted a probe: keep the findings it had collected."""
@@ -667,6 +850,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
         probe = from_context(probe_context)
       else:
         probe = probe_cls(**probe_context.to_kwargs())
+      self._apply_profile(probe)
       run_result = self._normalize_probe_run_result(probe.run())
       self._store_findings(store_key, run_result)
       self.metrics.record_probe(store_key, run_result.outcome)
@@ -684,6 +868,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     an authenticated session. Callers should NOT swallow the exception;
     it propagates to execute_job's single handler.
     """
+    if self.auth_mode == "none":  # the anonymous session is the only one; nothing re-authenticates
+      return True
     try:
       auth_ok = self.auth.ensure_sessions(
         self._credentials.official,
@@ -712,10 +898,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
     with FindingRedactionContext(
       secret_field_names=self._configured_secret_field_names(),
     ):
+      flats = self._attach_evidence_cids([f.to_dict() for f in run_result.findings], key)
+      if getattr(self, "roe_strict", False):  # RM-164: the data-minimisation rule at the finding boundary
+        flats = [minimise_finding(flat) for flat in flats]
       port_results[key] = {
-        "findings": self._attach_evidence_cids(
-          [f.to_dict() for f in run_result.findings], key,
-        ),
+        "findings": flats,
         "artifacts": [
           GrayboxEvidenceArtifact.from_value(artifact).to_dict()
           for artifact in run_result.artifacts
@@ -751,6 +938,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
           {"graybox_results": {self._port_key: {key: {"findings": flats}}}}
         )
         redacted_flats = redacted["graybox_results"][self._port_key][key]["findings"]
+        if len(redacted_flats) != len(flats) or any(
+          len(f.get("evidence_artifacts") or []) != len(r.get("evidence_artifacts") or [])
+          for f, r in zip(flats, redacted_flats)
+        ):
+          raise ValueError("redactor changed the finding or artifact count")
         for flat, red in zip(flats, redacted_flats):
           for artifact, red_artifact in zip(
             flat.get("evidence_artifacts") or [], red.get("evidence_artifacts") or [],
@@ -759,14 +951,19 @@ class GrayboxLocalWorker(BaseLocalWorker):
               for field_name in ("summary", "request_snapshot", "response_snapshot"):
                 artifact[field_name] = red_artifact.get(field_name, "")
       except Exception as exc:
-        # Fail closed: nothing unredacted is hashed or stored.
+        # Fail closed: no snapshot is kept, hashed or stored (RM-273 3e).
         self.P(f"Evidence redaction failed: {self._sanitize_error(exc)}", color='y')
+        for artifact in targets:
+          artifact.update(
+            summary="", request_snapshot="", response_snapshot=MASKING_FAILED,
+            content_sha256="", raw_evidence_cid="",
+          )
         return flats
     for artifact in targets:
       request = artifact.get("request_snapshot") or ""
       response = artifact.get("response_snapshot") or ""
       artifact["content_sha256"] = evidence_content_sha256(request, response)
-      if not artifact.get("raw_evidence_cid"):
+      if not artifact.get("raw_evidence_cid") and not getattr(self, "roe_strict", False):  # RM-164: hash, no blob
         artifact["raw_evidence_cid"] = self._store_evidence_blob(
           request, response, artifact["content_sha256"],
         )
@@ -792,9 +989,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
         "content_sha256": digest,
         **evidence_blob(request, response),
       }
-      cid = self.owner._get_artifact_repository().put_json(
-        payload, show_logs=False, secret=secret_key,
-      )
+      from ..worker.transport_guard import exempt
+      with exempt():  # the node's own store, not scan traffic
+        cid = self.owner._get_artifact_repository().put_json(
+          payload, show_logs=False, secret=secret_key,
+        )
     except Exception as exc:
       self.P(f"Evidence storage failed: {self._sanitize_error(exc)}", color='y')
       return ""
@@ -850,6 +1049,11 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "auth_diagnostics": list(getattr(self.auth, "_auth_diagnostics", [])),
       "findings": [],
     }
+    if self.auth_mode == "none":
+      # login_path / username_field: the operator's values, printed by the coverage note (PT-OAPI5-02).
+      port_info["_graybox_auth"].update(
+        auth_mode="none", auth_outcome="anonymous_by_policy",
+        login_path=self.target_config.login_path, username_field=self.target_config.username_field)
 
   def _store_discovery_results(self, routes, forms, fetch_failures=0):
     port_info = self.state["service_info"].setdefault(self._port_key, {})
@@ -857,13 +1061,28 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "routes": routes,
       "forms": forms,
       "fetch_failures": fetch_failures,
-      "crawled_as": self.auth.primary_principal,
+      "crawled_as": "anonymous" if self.auth_mode == "none" else self.auth.primary_principal,
       "coverage_note": (
-        "Crawled as the regular user; admin-only pages not reached."
+        "Crawled anonymously; pages behind a login not reached." if self.auth_mode == "none"
+        else "Crawled as the regular user; admin-only pages not reached."
         if self.auth.admin_context == "absent" else ""
       ),
       "findings": [],
     }
+
+  def _publish_crawl_refused(self):
+    """Under `none`: this worker's refused crawl URLs and the paths of the discovery reads it cut, under its own key
+    (the deep merge keeps one per worker). I-287: the cut paths feed the coverage note (design §5.3)."""
+    if self.auth_mode == "none":
+      block = self.state["service_info"].setdefault(self._port_key, {}).setdefault("_graybox_discovery", {})
+      record = self.http_client.record()
+      block.setdefault("crawl_refused_by_worker", {})[self.local_worker_id] = record["crawl_refused"]
+      # Counted whole; a listed path comes from the target (a redirect), so each is masked and cut (`masked_path`).
+      cut = sorted({entry.get("path") or "/" for entry in record["cuts"]})
+      # `ids`: a short digest of each full path, so the note counts the union over workers exactly.
+      block.setdefault("crawl_cut_by_worker", {})[self.local_worker_id] = {
+        "count": len(cut), "paths": [anonymous_runner.masked_path(path) for path in cut[:GRAYBOX_ANON_CUT_PATHS_KEPT]],
+        "ids": sorted(hashlib.sha256(path.encode("utf-8", "replace")).hexdigest()[:12] for path in cut)}
 
   def _record_fatal(self, message):
     """Record unrecoverable error as a GrayboxFinding."""
@@ -910,6 +1129,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     }
     for port_key, probes in self.state["graybox_results"].items():
       for probe_key, probe_data in probes.items():
+        if probe_key == "_graybox_not_run":  # rows that were not run are not tested scenarios
+          continue
         for finding in probe_data.get("findings", []):
           status = finding.get("status", "")
           if not status:
@@ -934,15 +1155,7 @@ class GrayboxLocalWorker(BaseLocalWorker):
       "correlation_findings": list,
       "scan_metrics": dict,
       "ports_scanned": list,
-      # Abort state aggregation (Phase 1):
-      #   aborted:      OR across workers — any aborted → aggregate aborted
-      #   abort_reason: first non-empty wins
-      #   abort_phase:  first non-empty wins
-      # These are top-level strings/bools, so _get_aggregated_report
-      # dispatches them to the else-branch which calls the callable
-      # with [existing, new]; the callables below encode the merge rule.
-      "aborted": any,
-      "abort_reason": _first_non_empty_str,
-      "abort_phase": _first_non_empty_str,
-      "abort_reason_class": _first_non_empty_str,
+      "detected_apps": list,
+      **ABORT_RESULT_FIELDS,
+      **TRANSPORT_RESULT_FIELDS,
     }

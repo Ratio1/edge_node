@@ -248,7 +248,7 @@ class InjectionProbes(ProbeBase):
       url = self.target_url + ep.path
       outcome = self._sqli_run(
         "PT-A03-01", url, ep.param, self._sqli_send_get(session, url, ep.param),
-        "GET", True, allow_time=True, source=ep.source)
+        "GET", True, allow_time=not self.roe_strict, source=ep.source)  # RM-164: sqli.TIME_DELAY is 3 s
       if outcome in ("budget", "rate_limited"):
         return
 

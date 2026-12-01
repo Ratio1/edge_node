@@ -190,6 +190,18 @@ class AggregatedScanData:
   abort_reason: str = None
   abort_phase: str = None
   abort_reason_class: str = None
+  # RM-164: roe_strict transport refusals (count, distinct reasons), merged by TRANSPORT_RESULT_FIELDS; None
+  # (stripped) on a pass with none.
+  transport_refused: int = None
+  transport_refused_reasons: list = None
+  # RM-164: the roe_strict rate cap, {"per_target", "node_share"} connects per second; None (stripped) when lax.
+  transport_rate_cap: dict = None
+  # RM-279: the per-worker detected_app records and the job record derived from them in
+  # `_get_aggregated_report`. Same round-trip caveat: undeclared here means dropped.
+  detected_apps: list = None
+  detected_app: dict = None
+  # RM-165: a CIDR job's results by host (open ports, protocols, banners, a failed host's error class).
+  hosts: dict = None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -217,4 +229,10 @@ class AggregatedScanData:
       abort_reason=d.get("abort_reason") or None,
       abort_phase=d.get("abort_phase") or None,
       abort_reason_class=d.get("abort_reason_class") or None,
+      transport_refused=d.get("transport_refused") or None,
+      transport_refused_reasons=d.get("transport_refused_reasons") or None,
+      transport_rate_cap=d.get("transport_rate_cap") or None,
+      detected_apps=d.get("detected_apps") or None,
+      detected_app=d.get("detected_app") or None,
+      hosts=d.get("hosts") or None,
     )

@@ -1,0 +1,64 @@
+{
+  "laravel": [
+    {
+      "title": "Laravel Ignition debug endpoint exposed",
+      "severity": "HIGH",
+      "cvss_score": 7.5,
+      "cwe": [
+        489
+      ]
+    },
+    {
+      "title": "Laravel framework detected",
+      "severity": "LOW",
+      "cvss_score": 3.7,
+      "cwe": [
+        1104,
+        200
+      ]
+    }
+  ],
+  "wordpress": [
+    {
+      "title": "WordPress 4.7.0 detected",
+      "severity": "LOW",
+      "cvss_score": 3.7,
+      "cwe": [
+        1104,
+        200
+      ]
+    },
+    {
+      "title": "WordPress 4.7.0 is end-of-life (EOL since 2018)",
+      "severity": "HIGH",
+      "cvss_score": 8.1,
+      "cwe": [
+        1104
+      ]
+    },
+    {
+      "title": "WordPress plugin version exposed: Contact Form 7 5.3.1",
+      "severity": "LOW",
+      "cvss_score": 3.7,
+      "cwe": [
+        200
+      ]
+    },
+    {
+      "title": "WordPress /xmlrpc.php exposed",
+      "severity": "MEDIUM",
+      "cvss_score": 5.3,
+      "cwe": [
+        200
+      ]
+    },
+    {
+      "title": "WordPress /wp-json/wp/v2/users exposed",
+      "severity": "MEDIUM",
+      "cvss_score": 5.3,
+      "cwe": [
+        200
+      ]
+    }
+  ]
+}

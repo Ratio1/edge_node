@@ -125,6 +125,8 @@ def _make_worker(*, assigned_scenario_ids=None):
   owner = MagicMock()
   cfg = MagicMock()
   cfg.execution_binding = None
+  cfg.auth_mode = "required"
+  cfg.engagement_credential_attempts = None
   cfg.scan_type = "webapp"
   cfg.target_url = "http://testapp.local:8000"
   cfg.target_config = None
@@ -388,6 +390,13 @@ class TestScenarioAssignmentGates(unittest.TestCase):
     self.assertIn("reason=auth_unverified", finding.evidence)
     probe.auth.official_session.post.assert_not_called()
     probe.auth.make_anonymous_session.assert_not_called()
+
+  def test_a_none_job_ignores_auth_type_in_the_unverified_check(self):
+    # RM-273 Phase 3a: `auth_type` is ignored under `auth_mode none`, so results are not turned into auth_unverified.
+    probe = _make_api_auth_probe(unverified_api_auth=True)
+    self.assertTrue(probe._api_auth_unverified())
+    probe.auth_mode = "none"
+    self.assertFalse(probe._api_auth_unverified())
 
   def test_worker_context_carries_launcher_assignment(self):
     worker = _make_worker(assigned_scenario_ids=["PT-OAPI2-02"])

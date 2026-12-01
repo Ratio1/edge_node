@@ -27,6 +27,8 @@ import time
 
 import requests
 from requests.adapters import DEFAULT_POOLBLOCK, HTTPAdapter
+
+from . import transport_guard
 from requests.compat import urljoin, urlparse
 from requests.models import DEFAULT_REDIRECT_LIMIT
 from urllib3.connection import HTTPConnection, HTTPSConnection
@@ -259,7 +261,7 @@ def resolve_host(host, timeout=None, ordered=False):
       except Exception as exc:
         result.put((None, exc))
 
-    threading.Thread(target=_lookup, daemon=True).start()
+    threading.Thread(target=transport_guard.inherit(_lookup), daemon=True).start()  # RM-165: pins answer here too
     try:
       infos, error = result.get(timeout=timeout)
     except queue.Empty:
@@ -272,14 +274,14 @@ def resolve_host(host, timeout=None, ordered=False):
   return sorted(addresses), None
 
 
-def dial_within_budget(host, port, timeout):
+def dial_within_budget(host, port, timeout, addresses=None, connect=None):
   """
   Connect to `host`, trying its addresses in order under one shared deadline.
 
   `socket.create_connection` applies its timeout per resolved address, so a
   target publishing N blackholed A records in its own zone costs N x `timeout`.
-  Here the whole leg is bounded by `timeout`: each later attempt gets only what
-  is left of it. Addresses that fail fast (refused, unreachable) still fall
+  Here the whole leg is bounded by `timeout`: each attempt gets an equal share
+  of what is left of it, the last all of it (RM-273 G). Addresses that fail fast (refused, unreachable) still fall
   through to the next record. The connected peer is the address to pin the
   remaining legs to, so they cannot be steered to a different record.
 
@@ -288,11 +290,16 @@ def dial_within_budget(host, port, timeout):
   is unreachable: handing it to `create_connection` would resolve it again with
   no bound, so it is unreachable too when the lookup returns no address. IPv6
   link-local scope ids are not kept: such a record fails fast and is skipped.
+
+  RM-273 G: `addresses`, when given, are the records a scope check already approved; they are dialed instead of
+  a lookup. `connect(address, timeout=budget)` opens one attempt (default `socket.create_connection`); urllib3's
+  connection creation passes its own, keeping its socket options.
   """
   deadline = time.monotonic() + timeout
-  addresses, error = resolve_host(host, timeout=timeout, ordered=True)
-  if error:
-    raise OSError(error)
+  if addresses is None:
+    addresses, error = resolve_host(host, timeout=timeout, ordered=True)
+    if error:
+      raise OSError(error)
   if not addresses:
     try:
       ipaddress.ip_address(host)
@@ -301,11 +308,14 @@ def dial_within_budget(host, port, timeout):
   candidates = addresses or [host]
   error = None
   for index, address in enumerate(candidates):
-    budget = min(timeout, deadline - time.monotonic()) if (addresses or index) else timeout
+    # RM-273 G: each attempt gets a fair share of what is left, so a filtered first record (an AAAA on a node
+    # without a working IPv6 route) cannot starve the ones behind it; the last record gets all that is left.
+    share = (deadline - time.monotonic()) / (len(candidates) - index)
+    budget = min(timeout, share) if (addresses or index) else timeout
     if budget <= 0:
       break
     try:
-      return socket.create_connection((address, port), timeout=budget)
+      return (connect or socket.create_connection)((address, port), timeout=budget)
     except OSError as exc:
       error = exc
   raise error or socket.timeout("connect budget exhausted")
@@ -606,7 +616,8 @@ def request_within_deadline(session, url, sockets, max_seconds, **kwargs):
   # exhaustion, where it is self-amplifying: every later probe donates another
   # immortal watchdog.
   try:
-    threading.Thread(target=_issue, daemon=True).start()
+    # RM-164: the request runs under the scan thread's roe_strict transport policy, if it has one.
+    threading.Thread(target=transport_guard.inherit(_issue), daemon=True).start()
   except Exception:
     finished.set()
     raise
@@ -958,6 +969,10 @@ class _ResponseFingerprintMixin:
       }
 
       excerpt = sanitize_excerpt(body_text) if excerpt_allowed(content_type) else None
+      if getattr(self, "roe_strict", False):  # RM-164 data minimisation: no page text in the archive; hashes compare
+        excerpt = None
+        if http["title"]:
+          http["title"] = f"[sha256={hashlib.sha256(http['title'].encode('utf-8', 'replace')).hexdigest()[:8]}]"
       return http, excerpt
     except Exception as exc:
       # Reading and reducing the body must not end the scan. This block is no

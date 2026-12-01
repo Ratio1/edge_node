@@ -14,6 +14,39 @@ from abc import ABC, abstractmethod
 from .metrics_collector import MetricsCollector
 
 
+def first_non_empty_str(values):
+  """Aggregation helper: return the first truthy string in values.
+
+  Used by get_worker_specific_result_fields() to merge top-level
+  string fields (abort_reason, abort_phase) across multiple workers.
+  Empty strings from non-aborted workers should not overwrite a real
+  reason from an aborted peer.
+  """
+  for value in values or []:
+    if isinstance(value, str) and value:
+      return value
+  return ""
+
+
+# Abort state aggregation, shared by the graybox and the network worker:
+#   aborted: OR across workers (any aborted -> the aggregate is aborted)
+#   the three strings: first non-empty wins
+# These are top-level strings/bools, so _get_aggregated_report dispatches them to the
+# else-branch which calls the callable with [existing, new].
+ABORT_RESULT_FIELDS = {
+  "aborted": any,
+  "abort_reason": first_non_empty_str,
+  "abort_phase": first_non_empty_str,
+  "abort_reason_class": first_non_empty_str,
+}
+
+# RM-164: transport refusals under roe_strict (count summed, distinct reasons merged), only on a worker that had one.
+TRANSPORT_RESULT_FIELDS = {
+  "transport_refused": sum,
+  "transport_refused_reasons": list,
+}
+
+
 class BaseLocalWorker(ABC):
   """
   Abstract base class for scan workers.
@@ -103,8 +136,22 @@ class BaseLocalWorker(ABC):
     Called by pentester_api_01.py after construction.
     """
     self.stop_event = threading.Event()
-    self.thread = threading.Thread(target=self.execute_job, daemon=True)
+    self.thread = threading.Thread(target=self._execute_guarded, daemon=True)
     self.thread.start()
+
+  # RM-164: a subclass sets this under `roe_strict`; the job thread then runs inside the transport guard.
+  transport_policy = None
+
+  def _execute_guarded(self):
+    """Run execute_job on this thread, under the worker's transport policy when it has one."""
+    from . import transport_guard
+    if self.transport_policy is not None and self.stop_event is not None:
+      self.transport_policy.stop_event = self.stop_event  # RM-164: a stop ends a rate-cap wait at once
+    transport_guard.activate(self.transport_policy, scan=True)  # RM-273 G: its urllib3 connects are bounded
+    try:
+      self.execute_job()
+    finally:
+      transport_guard.activate(None)
 
   def stop(self):
     """

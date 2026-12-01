@@ -13,8 +13,11 @@ import struct as _struct
 from ..worker import PentestLocalWorker
 from ..connection_metrics import RESPONSIVE_CONNECTION_OUTCOMES
 from ..worker.correlation import apply_host_honeypot_verdict, http_without_https_redirect_findings
+from ..worker.web.app_detection import apply_odoo_direct_port
 from .live_progress import _LiveProgressMixin
 from ..models import UiAggregate
+from ..llm_input_builder import anonymous_coverage_note
+from ..graybox.app_detection import job_level_record
 from ..cve_view import apply_triage, drop_closed, filter_listed
 from ..models.finding_identity import (
   worker_attribution_fields as _worker_attribution_fields,
@@ -46,6 +49,10 @@ _DEDUP_EXCLUDE_FIELDS = frozenset(
   # RM-169: per database build, so one finding seen by two workers on different pins still collapses;
   # `_reconcile_volatile_fields` gives the survivor the build of the newer freshness.
   | {"vulndb_build_id"}
+  # RM-283: a node without the database gives the code's definition of an exposure; with equal words it is one finding.
+  | {"catalog_source"}
+  # RM-282: a node whose build has no row for the key says `no_feed_data` for the product another node says `rows` for.
+  | {"cve_data"}
 )
 
 
@@ -354,6 +361,10 @@ def get_host_aggregated_report(owner, node_reports, worker_cls=None, log_details
   aggregated = owner._get_aggregated_report(node_reports, **kwargs)
   if isinstance(aggregated, dict) and aggregated:
     try:
+      apply_odoo_direct_port(aggregated)
+    except Exception as exc:
+      owner.P(f"Odoo direct-port check failed: {type(exc).__name__}", color='y')
+    try:
       verdict = apply_host_honeypot_verdict(aggregated)
       if verdict:
         owner.P(f"Host honeypot verdict {verdict}: CVE rows folded")
@@ -432,7 +443,7 @@ class _ReportMixin:
       deduped.append(item)
     return deduped
 
-  def _extract_graybox_ui_stats(self, aggregated, latest_pass=None):
+  def _extract_graybox_ui_stats(self, aggregated, latest_pass=None, job_config=None):
     """Extract graybox-specific archive summary values from aggregated data."""
     latest_pass = latest_pass or {}
     scan_metrics = latest_pass.get("scan_metrics") or {}
@@ -466,8 +477,8 @@ class _ReportMixin:
     for probes in graybox_results.values():
       if not isinstance(probes, dict):
         continue
-      for probe_data in probes.values():
-        if not isinstance(probe_data, dict):
+      for probe_key, probe_data in probes.items():
+        if not isinstance(probe_data, dict) or probe_key == "_graybox_not_run":  # not run is not tested
           continue
         for finding in probe_data.get("findings", []):
           if not isinstance(finding, dict):
@@ -486,6 +497,11 @@ class _ReportMixin:
         scan_metrics.get("scenarios_vulnerable", 0) or 0,
       )
 
+    # The job's mode (config, else the worker's report) holds even when the job aborted before auth.
+    anonymous = ((job_config or {}).get("auth_mode") or aggregated.get("auth_mode")) == "none"
+    if anonymous:
+      coverage_notes.append(anonymous_coverage_note(aggregated))  # partial coverage, never "the app is clean"
+
     return {
       "total_routes_discovered": len(self._dedupe_items(routes)),
       "total_forms_discovered": len(self._dedupe_items(forms)),
@@ -494,6 +510,9 @@ class _ReportMixin:
       "graybox_coverage_note": " ".join(coverage_notes),
       "graybox_admin_context": admin_context,
       "graybox_primary_principal": primary_principal,
+      "graybox_auth_mode": "none" if anonymous else "required",
+      "graybox_auth_outcome": "anonymous_by_policy" if anonymous else "authenticated",
+      "graybox_detected_app": aggregated.get("detected_app"),  # RM-279; None on old jobs
     }
 
   def _local_node_address(self):
@@ -634,6 +653,8 @@ class _ReportMixin:
               existing, new = dct_aggregated_report[field], local_job_status[field]
               if existing is None or new is None:  # null is "no data", as in merge_objects_deep
                 dct_aggregated_report[field] = new if existing is None else existing
+              elif getattr(type_or_func, "merges_containers", False):  # RM-165: a field with its own container merge
+                dct_aggregated_report[field] = type_or_func([existing, new])
               elif isinstance(existing, (list, dict)) or isinstance(new, (list, dict)):
                 merged = self.merge_objects_deep(existing, new)  # raises on a container/scalar mismatch, either order
                 if isinstance(merged, list):
@@ -665,6 +686,9 @@ class _ReportMixin:
           str(status.get("local_worker_id") or key) for key, status in local_jobs.items()
         )
         dct_aggregated_report.pop("local_worker_id", None)
+        # RM-279: never carried from an earlier merge; recomputed from the merged list.
+        if "detected_apps" in dct_aggregated_report:
+          dct_aggregated_report["detected_app"] = job_level_record(dct_aggregated_report["detected_apps"])
         self.P(f"Report aggregation done.")
       # endif we have local jobs
     except Exception as exc:
@@ -1133,9 +1157,12 @@ class _ReportMixin:
       "graybox_coverage_note": "",
       "graybox_admin_context": "",
       "graybox_primary_principal": "",
+      "graybox_auth_mode": "required",
+      "graybox_auth_outcome": "authenticated",
+      "graybox_detected_app": None,
     }
     if scan_type == "webapp":
-      graybox_stats = self._extract_graybox_ui_stats(agg, latest)
+      graybox_stats = self._extract_graybox_ui_stats(agg, latest, job_config)
 
     # RM-200: `total_findings` and `findings_count` below exclude tentative CVE findings (an unconfirmed version
     # match); they are counted once in `unconfirmed_version_matches`. The raw findings stay in the archive.
@@ -1245,4 +1272,7 @@ class _ReportMixin:
       graybox_coverage_note=graybox_stats["graybox_coverage_note"],
       graybox_admin_context=graybox_stats["graybox_admin_context"],
       graybox_primary_principal=graybox_stats["graybox_primary_principal"],
+      graybox_auth_mode=graybox_stats["graybox_auth_mode"],
+      graybox_auth_outcome=graybox_stats["graybox_auth_outcome"],
+      graybox_detected_app=graybox_stats["graybox_detected_app"],
     )

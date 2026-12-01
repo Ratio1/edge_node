@@ -244,6 +244,14 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     self.assertEqual(single.job["job_status"], "RUNNING")
     self.assertEqual(single.reason_checks, [])
 
+  def test_a_roe_strict_single_pass_job_is_hard_stopped_when_its_engagement_ends(self):
+    # RM-164 (I-116): the profile re-checks the window and revocation of a running single-pass job.
+    single = EngagementOwner(continuous=False, reason="engagement_revoked").running_pass()
+    single.job["safety_profile"] = "roe_strict"
+    maybe_finalize_pass(single)
+    self.assert_stopped_for(single, "engagement_revoked")
+    self.assertTrue(single.job["workers"]["node-a"]["canceled"])
+
 
 class SuspendedOwner(EngagementOwner):
   """RM-248: the engagement is suspended; only a new pass is refused, the current pass is not."""

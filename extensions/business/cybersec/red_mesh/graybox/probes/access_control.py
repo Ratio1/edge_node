@@ -7,6 +7,7 @@ import re
 from .base import ProbeBase
 from ... import cvss_vectors as V
 from ..findings import GrayboxFinding
+from ..evidence_mask import bounded
 
 
 MAX_PARSE_CHARS = 1_000_000  # page text handed to the form-field regexes
@@ -690,7 +691,8 @@ class AccessControlProbes(ProbeBase):
             transferred_evidence.append((
               f"endpoint={path}; field={ep.owner_field}; "
               f"injected_id={owner_id}; "
-              f"before={before_owner!r}; after={after_owner!r}",
+              f"before={bounded(before_owner, 80, self._scrub_for_emission)!r}; "
+              f"after={bounded(after_owner, 80, self._scrub_for_emission)!r}",
               "reverted" if restored else "revert_failed",
               after,
             ))
@@ -826,7 +828,7 @@ class AccessControlProbes(ProbeBase):
             url, {"title": before_title}, headers, "title", before_title,
           )
           transferred_evidence.append((
-            f"endpoint={path}; before_owner={before_owner!r}; "
+            f"endpoint={path}; before_owner={bounded(before_owner, 80, self._scrub_for_emission)!r}; "
             f"sentinel_title_persisted=True",
             "reverted" if restored else "revert_failed",
             after,
@@ -928,7 +930,7 @@ class AccessControlProbes(ProbeBase):
           after.status_code == 200 and (after.json() or {}).get("deleted")
         ):
           deleted_evidence.append(
-            f"endpoint={path}; before_owner={before_owner!r}; "
+            f"endpoint={path}; before_owner={bounded(before_owner, 80, self._scrub_for_emission)!r}; "
             f"delete_status={del_resp.status_code}; "
             f"followup_status={after.status_code}"
           )

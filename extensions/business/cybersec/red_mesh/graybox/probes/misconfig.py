@@ -5,6 +5,7 @@ Security misconfiguration probes — A02 debug/CORS/headers/cookies/CSRF/session
 from .base import ProbeBase
 from ... import cvss_vectors as V
 from ..findings import GrayboxFinding
+from ..evidence_mask import bounded, is_debug_marker
 
 
 class MisconfigProbes(ProbeBase):
@@ -53,7 +54,8 @@ class MisconfigProbes(ProbeBase):
         resp = session.get(url, timeout=10)
       except Exception:
         continue
-      if resp.status_code == 200 and len(resp.text) > 50:
+      # Marker in the kept (capped) body: a secret or debug key name; a soft-404 or SPA page has none (RM-273 3e).
+      if resp.status_code == 200 and is_debug_marker(resp.text or ""):
         exposed.append(path)
         if exposed_response is None:
           exposed_response = resp
@@ -94,12 +96,13 @@ class MisconfigProbes(ProbeBase):
     # Many apps only set CORS headers on API routes, so we must test those too.
     test_paths = ["/"]
     # Add configured endpoints (IDOR, admin, workflow) — these are known API paths
-    for ep in self.target_config.access_control.idor_endpoints:
-      test_paths.append(ep.path.replace("{id}", "1"))
-    for ep in self.target_config.access_control.admin_endpoints:
-      test_paths.append(ep.path)
-    for ep in self.target_config.business_logic.workflow_endpoints:
-      test_paths.append(ep.path.replace("{id}", "1"))
+    # Under auth_mode none only "/" and discovered API routes (RM-273 3d1): no configured endpoint.
+    configured = [] if self.auth_mode == "none" else [
+      *(ep.path.replace("{id}", "1") for ep in self.target_config.access_control.idor_endpoints),
+      *(ep.path for ep in self.target_config.access_control.admin_endpoints),
+      *(ep.path.replace("{id}", "1") for ep in self.target_config.business_logic.workflow_endpoints),
+    ]
+    test_paths.extend(configured)
     # Add discovered API-like routes
     for route in self.discovered_routes:
       if "/api/" in route.lower():
@@ -1012,7 +1015,8 @@ class MisconfigProbes(ProbeBase):
 
     # Step 1 — issue a baseline token.
     try:
-      resp = session.post(token_url, json=issue_creds, timeout=10)
+      with self.issuer_login(jwt_cfg.token_path):  # RM-164: one POST, the supplied issuer's authentication
+        resp = session.post(token_url, json=issue_creds, timeout=10)
     except Exception:
       session.close()
       return
@@ -1098,7 +1102,7 @@ class MisconfigProbes(ProbeBase):
             f"protected_path={jwt_cfg.protected_path}",
             f"forged_alg=none",
             f"forged_claim_is_admin=True",
-            f"server_returned={me_body!r}"[:500],
+            "server_returned=" + bounded(repr(me_body), 500 - 16, self._scrub_for_emission),
           ],
           replay_steps=[
             f"POST {jwt_cfg.token_path} with valid credentials.",

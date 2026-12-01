@@ -110,7 +110,7 @@ class TestWorkerCheckpoint(unittest.TestCase):
 
   def test_each_phase_end_saves_and_state_grows(self):
     w = _worker(self.owner)
-    for name in ("_scan_ports_step", "_capture_response_fingerprint", "_active_fingerprint_ports",
+    for name in ("_scan_ports_step", "_capture_response_fingerprint", "_active_fingerprint_ports", "_udp_discovery",
                  "_gather_service_info", "_run_web_tests", "_run_correlation_tests"):
       setattr(w, name, lambda: None)
     seen = []
@@ -123,7 +123,7 @@ class TestWorkerCheckpoint(unittest.TestCase):
     with patch.object(ckpt, "save", side_effect=spy):
       w.execute_job()
     # start save + one per executed phase (comparison phase skipped, no comparison tier)
-    self.assertEqual(len(seen), 1 + 5)
+    self.assertEqual(len(seen), 1 + 6)
     self.assertEqual(seen[0], [])
     self.assertEqual(seen[1], [])
     self.assertIn("fingerprint_completed", seen[2])
