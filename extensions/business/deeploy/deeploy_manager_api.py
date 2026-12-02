@@ -912,8 +912,22 @@ class DeeployManagerApiPlugin(
       auth_result = self.deeploy_get_auth_result(inputs)
       job_id = inputs.get(DEEPLOY_KEYS.JOB_ID, None)
       repair = None
-      if recover_create:
+      if is_create:
         owner = auth_result[DEEPLOY_KEYS.ESCROW_OWNER]
+        history = self._operation_records(job_id=job_id)  # Only verified snapshots for this paid job may select an authority.
+        previous = max((op for op in history.values() if str(op.get("job_id")) == str(job_id)
+                        and op.get("owner", "").lower() == owner.lower()),
+                       key=lambda op: op["target_revision"], default={})
+        held_parent = previous.get("paid_create_successor")
+        paid_successor = previous.get("mutation") == FAILED_CREATE_REPLACEMENT
+        if not recover_create and (held_parent or paid_successor) and previous.get("request_id") != request.get("request_id"):
+          if previous["coordinator"] != self.bc.address:
+            # Even a completed source still names its successor when the child and pointer have not arrived.
+            return self._forward_failed_create(request, owner, previous, previous["operation_id"], "paid_retry")
+          if held_parent:
+            # The signed hold references a higher revision. Seeing only the parent cannot authorize payment reuse.
+            return self._repair_relay_unavailable("paid_retry")
+      if recover_create:
         source_id = proposal["parent"].get("operation_id")
         if proposal.get("coordinator") != self.bc.address:
           return self._forward_failed_create(request, owner, proposal, source_id, "paid_recover")
@@ -1005,21 +1019,20 @@ class DeeployManagerApiPlugin(
         reusing_deleted_job = isinstance(canonical, dict) and canonical.get("deleted") is True
         # Independent monitoring may mark a partially started create on chain.
         # Confirmed lifecycle cleanup still permits reuse of that paid job.
-        previous = max(
-          (record for record in self._operation_records().values()
-           if str(record.get("job_id")) == str(job_id)
-           and record.get("owner", "").lower() == auth_result[DEEPLOY_KEYS.ESCROW_OWNER].lower()),
-          key=lambda record: record["target_revision"], default=None,
-        )
-        reusing_failed_create = previous is not None and (
-          previous["kind"] == "create" and previous["phase"] == "completed"
-          and previous.get("outcome") == "failed" and previous.get("recovery") == "completed"
-        )
-        if (reusing_failed_create and not recover_create and previous.get("mutation") == FAILED_CREATE_REPLACEMENT
-            and previous["coordinator"] != self.bc.address):
-          # The original coordinator arbitrates a normal post-cleanup retry against recovery, even via another ingress.
-          return self._forward_failed_create(request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
-                                             previous, previous["operation_id"], "paid_retry")
+        reusing_failed_create = (previous.get("kind") == "create" and previous["phase"] == "completed"
+                                 and previous.get("outcome") == "failed" and previous.get("recovery") == "completed")
+        if not recover_create and paid_successor:
+          if previous.get("outcome") == "succeeded" and not reusing_deleted_job:
+            raise DeploymentConflictError("The recovered deployment already owns this paid job.")
+          if reusing_failed_create:
+            # A failed child and a failed original must each have independently confirmed their own cleanup.
+            parent_id = previous["failed_create_review"]["parent"]["operation_id"]
+            source = history.get(parent_id) or {}
+            if (source.get("coordinator") != self.bc.address or source.get("owner", "").lower() != owner.lower()
+                or (source.get("paid_create_successor") or {}).get("operation_id") != previous["operation_id"]):
+              return self._repair_relay_unavailable("paid_retry")
+            if source.get("recovery") != "completed":
+              raise DeploymentConflictError("The original deployment still has unconfirmed cleanup for this paid job.")
         is_valid = self.deeploy_check_payment_and_job_owner(
           inputs, auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
           is_create=not (reusing_deleted_job or reusing_failed_create), debug=self.cfg_deeploy_verbose > 1,

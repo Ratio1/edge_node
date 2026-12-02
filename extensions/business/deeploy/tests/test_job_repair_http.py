@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import os
 import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ from eth_account.messages import encode_defunct
 from naeural_core.utils.fastapi_utils import PostponedRequest
 from naeural_core.utils.plugins_base.persistence_serialization_mixin import _PersistenceSerializationMixin
 from naeural_core.utils.plugins_base.plugin_base_utils import NestedDotDict
+from ratio1.bc import DefaultBlockEngine
+from ratio1.const.base import BCct
 from web3 import Web3
 
 from extensions.business.dauth.deployment_secrets import REVISIONS
@@ -395,6 +398,79 @@ class JobRepairHttpTests(unittest.TestCase):
       dict(request_id="ordinary-retry", job_id=31), "owner", "create",
     ))
 
+    # The unchanged ordinary public endpoint can still reserve this started job after confirmed cleanup.
+    ordinary = {key: value for key, value in request.items() if key != "repair"}
+    ordinary["request_id"] = "ordinary-retry"
+    accepted = self.api.create_pipeline(ordinary)
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    self.assertFalse(self.replay.c._operation_records()[accepted["operation_id"]].get("mutation"))
+
+  def test_ordinary_create_resolves_a_signed_parent_only_replica_before_claim(self):
+    """Route ordinary retry on a completed held source before it can create a second local operation.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_ordinary_create_resolves_a_signed_parent_only_replica_before_claim()  # doctest: +SKIP
+    """
+    _, request, source = self.failed_create_request()
+    ordinary = {key: value for key, value in request.items() if key != "repair"}
+    ordinary["request_id"] = "ordinary-after-late-stops"
+    c, state = self.replay.c, self.replay.state
+    directory = self.enterContext(TemporaryDirectory())
+    log = SimpleNamespace(P=lambda *args, **kwargs: None, get_data_folder=lambda: directory,
+                          get_target_folder=lambda *args: directory, get_base_folder=lambda: directory)
+    with patch.dict(os.environ):  # Disposable SDK signing keys for the authoritative writer and the independent ingress.
+      writer, reader = (DefaultBlockEngine(directory + name, log, config={BCct.K_PEM_FILE: name + ".pem"},
+                                           eth_enabled=False) for name in ("origin", "ingress"))
+    prefix = hashlib.sha256(writer.address.encode()).hexdigest()[:16] + "-"
+    parent_id, child_id = prefix + "aa" * 16, prefix + "bb" * 16
+    source.update(operation_id=parent_id, coordinator=writer.address, recovery="completed",
+                  paid_create_successor=dict(operation_id=child_id, request_hash="child-request",
+                                             plan_cid="child-plan", base_sequence=source["sequence"]))
+    state.public.clear()  # The receiving replica has no canonical pointer and will receive only the signed source.
+    c.bc = writer
+    c._operation_peers = lambda: [writer.address, reader.address]
+    c._save_operation(source)
+    c.bc = self.api.bc = reader
+    self.assertEqual(list(c._operation_records(job_id=31)), [parent_id])
+    self.assertTrue(reader.verify(source).valid)
+    before = copy.deepcopy((state.public, state.secrets, state.writes, c.commands))
+    self.api._repair_relay_pending = {}
+    self.api._is_repair_relay_oracle = lambda node: node == writer.address
+    self.api.send_encrypted_payload = Mock()
+    self.api.create_postponed_request = lambda *_: {"status": "forwarded"}
+    with patch.object(self.api, "_claim_create_job", wraps=self.api._claim_create_job) as claim:
+      result = self.api.create_pipeline(copy.deepcopy(ordinary))
+      self.assertEqual(result["status"], "forwarded", result)
+      relay = self.api.send_encrypted_payload.call_args.kwargs
+      self.assertEqual((relay["node_addr"], relay[_RELAY_KEY]["method"], relay[_RELAY_KEY]["request"]),
+                       (writer.address, "paid_retry", ordinary))
+      self.api._is_repair_relay_oracle = lambda node: False  # A temporarily unavailable route cannot become a local retry.
+      self.assertEqual(self.api.create_pipeline(copy.deepcopy(ordinary))["status_code"], 503)
+      c.bc = self.api.bc = writer  # The signing coordinator must itself resolve the held child.
+      self.assertEqual(self.api.create_pipeline(copy.deepcopy(ordinary))["status_code"], 503)
+      claim.assert_not_called()
+    self.assertEqual((state.public, state.secrets, state.writes, c.commands), before)
+    # A signed success still owns publication while the canonical pointer is making its way to the reader.
+    child = dict(source, operation_id=child_id, request_id="replacement", request_hash="child-request",
+                 target_revision=2, plan_cid="child-plan", mutation="failed_create_replacement_v1",
+                 failed_create_review={"parent": {"operation_id": parent_id}}, outcome="succeeded", recovery=None)
+    child.pop("paid_create_successor")
+    c._save_operation(child)
+    with patch.object(self.api, "_claim_create_job", wraps=self.api._claim_create_job) as claim:
+      self.assertEqual(self.api.create_pipeline(copy.deepcopy(ordinary))["status_code"], 409)
+      claim.assert_not_called()
+    self.assertEqual(len(c._operation_records(job_id=31)), 2)
+    self.assertEqual((state.secrets, c.commands), (before[1], before[3]))
+
   def test_failed_child_recovers_interrupted_reservation_and_preserves_prior_obligations(self):
     """Hold one child across a restart and separate its cleanup from the original failure.
 
@@ -475,6 +551,12 @@ class JobRepairHttpTests(unittest.TestCase):
     report(self.replay.state, source, "deploy", "stopped")
     self.assertTrue(c._confirm_ended_create_cleanup(c._operation_records()[source["operation_id"]]))
     self.assertIsNone(c._find_request_operation(dict(job_id=31, request_id="other"), "owner", "create"))
+
+    ordinary = {key: value for key, value in request.items() if key != "repair"}
+    ordinary["request_id"] = "after-both-cleanups"
+    accepted = self.api.create_pipeline(ordinary)  # Both independent cleanup records release the original payment.
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    self.assertEqual(accepted["revision"], 3)
 
   def test_unstarted_closed_expired_and_stateful_sources_cannot_enter_recovery(self):
     """Refuse a missing chain fence or ineligible immutable source before custody.
