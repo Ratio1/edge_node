@@ -1,6 +1,7 @@
 """dAuth custody for the receiving coordinator's existing deployment lifecycle."""
 import copy
 import hashlib
+import re
 
 from .dauth_registry import dauth_registry_write_kwargs
 from .repair_tunnel import reconcile_restore_tunnel
@@ -116,7 +117,8 @@ class _DauthDeploymentSecretsMixin:
     -----
     A completed non-delete operation can request revocation only when its
     signed snapshot records a failed grace expiry and an abandoned deploy
-    revision pending revocation. The normal identity and plan checks apply.
+    revision pending revocation. A blocked terminal first create can request a read of its erased deploy
+    grant by including a fresh erasure challenge with status. The normal identity and plan checks apply.
 
     Examples
     --------
@@ -157,6 +159,14 @@ class _DauthDeploymentSecretsMixin:
       "revoke": {"preparing", "cleaning_up_preparation", "stopping_failed_rollout", "finalizing", "finalizing_recovery", "retiring_previous"},
       "delete": {"retiring_previous"},
     }
+    if "erasure_challenge" in body:
+      # An old custodian refuses status on a completed create. It cannot acknowledge the new check accidentally.
+      challenge = body["erasure_challenge"]
+      if (action != "status" or not isinstance(challenge, str) or not re.fullmatch(r"[a-f0-9]{32}", challenge)
+          or operation.get("recovery") != "blocked" or operation.get("paid_create_successor")):
+        raise ValueError("Invalid source erasure status request.")
+      check_failed_source(operation, operation["owner"], operation["job_id"], self.evm_network, requester)
+      phases["status"].add("completed")
     if operation.get("mutation") in STATELESS_MUTATIONS:
       phases["status"].add("finalizing")  # Reconcile the exact published attempt if the original reply was lost.
     if (operation.get("abandoned_deploy_revocation_pending") is True and operation.get("outcome") == "failed"
@@ -272,12 +282,7 @@ class _DauthDeploymentSecretsMixin:
         or review.get("paid_nodes") != len(operation["nodes"])):
       raise ValueError("The signed failed deployment did not reserve this successor.")
     job_id = str(operation["job_id"])
-    old_revision = source["operation_id"] + ":deploy"
-    key = job_id + "|" + old_revision
-    marker = dict(job_id=job_id, revision=old_revision)
-    if (self.chainstore_hget(hkey=REVISIONS, key=key + "|revoked") != marker
-        or self.chainstore_hget(hkey=REVISIONS, key=key) != dict(marker, revoked=True)):
-      raise RuntimeError("The abandoned grant has not been verifiably revoked and erased.")
+    self._require_abandoned_deploy_erasure(job_id, source["operation_id"])
     if action == "prepare":
       if self.time() >= operation["preparation_deadline"]:
         raise ValueError("The recovered attempt's preparation deadline has passed.")
@@ -294,6 +299,30 @@ class _DauthDeploymentSecretsMixin:
       if review.get("components") != components or source_components(operation, plan) != components:
         raise ValueError("The proposed stateless workers differ from the original identities.")
       check_replacement_placement(self, operation)  # Refuse before staging any fresh grant.
+
+  def _require_abandoned_deploy_erasure(self, job_id, source_id):
+    """Check both private rows for the exact abandoned deployment revision.
+
+    Parameters
+    ----------
+    job_id, source_id : str
+      Normalized paid job ID and the original signed create's operation ID.
+
+    Returns
+    -------
+    None
+      Raises until this custodian has both the marker and the erased revision.
+
+    Examples
+    --------
+    >>> dauth._require_abandoned_deploy_erasure("42", source_id)  # doctest: +SKIP
+    """
+    revision = source_id + ":deploy"
+    key = job_id + "|" + revision
+    marker = dict(job_id=job_id, revision=revision)
+    if (self.chainstore_hget(hkey=REVISIONS, key=key + "|revoked") != marker
+        or self.chainstore_hget(hkey=REVISIONS, key=key) != dict(marker, revoked=True)):
+      raise RuntimeError("The abandoned grant has not been verifiably revoked and erased.")
 
   def _require_held_repair_parent(self, operation, records):
     """Resolve the latest authentic retirement hold for this exact child.
@@ -989,7 +1018,12 @@ class _DauthDeploymentSecretsMixin:
       self._prepare_deployment_secret_revisions(job_id, operation, plan, body)
       result["prepared"] = True
     elif action == "status":
-      if operation.get("mutation") in STATELESS_MUTATIONS and operation["phase"] == "finalizing":
+      if "erasure_challenge" in body:
+        self._require_abandoned_deploy_erasure(job_id, operation["operation_id"])
+        # Sign only the challenge and public source identity. The SDK requires a boolean preparation status.
+        result.update(prepared=False, erased_grant=dict(challenge=body["erasure_challenge"],
+                      source_signature=operation["EE_SIGN"], revision=operation["operation_id"] + ":deploy"))
+      elif operation.get("mutation") in STATELESS_MUTATIONS and operation["phase"] == "finalizing":
         # Old custodians refuse status in this phase, so none can start a fresh publication on this request.
         pointer = body.get("pointer")
         result["prepared"] = self._publish_deployment_secrets(job_id, operation, plan, pointer, resume_only=True)

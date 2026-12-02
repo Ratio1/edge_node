@@ -194,7 +194,8 @@ class JobRepairHttpTests(unittest.TestCase):
     configs = {node: copy.deepcopy(self.replay.stored) for node in source["nodes"]}
     for cfg in configs.values():
       cfg["DEEPLOY_SPECS"].update(job_app_type="generic", revision=1, secret_revision=source["operation_id"] + ":deploy")
-    source["plan_cid"] = state.blobs.add_json(dict(configs=configs, previous_configs={}))
+    redacted, _ = c._prepare_deployment_secret_configs(configs)  # Production creates persist only the redacted plan.
+    source["plan_cid"] = state.blobs.add_json(dict(configs=redacted, previous_configs={}))
     c._save_operation(source)
     revision = source["operation_id"] + ":deploy"
     marker = dict(job_id="31", revision=revision)
@@ -272,12 +273,103 @@ class JobRepairHttpTests(unittest.TestCase):
     self.api.netmon.network_node_last_heartbeat = lambda node: {"VERSION": "2.10.830 | 7.7.362 | sdk"}
     self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "blocked")
     self.api.netmon.network_node_last_heartbeat = self.replay.c.netmon.network_node_last_heartbeat
-    old_key = "31|" + source["operation_id"] + ":deploy"
-    self.replay.state.secrets.pop((REVISIONS, old_key + "|revoked"))
-    before = copy.deepcopy(self.replay.state.secrets)
-    refused = self.api.recover_failed_create(request)
-    self.assertNotEqual(refused.get("status_code"), 202, refused)
-    self.assertEqual(before, self.replay.state.secrets)
+    state = self.replay.state
+    revision = source["operation_id"] + ":deploy"
+    before = copy.deepcopy((state.public, state.blobs.data, state.writes, self.replay.c.commands))
+    for suffix in ("", "|revoked"):
+      key = REVISIONS, "31|" + revision + suffix
+      original = state.secrets.pop(key)
+      for bad_row in (None, dict(original, revision="different:deploy"), dict(original, job_id="32")):
+        with self.subTest(suffix=suffix, bad_row=bad_row):
+          if bad_row is not None:
+            state.secrets[key] = bad_row  # The storage key alone does not establish custody.
+          grants = copy.deepcopy(state.secrets)
+          preview = self.api.get_failed_create_recovery_preview(query)
+          self.assertEqual(preview["status"], "blocked")
+          self.assertIn("custodian", preview["reason"])  # Show why retrying the same request can succeed.
+          self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
+          self.assertEqual(state.secrets, grants)
+          self.assertEqual((state.public, state.blobs.data, state.writes, self.replay.c.commands), before)
+      state.secrets[key] = original  # Restore independent custody evidence for the other case.
+    self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "reviewable")
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 202)
+
+  def test_failed_create_requires_fresh_signed_erasure_for_the_exact_source(self):
+    """Refuse independently signed status replies whose erasure evidence is missing, stale or mismatched.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_failed_create_requires_fresh_signed_erasure_for_the_exact_source()  # doctest: +SKIP
+    """
+    query, request, _ = self.failed_create_request()
+    vault, state = self.replay.dauth, self.replay.state
+    status = vault.process_dauth_deployment_secrets_request
+    before = copy.deepcopy((state.public, state.secrets, state.blobs.data, state.writes, self.replay.c.commands))
+    for field in ("challenge", "revision", "source_signature", "erased_grant", "prepared"):
+      with self.subTest(field=field):
+        def different_proof(body, requester, nonce):
+          result = status(body, requester, nonce)  # The custodian still signs its response on the normal route.
+          if field == "erased_grant":
+            result.pop(field)  # Existing dAuth implementations cannot positively confirm this protocol.
+          elif field == "prepared":
+            result[field] = True
+          else:
+            result["erased_grant"][field] = "different"
+          return result
+        with patch.object(vault, "process_dauth_deployment_secrets_request", side_effect=different_proof):
+          self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "blocked")
+          self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
+        self.assertEqual((state.public, state.secrets, state.blobs.data, state.writes, self.replay.c.commands), before)
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 202)
+
+  def test_erasure_disappearing_during_submission_leaves_no_durable_change(self):
+    """Lose a private erasure row between the two independent checks of a signed submission.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_erasure_disappearing_during_submission_leaves_no_durable_change()  # doctest: +SKIP
+    """
+    _, request, source = self.failed_create_request()
+    vault, state = self.replay.dauth, self.replay.state
+    key = REVISIONS, "31|" + source["operation_id"] + ":deploy"
+    original = state.secrets[key]
+    grants = copy.deepcopy(state.secrets)
+    del grants[key]
+    before = copy.deepcopy((state.public, state.blobs.data, state.writes, self.replay.c.commands))
+    status = vault.process_dauth_deployment_secrets_request
+    challenges = []
+    def lose_erasure(body, requester, nonce):
+      if "erasure_challenge" in body:
+        challenges.append(body["erasure_challenge"])  # Each check binds an independently generated challenge.
+        if len(challenges) == 2:
+          state.secrets.pop(key)  # Read failure during admission, after validation of the signed wallet request.
+      return status(body, requester, nonce)
+    with patch.object(vault, "process_dauth_deployment_secrets_request", side_effect=lose_erasure):
+      self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
+    self.assertEqual(len(set(challenges)), 2)
+    self.assertEqual((state.public, state.blobs.data, state.writes, self.replay.c.commands), before)
+    self.assertEqual(state.secrets, grants)
+    state.secrets[key] = original  # The same request can proceed after custody catches up.
+    accepted = self.api.recover_failed_create(copy.deepcopy(request))
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["operation_id"], accepted["operation_id"])
+    self.assertEqual(len(self.replay.c._operation_records()), 2)
 
   def test_failed_create_late_stop_wins_before_admission(self):
     """Keep the original paid retry available when signed cleanup wins the race.
@@ -323,7 +415,14 @@ class JobRepairHttpTests(unittest.TestCase):
     with patch.object(c, "_hold_failed_create_source", side_effect=RuntimeError("test process stopped")):
       self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
     child = next(op for op in c._operation_records().values() if op["operation_id"] != source["operation_id"])
-    c._hold_failed_create_source(child)  # Restart rereads the persisted child before requesting any custody action.
+    key = REVISIONS, "31|" + source["operation_id"] + ":deploy"
+    original = self.replay.state.secrets.pop(key)  # An interrupted reserve needs fresh proof to reconstruct a hold.
+    before = copy.deepcopy((c._operation_records(), self.replay.state.secrets, c.commands))
+    with self.assertRaises(RuntimeError):
+      c._hold_failed_create_source(child)
+    self.assertEqual((c._operation_records(), self.replay.state.secrets, c.commands), before)
+    self.replay.state.secrets[key] = original
+    c._hold_failed_create_source(child)  # Restart can now recover the same reservation.
     self.assertEqual(c._operation_records()[source["operation_id"]]["paid_create_successor"]["operation_id"], child["operation_id"])
     self.assertNotIn((REVISIONS, "31|" + child["operation_id"] + ":deploy"), self.replay.state.secrets)
     self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["operation_id"], child["operation_id"])

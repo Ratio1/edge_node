@@ -11,7 +11,7 @@ from naeural_core import constants as ct
 from .deeploy_job_mixin import _DeeployJobMixin
 from .deployment_operations import (
   FAILED_CREATE_REPLACEMENT, STATELESS_REPLACEMENT, deployment_operation_phase,
-  _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, StaleReplacementReviewError,
+  _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, DeploymentCustodyError, StaleReplacementReviewError,
 )
 
 from .deployment_mutations import _DeploymentMutationsMixin
@@ -1625,7 +1625,7 @@ class DeeployManagerApiPlugin(
       proposal = failed_create_proposal(self, owner, request.get("job_id"), request.get("source_operation_id"),
                                         request.get("target_nodes"))
       return self._get_response(dict(status="reviewable", proposal=proposal))
-    except ValueError as exc:
+    except (ValueError, DeploymentCustodyError) as exc:
       return self._get_response(dict(status="blocked", reason=str(exc)))
     except Exception:
       return self._get_response(dict(status="blocked", reason="The original job, worker or custody evidence is unavailable."))

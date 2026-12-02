@@ -1287,8 +1287,8 @@ class _DeploymentOperationsMixin:
 
     Notes
     -----
-    Called by admission ("prepare") on the request thread, and by the operations worker for every
-    other step. Only the worker waits after a `DeploymentCustodyError`, and only for an operation out of the
+    The request thread prepares grants and checks custody during failed-create review, admission and
+    replay. Only the worker waits after a `DeploymentCustodyError`, and only for an operation out of the
     "preparing" phase (see `_reconcile_coordinator_operations`).
 
     Examples
@@ -1607,6 +1607,18 @@ class _DeploymentOperationsMixin:
     if repair:
       # Keep signed historic and fresh receipts in the immutable plan under their actual signer.
       plan["repair_evidence"] = dict(stopped=repair["stopped"], inspections=repair["inspections"], seals=repair["seals"])
+    if mutation == FAILED_CREATE_REPLACEMENT:
+      from .failed_create_recovery import require_source_erasure
+      source_ref = replacement["proposal"]["parent"]
+      source = self._operation_records(job_id=job_id).get(source_ref["operation_id"])
+      if not source or source["sequence"] != source_ref["sequence"] or source["plan_cid"] != source_ref["plan_cid"]:
+        # Another identical admission can complete while the wallet request is being validated.
+        existing = self._find_request_operation(request, owner, "create", repair_parent=source_ref["operation_id"])
+        if existing:
+          return self._accepted_operation_response(existing)
+        raise StaleReplacementReviewError("The failed deployment changed during admission.")
+      # A missing read must leave even R1FS unchanged. Keep remote I/O outside the shared handoff lock.
+      confirmed_source_signature = require_source_erasure(self, source)
     # Execution plans use the same gated writer as the canonical job copy.
     plan_cid = r1fs_documents.write_r1fs_document(self.r1fs, plan, "deployment-plan.json")
     if not plan_cid:
@@ -1674,12 +1686,12 @@ class _DeploymentOperationsMixin:
           existing = self._find_request_operation(request, owner, "create", repair_parent=source_id)
           if existing:
             return self._accepted_operation_response(existing)  # Identical requests can finish validation concurrently.
-          current = failed_create_proposal(self, owner, job_id, source_id, proposal["target_nodes"])
+          current = failed_create_proposal(self, owner, job_id, source_id, proposal["target_nodes"], confirmed_source_signature)
           if current != proposal:
             raise StaleReplacementReviewError("The failed deployment or selected licenses changed.")
           # Saving the child first leaves an ordinary visible job reservation after interruption.
           self._save_operation(operation, message="Reserving stateless recovery of the original paid deployment.")
-          self._hold_failed_create_source(operation)
+          self._hold_failed_create_source(operation, confirmed_source_signature)
       elif replacement:
         from .job_repair import HANDOFF_LOCK
         with HANDOFF_LOCK:  # Serialize the short reservation, leaving chain and custody calls outside the lock.
@@ -1774,13 +1786,15 @@ class _DeploymentOperationsMixin:
         self._deployment_plans[cid] = plan
     return copy.deepcopy(plan)
 
-  def _hold_failed_create_source(self, operation):
+  def _hold_failed_create_source(self, operation, confirmed_source_signature=None):
     """Persist or reconstruct the source's binding to its signed successor.
 
     Parameters
     ----------
     operation : dict
       Already-durable redacted child operation on the original coordinator.
+    confirmed_source_signature : str, optional
+      Source signature already confirmed by dAuth for this admission.
 
     Returns
     -------
@@ -1792,16 +1806,24 @@ class _DeploymentOperationsMixin:
     >>> plugin._hold_failed_create_source(child)  # doctest: +SKIP
     """
     from .job_repair import HANDOFF_LOCK
-    with HANDOFF_LOCK:
-      review = operation["failed_create_review"]
-      ref = review["parent"]
+    ref = operation["failed_create_review"]["parent"]
+    hold = dict(operation_id=operation["operation_id"], request_hash=operation["request_hash"],
+                plan_cid=operation["plan_cid"], base_sequence=ref["sequence"])
+    if confirmed_source_signature is None:
       source = self._operation_records(job_id=operation["job_id"]).get(ref["operation_id"])
-      hold = dict(operation_id=operation["operation_id"], request_hash=operation["request_hash"],
-                  plan_cid=operation["plan_cid"], base_sequence=ref["sequence"])
+      if source and source.get("paid_create_successor") == hold:
+        return  # The identical durable reservation can continue its existing custody protocol.
+      if not source or source.get("sequence") != ref["sequence"] or source["plan_cid"] != ref["plan_cid"]:
+        raise DeploymentConflictError("The source can no longer reserve this successor.")
+      # Restart must verify the exact original custody state before reconstructing a missing hold.
+      from .failed_create_recovery import require_source_erasure
+      confirmed_source_signature = require_source_erasure(self, source)
+    with HANDOFF_LOCK:
+      source = self._operation_records(job_id=operation["job_id"]).get(ref["operation_id"])
       if source and source.get("paid_create_successor") == hold:
         return
-      if (not source or source.get("sequence") != ref["sequence"] or source["plan_cid"] != ref["plan_cid"]
-          or source.get("recovery") != "blocked" or source.get("paid_create_successor")):
+      if (not source or source["EE_SIGN"] != confirmed_source_signature or source.get("sequence") != ref["sequence"]
+          or source["plan_cid"] != ref["plan_cid"] or source.get("recovery") != "blocked" or source.get("paid_create_successor")):
         raise DeploymentConflictError("The source can no longer reserve this successor.")
       source = dict(source, paid_create_successor=hold, blocked_phase=RESERVED_FAILED_ROLLOUT)  # Preserve terminal state and stop dispatch.
       self._save_operation(source, message="Reserved a signed stateless successor on the same payment.")

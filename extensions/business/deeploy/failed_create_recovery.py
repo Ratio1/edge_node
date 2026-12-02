@@ -1,11 +1,13 @@
 """Owner-reviewed recovery of an unpublished, prepaid stateless deployment."""
 
 import re
+import uuid
 
 from naeural_core.business.deployment_lifecycle import stateless_worker_identities
 
 from .deployment_operations import (
-  BLOCKED_OPERATION_ENDED, RESERVED_FAILED_ROLLOUT, DeploymentConflictError, replacement_license_binding, replacement_paid_slots,
+  BLOCKED_OPERATION_ENDED, RESERVED_FAILED_ROLLOUT, DeploymentConflictError, DeploymentCustodyError,
+  replacement_license_binding, replacement_paid_slots,
 )
 
 
@@ -73,7 +75,36 @@ def check_failed_source(source, owner, job_id, network, coordinator):
     raise DeploymentConflictError("This job has no eligible failed first deployment.")
 
 
-def failed_create_proposal(plugin, owner, job_id, source_id, targets):
+def require_source_erasure(plugin, source):
+  """Obtain fresh authenticated dAuth evidence for the exact abandoned deploy grant.
+
+  Parameters
+  ----------
+  plugin, source : object, dict
+    Original coordinator and its verified, signed terminal create snapshot.
+
+  Returns
+  -------
+  str
+    Signature of the exact source whose revoked and erased grant dAuth confirmed.
+
+  Examples
+  --------
+  >>> require_source_erasure(coordinator, failed_create)  # doctest: +SKIP
+  """
+  challenge = uuid.uuid4().hex  # Two status calls may share the SDK's millisecond timestamp nonce.
+  try:
+    result = plugin._deployment_secret_request("status", source, erasure_challenge=challenge)
+  except (RuntimeError, ValueError) as exc:
+    raise DeploymentCustodyError("The custodian could not confirm erasure of the failed deployment grant.") from exc
+  # The SDK already checked the dAuth signature, signer, nonce, action, job, operation and plan CID.
+  expected = dict(challenge=challenge, source_signature=source["EE_SIGN"], revision=source["operation_id"] + ":deploy")
+  if result.get("erased_grant") != expected or result.get("prepared") is not False:
+    raise DeploymentCustodyError("The custodian did not confirm erasure for this source and request.")
+  return source["EE_SIGN"]
+
+
+def failed_create_proposal(plugin, owner, job_id, source_id, targets, confirmed_source_signature=None):
   """Bind the owner review to a successor on the same payment and its exact placement.
 
   Parameters
@@ -82,6 +113,8 @@ def failed_create_proposal(plugin, owner, job_id, source_id, targets):
     The original Deeploy coordinator.
   owner, job_id, source_id, targets : str, int, str, list
     Verified escrow owner, paid job, failed operation and selected worker addresses.
+  confirmed_source_signature : str, optional
+    Source signature confirmed by dAuth for this admission immediately before preparing its durable plan.
 
   Returns
   -------
@@ -116,8 +149,13 @@ def failed_create_proposal(plugin, owner, job_id, source_id, targets):
     licenses[node] = replacement_license_binding(plugin.bc, node)
   if len({binding[0] for binding in licenses.values()}) != slots:
     raise ValueError("Select distinct active target licenses.")
+  components = source_components(source, plugin._load_operation_plan(source))
+  if confirmed_source_signature is None:
+    require_source_erasure(plugin, source)  # Every new preview and signed submission makes a fresh read.
+  elif confirmed_source_signature != source["EE_SIGN"]:
+    raise DeploymentConflictError("The failed deployment changed since custody confirmed its erasure.")
   return dict(version=1, job_id=job_id, network=plugin.evm_network, app_id=source["app_id"],
               coordinator=source["coordinator"], parent={key: source[key] for key in ("operation_id", "sequence", "plan_cid")},
               expected_revision=source["target_revision"], unconfirmed_nodes=sorted(source["unconfirmed_nodes"]),
               target_nodes=targets, paid_nodes=slots, replacement_licenses=licenses,
-              components=source_components(source, plugin._load_operation_plan(source)))
+              components=components)
