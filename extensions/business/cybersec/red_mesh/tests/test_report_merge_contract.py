@@ -209,6 +209,7 @@ def _network_status(idx):
   s["port_banners"] = {str(20 + idx): f"banner-{idx}"}
   s["udp_ports"] = {str(53 + idx): "open"}  # RM-165
   s["hosts"] = {f"192.0.2.{idx + 1}": {"open_ports": [20 + idx]}}  # RM-165: a CIDR job's open ports by host
+  s["host_audit"] = {f"192.0.2.{idx + 1}": {"status": "completed"}}  # RM-167: the credentialed host audit by host
   # RM-281: the abort state of an aborted network worker (emitted only then), merged as the graybox worker's.
   s.update(aborted=idx == 1, abort_reason="" if idx == 0 else f"reason-{idx}", abort_phase="" if idx == 0 else "admission",
            abort_reason_class="" if idx == 0 else f"class-{idx}")

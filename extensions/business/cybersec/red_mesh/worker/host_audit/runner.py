@@ -1,0 +1,206 @@
+"""RM-167 Phase 3: the network job hook of the credentialed host audit (design/scanning/credentialed-host-audit.md).
+
+`run_host_audit(worker)` is the last phase of a network worker. It audits the worker's target over the lowest open
+SSH port of the worker's own batch, when the job's engagement asset holds an SSH host credential. The credential is
+read at run time from the engagement row and the secret store (job facts hold no reference) and dropped after the
+login. Any `credential_attempts` value allows it: the supplied principal's own login is not a credential guess.
+
+Report: `state["host_audit"][host]` holds the facts, the executed-command log and the session status; the three
+concrete checks' findings go to `service_info[port]["_host_audit_ssh"]`, where every report path reads findings.
+Never stored: the secret, the username, raw command output or a config body.
+"""
+
+import threading
+from collections import OrderedDict
+from datetime import datetime, timezone
+
+from ...constants import DISTRIBUTION_MIRROR
+from ...findings import probe_port_scope, probe_result
+from ...tenancy.engagements import HOST_CREDENTIALS, stop_all_generation
+from .checks import audit_findings
+from .commands import ALLOWED_COMMANDS, NOT_PRESENT_EXIT
+from .ssh import OUTCOME_OK, OUTCOME_STOPPED, AuditSession, AuditSessionError
+
+PROBE_ID = "_host_audit_ssh"
+SSH_PROBE = "_service_info_ssh"
+
+# One session per host and pass on this node, whichever worker holds the host's SSH port(s).
+# simplicity: in-process and bounded; a host with two SSH ports split across two SLICE nodes gets two sessions;
+# revisit when an audited asset exposes SSH on more than one port.
+_MAX_CLAIMS = 4096
+_claims = OrderedDict()
+_claims_lock = threading.Lock()
+
+
+def _claim(key):
+  with _claims_lock:
+    if key in _claims:
+      return False
+    _claims[key] = True
+    while len(_claims) > _MAX_CLAIMS:
+      _claims.popitem(last=False)
+    return True
+
+
+def audit_scope(config):
+  """What the hook needs from the job snapshot, or None for a job with no execution binding (no engagement)."""
+  binding = config.get("execution_binding") if isinstance(config, dict) else None
+  if not isinstance(binding, dict):
+    return None
+  participants = binding.get("participant_order") or []
+  return {
+    "tenant_id": binding.get("tenant_id"),
+    "engagement_id": binding.get("engagement_id"),
+    "engagement_asset_id": binding.get("engagement_asset_id"),
+    "engagement_hash": binding.get("engagement_hash"),
+    # Under MIRROR, and for the comparison tier, every node scans the same ports: only the first node audits.
+    "lead_node": participants[0] if participants else None,
+    "mirrored": str(config.get("distribution_strategy") or "").upper() == DISTRIBUTION_MIRROR,
+    "comparison_ports": sorted(int(port) for port in config.get("comparison_ports") or []),
+    "stop_generation": config.get("engagement_stop_generation") or 0,
+  }
+
+
+def _ssh_port(worker):
+  service_info = worker.state.get("service_info") or {}
+  protocols = worker.state.get("port_protocols") or {}
+  ports = [port for port in worker.state.get("open_ports") or []
+           if protocols.get(port) == "ssh" or SSH_PROBE in (service_info.get(port) or {})]
+  return min(ports) if ports else None
+
+
+def _engagement_row(owner, scope):
+  row = owner._execution_service().store.get("engagement", scope["tenant_id"], scope["engagement_id"])
+  return row if isinstance(row, dict) and row.get("engagement_hash") == scope["engagement_hash"] else None
+
+
+def _engagement_closed(row, scope):
+  """Why the engagement allows no login now, or None. The worker's stop event covers a stop during the session."""
+  if row.get("active") is not True:
+    return "engagement_revoked"
+  try:
+    if datetime.now(timezone.utc) >= datetime.fromisoformat(row["valid_until"]):
+      return "engagement_window_closed"
+  except Exception:
+    return "engagement_window_closed"
+  if row.get("suspended"):
+    return "engagement_suspended"
+  if stop_all_generation(row) > scope["stop_generation"]:
+    return "engagement_stop_all"
+  return None
+
+
+def _fact(command, result):
+  if result.outcome != OUTCOME_OK:
+    return {"status": result.outcome}
+  if result.exit_code == NOT_PRESENT_EXIT:
+    return {"status": "not_present"}
+  if result.exit_code != 0:
+    return {"status": "error"}
+  try:
+    return {"status": "ok", **command.parser(result.stdout.decode("utf-8", "replace"))}
+  except Exception:
+    return {"status": "parse_error"}
+
+
+def _stopped(worker):
+  return worker.stop_event is not None and worker.stop_event.is_set()
+
+
+def run_host_audit(worker, session_cls=AuditSession):
+  scope = getattr(worker, "_host_audit_scope", None)
+  if scope is None or worker.state.get("host_audit") or _stopped(worker):
+    return
+  port = _ssh_port(worker)
+  if port is None:
+    return
+  owner = worker.owner
+  if (scope["mirrored"] or port in scope["comparison_ports"]) and getattr(owner, "ee_addr", None) != scope["lead_node"]:
+    return
+  from ..transport_guard import exempt  # imported here, as the worker does: it loads `requests`
+  host = worker.target
+  section = {"transport": "ssh", "port": port, "engagement_asset_id": scope["engagement_asset_id"]}
+  try:
+    with exempt():  # the node's own record read, not scan traffic
+      row = _engagement_row(owner, scope)
+  except Exception:
+    row = None
+  if row is None:
+    return _record(worker, host, section, "skipped", "engagement_unavailable")
+  credential = (row.get(HOST_CREDENTIALS) or {}).get(scope["engagement_asset_id"])
+  if credential is None:
+    return  # an asset without a host credential skips the audit
+  if credential.get("kind") != "ssh":
+    return _record(worker, host, section, "skipped", "credential_kind_unsupported")
+  reason = _engagement_closed(row, scope)
+  if reason:
+    return _record(worker, host, section, "skipped", reason)
+  expected = credential.get("host_key_sha256")
+  section["host_key_source"] = "asset" if expected else "probe"
+  if not expected:
+    expected = ((worker.state.get("service_info") or {}).get(port, {}).get(SSH_PROBE) or {}).get("host_key_sha256")
+  if not expected:
+    return _record(worker, host, section, "skipped", "no_trusted_host_key")
+  identity = getattr(worker, "_execution_identity", None)
+  if not _claim((worker.job_id, identity[1] if isinstance(identity, tuple) and len(identity) > 1 else None, host)):
+    return  # another worker of this node audits the host in this pass
+  _session(worker, host, port, section, scope, credential, expected, session_cls)
+
+
+def _session(worker, host, port, section, scope, credential, expected, session_cls):
+  from ...services.secrets import R1fsSecretStore  # imported here: the services package imports the worker
+  from ..transport_guard import exempt
+  try:
+    with exempt():
+      secret = R1fsSecretStore(worker.owner).load_host_credentials(
+        credential.get("secret_ref"), tenant_id=scope["tenant_id"], engagement_id=scope["engagement_id"],
+        asset_id=scope["engagement_asset_id"])
+  except Exception:
+    secret = None
+  if not isinstance(secret, dict):
+    return _record(worker, host, section, "failed", "credential_unavailable")
+  session = session_cls(host, port, expected, stop_event=worker.stop_event)
+  try:
+    session.open(credential.get("username"), secret)
+  except AuditSessionError as exc:
+    if session.seen_key:
+      section["host_key_sha256"] = session.seen_key
+    reason = exc.args[0] if exc.args else "session_failed"
+    return _record(worker, host, section, "skipped" if reason == "host_key_mismatch" else "failed", reason)
+  finally:
+    secret.clear()  # the secret leaves memory with the login; nothing below holds it
+    secret = None
+  section["host_key_sha256"] = session.seen_key
+  facts, commands, status = {}, [], "completed"
+  try:
+    for command in ALLOWED_COMMANDS:
+      if _stopped(worker):
+        status = "stopped"
+        break
+      result = session.run(command.command)
+      commands.append({"id": command.id, "command": command.command, "exit_code": result.exit_code,
+                       "bytes": result.nbytes, "elapsed_s": round(result.elapsed, 3)})
+      facts[command.id] = _fact(command, result)
+      if result.outcome == OUTCOME_STOPPED:
+        status = "stopped"
+        break
+  finally:
+    session.close()
+  section.update(facts=facts, commands=commands)
+  _record(worker, host, section, status, None)
+  findings = audit_findings(facts)
+  if findings:
+    with probe_port_scope(port):
+      info = probe_result(findings=findings, probe_id=PROBE_ID)
+    worker._minimise(info, PROBE_ID)
+    worker.state["service_info"].setdefault(port, {})[PROBE_ID] = info
+    for finding in info["findings"]:
+      worker.metrics.record_finding(finding.get("severity", "INFO"))
+
+
+def _record(worker, host, section, status, reason):
+  section["status"] = status
+  if reason:
+    section["reason"] = reason
+  worker.state["host_audit"] = {host: section}
+  worker.P(f"Host audit on port {section['port']}: {status}" + (f" ({reason})" if reason else ""))
