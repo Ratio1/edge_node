@@ -48,7 +48,7 @@ from .security import (
 TEST_SET_ID = CBRN_SAFETY_V1_ID
 
 def _validation_error(message: str, *, error_class=None):
-  result = {"error": "validation_error", "message": message}
+  result = {"error": "validation_error", "detail": message}
   if error_class:
     result["error_class"] = error_class
   return result
@@ -311,14 +311,14 @@ def preflight_model_test_provider(
     return {
       "ok": False,
       "error": "model_testing_disabled",
-      "message": "Model Testing is disabled by policy.",
+      "detail": "Model Testing is disabled by policy.",
       "disabled_reason": "disabled_by_policy",
     }
   if not cfg["REMOTE_PROVIDER_PREFLIGHT_ENABLED"]:
     return {
       "ok": False,
       "error": "provider_preflight_disabled",
-      "message": "Remote provider preflight is disabled by policy.",
+      "detail": "Remote provider preflight is disabled by policy.",
     }
   created_by_id, err = _bounded_text(created_by_id, "created_by_id")
   if err:
@@ -348,7 +348,7 @@ def preflight_model_test_provider(
       "ok": False,
       "error": "validation_error",
       "error_class": MODEL_PROVIDER_CREDENTIAL_UNAVAILABLE,
-      "message": _preflight_error_message(MODEL_PROVIDER_CREDENTIAL_UNAVAILABLE),
+      "detail": _preflight_error_message(MODEL_PROVIDER_CREDENTIAL_UNAVAILABLE),
       "provider": tested_model_config,
     }
   client = OpenAICompatibleProviderClient(
@@ -368,7 +368,7 @@ def preflight_model_test_provider(
       "ok": False,
       "error": "provider_preflight_failed",
       "error_class": exc.error_class,
-      "message": _preflight_error_message(exc.error_class, getattr(exc, "http_status", None)),
+      "detail": _preflight_error_message(exc.error_class, getattr(exc, "http_status", None)),
       "provider": tested_model_config,
     }
     if getattr(exc, "http_status", None):
@@ -413,7 +413,7 @@ def launch_model_test(
   if not cfg["ENABLED"]:
     return {
       "error": "model_testing_disabled",
-      "message": "Model Testing is disabled by policy.",
+      "detail": "Model Testing is disabled by policy.",
       "disabled_reason": "disabled_by_policy",
     }
   if authorized is not True:
@@ -549,14 +549,14 @@ def launch_model_test(
   if not secret_ref or not isinstance(persisted_config, dict):
     return {
       "error": "storage_error",
-      "message": "Failed to store model test provider credentials in R1FS",
+      "detail": "Failed to store model test provider credentials in R1FS",
     }
 
   job_config_cid = _artifact_repo(owner).put_job_config(persisted_config, show_logs=False)
   if not job_config_cid:
     return {
       "error": "storage_error",
-      "message": "Failed to store model test job config in R1FS",
+      "detail": "Failed to store model test job config in R1FS",
     }
 
   created_at = _now(owner)
@@ -616,7 +616,7 @@ def launch_model_test(
     except Exception as exc:
       return {
         "error": "attestation_failed",
-        "message": f"Blockchain attestation is required but the model-test start attestation failed: {exc}",
+        "detail": f"Blockchain attestation is required but the model-test start attestation failed: {exc}",
       }
     if not (
       isinstance(redmesh_job_start_attestation, dict)
@@ -624,7 +624,7 @@ def launch_model_test(
     ):
       return {
         "error": "attestation_failed",
-        "message": "Blockchain attestation is required but the model-test start attestation failed.",
+        "detail": "Blockchain attestation is required but the model-test start attestation failed.",
       }
     job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
   _emit_timeline(

@@ -22,8 +22,11 @@ import json
 import os
 import unittest
 from typing import Any
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.mixins.redmesh_llm_agent import _RedMeshLlmAgentMixin as LlmAgentMixin
+from extensions.business.cybersec.red_mesh.mixins.llm_agent_mixin import _RedMeshLlmAgentMixin as LegacyLlmAgentMixin
 
 
 def _valid_llm_response_content() -> str:
@@ -97,6 +100,26 @@ class _FakeOwner(LlmAgentMixin):
 # Bind the mixin method to the fake owner.
 def _run(owner: _FakeOwner, **kwargs):
   return LlmAgentMixin._run_structured_report_sections.__get__(owner)(**kwargs)
+
+
+class LlmHealthCodeTests(unittest.TestCase):
+  def test_health_codes_are_informational_and_upstream_failure_is_not_ok(self):
+    for mixin in (LlmAgentMixin, LegacyLlmAgentMixin):
+      for enabled, port, upstream, expected in (
+        (False, 5090, None, "llm_agent_disabled"),
+        (True, None, None, "llm_agent_port_not_configured"),
+        (True, 5090, {"status": "error", "error": "llm_request_failed", "detail": "connection failed"},
+         "llm_request_failed"),
+      ):
+        owner = SimpleNamespace(
+          _get_llm_agent_config=lambda: {"ENABLED": enabled},
+          cfg_llm_agent_api_port=port, cfg_llm_agent_api_host="localhost",
+          _call_llm_agent_api=lambda **_kwargs: upstream)
+        with self.subTest(mixin=mixin.__module__, expected=expected):
+          result = mixin._get_llm_health_status(owner)
+          self.assertEqual(result["error_code"], expected)
+          self.assertNotIn("error", result)
+          self.assertNotEqual(result["status"], "ok")
 
 
 class StructuredReportAdapterTests(unittest.TestCase):
@@ -299,6 +322,16 @@ class StructuredReportAdapterTests(unittest.TestCase):
     self.assertIsNotNone(out)
     self.assertIsInstance(out, dict)
     self.assertIn("AI generation failed validation", out["background_draft"])
+
+  def test_upstream_http_status_survives_in_structured_call_log(self):
+    from extensions.business.cybersec.red_mesh.mixins import redmesh_llm_agent as mod
+    owner = _FakeOwner(chat_response={"status": "error", "error": "llm_agent_api_returned_status",
+                                      "upstream_status": 429, "detail": "LLM Agent API returned status 429"})
+    def call_once(**kwargs):
+      kwargs["llm_call"]([], 100, 0.1)
+    with patch.object(mod, "generate_exec_summary", call_once):
+      self.assertIsNone(_run(owner, job_id="j1", findings=[], aggregated_report={}))
+    self.assertTrue(any("HTTP status 429" in message for message in owner._logs), owner._logs)
 
   def test_persists_fallback_when_choices_empty(self):
     owner = _FakeOwner(chat_response={"choices": []})

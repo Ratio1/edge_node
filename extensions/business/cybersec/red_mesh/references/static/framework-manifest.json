@@ -19,6 +19,9 @@
       "languages": [
         "ro"
       ],
+      "official": [
+        "ro"
+      ],
       "licence": {
         "id": "RO-OFFICIAL-ADMINISTRATIVE-TEXT",
         "attribution": "DNSC Ordin 1/2026, Anexa 1 (MO 712 bis/2026-08-27, amended by MO 792/2026-09-18)",
@@ -81,6 +84,9 @@
       "languages": [
         "en"
       ],
+      "official": [
+        "en"
+      ],
       "licence": {
         "id": "EUR-LEX-REUSE",
         "attribution": "European Commission, Implementing Regulation (EU) 2024/2690, Annex, original English Official Journal text; extracted and reformatted. Reuse under the EUR-Lex reuse notice (https://eur-lex.europa.eu/content/legal-notice/legal-notice.html).",
@@ -138,6 +144,9 @@
         "en": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d"
       },
       "languages": [
+        "en"
+      ],
+      "official": [
         "en"
       ],
       "licence": {

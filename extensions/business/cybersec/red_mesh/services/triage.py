@@ -267,7 +267,7 @@ def _host_job_ids(owner, job, scope):
 
 
 def _error(code, message, **extra):
-  return {"error": code, "message": message, **extra}
+  return {"error": code, "detail": message, **extra}
 
 
 def update_finding_triage(owner, job_id: str, finding_ids, status: str, note: str = "", actor: str = "",
@@ -561,22 +561,24 @@ def get_job_archive_with_triage(owner, job_id: str, *, checked_job=_UNSET, snaps
       raise TenantStoreError("Tenant archive is unavailable") from None
   job_specs = owner._get_job_from_cstore(job_id)
   if not job_specs:
-    return {"error": "not_found", "message": f"Job {job_id} not found."}
+    return {"error": "not_found", "job_id": job_id, "detail": f"Job {job_id} not found."}
 
   job_cid = job_specs.get("job_cid")
   if not job_cid:
-    return {"error": "not_available", "message": f"Job {job_id} is still running (no archive yet)."}
+    return {"error": "not_available", "job_id": job_id,
+            "detail": f"Job {job_id} is still running (no archive yet)."}
 
   if is_model_test_job(job_specs):
     try:
       payload = _artifact_repo(owner).get_archive(job_specs)
       if not isinstance(payload, dict):
-        return {"error": "fetch_failed", "message": f"Failed to fetch archive from R1FS (CID: {job_cid})."}
+        return {"error": "fetch_failed", "job_id": job_id, "job_cid": job_cid,
+                "detail": f"Failed to fetch archive from R1FS (CID: {job_cid})."}
       archive = ModelTestArchive.from_dict(payload).to_dict()
     except (KeyError, TypeError, ValueError) as exc:
       return {
         "error": "unsupported_archive_version",
-        "message": str(exc),
+        "detail": str(exc),
         "job_id": job_id,
         "job_cid": job_cid,
       }
@@ -586,19 +588,20 @@ def get_job_archive_with_triage(owner, job_id: str, *, checked_job=_UNSET, snaps
         f"[INTEGRITY] Archive CID {job_cid} has job_id={archive.get('job_id')}, expected {job_id}",
         color='r'
       )
-      return {"error": "integrity_mismatch", "message": "Archive job_id does not match requested job_id."}
+      return {"error": "integrity_mismatch", "detail": "Archive job_id does not match requested job_id."}
 
     return {"job_id": job_id, "archive": archive, "triage": {}}
 
   try:
     archive = _artifact_repo(owner).get_archive_model(job_specs)
     if archive is None:
-      return {"error": "fetch_failed", "message": f"Failed to fetch archive from R1FS (CID: {job_cid})."}
+      return {"error": "fetch_failed", "job_id": job_id, "job_cid": job_cid,
+              "detail": f"Failed to fetch archive from R1FS (CID: {job_cid})."}
     archive = archive.to_dict()
   except ValueError as exc:
     return {
       "error": "unsupported_archive_version",
-      "message": str(exc),
+      "detail": str(exc),
       "job_id": job_id,
       "job_cid": job_cid,
     }
@@ -608,7 +611,7 @@ def get_job_archive_with_triage(owner, job_id: str, *, checked_job=_UNSET, snaps
       f"[INTEGRITY] Archive CID {job_cid} has job_id={archive.get('job_id')}, expected {job_id}",
       color='r'
     )
-    return {"error": "integrity_mismatch", "message": "Archive job_id does not match requested job_id."}
+    return {"error": "integrity_mismatch", "detail": "Archive job_id does not match requested job_id."}
 
   archived_ids = {finding.get("finding_id") for pass_report in archive.get("passes", []) or []
                   for finding in pass_report.get("findings", []) or [] if isinstance(finding, dict)}

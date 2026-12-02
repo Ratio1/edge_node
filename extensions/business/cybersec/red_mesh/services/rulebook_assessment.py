@@ -336,7 +336,7 @@ def _error(code, job_id, **extra):
 
 
 def _error_message(payload):
-  return str(payload.get("message") or payload.get("error") or "Rulebook assessment failed.")
+  return str(payload.get("detail") or payload.get("message") or payload.get("error") or "Rulebook assessment failed.")
 
 
 def _sanitize_error(owner, payload):
@@ -1380,13 +1380,13 @@ def _submission_public_state(owner, job_id, job_specs, profile, review, *, regis
   }
 
 
-def _submission_error(code, job_id, profile_id, message, *, retryable=False, **extra):
+def _submission_error(code, job_id, profile_id, detail, *, retryable=False, **extra):
   return _error(
     code,
     job_id,
     profile_id=profile_id,
     submission_contract_version=RULEBOOK_SUBMISSION_CONTRACT_VERSION,
-    message=message,
+    detail=detail,
     retryable=retryable,
     **extra,
   )
@@ -2428,7 +2428,7 @@ def update_rulebook_review(
   if not profile:
     return _error("invalid_profile", job_id, profile_id=profile_id)
   if review_state not in VALID_RULEBOOK_REVIEW_STATES:
-    return _error("invalid_review_answer", job_id, profile_id=profile_id, message="Unsupported review_state.")
+    return _error("invalid_review_answer", job_id, profile_id=profile_id, detail="Unsupported review_state.")
   try:
     validated_answers = _validate_review_answers(profile, answers)
   except ValueError as exc:

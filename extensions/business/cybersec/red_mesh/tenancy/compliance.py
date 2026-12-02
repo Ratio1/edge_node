@@ -431,12 +431,16 @@ def frozen_context(row, pack):
   """Whitelist display provenance; never freeze operator verification identities or file paths."""
   from .compliance_review import CONTEXT_BYTES_MAX
   manifest = manifest_pack(row["pack_id"])
+  frozen_language = pack["language"]
   context = {"assessable_ids": [control["ref_id"] for control in
                (controls_for_level(pack, row["assurance_level"]) if row["assurance_level"] else pack["controls"])],
-    "pack": pack_view(pack, load_framework_text(row["pack_id"]) or {}, row["assurance_level"]),
+    "pack": pack_view(pack, load_framework_text(row["pack_id"], frozen_language) or {}, row["assurance_level"]),
     "manifest_version": framework_packs.load_manifest()["manifest_version"],
     "manifest": {key: manifest[key] for key in ("title", "pack_sha256", "text_sha256", "licence", "version",
                   "pack_version", "text_version", "scoring", "pack_schema", "text_schema", "languages") if key in manifest}}
+  context["manifest"]["text_sha256"] = ({frozen_language: manifest["text_sha256"][frozen_language]}
+                                          if frozen_language in manifest["text_sha256"] else {})
+  context["manifest"]["languages"] = [frozen_language]
   context["manifest"]["exports"] = list(manifest["rules"]["exports"])
   context["manifest"]["entries"] = [
     {key: entry[key] for key in ("country", "jurisdiction", "sectors", "legal_force", "accepted_alternatives",
@@ -669,7 +673,7 @@ def get_assessment(service, actor, tenant_id, pack_id, include_pack=True, assess
   text = None
   if include_pack:
     try:
-      text = load_framework_text(pack_id) or {}
+      text = load_framework_text(pack_id, pack["language"]) or {}
     except FrameworkPackError as exc:
       raise TenantStoreError("Framework pack text unavailable") from exc
   stored = _row(service, tenant_id, pack_id, assessment_id)

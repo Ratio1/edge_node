@@ -181,8 +181,12 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     def manifest(**changes):
       return patch.object(c, 'manifest_pack', return_value={**current, **changes})
     exports_changed = {'rules': {**current['rules'], 'exports': ['json']}}
+    translation_added = {'languages': ['en', 'ro'],
+                         'text_sha256': {**current['text_sha256'], 'en': '0' * 64},
+                         'official': ['ro']}
     cases = {'export rules changed': (manifest(**exports_changed),),
              'current text unreadable': (text_refused(),),
+             'translation added and languages reordered': (manifest(**translation_added), text_refused()),
              'pack retired and retitled': (manifest(status='retired', title='Changed current title'), text_refused())}
     for name, active in cases.items():
       with self.subTest(name), ExitStack() as stack:

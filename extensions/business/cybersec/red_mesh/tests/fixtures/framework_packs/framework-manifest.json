@@ -17,6 +17,9 @@
    "languages": [
     "en"
    ],
+   "official": [
+    "en"
+   ],
    "licence": {
     "id": "TEST-ONLY",
     "attribution": "Synthetic fixture, not a real framework",
@@ -64,6 +67,9 @@
     "en": "7ac192639d3041e5995268cfd4a623d6c086e5388c7b44a8870d92728a54b926"
    },
    "languages": [
+    "en"
+   ],
+   "official": [
     "en"
    ],
    "licence": {

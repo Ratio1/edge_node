@@ -195,6 +195,8 @@ class TestPurgeAdmission(PurgeAdmissionCase):
       result = self.Plugin.purge_all_redmesh_data(
         self.owner, confirm=False, request_actor=self.actor, tenant_id=self.tenant_id)
     self.assertEqual(result.get("status"), "error", result)
+    self.assertEqual(result.get("error_code"), "confirmation_required", result)
+    self.assertNotIn("error", result)
     canaries["purge_all_jobs"].assert_not_called()
 
   def test_an_unadmitted_caller_cannot_use_confirmation_as_a_probe(self):
@@ -278,7 +280,7 @@ class TestPerItemOutcomes(unittest.TestCase):
     result, _calls = self._run(jobs, {
       "gone": {"status": "success", "cids_deleted": 3, "cids_failed": 0},
       "kept": {"status": "partial", "cids_deleted": 1, "cids_failed": 2,
-               "message": "r1fs delete failed"},
+               "error": "purge_artifact_delete_failed", "detail": "r1fs delete failed"},
     })
     outcomes = {row["job_id"]: row for row in result["outcomes"]}
     self.assertEqual(set(outcomes), {"gone", "kept"}, result)
@@ -286,8 +288,11 @@ class TestPerItemOutcomes(unittest.TestCase):
     self.assertEqual(outcomes["gone"]["cids_deleted"], 3)
     self.assertEqual(outcomes["kept"]["outcome"], "retained")
     self.assertEqual(outcomes["kept"]["cids_failed"], 2)
-    self.assertIn("r1fs delete failed", outcomes["kept"]["message"])
+    self.assertEqual(outcomes["kept"]["error"], "purge_retained")
+    self.assertIn("r1fs delete failed", outcomes["kept"]["detail"])
     self.assertEqual(result["status"], "partial")
+    self.assertEqual(result["error_code"], "purge_partial")
+    self.assertNotIn("error", result)
 
   def test_a_force_purged_job_is_named_as_such_rather_than_counted(self):
     """Force-purge tombstones a record the current schema cannot parse, with best-effort artifact
@@ -437,6 +442,61 @@ class TestTheLedgerIsLiveOnThePurgePath(unittest.TestCase):
     self.assertIs(ledger.state, self.EffectState.NONE)
 
 
+class TestPurgeInformationalCodes(unittest.TestCase):
+  def setUp(self):
+    from .conftest import mock_plugin_modules
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.services import control, query
+    self.control = control
+    self.query = query
+
+  def test_missing_and_running_job_codes_are_informational(self):
+    from unittest.mock import MagicMock
+    owner = MagicMock()
+    repo = MagicMock()
+    repo.get_job.return_value = None
+    with patch.object(self.control, "_job_repo", return_value=repo):
+      missing = self.control._purge_job_locked(owner, "absent")
+    self.assertEqual(missing["error_code"], "job_not_found")
+    self.assertNotIn("error", missing)
+
+    repo.get_job.return_value = {"job_id": "job-1"}
+    owner._normalize_job_record.return_value = ("job-1", None)
+    with patch.object(self.control, "_job_repo", return_value=repo):
+      invalid = self.control._purge_job_locked(owner, "job-1")
+    self.assertEqual(invalid["error_code"], "job_not_found")
+    self.assertNotIn("error", invalid)
+
+    running = self.control._purge_job_locked(owner, "job-1", checked_job={
+      "job_status": "RUNNING", "workers": {"worker": {"finished": False}}})
+    self.assertEqual(running["error_code"], "job_running")
+    self.assertNotIn("error", running)
+
+  def test_shared_submission_artifact_reports_partial_code(self):
+    from unittest.mock import MagicMock
+    owner = MagicMock()
+    owner.cfg_instance_id = "test-instance"
+    owner.ee_addr = "node-a"
+    owner.chainstore_hgetall.return_value = {
+      "job-1:profile": {"submissions": [{"cid": "shared-cid"}]}}
+    repo = MagicMock()
+    repo.list_jobs.return_value = {"job-2": {"job_config_cid": "shared-cid"}}
+    job = {"job_status": "FINALIZED", "launcher": "node-a", "workers": {}}
+    with patch.object(self.control, "_job_repo", return_value=repo), \
+         patch.object(self.control, "_artifact_repo", return_value=MagicMock()):
+      result = self.control._purge_job_locked(owner, "job-1", checked_job=job)
+    self.assertEqual(result["error_code"], "submission_artifacts_shared")
+    self.assertEqual(result["status"], "partial")
+    self.assertNotIn("error", result)
+
+  def test_missing_query_job_uses_informational_code(self):
+    owner = SimpleNamespace(_get_job_from_cstore=lambda _job_id: None)
+    result = self.query.get_job_data(owner, "absent")
+    self.assertEqual(result["error_code"], "job_not_found")
+    self.assertFalse(result["found"])
+    self.assertNotIn("error", result)
+
+
 class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
   """RM-273 Phase B. An archive or pass report that cannot be fetched hides its child CIDs; deleting
   the parent would orphan them. The purge answers `partial` and deletes nothing."""
@@ -487,6 +547,8 @@ class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
   def test_an_unreadable_archive_deletes_nothing(self):
     result, artifacts, delete_record = self._run(archive=RuntimeError("gone"))
     self.assertEqual(result["status"], "partial")
+    self.assertEqual(result["error_code"], "purge_artifacts_unreadable")
+    self.assertNotIn("error", result)
     self.assertEqual(result["unreadable"], {"archive": 1})
     artifacts.delete.assert_not_called()
     delete_record.assert_not_called()
@@ -524,6 +586,8 @@ class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
     first, _, _ = self._run(archive={"passes": [{"aggregated_report_cid": "cid-agg"}]}, store=store,
                             failing={"cid-agg"})
     self.assertEqual((first["status"], first["cids_deleted"], first["cids_failed"]), ("partial", 1, 1))
+    self.assertEqual(first["error_code"], "purge_artifact_delete_failed")
+    self.assertNotIn("error", first)
     second, artifacts, delete_record = self._run(archive=RuntimeError("deleted"), store=store)
     self.assertEqual(second["status"], "success")
     self.assertEqual([c.args[0] for c in artifacts.delete.call_args_list], ["cid-agg"])

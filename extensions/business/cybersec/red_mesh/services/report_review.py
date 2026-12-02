@@ -49,7 +49,7 @@ def _error(code, job_id, message, *, retryable=False, **extra):
     "error": code,
     "job_id": job_id,
     "review_contract_version": REPORT_REVIEW_CONTRACT_VERSION,
-    "message": message,
+    "detail": message,
     "retryable": retryable,
     **extra,
   }

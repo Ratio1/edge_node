@@ -20,6 +20,7 @@ truncating pipe (B7 closeout).
 import asyncio
 import json
 import sys
+import types
 from unittest.mock import Mock, patch
 
 import pytest
@@ -28,10 +29,41 @@ from .read_endpoint_fixtures import as_role, read_endpoint_fixture
 from .test_tenant_read_native import (  # noqa: F401  (read_native is a fixture)
   install, read_native, request, scheduler_comms,
 )
+from . import test_tenant_execution_native as native_fixture
+from . import test_tenant_read_native as read_fixture
 
 SECRET = "mock-only-b8-canary"
 BODY = {"job_id": "job-1", "delete_documents": True}
 OTHER_TENANT = "tn_2f4b7c1e-9a35-4d02-8f61-7c3b5d9e1a4f"
+
+
+@pytest.mark.parametrize("response_format", ("RAW", "WRAPPED"))
+def test_partial_purge_keeps_counts_over_the_wire(response_format):
+  # Render the actual purge route: the shared native fixture covers only read and effect routes.
+  routes = native_fixture.READ_ROUTES + ("purge_job",)
+  with patch.object(native_fixture, "READ_ROUTES", routes), \
+       patch.object(read_fixture, "READ_ROUTES", routes):
+    source, _harness = native_fixture._render_native()
+    module = types.ModuleType("_rm290_purge_native_fixture")
+    comms = types.ModuleType("naeural_core.utils.uvicorn_fast_api_ipc_manager")
+    comms.UvicornPluginComms = native_fixture._Comms
+    with patch.dict(sys.modules, {comms.__name__: comms, module.__name__: module}):
+      exec(compile(source, "<native-purge-server>", "exec"), module.__dict__)
+      install(module)
+      with read_endpoint_fixture(bound=True, archived=False, role="super_tenant_admin") as fixture:
+        module.eng = scheduler_comms(fixture, response_format)
+        plugin_module = sys.modules[fixture.Plugin.__module__]
+        partial = {"status": "partial", "error_code": "purge_artifact_delete_failed",
+                   "job_id": "job-1", "cids_deleted": 1, "cids_failed": 2, "cids_total": 3}
+        with patch.object(plugin_module, "purge_job", return_value=partial):
+          status, _headers, body, _calls = asyncio.run(request(module, "purge_job",
+            {"job_id": "job-1", "request_actor": fixture.actor, "tenant_id": fixture.tenant_id}))
+        assert status == 200, body
+        payload = json.loads(body)
+        payload = payload["result"] if response_format == "WRAPPED" else payload
+        assert payload["error_code"] == "purge_artifact_delete_failed"
+        assert payload["cids_failed"] == 2
+        assert payload["cids_total"] == 3
 
 
 def _no_deletion(fixture):

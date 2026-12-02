@@ -143,6 +143,10 @@ _PUBLIC_CONFIGURATION_ERRORS = frozenset({
   # authorization_upload outcome codes: structured, and the prose that accompanied them embedded
   # R1FS and virus-scan exception text.
   "invalid_base64", "empty", "too_large", "bad_mime", "virus_detected", "storage_failed",
+  # Archive and outbound export outcomes are stable codes without target data.
+  "archive_passes_missing", "job_archive_fetch_failed", "job_has_no_completed_passes",
+  "opencti_export_disabled", "pass_not_found", "pass_report_cid_missing",
+  "pass_report_fetch_failed", "taxii_export_disabled",
 })
 
 # invalid_jsonl_line_<n> carries a bounded line index, not caller text.

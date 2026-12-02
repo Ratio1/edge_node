@@ -6,6 +6,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from unittest.mock import patch
 from extensions.business.cybersec.red_mesh.references import framework_packs as packs
 from extensions.business.cybersec.red_mesh.references.framework_packs import FrameworkPackError
 from extensions.business.cybersec.red_mesh.services.framework_scoring import SCORERS
+from extensions.business.cybersec.red_mesh.tenancy import compliance
 
 SHIPPED = Path(packs.__file__).parent / "static"
 FIXTURES = Path(__file__).parent / "fixtures" / "framework_packs"
@@ -51,9 +53,12 @@ def hash_mismatches(directory, manifest):
     if sha(pack_path) != pack["pack_sha256"]:
       bad.append(f"pack:{pid}")
     checked = {pack_path}
+    frozen_language = json.loads((directory / f"framework-pack.{pid}.json").read_text())["language"]
     for language, digest in pack["text_sha256"].items():
-      path = next((p for p in (directory / f"framework-text.{pid}.{language}.json",
-                               directory / f"framework-text.{pid}.json") if p.is_file()), None)
+      names = [directory / f"framework-text.{pid}.{language}.json"]
+      if language == frozen_language:
+        names.append(directory / f"framework-text.{pid}.json")
+      path = next((p for p in names if p.is_file()), None)
       if path is None or sha(path) != digest:
         bad.append(f"text:{pid}:{language}")  # a missing file counts as a mismatch
       checked.add(path)
@@ -96,6 +101,7 @@ class TestShippedManifest(unittest.TestCase):
     self.assertEqual(packs.list_framework_pack_ids(), (DNSC, "eu.ec.ir-2024-2690", "us.nist.csf-2.0", "us.aicpa.tsc-2017-r2022"))
     dnsc = packs.manifest_pack(DNSC)
     self.assertEqual((dnsc["version"], dnsc["status"], dnsc["scoring"], dnsc["languages"]), (2, "active", "maturity_two_axis.v1", ["ro"]))
+    self.assertTrue(all(entry["official"] == entry["languages"] for entry in manifest["packs"]))
     self.assertEqual(dnsc["rules"]["entity_fields"], ["dnsc_unique_id", "external_supplier"])
     self.assertEqual(dnsc["entries"][0]["country"], "RO")
     self.assertIs(dnsc["licence"]["ship_text"], True)
@@ -171,6 +177,9 @@ class TestManifestSchema(unittest.TestCase):
       (lambda m: m["packs"][0]["rules"].pop("signoff_required"), "rules.signoff_required"),
       (lambda m: m["packs"][0]["rules"].update(entity_fields=["made_up"]), "rules.entity_fields"),
       (lambda m: m["packs"][0]["licence"].pop("id"), "licence.id"),
+      (lambda m: m["packs"][0].pop("official"), "official"),
+      (lambda m: m["packs"][0].update(official=[]), "official"),
+      (lambda m: m["packs"][0].update(official=["en"]), "official"),
     ]
     for bad_title in (None, "", 5, "x" * 121):  # a display title of 1..120 characters
       cases.append((lambda m, t=bad_title: m["packs"][0].update(title=t), None))
@@ -188,6 +197,55 @@ class TestManifestSchema(unittest.TestCase):
     for call in (packs.manifest_pack, packs.load_framework_pack, packs.load_framework_text):
       with self.assertRaises(FrameworkPackError):
         call("nope")
+
+  def test_frozen_context_digests_of_shipped_packs_stay_pinned(self):
+    pinned = {
+      DNSC: "2cf5e9055e22179c3de20589ad10ee323a43577a1909b2032bad206bdc747467",
+      "eu.ec.ir-2024-2690": "33fb4366c90a6f05a6c94dce154dd9b96ff7d1b74f389b9c7728d46b1ad618fc",
+      "us.nist.csf-2.0": "3bbde89d851e02fa54a8cda117621a05685281be789ab9eebbb087388cd83325",
+    }
+    for pid, digest in pinned.items():
+      with self.subTest(pid=pid):
+        pack = packs.load_framework_pack(pid)
+        row = compliance.new_row("tn_test", pack, actor="initial", now="2026-12-02T00:00:00Z")
+        self.assertEqual(compliance.context_digest(compliance.frozen_context(row, pack)), digest)
+
+  def test_translation_and_language_order_do_not_change_frozen_context(self):
+    pid = DNSC
+    pack = packs.load_framework_pack(pid)
+    row = compliance.new_row("tn_translation", pack, actor="initial", now="2026-12-02T00:00:00Z")
+    before = compliance.frozen_context(row, pack)
+    before_digest = compliance.context_digest(before)
+    tmp = static_dir(self, with_fixtures=False)
+    source = json.loads((tmp / f"framework-text.{pid}.json").read_text())
+    translation = deepcopy(source)
+    translation["language"] = "en"
+    translated_path = tmp / f"framework-text.{pid}.en.json"
+    translated_path.write_text(json.dumps(translation, ensure_ascii=False))
+    manifest_path = tmp / "framework-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    entry = manifest["packs"][0]
+    entry["languages"] = ["en", "ro"]
+    entry["text_sha256"]["en"] = sha(translated_path)
+    entry["official"] = ["ro"]
+    manifest_path.write_text(json.dumps(manifest))
+    packs.reset_framework_caches()
+    self.assertEqual(packs.load_framework_text(pid)["language"], "ro")
+    self.assertEqual(packs.load_framework_text(pid, "en")["language"], "en")
+    after = compliance.frozen_context(row, packs.load_framework_pack(pid))
+    self.assertEqual(after, before)
+    self.assertEqual(compliance.context_digest(after), before_digest)
+
+  def test_text_language_must_match_requested_language(self):
+    tmp = static_dir(self, with_fixtures=False)
+    manifest_path = tmp / "framework-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["packs"][0]["languages"].append("en")
+    manifest_path.write_text(json.dumps(manifest))
+    shutil.copy(tmp / f"framework-text.{DNSC}.json", tmp / f"framework-text.{DNSC}.en.json")
+    packs.reset_framework_caches()
+    with self.assertRaisesRegex(FrameworkPackError, "text language"):
+      packs.load_framework_text(DNSC, "en")
 
 
 class TestPackAndTextChecks(unittest.TestCase):
@@ -220,6 +278,11 @@ class TestPackAndTextChecks(unittest.TestCase):
       packs.load_framework_pack("test.cyfun-like.v1")
     self.rewrite("framework-pack.test.cyfun-like.v1.json", lambda d: d.update(catalogue="x", thresholds={}))
     with self.assertRaisesRegex(FrameworkPackError, "thresholds"):
+      packs.load_framework_pack("test.cyfun-like.v1")
+
+  def test_frozen_pack_language_must_be_official(self):
+    self.rewrite("framework-manifest.json", lambda d: d["packs"][-1].update(languages=["en", "ro"], official=["ro"]))
+    with self.assertRaisesRegex(FrameworkPackError, "pack language must be official"):
       packs.load_framework_pack("test.cyfun-like.v1")
 
   def test_a_pack_with_levels_needs_every_entry_level_in_them(self):

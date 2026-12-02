@@ -1,0 +1,1073 @@
+{
+  "schema": "redmesh.error_codes.v1",
+  "codes": [
+    {
+      "code": "analysis_busy",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_canceled",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_executor_failed",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_input_invalid",
+      "params": []
+    },
+    {
+      "code": "analysis_input_too_large",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_not_found",
+      "params": [
+        "cid"
+      ]
+    },
+    {
+      "code": "analysis_persistence_failed",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_request_unavailable",
+      "params": []
+    },
+    {
+      "code": "analysis_state_changed",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_timeout",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_timeout_unavailable",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "analysis_type_invalid",
+      "params": [
+        "analysis_type",
+        "valid_types"
+      ]
+    },
+    {
+      "code": "analysis_unavailable",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "anonymous_credentials_refused",
+      "params": []
+    },
+    {
+      "code": "anonymous_mode_unavailable",
+      "params": []
+    },
+    {
+      "code": "anonymous_not_allowed",
+      "params": []
+    },
+    {
+      "code": "api_error",
+      "params": []
+    },
+    {
+      "code": "approve_blocked",
+      "params": []
+    },
+    {
+      "code": "archive_not_found",
+      "params": []
+    },
+    {
+      "code": "archive_passes_missing",
+      "params": []
+    },
+    {
+      "code": "archive_unavailable",
+      "params": []
+    },
+    {
+      "code": "artifact_not_found",
+      "params": [
+        "artifact",
+        "artifact_cid"
+      ]
+    },
+    {
+      "code": "artifact_write_failed",
+      "params": [
+        "job_id",
+        "profile_id"
+      ]
+    },
+    {
+      "code": "assessment_archived",
+      "params": []
+    },
+    {
+      "code": "assessment_invalid",
+      "params": [
+        "errors"
+      ]
+    },
+    {
+      "code": "assessment_limit",
+      "params": [
+        "limit"
+      ]
+    },
+    {
+      "code": "assessment_name_taken",
+      "params": []
+    },
+    {
+      "code": "assessment_not_found",
+      "params": []
+    },
+    {
+      "code": "assessment_pack_stale",
+      "params": [
+        "current_pack_acts"
+      ]
+    },
+    {
+      "code": "assessment_stale",
+      "params": [
+        "current_assessment_revision"
+      ]
+    },
+    {
+      "code": "assessment_submit_pending",
+      "params": [
+        "pending"
+      ]
+    },
+    {
+      "code": "assessment_submit_superseded",
+      "params": []
+    },
+    {
+      "code": "attestation_failed",
+      "params": []
+    },
+    {
+      "code": "attestation_not_failed",
+      "params": []
+    },
+    {
+      "code": "audit_persist_failed",
+      "params": [
+        "documents_deleted",
+        "documents_failed",
+        "fields_cleared",
+        "job_id",
+        "new_job_config_cid",
+        "ok",
+        "performed_at"
+      ]
+    },
+    {
+      "code": "config_not_found",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "confirmation_required",
+      "params": []
+    },
+    {
+      "code": "conflict",
+      "params": []
+    },
+    {
+      "code": "connection_failed",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "demo_attestation_busy",
+      "params": []
+    },
+    {
+      "code": "demo_attestation_disabled",
+      "params": []
+    },
+    {
+      "code": "demo_attestation_not_configured",
+      "params": []
+    },
+    {
+      "code": "demo_attestation_unavailable",
+      "params": []
+    },
+    {
+      "code": "demo_job_required",
+      "params": []
+    },
+    {
+      "code": "demo_only_deployment",
+      "params": []
+    },
+    {
+      "code": "demo_wallet_shared",
+      "params": []
+    },
+    {
+      "code": "disabled",
+      "params": [
+        "event_id",
+        "integration_id"
+      ]
+    },
+    {
+      "code": "document_integrity",
+      "params": []
+    },
+    {
+      "code": "document_invalid",
+      "params": []
+    },
+    {
+      "code": "effect_incomplete",
+      "params": [
+        "effect_state"
+      ]
+    },
+    {
+      "code": "engagement_required",
+      "params": []
+    },
+    {
+      "code": "environment_dune_floor",
+      "params": [
+        "environment",
+        "max_seconds",
+        "min_seconds"
+      ]
+    },
+    {
+      "code": "evidence_ref_invalid",
+      "params": []
+    },
+    {
+      "code": "exclusion_justification_missing",
+      "params": []
+    },
+    {
+      "code": "execution_denied",
+      "params": []
+    },
+    {
+      "code": "failed",
+      "params": []
+    },
+    {
+      "code": "failed_serialize_scan_results",
+      "params": []
+    },
+    {
+      "code": "fetch_failed",
+      "params": [
+        "job_cid",
+        "job_id"
+      ]
+    },
+    {
+      "code": "field_not_in_regime",
+      "params": []
+    },
+    {
+      "code": "forbidden",
+      "params": []
+    },
+    {
+      "code": "graphql_error",
+      "params": [
+        "artifact_cid",
+        "integration_id",
+        "job_id"
+      ]
+    },
+    {
+      "code": "insufficient_funds",
+      "params": []
+    },
+    {
+      "code": "integrity_mismatch",
+      "params": []
+    },
+    {
+      "code": "invalid_analysis_type",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "invalid_auth_config",
+      "params": [
+        "artifact_cid",
+        "event_id",
+        "integration_id",
+        "job_id",
+        "mode"
+      ]
+    },
+    {
+      "code": "invalid_event",
+      "params": [
+        "event_id",
+        "integration_id",
+        "validation_errors"
+      ]
+    },
+    {
+      "code": "invalid_focus_areas",
+      "params": [
+        "job_id",
+        "retryable"
+      ]
+    },
+    {
+      "code": "invalid_function_tiers",
+      "params": []
+    },
+    {
+      "code": "invalid_job_id",
+      "params": []
+    },
+    {
+      "code": "invalid_level",
+      "params": []
+    },
+    {
+      "code": "invalid_messages",
+      "params": []
+    },
+    {
+      "code": "invalid_profile",
+      "params": [
+        "profile_id"
+      ]
+    },
+    {
+      "code": "invalid_request",
+      "params": [
+        "unknown_fields"
+      ]
+    },
+    {
+      "code": "invalid_review_actor",
+      "params": []
+    },
+    {
+      "code": "invalid_review_answer",
+      "params": [
+        "profile_id"
+      ]
+    },
+    {
+      "code": "invalid_score_value",
+      "params": []
+    },
+    {
+      "code": "invalid_stored_entry",
+      "params": []
+    },
+    {
+      "code": "job_archive_fetch_failed",
+      "params": []
+    },
+    {
+      "code": "job_config_store_failed",
+      "params": []
+    },
+    {
+      "code": "job_has_no_completed_passes",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "job_id_or_cid_required",
+      "params": []
+    },
+    {
+      "code": "job_launcher_mismatch",
+      "params": [
+        "action",
+        "job_id"
+      ]
+    },
+    {
+      "code": "job_not_finalized",
+      "params": [
+        "job_status",
+        "profile_id"
+      ]
+    },
+    {
+      "code": "job_not_found",
+      "params": [
+        "job_id",
+        "profile_id"
+      ]
+    },
+    {
+      "code": "job_not_running",
+      "params": [
+        "job_id",
+        "job_status"
+      ]
+    },
+    {
+      "code": "job_passes_pending",
+      "params": [
+        "job_id",
+        "job_status"
+      ]
+    },
+    {
+      "code": "job_record_not_written",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "job_running",
+      "params": []
+    },
+    {
+      "code": "job_status_not_found",
+      "params": []
+    },
+    {
+      "code": "job_workers_not_found",
+      "params": []
+    },
+    {
+      "code": "job_workers_running",
+      "params": []
+    },
+    {
+      "code": "justification_missing",
+      "params": []
+    },
+    {
+      "code": "llm_agent_api_returned_status",
+      "params": [
+        "upstream_status"
+      ]
+    },
+    {
+      "code": "llm_agent_disabled",
+      "params": []
+    },
+    {
+      "code": "llm_agent_invalid_response",
+      "params": []
+    },
+    {
+      "code": "llm_agent_no_response",
+      "params": []
+    },
+    {
+      "code": "llm_agent_port_not_configured",
+      "params": []
+    },
+    {
+      "code": "llm_agent_timeout",
+      "params": []
+    },
+    {
+      "code": "llm_agent_unreachable",
+      "params": []
+    },
+    {
+      "code": "llm_analysis_unavailable",
+      "params": [
+        "job_id",
+        "job_status",
+        "llm_failed",
+        "pass_nr"
+      ]
+    },
+    {
+      "code": "llm_empty_response",
+      "params": [
+        "provider"
+      ]
+    },
+    {
+      "code": "llm_provider_returned_non_object_response",
+      "params": []
+    },
+    {
+      "code": "llm_request_failed",
+      "params": [
+        "provider",
+        "remote_provider"
+      ]
+    },
+    {
+      "code": "local_llm_api_request_timed_out",
+      "params": [
+        "provider"
+      ]
+    },
+    {
+      "code": "local_llm_api_returned_status",
+      "params": [
+        "details",
+        "provider",
+        "upstream_status"
+      ]
+    },
+    {
+      "code": "local_llm_endpoint_missing",
+      "params": [
+        "provider"
+      ]
+    },
+    {
+      "code": "login_probe_suppressed_by_roe",
+      "params": []
+    },
+    {
+      "code": "misp_auto_export_in_flight",
+      "params": []
+    },
+    {
+      "code": "misp_export_failed",
+      "params": []
+    },
+    {
+      "code": "missing_credentials",
+      "params": []
+    },
+    {
+      "code": "missing_http_url",
+      "params": [
+        "event_id",
+        "integration_id",
+        "mode"
+      ]
+    },
+    {
+      "code": "missing_syslog_host",
+      "params": [
+        "event_id",
+        "integration_id",
+        "mode"
+      ]
+    },
+    {
+      "code": "model_test_not_supported",
+      "params": [
+        "generated",
+        "job_id"
+      ]
+    },
+    {
+      "code": "model_testing_disabled",
+      "params": [
+        "disabled_reason",
+        "ok"
+      ]
+    },
+    {
+      "code": "no_completed_passes",
+      "params": []
+    },
+    {
+      "code": "no_passes",
+      "params": []
+    },
+    {
+      "code": "not_available",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "not_found",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "not_launcher",
+      "params": []
+    },
+    {
+      "code": "note_required",
+      "params": []
+    },
+    {
+      "code": "opencti_export_disabled",
+      "params": []
+    },
+    {
+      "code": "pass_not_found",
+      "params": [
+        "available_passes",
+        "job_id",
+        "job_status",
+        "pass_nr"
+      ]
+    },
+    {
+      "code": "pass_report_cid_missing",
+      "params": [
+        "job_id",
+        "job_status",
+        "pass_nr"
+      ]
+    },
+    {
+      "code": "pass_report_fetch_failed",
+      "params": []
+    },
+    {
+      "code": "pass_report_not_found",
+      "params": [
+        "cid",
+        "job_id"
+      ]
+    },
+    {
+      "code": "pass_reports_unavailable",
+      "params": [
+        "job_id",
+        "job_status"
+      ]
+    },
+    {
+      "code": "profile_capacity",
+      "params": []
+    },
+    {
+      "code": "profile_invalid",
+      "params": []
+    },
+    {
+      "code": "profile_request_conflict",
+      "params": []
+    },
+    {
+      "code": "profile_stale",
+      "params": [
+        "current_revision"
+      ]
+    },
+    {
+      "code": "provider_preflight_disabled",
+      "params": [
+        "ok"
+      ]
+    },
+    {
+      "code": "provider_preflight_failed",
+      "params": []
+    },
+    {
+      "code": "purge_artifact_delete_failed",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "purge_artifacts_unreadable",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "purge_force_purged",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "purge_item_failed",
+      "params": [
+        "job_id",
+        "scope"
+      ]
+    },
+    {
+      "code": "purge_partial",
+      "params": []
+    },
+    {
+      "code": "purge_refused",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "purge_retained",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "push_failed",
+      "params": []
+    },
+    {
+      "code": "query_failed",
+      "params": [
+        "cid",
+        "job_id"
+      ]
+    },
+    {
+      "code": "raw_evidence_invalid",
+      "params": [
+        "job_id",
+        "model_test_raw_evidence"
+      ]
+    },
+    {
+      "code": "raw_evidence_read_failed",
+      "params": [
+        "job_id",
+        "model_test_raw_evidence"
+      ]
+    },
+    {
+      "code": "raw_evidence_unavailable",
+      "params": [
+        "job_id",
+        "model_test_raw_evidence"
+      ]
+    },
+    {
+      "code": "remote_llm_api_key_missing",
+      "params": [
+        "provider",
+        "remote_provider"
+      ]
+    },
+    {
+      "code": "remote_llm_provider_request_timed_out",
+      "params": [
+        "provider",
+        "remote_provider"
+      ]
+    },
+    {
+      "code": "remote_llm_provider_returned_status",
+      "params": [
+        "details",
+        "provider",
+        "remote_provider",
+        "upstream_status"
+      ]
+    },
+    {
+      "code": "reopen_idempotency_conflict",
+      "params": []
+    },
+    {
+      "code": "report_unavailable",
+      "params": []
+    },
+    {
+      "code": "review_already_submitted",
+      "params": []
+    },
+    {
+      "code": "review_capacity",
+      "params": []
+    },
+    {
+      "code": "review_contract_unsupported",
+      "params": []
+    },
+    {
+      "code": "review_control_invalid",
+      "params": []
+    },
+    {
+      "code": "review_draft_save_failed",
+      "params": []
+    },
+    {
+      "code": "review_not_current",
+      "params": []
+    },
+    {
+      "code": "review_not_submitted",
+      "params": []
+    },
+    {
+      "code": "review_reopen_failed",
+      "params": []
+    },
+    {
+      "code": "review_revision_conflict",
+      "params": [
+        "current_review_revision",
+        "expected_review_revision"
+      ]
+    },
+    {
+      "code": "review_stale",
+      "params": [
+        "current_review_revision"
+      ]
+    },
+    {
+      "code": "reviewer_profile_incomplete",
+      "params": []
+    },
+    {
+      "code": "roe_enforcement_unavailable",
+      "params": []
+    },
+    {
+      "code": "rulebook_assessment_failed",
+      "params": []
+    },
+    {
+      "code": "scan_mode_unavailable",
+      "params": []
+    },
+    {
+      "code": "scan_results_invalid",
+      "params": []
+    },
+    {
+      "code": "scope_exceeded",
+      "params": [
+        "ports",
+        "tests"
+      ]
+    },
+    {
+      "code": "sharing_group_rejected",
+      "params": []
+    },
+    {
+      "code": "soc_export_required_unavailable",
+      "params": [
+        "cooldown_until",
+        "integration_id",
+        "required",
+        "retry_after_seconds"
+      ]
+    },
+    {
+      "code": "soft_stop_unsupported",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "state_persist_failed",
+      "params": [
+        "job_id",
+        "new_job_config_cid"
+      ]
+    },
+    {
+      "code": "stopped",
+      "params": []
+    },
+    {
+      "code": "storage_error",
+      "params": []
+    },
+    {
+      "code": "structured_llm_report_failed",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "submission_artifacts_shared",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "submission_comments_required",
+      "params": [
+        "comment_required_question_ids",
+        "missing_question_ids"
+      ]
+    },
+    {
+      "code": "submission_contract_unsupported",
+      "params": []
+    },
+    {
+      "code": "submission_idempotency_conflict",
+      "params": []
+    },
+    {
+      "code": "submission_in_progress",
+      "params": [
+        "finding_ids",
+        "job_id"
+      ]
+    },
+    {
+      "code": "submission_limit",
+      "params": []
+    },
+    {
+      "code": "submission_pass_stale",
+      "params": [
+        "current_pass_nr",
+        "expected_pass_nr"
+      ]
+    },
+    {
+      "code": "submission_persist_failed",
+      "params": []
+    },
+    {
+      "code": "submission_profile_stale",
+      "params": [
+        "current_profile_version"
+      ]
+    },
+    {
+      "code": "submission_record_failed",
+      "params": []
+    },
+    {
+      "code": "submit_failed",
+      "params": []
+    },
+    {
+      "code": "target_throttled",
+      "params": []
+    },
+    {
+      "code": "taxii_export_disabled",
+      "params": []
+    },
+    {
+      "code": "tenant_has_jobs",
+      "params": []
+    },
+    {
+      "code": "timeout",
+      "params": [
+        "artifact_cid",
+        "integration_id",
+        "job_id"
+      ]
+    },
+    {
+      "code": "triage_contention",
+      "params": [
+        "job_id"
+      ]
+    },
+    {
+      "code": "unauthorized",
+      "params": []
+    },
+    {
+      "code": "unavailable",
+      "params": []
+    },
+    {
+      "code": "unexpected_error",
+      "params": [
+        "provider",
+        "remote_provider"
+      ]
+    },
+    {
+      "code": "unknown_control",
+      "params": []
+    },
+    {
+      "code": "unknown_feature",
+      "params": [
+        "features"
+      ]
+    },
+    {
+      "code": "unknown_integration",
+      "params": [
+        "integration_id"
+      ]
+    },
+    {
+      "code": "unsupported_archive_version",
+      "params": [
+        "job_cid",
+        "job_id"
+      ]
+    },
+    {
+      "code": "unsupported_finalized_job",
+      "params": []
+    },
+    {
+      "code": "unsupported_integration",
+      "params": [
+        "event_id",
+        "integration_id"
+      ]
+    },
+    {
+      "code": "unsupported_job_type",
+      "params": []
+    },
+    {
+      "code": "unsupported_remote_llm_provider",
+      "params": [
+        "provider",
+        "remote_provider"
+      ]
+    },
+    {
+      "code": "validation_error",
+      "params": [
+        "ok",
+        "provider"
+      ]
+    }
+  ]
+}
