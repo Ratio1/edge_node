@@ -100,15 +100,44 @@ class TestShippedManifest(unittest.TestCase):
     self.assertEqual((manifest["schema"], manifest["manifest_version"]), ("redmesh.framework_manifest.v1", 5))
     self.assertEqual(packs.list_framework_pack_ids(), (DNSC, "eu.ec.ir-2024-2690", "us.nist.csf-2.0", "us.aicpa.tsc-2017-r2022"))
     dnsc = packs.manifest_pack(DNSC)
-    self.assertEqual((dnsc["version"], dnsc["status"], dnsc["scoring"], dnsc["languages"]), (2, "active", "maturity_two_axis.v1", ["ro"]))
-    self.assertTrue(all(entry["official"] == entry["languages"] for entry in manifest["packs"]))
+    self.assertEqual((dnsc["version"], dnsc["status"], dnsc["scoring"], dnsc["languages"]), (2, "active", "maturity_two_axis.v1", ["ro", "en"]))
+    self.assertEqual({entry["pack_id"]: entry["official"] for entry in manifest["packs"]},
+                     {DNSC: ["ro"], "eu.ec.ir-2024-2690": ["ro", "en"], "us.nist.csf-2.0": ["en"]})
     self.assertEqual(dnsc["rules"]["entity_fields"], ["dnsc_unique_id", "external_supplier"])
     self.assertEqual(dnsc["entries"][0]["country"], "RO")
     self.assertIs(dnsc["licence"]["ship_text"], True)
     self.assertIs(packs.pack_rules(packs.load_framework_pack(DNSC)), dnsc["rules"])
 
   def test_shipped_files_match_the_manifest_hashes(self):
-    self.assertEqual(hash_mismatches(SHIPPED, packs.load_manifest()), [])
+    manifest = packs.load_manifest()
+    self.assertEqual(hash_mismatches(SHIPPED, manifest), [])
+    for entry in manifest["packs"]:
+      if entry["licence"]["ship_text"]:
+        self.assertEqual(set(entry["languages"]), set(entry["text_sha256"]))
+      self.assertTrue(set(entry["official"]) <= set(entry["languages"]))
+
+  def test_shipped_alternate_text_coverage_and_provenance(self):
+    for pid, language in ((DNSC, "en"), ("us.nist.csf-2.0", "ro"), ("eu.ec.ir-2024-2690", "ro")):
+      with self.subTest(pack=pid):
+        source = packs.load_framework_text(pid)
+        alternate = packs.load_framework_text(pid, language)
+        self.assertEqual(list(alternate["controls"]), list(source["controls"]))
+        for ref, control in source["controls"].items():
+          for field in ("requirement", "guidance"):
+            if control.get(field):
+              self.assertTrue(alternate["controls"][ref][field].strip(), (pid, ref, field))
+        provenance = alternate["provenance"]
+        if pid == "eu.ec.ir-2024-2690":
+          self.assertNotIn("translation", provenance)
+          self.assertEqual(provenance["sources"]["annex_ro"]["file"], "annex-ro.xhtml")
+          self.assertTrue(provenance["sources"]["annex_ro"]["pinned"])
+          self.assertIn("EUR-Lex", provenance["licence"])
+        else:
+          translation = provenance["translation"]
+          self.assertIs(translation["official"], False)
+          self.assertEqual(translation["status"], "draft")
+          self.assertEqual(translation["source"], source["source"])
+          self.assertEqual(translation["source_text_sha256"], sha(SHIPPED / f"framework-text.{pid}.json"))
 
   def test_a_changed_pack_or_text_file_without_a_new_id_fails_the_hash_check(self):
     tmp = static_dir(self, with_fixtures=False)
@@ -150,7 +179,10 @@ class TestShippedManifest(unittest.TestCase):
     self.assertEqual(actual, pinned)
 
   def test_fixture_packs_match_their_manifest_hashes(self):
-    self.assertEqual(hash_mismatches(FIXTURES, json.loads((FIXTURES / "framework-manifest.json").read_text())), [])
+    manifest = json.loads((FIXTURES / "framework-manifest.json").read_text())
+    self.assertEqual(hash_mismatches(FIXTURES, manifest), [])
+    bilingual = next(entry for entry in manifest["packs"] if entry["pack_id"] == "test.cyfun-like.v1")
+    self.assertEqual(bilingual["official"], ["en", "ro"])
 
 
 class TestManifestSchema(unittest.TestCase):
@@ -179,7 +211,7 @@ class TestManifestSchema(unittest.TestCase):
       (lambda m: m["packs"][0]["licence"].pop("id"), "licence.id"),
       (lambda m: m["packs"][0].pop("official"), "official"),
       (lambda m: m["packs"][0].update(official=[]), "official"),
-      (lambda m: m["packs"][0].update(official=["en"]), "official"),
+      (lambda m: m["packs"][0].update(official=["fr"]), "official"),
     ]
     for bad_title in (None, "", 5, "x" * 121):  # a display title of 1..120 characters
       cases.append((lambda m, t=bad_title: m["packs"][0].update(title=t), None))
@@ -240,7 +272,8 @@ class TestManifestSchema(unittest.TestCase):
     tmp = static_dir(self, with_fixtures=False)
     manifest_path = tmp / "framework-manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    manifest["packs"][0]["languages"].append("en")
+    if "en" not in manifest["packs"][0]["languages"]:
+      manifest["packs"][0]["languages"].append("en")
     manifest_path.write_text(json.dumps(manifest))
     shutil.copy(tmp / f"framework-text.{DNSC}.json", tmp / f"framework-text.{DNSC}.en.json")
     packs.reset_framework_caches()

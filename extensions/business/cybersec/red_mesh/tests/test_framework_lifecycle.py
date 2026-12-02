@@ -88,7 +88,7 @@ class TestPackList(LifecycleFixture):
     self.assertEqual(set(by_id), set(packs.list_framework_pack_ids()))
     dnsc = by_id[DNSC]
     self.assertEqual((dnsc["scoring"], dnsc["levels"], dnsc["status"], dnsc["languages"]),
-                     ("maturity_two_axis.v1", ["basic", "important", "essential"], "active", ["ro"]))
+                     ("maturity_two_axis.v1", ["basic", "important", "essential"], "active", ["ro", "en"]))
     for pack_id, listed in by_id.items():  # the hash a draft export prints as its pack hash
       self.assertEqual(listed["packSha256"], packs.manifest_pack(pack_id)["pack_sha256"])
     self.assertEqual((dnsc["exports"], dnsc["licence"]["shipText"], dnsc["title"]),

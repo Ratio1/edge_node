@@ -487,6 +487,10 @@
       "params": []
     },
     {
+      "code": "language_invalid",
+      "params": []
+    },
+    {
       "code": "llm_agent_api_returned_status",
       "params": [
         "upstream_status"

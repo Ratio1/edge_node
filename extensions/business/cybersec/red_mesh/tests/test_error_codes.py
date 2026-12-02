@@ -91,6 +91,10 @@ def literal_codes(root=ROOT):
           for keyword in node.keywords:
             if keyword.arg == "error":
               collect(keyword.value, node, strict=True)
+        if name == "update" and isinstance(node.func, ast.Attribute):
+          for keyword in node.keywords:
+            if keyword.arg in ("error", "error_code"):
+              collect(keyword.value, node, strict=True)
       if isinstance(node, ast.Dict):
         for key, value in zip(node.keys, node.values):
           if isinstance(key, ast.Constant) and key.value in ("error", "error_code"):
@@ -100,7 +104,7 @@ def literal_codes(root=ROOT):
         for target in targets:
           if (isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant)
               and target.slice.value in ("error", "error_code")
-              and isinstance(node.value, (ast.Constant, ast.Name))):
+              and (target.slice.value == "error_code" or isinstance(node.value, (ast.Constant, ast.Name)))):
             collect(node.value, node, strict=True)
   if failures:
     raise AssertionError("\n".join(failures))
@@ -142,6 +146,25 @@ class TestErrorCodes(unittest.TestCase):
         source.write_text(f'def reply():\n  return {{"error_code": {value}}}\n', encoding="utf-8")
         with self.subTest(value=value), self.assertRaises(AssertionError):
           literal_codes(Path(directory))
+
+  def test_error_code_subscript_rejects_f_strings(self):
+    with tempfile.TemporaryDirectory() as directory:
+      source = Path(directory) / "responses.py"
+      source.write_text('def reply(value):\n  body = {}\n  body["error_code"] = f"dynamic_{value}"\n'
+                        '  body["error"] = f"stored_{value}"\n  return body\n', encoding="utf-8")
+      with self.assertRaisesRegex(AssertionError, "f-string error"):
+        literal_codes(Path(directory))
+      source.write_text('def store(value):\n  body = {}\n  body["error"] = f"stored_{value}"\n'
+                        '  return body\n', encoding="utf-8")
+      self.assertEqual(literal_codes(Path(directory)), set())
+
+  def test_update_keyword_codes_require_catalogue_entries(self):
+    with tempfile.TemporaryDirectory() as directory:
+      source = Path(directory) / "responses.py"
+      source.write_text('def reply(result):\n  result.update(error="missing_update_error")\n'
+                        '  result.update(error_code="missing_update_code")\n  return result\n', encoding="utf-8")
+      self.assertEqual(literal_codes(Path(directory)) - self.codes,
+                       {"missing_update_error", "missing_update_code"})
 
   def test_error_helper_code_argument_follows_its_signature(self):
     with tempfile.TemporaryDirectory() as directory:
