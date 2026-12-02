@@ -6,8 +6,9 @@ from .dauth_registry import dauth_registry_write_kwargs
 from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, deployment_operation_phase, required_instances, ReplacementPlacementMismatch,
-  SIGNATURE_KEYS, STATELESS_REPLACEMENT, RESOURCE_REDISTRIBUTION,
+  SIGNATURE_KEYS, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
 )
+from extensions.business.deeploy.failed_create_recovery import check_failed_source, source_components
 from extensions.business.deeploy.relink_placement import relink_configs, relink_pipeline
 # Use the same key selection and signed-copy marker as the deployment coordinator.
 from extensions.business.deeploy import r1fs_documents
@@ -141,7 +142,7 @@ class _DauthDeploymentSecretsMixin:
           type(operation.get("previous_revision")) is not int
           or not 0 <= operation["previous_revision"] < operation["target_revision"]))):
       raise ValueError("Invalid deployment operation identity.")
-    if operation.get("mutation") in ("same_host_repair_v1", STATELESS_REPLACEMENT, RESOURCE_REDISTRIBUTION):
+    if operation.get("mutation") in ("same_host_repair_v1", *STATELESS_MUTATIONS, RESOURCE_REDISTRIBUTION):
       if not isinstance(operation.get("phase"), str):
         raise ValueError("Invalid repair custody phase.")
       phase = deployment_operation_phase(operation)
@@ -156,7 +157,7 @@ class _DauthDeploymentSecretsMixin:
       "revoke": {"preparing", "cleaning_up_preparation", "stopping_failed_rollout", "finalizing", "finalizing_recovery", "retiring_previous"},
       "delete": {"retiring_previous"},
     }
-    if operation.get("mutation") == STATELESS_REPLACEMENT:
+    if operation.get("mutation") in STATELESS_MUTATIONS:
       phases["status"].add("finalizing")  # Reconcile the exact published attempt if the original reply was lost.
     if (operation.get("abandoned_deploy_revocation_pending") is True and operation.get("outcome") == "failed"
         and (operation.get("error") or {}).get("code") == BLOCKED_OPERATION_ENDED):
@@ -194,6 +195,27 @@ class _DauthDeploymentSecretsMixin:
     # Read persisted/pushed replicas; remote revocations and newer snapshots
     # take effect after reaching this custodian, without request-time repair.
     records = (self.chainstore_hgetall(hkey="DEEPLOY_OPERATIONS") or {}).values()
+    if operation.get("mutation") == FAILED_CREATE_REPLACEMENT:
+      self._verify_failed_create_reservation(operation, plan, records, action)
+    elif operation.get("kind") == "create" and action == "prepare":
+      # Reject stale ordinary ingress even if that oracle has not yet seen the terminal source or its child.
+      latest = {}
+      for record in records:
+        if (isinstance(record, dict) and record.get("job_id") == operation["job_id"]
+            and record.get("kind") == "create" and record.get("operation_id") != operation["operation_id"]
+            and record.get("EE_SENDER") == record.get("coordinator")
+            and self.bc.verify(record, return_full_info=True, log_hash_sign_fails=False).valid):
+          key = record["operation_id"]
+          if key not in latest or record["sequence"] > latest[key]["sequence"]:
+            latest[key] = record
+      for source in latest.values():
+        hold = source.get("paid_create_successor")
+        if hold and self.chainstore_hget(hkey=POINTERS, key=job_id) is None:
+          child = latest.get(hold["operation_id"]) or {}
+          if (source.get("recovery") != "completed" or child.get("phase") != "completed"
+              or child.get("outcome") != "failed" or child.get("recovery") != "completed"
+              or operation["coordinator"] != source["coordinator"]):
+            raise ValueError("This paid job still has an unresolved stateless successor.")
     if operation.get("mutation") == "same_host_repair_v1":
       self._verify_held_repair_parent(operation, body, plan, records)
     elif operation.get("mutation") == STATELESS_REPLACEMENT and "repair_parent" in operation:
@@ -205,6 +227,73 @@ class _DauthDeploymentSecretsMixin:
           and record.get("sequence", 0) > operation.get("sequence", 0)):
         raise RuntimeError("A newer deployment operation snapshot is available.")
     return job_id, operation, plan
+
+  def _verify_failed_create_reservation(self, operation, plan, records, action):
+    """Bind the recovered custody grant to its exact, revoked first attempt.
+
+    Parameters
+    ----------
+    operation, plan : dict
+      Authenticated successor and its immutable configs.
+    records : iterable
+      Replicated signed operation snapshots.
+    action : str
+      Requested custody operation.
+
+    Returns
+    -------
+    None
+      Raises until the reservation and source erasure are verified.
+
+    Examples
+    --------
+    >>> dauth._verify_failed_create_reservation(child, plan, rows, "prepare")  # doctest: +SKIP
+    """
+    review = operation.get("failed_create_review") or {}
+    ref = review.get("parent") or {}
+    coord = operation["coordinator"]
+    sources = (row for row in records if isinstance(row, dict) and row.get("operation_id") == ref.get("operation_id")
+               and row.get("coordinator") == coord and row.get("EE_SENDER") == coord
+               and self.bc.verify(row, return_full_info=True, log_hash_sign_fails=False).valid)
+    source = max(sources, key=lambda row: row["sequence"], default=None)
+    if not source:
+      raise RuntimeError("The failed deployment's authenticated reservation is pending.")
+    check_failed_source(source, operation["owner"], operation["job_id"], operation["network"], coord)
+    hold = dict(operation_id=operation["operation_id"], request_hash=operation["request_hash"],
+                plan_cid=operation["plan_cid"], base_sequence=ref.get("sequence"))
+    if (source.get("paid_create_successor") != hold or operation["kind"] != "create"
+        or source["plan_cid"] != ref.get("plan_cid") or source["sequence"] <= ref.get("sequence", 0)
+        or source["app_id"] != operation["app_id"] or source["target_revision"] >= operation["target_revision"]
+        or operation.get("previous_pipeline_cid") is not None
+        or any(review.get(key) != operation.get(key) for key in ("network", "job_id", "app_id", "coordinator"))
+        or review.get("expected_revision") != source["target_revision"]
+        or review.get("unconfirmed_nodes") != sorted(source["unconfirmed_nodes"])
+        or review.get("target_nodes") != operation["nodes"] or review.get("replacement_licenses") != operation["replacement_licenses"]
+        or review.get("paid_nodes") != len(operation["nodes"])):
+      raise ValueError("The signed failed deployment did not reserve this successor.")
+    job_id = str(operation["job_id"])
+    old_revision = source["operation_id"] + ":deploy"
+    key = job_id + "|" + old_revision
+    marker = dict(job_id=job_id, revision=old_revision)
+    if (self.chainstore_hget(hkey=REVISIONS, key=key + "|revoked") != marker
+        or self.chainstore_hget(hkey=REVISIONS, key=key) != dict(marker, revoked=True)):
+      raise RuntimeError("The abandoned grant has not been verifiably revoked and erased.")
+    if action == "prepare":
+      if self.time() >= operation["preparation_deadline"]:
+        raise ValueError("The recovered attempt's preparation deadline has passed.")
+      if self.chainstore_hget(hkey=POINTERS, key=job_id) is not None:
+        raise ValueError("Recovery requires an unpublished first deployment.")
+      prior = r1fs_documents.read_r1fs_document(self.r1fs, source["plan_cid"], timeout=10, pin=False)
+      if not isinstance(prior, dict):
+        raise RuntimeError("The failed create's plan is temporarily unavailable.")
+      components = source_components(source, prior)
+      old_types = {cfg["DEEPLOY_SPECS"].get("job_app_type") for cfg in prior["configs"].values()}
+      new_types = {cfg["DEEPLOY_SPECS"].get("job_app_type") for cfg in plan["configs"].values()}
+      if new_types != old_types:
+        raise ValueError("Recovery must preserve the purchased workload type.")
+      if review.get("components") != components or source_components(operation, plan) != components:
+        raise ValueError("The proposed stateless workers differ from the original identities.")
+      check_replacement_placement(self, operation)  # Refuse before staging any fresh grant.
 
   def _require_held_repair_parent(self, operation, records):
     """Resolve the latest authentic retirement hold for this exact child.
@@ -472,9 +561,11 @@ class _DauthDeploymentSecretsMixin:
     # A relinked node takes over the old node's values, including its per-node secret paths.
     node_aliases = dict(body.get("node_aliases") or [])
     is_repair = operation.get("mutation") == "same_host_repair_v1"
-    replacing = operation.get("mutation") == STATELESS_REPLACEMENT
+    replacing = operation.get("mutation") in STATELESS_MUTATIONS
     if replacing and set(operation.get("replacement_licenses", ())) != set(plan["configs"]):
       raise ValueError("Replacement custody requires an exact license binding for every target.")
+    if prior_bundle and "failed_create_pipelines" in prior_bundle:
+      prior_bundle = dict(prior_bundle, pipelines=prior_bundle["failed_create_pipelines"])
     if prior_bundle and "replacement_pipelines" in prior_bundle:
       # Later edits still inherit protected values from the committed replacement.
       prior_bundle = dict(prior_bundle, pipelines=prior_bundle["replacement_pipelines"])
@@ -532,7 +623,10 @@ class _DauthDeploymentSecretsMixin:
         record["repair_grant"] = operation["_repair_grant"]  # Each direct fetch must still own the reviewed license.
       if replacing:
         # Earlier dAuth versions require the ordinary "pipelines" field and cannot grant this revision.
-        record["replacement_pipelines"] = record.pop("pipelines")
+        placements = "failed_create_pipelines" if operation["mutation"] == FAILED_CREATE_REPLACEMENT else "replacement_pipelines"
+        record[placements] = record.pop("pipelines")
+        if operation["mutation"] == FAILED_CREATE_REPLACEMENT:
+          record["failed_create_source"] = operation["failed_create_review"]["parent"]["operation_id"]
         record["replacement_licenses"] = operation["replacement_licenses"]
         record["replacement_owner"] = operation["owner"]
       records.append((reference, record))
@@ -584,8 +678,8 @@ class _DauthDeploymentSecretsMixin:
         # Report incomplete so the coordinator can finish that same cleanup.
         return False
       placements = "repair_pipelines" if operation.get("mutation") == "same_host_repair_v1" else "pipelines"
-      if operation.get("mutation") == STATELESS_REPLACEMENT:
-        placements = "replacement_pipelines"
+      if operation.get("mutation") in STATELESS_MUTATIONS:
+        placements = "failed_create_pipelines" if operation["mutation"] == FAILED_CREATE_REPLACEMENT else "replacement_pipelines"
         if (record is None or record.get("replacement_licenses") != operation.get("replacement_licenses")
             or record.get("replacement_owner") != operation["owner"]):
           return False  # Recovery must not treat an ordinary grant as a scoped replacement grant.
@@ -684,7 +778,7 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("Invalid deployment publication pointer.")
     current = self.chainstore_hget(hkey=POINTERS, key=job_id)
     current_fields = {key: value for key, value in current.items() if key not in AUTH_FIELDS} if isinstance(current, dict) else current
-    replacing = operation.get("mutation") == STATELESS_REPLACEMENT
+    replacing = operation.get("mutation") in STATELESS_MUTATIONS
     if replacing and pointer != operation.get("replacement_publication"):
       raise ValueError("The replacement pointer must match the persisted publication intent.")
     already_published = current_fields == expected
@@ -736,7 +830,7 @@ class _DauthDeploymentSecretsMixin:
       record = self._deployment_secret_record(job_id, reference)
       placements = "repair_pipelines" if operation.get("mutation") == "same_host_repair_v1" else "pipelines"
       if replacing:
-        placements = "replacement_pipelines"
+        placements = "failed_create_pipelines" if operation["mutation"] == FAILED_CREATE_REPLACEMENT else "replacement_pipelines"
         if (record is None or record.get("replacement_licenses") != operation["replacement_licenses"]
             or record.get("replacement_owner") != operation["owner"]):
           raise ValueError("Replacement publication requires the reviewed credential grant.")
@@ -744,7 +838,7 @@ class _DauthDeploymentSecretsMixin:
           (operation.get("mutation") == "same_host_repair_v1" and record.get("repair_plan_cid") != operation["plan_cid"])):
         raise RuntimeError("Active deployment secrets are unavailable.")
       bundle = {key: copy.deepcopy(value) for key, value in record.items()
-                if key not in (placements, "repair_plan_cid", "repair_grant", "replacement_licenses", "replacement_owner")}
+                if key not in (placements, "repair_plan_cid", "repair_grant", "replacement_licenses", "replacement_owner", "failed_create_source")}
     bundle.update(job_id=job_id, deployment_revision=operation["target_revision"],
                   operation_id=operation["operation_id"], coordinator=operation["coordinator"],
                   deleted=deleted, pipeline_cid=pointer["pipeline_cid"])
@@ -868,7 +962,7 @@ class _DauthDeploymentSecretsMixin:
         raise ValueError("The repair publication is unauthenticated.")
       # The held parent's two grants remain valid until the child really publishes one of its plans.
     # A failed replacement that dispatched workers also supersedes the parent.
-    abandoned_parent = (operation.get("mutation") == STATELESS_REPLACEMENT and phase == "stopping_failed_rollout"
+    abandoned_parent = (operation.get("mutation") in STATELESS_MUTATIONS and phase == "stopping_failed_rollout"
                         and bool(operation["dispatched_nodes"]))
     if repair_parent and (active_attempt or abandoned_parent):
       parent_id = repair_parent["operation_id"]  # The custody context verified the held parent.
@@ -895,7 +989,7 @@ class _DauthDeploymentSecretsMixin:
       self._prepare_deployment_secret_revisions(job_id, operation, plan, body)
       result["prepared"] = True
     elif action == "status":
-      if operation.get("mutation") == STATELESS_REPLACEMENT and operation["phase"] == "finalizing":
+      if operation.get("mutation") in STATELESS_MUTATIONS and operation["phase"] == "finalizing":
         # Old custodians refuse status in this phase, so none can start a fresh publication on this request.
         pointer = body.get("pointer")
         result["prepared"] = self._publish_deployment_secrets(job_id, operation, plan, pointer, resume_only=True)
@@ -909,7 +1003,7 @@ class _DauthDeploymentSecretsMixin:
       try:
         self._publish_deployment_secrets(job_id, operation, plan, body.get("pointer"), deleted=action == "delete")
       except ReplacementPlacementMismatch:
-        if (action != "commit" or operation.get("mutation") != STATELESS_REPLACEMENT
+        if (action != "commit" or operation.get("mutation") not in STATELESS_MUTATIONS
             or body.get("report_prewrite_refusal") is not True):
           raise
         # The checked placement failed before dAuth wrote either the bundle or pointer for this call.

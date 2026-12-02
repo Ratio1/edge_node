@@ -10,11 +10,12 @@ from naeural_core.main.net_mon import NetMonCt
 from naeural_core import constants as ct
 from .deeploy_job_mixin import _DeeployJobMixin
 from .deployment_operations import (
-  STATELESS_REPLACEMENT,
+  FAILED_CREATE_REPLACEMENT, STATELESS_REPLACEMENT, deployment_operation_phase,
   _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, StaleReplacementReviewError,
 )
 
 from .deployment_mutations import _DeploymentMutationsMixin
+from .failed_create_recovery import failed_create_proposal
 from .job_repair import _JobRepairMixin, MUTATION as SAME_HOST_REPAIR
 from .repair_relay import _RepairRelayMixin
 from .deeploy_mixin import _DeeployMixin
@@ -843,6 +844,7 @@ class DeeployManagerApiPlugin(
     request: dict,
     is_create: bool = True,
     repair_update: bool = False,
+    recover_create: bool = False,
   ):
     """
     Common logic for processing pipeline create/update requests.
@@ -869,7 +871,15 @@ class DeeployManagerApiPlugin(
     try:
       self.__ensure_eth_balance()
       request_type = "create pipeline" if is_create else "update pipeline"
-      if repair_update:
+      if recover_create:
+        approval = request.get("repair")
+        if (not request.get("EE_HASH") or not isinstance(approval, dict) or approval.get("recover_failed_create") is not True
+            or approval.get("accept_unconfirmed_stop") is not True or not isinstance(approval.get("proposal"), dict)
+            or not isinstance(approval["proposal"].get("parent"), dict) or request.get("allow_unpaid_job")):
+          raise ValueError("Confirm the reviewed stateless recovery and the possibility that the old copy is running.")
+        proposal = approval["proposal"]  # The wallet signs the entire source, placement and fresh create configuration.
+        request_type = "recover failed create"
+      elif repair_update:
         if not request.get("EE_HASH") or not isinstance(request.get("repair"), dict):
           raise ValueError("The repair requires a versioned signed wallet update.")
         if not isinstance(request["repair"].get("proposal"), dict):
@@ -881,7 +891,7 @@ class DeeployManagerApiPlugin(
       sender, inputs = self.deeploy_verify_and_get_inputs(request, request_type=request_type)
       normalized_request = self._normalize_plugins_input(
         self.deepcopy(request),
-        preserve_legacy_instance_id=not is_create,
+        preserve_legacy_instance_id=not is_create or recover_create,
       )
       compile_request_selections(request, normalized_request)
       self._sync_normalized_plugins_input(inputs, normalized_request)
@@ -902,7 +912,13 @@ class DeeployManagerApiPlugin(
       auth_result = self.deeploy_get_auth_result(inputs)
       job_id = inputs.get(DEEPLOY_KEYS.JOB_ID, None)
       repair = None
-      if repair_update:
+      if recover_create:
+        owner = auth_result[DEEPLOY_KEYS.ESCROW_OWNER]
+        source_id = proposal["parent"].get("operation_id")
+        if proposal.get("coordinator") != self.bc.address:
+          return self._forward_failed_create(request, owner, proposal, source_id, "paid_recover")
+        existing_operation = self._find_request_operation(request, owner, "create", repair_parent=source_id)
+      elif repair_update:
         proposal = request["repair"].get("proposal") or {}
         if proposal.get("coordinator") != self.bc.address:
           forwarded = self._forward_job_repair(request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "update")
@@ -917,8 +933,14 @@ class DeeployManagerApiPlugin(
       else:
         existing_operation = self._find_request_operation(
           request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "create" if is_create else "update")
-      if existing_operation:
+      resume_paid = (recover_create and existing_operation and existing_operation.get("mutation") == FAILED_CREATE_REPLACEMENT
+                     and deployment_operation_phase(existing_operation) == "preparing")
+      if existing_operation and not resume_paid:
         return self._accepted_operation_response(existing_operation)
+      if recover_create and not resume_paid:
+        current = failed_create_proposal(self, owner, job_id, source_id, request.get("target_nodes"))
+        if current != proposal:
+          raise DeploymentConflictError("The reviewed source, placement or licenses changed. Review recovery again.")
       if replacing:
         refusal = self._refused_replacement_request(request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER])
         if refusal:
@@ -962,7 +984,7 @@ class DeeployManagerApiPlugin(
       
       # Generate or get app_id based on operation type
       if is_create:
-        app_id = (app_alias.lower()[:13] + "_" + self.uuid(7)).lower()
+        app_id = proposal["app_id"] if recover_create else (app_alias.lower()[:13] + "_" + self.uuid(7)).lower()
       else:
         app_id = inputs.get(DEEPLOY_KEYS.APP_ID, None)
         if not app_id:
@@ -993,14 +1015,25 @@ class DeeployManagerApiPlugin(
           previous["kind"] == "create" and previous["phase"] == "completed"
           and previous.get("outcome") == "failed" and previous.get("recovery") == "completed"
         )
+        if (reusing_failed_create and not recover_create and previous.get("mutation") == FAILED_CREATE_REPLACEMENT
+            and previous["coordinator"] != self.bc.address):
+          # The original coordinator arbitrates a normal post-cleanup retry against recovery, even via another ingress.
+          return self._forward_failed_create(request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
+                                             previous, previous["operation_id"], "paid_retry")
         is_valid = self.deeploy_check_payment_and_job_owner(
           inputs, auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
           is_create=not (reusing_deleted_job or reusing_failed_create), debug=self.cfg_deeploy_verbose > 1,
+          **({"reuse_paid_create": True} if recover_create else {}),
         )
         if not is_valid:
           msg = f"{DEEPLOY_ERRORS.PAYMENT1}: The request job is not paid, or the job is not sent by the job owner."
           raise ValueError(msg)
-        create_job_claim_key = self._claim_create_job(job_id)
+        try:
+          create_job_claim_key = self._claim_create_job(job_id)
+        except ValueError:
+          if recover_create:
+            raise RuntimeError("A concurrent paid admission is pending. Retry the same signed request.")
+          raise
         if self._get_pipeline_from_cstore(job_id):
           raise ValueError(
             f"A previous create for job {job_id} may still be running. "
@@ -1273,6 +1306,19 @@ class DeeployManagerApiPlugin(
       prior_pipeline = None if is_create or replacing else self.get_job_pipeline_from_cstore(
         job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False,
       )
+      if recover_create:
+        from naeural_core.business.deployment_lifecycle import stateless_worker_identities
+        expected = {tuple(pair) for pair in proposal["components"]}
+        if (service_kind or set(prepared_pipeline_configs) != set(proposal["target_nodes"])
+            or any(stateless_worker_identities(config) != expected or config["NAME"] != proposal["app_id"]
+                   or config.get("DEEPLOY_SPECS", {}).get("service_kind") for config in prepared_pipeline_configs.values())):
+          raise ValueError("Recovery must preserve the reviewed stateless components and selected workers.")
+        if resume_paid:
+          return self._resume_failed_create_preparation(existing_operation, prepared_pipeline_configs)
+        return self._admit_prepared_deployment(
+          request=request, auth_result=auth_result, app_id=app_id, configs=prepared_pipeline_configs,
+          prior_pipeline=None, is_create=True, mutation=FAILED_CREATE_REPLACEMENT, replacement={"proposal": proposal},
+        )
       if replacing:
         replacement = self._prepare_stateless_replacement(
           request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], prepared_pipeline_configs,
@@ -1292,7 +1338,9 @@ class DeeployManagerApiPlugin(
         **({"resource_tier": inputs.get("_verified_resource_tier", {})}
            if not is_create and not repair_update and job_app_type in (JOB_APP_TYPES.STACK, JOB_APP_TYPES.NATIVE) else {}),
       )
-    except StaleReplacementReviewError:
+    except StaleReplacementReviewError as exc:
+      if recover_create:
+        return self._deployment_admission_error(exc)
       try:
         return self._refuse_replacement_request(
           request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], (proposal.get("parent") or {}).get("operation_id"),
@@ -1547,6 +1595,60 @@ class DeeployManagerApiPlugin(
       )
     )
     return self._process_pipeline_request(request, is_create=False)
+
+  @BasePlugin.endpoint(method="post")
+  def get_failed_create_recovery_preview(self, request: dict):
+    """Review an unpublished paid create and the owner's selected stateless placement.
+
+    Parameters
+    ----------
+    request : dict
+      Versioned wallet envelope binding network, original coordinator, paid job, source and target nodes.
+
+    Returns
+    -------
+    dict
+      Signed reviewable proposal or a blocked reason.
+
+    Examples
+    --------
+    >>> preview = api.get_failed_create_recovery_preview(signed)  # doctest: +SKIP
+    """
+    try:
+      if (not request.get("EE_HASH") or request.get("network") != self.evm_network
+          or not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", str(request.get("nonce", "")))):
+        raise ValueError("A fresh signed preview for this network is required.")
+      _, inputs = self.deeploy_verify_and_get_inputs(request, request_type="get failed create recovery preview")
+      owner = self.deeploy_get_auth_result(inputs)[DEEPLOY_KEYS.ESCROW_OWNER]
+      if request.get("coordinator") != self.bc.address:
+        return self._forward_failed_create(request, owner, request, request.get("source_operation_id"), "paid_preview")
+      proposal = failed_create_proposal(self, owner, request.get("job_id"), request.get("source_operation_id"),
+                                        request.get("target_nodes"))
+      return self._get_response(dict(status="reviewable", proposal=proposal))
+    except ValueError as exc:
+      return self._get_response(dict(status="blocked", reason=str(exc)))
+    except Exception:
+      return self._get_response(dict(status="blocked", reason="The original job, worker or custody evidence is unavailable."))
+
+  @BasePlugin.endpoint(method="post", forward_accepted_status=True)
+  def recover_failed_create(self, request: dict):
+    """Admit one reviewed stateless create successor on the original payment.
+
+    Parameters
+    ----------
+    request : dict
+      Fresh signed create configuration and explicit failed-create recovery approval.
+
+    Returns
+    -------
+    dict
+      Signed deployment admission or error using the ordinary asynchronous create contract.
+
+    Examples
+    --------
+    >>> response = api.recover_failed_create(signed)  # doctest: +SKIP
+    """
+    return self._process_pipeline_request(request, is_create=True, recover_create=True)
 
   @BasePlugin.endpoint(method="post")
   def get_job_repair_preview(self, request: dict):

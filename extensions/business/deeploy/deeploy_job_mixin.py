@@ -180,9 +180,9 @@ class _DeeployJobMixin:
     --------
     >>> plugin.commit_deployment_revision(operation, pipeline)  # doctest: +SKIP
     """
-    from .deployment_operations import ReplacementPublicationRefused, STATELESS_REPLACEMENT
+    from .deployment_operations import ReplacementPublicationRefused, STATELESS_MUTATIONS
 
-    replacing = operation.get("mutation") == STATELESS_REPLACEMENT
+    replacing = operation.get("mutation") in STATELESS_MUTATIONS
     pointer = operation.get("replacement_publication") if replacing else None
     # Only the first send can report a pre-write refusal that proves no prior request was in flight.
     first_send = replacing and pointer is None and not operation.get("replacement_publication_started")

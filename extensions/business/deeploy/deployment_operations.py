@@ -67,12 +67,17 @@ class DeploymentAuthenticationError(ValueError):
 
 
 STATELESS_REPLACEMENT = "stateless_replacement_v1"
+FAILED_CREATE_REPLACEMENT = "failed_create_replacement_v1"
+STATELESS_MUTATIONS = (STATELESS_REPLACEMENT, FAILED_CREATE_REPLACEMENT)
 RESOURCE_REDISTRIBUTION = "resource_redistribution_v1"
+# Earlier coordinators must never confirm ordinary retry while this signed hold is live.
+RESERVED_FAILED_ROLLOUT = "failed_create_v1_stopping_failed_rollout"
 
 
 _OPERATION_PHASE_PREFIXES = {
   "same_host_repair_v1": "repair_v1_",
   STATELESS_REPLACEMENT: "stateless_v1_",
+  FAILED_CREATE_REPLACEMENT: "failed_create_v1_",
   RESOURCE_REDISTRIBUTION: "resources_v1_",
 }
 
@@ -119,7 +124,7 @@ class ReplacementPublicationRefused(ValueError):
   """dAuth definitively refused the coordinator's first publication before any write."""
 
 
-def replacement_paid_slots(plugin, job_id, owner):
+def replacement_paid_slots(plugin, job_id, owner, require_started=False):
   """Read the paid capacity of a currently funded replacement job.
 
   Parameters
@@ -130,6 +135,8 @@ def replacement_paid_slots(plugin, job_id, owner):
     Paid job identifier.
   owner : str
     Expected escrow owner.
+  require_started : bool, optional
+    Enforce the on-chain guard an ordinary create checks even on an empty replica.
 
   Returns
   -------
@@ -145,6 +152,10 @@ def replacement_paid_slots(plugin, job_id, owner):
   slots = job.get("numberOfNodesRequested") if isinstance(job, dict) else None
   if type(slots) is not int or slots < 1 or str(job.get("escrowOwner", "")).lower() != owner.lower():
     raise ReplacementPlacementError("The published job does not have an active paid placement under this CSP.")
+  if require_started and (type(job.get("startTimestamp")) is not int or job["startTimestamp"] <= 0):
+    raise ReplacementPlacementMismatch("The chain has not confirmed this job started. Wait for a recorded start or confirmed cleanup.")
+  if require_started and not job.get("activeNodes"):
+    raise ReplacementPlacementMismatch("The chain records no active nodes for this started job.")
   # The last execution epoch is the first epoch outside the paid interval.
   expires = job.get("lastExecutionEpoch")
   if type(expires) is not int:
@@ -206,7 +217,8 @@ def check_replacement_placement(plugin, operation):
   bindings = operation.get("replacement_licenses", {})
   if set(bindings) != set(operation["nodes"]):
     raise ReplacementPlacementError("The replacement placement could not be verified.")
-  if replacement_paid_slots(plugin, operation["job_id"], operation["owner"]) != len(bindings):
+  if replacement_paid_slots(plugin, operation["job_id"], operation["owner"],
+                            require_started=operation.get("mutation") == FAILED_CREATE_REPLACEMENT) != len(bindings):
     raise ReplacementPlacementMismatch("The replacement's paid worker count changed. Review the job again.")
   if any(replacement_license_binding(plugin.bc, node) != binding for node, binding in bindings.items()):
     raise ReplacementPlacementMismatch("A replacement worker's license changed. Review the job again.")
@@ -1090,7 +1102,7 @@ class _DeploymentOperationsMixin:
           raise DeploymentConflictError("request_id was already used for different deployment input.")
         return record
     # Terminal execution never permits an overlapping paid create while its earlier workers may still run.
-    if kind == "create" and any(record["kind"] == "create" and record.get("unconfirmed_nodes")
+    if kind == "create" and any((not repair_parent or record.get("operation_id") != repair_parent) and record["kind"] == "create" and record.get("unconfirmed_nodes")
                                 and record["phase"] == "completed" and record.get("recovery") == "blocked"
                                 for record in records):
       raise DeploymentConflictError("A previous deployment still has unconfirmed cleanup for this paid job.")
@@ -1525,7 +1537,7 @@ class _DeploymentOperationsMixin:
     previous_configs = {}
     previous_operation_id = None
     previous_secret_revision_to_release = None
-    if replacement:
+    if replacement and not is_create:
       # Use the previous pointer for version and custody checks, with no plan to restart the previous placement.
       previous_secret_revision_to_release = prior_pipeline.get("DEEPLOY_SPECS", {}).get("secret_revision")
     if not is_create and not replacement:
@@ -1629,7 +1641,12 @@ class _DeploymentOperationsMixin:
                        previous_pipeline_cid=repair["proposal"]["pipeline_cid"],
                        repair_aliases=list(map(list, repair["aliases"].items())), repair_licenses=repair["licenses"],
                        rotate_main_tunnel=repair["rotate_main_tunnel"])
-    if replacement:
+    if replacement and mutation == FAILED_CREATE_REPLACEMENT:
+      proposal = replacement["proposal"]
+      operation.update(phase="failed_create_v1_preparing", previous_pipeline_cid=None,
+                       failed_create_review=proposal, unconfirmed_previous_nodes=proposal["unconfirmed_nodes"],
+                       replacement_licenses=proposal["replacement_licenses"], dispatched_nodes=[])
+    elif replacement:
       proposal = replacement["proposal"]
       operation.update(phase="stateless_v1_preparing", previous_pipeline_cid=proposal["pipeline_cid"],
                        unconfirmed_previous_nodes=replacement["unconfirmed_previous_nodes"],
@@ -1643,6 +1660,21 @@ class _DeploymentOperationsMixin:
         existing = self._hold_repair_parent(operation, repair)
         if existing:
           return self._accepted_operation_response(existing)
+      elif mutation == FAILED_CREATE_REPLACEMENT:
+        from .failed_create_recovery import failed_create_proposal
+        from .job_repair import HANDOFF_LOCK
+        with HANDOFF_LOCK:
+          # Recheck plan, liveness, terms and signed cleanup while late-stop reconciliation is excluded.
+          source_id = proposal["parent"]["operation_id"]
+          existing = self._find_request_operation(request, owner, "create", repair_parent=source_id)
+          if existing:
+            return self._accepted_operation_response(existing)  # Identical requests can finish validation concurrently.
+          current = failed_create_proposal(self, owner, job_id, source_id, proposal["target_nodes"])
+          if current != proposal:
+            raise StaleReplacementReviewError("The failed deployment or selected licenses changed.")
+          # Saving the child first leaves an ordinary visible job reservation after interruption.
+          self._save_operation(operation, message="Reserving stateless recovery of the original paid deployment.")
+          self._hold_failed_create_source(operation)
       elif replacement:
         from .job_repair import HANDOFF_LOCK
         with HANDOFF_LOCK:  # Serialize the short reservation, leaving chain and custody calls outside the lock.
@@ -1737,6 +1769,64 @@ class _DeploymentOperationsMixin:
         self._deployment_plans[cid] = plan
     return copy.deepcopy(plan)
 
+  def _hold_failed_create_source(self, operation):
+    """Persist or reconstruct the source's binding to its signed successor.
+
+    Parameters
+    ----------
+    operation : dict
+      Already-durable redacted child operation on the original coordinator.
+
+    Returns
+    -------
+    None
+      Raises until the exact source reservation is durable.
+
+    Examples
+    --------
+    >>> plugin._hold_failed_create_source(child)  # doctest: +SKIP
+    """
+    from .job_repair import HANDOFF_LOCK
+    with HANDOFF_LOCK:
+      review = operation["failed_create_review"]
+      ref = review["parent"]
+      source = self._operation_records(job_id=operation["job_id"]).get(ref["operation_id"])
+      hold = dict(operation_id=operation["operation_id"], request_hash=operation["request_hash"],
+                  plan_cid=operation["plan_cid"], base_sequence=ref["sequence"])
+      if source and source.get("paid_create_successor") == hold:
+        return
+      if (not source or source.get("sequence") != ref["sequence"] or source["plan_cid"] != ref["plan_cid"]
+          or source.get("recovery") != "blocked" or source.get("paid_create_successor")):
+        raise DeploymentConflictError("The source can no longer reserve this successor.")
+      source = dict(source, paid_create_successor=hold, blocked_phase=RESERVED_FAILED_ROLLOUT)  # Preserve terminal state and stop dispatch.
+      self._save_operation(source, message="Reserved a signed stateless successor on the same payment.")
+
+  def _resume_failed_create_preparation(self, operation, configs):
+    """Resupply fresh protected inputs on an exact signed retry after a crash.
+
+    Parameters
+    ----------
+    operation, configs : dict
+      Matching verified request operation and newly prepared copies of that same signed request.
+
+    Returns
+    -------
+    dict
+      Original operation identity. Reconciliation advances the persisted phase.
+
+    Examples
+    --------
+    >>> response = coordinator._resume_failed_create_preparation(child, configs)  # doctest: +SKIP
+    """
+    child = self._operation_records(operation_id=operation["operation_id"], own_only=True)[operation["operation_id"]]
+    if deployment_operation_phase(child) == "preparing" and self.time() < child["preparation_deadline"]:
+      self._hold_failed_create_source(child)  # Repair the second durable write before touching credentials.
+      if not self._deployment_secret_request("status", child).get("prepared"):
+        _, fragments = self._prepare_deployment_secret_configs(configs)
+        self._deployment_secret_request("prepare", child, new_secrets=fragments)
+      self._deployment_operations_event.set()  # The worker is the single writer for a resumed phase.
+    return self._accepted_operation_response(child)
+
   def _node_is_ready(self, node, report, config, pins=None, restore_bindings=None):
     """Pair the attempt's one-time ready report with current NetMon liveness."""
     return (report_is_ready(report, config, pins=pins, restore_bindings=restore_bindings)
@@ -1790,7 +1880,7 @@ class _DeploymentOperationsMixin:
       # Both workers must fence legacy writes, including one stopped by the original coordinator operation.
       metadata.update(action="start_repaired_worker_v1", parent_operation_id=operation["repair_parent"]["operation_id"],
                       previous_revision=operation["previous_revision"])
-    if action == "start" and operation.get("mutation") == STATELESS_REPLACEMENT:
+    if action == "start" and operation.get("mutation") in STATELESS_MUTATIONS:
       metadata["action"] = "start_stateless_replacement_v1"  # Old workers cannot interpret this as an ordinary start.
     return metadata
 
@@ -1866,7 +1956,7 @@ class _DeploymentOperationsMixin:
     3
     """
     check_placement = action == "start" and operation.get("mutation") == "same_host_repair_v1"
-    check_replacement = action == "start" and operation.get("mutation") == STATELESS_REPLACEMENT
+    check_replacement = action == "start" and operation.get("mutation") in STATELESS_MUTATIONS
     repair_restore = check_placement and attempt == "restore"
     # Normal delivery remains responsive. Repeated commands for a blocked phase use the replica repair cadence.
     interval = OPEN_REPAIR_SECONDS if operation.get("recovery") == "blocked" else 10
@@ -1926,7 +2016,7 @@ class _DeploymentOperationsMixin:
       payload["DEEPLOY_OPERATION"] = self._operation_metadata(operation, attempt, action)
       if self._deployment_operations_stop.is_set():
         return
-      if action == "start" and operation.get("mutation") == STATELESS_REPLACEMENT:
+      if action == "start" and operation.get("mutation") in STATELESS_MUTATIONS:
         if self.time() >= operation["deadline"]:
           return  # Chain checks can take the rollout past its deadline before any dispatch intent is recorded.
         # Once persisted, cleanup must assume this worker may have received the command.
@@ -2029,10 +2119,12 @@ class _DeploymentOperationsMixin:
     """
     if operation["coordinator"] != self.bc.address or operation["phase"] == "completed":
       return
+    if operation.get("mutation") == FAILED_CREATE_REPLACEMENT and deployment_operation_phase(operation) == "preparing":
+      self._hold_failed_create_source(operation)  # Restore an interrupted two-record reservation before custody.
     if operation["kind"] == "delete":
       return self._advance_delete_operation(operation)
     repair = operation.get("mutation") == "same_host_repair_v1"
-    replacing = operation.get("mutation") == STATELESS_REPLACEMENT
+    replacing = operation.get("mutation") in STATELESS_MUTATIONS
     redistributing = operation.get("mutation") == RESOURCE_REDISTRIBUTION
     # Signed repair and replacement retain their own durable handoff and publication barriers.
     recovery_grace = self.cfg_deployment_readiness_timeout * BLOCKED_RECOVERY_GRACE_PERIODS
@@ -2375,7 +2467,7 @@ class _DeploymentOperationsMixin:
     True
     """
     # Other terminal operation types keep their original recovery state.
-    if (operation["kind"] != "create" or operation.get("blocked_phase") != "stopping_failed_rollout"
+    if (operation["kind"] != "create" or operation.get("blocked_phase") not in ("stopping_failed_rollout", RESERVED_FAILED_ROLLOUT)
         or operation.get("recovery") != "blocked"):
       return False
     # A replica can receive old or foreign receipts. Only the newest verified report for each planned worker counts.
@@ -2388,8 +2480,21 @@ class _DeploymentOperationsMixin:
       if report.get("instances") != [] and not report_confirms_retirement(report, operation["instances"][node]):
         return False
     # Only the recovery state changes. The terminal reason, phase, and original unresolved addresses remain recorded.
-    operation["recovery"] = "completed"
-    self._save_operation(operation, message="All attempted workers later confirmed shutdown; cleanup is complete.")
+    from .job_repair import HANDOFF_LOCK
+    with HANDOFF_LOCK:
+      # An admitted successor still owns the job even when the last original stop arrives.
+      records = self._operation_records(job_id=operation["job_id"])
+      latest = records.get(operation["operation_id"])
+      if latest and latest["sequence"] != operation["sequence"]:
+        return False  # The worker must reread the source after an admission wrote its hold.
+      successors = [child for child in records.values()
+                    if (child.get("failed_create_review") or {}).get("parent", {}).get("operation_id") == operation["operation_id"]]
+      if any(child["phase"] != "completed" for child in successors):
+        return False  # Even a child awaiting its second reservation write already owns the admission.
+      if latest and latest.get("paid_create_successor") and not successors:
+        return False  # Wait for full recovery of the original coordinator's durable child snapshot.
+      operation["recovery"] = "completed"
+      self._save_operation(operation, message="All attempted workers later confirmed shutdown; cleanup is complete.")
     return True
 
   def _fail_deployment_rollout(self, operation, code, message):
@@ -2888,7 +2993,7 @@ class _DeploymentOperationsMixin:
     observed_phase = operation.get("blocked_phase", phase)
     restoring = observed_phase in ("restoring_previous", "finalizing_recovery") or (
       "blocked_phase" not in operation and operation["outcome"] == "failed" and operation["kind"] == "update"
-      and operation.get("mutation") != STATELESS_REPLACEMENT
+      and operation.get("mutation") not in STATELESS_MUTATIONS
       and (operation.get("error") or {}).get("code") != "ADMISSION_PREPARATION_FAILED"
     )
     attempt = "retire" if operation["kind"] == "delete" or observed_phase in ("retiring_previous", "waiting_for_capacity") else "restore" if restoring else "deploy"
@@ -2961,12 +3066,18 @@ class _DeploymentOperationsMixin:
       if phase != "completed" and operation.get("repair_block"):
         # Expose the current hold without overwriting the original rollout failure in the operation.
         result.update(recovery="blocked", error=copy.deepcopy(operation["repair_block"]))
-    if operation.get("mutation") == STATELESS_REPLACEMENT:
+    if operation.get("mutation") in STATELESS_MUTATIONS:
       # Reusing an address resolves it only when the new workload has passed readiness and publication.
       taken_over = set(operation["nodes"]) if operation.get("outcome") == "succeeded" else set()
       result["unconfirmed_previous_nodes"] = [
         node for node in operation["unconfirmed_previous_nodes"] if node not in taken_over
       ]
+    if operation.get("blocked_phase") == RESERVED_FAILED_ROLLOUT:
+      result["blocked_phase"] = "stopping_failed_rollout"  # Expose the historical failure phase to existing clients.
+    if operation.get("failed_create_review"):
+      result["source_operation_id"] = operation["failed_create_review"]["parent"]["operation_id"]
+    if operation.get("paid_create_successor"):
+      result["successor_operation_id"] = operation["paid_create_successor"]["operation_id"]
     if operation.get("repair_child"):
       result["repair_child_operation_id"] = operation["repair_child"]["operation_id"]
     limit = request.get("events_limit", 64)

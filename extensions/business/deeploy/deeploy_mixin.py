@@ -2247,7 +2247,8 @@ class _DeeployMixin:
     if require_sender_is_oracle:
       self.__check_is_oracle(inputs)
     else:
-      requires_job_edit = request_type in ("get job repair preview", "repair update pipeline")
+      requires_job_edit = request_type in ("get job repair preview", "repair update pipeline",
+                                           "get failed create recovery preview", "recover failed create")
       self.__check_allowed_wallet(inputs, require_job_edit=requires_job_edit)
 
     return sender, inputs
@@ -3286,7 +3287,7 @@ class _DeeployMixin:
       )
     return warned_groups
 
-  def deeploy_check_payment_and_job_owner(self, inputs, owner, is_create, debug=False):
+  def deeploy_check_payment_and_job_owner(self, inputs, owner, is_create, debug=False, reuse_paid_create=False):
     """
     Check if the payment is valid for the given job.
     """
@@ -3337,7 +3338,7 @@ class _DeeployMixin:
     is_valid = (owner == job_owner) if owner and job_owner else False
     self.Pd(f"  Owner match: {is_valid} (owner={owner}, job_owner={job_owner})")
 
-    if is_create and start_timestamp:
+    if is_create and start_timestamp and not reuse_paid_create:
       self.Pd(f"  Job already started (timestamp={start_timestamp}) but is_create=True - invalidating")
       is_valid = False
 

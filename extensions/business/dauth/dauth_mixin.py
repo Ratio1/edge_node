@@ -1085,9 +1085,20 @@ class _DauthMixin(object):
       raise ValueError("dAuth secret bundle revision identity mismatch.")
     repair = ":repair_v1:" in revision
     placements = "repair_pipelines" if repair else "pipelines"
-    replacing = "replacement_pipelines" in secret_bundle
+    paid_create = "failed_create_pipelines" in secret_bundle
+    replacing = paid_create or "replacement_pipelines" in secret_bundle
     if replacing:
-      placements = "replacement_pipelines"  # This grant is valid only while the exact worker owns its license.
+      placements = "failed_create_pipelines" if paid_create else "replacement_pipelines"
+    if paid_create:
+      source_id = secret_bundle.get("failed_create_source")
+      if not isinstance(source_id, str) or not source_id:
+        raise ValueError("The recovered grant has no failed source.")
+      abandoned = source_id + ":deploy"
+      key = job_id + "|" + abandoned
+      marker = dict(job_id=job_id, revision=abandoned)
+      if (self.chainstore_hget(hkey=DAUTH_JOB_SECRET_REVISIONS_CSTORE_HKEY, key=key + "|revoked") != marker
+          or self.chainstore_hget(hkey=DAUTH_JOB_SECRET_REVISIONS_CSTORE_HKEY, key=key) != dict(marker, revoked=True)):
+        raise ValueError("The recovered grant is awaiting verified source revocation.")
     pipelines = secret_bundle.get(placements)
     if not isinstance(pipelines, dict):
       raise ValueError("dAuth secret revision has no authorized pipeline plan.")
@@ -1110,7 +1121,7 @@ class _DauthMixin(object):
       if not binding or replacement_license_binding(self.bc, recipient) != binding:
         raise ValueError("The recipient no longer owns the reviewed replacement license.")
       owner = secret_bundle.get("replacement_owner")
-      paid = replacement_paid_slots(self, job_id, owner) if isinstance(owner, str) and owner else 0
+      paid = replacement_paid_slots(self, job_id, owner, require_started=paid_create) if isinstance(owner, str) and owner else 0
       if paid < len(licenses):
         raise ValueError("The reviewed replacement no longer has its paid placement.")
       if paid > len(licenses):
@@ -1126,7 +1137,7 @@ class _DauthMixin(object):
             or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
           raise ValueError("The reviewed replacement no longer has its paid placement.")
     return {key: value for key, value in secret_bundle.items()
-            if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner")}
+            if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner", "failed_create_source")}
 
   def process_dauth_reveal_secret_request(self, body):
     requester, requester_eth = self._verify_signed_dauth_body(body, endpoint="reveal_job_secrets")
