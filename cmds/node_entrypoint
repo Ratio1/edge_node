@@ -49,10 +49,9 @@ start_daemon() {
   # The base image entrypoint launches dockerd in the background, waits until it answers (at most
   # DOCKERD_READY_TIMEOUT, 120 s by default) and then runs the command it is given. That command is `true`, so the
   # entrypoint returns here and dockerd stays behind as a child of process 1. With EE_DD=0 it starts no daemon and
-  # runs `true`. The daemon starts without EE_ORACLE_R1FS_SECRET, which only seed nodes are given: the node takes it
-  # into its memory and overwrites it in its own environment, but dockerd would keep it in its environment, which
-  # every process of the container can read, for as long as the container runs. The node command below still gets it.
-  env -u EE_ORACLE_R1FS_SECRET /usr/local/bin/entrypoint.sh true
+  # runs `true`. Only the node command below consumes the oracle secret and private update token. Remove them
+  # from the base entrypoint's environment so its long-lived daemon never inherits locally provisioned values.
+  env -u EE_ORACLE_R1FS_SECRET -u EE_GITVER /usr/local/bin/entrypoint.sh true
 }
 # Start the daemon. When the first try fails, say so and try once more: a start that fails for a passing reason
 # then costs no store. When the second try fails too, say so and remove the kept store: a store dockerd refuses

@@ -66,9 +66,8 @@ VALIDATE_LINE = (
 # The entrypoint of the base image, which starts the inner daemon: the build steps inspect it, the script runs it.
 BASE_ENTRYPOINT = "/usr/local/bin/entrypoint.sh"
 
-# How the script starts it, in the function that both tries call: without the oracle-only secret, which the node
-# keeps out of every other environment.
-DAEMON_START = "  env -u EE_ORACLE_R1FS_SECRET " + BASE_ENTRYPOINT + " true"
+# Both daemon attempts exclude the oracle secret and the node's private update token.
+DAEMON_START = "  env -u EE_ORACLE_R1FS_SECRET -u EE_GITVER " + BASE_ENTRYPOINT + " true"
 
 # The file in which dockerd keeps the process number of the containerd it started, under dockerd's default
 # exec-root. A node container restarted in place keeps it; the script removes it before the first try.
@@ -359,8 +358,8 @@ def run_entrypoint_script(base_exit_codes, command, lock_held=False, first_start
       'if [ ! -e "$p" ]; then f=none; elif [ -d "/proc/$(cat "$p")" ]; then f=live; else f=dead; fi\n'
       # Whether the store is there.
       'if [ -e "$d" ]; then t=there; else t=gone; fi\n'
-      # One line for this call, the secret last.
-      'printf "%s|%s|%s|%s|%s\\n" "$*" "$s" "$f" "$t" "${{EE_ORACLE_R1FS_SECRET-}}" >> "$0.calls"\n'
+      # Record only variable presence, so observing an error cannot write credentials to a temporary file.
+      'printf "%s|%s|%s|%s|%s|%s\\n" "$*" "$s" "$f" "$t" "${{EE_ORACLE_R1FS_SECRET+x}}" "${{EE_GITVER+x}}" >> "$0.calls"\n'
       # A live number: refused, the file left as it was.
       'if [ "$f" = live ]; then exit 1; fi\n'
       # Otherwise the file of the containerd this try started; its number is dead once this call has ended.
@@ -420,8 +419,8 @@ def run_entrypoint_script(base_exit_codes, command, lock_held=False, first_start
       "stdout": stdout,
       # What the run printed as errors.
       "stderr": stderr,
-      # One dict per call; the secret is last, so a "|" in it stays in it.
-      "calls": [dict(zip(("arguments", "lock", "pid_file", "store", "secret"), line.split("|", 4))) for line in lines],
+      # One dict per call, including whether either node credential was present.
+      "calls": [dict(zip(("arguments", "lock", "pid_file", "store", "oracle_set", "git_set"), line.split("|"))) for line in lines],
       # What dockerd would find at the next start.
       "pid_file_after": pid_file.read_text().strip() if pid_file.exists() else None,
       # The cache folder before the run.
@@ -667,15 +666,28 @@ class TestNodeImageEntrypoint(unittest.TestCase):
     # The store and everything else are as they were; the lock file is new beside the store.
     self.assertEqual(result["after"], sorted(result["before"] + [result["lock"]]))
 
-  def test_the_daemon_starts_without_the_oracle_secret_and_the_node_command_keeps_it(self):
-    """With the oracle-only secret in the container's environment, as on a seed, the base entrypoint (and so the
-    dockerd it leaves running) does not get it, and the node command, which moves it into memory, does."""
-    # A good start whose node command prints the variable, in an environment that has it.
-    result = run_entrypoint_script([0], ["/bin/sh", "-c", 'echo "$EE_ORACLE_R1FS_SECRET"'],
-                                   env={"EE_ORACLE_R1FS_SECRET": "fake-oracle-secret-for-tests-only"})
-    # The base entrypoint got no value, and the node command got the value.
-    self.assertEqual(([call["secret"] for call in result["calls"]], result["stdout"]),
-                     ([""], "fake-oracle-secret-for-tests-only\n"))
+  def test_daemon_attempts_exclude_credentials_and_the_node_keeps_them(self):
+    """Keep local update and oracle credentials available only to the node at startup.
+
+    Check both daemon attempts and the final node command using presence and exit status.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_daemon_attempts_exclude_credentials_and_the_node_keeps_them()  # doctest: +SKIP
+    """
+    # Distinct disposable values let the node command confirm exact contents without displaying them.
+    command = ["/bin/sh", "-c", 'test "$EE_ORACLE_R1FS_SECRET" = "oracle-fixture" && test "$EE_GITVER" = "git-fixture"']
+    result = run_entrypoint_script([1, 0], command, env={"EE_ORACLE_R1FS_SECRET": "oracle-fixture", "EE_GITVER": "git-fixture"})
+    self.assertEqual(result["exit_code"], 0)  # The node receives both values after the second daemon attempt.
+    self.assertEqual([(call["oracle_set"], call["git_set"]) for call in result["calls"]], [("", ""), ("", "")])
 
   def test_a_containerd_pid_file_of_an_earlier_run_does_not_cost_the_store(self):
     """A node container restarted in place finds the containerd pid file of its earlier run, which makes dockerd

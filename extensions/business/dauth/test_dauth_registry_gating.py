@@ -1,6 +1,7 @@
 from collections import deque
 import json
 import queue
+import secrets
 import threading
 import unittest
 from copy import deepcopy
@@ -410,6 +411,43 @@ class DauthBrokerAllocationTests(unittest.TestCase):
 
 class DauthRegistrySecretGatingTests(unittest.TestCase):
 
+  def test_git_update_token_uses_the_optional_general_grant(self):
+    """Grant an effective private update token to each eligible recipient class.
+
+    Use the Edge defaults and exercise optional seed values and node-specific overrides.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> DauthRegistrySecretGatingTests().test_git_update_token_uses_the_optional_general_grant()
+    """
+    from constants import ADMIN_PIPELINE  # Exercise the shipped general grant, independently of plugin overrides.
+    key = "EE_GITVER"
+    seed_token, override_token = secrets.token_hex(16), secrets.token_hex(16)
+    plugin = _make_dauth_harness()
+    with patch.dict(plugin.const.ADMIN_PIPELINE, DAUTH_MANAGER=ADMIN_PIPELINE["DAUTH_MANAGER"]):
+      for is_node, address in ((False, "sdk-client"), (True, "ordinary-node"), (True, "node-oracle")):
+        with self.subTest(address=address):
+          plugin.os_environ[key] = seed_token
+          self.assertTrue(plugin.fill_dauth_data({}, address, is_node=is_node).get(key) == seed_token)
+          for absent in (None, "", "   "):  # A signed grant without an effective token preserves local configuration.
+            if absent is None:
+              plugin.os_environ.pop(key)
+            else:
+              plugin.os_environ[key] = absent
+            self.assertNotIn(key, plugin.fill_dauth_data({}, address, is_node=is_node))
+      plugin.cfg_auth_predefined_keys[key] = override_token  # The configured override can itself supply the token.
+      self.assertTrue(plugin.fill_dauth_data({}, "sdk-client").get(key) == override_token)
+      plugin.fetch_node_tags = lambda **kwargs: {key: ""}  # The last applicable node override wins.
+      self.assertNotIn(key, plugin.fill_dauth_data({}, "ordinary-node", is_node=True))
+
   def test_retired_settings_are_omitted_from_worker_and_supervisor_replies(self):
     """Exercise legacy configuration, predefined keys, and node tags.
 
@@ -429,14 +467,14 @@ class DauthRegistrySecretGatingTests(unittest.TestCase):
     """
     # Set up a node that still has these locally provisioned credentials.
     plugin = _make_dauth_harness()
-    # Cover MinIO configuration, the removed ngrok credential, and private update access.
-    retired = {"EE_GITVER": "synthetic-git", "EE_NGROK_AUTH_TOKEN": "synthetic-ngrok",
+    # Cover MinIO configuration and the retired ngrok credential.
+    retired = {"EE_NGROK_AUTH_TOKEN": "synthetic-ngrok",
                "EE_MINIO_SECRET_KEY": "synthetic-minio", "EE_MINIO_ENDPOINT": "example.test"}
     # A legacy configuration can supply any of these paths on an upgraded sender.
     plugin.os_environ.update(retired, EE_MQTT="synthetic-mqtt")
     plugin.cfg_auth_env_keys = ["EE_MQTT", "EE_MINIO_SECRET_KEY"]
     plugin.cfg_auth_node_env_keys = ["EE_MINIO_ENDPOINT"]
-    plugin.cfg_auth_predefined_keys = {"EE_GITVER": "synthetic-override"}
+    plugin.cfg_auth_predefined_keys = {"EE_MINIO_SECRET_KEY": "synthetic-override"}
     plugin.cfg_supervisor_keys += ["EE_NGROK_AUTH_TOKEN"]
     plugin.fetch_node_tags = lambda **_kwargs: {"EE_NGROK_AUTH_TOKEN": "synthetic-tag"}
 
@@ -1069,6 +1107,30 @@ class DauthServerRegistryGateTests(unittest.TestCase):
       response = plugin.get_secrets({"nonce": REQUEST_NONCE})
       self.assertEqual(response["nonce"], REQUEST_NONCE)
       self.assertIs(response["retryable"], retryable)
+
+  def test_predefined_credential_values_stay_out_of_startup_logs(self):
+    """Report the names of configured overrides during dAuth startup.
+
+    Check that a private update credential cannot appear in the plugin's log.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_predefined_credential_values_stay_out_of_startup_logs()  # doctest: +SKIP
+    """
+    plugin = self._make_manager(dauth_oracle=True)
+    marker = secrets.token_hex(16)  # A local predefined update credential is never a startup diagnostic.
+    plugin.cfg_auth_predefined_keys["EE_GITVER"] = marker
+    plugin.on_init()
+    self.assertTrue(any("EE_GITVER" in msg for msg in plugin._messages))
+    self.assertFalse(any(marker in msg for msg in plugin._messages))
 
   def test_registry_lookup_is_cached_between_hourly_lifecycle_refreshes(self):
     plugin = self._make_manager(dauth_oracle=True)

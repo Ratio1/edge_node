@@ -64,6 +64,7 @@ ADMIN_PIPELINE = {
       "EE_MQTT", 
       "EE_MQTT_SUBTOPIC",
       "EE_MQTT_CERT",
+      "EE_GITVER",  # Optional private update credential for admitted workers, oracles and SDK clients.
     ],
     
     "AUTH_NODE_ENV_KEYS" : [

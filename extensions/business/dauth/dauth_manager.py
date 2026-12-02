@@ -224,7 +224,7 @@ class DauthManagerPlugin(
     my_eth_address = self.bc.eth_address
     self.P("Started {} plugin on {} / {}\n - Auth keys: {}\n - Predefined keys: {}".format(
       self.__class__.__name__, my_address, my_eth_address,
-      self.cfg_auth_env_keys, self.cfg_auth_predefined_keys)
+      self.cfg_auth_env_keys, list(self.cfg_auth_predefined_keys or {}))  # Report override names without their values.
     )
     self._init_request_tracking()
     return

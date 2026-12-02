@@ -1401,9 +1401,12 @@ class _DauthMixin(object):
     else:
       dauth_data["EE_SUPERVISOR"] = False
     # end set supervisor flag
+    git_token = dauth_data.get("EE_GITVER")
+    if not isinstance(git_token, str) or not git_token.strip():
+      dauth_data.pop("EE_GITVER", None)  # Leave a recipient's local update configuration intact.
     # Stale configuration, predefined keys or node tags must not restore retired reply settings.
     for key in tuple(dauth_data):
-      if isinstance(key, str) and (key.startswith("EE_MINIO_") or key in {"EE_GITVER", "EE_NGROK_AUTH_TOKEN"}):
+      if isinstance(key, str) and (key.startswith("EE_MINIO_") or key == "EE_NGROK_AUTH_TOKEN"):
         # These settings remain available to nodes provisioned through their local environment.
         del dauth_data[key]
     if self.cfg_dauth_log_response:
