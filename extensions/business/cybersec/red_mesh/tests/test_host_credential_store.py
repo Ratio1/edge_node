@@ -70,3 +70,11 @@ def test_repository_failure_keeps_secret_out_of_error_and_logs(store):
   store.owner.r1fs.get_json.side_effect = RuntimeError(PAYLOAD["password"])
   assert store.load_host_credentials("fixture-ref", **SCOPE) is None
   store.owner.P.assert_not_called()
+
+
+def test_failed_delete_logs_neither_the_reference_nor_the_error_text(store):
+  # RM-167 Phase 2: a replaced host credential file is deleted best effort; the log names neither.
+  store.owner.r1fs.delete_file.side_effect = RuntimeError("fixture-ref")
+  assert store.delete_secret("fixture-ref") is False
+  logged = repr(store.owner.P.call_args_list)
+  assert store.owner.P.called and "fixture-ref" not in logged

@@ -241,7 +241,8 @@ class R1fsSecretStore:
     try:
       return bool(_artifact_repo(self.owner).delete(secret_ref, show_logs=False, raise_on_error=False))
     except Exception as exc:
-      self.owner.P(f"Failed to delete graybox secret ref {secret_ref}: {exc}", color='y')
+      # RM-167: neither the reference nor the error text (which may name it) is logged.
+      self.owner.P(f"Failed to delete a secret file: {type(exc).__name__}", color='y')
       return False
 
 
