@@ -2,23 +2,28 @@
 facts: package-to-CVE matching is a follow-up."""
 
 from ... import cve_db
+from ... import cvss_vectors as V
 from ...findings import Finding, Severity
 
 _PROBE = "credentialed host audit"
 
-# (setting, values that are weak, severity, title, remediation)
+# (setting, values that are weak, severity, CVSS vector, title, remediation). Empty passwords defeat the login
+# (AUTH_DEFEATABLE, HIGH); the others leave a login path an attacker still has to satisfy (AC:H, C:L/I:L, MEDIUM).
 WEAK_SSHD = (
-  ("permitemptypasswords", {"yes"}, Severity.HIGH, "SSH server accepts empty passwords (PermitEmptyPasswords yes)",
-   "Set PermitEmptyPasswords no in sshd_config."),
-  ("permitrootlogin", {"yes"}, Severity.MEDIUM, "SSH server permits root login with any method (PermitRootLogin yes)",
+  ("permitemptypasswords", {"yes"}, Severity.HIGH, V.AUTH_DEFEATABLE,
+   "SSH server accepts empty passwords (PermitEmptyPasswords yes)", "Set PermitEmptyPasswords no in sshd_config."),
+  ("permitrootlogin", {"yes"}, Severity.MEDIUM, V.BRUTE_FORCE_UNTHROTTLED,
+   "SSH server permits root login with any method (PermitRootLogin yes)",
    "Set PermitRootLogin no, or prohibit-password where root keys are required."),
-  ("hostbasedauthentication", {"yes"}, Severity.MEDIUM, "SSH server allows host-based authentication",
-   "Set HostbasedAuthentication no in sshd_config."),
-  ("ignorerhosts", {"no"}, Severity.MEDIUM, "SSH server honours .rhosts files (IgnoreRhosts no)",
-   "Set IgnoreRhosts yes in sshd_config."),
+  ("hostbasedauthentication", {"yes"}, Severity.MEDIUM, V.BRUTE_FORCE_UNTHROTTLED,
+   "SSH server allows host-based authentication", "Set HostbasedAuthentication no in sshd_config."),
+  ("ignorerhosts", {"no"}, Severity.MEDIUM, V.BRUTE_FORCE_UNTHROTTLED,
+   "SSH server honours .rhosts files (IgnoreRhosts no)", "Set IgnoreRhosts yes in sshd_config."),
 )
 
-_UPDATE_SEVERITY = (("Critical", Severity.HIGH), ("Important", Severity.MEDIUM))
+# A Critical advisory pending: an unconfirmed exploitable flaw (HIGH); any other: outdated software (MEDIUM).
+_UPDATE_CRITICAL = (Severity.HIGH, V.RCE_UNCONFIRMED)
+_UPDATE_OTHER = (Severity.MEDIUM, V.UNSUPPORTED_SOFTWARE)
 
 
 def _facts(facts, command_id):
@@ -40,16 +45,16 @@ def security_update_findings(facts):
   if not updates or not updates.get("count"):
     return []
   severities = updates.get("severities") or {}
-  severity = next((level for name, level in _UPDATE_SEVERITY if severities.get(name)), Severity.LOW)
-  advisories = [entry["id"] for entry in updates.get("advisories") or []]
-  shown = ", ".join(advisories[:10]) + (f" and {len(advisories) - 10} more" if len(advisories) > 10 else "")
+  severity, vector = _UPDATE_CRITICAL if severities.get("Critical") else _UPDATE_OTHER
+  advisories = ", ".join(entry["id"] for entry in updates.get("advisories") or [])
+  by_severity = ", ".join(f"{name} {number}" for name, number in sorted(severities.items()))
+  # Counts stay in the description (target-stable: one worker audits the host); the evidence names the advisories.
   return [Finding(
     severity=severity,
+    cvss_vector=vector,
     title="Security updates pending on the host",
-    description=f"The {_PROBE} found {updates['count']} pending security updates in the package manager.",
-    evidence=f"dnf updateinfo: {updates['count']} updates; by severity: "
-             + ", ".join(f"{name} {count}" for name, count in sorted(severities.items()))
-             + (f"; advisories: {shown}" if shown else ""),
+    description=f"The {_PROBE} found {updates['count']} pending security updates ({by_severity}).",
+    evidence=f"dnf updateinfo list --security: {advisories}",
     remediation="Apply the pending security updates (dnf upgrade --security) and restart the affected services.",
     owasp_id="A06:2021",
     cwe_id="CWE-1104",
@@ -62,6 +67,7 @@ def sshd_findings(facts):
   settings = (sshd or {}).get("settings") or {}
   return [Finding(
     severity=severity,
+    cvss_vector=vector,
     title=title,
     description=f"The effective sshd configuration (sshd -T, read by the {_PROBE}) sets {key} {settings[key]}.",
     evidence=f"sshd -T: {key} {settings[key]}",
@@ -69,7 +75,7 @@ def sshd_findings(facts):
     owasp_id="A05:2021",
     cwe_id="CWE-16",
     confidence="certain",
-  ) for key, weak, severity, title, remediation in WEAK_SSHD if settings.get(key, "").lower() in weak]
+  ) for key, weak, severity, vector, title, remediation in WEAK_SSHD if settings.get(key, "").lower() in weak]
 
 
 def audit_findings(facts):

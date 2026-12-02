@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import io
 import socket
+import threading
 import time
 
 import paramiko
@@ -111,10 +112,17 @@ class AuditSession:
     deadline = started + self.command_timeout
     out, nbytes, outcome, exit_code = bytearray(), 0, None, None
     chan = None
+    # paramiko waits for the exec reply with no timeout: a watchdog closes the transport at the deadline or on a
+    # stop, which ends that wait. The session is then over.
+    started_exec, aborted = threading.Event(), []
+    transport = self.transport
+    watchdog = threading.Thread(target=self._watchdog, args=(transport, deadline, started_exec, aborted), daemon=True)
+    watchdog.start()
     try:
-      chan = self.transport.open_session(timeout=self.connect_timeout)
+      chan = transport.open_session(timeout=self.connect_timeout)
       chan.exec_command(command)  # no get_pty(): the command runs without a terminal
       chan.shutdown_write()  # stdin closed: the command reads EOF
+      started_exec.set()
       while outcome is None:
         if self._stopped():
           outcome = OUTCOME_STOPPED
@@ -140,6 +148,11 @@ class AuditSession:
     except Exception:
       outcome = OUTCOME_ERROR
     finally:
+      started_exec.set()
+      watchdog.join()
+      if aborted:
+        outcome = aborted[0]
+        self.close()
       if chan is not None:
         try:
           chan.close()
@@ -147,6 +160,21 @@ class AuditSession:
           pass
     nbytes = min(nbytes, self.output_cap) if outcome == OUTCOME_TRUNCATED else nbytes
     return CommandResult(outcome, exit_code, bytes(out[:self.output_cap]), nbytes, time.monotonic() - started)
+
+  def _watchdog(self, transport, deadline, started_exec, aborted):
+    """Until the exec request is answered: on the deadline or a stop, close the transport."""
+    while not started_exec.wait(_POLL):
+      if self._stopped() or time.monotonic() >= deadline:
+        aborted.append(OUTCOME_STOPPED if self._stopped() else OUTCOME_TIMEOUT)
+        try:
+          transport.close()
+        except Exception:
+          pass
+        return
+
+  @property
+  def alive(self):
+    return self.transport is not None and self.transport.is_active()
 
   def close(self):
     if self.transport is not None:

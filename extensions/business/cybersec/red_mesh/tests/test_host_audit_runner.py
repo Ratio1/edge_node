@@ -1,6 +1,7 @@
 """RM-167 Phase 3: the network job hook of the credentialed host audit (credential, host key, RoE, report)."""
 
 import json
+from contextlib import nullcontext
 import threading
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,10 @@ class FakeSession:
   def close(self):
     self.closed = True
 
+  @property
+  def alive(self):
+    return not self.closed
+
 
 class _Owner:
   def __init__(self, row, ee_addr="node-a"):
@@ -92,17 +97,25 @@ class TestHostAuditHook(unittest.TestCase):
     FakeSession.instances, FakeSession.configure = [], None
     runner._claims.clear()
 
-  def _worker(self, row=None, config=None, owner=None, target="192.0.2.10", probe_key=PROBE_KEY):
+  def _worker(self, row=None, config=None, owner=None, target="192.0.2.10", keys=None):
+    """`keys`: open SSH port -> the key its probe saw (None: the probe recorded none). Default: 22 with PROBE_KEY."""
+    keys = {22: PROBE_KEY} if keys is None else keys
     owner = owner or _Owner(_row() if row is None else row)
     worker = PentestLocalWorker(owner=owner, target=target, job_id="job-1", initiator="init",
-                                local_id_prefix="1", worker_target_ports=[22, 2222])
+                                local_id_prefix="1", worker_target_ports=[22, 80, 2222])
     worker._host_audit_scope = runner.audit_scope(_config() if config is None else config)
     worker._execution_identity = ("job-1", 1, "node-a", 1)
     worker.stop_event = threading.Event()
-    worker.state.update(open_ports=[2222, 22], port_protocols={22: "ssh", 2222: "ssh"})
-    if probe_key:
-      worker.state["service_info"] = {22: {"_service_info_ssh": {"host_key_sha256": probe_key}}}
+    worker.state.update(open_ports=sorted(keys, reverse=True) + [80],
+                        port_protocols={**{port: "ssh" for port in keys}, 80: "http"})
+    worker.state["service_info"] = {port: {"_service_info_ssh": {"host_key_sha256": key}}
+                                    for port, key in keys.items() if key}
     return worker
+
+  def _with_asset_key(self, key=ASSET_KEY):
+    credentials = _row()["host_credentials"]
+    credentials["ea_1"]["host_key_sha256"] = key
+    return _row(host_credentials=credentials)
 
   def _run(self, worker, secret=None):
     with patch(LOAD, return_value={"password": SECRET} if secret is None else secret) as load:
@@ -140,19 +153,33 @@ class TestHostAuditHook(unittest.TestCase):
     for leaked in (SECRET, USERNAME, "ref-1"):
       self.assertNotIn(leaked, dumped)
 
-  def test_asset_fingerprint_wins_and_no_key_means_no_login(self):
-    credentials = _row()["host_credentials"]
-    credentials["ea_1"]["host_key_sha256"] = ASSET_KEY
-    worker = self._worker(row=_row(host_credentials=credentials))
+  def test_asset_fingerprint_picks_the_port_whose_probe_key_matches(self):
+    worker = self._worker(row=self._with_asset_key(), keys={22: PROBE_KEY, 2222: ASSET_KEY, 2200: ASSET_KEY})
     self._run(worker)
-    self.assertEqual(FakeSession.instances[0].expected_key, ASSET_KEY)
-    self.assertEqual(worker.state["host_audit"]["192.0.2.10"]["host_key_source"], "asset")
-    runner._claims.clear()
-    worker = self._worker(probe_key=None)
+    [session] = FakeSession.instances
+    self.assertEqual((session.port, session.expected_key), (2200, ASSET_KEY))  # the lowest of the matches
+    section = worker.state["host_audit"]["192.0.2.10"]
+    self.assertEqual((section["port"], section["host_key_source"]), (2200, "asset"))
+
+  def test_asset_fingerprint_without_a_matching_port_sends_nothing(self):
+    worker = self._worker(row=self._with_asset_key(), keys={22: PROBE_KEY, 2222: None})
     load = self._run(worker)
-    self.assertEqual(len(FakeSession.instances), 1)
+    self.assertEqual(FakeSession.instances, [])
     load.assert_not_called()
-    self.assertEqual(worker.state["host_audit"]["192.0.2.10"]["reason"], "no_trusted_host_key")
+    section = worker.state["host_audit"]["192.0.2.10"]
+    self.assertEqual((section["status"], section["reason"], section["port"], section["ssh_ports"]),
+                     ("skipped", "host_key_mismatch", None, [22, 2222]))
+
+  def test_without_an_asset_fingerprint_only_a_single_ssh_port(self):
+    cases = (({22: PROBE_KEY, 2222: PROBE_KEY}, "ambiguous_ssh_port"), ({22: None}, "no_trusted_host_key"))
+    for keys, reason in cases:
+      with self.subTest(reason=reason):
+        runner._claims.clear()
+        worker = self._worker(keys=keys)
+        load = self._run(worker)
+        load.assert_not_called()
+        self.assertEqual(worker.state["host_audit"]["192.0.2.10"]["reason"], reason)
+    self.assertEqual(FakeSession.instances, [])
 
   def test_host_key_mismatch_is_skipped_before_commands(self):
     FakeSession.configure = lambda session: setattr(session, "fail", "host_key_mismatch")
@@ -182,11 +209,51 @@ class TestHostAuditHook(unittest.TestCase):
              "credential_kind_unsupported": _row(host_credentials=winrm)}
     for reason, row in cases.items():
       with self.subTest(reason=reason):
+        runner._claims.clear()
         worker = self._worker(row=row, config=_config(engagement_stop_generation=1))
         load = self._run(worker)
         self.assertEqual(worker.state["host_audit"]["192.0.2.10"]["reason"], reason)
         load.assert_not_called()
     self.assertEqual(FakeSession.instances, [])
+
+  def test_a_session_ended_by_the_watchdog_ends_the_audit(self):
+    FakeSession.configure = lambda session: setattr(session, "on_run", lambda s: setattr(s, "closed", True))
+    worker = self._worker()
+    self._run(worker)
+    section = worker.state["host_audit"]["192.0.2.10"]
+    self.assertEqual((section["status"], section["reason"], len(section["commands"])), ("failed", "session_ended", 1))
+
+  def test_window_closing_mid_audit_stops_it(self):
+    row = _row()
+    FakeSession.configure = lambda session: setattr(
+      session, "on_run", lambda s: row.update(valid_until=(datetime.now(timezone.utc) - timedelta(1)).isoformat()))
+    worker = self._worker(row=row)
+    self._run(worker)
+    section = worker.state["host_audit"]["192.0.2.10"]
+    self.assertEqual((section["status"], section["reason"], len(section["commands"])),
+                     ("stopped", "engagement_window_closed", 1))
+    self.assertTrue(FakeSession.instances[0].closed)
+
+  def test_an_unexpected_error_never_fails_the_scan(self):
+    cases = {"checks": (_row(), patch.object(runner, "audit_findings", side_effect=RuntimeError("boom secret"))),
+             "malformed row": (_row(host_credentials={"ea_1": "not-a-dict"}), nullcontext())}
+    for label, (row, patcher) in cases.items():
+      with self.subTest(label=label):
+        runner._claims.clear()
+        worker = self._worker(row=row)
+        with patcher:
+          self._run(worker)
+        section = worker.state["host_audit"]["192.0.2.10"]
+        self.assertEqual((section["status"], section["reason"]), ("failed", "internal_error"))
+        self.assertNotIn("boom", " ".join(worker.owner.messages))
+
+  def test_only_the_claimant_records_the_host(self):
+    first = self._worker()
+    self._run(first)
+    second = self._worker(keys={2222: None})  # another worker of the node holds the host's other SSH port
+    self._run(second)
+    self.assertEqual(first.state["host_audit"]["192.0.2.10"]["status"], "completed")
+    self.assertNotIn("host_audit", second.state)
 
   def test_one_session_per_host(self):
     for node, mirrored in (("node-b", True), ("node-a", True), ("node-a", False)):
@@ -205,7 +272,14 @@ class TestHostAuditHook(unittest.TestCase):
 
   def test_phase_and_cidr_status(self):
     self.assertEqual(PentestLocalWorker.PHASE_EXECUTION_PLAN[-1],
-                     {"phase": "host_audit", "runner": "_run_host_audit", "skip_on_ics": True})
+                     {"phase": "host_audit", "runner": "_run_host_audit", "skip_on_ics": True,
+                      "skip_without_host_audit": True})
+    bare = self._worker()
+    bare._host_audit_scope = None  # a job with no binding: the phase does not run, no metrics entry
+    with patch("extensions.business.cybersec.red_mesh.worker.pentest_worker.run_host_audit") as hook:
+      bare._execute_phase(PentestLocalWorker.PHASE_EXECUTION_PLAN[-1])
+    hook.assert_not_called()
+    self.assertNotIn("host_audit", bare.metrics._phase_starts)
     self.assertIs(PentestLocalWorker.get_worker_specific_result_fields()["host_audit"], dict)
     parent, child = self._worker(), self._worker(target="192.0.2.11")
     child.state["host_audit"] = {"192.0.2.11": {"status": "completed"}}

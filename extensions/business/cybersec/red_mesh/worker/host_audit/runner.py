@@ -1,7 +1,7 @@
 """RM-167 Phase 3: the network job hook of the credentialed host audit (design/scanning/credentialed-host-audit.md).
 
-`run_host_audit(worker)` is the last phase of a network worker. It audits the worker's target over the lowest open
-SSH port of the worker's own batch, when the job's engagement asset holds an SSH host credential. The credential is
+`run_host_audit(worker)` is the last phase of a network worker. It audits the worker's target over one open SSH port
+of the worker's own batch (`_choose_port`), when the job's engagement asset holds an SSH host credential. The credential is
 read at run time from the engagement row and the secret store (job facts hold no reference) and dropped after the
 login. Any `credential_attempts` value allows it: the supplied principal's own login is not a credential guess.
 
@@ -61,12 +61,25 @@ def audit_scope(config):
   }
 
 
-def _ssh_port(worker):
+def _ssh_ports(worker):
+  """This worker's open SSH ports of its target, each with the host key its SSH probe saw (None: none recorded)."""
   service_info = worker.state.get("service_info") or {}
   protocols = worker.state.get("port_protocols") or {}
-  ports = [port for port in worker.state.get("open_ports") or []
-           if protocols.get(port) == "ssh" or SSH_PROBE in (service_info.get(port) or {})]
-  return min(ports) if ports else None
+  return {port: ((service_info.get(port) or {}).get(SSH_PROBE) or {}).get("host_key_sha256")
+          for port in sorted(worker.state.get("open_ports") or [])
+          if protocols.get(port) == "ssh" or SSH_PROBE in (service_info.get(port) or {})}
+
+
+def _choose_port(ports, asset_key):
+  """`(port, trusted key, reason)`. With the asset's fingerprint: the lowest port whose probe saw that key. Without
+  one: only a single SSH port, with the key its probe saw. Any other case names no port, so no credential is sent."""
+  if asset_key:
+    matching = [port for port, key in ports.items() if key == asset_key]
+    return (matching[0], asset_key, None) if matching else (None, None, "host_key_mismatch")
+  if len(ports) > 1:
+    return None, None, "ambiguous_ssh_port"
+  port, key = next(iter(ports.items()))
+  return (port, key, None) if key else (port, None, "no_trusted_host_key")
 
 
 def _engagement_row(owner, scope):
@@ -74,14 +87,18 @@ def _engagement_row(owner, scope):
   return row if isinstance(row, dict) and row.get("engagement_hash") == scope["engagement_hash"] else None
 
 
+def _window_closed(row):
+  try:
+    return datetime.now(timezone.utc) >= datetime.fromisoformat(row["valid_until"])
+  except Exception:
+    return True
+
+
 def _engagement_closed(row, scope):
   """Why the engagement allows no login now, or None. The worker's stop event covers a stop during the session."""
   if row.get("active") is not True:
     return "engagement_revoked"
-  try:
-    if datetime.now(timezone.utc) >= datetime.fromisoformat(row["valid_until"]):
-      return "engagement_window_closed"
-  except Exception:
+  if _window_closed(row):
     return "engagement_window_closed"
   if row.get("suspended"):
     return "engagement_suspended"
@@ -108,18 +125,33 @@ def _stopped(worker):
 
 
 def run_host_audit(worker, session_cls=AuditSession):
+  """Never fails the scan: an unexpected error records `failed` / `internal_error` (its class name in the log only)."""
+  try:
+    _run(worker, session_cls)
+  except Exception as exc:
+    worker.P(f"Host audit failed: {type(exc).__name__}", color='r')
+    section = (worker.state.get("host_audit") or {}).get(worker.target) or {"transport": "ssh", "port": None}
+    _record(worker, worker.target, section, "failed", "internal_error")
+
+
+def _run(worker, session_cls):
   scope = getattr(worker, "_host_audit_scope", None)
   if scope is None or worker.state.get("host_audit") or _stopped(worker):
     return
-  port = _ssh_port(worker)
-  if port is None:
+  ports = _ssh_ports(worker)
+  if not ports:
     return
   owner = worker.owner
-  if (scope["mirrored"] or port in scope["comparison_ports"]) and getattr(owner, "ee_addr", None) != scope["lead_node"]:
+  shared = scope["mirrored"] or any(port in scope["comparison_ports"] for port in ports)
+  if shared and getattr(owner, "ee_addr", None) != scope["lead_node"]:
     return
-  from ..transport_guard import exempt  # imported here, as the worker does: it loads `requests`
   host = worker.target
-  section = {"transport": "ssh", "port": port, "engagement_asset_id": scope["engagement_asset_id"]}
+  identity = getattr(worker, "_execution_identity", None)
+  # Claimed before anything is recorded: only the claimant writes the host's section, so the merge holds one.
+  if not _claim((worker.job_id, identity[1] if isinstance(identity, tuple) and len(identity) > 1 else None, host)):
+    return  # another worker of this node handles the host in this pass
+  from ..transport_guard import exempt  # imported here, as the worker does: it loads `requests`
+  section = {"transport": "ssh", "port": None, "engagement_asset_id": scope["engagement_asset_id"]}
   try:
     with exempt():  # the node's own record read, not scan traffic
       row = _engagement_row(owner, scope)
@@ -135,19 +167,17 @@ def run_host_audit(worker, session_cls=AuditSession):
   reason = _engagement_closed(row, scope)
   if reason:
     return _record(worker, host, section, "skipped", reason)
-  expected = credential.get("host_key_sha256")
-  section["host_key_source"] = "asset" if expected else "probe"
-  if not expected:
-    expected = ((worker.state.get("service_info") or {}).get(port, {}).get(SSH_PROBE) or {}).get("host_key_sha256")
-  if not expected:
-    return _record(worker, host, section, "skipped", "no_trusted_host_key")
-  identity = getattr(worker, "_execution_identity", None)
-  if not _claim((worker.job_id, identity[1] if isinstance(identity, tuple) and len(identity) > 1 else None, host)):
-    return  # another worker of this node audits the host in this pass
-  _session(worker, host, port, section, scope, credential, expected, session_cls)
+  asset_key = credential.get("host_key_sha256")
+  section["host_key_source"] = "asset" if asset_key else "probe"
+  port, expected, reason = _choose_port(ports, asset_key)
+  section["port"] = port
+  if reason:
+    section["ssh_ports"] = list(ports)
+    return _record(worker, host, section, "skipped", reason)
+  _session(worker, host, port, section, scope, row, credential, expected, session_cls)
 
 
-def _session(worker, host, port, section, scope, credential, expected, session_cls):
+def _session(worker, host, port, section, scope, row, credential, expected, session_cls):
   from ...services.secrets import R1fsSecretStore  # imported here: the services package imports the worker
   from ..transport_guard import exempt
   try:
@@ -168,14 +198,19 @@ def _session(worker, host, port, section, scope, credential, expected, session_c
     reason = exc.args[0] if exc.args else "session_failed"
     return _record(worker, host, section, "skipped" if reason == "host_key_mismatch" else "failed", reason)
   finally:
-    secret.clear()  # the secret leaves memory with the login; nothing below holds it
+    # Drops this hook's references to the secret after the login. Python cannot zero a string: the value stays in
+    # memory until it is collected, and paramiko keeps a loaded private key for the transport's life.
+    secret.clear()
     secret = None
   section["host_key_sha256"] = session.seen_key
-  facts, commands, status = {}, [], "completed"
+  facts, commands, status, reason = {}, [], "completed", None
   try:
     for command in ALLOWED_COMMANDS:
       if _stopped(worker):
         status = "stopped"
+        break
+      if _window_closed(row):
+        status, reason = "stopped", "engagement_window_closed"
         break
       result = session.run(command.command)
       commands.append({"id": command.id, "command": command.command, "exit_code": result.exit_code,
@@ -184,10 +219,13 @@ def _session(worker, host, port, section, scope, credential, expected, session_c
       if result.outcome == OUTCOME_STOPPED:
         status = "stopped"
         break
+      if not session.alive:  # a watchdog ended an unanswered command
+        status, reason = "failed", "session_ended"
+        break
   finally:
     session.close()
   section.update(facts=facts, commands=commands)
-  _record(worker, host, section, status, None)
+  _record(worker, host, section, status, reason)
   findings = audit_findings(facts)
   if findings:
     with probe_port_scope(port):

@@ -89,6 +89,8 @@ class TestChecks(unittest.TestCase):
     [finding] = checks.audit_findings(facts)
     self.assertEqual((finding.title, finding.severity), ("Security updates pending on the host", Severity.MEDIUM))
     self.assertIn("RHSA-2030:0101", finding.evidence)
+    critical = checks.audit_findings(_ok(security_updates={"count": 1, "severities": {"Critical": 1}}))[0]
+    self.assertEqual(critical.severity, Severity.HIGH)
     self.assertEqual(checks.audit_findings(_ok(security_updates={"count": 0})), [])
 
   def test_weak_sshd_settings(self):

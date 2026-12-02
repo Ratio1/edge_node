@@ -30,6 +30,7 @@ class _Server(paramiko.ServerInterface):
 
   def __init__(self):
     self.auths, self.ptys, self.stdin_eof = [], [], []
+    self.release = threading.Event()  # `block`: the exec request is answered only when this is set
 
   def get_allowed_auths(self, username):
     return "password,publickey"
@@ -50,6 +51,9 @@ class _Server(paramiko.ServerInterface):
     return True
 
   def check_channel_exec_request(self, channel, command):
+    if command == b"block":
+      self.release.wait(10)
+      return False
     threading.Thread(target=self._respond, args=(channel, command.decode()), daemon=True).start()
     return True
 
@@ -102,6 +106,7 @@ class _SshServer:
         pass
 
   def close(self):
+    self.server.release.set()
     self.listener.close()
     for transport in self.transports:
       transport.close()
@@ -161,6 +166,19 @@ class TestAuditSession(unittest.TestCase):
     result = session.run("hang")
     self.assertEqual((result.outcome, result.exit_code), (OUTCOME_TIMEOUT, None))
     self.assertLess(result.elapsed, 3)
+
+  def test_an_unanswered_exec_request_ends_the_session(self):
+    for outcome in (OUTCOME_TIMEOUT, OUTCOME_STOPPED):
+      with self.subTest(outcome=outcome):
+        stop = threading.Event()
+        session = self._session(stop_event=stop, command_timeout=0.3 if outcome == OUTCOME_TIMEOUT else 30)
+        session.open("ops", {"password": "pw"})
+        if outcome == OUTCOME_STOPPED:
+          threading.Timer(0.3, stop.set).start()
+        result = session.run("block")
+        self.assertEqual((result.outcome, result.exit_code), (outcome, None))
+        self.assertLess(result.elapsed, 3)
+        self.assertFalse(session.alive)
 
   def test_output_cap(self):
     self.assertEqual(AuditSession.__init__.__kwdefaults__["output_cap"], 256 * 1024)
