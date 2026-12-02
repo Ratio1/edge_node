@@ -147,14 +147,14 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     pointer = self.state.public['DEEPLOY_DEPLOYED_JOBS', '7']
     return self.state.blobs.get_json(pointer['pipeline_cid'])
 
-  def _admit_resource_removal(self):
+  def _admit_resource_removal(self, storage_mb=0, survivor_memory="1g"):
     # Two same-signature rows, with different protected credentials, occupy the initial placement.
     previous = pipeline()
     previous["DEEPLOY_SPECS"].update(job_app_type="stack", node_res_req={"cpu": 1, "memory": "2g"})
     group = previous["PLUGINS"][0]
     group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
     kept = group["INSTANCES"][0]
-    kept.update(CONTAINER_RESOURCES={"cpu": ".4", "memory": "512m", "storage": "0g"})
+    kept.update(CONTAINER_RESOURCES={"cpu": ".4", "memory": "512m", "storage": f"{storage_mb}m"})
     removed = copy.deepcopy(kept)
     removed.update(INSTANCE_ID="removed", ENV={"CF_TUNNEL_TOKEN": "removed-token"})
     group["INSTANCES"].insert(0, removed)
@@ -164,7 +164,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     desired = copy.deepcopy(previous)
     desired["PLUGINS"][0]["INSTANCES"].pop(0)
     survivor = desired["PLUGINS"][0]["INSTANCES"][0]
-    survivor.update(CONTAINER_RESOURCES={"cpu": ".8", "memory": "1g", "storage": "0g"},
+    survivor.update(CONTAINER_RESOURCES={"cpu": ".8", "memory": survivor_memory, "storage": f"{2 * storage_mb}m"},
                     ENV={"CF_TUNNEL_TOKEN": dAuth.DAUTH_SECRET_PLACEHOLDER})
     accepted = self.coordinator._admit_prepared_deployment(
       request={"job_id": 7, "request_id": "split", "expected_revision": 0, "plugins": [{"instance_id": "worker"}]}, auth_result={"escrow_owner": "owner"},
@@ -212,6 +212,44 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(operation["recovery"], "completed")
     self.assertEqual(len(self.active()["PLUGINS"][0]["INSTANCES"]), 2)
 
+  def test_positive_storage_requires_fresh_signed_proof_for_the_exact_desired_layout(self):
+    from datetime import datetime, timezone
+    from naeural_core import constants as ct
+    from extensions.business.container_apps.volume_capacity import layout_key
+    from extensions.business.deeploy.deployment_operations import deployment_operation_phase
+    op = self._admit_resource_removal(storage_mb=16)
+    self.coordinator._advance_deployment_operation(op)
+    report(self.state, op, "retire", "stopped")
+    self.coordinator._advance_deployment_operation(op)
+    sample = {ct.PAYLOAD_DATA.EE_TZ: "UTC", ct.HB.CPU_NR_CORES: 4, ct.HB.CPU_USED: 0,
+              ct.HB.AVAILABLE_MEMORY: 2, ct.HB.AVAILABLE_DISK: 10000}
+    self.coordinator.netmon.network_node_last_heartbeat = lambda node: sample
+    def advance():
+      self.state.now += 1
+      sample[ct.HB.CURRENT_TIME] = datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+      self.coordinator._advance_deployment_operation(op)
+      return deployment_operation_phase(op)
+    self.assertEqual(advance(), "waiting_for_capacity")  # Root disk alone cannot release the deployment.
+    node, payload = self.coordinator.commands[-1]
+    command = payload["DEEPLOY_OPERATION"]
+    self.assertEqual(command["action"], "check_volume_capacity_v1")
+    self.assertEqual(command["volume_rows"], [["worker", str(32 * 1024 ** 2), {}, [], {}]])
+    key = layout_key(node, op["operation_id"], command["volume_rows"])
+    for signer, layout, when, enough in (("other", key, self.state.now, True),
+                                        (node, "wrong", self.state.now, True),
+                                        (node, key, self.state.now - 61, True),
+                                        (node, key, self.state.now, False)):
+      proof = dict(layout=layout, checked_at=when, fits=enough)
+      Engine(signer).sign(proof)
+      sample["DEPLOYMENT_VOLUME_CAPACITY_V1"] = {key: proof}
+      self.assertEqual(advance(), "waiting_for_capacity")
+    proof["fits"] = True  # Altering a worker's negative result invalidates its signature.
+    self.assertEqual(advance(), "waiting_for_capacity")
+    proof.update(checked_at=self.state.now)
+    Engine(node).sign(proof)
+    sample[ct.HB.AVAILABLE_DISK] = 0  # The root filesystem cannot veto a positive signed volume result.
+    self.assertEqual(advance(), "waiting_for_readiness")
+
   def test_legacy_native_update_recovers_worker_ceiling_when_both_requests_omit_it(self):
     previous = pipeline()
     previous["DEEPLOY_SPECS"]["job_app_type"] = "native"  # This older client never sent node_res_req.
@@ -244,7 +282,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     from datetime import datetime, timezone
     from naeural_core import constants as ct
     from extensions.business.deeploy.deployment_operations import deployment_operation_phase
-    operation = self._admit_resource_removal()
+    with self.assertRaisesRegex(ValueError, "minimum 6 MiB"):
+      self._admit_resource_removal(survivor_memory="6m")  # Its 90% reservation is below Docker's minimum.
+    self.assertFalse(self.coordinator.commands)  # No retirement was issued for that unlaunchable config.
+    operation = self._admit_resource_removal(survivor_memory=".0009765625T")
     self.coordinator._advance_deployment_operation(operation)
     report(self.state, operation, "retire", "stopped")
     self.coordinator._advance_deployment_operation(operation)
@@ -261,6 +302,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.coordinator._advance_deployment_operation(operation)
     self.assertEqual(deployment_operation_phase(operation), "waiting_for_readiness")
     self.coordinator._advance_deployment_operation(operation)
+    _, command = self.coordinator.commands[-1]
+    self.assertEqual(command["PLUGINS"][0]["INSTANCES"][0]["CONTAINER_RESOURCES"]["memory"], "1024m")
     report(self.state, operation, "deploy", "ready")
     self.coordinator._advance_deployment_operation(operation)
     self.coordinator._advance_deployment_operation(operation)

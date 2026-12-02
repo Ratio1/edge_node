@@ -1,5 +1,7 @@
 """Exact, per-instance CPU, RAM and Volume Storage accounting for Deeploy."""
-from extensions.utils.memory_formatter import size_bytes
+from extensions.utils.memory_formatter import docker_memory_limits, size_bytes
+from extensions.utils.per_node_config import deep_merge_config, lookup_keys, overlay_for_node
+import json
 from decimal import Decimal, InvalidOperation
 from typing import NamedTuple
 
@@ -41,9 +43,8 @@ def allocated_resources(instance, native):
     raise ValueError("Container CPU must be a positive finite number.") from exc
   if not cpu.is_finite() or cpu < Decimal("0.000000001") or cpu >= Decimal(2 ** 63) / 10 ** 9:
     raise ValueError("Container CPU must be a positive finite runtime limit.")
-  memory = size_bytes(resources.get("memory"))
-  if memory < 1:
-    raise ValueError("Container memory must be positive.")
+  hard_limit, _ = docker_memory_limits(resources.get("memory"))  # Validate the actual launch settings before retiring.
+  memory = Decimal(hard_limit)
   volumes = instance.get("FIXED_SIZE_VOLUMES", {})
   if not isinstance(volumes, dict) or any(not isinstance(vol, dict) for vol in volumes.values()):
     raise ValueError("Invalid FIXED_SIZE_VOLUMES.")
@@ -161,6 +162,55 @@ def instance_allocations(config, native, saved=False):
           instance = dict(instance, CONTAINER_RESOURCES={"cpu": 1, "memory": "512m", **raw})
         allocations[(signature, iid)] = allocated_resources(instance, native)
   return allocations
+
+
+def volume_capacity_rows(config, node):
+  """Project a signed plan to worker storage budgets, without payload or credentials.
+
+  Parameters
+  ----------
+  config : dict
+    Materialized desired pipeline for a single target worker.
+  node : str
+    Worker identity used by CAR to select volume overrides.
+
+  Returns
+  -------
+  list
+    Positive storage budgets and logical backing names needed for the worker probe.
+
+  Examples
+  --------
+  >>> volume_capacity_rows({"PLUGINS": [], "DEEPLOY_SPECS": {}}, "worker")
+  []
+  """
+  native = config["DEEPLOY_SPECS"].get("job_app_type") == "native"
+  allocations = instance_allocations(config, native, saved=native)  # Match the exact admitted worker budget.
+  rows = []
+  for group in config["PLUGINS"]:
+    for item in group["INSTANCES"]:
+      iid = item["INSTANCE_ID"]
+      row = allocations.get((group["SIGNATURE"].upper(), iid))
+      if not row or not row.storage:
+        continue
+      if item.get("PER_NODE_CONFIG"):
+        targets = item.get("PER_NODE_TARGET_NODES") or item.get("CHAINSTORE_PEERS") or []
+        index = next((targets.index(addr) for addr in lookup_keys(node) if addr in targets), None)
+        overlay = overlay_for_node(item["PER_NODE_CONFIG"], node, index)  # Match the runner's default/index/node overlay.
+        item = deep_merge_config(item, overlay)  # FILE_VOLUMES and legacy VOLUMES may be overridden per worker.
+      volumes = item.get("VOLUMES") or {}
+      file_volumes = item.get("FILE_VOLUMES") or {}
+      if (not isinstance(volumes, dict) or not isinstance(file_volumes, dict)
+          or any(not isinstance(spec, dict) or not spec.get("mounting_point") for spec in file_volumes.values())):
+        raise ValueError("Cannot determine the proposed container volume backing.")
+      fixed = {name: str(size_bytes(spec["SIZE"])) for name, spec in (item.get("FIXED_SIZE_VOLUMES") or {}).items()}
+      binds = sorted(volumes)  # Container-side mount targets are irrelevant for host bind usage.
+      files = {name: str(spec["mounting_point"]).rstrip("/").split("/")[-1]
+               for name, spec in file_volumes.items()}
+      rows.append([iid, str(row.storage), fixed, binds, files])
+  if len(json.dumps(rows)) > 65536:
+    raise ValueError("The proposed volume layout exceeds the worker probe limit.")
+  return rows
 
 
 def _normalized_worker_tier(tier):

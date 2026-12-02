@@ -74,6 +74,20 @@ class NativeResourceTests(unittest.TestCase):
         self.assertEqual(allocated_resources(row, native=True).storage, 16 * 1024 ** 2)
         self.assertEqual(row["FIXED_SIZE_VOLUMES"]["cache"]["SIZE"], saved_size)
 
+  def test_storage_layout_uses_the_volume_overrides_applied_on_the_target(self):
+    from extensions.business.deeploy.container_allocations import volume_capacity_rows
+    item = {
+      "INSTANCE_ID": "db", "CONTAINER_RESOURCES": {"cpu": 1, "memory": "32m", "storage": "1m"},
+      "VOLUMES": {"shared": "/share"}, "PER_NODE_TARGET_NODES": ["worker-a", "worker-b"],
+      "PER_NODE_CONFIG": {"byIndex": {"1": {"VOLUMES": {"local": "/local"}}},
+                          "byNode": {"worker-a": {"FILE_VOLUMES": {
+                            "conf": {"mounting_point": "/app/config", "content": "private"}}}}},
+    }
+    config = {"DEEPLOY_SPECS": {"job_app_type": "native"},
+              "PLUGINS": [{"SIGNATURE": "CONTAINER_APP_RUNNER", "INSTANCES": [item]}]}
+    self.assertEqual(volume_capacity_rows(config, "worker-a"), [["db", "1048576", {}, ["shared"], {"conf": "config"}]])
+    self.assertEqual(volume_capacity_rows(config, "worker-b"), [["db", "1048576", {}, ["local", "shared"], {}]])
+
   def test_native_placement_counts_docker_units_and_fractional_limits(self):
     inputs = self.inputs({"cpu": "0.125", "memory": "0.5GB", "storage": "512KB"})
     self.assertTrue(self.accept(inputs))

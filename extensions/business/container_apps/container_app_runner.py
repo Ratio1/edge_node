@@ -99,7 +99,7 @@ from .sync.constants import ARCHIVE_ENCRYPTION, ARCHIVE_ENCRYPTION_SET, HEX64_RE
 
 __VER__ = "0.7.1"
 
-from extensions.utils.memory_formatter import parse_memory_to_mb, size_bytes
+from extensions.utils.memory_formatter import docker_memory_limits, parse_memory_to_mb
 from extensions.utils.per_node_config import (
   CANONICAL_PER_NODE_CONFIG_KEY,
   PER_NODE_TARGET_NODES_KEY,
@@ -2971,9 +2971,10 @@ class ContainerAppRunnerPlugin(
     nano_cpu_limit = int(self._cpu_limit * 1_000_000_000)
     try:
       # Docker treats a bare limit as bytes. Preserve that unit when deriving the soft reservation.
-      mem_reservation = int(size_bytes(self._mem_limit) * 9 / 10)
+      mem_limit, mem_reservation = docker_memory_limits(self._mem_limit)  # Share the signed admission conversion.
     except ValueError:
       # Existing noncanonical runner configs keep their former Docker SDK validation path.
+      mem_limit = self._mem_limit  # Preserve the SDK fallback for legacy values outside the signed grammar.
       mem_reservation = f"{parse_memory_to_mb(self._mem_limit, 0.9)}m"
 
     # Intentionally NO auto_remove=True: exited containers stay inspectable
@@ -2989,7 +2990,7 @@ class ContainerAppRunnerPlugin(
       volumes=self.volumes,
       name=self.container_name,
       nano_cpus=nano_cpu_limit,
-      mem_limit=self._mem_limit,
+      mem_limit=mem_limit,
       mem_reservation=mem_reservation,
       # pids_limit=
     )

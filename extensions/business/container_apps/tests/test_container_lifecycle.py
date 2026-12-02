@@ -329,6 +329,18 @@ class TestLifecycleFirstLaunch(unittest.TestCase):
     self.assertEqual(kwargs["mem_limit"], 512 * 1024 ** 2)
     self.assertEqual(kwargs["mem_reservation"], (512 * 1024 ** 2) * 9 // 10)
 
+  def test_signed_memory_units_reach_docker_with_the_same_byte_limit(self):
+    from extensions.business.deeploy.container_allocations import allocated_resources
+    for value in ("0.001t", ".5T", "2tb", "512MB", "16384k", "8g", 16777216):
+      with self.subTest(value=value):
+        allocation = allocated_resources({"CONTAINER_RESOURCES": {"cpu": 1, "memory": value}}, native=True)
+        plugin, client, _ = make_lifecycle_runner()
+        plugin._mem_limit = value
+        plugin._handle_initial_launch()
+        args = client.containers.run.call_args.kwargs
+        self.assertEqual(args["mem_limit"], int(allocation.memory))
+        self.assertEqual(args["mem_reservation"], int(allocation.memory) * 9 // 10)
+
   def test_state_transitions_to_running(self):
     plugin, _, _ = make_lifecycle_runner()
     plugin._handle_initial_launch()
@@ -396,7 +408,7 @@ class TestLifecycleFirstLaunch(unittest.TestCase):
     plugin._handle_initial_launch()
     _, kwargs = client.containers.run.call_args
     self.assertEqual(kwargs["nano_cpus"], 2_000_000_000)
-    self.assertEqual(kwargs["mem_limit"], "1g")
+    self.assertEqual(kwargs["mem_limit"], 1024 ** 3)
 
 
 # ===========================================================================
