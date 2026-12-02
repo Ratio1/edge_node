@@ -73,6 +73,8 @@ class AuthManager:
     self._auth_errors = []
     self._auth_diagnostics = []
     self._detected_csrf_field = None
+    # URL the first good login landed on (after its redirect); discovery seeds from it.
+    self.landing_url = ""
     # Form login found by FormAuth's search: LoginTarget, LOGIN_NOT_FOUND or
     # None (not searched yet). The search runs at most once per manager.
     self._login_target = None
@@ -524,6 +526,8 @@ class AuthManager:
         except Exception:
           pass
         return None, retryable_failure
+      if not self.landing_url:
+        self.landing_url = getattr(strategy.last_response, "url", "") or ""
       return session, False
     return None, False
 

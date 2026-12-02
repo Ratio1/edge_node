@@ -67,6 +67,14 @@ class TestAnonymousPreflight(unittest.TestCase):
     session.get.assert_not_called()
     session.close.assert_called_once()
 
+  def test_base_path_target_is_requested_with_its_slash(self):
+    # RM-274 lab: HEAD /team (308) fell outside the /team/ scope the app is mounted on.
+    worker = _none_worker(target_url="http://testapp.local:8000/team/")
+    session = _head_session(200)
+    worker.auth.make_anonymous_session.return_value = session
+    worker._run_preflight_phase()
+    self.assertEqual(session.head.call_args.args[0], "http://testapp.local:8000/team/")
+
   def test_unreachable_target_aborts(self):
     worker = _none_worker()
     session = _head_session(error=requests.ConnectionError("down"))

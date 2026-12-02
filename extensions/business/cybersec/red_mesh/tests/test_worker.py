@@ -524,6 +524,15 @@ class TestExecution(unittest.TestCase):
     self.assertEqual(context.discovered_forms, ["/f"])
     self.assertEqual(context.regular_username, "alice")
 
+  def test_base_path_routes_reach_probes_relative_to_the_target(self):
+    # RM-274 lab scan 411b20bd: probes join a path onto target_url, so /team/api/notes/1/
+    # was requested as /team/team/api/notes/1/; a route outside the base is not the target's.
+    worker = _make_worker(target_url="http://h:8000/team")
+    context = worker._build_probe_kwargs(DiscoveryResult(
+      routes=["/team/", "/team/api/notes/1/", "/dashboard", "/teamx/a"], forms=["/team/portal/enter", "/x"]))
+    self.assertEqual(context.discovered_routes, ["/", "/api/notes/1/"])
+    self.assertEqual(context.discovered_forms, ["/portal/enter"])
+
   def test_probe_context_carries_discovered_candidates(self):
     worker = _make_worker()
     cand = InjectionCandidate(path="/s/", param="q")

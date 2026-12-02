@@ -1,8 +1,10 @@
 """RM-274 Phase 1: structural login-form detection and the FormAuth search."""
 
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from extensions.business.cybersec.red_mesh.graybox.auth import AuthManager
 from extensions.business.cybersec.red_mesh.graybox.auth_strategies import (
@@ -12,7 +14,7 @@ from extensions.business.cybersec.red_mesh.graybox.http_client import (
   GrayboxScopeError, normalize_request_url,
 )
 from extensions.business.cybersec.red_mesh.graybox.login_form import (
-  find_login_form, login_links,
+  find_login_form, login_links, visible_text,
 )
 from extensions.business.cybersec.red_mesh.graybox.models.target_config import (
   ApiSecurityConfig, AuthDescriptor, GrayboxTargetConfig,
@@ -38,6 +40,39 @@ ROUNDCUBE_FORM = (
   '<input type="hidden" name="_action" value="login">'
   '<input name="_user" type="text"><input name="_pass" type="password">'
   '<button type="submit" name="_go" value="Login">Login</button></form>')
+WP_RECORDED = Path(__file__).parent / "fixtures" / "graybox"
+WP_RECORDED_LOGIN_FORM = (WP_RECORDED / "wordpress_login_form.html").read_text()
+WP_RECORDED_DASHBOARD = (WP_RECORDED / "wordpress_dashboard_heading.html").read_text()
+WP_RECORDED_DEFAULT_PAGE = (WP_RECORDED / "wordpress_default_page.html").read_text()
+CUSTOM_RECORDED_ROOT = (WP_RECORDED / "custom_root.html").read_text()
+CUSTOM_RECORDED_LOGIN = (WP_RECORDED / "custom_login.html").read_text()
+
+
+class TestVisibleText(unittest.TestCase):
+
+  def test_hidden_subtrees_and_scripts_are_skipped(self):
+    html = ('<div aria-hidden="true"><div>a</div>b</div><p hidden>c</p>'
+            '<p style="display: none">d</p><script>e</script><input value="x"><p>shown</p>')
+    self.assertEqual(visible_text(html).split(), ["shown"])
+
+  def test_unclosed_hidden_element_fails_closed(self):
+    # A browser ends the <p> at <div> and shows the error; this parser cannot.
+    html = '<p hidden>Loading<div class="err">Invalid password</div>'
+    self.assertIn("Invalid password", visible_text(html))
+
+  def test_block_start_ends_a_hidden_paragraph_like_a_browser(self):
+    # A browser closes <p> at <div>, so the error shows even before a later </p>.
+    html = '<p hidden>Loading<div>Invalid password</div></p>'
+    self.assertIn("Invalid password", visible_text(html))
+    self.assertNotIn("Loading", visible_text(html))
+
+  def test_sibling_start_ends_a_hidden_list_item(self):
+    html = '<ul><li hidden>a<li>Invalid password</ul>'
+    self.assertEqual(visible_text(html).split(), ["Invalid", "password"])
+
+  def test_nested_same_tag_inside_hidden_subtree(self):
+    html = '<div aria-hidden="true"><div><div>x</div></div>y</div><div>z</div>'
+    self.assertEqual(visible_text(html).split(), ["z"])
 
 
 class TestFindLoginForm(unittest.TestCase):
@@ -90,7 +125,7 @@ class TestLoginLinks(unittest.TestCase):
 
   def test_only_login_path_segments_same_origin_max_three(self):
     html = (
-      '<a href="/account/delete">Sign in</a>'           # text is ignored
+      '<a href="/account/delete">Sign in</a>'           # path matches take priority
       '<a href="/x?next=/login">x</a>'                   # query is ignored
       '<a href="https://evil.example/login">e</a>'
       '<a href="/signin">a</a><a href="/Auth/Login.php">b</a><a href="/signin">dup</a>'
@@ -98,6 +133,29 @@ class TestLoginLinks(unittest.TestCase):
     html += '<a href="/login?action=logout">out</a>'
     self.assertEqual(login_links(html, HOST + "/"), [
       HOST + "/signin", HOST + "/Auth/Login.php", HOST + "/users/sign_in"])
+
+  def test_link_text_discovers_custom_py_form(self):
+    self.assertEqual(
+      login_links('<a href="/portal/enter"><span>SIGN</span> in</a>', HOST + "/"),
+      [HOST + "/portal/enter"],
+    )
+
+  def test_link_text_does_not_follow_a_destructive_path(self):
+    for path in ("/account/delete", "/account/close", "/subscription/cancel", "/user/disable"):
+      with self.subTest(path=path):
+        self.assertEqual(login_links(f'<a href="{path}">Sign in</a>', HOST + "/"), [])
+
+  def test_link_text_matches_whole_words_only(self):
+    html = ('<a href="/design">Design inspiration</a><a href="/blog">Blog index</a>'
+            '<a href="/x">Catalog in stock</a><a href="/portal/enter">Sign in</a>')
+    self.assertEqual(login_links(html, HOST + "/"), [HOST + "/portal/enter"])
+
+  def test_encoded_text_link_path_is_not_fetched(self):
+    for path in ("/account/%64elete", "/account/%2564elete"):
+      with self.subTest(path=path):
+        self.assertEqual(login_links(f'<a href="{path}">Sign in</a>', HOST + "/"), [])
+    self.assertEqual(login_links('<a href="/portal/enter">Sign in</a>', HOST + "/"),
+                     [HOST + "/portal/enter"])
 
 
 class FakeResp:
@@ -150,7 +208,7 @@ class FakeSite:
       return FakeResp(self.post_status, "", {"Location": "/dashboard"}, full)
     names = [k for k, v in (data or {}).items() if v == self.user]
     if names and self.password in (data or {}).values():
-      self.cookies["sid"] = "1"
+      self.cookies["sid"] = str(len(self.posts))
       return FakeResp(302, "", {"Location": "/dashboard"}, full)
     return FakeResp(200, "<p>Invalid credentials</p>", {}, full)
 
@@ -197,14 +255,34 @@ class TestFormSearch(unittest.TestCase):
     self.assertEqual(mgr.target_config.login_path, "/signin")
     self.assertEqual(mgr.target_config.username_field, "user_login")
 
-  def test_wordpress_found_on_data_path(self):
-    site = FakeSite({"/": (200, "<p>blog</p>"), "/wp-login.php": (200, WP_FORM),
-                     "/dashboard": DASHBOARD})
+  def test_custom_py_found_via_link_text_without_keys(self):
+    site = FakeSite({
+      "/": (200, CUSTOM_RECORDED_ROOT),
+      "/portal/enter": (200, CUSTOM_RECORDED_LOGIN), "/dashboard": DASHBOARD,
+    })
+    mgr, session = self._login(site)
+    self.assertIsNotNone(session)
+    self.assertEqual(site.posts[0][0], "/portal/enter")
+    self.assertEqual(mgr.target_config.login_path, "/portal/enter")
+    self.assertLessEqual(len(site.gets()), MAX_LOGIN_SEARCH_FETCHES)
+
+  def test_deceptive_delete_link_is_not_fetched_even_before_valid_login_link(self):
+    site = FakeSite({
+      "/": (200, '<a href="/account/delete">Sign in</a>'
+                   '<a href="/portal/enter">Sign in</a>'),
+      "/portal/enter": (200, AUDIT_FORM.replace('action="/signin"',
+                                                   'action="/portal/enter"')),
+      "/dashboard": DASHBOARD,
+    })
     _, session = self._login(site)
     self.assertIsNotNone(session)
-    self.assertEqual(site.posts[0][1]["log"], "alice")
-    self.assertEqual(site.posts[0][1]["redirect_to"], "/wp-admin/")
-    self.assertLessEqual(len(site.gets()), MAX_LOGIN_SEARCH_FETCHES)
+    self.assertNotIn("/account/delete", site.gets())
+
+  def test_only_deceptive_delete_link_is_not_fetched(self):
+    site = FakeSite({"/": (200, '<a href="/account/delete">Sign in</a>')})
+    _, session = self._login(site)
+    self.assertIsNone(session)
+    self.assertNotIn("/account/delete", site.gets())
 
   def test_odoo_redirect_chain_from_the_root(self):
     odoo = ('<form action="/web/login" method="post"><input name="csrf_token" type="hidden" '
@@ -250,6 +328,22 @@ class TestFormSearch(unittest.TestCase):
     self.assertEqual(site.posts[0][0], "/app/signin")
     self.assertEqual(mgr.target_config.login_path, "/signin")
     self.assertNotIn("/app/app/signin", [k for _, k in site.log])
+
+  def test_lab_base_path_target_stays_under_its_prefix(self):
+    # RM-274 lab custom-py-base: stored URL ends in /team/, login linked only by the text "Sign in".
+    base = HOST + "/team/"
+    form = AUDIT_FORM.replace('action="/signin"', 'action="/team/portal/enter"')
+    site = FakeSite({
+      "/team/": (200, "<h1>Team portal</h1><a href='/team/portal/enter'>Sign in</a>"),
+      "/team/portal/enter": (200, form), "/dashboard": DASHBOARD}, target=base)
+    mgr, session = self._login(site, target=base)
+    self.assertIsNotNone(session)
+    before_post = site.log[:site.log.index(("POST", "/team/portal/enter"))]
+    self.assertEqual(before_post, [("GET", "/team/auth/login/"), ("GET", "/team/"),
+                                   ("GET", "/team/portal/enter")])
+    self.assertFalse([k for _, k in site.log if "/team/team/" in k or "//" in k])
+    self.assertEqual(mgr.target_config.login_path, "/portal/enter")
+    self.assertEqual(mgr.landing_url, HOST + "/dashboard")  # the page the login redirect landed on
 
   def test_off_origin_root_redirect_does_not_stop_the_search(self):
     site = FakeSite({"/": (302, "", {"Location": "https://evil.example/"}),
@@ -469,6 +563,213 @@ class TestFormSearch(unittest.TestCase):
     mgr, session = self._login(site, cfg)
     self.assertIsNone(session)
     self.assertEqual(mgr._auth_diagnostics[-1]["stage"], "authenticated_probe_redirect")
+
+
+class TestWordpressScopedReplay(unittest.TestCase):
+  """Recorded HTTP bytes through FormAuth and the real scoped client."""
+
+  def _replay(self, configured=False, outcome="success", probe=False, legacy_flash=False,
+              slow_redirect=False, gate=None):
+    from unittest.mock import MagicMock
+    from .conftest import private_ok_client
+
+    auth = ApiSecurityConfig(auth=AuthDescriptor(authenticated_probe_path="/wp-admin/")) if probe else None
+    cfg = GrayboxTargetConfig(
+      login_path="/legacy/login" if legacy_flash else "/wp-login.php" if configured else "/auth/login/",
+      username_field="log" if configured else "username",
+      password_field="pwd" if configured else "password",
+      **({"api_security": auth} if auth else {}))
+    client = private_ok_client(HOST, allowlist=["/"], target_config=cfg)
+    cookies, calls, posts = {}, [], []
+    underlying = MagicMock()
+    underlying.cookies.get_dict.side_effect = lambda: dict(cookies)
+    control = MagicMock()
+    control.cookies.get_dict.return_value = {}
+    control.headers = {}
+
+    def request(method, url, **kwargs):
+      parts = urlsplit(url)
+      path = parts.path
+      calls.append((method, path + ("?" + parts.query if parts.query else "")))
+      if slow_redirect and path == "/wp-login.php":
+        self.assertEqual(kwargs["timeout"], 10)
+      if method == "GET" and path == "/auth/login/":
+        return FakeResp(200, WP_RECORDED_DEFAULT_PAGE, {}, url)
+      if method == "GET" and path == "/legacy/login":
+        return FakeResp(200, WP_RECORDED_DEFAULT_PAGE, {}, url)
+      if method == "POST" and path == "/legacy/login":
+        cookies["flash"] = "one-shot"
+        return FakeResp(200, WP_RECORDED_DASHBOARD, {}, url)
+      if method == "GET" and path == "/wp-login.php":
+        cookies["wordpress_test_cookie"] = "WP Cookie check"
+        return FakeResp(200, WP_RECORDED_LOGIN_FORM if parts.query else WP_RECORDED_LOGIN_FORM,
+                        {}, url)
+      if method == "POST" and path == "/wp-login.php":
+        self.assertIn("wordpress_test_cookie", cookies)
+        self.assertEqual(kwargs["data"]["log"], "alice")
+        self.assertEqual(kwargs["data"]["pwd"], "pw")
+        self.assertEqual(kwargs["data"]["redirect_to"], HOST + "/wp-admin/")
+        self.assertFalse(kwargs["allow_redirects"])
+        posts.append(path)
+        if outcome == "re_render":
+          return FakeResp(200, WP_RECORDED_LOGIN_FORM, {}, url)
+        if outcome == "post_flash_no_redirect":
+          cookies["flash"] = "one-shot"
+          return FakeResp(200, WP_RECORDED_DASHBOARD, {}, url)
+        if outcome == "success":
+          cookies["authenticated"] = "new-session"
+        if outcome in ("post_flash", "denied_marker_flash"):
+          cookies["flash"] = "one-shot"
+        dest = "/welcome/" if outcome in (
+          "denied_redirect", "post_flash", "redirect_visitor_cookie",
+          "redirect_login_form") else "/auth/denied/" if outcome in ("denied_marker", "denied_marker_flash") else "/wp-admin/"
+        return FakeResp(302, "", {"Location": HOST + dest}, url)
+      if method == "GET" and path == "/wp-admin/":
+        if slow_redirect and kwargs["timeout"] < 30:
+          import requests
+          raise requests.ReadTimeout("status line exceeded 10 seconds")
+        if "authenticated" not in cookies:
+          return FakeResp(302, "", {"Location": HOST + "/wp-login.php?reauth=1"}, url)
+        return FakeResp(200, WP_RECORDED_DASHBOARD, {}, url)
+      if method == "GET" and path == "/welcome/":
+        if outcome == "redirect_visitor_cookie":
+          cookies["visitor"] = "fresh"
+        if outcome == "redirect_login_form":
+          return FakeResp(200, WP_RECORDED_LOGIN_FORM, {}, url)
+        return FakeResp(200, WP_RECORDED_DASHBOARD, {}, url)
+      if method == "GET" and path == "/auth/denied/":
+        return FakeResp(200, "<p>Invalid password. Please try again.</p>", {}, url)
+      if method == "GET" and path == "/":
+        return FakeResp(200, "<p>blog</p>", {}, url)
+      return FakeResp(404, "not found", {}, url)
+
+    underlying.request.side_effect = request
+    def control_request(method, url, **kwargs):
+      self.assertEqual(method, "GET")
+      self.assertEqual(control.cookies.get_dict(), {})
+      self.assertNotIn("data", kwargs)
+      path = urlsplit(url).path
+      self.control_gets.append(path)
+      if gate and path in gate:  # anonymous redirect chain: {path: next path or absolute URL}
+        nxt = gate[path]
+        return FakeResp(302, "", {"Location": nxt if "://" in nxt else HOST + nxt}, url)
+      if path == "/wp-admin/":
+        return FakeResp(302, "", {"Location": HOST + "/wp-login.php?reauth=1"}, url)
+      if path == "/auth/denied/":
+        return FakeResp(403, "forbidden", {}, url)
+      if outcome == "redirect_login_form":
+        return FakeResp(302, "", {"Location": HOST + "/wp-login.php"}, url)
+      return FakeResp(200, WP_RECORDED_DASHBOARD, {}, url)
+
+    self.control_gets = []
+    control.request.side_effect = control_request
+    strategy = FormAuth(HOST, cfg, verify_tls=False, http_client=client)
+    with patch("extensions.business.cybersec.red_mesh.graybox.auth_strategies.requests.Session",
+               side_effect=[underlying, control]):
+      session = strategy.authenticate(_creds(SimpleNamespace(user="alice", password="pw")))
+    return session, calls, posts
+
+  def test_recorded_wordpress_no_keys_through_scoped_client(self):
+    session, calls, posts = self._replay()
+    self.assertIsNotNone(session)
+    self.assertIn(("GET", "/auth/login/"), calls)
+    self.assertIn(("GET", "/"), calls)
+    self.assertIn(("GET", "/wp-admin/"), calls)
+    self.assertEqual(posts, ["/wp-login.php"])
+    self.assertLessEqual(sum(method == "GET" for method, _ in calls),
+                         MAX_LOGIN_SEARCH_FETCHES + 1)  # includes the post-login admin GET
+
+  def test_recorded_wordpress_with_keys_through_scoped_client(self):
+    session, calls, _ = self._replay(configured=True)
+    self.assertIsNotNone(session)
+    self.assertEqual(calls, [("GET", "/wp-login.php"),
+                             ("POST", "/wp-login.php"), ("GET", "/wp-admin/")])
+
+  def test_redirect_get_allows_slow_status_line_through_scoped_client(self):
+    session, calls, _ = self._replay(configured=True, slow_redirect=True)
+    self.assertIsNotNone(session)
+    self.assertEqual(calls, [("GET", "/wp-login.php"),
+                             ("POST", "/wp-login.php"), ("GET", "/wp-admin/")])
+
+  def test_recorded_wrong_post_rejected_with_test_cookie(self):
+    session, _, _ = self._replay(outcome="re_render")
+    self.assertIsNone(session)
+
+  def test_recorded_admin_redirect_back_to_login_rejected(self):
+    session, calls, _ = self._replay(outcome="reauth")
+    self.assertIsNone(session)
+    self.assertIn(("GET", "/wp-login.php?reauth=1"), calls)
+
+  def test_off_login_redirect_with_only_prelogin_cookie_rejected(self):
+    session, _, _ = self._replay(outcome="denied_redirect")
+    self.assertIsNone(session)
+
+  def test_gated_denial_page_with_marker_and_prelogin_cookie_rejected(self):
+    # Anonymous control answers 403 here, so only the marker can reject it.
+    session, _, _ = self._replay(outcome="denied_marker")
+    self.assertIsNone(session)
+
+  def test_gated_denial_page_with_marker_and_post_flash_cookie_rejected(self):
+    session, _, _ = self._replay(outcome="denied_marker_flash")
+    self.assertIsNone(session)
+
+  def test_redirect_get_visitor_cookie_does_not_prove_auth(self):
+    session, _, _ = self._replay(outcome="redirect_visitor_cookie")
+    self.assertIsNone(session)
+
+  def test_failed_post_flash_cookie_does_not_prove_auth(self):
+    session, _, _ = self._replay(outcome="post_flash")
+    self.assertIsNone(session)
+
+  def test_nonredirect_failed_post_flash_cookie_does_not_prove_auth(self):
+    session, _, _ = self._replay(outcome="post_flash_no_redirect")
+    self.assertIsNone(session)
+
+  def test_legacy_formless_flash_cookie_does_not_prove_auth(self):
+    session, calls, posts = self._replay(legacy_flash=True)
+    self.assertIsNone(session)
+    self.assertIn(("POST", "/legacy/login"), calls)
+
+  def test_redirected_page_with_login_form_is_not_auth(self):
+    session, _, _ = self._replay(outcome="redirect_login_form")
+    self.assertIsNone(session)
+
+  def test_anonymous_gate_two_redirects_away_proves_auth(self):
+    # October 1.0: /backend/backend -> /backend/backend/auth -> .../auth/signin.
+    session, _, _ = self._replay(configured=True, gate={
+      "/wp-admin/": "/wp-admin/auth", "/wp-admin/auth": "/wp-login.php"})
+    self.assertIsNotNone(session)
+
+  def test_anonymous_redirect_loop_never_reaching_login_is_rejected(self):
+    session, _, _ = self._replay(configured=True, gate={"/wp-admin/": "/a", "/a": "/wp-admin/"})
+    self.assertIsNone(session)
+    self.assertEqual(len(self.control_gets), 3)  # MAX_CONTROL_REDIRECTS
+
+  def test_anonymous_gate_on_the_third_redirect_is_the_last_one_accepted(self):
+    chain = {"/wp-admin/": "/a", "/a": "/b", "/b": "/wp-login.php"}
+    self.assertIsNotNone(self._replay(configured=True, gate=chain)[0])
+    chain = {"/wp-admin/": "/a", "/a": "/b", "/b": "/c", "/c": "/wp-login.php"}
+    self.assertIsNone(self._replay(configured=True, gate=chain)[0])
+
+  def test_anonymous_redirect_off_origin_is_rejected_without_a_request(self):
+    session, _, _ = self._replay(configured=True, gate={"/wp-admin/": "http://elsewhere.example/wp-login.php"})
+    self.assertIsNone(session)
+    self.assertEqual(self.control_gets, ["/wp-admin/"])
+
+  def test_off_login_redirect_can_reach_configured_probe(self):
+    session, _, _ = self._replay(outcome="denied_redirect", probe=True)
+    self.assertIsNotNone(session)  # AuthManager then validates against anonymous control.
+
+
+class TestScopedPreflight(unittest.TestCase):
+  def test_base_path_target_is_requested_with_its_slash(self):
+    from unittest.mock import MagicMock
+    session = MagicMock()
+    strategy = FormAuth(HOST + "/team/", GrayboxTargetConfig(), verify_tls=False,
+                        http_client=MagicMock())
+    with patch.object(FormAuth, "make_session", return_value=session):
+      self.assertIsNone(strategy.preflight())
+    self.assertEqual(session.head.call_args.args[0], HOST + "/team/")
 
 
 class TestLoginTargetRebind(unittest.TestCase):

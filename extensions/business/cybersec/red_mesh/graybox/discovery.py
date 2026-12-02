@@ -212,6 +212,11 @@ class DiscoveryModule:
         path = self._normalize(route.lstrip("/"))
         if path and self._in_scope(path):
           to_visit.append((path, 0))
+    # The page the login landed on: some apps link their content only from it.
+    landing = getattr(self.auth, "landing_url", "")
+    landing = self._normalize(landing) if isinstance(landing, str) else ""
+    if landing and self._in_scope(landing):
+      to_visit.append((landing, 0))
 
     all_routes = set()
     all_forms = set()
