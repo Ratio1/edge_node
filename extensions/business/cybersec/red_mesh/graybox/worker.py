@@ -492,7 +492,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
     self.http_client.set_row("PREFLIGHT", 0)
     try:
       # throttle_retry=False: exactly one HEAD; a 429/503 reply is still a reply, so the target is reachable.
-      session.head(self.target_url, allow_redirects=False, timeout=10, throttle_retry=False)
+      # target_url + "/": the base path's own form; HEAD /team would answer outside /team/.
+      session.head(self.target_url + "/", allow_redirects=False, timeout=10, throttle_retry=False)
     except requests.RequestException:
       return "Target is not reachable."
     finally:

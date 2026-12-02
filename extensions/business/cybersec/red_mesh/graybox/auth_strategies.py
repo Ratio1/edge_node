@@ -196,7 +196,7 @@ class FormAuth(AuthStrategy):
     if self.http_client is not None:
       session = self.make_session()
       try:
-        session.head(self.target_url, timeout=10, allow_redirects=True)
+        session.head(self.target_url + "/", timeout=10, allow_redirects=True)  # base path keeps its slash
         if not self._path_overridden():
           return None
         login_url = self.target_url + self.target_config.login_path

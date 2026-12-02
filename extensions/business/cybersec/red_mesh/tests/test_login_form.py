@@ -761,6 +761,17 @@ class TestWordpressScopedReplay(unittest.TestCase):
     self.assertIsNotNone(session)  # AuthManager then validates against anonymous control.
 
 
+class TestScopedPreflight(unittest.TestCase):
+  def test_base_path_target_is_requested_with_its_slash(self):
+    from unittest.mock import MagicMock
+    session = MagicMock()
+    strategy = FormAuth(HOST + "/team/", GrayboxTargetConfig(), verify_tls=False,
+                        http_client=MagicMock())
+    with patch.object(FormAuth, "make_session", return_value=session):
+      self.assertIsNone(strategy.preflight())
+    self.assertEqual(session.head.call_args.args[0], HOST + "/team/")
+
+
 class TestLoginTargetRebind(unittest.TestCase):
   def test_every_found_login_page_rebinds_the_client_auth_only_rule(self):
     # RM-164: a search on re-authentication can find another page; the client must guard that one.
