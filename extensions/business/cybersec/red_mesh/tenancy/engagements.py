@@ -732,6 +732,99 @@ def stop_all_generation(row):
   return row.get("stop_all_generation", 0)
 
 
+# RM-167 Phase 2 (design/scanning/credentialed-host-audit.md): a network asset's host credential, outside the
+# hash like suspend, as `host_credentials: {engagement_asset_id: entry}` on the row (absent when none). The entry
+# holds the public part and the secret store reference; the password or private key is in the secret store
+# alone (`R1fsSecretStore.save_host_credentials`). WinRM is accepted here and refused at launch until Phase 5.
+HOST_CREDENTIALS = "host_credentials"
+HOST_CREDENTIAL_KINDS = ("ssh", "winrm")
+WINRM_UNSUPPORTED = "host_credential_winrm_unsupported"
+_HOST_CREDENTIAL_PUBLIC = ("kind", "username", "host_key_sha256")
+# `secret_store_unsafe_fallback`: the file is under the shared built-in key (storage D-07), so the data-maintenance
+# backup withholds it (`fallback_key_files` reads the flag beside `secret_ref`). Never in a read.
+HOST_SECRET_FALLBACK = "secret_store_unsafe_fallback"
+_HOST_CREDENTIAL_STORED = frozenset({"kind", "username", "secret_ref", HOST_SECRET_FALLBACK, "set_by", "set_at"})
+# A POSIX or Windows account name (`DOMAIN\user`, `user@realm` included); never an option-like `-x`.
+_HOST_USERNAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._@\\$-]{0,127}")
+# OpenSSH's `SHA256:` fingerprint: 32 bytes as unpadded base64.
+_HOST_KEY_SHA256 = re.compile(r"SHA256:[A-Za-z0-9+/]{43}")
+_HOST_SECRET_MAX = 16384
+_SECRET_REF_MAX = 512
+
+
+def _host_credential_public_valid(value):
+  """The public part shared by a request and a stored entry; `host_key_sha256` only on SSH."""
+  return (value.get("kind") in HOST_CREDENTIAL_KINDS
+          and isinstance(value.get("username"), str) and _HOST_USERNAME.fullmatch(value["username"]) is not None
+          and ("host_key_sha256" not in value or (
+            value["kind"] == "ssh" and isinstance(value["host_key_sha256"], str)
+            and _HOST_KEY_SHA256.fullmatch(value["host_key_sha256"]) is not None)))
+
+
+def normalize_host_credential_request(value):
+  """A host credential request, `{kind, username, password | private_key, host_key_sha256?}`, split into the
+  public part the row stores and the secret payload the secret store takes. Every refusal is
+  `host_credential_invalid` and names no value. A private key is SSH only and looks like a PEM or OpenSSH key."""
+  if not isinstance(value, dict) or not set(value) <= {*_HOST_CREDENTIAL_PUBLIC, "password", "private_key"}:
+    raise EngagementInvalid("host_credential_invalid")
+  secrets = [key for key in ("password", "private_key") if key in value]
+  if len(secrets) != 1 or not _host_credential_public_valid(value):
+    raise EngagementInvalid("host_credential_invalid")
+  secret = value[secrets[0]]
+  if not isinstance(secret, str) or not secret.strip() or len(secret) > _HOST_SECRET_MAX:
+    raise EngagementInvalid("host_credential_invalid")
+  if secrets[0] == "private_key" and (value["kind"] != "ssh" or not secret.lstrip().startswith("-----BEGIN ")
+                                      or "PRIVATE KEY-----" not in secret):
+    raise EngagementInvalid("host_credential_invalid")
+  public = {key: value[key] for key in _HOST_CREDENTIAL_PUBLIC if key in value}
+  return public, {secrets[0]: secret}
+
+
+def normalize_host_credential_entry(value):
+  """The stored shape the administration writes, before `set_by` and `set_at`: the public part plus `secret_ref`
+  and its key flag `secret_store_unsafe_fallback` (both required)."""
+  if (not isinstance(value, dict) or not {"secret_ref", HOST_SECRET_FALLBACK} <= set(value)
+      or not set(value) <= {*_HOST_CREDENTIAL_PUBLIC, "secret_ref", HOST_SECRET_FALLBACK}
+      or type(value[HOST_SECRET_FALLBACK]) is not bool
+      or not _host_credential_public_valid(value) or not isinstance(value.get("secret_ref"), str)
+      or not value["secret_ref"].strip() or len(value["secret_ref"]) > _SECRET_REF_MAX):
+    raise EngagementInvalid("host_credential_invalid")
+  return dict(value)
+
+
+def host_credential_of(row, entry):
+  """The stored host credential of an asset entry, or None."""
+  return row.get(HOST_CREDENTIALS, {}).get(entry["engagement_asset_id"])
+
+
+def host_credential_view(row, entry):
+  """The read of an asset's host credential: never the secret or its reference."""
+  stored = host_credential_of(row, entry)
+  if stored is None:
+    return {"set": False}
+  return {"kind": stored["kind"], "username": stored["username"],
+          "hostKeySha256": stored.get("host_key_sha256"), "set": True}
+
+
+def _host_credentials_valid(row):
+  if HOST_CREDENTIALS not in row:
+    return True
+  credentials = row[HOST_CREDENTIALS]
+  network = {entry["engagement_asset_id"] for entry in row["assets"] if entry["kind"] == "network"}
+  if not isinstance(credentials, dict) or not credentials or not set(credentials) <= network:
+    return False
+  for stored in credentials.values():
+    if not isinstance(stored, dict) or set(stored) - {"host_key_sha256"} != _HOST_CREDENTIAL_STORED:
+      return False
+    try:
+      normalize_host_credential_entry({key: stored[key] for key in stored if key not in ("set_by", "set_at")})
+    except EngagementInvalid:
+      return False
+    if not _valid_attribution(stored, "set_by", "set_at"):
+      return False
+  return True
+
+
 def validate_engagement(row, ids):
   """Refuse any stored engagement that creation and revoke could not have written.
 
@@ -785,4 +878,6 @@ def validate_engagement(row, ids):
     raise ValueError("Invalid engagement suspend state")
   if not _stop_all_state_valid(row):
     raise ValueError("Invalid engagement stop-all state")
+  if not _host_credentials_valid(row):
+    raise ValueError("Invalid engagement host credential")
   canonical_digest(row)

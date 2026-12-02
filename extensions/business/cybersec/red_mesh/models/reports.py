@@ -202,6 +202,8 @@ class AggregatedScanData:
   detected_app: dict = None
   # RM-165: a CIDR job's results by host (open ports, protocols, banners, a failed host's error class).
   hosts: dict = None
+  # RM-167: the credentialed host audit by host (facts, executed-command log, status). Same round-trip caveat.
+  host_audit: dict = None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -235,4 +237,5 @@ class AggregatedScanData:
       detected_apps=d.get("detected_apps") or None,
       detected_app=d.get("detected_app") or None,
       hosts=d.get("hosts") or None,
+      host_audit=d.get("host_audit") or None,
     )
