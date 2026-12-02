@@ -105,6 +105,17 @@ class TestThreadMerge(unittest.TestCase):
     self.assertEqual(set(report["web_tests_info"]), {"22", "25"})
     self.assertEqual(sorted(f["title"] for f in report["correlation_findings"]), ["corr-0", "corr-1"])
 
+  def test_an_audit_section_wins_over_another_nodes_skip_record(self):
+    # RM-167: a SLICE job splits one host's SSH ports over two nodes; one node skips, the other audits.
+    skipped = {"status": "skipped", "reason": "host_key_mismatch", "port": None, "ssh_ports": [22]}
+    audited = {"status": "completed", "port": 2222, "facts": {"os_release": {"status": "ok"}},
+               "commands": [{"id": "os_release", "exit_code": 0}]}
+    for first, second in ((skipped, audited), (audited, skipped)):
+      nodes = [_thread(0, range(1, 11), [22]), _thread(1, range(11, 21), [25])]
+      nodes[0]["host_audit"], nodes[1]["host_audit"] = {"192.0.2.10": first}, {"192.0.2.10": second}
+      report = self._merge(nodes)
+      self.assertEqual(report["host_audit"], {"192.0.2.10": audited})
+
   def test_merge_failure_returns_no_report(self):
     host = _Host()
     statuses = [_thread(0, range(1, 11), [22]), _thread(1, range(11, 21), [25])]

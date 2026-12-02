@@ -67,6 +67,26 @@ def _skip(worker, key, host, section, reason):
     _record(worker, host, section, "skipped", reason)
 
 
+def merge_host_audit(values):
+  """The report merge of `host_audit` (node and thread reports): one whole section per host, never a deep mix.
+  A section that is not a skip record wins (a SLICE job can split one host's SSH ports over two nodes, one of
+  which skips); otherwise the first section stays."""
+  merged = {}
+  for value in values:
+    for host, section in (value or {}).items():
+      kept = merged.get(host)
+      if kept is None or (_is_skip(kept) and not _is_skip(section)):
+        merged[host] = section
+  return merged
+
+
+def _is_skip(section):
+  return not isinstance(section, dict) or section.get("status") == "skipped"
+
+
+merge_host_audit.merges_containers = True  # `_get_aggregated_report` calls it instead of the deep merge
+
+
 def audit_scope(config):
   """What the hook needs from the job snapshot, or None for a job with no execution binding (no engagement)."""
   binding = config.get("execution_binding") if isinstance(config, dict) else None

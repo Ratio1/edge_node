@@ -318,7 +318,7 @@ class TestHostAuditHook(unittest.TestCase):
       bare._execute_phase(PentestLocalWorker.PHASE_EXECUTION_PLAN[-1])
     hook.assert_not_called()
     self.assertNotIn("host_audit", bare.metrics._phase_starts)
-    self.assertIs(PentestLocalWorker.get_worker_specific_result_fields()["host_audit"], dict)
+    self.assertIs(PentestLocalWorker.get_worker_specific_result_fields()["host_audit"], runner.merge_host_audit)
     parent, child = self._worker(), self._worker(target="192.0.2.11")
     child.state["host_audit"] = {"192.0.2.11": {"status": "completed"}}
     parent.target_hosts, parent.host_workers = ["192.0.2.11"], {"192.0.2.11": child}
