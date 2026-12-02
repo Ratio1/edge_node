@@ -122,8 +122,27 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       prior_pipeline=previous, is_create=previous is None,
     )
 
-  def operation(self):
-    return copy.deepcopy(next(iter(self.coordinator._operation_records().values())))
+  def operation(self, operation_id=None):
+    """Reload a persisted operation from the fixture coordinator.
+
+    Select a specific operation for jobs with more than one revision.
+
+    Parameters
+    ----------
+    operation_id : str, optional
+      Signed operation identifier. A fixture with one operation may omit it.
+
+    Returns
+    -------
+    dict
+      An independent copy of the stored coordinator snapshot.
+
+    Examples
+    --------
+    >>> snapshot = self.operation()  # doctest: +SKIP
+    """
+    # Select the requested snapshot when an earlier published operation belongs to the same job.
+    return copy.deepcopy(next(iter(self.coordinator._operation_records(operation_id=operation_id).values())))
 
   def token(self, bundle):
     return bundle['job_secrets']['PLUGINS'][0]['INSTANCES'][0]['ENV']['CF_TUNNEL_TOKEN']
@@ -147,7 +166,29 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     pointer = self.state.public['DEEPLOY_DEPLOYED_JOBS', '7']
     return self.state.blobs.get_json(pointer['pipeline_cid'])
 
-  def _admit_resource_removal(self, storage_mb=0, survivor_memory="1g"):
+  def _admit_resource_removal(self, storage_mb=0, survivor_memory="1g", publish_previous=False):
+    """Admit a balanced two-container Stack edit through the coordinator.
+
+    Move the second container's budget to the survivor using the existing working pipeline.
+
+    Parameters
+    ----------
+    storage_mb : int, optional
+      Starting storage per container in MiB.
+    survivor_memory : str, optional
+      Memory requested for the surviving container.
+    publish_previous : bool, optional
+      Publish the source revision through normal custody before editing it. By default use a legacy source.
+
+    Returns
+    -------
+    dict
+      The accepted resource redistribution operation.
+
+    Examples
+    --------
+    >>> edit = self._admit_resource_removal(publish_previous=True)  # doctest: +SKIP
+    """
     # Two same-signature rows, with different protected credentials, occupy the initial placement.
     previous = pipeline()
     previous["DEEPLOY_SPECS"].update(job_app_type="stack", node_res_req={"cpu": 1, "memory": "2g"})
@@ -158,20 +199,29 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     removed = copy.deepcopy(kept)
     removed.update(INSTANCE_ID="removed", ENV={"CF_TUNNEL_TOKEN": "removed-token"})
     group["INSTANCES"].insert(0, removed)
-    cid = self.state.blobs.add_json(previous)
-    self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = cid
-    self.coordinator.known = {"A": [previous]}
+    if publish_previous:
+      # Start from a versioned working grant published by the normal custody and lifecycle paths.
+      accepted = self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": "initial"}, auth_result={"escrow_owner": "owner"},
+        app_id="app", configs={"A": previous}, prior_pipeline=None, is_create=True)
+      self.finalize(self.operation(accepted['operation_id']))  # Observe worker readiness before publication.
+      previous = self.active()  # A real edit sees the stored, redacted working revision.
+    else:
+      cid = self.state.blobs.add_json(previous)  # Existing fixtures cover upgrades from legacy jobs.
+      self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = cid
+      self.coordinator.known = {"A": [previous]}
     desired = copy.deepcopy(previous)
     desired["PLUGINS"][0]["INSTANCES"].pop(0)
     survivor = desired["PLUGINS"][0]["INSTANCES"][0]
     survivor.update(CONTAINER_RESOURCES={"cpu": ".8", "memory": survivor_memory, "storage": f"{2 * storage_mb}m"},
                     ENV={"CF_TUNNEL_TOKEN": dAuth.DAUTH_SECRET_PLACEHOLDER})
     accepted = self.coordinator._admit_prepared_deployment(
-      request={"job_id": 7, "request_id": "split", "expected_revision": 0, "plugins": [{"instance_id": "worker"}]}, auth_result={"escrow_owner": "owner"},
+      request={"job_id": 7, "request_id": "split", "expected_revision": previous["DEEPLOY_SPECS"]["revision"],
+               "plugins": [{"instance_id": "worker"}]}, auth_result={"escrow_owner": "owner"},
       app_id="app", configs={"A": desired}, prior_pipeline=previous, is_create=False,
       resource_tier={"cpu": 1, "memory": "2g"}, deferred_capacity=True)
     self.assertEqual(accepted["status_code"], 202)
-    return self.operation()
+    return self.operation(accepted['operation_id'])  # A versioned source and its update have separate histories.
 
   def test_redistribution_stages_by_identity_and_restores_on_capacity_timeout(self):
     from datetime import datetime, timezone
@@ -211,6 +261,126 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.coordinator._advance_deployment_operation(operation)
     self.assertEqual(operation["recovery"], "completed")
     self.assertEqual(len(self.active()["PLUGINS"][0]["INSTANCES"]), 2)
+
+  def _end_resource_removal(self):
+    """Leave a balanced resource removal waiting for one worker's stop.
+
+    Advance the coordinator through its actual grace deadline and reload the signed record.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      The persisted terminal update before any attempt to release custody.
+
+    Examples
+    --------
+    >>> operation = self._end_resource_removal()  # doctest: +SKIP
+    """
+    operation = self._admit_resource_removal(publish_previous=True)  # Stage both attempts over a working grant.
+    self.coordinator._advance_deployment_operation(operation)  # Enter retirement without a worker receipt.
+    self.assertEqual(operation['phase'], 'resources_v1_retiring_previous')
+    self.state.now = operation['deadline'] + 24 * self.coordinator.cfg_deployment_readiness_timeout  # End grace.
+    self.coordinator._advance_deployment_operation(operation)  # Save the failure before contacting custody.
+    self.assertEqual(operation['phase'], 'completed')  # Older coordinators also store this unprefixed form.
+    return self.operation(operation['operation_id'])  # Reload the durable snapshot of this specific edit.
+
+  def test_ended_redistribution_retries_only_the_deploy_grant_and_repairs_final_status(self):
+    """Drain terminal cleanup after a partial custody write and coordinator restart.
+
+    The private restore grant and working pipeline survive. Final signed repair resumes without dispatching work.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_ended_redistribution_retries_only_the_deploy_grant_and_repairs_final_status()  # doctest: +SKIP
+    """
+    terminal = self._end_resource_removal()  # Establish the accepted balanced edit and the durable stop failure.
+    deploy_revision = terminal['operation_id'] + ':deploy'  # Custody derives the revision from the signed operation.
+    deploy_key = '7|' + deploy_revision  # The private registry namespaces each revision under its job.
+    restore_revision = terminal['operation_id'] + ':restore'  # This grant must remain available for the old workers.
+    restore = self.dauth._deployment_secret_record('7', restore_revision)  # Read through the custody accessor.
+    self.assertTrue(restore['job_secrets'])  # An empty record would make the preservation check vacuous.
+    pointer = self.state.public['DEEPLOY_DEPLOYED_JOBS', '7']  # The job continues to point to its last working revision.
+    working = self.dauth._deployment_secret_record('7', terminal['previous_secret_revision'])  # Published grant.
+    self.assertTrue(working['job_secrets'])  # Verify there are distinct working credentials at risk.
+    self.assertTrue(self.dauth._deployment_secret_record('7', deploy_revision))  # There is a staged grant to erase.
+    self.coordinator = Coordinator(self.state)  # Start a new coordinator instance from the shared persisted state.
+    self.state.fail_write = lambda bucket, field: 'before' if field == deploy_key else None  # Interrupt erasure only.
+    self.coordinator._reconcile_coordinator_operations()  # The revocation marker can succeed before erasure does.
+    marker = dict(job_id='7', revision=deploy_revision)  # This is all the nonsecret identity the marker should retain.
+    self.assertEqual(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', deploy_key + '|revoked'], marker)
+    self.assertTrue(self.operation(terminal['operation_id'])['abandoned_deploy_revocation_pending'])  # Retry required.
+    # Let erasure finish, then interrupt the coordinator's save so that it must replay the completed custody request.
+    self.state.fail_write = lambda bucket, field: 'before' if bucket == 'DEEPLOY_OPERATIONS' else None
+    self.state.now += 10
+    self.coordinator._reconcile_coordinator_operations()  # Repeating the marker write finishes the erasure.
+    self.assertEqual(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', deploy_key], dict(marker, revoked=True))
+    self.assertTrue(self.operation(terminal['operation_id'])['abandoned_deploy_revocation_pending'])  # Save failed.
+    self.state.fail_write = None  # The repeated request must converge even after both private writes already succeeded.
+    self.state.now += 20
+    self.coordinator._reconcile_coordinator_operations()  # Persist the confirmed terminal result and restart peer repair.
+    self.assertEqual(self.dauth._deployment_secret_record('7', restore_revision), restore)  # Still usable via custody.
+    self.assertEqual(self.dauth._deployment_secret_record('7', terminal['previous_secret_revision']), working)
+    self.assertEqual(self.state.public['DEEPLOY_DEPLOYED_JOBS', '7'], pointer)  # Existing job still owns its publication.
+    final = self.operation(terminal['operation_id'])  # Only the pending cleanup is resolved.
+    self.assertNotIn('abandoned_deploy_revocation_pending', final)
+    self.assertEqual((final['outcome'], final['recovery'], final['unconfirmed_nodes']), ('failed', 'blocked', ['A']))
+    writes = len(self.state.writes)  # Distinguish the following repair from the successful cleanup save.
+    self.state.now += 31  # Pass the completed-snapshot resend throttle.
+    self.coordinator._reconcile_coordinator_operations()  # Only the existing terminal record is republished.
+    slot = final['operation_id'] + '|' + str(final['sequence'] % 8)  # Repair uses the same bounded sequence slot.
+    self.assertIn(('oracle', 'DEEPLOY_OPERATIONS', slot), self.state.writes[writes:])  # Peers get the cleared record.
+    self.assertTrue(all(bucket == 'DEEPLOY_OPERATIONS' for _, bucket, _ in self.state.writes[writes:]))  # No custody retries.
+    self.assertEqual(self.operation(terminal['operation_id']), final)  # Repair retains the same signature and sequence.
+    self.assertFalse(self.coordinator.commands)  # The restarted coordinator issued no workload commands.
+
+  def test_terminal_redistribution_refuses_incomplete_cleanup_authority(self):
+    """Refuse terminal actions without the recorded abandonment and intact custody binding.
+
+    Submit each negative control through the normal SDK with a fresh request signature. The private registry
+    must not receive any writes when a request fails.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_terminal_redistribution_refuses_incomplete_cleanup_authority()  # doctest: +SKIP
+    """
+    terminal = self._end_resource_removal()  # Common correctly signed baseline for each independent refusal.
+    for action, changes, active in (
+      ('status', {}, None), ('prepare', {}, None), ('commit', {}, None), ('delete', {}, None),
+      ('revoke', {}, 'restore'), ('revoke', {'kind': 'create'}, None), ('revoke', {'outcome': 'succeeded'}, None),
+      ('revoke', {'abandoned_deploy_revocation_pending': False}, None), ('revoke', {'error': {}}, None),
+      ('revoke', {'recovery': 'completed'}, None), ('revoke', {'blocked_phase': 'accepted'}, None),
+      ('revoke', {'unconfirmed_nodes': []}, None), ('revoke', {'unconfirmed_nodes': ['other']}, None),
+      ('revoke', {'mutation': 'same_host_repair_v1'}, None), ('revoke', {'target_revision': terminal['target_revision'] + 1}, None),
+      ('revoke', {'phase': 'resources_v1_completed'}, None), ('revoke', {'sequence': terminal['sequence'] - 1}, None),
+    ):
+      with self.subTest(action=action, changes=changes, active=active):
+        candidate = dict(terminal, **changes)  # Change only the named aspect of the signed record.
+        self.coordinator.bc.sign(candidate)  # Exercise the phase, plan and freshness checks after authentication.
+        writes = len(self.state.writes)  # No custody change may precede the refusal.
+        with self.assertRaises(RuntimeError):  # The SDK reports dAuth refusal at the coordinator boundary.
+          # Supply the SDK's required publication envelope so commit/delete reach the dAuth phase guard too.
+          self.coordinator._deployment_secret_request(action, candidate, active_attempt=active, pointer={})
+        self.assertEqual(len(self.state.writes), writes)
 
   def test_positive_storage_requires_fresh_signed_proof_for_the_exact_desired_layout(self):
     from datetime import datetime, timezone

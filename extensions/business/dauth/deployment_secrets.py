@@ -148,7 +148,22 @@ class _DauthDeploymentSecretsMixin:
       if not isinstance(operation.get("phase"), str):
         raise ValueError("Invalid repair custody phase.")
       phase = deployment_operation_phase(operation)
-      if phase == operation["phase"]:
+      if operation["mutation"] == RESOURCE_REDISTRIBUTION and phase == "completed":
+        # A rebalance that exhausts its grace period is stored with plain `completed`, even on older coordinators.
+        blocked_phase = operation.get("blocked_phase")
+        # A redistribution retains its workers, so each missing worker belongs to both attempts of the signed plan.
+        targets, previous = operation.get("nodes"), operation.get("previous_nodes")
+        # The signed failure records which retained workers never confirmed the required action.
+        missing = operation.get("unconfirmed_nodes")
+        # Only the pending failed-grace revoke admitted below may use this terminal representation.
+        if (operation["phase"] != "completed" or operation["kind"] != "update" or body.get("action") != "revoke"
+            or body.get("active_attempt") is not None or operation.get("recovery") != "blocked"
+            or blocked_phase not in ("retiring_previous", "stopping_failed_rollout", "restoring_previous")
+            or not isinstance(targets, list) or not isinstance(previous, list) or not isinstance(missing, list) or not missing
+            or any(node not in targets or node not in previous for node in missing)):
+          raise ValueError("Invalid terminal redistribution cleanup.")
+      elif phase == operation["phase"]:
+        # Every active versioned phase still requires its mutation-specific prefix.
         raise ValueError("Invalid repair custody phase.")
       # Normalize a private view only after authenticating the original signed snapshot above.
       operation = dict(operation, phase=phase)
