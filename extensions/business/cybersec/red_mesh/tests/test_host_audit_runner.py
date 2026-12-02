@@ -1,9 +1,11 @@
 """RM-167 Phase 3: the network job hook of the credentialed host audit (credential, host key, RoE, report)."""
 
+import gc
 import json
 from contextlib import nullcontext
 import threading
 import unittest
+import weakref
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -280,6 +282,16 @@ class TestHostAuditHook(unittest.TestCase):
     self.assertEqual(first.state["host_audit"]["192.0.2.10"]["reason"], "host_key_mismatch")
     self.assertNotIn("host_audit", second.state)
     self.assertEqual(FakeSession.instances, [])
+
+  def test_the_claim_store_does_not_keep_a_skipper_alive(self):
+    skipper = self._worker(row=self._with_asset_key(), keys={22: PROBE_KEY})
+    self._run(skipper)
+    self.assertIn("host_audit", skipper.state)
+    held = skipper.state["held"] = threading.Event()  # any weak-referenceable object kept in the worker state
+    probe = weakref.ref(held)
+    del skipper, held
+    gc.collect()
+    self.assertIsNone(probe())
 
   def test_one_session_per_host(self):
     for node, mirrored in (("node-b", True), ("node-a", True), ("node-a", False)):

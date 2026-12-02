@@ -11,6 +11,7 @@ Never stored: the secret, the username, raw command output or a config body.
 """
 
 import threading
+import weakref
 from collections import OrderedDict
 from datetime import datetime, timezone
 
@@ -30,12 +31,13 @@ SSH_PROBE = "_service_info_ssh"
 # simplicity: in-process and bounded; a host with two SSH ports split across two SLICE nodes gets two sessions;
 # revisit when an audited asset exposes SSH on more than one port.
 _MAX_CLAIMS = 4096
-_claims = OrderedDict()  # (job, pass, host) -> {"audited": bool, "skip_state": the skipper's worker state or None}
+_claims = OrderedDict()  # (job, pass, host) -> {"audited": bool, "skipper": weakref to the skipping worker, or None}
+# A weak reference: the claim store never keeps a finished worker's state alive (a long CIDR job leaves many slots).
 _claims_lock = threading.Lock()
 
 
 def _slot(key):
-  slot = _claims.setdefault(key, {"audited": False, "skip_state": None})
+  slot = _claims.setdefault(key, {"audited": False, "skipper": None})
   while len(_claims) > _MAX_CLAIMS:
     _claims.popitem(last=False)
   return slot
@@ -48,9 +50,10 @@ def _claim_audit(key):
     if slot["audited"]:
       return False
     slot["audited"] = True
-    if slot["skip_state"] is not None:
-      slot["skip_state"].pop("host_audit", None)
-      slot["skip_state"] = None
+    skipper = slot["skipper"]() if slot["skipper"] is not None else None
+    if skipper is not None:
+      skipper.state.pop("host_audit", None)
+    slot["skipper"] = None
     return True
 
 
@@ -58,9 +61,9 @@ def _skip(worker, key, host, section, reason):
   """A skip record, unless the host is audited or already holds one on this node."""
   with _claims_lock:
     slot = _slot(key)
-    if slot["audited"] or slot["skip_state"] is not None:
+    if slot["audited"] or slot["skipper"] is not None:
       return
-    slot["skip_state"] = worker.state
+    slot["skipper"] = weakref.ref(worker)
     _record(worker, host, section, "skipped", reason)
 
 
