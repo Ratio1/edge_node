@@ -6,7 +6,7 @@ from math import isfinite
 from ..constants import JOB_STATUS_RUNNING, RUN_MODE_SINGLEPASS
 from ..models import CStoreJobRunning, WorkerProgress
 from ..repositories import ArtifactRepository, JobStateRepository
-from ..services.config import get_model_testing_config
+from ..services.config import get_attestation_config, get_model_testing_config
 from ..services.launch_api import scope_exceeded
 from ..services.soc_export_policy import required_soc_launch_error
 from ..tenancy.effective_targets import resolve_model_launch_provider, validate_model_provider
@@ -496,6 +496,17 @@ def launch_model_test(
   except (ValueError, TypeError):
     return _validation_error("Execution node unavailable")
 
+  if blockchain_attestation_enabled and not get_attestation_config(owner)["ENABLED"]:
+    # Refuse before any side effect, as the scan launch does (RM-210).
+    return {
+      "error": "attestation_disabled",
+      "status_code": 409,
+      "message": (
+        "Blockchain attestation is required for this launch but is disabled on this node. "
+        "Nothing was launched."
+      ),
+    }
+
   job_id = _new_job_id(owner)
   sanitized_config = {
     "schema_version": MODEL_TEST_JOB_CONFIG_SCHEMA,
@@ -614,7 +625,11 @@ def launch_model_test(
     except Exception as exc:
       return {
         "error": "attestation_failed",
-        "message": f"Blockchain attestation is required but the model-test start attestation failed: {exc}",
+        "status_code": 409,
+        "message": (
+          f"Blockchain attestation is required but the model-test start attestation failed: {exc}. "
+          "No job was launched."
+        ),
       }
     if not (
       isinstance(redmesh_job_start_attestation, dict)
@@ -622,7 +637,8 @@ def launch_model_test(
     ):
       return {
         "error": "attestation_failed",
-        "message": "Blockchain attestation is required but the model-test start attestation failed.",
+        "status_code": 409,
+        "message": "Blockchain attestation is required but the model-test start attestation failed. No job was launched.",
       }
     job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
   _emit_timeline(

@@ -1440,8 +1440,24 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
 
     result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
 
-    self.assertEqual(result["error"], "attestation_failed")
+    self.assertEqual((result["error"], result["status_code"]), ("attestation_failed", 409))
     owner._submit_redmesh_job_start_attestation.assert_called_once()
+    owner.chainstore_hset.assert_not_called()
+
+  def test_launch_requiring_attestation_on_a_disabled_node_is_refused_before_any_write(self):
+    # RM-210: same typed refusal as the scan launch; nothing stored, no attestation submitted.
+    owner = _owner(
+      cfg_model_testing={"ENABLED": True},
+      cfg_attestation={"ENABLED": False, "PRIVATE_KEY": "0xkey"},
+      _submit_redmesh_job_start_attestation=MagicMock(),
+    )
+
+    result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
+
+    self.assertEqual((result["error"], result["status_code"]), ("attestation_disabled", 409))
+    self.assertIn("attestation", result["message"])
+    owner._submit_redmesh_job_start_attestation.assert_not_called()
+    owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
 
   def test_launch_start_attestation_exception_fails_closed(self):
@@ -1452,7 +1468,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
 
     result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
 
-    self.assertEqual(result["error"], "attestation_failed")
+    self.assertEqual((result["error"], result["status_code"]), ("attestation_failed", 409))
     self.assertIn("chain offline", result["message"])
     owner.chainstore_hset.assert_not_called()
 
