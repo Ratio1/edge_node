@@ -31,9 +31,11 @@ from urllib.parse import urljoin, urlparse, urlsplit
 import requests
 
 from .http_client import GrayboxScopeError, normalize_request_url
-from .login_form import find_login_form, login_links
+from .login_form import find_login_form, login_links, visible_text
 from .models.target_config import GrayboxTargetConfig, LOGIN_DISCOVERY_PATHS
 
+# Anonymous control: redirects followed while looking for the login gate.
+MAX_CONTROL_REDIRECTS = 3
 # Login-page search budget, the configured login_path GET included.
 MAX_LOGIN_SEARCH_FETCHES = 8
 _DEFAULTS = GrayboxTargetConfig()
@@ -174,7 +176,7 @@ class FormAuth(AuthStrategy):
   - ``preflight()`` — verifies target reachability, and for an override
     ``login_path`` that the page exists (not 404).
   - ``authenticate(creds)`` — GETs the login page (searching for it when
-    the configured default path answers >= 400), POSTs the form's own
+    the configured default path has no form), POSTs the form's own
     hidden fields plus credentials, and heuristically confirms success.
   """
 
@@ -290,15 +292,15 @@ class FormAuth(AuthStrategy):
   def _load_login_page(self, session):
     """GET the login page; returns ``(response, form, page_url)``.
 
-    The search (root, root's login links, LOGIN_DISCOVERY_PATHS) runs only
-    when the configured default path answers >= 400.
+    The search (root, root's login links, LOGIN_DISCOVERY_PATHS) runs when
+    the configured default path has no form, including a formless 200.
     """
     cfg_url = (self._cached.page_url if isinstance(self._cached, LoginTarget)
                else self.target_url + self.target_config.login_path)
     resp = session.get(cfg_url, timeout=10, allow_redirects=True)
     form = self._form_on(resp, cfg_url)
-    if (form is not None or resp.status_code < 400 or self._cached
-        or self._path_overridden()):
+    if (form is not None or self._cached or self._path_overridden()
+        or (self.http_client is None and resp.status_code < 400)):
       return resp, form, cfg_url
     tried, fetches, transport_failed = {cfg_url}, 1, False
     pending, expanded = deque([self.target_url + "/"]), False
@@ -332,7 +334,7 @@ class FormAuth(AuthStrategy):
       # A candidate that failed in transport may hold the form: retryable, no
       # miss is cached.
       raise requests.ConnectionError("login search: a candidate failed in transport")
-    self.search_found_nothing = True
+    self.search_found_nothing = resp.status_code >= 400
     return resp, None, cfg_url
 
   def _submit(self, session, creds, resp, form, login_url):
@@ -363,30 +365,78 @@ class FormAuth(AuthStrategy):
       payload[csrf_field] = csrf_token
       headers["X-CSRFToken"] = csrf_token
 
+    cookies_before_post = dict(session.cookies.get_dict())
     # POST credentials — transport errors bubble up (retryable). The POST is
     # never auto-followed: a 307/308 would replay the credentials.
     resp = session.post(
       post_url, data=payload, headers=headers,
       timeout=10, allow_redirects=False,
     )
+    cookies_after_post = dict(session.cookies.get_dict())
     self.last_response = resp
     if resp.status_code in (307, 308):
       session.close()
       return None
-    if resp.status_code in _REDIRECT_TO_GET and resp.headers.get("Location"):
+    redirected = resp.status_code in _REDIRECT_TO_GET and bool(resp.headers.get("Location"))
+    if redirected:
       posted = resp
       resp = session.get(
         urljoin(resp.url or post_url, posted.headers["Location"]),
-        timeout=10, allow_redirects=True)
+        timeout=30, allow_redirects=True)
       resp.history = [posted] + list(resp.history or [])
       self.last_response = resp
     # page_url: where the form was served, after redirects.
     if self._is_login_success(resp, session, post_url, page_url):
-      self._session = session
-      return session
+      auth = getattr(getattr(self.target_config, "api_security", None), "auth", None)
+      has_probe = bool(getattr(auth, "authenticated_probe_path", ""))
+      if ((form is None and self.http_client is None) or has_probe
+          or (self.http_client is not None
+              and self._anonymous_control_proves_auth(resp, post_url, page_url))
+          or (self.http_client is None and cookies_after_post != cookies_before_post)):
+        # A public page can set a cookie after a failed POST. The worker always
+        # has a scoped client; bare FormAuth keeps its legacy cookie heuristic.
+        # With a configured probe AuthManager validates this candidate next.
+        self._session = session
+        return session
 
     session.close()
     return None
+
+  def _anonymous_control_proves_auth(self, response, login_url, page_url):
+    """Accept a candidate only when an anonymous read hits the login gate."""
+    if self.http_client is None or not response.url:
+      return False
+    result_form = find_login_form(response.text, response.url or self.target_url)
+    if result_form is not None:
+      try:
+        action = normalize_request_url(self.target_url, result_form.action)
+      except GrayboxScopeError:
+        return False
+      if _path_query(action)[0] in (_path_query(login_url)[0], _path_query(page_url)[0]):
+        return False
+    control = self.make_session()  # fresh jar; never copy the principal's cookies
+    try:
+      if control.cookies.get_dict():
+        return False
+      url = response.url
+      # The gate can be hops away (October 1.0: /backend/backend -> /auth -> /auth/signin).
+      for _ in range(MAX_CONTROL_REDIRECTS):
+        with self.http_client.recovery_paused():
+          anon = control.get(url, timeout=10, allow_redirects=False)
+        if anon.status_code in (401, 403):
+          return True
+        if not (300 <= anon.status_code < 400 and anon.headers.get("Location")):
+          return False
+        url = normalize_request_url(
+          self.target_url, urljoin(anon.url or url, anon.headers["Location"]))
+        self.http_client.validate_url(url)
+        if _path_query(url)[0] in (_path_query(login_url)[0], _path_query(page_url)[0]):
+          return True
+    except requests.RequestException:
+      return False
+    finally:
+      control.close()
+    return False
 
   # ── Internal helpers (mirrored from legacy AuthManager) ────────────────
 
@@ -394,7 +444,9 @@ class FormAuth(AuthStrategy):
   def _is_login_success(response, session, login_url, page_url=""):
     if response.status_code >= 400:
       return False
-    body_lower = response.text.lower()
+    # Visible text only: WordPress 6.8 renders a hidden (aria-hidden) "An error
+    # occurred. Please try again." on the dashboard after a good login.
+    body_lower = visible_text(response.text).lower()
     if any(marker in body_lower for marker in _FORM_AUTH_FAILURE_MARKERS):
       return False
     ct = response.headers.get("content-type", "")

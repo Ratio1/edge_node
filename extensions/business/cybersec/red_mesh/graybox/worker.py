@@ -554,6 +554,15 @@ class GrayboxLocalWorker(BaseLocalWorker):
       self.metrics.phase_end("discovery")
       self._phase_open = False
 
+  def _base_relative(self, paths):
+    """Discovered paths are origin-absolute; probes join a path onto target_url.
+    Strip the target's base path and drop paths outside it, as the injection
+    probe already does for candidates (RM-274: /team/team/... on a base path)."""
+    base = urlparse(self.target_url).path.rstrip("/")
+    if not base:
+      return list(paths)
+    return [p[len(base):] or "/" for p in paths if p == base or p.startswith(base + "/")]
+
   def _build_probe_kwargs(self, discovery_result: DiscoveryResult) -> dict:
     allowed_scenario_ids = getattr(self.job_config, "assigned_scenario_ids", None)
     return GrayboxProbeContext(
@@ -561,8 +570,8 @@ class GrayboxLocalWorker(BaseLocalWorker):
       auth_manager=self.auth,
       target_config=self.target_config,
       safety=self.safety,
-      discovered_routes=discovery_result.routes,
-      discovered_forms=discovery_result.forms,
+      discovered_routes=self._base_relative(discovery_result.routes),
+      discovered_forms=self._base_relative(discovery_result.forms),
       discovered_candidates=discovery_result.candidates,
       regular_username=self._credentials.regular.username if self._credentials.regular else "",
       allow_stateful=self.job_config.allow_stateful_probes and not self.roe_strict,  # RM-164: hard-off

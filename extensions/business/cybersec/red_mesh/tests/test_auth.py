@@ -478,10 +478,11 @@ class TestLayeredFormAuthGateway(unittest.TestCase):
     from extensions.business.cybersec.red_mesh.graybox.auth_strategies import FormAuth
     from .conftest import private_ok_client
     from extensions.business.cybersec.red_mesh.graybox.models.target_config import (
-      ApiSecurityConfig, GatewayAuthDescriptor,
+      ApiSecurityConfig, AuthDescriptor, GatewayAuthDescriptor,
     )
 
     cfg = GrayboxTargetConfig(api_security=ApiSecurityConfig(
+      auth=AuthDescriptor(authenticated_probe_path="/dashboard/"),
       gateway_auth=GatewayAuthDescriptor(
         auth_type="api_key",
         api_key_header_name="X-Gateway-Key",
@@ -498,7 +499,8 @@ class TestLayeredFormAuthGateway(unittest.TestCase):
     raw_session.cookies.get_dict.return_value = {"sessionid": "abc"}
     raw_session.request.side_effect = [
       _mock_response(
-        text='<input type="hidden" name="csrf_token" value="tok">',
+        text=('<form method="post"><input type="hidden" name="csrf_token" value="tok">'
+              '<input name="username"><input type="password" name="password"></form>'),
         url="http://testapp.local:8000/auth/login/",
       ),
       _mock_response(
@@ -933,6 +935,28 @@ class TestLoginSuccessDetection(unittest.TestCase):
     )
     self.assertTrue(self._check(auth, resp, cookies={"sessionid": "x"}))
 
+  def test_hidden_failure_marker_is_not_rejection(self):
+    """Recorded WordPress 6.8 dashboard after a good login: an aria-hidden events
+    widget carries "An error occurred. Please try again."."""
+    auth = _make_auth()
+    resp = _mock_response(
+      url="http://testapp.local:8000/wp-admin/",
+      text='<p class="community-events-error-occurred" aria-hidden="true">'
+           'An error occurred. Please try again.</p>',
+      history=[MagicMock()],
+    )
+    self.assertTrue(self._check(auth, resp, cookies={"wordpress_logged_in_x": "v"}))
+
+  def test_failure_marker_back_on_login_page_is_rejection(self):
+    """A redirect back to the login path with a marker stays a rejection."""
+    auth = _make_auth()
+    resp = _mock_response(
+      url="http://testapp.local:8000/auth/login/?error=1",
+      text="<p>Invalid password.</p>",
+      history=[MagicMock()],
+    )
+    self.assertFalse(self._check(auth, resp, cookies={"sessionid": "x"}))
+
   def test_login_failure_json_error(self):
     """JSON {"error": "bad creds"} -> failure."""
     auth = _make_auth()
@@ -1148,8 +1172,14 @@ class TestLoginSuccessIsJudgedOnTheRealClientsResponse(unittest.TestCase):
 
     client = private_ok_client("http://testapp.local:8000", allowlist=allowlist)
     underlying = MagicMock()
-    underlying.cookies.get_dict.return_value = {"sessionid": "abc"}
+    underlying.cookies.get_dict.side_effect = (
+      lambda: {"sessionid": "abc"} if underlying.request.call_count > 1 else {})
     underlying.request.side_effect = responses
+    control = MagicMock()
+    control.cookies.get_dict.return_value = {}
+    control.request.return_value = _mock_response(
+      status=302, url="http://testapp.local:8000/dashboard/",
+      headers={"Location": "/auth/login/"})
 
     strategy = FormAuth(
       "http://testapp.local:8000",
@@ -1160,7 +1190,7 @@ class TestLoginSuccessIsJudgedOnTheRealClientsResponse(unittest.TestCase):
     creds = MagicMock(username="admin", password="hunter2")
     with patch(
       "extensions.business.cybersec.red_mesh.graybox.auth_strategies.requests.Session",
-      return_value=underlying,
+      side_effect=[underlying, control],
     ):
       return strategy.authenticate(creds)
 
