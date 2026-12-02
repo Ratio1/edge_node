@@ -1358,7 +1358,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
 
     # --- 5. Cipher/KEX audit, from the server's own KEXINIT ---
     kexinit = _ssh_read_kexinit(target, port, self._target_timeout(3))
-    cipher_findings, weak_labels = self._ssh_check_ciphers(target, port, kexinit)
+    cipher_findings, weak_labels = self._ssh_check_ciphers(target, port, kexinit, seen=result)
     findings += cipher_findings
     result["weak_algorithms"] = weak_labels
 
@@ -1467,11 +1467,12 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         return product, m.group(1)
     return None, None
 
-  def _ssh_check_ciphers(self, target, port, kexinit=None):
+  def _ssh_check_ciphers(self, target, port, kexinit=None, seen=None):
     """Audit SSH ciphers, KEX and host-key types from the server's KEXINIT; the RSA key size via paramiko.
 
     ``kexinit`` is `_ssh_read_kexinit`'s result. None: no cipher, KEX or DSA finding (paramiko's own preference
-    list is never a fallback: it describes the client).
+    list is never a fallback: it describes the client). RM-167: ``seen`` (a dict) receives the host key's
+    ``host_key_sha256``, the key the credentialed host audit of the same job trusts.
 
     Returns
     -------
@@ -1533,6 +1534,12 @@ class _ServiceCommonMixin(_ServiceProbeBase):
             weak_labels.append(f"rsa_key: {key_bits}-bit")
       except Exception:
         pass
+      if seen is not None and transport is not None:
+        try:
+          from ..host_audit.ssh import host_key_sha256
+          seen["host_key_sha256"] = host_key_sha256(transport.get_remote_server_key())
+        except Exception:
+          pass
 
       if transport is not None:
         transport.close()

@@ -871,6 +871,18 @@ class TestDataMaintenance(unittest.TestCase):
     self.assertEqual(rows[(f"{JOBS}:model_test_raw_evidence", "old1")]["cids"],
                      [{"cid": evidence, "role": "artifact_cid", "withheld": True}])
 
+  def test_a_host_credential_file_under_the_built_in_key_is_withheld(self):
+    # RM-167 Phase 2: an engagement row binds each network asset's host credential file with its key flag.
+    host_secret = cid(45)
+    engagement = json.dumps(["engagement", "deployment", self.tenant, "en_1"], separators=(",", ":"))
+    self.put(TENANCY, engagement, {"tenant_id": self.tenant, "host_credentials": {"ea_1": {
+      "kind": "ssh", "username": "u", "secret_ref": host_secret, "secret_store_unsafe_fallback": True,
+      "set_by": "creator", "set_at": "2026-12-02T00:00:00+00:00"}}})
+    with patch.object(data_maintenance, "read_stored_file") as read:
+      refused = self.plugin.export_redmesh_file(self.actor, TENANCY, engagement, host_secret)
+      self.assertEqual((refused["status_code"], refused["error"]), (409, "file_withheld"))
+      read.assert_not_called()
+
   def test_an_archive_embedding_a_config_with_inline_credentials_is_withheld(self):
     self.files.json[ARCHIVE]["job_config"] = {"regular_password": "not-for-export", "official_password": ""}
     listed = {item["cid"]: item["withheld"] for item in self.scan()[(JOBS, "old1")]["cids"]}

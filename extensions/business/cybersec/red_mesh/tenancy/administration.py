@@ -28,7 +28,9 @@ from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, Engageme
                           normalize_context, asset_scope, with_scope,
                           asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, valid_doc_ref, valid_engagement_id,
                           ROE_RECORD_KEYS, check_conditional_cleared, is_conditional, normalize_declared_source_ips, normalize_exclusions,
-                          normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded)
+                          normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded,
+                          HOST_CREDENTIALS, WINRM_UNSUPPORTED, host_credential_of, host_credential_view,
+                          normalize_host_credential_entry)
 from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
                supporting_documents, tenant_assets, tenant_contracts)
 
@@ -946,6 +948,9 @@ class TenantAdministrationService:
     engagement = self._execution_engagement(tenant, row, entry)
     if is_conditional(entry):  # RM-165: after check 11b; a superseding engagement clears it
       raise AdministrationDenied(400, "asset_conditional")
+    # RM-167 D-03: a WinRM host credential is stored but refused at launch until the Windows audit lands (Phase 5).
+    if (host_credential_of(row, entry) or {}).get("kind") == "winrm":
+      raise AdministrationDenied(400, WINRM_UNSUPPORTED)
     launch = self._engagement_launch_set(tenant, row)
     eligible = {address for address, reason in launch.reasons.items() if reason is None}
     if selected_peers is not None and (not isinstance(selected_peers, list)
@@ -1198,7 +1203,9 @@ class TenantAdministrationService:
                # RM-281 Phase 2: a webapp entry prints the flag, false when absent.
                **({"allowUnauthenticated": asset_allows_unauthenticated(entry)} if entry["kind"] == "webapp" else {}),
                # RM-165: present only on a conditional entry.
-               **({"conditional": True} if is_conditional(entry) else {})}
+               **({"conditional": True} if is_conditional(entry) else {}),
+               # RM-167 Phase 2: a network asset's host credential, never its secret or secret reference.
+               **({"hostCredential": host_credential_view(row, entry)} if entry["kind"] == "network" else {})}
               for entry in row["assets"]]
     return {
       "tenantId": row["tenant_id"], "engagementId": row["engagement_id"],
@@ -1588,6 +1595,64 @@ class TenantAdministrationService:
     return {"tenantId": tenant_id, "engagementId": engagement_id, "stopAllAt": row["stop_all_at"],
             "stopAllGeneration": row["stop_all_generation"], "stopAllReason": row["stop_all_reason"],
             "requestId": request_id, "actor": account.account_id, "replayed": replayed, "confirmed": confirmed}
+
+  def _host_credential_target(self, actor, tenant_id, engagement_id, engagement_asset_id):
+    """RM-167 Phase 2: the active engagement row and the network asset entry a host credential is set on.
+    `assets:manage` (a Super-Tenant Admin, as the asset library). A revoked engagement is refused; a suspended
+    one is not (the credential only takes effect at a launch, which the suspend holds)."""
+    tenant, account = self._authorized_tenant(actor, tenant_id, "assets:manage")
+    engagement_id = self._engagement_id(engagement_id)
+    if not isinstance(engagement_asset_id, str) or not re.fullmatch(r"ea_[1-9][0-9]*", engagement_asset_id):
+      raise AdministrationDenied(400, "invalid_request")
+    row = self.store.get("engagement", tenant_id, engagement_id)
+    if row is None:
+      raise AdministrationDenied(404, "not_found")
+    if not row["active"]:
+      raise AdministrationDenied(400, "engagement_revoked")
+    entry = next((item for item in row["assets"] if item["engagement_asset_id"] == engagement_asset_id), None)
+    if entry is None:
+      raise AdministrationDenied(400, "engagement_asset_not_locked")
+    if entry["kind"] != "network":
+      raise AdministrationDenied(400, "host_credential_asset_kind")
+    return tenant, account, engagement_id, row
+
+  @_endpoint
+  def authorize_host_credential(self, actor, tenant_id, engagement_id, engagement_asset_id):
+    """RM-167 Phase 2: the checks before the plugin writes the secret to the secret store, outside the lock."""
+    _, account, _, _ = self._host_credential_target(actor, tenant_id, engagement_id, engagement_asset_id)
+    return {"accountId": account.account_id}
+
+  @_endpoint
+  def set_engagement_host_credential(self, actor, tenant_id, engagement_id, engagement_asset_id, credential):
+    """RM-167 Phase 2: set, replace (`credential` = `{kind, username, host_key_sha256?, secret_ref}`, the
+    reference the secret store answered) or clear (`credential` None) a network asset's host credential.
+
+    Outside the engagement hash, like suspend. Takes no secret: any other key is `host_credential_invalid`.
+    Clearing an asset without one writes nothing (`replayed`). One row read, under the administration lock.
+    Answers the engagement read plus `replayed`, `actor` (the plugin audits the change) and, when a credential
+    was replaced or cleared, `previousSecretRef` (the plugin deletes that file; it never reaches a caller).
+    """
+    if credential is not None:
+      try:
+        credential = normalize_host_credential_entry(credential)
+      except EngagementInvalid as exc:
+        raise AdministrationDenied(400, exc.code) from None
+    tenant, account, engagement_id, row = self._host_credential_target(
+      actor, tenant_id, engagement_id, engagement_asset_id)
+    stored = dict(row.get(HOST_CREDENTIALS, {}))
+    if credential is None and engagement_asset_id not in stored:
+      return {**self._engagement_row(row, tenant), "replayed": True, "actor": account.account_id}
+    previous = stored.pop(engagement_asset_id, None)
+    if credential is not None:
+      stored[engagement_asset_id] = {**credential, "set_by": account.account_id,
+                                     "set_at": datetime.now(timezone.utc).isoformat()}
+    record = {key: value for key, value in row.items() if key != HOST_CREDENTIALS}
+    self.store.put("engagement", tenant_id, engagement_id, record={**record, **({HOST_CREDENTIALS: stored} if stored else {})})
+    # `previousSecretRef` is for the plugin alone, which deletes that file and drops the key before answering.
+    return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant), "replayed": False,
+            "actor": account.account_id,
+            **({"previousSecretRef": previous["secret_ref"]}
+               if previous is not None and previous["secret_ref"] != (credential or {}).get("secret_ref") else {})}
 
   @_endpoint
   def engagement_document_ref(self, actor, tenant_id, engagement_id, document_id):
