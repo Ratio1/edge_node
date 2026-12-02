@@ -24,22 +24,44 @@ from .ssh import OUTCOME_OK, OUTCOME_STOPPED, AuditSession, AuditSessionError
 PROBE_ID = "_host_audit_ssh"
 SSH_PROBE = "_service_info_ssh"
 
-# One session per host and pass on this node, whichever worker holds the host's SSH port(s).
+# One section per host and pass on this node, whichever worker holds the host's SSH port(s), in any worker order.
+# A worker that chose a port claims the audit (one session); a worker that cannot choose writes a skip record only
+# while nobody audits and nobody recorded a skip, and the audit claim removes that record from the skipper's state.
 # simplicity: in-process and bounded; a host with two SSH ports split across two SLICE nodes gets two sessions;
 # revisit when an audited asset exposes SSH on more than one port.
 _MAX_CLAIMS = 4096
-_claims = OrderedDict()
+_claims = OrderedDict()  # (job, pass, host) -> {"audited": bool, "skip_state": the skipper's worker state or None}
 _claims_lock = threading.Lock()
 
 
-def _claim(key):
+def _slot(key):
+  slot = _claims.setdefault(key, {"audited": False, "skip_state": None})
+  while len(_claims) > _MAX_CLAIMS:
+    _claims.popitem(last=False)
+  return slot
+
+
+def _claim_audit(key):
+  """Whether this worker audits the host: the first worker that chose a port. Drops a skip record already written."""
   with _claims_lock:
-    if key in _claims:
+    slot = _slot(key)
+    if slot["audited"]:
       return False
-    _claims[key] = True
-    while len(_claims) > _MAX_CLAIMS:
-      _claims.popitem(last=False)
+    slot["audited"] = True
+    if slot["skip_state"] is not None:
+      slot["skip_state"].pop("host_audit", None)
+      slot["skip_state"] = None
     return True
+
+
+def _skip(worker, key, host, section, reason):
+  """A skip record, unless the host is audited or already holds one on this node."""
+  with _claims_lock:
+    slot = _slot(key)
+    if slot["audited"] or slot["skip_state"] is not None:
+      return
+    slot["skip_state"] = worker.state
+    _record(worker, host, section, "skipped", reason)
 
 
 def audit_scope(config):
@@ -147,9 +169,10 @@ def _run(worker, session_cls):
     return
   host = worker.target
   identity = getattr(worker, "_execution_identity", None)
-  # Claimed before anything is recorded: only the claimant writes the host's section, so the merge holds one.
-  if not _claim((worker.job_id, identity[1] if isinstance(identity, tuple) and len(identity) > 1 else None, host)):
-    return  # another worker of this node handles the host in this pass
+  key = (worker.job_id, identity[1] if isinstance(identity, tuple) and len(identity) > 1 else None, host)
+  with _claims_lock:
+    if _slot(key)["audited"]:
+      return  # another worker of this node audits the host in this pass
   from ..transport_guard import exempt  # imported here, as the worker does: it loads `requests`
   section = {"transport": "ssh", "port": None, "engagement_asset_id": scope["engagement_asset_id"]}
   try:
@@ -158,22 +181,24 @@ def _run(worker, session_cls):
   except Exception:
     row = None
   if row is None:
-    return _record(worker, host, section, "skipped", "engagement_unavailable")
+    return _skip(worker, key, host, section, "engagement_unavailable")
   credential = (row.get(HOST_CREDENTIALS) or {}).get(scope["engagement_asset_id"])
   if credential is None:
     return  # an asset without a host credential skips the audit
   if credential.get("kind") != "ssh":
-    return _record(worker, host, section, "skipped", "credential_kind_unsupported")
+    return _skip(worker, key, host, section, "credential_kind_unsupported")
   reason = _engagement_closed(row, scope)
   if reason:
-    return _record(worker, host, section, "skipped", reason)
+    return _skip(worker, key, host, section, reason)
   asset_key = credential.get("host_key_sha256")
   section["host_key_source"] = "asset" if asset_key else "probe"
   port, expected, reason = _choose_port(ports, asset_key)
   section["port"] = port
   if reason:
     section["ssh_ports"] = list(ports)
-    return _record(worker, host, section, "skipped", reason)
+    return _skip(worker, key, host, section, reason)
+  if not _claim_audit(key):
+    return  # another worker of this node chose a port first
   _session(worker, host, port, section, scope, row, credential, expected, session_cls)
 
 

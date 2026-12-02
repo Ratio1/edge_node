@@ -255,6 +255,32 @@ class TestHostAuditHook(unittest.TestCase):
     self.assertEqual(first.state["host_audit"]["192.0.2.10"]["status"], "completed")
     self.assertNotIn("host_audit", second.state)
 
+  def test_a_worker_that_cannot_choose_never_blocks_one_that_can(self):
+    # Reverse order: the worker holding only the non-matching port (a honeypot on :22) runs first.
+    row = self._with_asset_key()
+    skipper = self._worker(row=row, keys={22: PROBE_KEY})
+    self._run(skipper)
+    self.assertEqual(skipper.state["host_audit"]["192.0.2.10"]["reason"], "host_key_mismatch")
+    auditor = self._worker(row=row, keys={2222: ASSET_KEY})
+    self._run(auditor)
+    late = self._worker(row=row, keys={2200: None})  # a third worker that cannot choose either
+    self._run(late)
+    [session] = FakeSession.instances
+    self.assertEqual(session.port, 2222)
+    self.assertEqual(auditor.state["host_audit"]["192.0.2.10"]["status"], "completed")
+    # One section per host on the node: the skip record gave way to the audit.
+    self.assertNotIn("host_audit", skipper.state)
+    self.assertNotIn("host_audit", late.state)
+
+  def test_one_skip_record_when_no_worker_can_choose(self):
+    row = self._with_asset_key()
+    first, second = self._worker(row=row, keys={22: PROBE_KEY}), self._worker(row=row, keys={2222: None})
+    self._run(first)
+    self._run(second)
+    self.assertEqual(first.state["host_audit"]["192.0.2.10"]["reason"], "host_key_mismatch")
+    self.assertNotIn("host_audit", second.state)
+    self.assertEqual(FakeSession.instances, [])
+
   def test_one_session_per_host(self):
     for node, mirrored in (("node-b", True), ("node-a", True), ("node-a", False)):
       worker = self._worker(owner=_Owner(_row(), ee_addr=node),

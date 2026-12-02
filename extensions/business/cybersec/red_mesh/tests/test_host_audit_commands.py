@@ -91,6 +91,11 @@ class TestChecks(unittest.TestCase):
     self.assertIn("RHSA-2030:0101", finding.evidence)
     critical = checks.audit_findings(_ok(security_updates={"count": 1, "severities": {"Critical": 1}}))[0]
     self.assertEqual(critical.severity, Severity.HIGH)
+    self.assertEqual(critical.evidence, "dnf updateinfo list --security lists pending security updates")
+    many = [{"id": f"RHSA-2030:{n:04d}", "severity": "Moderate"} for n in range(12)]
+    [capped] = checks.audit_findings(_ok(security_updates={"count": 12, "advisories": many}))
+    self.assertTrue(capped.evidence.endswith("RHSA-2030:0009, and more"))
+    self.assertNotIn("RHSA-2030:0010", capped.evidence)
     self.assertEqual(checks.audit_findings(_ok(security_updates={"count": 0})), [])
 
   def test_weak_sshd_settings(self):

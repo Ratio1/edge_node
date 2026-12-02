@@ -24,6 +24,7 @@ WEAK_SSHD = (
 # A Critical advisory pending: an unconfirmed exploitable flaw (HIGH); any other: outdated software (MEDIUM).
 _UPDATE_CRITICAL = (Severity.HIGH, V.RCE_UNCONFIRMED)
 _UPDATE_OTHER = (Severity.MEDIUM, V.UNSUPPORTED_SOFTWARE)
+_EVIDENCE_ADVISORIES = 10
 
 
 def _facts(facts, command_id):
@@ -46,7 +47,9 @@ def security_update_findings(facts):
     return []
   severities = updates.get("severities") or {}
   severity, vector = _UPDATE_CRITICAL if severities.get("Critical") else _UPDATE_OTHER
-  advisories = ", ".join(entry["id"] for entry in updates.get("advisories") or [])
+  ids = [entry["id"] for entry in updates.get("advisories") or []]
+  # At most 10 advisory ids; the rest are named only as "and more" (counts stay out of the evidence).
+  advisories = ", ".join(ids[:_EVIDENCE_ADVISORIES]) + (", and more" if ids[_EVIDENCE_ADVISORIES:] else "")
   by_severity = ", ".join(f"{name} {number}" for name, number in sorted(severities.items()))
   # Counts stay in the description (target-stable: one worker audits the host); the evidence names the advisories.
   return [Finding(
@@ -54,7 +57,8 @@ def security_update_findings(facts):
     cvss_vector=vector,
     title="Security updates pending on the host",
     description=f"The {_PROBE} found {updates['count']} pending security updates ({by_severity}).",
-    evidence=f"dnf updateinfo list --security: {advisories}",
+    evidence=(f"dnf updateinfo list --security: {advisories}" if advisories
+              else "dnf updateinfo list --security lists pending security updates"),
     remediation="Apply the pending security updates (dnf upgrade --security) and restart the affected services.",
     owasp_id="A06:2021",
     cwe_id="CWE-1104",
