@@ -34,6 +34,31 @@ def size_bytes(value, default_unit="b"):
   return amount
 
 
+def docker_memory_limits(value):
+  """Convert a container RAM allocation to Docker's hard and soft limits.
+
+  Parameters
+  ----------
+  value : str or number
+    RAM allocation in the signed resource grammar.
+
+  Returns
+  -------
+  tuple[int, int]
+    Whole-byte hard limit and its ninety-percent reservation.
+
+  Examples
+  --------
+  >>> docker_memory_limits("1t")
+  (1099511627776, 989560464998)
+  """
+  hard = int(size_bytes(value))  # Docker enforces whole bytes regardless of the input unit.
+  soft = hard * 9 // 10  # Keep the existing CAR reservation proportion.
+  if soft < 6 * 1024 ** 2:
+    raise ValueError("Container memory must support Docker's minimum 6 MiB reservation.")
+  return hard, soft
+
+
 def format_memory_to_standard(self, memory_value):
   """
   Convert memory value to standard format (string with unit).

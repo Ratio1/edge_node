@@ -1,6 +1,9 @@
 # The node can advertise source policy as soon as it admits a pipeline, before plugin construction.
 DEPLOYMENT_SOURCE_MODES = True
 
+# Core calls this Edge-owned resolver only for authenticated probes of an already stopped operation.
+from extensions.business.container_apps.volume_capacity import measure_layout as DEPLOYMENT_VOLUME_PROBE
+
 from naeural_core.constants import ADMIN_PIPELINE, ADMIN_PIPELINE_FILTER, ADMIN_PIPELINE_EXCLUSIONS
 
 

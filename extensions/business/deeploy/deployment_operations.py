@@ -25,12 +25,14 @@ from zoneinfo import ZoneInfo
 from collections import OrderedDict
 
 from naeural_core import constants as ct
-from .container_allocations import redistribution_requirements
+from .container_allocations import redistribution_requirements, volume_capacity_rows
+from extensions.business.container_apps.volume_capacity import layout_key
 from naeural_core.business.deployment_lifecycle import SOURCE_FAILURES, deployment_source_mode
 from ratio1.const.base import BCct, dAuth
 # The SDK client's error for a secret record a dAuth server refused for its size: it ends a preparation at once.
 from ratio1.bc.base import DauthSecretRecordTooLarge
 from extensions.business.container_apps.container_utils import configured_image_ref, image_repository
+from extensions.utils.memory_formatter import docker_memory_limits
 from extensions.utils.per_node_config import iter_overlays, normalize_config, PER_NODE_CONFIG_KEYS
 from .selected_secrets import inherit_selections
 from .relink_placement import relink_configs, relink_pipeline
@@ -1587,6 +1589,9 @@ class _DeploymentOperationsMixin:
     plan = dict(configs=configs, previous_configs=previous_configs)
     if budgets:
       plan["resource_requirements"] = budgets  # Immutable desired CPU, RAM and persistent disk allocations.
+      for node, required in budgets.items():
+        if Decimal(required[2]) > 0:
+          volume_capacity_rows(configs[node], node)  # Validate the storage probe projection before retiring the prior job.
     if repair:
       # Keep signed historic and fresh receipts in the immutable plan under their actual signer.
       plan["repair_evidence"] = dict(stopped=repair["stopped"], inspections=repair["inspections"], seals=repair["seals"])
@@ -1900,6 +1905,16 @@ class _DeploymentOperationsMixin:
       payload = copy.deepcopy(config) if action == "start" else {
         "NAME": operation["app_id"], "TYPE": config["TYPE"],
       }
+      if action == "start" and operation.get("mutation") == RESOURCE_REDISTRIBUTION:
+        for plugin in payload["PLUGINS"]:
+          if plugin["SIGNATURE"].upper() in CONTAINERIZED_APPS_SIGNATURES:
+            for instance in plugin["INSTANCES"]:
+              resources = instance.get("CONTAINER_RESOURCES", {})
+              value = resources.get("memory")
+              if isinstance(value, str) and value.strip().lower().endswith(("t", "tb")):
+                # Earlier workers forward the original spelling directly to Docker. Preserve its exact hard limit.
+                hard, _ = docker_memory_limits(value)
+                resources["memory"] = f"{hard >> 20}m" if hard % (1 << 20) == 0 else f"{hard}b"
       if action == "start" and (attempt == "restore" or operation.get("mutation") == "owner_transfer"):
         bindings = operation.get("retired_runtime", {}).get(node, {})
         for plugin in payload.get("PLUGINS", []):
@@ -1924,6 +1939,9 @@ class _DeploymentOperationsMixin:
               raise RuntimeError("Previous runtime artifacts are unavailable.")
             instance["DEEPLOY_RUNTIME_ARTIFACTS"] = copy.deepcopy(artifacts)
       payload["DEEPLOY_OPERATION"] = self._operation_metadata(operation, attempt, action)
+      if action == "check_volume_capacity_v1":
+        # The retire revision identifies the durable stopped attempt. Send only the proposed storage layout.
+        payload["DEEPLOY_OPERATION"].update(node_addr=node, volume_rows=config["volume_rows"])
       if self._deployment_operations_stop.is_set():
         return
       if action == "start" and operation.get("mutation") == STATELESS_REPLACEMENT:
@@ -1948,7 +1966,7 @@ class _DeploymentOperationsMixin:
         return self._advance_deployment_operation(operation)
     return self._advance_deployment_operation(operation)
 
-  def _post_retirement_capacity(self, node, stopped_at, required):
+  def _post_retirement_capacity(self, node, stopped_at, required, volume_key=None):
     """Check one direct heartbeat sampled after the signed stop receipt.
 
     Parameters
@@ -1959,6 +1977,8 @@ class _DeploymentOperationsMixin:
       Sender-clock timestamp of its signed complete stop.
     required : list
       Desired CPU cores and memory/disk bytes as exact decimal strings.
+    volume_key : str, optional
+      Opaque digest of the target worker, immutable operation and positive storage layout.
 
     Returns
     -------
@@ -1985,12 +2005,24 @@ class _DeploymentOperationsMixin:
       sampled = recent[0]
       if not sampled > stopped_at:
         return None, False  # Delayed pre-stop packets and stale or future-dated samples cannot credit capacity.
-      cores, load, ram, disk = (Decimal(str(hb[key])) for key in
-                                (ct.HB.CPU_NR_CORES, ct.HB.CPU_USED, ct.HB.AVAILABLE_MEMORY, ct.HB.AVAILABLE_DISK))
-      if not all(value.is_finite() and value >= 0 for value in (cores, load, ram, disk)) or load > 100:
+      cores, load, ram = (Decimal(str(hb[key])) for key in
+                          (ct.HB.CPU_NR_CORES, ct.HB.CPU_USED, ct.HB.AVAILABLE_MEMORY))
+      if not all(value.is_finite() and value >= 0 for value in (cores, load, ram)) or load > 100:
         return None, False
-      free = (cores * (100 - load) / 100, ram * 1024 ** 3, disk * 1024 ** 3)
-      return sampled, all(observed >= Decimal(wanted) for observed, wanted in zip(free, required, strict=True))
+      cpu_needed, ram_needed, storage_needed = map(Decimal, required)
+      if storage_needed > 0:
+        # Legacy workers and general/display disk measurements cannot certify a particular volume layout.
+        samples = hb.get("DEPLOYMENT_VOLUME_CAPACITY_V1")
+        proof = samples.get(volume_key) if isinstance(samples, dict) else None
+        if (not isinstance(proof, dict) or proof.get("layout") != volume_key or proof.get("EE_SENDER") != node
+            or proof.get("fits") is not True or type(proof.get("checked_at")) not in (int, float)):
+          return sampled, False
+        observed = proof["checked_at"]
+        if not (stopped_at < observed and observed <= sampled + .001 and 0 <= self.time() - observed <= 60):
+          return sampled, False  # CURRENT_TIME is rendered to milliseconds on the worker.
+        if not self.bc.verify(proof, return_full_info=True, log_hash_sign_fails=False).valid:
+          return sampled, False  # Direct heartbeat ingest may be configured to accept unsigned diagnostics.
+      return sampled, cores * (100 - load) / 100 >= cpu_needed and ram * 1024 ** 3 >= ram_needed
     except (KeyError, ValueError, TypeError, OverflowError, InvalidOperation, OSError, RuntimeError):
       return None, False  # Unknown telemetry leaves the bounded recovery deadline running.
 
@@ -2106,7 +2138,19 @@ class _DeploymentOperationsMixin:
       first_samples = dict(operation.get("first_capacity_sample", {}))
       missing = []
       for node, required in plan["resource_requirements"].items():
-        sampled, sufficient = self._post_retirement_capacity(node, operation["capacity_after"].get(node), required)
+        key = None
+        if Decimal(required[2]) > 0:
+          try:
+            rows = volume_capacity_rows(configs[node], node)
+          except (TypeError, ValueError, KeyError, AttributeError):
+            rows = []  # An unverifiable older saved plan waits for its existing restoration deadline.
+          if rows:
+            key = layout_key(node, operation["operation_id"], rows)
+            if self.time() < operation["deadline"]:
+              # Reuse the ten-second command cadence. Legacy workers refuse the read-only, unknown action.
+              request = {"TYPE": configs[node]["TYPE"], "volume_rows": rows}
+              self._send_operation_commands(operation, {node: request}, "retire", "check_volume_capacity_v1", {})
+        sampled, sufficient = self._post_retirement_capacity(node, operation["capacity_after"].get(node), required, key)
         if sampled is None or not sufficient or sampled <= first_samples.get(node, float("inf")):
           missing.append(node)
         if sampled is not None:
