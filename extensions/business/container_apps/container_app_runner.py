@@ -84,6 +84,7 @@ from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTun
 
 from .container_utils import _ContainerUtilsMixin, image_repository
 from .fixed_volume import safe_path_component
+from .docker_store import uses_store
 from .cockroachdb_readiness import is_cockroachdb_service, probe_cockroachdb_readiness
 from .mixins import (
   _FixedSizeVolumesMixin,
@@ -119,13 +120,7 @@ _CONTAINER_LOGS_FILE = "container_logs.pkl"
 # Kept here only so we can migrate content once; do not use for new writes.
 _LEGACY_CONTAINER_APPS_SUBFOLDER = "container_apps"
 
-# Seconds a node runs before the one sweep of its Docker store (`_maybe_sweep_docker_store`): one hour, by which
-# the apps of the run hold their images through their containers.
-_STORE_SWEEP_DELAY = 3600
 
-# Key, in the memory all plugins of a node share, under which the app thread that sweeps the store leaves its marker.
-# State of this module would not do: the node loads the module again for every plugin instance it creates.
-_STORE_SWEEP_KEY = "__docker_store_sweep"
 
 
 class ContainerState(Enum):
@@ -1634,6 +1629,7 @@ class ContainerAppRunnerPlugin(
     return True
 
 
+  @uses_store
   def on_init(self):
     """
     Lifecycle hook called once the plugin is initialized.
@@ -1750,6 +1746,7 @@ class ContainerAppRunnerPlugin(
     return
 
 
+  @uses_store
   def on_command(self, data, **kwargs):
     """
     Handle instance commands sent to the plugin.
@@ -5101,109 +5098,6 @@ class ContainerAppRunnerPlugin(
       return self._check_image_updates(self.time(), stopped=True)
     return False
 
-  def _maybe_sweep_docker_store(self):
-    """
-    Remove from the node's Docker store, once per node run, what no app of this run uses.
-
-    The node image keeps the store of the node's inner Docker daemon across node restarts (`docker/daemon.json`),
-    so the app images are there at the next start. Before, the store was deleted with the node container at every
-    stop, which also removed everything left behind. This sweep takes over that part, one hour into the node run:
-    the stopped containers an earlier run left (a killed node removes none), the anonymous volumes no container
-    holds, and every image no container uses (the image a moved tag left behind, the image of an app that is no
-    longer on this node), each with all its tags. An image a container uses keeps all its tags, so an app
-    configured by any of them finds it at its next start. After it the store holds the images of the apps that
-    have a container, plus what this run adds later, as a store did before within one run. It logs one line: the
-    bytes the container and volume requests freed and the number of images removed.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    docker.errors.APIError
-      When the Docker daemon refuses a request, except the removal of an image in use, which it refuses with 409
-      and the sweep passes over.
-    requests.exceptions.RequestException
-      When the daemon does not answer a request within the client timeout (`ReadTimeout`, 60 s) or cannot be
-      reached. Either error is raised into the plugin loop, which logs it, and the sweep is not tried again in
-      this node run.
-
-    Notes
-    -----
-    `process` calls this first in every lap, in every state of the app, so a node whose apps cannot start still
-    sweeps. All apps of a node share one store, so one sweep serves them all: the first app thread that comes
-    here after the delay does it, on its own Docker client, and leaves a marker in the memory the plugins of a
-    node share.
-    An app that has no container at that moment (stopped by hand, waiting for another app or for its image) loses
-    its stored image and pulls it at its next start, as every app did at every node start before. Only containers
-    created before this node run are removed: a container of this run that has exited stays for inspection.
-    The start of the run is the current time less the node's running time; a node clock set forward by more than
-    the age of a stopped container of this run would make that container count as left by an earlier run.
-    The images are listed first, then the containers, then each unused image is removed by id and with force. An
-    image pulled after the image list is not looked at. Docker refuses with 409 the removal of an image a running
-    container uses, also of one started after the container list; the sweep keeps such an image and goes on, as
-    Docker's prune did. Force passes over stopped containers, so an image whose container was created after the
-    container list and not started yet is removed: that window runs from the container list to the removal of that
-    image, where Docker's prune, without force, checked each image when it removed it.
-    Each request waits for Docker at most the client timeout (60 s); a store too large or a host too slow for
-    that ends the sweep with the `ReadTimeout` above, with what was removed so far removed.
-
-    Examples
-    --------
-    >>> self._maybe_sweep_docker_store()   # does nothing in the first hour of the node run, and nothing after the sweep
-    """
-    if self.get_node_running_time() < _STORE_SWEEP_DELAY:
-      # Too early in the node run: apps are still starting and do not hold their images yet.
-      return
-    # A marker of this call only. `setdefault` stores the first marker of the node run and hands back the stored one,
-    # in one step, so exactly one app thread gets its own back; no lap of any app ever waits.
-    marker = object()
-    if self.plugins_shmem.setdefault(_STORE_SWEEP_KEY, marker) is not marker:
-      # The store was already swept in this node run, by this app or by another.
-      return
-    # When this node run started, in whole seconds: every container an earlier run left is older, none of this run is.
-    run_started = int(self.time() - self.get_node_running_time())
-    # Stopped containers created before this node run: what a killed node left of apps that are gone or not started
-    # yet. They are removed first, because an image or a volume a container holds is in use for Docker.
-    containers = self.docker_client.containers.prune(filters={"until": run_started})
-    # Anonymous volumes no container holds: a container is removed without them, and no later container gets them.
-    volumes = self.docker_client.volumes.prune()
-    # Every image of the store, tagged ones too, listed before the containers: an image pulled after this list is not
-    # looked at, and the slow part of the list (one inspect per image) comes before the container list, not between
-    # that list and the removals.
-    images = self.docker_client.images.list()
-    # The ids of the images the remaining containers use, running or stopped, in one request (`sparse`: no inspect
-    # per container). These images keep every tag: Docker's prune of tagged images deletes each tag of every image and
-    # refuses only the last one of an image in use, so an app configured by another tag of it lost its image.
-    used = {container.attrs["ImageID"] for container in self.docker_client.containers.list(all=True, sparse=True)}
-    # Every other image: superseded versions and removed apps.
-    unused = [image for image in images if image.id not in used]
-    # The images actually removed, for the log line: an image Docker keeps is not counted.
-    removed = 0
-    # Each of them is removed on its own.
-    for image in unused:
-      try:
-        # By id and with force, so it goes with all its tags (without force Docker refuses an image with several).
-        self.docker_client.images.remove(image.id, force=True)
-        # One image fewer in the store.
-        removed += 1
-      # Docker refuses with 409 ("conflict"), even with force, an image a running container uses (a container started
-      # on it after the container list) or one another image is built on: it is in use, so it stays and the sweep goes
-      # on with the next image, as Docker's prune of tagged images passed over it.
-      except docker.errors.APIError as error:
-        if error.status_code != 409:
-          # Any other refusal is raised into the plugin loop, as every other Docker error of the sweep.
-          raise
-    # Bytes the container and volume requests freed (a removal by id does not report bytes) and the images removed,
-    # for the one log line of the sweep.
-    freed = containers["SpaceReclaimed"] + volumes["SpaceReclaimed"]
-    self.P(
-      f"Docker store swept once for this node run: {freed} bytes freed by containers and volumes, "
-      f"{removed} unused images removed"
-    )
-    return
-
   def _perform_periodic_monitoring(self):
     """
     Perform periodic monitoring tasks.
@@ -5358,12 +5252,12 @@ class ContainerAppRunnerPlugin(
     return False
 
 
+  @uses_store
   def process(self):
     """
     Main process loop for the plugin.
 
     Called every PROCESS_DELAY seconds. Performs:
-    0. Sweep the node's Docker store when that is due (once per node run, by one app)
     1. Check for paused state (manual stop)
     2. Handle initial launch if container not started
     3. Initialize and start tunnel engine if needed
@@ -5376,11 +5270,6 @@ class ContainerAppRunnerPlugin(
     -------
     None
 
-    Raises
-    ------
-    docker.errors.APIError, requests.exceptions.RequestException
-      From the store sweep, in the one lap of a node run that does it (`_maybe_sweep_docker_store`).
-
     Notes
     -----
     The process loop implements a state machine for container lifecycle
@@ -5388,14 +5277,8 @@ class ContainerAppRunnerPlugin(
 
     Examples
     --------
-    >>> self.process()   # one lap: sweep when due, then start, watch or restart the app's container
+    >>> self.process()   # Start, monitor or restart the app container.
     """
-    # First in every lap, whatever state the app is in: the one sweep of the node's Docker store, when it is due.
-    # The store now survives a node restart, so only this sweep frees it. From the monitoring of a running app,
-    # where the call was before, a node whose apps cannot start (store on a full disk), are stopped by hand or
-    # have no container yet never reached it and kept a full store until its host was cleaned by hand.
-    self._maybe_sweep_docker_store()
-
     # Use state machine instead of deprecated _is_manually_stopped flag
     if self.container_state == ContainerState.PAUSED:
       # Log paused message periodically instead of every process cycle

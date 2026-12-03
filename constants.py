@@ -25,6 +25,7 @@ ADMIN_PIPELINE_EXCLUSIONS = [
 
 ADMIN_PIPELINE = {
   **ADMIN_PIPELINE,
+  "DOCKER_STORE_MONITOR": {},  # The retained inner store also needs maintenance on an idle worker.
 
   "UPDATE_MONITOR_01": {
     **ADMIN_PIPELINE.get("UPDATE_MONITOR_01", {}),
