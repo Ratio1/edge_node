@@ -580,9 +580,10 @@ class TestAllowUnauthenticated(unittest.TestCase):
   def test_a_request_keeps_true_refuses_the_rest_and_the_copy_stores_it_for_a_webapp_only(self):
     ask = lambda value, asset=ASSET_2: normalize_asset_requests([{"asset_id": asset, "allow_unauthenticated": value}], keep_all=True)
     self.assertEqual(ask(True), [{"asset_id": ASSET_2, "allow_unauthenticated": True}])
-    # `false` is the default: kept by a draft update (it resets a held `true`), dropped otherwise.
+    # RM-300: an explicit `false` is kept on create too (the opt-out of the write-time default), not only by a draft update.
     self.assertEqual(ask(False), [{"asset_id": ASSET_2, "allow_unauthenticated": False}])
-    self.assertEqual(normalize_asset_requests([{"asset_id": ASSET_2, "allow_unauthenticated": False}]), [{"asset_id": ASSET_2}])
+    self.assertEqual(normalize_asset_requests([{"asset_id": ASSET_2, "allow_unauthenticated": False}]),
+                     [{"asset_id": ASSET_2, "allow_unauthenticated": False}])
     for bad in ("true", 1, None):
       with self.subTest(bad), self.assertRaises(EngagementInvalid) as caught:
         ask(bad)
@@ -590,7 +591,8 @@ class TestAllowUnauthenticated(unittest.TestCase):
     held = build_engagement_assets([{"asset_id": ASSET_2, "allow_unauthenticated": True}], library().get)
     self.assertIs(held[0]["allow_unauthenticated"], True)
     self.assertTrue(asset_allows_unauthenticated(held[0]))
-    self.assertFalse(asset_allows_unauthenticated(build_engagement_assets([{"asset_id": ASSET_2}], library().get)[0]))
+    self.assertFalse(asset_allows_unauthenticated(build_engagement_assets(
+      [{"asset_id": ASSET_2, "allow_unauthenticated": False}], library().get)[0]))
     # A held draft entry keeps it when the request does not name it.
     self.assertIs(build_engagement_assets([{"asset_id": ASSET_2}], {ASSET_2: held[0]}.get)[0]["allow_unauthenticated"], True)
     # An explicit `false` clears it; the stored form drops the key.
@@ -605,6 +607,16 @@ class TestAllowUnauthenticated(unittest.TestCase):
       with self.subTest(asset), self.assertRaises(EngagementInvalid) as caught:
         build_engagement_assets([{"asset_id": asset, "allow_unauthenticated": True}], library().get)
       self.assertEqual(caught.exception.code, "allow_unauthenticated_invalid")
+
+  def test_rm300_a_new_webapp_pick_defaults_to_true_an_explicit_false_stores_nothing_and_a_held_entry_keeps_its_value(self):
+    # RM-300: the write-time default reaches a newly picked webapp asset only (a registered row, no `engagement_asset_id`).
+    picked = build_engagement_assets([{"asset_id": asset} for asset in (ASSET_1, ASSET_2, ASSET_3)], library().get)
+    self.assertEqual([entry.get("allow_unauthenticated") for entry in picked], [None, True, None])
+    opted_out = build_engagement_assets([{"asset_id": ASSET_2, "allow_unauthenticated": False}], library().get)[0]
+    self.assertNotIn("allow_unauthenticated", opted_out)
+    # A held entry without the key (a pre-release row, or one opted out) stays without it when the request does not name it.
+    self.assertNotIn("allow_unauthenticated", build_engagement_assets([{"asset_id": ASSET_2}], {ASSET_2: opted_out}.get)[0])
+    self.assertIs(build_engagement_assets([{"asset_id": ASSET_2}], {ASSET_2: picked[1]}.get)[0]["allow_unauthenticated"], True)
 
 
 class TestEngagementStoreKind(unittest.TestCase):

@@ -498,8 +498,8 @@ def normalize_asset_requests(value, keep_all=False):
   """RM-125 phase 2b: the public request form, each entry `{asset_id}` and, RM-277, the asset's
   `authorized_ports` and `authorized_tests` (shape only, kept when restricted, so an "all" request
   replays as before the scope; `keep_all`: an explicit "all" stays, a draft's reset of a held asset).
-  RM-281: `credential_attempts` follows the same rule (`allowed` is its default); so does
-  `allow_unauthenticated` (`false` is its default, a draft's reset of a held `true`).
+  RM-281: `credential_attempts` follows the same rule (`allowed` is its default). RM-300: an explicit
+  `allow_unauthenticated` is always kept (`false` opts a newly picked webapp asset out of the write-time default).
 
   Pure (no store read): this is what the replay intent covers. The target, name and kind are never
   sent; `build_engagement_assets` copies them from the registered asset at write time.
@@ -520,8 +520,7 @@ def normalize_asset_requests(value, keep_all=False):
     if ALLOW_UNAUTHENTICATED in entry:
       if not isinstance(entry[ALLOW_UNAUTHENTICATED], bool):
         raise EngagementInvalid("allow_unauthenticated_invalid")
-      if keep_all or entry[ALLOW_UNAUTHENTICATED]:
-        request[ALLOW_UNAUTHENTICATED] = entry[ALLOW_UNAUTHENTICATED]
+      request[ALLOW_UNAUTHENTICATED] = entry[ALLOW_UNAUTHENTICATED]
     if CONDITIONAL in entry:  # RM-165: the same rule, `false` its default
       if not isinstance(entry[CONDITIONAL], bool):
         raise EngagementInvalid("conditional_invalid")
@@ -553,6 +552,9 @@ def build_engagement_assets(requests, lookup):
       raise EngagementInvalid("credential_attempts_invalid")
     if ALLOW_UNAUTHENTICATED in request and target["kind"] != "webapp":
       raise EngagementInvalid("allow_unauthenticated_invalid")
+    # RM-300: a newly picked webapp asset (a registered row, no `engagement_asset_id`) allows an anonymous scan unless
+    # the request says `false`; a held entry keeps what it stores, so a pre-release row keeps no key = not allowed.
+    allow_default = row.get(ALLOW_UNAUTHENTICATED, target["kind"] == "webapp" and "engagement_asset_id" not in row)
     assets.append({
       "engagement_asset_id": engagement_asset_id_for(index), "asset_id": row["asset_id"],
       "display_name": row["display_name"], "kind": target["kind"], "target": target,
@@ -561,7 +563,7 @@ def build_engagement_assets(requests, lookup):
       **{key: request.get(key, row.get(key, "all")) for key in scope_keys(target["kind"])},
       # RM-281: the same, stored only when not `allowed`.
       **({CREDENTIAL_ATTEMPTS: "auth_only"} if request.get(CREDENTIAL_ATTEMPTS, credential_attempts_of(row)) == "auth_only" else {}),
-      **({ALLOW_UNAUTHENTICATED: True} if request.get(ALLOW_UNAUTHENTICATED, row.get(ALLOW_UNAUTHENTICATED)) is True else {}),
+      **({ALLOW_UNAUTHENTICATED: True} if request.get(ALLOW_UNAUTHENTICATED, allow_default) is True else {}),
       # RM-165: a held copy keeps `conditional` unless the request clears it.
       **({CONDITIONAL: True} if request.get(CONDITIONAL, row.get(CONDITIONAL)) is True else {})})
     normalize_authorized_tests(assets[-1]["authorized_tests"], {target["kind"]})

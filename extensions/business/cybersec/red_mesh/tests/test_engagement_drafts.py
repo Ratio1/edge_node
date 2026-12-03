@@ -1037,7 +1037,9 @@ class TestEngagementReplacement(_EngagementDraftCase):
     draft_id = self.child(parent)["engagement_draft_id"]
     self.fill(draft_id, assets=[pick(self.asset_in(parent)), pick(self.asset_in(parent, WEBAPP))])
     row = self.stored_child(draft_id)
-    row["assets"] = [{key: value for key, value in entry.items() if not key.startswith("authorized_")} for entry in row["assets"]]
+    # RM-300: an RM-251 row predates `allow_unauthenticated` too, so the copy drops the write-time default.
+    row["assets"] = [{key: value for key, value in entry.items() if not key.startswith("authorized_") and key != "allow_unauthenticated"}
+                     for entry in row["assets"]]
     row.update(authorized_ports=[[1, 1024]], authorized_tests=["web_discovery"])
     self.repo.put("engagement_draft", draft_id, record=row)
     read = ok(self, self.plugin.get_engagement_draft(self.actor, draft_id))
@@ -1206,6 +1208,42 @@ class TestEngagementReplacement(_EngagementDraftCase):
     ok(self, self.plugin.activate_engagement_draft(self.actor, again))
     self.assertEqual(self.engagement("en_" + again[4:])["assets"][0]["credential_attempts"], "auth_only")
 
+  def test_rm300_a_replace_copy_of_a_webapp_row_without_allow_unauthenticated_keeps_it_absent(self):
+    # RM-300: the write-time default reaches a newly picked asset only; a re-issue keeps the held entry as it is.
+    web = self.asset_in(self.tenant_id, WEBAPP)
+    old = ok(self, self.plugin.create_engagement(
+      self.actor, self.tenant_id, str(uuid4()), "Unmarked", COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+      [dict(pick(web), allow_unauthenticated=False)], []))["engagementId"]
+    self.assertNotIn("allow_unauthenticated", self.engagement(old)["assets"][0])
+    draft_id = ok(self, self.plugin.create_engagement_draft(
+      self.actor, self.tenant_id, str(uuid4()), "Unmarked again", supersedes=old))["engagement_draft_id"]
+    self.assertNotIn("allow_unauthenticated", ok(self, self.plugin.get_engagement_draft(self.actor, draft_id))["assets"][0])
+    self.fill(draft_id, assets=[{"asset_id": web}])
+    self.assertNotIn("allow_unauthenticated", self.stored_child(draft_id)["assets"][0])
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertNotIn("allow_unauthenticated", self.engagement("en_" + draft_id[4:])["assets"][0])
+
+  def test_rm300_a_webapp_newly_picked_in_a_draft_allows_unauthenticated_through_the_pack_and_activation(self):
+    # RM-300: the write-time default reaches a draft pick too; an explicit false on the pick stores nothing.
+    web = self.asset_in(self.tenant_id, WEBAPP)
+    opted_out = self.child(self.tenant_id)["engagement_draft_id"]
+    self.fill(opted_out, assets=[dict(pick(web), allow_unauthenticated=False)])
+    self.assertNotIn("allow_unauthenticated", self.stored_child(opted_out)["assets"][0])
+    draft_id = self.child(self.tenant_id)["engagement_draft_id"]
+    self.fill(draft_id, assets=[pick(web)])
+    self.assertIs(self.stored_child(draft_id)["assets"][0]["allow_unauthenticated"], True)
+    # The pack must print `allowUnauthenticated: true`; one that prints false is `draft_changed`.
+    refused(self, self.generate_pack_raw(draft_id, self.pack_snapshot(draft_id, assets=[
+      {"assetId": web, "credentialAttempts": "allowed", "allowUnauthenticated": False}])), 409, "draft_changed")
+    snapshot = self.pack_snapshot(draft_id)
+    self.assertIn('"allowUnauthenticated":true', snapshot.replace(" ", ""))
+    self.generate_pack(draft_id, snapshot=snapshot)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"], {web: ["all", "all", {"allow_unauthenticated": True}]})
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertIs(self.engagement("en_" + draft_id[4:])["assets"][0]["allow_unauthenticated"], True)
+
   def test_the_pack_scope_carries_the_key_as_a_third_element_and_a_pack_from_before_it_stays_valid(self):
     # RM-281: `[ports, tests]` stays the shape for an asset without a non-default key.
     parent = self.tenant_id
@@ -1235,7 +1273,7 @@ class TestEngagementReplacement(_EngagementDraftCase):
     parent = self.tenant_id
     draft_id = self.child(parent)["engagement_draft_id"]
     web = self.asset_in(parent, WEBAPP)
-    self.fill(draft_id, assets=[pick(web)])
+    self.fill(draft_id, assets=[dict(pick(web), allow_unauthenticated=False)])  # RM-300: opt out of the default
     stale = lambda: "item:engagement_pack_stale" in ok(
       self, self.plugin.get_engagement_draft(self.actor, draft_id))["completeness"]["missing"]
     # A pack from Phase 1 prints no `allowUnauthenticated`; one from this phase prints false.
