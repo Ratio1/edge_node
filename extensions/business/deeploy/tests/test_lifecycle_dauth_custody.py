@@ -501,7 +501,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     previous = pipeline()
     previous["PLUGINS"][0]["SIGNATURE"] = "CONTAINER_APP_RUNNER"
     desired = copy.deepcopy(previous)
-    self.coordinator.netmon.network_node_last_heartbeat = lambda node: {"VERSION": "2.10.850 | 7.7.364 | sdk"}
+    self.coordinator.netmon.network_node_last_heartbeat = lambda node: {"VERSION": "2.10.843 | 7.7.364 | sdk"}
     for config in (desired, previous):
       with self.subTest(saved=config is previous):
         config["PLUGINS"][0]["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": "8192.000000000001T"}
@@ -523,15 +523,13 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
     raw = "8192.000000000001T"  # One byte beyond the exact-integer boundary of older Docker's float parser.
     group["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": raw}
-    for release in ("2.10.844", "2.10.851"):
-      self.coordinator.netmon.network_node_last_heartbeat = lambda node: {"VERSION": release + " | 7.7.365 | sdk"}
-      self.coordinator.netmon.network_node_is_online = lambda node: True
-      self.assertEqual(self.coordinator._worker_memory_overrides("A", config), [])
-      self.assertEqual(group["INSTANCES"][0]["CONTAINER_RESOURCES"]["memory"], raw)
-    self.coordinator._netmon_node_is_online_for_control = lambda node: True  # A summary can outlive the direct version report.
-    self.coordinator.netmon.network_node_is_online = lambda node: False
+    self.coordinator.netmon.network_node_supports_exact_container_memory = lambda node: node == "A"
+    self.assertEqual(self.coordinator._worker_memory_overrides(config, "A"), [])
     with self.assertRaisesRegex(ValueError, "exact"):
-      self.coordinator._worker_memory_overrides("A", config)
+      self.coordinator._worker_memory_overrides(config, "B")  # Each target needs its own observation.
+    self.coordinator.netmon.network_node_supports_exact_container_memory = lambda node: False
+    self.assertEqual(self.coordinator._worker_memory_overrides(config), [])  # An accepted restore can outlive that check.
+    self.assertEqual(group["INSTANCES"][0]["CONTAINER_RESOURCES"]["memory"], raw)
 
   def test_create_stages_only_on_dauth_and_publishes_after_readiness(self):
     self.assertEqual(self.admit()['status_code'], 202)
