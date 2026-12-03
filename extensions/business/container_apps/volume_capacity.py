@@ -37,7 +37,7 @@ def layout_key(node, operation_id, rows):
   return hashlib.sha256(layout.encode()).hexdigest()  # A different worker or layout cannot satisfy this request.
 
 
-def _docker_bind_parent(root):
+def _docker_bind_parent(root, *, local_daemon=False):
   """Identify the local parent on which the Docker daemon would create a bind.
 
   The node and its configured Docker endpoint can have different mount namespaces.
@@ -48,6 +48,8 @@ def _docker_bind_parent(root):
   ----------
   root : Path
     Runner's missing legacy bind directory, under its normal data mount.
+  local_daemon : bool, optional
+    Require the daemon to share the node PID and mount namespaces for private store maintenance.
 
   Returns
   -------
@@ -70,6 +72,8 @@ def _docker_bind_parent(root):
     process = Path("/proc") / str(pid)
     if pid <= 0 or (process / "exe").readlink().name != "dockerd":
       raise ValueError("Cannot identify the Docker daemon that owns the bind source.")
+    if local_daemon and any(not (process / "ns" / ns).samefile(Path("/proc/self/ns") / ns) for ns in ("pid", "mnt")):
+      raise ValueError("The Docker daemon is outside the node namespaces.")
     parent = root.parent
     daemon_parent = process / "root" / parent.relative_to("/")  # Resolve the original absolute path from dockerd's root.
     if not parent.samefile(daemon_parent):

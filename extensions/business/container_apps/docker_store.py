@@ -1,0 +1,217 @@
+"""One node's retained Docker store, shared by its container runners and maintenance task."""
+from contextlib import closing
+from functools import wraps
+import os
+from pathlib import Path
+from threading import Condition, local
+
+import docker
+
+from .container_utils import configured_image_ref, image_repository
+from .fixed_volume import safe_path_component
+from .volume_capacity import _docker_bind_parent
+from extensions.utils.per_node_config import iter_overlays
+
+
+STORE = Path("/edge_node/_local_cache/_bin/docker/29")
+SWEEP_DELAY = 3600
+
+
+class _StoreUse:
+  """Allow concurrent runners and one exclusive maintenance pass."""
+
+  def __init__(self):
+    self.condition = Condition()
+    self.runners = 0
+    self.sweeping = False
+    self.done = False
+    self.activity = local()
+    self.failure = None
+
+
+def _gate(plugin):
+  # All instances and reloads in a node share this dictionary; the next node run starts afresh.
+  shared = plugin.plugins_shmem
+  gate = shared.get("__retained_store_use")
+  return gate if gate is not None else shared.setdefault("__retained_store_use", _StoreUse())
+
+
+def uses_store(method):
+  """Reserve the local runner's image while preparing, launching or changing a container.
+
+  Parameters
+  ----------
+  method : callable
+    Container lifecycle entry point.
+
+  Returns
+  -------
+  callable
+    Entry point which can run concurrently with other apps.
+
+  Examples
+  --------
+  >>> callable(uses_store(lambda plugin: True))
+  True
+  """
+  @wraps(method)
+  def wrapped(plugin, *args, **kwargs):
+    gate = _gate(plugin)
+    with gate.condition:
+      gate.condition.wait_for(lambda: not gate.sweeping or getattr(gate.activity, "depth", 0))
+      gate.activity.depth = getattr(gate.activity, "depth", 0) + 1
+      gate.runners += 1
+    try:
+      return method(plugin, *args, **kwargs)
+    finally:
+      with gate.condition:
+        gate.activity.depth -= 1
+        gate.runners -= 1
+        if gate.runners == 0:
+          gate.condition.notify_all()
+  return wrapped
+
+
+def _references(pipelines, journal):
+  """Collect planned container names, image references and local runtime bindings."""
+  if not isinstance(pipelines, list) or not all(isinstance(p, dict) for p in pipelines) or not any(p.get("NAME", "").lower() == "admin_pipeline" for p in pipelines):
+    raise ValueError("The complete local pipeline configuration is unavailable.")
+  names, refs = set(), set()
+  for pipeline in pipelines:
+    for group in pipeline.get("PLUGINS", []):
+      signature = group["SIGNATURE"].upper()
+      for row in group.get("INSTANCES", []):
+        # Also protect custom subclasses with explicit image references.
+        if signature not in ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER", "ADMIN_CONTAINER_APP_RUNNER") and "IMAGE" not in row:
+          continue
+        names.add("car_" + safe_path_component(f'{pipeline["NAME"]}_{row["INSTANCE_ID"]}'))
+        for overlay in ({}, *iter_overlays(row.get("PER_NODE_CONFIG") or {})):
+          config = {**row, **overlay}
+          image = config.get("IMAGE") or ("node:22" if signature == "WORKER_APP_RUNNER" else None)
+          if image:
+            ref = configured_image_ref(image, (config.get("CR_DATA") or {}).get("SERVER"))
+            refs.add(ref)
+            if config.get("IMAGE_DIGEST"):
+              # The manifest digest on its own can differ from Docker's local image ID.
+              refs.add(f"{image_repository(ref)}@{config['IMAGE_DIGEST']}")
+          artifacts = config.get("DEEPLOY_RUNTIME_ARTIFACTS") or {}
+          refs.update(value for value in (artifacts.get("image_id"), artifacts.get("image_ref"), config.get("IMAGE_DIGEST")) if value)
+  # A retired workload can need its exact local binding before a new configuration is installed.
+  with journal.lock:
+    for record in journal.records.values():
+      for instance in record["instances"]:
+        if record.get("active") and not record.get("aborted"):
+          names.add("car_" + safe_path_component(f'{record["app_id"]}_{instance["instance_id"]}'))
+        artifacts = instance.get("runtime_artifacts") or {}
+        refs.update(value for value in (artifacts.get("image_id"), artifacts.get("image_ref")) if value)
+  return names, refs
+
+
+def sweep(client, started, pipelines, journal):
+  """Remove obsolete images and old stopped app containers in the node's private daemon.
+
+  Parameters
+  ----------
+  client : docker.DockerClient
+    Docker client for the verified, exclusive inner daemon.
+  started : float
+    Start time of this node run.
+  pipelines : list
+    Canonical local configurations including apps without a container.
+  journal : object
+    Local lifecycle journal with retained image bindings.
+
+  Returns
+  -------
+  tuple
+    Counts of removed retired containers and unused images.
+
+  Examples
+  --------
+  >>> sweep(client, started, pipelines, journal)  # doctest: +SKIP
+  (1, 1)
+  """
+  names, refs = _references(pipelines, journal)
+  images = client.images.list(all=True)  # Images pulled after the snapshot belong to a later run.
+  protected = set()
+  for reference in refs:
+    try:
+      protected.add(client.images.get(reference).id)  # Resolve names, aliases, digests and abbreviated IDs locally.
+    except docker.errors.ImageNotFound:
+      pass  # The configured reference does not name an image in this daemon.
+  obsolete_local = set()
+  retired = 0
+  for container in client.containers.list(all=True, sparse=True):
+    attrs = container.attrs
+    ids = {name.lstrip("/") for name in attrs["Names"]}
+    if (ids and all(name.startswith("car_") for name in ids) and ids.isdisjoint(names)
+        and attrs["State"] in ("dead", "exited") and attrs["Created"] < int(started)):
+      try:
+        container.remove(v=False)  # Keep named and anonymous volumes; a restarted container causes a 409.
+        obsolete_local.add(attrs["ImageID"])  # Positive evidence of an image left behind by a removed app.
+        retired += 1
+        continue
+      except docker.errors.APIError as exc:
+        if exc.status_code not in (404, 409):
+          raise
+    protected.add(attrs["ImageID"])  # Every running, stopped and just-created container keeps every tag.
+  removed = 0
+  for image in images:
+    if image.id in protected:
+      continue
+    if not image.attrs.get("RepoDigests") and image.id not in obsolete_local:
+      continue  # An unclassified local build can be the only copy of a pending or offline binding.
+    try:
+      client.images.remove(image.id, force=True, noprune=True)  # Remove all aliases only during exclusive node maintenance.
+      removed += 1
+    except docker.errors.APIError as exc:
+      if exc.status_code not in (404, 409):
+        raise
+  return retired, removed
+
+
+def sweep_if_due(plugin):
+  """Run shared store maintenance after the first hour of node uptime.
+
+  Parameters
+  ----------
+  plugin : object
+    Node administration plugin, with the canonical configuration and worker journal.
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> sweep_if_due(plugin)  # doctest: +SKIP
+  """
+  if plugin.get_node_running_time() < SWEEP_DELAY or os.environ.get("EE_DD") == "0":
+    return
+  gate = _gate(plugin)
+  with gate.condition:
+    if gate.done or gate.sweeping or getattr(gate.activity, "depth", 0):
+      return
+    gate.sweeping = True
+    if not gate.condition.wait_for(lambda: gate.runners == 0, timeout=1):
+      gate.sweeping = False  # A long application startup can continue; retry at the next maintenance tick.
+      gate.condition.notify_all()
+      return
+  try:
+    # The peer must be local dockerd and see the same on-disk store. Never prune an external or host daemon.
+    _docker_bind_parent(STORE / "metadata", local_daemon=True)
+    with closing(docker.from_env()) as client:
+      if client.info().get("DockerRootDir") != str(STORE):
+        return
+      retired, removed = sweep(client, plugin.time() - plugin.get_node_running_time(), plugin.node_pipelines,
+                               plugin.global_shmem["deeploy_lifecycle"])
+    gate.done = True
+    plugin.P(f"Docker store swept: {retired} retired containers and {removed} unused images removed.")
+  except (OSError, KeyError, AttributeError, TypeError, ValueError, docker.errors.DockerException) as error:
+    if gate.failure != type(error).__name__:
+      gate.failure = type(error).__name__  # Keep a transient outage from restarting the plugin or flooding its log.
+      plugin.P(f"Docker store maintenance deferred ({gate.failure}).")
+  finally:
+    with gate.condition:
+      gate.sweeping = False
+      gate.condition.notify_all()
