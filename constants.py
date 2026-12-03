@@ -4,6 +4,9 @@ DEPLOYMENT_SOURCE_MODES = True
 # Core calls this Edge-owned resolver only for authenticated probes of an already stopped operation.
 from extensions.business.container_apps.volume_capacity import measure_layout as DEPLOYMENT_VOLUME_PROBE
 
+# This is the same integer hard/reservation serializer used by the container runner.
+from extensions.utils.memory_formatter import docker_memory_limits as DEPLOYMENT_MEMORY_LIMITS
+
 from naeural_core.constants import ADMIN_PIPELINE, ADMIN_PIPELINE_FILTER, ADMIN_PIPELINE_EXCLUSIONS
 
 

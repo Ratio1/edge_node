@@ -1600,7 +1600,7 @@ class _DeploymentOperationsMixin:
       mutation = RESOURCE_REDISTRIBUTION
     for placement in (configs, previous_configs):
       for node, config in placement.items():
-        self._worker_memory_overrides(node, config)  # Check both starts before an existing workload can be retired.
+        self._worker_memory_overrides(config, node)  # Check both starts before an existing workload can be retired.
     plan = dict(configs=configs, previous_configs=previous_configs)
     if budgets:
       plan["resource_requirements"] = budgets  # Immutable desired CPU, RAM and persistent disk allocations.
@@ -1914,7 +1914,7 @@ class _DeploymentOperationsMixin:
       metadata["action"] = "start_stateless_replacement_v1"  # Old workers cannot interpret this as an ordinary start.
     return metadata
 
-  def _worker_memory_overrides(self, node, config):
+  def _worker_memory_overrides(self, config, node=None):
     """Find exact terabyte memory spellings understood by older container runners.
 
     Keep the original plan untouched. Callers apply the returned substitutions only
@@ -1922,10 +1922,10 @@ class _DeploymentOperationsMixin:
 
     Parameters
     ----------
-    node : str
-      Planned destination for this start or restore.
     config : dict
       Materialized pipeline for one worker.
+    node : str, optional
+      Target whose exact parser must be confirmed before admission.
 
     Returns
     -------
@@ -1934,7 +1934,7 @@ class _DeploymentOperationsMixin:
 
     Examples
     --------
-    >>> plugin._worker_memory_overrides("worker", {"PLUGINS": []})  # doctest: +SKIP
+    >>> plugin._worker_memory_overrides({"PLUGINS": []})  # doctest: +SKIP
     []
     """
     overrides = []
@@ -1947,15 +1947,12 @@ class _DeploymentOperationsMixin:
         if isinstance(value, str) and value.strip().lower().endswith(("t", "tb")):
           hard, _ = docker_memory_limits(value)  # Apply the same range and minimum as the runner.
           if int(float(hard)) != hard:
-            # Only extraordinary saved caps above 8 PiB can exceed binary64 precision. Current CAR parses integer bytes.
-            hb = self.netmon.network_node_last_heartbeat(node) or {}
-            match = re.match(r"^(\d+)\.(\d+)\.(\d+)\s*\|", str(hb.get("VERSION", "")))
-            version = tuple(map(int, match.groups())) if match else ()
-            # The .843/.844 development builds carried the new parser; the intervening stock .850 release did not.
-            if ((version in ((2, 10, 843), (2, 10, 844)) or version >= (2, 10, 851))
-                and self.netmon.network_node_is_online(node)):  # A proxy's liveness summary cannot vouch for a saved version.
-              continue  # Preserve the raw terabyte spelling for a current worker's exact Decimal conversion.
-            raise ValueError("This worker cannot confirm an exact container memory limit for the requested value.")
+            # No legacy spelling can preserve this hard limit and its soft reservation. Keep the raw value on the wire.
+            if node is not None:  # Both desired and previous targets must confirm compatibility before retirement.
+              supports = getattr(self.netmon, "network_node_supports_exact_container_memory", None)
+              if not callable(supports) or supports(node) is not True:  # Older Core and summary-only nodes cannot testify.
+                raise ValueError("This worker cannot confirm an exact container memory limit for the requested value.")
+            continue  # An accepted start retries the same signed value, including after a heartbeat disappears.
           # Binary MiB has at most twenty decimal places for a whole byte. Its spelling preserves the legacy 90% reservation.
           mib = f"{hard / (1 << 20):.20f}".rstrip("0").rstrip(".")
           overrides.append((resources, mib + "m"))
@@ -2068,7 +2065,7 @@ class _DeploymentOperationsMixin:
         "NAME": operation["app_id"], "TYPE": config["TYPE"],
       }
       if action == "start":
-        for resources, limit in self._worker_memory_overrides(node, payload):
+        for resources, limit in self._worker_memory_overrides(payload):
           resources["memory"] = limit  # Also translates plans already saved by an earlier coordinator.
       if action == "start" and (attempt == "restore" or operation.get("mutation") == "owner_transfer"):
         bindings = operation.get("retired_runtime", {}).get(node, {})
