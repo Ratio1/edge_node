@@ -613,7 +613,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
                      ([[1, 1024]], "all"))
 
   def test_until_rollout_an_auth_only_or_roe_strict_launch_is_refused_and_audited_with_no_job_persisted(self):
-    # RM-281 launcher refusal, kept by RM-164 behind `ROE_ENFORCEMENT_ROLLED_OUT` (default False): an old worker in
+    # RM-281 launcher refusal, kept by RM-164 behind `ROE_ENFORCEMENT_ROLLED_OUT` (False here; RM-300: default True): an old worker in
     # a mixed-version network would run the job lax. Before `persist_job_config_with_secrets`.
     for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
       for engagement, profile in ((self._scoped(credential_attempts="auth_only"), None), (self._scoped(), "roe_strict"),
@@ -756,6 +756,16 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin, result = self._anonymous_launch()
     self._refused(plugin, result, "roe_enforcement_unavailable")
     self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+
+  def test_rm300_the_rollout_flag_defaults_to_true_and_an_unmarked_asset_still_refuses_a_none_launch(self):
+    # RM-300: the node config default flips (a node that sets False is the test above); an asset stored without
+    # `allow_unauthenticated` (every pre-release row) still refuses, with the RoE refusal off.
+    self._mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import _CONFIG
+    self.assertIs(_CONFIG["ROE_ENFORCEMENT_ROLLED_OUT"], True)
+    plugin, result = self._anonymous_launch(roe=False, allow=False)
+    self._refused(plugin, result, "anonymous_not_allowed")
+    self.assertEqual(self._audited_reason(plugin), "anonymous_not_allowed")
 
   def test_a_roe_strict_launch_with_no_engagement_snapshots_auth_only(self):
     # A launch with no execution context fails the binding check today; the snapshot rule still must not depend on it.
