@@ -2,6 +2,7 @@
 from extensions.utils.memory_formatter import docker_memory_limits, size_bytes
 from extensions.utils.per_node_config import deep_merge_config, lookup_keys, overlay_for_node
 import json
+import re
 from decimal import Decimal, InvalidOperation
 from typing import NamedTuple
 
@@ -57,6 +58,111 @@ def allocated_resources(instance, native):
   if reserved > storage:
     raise ValueError(f"FIXED_SIZE_VOLUMES reserve {reserved / 1024 ** 2:f}m and exceed selected Volume Storage.")
   return Allocation(cpu, memory, storage)
+
+
+# Only the coordinator writes this witness into a canonical plan and its per-worker projections.
+LEGACY_STACK_RAM = "legacy_stack_ram_tenths"
+
+
+def legacy_stack_ram_witness(saved, paid_bytes, desired_bytes):
+  """Recover a conserved Stack RAM limit from the historical one-decimal GiB writer.
+
+  Each non-integral GiB row was independently rounded to the closest MiB. A
+  published successor retains the original tenths after a redistribution.
+
+  Parameters
+  ----------
+  saved : dict
+    The authoritative saved configuration for this worker.
+  paid_bytes, desired_bytes : int
+    The immutable chain ceiling and proposed aggregate hard limit.
+
+  Returns
+  -------
+  list or None
+    Original paid tenths of a GiB when the saved and desired hard totals match.
+
+  Examples
+  --------
+  >>> legacy_stack_ram_witness({}, 2048 * 2**20, 2048 * 2**20) is None
+  True
+  """
+  if desired_bytes <= paid_bytes or saved.get("DEEPLOY_SPECS", {}).get("job_app_type") != "stack":
+    return None
+  rows = [item.get("CONTAINER_RESOURCES", {}).get("memory") for group in saved.get("PLUGINS", [])
+          if group["SIGNATURE"].upper() in CONTAINERIZED_APPS_SIGNATURES for item in group["INSTANCES"]]
+  if not rows or sum(docker_memory_limits(row)[0] for row in rows) != desired_bytes:
+    return None  # The exception can never increase the actual previously running allocation.
+  tenths = saved["DEEPLOY_SPECS"].get(LEGACY_STACK_RAM)
+  if tenths is None:
+    tenths = []
+    for row in rows:
+      match = re.fullmatch(r"([1-9][0-9]*)([mg])", str(row))
+      if not match:
+        return None  # The retired writer emitted only lowercase integer m or g.
+      amount = int(match[1])
+      if match[2] == "g":
+        tenths.append(amount * 10)
+      else:
+        value = (amount * 10 + 512) // 1024  # Nearest one-decimal input.
+        if not value or value % 10 == 0 or (value * 1024 + 5) // 10 != amount:
+          return None  # No such non-integral slider input produced this MiB row.
+        tenths.append(value)
+  if not isinstance(tenths, list) or not tenths or any(type(value) is not int or not 1 <= value <= 1240 for value in tenths):
+    return None
+  rounded_bytes = sum((value * 1024 + 5) // 10 for value in tenths) * 2**20
+  return tenths if sum(tenths) * 2**30 <= paid_bytes * 10 and rounded_bytes == desired_bytes else None
+
+
+def preserve_legacy_stack_ram(previous, desired, paid, owner, job_id, app_id):
+  """Certify each affected replica before writing a paid Stack's next canonical revision.
+
+  Parameters
+  ----------
+  previous, desired : dict
+    Authoritative prior and prepared configs indexed by worker.
+  paid : dict
+    Chain-confirmed tier.
+  owner, job_id, app_id : str
+    Authorized escrow and pipeline identities.
+
+  Returns
+  -------
+  bool
+    Whether any replica carries certified writer inputs into this plan.
+
+  Examples
+  --------
+  >>> preserve_legacy_stack_ram({}, {}, {}, "", "", "")
+  False
+  """
+  if not paid.get("memory"):
+    return False
+  certified = False
+  for node, config in desired.items():
+    specs = config["DEEPLOY_SPECS"]
+    if specs.get("job_app_type") != "stack":
+      continue
+    ceiling = size_bytes(paid["memory"])
+    allocations = instance_allocations(config, native=False).values()
+    total = sum(row.memory for row in allocations)
+    if total <= ceiling:
+      continue  # Normal paid Stack admission does not need historical evidence.
+    if (sum(row.cpu for row in allocations) > Decimal(str(paid["cpu"])) or
+        sum(row.storage for row in allocations) > size_bytes(paid["storage"])):
+      raise ValueError("The Stack exceeds paid CPU or Volume Storage.")
+    old = previous.get(node, {})
+    prior = old.get("DEEPLOY_SPECS", {})
+    fields = {"current_target_nodes": None, "spare_nodes": [], "nr_target_nodes": len(previous),
+              "allow_replication_in_the_wild": False}
+    witness = legacy_stack_ram_witness(old, ceiling, total)
+    if (not witness or set(previous) != set(desired) or old.get("NAME") != app_id
+        or str(old.get("OWNER", "")).lower() != owner.lower() or str(prior.get("job_id")) != str(job_id)
+        or any(prior.get(key, default) != specs.get(key, default) for key, default in fields.items())):
+      raise ValueError("The Stack exceeds paid RAM without a matching saved allocation on the same workers.")
+    specs[LEGACY_STACK_RAM] = witness  # The wallet never supplies the witness for a successor.
+    certified = True
+  return certified
 
 
 def validate_native_limits(inputs, paid, is_create):

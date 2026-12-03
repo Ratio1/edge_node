@@ -1206,7 +1206,10 @@ class DeeployManagerApiPlugin(
           app_id=app_id,
         )
 
-        is_valid = self.deeploy_check_payment_and_job_owner(inputs, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], is_create=is_create, debug=self.cfg_deeploy_verbose > 1)
+        is_valid = self.deeploy_check_payment_and_job_owner(
+          inputs, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], is_create=is_create, debug=self.cfg_deeploy_verbose > 1,
+          **({"allow_saved_stack_ram": True} if job_app_type == JOB_APP_TYPES.STACK and not repair_update and not replacing else {}),
+        )
         if not is_valid:
           msg = f"{DEEPLOY_ERRORS.PAYMENT1}: The request job is not paid, or the job is not sent by the job owner."
           raise ValueError(msg)

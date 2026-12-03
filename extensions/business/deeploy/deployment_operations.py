@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from collections import OrderedDict
 
 from naeural_core import constants as ct
-from .container_allocations import redistribution_requirements, volume_capacity_rows
+from .container_allocations import LEGACY_STACK_RAM, preserve_legacy_stack_ram, redistribution_requirements, volume_capacity_rows
 from extensions.business.container_apps.volume_capacity import layout_key
 from naeural_core.business.deployment_lifecycle import SOURCE_FAILURES, deployment_source_mode
 from ratio1.const.base import BCct, dAuth
@@ -1369,9 +1369,11 @@ class _DeploymentOperationsMixin:
     specs = pipeline["DEEPLOY_SPECS"]
     nodes = specs.get("current_target_nodes", [])
     pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(specs["job_id"]))
+    certified_plan = False
     if isinstance(pointer, dict) and pointer.get("plan_cid"):
       # Older plans and protected plans are both valid restoration inputs.
       plan = r1fs_documents.read_r1fs_document(self.r1fs, pointer["plan_cid"], timeout=10) or {}
+      certified_plan = plan.get(LEGACY_STACK_RAM) is True  # Only the admitting coordinator creates this plan field.
       restored = str(specs.get("secret_revision", "")).endswith(":restore")
       configs = plan.get("previous_configs" if restored else "configs")
       if not isinstance(configs, dict) or set(configs) != set(nodes):
@@ -1386,6 +1388,8 @@ class _DeploymentOperationsMixin:
       configs = {node: pipeline for node in nodes}
     configs = {node: copy.deepcopy(configs[node]) for node in nodes}
     for config in configs.values():
+      if not certified_plan:
+        config.get("DEEPLOY_SPECS", {}).pop(LEGACY_STACK_RAM, None)  # Legacy documents can establish origin only from their rows.
       for plugin in config.get("PLUGINS", []):
         for instance in plugin.get("INSTANCES", []):
           instance.pop("CHAINSTORE_RESPONSE_KEY", None)
@@ -1528,6 +1532,7 @@ class _DeploymentOperationsMixin:
     secret_revision = revision_prefix + ":deploy"
     configs, new_secrets = self._prepare_deployment_secret_configs(configs, prior_pipeline, identity_aliases)
     for config in configs.values():
+      config.get("DEEPLOY_SPECS", {}).pop(LEGACY_STACK_RAM, None)  # Never persist an incoming or worker-reported claim.
       config.setdefault("DEEPLOY_SPECS", {}).update(
         revision=revision, secret_revision=secret_revision,
       )
@@ -1585,6 +1590,8 @@ class _DeploymentOperationsMixin:
     # Compare authenticated materialized configs for the exact signed revision on every worker.
     budgets = (redistribution_requirements(previous_configs, configs, resource_tier)
                if resource_tier is not None and mutation is None and not is_create else {})
+    certified_stack = (resource_tier is not None and mutation is None and not is_create and
+                       preserve_legacy_stack_ram(previous_configs, configs, resource_tier, owner, job_id, app_id))
     if deferred_capacity and not budgets:
       raise ValueError("Insufficient free resources for an ordinary update without a balanced redistribution.")
     if budgets:
@@ -1602,6 +1609,8 @@ class _DeploymentOperationsMixin:
       for node, config in placement.items():
         self._worker_memory_overrides(config, node)  # Check both starts before an existing workload can be retired.
     plan = dict(configs=configs, previous_configs=previous_configs)
+    if certified_stack:
+      plan[LEGACY_STACK_RAM] = True  # Each certified replica retains the original tenths across later conserved edits.
     if budgets:
       plan["resource_requirements"] = budgets  # Immutable desired CPU, RAM and persistent disk allocations.
       for node, required in budgets.items():

@@ -42,7 +42,7 @@ from extensions.business.deeploy.selected_secrets import (
   selected_value_paths,
 )
 
-from extensions.business.deeploy.container_allocations import allocated_resources, validate_native_limits
+from extensions.business.deeploy.container_allocations import allocated_resources, legacy_stack_ram_witness, validate_native_limits
 from extensions.utils.memory_formatter import parse_memory_to_mb, size_bytes
 from extensions.business.container_apps.container_utils import validate_exposed_ports_origin_tls_options
 from extensions.utils.per_node_config import (
@@ -3287,7 +3287,8 @@ class _DeeployMixin:
       )
     return warned_groups
 
-  def deeploy_check_payment_and_job_owner(self, inputs, owner, is_create, debug=False, reuse_paid_create=False):
+  def deeploy_check_payment_and_job_owner(self, inputs, owner, is_create, debug=False, reuse_paid_create=False,
+                                         allow_saved_stack_ram=False):
     """
     Check if the payment is valid for the given job.
     """
@@ -3465,6 +3466,15 @@ class _DeeployMixin:
         self.Pd(f"  Normalized: requested_memory={requested_ram}, expected_memory={expected_ram}")
 
         if job_app_type == JOB_APP_TYPES.STACK:
+          # Only ordinary running edits may continue to the per-worker canonical-plan check.
+          saved_ram = False
+          if allow_saved_stack_ram and not is_create and expected_ram is not None and requested_ram is not None and requested_ram > expected_ram:
+            saved = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False) or {}
+            specs = saved.get("DEEPLOY_SPECS", {})
+            if (str(specs.get("job_id")) == str(job_id) and saved.get("NAME") == inputs.get("app_id")
+                and str(saved.get("OWNER", "")).lower() == owner.lower()
+                and specs.get("current_target_nodes") == inputs.get("target_nodes")):
+              saved_ram = bool(legacy_stack_ram_witness(saved, expected_ram, requested_ram))
           # The storage ceiling and its required presence were checked above.
           resources_match = (
             requested_cpu_val is not None and
@@ -3472,7 +3482,7 @@ class _DeeployMixin:
             requested_ram is not None and
             expected_ram is not None and
             requested_cpu_val <= expected_cpu_val and
-            requested_ram <= expected_ram
+            (requested_ram <= expected_ram or saved_ram)
           )
         else:
           resources_match = (
