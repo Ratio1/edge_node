@@ -309,9 +309,13 @@ class TestTenantEngagements(unittest.TestCase):
     stored = self.store.get("engagement", self.tenant, created["engagementId"])
     self.assertEqual([entry.get("allow_unauthenticated") for entry in stored["assets"]], [None, True, None])
     self.assertEqual([entry.get("allowUnauthenticated") for entry in created["assets"]], [None, True, None])
+    # RM-300: a new webapp pick with no key stores `true`; an explicit `false` stores nothing and shows false.
     plain = self.create(request_id=str(uuid4()), assets=[pick(self.web)])["data"]
-    self.assertIs(plain["assets"][0]["allowUnauthenticated"], False)
-    self.assertNotIn("allow_unauthenticated", self.store.get("engagement", self.tenant, plain["engagementId"])["assets"][0])
+    self.assertIs(plain["assets"][0]["allowUnauthenticated"], True)
+    self.assertIs(self.store.get("engagement", self.tenant, plain["engagementId"])["assets"][0]["allow_unauthenticated"], True)
+    opted_out = self.create(request_id=str(uuid4()), assets=[dict(pick(self.web), allow_unauthenticated=False)])["data"]
+    self.assertIs(opted_out["assets"][0]["allowUnauthenticated"], False)
+    self.assertNotIn("allow_unauthenticated", self.store.get("engagement", self.tenant, opted_out["engagementId"])["assets"][0])
 
   def test_a_replayed_create_from_before_the_key_answers_replayed_and_a_changed_key_conflicts(self):
     first = self.view(self.create(assets=[pick(self.net), pick(self.web)]))
@@ -321,6 +325,12 @@ class TestTenantEngagements(unittest.TestCase):
     self.assertIs(replayed["data"]["replayed"], True)
     self.assertEqual(self.view(replayed), first)
     self.refused(self.create(assets=[dict(pick(self.net), credential_attempts="auth_only"), pick(self.web)]), 409, "conflict")
+
+  def test_rm300_a_create_from_before_the_release_retried_with_an_explicit_false_conflicts(self):
+    # RM-300: before, `false` was dropped from the replay intent; it is kept now, so the retry is another creation.
+    self.create(assets=[pick(self.web)])
+    self.assertIs(self.create(assets=[pick(self.web)])["data"]["replayed"], True)
+    self.refused(self.create(assets=[dict(pick(self.web), allow_unauthenticated=False)]), 409, "conflict")
 
   def test_roles(self):
     self.owner.account("platform-pentester", memberships=[{"role": "super_pentester", "tenant_id": None}])
