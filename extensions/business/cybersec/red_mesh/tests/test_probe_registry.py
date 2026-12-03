@@ -282,13 +282,14 @@ def _discover_probe_functions() -> dict[str, str]:
   from extensions.business.cybersec.red_mesh.worker.web.injection import _WebInjectionMixin
   from extensions.business.cybersec.red_mesh.worker.web.hardening import _WebHardeningMixin
   from extensions.business.cybersec.red_mesh.worker.web.api_exposure import _WebApiExposureMixin
+  from extensions.business.cybersec.red_mesh.worker.web.app_detection import _WebAppDetectionMixin
   from extensions.business.cybersec.red_mesh.worker.correlation import _CorrelationMixin
 
   for cls in (
     _ServiceCommonMixin, _ServiceDatabaseMixin,
     _ServiceInfraMixin, _ServiceTlsMixin,
     _WebDiscoveryMixin, _WebInjectionMixin,
-    _WebHardeningMixin, _WebApiExposureMixin, _CorrelationMixin,
+    _WebHardeningMixin, _WebApiExposureMixin, _WebAppDetectionMixin, _CorrelationMixin,
   ):
     for name, member in inspect.getmembers(cls, inspect.isfunction):
       if any(name.startswith(p) for p in PROBE_PREFIXES):

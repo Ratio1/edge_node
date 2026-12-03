@@ -18,6 +18,8 @@ from ...cve_db import HINT_SPRING_FRAMEWORK, HINT_STRUTS2, probe_cve_fields
 from ..response_fingerprint import sanitize_excerpt
 from ... import cvss_vectors as V
 from ..probe_registry import register_probe, CATEGORY_WEB_TEST
+from .discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 
 
 # Top-level keys a Spring Boot Actuator response carries, per endpoint.
@@ -79,6 +81,18 @@ def _looks_like_actuator_body(text):
   return "request" in data and "value" in data  # Jolokia envelope
 
 
+def _shows_spring(resp):
+  """True when a response names Spring (RM-166 I-276): `X-Application-Context`, the Whitelabel page, an actuator body or
+  the Spring Boot JSON error. JSESSIONID or Tomcat alone is Java, not Spring."""
+  text = str(resp.text)
+  if "Whitelabel Error Page" in text or any(str(k).lower() == "x-application-context" for k in resp.headers or {}):
+    return True
+  try:
+    data = _json.loads(text)
+  except (TypeError, ValueError):
+    return False
+  return isinstance(data, dict) and (_BOOT_ERROR_KEYS <= data.keys() or bool(_ACTUATOR_KEYS & data.keys()))
+
 
 def _traversal_evidence(url, text, needles):
   """The response excerpt behind a traversal finding.
@@ -130,11 +144,6 @@ _ANSWERS_ANY = ("The endpoint answers any parameter name the same way (a random 
 _CONTROL_FAILED = "The control request under a random parameter name could not run, so the hit is unconfirmed."
 # Elements whose content is not parsed as markup: a marker tag inside one is no injection.
 _RAW_TEXT_TAGS = frozenset({"textarea", "title", "noscript", "xmp", "plaintext", "iframe", "noembed"})
-
-
-def _web_base_url(target, port):
-  scheme = "https" if port in (443, 8443) else "http"
-  return f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
 
 
 def _request_url(base_url, path, param, value):
@@ -245,7 +254,7 @@ def _xss_control_note(fetch):
   return _ANSWERS_ANY if confidence == "firm" else ""
 
 
-def _xss_finding(target, port, base_url, path, param, confidence, context, resp, payload, note):
+def _xss_finding(worker, target, port, base_url, path, param, confidence, context, resp, payload, note):
   path, param = _cut(path, MAX_PATH), _cut(param, MAX_PARAM)
   url = _request_url(base_url, path, param, payload) if param else f"{base_url}/{payload}"
   where = f"?{param}= parameter" if param else "URL path"
@@ -253,7 +262,8 @@ def _xss_finding(target, port, base_url, path, param, confidence, context, resp,
   return Finding(
     severity=Severity.HIGH,
     cvss_vector=V.XSS_REFLECTED,
-    title=f"Reflected XSS via {where}",
+    # A discovered parameter name is target content (RM-164).
+    title=(f"Reflected XSS via ?{title_value(worker, param, 'key')}= parameter" if param else "Reflected XSS via URL path"),
     description=f"A marker payload sent in the {where} came back {parsed} ({context} context)."
                 + (f" {note}" if note else ""),
     evidence=f"URL: {url}; marker {parsed}, context {context}",
@@ -288,7 +298,7 @@ def _sqli_control_note(hit, fetch):
   return _ANSWERS_ANY if reproduced else ""
 
 
-def _sqli_finding(target, port, base_url, cand, hit, note):
+def _sqli_finding(worker, target, port, base_url, cand, hit, note):
   technique, param, path = hit["technique"], _cut(cand.param, MAX_PARAM), _cut(cand.path, MAX_PATH)
   url = _request_url(base_url, path, param, hit["payload_true"])
   text = getattr(hit.get("response"), "text", "") or ""
@@ -301,7 +311,7 @@ def _sqli_finding(target, port, base_url, cand, hit, note):
   return Finding(
     severity=Severity.HIGH,
     cvss_vector=V.INJECTION_DATA_ACCESS,
-    title=f"SQL injection ({technique}-based) via ?{param}=",
+    title=f"SQL injection ({technique}-based) via ?{title_value(worker, param, 'key')}=",  # a discovered name (RM-164)
     description=f"{how} Parameter '{param}' on {path}." + (f" {note}" if note else ""),
     evidence=f"URL: {url}; payload {hit['payload_true']!r}"
              + (f", false payload {hit['payload_false']!r}" if hit["payload_false"] else ""),
@@ -346,8 +356,8 @@ class _WebInjectionMixin:
     """
     findings_list = []
     request_errors = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     unix_needles = ("root:x:", "root:*:", "daemon:")
     win_needles = ("[boot loader]", "[operating systems]", "[fonts]")
@@ -463,7 +473,7 @@ class _WebInjectionMixin:
       Structured findings; `coverage` names what was not tested.
     """
     findings_list = []
-    base_url = _web_base_url(target, port)
+    base_url = web_base_url(target, port, web_scheme(self, port))  # RM-165: https wherever the fingerprint saw TLS
     timeout = self._target_timeout(3)
     candidates, coverage = plan_candidates(self, base_url, _XSS_GUESSED_PARAMS)
 
@@ -479,7 +489,7 @@ class _WebInjectionMixin:
       if confidence:
         # The asset names the root, not the payload path, so the identity does not depend on the marker.
         findings_list.append(_xss_finding(
-          target, port, base_url, "/", None, confidence, context, resp, payload, note))
+          self, target, port, base_url, "/", None, confidence, context, resp, payload, note))
     except Exception:
       pass
 
@@ -503,7 +513,7 @@ class _WebInjectionMixin:
           if note:
             confidence = "tentative"
         findings_list.append(_xss_finding(
-          target, port, base_url, cand.path, cand.param, confidence, context, resp, payload, note))
+          self, target, port, base_url, cand.path, cand.param, confidence, context, resp, payload, note))
       except Exception as exc:
         coverage["inconclusive"][label(cand)] = type(exc).__name__
 
@@ -539,7 +549,7 @@ class _WebInjectionMixin:
       Structured findings; `coverage` names what was not tested.
     """
     findings_list = []
-    base_url = _web_base_url(target, port)
+    base_url = web_base_url(target, port, web_scheme(self, port))  # RM-165: https wherever the fingerprint saw TLS
     candidates, coverage = plan_candidates(self, base_url, _SQLI_GUESSED_PARAMS)
     timeout = self._target_timeout(3) + TIME_DELAY + 1  # the time technique needs room to fire
     left = self.__dict__.setdefault("_web_sqli_time_left", {"s": SCAN_TIME_ALLOWANCE})
@@ -555,7 +565,9 @@ class _WebInjectionMixin:
         break
       if left["s"] < TIME_DELAY:  # the shared time allowance is spent: detect_sqli skips its time technique
         coverage["time_skipped"].append(label(cand))
-      res = detect_sqli(lambda v: fetch(cand.path, cand.param, v), time_left=left, cap=cap)
+      # RM-164: no sleep payload under roe_strict, as in the graybox probe.
+      res = detect_sqli(lambda v: fetch(cand.path, cand.param, v), time_left=left, cap=cap,
+                        allow_time=not getattr(self, "roe_strict", False))
       outcome = res["outcome"]
       if outcome in ("capped", "rate_limited"):
         coverage["inconclusive"][label(cand)] = outcome
@@ -566,7 +578,7 @@ class _WebInjectionMixin:
         note = ""
         if res["technique"] in ("error", "boolean"):
           note = _sqli_control_note(res, lambda n, v: fetch(cand.path, n, v))
-        findings_list.append(_sqli_finding(target, port, base_url, cand, res, note))
+        findings_list.append(_sqli_finding(self, target, port, base_url, cand, res, note))
       elif outcome != "clean":
         coverage["inconclusive"][label(cand)] = outcome
     coverage["candidates_tested"] = tested
@@ -605,8 +617,8 @@ class _WebInjectionMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     ssti_payloads = [
       ("{{71*73}}", "5183", "Jinja2/Twig"),
@@ -717,8 +729,8 @@ class _WebInjectionMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     marker = "REDMESH_SHELLSHOCK_DETECT"
     shellshock_payload = f'() {{ :; }}; echo; echo {marker}'
@@ -800,8 +812,8 @@ class _WebInjectionMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. PHP 8.1.0-dev backdoor (User-Agentt header) ---
     try:
@@ -921,8 +933,8 @@ class _WebInjectionMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # S2-045: OGNL injection via Content-Type header
     # The payload evaluates a math expression; if Struts2 processes it,
@@ -1043,8 +1055,8 @@ class _WebInjectionMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     deser_endpoints = [
       {
@@ -1155,8 +1167,8 @@ class _WebInjectionMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # --- 1. Actuator endpoints ---
     actuator_paths = [
@@ -1174,10 +1186,12 @@ class _WebInjectionMixin:
     _ACTUATOR_CVSS = {Severity.HIGH: V.SENSITIVE_DATA_EXPOSED, Severity.MEDIUM: V.INFO_DISCLOSURE_MEDIUM}
 
     catch_all = self._host_is_catch_all(base_url)
+    spring, raw = False, {}
     for path, desc in actuator_paths:
       try:
         url = base_url.rstrip("/") + path
         resp = requests.get(url, timeout=self._target_timeout(3), verify=False)
+        spring = spring or _shows_spring(resp)
         if resp.status_code == 200:
           # Validate it's actually an actuator/Spring endpoint
           ct = resp.headers.get("Content-Type", "").lower()
@@ -1207,75 +1221,80 @@ class _WebInjectionMixin:
         pass
 
     # --- 2. CVE-2022-22963: Spring Cloud Function SpEL injection ---
-    marker = "REDMESH_SPEL_9183"
-    try:
-      # First, check if /functionRouter exists at all (baseline without SpEL header)
-      baseline_resp = requests.post(
-        base_url + "/functionRouter",
-        data="test",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=self._target_timeout(5),
-        verify=False,
-      )
-      # Now send with SpEL header
-      resp = requests.post(
-        base_url + "/functionRouter",
-        data="test",
-        headers={
-          "Content-Type": "application/x-www-form-urlencoded",
-          "spring.cloud.function.routing-expression":
-            f'T(java.lang.Runtime).getRuntime().exec("echo {marker}")',
-        },
-        timeout=self._target_timeout(5),
-        verify=False,
-      )
-      spel_detected = False
-      confidence = "firm"
-      evidence_detail = ""
-      # Check 1: explicit SpEL error in response
-      if resp.status_code == 500 and ("SpelEvaluationException" in resp.text or
-                                       "EvaluationException" in resp.text or
-                                       "routing-expression" in resp.text):
-        spel_detected = True
-        evidence_detail = "SpEL error in response body"
-      # Check 2: marker in response (actual execution)
-      elif resp.status_code == 500 and marker in resp.text:
-        spel_detected = True
-        confidence = "certain"
-        evidence_detail = f"marker '{marker}' in response"
-      # Check 3: /functionRouter returns 500 with SpEL header but different
-      # status without it — indicates the header was processed
-      elif (resp.status_code == 500 and
-            baseline_resp.status_code != 500 and
-            baseline_resp.status_code in (200, 404)):
-        spel_detected = True
-        evidence_detail = (f"500 with SpEL header vs {baseline_resp.status_code} "
-                           "without — header was processed")
-      # Check 4: both return 500 but the endpoint exists (not a generic 404)
-      elif (resp.status_code == 500 and baseline_resp.status_code == 500):
-        # Both fail, but endpoint exists — likely Spring Cloud Function
-        # with routing that crashes on the SpEL expression
-        spel_detected = True
-        confidence = "tentative"
-        evidence_detail = "both requests return 500 — endpoint exists and processes routing"
+    # RM-166 (I-276): only on a host a GET above showed as Spring (a 500 to any POST proves nothing, and the POST may
+    # write on a file store); never under roe_strict.
+    if spring and getattr(self, "roe_strict", False):
+      raw["posts_skipped"] = "roe_strict"
+    elif spring:
+      marker = "REDMESH_SPEL_9183"
+      try:
+        # First, check if /functionRouter exists at all (baseline without SpEL header)
+        baseline_resp = requests.post(
+          base_url + "/functionRouter",
+          data="test",
+          headers={"Content-Type": "application/x-www-form-urlencoded"},
+          timeout=self._target_timeout(5),
+          verify=False,
+        )
+        # Now send with SpEL header
+        resp = requests.post(
+          base_url + "/functionRouter",
+          data="test",
+          headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "spring.cloud.function.routing-expression":
+              f'T(java.lang.Runtime).getRuntime().exec("echo {marker}")',
+          },
+          timeout=self._target_timeout(5),
+          verify=False,
+        )
+        spel_detected = False
+        confidence = "firm"
+        evidence_detail = ""
+        # Check 1: explicit SpEL error in response
+        if resp.status_code == 500 and ("SpelEvaluationException" in resp.text or
+                                         "EvaluationException" in resp.text or
+                                         "routing-expression" in resp.text):
+          spel_detected = True
+          evidence_detail = "SpEL error in response body"
+        # Check 2: marker in response (actual execution)
+        elif resp.status_code == 500 and marker in resp.text:
+          spel_detected = True
+          confidence = "certain"
+          evidence_detail = f"marker '{marker}' in response"
+        # Check 3: /functionRouter returns 500 with SpEL header but different
+        # status without it — indicates the header was processed
+        elif (resp.status_code == 500 and
+              baseline_resp.status_code != 500 and
+              baseline_resp.status_code in (200, 404)):
+          spel_detected = True
+          evidence_detail = (f"500 with SpEL header vs {baseline_resp.status_code} "
+                             "without — header was processed")
+        # Check 4: both return 500 but the endpoint exists (not a generic 404)
+        elif (resp.status_code == 500 and baseline_resp.status_code == 500):
+          # Both fail, but endpoint exists — likely Spring Cloud Function
+          # with routing that crashes on the SpEL expression
+          spel_detected = True
+          confidence = "tentative"
+          evidence_detail = "both requests return 500 — endpoint exists and processes routing"
 
-      if spel_detected:
-        findings_list.append(Finding(
-          severity=Severity.CRITICAL,
-          title="CVE-2022-22963: Spring Cloud Function SpEL injection RCE",
-          cve=("CVE-2022-22963",),
-          **probe_cve_fields("CVE-2022-22963"),
-          description="Spring Cloud Function evaluates SpEL expressions from the "
-                      "spring.cloud.function.routing-expression header, enabling RCE.",
-          evidence=f"POST {base_url}/functionRouter with SpEL header → "
-                   f"{resp.status_code}. {evidence_detail}",
-          remediation="Upgrade Spring Cloud Function to >= 3.1.7 or >= 3.2.3.",
-          owasp_id="A03:2021",
-          cwe_id="CWE-94",
-          confidence=confidence,
-        ))
-    except Exception:
-      pass
+        if spel_detected:
+          findings_list.append(Finding(
+            severity=Severity.CRITICAL,
+            title="CVE-2022-22963: Spring Cloud Function SpEL injection RCE",
+            cve=("CVE-2022-22963",),
+            **probe_cve_fields("CVE-2022-22963"),
+            description="Spring Cloud Function evaluates SpEL expressions from the "
+                        "spring.cloud.function.routing-expression header, enabling RCE.",
+            evidence=f"POST {base_url}/functionRouter with SpEL header → "
+                     f"{resp.status_code}. {evidence_detail}",
+            remediation="Upgrade Spring Cloud Function to >= 3.1.7 or >= 3.2.3.",
+            owasp_id="A03:2021",
+            cwe_id="CWE-94",
+            confidence=confidence,
+          ))
+      except Exception:
+        pass
 
     # --- 3. Spring4Shell indicator: check if class.module access is possible ---
     # Safe detection: send parameter that would trigger Spring4Shell but
@@ -1382,7 +1401,7 @@ class _WebInjectionMixin:
     except Exception:
       pass
 
-    return probe_result(findings=findings_list)
+    return probe_result(raw_data=raw, findings=findings_list)
 
 
   # ── A04:2021 — IDOR indicators ──────────────────────────────────────
@@ -1427,8 +1446,8 @@ class _WebInjectionMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     for path_prefix, resource in self._IDOR_PATHS:
       if findings_list:

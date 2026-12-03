@@ -187,8 +187,8 @@ class SafetyControls:
     Covers private, loopback, link-local, CGNAT (100.64/10), unique-local, site-local and
     IPv6 forms embedding a private IPv4 (mapped, compatible, translated, NAT64). Called at
     admission and re-checked on every request, so a name that later resolves private is
-    refused at its next request. The gap between this check and the connect is closed by
-    connect-time pinning in RM-273 Phase G. An unresolvable name is refused only when
+    refused at its next request. Per request the graybox client passes its own `resolver` and
+    pins the connect to the addresses approved here (RM-273 Phase G). An unresolvable name is refused only when
     `fail_closed` (per request); at admission the connection fails on its own.
     """
     host = (hostname or "").strip("[]")

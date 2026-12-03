@@ -15,6 +15,8 @@ BLACKBOX_DETECTION_CATALOG = (
   {"id": "vpn-portal-exposure", "probe": "_web_test_vpn_endpoints", "category": "discovery"},
   {"id": "cms-version-disclosure", "probe": "_web_test_cms_fingerprint", "category": "discovery"},
   {"id": "cms-readme-exposure", "probe": "_web_test_cms_fingerprint", "category": "discovery"},
+  {"id": "data-app-detection", "probe": "_web_test_app_detection", "category": "discovery"},
+  {"id": "data-app-unauthenticated-access", "probe": "_web_test_app_detection", "category": "discovery"},
   {"id": "verbose-error-disclosure", "probe": "_web_test_verbose_errors", "category": "discovery"},
   {"id": "debug-toolbar-exposure", "probe": "_web_test_verbose_errors", "category": "discovery"},
   {"id": "java-server-version-disclosure", "probe": "_web_test_java_servers", "category": "discovery"},

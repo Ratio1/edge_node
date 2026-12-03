@@ -606,3 +606,26 @@ class TestSeedHardening(unittest.TestCase):
     })
     got = {c.param for c in disc.discover_result().candidates}
     self.assertEqual(got, {"a", "page"})
+
+
+class TestLandingPageSeedsTheCrawl(unittest.TestCase):
+  """RM-274 lab custom-py-base: the note links are only on /team/portal/home, the page the
+  login redirect lands on; the root links only the sign-in page."""
+
+  def _crawl(self, landing):
+    disc = _make_discovery(target_url="http://testapp.local:8000/team", routes_html={
+      "/team/": "<a href='/team/portal/enter'>Sign in</a>",
+      "/team/portal/home": "<a href='/team/api/notes/1/'>json</a>"})
+    disc.auth.landing_url = landing
+    return disc.discover_result().routes
+
+  def test_landing_page_links_are_discovered(self):
+    routes = self._crawl("http://testapp.local:8000/team/portal/home")
+    self.assertIn("/team/api/notes/1/", routes)
+
+  def test_landing_on_logout_is_never_fetched(self):
+    disc = _make_discovery(target_url="http://testapp.local:8000/team", logout_path="/portal/out")  # target-relative, like login_path
+    disc.auth.landing_url = "http://testapp.local:8000/team/portal/out"
+    disc.discover_result()
+    fetched = [c.args[0] for c in disc.auth.primary_session.get.call_args_list]
+    self.assertFalse([u for u in fetched if u.endswith("/portal/out")])

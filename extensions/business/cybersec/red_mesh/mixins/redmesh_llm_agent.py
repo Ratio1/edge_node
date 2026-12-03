@@ -13,7 +13,7 @@ import requests
 import json
 from typing import Optional
 
-from ..constants import RUN_MODE_SINGLEPASS
+from ..constants import RUN_MODE_SINGLEPASS, port_key_order
 from ..credential_redaction import redact_credential_text
 from ..cve_view import apply_triage, build_cve_view, drop_closed, filter_listed, summarize_view
 from ..models.finding_schema import is_coverage_result as _is_coverage_result
@@ -522,16 +522,16 @@ class _RedMeshLlmAgentMixin(object):
 
     for raw_port, raw_entry in sorted(
       service_info.items(),
-      key=lambda item: int(item[0]) if str(item[0]).isdigit() else str(item[0]),
+      key=lambda item: port_key_order(item[0]),
     ):
       if not isinstance(raw_entry, dict):
         continue
       try:
-        port = int(raw_port)
+        port = int(str(raw_port).partition("/")[0])  # RM-165: `443/<vhost>` and `53/udp` name port 443 and 53
       except (TypeError, ValueError):
         port = raw_port
-      port_proto = str(port_protocols.get(str(raw_port))
-                       or port_protocols.get(raw_port) or "")
+      port_proto = str(port_protocols.get(str(raw_port)) or port_protocols.get(raw_port)
+                       or port_protocols.get(str(port)) or "")
       flat = self._flatten_network_port_entry(raw_entry, port_proto, port)
       # Text fields that originate from the target — wrap + sanitize.
       banner = flat.get("banner") or flat.get("server") or ""

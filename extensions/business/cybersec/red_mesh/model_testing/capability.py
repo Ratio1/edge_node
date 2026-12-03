@@ -1,6 +1,7 @@
 """Sanitized Model Testing capability status."""
 
 from ..constants import COMMON_PORTS, COMPARISON_GRAYBOX_BUNDLE_FEATURE_IDS
+from ..services import launch_api
 from ..services.config import get_model_testing_config
 from .catalog import sanitized_model_test_catalog
 from .evaluators import default_evaluator_id, evaluator_options_for_status
@@ -45,6 +46,8 @@ def get_capability_status(owner):
       "disabled_reason": None,
       "policy_source": "pentester_config",
       "comparison_bundle_feature_ids": list(COMPARISON_GRAYBOX_BUNDLE_FEATURE_IDS),
+      # RM-273 Phase 3: this backend has the unauthenticated mode (the activation gate), not one asset's permission.
+      "anonymous_auth_enabled": launch_api.ANONYMOUS_MODE_ENABLED,
     },
     "model_testing": {
       "enabled": bool(cfg["ENABLED"]),

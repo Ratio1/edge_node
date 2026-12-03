@@ -13,8 +13,7 @@ aiofiles
 paramiko
 datasets
 
-# urllib3 2.x caps decoded output at the requested read size, which is what
-# bounds a compressed response to a small factor of RESPONSE_BODY_MAX_BYTES in
-# the response-fingerprint path. 1.x has no such buffer, so a downgrade would
-# silently reopen decompression amplification with no test failing (RM-065).
-urllib3>=2.0
+# Floor 2.6.0 (RM-273 3c): from 2.0 a streamed read(amt) caps decoded output at the requested size, but only 2.6.0
+# stops a read(amt) from decompressing a whole chunk. The graybox capped read and the response-fingerprint path
+# need it; 1.x has no such buffer, so a downgrade would silently reopen decompression amplification (RM-065).
+urllib3>=2.6.0

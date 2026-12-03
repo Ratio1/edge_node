@@ -883,6 +883,24 @@ class TestRequestUrlBasePathMatrix(unittest.TestCase):
     self.assertTrue(any(path_in_scope("/app/users", scope) for scope in scopes))
     self.assertFalse(any(path_in_scope("/etc/passwd", scope) for scope in scopes))
 
+  def test_a_with_block_keeps_the_scoped_session_on_an_unbound_client(self):
+    import requests
+    from extensions.business.cybersec.red_mesh.graybox.http_client import GrayboxHttpClient, GrayboxScopeError, ScopedSession
+    client = GrayboxHttpClient("https://h/app")
+    with client.wrap_session(requests.Session()) as session:
+      self.assertIsInstance(session, ScopedSession)
+      for name in ("get_adapter", "adapters", "resolve_redirects"):  # no raw transport before the first request
+        with self.assertRaises(GrayboxScopeError):
+          getattr(session, name)
+
+  def test_an_invalid_idn_host_is_a_launch_error_and_a_bad_allowlist_entry_is_skipped(self):
+    from extensions.business.cybersec.red_mesh.graybox.http_client import (
+      path_scopes_from_allowlist, validate_target_config_paths,
+    )
+    self.assertEqual(path_scopes_from_allowlist("https://h/app", ["https://bücher_x.test/x", "https://h/app"]), ["/app"])
+    self.assertEqual(validate_target_config_paths("https://bücher_x.test/app", {}, ["https://h/app"]),
+                     ["graybox host is not a valid IDNA name"])
+
 
 class TestRedirectHopBudgetAccounting(unittest.TestCase):
   """

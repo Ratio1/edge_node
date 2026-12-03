@@ -256,6 +256,8 @@ def dedup_key(finding: dict, *, asset_canonical: str | None = None) -> str:
   if (not finding.get("scenario_id") and asset_canonical is None
       and not _has_specific_location(assets)):
     parts.append(_text(finding.get("title")).strip().lower())
+  if finding.get("view"):  # RM-165: a vhost pass or a CIDR host; absent for every other finding
+    parts.append("view:" + _text(finding["view"]))
   digest = hashlib.sha256(_RECORD.join(parts).encode("utf-8")).hexdigest()
   return digest[:DEDUP_KEY_LENGTH]
 

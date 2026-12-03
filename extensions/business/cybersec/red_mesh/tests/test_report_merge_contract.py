@@ -105,6 +105,17 @@ class TestThreadMerge(unittest.TestCase):
     self.assertEqual(set(report["web_tests_info"]), {"22", "25"})
     self.assertEqual(sorted(f["title"] for f in report["correlation_findings"]), ["corr-0", "corr-1"])
 
+  def test_an_audit_section_wins_over_another_nodes_skip_record(self):
+    # RM-167: a SLICE job splits one host's SSH ports over two nodes; one node skips, the other audits.
+    skipped = {"status": "skipped", "reason": "host_key_mismatch", "port": None, "ssh_ports": [22]}
+    audited = {"status": "completed", "port": 2222, "facts": {"os_release": {"status": "ok"}},
+               "commands": [{"id": "os_release", "exit_code": 0}]}
+    for first, second in ((skipped, audited), (audited, skipped)):
+      nodes = [_thread(0, range(1, 11), [22]), _thread(1, range(11, 21), [25])]
+      nodes[0]["host_audit"], nodes[1]["host_audit"] = {"192.0.2.10": first}, {"192.0.2.10": second}
+      report = self._merge(nodes)
+      self.assertEqual(report["host_audit"], {"192.0.2.10": audited})
+
   def test_merge_failure_returns_no_report(self):
     host = _Host()
     statuses = [_thread(0, range(1, 11), [22]), _thread(1, range(11, 21), [25])]
@@ -194,6 +205,11 @@ def _graybox_status(idx):
     "abort_reason": "" if idx == 0 else f"reason-{idx}",
     "abort_phase": "" if idx == 0 else f"phase-{idx}",
     "abort_reason_class": "" if idx == 0 else f"class-{idx}",
+    # RM-164: roe_strict transport refusals (count summed, reasons merged).
+    "transport_refused": idx + 1,
+    "transport_refused_reasons": ["deny_list"] if idx == 0 else ["out_of_scope"],
+    "detected_apps": [{"worker": f"RM-{idx}", "product": "custom", "version": None,
+                       "framework": None, "evidence": {"markers": []}}],
   }
 
 
@@ -202,6 +218,13 @@ def _network_status(idx):
   s["catch_all_withheld"] = {str(20 + idx): {"reason": f"r{idx}"}}
   s["cves_not_applicable"] = {f"CVE-2000-{idx}": {"why": "synthetic"}}
   s["port_banners"] = {str(20 + idx): f"banner-{idx}"}
+  s["udp_ports"] = {str(53 + idx): "open"}  # RM-165
+  s["hosts"] = {f"192.0.2.{idx + 1}": {"open_ports": [20 + idx]}}  # RM-165: a CIDR job's open ports by host
+  s["host_audit"] = {f"192.0.2.{idx + 1}": {"status": "completed"}}  # RM-167: the credentialed host audit by host
+  # RM-281: the abort state of an aborted network worker (emitted only then), merged as the graybox worker's.
+  s.update(aborted=idx == 1, abort_reason="" if idx == 0 else f"reason-{idx}", abort_phase="" if idx == 0 else "admission",
+           abort_reason_class="" if idx == 0 else f"class-{idx}")
+  s.update(transport_refused=idx + 1, transport_refused_reasons=["deny_list"] if idx == 0 else ["out_of_scope"])  # RM-164
   return s
 
 
@@ -232,10 +255,14 @@ class TestFieldMapContract(unittest.TestCase):
     elif func is list:
       for value in values:
         for item in value:
-          if isinstance(item, dict):
+          if isinstance(item, dict) and "title" in item:
             self.assertIn(item["title"], [o["title"] for o in out if isinstance(o, dict)], name)
           else:
             self.assertIn(item, out, name)
+    elif getattr(func, "merges_containers", False):  # RM-165 `udp_ports`: every port kept
+      for value in values:
+        for key in value:
+          self.assertIn(key, out, f"{name}.{key}")
     elif func is dict:
       for value in values:
         for key in value:

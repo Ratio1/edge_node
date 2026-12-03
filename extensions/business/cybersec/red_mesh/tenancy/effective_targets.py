@@ -4,6 +4,9 @@ from copy import deepcopy
 from .assets import _normalize_url, normalize_target
 from .execution import binding_from_record
 
+# RM-165: the job snapshot fields a worker reads its pin, vhosts and CIDR hosts from.
+TARGET_SNAPSHOT_FIELDS = ("target_pin_ip", "target_vhosts", "target_hosts")
+
 _UNSET = object()
 
 def resolve_launch_target(context, kind, supplied):
@@ -13,7 +16,8 @@ def resolve_launch_target(context, kind, supplied):
   protected = context.to_dict()["asset_target"]
   if protected["kind"] != kind or kind not in ("network", "webapp"):
     raise ValueError("Execution target mismatch")
-  expected = protected["address" if kind == "network" else "url"]
+  # RM-165: a CIDR asset's job target is the CIDR text.
+  expected = protected["url"] if kind == "webapp" else protected.get("address", protected.get("cidr"))
   if supplied not in (None, ""):
     observed = supplied
     if kind == "webapp":
@@ -23,10 +27,44 @@ def resolve_launch_target(context, kind, supplied):
   return expected
 
 
-def validate_effective_config(config, *, target=_UNSET):
+def target_snapshot(target, exclusions=None):
+  """RM-165: the `JobConfig` fields a bound target gives: its pin, its vhosts, and for a CIDR the expanded hosts
+  minus the engagement exclusions. Empty for every target without the new keys."""
+  from .engagements import cidr_expansion
+  snapshot = {}
+  if "pinIp" in target:
+    snapshot["target_pin_ip"] = target["pinIp"]
+  if "vhosts" in target:
+    snapshot["target_vhosts"] = list(target["vhosts"])
+  if "cidr" in target:
+    snapshot["target_hosts"] = cidr_expansion(target["cidr"], exclusions)
+  return snapshot
+
+
+# RM-165: the job config field of each engagement RoE fact the workers read.
+ENGAGEMENT_SNAPSHOT_FIELDS = (("engagement_exclusions", "exclusions"),
+                              ("engagement_declared_source_ips", "declared_source_ips"))
+
+
+def _validate_target_snapshot(config, protected, engagement):
+  """The snapshot cannot widen the bound target: each field equals what the binding gives, absence included.
+  With `engagement` (the bound engagement's RoE facts, read from its row) the exclusions and declared source IPs
+  must be the engagement's too, and the CIDR is expanded from its exclusions, not the config's."""
+  exclusions = config.get("engagement_exclusions")
+  if engagement is not None:
+    if any(config.get(field) != engagement.get(key) for field, key in ENGAGEMENT_SNAPSHOT_FIELDS):
+      raise ValueError("Execution target mismatch")
+    exclusions = engagement.get("exclusions")
+  expected = target_snapshot(protected, exclusions)
+  if any(config.get(field) != expected.get(field) for field in TARGET_SNAPSHOT_FIELDS):
+    raise ValueError("Execution target mismatch")
+
+
+def validate_effective_config(config, *, target=_UNSET, engagement=None):
   """Check final worker inputs, including a separately passed network destination.
 
-  RM-108 phase 5: admission never yields an unbound config, so an absent binding is refused.
+  RM-108 phase 5: admission never yields an unbound config, so an absent binding is refused. RM-165: `engagement`,
+  when given, holds the bound engagement's `exclusions` and `declared_source_ips` (`_validate_target_snapshot`).
   """
   binding = binding_from_record(config)
   if binding is None:
@@ -40,10 +78,12 @@ def validate_effective_config(config, *, target=_UNSET):
     resolve_launch_target(binding, kind, config.get("target"))
     if target is not _UNSET and target != config["target"]:
       raise ValueError("Execution target mismatch")
+    _validate_target_snapshot(config, binding.to_dict()["asset_target"], engagement)
   elif kind == "webapp":
     if not config.get("target_url"):
       raise ValueError("Execution target mismatch")
     resolve_launch_target(binding, kind, config.get("target_url"))
+    _validate_target_snapshot(config, binding.to_dict()["asset_target"], engagement)
   else:
     validate_model_provider(binding, config.get("tested_model"))
 

@@ -1080,13 +1080,14 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
   }
 
 
-def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None):
+def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None, system_meta=None):
   """
   Stop a job (any run mode with HARD stop, continuous-only for SOFT stop).
 
   `checked_job` is the admitted snapshot (RM-026 I1b B10). It is already normalized, so this does
   not re-read or re-normalize the record. `ledger` records the stop once it is persisted; an
-  internal caller supplies neither and keeps the legacy behaviour.
+  internal caller supplies neither and keeps the legacy behaviour. `system_meta` (RM-165 stop-all) makes
+  the `stopped` event a system one carrying that meta (its `reason`).
   """
   if checked_job is None:
     raw_job_specs = _job_repo(owner).get_job(job_id)
@@ -1154,7 +1155,8 @@ def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=
       worker_entry["canceled"] = True
 
       set_job_status(job_specs, JOB_STATUS_STOPPED)
-      owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="user")
+      owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="system" if system_meta else "user",
+                                 meta=system_meta)
     emit_lifecycle_event(
       owner,
       job_specs,

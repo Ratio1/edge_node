@@ -23,6 +23,20 @@ from extensions.business.cybersec.red_mesh.constants import (
 )
 
 
+def _auth_mode(value):
+  """RM-273 Phase 3: `auth_mode` reads `required` or `none` only; anything else fails the read."""
+  if value not in ("required", "none"):
+    raise ValueError(f"unknown auth_mode: {value!r}")
+  return value
+
+
+def _safety_profile(value):
+  """RM-164: `safety_profile` reads absent or `roe_strict` only; a profile this node does not know fails the read."""
+  if value not in (None, "roe_strict"):
+    raise ValueError(f"unknown safety_profile: {value!r}")
+  return value
+
+
 @dataclass(frozen=True)
 class JobConfig:
   """
@@ -118,6 +132,10 @@ class JobConfig:
   target_config: dict = None          # GrayboxTargetConfig.to_dict()
   allow_stateful_probes: bool = False # gate for A06 workflow probes
   graybox_assignment_strategy: str = "MIRROR"
+  # RM-273 Phase 3: `required` (default; an old config without the field) or `none` (never log in).
+  auth_mode: str = "required"
+  # RM-164: a launch parameter; `roe_strict` is the whole RoE profile (absent = none).
+  safety_profile: str = None
   assigned_scenario_ids: list = None
   assigned_request_budget: int = 0
   budget_scope: str = ""
@@ -141,6 +159,21 @@ class JobConfig:
   # engagement: an archive from before RM-128 may carry its own `authorized_ports` string, which is not this.
   engagement_authorized_ports: str | list = None
   engagement_authorized_tests: str | list = None
+  # RM-281: the targeted asset's `credential_attempts` at launch; None before the key existed.
+  # RM-164: under `roe_strict` the launcher writes the effective value (`auth_only`) here.
+  engagement_credential_attempts: str = None
+  # RM-281 Phase 2: the targeted asset's `allow_unauthenticated` at launch; False before the key existed.
+  engagement_allow_unauthenticated: bool = False
+  # RM-165: the engagement's exclusions and declared source IPs at launch, and the bound target's pin, vhosts
+  # and (a CIDR asset) expanded hosts after exclusions; each None when absent. `validate_effective_config`
+  # refuses a target field that differs from the binding.
+  engagement_exclusions: dict = None
+  engagement_declared_source_ips: list = None
+  target_pin_ip: str = None
+  target_vhosts: list = None
+  target_hosts: list = None
+  # RM-165 stop-all: the engagement's `stop_all_generation` at launch; None (absent) when it was 0.
+  engagement_stop_generation: int = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -229,6 +262,8 @@ class JobConfig:
       target_config=d.get("target_config"),
       allow_stateful_probes=d.get("allow_stateful_probes", False),
       graybox_assignment_strategy=d.get("graybox_assignment_strategy", "MIRROR"),
+      auth_mode=_auth_mode(d.get("auth_mode", "required")),
+      safety_profile=_safety_profile(d.get("safety_profile")),
       assigned_scenario_ids=d.get("assigned_scenario_ids"),
       assigned_request_budget=d.get("assigned_request_budget", 0),
       budget_scope=d.get("budget_scope", ""),
@@ -246,6 +281,14 @@ class JobConfig:
       contract_sha256=d.get("contract_sha256"),
       engagement_authorized_ports=d.get("engagement_authorized_ports"),
       engagement_authorized_tests=d.get("engagement_authorized_tests"),
+      engagement_credential_attempts=d.get("engagement_credential_attempts"),
+      engagement_allow_unauthenticated=d.get("engagement_allow_unauthenticated") is True,   # only a real true widens a scan
+      engagement_exclusions=d.get("engagement_exclusions"),
+      engagement_declared_source_ips=d.get("engagement_declared_source_ips"),
+      target_pin_ip=d.get("target_pin_ip"),
+      target_vhosts=d.get("target_vhosts"),
+      target_hosts=d.get("target_hosts"),
+      engagement_stop_generation=d.get("engagement_stop_generation"),
     )
 
   # -- Phase 3 PR-3.3: convenience accessors for the typed shape --
@@ -439,6 +482,9 @@ class UiAggregate:
   graybox_coverage_note: str = ""           # webapp: discovery coverage (regular-only scan states what it could not reach)
   graybox_admin_context: str = ""           # webapp: "provided" or "absent"
   graybox_primary_principal: str = ""       # webapp: "official" or "regular", the principal the scan ran as
+  graybox_auth_mode: str = "required"       # webapp: "required" or "none" (anonymous); old archives read "required"
+  graybox_auth_outcome: str = "authenticated"  # webapp: "authenticated" or "anonymous_by_policy"
+  graybox_detected_app: dict = None         # webapp: {product, version, framework, evidence}; old archives read None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -467,6 +513,9 @@ class UiAggregate:
       graybox_coverage_note=d.get("graybox_coverage_note", ""),
       graybox_admin_context=d.get("graybox_admin_context", ""),
       graybox_primary_principal=d.get("graybox_primary_principal", ""),
+      graybox_auth_mode=d.get("graybox_auth_mode", "required"),
+      graybox_auth_outcome=d.get("graybox_auth_outcome", "authenticated"),
+      graybox_detected_app=d.get("graybox_detected_app"),
     )
 
 

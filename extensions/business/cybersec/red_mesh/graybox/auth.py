@@ -73,6 +73,8 @@ class AuthManager:
     self._auth_errors = []
     self._auth_diagnostics = []
     self._detected_csrf_field = None
+    # URL the first good login landed on (after its redirect); discovery seeds from it.
+    self.landing_url = ""
     # Form login found by FormAuth's search: LoginTarget, LOGIN_NOT_FOUND or
     # None (not searched yet). The search runs at most once per manager.
     self._login_target = None
@@ -199,6 +201,12 @@ class AuthManager:
     if not auth_ok:
       self.cleanup()
     return auth_ok
+
+  def start_anonymous(self):
+    """auth_mode `none`: the anonymous session and nothing else; no login, no credential read."""
+    self.anon_session = self._make_session()
+    self._official_configured = False
+    return True
 
   def authenticate(self, official_creds, regular_creds=None):
     """Create fresh sessions for all configured users."""
@@ -445,7 +453,16 @@ class AuthManager:
       if value not in (None, "", False)
     })
 
+  def _principal_login(self):
+    """RM-164: the marker under which the client lets a principal's own login body reach `login_path`."""
+    marker = getattr(self.http_client, "principal_login", None)
+    return marker() if callable(marker) else contextlib.nullcontext()
+
   def _try_login_with_retry(self, principal, creds):
+    with self._principal_login():
+      return self._try_login_with_retry_marked(principal, creds)
+
+  def _try_login_with_retry_marked(self, principal, creds):
     retryable_failure = False
     for attempt in range(1, self.MAX_AUTH_ATTEMPTS + 1):
       session, retryable_failure = self._try_login_attempt(creds)
@@ -509,6 +526,8 @@ class AuthManager:
         except Exception:
           pass
         return None, retryable_failure
+      if not self.landing_url:
+        self.landing_url = getattr(strategy.last_response, "url", "") or ""
       return session, False
     return None, False
 
@@ -532,6 +551,8 @@ class AuthManager:
     self.target_config = dataclasses.replace(
       self.target_config, login_path=path,
       username_field=found.username_field, password_field=found.password_field)
+    if self.http_client is not None:  # the auth_only rule guards the found page, at every search (RM-164)
+      self.http_client.use_login_path(path)
 
   def _authenticated_probe_path(self) -> str:
     api_security = getattr(self.target_config, "api_security", None)
@@ -855,10 +876,11 @@ class AuthManager:
     if creds is None or auth_type not in ("form", "bearer"):
       return False
     self._reauth_count[principal] = self._reauth_count.get(principal, 0) + 1
-    if auth_type == "form":
-      fresh, _ = self._try_login_attempt(creds)
-    else:
-      fresh = self._bearer_refreshed_session(principal, creds)
+    with self._principal_login():  # the re-authentication of the supplied principal's stale session
+      if auth_type == "form":
+        fresh, _ = self._try_login_attempt(creds)
+      else:
+        fresh = self._bearer_refreshed_session(principal, creds)
     if fresh is None:
       return False
     raw, new_raw = getattr(wrapper, "_session", wrapper), getattr(fresh, "_session", fresh)

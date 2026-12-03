@@ -23,11 +23,21 @@ COMMON_CSRF_FIELDS = [
   "_token",               # Laravel
 ]
 
-# Login pages tried, in order, when the configured login_path answers >= 400.
+# Login pages tried, in order, when the configured default login_path has no form (>= 400, or
+# with the scoped client a form-less 200).
 # Six entries: the search cap is 8 GETs, minus the configured path and the root.
 # Product paths are data: engine code never branches on a product name.
 LOGIN_DISCOVERY_PATHS = (
   "/login", "/signin", "/wp-login.php", "/backend", "/user/login", "/users/sign_in",
+)
+
+# Visible link words for login pages whose URL has no login segment.
+LOGIN_LINK_TEXT_WORDS = ("sign in", "log in", "login", "signin")
+# A GET to these action paths can change state even when its label says "Sign in".
+LOGIN_LINK_UNSAFE_SEGMENTS = (
+  "delete", "remove", "destroy", "logout", "signout", "sign-out", "sign_out",
+  "revoke", "deactivate", "unsubscribe", "close", "cancel", "disable", "suspend", "terminate",
+  "purge", "wipe", "erase", "unregister", "unlink",
 )
 
 

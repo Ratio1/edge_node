@@ -8,6 +8,7 @@ from dataclasses import replace
 import requests
 
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields, _stamp_identity
 from ..response_fingerprint import dial_within_budget
@@ -95,8 +96,8 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     findings += self._tls_check_expiry(raw)
     findings += self._tls_check_default_cn(raw)
 
-    # Pass 4: Heartbleed (CVE-2014-0160)
-    heartbleed = self._tls_check_heartbleed(target, port, raw=raw)
+    # Pass 4: Heartbleed (CVE-2014-0160). RM-164: a memory read, off under roe_strict (version-only).
+    heartbleed = None if getattr(self, "roe_strict", False) else self._tls_check_heartbleed(target, port, raw=raw)
     if heartbleed:
       findings.append(heartbleed)
       # Behavioral version inference: a positive Heartbleed leak proves the
@@ -119,10 +120,10 @@ class _ServiceTlsMixin(_ServiceProbeBase):
         findings.append(_stamp_identity(relabelled, "openssl", "1.0.1f", inferred.cve[0] if inferred.cve else "eol"))
 
     # Pass 5: Downgrade attacks (POODLE / BEAST)
-    findings += self._tls_check_downgrade(target, port)
+    findings += self._tls_check_downgrade(target, port, negotiated=proto)
 
     if not findings:
-      findings.append(Finding(Severity.INFO, f"TLS {proto} {cipher}", "TLS configuration adequate."))
+      findings.append(Finding(Severity.INFO, f"TLS {proto} {title_value(self, cipher)}", "TLS configuration adequate."))
 
     return probe_result(raw_data=raw, findings=findings)
 
@@ -135,6 +136,9 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
       ctx.check_hostname = False
       ctx.verify_mode = ssl.CERT_NONE
+      # I-288: offer TLS 1.0 and 1.1 too, so a server that accepts nothing newer is still read (OpenSSL 3 needs level 0)
+      ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+      ctx.minimum_version = ssl.TLSVersion.TLSv1
       with dial_within_budget(dial_host or target, port, self._target_timeout(3)) as sock:
         with ctx.wrap_socket(sock, server_hostname=target) as ssock:
           proto = ssock.version()
@@ -166,7 +170,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.HIGH,
         cvss_vector=V.WEAK_CRYPTO_BREAKABLE,
-        title=f"Weak TLS cipher: {cipher}",
+        title=f"Weak TLS cipher: {title_value(self, cipher, 'version')}",
         description=f"Cipher {cipher} is considered cryptographically weak.",
         evidence=f"cipher={cipher}",
         remediation="Disable weak ciphers (RC4, DES, NULL, EXPORT).",
@@ -285,7 +289,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.CERT_HYGIENE,
-        title=f"TLS certificate placeholder CN: {cn}",
+        title=f"TLS certificate placeholder CN: {title_value(self, cn)}",
         description="Certificate uses a default/placeholder common name.",
         evidence=f"CN={cn}",
         remediation="Replace with a certificate bearing the correct hostname.",
@@ -328,7 +332,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.MEDIUM,
           cvss_vector=V.WEAK_TRANSPORT,
-          title=f"TLS certificate signed with weak algorithm: {algo_name}",
+          title=f"TLS certificate signed with weak algorithm: {title_value(self, algo_name, 'version')}",
           description=f"The certificate uses {algo_name} for its signature, which is cryptographically weak.",
           evidence=f"signature_algorithm={algo_name}",
           remediation="Replace with a certificate using SHA-256 or stronger.",
@@ -602,77 +606,81 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       pass
     return None
 
-  def _tls_check_downgrade(self, target, port):
-    """Test for TLS downgrade vulnerabilities (POODLE, BEAST).
+  def _tls_legacy_handshake(self, target, port, version):
+    """One handshake pinned to `version` (I-288). Returns (negotiated, cipher), or None when the server refuses it or
+    this client cannot offer it. Security level 0: OpenSSL 3 forbids TLS 1.0/1.1 at its default level, so a context
+    without it raises NO_PROTOCOLS_AVAILABLE before any ClientHello is sent."""
+    try:
+      ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+      ctx.check_hostname = False
+      ctx.verify_mode = ssl.CERT_NONE
+      ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+      ctx.minimum_version = ctx.maximum_version = version
+    except (ssl.SSLError, ValueError) as exc:
+      self.P(f"TLS {version.name} not tested on {target}:{port}: this client cannot offer it ({exc})", color='y')
+      return None
+    try:
+      with dial_within_budget(target, port, self._target_timeout(3)) as sock:
+        with ctx.wrap_socket(sock, server_hostname=target) as tls_sock:
+          cipher_info = tls_sock.cipher()
+          return tls_sock.version(), (cipher_info[0] if cipher_info else "")
+    except ssl.SSLError as exc:
+      if "NO_PROTOCOLS_AVAILABLE" in str(exc):
+        self.P(f"TLS {version.name} not tested on {target}:{port}: this client cannot offer it", color='y')
+      return None
+    except OSError:
+      return None
 
+  def _tls_check_downgrade(self, target, port, negotiated=None):
+    """Legacy protocol versions the server still accepts (SSLv3 POODLE, TLS 1.0 BEAST, TLS 1.0/1.1 obsolete).
+
+    `negotiated`: the version the default handshake reached; `_tls_check_protocol` already reported it.
     Returns list of findings.
     """
     findings = []
 
     # --- POODLE: Test SSLv3 acceptance ---
-    try:
-      ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-      ctx.check_hostname = False
-      ctx.verify_mode = ssl.CERT_NONE
-      ctx.maximum_version = ssl.TLSVersion.SSLv3
-      ctx.minimum_version = ssl.TLSVersion.SSLv3
-      sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-      sock.settimeout(self._target_timeout(3))
-      sock.connect((target, port))
-      tls_sock = ctx.wrap_socket(sock, server_hostname=target)
-      negotiated = tls_sock.version()
-      tls_sock.close()
-      if negotiated and "SSL" in negotiated:
+    accepted = ssl.HAS_SSLv3 and self._tls_legacy_handshake(target, port, ssl.TLSVersion.SSLv3)
+    if accepted and accepted[0] and "SSL" in accepted[0]:
+      findings.append(Finding(
+        severity=Severity.LOW,
+        cvss_vector=V.SSLV3_POODLE,
+        title="Server accepts SSLv3 — vulnerable to POODLE (CVE-2014-3566)",
+        cve=("CVE-2014-3566",),
+        **probe_cve_fields("CVE-2014-3566"),
+        description=f"TLS on {target}:{port} accepts SSLv3 connections. "
+                    "The POODLE attack allows decrypting SSLv3 traffic using CBC cipher padding oracles.",
+        evidence=f"Negotiated {accepted[0]} when SSLv3 was forced.",
+        remediation="Disable SSLv3 entirely on the server.",
+        owasp_id="A02:2021",
+        cwe_id="CWE-757",
+        confidence="certain",
+      ))
+
+    # --- TLS 1.0 and 1.1 accepted (VT-PFA F-04: per SNI name); TLS 1.0 with a CBC cipher is BEAST ---
+    for version, label in ((ssl.TLSVersion.TLSv1, "TLSv1"), (ssl.TLSVersion.TLSv1_1, "TLSv1.1")):
+      accepted = self._tls_legacy_handshake(target, port, version)
+      if not accepted or accepted[0] != label:
+        continue
+      cipher_name = accepted[1]
+      if negotiated != label:
+        findings += [f for f in self._tls_check_protocol(label, cipher_name) if f.title.startswith("Obsolete")]
+      # TLS 1.0 has no AEAD suites: every suite but RC4 and NULL is CBC (OpenSSL names omit "CBC").
+      if label == "TLSv1" and cipher_name and not any(w in cipher_name.upper() for w in ("RC4", "NULL")):
         findings.append(Finding(
-          severity=Severity.LOW,
-          cvss_vector=V.SSLV3_POODLE,
-          title="Server accepts SSLv3 — vulnerable to POODLE (CVE-2014-3566)",
-          cve=("CVE-2014-3566",),
-          **probe_cve_fields("CVE-2014-3566"),
-          description=f"TLS on {target}:{port} accepts SSLv3 connections. "
-                      "The POODLE attack allows decrypting SSLv3 traffic using CBC cipher padding oracles.",
-          evidence=f"Negotiated {negotiated} when SSLv3 was forced.",
-          remediation="Disable SSLv3 entirely on the server.",
+          severity=Severity.MEDIUM,
+          cvss_vector=V.WEAK_TRANSPORT,
+          title="TLS 1.0 with CBC cipher — BEAST risk (CVE-2011-3389)",
+          cve=("CVE-2011-3389",),
+          **probe_cve_fields("CVE-2011-3389"),
+          description=f"TLS on {target}:{port} accepts TLS 1.0 with CBC-mode cipher '{cipher_name}'. "
+                      "The BEAST attack exploits predictable IVs in TLS 1.0 CBC mode.",
+          evidence=f"Negotiated {label} with cipher {cipher_name}.",
+          remediation="Disable TLS 1.0 or ensure only non-CBC ciphers are used with TLS 1.0.",
           owasp_id="A02:2021",
-          cwe_id="CWE-757",
+          cwe_id="CWE-327",
           confidence="certain",
         ))
-    except (ssl.SSLError, OSError):
-      pass  # SSLv3 rejected or not available in runtime — good
-
-    # --- BEAST: Test TLS 1.0 with CBC cipher ---
-    try:
-      ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-      ctx.check_hostname = False
-      ctx.verify_mode = ssl.CERT_NONE
-      ctx.maximum_version = ssl.TLSVersion.TLSv1
-      ctx.minimum_version = ssl.TLSVersion.TLSv1
-      sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-      sock.settimeout(self._target_timeout(3))
-      sock.connect((target, port))
-      tls_sock = ctx.wrap_socket(sock, server_hostname=target)
-      negotiated = tls_sock.version()
-      cipher_info = tls_sock.cipher()
-      tls_sock.close()
-      if negotiated and cipher_info:
-        cipher_name = cipher_info[0] if cipher_info else ""
-        if "CBC" in cipher_name.upper():
-          findings.append(Finding(
-            severity=Severity.MEDIUM,
-            cvss_vector=V.WEAK_TRANSPORT,
-            title="TLS 1.0 with CBC cipher — BEAST risk (CVE-2011-3389)",
-            cve=("CVE-2011-3389",),
-            **probe_cve_fields("CVE-2011-3389"),
-            description=f"TLS on {target}:{port} accepts TLS 1.0 with CBC-mode cipher '{cipher_name}'. "
-                        "The BEAST attack exploits predictable IVs in TLS 1.0 CBC mode.",
-            evidence=f"Negotiated {negotiated} with cipher {cipher_name}.",
-            remediation="Disable TLS 1.0 or ensure only non-CBC ciphers are used with TLS 1.0.",
-            owasp_id="A02:2021",
-            cwe_id="CWE-327",
-            confidence="certain",
-          ))
-    except (ssl.SSLError, OSError):
-      pass  # TLS 1.0 rejected — good
 
     return findings
 

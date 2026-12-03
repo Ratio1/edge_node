@@ -14,7 +14,9 @@ from urllib.parse import parse_qsl, urljoin, urlparse
 
 import requests
 
+from ..constants import GRAYBOX_ANON_DEFAULT_CAP, GRAYBOX_ANON_LIST_CAP
 from .budget import RequestRefused
+from .http_client import AnonymousRefused, GrayboxHttpClient
 from .models import DiscoveryResult, InjectionCandidate
 
 # Seed fetches per scan: robots.txt (1) + sitemaps (sitemap.xml, robots
@@ -154,6 +156,9 @@ class DiscoveryModule:
       url = self._origin + path
       try:
         resp = self._get(session, url)
+      except AnonymousRefused:
+        self._anon_client(session).note_crawl_refused()  # an action link: skip it, keep crawling
+        continue
       except RequestRefused:
         self.fetch_failures += 1  # stop the crawl, keep what was found
         break
@@ -207,6 +212,11 @@ class DiscoveryModule:
         path = self._normalize(route.lstrip("/"))
         if path and self._in_scope(path):
           to_visit.append((path, 0))
+    # The page the login landed on: some apps link their content only from it.
+    landing = getattr(self.auth, "landing_url", "")
+    landing = self._normalize(landing) if isinstance(landing, str) else ""
+    if landing and self._in_scope(landing):
+      to_visit.append((landing, 0))
 
     all_routes = set()
     all_forms = set()
@@ -232,6 +242,9 @@ class DiscoveryModule:
       url = self._origin + path
       try:
         resp = self._get(session, url)
+      except AnonymousRefused:
+        self._anon_client(session).note_crawl_refused()  # an action link: skip it, keep crawling
+        continue
       except RequestRefused:
         self.fetch_failures += 1  # stop the crawl, keep what was found
         break
@@ -316,14 +329,24 @@ class DiscoveryModule:
 
   # ── seeds: robots.txt, sitemap.xml, OpenAPI ──────────────────────────
 
-  def _get(self, session, url):
+  @staticmethod
+  def _anon_client(session):
+    """The client when it runs under auth_mode `none`, else None."""
+    client = getattr(session, "_client", None)
+    return client if isinstance(client, GrayboxHttpClient) and client.auth_mode == "none" else None
+
+  def _get(self, session, url, cap=GRAYBOX_ANON_DEFAULT_CAP):
     """GET without leaving the target origin.
 
     Redirects are followed by hand, same origin only, at most MAX_REDIRECTS,
     never to the logout path or outside the scope prefix; an off-origin
     redirect or a body over MAX_BODY_BYTES returns None, so session
-    credentials never reach another host.
+    credentials never reach another host. Under auth_mode `none` the client
+    reads at most `cap` bytes and the cut body is kept, not dropped.
     """
+    anon = self._anon_client(session)
+    if anon:
+      anon.set_row("discovery", cap)
     for _ in range(MAX_REDIRECTS + 1):
       resp = session.get(url, timeout=self.fetch_timeout, allow_redirects=False, stream=True)
       if resp.status_code in (301, 302, 303, 307, 308):
@@ -337,7 +360,7 @@ class DiscoveryModule:
             or not self._in_scope(hop_path)):
           return None
         continue
-      return resp if self._body_within_cap(resp) else None
+      return resp if anon or self._body_within_cap(resp) else None
     return None
 
   @staticmethod
@@ -364,7 +387,10 @@ class DiscoveryModule:
     if session is None:
       return None
     try:
-      resp = self._get(session, self._origin + path)
+      resp = self._get(session, self._origin + path, GRAYBOX_ANON_LIST_CAP)
+    except AnonymousRefused:
+      self._anon_client(session).note_crawl_refused()  # refused, not a failed fetch
+      return None
     except requests.RequestException:
       resp = None
     if resp is None or resp.status_code >= 400:
@@ -496,6 +522,9 @@ class DiscoveryModule:
       self._add_candidate(path, name, candidates)
 
   def _add_candidate(self, path, param, candidates):
+    anon = self._anon_client(self.auth.primary_session or self.auth.anon_session)
+    if anon and anon.action_hit(path, [param]):
+      return  # never an injection candidate from an action link
     if (path and param and self._in_scope(path) and not self._is_logout(path)
         and len(candidates) < MAX_STORED_CANDIDATES):
       candidates.setdefault(

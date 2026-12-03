@@ -75,14 +75,21 @@ class ApiAuthProbes(ProbeBase):
     url = self.target_url + tok.token_path
     method = (getattr(tok, "token_request_method", "POST") or "POST").upper()
     body = dict(getattr(tok, "token_request_body", {}) or {})
+    if self.credential_attempts == "auth_only":
+      # RM-164: the supplied issuer's authentication, at most once per scan per worker and by POST only.
+      cached = getattr(self, "_issued_token", None)
+      if cached is not None or method != "POST":
+        return cached or (None, None)
+      self._issued_token = (None, None)
     try:
       req = getattr(session, method.lower(), session.post)
       # A rollback re-issues the token even on an exhausted budget.
       extra = {"budget_exempt": True} if rollback else {}
-      if method in ("GET", "DELETE"):
-        resp = req(url, params=body, timeout=10, **extra)
-      else:
-        resp = req(url, json=body if body else None, timeout=10, **extra)
+      with self.issuer_login(tok.token_path):
+        if method in ("GET", "DELETE"):
+          resp = req(url, params=body, timeout=10, **extra)
+        else:
+          resp = req(url, json=body if body else None, timeout=10, **extra)
     except requests.RequestException:
       return None, None
     if resp.status_code >= 400:
@@ -94,6 +101,8 @@ class ApiAuthProbes(ProbeBase):
     field = (getattr(tok, "token_response_field", "") or "").strip()
     token = data.get(field) if field else None
     token = token or data.get("token") or data.get("access_token") or data.get("jwt") or ""
+    if self.credential_attempts == "auth_only":
+      self._issued_token = (token, data)
     return token, data
 
   def _auth_descriptor(self):
@@ -250,7 +259,7 @@ class ApiAuthProbes(ProbeBase):
           "PT-OAPI2-02", title,
           "HIGH", owasp, ["CWE-327", "CWE-521"],
           [f"weak_secret_was=<redacted:len={len(secret)}>",
-           f"token_prefix={real_token[:8]}",
+           f"token_len={len(real_token)}",
            "verification=local_HS256_compare"],
           remediation=(
             "Rotate the JWT signing secret to a high-entropy value (≥32 "
@@ -262,7 +271,7 @@ class ApiAuthProbes(ProbeBase):
     self.emit_clean(
       "PT-OAPI2-02", title, owasp,
       [f"candidates_tested={len(candidates)}",
-       f"token_prefix={real_token[:8]}"],
+       f"token_len={len(real_token)}"],
     )
 
   # ── PT-OAPI2-03 — Logout doesn't invalidate (STATEFUL) ───────────
