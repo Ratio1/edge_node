@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 import re
+import socket
+import struct
 from collections import defaultdict
 from decimal import Decimal
 from pathlib import Path
@@ -33,6 +35,48 @@ def layout_key(node, operation_id, rows):
   """
   layout = json.dumps([node, operation_id, rows], sort_keys=True, separators=(",", ":"), allow_nan=False)
   return hashlib.sha256(layout.encode()).hexdigest()  # A different worker or layout cannot satisfy this request.
+
+
+def _docker_bind_parent(root):
+  """Identify the local parent on which the Docker daemon would create a bind.
+
+  The node and its configured Docker endpoint can have different mount namespaces.
+  Verify the listener and the actual parent in its filesystem before predicting
+  capacity for a directory which does not yet exist.
+
+  Parameters
+  ----------
+  root : Path
+    Runner's missing legacy bind directory, under its normal data mount.
+
+  Returns
+  -------
+  Path
+    The shared, writable parent. Unverifiable endpoints or mounts raise.
+
+  Examples
+  --------
+  >>> _docker_bind_parent(Path("/edge_node/_local_cache/_data/container_volumes"))  # doctest: +SKIP
+  PosixPath('/edge_node/_local_cache/_data')
+  """
+  endpoint = os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock"  # Match CAR's Docker client.
+  if not endpoint.startswith("unix:///"):
+    raise ValueError("Cannot establish first-use volume backing for a remote Docker daemon.")
+  with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+    peer.settimeout(1)  # A busy or unavailable daemon withholds this observation.
+    peer.connect(endpoint.removeprefix("unix://"))  # No API requests or changes are made to the daemon.
+    credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    pid, _, _ = struct.unpack("3i", credentials)  # A peer outside the visible PID namespace may report zero.
+    process = Path("/proc") / str(pid)
+    if pid <= 0 or (process / "exe").readlink().name != "dockerd":
+      raise ValueError("Cannot identify the Docker daemon that owns the bind source.")
+    parent = root.parent
+    daemon_parent = process / "root" / parent.relative_to("/")  # Resolve the original absolute path from dockerd's root.
+    if not parent.samefile(daemon_parent):
+      raise ValueError("The Docker daemon does not share the worker bind parent.")
+    if os.statvfs(daemon_parent).f_flag & os.ST_RDONLY and not os.statvfs(parent).f_flag & os.ST_RDONLY:
+      raise ValueError("The Docker daemon does not share the writable worker bind parent.")
+    return parent
 
 
 def check_volume_capacity(data_folder, app_id, rows):
@@ -109,14 +153,7 @@ def check_volume_capacity(data_folder, app_id, rows):
       if bind_anchor is None:
         bind_anchor = bind_root  # Existing bind roots and their mounts keep their established handling.
         if not bind_root.exists() and not bind_root.is_symlink():
-          endpoint = os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock"  # CAR uses docker.from_env().
-          if os.environ.get("EE_DD") in ("0", "false") or endpoint not in ("unix:///var/run/docker.sock", "unix:///run/docker.sock"):
-            raise ValueError("Cannot establish first-use volume backing for an external Docker daemon.")
-          socket = str(Path("/var/run/docker.sock").resolve())  # A mounted host socket may use a different filesystem.
-          with open("/proc/self/mountinfo") as mounts:
-            if any(line.split()[4] == socket for line in mounts):
-              raise ValueError("Cannot establish first-use volume backing through a mounted Docker socket.")
-          bind_anchor = bind_root.parent  # Local CAR creates container_volumes on this existing worker data mount.
+          bind_anchor = _docker_bind_parent(bind_root)  # Credit only the parent on which CAR and dockerd agree.
       bind_name = re.sub(r"[^\w.\-]", "_", name)  # CAR applies sanitize_name before prefixing the instance ID.
       devices.add(backing(bind_anchor, bind_root / (iid + "_" + bind_name), directory=True))
     for name, filename in files.items():
