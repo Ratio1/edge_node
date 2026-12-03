@@ -2141,6 +2141,10 @@ class _DeploymentOperationsMixin:
     (102.0, True)
     """
     try:
+      request_sample = getattr(self.netmon, "request_capacity_observation", None)
+      if not callable(request_sample):
+        return None, False  # A previous coordinator runtime cannot establish a trusted receipt.
+      request_sample(node)  # Scope verification in diagnostic-only mode to this worker.
       hb = self.netmon.network_node_last_heartbeat(node)  # Read one direct frame, never display-summary fields.
       # NetMon stamps a verified direct observation at local queue ingress, before any processing delay.
       sampled, received = hb["DEPLOYMENT_CAPACITY_OBSERVATION"]

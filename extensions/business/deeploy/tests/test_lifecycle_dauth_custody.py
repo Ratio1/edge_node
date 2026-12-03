@@ -102,6 +102,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.dauth.chainstore_hsync = Mock(side_effect=AssertionError('Custody requests must not synchronize namespaces.'))
     self.addCleanup(self.dauth.chainstore_hsync.assert_not_called)
     self.http = connect(self, self.state, self.dauth)
+    self.coordinator.netmon.request_capacity_observation = lambda node: None
 
   def legacy(self, secret=dAuth.DAUTH_SECRET_PLACEHOLDER, with_bundle=True):
     canonical = pipeline(secret)
