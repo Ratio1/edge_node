@@ -1598,6 +1598,9 @@ class _DeploymentOperationsMixin:
         if not survivors <= explicit:
           raise ValueError("A container redistribution must explicitly identify every surviving instance_id.")
       mutation = RESOURCE_REDISTRIBUTION
+    for placement in (configs, previous_configs):
+      for node, config in placement.items():
+        self._worker_memory_overrides(node, config)  # Check both starts before an existing workload can be retired.
     plan = dict(configs=configs, previous_configs=previous_configs)
     if budgets:
       plan["resource_requirements"] = budgets  # Immutable desired CPU, RAM and persistent disk allocations.
@@ -1911,6 +1914,53 @@ class _DeploymentOperationsMixin:
       metadata["action"] = "start_stateless_replacement_v1"  # Old workers cannot interpret this as an ordinary start.
     return metadata
 
+  def _worker_memory_overrides(self, node, config):
+    """Find exact terabyte memory spellings understood by older container runners.
+
+    Keep the original plan untouched. Callers apply the returned substitutions only
+    to a copy of the pipeline at dispatch, including restores from saved plans.
+
+    Parameters
+    ----------
+    node : str
+      Planned destination for this start or restore.
+    config : dict
+      Materialized pipeline for one worker.
+
+    Returns
+    -------
+    list
+      Resource dictionaries paired with their equivalent Docker memory limits.
+
+    Examples
+    --------
+    >>> plugin._worker_memory_overrides("worker", {"PLUGINS": []})  # doctest: +SKIP
+    []
+    """
+    overrides = []
+    for group in config.get("PLUGINS", []):
+      if group["SIGNATURE"].upper() not in CONTAINERIZED_APPS_SIGNATURES:
+        continue  # Other plugin types own their resource settings.
+      for instance in group.get("INSTANCES", []):
+        resources = instance.get("CONTAINER_RESOURCES")
+        value = resources.get("memory") if isinstance(resources, dict) else None
+        if isinstance(value, str) and value.strip().lower().endswith(("t", "tb")):
+          hard, _ = docker_memory_limits(value)  # Apply the same range and minimum as the runner.
+          if int(float(hard)) != hard:
+            # Only extraordinary saved caps above 8 PiB can exceed binary64 precision. Current CAR parses integer bytes.
+            hb = self.netmon.network_node_last_heartbeat(node) or {}
+            match = re.match(r"^(\d+)\.(\d+)\.(\d+)\s*\|", str(hb.get("VERSION", "")))
+            version = tuple(map(int, match.groups())) if match else ()
+            # The .843/.844 development builds carried the new parser; the intervening stock .850 release did not.
+            if ((version in ((2, 10, 843), (2, 10, 844)) or version >= (2, 10, 851))
+                and self.netmon.network_node_is_online(node)):  # A proxy's liveness summary cannot vouch for a saved version.
+              continue  # Preserve the raw terabyte spelling for a current worker's exact Decimal conversion.
+            raise ValueError("This worker cannot confirm an exact container memory limit for the requested value.")
+          # Binary MiB has at most twenty decimal places for a whole byte. Its spelling preserves the legacy 90% reservation.
+          mib = f"{hard / (1 << 20):.20f}".rstrip("0").rstrip(".")
+          overrides.append((resources, mib + "m"))
+    return overrides
+
   def _send_operation_commands(self, operation, configs, attempt, action, reports):
     """Retry scoped commands while recording intent before transport dispatch.
 
@@ -2017,16 +2067,9 @@ class _DeploymentOperationsMixin:
       payload = copy.deepcopy(config) if action == "start" else {
         "NAME": operation["app_id"], "TYPE": config["TYPE"],
       }
-      if action == "start" and operation.get("mutation") == RESOURCE_REDISTRIBUTION:
-        for plugin in payload["PLUGINS"]:
-          if plugin["SIGNATURE"].upper() in CONTAINERIZED_APPS_SIGNATURES:
-            for instance in plugin["INSTANCES"]:
-              resources = instance.get("CONTAINER_RESOURCES", {})
-              value = resources.get("memory")
-              if isinstance(value, str) and value.strip().lower().endswith(("t", "tb")):
-                # Earlier workers forward the original spelling directly to Docker. Preserve its exact hard limit.
-                hard, _ = docker_memory_limits(value)
-                resources["memory"] = f"{hard >> 20}m" if hard % (1 << 20) == 0 else f"{hard}b"
+      if action == "start":
+        for resources, limit in self._worker_memory_overrides(node, payload):
+          resources["memory"] = limit  # Also translates plans already saved by an earlier coordinator.
       if action == "start" and (attempt == "restore" or operation.get("mutation") == "owner_transfer"):
         bindings = operation.get("retired_runtime", {}).get(node, {})
         for plugin in payload.get("PLUGINS", []):

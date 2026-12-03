@@ -481,6 +481,58 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual([i["INSTANCE_ID"] for i in self.active()["PLUGINS"][0]["INSTANCES"]], ["worker"])
     self.assertEqual(self.token(self.state.secrets["DAUTH_JOB_SECRETS", "7"]), "fresh-token")
 
+  def test_ordinary_deploy_and_restore_translate_saved_terabyte_memory(self):
+    from extensions.business.deeploy.tests.test_deployment_operations import Coordinator as CommandRecorder
+    for raw, wire in ((".00048828125TB", "512m"), ("0.001t", "1048.57599925994873046875m"), ("512m", "512m")):
+      with self.subTest(raw=raw):
+        recorder = CommandRecorder()
+        operation = recorder.operation("update")  # An ordinary edit can load a previously saved terabyte spelling.
+        config = pipeline()
+        group = config["PLUGINS"][0]
+        group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+        resources = group["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": raw}
+        for attempt in ("deploy", "restore"):
+          recorder._send_operation_commands(operation, {"A": config}, attempt, "start", {})
+          sent = recorder.commands[-1][1]["PLUGINS"][0]["INSTANCES"][0]["CONTAINER_RESOURCES"]
+          self.assertEqual(sent["memory"], wire)  # Both starts must work on a pre-terabyte runner.
+        self.assertEqual(resources["memory"], raw)  # Keep the original plan intact for reloads and retries.
+
+  def test_irrepresentable_terabyte_limit_refused_before_saving_or_stopping(self):
+    previous = pipeline()
+    previous["PLUGINS"][0]["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+    desired = copy.deepcopy(previous)
+    self.coordinator.netmon.network_node_last_heartbeat = lambda node: {"VERSION": "2.10.850 | 7.7.364 | sdk"}
+    for config in (desired, previous):
+      with self.subTest(saved=config is previous):
+        config["PLUGINS"][0]["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": "8192.000000000001T"}
+        self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = self.state.blobs.add_json(previous)
+        self.coordinator.known = {"A": [previous]}
+        with self.assertRaisesRegex(ValueError, "exact.*memory|memory.*exact"):
+          self.coordinator._admit_prepared_deployment(
+            request={"job_id": 7, "request_id": "unrepresentable-ram", "expected_revision": 0},
+            auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired},
+            prior_pipeline=previous, is_create=False,
+          )
+        self.assertFalse(self.coordinator.commands)  # Neither the rejected edit nor its restore retired the job.
+        self.assertFalse(self.coordinator._operation_records(job_id=7))
+        config["PLUGINS"][0]["INSTANCES"][0].pop("CONTAINER_RESOURCES")
+
+  def test_current_worker_keeps_unrounded_large_historical_cap(self):
+    config = pipeline()
+    group = config["PLUGINS"][0]
+    group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+    raw = "8192.000000000001T"  # One byte beyond the exact-integer boundary of older Docker's float parser.
+    group["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": raw}
+    for release in ("2.10.844", "2.10.851"):
+      self.coordinator.netmon.network_node_last_heartbeat = lambda node: {"VERSION": release + " | 7.7.365 | sdk"}
+      self.coordinator.netmon.network_node_is_online = lambda node: True
+      self.assertEqual(self.coordinator._worker_memory_overrides("A", config), [])
+      self.assertEqual(group["INSTANCES"][0]["CONTAINER_RESOURCES"]["memory"], raw)
+    self.coordinator._netmon_node_is_online_for_control = lambda node: True  # A summary can outlive the direct version report.
+    self.coordinator.netmon.network_node_is_online = lambda node: False
+    with self.assertRaisesRegex(ValueError, "exact"):
+      self.coordinator._worker_memory_overrides("A", config)
+
   def test_create_stages_only_on_dauth_and_publishes_after_readiness(self):
     self.assertEqual(self.admit()['status_code'], 202)
     operation = self.operation()
