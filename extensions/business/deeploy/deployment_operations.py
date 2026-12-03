@@ -18,9 +18,7 @@ import threading
 # The call path of an error that stops an operation is logged (function names only).
 import traceback
 import uuid
-from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from zoneinfo import ZoneInfo
 # The verified-fingerprint cache keeps insertion order, so its oldest entry can be dropped first.
 from collections import OrderedDict
 
@@ -2152,20 +2150,16 @@ class _DeploymentOperationsMixin:
     (102.0, True)
     """
     try:
+      request_sample = getattr(self.netmon, "request_capacity_observation", None)
+      if not callable(request_sample):
+        return None, False  # A previous coordinator runtime cannot establish a trusted receipt.
+      request_sample(node)  # Scope verification in diagnostic-only mode to this worker.
       hb = self.netmon.network_node_last_heartbeat(node)  # Read one direct frame, never display-summary fields.
-      if hb.get(ct.PAYLOAD_DATA.EE_TZ):
-        zone = ZoneInfo(hb[ct.PAYLOAD_DATA.EE_TZ])  # A named zone preserves half-hour offsets and DST.
-      else:
-        offset = str(hb[ct.PAYLOAD_DATA.EE_TIMEZONE]).removeprefix("UTC").replace("--", "-") or "0"
-        zone = timezone(timedelta(hours=int(offset)))
-      local = datetime.strptime(hb[ct.HB.CURRENT_TIME], ct.HB.TIMESTAMP_FORMAT)
-      recent = [ts for ts in {local.replace(tzinfo=zone, fold=f).timestamp() for f in (0, 1)}
-                if 0 <= self.time() - ts <= 60]
-      if len(recent) != 1:
-        return None, False  # Only a unique, current sender-clock time can authorize a start.
-      sampled = recent[0]
-      if not sampled > stopped_at:
-        return None, False  # Delayed pre-stop packets and stale or future-dated samples cannot credit capacity.
+      # NetMon stamps a verified direct observation at local queue ingress, before any processing delay.
+      sampled, received = hb["DEPLOYMENT_CAPACITY_OBSERVATION"]
+      age = self.time() - received
+      if not (0 <= age <= 60 and sampled > stopped_at):
+        return None, False  # Freshness belongs to the receiver; collection and retirement share the worker clock.
       cores, load, ram = (Decimal(str(hb[key])) for key in
                           (ct.HB.CPU_NR_CORES, ct.HB.CPU_USED, ct.HB.AVAILABLE_MEMORY))
       if not all(value.is_finite() and value >= 0 for value in (cores, load, ram)) or load > 100:
@@ -2179,7 +2173,7 @@ class _DeploymentOperationsMixin:
             or proof.get("fits") is not True or type(proof.get("checked_at")) not in (int, float)):
           return sampled, False
         observed = proof["checked_at"]
-        if not (stopped_at < observed and observed <= sampled + .001 and 0 <= self.time() - observed <= 60):
+        if not (stopped_at < observed <= sampled + .001 and age + max(0, sampled - observed) <= 60):
           return sampled, False  # CURRENT_TIME is rendered to milliseconds on the worker.
         if not self.bc.verify(proof, return_full_info=True, log_hash_sign_fails=False).valid:
           return sampled, False  # Direct heartbeat ingest may be configured to accept unsigned diagnostics.

@@ -102,6 +102,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.dauth.chainstore_hsync = Mock(side_effect=AssertionError('Custody requests must not synchronize namespaces.'))
     self.addCleanup(self.dauth.chainstore_hsync.assert_not_called)
     self.http = connect(self, self.state, self.dauth)
+    self.coordinator.netmon.request_capacity_observation = lambda node: None
 
   def legacy(self, secret=dAuth.DAUTH_SECRET_PLACEHOLDER, with_bundle=True):
     canonical = pipeline(secret)
@@ -235,7 +236,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")
     # The old packet has ample capacity. Its sender timestamp makes it unusable after a stop.
     sampled = datetime.fromtimestamp(self.state.now - 1, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
-    sample = {ct.HB.CURRENT_TIME: sampled, ct.PAYLOAD_DATA.EE_TIMEZONE: "UTC+0",
+    sample = {"DEPLOYMENT_CAPACITY_OBSERVATION": [self.state.now - 1, self.state.now],
+              ct.HB.CURRENT_TIME: sampled, ct.PAYLOAD_DATA.EE_TIMEZONE: "UTC+0",
               ct.HB.CPU_NR_CORES: 4, ct.HB.CPU_USED: 10, ct.HB.AVAILABLE_MEMORY: 16, ct.HB.AVAILABLE_DISK: 3}
     self.coordinator.netmon.network_node_last_heartbeat = lambda node: sample
     self.coordinator._advance_deployment_operation(operation)
@@ -243,12 +245,14 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertFalse(any(command[1]["DEEPLOY_OPERATION"]["action"] == "start" for command in self.coordinator.commands))
     self.state.now += 2
     sample[ct.HB.CURRENT_TIME] = datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+    sample["DEPLOYMENT_CAPACITY_OBSERVATION"] = [self.state.now, self.state.now]
     self.assertEqual(self.coordinator._post_retirement_capacity("A", operation["capacity_after"]["A"],
                                                               [".8", "1073741824", "0"]), (self.state.now, True))
     self.coordinator._advance_deployment_operation(operation)
     self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")  # First post-stop sample is the fence.
     self.state.now += 1
     sample[ct.HB.CURRENT_TIME] = datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+    sample["DEPLOYMENT_CAPACITY_OBSERVATION"] = [self.state.now, self.state.now]
     sample[ct.HB.AVAILABLE_MEMORY] = 0.01
     self.coordinator._advance_deployment_operation(operation)
     self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")
@@ -382,6 +386,26 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
           self.coordinator._deployment_secret_request(action, candidate, active_attempt=active, pointer={})
         self.assertEqual(len(self.state.writes), writes)
 
+  def test_capacity_expiry_uses_receiver_clock_and_worker_proof_age(self):
+    from naeural_core import constants as ct
+
+    for skew in (-300, 300):
+      with self.subTest(worker_skew_seconds=skew):
+        now = self.state.now
+        sampled = now + skew
+        proof = dict(layout="layout", checked_at=sampled - 2, fits=True)
+        Engine("A").sign(proof)
+        frame = {"DEPLOYMENT_CAPACITY_OBSERVATION": [sampled, now - 1], ct.HB.CPU_NR_CORES: 4,
+                 ct.HB.CPU_USED: 5, ct.HB.AVAILABLE_MEMORY: 8, "DEPLOYMENT_VOLUME_CAPACITY_V1": {"layout": proof}}
+        self.coordinator.netmon.network_node_last_heartbeat = lambda node: frame
+        check = self.coordinator._post_retirement_capacity
+        self.assertEqual(check("A", sampled - 4, ["1", "100", "1"], "layout"), (sampled, True))
+        self.assertEqual(check("A", sampled, ["1", "100", "1"], "layout"), (None, False))
+        frame["DEPLOYMENT_CAPACITY_OBSERVATION"][1] = now - 59  # A two-second-old proof was already 61s old here.
+        self.assertEqual(check("A", sampled - 4, ["1", "100", "1"], "layout"), (sampled, False))
+        frame["DEPLOYMENT_CAPACITY_OBSERVATION"][1] = now - 61
+        self.assertEqual(check("A", sampled - 4, ["1", "100", "0"]), (None, False))
+
   def test_positive_storage_requires_fresh_signed_proof_for_the_exact_desired_layout(self):
     from datetime import datetime, timezone
     from naeural_core import constants as ct
@@ -397,6 +421,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     def advance():
       self.state.now += 1
       sample[ct.HB.CURRENT_TIME] = datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+      sample["DEPLOYMENT_CAPACITY_OBSERVATION"] = [self.state.now, self.state.now]
       self.coordinator._advance_deployment_operation(op)
       return deployment_operation_phase(op)
     self.assertEqual(advance(), "waiting_for_capacity")  # Root disk alone cannot release the deployment.
@@ -460,7 +485,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     report(self.state, operation, "retire", "stopped")
     self.coordinator._advance_deployment_operation(operation)
     def fresh(node):
-      return {ct.HB.CURRENT_TIME: datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT),
+      return {"DEPLOYMENT_CAPACITY_OBSERVATION": [self.state.now, self.state.now],
+              ct.HB.CURRENT_TIME: datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT),
               ct.PAYLOAD_DATA.EE_TZ: "UTC", ct.HB.CPU_NR_CORES: 2, ct.HB.CPU_USED: 30,
               ct.HB.AVAILABLE_MEMORY: 1, ct.HB.AVAILABLE_DISK: 0}
     self.coordinator.netmon.network_node_last_heartbeat = fresh
