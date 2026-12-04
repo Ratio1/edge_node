@@ -3,6 +3,7 @@ from contextlib import closing
 from functools import wraps
 import os
 from pathlib import Path
+import re
 from threading import Condition, local
 
 import docker
@@ -15,6 +16,7 @@ from extensions.utils.per_node_config import iter_overlays
 
 STORE = Path("/edge_node/_local_cache/_bin/docker/29")
 SWEEP_DELAY = 3600
+_IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class _StoreUse:
@@ -107,7 +109,38 @@ def _references(pipelines, journal):
   return names, refs
 
 
-def sweep(client, started, pipelines, journal):
+def _pending_retirements(path):
+  """Read image IDs previously attributed to stale CAR containers.
+
+  Parameters
+  ----------
+  path : Path or None
+    Node-owned marker directory inside the verified Docker data root.
+
+  Returns
+  -------
+  set of str
+    Full content-addressed image IDs with empty directory markers.
+
+  Examples
+  --------
+  >>> _pending_retirements(None)
+  set()
+  """
+  if path is None:
+    return set()
+  if path.is_symlink():
+    raise ValueError("Invalid retirement marker directory.")
+  try:
+    # The marker name itself is the record, so there is no partially written payload.
+    with os.scandir(path) as entries:
+      return {entry.name for entry in entries if _IMAGE_ID.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)}
+  except FileNotFoundError:
+    # New stores and stores from older releases have no retirement markers.
+    return set()
+
+
+def sweep(client, started, pipelines, journal, *, pending=None):
   """Remove obsolete images and old stopped app containers in the node's private daemon.
 
   Parameters
@@ -120,6 +153,9 @@ def sweep(client, started, pipelines, journal):
     Canonical local configurations including apps without a container.
   journal : object
     Local lifecycle journal with retained image bindings.
+  pending : Path, optional
+    Private marker directory for positively attributed local images. The node
+    monitor supplies this path so evidence survives an interrupted pass or restart.
 
   Returns
   -------
@@ -139,13 +175,25 @@ def sweep(client, started, pipelines, journal):
       protected.add(client.images.get(reference).id)  # Resolve names, aliases, digests and abbreviated IDs locally.
     except docker.errors.ImageNotFound:
       pass  # The configured reference does not name an image in this daemon.
-  obsolete_local = set()
+  obsolete_local = _pending_retirements(pending)
   retired = 0
   for container in client.containers.list(all=True, sparse=True):
     attrs = container.attrs
     ids = {name.lstrip("/") for name in attrs["Names"]}
     if (ids and all(name.startswith("car_") for name in ids) and ids.isdisjoint(names)
         and attrs["State"] in ("dead", "exited") and attrs["Created"] < int(started)):
+      image_id = attrs["ImageID"]
+      if pending is not None and image_id not in obsolete_local:
+        # Record the observed CAR provenance before removing its only source. The
+        # image still has to pass fresh config, journal and container checks on retry.
+        if not _IMAGE_ID.fullmatch(image_id):
+          raise ValueError("Invalid image ID for retired container.")
+        pending.mkdir(mode=0o700, exist_ok=True)
+        marker = pending / image_id
+        if marker.is_symlink():
+          raise ValueError("Invalid retirement marker.")
+        marker.mkdir(exist_ok=True)
+        obsolete_local.add(image_id)
       try:
         container.remove(v=False)  # Keep named and anonymous volumes; a restarted container causes a 409.
         obsolete_local.add(attrs["ImageID"])  # Positive evidence of an image left behind by a removed app.
@@ -155,7 +203,7 @@ def sweep(client, started, pipelines, journal):
         if exc.status_code not in (404, 409):
           raise
     protected.add(attrs["ImageID"])  # Every running, stopped and just-created container keeps every tag.
-  removed = 0
+  removed, conflicted = 0, set()
   for image in images:
     if image.id in protected:
       continue
@@ -165,8 +213,15 @@ def sweep(client, started, pipelines, journal):
       client.images.remove(image.id, force=True, noprune=True)  # Remove all aliases only during exclusive node maintenance.
       removed += 1
     except docker.errors.APIError as exc:
-      if exc.status_code not in (404, 409):
+      if exc.status_code == 409:
+        # A conflicting reference can vanish by the next node run. Keep its known provenance.
+        conflicted.add(image.id)
+      elif exc.status_code != 404:
         raise
+  if pending is not None:
+    for image_id in obsolete_local - conflicted:
+      # Completed, absent and newly protected images require no recovery on a future run.
+      (pending / image_id).rmdir()
   return retired, removed
 
 
@@ -204,7 +259,7 @@ def sweep_if_due(plugin):
       if client.info().get("DockerRootDir") != str(STORE):
         return
       retired, removed = sweep(client, plugin.time() - plugin.get_node_running_time(), plugin.node_pipelines,
-                               plugin.global_shmem["deeploy_lifecycle"])
+                               plugin.global_shmem["deeploy_lifecycle"], pending=STORE / ".car-retirements")
     gate.done = True
     plugin.P(f"Docker store swept: {retired} retired containers and {removed} unused images removed.")
   except (OSError, KeyError, AttributeError, TypeError, ValueError, docker.errors.DockerException) as error:

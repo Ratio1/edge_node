@@ -12,6 +12,8 @@ started from a fresh pull and nothing was ever left behind. With the store kept 
 
 # The images and containers the fake Docker store hands out.
 from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 # The test framework.
 import unittest
 # Stand-ins for Docker objects, and the expected Docker requests.
@@ -257,6 +259,79 @@ class TestDockerStoreSweep(unittest.TestCase):
       return inner(current)
     self.assertEqual(outer(plugin), 2)
     self.assertEqual(self.store._gate(plugin).runners, 0)
+
+  def test_retirement_recovers_after_a_restart_and_rechecks_new_bindings(self):
+    """Keep local image provenance across retry and respect fresh references.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestDockerStoreSweep().test_retirement_recovers_after_a_restart_and_rechecks_new_bindings()  # doctest: +SKIP
+    """
+    for binding in (None, "alias", "journal", "container"):
+      with self.subTest(binding=binding), TemporaryDirectory() as root:
+        image_id = "sha256:" + "1" * 64
+        unrelated_id = "sha256:" + "2" * 64
+        obsolete = SimpleNamespace(id=image_id, attrs={"RepoDigests": []})
+        unrelated = SimpleNamespace(id=unrelated_id, attrs={"RepoDigests": []})
+        self.client.images.list.return_value = [obsolete, unrelated]
+        retired = Mock(attrs={"Names": ["/car_gone_app"], "ImageID": image_id, "State": "exited", "Created": 1})
+        self.client.containers.list.return_value = [retired]
+        self.client.images.remove.reset_mock()
+        self.client.images.remove.side_effect = docker.errors.DockerException("one interrupted image removal")
+        # Fail after retirement. The image ID remains bound to a real observation on disk.
+        markers = Path(root) / "retirements"
+        with self.assertRaises(docker.errors.DockerException):
+          self.store.sweep(self.client, 300, self.pipelines, self.journal, pending=markers)
+        retired.remove.assert_called_once_with(v=False)
+
+        # The next node run has no old container or memory state to consult.
+        self.client.images.remove.reset_mock(side_effect=True)
+        self.client.containers.list.return_value = []
+        pipelines = [self.admin]
+        journal = SimpleNamespace(lock=self.journal.lock, records={})
+        if binding == "alias":
+          self.client.images.get.return_value = obsolete
+          pipelines.append({"NAME": "jobs", "PLUGINS": [{"SIGNATURE": "CONTAINER_APP_RUNNER",
+                            "INSTANCES": [{"INSTANCE_ID": "next", "IMAGE": "app:alias"}]}]})
+        elif binding == "journal":
+          self.client.images.get.return_value = obsolete
+          journal.records["late"] = {"instances": [{"runtime_artifacts": {"image_id": image_id}}]}
+        elif binding == "container":
+          self.client.containers.list.return_value = [Mock(attrs={"Names": ["/car_new_owner"], "ImageID": image_id,
+                                                                   "State": "exited", "Created": 700})]
+        counts = self.store.sweep(self.client, 600, pipelines, journal, pending=markers)
+        self.assertEqual(counts, (0, int(binding is None)))
+        if binding is None:
+          self.client.images.remove.assert_called_once_with(image_id, force=True, noprune=True)
+        else:
+          self.client.images.remove.assert_not_called()
+        # Finished and protected IDs leave no stale marker to authorize a later unrelated sweep.
+        self.assertEqual(list(markers.iterdir()), [])
+
+  def test_cannot_retire_a_container_if_recording_its_image_fails(self):
+    """Keep the original container when the checkpoint path is unavailable.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestDockerStoreSweep().test_cannot_retire_a_container_if_recording_its_image_fails()  # doctest: +SKIP
+    """
+    retired = Mock(attrs={"Names": ["/car_gone_app"], "ImageID": "sha256:" + "3" * 64, "State": "dead", "Created": 1})
+    self.client.containers.list.return_value = [retired]
+    with TemporaryDirectory() as root:
+      # Use an unavailable marker parent to fail before the irreversible Docker operation.
+      markers = Path(root) / "missing-parent" / "retirements"
+      with self.assertRaises(FileNotFoundError):
+        self.store.sweep(self.client, 300, self.pipelines, self.journal, pending=markers)
+    retired.remove.assert_not_called()
+    self.client.images.remove.assert_not_called()
 
 
 if __name__ == "__main__":
