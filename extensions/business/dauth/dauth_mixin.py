@@ -41,11 +41,6 @@ DAUTH_SECRET_REQUEST_MAX_AGE_SECONDS = 120
 DAUTH_SECRET_REVEAL_ACTION = "reveal_job_secrets"
 DAUTH_VIEW_SECRETS_PERMISSION = 1 << 4
 DEEPLOY_WALLET_MESSAGE_PREFIX = "Please sign this message for Deeploy: "
-# Preserve the sender boundary of Edge 2.10.840, whose relative gate refused senders
-# 10 or more builds behind. The named minimum stays fixed when servers are updated.
-# The freshness test in test_dauth_version_gate.py requires a deliberate review
-# before a release moves more than 30 builds beyond the minimum.
-DAUTH_MIN_SENDER_APP_VERSION = "2.10.831"
 
 
 def version_to_int(version):
@@ -169,10 +164,8 @@ class _DauthMixin(object):
     """
     Check the versions a dAuth requester declares.
 
-    Types the requester from the versions it sends (a node sends app, core and SDK versions,
-    an SDK client only the SDK version) and refuses a node whose app version is below
-    `DAUTH_MIN_SENDER_APP_VERSION`. A node that is behind this server but at or above that
-    minimum is served, with a warning in the message.
+    Classify the request using the declared components. An Edge sender can lag
+    this seed by up to nine builds. Standalone SDK clients declare only the SDK version.
 
     Parameters
     ----------
@@ -191,23 +184,16 @@ class _DauthMixin(object):
 
     Notes
     -----
-    The versions are declared by the requester and not proven, so this is an upgrade policy and
-    not a security control. The minimum is tested only for a sender older than this server: the
-    minimum is below this server's release, so a sender at or above the server is above it too.
-    Version texts are read by `version_to_int`, which keeps a partial sum for text it cannot
-    read. A sender whose app version text gives a sum above 0 and below the minimum is refused
-    as too old. A text that reads as 0 is not measured against the minimum: the sender is
-    typed by the other versions it declares, so it is served as an SDK client when its core
-    version also reads as 0 and its SDK version does not, and refused for invalid version
-    data otherwise.
+    Version comparisons use the existing weighted major, minor and build numbers.
+    Identity verification and authorization take place on the regular request path.
 
     Examples
     --------
-    >>> self.ee_ver, self.ee_core_ver, self.ee_sdk_ver = "2.10.841", "7.7.365", "3.5.74"
-    >>> self.version_check("2.10.831", "7.7.365", "3.5.74").result
+    >>> self.ee_ver, self.ee_core_ver, self.ee_sdk_ver = "2.10.861", "7.7.365", "3.5.74"
+    >>> self.version_check("2.10.852", "7.7.365", "3.5.74").result
     True
-    >>> self.version_check("2.10.830", "7.7.365", "3.5.74").message
-    ' FAIL: Sender app version 2.10.830 is too old (minimum: 2.10.831).'
+    >>> self.version_check("2.10.851", "7.7.365", "3.5.74").result
+    False
     """
     #
     output = VersionCheckData(result=True, message="")
@@ -239,12 +225,10 @@ class _DauthMixin(object):
     
     if int_sender_app_version > 0 and int_sender_app_version < int_server_app_version:
       output.message += f" WARNING: Sender app version {sender_app_version} is lower than server app version {self.ee_ver}."
-      # Refuse only below the named minimum release, not at a distance from this server: the
-      # previous release stays served while the servers and the nodes are updated one by one.
-      if int_sender_app_version < version_to_int(DAUTH_MIN_SENDER_APP_VERSION):
+      diff = int_server_app_version - int_sender_app_version
+      if diff >= 10:
         output.result = False
-        # The words "is too old" are kept; the text names the release to reach, not the distance.
-        output.message = f" FAIL: Sender app version {sender_app_version} is too old (minimum: {DAUTH_MIN_SENDER_APP_VERSION})."
+        output.message = f" FAIL: Sender app version {sender_app_version} is too old (diff: {diff})."
     #end app version check
       
     if int_sender_core_version > 0 and int_sender_core_version < int_server_core_version:
