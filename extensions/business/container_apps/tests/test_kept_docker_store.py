@@ -191,15 +191,101 @@ class TestDockerStoreSweep(unittest.TestCase):
        "PER_NODE_CONFIG": {"byIndex": {"0": {"IMAGE_DIGEST": "sha256:digest"}}},
        "DEEPLOY_RUNTIME_ARTIFACTS": {"image_id": "sha256:indirect"}}]}]}
     self.journal.records["retired"] = {"instances": [{"runtime_artifacts": {"image_id": "sha256:previous"}}]}
-    names, refs = self.store._references([self.admin, pipeline], self.journal)
+    names, refs, retired = self.store._references([self.admin, pipeline], self.journal)
     self.assertEqual(names, {"car_jobs_first"})
     self.assertEqual(refs, {"registry:5000/app:v1", "registry:5000/app@sha256:digest", "sha256:digest", "sha256:indirect", "sha256:previous"})
+    self.assertEqual(retired, set())
 
   def test_unknown_configuration_does_no_work(self):
     for missing in (None, [], [None], [{"NAME": "other"}]):
       with self.assertRaises(ValueError):
         self.store.sweep(self.client, 300, missing, self.journal)
     self.assertEqual(self.client.mock_calls, [])
+
+  def test_journal_releases_only_the_superseded_rollback_chain(self):
+    """Keep exact rollback bindings until a later stop proves supersession.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> TestDockerStoreSweep().test_journal_releases_only_the_superseded_rollback_chain()  # doctest: +SKIP
+    """
+    def entry(operation_id, attempt, revision, image, *, active=False, app_id="stack", job_id=37):
+      # Core reload reports old deploys as starting while preserving their inactive and aborted flags.
+      status = "stopped" if attempt == "retire" else "starting"
+      return dict(operation_id=operation_id, attempt=attempt, app_id=app_id, job_id=job_id, revision=revision,
+                  active=active, aborted=attempt == "retire" or not active, status=status,
+                  ready_reported=attempt == "deploy", instances=[dict(signature="CONTAINER_APP_RUNNER",
+                  instance_id="app", status=status, runtime_artifacts={"image_id": image})])
+
+    first_image = "sha256:" + "1" * 64  # Only full immutable Docker IDs can prove ownership of local-only images.
+    for boundary in ("legacy", "explicit", "wrong_link", "other_job", "other_app", "stopping", "partial_stop",
+                     "older_restore", "ambiguous", "unconfirmed", "no_identity", "shared", "native"):
+      with self.subTest(boundary=boundary):
+        # Reverse lifecycle order and include an unrelated higher-revision attempt. Neither proves succession.
+        self.journal.records = {
+          "other|deploy": entry("other", "deploy", 99, "detached", job_id=38),
+          "third|deploy": entry("third", "deploy", 3, "v3", active=True),
+          "third|retire": entry("third", "retire", 2, "v2", job_id="37"),
+          "second|deploy": entry("second", "deploy", 2, "v2"),
+          "second|retire": entry("second", "retire", 1, first_image),
+          "first|deploy": entry("first", "deploy", 1, first_image),
+        }
+        self.journal.records["first|deploy"]["instances"][0]["process_bound"] = False
+        newest_stop = self.journal.records["third|retire"]
+        if boundary in ("ambiguous", "explicit"):
+          self.journal.records["duplicate|restore"] = entry("duplicate", "restore", 2, "v2")
+        if boundary == "explicit":
+          newest_stop["retired_operation_id"] = "second"
+        if boundary == "wrong_link":
+          newest_stop["retired_operation_id"] = "other"
+        if boundary == "other_job":
+          newest_stop["job_id"] = 38
+        if boundary == "other_app":
+          newest_stop["app_id"] = "elsewhere"
+        if boundary == "stopping":
+          newest_stop["status"] = "stopping"
+        if boundary == "partial_stop":
+          newest_stop["instances"][0]["status"] = "stopping"
+        if boundary == "older_restore":
+          self.journal.records["second|restore"] = entry("second", "restore", 1, first_image, active=True)
+        if boundary == "unconfirmed":
+          self.journal.records["second|deploy"]["ready_reported"] = False
+        if boundary == "no_identity":
+          newest_stop.pop("job_id")
+        if boundary == "shared":
+          self.journal.records["sibling|retire"] = entry("sibling", "retire", 1, first_image, active=True, job_id=38)
+        if boundary == "native":
+          for key in ("first|deploy", "second|retire"):
+            self.journal.records[key]["instances"][0]["signature"] = "OTHER_PLUGIN"
+
+        names, refs, retired = self.store._references(self.pipelines, self.journal)
+        self.assertEqual(names, {"car_stack_app"})
+        expected = {"v2", "v3", "detached"}
+        if boundary not in ("legacy", "explicit", "native"):
+          expected.add(first_image)
+        self.assertEqual(refs, expected)
+        # A sibling use protects the same ID even when the journal can attribute it to a retired CAR.
+        self.assertEqual(retired, {first_image} if boundary in ("legacy", "explicit", "shared") else set())
+
+    # A fully restored revision can subsequently be retired like any other successful workload.
+    self.journal.records = {
+      "first|deploy": entry("first", "deploy", 1, "v1"),
+      "second|retire": dict(entry("second", "retire", 1, "v1"), retired_operation_id="first"),
+      "second|restore": dict(entry("second", "restore", 1, "v1"), ready_reported=True),
+      "third|retire": dict(entry("third", "retire", 1, "v1"), retired_operation_id="second"),
+      "third|deploy": entry("third", "deploy", 2, "v2"),
+      "fourth|retire": dict(entry("fourth", "retire", 2, "v2"), retired_operation_id="third"),
+      "fourth|deploy": entry("fourth", "deploy", 3, "v3", active=True),
+    }
+    self.assertEqual(self.store._references(self.pipelines, self.journal), ({"car_stack_app"}, {"v2", "v3"}, set()))
 
   def test_old_stopped_configured_container_keeps_image_aliases_and_data(self):
     self.pipelines.append({"NAME": "jobs", "PLUGINS": [{"SIGNATURE": "WORKER_APP_RUNNER",

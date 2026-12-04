@@ -1,4 +1,5 @@
 """One node's retained Docker store, shared by its container runners and maintenance task."""
+from collections import defaultdict
 from contextlib import closing
 from functools import wraps
 import os
@@ -17,6 +18,7 @@ from extensions.utils.per_node_config import iter_overlays
 STORE = Path("/edge_node/_local_cache/_bin/docker/29")
 SWEEP_DELAY = 3600
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+_CAR_SIGNATURES = ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER", "ADMIN_CONTAINER_APP_RUNNER")
 
 
 class _StoreUse:
@@ -74,8 +76,103 @@ def uses_store(method):
   return wrapped
 
 
+def _superseded_journal_records(records):
+  """Find rollback bindings superseded by a later confirmed retirement.
+
+  A stopped retirement can still supply an exact image for its operation's
+  restore. Only retire that rollback reference once its replacement was ready
+  and has itself been retired. Use the same job and pipeline throughout.
+
+  Parameters
+  ----------
+  records : dict
+    Local lifecycle journal entries, read with the journal lock held.
+
+  Returns
+  -------
+  set of str
+    Journal keys that no longer supply a current or actionable image binding.
+
+  Examples
+  --------
+  >>> _superseded_journal_records({})
+  set()
+  """
+  starts, stops = defaultdict(list), {}
+  for key, record in records.items():
+    app_id, job_id, revision = (record.get(field) for field in ("app_id", "job_id", "revision"))
+    operation_id, attempt = record.get("operation_id"), record.get("attempt")
+    # Older or incomplete identities cannot establish that two records belong to the same job.
+    if (not isinstance(app_id, str) or not app_id or type(job_id) not in (str, int) or job_id == ""
+        or type(revision) is not int or not isinstance(operation_id, str) or not operation_id
+        or key != f"{operation_id}|{attempt}" or type(record.get("active")) is not bool
+        or record.get("aborted") is not True):
+      continue
+    scope = app_id, str(job_id), revision  # Historical job IDs can be saved as strings.
+    instances = record["instances"]
+    # Core copies the earlier attempt's bindings into the stop receipt.
+    bindings = {(item.get("signature"), item.get("instance_id")): item.get("runtime_artifacts") or {}
+                for item in instances}
+    if not bindings or len(bindings) != len(instances) or any(not all(identity) for identity in bindings):
+      continue  # Empty, duplicate or incomplete identities cannot prove a transition.
+    if attempt in ("deploy", "restore") and record.get("active") is False:
+      # Reload can reset an inactive ready record to starting. Its retired flag is durable.
+      starts[scope].append((key, record, bindings))
+    elif attempt == "retire" and record.get("status") == "stopped" and all(
+        item.get("status") == "stopped" for item in instances):
+      stops[key] = (scope, record, bindings)  # Only a complete stop proves that a later operation took over.
+
+  predecessors = {}
+  for key, (scope, stop, bindings) in stops.items():
+    # A legacy record can prove its predecessor only through an exact, unique binding in its own scope.
+    matches = [(prior_key, start, prior_bindings) for prior_key, start, prior_bindings in starts[scope]
+               if bindings == prior_bindings and start["operation_id"] != stop["operation_id"]
+               and start["operation_id"] == stop.get("retired_operation_id", start["operation_id"])]
+    if len(matches) == 1:
+      predecessors[key] = matches[0]  # Leave ambiguous legacy records and their bindings protected.
+
+  superseded = set()
+  for _, start, restored_bindings in predecessors.values():
+    # A later stop of this ready revision makes the rollback from its own rollout historical.
+    operation_id = start["operation_id"]
+    rollback_key = f"{operation_id}|retire"
+    if start.get("ready_reported") is not True or rollback_key not in stops:
+      continue
+    scope, rollback, rollback_bindings = stops[rollback_key]
+    if (rollback.get("active") is not False or scope[:2] != (start["app_id"], str(start["job_id"]))
+        or records.get(f"{operation_id}|restore", {}).get("active")):
+      continue
+    # A successful restore keeps the same revision and exact binding as that operation's retirement.
+    if scope[2] > start["revision"] or (scope[2] == start["revision"]
+        and (start["attempt"] != "restore" or restored_bindings != rollback_bindings)):
+      continue
+    superseded.add(rollback_key)
+    if rollback_key in predecessors:
+      superseded.add(predecessors[rollback_key][0])  # Release the matching copy in the earlier deployment.
+  return superseded
+
+
 def _references(pipelines, journal):
-  """Collect planned container names, image references and local runtime bindings."""
+  """Collect current references and positively attributed historical image IDs.
+
+  Parameters
+  ----------
+  pipelines : list
+    Canonical local pipeline configurations.
+  journal : object
+    Local lifecycle journal and its lock.
+
+  Returns
+  -------
+  tuple of set
+    Protected container names, protected image references and exact IDs of
+    superseded images previously confirmed on this node.
+
+  Examples
+  --------
+  >>> _references([{"NAME": "admin_pipeline"}], journal)  # doctest: +SKIP
+  (set(), set(), set())
+  """
   if not isinstance(pipelines, list) or not all(isinstance(p, dict) for p in pipelines) or not any(p.get("NAME", "").lower() == "admin_pipeline" for p in pipelines):
     raise ValueError("The complete local pipeline configuration is unavailable.")
   names, refs = set(), set()
@@ -84,7 +181,7 @@ def _references(pipelines, journal):
       signature = group["SIGNATURE"].upper()
       for row in group.get("INSTANCES", []):
         # Also protect custom subclasses with explicit image references.
-        if signature not in ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER", "ADMIN_CONTAINER_APP_RUNNER") and "IMAGE" not in row:
+        if signature not in _CAR_SIGNATURES and "IMAGE" not in row:
           continue
         names.add("car_" + safe_path_component(f'{pipeline["NAME"]}_{row["INSTANCE_ID"]}'))
         for overlay in ({}, *iter_overlays(row.get("PER_NODE_CONFIG") or {})):
@@ -99,14 +196,23 @@ def _references(pipelines, journal):
           artifacts = config.get("DEEPLOY_RUNTIME_ARTIFACTS") or {}
           refs.update(value for value in (artifacts.get("image_id"), artifacts.get("image_ref"), config.get("IMAGE_DIGEST")) if value)
   # A retired workload can need its exact local binding before a new configuration is installed.
+  retired_ids = set()
   with journal.lock:
-    for record in journal.records.values():
+    superseded = _superseded_journal_records(journal.records)
+    for key, record in journal.records.items():
       for instance in record["instances"]:
         if record.get("active") and not record.get("aborted"):
           names.add("car_" + safe_path_component(f'{record["app_id"]}_{instance["instance_id"]}'))
         artifacts = instance.get("runtime_artifacts") or {}
-        refs.update(value for value in (artifacts.get("image_id"), artifacts.get("image_ref")) if value)
-  return names, refs
+        if key not in superseded:
+          refs.update(value for value in (artifacts.get("image_id"), artifacts.get("image_ref")) if value)
+        elif (record.get("attempt") in ("deploy", "restore") and record.get("ready_reported") is True
+              and instance.get("signature") in _CAR_SIGNATURES and instance.get("process_bound") is False):
+          # A confirmed CAR start plus its matching stop proves ownership even if CAR already removed the container.
+          image_id = artifacts.get("image_id")
+          if isinstance(image_id, str) and _IMAGE_ID.fullmatch(image_id):
+            retired_ids.add(image_id)
+  return names, refs, retired_ids
 
 
 def _pending_retirements(path):
@@ -167,7 +273,7 @@ def sweep(client, started, pipelines, journal, *, pending=None):
   >>> sweep(client, started, pipelines, journal)  # doctest: +SKIP
   (1, 1)
   """
-  names, refs = _references(pipelines, journal)
+  names, refs, retired_ids = _references(pipelines, journal)
   images = client.images.list(all=True)  # Images pulled after the snapshot belong to a later run.
   protected = set()
   for reference in refs:
@@ -207,7 +313,7 @@ def sweep(client, started, pipelines, journal, *, pending=None):
   for image in images:
     if image.id in protected:
       continue
-    if not image.attrs.get("RepoDigests") and image.id not in obsolete_local:
+    if not image.attrs.get("RepoDigests") and image.id not in retired_ids and image.id not in obsolete_local:
       continue  # An unclassified local build can be the only copy of a pending or offline binding.
     try:
       client.images.remove(image.id, force=True, noprune=True)  # Remove all aliases only during exclusive node maintenance.
