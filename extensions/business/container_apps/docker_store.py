@@ -24,6 +24,7 @@ STORE = Path("/edge_node/_local_cache/_bin/docker/29")
 SWEEP_DELAY = 3600
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 _VOLUME_ID = re.compile(r"[0-9a-f]{64}")
+_VOLUME_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 _CAR_SIGNATURES = ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER", "ADMIN_CONTAINER_APP_RUNNER")
 
 
@@ -206,7 +207,7 @@ def _superseded_journal_records(records):
   return superseded
 
 
-def _references(pipelines, journal, *, retained_names=None):
+def _references(pipelines, journal, *, retained_names=None, configured_binds=None):
   """Collect current references and positively attributed historical image IDs.
 
   Parameters
@@ -217,6 +218,8 @@ def _references(pipelines, journal, *, retained_names=None):
     Local lifecycle journal and its lock.
   retained_names : set, optional
     Collect deterministic names of rollback workloads whose data remains protected.
+  configured_binds : set, optional
+    Collect backing paths declared by admin CARs that may have no container yet.
 
   Returns
   -------
@@ -242,6 +245,16 @@ def _references(pipelines, journal, *, retained_names=None):
         names.add("car_" + safe_path_component(f'{pipeline["NAME"]}_{row["INSTANCE_ID"]}'))
         for overlay in ({}, *iter_overlays(row.get("PER_NODE_CONFIG") or {})):
           config = {**row, **overlay}
+          if configured_binds is not None and signature == "ADMIN_CONTAINER_APP_RUNNER":
+            # Admin CAR passes raw VOLUMES sources to Docker. Regular/worker CAR use managed host paths.
+            volumes = config.get("VOLUMES") or {}
+            if not isinstance(volumes, dict):
+              raise ValueError("Invalid admin container volume mappings.")
+            for source in volumes:
+              source = str(source)  # Match the admin runner's conversion before Docker parses the source.
+              if _VOLUME_NAME.fullmatch(source):
+                source = STORE / "volumes" / source  # A bare name can explicitly reserve an existing anonymous volume.
+              configured_binds.update(_bind_paths(source))  # Refuse ambiguous relative sources instead of guessing.
           image = config.get("IMAGE") or ("node:22" if signature == "WORKER_APP_RUNNER" else None)
           if image:
             ref = configured_image_ref(image, (config.get("CR_DATA") or {}).get("SERVER"))
@@ -584,7 +597,7 @@ def _record_volume_retirement(path, container_id, names, image_id, volumes):
   return path / container_id
 
 
-def _remove_retired_volumes(client, path, protected_names, protected_images, result):
+def _remove_retired_volumes(client, path, protected_names, protected_images, configured_binds, result):
   """Remove only recorded, unchanged and presently unreferenced anonymous volumes.
 
   Parameters
@@ -595,6 +608,8 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
     Durable records of stopped CARs and their positively attributable volumes.
   protected_names, protected_images : set
     Fresh config and journal bindings for the current attempt.
+  configured_binds : set of Path
+    Backing paths explicitly declared by admin CAR configurations.
   result : _SweepResult
     Progress credited only for acknowledged removals.
 
@@ -604,7 +619,7 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
 
   Examples
   --------
-  >>> _remove_retired_volumes(client, path, set(), set(), _SweepResult())  # doctest: +SKIP
+  >>> _remove_retired_volumes(client, path, set(), set(), set(), _SweepResult())  # doctest: +SKIP
   """
   if path.is_symlink():
     raise ValueError("Invalid volume retirement directory.")
@@ -617,6 +632,7 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
     return
   # A raw bind is invisible to Docker's volume reference counter, even when its holder is stopped.
   mounted_by, binds = _mount_inventory(client.containers.list(all=True, sparse=True))
+  binds.update(configured_binds)  # The configured admin app may still be waiting for its first start.
   binds.update(_local_volume_binds(client))
   # One volume-only read supplies Docker's own size observations. The API has no per-volume size query.
   disk_usage = _docker_observation(client, "/system/df", {"type": "volume"})
@@ -687,7 +703,9 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
   """
   result = progress if progress is not None else _SweepResult()
   retained_names = set()
-  names, refs, retired_ids = _references(pipelines, journal, retained_names=retained_names)
+  configured_binds = set()
+  names, refs, retired_ids = _references(pipelines, journal, retained_names=retained_names,
+                                        configured_binds=configured_binds)
   protected_volume_names = names | retained_names
   images = client.images.list(all=True)  # Images pulled after the snapshot belong to a later run.
   protected = set()
@@ -703,6 +721,7 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
     raise ValueError("Invalid volume retirement directory.")
   containers = client.containers.list(all=True, sparse=True)  # Include stopped and just-created references.
   mounted_by, binds = _mount_inventory(containers)
+  binds.update(configured_binds)
   local_volume_binds = None
   for container in containers:
     attrs = container.attrs
@@ -764,7 +783,8 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
         continue
     protected.add(attrs["ImageID"])  # Every running, stopped and just-created container keeps every tag.
   if volumes_pending is not None:
-    _remove_retired_volumes(client, volumes_pending, protected_volume_names, protected_bindings, result)
+    _remove_retired_volumes(client, volumes_pending, protected_volume_names, protected_bindings,
+                            configured_binds, result)
   # Include new stopped and just-created references from right before the image phase.
   protected.update(container.attrs["ImageID"] for container in client.containers.list(all=True, sparse=True))
   conflicted = set()
