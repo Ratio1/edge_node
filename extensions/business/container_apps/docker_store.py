@@ -369,7 +369,66 @@ def _volume_identity(attrs, name):
   return None
 
 
-def _anonymous_mounts(client, details, image_id, mounted_by):
+def _mount_inventory(containers):
+  """Collect references Docker tracks and backing paths of independent bind mounts.
+
+  Parameters
+  ----------
+  containers : list
+    Complete sparse container inventory, including stopped and created containers.
+
+  Returns
+  -------
+  tuple
+    Mapping of volume names to holders, and normalized bind source paths.
+
+  Examples
+  --------
+  >>> _mount_inventory([])
+  (defaultdict(<class 'set'>, {}), set())
+  """
+  mounted_by, binds = defaultdict(set), set()
+  for container in containers:
+    # Missing mount metadata cannot establish that no container binds the candidate's backing path.
+    mounts = container.attrs["Mounts"]
+    if not isinstance(mounts, list):
+      raise ValueError("Incomplete Docker mount inventory.")
+    for mount in mounts:
+      if mount["Type"] == "volume":
+        mounted_by[mount["Name"]].add(container.id)
+      elif mount["Type"] == "bind":
+        source = Path(mount["Source"])
+        if not source.is_absolute():
+          raise ValueError("Invalid Docker bind source.")
+        binds.update((Path(os.path.normpath(source)), source.resolve()))
+  return mounted_by, binds
+
+
+def _backs_bind(name, binds):
+  """Check whether removing a volume would affect any bind source.
+
+  Parameters
+  ----------
+  name : str
+    Generated name of a local volume.
+  binds : set of Path
+    Normalized sources of configured mounts from the daemon.
+
+  Returns
+  -------
+  bool
+    True when a mount source and the volume subtree overlap.
+
+  Examples
+  --------
+  >>> _backs_bind("disposable", set())
+  False
+  """
+  root = (STORE / "volumes" / name).resolve()  # The local driver removes the whole volume directory.
+  return any(source.is_relative_to(root) or root.is_relative_to(source) for source in binds)
+
+
+def _anonymous_mounts(client, details, image_id, mounted_by, binds):
   """Find image-declared local anonymous volumes unique to this container.
 
   Parameters
@@ -382,6 +441,8 @@ def _anonymous_mounts(client, details, image_id, mounted_by):
     Immutable image the container was created from.
   mounted_by : dict
     Volume names and their container attachment IDs from the complete inventory.
+  binds : set of Path
+    Bind sources from the same complete inventory.
 
   Returns
   -------
@@ -390,7 +451,7 @@ def _anonymous_mounts(client, details, image_id, mounted_by):
 
   Examples
   --------
-  >>> _anonymous_mounts(client, {"Mounts": []}, "", {})
+  >>> _anonymous_mounts(client, {"Mounts": []}, "", {}, set())  # doctest: +SKIP
   {}
   """
   mounts = [mount for mount in details["Mounts"] if mount["Type"] == "volume"]
@@ -410,7 +471,7 @@ def _anonymous_mounts(client, details, image_id, mounted_by):
   for mount in mounts:
     name, target = mount["Name"], mount["Destination"]
     if (target not in declared or target in explicit or not _VOLUME_ID.fullmatch(name)
-        or mounted_by.get(name) != {details["Id"]}):
+        or mounted_by.get(name) != {details["Id"]} or _backs_bind(name, binds)):
       continue  # Preserve shared volumes even when the same pass retires both holders.
     try:
       identity = _volume_identity(client.volumes.get(name).attrs, name)
@@ -501,14 +562,20 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
                and entry.is_file(follow_symlinks=False)]
   if not records:
     return
+  # A raw bind is invisible to Docker's volume reference counter, even when its holder is stopped.
+  mounted_by, binds = _mount_inventory(client.containers.list(all=True, sparse=True))
   # One volume-only read supplies Docker's own size observations. The API has no per-volume size query.
   disk_usage = _docker_observation(client, "/system/df", {"type": "volume"})
   sizes = {volume["Name"]: (volume.get("UsageData") or {}).get("Size")
            for volume in disk_usage.get("Volumes") or []}
   for path in records:
     retirement = json.loads(path.read_text())
+    names = retirement["names"]
+    if (not _IMAGE_ID.fullmatch(retirement["image_id"]) or not isinstance(names, list) or not names
+        or not all(isinstance(name, str) and name.startswith("car_") for name in names)):
+      raise ValueError("Invalid volume retirement record.")
     if (retirement["image_id"] in protected_images
-        or not protected_names.isdisjoint(retirement["names"])):
+        or not protected_names.isdisjoint(names)):
       path.unlink()  # A newly bound workload invalidates the old cleanup authority.
       continue
     try:
@@ -518,9 +585,10 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
     else:
       continue  # An intent written before a refused or interrupted removal cannot delete attached data.
     for name, identity in retirement["volumes"].items():
-      if not _VOLUME_ID.fullmatch(name):
+      if (not _VOLUME_ID.fullmatch(name) or not isinstance(identity, list) or len(identity) != 4
+          or not isinstance(identity[0], str) or not all(type(value) is int for value in identity[1:])):
         raise ValueError("Invalid volume retirement identity.")
-      if client.containers.list(all=True, sparse=True, filters={"volume": name}):
+      if name in mounted_by or _backs_bind(name, binds):
         continue  # Any new use permanently invalidates the old attribution.
       try:
         volume = client.volumes.get(name)
@@ -577,12 +645,10 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
   protected_bindings = protected.copy()  # A stale CAR may share an image with an unrelated running container.
   obsolete_local = _pending_retirements(pending)
   volumes_pending = pending / "volumes" if pending is not None else None
+  if volumes_pending is not None and volumes_pending.is_symlink():
+    raise ValueError("Invalid volume retirement directory.")
   containers = client.containers.list(all=True, sparse=True)  # Include stopped and just-created references.
-  mounted_by = defaultdict(set)
-  for container in containers:
-    for mount in container.attrs.get("Mounts") or []:
-      if mount["Type"] == "volume":
-        mounted_by[mount["Name"]].add(container.id)
+  mounted_by, binds = _mount_inventory(containers)
   for container in containers:
     attrs = container.attrs
     ids = {name.lstrip("/") for name in attrs["Names"]}
@@ -602,7 +668,7 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
       candidate_volumes = {}
       if (volumes_pending is not None and image_id not in protected_bindings
           and ids.isdisjoint(protected_volume_names)):
-        candidate_volumes = _anonymous_mounts(client, details, image_id, mounted_by)
+        candidate_volumes = _anonymous_mounts(client, details, image_id, mounted_by, binds)
       if pending is not None and image_id not in obsolete_local:
         # Record the observed CAR provenance before removing its only source. The
         # image still has to pass fresh config, journal and container checks on retry.

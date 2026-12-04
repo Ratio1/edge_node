@@ -199,7 +199,7 @@ class TestDockerStoreSweep(unittest.TestCase):
     >>> TestDockerStoreSweep()._stopped_car("sha256:example")  # doctest: +SKIP
     """
     name = "/car_gone_app"
-    owner = Mock(id="9" * 64, attrs={"Names": [name], "ImageID": image_id, "State": state, "Created": 1})
+    owner = Mock(id="9" * 64, attrs={"Names": [name], "ImageID": image_id, "State": state, "Created": 1, "Mounts": []})
     self.client.containers.list.return_value = [owner]  # Match Moby's sparse and full snapshots.
     owner.remove.side_effect = lambda **kwargs: self.client.containers.list.return_value.clear()
     self.client.api.inspect_container.return_value = {
@@ -320,7 +320,7 @@ class TestDockerStoreSweep(unittest.TestCase):
     self.pipelines.append({"NAME": "jobs", "PLUGINS": [{"SIGNATURE": "WORKER_APP_RUNNER",
                            "INSTANCES": [{"INSTANCE_ID": "first"}]}]})
     container = MagicMock()
-    container.attrs = {"Names": ["/car_jobs_first"], "ImageID": "bound", "State": "exited", "Created": 1}
+    container.attrs = {"Names": ["/car_jobs_first"], "ImageID": "bound", "State": "exited", "Created": 1, "Mounts": []}
     self.client.containers.list.return_value = [container]
     self.client.images.list.return_value = [SimpleNamespace(id="bound", attrs={"RepoDigests": ["repo@digest"]})]
     self.assertEqual(self.store.sweep(self.client, 300, self.pipelines, self.journal), self.store._SweepResult())
@@ -378,7 +378,7 @@ class TestDockerStoreSweep(unittest.TestCase):
     self.client.images.list.return_value = [rollback, current]
     self.client.images.get.side_effect = aliases.__getitem__
     self.client.containers.list.return_value = [
-      SimpleNamespace(attrs={"Names": ["/unmanaged"], "State": state, "ImageID": current.id})
+      SimpleNamespace(attrs={"Names": ["/unmanaged"], "State": state, "ImageID": current.id, "Mounts": []})
       for state in ("running", "exited", "created")
     ]
     self.journal.records["rollback"] = {"instances": [{"runtime_artifacts": {"image_id": rollback.id}}]}
@@ -502,7 +502,7 @@ class TestDockerStoreSweep(unittest.TestCase):
           journal.records["late"] = {"instances": [{"runtime_artifacts": {"image_id": image_id}}]}
         elif binding == "container":
           self.client.containers.list.return_value = [Mock(attrs={"Names": ["/car_new_owner"], "ImageID": image_id,
-                                                                   "State": "exited", "Created": 700})]
+                                                                   "State": "exited", "Created": 700, "Mounts": []})]
         counts = self.store.sweep(self.client, 600, pipelines, journal, pending=markers)
         self.assertEqual(counts, self.store._SweepResult(images=int(binding is None)))
         if binding is None:
@@ -529,6 +529,18 @@ class TestDockerStoreSweep(unittest.TestCase):
       markers = Path(root) / "missing-parent" / "retirements"
       with self.assertRaises(FileNotFoundError):
         self.store.sweep(self.client, 300, self.pipelines, self.journal, pending=markers)
+    retired.remove.assert_not_called()
+    self.client.images.remove.assert_not_called()
+
+  def test_incomplete_mount_inventory_prevents_mutation(self):
+    retired = self._stopped_car("sha256:" + "4" * 64)
+    for metadata, error in (({}, KeyError), ({"Mounts": None}, ValueError),
+                            ({"Mounts": [{"Type": "bind"}]}, KeyError)):
+      with self.subTest(metadata=metadata):
+        retired.attrs.pop("Mounts", None)
+        retired.attrs.update(metadata)
+        with self.assertRaises(error):
+          self.store.sweep(self.client, 300, self.pipelines, self.journal)
     retired.remove.assert_not_called()
     self.client.images.remove.assert_not_called()
 
