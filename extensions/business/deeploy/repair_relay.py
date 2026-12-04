@@ -52,6 +52,33 @@ class _RepairRelayMixin:
       return self._repair_relay_unavailable(method)  # A missing replica is not a confirmed rejection.
     return self._queue_job_repair_request(request, coordinator, method)
 
+  def _forward_failed_create(self, request, owner, proposal, source_id, method):
+    """Route recovery only to the authenticated coordinator of the signed source.
+
+    Parameters
+    ----------
+    request, proposal : dict
+      Original signed wallet envelope and its routing scope.
+    owner, source_id, method : str
+      Authenticated owner, source operation and selected relay action.
+
+    Returns
+    -------
+    object
+      Postponed response or a bounded unavailable result.
+
+    Examples
+    --------
+    >>> result = api._forward_failed_create(req, owner, scope, source_id, "paid_preview")  # doctest: +SKIP
+    """
+    coordinator = proposal.get("coordinator")
+    record = self._operation_records(job_id=request["job_id"]).get(source_id) or {}
+    if (record.get("coordinator") != coordinator or record.get("kind") != "create"
+        or record.get("job_id") != request["job_id"] or str(record.get("owner", "")).lower() != owner.lower()
+        or not self._is_repair_relay_oracle(coordinator)):
+      return self._repair_relay_unavailable(method)
+    return self._queue_job_repair_request(request, coordinator, method)
+
   def _forward_replacement_status(self, request, coordinator):
     if not self._is_repair_relay_oracle(coordinator):
       return self._repair_relay_unavailable("status")
@@ -85,7 +112,7 @@ class _RepairRelayMixin:
     return self.create_postponed_request(self._wait_job_repair_reply, {"relay_id": relay_id, "method": method})
 
   def _repair_relay_unavailable(self, method):
-    if method == "preview":
+    if method in ("preview", "paid_preview"):
       return self._get_response({"status": "blocked", "reason": "The repair coordinator did not respond. Try Review repair again."})
     if method == "status":
       return self._get_response({"status_code": 503, "status": "synchronizing", "poll_after_ms": 2000})
@@ -180,6 +207,17 @@ class _RepairRelayMixin:
     # Accept only requests naming this receiver. The local public handlers reverify the wallet and job authorization.
     if method == "preview" and request.get("coordinator") == self.bc.address:
       result = self.get_job_repair_preview(request)
+    elif method == "paid_preview" and request.get("coordinator") == self.bc.address:
+      result = self.get_failed_create_recovery_preview(request)
+    elif method == "paid_recover" and ((request.get("repair") or {}).get("proposal") or {}).get("coordinator") == self.bc.address:
+      result = self.recover_failed_create(request)
+    elif method == "paid_retry":
+      # The current local source must still name this coordinator before relaying a legacy signed create.
+      latest = max(self._operation_records(job_id=request.get("job_id")).values(),
+                   key=lambda op: op["target_revision"], default={})
+      if latest.get("coordinator") != self.bc.address or latest.get("kind") != "create":
+        return
+      result = self.create_pipeline(request)
     elif method == "status" and request.get("replacement_coordinator") == self.bc.address:
       # This exact receiver is the coordinator, so its public handler cannot forward the lookup again.
       result = self.get_deployment_status(request)

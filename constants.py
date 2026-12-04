@@ -1,6 +1,12 @@
 # The node can advertise source policy as soon as it admits a pipeline, before plugin construction.
 DEPLOYMENT_SOURCE_MODES = True
 
+# Core calls this Edge-owned resolver only for authenticated probes of an already stopped operation.
+from extensions.business.container_apps.volume_capacity import measure_layout as DEPLOYMENT_VOLUME_PROBE
+
+# This is the same integer hard/reservation serializer used by the container runner.
+from extensions.utils.memory_formatter import docker_memory_limits as DEPLOYMENT_MEMORY_LIMITS
+
 from naeural_core.constants import ADMIN_PIPELINE, ADMIN_PIPELINE_FILTER, ADMIN_PIPELINE_EXCLUSIONS
 
 
@@ -19,6 +25,7 @@ ADMIN_PIPELINE_EXCLUSIONS = [
 
 ADMIN_PIPELINE = {
   **ADMIN_PIPELINE,
+  "DOCKER_STORE_MONITOR": {},  # The retained inner store also needs maintenance on an idle worker.
 
   "UPDATE_MONITOR_01": {
     **ADMIN_PIPELINE.get("UPDATE_MONITOR_01", {}),
@@ -61,19 +68,7 @@ ADMIN_PIPELINE = {
       "EE_MQTT", 
       "EE_MQTT_SUBTOPIC",
       "EE_MQTT_CERT",
-      
-      "EE_GITVER",
-      
-      "EE_MINIO_ENDPOINT",
-      "EE_MINIO_ACCESS_KEY",
-      "EE_MINIO_SECRET_KEY",
-      "EE_MINIO_SECURE",
-      
-      "EE_MINIO_MODEL_BUCKET",
-      "EE_MINIO_UPLOAD_BUCKET",
-      
-      "EE_NGROK_AUTH_TOKEN",
-      
+      "EE_GITVER",  # Optional private update credential for admitted workers, oracles and SDK clients.
     ],
     
     "AUTH_NODE_ENV_KEYS" : [

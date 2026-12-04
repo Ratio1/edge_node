@@ -1,20 +1,46 @@
 """dAuth custody for the receiving coordinator's existing deployment lifecycle."""
 import copy
 import hashlib
+import re
 
 from .dauth_registry import dauth_registry_write_kwargs
 from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
-  check_replacement_placement, deployment_operation_phase, required_instances, ReplacementPlacementMismatch,
-  SIGNATURE_KEYS, STATELESS_REPLACEMENT,
+  BLOCKED_OPERATION_ENDED, check_replacement_placement, deployment_operation_phase, required_instances, ReplacementPlacementMismatch,
+  SIGNATURE_KEYS, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
 )
+from extensions.business.deeploy.failed_create_recovery import check_failed_source, source_components
 from extensions.business.deeploy.relink_placement import relink_configs, relink_pipeline
+# Use the same key selection and signed-copy marker as the deployment coordinator.
+from extensions.business.deeploy import r1fs_documents
 
 
 REVISIONS = "DAUTH_JOB_SECRET_REVISIONS"
 CURRENT = "DAUTH_JOB_SECRETS"
 POINTERS = "DEEPLOY_DEPLOYED_JOBS"
 AUTH_FIELDS = SIGNATURE_KEYS | {"EE_ETH_SENDER", "EE_ETH_SIGN"}
+
+
+class DeploymentSecretRecordTooLarge(ValueError):
+  """
+  The chain store refused a deployment's secret record for its size.
+
+  Raised by ``_prepare_deployment_secret_revisions`` when the write of a secret-revision record, the target copy
+  or the restoration copy, ends with the chain store's outcome word ``refused_too_large``. It is a
+  ``ValueError``, so it is final like the other refusals of a request: the chain store of every oracle of this
+  release has the same size cap, and no retry can store the record.
+
+  Notes
+  -----
+  The type is its own so that the dAuth endpoint can tell this one refusal from every other failure and name
+  it to the caller by a fixed reason code (see ``reconcile_job_secrets``). It carries no text: the endpoint
+  reads the type only, and the caller's client words the refusal itself.
+
+  Examples
+  --------
+  >>> issubclass(DeploymentSecretRecordTooLarge, ValueError)
+  True
+  """
 
 
 def _revision_ref(operation, attempt):
@@ -57,8 +83,8 @@ class _DauthDeploymentSecretsMixin:
     It then reads the operation's plan from R1FS and checks that every planned
     configuration matches the operation's placement and identity and carries no
     plaintext secret. Every lifecycle custody action starts here, on the single
-    dAuth request thread, so the plan read is bounded: ``pin=False`` keeps
-    ``ipfs pin add`` out and makes the 10 s ``timeout`` the real bound.
+    dAuth request thread. The plan fetch has a 10-second timeout and skips
+    pinning.
 
     Parameters
     ----------
@@ -87,6 +113,13 @@ class _DauthDeploymentSecretsMixin:
       When the plan cannot be read from R1FS, or a newer signed snapshot of the
       same operation is already held on this node (both retryable).
 
+    Notes
+    -----
+    A completed non-delete operation can request revocation only when its
+    signed snapshot records a failed grace expiry and an abandoned deploy
+    revision pending revocation. A blocked terminal first create can request a read of its erased deploy
+    grant by including a fresh erasure challenge with status. The normal identity and plan checks apply.
+
     Examples
     --------
     >>> job_id, operation, plan = self._deployment_secret_context(body, requester)
@@ -111,11 +144,26 @@ class _DauthDeploymentSecretsMixin:
           type(operation.get("previous_revision")) is not int
           or not 0 <= operation["previous_revision"] < operation["target_revision"]))):
       raise ValueError("Invalid deployment operation identity.")
-    if operation.get("mutation") in ("same_host_repair_v1", STATELESS_REPLACEMENT):
+    if operation.get("mutation") in ("same_host_repair_v1", *STATELESS_MUTATIONS, RESOURCE_REDISTRIBUTION):
       if not isinstance(operation.get("phase"), str):
         raise ValueError("Invalid repair custody phase.")
       phase = deployment_operation_phase(operation)
-      if phase == operation["phase"]:
+      if operation["mutation"] == RESOURCE_REDISTRIBUTION and phase == "completed":
+        # A rebalance that exhausts its grace period is stored with plain `completed`, even on older coordinators.
+        blocked_phase = operation.get("blocked_phase")
+        # A redistribution retains its workers, so each missing worker belongs to both attempts of the signed plan.
+        targets, previous = operation.get("nodes"), operation.get("previous_nodes")
+        # The signed failure records which retained workers never confirmed the required action.
+        missing = operation.get("unconfirmed_nodes")
+        # Only the pending failed-grace revoke admitted below may use this terminal representation.
+        if (operation["phase"] != "completed" or operation["kind"] != "update" or body.get("action") != "revoke"
+            or body.get("active_attempt") is not None or operation.get("recovery") != "blocked"
+            or blocked_phase not in ("retiring_previous", "stopping_failed_rollout", "restoring_previous")
+            or not isinstance(targets, list) or not isinstance(previous, list) or not isinstance(missing, list) or not missing
+            or any(node not in targets or node not in previous for node in missing)):
+          raise ValueError("Invalid terminal redistribution cleanup.")
+      elif phase == operation["phase"]:
+        # Every active versioned phase still requires its mutation-specific prefix.
         raise ValueError("Invalid repair custody phase.")
       # Normalize a private view only after authenticating the original signed snapshot above.
       operation = dict(operation, phase=phase)
@@ -126,15 +174,28 @@ class _DauthDeploymentSecretsMixin:
       "revoke": {"preparing", "cleaning_up_preparation", "stopping_failed_rollout", "finalizing", "finalizing_recovery", "retiring_previous"},
       "delete": {"retiring_previous"},
     }
-    if operation.get("mutation") == STATELESS_REPLACEMENT:
+    if "erasure_challenge" in body:
+      # An old custodian refuses status on a completed create. It cannot acknowledge the new check accidentally.
+      challenge = body["erasure_challenge"]
+      if (action != "status" or not isinstance(challenge, str) or not re.fullmatch(r"[a-f0-9]{32}", challenge)
+          or operation.get("recovery") != "blocked" or operation.get("paid_create_successor")):
+        raise ValueError("Invalid source erasure status request.")
+      check_failed_source(operation, operation["owner"], operation["job_id"], self.evm_network, requester)
+      phases["status"].add("completed")
+    if operation.get("mutation") in STATELESS_MUTATIONS:
       phases["status"].add("finalizing")  # Reconcile the exact published attempt if the original reply was lost.
+    if (operation.get("abandoned_deploy_revocation_pending") is True and operation.get("outcome") == "failed"
+        and (operation.get("error") or {}).get("code") == BLOCKED_OPERATION_ENDED):
+      # The coordinator persisted the terminal result before revoking its abandoned deployment revision.
+      phases["revoke"].add("completed")
     if action not in phases or phase not in phases[action]:
       raise ValueError("Secret action does not match the deployment phase.")
     if (operation.get("kind") == "delete") != (action == "delete" or (action == "revoke" and phase == "retiring_previous")):
       raise ValueError("Secret action does not match the deployment kind.")
     # Read the plan within the 10 s timeout and without pinning: this node does not need its own
     # pin of the plan, because the writer and the relays keep theirs.
-    plan = self.r1fs.get_json(operation["plan_cid"], timeout=10, pin=False, show_logs=False)
+    # Plans written before activation remain usable by the custodian.
+    plan = r1fs_documents.read_r1fs_document(self.r1fs, operation["plan_cid"], timeout=10, pin=False)
     if not isinstance(plan, dict):
       raise RuntimeError("Deployment plan is unavailable.")
     for attempt, key, node_key, instance_key, revision_key in (
@@ -159,6 +220,27 @@ class _DauthDeploymentSecretsMixin:
     # Read persisted/pushed replicas; remote revocations and newer snapshots
     # take effect after reaching this custodian, without request-time repair.
     records = (self.chainstore_hgetall(hkey="DEEPLOY_OPERATIONS") or {}).values()
+    if operation.get("mutation") == FAILED_CREATE_REPLACEMENT:
+      self._verify_failed_create_reservation(operation, plan, records, action)
+    elif operation.get("kind") == "create" and action == "prepare":
+      # Reject stale ordinary ingress even if that oracle has not yet seen the terminal source or its child.
+      latest = {}
+      for record in records:
+        if (isinstance(record, dict) and record.get("job_id") == operation["job_id"]
+            and record.get("kind") == "create" and record.get("operation_id") != operation["operation_id"]
+            and record.get("EE_SENDER") == record.get("coordinator")
+            and self.bc.verify(record, return_full_info=True, log_hash_sign_fails=False).valid):
+          key = record["operation_id"]
+          if key not in latest or record["sequence"] > latest[key]["sequence"]:
+            latest[key] = record
+      for source in latest.values():
+        hold = source.get("paid_create_successor")
+        if hold and self.chainstore_hget(hkey=POINTERS, key=job_id) is None:
+          child = latest.get(hold["operation_id"]) or {}
+          if (source.get("recovery") != "completed" or child.get("phase") != "completed"
+              or child.get("outcome") != "failed" or child.get("recovery") != "completed"
+              or operation["coordinator"] != source["coordinator"]):
+            raise ValueError("This paid job still has an unresolved stateless successor.")
     if operation.get("mutation") == "same_host_repair_v1":
       self._verify_held_repair_parent(operation, body, plan, records)
     elif operation.get("mutation") == STATELESS_REPLACEMENT and "repair_parent" in operation:
@@ -170,6 +252,92 @@ class _DauthDeploymentSecretsMixin:
           and record.get("sequence", 0) > operation.get("sequence", 0)):
         raise RuntimeError("A newer deployment operation snapshot is available.")
     return job_id, operation, plan
+
+  def _verify_failed_create_reservation(self, operation, plan, records, action):
+    """Bind the recovered custody grant to its exact, revoked first attempt.
+
+    Parameters
+    ----------
+    operation, plan : dict
+      Authenticated successor and its immutable configs.
+    records : iterable
+      Replicated signed operation snapshots.
+    action : str
+      Requested custody operation.
+
+    Returns
+    -------
+    None
+      Raises until the reservation and source erasure are verified.
+
+    Examples
+    --------
+    >>> dauth._verify_failed_create_reservation(child, plan, rows, "prepare")  # doctest: +SKIP
+    """
+    review = operation.get("failed_create_review") or {}
+    ref = review.get("parent") or {}
+    coord = operation["coordinator"]
+    sources = (row for row in records if isinstance(row, dict) and row.get("operation_id") == ref.get("operation_id")
+               and row.get("coordinator") == coord and row.get("EE_SENDER") == coord
+               and self.bc.verify(row, return_full_info=True, log_hash_sign_fails=False).valid)
+    source = max(sources, key=lambda row: row["sequence"], default=None)
+    if not source:
+      raise RuntimeError("The failed deployment's authenticated reservation is pending.")
+    check_failed_source(source, operation["owner"], operation["job_id"], operation["network"], coord)
+    hold = dict(operation_id=operation["operation_id"], request_hash=operation["request_hash"],
+                plan_cid=operation["plan_cid"], base_sequence=ref.get("sequence"))
+    if (source.get("paid_create_successor") != hold or operation["kind"] != "create"
+        or source["plan_cid"] != ref.get("plan_cid") or source["sequence"] <= ref.get("sequence", 0)
+        or source["app_id"] != operation["app_id"] or source["target_revision"] >= operation["target_revision"]
+        or operation.get("previous_pipeline_cid") is not None
+        or any(review.get(key) != operation.get(key) for key in ("network", "job_id", "app_id", "coordinator"))
+        or review.get("expected_revision") != source["target_revision"]
+        or review.get("unconfirmed_nodes") != sorted(source["unconfirmed_nodes"])
+        or review.get("target_nodes") != operation["nodes"] or review.get("replacement_licenses") != operation["replacement_licenses"]
+        or review.get("paid_nodes") != len(operation["nodes"])):
+      raise ValueError("The signed failed deployment did not reserve this successor.")
+    job_id = str(operation["job_id"])
+    self._require_abandoned_deploy_erasure(job_id, source["operation_id"])
+    if action == "prepare":
+      if self.time() >= operation["preparation_deadline"]:
+        raise ValueError("The recovered attempt's preparation deadline has passed.")
+      if self.chainstore_hget(hkey=POINTERS, key=job_id) is not None:
+        raise ValueError("Recovery requires an unpublished first deployment.")
+      prior = r1fs_documents.read_r1fs_document(self.r1fs, source["plan_cid"], timeout=10, pin=False)
+      if not isinstance(prior, dict):
+        raise RuntimeError("The failed create's plan is temporarily unavailable.")
+      components = source_components(source, prior)
+      old_types = {cfg["DEEPLOY_SPECS"].get("job_app_type") for cfg in prior["configs"].values()}
+      new_types = {cfg["DEEPLOY_SPECS"].get("job_app_type") for cfg in plan["configs"].values()}
+      if new_types != old_types:
+        raise ValueError("Recovery must preserve the purchased workload type.")
+      if review.get("components") != components or source_components(operation, plan) != components:
+        raise ValueError("The proposed stateless workers differ from the original identities.")
+      check_replacement_placement(self, operation)  # Refuse before staging any fresh grant.
+
+  def _require_abandoned_deploy_erasure(self, job_id, source_id):
+    """Check both private rows for the exact abandoned deployment revision.
+
+    Parameters
+    ----------
+    job_id, source_id : str
+      Normalized paid job ID and the original signed create's operation ID.
+
+    Returns
+    -------
+    None
+      Raises until this custodian has both the marker and the erased revision.
+
+    Examples
+    --------
+    >>> dauth._require_abandoned_deploy_erasure("42", source_id)  # doctest: +SKIP
+    """
+    revision = source_id + ":deploy"
+    key = job_id + "|" + revision
+    marker = dict(job_id=job_id, revision=revision)
+    if (self.chainstore_hget(hkey=REVISIONS, key=key + "|revoked") != marker
+        or self.chainstore_hget(hkey=REVISIONS, key=key) != dict(marker, revoked=True)):
+      raise RuntimeError("The abandoned grant has not been verifiably revoked and erased.")
 
   def _require_held_repair_parent(self, operation, records):
     """Resolve the latest authentic retirement hold for this exact child.
@@ -348,7 +516,63 @@ class _DauthDeploymentSecretsMixin:
     return record
 
   def _prepare_deployment_secret_revisions(self, job_id, operation, plan, body):
-    """Reconcile target and restoration copies without changing the active CID."""
+    """
+    Reconcile target and restoration copies without changing the active CID.
+
+    Checks that the job's active pipeline is still the one the operation was built on and collects the secret
+    values the previous revision holds. It then builds one secret-revision record per attempt of the plan: the
+    restoration copy (``previous_configs``) and the target copy (``configs``). A record holds the job's secret
+    values and one pipeline configuration per target node, so it grows with the number of nodes and with the
+    size of the configurations. Both records are built and checked before either is written; each is then
+    written to the dAuth registry peers and must be confirmed.
+
+    Parameters
+    ----------
+    job_id : str
+      The normalized Deeploy job ID.
+    operation : dict
+      The authenticated operation from ``_deployment_secret_context``, in its "preparing" phase.
+    plan : dict
+      The operation's verified plan: ``configs`` and ``previous_configs``, each keyed by node.
+    body : dict
+      The verified request body. ``new_secrets`` and ``previous_new_secrets`` carry fresh secret values;
+      ``identity_aliases`` and ``node_aliases`` carry the renames of a scale-up and of a relink.
+
+    Returns
+    -------
+    None
+      The records are in the chain store, under ``DAUTH_JOB_SECRET_REVISIONS``.
+
+    Raises
+    ------
+    ValueError
+      When the active pipeline or the previous revision changed, a create would replace an active pipeline,
+      a staged revision would get other values, or the secret values cannot be completed. All are final: the
+      same request fails again.
+    DeploymentSecretRecordTooLarge
+      When the chain store refuses either record for its size: a ``ValueError`` too, and the one failure the
+      dAuth endpoint names to the caller.
+    RuntimeError
+      When the previous secret revision is not available, or a record's write failed for another reason,
+      such as no confirmation in time (retryable).
+
+    Notes
+    -----
+    The chain store refuses a record over its size cap and reports the outcome word ``refused_too_large``
+    through ``result_info``. That refusal is final, for either copy, so it gets its own error type, which
+    carries no text (so no value, key or node). ``reconcile_job_secrets`` answers every failure with one fixed
+    text and, for this type only, the reason code ``record_too_large``, from which the caller's client makes
+    its own text. The restoration copy is written first; when it is the one refused, nothing is stored. Every
+    other refusal of the store (``refused_too_deep`` and ``refused_unencodable`` among them) keeps the
+    "pending" error and gets no code.
+
+    Examples
+    --------
+    >>> self._prepare_deployment_secret_revisions("42", operation, plan, body)   # an update of job 42
+    >>> staged = self.chainstore_hgetall(hkey="DAUTH_JOB_SECRET_REVISIONS")
+    >>> sorted(key for key in staged if key.startswith("42|" + operation["operation_id"]))
+    ['42|<operation_id>:deploy', '42|<operation_id>:restore']
+    """
     prior_cid, prior_pipeline = self._load_dauth_job_pipeline_record(job_id)
     if prior_cid != operation.get("previous_pipeline_cid"):
       raise ValueError("The active pipeline changed before preparation.")
@@ -381,9 +605,11 @@ class _DauthDeploymentSecretsMixin:
     # A relinked node takes over the old node's values, including its per-node secret paths.
     node_aliases = dict(body.get("node_aliases") or [])
     is_repair = operation.get("mutation") == "same_host_repair_v1"
-    replacing = operation.get("mutation") == STATELESS_REPLACEMENT
+    replacing = operation.get("mutation") in STATELESS_MUTATIONS
     if replacing and set(operation.get("replacement_licenses", ())) != set(plan["configs"]):
       raise ValueError("Replacement custody requires an exact license binding for every target.")
+    if prior_bundle and "failed_create_pipelines" in prior_bundle:
+      prior_bundle = dict(prior_bundle, pipelines=prior_bundle["failed_create_pipelines"])
     if prior_bundle and "replacement_pipelines" in prior_bundle:
       # Later edits still inherit protected values from the committed replacement.
       prior_bundle = dict(prior_bundle, pipelines=prior_bundle["replacement_pipelines"])
@@ -430,6 +656,7 @@ class _DauthDeploymentSecretsMixin:
           job_id, config, fragments,
           prior_bundle=prior_bundle, prior_pipeline=source,
           current_identity_aliases=aliases if attempt == "deploy" else None,
+          match_prior_instance=operation.get("mutation") == RESOURCE_REDISTRIBUTION,
         )
         bundle["job_secrets"] = self._merge_deeploy_dauth_secret_fragments(
           bundle["job_secrets"], node_bundle["job_secrets"], reject_conflicts=True,
@@ -440,7 +667,10 @@ class _DauthDeploymentSecretsMixin:
         record["repair_grant"] = operation["_repair_grant"]  # Each direct fetch must still own the reviewed license.
       if replacing:
         # Earlier dAuth versions require the ordinary "pipelines" field and cannot grant this revision.
-        record["replacement_pipelines"] = record.pop("pipelines")
+        placements = "failed_create_pipelines" if operation["mutation"] == FAILED_CREATE_REPLACEMENT else "replacement_pipelines"
+        record[placements] = record.pop("pipelines")
+        if operation["mutation"] == FAILED_CREATE_REPLACEMENT:
+          record["failed_create_source"] = operation["failed_create_review"]["parent"]["operation_id"]
         record["replacement_licenses"] = operation["replacement_licenses"]
         record["replacement_owner"] = operation["owner"]
       records.append((reference, record))
@@ -463,8 +693,18 @@ class _DauthDeploymentSecretsMixin:
                                   value=operation["repair_parent"], **dauth_registry_write_kwargs(self)):
         raise RuntimeError("The repair's custody hold is pending.")
     for reference, record in records:
+      # The dict the chain store fills with its word for how the write ended; read when the write failed.
+      info = {}
+      # The same write as before, now with the caller's dict, so a failure can be told by its cause.
       if not self.chainstore_hset(hkey=REVISIONS, key=job_id + "|" + reference, value=record,
-                                  **dauth_registry_write_kwargs(self)):
+                                  result_info=info, **dauth_registry_write_kwargs(self)):
+        if info["outcome"] == "refused_too_large":
+          # The record is over the chain store's size cap, here and on every other oracle: no retry can store
+          # it, so it is a final error that says what to change. Before, it ended in the retryable "pending"
+          # error below, like a write that was only not confirmed yet. A type of its own (before, a plain
+          # ValueError), so that the endpoint can give the caller the reason code of this one refusal. No text:
+          # the endpoint reads the type only and the client words the refusal, so a text here had no reader.
+          raise DeploymentSecretRecordTooLarge()
         raise RuntimeError("Deployment secret preparation is pending.")
 
   def _deployment_secrets_prepared(self, job_id, operation, plan):
@@ -482,8 +722,8 @@ class _DauthDeploymentSecretsMixin:
         # Report incomplete so the coordinator can finish that same cleanup.
         return False
       placements = "repair_pipelines" if operation.get("mutation") == "same_host_repair_v1" else "pipelines"
-      if operation.get("mutation") == STATELESS_REPLACEMENT:
-        placements = "replacement_pipelines"
+      if operation.get("mutation") in STATELESS_MUTATIONS:
+        placements = "failed_create_pipelines" if operation["mutation"] == FAILED_CREATE_REPLACEMENT else "replacement_pipelines"
         if (record is None or record.get("replacement_licenses") != operation.get("replacement_licenses")
             or record.get("replacement_owner") != operation["owner"]):
           return False  # Recovery must not treat an ordinary grant as a scoped replacement grant.
@@ -509,8 +749,8 @@ class _DauthDeploymentSecretsMixin:
     secret bundle; for a delete it revokes the job's previous secret revision and
     publishes an empty bundle. It then writes the bundle, writes the pointer and removes the
     previous pipeline CID from R1FS. The published-configuration read runs on the
-    single dAuth request thread, so it is bounded: ``pin=False`` keeps
-    ``ipfs pin add`` out and makes the 10 s ``timeout`` the real bound.
+    single dAuth request thread with a 10-second fetch timeout and pinning
+    disabled.
 
     Parameters
     ----------
@@ -551,6 +791,13 @@ class _DauthDeploymentSecretsMixin:
       When the published configuration or the prepared secrets are not available, or
       a chain-store write was not confirmed (all retryable).
 
+    Notes
+    -----
+    A recognized protection marker is part of the signed pointer. It
+    requires the exact published CID to authenticate with the oracle key
+    and disables passphrase fallback. Unmarked pointers still support
+    legacy reads. A missing key for protected verification is retryable.
+
     Examples
     --------
     >>> self._publish_deployment_secrets("42", operation, plan, body["pointer"])
@@ -564,13 +811,18 @@ class _DauthDeploymentSecretsMixin:
                     deleted=deleted, pipeline_cid=None if deleted else pointer.get("pipeline_cid"))
     if not deleted:
       expected["plan_cid"] = operation["plan_cid"]
+      # A protected marker is optional so already-signed publication intents stay valid.
+      mode = pointer.get(r1fs_documents.R1FS_ENCRYPTION)
+      if mode in r1fs_documents.PROTECTED_R1FS_MODES:
+        # The signed CID will be checked with the protected key before this pointer can publish.
+        expected[r1fs_documents.R1FS_ENCRYPTION] = mode
     if ({key: value for key, value in pointer.items() if key not in AUTH_FIELDS} != expected
         or pointer.get("EE_SENDER") != operation["coordinator"]
         or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
       raise ValueError("Invalid deployment publication pointer.")
     current = self.chainstore_hget(hkey=POINTERS, key=job_id)
     current_fields = {key: value for key, value in current.items() if key not in AUTH_FIELDS} if isinstance(current, dict) else current
-    replacing = operation.get("mutation") == STATELESS_REPLACEMENT
+    replacing = operation.get("mutation") in STATELESS_MUTATIONS
     if replacing and pointer != operation.get("replacement_publication"):
       raise ValueError("The replacement pointer must match the persisted publication intent.")
     already_published = current_fields == expected
@@ -609,7 +861,11 @@ class _DauthDeploymentSecretsMixin:
       canonical = self._recursively_sort_pipeline_data(self.extract_invariable_data_from_pipeline(representative))
       # Read the published configuration within the 10 s timeout and without pinning: this node
       # does not need its own pin of it, because the writer and the relays keep theirs.
-      published = self.r1fs.get_json(pointer["pipeline_cid"], timeout=10, pin=False, show_logs=False)
+      # A protected pointer is accepted only if the copy authenticates under the oracle key.
+      published = r1fs_documents.read_r1fs_document(
+        self.r1fs, pointer["pipeline_cid"], timeout=10, pin=False,
+        protected_only=r1fs_documents.R1FS_ENCRYPTION in expected,
+      )
       if published is None:
         raise RuntimeError("Published deployment configuration is unavailable.")
       if published != canonical:
@@ -618,7 +874,7 @@ class _DauthDeploymentSecretsMixin:
       record = self._deployment_secret_record(job_id, reference)
       placements = "repair_pipelines" if operation.get("mutation") == "same_host_repair_v1" else "pipelines"
       if replacing:
-        placements = "replacement_pipelines"
+        placements = "failed_create_pipelines" if operation["mutation"] == FAILED_CREATE_REPLACEMENT else "replacement_pipelines"
         if (record is None or record.get("replacement_licenses") != operation["replacement_licenses"]
             or record.get("replacement_owner") != operation["owner"]):
           raise ValueError("Replacement publication requires the reviewed credential grant.")
@@ -626,7 +882,7 @@ class _DauthDeploymentSecretsMixin:
           (operation.get("mutation") == "same_host_repair_v1" and record.get("repair_plan_cid") != operation["plan_cid"])):
         raise RuntimeError("Active deployment secrets are unavailable.")
       bundle = {key: copy.deepcopy(value) for key, value in record.items()
-                if key not in (placements, "repair_plan_cid", "repair_grant", "replacement_licenses", "replacement_owner")}
+                if key not in (placements, "repair_plan_cid", "repair_grant", "replacement_licenses", "replacement_owner", "failed_create_source")}
     bundle.update(job_id=job_id, deployment_revision=operation["target_revision"],
                   operation_id=operation["operation_id"], coordinator=operation["coordinator"],
                   deleted=deleted, pipeline_cid=pointer["pipeline_cid"])
@@ -654,8 +910,8 @@ class _DauthDeploymentSecretsMixin:
     published configuration, read from R1FS, must match the plan. Then each unused
     secret revision gets a "revoked" marker and its record is overwritten with a
     revoked copy that keeps no secrets. The published-configuration read runs on the
-    single dAuth request thread, so it is bounded: ``pin=False`` keeps
-    ``ipfs pin add`` out and makes the 10 s ``timeout`` the real bound.
+    single dAuth request thread with a 10-second fetch timeout and pinning
+    disabled.
 
     Parameters
     ----------
@@ -687,6 +943,13 @@ class _DauthDeploymentSecretsMixin:
       When the publication is still pending, the published configuration cannot be
       read, or a chain-store write was not confirmed (all retryable).
 
+    Notes
+    -----
+    For completed abandonment authorized by the custody context, revoke
+    only the unused deploy revision. Preserve the previous and restoration
+    credentials. Active-attempt verification can still read either legacy
+    or protected job copies.
+
     Examples
     --------
     >>> self._revoke_deployment_secret_revisions("42", operation, plan, "deploy")
@@ -694,6 +957,8 @@ class _DauthDeploymentSecretsMixin:
     {'job_id': '42', 'revision': '<operation_id>:restore', 'revoked': True}
     """
     phase = operation["phase"]
+    # The custody context grants completed-phase access only to a signed abandonment needing revocation.
+    abandoned_deploy = phase == "completed"
     expected_active = {"finalizing": "deploy", "finalizing_recovery": "restore"}.get(phase)
     if active_attempt != expected_active or (
       phase in ("preparing", "cleaning_up_preparation") and self.time() < operation["preparation_deadline"]
@@ -713,7 +978,8 @@ class _DauthDeploymentSecretsMixin:
         raise RuntimeError("Active deployment publication is pending.")
       # Read the published configuration within the 10 s timeout and without pinning: this node
       # does not need its own pin of it, because the writer and the relays keep theirs.
-      published = self.r1fs.get_json(pointer["pipeline_cid"], timeout=10, pin=False, show_logs=False)
+      # Revocation checks can still read a job copy written before activation.
+      published = r1fs_documents.read_r1fs_document(self.r1fs, pointer["pipeline_cid"], timeout=10, pin=False)
       if published is None:
         raise RuntimeError("Published deployment configuration is unavailable.")
       if published != canonical:
@@ -727,6 +993,8 @@ class _DauthDeploymentSecretsMixin:
       references.append(operation["previous_secret_revision"])
     if operation["kind"] != "delete":
       for attempt, key in (("deploy", "configs"), ("restore", "previous_configs")):
+        if abandoned_deploy and attempt == "restore":
+          continue  # A previous runtime that partly restored may already use its restoration credentials.
         if attempt != active_attempt and plan[key]:
           references.append(_revision_ref(operation, attempt))
     repair_parent = (operation.get("repair_parent") if operation.get("mutation")
@@ -738,7 +1006,7 @@ class _DauthDeploymentSecretsMixin:
         raise ValueError("The repair publication is unauthenticated.")
       # The held parent's two grants remain valid until the child really publishes one of its plans.
     # A failed replacement that dispatched workers also supersedes the parent.
-    abandoned_parent = (operation.get("mutation") == STATELESS_REPLACEMENT and phase == "stopping_failed_rollout"
+    abandoned_parent = (operation.get("mutation") in STATELESS_MUTATIONS and phase == "stopping_failed_rollout"
                         and bool(operation["dispatched_nodes"]))
     if repair_parent and (active_attempt or abandoned_parent):
       parent_id = repair_parent["operation_id"]  # The custody context verified the held parent.
@@ -765,7 +1033,12 @@ class _DauthDeploymentSecretsMixin:
       self._prepare_deployment_secret_revisions(job_id, operation, plan, body)
       result["prepared"] = True
     elif action == "status":
-      if operation.get("mutation") == STATELESS_REPLACEMENT and operation["phase"] == "finalizing":
+      if "erasure_challenge" in body:
+        self._require_abandoned_deploy_erasure(job_id, operation["operation_id"])
+        # Sign only the challenge and public source identity. The SDK requires a boolean preparation status.
+        result.update(prepared=False, erased_grant=dict(challenge=body["erasure_challenge"],
+                      source_signature=operation["EE_SIGN"], revision=operation["operation_id"] + ":deploy"))
+      elif operation.get("mutation") in STATELESS_MUTATIONS and operation["phase"] == "finalizing":
         # Old custodians refuse status in this phase, so none can start a fresh publication on this request.
         pointer = body.get("pointer")
         result["prepared"] = self._publish_deployment_secrets(job_id, operation, plan, pointer, resume_only=True)
@@ -779,7 +1052,7 @@ class _DauthDeploymentSecretsMixin:
       try:
         self._publish_deployment_secrets(job_id, operation, plan, body.get("pointer"), deleted=action == "delete")
       except ReplacementPlacementMismatch:
-        if (action != "commit" or operation.get("mutation") != STATELESS_REPLACEMENT
+        if (action != "commit" or operation.get("mutation") not in STATELESS_MUTATIONS
             or body.get("report_prewrite_refusal") is not True):
           raise
         # The checked placement failed before dAuth wrote either the bundle or pointer for this call.

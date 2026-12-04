@@ -13,7 +13,7 @@ from extensions.utils.per_node_config import PER_NODE_TARGET_NODES_KEY
 
 from .deeploy_const import WORKER_APP_RUNNER_SIGNATURE
 from .deployment_operations import (
-  DeploymentConflictError, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT,
+  DeploymentConflictError, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT, STATELESS_MUTATIONS,
   replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
 )
 
@@ -581,7 +581,7 @@ class _JobRepairMixin:
     observed = {node for node, reports in self._job_reports(pipeline).items() if reports}
     job_id = pipeline["DEEPLOY_SPECS"]["job_id"]
     older = (record for record in self._operation_records(job_id=job_id).values()
-             if record.get("mutation") == STATELESS_REPLACEMENT and record["phase"] == "completed")
+             if record.get("mutation") in STATELESS_MUTATIONS and record["phase"] == "completed")
     latest = max(older, key=lambda record: (record["target_revision"], record["operation_id"]), default=None)
     if latest:
       # Keep unresolved workers visible even when the current config and NetMon no longer name them.

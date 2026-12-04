@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import os
 import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ from eth_account.messages import encode_defunct
 from naeural_core.utils.fastapi_utils import PostponedRequest
 from naeural_core.utils.plugins_base.persistence_serialization_mixin import _PersistenceSerializationMixin
 from naeural_core.utils.plugins_base.plugin_base_utils import NestedDotDict
+from ratio1.bc import DefaultBlockEngine
+from ratio1.const.base import BCct
 from web3 import Web3
 
 from extensions.business.dauth.deployment_secrets import REVISIONS
@@ -165,6 +168,423 @@ class JobRepairHttpTests(unittest.TestCase):
     request["repair"] = dict(replace_stateless=True, accept_unconfirmed_stop=True, proposal=status["proposal"])
     request["plugins"][0]["BUILD_AND_RUN_COMMANDS"] = ["build replacement", "serve replacement"]
     return request
+
+  def failed_create_request(self):
+    """Prepare a failed first paid create using signed coordinator records and segregated dAuth custody.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    tuple
+      The preview, signed recovery request and original terminal operation.
+
+    Examples
+    --------
+    >>> preview, submit, source = self.failed_create_request()  # doctest: +SKIP
+    """
+    request = self.reviewed_update()
+    c, state = self.replay.c, self.replay.state
+    state.public.clear()  # This job has never had a published pipeline.
+    self.replay.job["startTimestamp"] = 1  # Monitoring observed a worker before the original rollout failed.
+    source = self.replay.parent
+    source.update(kind="create", mutation=None, previous_revision=None, previous_pipeline_cid=None,
+                  previous_nodes=[], previous_instances={}, phase="completed", outcome="failed", recovery="blocked",
+                  blocked_phase="stopping_failed_rollout", unconfirmed_nodes=["oldA"],
+                  error={"code": "BLOCKED_OPERATION_ENDED"})
+    configs = {node: copy.deepcopy(self.replay.stored) for node in source["nodes"]}
+    for cfg in configs.values():
+      cfg["DEEPLOY_SPECS"].update(job_app_type="generic", revision=1, secret_revision=source["operation_id"] + ":deploy")
+    redacted, _ = c._prepare_deployment_secret_configs(configs)  # Production creates persist only the redacted plan.
+    source["plan_cid"] = state.blobs.add_json(dict(configs=redacted, previous_configs={}))
+    c._save_operation(source)
+    revision = source["operation_id"] + ":deploy"
+    marker = dict(job_id="31", revision=revision)
+    state.secrets[REVISIONS, "31|" + revision + "|revoked"] = marker
+    state.secrets[REVISIONS, "31|" + revision] = dict(marker, revoked=True)
+    self.api._resume_failed_create_preparation = c._resume_failed_create_preparation
+    self.api._load_operation_plan = c._load_operation_plan
+    self.api._get_pipeline_from_cstore = c._get_pipeline_from_cstore
+    self.api.chainstore_hget = c.chainstore_hget
+    self.api.netmon.epoch_manager = c.netmon.epoch_manager
+    for plugin in (self.api, c):
+      plugin.netmon.network_node_last_heartbeat = lambda node: {"VERSION": "2.10.841 | 7.7.365 | 3.5.74"}
+    query = dict(self.read, source_operation_id=source["operation_id"], target_nodes=["newB", "newA"])
+    preview = self.api.get_failed_create_recovery_preview(query)
+    self.assertEqual(preview["status"], "reviewable", preview)
+    request["repair"] = dict(proposal=preview["proposal"], accept_unconfirmed_stop=True, recover_failed_create=True)
+    return query, request, source
+
+  def test_failed_first_paid_create_uses_original_payment_and_fenced_worker_command(self):
+    """Drive the public preview and recovery endpoints through the real custody implementation.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_failed_first_paid_create_uses_original_payment_and_fenced_worker_command()  # doctest: +SKIP
+    """
+    query, request, source = self.failed_create_request()
+    accepted = self.api.recover_failed_create(copy.deepcopy(request))
+    self.assertEqual(accepted.get("status_code"), 202, accepted)
+    c = self.replay.c
+    child = c._operation_records()[accepted["operation_id"]]
+    self.assertEqual((child["app_id"], child["target_revision"], child["kind"]), ("app", 2, "create"))
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["operation_id"], child["operation_id"])
+    self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "blocked")
+    self.assertEqual((c._operation_records()[source["operation_id"]]["outcome"], child["unconfirmed_previous_nodes"]),
+                     ("failed", ["oldA"]))
+    c._advance_deployment_operation(child)
+    self.assertTrue(all(cfg["DEEPLOY_OPERATION"]["action"] == "start_stateless_replacement_v1"
+                        for _, cfg in c.commands[-2:]))
+    self.assertIsNone(c.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", "31"))
+    report(self.replay.state, child, "deploy", "ready")
+    for _ in range(4):
+      c._advance_deployment_operation(child)
+      if child["phase"] == "completed":
+        break
+    self.assertEqual((child["phase"], child["outcome"]), ("completed", "succeeded"), child.get("error"))
+    self.assertEqual(c.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", "31")["operation_id"], child["operation_id"])
+
+  def test_failed_create_refuses_changed_review_and_missing_revocation(self):
+    """Keep stale reviews and unconfirmed source revocation away from new grants.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_failed_create_refuses_changed_review_and_missing_revocation()  # doctest: +SKIP
+    """
+    query, request, source = self.failed_create_request()
+    for change in ({"accept_unconfirmed_stop": False}, {"proposal": dict(request["repair"]["proposal"], paid_nodes=3)}):
+      refused = self.api.recover_failed_create(dict(request, repair={**request["repair"], **change}))
+      self.assertIn(refused["status_code"], (400, 409), refused)
+    self.api.netmon.network_node_last_heartbeat = lambda node: {"VERSION": "2.10.830 | 7.7.362 | sdk"}
+    self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "blocked")
+    self.api.netmon.network_node_last_heartbeat = self.replay.c.netmon.network_node_last_heartbeat
+    state = self.replay.state
+    revision = source["operation_id"] + ":deploy"
+    before = copy.deepcopy((state.public, state.blobs.data, state.writes, self.replay.c.commands))
+    for suffix in ("", "|revoked"):
+      key = REVISIONS, "31|" + revision + suffix
+      original = state.secrets.pop(key)
+      for bad_row in (None, dict(original, revision="different:deploy"), dict(original, job_id="32")):
+        with self.subTest(suffix=suffix, bad_row=bad_row):
+          if bad_row is not None:
+            state.secrets[key] = bad_row  # The storage key alone does not establish custody.
+          grants = copy.deepcopy(state.secrets)
+          preview = self.api.get_failed_create_recovery_preview(query)
+          self.assertEqual(preview["status"], "blocked")
+          self.assertIn("custodian", preview["reason"])  # Show why retrying the same request can succeed.
+          self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
+          self.assertEqual(state.secrets, grants)
+          self.assertEqual((state.public, state.blobs.data, state.writes, self.replay.c.commands), before)
+      state.secrets[key] = original  # Restore independent custody evidence for the other case.
+    self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "reviewable")
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 202)
+
+  def test_failed_create_requires_fresh_signed_erasure_for_the_exact_source(self):
+    """Refuse independently signed status replies whose erasure evidence is missing, stale or mismatched.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_failed_create_requires_fresh_signed_erasure_for_the_exact_source()  # doctest: +SKIP
+    """
+    query, request, _ = self.failed_create_request()
+    vault, state = self.replay.dauth, self.replay.state
+    status = vault.process_dauth_deployment_secrets_request
+    before = copy.deepcopy((state.public, state.secrets, state.blobs.data, state.writes, self.replay.c.commands))
+    for field in ("challenge", "revision", "source_signature", "erased_grant", "prepared"):
+      with self.subTest(field=field):
+        def different_proof(body, requester, nonce):
+          result = status(body, requester, nonce)  # The custodian still signs its response on the normal route.
+          if field == "erased_grant":
+            result.pop(field)  # Existing dAuth implementations cannot positively confirm this protocol.
+          elif field == "prepared":
+            result[field] = True
+          else:
+            result["erased_grant"][field] = "different"
+          return result
+        with patch.object(vault, "process_dauth_deployment_secrets_request", side_effect=different_proof):
+          self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "blocked")
+          self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
+        self.assertEqual((state.public, state.secrets, state.blobs.data, state.writes, self.replay.c.commands), before)
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 202)
+
+  def test_erasure_disappearing_during_submission_leaves_no_durable_change(self):
+    """Lose a private erasure row between the two independent checks of a signed submission.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_erasure_disappearing_during_submission_leaves_no_durable_change()  # doctest: +SKIP
+    """
+    _, request, source = self.failed_create_request()
+    vault, state = self.replay.dauth, self.replay.state
+    key = REVISIONS, "31|" + source["operation_id"] + ":deploy"
+    original = state.secrets[key]
+    grants = copy.deepcopy(state.secrets)
+    del grants[key]
+    before = copy.deepcopy((state.public, state.blobs.data, state.writes, self.replay.c.commands))
+    status = vault.process_dauth_deployment_secrets_request
+    challenges = []
+    def lose_erasure(body, requester, nonce):
+      if "erasure_challenge" in body:
+        challenges.append(body["erasure_challenge"])  # Each check binds an independently generated challenge.
+        if len(challenges) == 2:
+          state.secrets.pop(key)  # Read failure during admission, after validation of the signed wallet request.
+      return status(body, requester, nonce)
+    with patch.object(vault, "process_dauth_deployment_secrets_request", side_effect=lose_erasure):
+      self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
+    self.assertEqual(len(set(challenges)), 2)
+    self.assertEqual((state.public, state.blobs.data, state.writes, self.replay.c.commands), before)
+    self.assertEqual(state.secrets, grants)
+    state.secrets[key] = original  # The same request can proceed after custody catches up.
+    accepted = self.api.recover_failed_create(copy.deepcopy(request))
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["operation_id"], accepted["operation_id"])
+    self.assertEqual(len(self.replay.c._operation_records()), 2)
+
+  def test_failed_create_late_stop_wins_before_admission(self):
+    """Keep the original paid retry available when signed cleanup wins the race.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_failed_create_late_stop_wins_before_admission()  # doctest: +SKIP
+    """
+    query, request, source = self.failed_create_request()
+    report(self.replay.state, source, "deploy", "stopped")
+    self.assertTrue(self.replay.c._confirm_ended_create_cleanup(source))
+    self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "blocked")
+    self.assertEqual(self.api.recover_failed_create(request)["status_code"], 409)
+    self.assertIsNone(self.replay.c._find_request_operation(
+      dict(request_id="ordinary-retry", job_id=31), "owner", "create",
+    ))
+
+    # The unchanged ordinary public endpoint can still reserve this started job after confirmed cleanup.
+    ordinary = {key: value for key, value in request.items() if key != "repair"}
+    ordinary["request_id"] = "ordinary-retry"
+    accepted = self.api.create_pipeline(ordinary)
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    self.assertFalse(self.replay.c._operation_records()[accepted["operation_id"]].get("mutation"))
+
+  def test_ordinary_create_resolves_a_signed_parent_only_replica_before_claim(self):
+    """Route ordinary retry on a completed held source before it can create a second local operation.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_ordinary_create_resolves_a_signed_parent_only_replica_before_claim()  # doctest: +SKIP
+    """
+    _, request, source = self.failed_create_request()
+    ordinary = {key: value for key, value in request.items() if key != "repair"}
+    ordinary["request_id"] = "ordinary-after-late-stops"
+    c, state = self.replay.c, self.replay.state
+    directory = self.enterContext(TemporaryDirectory())
+    log = SimpleNamespace(P=lambda *args, **kwargs: None, get_data_folder=lambda: directory,
+                          get_target_folder=lambda *args: directory, get_base_folder=lambda: directory)
+    with patch.dict(os.environ):  # Disposable SDK signing keys for the authoritative writer and the independent ingress.
+      writer, reader = (DefaultBlockEngine(directory + name, log, config={BCct.K_PEM_FILE: name + ".pem"},
+                                           eth_enabled=False) for name in ("origin", "ingress"))
+    prefix = hashlib.sha256(writer.address.encode()).hexdigest()[:16] + "-"
+    parent_id, child_id = prefix + "aa" * 16, prefix + "bb" * 16
+    source.update(operation_id=parent_id, coordinator=writer.address, recovery="completed",
+                  paid_create_successor=dict(operation_id=child_id, request_hash="child-request",
+                                             plan_cid="child-plan", base_sequence=source["sequence"]))
+    state.public.clear()  # The receiving replica has no canonical pointer and will receive only the signed source.
+    c.bc = writer
+    c._operation_peers = lambda: [writer.address, reader.address]
+    c._save_operation(source)
+    c.bc = self.api.bc = reader
+    self.assertEqual(list(c._operation_records(job_id=31)), [parent_id])
+    self.assertTrue(reader.verify(source).valid)
+    before = copy.deepcopy((state.public, state.secrets, state.writes, c.commands))
+    self.api._repair_relay_pending = {}
+    self.api._is_repair_relay_oracle = lambda node: node == writer.address
+    self.api.send_encrypted_payload = Mock()
+    self.api.create_postponed_request = lambda *_: {"status": "forwarded"}
+    with patch.object(self.api, "_claim_create_job", wraps=self.api._claim_create_job) as claim:
+      result = self.api.create_pipeline(copy.deepcopy(ordinary))
+      self.assertEqual(result["status"], "forwarded", result)
+      relay = self.api.send_encrypted_payload.call_args.kwargs
+      self.assertEqual((relay["node_addr"], relay[_RELAY_KEY]["method"], relay[_RELAY_KEY]["request"]),
+                       (writer.address, "paid_retry", ordinary))
+      self.api._is_repair_relay_oracle = lambda node: False  # A temporarily unavailable route cannot become a local retry.
+      self.assertEqual(self.api.create_pipeline(copy.deepcopy(ordinary))["status_code"], 503)
+      c.bc = self.api.bc = writer  # The signing coordinator must itself resolve the held child.
+      self.assertEqual(self.api.create_pipeline(copy.deepcopy(ordinary))["status_code"], 503)
+      claim.assert_not_called()
+    self.assertEqual((state.public, state.secrets, state.writes, c.commands), before)
+    # A signed success still owns publication while the canonical pointer is making its way to the reader.
+    child = dict(source, operation_id=child_id, request_id="replacement", request_hash="child-request",
+                 target_revision=2, plan_cid="child-plan", mutation="failed_create_replacement_v1",
+                 failed_create_review={"parent": {"operation_id": parent_id}}, outcome="succeeded", recovery=None)
+    child.pop("paid_create_successor")
+    c._save_operation(child)
+    with patch.object(self.api, "_claim_create_job", wraps=self.api._claim_create_job) as claim:
+      self.assertEqual(self.api.create_pipeline(copy.deepcopy(ordinary))["status_code"], 409)
+      claim.assert_not_called()
+    self.assertEqual(len(c._operation_records(job_id=31)), 2)
+    self.assertEqual((state.secrets, c.commands), (before[1], before[3]))
+
+  def test_failed_child_recovers_interrupted_reservation_and_preserves_prior_obligations(self):
+    """Hold one child across a restart and separate its cleanup from the original failure.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_failed_child_recovers_interrupted_reservation_and_preserves_prior_obligations()  # doctest: +SKIP
+    """
+    _, request, source = self.failed_create_request()
+    c = self.replay.c
+    with patch.object(c, "_hold_failed_create_source", side_effect=RuntimeError("test process stopped")):
+      self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["status_code"], 503)
+    child = next(op for op in c._operation_records().values() if op["operation_id"] != source["operation_id"])
+    key = REVISIONS, "31|" + source["operation_id"] + ":deploy"
+    original = self.replay.state.secrets.pop(key)  # An interrupted reserve needs fresh proof to reconstruct a hold.
+    before = copy.deepcopy((c._operation_records(), self.replay.state.secrets, c.commands))
+    with self.assertRaises(RuntimeError):
+      c._hold_failed_create_source(child)
+    self.assertEqual((c._operation_records(), self.replay.state.secrets, c.commands), before)
+    self.replay.state.secrets[key] = original
+    c._hold_failed_create_source(child)  # Restart can now recover the same reservation.
+    self.assertEqual(c._operation_records()[source["operation_id"]]["paid_create_successor"]["operation_id"], child["operation_id"])
+    self.assertNotIn((REVISIONS, "31|" + child["operation_id"] + ":deploy"), self.replay.state.secrets)
+    self.assertEqual(self.api.recover_failed_create(copy.deepcopy(request))["operation_id"], child["operation_id"])
+    self.assertIn((REVISIONS, "31|" + child["operation_id"] + ":deploy"), self.replay.state.secrets)
+    c._advance_deployment_operation(child)
+    self.assertEqual(child["phase"], "failed_create_v1_accepted")
+    report(self.replay.state, source, "deploy", "stopped")
+    self.assertFalse(c._confirm_ended_create_cleanup(c._operation_records()[source["operation_id"]]))
+
+  def test_failed_child_uses_only_new_credentials_and_cleans_up_its_own_workers(self):
+    """Exercise failed rollout, scoped grants, and eventual confirmed cleanup of both attempts.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_failed_child_uses_only_new_credentials_and_cleans_up_its_own_workers()  # doctest: +SKIP
+    """
+    _, request, source = self.failed_create_request()
+    c, vault = self.replay.c, self.replay.dauth
+    accepted = self.api.recover_failed_create(request)
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    child = c._operation_records()[accepted["operation_id"]]
+    revision = child["operation_id"] + ":deploy"
+    grant = vault._load_revision_runner_secret_bundle("31", revision, "newA")
+    self.assertEqual(grant["revision"], revision)
+    with self.assertRaises(ValueError):
+      vault._load_revision_runner_secret_bundle("31", revision, "oldA")
+    self.assertNotIn("pipelines", self.replay.state.secrets[REVISIONS, "31|" + revision])
+    self.assertNotIn("replacement_pipelines", self.replay.state.secrets[REVISIONS, "31|" + revision])
+    c._advance_deployment_operation(child)
+    report(self.replay.state, child, "deploy", "failed")
+    c._advance_deployment_operation(child)
+    c._advance_deployment_operation(child)
+    report(self.replay.state, child, "deploy", "stopped")
+    c._advance_deployment_operation(child)
+    self.assertEqual((child["outcome"], child["recovery"], child["unconfirmed_previous_nodes"]),
+                     ("failed", "completed", ["oldA"]))
+    self.assertIsNone(c.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", "31"))
+    with self.assertRaises(ValueError):
+      vault._load_revision_runner_secret_bundle("31", revision, "newA")
+    with self.assertRaises(ValueError):
+      c._find_request_operation(dict(job_id=31, request_id="other"), "owner", "create")
+    report(self.replay.state, source, "deploy", "stopped")
+    self.assertTrue(c._confirm_ended_create_cleanup(c._operation_records()[source["operation_id"]]))
+    self.assertIsNone(c._find_request_operation(dict(job_id=31, request_id="other"), "owner", "create"))
+
+    ordinary = {key: value for key, value in request.items() if key != "repair"}
+    ordinary["request_id"] = "after-both-cleanups"
+    accepted = self.api.create_pipeline(ordinary)  # Both independent cleanup records release the original payment.
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    self.assertEqual(accepted["revision"], 3)
+
+  def test_unstarted_closed_expired_and_stateful_sources_cannot_enter_recovery(self):
+    """Refuse a missing chain fence or ineligible immutable source before custody.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_unstarted_closed_expired_and_stateful_sources_cannot_enter_recovery()  # doctest: +SKIP
+    """
+    query, _, source = self.failed_create_request()
+    for change in (dict(startTimestamp=0), dict(activeNodes=[]), dict(lastExecutionEpoch=self.replay.epoch)):
+      with self.subTest(change=change), patch.dict(self.replay.job, change):
+        self.assertEqual(self.api.get_failed_create_recovery_preview(query)["status"], "blocked")
+    changed = self.replay.c._load_operation_plan(source)
+    for config in changed["configs"].values():
+      lifecycle.worker(config)["VOLUMES"] = {"/data": "/data"}
+    source["plan_cid"] = self.replay.state.blobs.add_json(changed)
+    self.replay.c._save_operation(source)
+    rejected = self.api.get_failed_create_recovery_preview(query)
+    self.assertEqual(rejected["status"], "blocked")
+    self.assertEqual(len(self.replay.state.secrets), 2)  # Only the original revocation and erased source remain.
 
   def test_stateless_replacement_edits_and_deploys_without_relations_or_stop_proof(self):
     request = self.replacement_request()

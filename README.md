@@ -87,6 +87,8 @@ Key groups in `.env.template`:
 - MQTT: `EE_MQTT_*`
 - Tunnel/auth/token settings: `EE_NGROK_*`, `EE_GITVER`, `EE_OPENAI`, `EE_HF_TOKEN`
 
+A seed can provision `EE_GITVER` for private update reads. The signed dAuth reply supplies a configured token to admitted Edge nodes and SDK clients. An absent value leaves the client's local setting intact. The node’s inner Docker daemon and managed apps do not inherit this token. Managed apps can use credentials supplied by their own job configuration.
+
 dAuth distributes an ordered broker list alongside the legacy single host.
 See [MQTT broker failover](docs/mqtt-broker-failover.md) for allocation order,
 receiver dependencies, validation, and rollout/rollback guidance.
