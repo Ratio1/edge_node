@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 # The test framework.
 import unittest
 # Stand-ins for Docker objects, and the expected Docker requests.
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call, patch
 
 # The docker-py stand-in for a test process without the docker package.
 from extensions.business.container_apps.tests.support import install_docker_stub_if_needed
@@ -201,6 +201,7 @@ class TestDockerStoreSweep(unittest.TestCase):
     name = "/car_gone_app"
     owner = Mock(id="9" * 64, attrs={"Names": [name], "ImageID": image_id, "State": state, "Created": 1})
     self.client.containers.list.return_value = [owner]  # Match Moby's sparse and full snapshots.
+    owner.remove.side_effect = lambda **kwargs: self.client.containers.list.return_value.clear()
     self.client.api.inspect_container.return_value = {
       "Id": owner.id, "State": {"Status": state}, "Name": name, "Image": image_id, "Mounts": [],
     }
@@ -327,6 +328,76 @@ class TestDockerStoreSweep(unittest.TestCase):
     self.client.images.remove.assert_not_called()
     self.client.volumes.prune.assert_not_called()
 
+  def test_conflict_keeps_all_aliases_and_continues_to_next_image(self):
+    busy, obsolete = make_image("busy"), make_image("obsolete")
+    self.client.images.list.return_value = [busy, obsolete]
+    aliases = {"app:stable": busy, "app:rollback": busy, "other:stale": obsolete}
+
+    def remove(image_id, **kwargs):
+      if image_id == busy.id:
+        raise docker.errors.APIError("new reference", response=SimpleNamespace(status_code=409))
+      aliases.pop("other:stale")
+
+    self.client.images.remove.side_effect = remove
+    self.client.images.get.side_effect = aliases.__getitem__
+    result = self.store.sweep(self.client, 300, self.pipelines, self.journal)
+    self.assertEqual(result.images, 1)
+    self.assertEqual(self.client.images.remove.call_args_list, [
+      call(busy.id, force=True, noprune=True), call(obsolete.id, force=True, noprune=True),
+    ])
+    self.assertEqual({tag: self.client.images.get(tag).id for tag in aliases},
+                     {"app:stable": busy.id, "app:rollback": busy.id})
+
+  def test_server_error_aborts_and_retry_counts_only_confirmed_deletions(self):
+    first, blocked, next_image = (make_image(name) for name in ("first", "blocked", "next"))
+    self.client.images.list.return_value = [first, blocked, next_image]
+    progress = self.store._SweepResult()
+
+    def remove(image_id, **kwargs):
+      if image_id == blocked.id:
+        raise docker.errors.APIError("unavailable", response=SimpleNamespace(status_code=503))
+
+    self.client.images.remove.side_effect = remove
+    with self.assertRaises(docker.errors.APIError):
+      self.store.sweep(self.client, 300, self.pipelines, self.journal, progress=progress)
+    self.assertEqual(progress.images, 1)
+    self.assertEqual(self.client.images.remove.call_args_list, [
+      call(first.id, force=True, noprune=True), call(blocked.id, force=True, noprune=True),
+    ])
+    self.client.images.list.return_value = [blocked, next_image]
+    self.client.images.remove.reset_mock(side_effect=True)
+    result = self.store.sweep(self.client, 300, self.pipelines, self.journal, progress=progress)
+    self.assertEqual(result.images, 3)
+    self.assertEqual(self.client.images.remove.call_args_list, [
+      call(blocked.id, force=True, noprune=True), call(next_image.id, force=True, noprune=True),
+    ])
+
+  def test_real_runner_lookups_use_retained_aliases_and_exact_rollback_id(self):
+    rollback, current = make_image("old"), make_image("new")
+    aliases = {"registry:5000/app:stable": current, "registry:5000/app:live": current, rollback.id: rollback}
+    self.client.images.list.return_value = [rollback, current]
+    self.client.images.get.side_effect = aliases.__getitem__
+    self.client.containers.list.return_value = [
+      SimpleNamespace(attrs={"Names": ["/unmanaged"], "State": state, "ImageID": current.id})
+      for state in ("running", "exited", "created")
+    ]
+    self.journal.records["rollback"] = {"instances": [{"runtime_artifacts": {"image_id": rollback.id}}]}
+    result = self.store.sweep(self.client, 300, self.pipelines, self.journal)
+    self.assertEqual(result.images, 0)
+    self.client.images.remove.assert_not_called()
+    runner, _, docker_container = make_lifecycle_runner(docker_client=self.client, mock_container=Mock())
+    runner.cfg_cr_data = {"SERVER": "registry:5000"}
+    for tag in ("app:stable", "app:live"):
+      runner.cfg_image = tag
+      self.assertEqual(runner._get_local_image().id, current.id)
+    self.assertTrue(runner._ensure_bound_image({"image_id": rollback.id}))
+    self.assertEqual(runner._bound_image_store_id, rollback.id)
+    # Docker resolves Container.image by ImageID even though the configured tag has moved.
+    docker_container.image = rollback
+    runner.container = docker_container
+    self.assertTrue(runner._has_image_hash_changed("new"))
+    self.assertEqual(runner.current_image_hash, "old")
+
   def test_once_per_node_and_unavailable_daemon_retries(self):
     import os
     from unittest.mock import patch
@@ -345,6 +416,22 @@ class TestDockerStoreSweep(unittest.TestCase):
       self.store.sweep_if_due(plugin)
       self.store.sweep_if_due(plugin)
       self.client.images.list.assert_called_once()
+
+  def test_node_memory_is_independent_and_survives_plugin_rediscovery(self):
+    import os
+    from importlib import reload
+    first = SimpleNamespace(plugins_shmem={}, get_node_running_time=lambda: 3600, time=lambda: 6000,
+                            node_pipelines=self.pipelines, global_shmem={"deeploy_lifecycle": self.journal}, P=Mock())
+    rediscovered = SimpleNamespace(**vars(first))
+    second_node = SimpleNamespace(**{**vars(first), "plugins_shmem": {}, "P": Mock()})
+    self.client.info.return_value = {"DockerRootDir": str(self.store.STORE)}
+    for module, plugin in ((self.store, first), (reload(self.store), rediscovered), (self.store, second_node)):
+      with patch.dict(os.environ, {"EE_DD": "1"}), patch.object(module, "_docker_bind_parent"), \
+           patch.object(module.docker, "from_env", return_value=self.client):
+        module.sweep_if_due(plugin)
+    first.P.assert_called_once()
+    second_node.P.assert_called_once()
+    self.assertEqual(self.client.images.list.call_count, 2)
 
   def test_external_daemon_and_daemon_with_another_root_are_untouched(self):
     import os

@@ -206,7 +206,7 @@ def _superseded_journal_records(records):
   return superseded
 
 
-def _references(pipelines, journal):
+def _references(pipelines, journal, *, retained_names=None):
   """Collect current references and positively attributed historical image IDs.
 
   Parameters
@@ -215,6 +215,8 @@ def _references(pipelines, journal):
     Canonical local pipeline configurations.
   journal : object
     Local lifecycle journal and its lock.
+  retained_names : set, optional
+    Collect deterministic names of rollback workloads whose data remains protected.
 
   Returns
   -------
@@ -260,6 +262,10 @@ def _references(pipelines, journal):
         artifacts = instance.get("runtime_artifacts") or {}
         if key not in superseded:
           refs.update(value for value in (artifacts.get("image_id"), artifacts.get("image_ref")) if value)
+          # A legacy rollback may identify its CAR without a usable image artifact.
+          if (retained_names is not None and record.get("app_id") and instance.get("instance_id")
+              and instance.get("signature") in _CAR_SIGNATURES):
+            retained_names.add("car_" + safe_path_component(f'{record["app_id"]}_{instance["instance_id"]}'))
         elif (record.get("attempt") in ("deploy", "restore") and record.get("ready_reported") is True
               and instance.get("signature") in _CAR_SIGNATURES and instance.get("process_bound") is False):
           # A confirmed CAR start plus its matching stop proves ownership even if CAR already removed the container.
@@ -359,7 +365,7 @@ def _volume_identity(attrs, name):
   except FileNotFoundError:
     return None
   if stat.S_ISDIR(identity.st_mode):
-    return [attrs["CreatedAt"], identity.st_dev, identity.st_ino]
+    return [attrs["CreatedAt"], identity.st_dev, identity.st_ino, identity.st_ctime_ns]
   return None
 
 
@@ -416,14 +422,14 @@ def _anonymous_mounts(client, details, image_id, mounted_by):
 
 
 def _record_volume_retirement(path, container_id, names, image_id, volumes):
-  """Persist volume provenance after Docker acknowledges the owner's retirement.
+  """Persist observed volume provenance before removing its stopped owner.
 
   Parameters
   ----------
   path : Path
     Private marker directory.
   container_id : str
-    Full ID of the retired CAR.
+    Full ID of the stopped CAR selected for retirement.
   names : set
     Previous container names, checked against fresh configuration on retry.
   image_id : str
@@ -433,7 +439,8 @@ def _record_volume_retirement(path, container_id, names, image_id, volumes):
 
   Returns
   -------
-  None
+  Path
+    Checkpoint whose owner must be absent before volume deletion.
 
   Examples
   --------
@@ -444,7 +451,7 @@ def _record_volume_retirement(path, container_id, names, image_id, volumes):
   if path.is_symlink():
     raise ValueError("Invalid volume retirement directory.")
   path.mkdir(mode=0o700, exist_ok=True)
-  # Publish a complete marker at once; a crash before this point intentionally leaves data unclassified.
+  # Publish complete provenance at once, before the Docker operation can detach the volume.
   with NamedTemporaryFile(mode="w", dir=path, prefix=".pending-", delete=False) as record:
     try:
       json.dump({"names": sorted(names), "image_id": image_id, "volumes": volumes}, record)
@@ -453,12 +460,14 @@ def _record_volume_retirement(path, container_id, names, image_id, volumes):
       os.replace(record.name, path / container_id)
     finally:
       Path(record.name).unlink(missing_ok=True)
-  # Make the rename durable before trying any volume deletion.
-  directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-  try:
-    os.fsync(directory)
-  finally:
-    os.close(directory)
+  # Persist directories as well as file contents before making a container removal request.
+  for folder in (path, path.parent, path.parent.parent):
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+      os.fsync(directory)
+    finally:
+      os.close(directory)
+  return path / container_id
 
 
 def _remove_retired_volumes(client, path, protected_names, protected_images, result):
@@ -469,7 +478,7 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
   client : docker.DockerClient
     Verified local daemon.
   path : Path
-    Durable records of acknowledged CAR retirements.
+    Durable records of stopped CARs and their positively attributable volumes.
   protected_names, protected_images : set
     Fresh config and journal bindings for the current attempt.
   result : _SweepResult
@@ -502,6 +511,12 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
         or not protected_names.isdisjoint(retirement["names"])):
       path.unlink()  # A newly bound workload invalidates the old cleanup authority.
       continue
+    try:
+      client.containers.get(path.name)
+    except docker.errors.NotFound:
+      pass  # The exact former owner no longer exists, including after an interrupted container DELETE.
+    else:
+      continue  # An intent written before a refused or interrupted removal cannot delete attached data.
     for name, identity in retirement["volumes"].items():
       if not _VOLUME_ID.fullmatch(name):
         raise ValueError("Invalid volume retirement identity.")
@@ -549,7 +564,9 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
   >>> sweep(client, started, pipelines, journal)  # doctest: +SKIP
   """
   result = progress if progress is not None else _SweepResult()
-  names, refs, retired_ids = _references(pipelines, journal)
+  retained_names = set()
+  names, refs, retired_ids = _references(pipelines, journal, retained_names=retained_names)
+  protected_volume_names = names | retained_names
   images = client.images.list(all=True)  # Images pulled after the snapshot belong to a later run.
   protected = set()
   for reference in refs:
@@ -583,7 +600,8 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
         protected.add(image_id)  # A workload changed since the inventory; leave it for the next run.
         continue
       candidate_volumes = {}
-      if volumes_pending is not None and image_id not in protected_bindings:
+      if (volumes_pending is not None and image_id not in protected_bindings
+          and ids.isdisjoint(protected_volume_names)):
         candidate_volumes = _anonymous_mounts(client, details, image_id, mounted_by)
       if pending is not None and image_id not in obsolete_local:
         # Record the observed CAR provenance before removing its only source. The
@@ -597,21 +615,32 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
         marker.mkdir(exist_ok=True)
         obsolete_local.add(image_id)
       sizing = _docker_observation(client, f"/containers/{container.id}/json", {"size": True})
+      if sizing and (sizing["State"] != details["State"] or sizing["Name"] != details["Name"]):
+        protected.add(image_id)  # Restart, rename and other intervening state changes invalidate the observation.
+        continue
+      checkpoint = None
+      if candidate_volumes:
+        checkpoint = _record_volume_retirement(volumes_pending, container.id, ids, image_id, candidate_volumes)
+      elif volumes_pending is not None and _VOLUME_ID.fullmatch(container.id):
+        # A re-attempt can discover a new share, protected name or changed volume before the owner is removed.
+        (volumes_pending / container.id).unlink(missing_ok=True)
       try:
         container.remove(v=False)  # Retire first; delete positively attributed volumes with individual requests.
       except docker.errors.APIError as exc:
         if exc.status_code not in (404, 409):
           raise
+        if checkpoint is not None:
+          checkpoint.unlink(missing_ok=True)  # An explicit refusal supplies no authority from this attempt.
       else:
         obsolete_local.add(attrs["ImageID"])  # Positive evidence of an image left behind by a removed app.
         result.containers += 1
         result.count_bytes(sizing.get("SizeRw"))
-        if candidate_volumes:
-          _record_volume_retirement(volumes_pending, container.id, ids, image_id, candidate_volumes)
         continue
     protected.add(attrs["ImageID"])  # Every running, stopped and just-created container keeps every tag.
   if volumes_pending is not None:
-    _remove_retired_volumes(client, volumes_pending, names, protected_bindings, result)
+    _remove_retired_volumes(client, volumes_pending, protected_volume_names, protected_bindings, result)
+  # Include new stopped and just-created references from right before the image phase.
+  protected.update(container.attrs["ImageID"] for container in client.containers.list(all=True, sparse=True))
   conflicted = set()
   for image in images:
     if image.id in protected:
@@ -671,11 +700,12 @@ def sweep_if_due(plugin):
                      plugin.global_shmem["deeploy_lifecycle"], pending=STORE / ".car-retirements",
                      progress=gate.progress)
     gate.done = True
-    measured = (f"{result.sized_bytes} bytes measured" if result.sized_bytes or not result.unsized
-                else "bytes unavailable")
-    unavailable = f", size unavailable for {result.unsized}" if result.unsized else ""
+    sized = result.containers + result.volumes - result.unsized
+    measured = (f"{result.sized_bytes} bytes measured before removal" if sized or not result.unsized
+                else "pre-removal sizes unavailable")
+    unavailable = f", {result.unsized} without size" if result.unsized and sized else ""
     plugin.P(f"Docker store swept: {result.containers} retired containers and {result.volumes} anonymous volumes "
-             f"removed ({measured} before removal{unavailable}); {result.images} unused images removed.")
+             f"removed ({measured}{unavailable}); {result.images} unused images removed.")
   except (OSError, KeyError, AttributeError, TypeError, ValueError, docker.errors.DockerException, RequestException) as error:
     if gate.failure != type(error).__name__:
       gate.failure = type(error).__name__  # Keep a transient outage from restarting the plugin or flooding its log.
