@@ -76,7 +76,9 @@ class TestDockerStoreMonitorStartup(unittest.TestCase):
     # Other CAR tests use in-process import stubs. Run the SDK and executor in clean interpreters.
     for cache in ("0", "1"):
       with self.subTest(cache=cache):
-        subprocess.run([sys.executable, "-m", __name__, cache], check=True, timeout=30)
+        subprocess.run([
+          sys.executable, "-m", "extensions.business.container_apps.tests.test_docker_store_monitor", cache,
+        ], check=True, timeout=30)
 
 
 if __name__ == "__main__":

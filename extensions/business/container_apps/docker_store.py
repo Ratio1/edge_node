@@ -369,6 +369,30 @@ def _volume_identity(attrs, name):
   return None
 
 
+def _bind_paths(source):
+  """Normalize an absolute bind source without losing its original path relationship.
+
+  Parameters
+  ----------
+  source : str
+    Host path reported by Docker.
+
+  Returns
+  -------
+  set of Path
+    Normalized lexical and resolved paths.
+
+  Examples
+  --------
+  >>> Path("/tmp") in _bind_paths("/tmp")
+  True
+  """
+  path = Path(source)
+  if not path.is_absolute():
+    raise ValueError("Invalid Docker bind source.")
+  return {Path(os.path.normpath(path)), path.resolve()}
+
+
 def _mount_inventory(containers):
   """Collect references Docker tracks and backing paths of independent bind mounts.
 
@@ -397,11 +421,40 @@ def _mount_inventory(containers):
       if mount["Type"] == "volume":
         mounted_by[mount["Name"]].add(container.id)
       elif mount["Type"] == "bind":
-        source = Path(mount["Source"])
-        if not source.is_absolute():
-          raise ValueError("Invalid Docker bind source.")
-        binds.update((Path(os.path.normpath(source)), source.resolve()))
+        binds.update(_bind_paths(mount["Source"]))
   return mounted_by, binds
+
+
+def _local_volume_binds(client):
+  """Collect host backing paths that the Docker local volume driver may still use.
+
+  Parameters
+  ----------
+  client : docker.DockerClient
+    Verified local Docker daemon.
+
+  Returns
+  -------
+  set of Path
+    Device paths used by local mount options, including detached bind aliases.
+
+  Examples
+  --------
+  >>> _local_volume_binds(client)  # doctest: +SKIP
+  set()
+  """
+  inventory = client.api.volumes(filters={"driver": "local"})  # Inspect metadata only; this does not scan disk usage.
+  if inventory.get("Warnings") or not isinstance(inventory["Volumes"], list):
+    raise ValueError("Incomplete Docker local volume inventory.")
+  backing = set()
+  for volume in inventory["Volumes"]:
+    options = volume["Options"] or {}
+    device = options.get("device", "")
+    bind = {"bind", "rbind"}.intersection(options.get("o", "").split(","))
+    if bind or device.startswith("/"):
+      # Some other mount types also accept local paths. Their data deserves the same protection.
+      backing.update(_bind_paths(device))
+  return backing
 
 
 def _backs_bind(name, binds):
@@ -564,6 +617,7 @@ def _remove_retired_volumes(client, path, protected_names, protected_images, res
     return
   # A raw bind is invisible to Docker's volume reference counter, even when its holder is stopped.
   mounted_by, binds = _mount_inventory(client.containers.list(all=True, sparse=True))
+  binds.update(_local_volume_binds(client))
   # One volume-only read supplies Docker's own size observations. The API has no per-volume size query.
   disk_usage = _docker_observation(client, "/system/df", {"type": "volume"})
   sizes = {volume["Name"]: (volume.get("UsageData") or {}).get("Size")
@@ -649,6 +703,7 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
     raise ValueError("Invalid volume retirement directory.")
   containers = client.containers.list(all=True, sparse=True)  # Include stopped and just-created references.
   mounted_by, binds = _mount_inventory(containers)
+  local_volume_binds = None
   for container in containers:
     attrs = container.attrs
     ids = {name.lstrip("/") for name in attrs["Names"]}
@@ -669,6 +724,11 @@ def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
       if (volumes_pending is not None and image_id not in protected_bindings
           and ids.isdisjoint(protected_volume_names)):
         candidate_volumes = _anonymous_mounts(client, details, image_id, mounted_by, binds)
+        if candidate_volumes:
+          if local_volume_binds is None:
+            local_volume_binds = _local_volume_binds(client)
+          candidate_volumes = {name: identity for name, identity in candidate_volumes.items()
+                               if not _backs_bind(name, local_volume_binds)}
       if pending is not None and image_id not in obsolete_local:
         # Record the observed CAR provenance before removing its only source. The
         # image still has to pass fresh config, journal and container checks on retry.
