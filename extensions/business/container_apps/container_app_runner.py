@@ -1880,6 +1880,7 @@ class ContainerAppRunnerPlugin(
     return
 
 
+  @uses_store  # Keep the reservation across cleanup, image resolution and immediate restart.
   def on_config(self, *args, **kwargs):
     """
     Lifecycle hook called when configuration changes.

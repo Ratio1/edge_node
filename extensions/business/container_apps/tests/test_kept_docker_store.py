@@ -461,6 +461,26 @@ class TestDockerStoreSweep(unittest.TestCase):
     self.assertEqual(outer(plugin), 2)
     self.assertEqual(self.store._gate(plugin).runners, 0)
 
+  def test_normal_config_callback_reserves_cleanup_and_nested_launch(self):
+    runner, _, _ = make_lifecycle_runner()
+    gate = self.store._gate(runner)
+
+    def cleanup():
+      self.assertEqual(gate.runners, 1)  # Cleanup cannot remove a reference during the maintenance inventory.
+      return True
+
+    @self.store.uses_store
+    def launch(plugin, reason, *, cleanup_first):
+      self.assertEqual(gate.runners, 2)  # The same executor can enter another guarded operation.
+      self.assertEqual(reason, StopReason.CONFIG_UPDATE)
+      self.assertFalse(cleanup_first)
+
+    runner._stop_container_and_save_logs_to_disk = cleanup
+    runner._restart_container = Mock(side_effect=lambda *args, **kwargs: launch(runner, *args, **kwargs))
+    runner._on_config()
+    runner._restart_container.assert_called_once_with(StopReason.CONFIG_UPDATE, cleanup_first=False)
+    self.assertEqual(gate.runners, 0)
+
   def test_retirement_recovers_after_a_restart_and_rechecks_new_bindings(self):
     """Keep local image provenance across retry and respect fresh references.
 
