@@ -1,13 +1,18 @@
 """One node's retained Docker store, shared by its container runners and maintenance task."""
 from collections import defaultdict
 from contextlib import closing
+from dataclasses import dataclass
 from functools import wraps
+import json
 import os
 from pathlib import Path
 import re
+import stat
+from tempfile import NamedTemporaryFile
 from threading import Condition, local
 
 import docker
+from requests.exceptions import RequestException
 
 from .container_utils import configured_image_ref, image_repository
 from .fixed_volume import safe_path_component
@@ -18,7 +23,55 @@ from extensions.utils.per_node_config import iter_overlays
 STORE = Path("/edge_node/_local_cache/_bin/docker/29")
 SWEEP_DELAY = 3600
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+_VOLUME_ID = re.compile(r"[0-9a-f]{64}")
 _CAR_SIGNATURES = ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER", "ADMIN_CONTAINER_APP_RUNNER")
+
+
+@dataclass
+class _SweepResult:
+  """Track acknowledged Docker deletions and their observed sizes.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  _SweepResult
+    Progress for one node run, including successful work before a retry.
+
+  Examples
+  --------
+  >>> _SweepResult().images
+  0
+  """
+
+  containers: int = 0
+  volumes: int = 0
+  images: int = 0
+  sized_bytes: int = 0
+  unsized: int = 0
+
+  def count_bytes(self, size):
+    """Credit a measured size only after Docker acknowledges deletion.
+
+    Parameters
+    ----------
+    size : int or None
+      Docker's pre-removal size. Negative or missing values are unavailable.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> _SweepResult().count_bytes(None)
+    """
+    if type(size) is int and size >= 0:
+      self.sized_bytes += size  # Shared image layers are never included in this number.
+    else:
+      self.unsized += 1  # Avoid turning Docker's unknown-size sentinel into a zero observation.
 
 
 class _StoreUse:
@@ -31,6 +84,7 @@ class _StoreUse:
     self.done = False
     self.activity = local()
     self.failure = None
+    self.progress = _SweepResult()
 
 
 def _gate(plugin):
@@ -246,7 +300,228 @@ def _pending_retirements(path):
     return set()
 
 
-def sweep(client, started, pipelines, journal, *, pending=None):
+def _docker_observation(client, endpoint, params):
+  """Read a size observation from Docker without making it a cleanup prerequisite.
+
+  Parameters
+  ----------
+  client : docker.DockerClient
+    Verified local Docker client.
+  endpoint : str
+    Versioned Engine read endpoint.
+  params : dict
+    Engine query parameters for the observation.
+
+  Returns
+  -------
+  dict
+    Docker's response or an empty observation if size cannot be read.
+
+  Examples
+  --------
+  >>> _docker_observation(client, "/system/df", {"type": "volume"})  # doctest: +SKIP
+  """
+  api = client.api
+  try:
+    # docker-py exposes neither sized inspect nor a volume-only system df in its public wrappers.
+    return api._result(api._get(api._url(endpoint), params=params), True)
+  except (docker.errors.DockerException, RequestException):
+    return {}  # Size can be unavailable even when Docker can remove the object.
+
+
+def _volume_identity(attrs, name):
+  """Identify an ordinary anonymous volume generation in the verified store.
+
+  Parameters
+  ----------
+  attrs : dict
+    Engine volume inspection.
+  name : str
+    Full generated name of the candidate volume.
+
+  Returns
+  -------
+  list or None
+    Engine creation time and backing directory identity, when both are verifiable.
+
+  Examples
+  --------
+  >>> _volume_identity({}, "operator-data") is None
+  True
+  """
+  mount = STORE / "volumes" / name / "_data"
+  if (not _VOLUME_ID.fullmatch(name) or attrs.get("Name") != name or attrs.get("Driver") != "local"
+      or attrs.get("Scope") != "local" or attrs.get("Options") or attrs.get("Mountpoint") != str(mount)
+      or attrs.get("Labels") != {"com.docker.volume.anonymous": ""} or not attrs.get("CreatedAt")):
+    return None  # Explicitly named, labelled and mounted data needs its own retention policy.
+  try:
+    identity = mount.lstat()  # Creation timestamps have second precision, so also identify the on-disk generation.
+  except FileNotFoundError:
+    return None
+  if stat.S_ISDIR(identity.st_mode):
+    return [attrs["CreatedAt"], identity.st_dev, identity.st_ino]
+  return None
+
+
+def _anonymous_mounts(client, details, image_id, mounted_by):
+  """Find image-declared local anonymous volumes unique to this container.
+
+  Parameters
+  ----------
+  client : docker.DockerClient
+    Verified inner Docker daemon.
+  details : dict
+    Full inspection of the stopped container.
+  image_id : str
+    Immutable image the container was created from.
+  mounted_by : dict
+    Volume names and their container attachment IDs from the complete inventory.
+
+  Returns
+  -------
+  dict
+    Candidate volume names and the verified generation for each.
+
+  Examples
+  --------
+  >>> _anonymous_mounts(client, {"Mounts": []}, "", {})
+  {}
+  """
+  mounts = [mount for mount in details["Mounts"] if mount["Type"] == "volume"]
+  if not mounts:
+    return {}  # The usual CAR has bind mounts or no mounts.
+  host = details["HostConfig"]
+  if host.get("VolumesFrom") or host.get("VolumeDriver"):
+    return {}  # Inherited volumes and custom driver configurations do not prove ownership.
+  # A source argument or any explicit Mount can override an image-declared destination.
+  explicit = {bind.split(":")[1] if ":" in bind else bind for bind in host.get("Binds") or []}
+  explicit.update(mount["Target"] for mount in host.get("Mounts") or [])
+  try:
+    declared = client.images.get(image_id).attrs["Config"].get("Volumes") or {}
+  except docker.errors.ImageNotFound:
+    return {}  # The image must positively declare the implicit mount.
+  eligible = {}
+  for mount in mounts:
+    name, target = mount["Name"], mount["Destination"]
+    if (target not in declared or target in explicit or not _VOLUME_ID.fullmatch(name)
+        or mounted_by.get(name) != {details["Id"]}):
+      continue  # Preserve shared volumes even when the same pass retires both holders.
+    try:
+      identity = _volume_identity(client.volumes.get(name).attrs, name)
+    except docker.errors.NotFound:
+      continue
+    if identity is not None:
+      eligible[name] = identity
+  return eligible
+
+
+def _record_volume_retirement(path, container_id, names, image_id, volumes):
+  """Persist volume provenance after Docker acknowledges the owner's retirement.
+
+  Parameters
+  ----------
+  path : Path
+    Private marker directory.
+  container_id : str
+    Full ID of the retired CAR.
+  names : set
+    Previous container names, checked against fresh configuration on retry.
+  image_id : str
+    Immutable image identity for configuration and rollback checks.
+  volumes : dict
+    Eligible anonymous volumes and generation fingerprints.
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> _record_volume_retirement(path, container_id, names, image_id, volumes)  # doctest: +SKIP
+  """
+  if not _VOLUME_ID.fullmatch(container_id):
+    raise ValueError("Invalid retired container ID.")
+  if path.is_symlink():
+    raise ValueError("Invalid volume retirement directory.")
+  path.mkdir(mode=0o700, exist_ok=True)
+  # Publish a complete marker at once; a crash before this point intentionally leaves data unclassified.
+  with NamedTemporaryFile(mode="w", dir=path, prefix=".pending-", delete=False) as record:
+    try:
+      json.dump({"names": sorted(names), "image_id": image_id, "volumes": volumes}, record)
+      record.flush()
+      os.fsync(record.fileno())
+      os.replace(record.name, path / container_id)
+    finally:
+      Path(record.name).unlink(missing_ok=True)
+  # Make the rename durable before trying any volume deletion.
+  directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+  try:
+    os.fsync(directory)
+  finally:
+    os.close(directory)
+
+
+def _remove_retired_volumes(client, path, protected_names, protected_images, result):
+  """Remove only recorded, unchanged and presently unreferenced anonymous volumes.
+
+  Parameters
+  ----------
+  client : docker.DockerClient
+    Verified local daemon.
+  path : Path
+    Durable records of acknowledged CAR retirements.
+  protected_names, protected_images : set
+    Fresh config and journal bindings for the current attempt.
+  result : _SweepResult
+    Progress credited only for acknowledged removals.
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> _remove_retired_volumes(client, path, set(), set(), _SweepResult())  # doctest: +SKIP
+  """
+  if path.is_symlink():
+    raise ValueError("Invalid volume retirement directory.")
+  if not path.exists():
+    return
+  with os.scandir(path) as entries:
+    records = [Path(entry.path) for entry in entries if _VOLUME_ID.fullmatch(entry.name)
+               and entry.is_file(follow_symlinks=False)]
+  if not records:
+    return
+  # One volume-only read supplies Docker's own size observations. The API has no per-volume size query.
+  disk_usage = _docker_observation(client, "/system/df", {"type": "volume"})
+  sizes = {volume["Name"]: (volume.get("UsageData") or {}).get("Size")
+           for volume in disk_usage.get("Volumes") or []}
+  for path in records:
+    retirement = json.loads(path.read_text())
+    if (retirement["image_id"] in protected_images
+        or not protected_names.isdisjoint(retirement["names"])):
+      path.unlink()  # A newly bound workload invalidates the old cleanup authority.
+      continue
+    for name, identity in retirement["volumes"].items():
+      if not _VOLUME_ID.fullmatch(name):
+        raise ValueError("Invalid volume retirement identity.")
+      if client.containers.list(all=True, sparse=True, filters={"volume": name}):
+        continue  # Any new use permanently invalidates the old attribution.
+      try:
+        volume = client.volumes.get(name)
+        if _volume_identity(volume.attrs, name) != identity:
+          continue  # The volume has been replaced since the retirement was observed.
+        volume.remove(force=False)  # Docker checks references while removing this exact name.
+      except docker.errors.APIError as exc:
+        if exc.status_code not in (404, 409):
+          raise  # Keep the checkpoint for retry if the daemon could not finish this volume.
+      else:
+        result.volumes += 1
+        result.count_bytes(sizes.get(name))
+    path.unlink()  # All remaining references, conflicts and replacements are preserved.
+
+
+def sweep(client, started, pipelines, journal, *, pending=None, progress=None):
   """Remove obsolete images and old stopped app containers in the node's private daemon.
 
   Parameters
@@ -260,19 +535,20 @@ def sweep(client, started, pipelines, journal, *, pending=None):
   journal : object
     Local lifecycle journal with retained image bindings.
   pending : Path, optional
-    Private marker directory for positively attributed local images. The node
-    monitor supplies this path so evidence survives an interrupted pass or restart.
+    Private marker directory for positively attributed local images and volumes.
+  progress : _SweepResult, optional
+    Acknowledged removals accumulated across attempts in this node run.
 
   Returns
   -------
-  tuple
-    Counts of removed retired containers and unused images.
+  _SweepResult
+    Object counts and measured pre-removal container and volume sizes.
 
   Examples
   --------
   >>> sweep(client, started, pipelines, journal)  # doctest: +SKIP
-  (1, 1)
   """
+  result = progress if progress is not None else _SweepResult()
   names, refs, retired_ids = _references(pipelines, journal)
   images = client.images.list(all=True)  # Images pulled after the snapshot belong to a later run.
   protected = set()
@@ -281,14 +557,34 @@ def sweep(client, started, pipelines, journal, *, pending=None):
       protected.add(client.images.get(reference).id)  # Resolve names, aliases, digests and abbreviated IDs locally.
     except docker.errors.ImageNotFound:
       pass  # The configured reference does not name an image in this daemon.
+  protected_bindings = protected.copy()  # A stale CAR may share an image with an unrelated running container.
   obsolete_local = _pending_retirements(pending)
-  retired = 0
-  for container in client.containers.list(all=True, sparse=True):
+  volumes_pending = pending / "volumes" if pending is not None else None
+  containers = client.containers.list(all=True, sparse=True)  # Include stopped and just-created references.
+  mounted_by = defaultdict(set)
+  for container in containers:
+    for mount in container.attrs.get("Mounts") or []:
+      if mount["Type"] == "volume":
+        mounted_by[mount["Name"]].add(container.id)
+  for container in containers:
     attrs = container.attrs
     ids = {name.lstrip("/") for name in attrs["Names"]}
     if (ids and all(name.startswith("car_") for name in ids) and ids.isdisjoint(names)
         and attrs["State"] in ("dead", "exited") and attrs["Created"] < int(started)):
       image_id = attrs["ImageID"]
+      try:
+        details = client.api.inspect_container(container.id)
+      except docker.errors.NotFound:
+        protected.add(image_id)  # A disappearance before inspection does not prove a removal by this pass.
+        continue
+      state = details["State"]["Status"]
+      if (state not in ("dead", "exited") or details["Name"].lstrip("/") not in ids
+          or details["Image"] != image_id):
+        protected.add(image_id)  # A workload changed since the inventory; leave it for the next run.
+        continue
+      candidate_volumes = {}
+      if volumes_pending is not None and image_id not in protected_bindings:
+        candidate_volumes = _anonymous_mounts(client, details, image_id, mounted_by)
       if pending is not None and image_id not in obsolete_local:
         # Record the observed CAR provenance before removing its only source. The
         # image still has to pass fresh config, journal and container checks on retry.
@@ -300,16 +596,23 @@ def sweep(client, started, pipelines, journal, *, pending=None):
           raise ValueError("Invalid retirement marker.")
         marker.mkdir(exist_ok=True)
         obsolete_local.add(image_id)
+      sizing = _docker_observation(client, f"/containers/{container.id}/json", {"size": True})
       try:
-        container.remove(v=False)  # Keep named and anonymous volumes; a restarted container causes a 409.
-        obsolete_local.add(attrs["ImageID"])  # Positive evidence of an image left behind by a removed app.
-        retired += 1
-        continue
+        container.remove(v=False)  # Retire first; delete positively attributed volumes with individual requests.
       except docker.errors.APIError as exc:
         if exc.status_code not in (404, 409):
           raise
+      else:
+        obsolete_local.add(attrs["ImageID"])  # Positive evidence of an image left behind by a removed app.
+        result.containers += 1
+        result.count_bytes(sizing.get("SizeRw"))
+        if candidate_volumes:
+          _record_volume_retirement(volumes_pending, container.id, ids, image_id, candidate_volumes)
+        continue
     protected.add(attrs["ImageID"])  # Every running, stopped and just-created container keeps every tag.
-  removed, conflicted = 0, set()
+  if volumes_pending is not None:
+    _remove_retired_volumes(client, volumes_pending, names, protected_bindings, result)
+  conflicted = set()
   for image in images:
     if image.id in protected:
       continue
@@ -317,7 +620,7 @@ def sweep(client, started, pipelines, journal, *, pending=None):
       continue  # An unclassified local build can be the only copy of a pending or offline binding.
     try:
       client.images.remove(image.id, force=True, noprune=True)  # Remove all aliases only during exclusive node maintenance.
-      removed += 1
+      result.images += 1
     except docker.errors.APIError as exc:
       if exc.status_code == 409:
         # A conflicting reference can vanish by the next node run. Keep its known provenance.
@@ -328,7 +631,7 @@ def sweep(client, started, pipelines, journal, *, pending=None):
     for image_id in obsolete_local - conflicted:
       # Completed, absent and newly protected images require no recovery on a future run.
       (pending / image_id).rmdir()
-  return retired, removed
+  return result
 
 
 def sweep_if_due(plugin):
@@ -364,11 +667,16 @@ def sweep_if_due(plugin):
     with closing(docker.from_env()) as client:
       if client.info().get("DockerRootDir") != str(STORE):
         return
-      retired, removed = sweep(client, plugin.time() - plugin.get_node_running_time(), plugin.node_pipelines,
-                               plugin.global_shmem["deeploy_lifecycle"], pending=STORE / ".car-retirements")
+      result = sweep(client, plugin.time() - plugin.get_node_running_time(), plugin.node_pipelines,
+                     plugin.global_shmem["deeploy_lifecycle"], pending=STORE / ".car-retirements",
+                     progress=gate.progress)
     gate.done = True
-    plugin.P(f"Docker store swept: {retired} retired containers and {removed} unused images removed.")
-  except (OSError, KeyError, AttributeError, TypeError, ValueError, docker.errors.DockerException) as error:
+    measured = (f"{result.sized_bytes} bytes measured" if result.sized_bytes or not result.unsized
+                else "bytes unavailable")
+    unavailable = f", size unavailable for {result.unsized}" if result.unsized else ""
+    plugin.P(f"Docker store swept: {result.containers} retired containers and {result.volumes} anonymous volumes "
+             f"removed ({measured} before removal{unavailable}); {result.images} unused images removed.")
+  except (OSError, KeyError, AttributeError, TypeError, ValueError, docker.errors.DockerException, RequestException) as error:
     if gate.failure != type(error).__name__:
       gate.failure = type(error).__name__  # Keep a transient outage from restarting the plugin or flooding its log.
       plugin.P(f"Docker store maintenance deferred ({gate.failure}).")

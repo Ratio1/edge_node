@@ -177,11 +177,39 @@ class TestDockerStoreSweep(unittest.TestCase):
     self.client = MagicMock()
     self.client.containers.list.return_value = []
     self.client.images.list.return_value = []
+    self.client.api._result.return_value = {}  # Size observations are optional.
+
+  def _stopped_car(self, image_id, *, state="exited"):
+    """Provide one eligible old CAR in both Engine inventory and inspection.
+
+    Parameters
+    ----------
+    image_id : str
+      Full image ID held by the test container.
+    state : str, optional
+      Reported Docker container state.
+
+    Returns
+    -------
+    Mock
+      Container deletion boundary for the fixture.
+
+    Examples
+    --------
+    >>> TestDockerStoreSweep()._stopped_car("sha256:example")  # doctest: +SKIP
+    """
+    name = "/car_gone_app"
+    owner = Mock(id="9" * 64, attrs={"Names": [name], "ImageID": image_id, "State": state, "Created": 1})
+    self.client.containers.list.return_value = [owner]  # Match Moby's sparse and full snapshots.
+    self.client.api.inspect_container.return_value = {
+      "Id": owner.id, "State": {"Status": state}, "Name": name, "Image": image_id, "Mounts": [],
+    }
+    return owner
 
   def test_idle_node_reclaims_an_orphaned_registry_image_and_preserves_a_detached_build(self):
     self.client.images.list.return_value = [make_image("released"), make_image(None)]
     result = self.store.sweep(self.client, 300, self.pipelines, self.journal)
-    self.assertEqual(result, (0, 1))
+    self.assertEqual(result, self.store._SweepResult(images=1))
     self.client.images.remove.assert_called_once_with("sha256:id-of-released", force=True, noprune=True)
     self.client.volumes.prune.assert_not_called()
 
@@ -294,7 +322,7 @@ class TestDockerStoreSweep(unittest.TestCase):
     container.attrs = {"Names": ["/car_jobs_first"], "ImageID": "bound", "State": "exited", "Created": 1}
     self.client.containers.list.return_value = [container]
     self.client.images.list.return_value = [SimpleNamespace(id="bound", attrs={"RepoDigests": ["repo@digest"]})]
-    self.assertEqual(self.store.sweep(self.client, 300, self.pipelines, self.journal), (0, 0))
+    self.assertEqual(self.store.sweep(self.client, 300, self.pipelines, self.journal), self.store._SweepResult())
     container.remove.assert_not_called()
     self.client.images.remove.assert_not_called()
     self.client.volumes.prune.assert_not_called()
@@ -364,8 +392,7 @@ class TestDockerStoreSweep(unittest.TestCase):
         obsolete = SimpleNamespace(id=image_id, attrs={"RepoDigests": []})
         unrelated = SimpleNamespace(id=unrelated_id, attrs={"RepoDigests": []})
         self.client.images.list.return_value = [obsolete, unrelated]
-        retired = Mock(attrs={"Names": ["/car_gone_app"], "ImageID": image_id, "State": "exited", "Created": 1})
-        self.client.containers.list.return_value = [retired]
+        retired = self._stopped_car(image_id)
         self.client.images.remove.reset_mock()
         self.client.images.remove.side_effect = docker.errors.DockerException("one interrupted image removal")
         # Fail after retirement. The image ID remains bound to a real observation on disk.
@@ -390,7 +417,7 @@ class TestDockerStoreSweep(unittest.TestCase):
           self.client.containers.list.return_value = [Mock(attrs={"Names": ["/car_new_owner"], "ImageID": image_id,
                                                                    "State": "exited", "Created": 700})]
         counts = self.store.sweep(self.client, 600, pipelines, journal, pending=markers)
-        self.assertEqual(counts, (0, int(binding is None)))
+        self.assertEqual(counts, self.store._SweepResult(images=int(binding is None)))
         if binding is None:
           self.client.images.remove.assert_called_once_with(image_id, force=True, noprune=True)
         else:
@@ -409,8 +436,7 @@ class TestDockerStoreSweep(unittest.TestCase):
     --------
     >>> TestDockerStoreSweep().test_cannot_retire_a_container_if_recording_its_image_fails()  # doctest: +SKIP
     """
-    retired = Mock(attrs={"Names": ["/car_gone_app"], "ImageID": "sha256:" + "3" * 64, "State": "dead", "Created": 1})
-    self.client.containers.list.return_value = [retired]
+    retired = self._stopped_car("sha256:" + "3" * 64, state="dead")
     with TemporaryDirectory() as root:
       # Use an unavailable marker parent to fail before the irreversible Docker operation.
       markers = Path(root) / "missing-parent" / "retirements"
