@@ -166,11 +166,26 @@ class AuthDataRefusalColorTests(unittest.TestCase):
     self.assertTrue(self.lines[1][0].startswith("dAuth request 'a1b2' failed for <"))
 
   def test_version_gate_refusal_is_yellow(self):
-    """A correctly signed request whose declared versions the gate refuses is one yellow line, whatever the reason."""
+    """Log one yellow line when the version gate refuses a request with a valid signature.
+
+    Check the ten-build distance from the responding seed and the reasons for missing version fields.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_version_gate_refusal_is_yellow()  # doctest: +SKIP
+    """
     # Per expected reason: the version fields that replace those of the harness sender, which is on 2.10.621.
     cases = {
-      # Below the named minimum: the same request is refused by every server, whatever its own release.
-      "is too old (minimum: ": {},
+      # The harness sender is ten builds behind the answering seed.
+      "Sender app version 2.10.621 is too old (diff: 10).": {},
       # A core and an SDK version with no app version.
       "core and sdk only not allowed": {"sender_app_ver": None},
       # No version at all.
@@ -182,8 +197,8 @@ class AuthDataRefusalColorTests(unittest.TestCase):
       with self.subTest(text):
         # A fresh server and an empty line list for the case.
         self.setUp()
-        # A server far ahead of the sender: the minimum is tested only for a sender behind the server.
-        self.plugin.ee_ver = "99.0.0"
+        # Set the answering seed at the rolling refusal boundary for the harness sender.
+        self.plugin.ee_ver = "2.10.631"
         # The request of a licensed node that is not revoked, with the versions of the case.
         self.plugin.process_dauth_request(_auth_body(ALLOWED, **versions))
         # One line for the refusal.
