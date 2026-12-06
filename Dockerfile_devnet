@@ -76,9 +76,8 @@ RUN grep -cE -- '--(data-root|config-file)' /usr/local/bin/entrypoint.sh | grep 
 RUN dockerd --version | grep -q "^Docker version 29\."
 # Start through cmds/node_entrypoint (copied to /usr/local/bin above), not through the base image entrypoint alone.
 # The script runs that entrypoint unchanged to start dockerd, then the command of this image as process 1, as
-# before. When dockerd does not start, for whatever reason, it removes the store directory daemon.json names and
-# stops the container, so the next start begins on an empty store and pulls every app image once. Without it, a
-# store dockerd refuses stops the node at every start, until someone removes the directory on the host.
+# before. If dockerd fails to start, the script retries once. After a second failure it stops the container and
+# leaves the store directory named in daemon.json in place. A corrected startup can reopen the same store.
 ENTRYPOINT ["/usr/local/bin/node_entrypoint"]
 # set default Execution Engine id
 ENV EE_ID=E2dkr

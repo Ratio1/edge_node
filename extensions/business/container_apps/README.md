@@ -457,18 +457,11 @@ because the disk API of plugin code refuses that folder (the core's `RESTRICTED_
   policy) keeps its `/var/run`, and in the new run that number often belongs to a live process, so dockerd
   would refuse to start on a healthy store. (A failed first try leaves at most a number of a process that has
   ended, which dockerd passes over.) It then runs the base image entrypoint. When that fails it logs
-  "The inner Docker daemon did not start: trying once more." and tries once more. When the second try fails
-  too it logs "The inner Docker daemon did not start a second time: removing its kept store.", removes the
-  store directory and stops the container with exit code 1. The next start begins on an empty store, as
-  every start did before the store was kept: nothing has to be removed on the host, and every app image is
-  pulled again once (stopped containers and anonymous volumes in the store go with it). The script cannot
-  tell why the daemon did not start, so any two failed tries empty the store: a store file dockerd refuses
-  (seen only with a file damaged by hand), but also a node container started without privileges, an
-  iptables fault, a wrong `DOCKERD_READY_TIMEOUT` or a daemon that takes longer than that time (120 s) to
-  answer. A try on a store dockerd refuses fails within seconds; a daemon that does not answer costs two
-  such waits before the store goes. A start with `EE_DD=0` starts no daemon and removes nothing but that
-  file. A container started with another entrypoint (`--entrypoint`, `entrypoint:` in a compose file) does
-  not get this recovery.
+  "The inner Docker daemon did not start: trying once more." and tries once more. If the second try also
+  fails, it preserves the store, directs the operator to the preceding daemon errors and stops the container
+  with exit code 1. Correcting a startup setting or host problem lets the next start reopen the same store.
+  For a confirmed unusable store, see [Inner Docker startup fails](../../../README.md#inner-docker-startup-fails)
+  for offline recovery. A start with `EE_DD=0` skips daemon startup and still clears the stale PID file.
 - **One node per cache folder:** before it starts the daemon, `cmds/node_entrypoint` locks
   `_bin/docker/29.lock` (beside the store, not in it), and the node container holds that lock until it ends,
   also after a kill; nothing has to remove it. A second container of a node image started on the
