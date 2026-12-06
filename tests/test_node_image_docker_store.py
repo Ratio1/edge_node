@@ -7,8 +7,8 @@ directory of its store. These tests keep the file and the Dockerfiles consistent
 entrypoint passes to dockerd and with what the disk API of plugin code refuses, without building an image.
 
 The images start through `cmds/node_entrypoint`, which takes a lock beside the kept store, removes the containerd pid
-file an earlier run of the container left, runs that base image entrypoint, tries once more when it fails and removes
-the kept store when the second try fails too. The tests keep the script, the daemon file and
+file an earlier run of the container left, runs that base image entrypoint, tries once more when it fails and keeps
+the store when the second try fails too. The tests keep the script, the daemon file and
 the Dockerfiles consistent, and run a copy of the script against a stand-in for the base image entrypoint (on Linux:
 the copy uses flock, the checks read /proc).
 """
@@ -576,25 +576,48 @@ class TestNodeImageEntrypoint(unittest.TestCase):
         # image names its own node command after it, once.
         self.assertEqual(len([line for line in instructions[position:] if line.startswith("CMD ")]), 1)
 
-  def test_the_script_removes_the_containerd_pid_file_and_the_directory_the_daemon_file_names_and_nothing_else(self):
-    """The script removes two things: the containerd pid file under dockerd's default exec-root, which the daemon
-    file does not change, and the data-root of `docker/daemon.json`, so the two cannot name different stores."""
-    # The directory the inner daemon keeps its store in.
-    data_root = daemon_config()["data-root"]
+  def test_the_script_removes_only_the_stale_containerd_pid_file(self):
+    """Check that startup only removes the stale process ID.
+
+    The file is under dockerd's default exec-root. Startup failures leave the data-root available for recovery.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_the_script_removes_only_the_stale_containerd_pid_file()  # doctest: +SKIP
+    """
     # The command lines of the script, without its comments.
     code = "\n".join(script_code())
-    # Every removal in them, up to the end of the command: the pid file, then the store.
-    self.assertEqual(re.findall(r"\brm\b[^;\n]*", code), ["rm -f " + CONTAINERD_PID_FILE, "rm -rf " + data_root])
+    # The sole removal is the PID file from the earlier container run.
+    self.assertEqual(re.findall(r"\brm\b[^;\n]*", code), ["rm -f " + CONTAINERD_PID_FILE])
     # The pid file is where dockerd keeps it only while the daemon file sets no other exec-root.
     self.assertNotIn("exec-root", daemon_config())
-    # No second mention of the directory that a change of the daemon file could leave behind; the name of the lock
-    # file beside it starts with it, and another test pins that name.
-    self.assertEqual(ENTRYPOINT_SCRIPT.read_text().replace(data_root + ".lock", "").count(data_root), 1)
 
-  def test_the_script_takes_the_lock_beside_the_store_before_the_daemon_and_removes_only_under_it(self):
-    """The script's command lines, in order: the lock's folder, the lock file on an inherited descriptor, a lock
-    that does not wait and stops the start, the removal of the containerd pid file, a try that starts the daemon,
-    two such tries of which only a second failure removes the store, the node command."""
+  def test_the_script_locks_the_store_before_daemon_start(self):
+    """Check the order of the lock, stale process ID removal and daemon startup.
+
+    The wrapper takes an exclusive lock before inspecting runtime state or attempting startup. It retries once
+    and only runs the node command if the daemon starts.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_the_script_locks_the_store_before_daemon_start()  # doctest: +SKIP
+    """
     # The directory the inner daemon keeps its store in.
     data_root = daemon_config()["data-root"]
     # The command lines of the script, without its comments and empty lines.
@@ -614,10 +637,8 @@ class TestNodeImageEntrypoint(unittest.TestCase):
     # After the lock, the pid file of an earlier run goes, once; then one try, which starts the daemon without the
     # oracle-only secret.
     self.assertEqual(code[3:7], ["rm -f " + CONTAINERD_PID_FILE, "start_daemon() {", DAEMON_START, "}"])
-    # The first try; when it fails, a line and the second try; when that fails too, a line, the store's removal and
-    # a non-zero end.
-    self.assertRegex(code[7], r'^start_daemon \|\| \{ echo "[^"]+" >&2; start_daemon; \} \|\| \{ echo "[^"]+" >&2; rm -rf '
-                     + re.escape(data_root) + r'; exit 1; \}$')
+    # Failure twice leaves the store and returns a non-zero exit before the node command.
+    self.assertRegex(code[7], r'^start_daemon \|\| \{ echo "[^"]+" >&2; start_daemon; \} \|\| \{ echo "[^"]+" >&2; exit 1; \}$')
     # Last, the node command in the place of the script's own process.
     self.assertEqual(code[8], 'exec "$@"')
 
@@ -720,9 +741,23 @@ class TestNodeImageEntrypoint(unittest.TestCase):
     # The store and everything else are as they were; the lock file is new beside the store.
     self.assertEqual(result["after"], sorted(result["before"] + [result["lock"]]))
 
-  def test_a_daemon_that_fails_twice_costs_the_store_and_only_the_store(self):
-    """After two failed tries, the second still on the store, the script says so once per try, removes the store
-    and nothing else, and ends non-zero without the node command, also when a pid file of an earlier run was there."""
+  def test_a_daemon_that_fails_twice_leaves_the_store_for_recovery(self):
+    """Check the store, diagnostics and exit after two failed startup attempts.
+
+    Both attempts use the original store under its lock. The node stays stopped after the retry.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_a_daemon_that_fails_twice_leaves_the_store_for_recovery()  # doctest: +SKIP
+    """
     # Both tries fail with a code that is not the script's own; the node command would print a line.
     result = run_entrypoint_script([3, 3], ["/bin/sh", "-c", "echo the node command ran"], leftover=True)
     # Two tries in the same way as in a good start: under the lock, the first without the earlier run's pid file,
@@ -732,19 +767,16 @@ class TestNodeImageEntrypoint(unittest.TestCase):
     # One line per failed try, the second says what happens to the store.
     self.assertEqual(result["stderr"].splitlines(), [
       "The inner Docker daemon did not start: trying once more.",
-      "The inner Docker daemon did not start a second time: removing its kept store.",
+      "The inner Docker daemon did not start a second time. Kept Docker store preserved. Check the preceding daemon errors before restarting.",
     ])
     # The container stops with a failure code, so whoever started it sees a failed start.
     self.assertEqual(result["exit_code"], 1)
     # The node command was not run without a daemon.
     self.assertEqual(result["stdout"], "")
-    # The store directory was there before the run.
+    # The store existed before the first attempt.
     self.assertIn(result["store"], result["before"])
-    # Afterwards the store directory and what was in it are gone, and every other path is still there, the lock
-    # file beside the store too.
-    kept = [path for path in result["before"] if not (path + "/").startswith(result["store"] + "/")]
-    # The lock file is the one path the run added.
-    self.assertEqual(result["after"], sorted(kept + [result["lock"]]))
+    # The same store and its contents remain, with the lock file beside it as the only addition.
+    self.assertEqual(result["after"], sorted(result["before"] + [result["lock"]]))
 
   def test_a_lock_held_by_another_container_stops_the_start_before_the_daemon_and_removes_nothing(self):
     """With the store's lock held elsewhere (a node running on the same cache folder), the script says so and ends
