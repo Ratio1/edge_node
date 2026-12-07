@@ -280,6 +280,9 @@ class RepairTests(unittest.TestCase):
     self.assertEqual(self.c.commands, [])
     self.state.now = max(child["preparation_deadline"], child["deadline"]) + 1
     self.c._advance_deployment_operation(child)
+    self.assertEqual(child["phase"], "repair_v1_retiring_previous")  # Keep the one-hour worker grace.
+    self.state.now = child["deadline"] + 3600
+    self.c._advance_deployment_operation(child)
     self.assertEqual((child["phase"], child["error"]["code"]), ("completed", "ADMISSION_PREPARATION_FAILED"))
     self.assertEqual(self.c.commands, [])
     self.c._advance_serialized_operation(self.c._operation_records()[self.oid])
@@ -455,7 +458,9 @@ class RepairTests(unittest.TestCase):
 
   def test_expired_same_host_stop_accepts_only_the_original_condition_after_restart(self):
     child = self.admit()
+    self.state.now += 1  # Same-host retirement uses the worker phase's own deadline.
     self.c._advance_deployment_operation(child)
+    self.assertEqual(child["deadline"], self.state.now + self.c.cfg_deployment_readiness_timeout)
     key = (NODE_OPERATIONS_HKEY, child["operation_id"] + "|retire|newA")
     actual = self.state.public.pop(key)
     self.state.now = child["deadline"] + 3600

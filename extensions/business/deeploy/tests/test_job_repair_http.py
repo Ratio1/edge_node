@@ -18,6 +18,7 @@ from ratio1.const.base import BCct
 from web3 import Web3
 
 from extensions.business.dauth.deployment_secrets import REVISIONS
+from extensions.business.deeploy.deployment_mutations import DeleteScopeUnavailable
 from extensions.business.deeploy.deployment_operations import OPERATIONS_HKEY, REPLACEMENT_REFUSALS_HKEY, deployment_operation_phase
 from extensions.business.deeploy.repair_relay import _RELAY_KEY
 from extensions.business.deeploy.tests import test_update_requests as updates
@@ -705,19 +706,40 @@ class JobRepairHttpTests(unittest.TestCase):
     self.assertTrue(initial_nodes.isdisjoint(child["nodes"]))
     report(state, child, "deploy", "ready")
     c._advance_deployment_operation(child)
-    c._advance_deployment_operation(child)
-    self.assertEqual(child["outcome"], "succeeded")
-    self.assertNotIn(self.replay.cid, state.blobs.data)
+    # Publication can finish while the separate custody release is temporarily unavailable.
+    with patch.object(c, "_release_unused_secret_revisions", side_effect=RuntimeError("fixture custody pending")):
+      with self.assertRaisesRegex(RuntimeError, "fixture custody pending"):
+        c._advance_deployment_operation(child)
 
-    # Read the new pointer with no live sightings of the previous placement.
+    # A cold ingress can have the new pointer before it has the complete signed handoff.
     canonical = c._get_pipeline_from_cstore(31)
+    self.assertNotEqual(canonical, self.replay.cid)
     c.known.clear()
     c.get_job_pipeline_from_cstore = lambda *a, **k: state.blobs.get_json(canonical)
     c.bc.get_job_details = lambda job_id: {"escrowOwner": "owner"}
-    accepted = c._admit_delete_operation(
-      dict(job_id=31, expected_revision=child["target_revision"], request_id="delete-after-first-move"),
-      {"escrow_owner": "owner"},
-    )
+    delete = dict(job_id=31, expected_revision=child["target_revision"], request_id="delete-after-first-move")
+    auth = {"escrow_owner": "owner"}
+    count = len(c.commands)
+    with patch.object(c, "_operation_records", return_value={}):
+      with self.assertRaises(DeleteScopeUnavailable):  # Custody has the active handoff, even if ingress does not.
+        c._admit_delete_operation(delete, auth)
+      active = {key: row for key, row in state.public.items()
+                if key[0] == OPERATIONS_HKEY and row.get("operation_id") == child["operation_id"]}
+      self.assertTrue(active)
+      for key in active:
+        del state.public[key]
+      with self.assertRaises(DeleteScopeUnavailable):  # The private reservation also survives a missing snapshot.
+        c._admit_delete_operation(dict(delete, request_id="delete-on-cold-custody"), auth)
+      state.public.update(active)
+    self.assertEqual(len(c.commands), count)
+    self.assertEqual(c._get_pipeline_from_cstore(31), canonical)
+
+    # The original operation is allowed to recover its own publication and release its staged grants.
+    resumed = c._operation_records()[child["operation_id"]]
+    c._advance_deployment_operation(resumed)
+    self.assertEqual(resumed["outcome"], "succeeded")
+    self.assertNotIn(self.replay.cid, state.blobs.data)
+    accepted = c._admit_delete_operation(dict(delete, request_id="delete-after-terminal-history"), auth)
     deletion = c._operation_records()[accepted["operation_id"]]
     self.assertEqual(set(deletion["handoff_sources"]), initial_nodes)
     self.assertEqual(set(deletion["previous_nodes"]), initial_nodes | set(child["nodes"]))
@@ -915,8 +937,10 @@ class JobRepairHttpTests(unittest.TestCase):
     accepted = self.api.update_pipeline(dict(request, request_id="already-queued", target_nodes=["oldA", "oldB"]))
     self.assertEqual(accepted.get("status_code"), 202, accepted)
     queued = c._operation_records()[accepted["operation_id"]]
+    state.now += 4000  # The accepted request can wait longer than a nominal retirement window.
     c._advance_deployment_operation(queued)
     self.assertEqual(queued["phase"], "retiring_previous")
+    self.assertEqual(queued["deadline"], state.now + c.cfg_deployment_readiness_timeout)
     state.public.update(history)
     state.secrets[REVISIONS, "31|handoff_scope"] = marker
     report(state, queued, "retire", "stopped")  # The newly arriving A receipts would previously have permitted dispatch.
@@ -930,6 +954,37 @@ class JobRepairHttpTests(unittest.TestCase):
     c._reconcile_coordinator_operations()
     self.assertNotIn("abandoned_deploy_revocation_pending", c._operation_records()[queued["operation_id"]])
     self.assertEqual(len(c.commands), issued)
+
+  def test_previously_queued_ordinary_edit_ends_before_dispatch_when_history_returns(self):
+    c, state, move, request = self.failing_ordinary_placement_change()
+    report(state, move, "deploy", "stopped")
+    del state.public[lifecycle.NODE_OPERATIONS_HKEY, "newB|deploy"]
+    state.now = move["recovery_deadline"] + 3600
+    c._advance_deployment_operation(move)
+    c._reconcile_coordinator_operations()
+    history = {key: value for key, value in state.public.items() if key[0] == OPERATIONS_HKEY}
+    for key in history:
+      del state.public[key]
+    marker = state.secrets.pop((REVISIONS, "31|handoff_scope"))
+    self.api._netmon_node_is_online_for_control = lambda node: node in ("oldA", "oldB")
+    accepted = self.api.update_pipeline(dict(request, request_id="queued-no-stop", target_nodes=["oldA", "oldB"]))
+    self.assertEqual(accepted.get("status_code"), 202, accepted)
+    queued = c._operation_records()[accepted["operation_id"]]
+
+    # The worker pass learns the prior scope before delivering any command for the queued edit.
+    state.public.update(history)
+    state.secrets[REVISIONS, "31|handoff_scope"] = marker
+    issued = len(c.commands)
+    c._advance_deployment_operation(queued)
+    self.assertEqual((queued["phase"], queued["outcome"], queued["unconfirmed_nodes"]), ("completed", "failed", []))
+    self.assertIn("newB", queued["error"]["message"])
+    self.assertEqual(len(c.commands), issued)
+    self.assertEqual(c._get_pipeline_from_cstore(31), self.replay.cid)
+    c._reconcile_coordinator_operations()
+    self.assertNotIn("abandoned_deploy_revocation_pending", c._operation_records()[queued["operation_id"]])
+    for attempt in ("deploy", "restore"):
+      with self.assertRaisesRegex(ValueError, "revoked"):
+        self.replay.dauth._deployment_secret_record("31", queued["operation_id"] + ":" + attempt)
 
   def test_public_stateless_approval_after_an_ordinary_move_binds_the_missing_worker(self):
     c, state, move, request = self.failing_ordinary_placement_change()
@@ -1185,6 +1240,7 @@ class JobRepairHttpTests(unittest.TestCase):
     self.assertFalse(ingress.commands)
     deletion = owner._operation_records()[accepted["operation_id"]]
     self.assertEqual(set(deletion["handoff_sources"]), set(child["dispatched_nodes"]))
+    owner._advance_delete_operation(deletion)  # Establish the saved phase deadline on the first worker pass.
     state.now = deletion["deadline"] + 3600
     count = len(owner.commands)
     owner._advance_delete_operation(deletion)

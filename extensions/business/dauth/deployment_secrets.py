@@ -21,6 +21,30 @@ POINTERS = "DEEPLOY_DEPLOYED_JOBS"
 AUTH_FIELDS = SIGNATURE_KEYS | {"EE_ETH_SENDER", "EE_ETH_SIGN"}
 
 
+def _ended_update_before_rollout(operation):
+  """Identify a signed queued update that ended before deployment.
+
+  Parameters
+  ----------
+  operation : dict
+    Authenticated operation snapshot.
+
+  Returns
+  -------
+  bool
+    Whether the operation ended at the prior-handoff barrier.
+
+  Examples
+  --------
+  >>> _ended_update_before_rollout({"kind": "create"})
+  False
+  """
+  return (operation.get("kind") == "update" and operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS
+          and operation.get("phase") == "completed" and operation.get("blocked_before_rollout") is True
+          and operation.get("blocked_phase") == "retiring_previous" and operation.get("outcome") == "failed"
+          and operation.get("recovery") == "blocked" and (operation.get("error") or {}).get("code") == BLOCKED_OPERATION_ENDED)
+
+
 class DeploymentSecretRecordTooLarge(ValueError):
   """
   The chain store refused a deployment's secret record for its size.
@@ -159,7 +183,8 @@ class _DauthDeploymentSecretsMixin:
         if (operation["phase"] != "completed" or operation["kind"] != "update" or body.get("action") != "revoke"
             or body.get("active_attempt") is not None or operation.get("recovery") != "blocked"
             or blocked_phase not in ("retiring_previous", "stopping_failed_rollout", "restoring_previous")
-            or not isinstance(targets, list) or not isinstance(previous, list) or not isinstance(missing, list) or not missing
+            or not isinstance(targets, list) or not isinstance(previous, list) or not isinstance(missing, list)
+            or (not missing and not _ended_update_before_rollout(operation))
             or any(node not in targets or node not in previous for node in missing)):
           raise ValueError("Invalid terminal redistribution cleanup.")
       elif phase == "completed":
@@ -330,12 +355,8 @@ class _DauthDeploymentSecretsMixin:
           and (operation.get("repair_parent") or {}).get("operation_id") == source):
         self._require_held_repair_parent(operation, records)  # Only this exact signed reservation may inherit an active relink.
         continue
-      # Custody can itself have committed a successful handoff before the final public snapshot arrives.
-      pointer = self.chainstore_hget(hkey=POINTERS, key=job_id)
-      if (not isinstance(pointer, dict) or pointer.get("operation_id") != source or pointer.get("deleted")
-          or pointer.get("coordinator") != writer or pointer.get("EE_SENDER") != writer
-          or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
-        raise RuntimeError("The previous signed handoff history is pending.")
+      # The current pointer can publish before the final snapshot exposes its previous worker bindings.
+      raise RuntimeError("The previous signed handoff history is pending.")
     pending = outstanding_handoffs(latest.values())
     if pending:
       historical_plans = {}  # One verified source plan can cover more than one missing worker.
@@ -1065,8 +1086,9 @@ class _DauthDeploymentSecretsMixin:
     Notes
     -----
     For completed abandonment authorized by the custody context, revoke
-    only the unused deploy revision. Preserve the previous and restoration
-    credentials. Active-attempt verification can still read either legacy
+    only the unused deploy revision. If retirement never dispatched,
+    also revoke this operation's unused restore grant. Preserve the
+    previous credentials. Active-attempt verification can still read either legacy
     or protected job copies.
 
     Examples
@@ -1078,6 +1100,9 @@ class _DauthDeploymentSecretsMixin:
     phase = operation["phase"]
     # The custody context grants completed-phase access only to a signed abandonment needing revocation.
     abandoned_deploy = phase == "completed"
+    # An empty durable dispatch list proves both staged revisions were unused by this queued update.
+    unused_restore = (_ended_update_before_rollout(operation) and operation.get("retirement_dispatched_nodes") == []
+                      and operation.get("unconfirmed_nodes") == [])
     expected_active = {"finalizing": "deploy", "finalizing_recovery": "restore"}.get(phase)
     if active_attempt != expected_active or (
       phase in ("preparing", "cleaning_up_preparation") and self.time() < operation["preparation_deadline"]
@@ -1112,7 +1137,7 @@ class _DauthDeploymentSecretsMixin:
       references.append(operation["previous_secret_revision"])
     if operation["kind"] != "delete":
       for attempt, key in (("deploy", "configs"), ("restore", "previous_configs")):
-        if abandoned_deploy and attempt == "restore":
+        if abandoned_deploy and attempt == "restore" and not unused_restore:
           continue  # A previous runtime that partly restored may already use its restoration credentials.
         if attempt != active_attempt and plan[key]:
           references.append(_revision_ref(operation, attempt))

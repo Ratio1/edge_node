@@ -2304,6 +2304,9 @@ class _DeploymentOperationsMixin:
           return  # Chain checks can take the rollout past its deadline before any dispatch intent is recorded.
         # Once persisted, cleanup must assume this worker may have received the command.
         operation["dispatched_nodes"] = sorted(set(operation["dispatched_nodes"]) | {node})
+      if action == "retire" and "retirement_dispatched_nodes" in operation:
+        # A queued mutation can safely release its staged restore grant only before its first STOP intent.
+        operation["retirement_dispatched_nodes"] = sorted(set(operation["retirement_dispatched_nodes"]) | {node})
       self._save_operation(operation)
       sent_at[key] = self.time()
       self.cmdapi_start_pipeline(config=payload, node_address=node)
@@ -2425,8 +2428,8 @@ class _DeploymentOperationsMixin:
     phase = deployment_operation_phase(operation)
     if phase == "preparing" and self.time() >= operation["preparation_deadline"]:
       self._expire_deployment_preparation(operation)
-    elif (repair and phase in ("accepted", "retiring_previous") and not operation.get("retire_challenges")
-          and self.time() >= max(operation["deadline"], operation["preparation_deadline"])):
+    elif (repair and phase == "retiring_previous" and not operation.get("retire_challenges")
+          and self.time() >= operation["deadline"] + STOP_GRACE_SECONDS):
       # A repair can safely release its parent only before any STOP challenge was durably recorded.
       self._expire_deployment_preparation(operation)
     self._replicate_operation(operation)
@@ -2445,6 +2448,12 @@ class _DeploymentOperationsMixin:
     if phase == "accepted":
       next_phase = "retiring_previous" if operation["kind"] == "update" and not replacing else "waiting_for_readiness"
       message = "Starting replacement targets without previous stop confirmation." if replacing else "Preparing target nodes."
+      if next_phase == "retiring_previous":
+        # Start the worker deadline after preparation and the accepted operation's time in the queue.
+        started = self.time()
+        operation.update(retirement_started_at=started, deadline=started + self.cfg_deployment_readiness_timeout)
+        if not repair:
+          operation["retirement_dispatched_nodes"] = []  # Persist the first retire intent before dispatch.
       self._save_operation(operation, next_phase, message)
       phase = deployment_operation_phase(operation)
     if phase == "retiring_previous" and repair:
@@ -2453,15 +2462,20 @@ class _DeploymentOperationsMixin:
       retired = self._node_operation_reports(operation, "retire")
       # Only the workers in the previous placement can satisfy its retirement barrier.
       missing = [node for node in plan["previous_configs"] if retired.get(node, {}).get("status") != "stopped"]
-      if not missing and operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
+      if operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
         # A pre-upgrade coordinator may already have queued another ordinary edit while B's stop was unknown.
         earlier = (row for row in self._operation_records(job_id=operation["job_id"]).values()
                    if row.get("owner", "").lower() == operation["owner"].lower()
                    and row["operation_id"] != operation["operation_id"])
         unresolved = outstanding_handoffs(earlier)
         if unresolved:
+          # A legacy in-flight operation may already have sent any planned STOP.
+          attempted = set(operation.get("retirement_dispatched_nodes", plan["previous_configs"])) | set(retired)
+          if "retirement_dispatched_nodes" in operation:
+            operation["retirement_dispatched_nodes"] = sorted(attempted)
+          operation["blocked_before_rollout"] = True  # No target revision has been started in the retirement phase.
           message = "A previous placement still has unconfirmed workers: " + ", ".join(sorted(unresolved))
-          self._end_blocked_operation(operation, [], message=message)
+          self._end_blocked_operation(operation, attempted.intersection(missing), message=message)
           return  # Neither a fresh start nor automatic restoration is authorized by the queued ordinary request.
       if not missing:
         operation["retired_runtime"] = {

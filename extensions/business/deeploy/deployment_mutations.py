@@ -435,6 +435,7 @@ class _DeploymentMutationsMixin:
       raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.") from exc
     if answer.get("delete_scope_confirmed") is not True:
       raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.")
+    operation["retirement_started_at"] = None  # The worker will persist the first actual retirement deadline.
     self._save_operation(operation, message="Whole-job deletion accepted; awaiting confirmed shutdown.")
     self._deployment_operations_event.set()
     return self._accepted_operation_response(operation)
@@ -524,6 +525,11 @@ class _DeploymentMutationsMixin:
     """
     self._replicate_operation(operation)
     plan = self._load_operation_plan(operation)
+    if "retirement_started_at" in operation and operation["retirement_started_at"] is None:
+      # New deletes start after preflight, queueing and plan load. Legacy retirements retain their saved deadlines.
+      started = self.time()
+      operation.update(retirement_started_at=started, deadline=started + self.cfg_deployment_readiness_timeout)
+      self._save_operation(operation)
     pending = self._stop_handoff_attempts(operation, plan)
     reports = self._node_operation_reports(operation, "retire")
     for node in operation.get("handoff_retirements", {}):

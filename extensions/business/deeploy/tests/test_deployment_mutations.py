@@ -2,7 +2,7 @@
 import copy
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from extensions.business.deeploy.deployment_mutations import _DeploymentMutationsMixin
 from extensions.business.deeploy.deployment_operations import (
@@ -420,6 +420,7 @@ class DeploymentMutationTests(unittest.TestCase):
     operation_id = plugin.delete()["operation_id"]
     operation = plugin._operation_records()[operation_id]
     plugin.stop_report(operation, "A")
+    plugin._advance_delete_operation(operation)  # Retirement starts on the first worker pass.
     plugin.now = 200
     plugin._advance_delete_operation(operation)
     self.assertEqual(operation["recovery"], "blocked")
@@ -465,13 +466,13 @@ class DeploymentMutationTests(unittest.TestCase):
       operation = plugin._operation_records()[operation_id]
       plugin._advance_delete_operation(operation)
       sequences.append(operation["sequence"])
-    # One snapshot at admission and one for the blocked transition; command retries write none.
-    self.assertEqual(set(sequences), {1, 2})
-    self.assertEqual(sequences[-100:], [2] * 100)
+    # Admission, the retirement clock, and the blocked transition each write one snapshot.
+    self.assertEqual(set(sequences), {2, 3})
+    self.assertEqual(sequences[-100:], [3] * 100)
     # Repair re-sends repeat a confirmed snapshot; they never produce a new one.
-    self.assertEqual(len({key for namespace, key in plugin.writes if namespace == OPERATIONS_HKEY}), 2)
+    self.assertEqual(len({key for namespace, key in plugin.writes if namespace == OPERATIONS_HKEY}), 3)
     # Replication of the blocked snapshot also observes the ten-minute limit.
-    self.assertLessEqual(sum(namespace == OPERATIONS_HKEY for namespace, _ in plugin.writes), 2 + 60 // 30)
+    self.assertLessEqual(sum(namespace == OPERATIONS_HKEY for namespace, _ in plugin.writes), 3 + 60 // 30)
     self.assertEqual((operation["recovery"], operation["error"]["code"]), ("blocked", "STOP_UNCONFIRMED"))
     retires = [command for command in plugin.commands if command["node_address"] == "B"]
     # A blocked worker receives no command more often than every ten minutes.
@@ -500,17 +501,27 @@ class DeploymentMutationTests(unittest.TestCase):
     --------
     >>> DeploymentMutationTests().test_delete_ends_at_grace_expiry_after_restart_and_names_only_unconfirmed_workers()
     """
-    # Admit the whole job, then deliver a signed retirement receipt from only one worker.
+    # Delay custody preflight and queueing, then let one planned worker confirm retirement.
     before = Mutations()
-    operation_id = before.delete()["operation_id"]
+    preflight = before._deployment_secret_request
+    def delayed_preflight(*args, **kwargs):
+      before.now += 75  # Simulate the custodian answering after the initial readiness interval.
+      return preflight(*args, **kwargs)
+    with patch.object(before, "_deployment_secret_request", side_effect=delayed_preflight):
+      operation_id = before.delete()["operation_id"]
     operation = before._operation_records()[operation_id]
+    self.assertIsNone(operation["retirement_started_at"])
+    before.now += 4000
     before.stop_report(operation, "A")
-    # A blocked delete can send the unresolved worker once, then wait the entire retry interval.
+    before._reconcile_coordinator_operations()
+    operation = before._operation_records()[operation_id]
+    self.assertEqual(operation["deadline"], before.now + before.cfg_deployment_readiness_timeout)
+    self.assertEqual([command["node_address"] for command in before.commands], ["B"])
+    # At the phase deadline, the blocked cadence keeps the initial command's time.
     before.now = operation["deadline"]
     before._reconcile_coordinator_operations()
-    self.assertEqual([command["node_address"] for command in before.commands], ["B"])
     # Check one second before the ten-minute resend becomes due.
-    before.now += 599
+    before.now = operation["retirement_started_at"] + 599
     before._reconcile_coordinator_operations()
     # The unresolved worker has received only the initial command so far.
     self.assertEqual(len(before.commands), 1)
@@ -528,6 +539,7 @@ class DeploymentMutationTests(unittest.TestCase):
     # Restart at the boundary with only persisted state and the original incomplete receipts.
     after = Mutations()
     after.storage, after.plans = before.storage, before.plans
+    after.cfg_deployment_readiness_timeout = 900
     after.now = operation["deadline"] + 3600
     # The status endpoint reuses an authenticated wallet read for its owner scope.
     after.deeploy_verify_and_get_inputs = Mock(return_value=("wallet", {}))

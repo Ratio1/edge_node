@@ -349,6 +349,29 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(self.operation(terminal['operation_id']), final)  # Repair retains the same signature and sequence.
     self.assertFalse(self.coordinator.commands)  # The restarted coordinator issued no workload commands.
 
+  def test_queued_redistribution_releases_unused_grants_before_retirement(self):
+    operation = self._admit_resource_removal(publish_previous=True)
+    pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+    prior = self.dauth._deployment_secret_record("7", operation["previous_secret_revision"])
+    refs = [operation["operation_id"] + ":" + attempt for attempt in ("deploy", "restore")]
+    self.assertTrue(all(self.dauth._deployment_secret_record("7", ref) for ref in refs))
+    count = len(self.coordinator.commands)
+    # The coordinator's verified history becomes available only after this edit was accepted.
+    with patch("extensions.business.deeploy.deployment_operations.outstanding_handoffs", return_value={"B": []}):
+      self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual((operation["phase"], operation["outcome"], operation["unconfirmed_nodes"]), ("completed", "failed", []))
+    self.assertEqual(len(self.coordinator.commands), count)
+    self.assertEqual(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"], pointer)
+    restarted = Coordinator(self.state)  # Cleanup uses only the signed queued operation after restart.
+    restarted._reconcile_coordinator_operations()
+    final = restarted._operation_records()[operation["operation_id"]]
+    self.assertNotIn("abandoned_deploy_revocation_pending", final)
+    self.assertEqual(self.dauth._deployment_secret_record("7", operation["previous_secret_revision"]), prior)
+    for ref in refs:
+      with self.assertRaisesRegex(ValueError, "revoked"):
+        self.dauth._deployment_secret_record("7", ref)
+    self.assertFalse(restarted.commands)
+
   def test_terminal_redistribution_refuses_incomplete_cleanup_authority(self):
     """Refuse terminal actions without the recorded abandonment and intact custody binding.
 
