@@ -705,17 +705,19 @@ class DeploymentOperationTests(unittest.TestCase):
     # Persist a failed paid create with two acknowledged stops and a third worker that never replies.
     plugin = Coordinator()
     operation = plugin.operation()
-    operation.update(phase="stopping_failed_rollout", recovery_started_at=plugin.now, recovery="in_progress")
-    plugin._save_operation(operation)
+    plugin._fail_deployment_rollout(operation, "INSTANCE_FAILED", "A required instance failed.")
     for worker in ("A", "B"):
       plugin.report(operation, worker, "stopped")
     # An expired operation is terminal, but the job remains ineligible for another create without shutdown evidence.
-    plugin.now += 25 * plugin.cfg_deployment_readiness_timeout
-    plugin._reconcile_coordinator_operations()
-    ended = plugin._operation_records()[operation["operation_id"]]
+    restarted = Coordinator()
+    restarted.storage, restarted.plan = plugin.storage, plugin.plan  # Reapply only durable state after restart.
+    restarted.cfg_deployment_readiness_timeout = 900  # New configuration cannot move the saved cleanup deadline.
+    restarted.now = operation["recovery_deadline"] + 3600
+    restarted._reconcile_coordinator_operations()
+    ended = restarted._operation_records()[operation["operation_id"]]
     self.assertEqual((ended["outcome"], ended["unconfirmed_nodes"]), ("failed", ["C"]))
     with self.assertRaisesRegex(DeploymentConflictError, "unconfirmed cleanup"):
-      plugin._find_request_operation(dict(request_id="new-request", job_id=1), "owner", "create")
+      restarted._find_request_operation(dict(request_id="new-request", job_id=1), "owner", "create")
 
   def test_restore_expiry_names_only_workers_without_ready_evidence(self):
     """Keep restore readiness separate from shutdown evidence at expiry.
@@ -733,15 +735,17 @@ class DeploymentOperationTests(unittest.TestCase):
     # A prior worker has returned; the second reports no readiness.
     plugin = Coordinator()
     operation = plugin.operation("update")
-    operation.update(phase="restoring_previous", restore_deadline=160, recovery="in_progress")
-    plugin._save_operation(operation)
+    plugin._start_deployment_restoration(operation, "Restoring the previous revision.")
     plugin.report(operation, "A", "ready", attempt="restore")
-    plugin.now = operation["restore_deadline"] + 24 * plugin.cfg_deployment_readiness_timeout
-    plugin._reconcile_coordinator_operations()
-    ended = plugin._operation_records()[operation["operation_id"]]
+    restarted = Coordinator()
+    restarted.storage, restarted.plan = plugin.storage, plugin.plan  # Reapply only durable state after restart.
+    restarted.cfg_deployment_readiness_timeout = 900  # Use the original restoration grace after the restart.
+    restarted.now = operation["restore_deadline"] + 24 * plugin.cfg_deployment_readiness_timeout
+    restarted._reconcile_coordinator_operations()
+    ended = restarted._operation_records()[operation["operation_id"]]
     self.assertEqual((ended["blocked_phase"], ended["unconfirmed_nodes"]), ("restoring_previous", ["B"]))
-    self.assertFalse(plugin.commands)
-    plugin._commit_operation_revision.assert_not_called()
+    self.assertFalse(restarted.commands)
+    restarted._commit_operation_revision.assert_not_called()
 
   def test_restart_with_one_previous_stop_keeps_the_relink_blocked(self):
     # A coordinator can restart after one worker confirmed retirement and the other never answered.

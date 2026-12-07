@@ -107,6 +107,7 @@ class JobRepairHttpTests(unittest.TestCase):
                 repair=dict(proposal=proposal, same_host=True, rotate_main_tunnel=True))
 
   def test_public_edit_admits_ordered_worker_and_preserves_old_stop(self):
+    self.replay.state.secrets[REVISIONS, "31|handoff_scope"] = {self.replay.oid: self.replay.c.bc.address}
     request = self.reviewed_update()
     result = self.api.repair_update_pipeline(copy.deepcopy(request))
     self.assertEqual((result["status_code"], result["status"]), (202, "accepted"), result)
@@ -615,6 +616,7 @@ class JobRepairHttpTests(unittest.TestCase):
     self.assertEqual(lifecycle.worker(stored)["BUILD_AND_RUN_COMMANDS"], ["build replacement", "serve replacement"])
 
   def test_stateless_replacement_accepts_a_stable_proposal_after_worker_sightings_change(self):
+    self.replay.state.secrets[REVISIONS, "31|handoff_scope"] = {self.replay.oid: self.replay.c.bc.address}
     request = self.replacement_request()
     proposal = copy.deepcopy(request["repair"]["proposal"])
     self.replay.c.known["late-worker"] = [self.replay.live]
@@ -723,6 +725,443 @@ class JobRepairHttpTests(unittest.TestCase):
     self.replay.c._advance_deployment_operation(child)
     self.assertEqual((child["phase"], child["outcome"]), ("completed", "failed"))
     self.assertEqual(self.replay.c._get_pipeline_from_cstore(31), self.replay.cid)
+
+  def expired_published_handoff(self):
+    request = self.replacement_request()
+    accepted = self.api.repair_update_pipeline(copy.deepcopy(request))
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    c, state = self.replay.c, self.replay.state
+    child = c._operation_records()[accepted["operation_id"]]
+    c._advance_deployment_operation(child)
+    report(state, child, "deploy", "failed")
+    c._advance_deployment_operation(child)
+    state.now = child["recovery_started_at"] + c.cfg_deployment_readiness_timeout + 3599
+    c._advance_deployment_operation(child)
+    self.assertEqual(deployment_operation_phase(child), "stopping_failed_rollout")
+    count = len(c.commands)
+    state.now += 1
+    c._advance_deployment_operation(child)
+    self.assertEqual((child["outcome"], child["recovery"]), ("failed", "blocked"))
+    self.assertEqual(child["unconfirmed_nodes"], sorted(child["dispatched_nodes"]))
+    c._reconcile_coordinator_operations()
+    c._reconcile_coordinator_operations()
+    self.assertEqual(len(c.commands), count)
+    self.assertEqual(c._get_pipeline_from_cstore(31), self.replay.cid)
+    parent = c._operation_records()[self.replay.oid]
+    self.assertEqual((parent["phase"], parent["outcome"], parent["recovery"]), ("completed", "superseded", "blocked"))
+    record = c._operation_records()[child["operation_id"]]
+    self.assertNotIn("abandoned_deploy_revocation_pending", record)
+    return request, record
+
+  def test_ordinary_move_relays_the_same_wallet_request_to_its_signed_writer(self):
+    request = self.reviewed_update()
+    request.pop("repair")
+    c, state = self.replay.c, self.replay.state
+    for key in list(state.public):
+      if key[0] in (OPERATIONS_HKEY, lifecycle.NODE_OPERATIONS_HKEY):
+        del state.public[key]
+    pointer = dict(job_id="31", revision=0, operation_id=self.replay.oid, coordinator="oracle",
+                   pipeline_cid=self.replay.cid, deleted=False)
+    c.bc.sign(pointer)
+    state.public["DEEPLOY_DEPLOYED_JOBS", "31"] = pointer
+    c.known = {node: [self.replay.stored] for node in ("oldA", "oldB")}
+    c.get_job_pipeline_from_cstore = lambda *a, **k: copy.deepcopy(self.replay.stored)
+    writer = self.api
+    writer.const = writer.ct
+    writer.get_job_pipeline_from_cstore = c.get_job_pipeline_from_cstore
+    writer.chainstore_hget = c.chainstore_hget
+    writer._published_placement_writer = c._published_placement_writer
+    ingress = copy.copy(writer)
+    ingress.bc = SimpleNamespace(address="ingress", get_eth_oracles=lambda: ["0xoracle","0xingress"],
+                                 node_address_to_eth_address=lambda node: "0x" + node)
+    ingress._repair_relay_pending = {}
+    ingress.create_postponed_request = PostponedRequest
+    ingress.receive_and_decrypt_payload = writer.receive_and_decrypt_payload = lambda payload: payload
+    sent = []
+    ingress.send_encrypted_payload = writer.send_encrypted_payload = lambda node_addr, **msg: sent.append((node_addr, msg))
+    with patch.object(ingress, "_is_repair_relay_oracle", return_value=False):
+      unavailable = ingress.update_pipeline(copy.deepcopy(request))
+      self.assertEqual((unavailable["status_code"], unavailable["error"]["retryable"]), (503, True))
+      self.assertFalse(sent)
+    response = ingress.update_pipeline(copy.deepcopy(request))
+    self.assertIsInstance(response, PostponedRequest)
+    dest, envelope = sent.pop()
+    self.assertEqual((dest, envelope[_RELAY_KEY]["method"], envelope[_RELAY_KEY]["request"]), ("oracle", "placement", request))
+    original_domains = len(self.domains)
+    writer._handle_job_repair_peer(dict(envelope, EE_SENDER="ingress"), authenticated=True)
+    self.assertEqual(self.domains[original_domains:], ["update pipeline"])
+    dest, answer = sent.pop()
+    self.assertEqual(dest, "ingress")
+    ingress._handle_job_repair_peer(dict(answer, EE_SENDER="oracle"), authenticated=True)
+    result = response.get_solver_method()(**response.get_method_kwargs())
+    self.assertEqual(result.get("status_code"), 202, result)
+    self.assertEqual(c._operation_records()[result["operation_id"]]["coordinator"], "oracle")
+    self.assertEqual(c.commands, [])
+
+  def failing_ordinary_placement_change(self, persistent=False):
+    request = self.reviewed_update()
+    request.pop("repair")  # Ordinary update_pipeline accepts explicit different paid targets.
+    if persistent:
+      request["plugins"][0]["VOLUMES"] = {"saved": "/data"}
+    c, state = self.replay.c, self.replay.state
+    for key in list(state.public):
+      if key[0] in (OPERATIONS_HKEY, lifecycle.NODE_OPERATIONS_HKEY):
+        del state.public[key]  # This is a normally running legacy job with no pending license relink.
+    c.plugins_shmem.clear()
+    c.get_pipeline_from_r1fs = state.blobs.get_json
+    c.get_job_pipeline_from_cstore = lambda *a, **k: copy.deepcopy(self.replay.stored)
+    c.known = {node: [self.replay.stored] for node in ("oldA", "oldB")}
+    accepted = self.api.update_pipeline(request)
+    self.assertEqual(accepted.get("status_code"), 202, accepted)
+    move = c._operation_records()[accepted["operation_id"]]
+    self.assertEqual((move["kind"], move.get("mutation")), ("update", None))
+    self.assertEqual((set(move["previous_nodes"]), set(move["nodes"])), ({"oldA", "oldB"}, {"newA", "newB"}))
+    c._advance_deployment_operation(move)
+    report(state, move, "retire", "stopped")
+    c._advance_deployment_operation(move)
+    c._advance_deployment_operation(move)
+    self.assertIn("newB", [node for node, cfg in c.commands if cfg["DEEPLOY_OPERATION"]["action"] == "start"])
+    report(state, move, "deploy", "failed")
+    c._advance_deployment_operation(move)
+    c._advance_deployment_operation(move)
+    return c, state, move, request
+
+  def test_ordinary_placement_change_preserves_unconfirmed_worker_for_review_and_delete(self):
+    c, state, move, original_request = self.failing_ordinary_placement_change()
+    report(state, move, "deploy", "stopped")
+    del state.public[lifecycle.NODE_OPERATIONS_HKEY, "newB|deploy"]  # B disappeared before its signed stop reached the coordinator.
+    state.now = move["recovery_started_at"] + c.cfg_deployment_readiness_timeout + 3600
+    c._advance_deployment_operation(move)
+    self.assertEqual((move["outcome"], move["blocked_phase"], move["unconfirmed_nodes"]),
+                     ("failed", "stopping_failed_rollout", ["newB"]))
+    c._reconcile_coordinator_operations()
+    review, _ = c._stateless_replacement_proposal(31, "owner")
+    self.assertEqual(set(review["previous_nodes"]), {"oldA", "oldB", "newB"})
+    ordinary = dict(original_request, request_id="redeploy-on-A", target_nodes=["oldA", "oldB"])
+    before = len(c.commands)
+    refused = self.api.update_pipeline(ordinary)
+    self.assertEqual(refused.get("status_code"), 409, refused)  # A signed ordinary settings edit could start a second copy.
+    self.assertEqual(len(c.commands), before)
+    self.assertEqual(state.secrets[REVISIONS, "31|handoff_scope"][move["operation_id"]], move["coordinator"])
+    # Released writers had no placement flag or separate scope marker. The signed placement and erased grant survive.
+    state.secrets.pop((REVISIONS, "31|handoff_scope"))
+    for key, source in state.public.items():
+      if key[0] == OPERATIONS_HKEY and source.get("operation_id") == move["operation_id"]:
+        source.pop("require_handoff_scope", None)
+        c.bc.sign(source, add_data=True, use_digest=True)
+    c.known.clear()
+    delete = c._admit_delete_operation({"job_id": 31, "request_id": "explicit-delete", "expected_revision": 0},
+                                      {"escrow_owner":"owner"})
+    deletion = c._operation_records()[delete["operation_id"]]
+    self.assertEqual(deletion["handoff_sources"]["newB"], [
+      dict(source_operation_id=move["operation_id"], expected_operation_id=move["operation_id"], revision=move["target_revision"])])
+    sent = []
+    c.cmdapi_start_pipeline = lambda config, node_address: sent.append((node_address, config["DEEPLOY_OPERATION"]))
+    c._advance_delete_operation(deletion)
+    self.assertTrue(any(node == "newB" and cmd["operation_id"] == move["operation_id"] and cmd["attempt"] == "deploy"
+                        and cmd["action"] == "stop" and cmd["revision"] == move["target_revision"] for node, cmd in sent))
+    report(state, deletion, "retire", "stopped")
+    c._advance_delete_operation(deletion)
+    self.assertEqual(c._get_pipeline_from_cstore(31), self.replay.cid)
+    report(state, move, "deploy", "stopped")
+    proof = state.public[lifecycle.NODE_OPERATIONS_HKEY, "newB|retire"]
+    proof["revision"] = move["target_revision"]  # The historical target owes its extra revision-specific retirement.
+    lifecycle.Engine("newB").sign(proof)
+    c._advance_delete_operation(deletion)
+    self.assertEqual(deletion["outcome"], "succeeded")
+
+  def test_previously_queued_ordinary_edit_cannot_start_after_missing_history_reappears(self):
+    c, state, move, request = self.failing_ordinary_placement_change()
+    report(state, move, "deploy", "stopped")
+    del state.public[lifecycle.NODE_OPERATIONS_HKEY, "newB|deploy"]
+    state.now = move["recovery_started_at"] + c.cfg_deployment_readiness_timeout + 3600
+    c._advance_deployment_operation(move)
+    c._reconcile_coordinator_operations()
+    history = {key: value for key, value in state.public.items() if key[0] == OPERATIONS_HKEY}
+    for key in history:
+      del state.public[key]
+    marker = state.secrets.pop((REVISIONS, "31|handoff_scope"))
+    self.api._netmon_node_is_online_for_control = lambda node: node in ("oldA", "oldB")
+    accepted = self.api.update_pipeline(dict(request, request_id="already-queued", target_nodes=["oldA", "oldB"]))
+    self.assertEqual(accepted.get("status_code"), 202, accepted)
+    queued = c._operation_records()[accepted["operation_id"]]
+    c._advance_deployment_operation(queued)
+    self.assertEqual(queued["phase"], "retiring_previous")
+    state.public.update(history)
+    state.secrets[REVISIONS, "31|handoff_scope"] = marker
+    report(state, queued, "retire", "stopped")  # The newly arriving A receipts would previously have permitted dispatch.
+    issued = len(c.commands)
+    c._advance_deployment_operation(queued)
+    self.assertEqual((queued["phase"], queued["outcome"]), ("completed", "failed"))
+    self.assertIn("newB", queued["error"]["message"])
+    self.assertEqual(len(c.commands), issued)
+    self.assertEqual(c._get_pipeline_from_cstore(31), self.replay.cid)
+
+    c._reconcile_coordinator_operations()
+    self.assertNotIn("abandoned_deploy_revocation_pending", c._operation_records()[queued["operation_id"]])
+    self.assertEqual(len(c.commands), issued)
+
+  def test_public_stateless_approval_after_an_ordinary_move_binds_the_missing_worker(self):
+    c, state, move, request = self.failing_ordinary_placement_change()
+    report(state, move, "deploy", "stopped")
+    del state.public[lifecycle.NODE_OPERATIONS_HKEY, "newB|deploy"]
+    state.now = move["recovery_started_at"] + c.cfg_deployment_readiness_timeout + 3600
+    c._advance_deployment_operation(move)
+    c._reconcile_coordinator_operations()
+    for name in ("_stateless_replacement_proposal", "_prepare_stateless_replacement", "_job_reports", "_get_pipeline_from_cstore"):
+      setattr(self.api, name, getattr(c, name))
+    self.api.get_pipeline_from_r1fs = state.blobs.get_json
+    for participant in (c, self.replay.dauth):
+      participant.engine.web3_is_node_licensed = lambda address, **kw: address.lower() in ("0xnewc", "0xnewd")
+      participant.bc.get_node_license_info = lambda node_address_eth, **kw: dict(nodeAddress=node_address_eth,
+        licenseId=1 if node_address_eth.lower().endswith("c") else 2, owner="license-owner", isValid=True)
+    self.api._netmon_node_is_online_for_control = lambda node: node in ("newC", "newD")
+    preview = self.api.get_job_repair_preview(dict(self.read, replace_stateless=True))
+    proposal = preview["proposal"]
+    self.assertEqual(set(proposal["previous_nodes"]), {"oldA", "oldB", "newB"})
+    request.update(target_nodes=["newC", "newD"], request_id="replacement-on-C",
+                   repair=dict(replace_stateless=True, accept_unconfirmed_stop=True, proposal=proposal))
+    stale = copy.deepcopy(request)
+    stale["request_id"] = "omits-missing-B"
+    stale["repair"]["proposal"]["previous_nodes"].remove("newB")
+    refused = self.api.repair_update_pipeline(stale)
+    self.assertEqual(refused.get("status_code"), 409, refused)
+    accepted = self.api.repair_update_pipeline(request)
+    self.assertEqual(accepted.get("status_code"), 202, accepted)
+    successor = c._operation_records()[accepted["operation_id"]]
+    self.assertEqual((set(successor["reviewed_previous_nodes"]), set(successor["nodes"])),
+                     ({"oldA", "oldB", "newB"}, {"newC", "newD"}))
+
+  def test_ordinary_placement_change_with_unconfirmed_persistent_target_refuses_stateless_move(self):
+    c, state, move, _ = self.failing_ordinary_placement_change(persistent=True)
+    state.now = move["recovery_started_at"] + c.cfg_deployment_readiness_timeout + 3600
+    c._advance_deployment_operation(move)
+    self.assertEqual(move["blocked_phase"], "stopping_failed_rollout")
+    with self.assertRaisesRegex(ValueError, "mount"):
+      c._stateless_replacement_proposal(31, "owner")
+    self.assertEqual(c._get_pipeline_from_cstore(31), self.replay.cid)
+
+  def test_ordinary_move_with_unconfirmed_restore_stops_the_exact_restore_attempt(self):
+    c, state, move, _ = self.failing_ordinary_placement_change()
+    report(state, move, "deploy", "stopped")
+    c._advance_deployment_operation(move)
+    c._advance_deployment_operation(move)
+    self.assertEqual(move["phase"], "restoring_previous")
+    report(state, move, "restore", "ready")
+    del state.public[lifecycle.NODE_OPERATIONS_HKEY, "oldA|restore"]
+    state.now = move["restore_deadline"] + 24 * c.cfg_deployment_readiness_timeout
+    c._advance_deployment_operation(move)
+    self.assertIn("oldA", move["unconfirmed_nodes"])
+    self.assertEqual(move["blocked_phase"], "restoring_previous")
+    c._reconcile_coordinator_operations()
+    c.known.clear()
+    response = c._admit_delete_operation({"job_id": 31, "request_id": "delete-restoration", "expected_revision": 0},
+                                        {"escrow_owner":"owner"})
+    deletion = c._operation_records()[response["operation_id"]]
+    self.assertEqual(deletion["handoff_sources"]["oldA"], [
+      dict(source_operation_id=move["operation_id"], expected_operation_id=move["operation_id"], revision=move["previous_revision"])])
+    sent = []
+    c.cmdapi_start_pipeline = lambda config, node_address: sent.append((node_address, config["DEEPLOY_OPERATION"]))
+    c._advance_delete_operation(deletion)
+    self.assertTrue(any(node == "oldA" and cmd["operation_id"] == move["operation_id"] and cmd["attempt"] == "restore"
+                        and cmd["action"] == "stop" and cmd["revision"] == move["previous_revision"] for node, cmd in sent))
+
+  def test_fresh_stateless_review_includes_expired_targets_and_rejects_stale_approval(self):
+    request, child = self.expired_published_handoff()
+    c, state = self.replay.c, self.replay.state
+    proposal, _ = c._stateless_replacement_proposal(31, "owner")
+    self.assertEqual(set(proposal["previous_nodes"]), set(child["dispatched_nodes"]) | set(self.replay.stored["DEEPLOY_SPECS"]["current_target_nodes"]))
+    self.assertEqual(proposal["coordinator"], child["coordinator"])
+    # The original signed scope cannot authorize another start after the previous target went missing.
+    request["request_id"] = "new-wallet-action"
+    self.assertEqual(self.api.repair_update_pipeline(copy.deepcopy(request))["status_code"], 409)
+    with self.assertRaisesRegex(lifecycle.DeploymentConflictError, "unconfirmed workers"):
+      c._find_request_operation(request, "owner", "update")
+    self.assertIsNone(c._find_request_operation(dict(request_id="other-payment", job_id=32), "owner", "create"))
+    # Presence alone advances nothing. The original signed STOP, if it arrives later, reduces the current scope.
+    self.assertFalse(c._record_late_handoff_stops(child))
+    before = len(c.commands)
+    report(state, child, "deploy", "stopped")
+    self.assertTrue(c._record_late_handoff_stops(child))
+    self.assertEqual(c._stateless_replacement_proposal(31, "owner")[0]["previous_nodes"], sorted(self.replay.stored["DEEPLOY_SPECS"]["current_target_nodes"]))
+    self.assertEqual(len(c.commands), before)
+    self.assertEqual(child["outcome"], "failed")
+
+  def test_fresh_approval_rechecks_stateful_jobs_after_shutdown_expiry(self):
+    request, child = self.expired_published_handoff()
+    coordinator = self.replay.c
+    proposal, _ = coordinator._stateless_replacement_proposal(31, "owner")
+    request.update(request_id="fresh-confirmation")
+    request["repair"]["proposal"] = proposal
+    before = len(coordinator.commands)
+    for service in (False, True):
+      saved = copy.deepcopy(self.replay.stored)
+      if service:
+        saved["DEEPLOY_SPECS"]["service_kind"] = "cockroachdb"
+      else:
+        lifecycle.worker(saved)["VOLUMES"] = {"saved": "/data"}
+      # The current saved configuration is always checked, including after a fresh owner acknowledgment.
+      with patch.object(coordinator, "get_pipeline_from_r1fs", return_value=saved), self.subTest(service=service):
+        self.assertEqual(self.api.repair_update_pipeline(copy.deepcopy(request))["status_code"], 400)
+      self.assertEqual(coordinator._get_pipeline_from_cstore(31), self.replay.cid)
+      self.assertEqual(len(coordinator.commands), before)
+    # The same fresh reviewed placement is accepted for the original stateless configuration.
+    accepted = self.api.repair_update_pipeline(copy.deepcopy(request))
+    self.assertEqual(accepted["status_code"], 202, accepted)
+    self.assertNotEqual(accepted["operation_id"], child["operation_id"])
+    self.assertEqual(len(coordinator.commands), before)  # Only subsequent worker readiness can publish it.
+
+    next_move = coordinator._operation_records()[accepted["operation_id"]]
+    coordinator._advance_deployment_operation(next_move)
+    report(self.replay.state, next_move, "deploy", "ready")
+    coordinator._advance_deployment_operation(next_move)
+    coordinator._advance_deployment_operation(next_move)
+    self.assertEqual(next_move["outcome"], "succeeded")
+    # C's publication carries A forward until A receives a scoped retirement or is actually taken over.
+    subsequent, _ = coordinator._stateless_replacement_proposal(31, "owner")
+    self.assertTrue(set(self.replay.stored["DEEPLOY_SPECS"]["current_target_nodes"]) <= set(subsequent["previous_nodes"]))
+
+    # Publication releases the former raw CID. Its verified identity still permits a later delete covering the old A.
+    self.assertNotIn(self.replay.cid, self.replay.state.blobs.data)
+    canonical = coordinator._get_pipeline_from_cstore(31)
+    coordinator.get_job_pipeline_from_cstore = lambda *a, **k: self.replay.state.blobs.get_json(canonical)
+    coordinator.bc.get_job_details = lambda job_id: dict(escrowOwner="owner")
+    coordinator.known.clear()
+    response = coordinator._admit_delete_operation(
+      dict(job_id=31, expected_revision=next_move["target_revision"], request_id="after-publish"), {"escrow_owner":"owner"})
+    deletion = coordinator._operation_records()[response["operation_id"]]
+    self.assertTrue(set(self.replay.stored["DEEPLOY_SPECS"]["current_target_nodes"]) <= set(deletion["previous_nodes"]))
+
+  def test_never_published_successor_expires_but_both_attempts_still_own_the_payment(self):
+    preview, request, source = self.failed_create_request()
+    c, state = self.replay.c, self.replay.state
+    accepted = self.api.recover_failed_create(copy.deepcopy(request))
+    child = c._operation_records()[accepted["operation_id"]]
+    c._advance_deployment_operation(child)
+    report(state, child, "deploy", "failed")
+    c._advance_deployment_operation(child)
+    state.now = child["recovery_started_at"] + c.cfg_deployment_readiness_timeout + 3600
+    c._advance_deployment_operation(child)
+    c._reconcile_coordinator_operations()
+    child = c._operation_records()[child["operation_id"]]
+    self.assertEqual((child["outcome"], child["recovery"]), ("failed", "blocked"))
+    self.assertNotIn("abandoned_deploy_revocation_pending", child)
+    self.assertIsNone(c._get_pipeline_from_cstore(31))
+    ordinary = dict(job_id=31, request_id="other-payment-attempt")
+    report(state, child, "deploy", "stopped")
+    self.assertTrue(c._confirm_ended_create_cleanup(child))
+    with self.assertRaises(ValueError):
+      c._find_request_operation(ordinary, "owner", "create")
+    report(state, source, "deploy", "stopped")
+    self.assertTrue(c._confirm_ended_create_cleanup(c._operation_records()[source["operation_id"]]))
+    self.assertIsNone(c._find_request_operation(ordinary, "owner", "create"))
+
+  def test_fresh_whole_job_delete_retires_each_unresolved_revision_and_rechecks_custody(self):
+    _, child = self.expired_published_handoff()
+    c, state = self.replay.c, self.replay.state
+    c.bc.get_job_details = lambda job_id: dict(escrowOwner="owner")
+    request = dict(job_id=31, expected_revision=0, request_id="delete-after-failed-move")
+    # Use the saved authoritative pointer for old placement; no observation of B is available.
+    c.get_job_pipeline_from_cstore = lambda *a, **k: copy.deepcopy(self.replay.stored)
+    c.known.clear()  # No workers are reporting a different live job in the cold-owner scenario.
+    with self.assertRaisesRegex(ValueError, "entire job"):
+      c._admit_delete_operation(dict(request, target_nodes=self.replay.parent["previous_nodes"]), {"escrow_owner": "owner"})
+    deleted = c._admit_delete_operation(request, {"escrow_owner": "owner"})
+    op = c._operation_records()[deleted["operation_id"]]
+    for node in child["dispatched_nodes"]:
+      binding, = op["handoff_sources"][node]
+      self.assertEqual((binding["expected_operation_id"], binding["revision"]), (child["operation_id"], child["target_revision"]))
+    # The private per-job marker survives a cold public replica and defers every STOP or publication until its source returns.
+    hidden = {key: value for key, value in state.public.items() if key[0] == OPERATIONS_HKEY and value.get("operation_id") == child["operation_id"]}
+    for key in hidden:
+      del state.public[key]
+    with self.assertRaisesRegex(RuntimeError, "history is pending"):
+      self.replay.dauth.process_dauth_deployment_secrets_request(dict(action="status", job_id=31, operation=op, check_delete_scope=True), "oracle", "n")
+    state.public.update(hidden)
+    # A worker returning online without the historical command gets a fresh scoped retirement under this delete.
+    sent = []
+    c.cmdapi_start_pipeline = lambda config, node_address: sent.append((node_address, config["DEEPLOY_OPERATION"]))
+    c._advance_delete_operation(op)
+    self.assertEqual(set(n for n, _ in sent), set(op["previous_nodes"]))
+    report(state, op, "retire", "stopped")
+    c._advance_delete_operation(op)
+    self.assertEqual(op["phase"], "retiring_previous")
+    report(state, child, "deploy", "stopped")
+    c._advance_delete_operation(op)
+    self.assertEqual(op["phase"], "retiring_previous")  # Canonical-revision STOPs cannot stand in for the failed rollout.
+    for node in op["handoff_retirements"]:
+      item = state.public[lifecycle.NODE_OPERATIONS_HKEY, node + "|retire"]
+      item["revision"] = child["target_revision"]
+      lifecycle.Engine(node).sign(item)
+    c._advance_delete_operation(op)
+    self.assertEqual((op["phase"], op["outcome"]), ("completed", "succeeded"))
+    self.assertTrue(state.public["DEEPLOY_DEPLOYED_JOBS", "31"]["deleted"])
+
+  def test_raw_pointer_delete_waits_for_known_handoff_records_from_another_replica(self):
+    from extensions.business.deeploy.deployment_mutations import DeleteScopeUnavailable
+    _, child = self.expired_published_handoff()
+    c, state = self.replay.c, self.replay.state
+    c.bc.get_job_details = lambda job_id: dict(escrowOwner="owner")
+    c.get_job_pipeline_from_cstore = lambda *a, **k: copy.deepcopy(self.replay.stored)
+    c.known.clear()
+    rows = {key: value for key, value in state.public.items() if key[0] == OPERATIONS_HKEY}
+    for key in rows:
+      del state.public[key]
+    # Keep the new custody marker while this raw-CID ingress has lost its signed operation replicas.
+    self.assertEqual(state.secrets[REVISIONS, "31|handoff_scope"][child["operation_id"]], c.bc.address)
+    request = dict(job_id=31, expected_revision=0, request_id="recover-job-history")
+    previous_count = len(c.commands)
+    with self.assertRaisesRegex(DeleteScopeUnavailable, "could not confirm this job's deletion scope"):
+      c._admit_delete_operation(request, {"escrow_owner":"owner"})
+    self.assertEqual(len(c.commands), previous_count)
+    self.assertEqual(state.public["DEEPLOY_DEPLOYED_JOBS", "31"], self.replay.cid)
+    # When the matching signed snapshots arrive, the same wallet request covers A and B.
+    state.public.update(rows)
+    result = c._admit_delete_operation(request, {"escrow_owner":"owner"})
+    deletion = c._operation_records()[result["operation_id"]]
+    self.assertEqual(set(deletion["handoff_sources"]), set(child["dispatched_nodes"]))
+
+  def test_cold_delete_ingress_and_custodian_reach_known_writer_before_exact_cleanup(self):
+    _, child = self.expired_published_handoff()
+    owner, state, vault = self.replay.c, self.replay.state, self.replay.dauth
+    pointer = dict(job_id="31", revision=0, operation_id=self.replay.oid, coordinator="oracle",
+                   pipeline_cid=self.replay.cid, deleted=False)
+    owner.bc.sign(pointer)
+    state.public["DEEPLOY_DEPLOYED_JOBS", "31"] = pointer
+    owner.known.clear()
+    owner.get_job_pipeline_from_cstore = lambda *a, **k: copy.deepcopy(self.replay.stored)
+    owner.bc.get_job_details = lambda job_id: dict(escrowOwner="owner")
+    cold_state = lifecycle.State()
+    cold_state.public["DEEPLOY_DEPLOYED_JOBS", "31"] = copy.deepcopy(pointer)
+    ingress = lifecycle.RepairCoordinator(cold_state)
+    ingress.configure(cold_state, "cold")
+    ingress.bc.get_job_details = owner.bc.get_job_details
+    ingress._is_repair_relay_oracle = lambda writer: writer == "oracle"
+    seen = []
+    def relay(request, writer, method):
+      seen.append((writer, method))
+      return owner._admit_delete_operation(request, {"escrow_owner":"owner"}, relayed=True)
+    ingress._queue_job_repair_request = relay
+    old_records, old_marker = vault.chainstore_hgetall, vault.chainstore_hget
+    def read_row(hkey, key):
+      if hkey == REVISIONS and key.endswith("|handoff_scope"):
+        return None  # The receiving custodian has neither a job marker nor its signed public histories.
+      return old_marker(hkey=hkey, key=key)
+    with patch.object(vault, "chainstore_hget", side_effect=read_row), \
+         patch.object(vault, "chainstore_hgetall", side_effect=lambda hkey: {} if hkey == OPERATIONS_HKEY else old_records(hkey=hkey)):
+      request = dict(job_id=31, expected_revision=0, request_id="cold-delete")
+      accepted = ingress._admit_delete_operation(request, {"escrow_owner":"owner"})
+    self.assertEqual(seen, [("oracle", "delete")])
+    self.assertFalse(ingress.commands)
+    deletion = owner._operation_records()[accepted["operation_id"]]
+    self.assertEqual(set(deletion["handoff_sources"]), set(child["dispatched_nodes"]))
+    state.now = deletion["deadline"] + 3600
+    count = len(owner.commands)
+    owner._advance_delete_operation(deletion)
+    self.assertEqual((deletion["outcome"], deletion["recovery"]), ("failed", "blocked"))
+    self.assertEqual(set(deletion["unconfirmed_nodes"]), set(deletion["previous_nodes"]))
+    self.assertEqual(state.public["DEEPLOY_DEPLOYED_JOBS", "31"], pointer)
+    self.assertEqual(len(owner.commands), count)
 
   def test_stateless_replacement_expiry_before_dispatch_releases_parent_and_preserves_its_grants(self):
     request = self.replacement_request()

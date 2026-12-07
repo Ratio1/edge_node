@@ -59,6 +59,7 @@ REPAIR_AGES = (600, 1200, 2400) + tuple(range(4800, 86400, 3600))
 OPEN_REPAIR_SECONDS = 600
 # Extra phase deadlines an ordinary blocked operation may spend waiting for signed evidence.
 BLOCKED_RECOVERY_GRACE_PERIODS = 24
+STOP_GRACE_SECONDS = 3600
 BLOCKED_OPERATION_ENDED = "BLOCKED_OPERATION_ENDED"
 # Check for worker receipts that reach an ended paid create after its terminal failure.
 ENDED_CREATE_CLEANUP_CHECK_SECONDS = 60
@@ -69,6 +70,7 @@ class DeploymentAuthenticationError(ValueError):
 STATELESS_REPLACEMENT = "stateless_replacement_v1"
 FAILED_CREATE_REPLACEMENT = "failed_create_replacement_v1"
 STATELESS_MUTATIONS = (STATELESS_REPLACEMENT, FAILED_CREATE_REPLACEMENT)
+REVIEWED_HANDOFF_MUTATIONS = ("same_host_repair_v1", STATELESS_REPLACEMENT)
 RESOURCE_REDISTRIBUTION = "resource_redistribution_v1"
 # Earlier coordinators must never confirm ordinary retry while this signed hold is live.
 RESERVED_FAILED_ROLLOUT = "failed_create_v1_stopping_failed_rollout"
@@ -102,6 +104,135 @@ def deployment_operation_phase(operation):
   """
   phase = operation["phase"]
   return phase.removeprefix(_OPERATION_PHASE_PREFIXES.get(operation.get("mutation"), ""))
+
+
+def tracks_placement_handoff(operation):
+  """Identify updates that can leave work on a different placement.
+
+  Parameters
+  ----------
+  operation : dict
+    Signed deployment operation, including the original and desired placement.
+
+  Returns
+  -------
+  bool
+    Whether a missing worker must be carried into future signed reviews and deletion.
+
+  Examples
+  --------
+  >>> tracks_placement_handoff(dict(kind="update", nodes=["B"], previous_nodes=["A"]))
+  True
+  """
+  if operation.get("kind") != "update":
+    return False
+  if operation.get("mutation") in REVIEWED_HANDOFF_MUTATIONS:
+    return True  # Reviewed handoffs can leave previous workers running even if the worker set is retained.
+  targets, previous = operation.get("nodes"), operation.get("previous_nodes")
+  published = operation.get("published_previous_nodes", previous)
+  if targets and previous and (set(targets) != set(previous) or set(previous) != set(published)):
+    return True
+  # Older signed license relinks replaced A by its confirmed new address B in both lists before saving.
+  return operation.get("mutation") == "node_relink" and "published_previous_nodes" not in operation
+
+
+def outstanding_handoffs(records):
+  """Find signed terminal handoffs which still require an exact worker disposition.
+
+  Parameters
+  ----------
+  records : iterable of dict
+    Latest verified snapshots scoped to one job and owner.
+
+  Returns
+  -------
+  dict
+    Worker address to its unresolved historical operations.
+
+  Examples
+  --------
+  >>> outstanding_handoffs([])
+  {}
+  """
+  pending = {}
+  for row in sorted(records, key=lambda r: (r.get("target_revision", 0), r["operation_id"])):
+    if row["phase"] != "completed":
+      continue
+    if row.get("outcome") == "succeeded":
+      # A confirmed fresh retirement or completed stateless takeover accounts only for its own targets.
+      if row.get("kind") == "delete":
+        for node in row.get("handoff_sources", {}):
+          pending.pop(node, None)
+      if row.get("mutation") == STATELESS_REPLACEMENT:
+        for node in row.get("handoff_previous_nodes", ()):
+          # A new signed move can publish before an original worker stops. Retain its exact prior binding.
+          pending.setdefault(node, []).append(dict(row, blocked_phase="published_previous"))
+        for node in set(row["nodes"]).intersection(row.get("unconfirmed_previous_nodes", ())):
+          pending.pop(node, None)
+    if (not tracks_placement_handoff(row)
+        or (row.get("error") or {}).get("code") != BLOCKED_OPERATION_ENDED):
+      continue
+    for node in set(row.get("unconfirmed_nodes", ())) - set(row.get("late_handoff_stops", ())):
+      pending.setdefault(node, []).append(row)
+  return pending
+
+
+def handoff_retirement(row):
+  """Identify the exact worker revision a later whole-job stop must retire.
+
+  Parameters
+  ----------
+  row : dict
+    Latest authenticated snapshot of the ended handoff.
+
+  Returns
+  -------
+  tuple
+    Plan section and expected worker operation/revision for a fresh stop.
+
+  Examples
+  --------
+  >>> handoff_retirement(dict(blocked_phase="stopping_failed_rollout", operation_id="b", target_revision=2))
+  ('configs', {'source_operation_id': 'b', 'expected_operation_id': 'b', 'revision': 2})
+  """
+  if row["blocked_phase"] == "published_previous":
+    reference = row.get("previous_secret_revision")
+    return "handoff_previous", dict(source_operation_id=row["operation_id"], published_previous=True,
+                                    expected_operation_id=reference.split(":", 1)[0] if reference else None,
+                                    revision=row["previous_revision"])
+  failed = row["blocked_phase"] == "stopping_failed_rollout"
+  restored = row["blocked_phase"] == "restoring_previous"
+  source = row["operation_id"]
+  return ("configs" if failed else "previous_configs",
+          dict(source_operation_id=source, expected_operation_id=source if failed or restored else row.get("previous_operation_id"),
+               revision=row["target_revision" if failed else "previous_revision"]))
+
+
+def check_unconfirmed_stateless_worker(row, node, plan):
+  """Check the actual abandoned worker configuration before a stateless move.
+
+  Parameters
+  ----------
+  row, node, plan
+    Signed ordinary placement change, missing worker and the operation’s immutable plan.
+
+  Returns
+  -------
+  None
+    Raises if the attempted or restoring worker can hold local application state.
+
+  Examples
+  --------
+  >>> check_unconfirmed_stateless_worker(operation, "worker", plan)  # doctest: +SKIP
+  """
+  from naeural_core.business.deployment_lifecycle import stateless_worker_identities
+  section, _ = handoff_retirement(row)
+  config = ((plan or {}).get(section) or {}).get(node)
+  if not config:
+    raise RuntimeError("The missing worker's historical placement is unavailable.")
+  if config.get("DEEPLOY_SPECS", {}).get("service_kind"):
+    raise ValueError("An unconfirmed managed worker cannot use stateless replacement.")
+  stateless_worker_identities(config)  # Ordinary updates can introduce mounts absent from the published pipeline.
 
 
 class DeploymentConflictError(ValueError):
@@ -1047,7 +1178,7 @@ class _DeploymentOperationsMixin:
            for record in self._operation_records().values()):
       raise DeploymentConflictError("Deployment or recovery is active; wait before changing this job.")
 
-  def _find_request_operation(self, request, owner, kind, repair_parent=None):
+  def _find_request_operation(self, request, owner, kind, repair_parent=None, *, stateless_handoff=False):
     """Find an identical request or check whether another operation blocks it.
 
     Check the verified operation records for this owner and job before
@@ -1106,6 +1237,8 @@ class _DeploymentOperationsMixin:
                                 and record["phase"] == "completed" and record.get("recovery") == "blocked"
                                 for record in records):
       raise DeploymentConflictError("A previous deployment still has unconfirmed cleanup for this paid job.")
+    if kind == "update" and outstanding_handoffs(records) and not stateless_handoff:
+      raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review stateless replacement or delete the entire job.")
     if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent) for record in records):
       raise DeploymentConflictError("A deployment operation or recovery is already active for this job.")
     return None
@@ -1211,7 +1344,7 @@ class _DeploymentOperationsMixin:
     from .job_repair import HANDOFF_LOCK
 
     with HANDOFF_LOCK:
-      existing = self._find_request_operation(request, owner, "update", repair_parent=parent)
+      existing = self._find_request_operation(request, owner, "update", repair_parent=parent, stateless_handoff=True)
       if existing:
         return self._accepted_operation_response(existing)
       proof = self._refused_replacement_request(request, owner)
@@ -1306,6 +1439,9 @@ class _DeploymentOperationsMixin:
       if operation.get("mutation") == "same_host_repair_v1" and (
           type(result.get("repair_protocol")) is not int or result["repair_protocol"] != 1):
         raise DeploymentCustodyError("The custodian did not confirm same-host repair support.")
+      if (operation.get("require_handoff_scope") and action in ("prepare", "status")
+          and deployment_operation_phase(operation) == "preparing" and result.get("handoff_scope_confirmed") is not True):
+        raise DeploymentCustodyError("The custodian could not confirm the job's handoff scope.")
       return result
     except RuntimeError as exc:
       # The SDK raises RuntimeError when the request could not be signed, when the call failed or timed out
@@ -1609,6 +1745,23 @@ class _DeploymentOperationsMixin:
     plan = dict(configs=configs, previous_configs=previous_configs)
     if certified_stack:
       plan[LEGACY_STACK_RAM] = True  # Each certified replica retains the original tenths across later conserved edits.
+    if not is_create:
+      current_pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+      if isinstance(current_pointer, dict) and current_pointer.get("plan_cid"):
+        if mutation not in REVIEWED_HANDOFF_MUTATIONS:
+          writer = self._published_placement_writer(job_id, current_pointer)
+          if writer and writer != self.bc.address:
+            if set(configs) != set(stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]):
+              raise DeploymentCustodyError("The job's placement coordinator must confirm this move.")
+            if set(configs) == set(previous_configs):
+              plan["placement_coordinator"] = writer  # A local settings or resource edit preserves the historical writer.
+    if replacement and not is_create:
+      history = self._operation_records(job_id=job_id).values()
+      if outstanding_handoffs(row for row in history if row["owner"].lower() == owner.lower()):
+        # C may publish while the original A is still offline. Freeze A's redacted binding before the pointer moves.
+        original = self._previous_deployment_configs(stored_pipeline, reports={})
+        plan["handoff_previous"] = {node: self._extract_and_redact_deeploy_dauth_secrets(config)[0]
+                                    for node, config in original.items()}
     if budgets:
       plan["resource_requirements"] = budgets  # Immutable desired CPU, RAM and persistent disk allocations.
       for node, required in budgets.items():
@@ -1676,10 +1829,18 @@ class _DeploymentOperationsMixin:
     elif replacement:
       proposal = replacement["proposal"]
       operation.update(phase="stateless_v1_preparing", previous_pipeline_cid=proposal["pipeline_cid"],
+                       reviewed_previous_nodes=proposal["previous_nodes"],
                        unconfirmed_previous_nodes=replacement["unconfirmed_previous_nodes"],
                        replacement_licenses=replacement["licenses"], dispatched_nodes=[])
       if proposal["parent"]:
         operation["repair_parent"] = proposal["parent"]  # Reserve the active retirement before any side effect.
+    if plan.get("handoff_previous"):
+      operation["handoff_previous_nodes"] = sorted(plan["handoff_previous"])  # Covers only immutable published paths.
+    if node_aliases and stored_pipeline:
+      # Preserve the physical source before relinking the restore/retire plan to its confirmed address.
+      operation["published_previous_nodes"] = list(stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"])
+    if tracks_placement_handoff(operation):
+      operation["require_handoff_scope"] = True  # Preserve mixed-version safety before any worker dispatch.
     finished = threading.Event()
     self._deployment_preparations[operation_id] = finished
     try:
@@ -1706,12 +1867,15 @@ class _DeploymentOperationsMixin:
         from .job_repair import HANDOFF_LOCK
         with HANDOFF_LOCK:  # Serialize the short reservation, leaving chain and custody calls outside the lock.
           parent = (operation.get("repair_parent") or {}).get("operation_id")
-          existing = self._find_request_operation(request, owner, "update", repair_parent=parent)
+          existing = self._find_request_operation(request, owner, "update", repair_parent=parent, stateless_handoff=True)
           if existing:
             return self._accepted_operation_response(existing)
           refusal = self._refused_replacement_request(request, owner)
           if refusal:
             return self._replacement_refusal_response(refusal)
+          current, _ = self._stateless_replacement_proposal(request["job_id"], owner)
+          if current != proposal:
+            raise StaleReplacementReviewError("The previous placement changed during replacement review.")
           if parent:
             existing = self._hold_repair_parent(operation, replacement)
             if existing:
@@ -1751,6 +1915,31 @@ class _DeploymentOperationsMixin:
       finished.set()
     self._deployment_operations_event.set()
     return self._accepted_operation_response(operation)
+
+  def _published_placement_writer(self, job_id, pointer):
+    """Resolve the coordinator that retains the signed placement history for this job.
+
+    Parameters
+    ----------
+    job_id, pointer
+      Expected job ID and its published chain-store record.
+
+    Returns
+    -------
+    str or None
+      Authenticated historical writer, or None for a CID-only or unavailable pointer.
+
+    Examples
+    --------
+    >>> plugin._published_placement_writer(7, "legacy-cid") is None  # doctest: +SKIP
+    True
+    """
+    if not isinstance(pointer, dict) or pointer.get("deleted") or str(pointer.get("job_id")) != str(job_id):
+      return None
+    if not self._verify_operation_record(pointer, "coordinator"):
+      raise RuntimeError("The published placement coordinator could not be verified.")
+    plan = self._load_operation_plan(pointer) if pointer.get("plan_cid") else {}
+    return plan.get("placement_coordinator") or pointer["coordinator"]
 
   def _load_operation_plan(self, operation):
     """Load the immutable, redacted plan for executing an operation.
@@ -1874,12 +2063,13 @@ class _DeploymentOperationsMixin:
     reports = {}
     nodes = set(operation["nodes"] if attempt == "deploy" else operation["previous_nodes"])
     revision = operation["target_revision"] if attempt == "deploy" else operation["previous_revision"]
+    retirements = operation.get("handoff_retirements", {}) if attempt == "retire" else {}
     for report in (self.chainstore_hgetall(NODE_OPERATIONS_HKEY) or {}).values():
       if not isinstance(report, dict) or report.get("operation_id") != operation["operation_id"]:
         continue
       if report.get("app_id") != operation["app_id"]:
         continue
-      if report.get("attempt") != attempt or type(report.get("revision")) is not int or report["revision"] != revision:
+      if report.get("attempt") != attempt or type(report.get("revision")) is not int:
         continue
       node = report.get("node_addr")
       if not isinstance(node, str) or report.get("coordinator") != operation["coordinator"]:
@@ -1890,6 +2080,8 @@ class _DeploymentOperationsMixin:
         node = node.removeprefix(prefix) if node.startswith(prefix) else prefix + node
         if node not in nodes:
           continue
+      if report["revision"] != retirements.get(node, {}).get("revision", revision):
+        continue
       # Verify the untouched report against its signer. Index it by the original plan key.
       if not self._verify_operation_record(report, "node_addr"):
         continue
@@ -1965,7 +2157,7 @@ class _DeploymentOperationsMixin:
           overrides.append((resources, mib + "m"))
     return overrides
 
-  def _send_operation_commands(self, operation, configs, attempt, action, reports):
+  def _send_operation_commands(self, operation, configs, attempt, action, reports, *, stop_request=None):
     """Retry scoped commands while recording intent before transport dispatch.
 
     For every planned node that has not yet reported the wanted outcome
@@ -2054,6 +2246,8 @@ class _DeploymentOperationsMixin:
       # key needed only attempt|action|node.
       key = "{}|{}|{}|{}".format(operation["operation_id"], attempt, action, node)
       # Missing send history permits the first attempt even immediately after a coordinator starts.
+      if stop_request is not None:
+        key = stop_request + "|" + key  # A new owner-authorized delete can send an immediate exact STOP.
       if key in sent_at and 0 <= self.time() - sent_at[key] < interval:
         continue
       if check_placement:
@@ -2098,6 +2292,9 @@ class _DeploymentOperationsMixin:
               raise RuntimeError("Previous runtime artifacts are unavailable.")
             instance["DEEPLOY_RUNTIME_ARTIFACTS"] = copy.deepcopy(artifacts)
       payload["DEEPLOY_OPERATION"] = self._operation_metadata(operation, attempt, action)
+      if attempt == "retire" and node in operation.get("handoff_retirements", {}):
+        binding = operation["handoff_retirements"][node]
+        payload["DEEPLOY_OPERATION"].update(revision=binding["revision"], expected_previous_operation_id=binding["expected_operation_id"])
       if action == "check_volume_capacity_v1":
         # The retire revision identifies the durable stopped attempt. Send only the proposed storage layout.
         payload["DEEPLOY_OPERATION"].update(node_addr=node, volume_rows=config["volume_rows"])
@@ -2205,10 +2402,9 @@ class _DeploymentOperationsMixin:
     Notes
     -----
     Foreign and completed operations are ignored. Delete uses its own
-    retirement path. Ordinary blocked retirement, failed-rollout cleanup
-    and restoration can end after their deadline plus 24 readiness
-    timeouts. Same-host repair and stateless replacement retain their
-    applicable reservation, stop and publication barriers.
+    retirement path. Missing STOPs allow one additional hour beyond the
+    phase deadline. Restoration readiness allows 24 additional readiness
+    timeouts. Signed handoffs retain their reservation and publication checks.
 
     Examples
     --------
@@ -2258,6 +2454,16 @@ class _DeploymentOperationsMixin:
       retired = self._node_operation_reports(operation, "retire")
       # Only the workers in the previous placement can satisfy its retirement barrier.
       missing = [node for node in plan["previous_configs"] if retired.get(node, {}).get("status") != "stopped"]
+      if not missing and operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
+        # A pre-upgrade coordinator may already have queued another ordinary edit while B's stop was unknown.
+        earlier = (row for row in self._operation_records(job_id=operation["job_id"]).values()
+                   if row.get("owner", "").lower() == operation["owner"].lower()
+                   and row["operation_id"] != operation["operation_id"])
+        unresolved = outstanding_handoffs(earlier)
+        if unresolved:
+          message = "A previous placement still has unconfirmed workers: " + ", ".join(sorted(unresolved))
+          self._end_blocked_operation(operation, [], message=message)
+          return  # Neither a fresh start nor automatic restoration is authorized by the queued ordinary request.
       if not missing:
         operation["retired_runtime"] = {
           node: {item["signature"] + "|" + item["instance_id"]: copy.deepcopy(item["runtime_artifacts"])
@@ -2265,10 +2471,8 @@ class _DeploymentOperationsMixin:
           for node, report in retired.items()
         }
         if operation.get("error"):
-          operation["restore_deadline"] = self.time() + self.cfg_deployment_readiness_timeout
           # The restoration phase has its own readiness deadline and responsive initial sends.
-          operation["recovery"] = "in_progress"
-          self._save_operation(operation, "restoring_previous", "Restoring the previous revision.")
+          self._start_deployment_restoration(operation, "Restoring the previous revision.")
         elif redistributing:
           # Each stop receipt and the matching heartbeat are timestamped by the same worker.
           operation["capacity_after"] = {node: retired[node].get("updated_at") for node in plan["previous_configs"]}
@@ -2278,7 +2482,7 @@ class _DeploymentOperationsMixin:
           operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout
           self._save_operation(operation, "waiting_for_readiness", "Previous instances stopped; starting target nodes.")
       else:
-        if self.time() >= operation["deadline"] + recovery_grace:
+        if self.time() >= operation["deadline"] + STOP_GRACE_SECONDS:
           return self._end_blocked_operation(operation, missing)
         if operation.get("recovery") != "blocked" and (
           self.time() >= operation["deadline"] or any(r.get("status") == "failed" for r in retired.values())
@@ -2320,9 +2524,7 @@ class _DeploymentOperationsMixin:
         operation["error"] = dict(code="POST_RETIRE_CAPACITY_UNCONFIRMED",
                                   message="Worker capacity was insufficient or unconfirmed after retirement.",
                                   nodes=missing, retryable=True)
-        operation["restore_deadline"] = self.time() + self.cfg_deployment_readiness_timeout
-        operation["recovery"] = "in_progress"
-        self._save_operation(operation, "restoring_previous", "Restoring the saved allocation and membership.")
+        self._start_deployment_restoration(operation, "Restoring the saved allocation and membership.")
       elif not missing:
         operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout
         self._save_operation(operation, "waiting_for_readiness", "All retained workers confirmed sufficient free capacity.")
@@ -2387,18 +2589,16 @@ class _DeploymentOperationsMixin:
       missing = [node for node in configs if reports.get(node, {}).get("status") != "stopped"]
       if not missing:
         if operation["kind"] == "update" and operation["previous_nodes"]:
-          operation["restore_deadline"] = self.time() + self.cfg_deployment_readiness_timeout
           # Confirmed stops clear the prior blockage while restoration begins.
-          operation["recovery"] = "in_progress"
-          self._save_operation(operation, "restoring_previous", "Restoring the previous revision.")
+          self._start_deployment_restoration(operation, "Restoring the previous revision.")
         else:
           self._release_unused_secret_revisions(operation, plan, active_attempt=None)
           operation.update(outcome="failed", recovery="completed")
           self._save_operation(operation, "completed", "Failed deployment stopped on all target nodes.")
       else:
-        # Earlier snapshots already provide the durable start of cleanup.
-        deadline = operation["recovery_started_at"] + self.cfg_deployment_readiness_timeout
-        if not (repair or replacing) and self.time() >= deadline + recovery_grace:
+        # Older snapshots provide only the start time. New ones retain their original phase deadline.
+        deadline = operation.get("recovery_deadline", operation["recovery_started_at"] + self.cfg_deployment_readiness_timeout)
+        if self.time() >= deadline + STOP_GRACE_SECONDS:
           return self._end_blocked_operation(operation, missing)
         if operation.get("recovery") != "blocked" and self.time() >= deadline:
           operation["recovery"] = "blocked"
@@ -2420,7 +2620,9 @@ class _DeploymentOperationsMixin:
       else:
         # Keep the already running restoration candidates and name the ones without positive readiness.
         unresolved = {node: previous_configs[node] for node, state in states.items() if state not in ("ready", "kept")}
-        if not (repair or replacing) and self.time() >= operation["restore_deadline"] + recovery_grace:
+        # A readiness timeout changed during restart applies to new phases.
+        restore_end = operation.get("restore_grace_deadline", operation["restore_deadline"] + recovery_grace)
+        if self.time() >= restore_end:
           return self._end_blocked_operation(operation, unresolved)
         if operation.get("recovery") != "blocked" and (
           expired or any(state in ("failed", "legacy_failed") for state in states.values())
@@ -2486,7 +2688,7 @@ class _DeploymentOperationsMixin:
       self._save_operation(operation, "completed",
                            "Previous revision restored." if restored else "Deployment completed.")
 
-  def _end_blocked_operation(self, operation, missing):
+  def _end_blocked_operation(self, operation, missing, message=None):
     """End a phase whose workers did not supply the required evidence.
 
     Save the terminal result before contacting custody so a transient custody
@@ -2498,6 +2700,8 @@ class _DeploymentOperationsMixin:
       Coordinator-owned operation still waiting for worker reports.
     missing : iterable of str
       Addresses without the expected signed stop or readiness report.
+    message : str, optional
+      Job-specific reason when the barrier is an earlier unconfirmed placement.
 
     Returns
     -------
@@ -2530,7 +2734,7 @@ class _DeploymentOperationsMixin:
     # This terminal event describes the unconfirmed evidence, without claiming a workload stopped.
     evidence = "readiness" if phase == "restoring_previous" else "shutdown"
     # Explain which confirmation the coordinator was missing in the event and the public error.
-    message = "The operation ended before confirming {} on every required worker.".format(evidence)
+    message = message or "The operation ended before confirming {} on every required worker.".format(evidence)
     # Record failure while distinguishing the unfinished cleanup from the ended execution.
     operation.update(outcome="failed", recovery="blocked", blocked_phase=phase, unconfirmed_nodes=missing,
                      error=dict(code=BLOCKED_OPERATION_ENDED, message=message, retryable=False))
@@ -2539,6 +2743,52 @@ class _DeploymentOperationsMixin:
       operation["abandoned_deploy_revocation_pending"] = True
     # Persist the terminal transition and event before the reconciler can contact custody.
     self._save_operation(operation, "completed", message)
+
+  def _record_late_handoff_stops(self, operation):
+    """Record late signed stops without re-opening the original operation.
+
+    Parameters
+    ----------
+    operation : dict
+      Terminal signed handoff which lost workers during retirement or deploy cleanup.
+
+    Returns
+    -------
+    bool
+      Whether new evidence was persisted.
+
+    Examples
+    --------
+    >>> plugin._record_late_handoff_stops(operation)  # doctest: +SKIP
+    False
+    """
+    if (not tracks_placement_handoff(operation)
+        or operation.get("blocked_phase") not in ("retiring_previous", "stopping_failed_rollout")):
+      return False
+    attempt = "deploy" if operation["blocked_phase"] == "stopping_failed_rollout" else "retire"
+    expected = operation["instances"] if attempt == "deploy" else operation["previous_instances"]
+    confirmed = set(operation.get("late_handoff_stops", ()))
+    inspections = {}
+    if operation.get("mutation") == "same_host_repair_v1" and attempt == "retire":
+      inspections = self._load_operation_plan(operation)["repair_evidence"]["inspections"]
+    for node, report in self._node_operation_reports(operation, attempt).items():
+      if node in inspections:
+        source = inspections[node]
+        if (report.get("challenge") not in operation.get("retire_challenges", {}).get(node, [])
+            or report.get("parent_operation_id") != operation["repair_parent"]["operation_id"]
+            or any(report.get(k) != source.get(k) for k in ("order_digest", "config_seal_hash"))
+            or not report.get("instances") or report["instances"][0].get("runtime_artifacts", {}).get("git_commit")
+              != source["instances"][0]["runtime_artifacts"]["git_commit"]):
+          continue  # Retain exactly the conditional retirement evidence required while this repair was open.
+      if (node in operation["unconfirmed_nodes"] and report.get("status") == "stopped"
+          and (report.get("instances") == [] or report_confirms_retirement(report, expected[node]))):
+        confirmed.add(node)
+    if confirmed == set(operation.get("late_handoff_stops", ())):
+      return False
+    operation["late_handoff_stops"] = sorted(confirmed)
+    self._save_operation(operation, message="Additional workers confirmed the ended operation's shutdown.")
+    return True
+
 
   def _confirm_ended_create_cleanup(self, operation):
     """Confirm late cleanup for an ended paid create using signed receipts.
@@ -2581,7 +2831,8 @@ class _DeploymentOperationsMixin:
       return False
     # A replica can receive old or foreign receipts. Only the newest verified report for each planned worker counts.
     reports = self._node_operation_reports(operation, "deploy")
-    for node in operation["nodes"]:
+    attempted = operation["dispatched_nodes"] if operation.get("mutation") == FAILED_CREATE_REPLACEMENT else operation["nodes"]
+    for node in attempted:
       report = reports.get(node, {})
       if report.get("status") != "stopped":
         return False
@@ -2625,9 +2876,35 @@ class _DeploymentOperationsMixin:
     --------
     >>> plugin._fail_deployment_rollout(operation, "INSTANCE_FAILED", "A required instance failed.")  # doctest: +SKIP
     """
+    started = self.time()  # Bind cleanup to the phase deadline in force when the rollout failed.
     operation.update(error=dict(code=code, message=message, retryable=False), recovery="in_progress",
-                     recovery_started_at=self.time())
+                     recovery_started_at=started, recovery_deadline=started + self.cfg_deployment_readiness_timeout)
     self._save_operation(operation, "stopping_failed_rollout", "Cleaning up the failed rollout.")
+
+  def _start_deployment_restoration(self, operation, message):
+    """Persist the original readiness and grace deadlines for a restoration.
+
+    Parameters
+    ----------
+    operation : dict
+      Coordinator-owned snapshot with the stop barrier satisfied.
+    message : str
+      Event describing the restoration.
+
+    Returns
+    -------
+    None
+      Persists the restoration transition and its deadlines.
+
+    Examples
+    --------
+    >>> plugin._start_deployment_restoration(operation, "Restoring the previous revision.")  # doctest: +SKIP
+    """
+    readiness_timeout = self.cfg_deployment_readiness_timeout  # Keep both deadlines on the same readiness interval.
+    deadline = self.time() + readiness_timeout  # The existing readiness phase precedes its extra grace.
+    operation.update(restore_deadline=deadline, recovery="in_progress",
+                     restore_grace_deadline=deadline + readiness_timeout * BLOCKED_RECOVERY_GRACE_PERIODS)
+    self._save_operation(operation, "restoring_previous", message)
 
   def _expire_deployment_preparation(self, operation,
                                      message="Deployment preparation did not complete; the running revision is unchanged."):
@@ -2883,7 +3160,7 @@ class _DeploymentOperationsMixin:
           # Authenticated stop receipts can arrive before custody responds. Check them immediately after release.
           if not self._confirm_ended_create_cleanup(operation):
             self._save_operation(operation)
-        elif check_ended_create_cleanup and self._confirm_ended_create_cleanup(operation):
+        elif check_ended_create_cleanup and (self._confirm_ended_create_cleanup(operation) or self._record_late_handoff_stops(operation)):
           # The new snapshot was replicated by the save; no further repair is due on this pass.
           continue
         # For 600 s after completion, oracles that missed the final snapshot get it too, as before.

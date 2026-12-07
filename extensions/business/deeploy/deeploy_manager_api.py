@@ -14,7 +14,7 @@ from .deployment_operations import (
   _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, DeploymentCustodyError, StaleReplacementReviewError,
 )
 
-from .deployment_mutations import _DeploymentMutationsMixin
+from .deployment_mutations import _DeploymentMutationsMixin, DeleteScopeUnavailable
 from .failed_create_recovery import failed_create_proposal
 from .job_repair import _JobRepairMixin, MUTATION as SAME_HOST_REPAIR
 from .repair_relay import _RepairRelayMixin
@@ -845,6 +845,7 @@ class DeeployManagerApiPlugin(
     is_create: bool = True,
     repair_update: bool = False,
     recover_create: bool = False,
+    relayed_placement: bool = False,
   ):
     """
     Common logic for processing pipeline create/update requests.
@@ -942,7 +943,7 @@ class DeeployManagerApiPlugin(
         # The authenticated editor can be a delegate. The saved operation is scoped to the escrow owner.
         existing_operation = self._find_request_operation(
           request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "update",
-          repair_parent=(proposal.get("parent") or {}).get("operation_id"),
+          repair_parent=(proposal.get("parent") or {}).get("operation_id"), stateless_handoff=replacing,
         )
       else:
         existing_operation = self._find_request_operation(
@@ -951,6 +952,24 @@ class DeeployManagerApiPlugin(
                      and deployment_operation_phase(existing_operation) == "preparing")
       if existing_operation and not resume_paid:
         return self._accepted_operation_response(existing_operation)
+      prior_pipeline = None
+      if not is_create and not repair_update and inputs.get(DEEPLOY_KEYS.TARGET_NODES):
+        pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+        if isinstance(pointer, dict):
+          # Route before local discovery, capacity checks or managed actions. The writer authenticates the wallet again.
+          prior_pipeline = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False)
+          old_nodes = ((prior_pipeline or {}).get("DEEPLOY_SPECS") or {}).get("current_target_nodes")
+          requested = {self._check_and_maybe_convert_address(node) for node in inputs[DEEPLOY_KEYS.TARGET_NODES]}
+          if old_nodes and requested != set(old_nodes):
+            writer = self._published_placement_writer(job_id, pointer)
+            if writer != self.bc.address:
+              if relayed_placement or not self._is_repair_relay_oracle(writer):
+                return self._repair_relay_unavailable("placement")
+              return self._queue_job_repair_request(request, writer, "placement")
+          elif relayed_placement:
+            return self._repair_relay_unavailable("placement")
+        elif relayed_placement:
+          return self._repair_relay_unavailable("placement")  # A stale receiver cannot forward the same request again.
       if recover_create and not resume_paid:
         current = failed_create_proposal(self, owner, job_id, source_id, request.get("target_nodes"))
         if current != proposal:
@@ -1319,9 +1338,8 @@ class DeeployManagerApiPlugin(
       )
       if omissions:
         restore_native_omissions(prepared_pipeline_configs, omissions)
-      prior_pipeline = None if is_create or replacing else self.get_job_pipeline_from_cstore(
-        job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False,
-      )
+      if prior_pipeline is None and not is_create and not replacing:
+        prior_pipeline = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False)
       if recover_create:
         from naeural_core.business.deployment_lifecycle import stateless_worker_identities
         expected = {tuple(pair) for pair in proposal["components"]}
@@ -1768,7 +1786,9 @@ class DeeployManagerApiPlugin(
 
   def _deployment_admission_error(self, exc):
     """Return stable mutation errors without exposing protected request data."""
-    if isinstance(exc, DeploymentConflictError):
+    if isinstance(exc, DeleteScopeUnavailable):
+      code, name, message, retryable = 503, "ADMISSION_UNAVAILABLE", str(exc), True
+    elif isinstance(exc, DeploymentConflictError):
       code, name, message, retryable = 409, "DEPLOYMENT_CONFLICT", str(exc), False
     elif isinstance(exc, ValueError):
       code, name, message, retryable = 400, "INVALID_DEPLOYMENT_REQUEST", str(exc), False
@@ -1805,6 +1825,25 @@ class DeeployManagerApiPlugin(
     --------
     >>> operation_id = oracle.scale_up_job_workers(signed_request)["operation_id"]  # doctest: +SKIP
     """
+    return self._process_scale_up_request(request)
+
+  def _process_scale_up_request(self, request, relayed=False):
+    """Run an owner-signed scale-up on the coordinator that retains the job's placement history.
+
+    Parameters
+    ----------
+    request, relayed
+      Original wallet request and whether it has already crossed the authenticated peer relay.
+
+    Returns
+    -------
+    dict or PostponedRequest
+      Accepted operation, admission result or pending reply from the signed writer.
+
+    Examples
+    --------
+    >>> oracle._process_scale_up_request(wallet_request)  # doctest: +SKIP
+    """
     try:
       self.__ensure_eth_balance()
       _, inputs = self.deeploy_verify_and_get_inputs(request, request_type="scale up workers")
@@ -1813,6 +1852,15 @@ class DeeployManagerApiPlugin(
       existing = self._find_request_operation(request, owner, "update")
       if existing:
         return self._accepted_operation_response(existing)
+      pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(inputs.get(DEEPLOY_KEYS.JOB_ID)))
+      if isinstance(pointer, dict):
+        writer = self._published_placement_writer(inputs.get(DEEPLOY_KEYS.JOB_ID), pointer)
+        if writer != self.bc.address:
+          if relayed or not self._is_repair_relay_oracle(writer):
+            return self._repair_relay_unavailable("scale")
+          return self._queue_job_repair_request(request, writer, "scale")
+      elif relayed:
+        return self._repair_relay_unavailable("scale")
       if not self.deeploy_check_payment_and_job_owner(inputs, owner, is_create=False, debug=False):
         raise ValueError("The job is not paid or the request is not from its owner.")
       new_nodes = self._check_nodes_availability(inputs)

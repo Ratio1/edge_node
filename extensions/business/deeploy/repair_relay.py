@@ -114,6 +114,16 @@ class _RepairRelayMixin:
   def _repair_relay_unavailable(self, method):
     if method in ("preview", "paid_preview"):
       return self._get_response({"status": "blocked", "reason": "The repair coordinator did not respond. Try Review repair again."})
+    if method in ("placement", "scale"):
+      return self._get_response({"status_code": 503, "status": "error", "error": {
+        "code": "ADMISSION_UNAVAILABLE", "message": "The job coordinator could not confirm the placement update. Retry with the same request_id.",
+        "retryable": True,
+      }})
+    if method == "delete":
+      return self._get_response({"status_code": 503, "status": "error", "error": {
+        "code": "ADMISSION_UNAVAILABLE", "message": "The job coordinator could not confirm deletion. Retry with the same request_id.",
+        "retryable": True,
+      }})
     if method == "status":
       return self._get_response({"status_code": 503, "status": "synchronizing", "poll_after_ms": 2000})
     # The client treats a retryable 503 as uncertain and keeps the original signed request ID.
@@ -211,6 +221,18 @@ class _RepairRelayMixin:
       result = self.get_failed_create_recovery_preview(request)
     elif method == "paid_recover" and ((request.get("repair") or {}).get("proposal") or {}).get("coordinator") == self.bc.address:
       result = self.recover_failed_create(request)
+    elif method == "scale":
+      result = self._process_scale_up_request(request, relayed=True)  # Recheck the distinct scale-up wallet domain.
+    elif method == "placement":
+      # Preserve the original wallet body and its ordinary update domain. The receiver rechecks the signed writer.
+      result = self._process_pipeline_request(request, is_create=False, relayed_placement=True)
+    elif method == "delete":
+      # Verify the original wallet body again at this job's writer. Prevent relay loops on lagging peers.
+      try:
+        _, inputs = self.deeploy_verify_and_get_inputs(request, request_type="delete pipeline")
+        result = self._admit_delete_operation(request, self.deeploy_get_auth_result(inputs), relayed=True)
+      except Exception as exc:
+        result = self._deployment_admission_error(exc)
     elif method == "paid_retry":
       # The current local source must still name this coordinator before relaying a legacy signed create.
       latest = max(self._operation_records(job_id=request.get("job_id")).values(),

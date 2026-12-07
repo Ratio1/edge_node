@@ -6,8 +6,8 @@ import re
 from .dauth_registry import dauth_registry_write_kwargs
 from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
-  BLOCKED_OPERATION_ENDED, check_replacement_placement, deployment_operation_phase, required_instances, ReplacementPlacementMismatch,
-  SIGNATURE_KEYS, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
+  BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
+  SIGNATURE_KEYS, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
 )
 from extensions.business.deeploy.failed_create_recovery import check_failed_source, source_components
 from extensions.business.deeploy.relink_placement import relink_configs, relink_pipeline
@@ -162,6 +162,18 @@ class _DauthDeploymentSecretsMixin:
             or not isinstance(targets, list) or not isinstance(previous, list) or not isinstance(missing, list) or not missing
             or any(node not in targets or node not in previous for node in missing)):
           raise ValueError("Invalid terminal redistribution cleanup.")
+      elif phase == "completed":
+        # Only the signed abandoned deployment may be revoked after a repair or successor expires.
+        blocked = operation.get("blocked_phase")
+        scope = (operation.get("dispatched_nodes", operation.get("nodes", [])) if blocked == "stopping_failed_rollout"
+                 else operation.get("previous_nodes", []))
+        missing = operation.get("unconfirmed_nodes")
+        if (operation["phase"] != "completed" or body.get("action") != "revoke" or body.get("active_attempt") is not None
+            or operation.get("kind") != ("create" if operation["mutation"] == FAILED_CREATE_REPLACEMENT else "update")
+            or blocked not in ("stopping_failed_rollout", "retiring_previous", "restoring_previous")
+            or operation.get("recovery") != "blocked" or not isinstance(missing, list) or not missing
+            or not isinstance(scope, list) or any(node not in scope for node in missing)):
+          raise ValueError("Invalid terminal handoff cleanup.")
       elif phase == operation["phase"]:
         # Every active versioned phase still requires its mutation-specific prefix.
         raise ValueError("Invalid repair custody phase.")
@@ -174,6 +186,10 @@ class _DauthDeploymentSecretsMixin:
       "revoke": {"preparing", "cleaning_up_preparation", "stopping_failed_rollout", "finalizing", "finalizing_recovery", "retiring_previous"},
       "delete": {"retiring_previous"},
     }
+    delete_check = (operation["kind"] == "delete" and action == "status"
+                    and body.get("check_delete_scope") is True and operation.get("check_delete_scope") is True)
+    if delete_check:
+      phases["status"].add("retiring_previous")
     if "erasure_challenge" in body:
       # An old custodian refuses status on a completed create. It cannot acknowledge the new check accidentally.
       challenge = body["erasure_challenge"]
@@ -190,7 +206,7 @@ class _DauthDeploymentSecretsMixin:
       phases["revoke"].add("completed")
     if action not in phases or phase not in phases[action]:
       raise ValueError("Secret action does not match the deployment phase.")
-    if (operation.get("kind") == "delete") != (action == "delete" or (action == "revoke" and phase == "retiring_previous")):
+    if (operation.get("kind") == "delete") != (action == "delete" or delete_check or (action == "revoke" and phase == "retiring_previous")):
       raise ValueError("Secret action does not match the deployment kind.")
     # Read the plan within the 10 s timeout and without pinning: this node does not need its own
     # pin of the plan, because the writer and the relays keep theirs.
@@ -209,9 +225,12 @@ class _DauthDeploymentSecretsMixin:
         specs = config.get("DEEPLOY_SPECS", {})
         expected = operation.get(instance_key, {}).get(node, [])
         _, secrets = self._extract_and_redact_deeploy_dauth_secrets(config)
+        revision = operation.get(revision_key)
+        if operation["kind"] == "delete":
+          revision = operation.get("handoff_retirements", {}).get(node, {}).get("revision", revision)
         if (config.get("NAME") != operation.get("app_id") or str(specs.get("job_id")) != job_id
             or str(config.get("OWNER", "")).lower() != operation["owner"].lower()
-            or specs.get("revision", 0) != operation.get(revision_key)
+            or specs.get("revision", 0) != revision
             or [list(item) for item in required_instances(config)] != [list(item) for item in expected]
             or secrets is not None):
           raise ValueError("Deployment plan identity or redaction is invalid.")
@@ -220,6 +239,8 @@ class _DauthDeploymentSecretsMixin:
     # Read persisted/pushed replicas; remote revocations and newer snapshots
     # take effect after reaching this custodian, without request-time repair.
     records = (self.chainstore_hgetall(hkey="DEEPLOY_OPERATIONS") or {}).values()
+    if operation["kind"] in ("update", "delete") and (action in ("commit", "delete") or delete_check):
+      self._check_handoff_scope(job_id, operation, plan, records, action)
     if operation.get("mutation") == FAILED_CREATE_REPLACEMENT:
       self._verify_failed_create_reservation(operation, plan, records, action)
     elif operation.get("kind") == "create" and action == "prepare":
@@ -252,6 +273,98 @@ class _DauthDeploymentSecretsMixin:
           and record.get("sequence", 0) > operation.get("sequence", 0)):
         raise RuntimeError("A newer deployment operation snapshot is available.")
     return job_id, operation, plan
+
+  def _check_handoff_scope(self, job_id, operation, plan, records, action):
+    """Check a job's unresolved worker history before staging or publishing a mutation.
+
+    Parameters
+    ----------
+    job_id, operation, plan, records, action
+      Authenticated job, signed operation, immutable redacted plan, local snapshots and custody action.
+
+    Returns
+    -------
+    None
+      Raises until the custodian can establish the complete scope for this job.
+
+    Examples
+    --------
+    >>> dauth._check_handoff_scope("7", operation, plan, records, "status")  # doctest: +SKIP
+    """
+    if action == "prepare" and operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS and tracks_placement_handoff(operation):
+      pointer = self.chainstore_hget(hkey=POINTERS, key=job_id)
+      if isinstance(pointer, dict):
+        if (str(pointer.get("job_id")) != job_id or pointer.get("deleted") or pointer.get("EE_SENDER") != pointer.get("coordinator")
+            or pointer.get("pipeline_cid") != operation.get("previous_pipeline_cid")
+            or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
+          raise RuntimeError("The published placement coordinator is unavailable.")
+        prior = (r1fs_documents.read_r1fs_document(self.r1fs, pointer["plan_cid"], timeout=10, pin=False)
+                 if pointer.get("plan_cid") else {})
+        if prior is None or (prior.get("placement_coordinator") or pointer["coordinator"]) != operation["coordinator"]:
+          raise RuntimeError("The signed placement coordinator must own this update.")
+    key = job_id + "|handoff_scope"
+    # The per-job marker contains only public operation IDs and their authenticated writers.
+    known = self.chainstore_hget(hkey=REVISIONS, key=key) or {}
+    latest = {}
+    for row in records:
+      if (not isinstance(row, dict) or str(row.get("job_id")) != job_id or row.get("network") != self.evm_network
+          or row.get("owner", "").lower() != operation["owner"].lower()
+          or (not tracks_placement_handoff(row) and not row.get("handoff_sources"))):
+        continue
+      source = row.get("operation_id")
+      writer = row.get("coordinator")
+      if (not isinstance(source, str) or not isinstance(writer, str) or row.get("EE_SENDER") != writer
+          or not source.startswith(hashlib.sha256(writer.encode()).hexdigest()[:16] + "-")
+          or type(row.get("sequence")) is not int or not self.bc.verify(row, return_full_info=True, log_hash_sign_fails=False).valid):
+        continue
+      if writer != operation["coordinator"] and known.get(source) != writer:
+        # A pre-upgrade history has no marker. Trust only verified historical oracle writers.
+        if self.bc.node_address_to_eth_address(writer).lower() not in {eth.lower() for eth in self.bc.get_eth_oracles()}:
+          continue
+      if source not in latest or row["sequence"] > latest[source]["sequence"]:
+        latest[source] = row
+    for source, writer in known.items():
+      if source == operation["operation_id"] or (source in latest and latest[source]["coordinator"] == writer and latest[source]["phase"] == "completed"):
+        continue
+      if (operation.get("mutation") in REVIEWED_HANDOFF_MUTATIONS and writer == operation["coordinator"]
+          and (operation.get("repair_parent") or {}).get("operation_id") == source):
+        self._require_held_repair_parent(operation, records)  # Only this exact signed reservation may inherit an active relink.
+        continue
+      # Custody can itself have committed a successful handoff before the final public snapshot arrives.
+      pointer = self.chainstore_hget(hkey=POINTERS, key=job_id)
+      if (not isinstance(pointer, dict) or pointer.get("operation_id") != source or pointer.get("deleted")
+          or pointer.get("coordinator") != writer or pointer.get("EE_SENDER") != writer
+          or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
+        raise RuntimeError("The previous signed handoff history is pending.")
+    pending = outstanding_handoffs(latest.values())
+    if pending:
+      historical_plans = {}  # One verified source plan can cover more than one missing worker.
+      for node, rows in pending.items():
+        if any(row["coordinator"] != operation["coordinator"] for row in rows):
+          raise ValueError("This handoff requires its original coordinator.")
+        if operation["kind"] == "delete":
+          sources = operation.get("handoff_sources", {}).get(node) or []
+          if (any(handoff_retirement(row)[1] not in sources for row in rows)
+              or sources != plan.get("handoff_sources", {}).get(node)
+              or node not in plan["previous_configs"]):
+            raise ValueError("The deletion omits an unresolved worker revision.")
+        elif operation.get("mutation") != STATELESS_REPLACEMENT or node not in operation.get("reviewed_previous_nodes", []):
+          raise ValueError("The signed placement review omits an unresolved worker.")
+        elif action == "prepare":
+          for row in rows:
+            if row.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
+              cid = row["plan_cid"]
+              if cid not in historical_plans:
+                historical_plans[cid] = r1fs_documents.read_r1fs_document(self.r1fs, cid, timeout=10, pin=False)
+              check_unconfirmed_stateless_worker(row, node, historical_plans[cid])
+            if row["blocked_phase"] != "published_previous":
+              self._require_abandoned_deploy_erasure(job_id, row["operation_id"], revision=_revision_ref(row, "deploy"))
+    if action == "prepare" and tracks_placement_handoff(operation):
+      # A separate key survives an operation replica lag and adds no dependency to unrelated paid creates.
+      entries = {row["operation_id"]: row["coordinator"] for rows in pending.values() for row in rows}
+      entries[operation["operation_id"]] = operation["coordinator"]
+      if entries != known and not self.chainstore_hset(hkey=REVISIONS, key=key, value=entries, **dauth_registry_write_kwargs(self)):
+        raise RuntimeError("The handoff scope has not been persisted.")
 
   def _verify_failed_create_reservation(self, operation, plan, records, action):
     """Bind the recovered custody grant to its exact, revoked first attempt.
@@ -315,7 +428,7 @@ class _DauthDeploymentSecretsMixin:
         raise ValueError("The proposed stateless workers differ from the original identities.")
       check_replacement_placement(self, operation)  # Refuse before staging any fresh grant.
 
-  def _require_abandoned_deploy_erasure(self, job_id, source_id):
+  def _require_abandoned_deploy_erasure(self, job_id, source_id, *, revision=None):
     """Check both private rows for the exact abandoned deployment revision.
 
     Parameters
@@ -332,7 +445,7 @@ class _DauthDeploymentSecretsMixin:
     --------
     >>> dauth._require_abandoned_deploy_erasure("42", source_id)  # doctest: +SKIP
     """
-    revision = source_id + ":deploy"
+    revision = revision or source_id + ":deploy"
     key = job_id + "|" + revision
     marker = dict(job_id=job_id, revision=revision)
     if (self.chainstore_hget(hkey=REVISIONS, key=key + "|revoked") != marker
@@ -371,7 +484,9 @@ class _DauthDeploymentSecretsMixin:
       raise RuntimeError("The original coordinator's repair hold is unavailable.")
     parent = max(parents, key=lambda record: record["sequence"])
     hold = parent.get("repair_child") or {}
-    if (parent.get("phase") != "holding_for_repair" or parent.get("mutation") != "node_relink"
+    terminal_revoke = (operation.get("phase") == "completed" and operation.get("abandoned_deploy_revocation_pending") is True
+                       and parent.get("phase") == "completed" and parent.get("outcome") == "superseded")
+    if ((parent.get("phase") != "holding_for_repair" and not terminal_revoke) or parent.get("mutation") != "node_relink"
         or parent.get("kind") != "update" or operation["kind"] != "update"
         or parent.get("plan_cid") != parent_ref.get("plan_cid")
         or parent_ref["sequence"] != hold.get("base_sequence") or parent["sequence"] <= parent_ref["sequence"]
@@ -685,6 +800,10 @@ class _DauthDeploymentSecretsMixin:
       existing = self._deployment_secret_record(job_id, reference)
       if existing is not None and existing != record:
         raise ValueError("An immutable secret revision cannot be replaced.")
+    if operation["kind"] == "update":
+      # Validate all credentials and recipient bindings before the first durable scope or grant write.
+      history = (self.chainstore_hgetall(hkey="DEEPLOY_OPERATIONS") or {}).values()
+      self._check_handoff_scope(job_id, operation, plan, history, "prepare")
     # Validate both copies before staging either. A partial replication can still
     # need recovery, but invalid target placeholders must not create an orphan.
     if is_repair:
@@ -1006,7 +1125,8 @@ class _DauthDeploymentSecretsMixin:
         raise ValueError("The repair publication is unauthenticated.")
       # The held parent's two grants remain valid until the child really publishes one of its plans.
     # A failed replacement that dispatched workers also supersedes the parent.
-    abandoned_parent = (operation.get("mutation") in STATELESS_MUTATIONS and phase == "stopping_failed_rollout"
+    abandoned_parent = (operation.get("mutation") in STATELESS_MUTATIONS and (phase == "stopping_failed_rollout" or
+                          (abandoned_deploy and operation.get("blocked_phase") == "stopping_failed_rollout"))
                         and bool(operation["dispatched_nodes"]))
     if repair_parent and (active_attempt or abandoned_parent):
       parent_id = repair_parent["operation_id"]  # The custody context verified the held parent.
@@ -1033,7 +1153,9 @@ class _DauthDeploymentSecretsMixin:
       self._prepare_deployment_secret_revisions(job_id, operation, plan, body)
       result["prepared"] = True
     elif action == "status":
-      if "erasure_challenge" in body:
+      if body.get("check_delete_scope") is True and operation["kind"] == "delete":
+        result.update(prepared=True, delete_scope_confirmed=True)  # Authenticated scope passed the preflight.
+      elif "erasure_challenge" in body:
         self._require_abandoned_deploy_erasure(job_id, operation["operation_id"])
         # Sign only the challenge and public source identity. The SDK requires a boolean preparation status.
         result.update(prepared=False, erased_grant=dict(challenge=body["erasure_challenge"],
@@ -1058,4 +1180,7 @@ class _DauthDeploymentSecretsMixin:
         # The checked placement failed before dAuth wrote either the bundle or pointer for this call.
         result["publication_refused_before_write"] = True
       result["pipeline_cid"] = body["pointer"]["pipeline_cid"]
+    if operation.get("require_handoff_scope") and action in ("prepare", "status") and operation["phase"] == "preparing":
+      marker = self.chainstore_hget(hkey=REVISIONS, key=job_id + "|handoff_scope") or {}
+      result["handoff_scope_confirmed"] = marker.get(operation["operation_id"]) == operation["coordinator"]
     return result

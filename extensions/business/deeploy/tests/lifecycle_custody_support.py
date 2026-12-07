@@ -370,7 +370,7 @@ def report(state, operation, attempt, status, mode=None, error=None):
   for node in nodes:
     revision = operation['target_revision'] if attempt == 'deploy' else operation['previous_revision']
     item = dict(operation_id=operation['operation_id'], app_id=operation['app_id'], attempt=attempt,
-                node_addr=node, coordinator='oracle', revision=revision,
+                node_addr=node, coordinator=operation['coordinator'], revision=revision,
                 status=status, updated_at=state.now, sequence=int(state.now),
                 instances=[dict(signature=signature, instance_id=instance, status=status)
                            for signature, instance in operation['instances' if attempt == 'deploy' else 'previous_instances'][node]])

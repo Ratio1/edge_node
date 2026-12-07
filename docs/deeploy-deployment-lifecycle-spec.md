@@ -282,8 +282,18 @@ Distinguish HTTP request timeout, node observation freshness, rollout readiness 
 - A source-following instance that reports a workload start, health, image pull or source-access failure stays deployed. At the deadline a reporting source-following instance can also be kept while it is starting. Use the stored plan to determine eligibility and require a matching mode from the node. Infrastructure and bound-instance failures abort the whole operation.
 - If a required node never reports before the rollout deadline, abort with a reason such as `READINESS_DEADLINE_EXCEEDED`. This proves policy failure, not that the node never started.
 - Once aborted, no further forward-deployment retries are allowed for that attempt. Recovery commands take precedence over delayed readiness success.
-- After the ordinary phase deadline, allow 24 readiness timeouts for missing previous-retirement stops, failed-rollout stops, or restored readiness. This is six additional hours at the default timeout. During a blocked phase a coordinator resends the same command or snapshot at most every 600 seconds. A restart may resend once before the next interval. An ended automatic relink does not retry the same move. An already-authorized repair or replacement follows its own signed handoff and publication rules.
+- Missing previous-retirement or failed-rollout STOP receipts allow one extra hour beyond their phase deadline, including signed repairs and replacements. At default settings execution ends after 75 minutes with the missing workers named. Actual restoration readiness allows 24 additional readiness timeouts, six additional hours at the default. During a blocked phase a coordinator resends the same command or snapshot at most every 600 seconds. A restart may resend once before the next interval. An ended automatic relink does not retry the same move. An already-authorized repair or replacement follows its own signed handoff and publication rules.
 - Whole-job delete allows one additional hour after its retirement deadline, or 75 minutes from phase start at defaults. Admission returns `202`. A conflicting mutation to the same job returns `409` while the operation is active. Every planned worker must confirm shutdown for deletion to succeed. On failure the coordinator preserves the job metadata and published credentials, and names the workers whose shutdown remained unconfirmed.
+
+The coordinator checks the per-job deletion plan with a compatible custodian before dispatch. A signed publication names the coordinator to contact when ingress lacks the job's history. A legacy CID-only job proceeds with its recorded placement when there are no known handoff attempts. Signed handoffs and their custody reservations extend the same checks to that job. If a reservation survives with its signed operation snapshot missing, deletion waits for replica recovery before dispatch.
+
+An ordinary wallet update with a different target set is a placement change even when its signed operation has no mutation name. If cleanup loses B, a later stateless proposal includes B and the published workers. Custody checks the same saved history. A new review cannot accept an unconfirmed worker whose attempted configuration introduced persistent storage. An ordinary update of a job already known to have unresolved workers requires their disposition or a fresh signed stateless review. The delete sends an exact deploy or restore stop against each abandoned attempt before completing whole-job retirement.
+
+Paid scale-up and confirmed license relink have the same worker-disposition requirement. Scale-up adds workers to the signed deployment target set. A relink moves an existing workload to a new address and already uses that new address for its retirement and restore plans. New signed relinks also retain the original published addresses. Earlier relinks identify that transition through the signed relink operation. For both operations a missing deploy STOP or a missing restoration keeps the exact worker and attempt in the next review and deletion. An authorized same-host repair or stateless child can inherit the active relink only through its verified signed parent reservation. An owner transfer or resource redistribution that retains the same workers adds no placement reservation.
+
+When a signed publication identifies a placement coordinator, another receiving oracle forwards a genuine placement update or scale-up over the bounded encrypted relay. The automatic relink monitor on the signed writer handles its own confirmed ChainDist event. The designated writer rechecks the original wallet body in the ordinary update domain. If it cannot be reached the API returns a retryable per-job response. A same-placement settings request on a healthy job can publish locally and preserves that worker-history route. A stock-only custodian cannot confirm an upgraded coordinator's new placement reservation. No worker receives a command for that move while preparation waits. After preparation expires and its staged grants are cleaned, the owner can submit a new request to an upgraded custodian through the ordinary update endpoint.
+
+Upgrade workers, then at least one serving dAuth seed, then the receiving coordinators. Until a compatible custodian can check the plan, an upgraded coordinator defers new whole-job deletes before dispatch. A cold ingress with only a CID cannot tell whether a capable custodian reserved a move. An older coordinator can send retirement commands before an upgraded custodian checks publication. The upgraded custodian rejects a tombstone that omits a known handoff. Independent paid creates continue normally during this interval.
 
 Implemented defaults: preparation deadline 120 seconds; deployment/restoration readiness deadline 900 seconds (15 minutes; `DEPLOYMENT_READINESS_TIMEOUT`); worker wake-up 2 seconds using local operation/report replicas without namespace repair; CStore write timeout 5 seconds with one retry; nodes publish signed reports only on state change (15-second confirmation wait, retried until confirmed) and continue to report source-following status and version changes after readiness. The node replays its latest signed current field to an intended oracle that missed the observation or whose restart NetMon detected, preserving its sequence and timestamp. Bound instances stop reporting after confirmed readiness. Readiness pairs the latest ready report with NetMon command/control liveness instead of report age. Operation events retain 128 entries and each signed record uses eight sequence slots. Abort/history identities have no automatic expiry.
 
@@ -766,6 +776,36 @@ received the replacement and keeps the previous saved pointer. Status carries
 forward `unconfirmed_previous_nodes` and clears a reused address after
 successful takeover. This operation updates the Deeploy runtime
 placement. On-chain node allocation and rewards follow the existing contract.
+
+A failed, previously published handoff keeps the prior publication and its signed
+history. The owner can review a fresh stateless move. The proposal names the
+previous placement and every unresolved handoff worker, and the receiving
+coordinator checks that scope again on approval. A late authenticated STOP can
+reduce this set. A heartbeat or elapsed time supplies no shutdown evidence.
+Jobs with persistent volumes and managed services retain their state and require
+their normal recovery procedure. A never-published paid successor retains its
+single reservation until both attempts have confirmed cleanup and abandoned
+grants have been revoked.
+
+Whole-job deletion on a previously published job checks the escrow owner,
+signed revision, saved placement and prior handoff attempts. Its custodian
+checks this job’s scope before the first command. The new delete can reissue
+STOP for an exact abandoned deploy or restore attempt, including a worker that
+came online after missing the command. It then obtains fresh retirement
+receipts for the whole placement before publishing a tombstone. The historical
+failed attempt stays terminal throughout. If deletion also times out, the
+published pointer and remaining workers are retained.
+
+A receiving oracle uses the authenticated publication writer when its local
+handoff history is cold. An available signed unresolved history takes
+precedence. A custodian with a retained job marker waits for matching signed
+history before accepting the scope. A legacy CID-only pointer does not identify
+its writer. Sites should deploy a capable custodian after updating workers and
+before enabling updated coordinators. A new coordinator paired only with stock
+custody returns retryable HTTP 503 for new whole-job delete requests, including
+healthy jobs. The owner can reuse the same request ID on a capable custodian.
+Ordinary paid creation remains available during that interval.
+
 The coordinator uploads the redacted R1FS metadata before persisting the signed
 publication pointer and sending it to dAuth. A retry uses that exact pointer.
 When readiness or placement can no longer be verified after a possible custody

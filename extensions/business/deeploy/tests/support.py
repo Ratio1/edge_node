@@ -358,6 +358,8 @@ class LifecycleCustodyDouble:
           self._revision(job_id, revision, bundle or self.target_bundle, configs)
       result['prepared'] = True
     elif action == 'status':
+      if payload.get('check_delete_scope') and operation['kind'] == 'delete':
+        return dict(result, prepared=True, delete_scope_confirmed=True)
       prepared = []
       for configs in (plan['previous_configs'], plan['configs']):
         if not configs:

@@ -6,7 +6,8 @@ import uuid
 from .deeploy_const import DEEPLOY_KEYS
 from .deeploy_mixin import COCKROACHDB_CERT_ENV_KEYS, COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
 from .deeploy_job_mixin import DEEPLOY_JOBS_CSTORE_HKEY
-from .deployment_operations import BLOCKED_OPERATION_ENDED, request_digest, required_instances
+from .deployment_operations import (BLOCKED_OPERATION_ENDED, STOP_GRACE_SECONDS, DeploymentConflictError, DeploymentCustodyError,
+                                    handoff_retirement, outstanding_handoffs, report_confirms_retirement, request_digest, required_instances)
 from .relink_placement import relink_configs
 # Delete plans hold the same oracle-only configuration as update plans.
 from . import r1fs_documents
@@ -21,7 +22,11 @@ NODE_RELINK_RETRY_SECONDS = 300
 # After a failed move the job is left running where it is this long before retrying.
 NODE_RELINK_FAILURE_WAIT_SECONDS = 3600
 # Whole-job delete waits one additional hour for stop evidence after its ordinary phase deadline.
-DELETE_STOP_GRACE_SECONDS = 3600
+DELETE_STOP_GRACE_SECONDS = STOP_GRACE_SECONDS
+
+
+class DeleteScopeUnavailable(DeploymentCustodyError):
+  """The selected custodian cannot authenticate a whole-job deletion scope."""
 
 
 class _DeploymentMutationsMixin:
@@ -223,6 +228,10 @@ class _DeploymentMutationsMixin:
     --------
     >>> plugin._admit_node_relink_operation(job_id, old_node, new_node)  # doctest: +SKIP
     """
+    pointer = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(job_id))
+    writer = self._published_placement_writer(job_id, pointer)
+    if writer and writer != self.bc.address:
+      return None  # The same ChainDist event reaches its signed writer; other peers cannot reserve this move.
     pipeline = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False,
                                                 raise_on_error=False, show_logs=False)
     if not isinstance(pipeline, dict):
@@ -295,7 +304,7 @@ class _DeploymentMutationsMixin:
         self.P(f"Job {job_id}: relinked node move not admitted: {exc}", color='y')
     return
 
-  def _admit_delete_operation(self, request, auth_result):
+  def _admit_delete_operation(self, request, auth_result, *, relayed=False):
     """Persist whole-job retirement for the authenticated escrow owner.
 
     Reuse an accepted operation when the owner's request ID and input
@@ -350,21 +359,53 @@ class _DeploymentMutationsMixin:
     details = self.bc.get_job_details(int(request["job_id"]))
     if str(details.get("escrowOwner", "")).lower() != owner.lower():
       raise ValueError("Only the current escrow owner can delete this deployment.")
+    history = [row for row in self._operation_records(job_id=request["job_id"]).values()
+               if str(row["job_id"]) == str(request["job_id"]) and row["owner"].lower() == owner.lower()]
+    outstanding = outstanding_handoffs(history)
+    writers = {row["coordinator"] for rows in outstanding.values() for row in rows}
+    canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
+    if not writers:
+      writer = self._published_placement_writer(request["job_id"], canonical_record)
+      if writer:
+        writers.add(writer)  # A settings publication on another ingress preserves this route.
+    if len(writers) > 1:
+      raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+    writer = next(iter(writers), self.bc.address)
+    if writer != self.bc.address:
+      if relayed or not self._is_repair_relay_oracle(writer):
+        raise DeploymentConflictError(f"Submit whole-job deletion to the coordinator holding this job: {writer}.")
+      return self._queue_job_repair_request(request, writer, "delete")
     pipeline, configs = self._mutation_baseline(request, owner)
     if request.get("app_id") not in (None, pipeline["NAME"]):
       raise ValueError("app_id does not match the selected job.")
+    retirements, sources = {}, {}
+    canonical_nodes = set(configs)
+    for node, rows in outstanding.items():
+      sources[node] = []
+      for row in rows:
+        section, binding = handoff_retirement(row)
+        sources[node].append(binding)  # Keep all distinct attempts, including consecutive failed moves to the same worker.
+        # Each tracked attempt gets a separate fenced STOP before the fresh retirement below.
+        if node not in canonical_nodes:
+          if node in retirements and row["blocked_phase"] not in ("retiring_previous", "published_previous"):
+            continue  # Preserve the expected occupant for an untracked legacy retirement.
+          configs[node] = copy.deepcopy(self._load_operation_plan(row)[section][node])
+          retirements[node] = binding
     targets = request.get("target_nodes")
     if targets is not None and (not isinstance(targets, list) or set(targets) != set(configs)):
       raise ValueError("Deletion must target the entire job placement.")
     specs = pipeline["DEEPLOY_SPECS"]
     reference = specs.get("secret_revision")
     # Preserve the prior reference: delete creates no new plaintext revision.
-    for config in configs.values():
+    for node, config in configs.items():
       config.pop("DEEPLOY_OPERATION", None)
-    canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
+      # Old published jobs may still hold inline fields. Whole-job retirement needs only their instance identities.
+      configs[node], _ = self._extract_and_redact_deeploy_dauth_secrets(config)
     revision = self._next_deployment_revision(request["job_id"], specs.get("revision", 0))
     plan = dict(configs={}, previous_configs=configs, canonical_record=canonical_record,
                 canonical_cid=self._get_pipeline_from_cstore(request["job_id"]))
+    if sources:
+      plan.update(handoff_retirements=retirements, handoff_sources=sources)
     # Keep the exact retirement plan under the configured oracle document write policy.
     cid = r1fs_documents.write_r1fs_document(self.r1fs, plan, "deployment-plan.json")
     if not cid:
@@ -383,9 +424,66 @@ class _DeploymentMutationsMixin:
       deadline=now + self.cfg_deployment_readiness_timeout, sequence=0, events=[], sent_at={},
       error=None,
     )
+    if sources:
+      operation.update(handoff_retirements=retirements, handoff_sources=sources)
+    # Ingress can lag the custodian. Check the exact signed plan before sending the first stop.
+    operation["check_delete_scope"] = True
+    self.bc.sign(operation, add_data=True, use_digest=True)
+    try:
+      answer = self._deployment_secret_request("status", operation, check_delete_scope=True)
+    except DeploymentCustodyError as exc:
+      raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.") from exc
+    if answer.get("delete_scope_confirmed") is not True:
+      raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.")
     self._save_operation(operation, message="Whole-job deletion accepted; awaiting confirmed shutdown.")
     self._deployment_operations_event.set()
     return self._accepted_operation_response(operation)
+
+  def _stop_handoff_attempts(self, deletion, plan):
+    """Abort individually tracked attempts on behalf of an explicitly authorized whole-job delete.
+
+    Parameters
+    ----------
+    deletion, plan : dict
+      Signed delete and its immutable per-worker source bindings.
+
+    Returns
+    -------
+    set
+      Addresses still missing an authenticated STOP from an abandoned attempt.
+
+    Examples
+    --------
+    >>> pending = coordinator._stop_handoff_attempts(deletion, plan)  # doctest: +SKIP
+    """
+    sources = plan.get("handoff_sources") or {}
+    if not sources:
+      return set()
+    rows = self._operation_records(job_id=deletion["job_id"], own_only=True)
+    pending = set()
+    for node, bindings in sources.items():
+      for binding in bindings:
+        source = rows.get(binding["source_operation_id"])
+        if not source or source.get("phase") != "completed" or source.get("coordinator") != deletion["coordinator"]:
+          pending.add(node)  # A lagging replica cannot skip a recorded source.
+          continue
+        if binding.get("published_previous") or source["blocked_phase"] == "retiring_previous":
+          continue  # The worker is untracked. Its job/revision-preconditioned fresh retirement follows below.
+        attempt = "deploy" if source["blocked_phase"] == "stopping_failed_rollout" else "restore"
+        section, expected = handoff_retirement(source)
+        if binding != expected:
+          pending.add(node)
+          continue
+        reports = self._node_operation_reports(source, attempt)
+        stop = reports.get(node) or {}
+        identities = source["instances" if attempt == "deploy" else "previous_instances"][node]
+        if stop.get("status") == "stopped" and (stop.get("instances") == [] or report_confirms_retirement(stop, identities)):
+          continue  # A pre-existing signed STOP or a late report also satisfies this exact source/worker.
+        pending.add(node)
+        if self.time() < deletion["deadline"] + DELETE_STOP_GRACE_SECONDS:
+          config = self._load_operation_plan(source)[section][node]
+          self._send_operation_commands(source, {node: config}, attempt, "stop", {}, stop_request=deletion["operation_id"])
+    return pending
 
   def _advance_delete_operation(self, operation):
     """Confirm the entire job stopped before deleting its configuration.
@@ -426,9 +524,14 @@ class _DeploymentMutationsMixin:
     """
     self._replicate_operation(operation)
     plan = self._load_operation_plan(operation)
+    pending = self._stop_handoff_attempts(operation, plan)
     reports = self._node_operation_reports(operation, "retire")
+    for node in operation.get("handoff_retirements", {}):
+      report = reports.get(node) or {}
+      if report.get("status") == "stopped" and report.get("instances") != [] and not report_confirms_retirement(report, operation["previous_instances"][node]):
+        reports.pop(node)  # Partial instance evidence cannot stop an abandoned revision.
     # Only planned workers with verified stop receipts can clear the deletion barrier.
-    missing = [node for node in plan["previous_configs"] if reports.get(node, {}).get("status") != "stopped"]
+    missing = [node for node in plan["previous_configs"] if node in pending or reports.get(node, {}).get("status") != "stopped"]
     if missing:
       # Stop dispatch permanently once the additional hour has elapsed and receipts are still missing.
       if self.time() >= operation["deadline"] + DELETE_STOP_GRACE_SECONDS:
@@ -439,7 +542,8 @@ class _DeploymentMutationsMixin:
         operation.update(recovery="blocked", error=dict(code="STOP_UNCONFIRMED",
                          message="Deletion is waiting for confirmed shutdown on every node.", retryable=True))
         self._save_operation(operation)
-      self._send_operation_commands(operation, plan["previous_configs"], "retire", "retire", reports)
+      self._send_operation_commands(operation, {node: cfg for node, cfg in plan["previous_configs"].items() if node not in pending},
+                                    "retire", "retire", reports)
       return
     tombstone = dict(job_id=str(operation["job_id"]), deleted=True, pipeline_cid=None,
                      operation_id=operation["operation_id"], revision=operation["target_revision"],
