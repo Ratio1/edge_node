@@ -488,7 +488,8 @@ def test_report_endpoint_keeps_invalid_revision_before_any_review_decision(owner
   from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView
   plugin, Plugin = plugin_fixture(owner)
   account = AccountView("alice", True)
-  service = SimpleNamespace(accounts=SimpleNamespace(get_account=lambda _: account), reviewer_snapshot=lambda _: {})
+  service = SimpleNamespace(accounts=SimpleNamespace(get_account=lambda _: account), reviewer_snapshot=lambda _: {},
+                              signing_mode=lambda *_: "node")
   with patch.object(Plugin, "_admitted_snapshot", return_value=({}, "tenant_bound")), \
        patch.object(Plugin, "_execution_service", return_value=service):
     result = plugin.approve_report("job-1", expected_review_revision=-1,
@@ -606,6 +607,9 @@ def test_delete_tenant_does_not_mark_when_audit_is_unavailable(owner):
     marked = False
 
     from extensions.business.cybersec.red_mesh.tenancy.administration import _endpoint
+
+    def signing_mode(self, tenant_id, action_type):
+      return "node"
 
     @_endpoint
     def begin_tenant_delete(self, actor, tenant_id, mark=False, before_change=None, after_mark=None):

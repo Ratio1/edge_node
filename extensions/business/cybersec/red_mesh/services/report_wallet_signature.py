@@ -177,13 +177,15 @@ def _check_shape(wallet_signature):
   return address, signature, typed
 
 
-def recover_signer(wallet_signature):
+def recover_signer(wallet_signature, check_shape=_check_shape):
   """§4.2 steps 1-2, before the report is read: shape, canonical signature form, recovered signer.
 
-  Raises `WalletRefusal`. Returns `{address, signature, typed_data}` with the signature lowercased."""
+  `check_shape` is the exact-shape check of the typed data's own types (the other signed actions of
+  contract §14.3 pass theirs). Raises `WalletRefusal`. Returns `{address, signature, typed_data}` with
+  the signature lowercased."""
   from eth_account import Account
   from eth_account.messages import encode_typed_data
-  address, signature, typed = _check_shape(wallet_signature)
+  address, signature, typed = check_shape(wallet_signature)
   # One accepted form per signature: low `s` and `v` in {27, 28}, so a signature cannot be stored
   # under a second string that recovers to the same address.
   if int(signature[66:130], 16) > SECP256K1_HALF_N or int(signature[130:], 16) not in (27, 28):

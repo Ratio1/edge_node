@@ -15,8 +15,8 @@ from threading import RLock
 from uuid import UUID, uuid4
 
 from .identity import IdentityStoreError, TenantMembership, canonical_account_id, holds_platform_role, resolve_actor
-from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, authorize_tenant_operation, resolve_tenant_roles,
-                     resolve_operation_roles, valid_account_scope)
+from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, authorize_platform_operation,
+                     authorize_tenant_operation, resolve_tenant_roles, resolve_operation_roles, valid_account_scope)
 from .execution import CurrentExecutionFacts, ExecutionBinding, ResolvedExecutionContext
 from .ports import AuditStoreError, TenantStoreError
 from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_address
@@ -194,6 +194,118 @@ def _valid_contract(value):
           and type(value["size_bytes"]) is int and value["size_bytes"] > 0)
 
 
+# RM-292 phase 4a (contract wallet-signed-report-approval §14.1): which actions ask the acting user for a
+# wallet signature. `node` (default) asks nothing; `user_wallet` asks the acting user. The edge never enforces it.
+SIGNING_ACTION_TYPES = ("report_approval", "role_grant", "role_revoke", "membership_grant", "membership_revoke",
+                        "engagement_scope_change", "tenant_delete")
+SIGNING_MODES = ("node", "user_wallet")
+_SIGNING_FIELDS = ("signing_policy", "signing_policy_revision", "signing_policy_changed_by",
+                   "signing_policy_changed_at", "signing_policy_changed_request_id")
+# The operation that admits a caller to ask what an action needs (`get_signing_requirement`).
+_SIGNING_AUTHORITY = {"report_approval": "reports:review", "engagement_scope_change": "engagements:create",
+                      "tenant_delete": "tenants:delete", "role_grant": "tenant_users:manage",
+                      "role_revoke": "tenant_users:manage", "membership_grant": "tenant_users:manage",
+                      "membership_revoke": "tenant_users:manage"}
+
+
+def _signing_map(value):
+  """A stored policy map, whole or partial. A key outside the closed list, or a mode outside
+  `node`/`user_wallet`, fails closed."""
+  if (not isinstance(value, dict)
+      or any(not isinstance(key, str) or key not in SIGNING_ACTION_TYPES
+             or not isinstance(mode, str) or mode not in SIGNING_MODES for key, mode in value.items())):
+    raise TenantStoreError("Invalid signing policy")
+  return value
+
+
+def _whole_signing_map(value):
+  """Every closed-list type, an omitted one `node` (so a later type needs no migration)."""
+  stored = _signing_map(value)
+  return {key: stored.get(key, "node") for key in SIGNING_ACTION_TYPES}
+
+
+def _signing_attribution(changed_by, changed_at):
+  if not isinstance(changed_by, str) or not changed_by or canonical_account_id(changed_by) != changed_by:
+    raise TenantStoreError("Invalid signing policy attribution")
+  try:
+    at = datetime.fromisoformat(changed_at)
+  except (TypeError, ValueError):
+    raise TenantStoreError("Invalid signing policy timestamp") from None
+  if at.tzinfo != timezone.utc:
+    raise TenantStoreError("Invalid signing policy timestamp")
+
+
+def _valid_revision(value):
+  return type(value) is int and value >= 0
+
+
+def tenant_signing_policy(tenant):
+  """`{policy, revision, changed_by, changed_at, changed_request_id}` of a tenant row. A row with none of
+  the five fields (every tenant from before phase 4) reads as all `node`, revision 0; the five are one
+  unit, so some without the others fails closed."""
+  present = [key in tenant for key in _SIGNING_FIELDS]
+  if not any(present):
+    return {"policy": _whole_signing_map({}), "revision": 0, "changed_by": None, "changed_at": None,
+            "changed_request_id": None}
+  if not all(present):
+    raise TenantStoreError("Invalid signing policy record")
+  if not _valid_revision(tenant["signing_policy_revision"]):
+    raise TenantStoreError("Invalid signing policy revision")
+  _signing_attribution(tenant["signing_policy_changed_by"], tenant["signing_policy_changed_at"])
+  try:
+    request_id = _request_id(tenant["signing_policy_changed_request_id"])
+  except AdministrationDenied:
+    raise TenantStoreError("Invalid signing policy request id") from None
+  return {"policy": _whole_signing_map(tenant["signing_policy"]), "revision": tenant["signing_policy_revision"],
+          "changed_by": tenant["signing_policy_changed_by"], "changed_at": tenant["signing_policy_changed_at"],
+          "changed_request_id": request_id}
+
+
+def default_signing_policy(row):
+  """`{policy, revision, changed_by, changed_at}` of the deployment default row; no row is all `node`, revision 0."""
+  if row is None:
+    return {"policy": _whole_signing_map({}), "revision": 0, "changed_by": None, "changed_at": None}
+  if (not isinstance(row, dict) or any(key not in row for key in ("policy", "revision", "changed_by", "changed_at"))
+      or not _valid_revision(row["revision"])):
+    raise TenantStoreError("Invalid signing policy default")
+  _signing_attribution(row["changed_by"], row["changed_at"])
+  return {"policy": _whole_signing_map(row["policy"]), "revision": row["revision"],
+          "changed_by": row["changed_by"], "changed_at": row["changed_at"]}
+
+
+def signing_mode(tenant, action_type):
+  """The mode of one action in the tenant's own map (`node` or `user_wallet`)."""
+  if action_type not in SIGNING_ACTION_TYPES:
+    raise AdministrationDenied(400, "unknown_action_type")
+  return tenant_signing_policy(tenant)["policy"][action_type]
+
+
+def _without_changed_at(row):
+  return {key: value for key, value in row.items() if key not in ("signing_policy_changed_at", "changed_at")}
+
+
+def _signing_dto(policy):
+  dto = {"policy": dict(policy["policy"]), "revision": policy["revision"],
+         "changed_by": policy["changed_by"], "changed_at": policy["changed_at"]}
+  if "changed_request_id" in policy:
+    dto["signing_policy_changed_request_id"] = policy["changed_request_id"]
+  return dto
+
+
+def _signing_changes(policy):
+  """The partial map a caller sent: an object of closed-list keys with a valid mode."""
+  try:
+    return dict(_signing_map(policy))
+  except TenantStoreError:
+    raise AdministrationDenied(400, "invalid_request") from None
+
+
+def _expected_signing_revision(value):
+  if not _valid_revision(value):
+    raise AdministrationDenied(400, "invalid_request")
+  return value
+
+
 # RM-109: what a draft activation adds to the receipt; the tenant copies all but the draft id.
 _DRAFT_TENANT_FIELDS = ("compliance_types", "framework_agreement", "data_handling", "governance")
 _DRAFT_RECEIPT_FIELDS = ("draft_id", *_DRAFT_TENANT_FIELDS)
@@ -303,6 +415,17 @@ class TenantAdministrationService:
                  for key in ("framework_agreement", "data_handling"))
           or not drafts.valid_governance(receipt["governance"])):
         raise TenantStoreError("Invalid creation receipt")
+    # RM-292 phase 4a: the default policy as it was when the receipt was first written, so a retried creation
+    # rebuilds the same tenant. A receipt written before it has none.
+    if "signing_policy_snapshot" in receipt:
+      snapshot = receipt["signing_policy_snapshot"]
+      try:
+        valid = (isinstance(snapshot, dict) and set(snapshot) == {"policy", "default_revision"}
+                 and _valid_revision(snapshot["default_revision"]) and _whole_signing_map(snapshot["policy"]) is not None)
+      except TenantStoreError:
+        valid = False
+      if not valid:
+        raise TenantStoreError("Invalid creation receipt")
     return receipt
 
   @staticmethod
@@ -317,7 +440,14 @@ class TenantAdministrationService:
     # and for the contract's generated baseline.
     contract_terms = {key: receipt[key] for key in ("legal", "contract", *_DRAFT_TENANT_FIELDS, "contract_generated")
                       if key in receipt}
-    return {**contract_terms,
+    # RM-292 phase 4a: the five signing-policy fields, from the receipt's snapshot and never from the current
+    # default. No snapshot (a receipt from before phase 4) builds a tenant with none, which reads as all `node`.
+    snapshot = receipt.get("signing_policy_snapshot")
+    signing = {} if snapshot is None else {
+      "signing_policy": _whole_signing_map(snapshot["policy"]), "signing_policy_revision": 0,
+      "signing_policy_changed_by": receipt["actor_id"], "signing_policy_changed_at": receipt["created_at"],
+      "signing_policy_changed_request_id": receipt["request_id"]}
+    return {**contract_terms, **signing,
       "tenant_id": receipt["tenant_id"], "actor_id": receipt["actor_id"],
       "request_id": receipt["request_id"], "display_name": receipt["display_name"],
       "domain_id": receipt["domain_id"], "created_by": receipt["actor_id"],
@@ -352,7 +482,7 @@ class TenantAdministrationService:
     # does carry it is held to the receipt exactly, which is what makes a tampered or malformed
     # founder fail closed -- no separate validation is needed, and an earlier revision's extra check
     # here was redundant.
-    mutable = ("active", "allow_pentester", "node_failure_policy")
+    mutable = ("active", "allow_pentester", "node_failure_policy", *_SIGNING_FIELDS)
     optional = () if "root_admin_id" in tenant else ("root_admin_id",)
     if (any(tenant.get(key) != value for key, value in expected.items()
             if key not in mutable and key not in optional)
@@ -370,6 +500,7 @@ class TenantAdministrationService:
       if changed_at.tzinfo != timezone.utc:
         raise TenantStoreError("Invalid tenant policy timestamp")
     self._node_failure_policy(tenant)
+    tenant_signing_policy(tenant)  # the five signing-policy fields are one unit
 
   @staticmethod
   def _node_failure_policy(tenant):
@@ -456,7 +587,11 @@ class TenantAdministrationService:
           **draft, "activation": {"actor_id": creator.account_id, "request_id": request_id,
                                   "started_at": datetime.now(timezone.utc).isoformat()},
           "last_release": None})
+      # RM-292 phase 4a: the deployment default, read in this locked step (after `before_change` appended
+      # `tenant_prepared`) and kept in the receipt only; it is not part of the replay comparison.
+      default = self._signing_default()
       receipt = {**intent, "legal": legal, "contract": dict(contract), **terms,
+                 "signing_policy_snapshot": {"policy": default["policy"], "default_revision": default["revision"]},
                  "actor_id": creator.account_id, "request_id": request_id,
                  "initial_admin_generation": admin.account_generation if admin is not None else None,
                  "tenant_id": "tn_" + str(uuid4()),
@@ -753,6 +888,245 @@ class TenantAdministrationService:
               "node_failure_policy_changed_at": datetime.now(timezone.utc).isoformat()}
     self.store.put("tenant", tenant_id, record=tenant)
     return self._detail(tenant, account)
+
+  # RM-292 phase 4a (contract wallet-signed-report-approval §14.1, §14.2): the signing policy. A tenant's map
+  # is five fields on its record; the deployment default is one `signing_policy_default` row. The edge
+  # stores and reports the mode; it never enforces it (a wallet is an extra, never a gate).
+
+  def _signing_default(self):
+    return default_signing_policy(self.store.get("signing_policy_default", "deployment"))
+
+  def signing_mode(self, tenant_id, action_type):
+    """The mode of one action in a tenant's own map. For a caller already admitted to the action."""
+    tenant = self.store.get("tenant", tenant_id)
+    if tenant is None:
+      raise TenantStoreError("Signing policy tenant unavailable")
+    return signing_mode(tenant, action_type)
+
+  def _policy_tenant(self, actor, tenant_id, operation):
+    """Admission to one tenant's signing policy. The Super-Tenant Admin also reaches an inactive prepared
+    tenant (the delete admission's context); a Tenant Admin reads its own active tenant. A tenant being
+    deleted is `tenant_deleting` for everyone admitted to it."""
+    account = self._actor(actor)
+    _, denial = resolve_tenant_roles(account, tenant_id)
+    if denial:
+      raise AdministrationDenied(denial.status_code, denial.error)
+    tenant = self.store.get("tenant", tenant_id)
+    if tenant is None:
+      raise AdministrationDenied(404, "not_found")
+    if isinstance(tenant.get("deleting"), dict):
+      raise AdministrationDenied(409, "tenant_deleting")
+    if not holds_platform_role(account):
+      return self.authorize_tenant_for_account(account, tenant_id, operation)
+    self._validate_tenant(tenant)
+    decision = authorize_tenant_operation(account, operation, TenantPolicyContext(
+      tenant_id, True, tenant["allow_pentester"]))
+    if not decision.allowed:
+      raise AdministrationDenied(decision.status_code, decision.error)
+    return tenant, account
+
+  def _put_confirmed(self, kind, tenant_ids, before, after, fail):
+    """Write `after`. CStore can commit and then fail its read-back, so a failed write is read again: a record
+    equal to `after` (but for its changed-at stamp) landed and is a success; one equal to `before` did
+    not, and `fail()` links the decision; any other or unreadable state is unconfirmed (the error, no `fail`)."""
+    try:
+      self.store.put(kind, *tenant_ids, record=after)
+    except TenantStoreError:
+      stored = self.store.get(kind, *tenant_ids)  # unreadable: this error (503) replaces the write's, unconfirmed
+      if stored is not None and _without_changed_at({key: stored.get(key) for key in after}) == _without_changed_at(after):
+        return
+      if stored == before:
+        if fail is not None:
+          fail()
+      raise
+
+  def _default_manager(self, actor):
+    account = self._actor(actor)
+    decision = authorize_platform_operation(account, "signing_policy_default:manage")
+    if not decision.allowed:
+      raise AdministrationDenied(decision.status_code, decision.error)
+    return account
+
+  @_endpoint
+  def get_signing_policy(self, actor, tenant_id):
+    tenant, _ = self._policy_tenant(actor, tenant_id, "signing_policy:view")
+    return {"tenant_id": tenant_id, **_signing_dto(tenant_signing_policy(tenant))}
+
+  @_endpoint
+  def set_signing_policy(self, actor, tenant_id, policy, expected_revision, before_change=None, fail=None):
+    """Merge `policy` (a partial map) into the tenant's. `before_change(payload)` appends the write-ahead
+    decision and answers its `request_id`, which the record keeps; nothing changed writes nothing."""
+    tenant, account = self._policy_tenant(actor, tenant_id, "signing_policy:update")
+    changes = _signing_changes(policy)
+    expected = _expected_signing_revision(expected_revision)
+    current = tenant_signing_policy(tenant)
+    if current["revision"] != expected:
+      raise AdministrationDenied(409, "signing_policy_conflict", current_revision=current["revision"])
+    merged = {**current["policy"], **changes}
+    if merged == current["policy"]:
+      return {"tenant_id": tenant_id, **_signing_dto(current)}
+    revision = current["revision"] + 1
+    request_id = (before_change({"before": current["policy"], "after": merged, "revision": revision})
+                  if before_change is not None else str(uuid4()))
+    changed_at = datetime.now(timezone.utc).isoformat()
+    self._put_confirmed("tenant", (tenant_id,), tenant, {
+      **tenant, "signing_policy": merged, "signing_policy_revision": revision,
+      "signing_policy_changed_by": account.account_id, "signing_policy_changed_at": changed_at,
+      "signing_policy_changed_request_id": request_id}, fail)
+    return {"tenant_id": tenant_id, **_signing_dto({
+      "policy": merged, "revision": revision, "changed_by": account.account_id, "changed_at": changed_at,
+      "changed_request_id": request_id})}
+
+  @_endpoint
+  def get_signing_policy_default(self, actor):
+    self._default_manager(actor)
+    return _signing_dto(self._signing_default())
+
+  @_endpoint
+  def set_signing_policy_default(self, actor, policy, expected_revision, before_change=None, fail=None):
+    account = self._default_manager(actor)
+    changes = _signing_changes(policy)
+    expected = _expected_signing_revision(expected_revision)
+    stored = self.store.get("signing_policy_default", "deployment")
+    current = default_signing_policy(stored)
+    if current["revision"] != expected:
+      raise AdministrationDenied(409, "signing_policy_conflict", current_revision=current["revision"])
+    merged = {**current["policy"], **changes}
+    if merged == current["policy"]:
+      return _signing_dto(current)
+    revision = current["revision"] + 1
+    if before_change is not None:
+      before_change({"before": current["policy"], "after": merged, "revision": revision})
+    row = {"policy": merged, "revision": revision, "changed_by": account.account_id,
+           "changed_at": datetime.now(timezone.utc).isoformat()}
+    self._put_confirmed("signing_policy_default", ("deployment",), stored, row, fail)
+    return _signing_dto(row)
+
+  @_endpoint
+  def apply_signing_policy_default(self, actor, expected_default_revision, decide=None, fail=None):
+    """Write the default to every tenant that has a record, active or not, one decision entry per changed
+    tenant (contract §14.2). `decide(tenant_id, request_id, payload)` appends the write-ahead entry and
+    answers its `seq` (raising `AuditStoreError` when it cannot); `fail(tenant_id, seq)` is the best-effort
+    `signing_policy_changed_failed`. There is no rollback: each tenant is its own outcome."""
+    try:
+      account = self._default_manager(actor)
+    except AdministrationDenied as denied:
+      if denied.status_code == 403:
+        raise AdministrationDenied(404, "not_found") from None  # concealed, as the other platform calls; nothing appended
+      raise
+    expected = _expected_signing_revision(expected_default_revision)
+    default = self._signing_default()
+    if default["revision"] != expected:
+      raise AdministrationDenied(409, "signing_policy_default_changed", current_revision=default["revision"])
+    batch_id = str(uuid4())
+    result = {"default_revision": default["revision"], "batch_id": batch_id, "applied": [], "unchanged": [],
+              "skipped": [], "failed": [], "unconfirmed": []}
+    rows, unreadable = self.store.list_tenant_records()
+    result["failed"].extend({"tenant_id": tenant_id, "error": "unavailable"} for tenant_id in sorted(unreadable))
+    for tenant in sorted(rows, key=lambda row: row["tenant_id"]):
+      tenant_id = tenant["tenant_id"]
+      if isinstance(tenant.get("deleting"), dict):
+        result["skipped"].append(tenant_id)
+        continue
+      try:
+        current = tenant_signing_policy(tenant)
+      except TenantStoreError:
+        result["failed"].append({"tenant_id": tenant_id, "error": "unavailable"})
+        continue
+      if current["policy"] == default["policy"]:
+        result["unchanged"].append(tenant_id)
+        continue
+      request_id = str(uuid4())  # one decision per tenant and attempt (a retry gets a new one)
+      revision = current["revision"] + 1
+      try:
+        seq = decide(tenant_id, request_id, {
+          "before": current["policy"], "after": default["policy"], "revision": revision, "batch_id": batch_id,
+          "source": "apply_default", "default_revision": default["revision"]}) if decide is not None else None
+      except AuditStoreError:
+        result["unconfirmed"].append(tenant_id)  # nothing was written for this tenant; the slot may be adopted later
+        continue
+      after = {**tenant, "signing_policy": default["policy"], "signing_policy_revision": revision,
+               "signing_policy_changed_by": account.account_id,
+               "signing_policy_changed_at": datetime.now(timezone.utc).isoformat(),
+               "signing_policy_changed_request_id": request_id}
+      try:
+        self.store.put("tenant", tenant_id, record=after)
+        result["applied"].append(tenant_id)
+      except TenantStoreError:
+        # CStore can commit and then fail its read-back: read again before recording anything.
+        try:
+          stored = self.store.get("tenant", tenant_id)
+        except TenantStoreError:
+          result["unconfirmed"].append(tenant_id)
+          continue
+        compared = {key: value for key, value in (stored or {}).items() if key != "signing_policy_changed_at"}
+        if stored is not None and compared == {key: value for key, value in after.items()
+                                               if key != "signing_policy_changed_at"}:
+          result["applied"].append(tenant_id)
+        elif stored == tenant:
+          if fail is not None:
+            fail(tenant_id, seq)
+          result["failed"].append({"tenant_id": tenant_id, "error": "write_failed"})
+        else:
+          result["unconfirmed"].append(tenant_id)
+    return result
+
+  @_endpoint
+  def get_signing_requirement(self, actor, action_type, tenant_id=None):
+    """One mode for one action, for a caller admitted to that action's own authority. `tenant_id` None is a
+    platform change: the Super-Tenant Admin reads the deployment default's mode."""
+    if not isinstance(action_type, str) or action_type not in SIGNING_ACTION_TYPES:
+      raise AdministrationDenied(400, "unknown_action_type")
+    if tenant_id is None:
+      self._default_manager(actor)
+      default = self._signing_default()
+      return {"action_type": action_type, "mode": default["policy"][action_type], "revision": default["revision"]}
+    if action_type == "tenant_delete":
+      # The delete admission admits a marked tenant, so a retry that finishes the delete can ask.
+      tenant, _ = self._tenant_for_delete(actor, tenant_id)
+    else:
+      account = self._actor(actor)
+      _, denial = resolve_tenant_roles(account, tenant_id)
+      if denial:
+        raise AdministrationDenied(denial.status_code, denial.error)
+      tenant = self.store.get("tenant", tenant_id)
+      if isinstance(tenant, dict) and isinstance(tenant.get("deleting"), dict):
+        raise AdministrationDenied(409, "tenant_deleting")
+      tenant, _ = self.authorize_tenant_for_account(account, tenant_id, _SIGNING_AUTHORITY[action_type])
+    policy = tenant_signing_policy(tenant)
+    return {"action_type": action_type, "mode": policy["policy"][action_type], "revision": policy["revision"],
+            **({"resume": True} if isinstance(tenant.get("deleting"), dict) else {})}
+
+  @_endpoint
+  def authorize_tenant_delete_signing(self, actor, tenant_id):
+    """The delete admission for `get_action_signing_payload`; a tenant already marked needs no signature."""
+    tenant, account = self._tenant_for_delete(actor, tenant_id)
+    if isinstance(tenant.get("deleting"), dict):
+      raise AdministrationDenied(409, "signature_not_needed")
+    return {"tenantId": tenant_id, "accountId": account.account_id}
+
+  @_endpoint
+  def resolve_known_actor(self, actor):
+    """`get_action_signature`, first step: a caller with no account gets the common not-found before any scan."""
+    return {"accountId": self._actor(actor).account_id}
+
+  @_endpoint
+  def authorize_action_signature(self, actor, tenant_id):
+    """`get_action_signature`: `audit:view` of the signature's tenant (the tenant need not be active), or the
+    full-portfolio Super-Tenant Admin when it names no tenant that exists (zero hash, or a removed tenant)."""
+    account = self._actor(actor)
+    if tenant_id is None:
+      decision = authorize_platform_operation(account, "audit:view")
+    else:
+      tenant = self.store.get("tenant", tenant_id)
+      if tenant is None:
+        raise AdministrationDenied(404, "not_found")
+      _, denial = resolve_tenant_roles(account, tenant_id)
+      decision = denial or authorize_tenant_operation(account, "audit:view", TenantPolicyContext(
+        tenant_id, True, tenant.get("allow_pentester") is True))
+    if not decision.allowed:
+      raise AdministrationDenied(404, "not_found")
+    return {"accountId": account.account_id}
 
   @_endpoint
   def get_tenant_members(self, actor, tenant_id):
@@ -3624,10 +3998,32 @@ class TenantAdministrationService:
     return self._engagement_row(self.store.get("engagement", tenant_id, old["engagement_id"])) if revoke else None
 
   @_endpoint
-  def activate_engagement_draft(self, actor, engagement_draft_id, documents=None, revoke_superseded=False):
-    return self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded)
+  def activate_engagement_draft(self, actor, engagement_draft_id, documents=None, revoke_superseded=False, signing=None):
+    return self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded, signing=signing)
 
-  def _activate_draft(self, actor, engagement_draft_id, documents, revoke_superseded, amendment=False, preflight=False, audit=None):
+  @_endpoint
+  def engagement_signing_scope(self, actor, engagement_draft_id, documents=None, revoke_superseded=False):
+    """RM-292 phase 4a: what `get_action_signing_payload` signs for a superseding activation. The activation's
+    own admission and preflight, then the shared scope; it writes nothing."""
+    scope = self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded, preflight=True, want_scope=True)
+    if scope is None:
+      raise AdministrationDenied(409, "signature_not_needed")  # the engagement exists: this call would replay
+    return scope
+
+  @staticmethod
+  def _scope_of_draft(row, request, supersedes, revoke_superseded, contract_sha256, packs):
+    """The `scope` a superseding activation signs (contract §14.3, frozen): built from the resolved draft row,
+    the normalized window the record will hold and the documents it binds, never from client input. One
+    builder for the payload and the locked check. `display_name` and `context` are not scope."""
+    stored = normalize_engagement_assets([with_scope(entry) for entry in row["assets"]])
+    return {"supersedes": supersedes, "revoke_superseded": revoke_superseded,
+            "contract_id": engagement_drafts.contract_pick(row) or tenant_contracts.FIRST_CONTRACT_ID,
+            "contract_sha256": contract_sha256, "valid_from": request["valid_from"], "valid_until": request["valid_until"],
+            "assets": stored, "roe": engagement_drafts.roe(row),
+            "document_sha256s": sorted(document["sha256"] for document in packs)}
+
+  def _activate_draft(self, actor, engagement_draft_id, documents, revoke_superseded, amendment=False, preflight=False,
+                      audit=None, signing=None, want_scope=False):
     """One locked step, no marker. `documents` are the draft's packs (`signed`, `generated`) as
     `resolve_engagement_pack` verified them outside this lock, each bound to this draft and the
     pack slot; this method never reads the document store.
@@ -3646,6 +4042,13 @@ class TenantAdministrationService:
 
     RM-249: a draft picking a contract draft goes live only for its activation (`amendment`);
     `preflight` runs the checks and returns before the write.
+
+    RM-292 phase 4a: `want_scope` (with `preflight`) also looks up the contract and answers the scope a
+    superseding activation signs. `signing` is `{"supplied": bool, "apply": callable}` for the call of
+    `activate_engagement_draft`: in the locked new-decision branch of a draft that `supersedes`, after the
+    scope is built and the write is ready, `apply(account_id, tenant_id, scope, tenant)` verifies the
+    signature and records it, and its answer rides in the result under `signature`. The write itself, its
+    replay, resume and recovery are untouched; a replay verifies nothing.
     """
     account = self._actor(actor, creator=True)
     row = self._engagement_draft(engagement_draft_id)
@@ -3671,6 +4074,9 @@ class TenantAdministrationService:
     supersedes = row.get(engagement_drafts.SUPERSEDES)
     if type(revoke_superseded) is not bool or (revoke_superseded and supersedes is None):
       raise AdministrationDenied(400, "invalid_request")
+    # RM-292 phase 4a: first creation is not a scope change, so it takes no wallet signature (owner Q1).
+    if supersedes is None and (want_scope or (signing is not None and signing["supplied"])):
+      raise AdministrationDenied(400, "wallet_signature_not_allowed")
     if not amendment and self._pending_pick(tenant_id, engagement_drafts.contract_pick(row)):
       raise AdministrationDenied(409, "contract_not_active")
     slot = row["document"]
@@ -3690,7 +4096,8 @@ class TenantAdministrationService:
     if supersedes is not None:
       self._replaceable(tenant_id, supersedes)
     # RM-133: the draft's pick, checked again now (the contract may have gone since the pick).
-    contract_sha256 = None if preflight else self._tenant_contract_sha256(tenant, engagement_drafts.contract_pick(row))
+    contract_sha256 = (None if preflight and not want_scope
+                       else self._tenant_contract_sha256(tenant, engagement_drafts.contract_pick(row)))
     generated = slot["generated"]
     packs = [{**stored["signed"], "kind": "agreement", "title": "Engagement pack",
               "comment": "" if generated is None else engagement_drafts.BASELINE_PREFIX + generated["sha256"]}]
@@ -3727,8 +4134,13 @@ class TenantAdministrationService:
                                   engagement_drafts.added_refs(row))
       except EngagementInvalid as exc:
         raise AdministrationDenied(400, exc.code) from None
+    scope = None
+    if supersedes is not None and (want_scope or signing is not None):
+      scope = {"scope": self._scope_of_draft(row, request, supersedes, revoke_superseded, contract_sha256, packs),
+               "tenantId": tenant_id, "accountId": account.account_id, "engagementDraftId": engagement_draft_id,
+               "supersedes": supersedes}
     if preflight:
-      return None
+      return scope
     record = self._engagement_record(account, tenant_id, request_id, request, contract_sha256, packs, supersedes)
     # The draft's own copies (already validated by `completeness`); the library is not read.
     stored = normalize_engagement_assets([with_scope(entry) for entry in row["assets"]])
@@ -3736,6 +4148,10 @@ class TenantAdministrationService:
     record = self._with_assets(record, stored)
     if supersedes is not None:
       record["revoke_superseded"] = revoke_superseded
+    signature = None
+    if scope is not None and signing is not None:
+      # Verified and recorded here, in the new-decision branch only, before today's write: no append happens here.
+      signature = signing["apply"](account.account_id, tenant_id, scope, tenant)
     if audit:
       audit.before("engagement_created", account, "engagement", engagement_id,
                    {"tenant_id": tenant_id, "engagement_id": engagement_id, "engagement_hash": record["engagement_hash"]},
@@ -3746,7 +4162,8 @@ class TenantAdministrationService:
     revoked = self._finish_replacement(record, account, audit)
     self.store.delete("engagement_draft", engagement_draft_id)
     return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": False,
-            "engagementHash": record["engagement_hash"], "actor": account.account_id, "revoked": revoked}
+            "engagementHash": record["engagement_hash"], "actor": account.account_id, "revoked": revoked,
+            **({"signature": signature} if signature is not None else {})}
 
   # RM-133 step 2: contract drafts, a tenant's further contracts prepared on the active tenant. A
   # full-portfolio Super-Tenant Admin only, after the tenant check (as `get_tenant_contract`). The

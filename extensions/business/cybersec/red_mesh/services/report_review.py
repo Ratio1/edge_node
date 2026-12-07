@@ -266,6 +266,8 @@ def _write(owner, repo, state, event_type, ledger, wallet_digest=None):
       "job_id": state.job_id, "state": state.state,
       "review_revision": state.review_revision, "pass_nr": state.pass_nr,
       "change_payload": state.to_dict(),
+      # §14.4: the policy asked for a wallet and the decision is written without one.
+      **({"wallet_signed": False} if state.wallet_required and state.wallet_signature is None else {}),
     })
     if state.wallet_signature is not None:
       try:
@@ -342,8 +344,15 @@ def _expected_message(owner, job_id, job_specs, snapshot_mode, signer, reviewer,
               "organization": reviewer["organization"]})
 
 
+def wallet_signature_intent_valid(value):
+  """`reviewed_intent` of an approval: exactly `reportSha256` and `nis2Submission`, both strings."""
+  return (isinstance(value, dict) and set(value) == {"reportSha256", "nis2Submission"}
+          and all(isinstance(item, str) for item in value.values()))
+
+
 def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
-            checked_job, snapshot_mode, ledger, reviewer, wallet_signature=None):
+            checked_job, snapshot_mode, ledger, reviewer, wallet_signature=None,
+            wallet_required=False, reviewed_intent=None):
   """Write `verdict` for the latest pass under the fence; shared by approve and reject.
 
   `reviewer` is the actor's profile as of now (`{full_name, signature, organization}`, the plugin
@@ -352,7 +361,11 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   snapshot: the row reads as one written before RM-155.
 
   `wallet_signature` (approve only) is `{address, signature, typed_data}`; it is verified under the
-  lock before any write and stored on the row. A replay stores nothing, so it is not verified."""
+  lock before any write and stored on the row. A replay stores nothing, so it is not verified.
+
+  RM-292 phase 4a: `wallet_required` (the tenant's mode is `user_wallet`) is stored on the row, and an unsigned
+  approval then writes `wallet_signed: false` on its decision entry. `reviewed_intent`
+  (`{reportSha256, nis2Submission}`, §14.6) is compared under the lock after the replay check."""
   hmac_secret = str(getattr(owner, "cfg_instance_id", "") or "redmesh-report-review")
   safe_note = _safe_text(note or "", hmac_secret=hmac_secret, max_len=1000).strip()
   if verdict == "rejected" and not safe_note:
@@ -364,8 +377,11 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   if reviewer is not None and not reviewer.get("full_name"):
     return _error("reviewer_profile_incomplete", job_id,
                   "Save your full name in your profile before approving or rejecting a report.")
-  if wallet_signature is not None and reviewer is None:
+  if (wallet_signature is not None or reviewed_intent is not None) and reviewer is None:
     return _error("reviewer_profile_incomplete", job_id, "A wallet signature needs the reviewer's profile.")
+  if reviewed_intent is not None and not (
+      verdict == "approved" and wallet_signature_intent_valid(reviewed_intent)):
+    return _error("invalid_request", job_id, "reviewed_intent is not a report approval intent.")
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
     latest = _latest_pass_nr(job_specs)
@@ -393,9 +409,21 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     if review is not None and review.state == verdict and reopened is None:
       result = _view(owner, job_id, job_specs, rows)
       result["idempotent_replay"] = True
+      if wallet_signature is not None:
+        result["wallet_signature_committed"] = False  # a replay verifies and stores nothing (§14.4)
       return result
     verified = None
     stored_signature = None
+    if reviewed_intent is not None:
+      try:
+        rebuilt = _expected_message(owner, job_id, job_specs, snapshot_mode, signer, reviewer, current + 1,
+                                    submission_ref, int(_owner_time(owner)))
+        for key in ("reportSha256", "nis2Submission"):
+          if reviewed_intent[key] != rebuilt[key]:
+            raise wallet.WalletRefusal("wallet_typed_data_mismatch", "The reviewed report changed.",
+                                       detail={"field": key})
+      except wallet.WalletRefusal as refusal:
+        return _error(refusal.code, job_id, refusal.message, **refusal.detail)
     if wallet_signature is not None:
       try:
         now = _owner_time(owner)
@@ -419,12 +447,16 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       decided_at=_utc_timestamp(_owner_time(owner)),
       nis2_submission_ref=submission_ref,
       wallet_signature=stored_signature,
+      wallet_required=True if wallet_required else None,
       **_snapshot(reviewer, signer, job_specs),
     )
     _write(owner, repo, state, EVENT_APPROVED if verdict == "approved" else EVENT_REJECTED, ledger,
            wallet_digest=verified["digest"] if verified else None)
     rows[latest] = state
-    return _view(owner, job_id, job_specs, rows)
+    result = _view(owner, job_id, job_specs, rows)
+    if verified is not None:
+      result["wallet_signature_committed"] = True
+    return result
 
 
 def _snapshot(reviewer, signer, job_specs):
@@ -439,7 +471,7 @@ def _snapshot(reviewer, signer, job_specs):
 
 def approve_report(owner, job_id, *, expected_review_revision=None, note="", actor="",
                    checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer,
-                   wallet_signature=None):
+                   wallet_signature=None, wallet_required=False, reviewed_intent=None):
   """Approve the report for the latest pass. Refused with `approve_blocked` while the gate says no.
 
   An approve over an existing approval at the current revision is a replay and
@@ -448,7 +480,8 @@ def approve_report(owner, job_id, *, expected_review_revision=None, note="", act
   """
   return _decide(owner, job_id, "approved", expected_review_revision=expected_review_revision,
                  note=note, actor=actor, checked_job=checked_job, snapshot_mode=snapshot_mode,
-                 ledger=ledger, reviewer=reviewer, wallet_signature=wallet_signature)
+                 ledger=ledger, reviewer=reviewer, wallet_signature=wallet_signature,
+                 wallet_required=wallet_required, reviewed_intent=reviewed_intent)
 
 
 def get_report_approval_payload(owner, job_id, *, expected_review_revision=None, actor="",

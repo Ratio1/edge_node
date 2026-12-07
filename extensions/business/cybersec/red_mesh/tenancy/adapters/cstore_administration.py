@@ -29,9 +29,11 @@ MAX_ENUMERATED_RECORDS = 10000
 # RM-139: `super_tenant_integration` is the STA override of one deployment integration, keyed by its id.
 # RM-155: `account_profile` is the person behind an account, keyed by the account id.
 # RM-261: `supporting_document` is keyed `(tenant_id, owner_id, sd_<uuid>)`; its owner is an engagement or a contract.
+# RM-292 phase 4a: `signing_policy_default` is one row per deployment, keyed `deployment`; the service reads it.
 _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration", "engagement", "tenant_draft",
                     "engagement_draft", "super_tenant_profile", "tenant_asset", "tenant_contract_draft",
-                    "super_tenant_branding", "super_tenant_integration", "account_profile", "supporting_document"})
+                    "super_tenant_branding", "super_tenant_integration", "account_profile", "supporting_document",
+                    "signing_policy_default"})
 
 
 class CstoreTenantAdministrationStore:
@@ -217,7 +219,7 @@ class CstoreTenantAdministrationStore:
       raise TenantStoreError("Tenant storage enumeration is unavailable")
     return records
 
-  def _fields(self, kind, tenant_id=None, node_address=None):
+  def _fields(self, kind, tenant_id=None, node_address=None, on_invalid_field=None):
     for key, raw in self._records().items():
       # A deleted record (RM-107 `delete`) is a tombstone, not a row.
       if raw is None:
@@ -235,8 +237,14 @@ class CstoreTenantAdministrationStore:
         # corruption cannot block an unrelated assignment.
         if node_address is not None and (len(field) < 4 or field[3] != node_address):
           continue
-        if key != self._location(kind, field[2:])[1]:
-          raise TenantStoreError("Invalid tenant storage field")
+        try:
+          if key != self._location(kind, field[2:])[1]:
+            raise TenantStoreError("Invalid tenant storage field")
+        except TenantStoreError:
+          if on_invalid_field is None:
+            raise
+          on_invalid_field(field[2:])  # the caller makes it that row's failure and the scan goes on
+          continue
         yield field[2:], raw
 
   def list_node_assignments(self, tenant_id):
@@ -297,6 +305,30 @@ class CstoreTenantAdministrationStore:
         found.append(ids)
     return found
 
+  def _is_foundation_projection(self, decoded, ids):
+    return (isinstance(decoded, dict) and "kind" not in decoded and "ids" not in decoded
+            and len(ids) == 1 and type(decoded.get("schemaVersion")) is int
+            and decoded["schemaVersion"] == 1 and decoded.get("namespace") == self._namespace
+            and decoded.get("tenant_id") == ids[0] and type(decoded.get("active")) is bool
+            and type(decoded.get("allow_pentester")) is bool)
+
+  def list_tenant_records(self):
+    """RM-292 phase 4a: `(rows, unreadable)`: every validated tenant row, active or not (a prepared tenant and
+    one being deleted included), and the ids of the rows that do not validate, so one corrupt row costs only
+    itself. `list_tenants` lists the active ones only."""
+    rows, unreadable = [], []
+    for ids, raw in self._fields("tenant", on_invalid_field=lambda ids: unreadable.append(str(ids[0]))):
+      try:
+        decoded = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+        if self._is_foundation_projection(decoded, ids):
+          continue  # never published here (as `list_tenants`); any other object fails validation below
+        rows.append(self._validate(decoded, "tenant", ids))
+      except (ValueError, UnicodeError, RecursionError, TenantStoreError):
+        unreadable.append(str(ids[0]))
+    # A corrupt duplicate key of a tenant that also has a valid row is not that tenant's failure.
+    valid = {row["tenant_id"] for row in rows}
+    return rows, sorted({tenant_id for tenant_id in unreadable if tenant_id not in valid})
+
   def list_tenants(self):
     rows = []
     for ids, raw in self._fields("tenant"):
@@ -306,10 +338,7 @@ class CstoreTenantAdministrationStore:
         raise TenantStoreError("Invalid tenant storage record") from exc
       # Foundation projections have no administration DTO fields and were never published here.
       if isinstance(decoded, dict) and "kind" not in decoded and "ids" not in decoded:
-        if (len(ids) == 1 and type(decoded.get("schemaVersion")) is int
-            and decoded["schemaVersion"] == 1 and decoded.get("namespace") == self._namespace
-            and decoded.get("tenant_id") == ids[0] and type(decoded.get("active")) is bool
-            and type(decoded.get("allow_pentester")) is bool):
+        if self._is_foundation_projection(decoded, ids):
           continue
         raise TenantStoreError("Invalid tenant storage record")
       row = self._validate(decoded, "tenant", ids)

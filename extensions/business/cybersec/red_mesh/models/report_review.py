@@ -72,6 +72,9 @@ class ReportReviewState:
   # RM-292 phase 3, optional within 2.0.0: the reviewer's EIP-712 signature of this approval, left
   # out of the dict when absent. A later profile edit never rewrites it.
   wallet_signature: dict | None = None
+  # RM-292 phase 4a (contract §14.5): `True` when the tenant's mode was `user_wallet` at the decision. A row
+  # with it and no `wallet_signature` reads "Not wallet-signed"; a malformed value reads as absent.
+  wallet_required: bool | None = None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -102,6 +105,7 @@ class ReportReviewState:
       reviewer_org=_optional_text(payload.get("reviewer_org")),
       self_approved=payload["self_approved"] if type(payload.get("self_approved")) is bool else None,
       wallet_signature=_wallet_signature(payload.get("wallet_signature")),
+      wallet_required=True if payload.get("wallet_required") is True else None,
     )
 
 
