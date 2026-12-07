@@ -1,6 +1,6 @@
 {
   "schema": "redmesh.framework_manifest.v1",
-  "manifest_version": 5,
+  "manifest_version": 6,
   "packs": [
     {
       "pack_id": "ro.dnsc.o1-2026",
@@ -206,9 +206,14 @@
       "text_schema": "redmesh.framework_text.v1",
       "pack_sha256": "653dff4cf6d58f6e35d098282fd89f564184e7523f1056e9d10b7eb53182738f",
       "text_sha256": {
-        "en": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88"
+        "en": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88",
+        "ro": "150c34f3ad4c828506ea13542d22d799bc4bc0cece77e0b8f13fb2b69b76a0d9"
       },
       "languages": [
+        "en",
+        "ro"
+      ],
+      "official": [
         "en"
       ],
       "licence": {

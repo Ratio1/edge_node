@@ -97,12 +97,12 @@ class TestShippedManifest(unittest.TestCase):
 
   def test_pack_ids_and_the_dnsc_entry_come_from_the_manifest(self):
     manifest = packs.load_manifest()
-    self.assertEqual((manifest["schema"], manifest["manifest_version"]), ("redmesh.framework_manifest.v1", 5))
+    self.assertEqual((manifest["schema"], manifest["manifest_version"]), ("redmesh.framework_manifest.v1", 6))
     self.assertEqual(packs.list_framework_pack_ids(), (DNSC, "eu.ec.ir-2024-2690", "us.nist.csf-2.0", "us.aicpa.tsc-2017-r2022"))
     dnsc = packs.manifest_pack(DNSC)
     self.assertEqual((dnsc["version"], dnsc["status"], dnsc["scoring"], dnsc["languages"]), (2, "active", "maturity_two_axis.v1", ["ro", "en"]))
     self.assertEqual({entry["pack_id"]: entry["official"] for entry in manifest["packs"]},
-                     {DNSC: ["ro"], "eu.ec.ir-2024-2690": ["ro", "en"], "us.nist.csf-2.0": ["en"]})
+                     {DNSC: ["ro"], "eu.ec.ir-2024-2690": ["ro", "en"], "us.nist.csf-2.0": ["en"], "us.aicpa.tsc-2017-r2022": ["en"]})
     self.assertEqual(dnsc["rules"]["entity_fields"], ["dnsc_unique_id", "external_supplier"])
     self.assertEqual(dnsc["entries"][0]["country"], "RO")
     self.assertIs(dnsc["licence"]["ship_text"], True)
@@ -117,11 +117,12 @@ class TestShippedManifest(unittest.TestCase):
       self.assertTrue(set(entry["official"]) <= set(entry["languages"]))
 
   def test_shipped_alternate_text_coverage_and_provenance(self):
-    for pid, language in ((DNSC, "en"), ("us.nist.csf-2.0", "ro"), ("eu.ec.ir-2024-2690", "ro")):
+    for pid, language in ((DNSC, "en"), ("us.nist.csf-2.0", "ro"), ("eu.ec.ir-2024-2690", "ro"), ("us.aicpa.tsc-2017-r2022", "ro")):
       with self.subTest(pack=pid):
         source = packs.load_framework_text(pid)
         alternate = packs.load_framework_text(pid, language)
         self.assertEqual(list(alternate["controls"]), list(source["controls"]))
+        self.assertEqual([n["id"] for n in alternate.get("hierarchy", [])], [n["id"] for n in source.get("hierarchy", [])])
         for ref, control in source["controls"].items():
           for field in ("requirement", "guidance"):
             if control.get(field):
@@ -162,7 +163,11 @@ class TestShippedManifest(unittest.TestCase):
       "pack:us.nist.csf-2.0@2": "c8649acc218f1cc1ffdc5176c08bca96775112bea9eea54c235da793f4c10e92",
       "text:us.nist.csf-2.0@2": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d",
       "pack:us.aicpa.tsc-2017-r2022@1": "653dff4cf6d58f6e35d098282fd89f564184e7523f1056e9d10b7eb53182738f",
-      "text:us.aicpa.tsc-2017-r2022@1": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88"}
+      "text:us.aicpa.tsc-2017-r2022@1": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88",
+      "text:ro.dnsc.o1-2026@2.en": "75f067a66d7e613016f8ad9d50be759e28eb0fb770141f610f1cee72d7dae161",
+      "text:eu.ec.ir-2024-2690@2.ro": "2b3e9bec034af9005f914ad2b03f3c00893ebb91ac241cca73ad42dfbff4f0fa",
+      "text:us.nist.csf-2.0@2.ro": "9b77a64cb5ddcd98a1bd7d0d7b71856cf43854b910beb9c9ba3bd7ac6c9adee0",
+      "text:us.aicpa.tsc-2017-r2022@1.ro": "150c34f3ad4c828506ea13542d22d799bc4bc0cece77e0b8f13fb2b69b76a0d9"}
     actual = {}
     manifest = packs.load_manifest()
     owned, orphans = disk_files(SHIPPED, manifest)
@@ -231,10 +236,13 @@ class TestManifestSchema(unittest.TestCase):
         call("nope")
 
   def test_frozen_context_digests_of_shipped_packs_stay_pinned(self):
+    # Digests at manifest_version 6. They differ from the version 4 pins (2cf5e905..., 33fb4366...,
+    # 3bbde89d...) only by that field: the frozen context embeds `manifest_version`.
     pinned = {
-      DNSC: "2cf5e9055e22179c3de20589ad10ee323a43577a1909b2032bad206bdc747467",
-      "eu.ec.ir-2024-2690": "33fb4366c90a6f05a6c94dce154dd9b96ff7d1b74f389b9c7728d46b1ad618fc",
-      "us.nist.csf-2.0": "3bbde89d851e02fa54a8cda117621a05685281be789ab9eebbb087388cd83325",
+      DNSC: "68ca96cca8a8fe64fb50bdfb09135577be18506b8addbaf4f231971438b137fe",
+      "eu.ec.ir-2024-2690": "ff878703405a88152231969fdf6e92d2aa6e3693285bbc18fbd5ec5f86360750",
+      "us.nist.csf-2.0": "0993bb73ed094e12b3df0fc24f9d3ed75df7009bbc5fe37bc4f46ba931180c80",
+      "us.aicpa.tsc-2017-r2022": "ba3ff74bee9cdf675cee959a124cc743bc4cddfa239b690d4554b4a4832c922f",
     }
     for pid, digest in pinned.items():
       with self.subTest(pid=pid):

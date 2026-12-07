@@ -322,6 +322,10 @@
       ]
     },
     {
+      "code": "host_credential_store_failed",
+      "params": []
+    },
+    {
       "code": "insufficient_funds",
       "params": []
     },
