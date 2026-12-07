@@ -23,6 +23,11 @@ def sha(path):
   return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def text_files(directory, pid):
+  """Every text file on disk for a pack: unsuffixed and language-suffixed."""
+  return set(directory.glob(f"framework-text.{pid}.json")) | set(directory.glob(f"framework-text.{pid}.*.json"))
+
+
 def hash_mismatches(directory, manifest):
   """Pack and text files whose SHA-256 differs from the manifest (a text file per language)."""
   bad = []
@@ -30,11 +35,15 @@ def hash_mismatches(directory, manifest):
     pid = pack["pack_id"]
     if sha(directory / f"framework-pack.{pid}.json") != pack["pack_sha256"]:
       bad.append(f"pack:{pid}")
+    checked = set()
     for language, digest in pack["text_sha256"].items():
       path = next((p for p in (directory / f"framework-text.{pid}.{language}.json",
                                directory / f"framework-text.{pid}.json") if p.is_file()), None)
       if path is None or sha(path) != digest:
         bad.append(f"text:{pid}:{language}")  # a missing file counts as a mismatch
+      checked.add(path)
+    for path in sorted(text_files(directory, pid) - checked):
+      bad.append(f"stray:{path.name}")  # a text file on disk the manifest has no hash for
   return bad
 
 
@@ -107,9 +116,12 @@ class TestShippedManifest(unittest.TestCase):
     for pack in packs.load_manifest()["packs"]:
       pid, version = pack["pack_id"], pack["version"]
       actual[f"pack:{pid}@{version}"] = sha(SHIPPED / f"framework-pack.{pid}.json")
-      text_path = SHIPPED / f"framework-text.{pid}.json"
-      if text_path.is_file() or pack["licence"]["ship_text"]:  # an ids-only pack may ship no text
-        actual[f"text:{pid}@{version}"] = sha(text_path)
+      files = text_files(SHIPPED, pid)
+      if not files and pack["licence"]["ship_text"]:  # an ids-only pack may ship no text
+        actual[f"text:{pid}@{version}"] = None
+      for path in files:  # every text file, so a language-suffixed one is pinned too
+        suffix = path.name[len(f"framework-text.{pid}"):-len(".json")]
+        actual[f"text:{pid}@{version}{suffix}"] = sha(path)
     self.assertEqual(actual, pinned)
 
   def test_fixture_packs_match_their_manifest_hashes(self):
