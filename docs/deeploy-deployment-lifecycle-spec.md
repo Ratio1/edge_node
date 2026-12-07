@@ -781,7 +781,9 @@ A failed, previously published handoff keeps the prior publication and its signe
 history. The owner can review a fresh stateless move. The proposal names the
 previous placement and every unresolved handoff worker, and the receiving
 coordinator checks that scope again on approval. A late authenticated STOP can
-reduce this set. A heartbeat or elapsed time supplies no shutdown evidence.
+reduce this set. Each signed replacement keeps the previous published worker
+bindings in its plan before changing the pointer, including on the first move.
+A heartbeat or elapsed time supplies no shutdown evidence.
 Jobs with persistent volumes and managed services retain their state and require
 their normal recovery procedure. A never-published paid successor retains its
 single reservation until both attempts have confirmed cleanup and abandoned

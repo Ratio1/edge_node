@@ -699,6 +699,36 @@ class JobRepairHttpTests(unittest.TestCase):
     self.replay.c._advance_deployment_operation(child)
     self.assertEqual(len(self.replay.c.commands), 2)
 
+    # A first successful handoff can leave the entire prior placement offline.
+    c, state = self.replay.c, self.replay.state
+    initial_nodes = set(self.replay.stored["DEEPLOY_SPECS"]["current_target_nodes"])
+    self.assertTrue(initial_nodes.isdisjoint(child["nodes"]))
+    report(state, child, "deploy", "ready")
+    c._advance_deployment_operation(child)
+    c._advance_deployment_operation(child)
+    self.assertEqual(child["outcome"], "succeeded")
+    self.assertNotIn(self.replay.cid, state.blobs.data)
+
+    # Read the new pointer with no live sightings of the previous placement.
+    canonical = c._get_pipeline_from_cstore(31)
+    c.known.clear()
+    c.get_job_pipeline_from_cstore = lambda *a, **k: state.blobs.get_json(canonical)
+    c.bc.get_job_details = lambda job_id: {"escrowOwner": "owner"}
+    accepted = c._admit_delete_operation(
+      dict(job_id=31, expected_revision=child["target_revision"], request_id="delete-after-first-move"),
+      {"escrow_owner": "owner"},
+    )
+    deletion = c._operation_records()[accepted["operation_id"]]
+    self.assertEqual(set(deletion["handoff_sources"]), initial_nodes)
+    self.assertEqual(set(deletion["previous_nodes"]), initial_nodes | set(child["nodes"]))
+    c._advance_delete_operation(deletion)
+    report(state, deletion, "retire", "stopped")
+    # The fixture emits a single revision. Remove the prior workers' rows until their exact receipts arrive.
+    for node in initial_nodes:
+      del state.public[lifecycle.NODE_OPERATIONS_HKEY, node + "|retire"]
+    c._advance_delete_operation(deletion)
+    self.assertEqual(c._get_pipeline_from_cstore(31), canonical)
+
   def test_stateless_replacement_rejects_missing_attestation_and_stateful_edits(self):
     request = self.replacement_request()
     request["repair"]["accept_unconfirmed_stop"] = False

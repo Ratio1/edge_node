@@ -1756,12 +1756,11 @@ class _DeploymentOperationsMixin:
             if set(configs) == set(previous_configs):
               plan["placement_coordinator"] = writer  # A local settings or resource edit preserves the historical writer.
     if replacement and not is_create:
-      history = self._operation_records(job_id=job_id).values()
-      if outstanding_handoffs(row for row in history if row["owner"].lower() == owner.lower()):
-        # C may publish while the original A is still offline. Freeze A's redacted binding before the pointer moves.
-        original = self._previous_deployment_configs(stored_pipeline, reports={})
-        plan["handoff_previous"] = {node: self._extract_and_redact_deeploy_dauth_secrets(config)[0]
-                                    for node, config in original.items()}
+      # Any signed replacement may publish while its original workers have yet to stop.
+      original = self._previous_deployment_configs(stored_pipeline, reports={})
+      # Freeze the previous binding before publication can release its CID.
+      plan["handoff_previous"] = {node: self._extract_and_redact_deeploy_dauth_secrets(config)[0]
+                                  for node, config in original.items()}
     if budgets:
       plan["resource_requirements"] = budgets  # Immutable desired CPU, RAM and persistent disk allocations.
       for node, required in budgets.items():
