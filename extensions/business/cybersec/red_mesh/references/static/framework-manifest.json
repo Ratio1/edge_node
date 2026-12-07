@@ -1,6 +1,6 @@
 {
   "schema": "redmesh.framework_manifest.v1",
-  "manifest_version": 4,
+  "manifest_version": 5,
   "packs": [
     {
       "pack_id": "ro.dnsc.o1-2026",
@@ -175,6 +175,62 @@
           },
           "sector_coverage": "cross_sector",
           "sector_scope_note": "Voluntary cross-sector framework catalogue, usable beyond these 18 named sectors; mandates may separately apply."
+        }
+      ]
+    },
+    {
+      "pack_id": "us.aicpa.tsc-2017-r2022",
+      "title": "SOC 2 readiness — AICPA Trust Services Criteria (2017, rev. 2022)",
+      "version": 1,
+      "status": "active",
+      "supersedes": null,
+      "derived_from": null,
+      "scoring": "compliance_status.v1",
+      "pack_schema": "redmesh.framework_pack.v1",
+      "text_schema": "redmesh.framework_text.v1",
+      "pack_sha256": "653dff4cf6d58f6e35d098282fd89f564184e7523f1056e9d10b7eb53182738f",
+      "text_sha256": {
+        "en": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88"
+      },
+      "languages": [
+        "en"
+      ],
+      "licence": {
+        "id": "aicpa-tsc-ids-redmesh-labels",
+        "attribution": "Criterion ids from the AICPA 2017 Trust Services Criteria (revised points of focus, 2022), © AICPA. Labels by RedMesh. Only a licensed CPA firm issues a SOC 2 report. Labels are topic names, not the criteria: assess each criterion against the full AICPA text.",
+        "ship_text": false
+      },
+      "rules": {
+        "justification_required": false,
+        "exclusion_reason_required": true,
+        "remediation_on_fail": false,
+        "signoff_required": false,
+        "entity_fields": [],
+        "level_provenance_kinds": [],
+        "exports": [
+          "json",
+          "csv",
+          "pdf"
+        ]
+      },
+      "assessment_label": "SOC 2 readiness self-assessment",
+      "entries": [
+        {
+          "country": null,
+          "jurisdiction": "WORLDWIDE",
+          "sectors": [],
+          "legal_force": "voluntary",
+          "accepted_alternatives": [],
+          "source_url": "https://www.aicpa-cima.com/resources/landing/system-and-organization-controls-soc-suite-of-services",
+          "legal_reference": "AICPA Trust Services Criteria (2017), revised points of focus (2022)",
+          "verified_at": "2026-12-07",
+          "verified_by": "project-red-mesh:RM-301 research (ids pending primary check, Q5)",
+          "sector_taxonomy": {
+            "id": "redmesh.nis2-sectors",
+            "version": 1
+          },
+          "sector_coverage": "cross_sector",
+          "sector_scope_note": "Voluntary cross-sector framework catalogue, usable beyond these 18 named sectors; customers and contracts may require a SOC 2 report."
         }
       ]
     }

@@ -1,10 +1,12 @@
-"""Neutral Annex self-assessment statuses; no legal pass/fail or applicability inference."""
-from ..references.framework_packs import FrameworkPackError, pack_levels
+"""Neutral self-assessment statuses; no legal pass/fail or applicability inference. The page label is pack data
+(manifest `assessment_label`, default "Annex self-assessment")."""
+from ..references.framework_packs import FrameworkPackError, manifest_pack, pack_levels
 from .framework_entry_validation import AssessmentInvalid, bounded_text, normalize_evidence_refs
 
 SCORING_ID = "compliance_status.v1"
 STATUS_VALUES = ("insufficient_evidence", "criteria_met", "partly_met", "criteria_not_met")
 APPLICABILITY_VALUES = ("applies", "not_applicable")
+DEFAULT_LABEL = "Annex self-assessment"
 CAPS = {"rationale": 500, "evidence_refs": 5}
 # Stored entries keep this exact key set; `applicability` is always written (default "applies").
 _ENTRY_KEYS = frozenset({"status", "applicability", "rationale", "evidence_refs", "updated_by", "updated_at"})
@@ -112,7 +114,7 @@ def verdict_summary(computed):
 
 
 def pack_view_extras(pack, text):
-  return {"status_values": list(STATUS_VALUES), "applicability_values": list(APPLICABILITY_VALUES), "assessment_label": "Annex self-assessment"}
+  return {"status_values": list(STATUS_VALUES), "applicability_values": list(APPLICABILITY_VALUES), "assessment_label": manifest_pack(pack["pack_id"]).get("assessment_label") or DEFAULT_LABEL}
 
 
 def capabilities():

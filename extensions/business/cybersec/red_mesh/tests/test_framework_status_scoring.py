@@ -5,9 +5,18 @@ import unittest
 from pathlib import Path
 from extensions.business.cybersec.red_mesh.services import framework_status_scoring as status
 from extensions.business.cybersec.red_mesh.services.framework_scoring import AssessmentInvalid, scorer_for
-from extensions.business.cybersec.red_mesh.references.framework_packs import load_framework_pack, pack_rules
+from extensions.business.cybersec.red_mesh.references.framework_packs import load_framework_pack, load_framework_text, manifest_pack, pack_rules
 
 PACK = "eu.ec.ir-2024-2690"
+SOC2 = "us.aicpa.tsc-2017-r2022"
+SOC2_IDS = [
+    'CC1.1', 'CC1.2', 'CC1.3', 'CC1.4', 'CC1.5', 'CC2.1', 'CC2.2', 'CC2.3', 'CC3.1', 'CC3.2',
+    'CC3.3', 'CC3.4', 'CC4.1', 'CC4.2', 'CC5.1', 'CC5.2', 'CC5.3', 'CC6.1', 'CC6.2', 'CC6.3',
+    'CC6.4', 'CC6.5', 'CC6.6', 'CC6.7', 'CC6.8', 'CC7.1', 'CC7.2', 'CC7.3', 'CC7.4', 'CC7.5',
+    'CC8.1', 'CC9.1', 'CC9.2', 'A1.1', 'A1.2', 'A1.3', 'C1.1', 'C1.2', 'PI1.1', 'PI1.2',
+    'PI1.3', 'PI1.4', 'PI1.5', 'P1.1', 'P2.1', 'P3.1', 'P3.2', 'P4.1', 'P4.2', 'P4.3',
+    'P5.1', 'P5.2', 'P6.1', 'P6.2', 'P6.3', 'P6.4', 'P6.5', 'P6.6', 'P6.7', 'P7.1',
+    'P8.1']
 
 class TestStatusScoring(unittest.TestCase):
   def setUp(self):
@@ -106,6 +115,8 @@ class TestStatusScoring(unittest.TestCase):
     schema = status.entry_schema(self.pack)
     self.assertEqual(schema["values"], [None, "insufficient_evidence", "criteria_met", "partly_met", "criteria_not_met"])
     self.assertEqual(schema["applicability_values"], ["applies", "not_applicable"])
+    self.assertEqual(status.pack_view_extras(self.pack, "")["assessment_label"], "Annex self-assessment")  # IR keeps the default
+    self.assertEqual(status.pack_view_extras(load_framework_pack(SOC2), "")["assessment_label"], "SOC 2 readiness self-assessment")
     self.assertEqual(status.pack_view_extras(self.pack, "")["applicability_values"], ["applies", "not_applicable"])
 
   def test_justification_required_only_for_applicable_controls_with_a_status(self):
@@ -116,3 +127,20 @@ class TestStatusScoring(unittest.TestCase):
     self.assertEqual(set(scores), {self.ids[0], self.ids[1]})
     with self.assertRaises(AssessmentInvalid):
       status.normalise_patch(self.pack, rules, {self.ids[2]: {"status": "criteria_met"}}, actor="initial", now="now")
+
+
+class TestSoc2Pack(unittest.TestCase):
+  def test_loads_61_criteria_with_category_counts_labels_and_no_levels(self):
+    pack = load_framework_pack(SOC2)
+    controls = pack["controls"]
+    self.assertEqual([c["ref_id"] for c in controls], SOC2_IDS)  # TSC order, 61 ids
+    self.assertEqual([c["order"] for c in controls], list(range(1, 62)))
+    counts = {}
+    for c in controls:
+      counts[c["category"]] = counts.get(c["category"], 0) + 1
+    self.assertEqual(counts, {"CC": 33, "A": 3, "C": 2, "PI": 5, "P": 18})
+    self.assertEqual({c["subcategory"] for c in controls if c["category"] == "P"}, {f"P{i}" for i in range(1, 9)})
+    text = load_framework_text(SOC2)
+    self.assertEqual(set(text["controls"]), {c["ref_id"] for c in controls})
+    self.assertTrue(all(0 < len(e["requirement"].split()) <= 14 for e in text["controls"].values()))
+    self.assertIs(manifest_pack(SOC2)["licence"]["ship_text"], False)

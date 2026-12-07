@@ -82,6 +82,7 @@ def _validate_manifest_pack(pack: dict, taxonomy: dict) -> None:
     "licence.id": isinstance(licence.get("id"), str), "licence.attribution": isinstance(licence.get("attribution"), str),
     "licence.ship_text": type(licence.get("ship_text")) is bool,
     "entries": isinstance(pack.get("entries"), list),
+    "assessment_label": "assessment_label" not in pack or (isinstance(pack["assessment_label"], str) and bool(pack["assessment_label"].strip())),
     **{f"rules.{k}": type(rules.get(k)) is bool for k in _RULE_SWITCHES},
     **{f"rules.{k}": isinstance(rules.get(k), list) for k in _RULE_LISTS},
     "rules.entity_fields": isinstance(rules.get("entity_fields"), list) and set(rules["entity_fields"]) <= set(REGIME_FIELDS),
