@@ -245,7 +245,20 @@ def _write(owner, repo, state, event_type, ledger):
     # Revalidate right before the write, then record it: the put and the audit
     # append are not atomic, so a failure between them must never read "no trace".
     ledger.checkpoint()
-  payload = repo.put_report_review(state)
+  decision = None
+  if hasattr(owner, "_log_audit_event"):
+    decision = owner._log_audit_event(event_type, {
+      "job_id": state.job_id, "state": state.state,
+      "review_revision": state.review_revision, "pass_nr": state.pass_nr,
+      "change_payload": state.to_dict(),
+    })
+  try:
+    payload = repo.put_report_review(state)
+  except Exception:
+    if isinstance(decision, dict) and type(decision.get("seq")) is int and decision["seq"] > 0:
+      owner._log_audit_event(event_type + "_failed", {"job_id": state.job_id,
+        "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
+    raise
   if ledger is not None:
     ledger.record(EffectState.PERSISTED)
   repo.append_report_review_audit(ReportReviewAuditEntry(
@@ -258,13 +271,6 @@ def _write(owner, repo, state, event_type, ledger):
     pass_nr=state.pass_nr,
     timestamp=_utc_timestamp(_owner_time(owner)),
   ))
-  if hasattr(owner, "_log_audit_event"):
-    owner._log_audit_event(event_type, {
-      "job_id": state.job_id,
-      "state": state.state,
-      "review_revision": state.review_revision,
-      "pass_nr": state.pass_nr,
-    })
   return payload
 
 

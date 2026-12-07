@@ -242,33 +242,41 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
     return False
   if reason is None:
     return False
+  decision = owner._log_audit_event("continuous_stopped_engagement_ended", {
+    "job_id": job_id, "engagement_id": engagement_id, "reason": reason,
+    "pass_nr": job_specs.get("job_pass", 1), "change_payload": {"reason": reason}}, required=True)
   owner._emit_timeline_event(
     job_specs, "engagement_ended", f"Engagement ended ({reason}): job stopped",
     actor_type="system", meta={"engagement_id": engagement_id, "reason": reason},
   )
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs)
   if not isinstance(result, dict) or result.get("error"):
+    if isinstance(decision, dict) and type(decision.get("seq")) is int:
+      owner._log_audit_event("continuous_stopped_engagement_ended_failed", {
+        "job_id": job_id, "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
     return False
   checks.pop(job_id, None)
   (getattr(owner, "_pass_holds", None) or {}).pop(job_id, None)
-  owner._log_audit_event("continuous_stopped_engagement_ended", {
-    "job_id": job_id, "engagement_id": engagement_id, "reason": reason, "pass_nr": job_specs.get("job_pass", 1),
-  })
   owner.P(f"[CONTINUOUS] Job {job_id} stopped: its engagement ended ({reason})", color='y')
   return True
 
 
-def stop_for_stop_all(owner, job_specs, state):
+def stop_for_stop_all(owner, job_specs, state, *, ref_seq=None):
   """RM-165 stop-all, launcher side: hard-stop the job as an operator's HARD stop does, with the `stopped`
   event's reason `engagement_stop_all`. True when it was stopped."""
   job_id = job_specs.get("job_id")
+  binding = job_specs.get("execution_binding") or {}
+  decision = owner._log_audit_event("job_stopped_engagement_stop_all", {
+    "job_id": job_id, "engagement_id": binding.get("engagement_id"),
+    "generation": state["generation"], "change_payload": {"generation": state["generation"]},
+    **({"ref_seq": ref_seq} if ref_seq is not None else {})}, required=True)
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs,
                            system_meta={"reason": STOP_ALL_REASON, "stop_all_at": state["stop_all_at"]})
   if not isinstance(result, dict) or result.get("error"):
+    if isinstance(decision, dict) and type(decision.get("seq")) is int:
+      owner._log_audit_event("job_stopped_engagement_stop_all_failed", {
+        "job_id": job_id, "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
     return False
-  binding = job_specs.get("execution_binding") or {}
-  owner._log_audit_event("job_stopped_engagement_stop_all", {
-    "job_id": job_id, "engagement_id": binding.get("engagement_id"), "generation": state["generation"]})
   owner.P(f"[STOP-ALL] Job {job_id} stopped: its engagement was stopped", color='y')
   return True
 
@@ -785,7 +793,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
       "job_id": job_id,
       "pass_nr": job_pass,
       "max_continuous_passes": MAX_CONTINUOUS_PASSES,
-    })
+    }, required=False)
     if redmesh_test_attestation is not None:
       owner._emit_timeline_event(
         job_specs, "blockchain_submit",

@@ -16,7 +16,8 @@ from extensions.business.cybersec.red_mesh.services import rulebook_assessment, 
 from extensions.business.cybersec.red_mesh.tenancy import http_runtime
 from extensions.business.cybersec.red_mesh.tenancy.policy import PLATFORM_ROLES
 from .contract_fixture import contract_terms
-from .read_endpoint_fixtures import allow_pentester, as_role, read_endpoint_fixture
+from .read_endpoint_fixtures import allow_pentester, as_role
+from .audit_fixtures import audited_read_endpoint_fixture as read_endpoint_fixture
 
 HOST = "192.0.2.10"
 

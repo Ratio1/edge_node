@@ -165,13 +165,17 @@ class TestSupportingRows(_SupportingCase):
   def test_a_document_added_to_a_live_engagement_leaves_its_hash_and_lists_and_downloads(self):
     tenant_id, engagement_id = self.scenario()
     before = self.repo.get("engagement", tenant_id, engagement_id)
-    self.events.clear()
+    del self.plugin._log_audit_event
+    self.plugin.cfg_instance_id = "jobs"
+    self.plugin.ee_addr = "test-node"
     document = ok(self, self.add(tenant_id, engagement_id))["document"]
     self.assertEqual(self.repo.get("engagement", tenant_id, engagement_id), before)
     self.assertEqual((document["ownerId"], document["kind"], document["uploadedBy"], document["withdrawn"]),
                      (engagement_id, "other", "creator", None))
     self.assertEqual(document["sha256"], hashlib.sha256(PNG_A).hexdigest())
-    self.assertEqual([event for event, _ in self.events], ["supporting_document_added"])
+    entries = self.plugin._audit_store().list(tenant_id=tenant_id)["entries"]
+    self.assertEqual([entry["action"] for entry in entries], ["document_uploaded", "supporting_document_added"])
+    self.assertEqual([entry["object"]["id"] for entry in entries], [engagement_id, document["documentId"]])
     listed = ok(self, self.listed(tenant_id, engagement_id))
     self.assertEqual((listed["documents"], listed["can_manage"]), ([document], True))
     self.assertNotIn("ref", json.dumps(listed))
@@ -180,6 +184,45 @@ class TestSupportingRows(_SupportingCase):
     # A changed file is not served.
     self.swap(self.rows("supporting_document")[0]["ref"])
     refused(self, self.download(tenant_id, engagement_id, document["documentId"]), 409, "document_integrity")
+
+  def test_invalid_upload_and_failed_row_audit_leave_no_supporting_row(self):
+    from unittest.mock import patch
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+    tenant_id, engagement_id = self.scenario()
+    del self.plugin._log_audit_event
+    self.plugin.cfg_instance_id = "jobs"
+    self.plugin.ee_addr = "test-node"
+    previous = set(self.documents.envelopes)
+    result = self.add(tenant_id, engagement_id, raw=b"not a PNG")
+    self.assertEqual(result["status_code"], 400)
+    self.assertEqual(self.plugin._audit_store().list()["entries"], [])
+    append = CstoreAuditStore.append
+
+    def reject_row(store, body):
+      if body["action"] == "supporting_document_added":
+        raise AuditStoreError("fixture failure")
+      return append(store, body)
+
+    with patch.object(CstoreAuditStore, "append", reject_row):
+      refused(self, self.add(tenant_id, engagement_id), 404, "not_found")
+    self.assertEqual(self.rows("supporting_document"), [])
+    self.assertEqual(set(self.documents.envelopes), previous)
+    uploaded, failed = self.plugin._audit_store().list()["entries"]
+    self.assertEqual((uploaded["action"], failed["action"], failed["ref_seq"], failed["outcome"]),
+                     ("document_uploaded", "document_uploaded_failed", uploaded["seq"], "failed"))
+
+  def test_two_validated_file_contents_have_distinct_audit_hashes(self):
+    tenant_id, engagement_id = self.scenario()
+    del self.plugin._log_audit_event
+    self.plugin.cfg_instance_id = "jobs"
+    self.plugin.ee_addr = "test-node"
+    for raw in (PNG_A, PNG_B):
+      ok(self, self.add(tenant_id, engagement_id, raw=raw))
+    entries = self.plugin._audit_store().list(tenant_id=tenant_id, action="document_uploaded")["entries"]
+    self.assertEqual(len(entries), 2)
+    self.assertNotEqual(entries[0]["payload_hash"], entries[1]["payload_hash"])
+    self.assertTrue(all(b64(raw) not in json.dumps(entries) for raw in (PNG_A, PNG_B)))
 
   def test_a_repeated_add_returns_the_stored_row_and_writes_one_row_one_file_one_audit(self):
     tenant_id, engagement_id = self.scenario()

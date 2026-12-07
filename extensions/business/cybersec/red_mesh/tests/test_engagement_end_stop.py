@@ -134,8 +134,9 @@ class EngagementOwner(FinalizationOwner):
   def time(self):
     return self.now
 
-  def _log_audit_event(self, event, data):
+  def _log_audit_event(self, event, data, *, required=True):
     self.audit.append((event, data))
+    return {"seq": len(self.audit)}
 
   def _engagement_end_reason(self, job_specs):
     binding = job_specs.get("execution_binding")
@@ -152,7 +153,8 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     self.assertEqual(owner.job["job_status"], "STOPPED")
     self.assertIn("engagement_ended", [event["type"] for event in owner.job["timeline"]])
     self.assertIn(("continuous_stopped_engagement_ended",
-                   {"job_id": "job-1", "engagement_id": ENGAGEMENT_ID, "reason": reason, "pass_nr": owner.job["job_pass"]}),
+                   {"job_id": "job-1", "engagement_id": ENGAGEMENT_ID, "reason": reason,
+                    "pass_nr": owner.job["job_pass"], "change_payload": {"reason": reason}}),
                   owner.audit)
 
   def test_a_running_pass_is_hard_stopped(self):
@@ -228,7 +230,7 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     self.assertEqual(owner.job["job_pass"], 1)
     self.assertIn(("continuous_stopped_engagement_ended",
                    {"job_id": "job-1", "engagement_id": binding["engagement_id"], "reason": "engagement_revoked",
-                    "pass_nr": 1}), owner.audit)
+                    "pass_nr": 1, "change_payload": {"reason": "engagement_revoked"}}), owner.audit)
 
   def test_the_engagement_check_never_reads_the_config(self):
     owner = EngagementOwner().running_pass()

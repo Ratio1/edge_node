@@ -35,6 +35,38 @@ class TestUploadTenantContract(_PluginCase):
   def upload(self, actor=None, raw=CONTRACT_PDF, filename="Signed Contract.pdf"):
     return self.plugin.upload_tenant_contract(actor or self.actor, filename, contract_b64(raw))
 
+  def test_wave8_document_decisions_follow_validation_and_cover_failures(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    probe = AdministrativeAuditProbe(self.plugin)
+    for outage in (False, True):
+      probe.reject = "document_uploaded" if outage else None
+      self.assertEqual(self.upload(raw=PNG)["status_code"], 400)
+      self.assertEqual(probe.entries(), [])
+    self.assertEqual(self.upload()["status_code"], 404)
+    self.assertFalse(self.documents.puts)
+    probe.reject = None
+    self.assertTrue(self.upload()["success"])
+    self.assertTrue(self.upload(raw=CONTRACT_PDF + b"different")["success"])
+    one, two = probe.entries()
+    self.assertNotEqual(one["payload_hash"], two["payload_hash"])
+    self.documents.fail = True
+    self.assertEqual(self.upload()["status_code"], 503)
+    allowed, failed = probe.entries()[-2:]
+    self.assertEqual((failed["outcome"], failed["ref_seq"]), ("failed", allowed["seq"]))
+    self.assertNotIn("Signed", repr(probe.entries()))
+
+  def test_wave8_attachment_failure_links_to_stored_document_decision(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    probe = AdministrativeAuditProbe(self.plugin)
+    grant = {"success": True, "data": {"accountId": "creator"}}
+    refusal = {"success": False, "error": "conflict", "status_code": 409}
+    with patch.object(self.plugin, "_call_tenant_administration", side_effect=[grant, refusal]):
+      result = self.plugin.upload_tenant_draft_document(self.actor, "draft-id", "contract",
+        "short.pdf", contract_b64())
+    self.assertEqual(result, refusal)
+    allowed, failed = probe.entries()
+    self.assertEqual((failed["action"], failed["ref_seq"]), ("document_uploaded_failed", allowed["seq"]))
+
   def test_a_super_tenant_admin_uploads_a_pdf_and_gets_a_document_reference(self):
     result = self.upload()
     self.assertEqual(result["status_code"], 200, result)
@@ -358,3 +390,319 @@ class TestReadTenantContract(_PluginCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestAmbiguousDraftAttachment(_PluginCase):
+  def test_wave9_attachment_readback_across_slots(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    probe = AdministrativeAuditProbe(self.plugin)
+    draft, engagement, contract = {"draft_id": "draft"}, {"engagement_draft_id": "eng"}, {"tenant_id": "tenant", "contract_id": "c_2"}
+    cases = [
+      ("upload_tenant_draft_document", {**draft, "document_kind": "contract"}, "get_tenant_draft"),
+      ("upload_tenant_contract_document", contract, "get_tenant_contract_draft"),
+      ("upload_engagement_draft_document", engagement, "get_engagement_draft"),
+    ]
+    for ids, kind, reader in [(draft, "contract", "get_tenant_draft"), (contract, "contract", "get_tenant_contract_draft"),
+                              (engagement, "engagement_pack", "get_engagement_draft")]:
+      cases.append(("store_generated_document", {**ids, "document_kind": kind, "snapshot": "fixture"}, reader))
+    for endpoint, ids, reader in cases:
+      for state in ("bound", "absent", "unreadable", "refused"):
+        with self.subTest(endpoint=endpoint, reader=reader, state=state):
+          failed = {"success": False, "error": "unavailable", "status_code": 503}
+          if state == "refused":
+            failed = {"success": False, "error": "conflict", "status_code": 409}
+          old_ref = self.documents.put({"kind": "previous"})
+          seen = []
+          def administration(op, actor, **kwargs):
+            if op.startswith("authorize_"):
+              return {"success": True, "data": {"accountId": "creator"}}
+            if op.startswith("attach_"):
+              seen.append(kwargs["document"]["ref"])
+              return failed
+            self.assertEqual(op, reader)
+            if state == "unreadable":
+              return failed
+            block = {"ref": seen[-1] if state == "bound" else old_ref}
+            slot = "generated" if endpoint == "store_generated_document" else "document"
+            fields = {"document": None, "generated": None, slot: block}
+            row = ({"items": {"contract": fields}} if reader == "get_tenant_draft" else
+                   {"document": fields} if reader == "get_engagement_draft" else fields)
+            return {"success": True, "data": row}
+          with patch.object(self.plugin, "_call_tenant_administration", side_effect=administration):
+            result = getattr(self.plugin, endpoint)(actor=self.actor, **ids, filename="signed.pdf", content_b64=contract_b64())
+          self.assertEqual(result, failed)
+          self.assertEqual(self.documents.envelopes[seen[-1]]["sha256"], CONTRACT_SHA256)
+          self.assertEqual(self.documents.deleted, [])
+          self.assertIn(old_ref, self.documents.envelopes)
+          decision, failure = probe.entries()[-2:]
+          self.assertEqual((failure["action"], failure["ref_seq"]), ("document_uploaded_failed", decision["seq"]))
+
+  def test_wave9_decorated_attachment_preserves_committed_row_and_file(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    from .test_tenant_drafts import TestDraftDocuments
+    case = TestDraftDocuments()
+    case.setUpClass()
+    case.setUp()
+    draft = case.create(nodes=[])["draft_id"]
+    probe = AdministrativeAuditProbe(case.plugin)
+    old = case.upload(draft)["data"]["items"]["contract"]["document"]["ref"]
+    case.store.fail_write = len(case.store.writes) + 1
+    case.store.fail_after_write = True
+    result = case.upload(draft, raw=CONTRACT_PDF + b"second revision")
+    self.assertEqual((result["status_code"], result["error"]), (503, "unavailable"))
+    ref = case.stored(draft)["items"]["contract"]["document"]["ref"]
+    self.assertNotEqual(ref, old)
+    self.assertTrue(all(k in case.documents.envelopes for k in (old, ref)))
+    decision, failure = probe.entries()[-2:]
+    self.assertEqual((failure["action"], failure["ref_seq"]), ("document_uploaded_failed", decision["seq"]))
+
+
+class TestVerifiedPreparationReplay(_PluginCase):
+  def setUp(self):
+    super().setUp()
+    from .audit_fixtures import AdministrativeAuditProbe
+    self.probe = AdministrativeAuditProbe(self.plugin)
+    self.arguments = dict(actor=self.actor, request_id=str(uuid4()), display_name="Tenant", domain_id="tenant",
+      initial_admin_id="initial", **install_contract(self.plugin))
+
+  def prepare(self, **changes):
+    return self.plugin.prepare_tenant(**{**self.arguments, **changes})
+
+  def test_wave10_concurrent_preparation_and_canonical_replay(self):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    start = Barrier(2)
+    def deliver(_):
+      start.wait(timeout=5)
+      return self.prepare()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+      first, second = list(pool.map(deliver, range(2)))
+    self.assertTrue(first["success"], first)
+    self.assertEqual(second, first)
+    self.assertEqual(len(self.probe.entries()), 1)
+    writes = len(self.store.writes)
+    self.assertEqual(self.prepare(initial_admin_id=" Initial ", display_name=" Tenant "), first)
+    for expected, changes in [
+        ("not_found", {"display_name": "Different"}),
+        ("domain_conflict", {"request_id": str(uuid4())}),
+        ("contract_in_use", {"request_id": str(uuid4()), "domain_id": "unused"}),
+        ("contract_invalid", {"contract_ref": "absent"})]:
+      refusal = self.prepare(**changes)
+      self.assertEqual((refusal["status_code"], refusal["error"]),
+                       (404 if expected == "not_found" else 400 if expected == "contract_invalid" else 409, expected))
+    self.assertEqual(len(self.store.writes), writes)
+    tenant = next(v for v in self.store.data.values() if isinstance(v, dict) and v.get("kind") == "tenant")
+    tenant["active"] = True  # A persisted completed fixture; no activation side effects.
+    self.assertEqual(self.prepare(), {**first, "data": {**first["data"], "state": "active"}})
+    self.assertEqual((len(self.store.writes), len(self.probe.entries())), (writes, 1))
+
+  def test_wave11_refused_delivery_leaves_bounded_local_record_only(self):
+    from collections import deque
+    from contextlib import nullcontext
+    from copy import deepcopy
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditRequestConflict
+    request = self.arguments["request_id"]
+    self.assertTrue(self.prepare()["success"])
+    writes, chain = len(self.store.writes), deepcopy(self.probe.entries())
+    injected = patch.object(CstoreAuditStore, "lookup_decision", side_effect=AuditRequestConflict("synthetic conflict"))
+    for changes, context in (({"display_name": "Different"}, nullcontext()), ({}, injected)):
+      self.plugin._audit_log = deque(maxlen=1000)
+      with context:
+        refusal = self.prepare(**changes)
+      self.assertEqual((refusal["status_code"], refusal["error"]), (404, "not_found"))
+      refused, = self.plugin._audit_log
+      self.assertEqual((refused["event"], refused["audit_request_id"], refused["actor"], refused["outcome"]),
+                       ("tenant_prepared_refused", request, "creator", "refused"))
+      self.assertTrue(refused["reason"])
+    self.assertEqual((len(self.store.writes), self.probe.entries()), (writes, chain))
+
+  def test_wave10_partial_preparation_and_interrupted_failure(self):
+    from copy import deepcopy
+    from extensions.business.cybersec.red_mesh.tenancy.audit import new_body
+    first = self.prepare()
+    self.assertTrue(first["success"])
+    key = next(k for k, v in self.store.data.items() if isinstance(v, dict) and v.get("kind") == "tenant")
+    tenant = self.store.data.pop(key)
+    writes = len(self.store.writes)
+    self.assertEqual(self.prepare()["error"], "not_found")
+    self.assertEqual(len(self.store.writes), writes)
+    self.store.data[key] = tenant
+    store = self.probe.store()
+    original, = self.probe.entries()
+    snapshots = []
+    put = store.owner.chainstore_hset
+    def capture(**kw):
+      ok = put(**kw)
+      if kw["hkey"] == store.chain_key and kw["key"] == "000000000002":
+        snapshots.append(deepcopy(store.owner.chainstore_hget(hkey=store.chain_key, key="head")))
+      return ok
+    store.owner.chainstore_hset = capture
+    child = new_body(tenant_id=None, actor=original["actor"], action="tenant_prepared_failed",
+                     object_kind="tenant", object_id=self.arguments["request_id"], outcome="failed")
+    store.append({**child, "ref_seq": original["seq"]})
+    # Replay the stored-child checkpoint before either derived index or its head was committed.
+    read = store.owner.chainstore_hget
+    interrupted = {(store.chain_key, "head"): snapshots[0], (store.request_key, child["request_id"]): None,
+                   (store.request_key, "ref:1"): None}
+    store.owner.chainstore_hget = lambda *, hkey, key: interrupted.get((hkey, key), read(hkey=hkey, key=key))
+    def recover(*, hkey, key, value):
+      interrupted.pop((hkey, key), None)
+      return put(hkey=hkey, key=key, value=value)
+    with patch.object(store.owner, "chainstore_hset", return_value=False):
+      # The decision lookup cannot recover the head: an outage (503), not a request conflict.
+      self.assertEqual(self.prepare()["error"], "unavailable")
+    self.assertEqual(len(self.store.writes), writes)
+    store.owner.chainstore_hset = recover
+    self.assertEqual(self.prepare()["error"], "not_found")
+    self.assertFalse(interrupted)
+    self.assertEqual(self.prepare()["error"], "not_found")
+    self.assertEqual((len(self.store.writes), len(self.probe.entries())), (writes, 2))
+
+  def test_wave10_legacy_receipt_and_missing_write(self):
+    with patch.object(self.plugin, "_log_audit_event", return_value={"seq": 1}):
+      first = self.prepare()
+    self.assertTrue(first["success"], first)
+    writes = len(self.store.writes)
+    self.assertEqual(self.prepare(), first)
+    self.assertEqual(self.prepare(display_name="Changed")["error"], "request_conflict")
+    self.assertEqual((len(self.store.writes), self.probe.entries()), (writes, []))
+    key = next(k for k, v in self.store.data.items() if isinstance(v, dict) and v.get("kind") == "tenant")
+    self.store.data.pop(key)
+    self.probe.reject = "tenant_prepared"
+    self.assertEqual(self.prepare()["error"], "not_found")
+    self.assertEqual((len(self.store.writes), self.probe.entries()), (writes, []))
+    self.probe.reject = None
+    self.assertEqual(self.prepare(), first)
+    self.assertEqual((len(self.store.writes), len(self.probe.entries())), (writes + 1, 1))
+
+
+def test_wave10_rebound_attachment_survives_replacement_and_refusal():
+  from .audit_fixtures import AdministrativeAuditProbe
+  from .test_tenant_drafts import TestDraftDocuments
+  case = TestDraftDocuments()
+  case.setUpClass()
+  case.setUp()
+  primary, other = (case.create(nodes=[])["draft_id"] for _ in range(2))
+  probe = AdministrativeAuditProbe(case.plugin)
+  old = case.upload(primary)["data"]["items"]["contract"]["document"]
+  attach = case.plugin._call_tenant_administration
+  def rebind(operation, actor, **kwargs):
+    if operation != "attach_tenant_draft_document":
+      return attach(operation, actor, **kwargs)
+    if refuse:
+      result = {"success": False, "error": "conflict", "status_code": 409}
+      retained = kwargs["document"]
+    else:
+      result = attach(operation, actor, **kwargs)
+      retained = old
+    # Another writer binds the cleanup candidate after the authoritative result.
+    rebound = attach(operation, actor, draft_id=other, document_kind="data_handling", document=retained)
+    assert rebound["success"], rebound
+    return result
+  with patch.object(case.plugin, "_call_tenant_administration", side_effect=rebind), \
+       patch.object(case.documents, "delete", wraps=case.documents.delete) as delete:
+    for refuse in (False, True):
+      reply = case.upload(primary, raw=CONTRACT_PDF + (b"refused" if refuse else b"accepted"))
+      assert reply["status_code"] == (409 if refuse else 200)
+      document = case.stored(other)["items"]["data_handling"]["document"]
+      accepted = case.stored(primary)["items"]["contract"]["document"]
+      for bound in (document, accepted, old):
+        assert case.documents.envelopes[bound["ref"]]["sha256"] == bound["sha256"]
+      delete.assert_not_called()
+    original, failure = probe.entries()[-2:]
+    assert failure["ref_seq"] == original["seq"] and failure["outcome"] == "failed"
+
+
+def test_wave10_matching_draft_receipt_with_and_without_durable_history():
+  from .audit_fixtures import AdministrativeAuditProbe
+  from .test_tenant_drafts import TestDraftDocuments, ok
+  for durable in (False, True):
+    case = TestDraftDocuments()
+    case.setUpClass()
+    case.setUp()
+    case.store.account("acme.admin")
+    draft = case.create(nodes=[{"node_address": "Node-A", "mode": "shared"}])["draft_id"]
+    case.complete_fields(draft)
+    ok(case, case.upload(draft))
+    probe = AdministrativeAuditProbe(case.plugin)
+    request = str(uuid4())
+    def prepare():
+      return case.plugin.prepare_tenant(case.actor, request, draft_id=draft)
+    if durable:
+      first = prepare()
+    else:
+      with patch.object(case.plugin, "_log_audit_event", return_value={"seq": 1}):
+        first = prepare()
+    assert first["success"], first
+    counts = len(case.store.writes), len(probe.entries())
+    assert prepare() == first
+    assert (len(case.store.writes), len(probe.entries())) == counts
+    assert counts[1] == int(durable)
+
+
+def test_wave10_preparation_durable_comparisons_precede_domain_outcomes():
+  from .audit_fixtures import AdministrativeAuditProbe
+  from extensions.business.cybersec.red_mesh.tenancy.audit import new_body
+  for field in ("actor", "tenant_id", "action", "object", "payload_hash", "outcome"):
+    case = TestVerifiedPreparationReplay()
+    case.setUpClass()
+    case.setUp()
+    assert case.prepare()["success"]
+    original, = case.probe.entries()
+    # Build a separate immutable, valid chain with exactly one different comparable field.
+    probe = AdministrativeAuditProbe(case.plugin)
+    entry = new_body(tenant_id=original["tenant_id"], actor=original["actor"], action=original["action"],
+      object_kind=original["object"]["kind"], object_id=original["object"]["id"], requested_id=original["request_id"])
+    entry["payload_hash"] = original["payload_hash"]
+    entry[field] = {"actor": {**original["actor"], "account_id": "another"},
+                    "tenant_id": "foreign", "action": "metadata_read", "object": {"kind": "other", "id": "other"},
+                    "payload_hash": "0"*64, "outcome": "refused"}[field]
+    if field == "outcome":
+      entry["reason"] = "forbidden"
+    probe.store().append(entry)
+    writes = len(case.store.writes)
+    result = case.prepare()
+    assert (result["status_code"], result["error"]) == (404, "not_found"), field
+    assert (len(case.store.writes), len(probe.entries())) == (writes, 1)
+
+
+def test_wave10_replacement_never_deletes_an_unproven_reference():
+  from contextlib import ExitStack
+  from .audit_fixtures import AdministrativeAuditProbe
+  from extensions.business.cybersec.red_mesh.tenancy import drafts, engagement_drafts, tenant_contracts
+  for kind, ids, dto, signed in (
+      ("contract", {"draft_id": "draft"}, drafts, "upload_tenant_draft_document"),
+      ("engagement_pack", {"engagement_draft_id": "eng"}, engagement_drafts, "upload_engagement_draft_document"),
+      ("contract", {"tenant_id": "tenant", "contract_id": "c_2"}, tenant_contracts, "upload_tenant_contract_document")):
+    for generating in (False, True):
+      case = TestUploadTenantContract()
+      case.setUpClass()
+      case.setUp()
+      probe = AdministrativeAuditProbe(case.plugin)
+      endpoint = "store_generated_document" if generating else signed
+      args = {**ids, "actor": case.actor, "filename": "copy.pdf", "content_b64": contract_b64()}
+      if generating or "draft_id" in ids:
+        args["document_kind"] = kind
+      if generating:
+        args["snapshot"] = "fixture"
+      rows = {}
+      def apply(op, actor, **kwargs):
+        if op.startswith("authorize_"):
+          return {"success": True, "data": {"accountId": "creator"}}
+        assert op.startswith("attach_")
+        rows["current"] = kwargs["document"]
+        previous = rows["current"]["ref"] if prior == "alias" else prior
+        return {"success": True, "status_code": 200, "data": {"draft": rows.copy(), "replaced": previous}}
+      with ExitStack() as stack:
+        stack.enter_context(patch.object(case.plugin, "_call_tenant_administration", side_effect=apply))
+        stack.enter_context(patch.object(dto, "draft_dto", side_effect=lambda row: row))
+        delete = stack.enter_context(patch.object(case.documents, "delete", wraps=case.documents.delete))
+        old = case.documents.put({"kind": "previous"})
+        for prior in (None, {}, "alias", old):
+          response = getattr(case.plugin, endpoint)(**args)
+          assert response["status_code"] == 200 and rows["current"] == response["data"]["current"]
+          assert case.documents.envelopes[rows["current"]["ref"]]["sha256"] == CONTRACT_SHA256
+          assert case.documents.envelopes[old]["kind"] == "previous"
+          delete.assert_not_called()
+        assert len(probe.entries()) == 4

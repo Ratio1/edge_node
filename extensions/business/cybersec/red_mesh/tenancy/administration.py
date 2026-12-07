@@ -18,7 +18,7 @@ from .identity import IdentityStoreError, TenantMembership, canonical_account_id
 from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, authorize_tenant_operation, resolve_tenant_roles,
                      resolve_operation_roles, valid_account_scope)
 from .execution import CurrentExecutionFacts, ExecutionBinding, ResolvedExecutionContext
-from .ports import TenantStoreError
+from .ports import AuditStoreError, TenantStoreError
 from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_address
 from .deployment_nodes import named_entry, node_readiness
 from .assets import canonical_digest, normalize_name, valid_digest
@@ -52,6 +52,12 @@ class AdministrationDenied(Exception):
     self.details = details
 
 
+class AdministrationAuditDenied(AdministrationDenied):
+  """A required decision could not be persisted. Preserve its concealed response across steps."""
+  def __init__(self):
+    super().__init__(404, "not_found")
+
+
 def administration_unavailable():
   return {"success": False, "status": "error", "status_code": 503, "error": "unavailable"}
 
@@ -68,21 +74,25 @@ def _endpoint(method):
       # Details first: they never override the fixed keys of the refusal.
       return {**exc.details, "success": False, "status": "error", "status_code": exc.status_code,
               "error": exc.error}
+    except AuditStoreError:
+      return {"success": False, "status": "error", "status_code": 404, "error": "not_found"}
     except (IdentityStoreError, TenantStoreError):
       return administration_unavailable()
   return call
 
 
-def _request_id(value):
+def _request_id(value, require_v4=False):
+  """A canonical UUID. `require_v4` is for an id that becomes an audit decision's request id: the chain
+  requires v4, and another version would fail there as a retryable 503. Every other id keeps the canonical check."""
   if not isinstance(value, str):
     raise AdministrationDenied(400, "invalid_request")
   try:
-    normalized = str(UUID(value))
+    parsed = UUID(value)
   except ValueError:
     raise AdministrationDenied(400, "invalid_request") from None
-  if normalized != value:
+  if str(parsed) != value or (require_v4 and parsed.version != 4):
     raise AdministrationDenied(400, "invalid_request")
-  return normalized
+  return str(parsed)
 
 
 def _domain(value):
@@ -198,6 +208,15 @@ def _same_contract(stored, requested):
           and stored.get("sha256") == requested.get("sha256"))
 
 
+def _marker_superseded(row, decision):
+  """True when a stop-all marker landed after this request was decided: the row's generation is above the
+  one the decision recorded (`observed_generation`) and the marker is another request's. Every writer bumps
+  the generation, so this holds for a marker of any version; it never reads the clock. A decision without
+  the record is never stale."""
+  observed = decision.get("observed_generation")
+  return type(observed) is int and stop_all_generation(row) > observed
+
+
 class TenantAdministrationService:
   def __init__(self, accounts, store, configured_peers_reader=None, tenant_node_jobs_reader=None,
                node_directory_reader=None, super_tenant_permissions_reader=None,
@@ -226,10 +245,12 @@ class TenantAdministrationService:
     # The engagement window is checked against this clock at launch (a test seam).
     self.clock = lambda: datetime.now(timezone.utc)
 
-  def _actor(self, actor, *, creator=False):
+  def _actor(self, actor, *, creator=False, on_resolved=None):
     account, denial = resolve_actor(actor, self.accounts)
     if denial:
       raise AdministrationDenied(denial["status_code"], denial["error"])
+    if on_resolved is not None:
+      on_resolved(account.account_id)
     if creator and not holds_platform_role(account):
       raise AdministrationDenied(403, "forbidden")
     return account
@@ -369,7 +390,7 @@ class TenantAdministrationService:
 
   @_endpoint
   def prepare_tenant(self, actor, request_id, display_name=None, domain_id=None, initial_admin_id=None, legal=None,
-                     contract=None, draft_id=None, draft_documents=None):
+                     contract=None, draft_id=None, draft_documents=None, before_change=None, on_replay=None):
     """`contract` is the document reference `services.tenant_contract.resolve_contract` verified
     outside this lock; this method never reads the document store.
 
@@ -377,7 +398,7 @@ class TenantAdministrationService:
     ignored; `draft_documents` are the draft's refs as `resolve_draft_document` verified them.
     """
     creator = self._actor(actor, creator=True)
-    request_id = _request_id(request_id)
+    request_id = _request_id(request_id, require_v4=True)
     if draft_id is not None:
       draft, intent, legal, contract, terms = self._draft_terms(creator, request_id, draft_id, draft_documents)
     else:
@@ -394,12 +415,27 @@ class TenantAdministrationService:
       intent = {"display_name": display_name.strip(), "domain_id": domain_id, "initial_admin_id": initial_admin_id}
     domain_id, initial_admin_id = intent["domain_id"], intent["initial_admin_id"]
     receipt = self._receipt(creator.account_id, request_id)
+    decided = False
+    if on_replay is not None:
+      # Receipt comparison binds documents by verified bytes, including re-uploads.
+      change = {**intent, "legal": legal, "contract": contract["sha256"], **terms}
+      for key in ("framework_agreement", "data_handling", "contract_generated"):
+        if change.get(key) is not None:
+          change[key] = change[key]["sha256"]
+      decided = on_replay(change, creator.account_id)
+    receipt_existing = receipt is not None
+    if decided and not receipt_existing:
+      raise AdministrationAuditDenied()
     if receipt is not None:
       if (any(receipt.get(key) != value for key, value in intent.items())
           or receipt.get("legal") != legal or not _same_contract(receipt.get("contract"), contract)
           or not self._same_draft_terms(receipt, terms)):
+        if decided:
+          raise AdministrationAuditDenied()
         raise AdministrationDenied(409, "request_conflict")
       domain, tenant = self._reserved_tenant(receipt)
+      if decided and (domain is None or tenant is None):
+        raise AdministrationAuditDenied()
     else:
       if self.store.get("domain", domain_id) is not None:
         raise AdministrationDenied(409, "domain_conflict")
@@ -412,6 +448,8 @@ class TenantAdministrationService:
         raise AdministrationDenied(409, "scope_conflict")
       documents = {"contract": contract, **{kind: terms[kind] for kind in _TENANT_DOCUMENT_KINDS[1:] if kind in terms}}
       self._first_preparation_documents(documents)
+      if before_change is not None:
+        before_change()
       if draft is not None and draft["activation"] is None:
         # The marker goes before the receipt, so every receipt of a draft has one.
         self.store.put("tenant_draft", draft["draft_id"], record={
@@ -430,6 +468,8 @@ class TenantAdministrationService:
         admin = self._initial_admin(initial_admin_id, receipt["initial_admin_generation"])
         if admin.tenant_memberships not in ((), (TenantMembership("tenant_admin", receipt["tenant_id"]),)):
           raise AdministrationDenied(409, "scope_conflict")
+      if receipt_existing and (domain is None or tenant is None) and before_change is not None:
+        before_change()
       if domain is None:
         self.store.put("domain", domain_id, record=self._binding(receipt))
       if tenant is None:
@@ -521,7 +561,7 @@ class TenantAdministrationService:
           raise AdministrationDenied(409, "contract_in_use")
 
   @_endpoint
-  def activate_tenant(self, actor, request_id):
+  def activate_tenant(self, actor, request_id, before_change=None):
     creator = self._actor(actor, creator=True)
     receipt = self._receipt(creator.account_id, _request_id(request_id))
     if receipt is None:
@@ -534,7 +574,11 @@ class TenantAdministrationService:
         admin = self._initial_admin(receipt["initial_admin_id"], receipt["initial_admin_generation"])
         if TenantMembership("tenant_admin", receipt["tenant_id"]) not in admin.tenant_memberships:
           raise AdministrationDenied(409, "initial_admin_required")
-      self._assign_contract_nodes(creator, tenant, _contract_nodes(tenant))
+      nodes = _contract_nodes(tenant)
+      self._assign_contract_nodes(creator, tenant, nodes, check_only=True)
+      if before_change is not None:
+        before_change()
+      self._assign_contract_nodes(creator, tenant, nodes)
       tenant = {**tenant, "active": True}
       self.store.put("tenant", receipt["tenant_id"], record=tenant)
     return self._detail(tenant, creator)
@@ -681,12 +725,14 @@ class TenantAdministrationService:
     return self._detail(tenant, account)
 
   @_endpoint
-  def update_tenant_allow_pentester(self, actor, tenant_id, allow_pentester):
+  def update_tenant_allow_pentester(self, actor, tenant_id, allow_pentester, before_change=None):
     tenant, account = self._authorized_tenant(actor, tenant_id, "allow_pentester:update")
     if type(allow_pentester) is not bool:
       raise AdministrationDenied(400, "invalid_request")
     if tenant["allow_pentester"] is allow_pentester:
       return self._detail(tenant, account)
+    if before_change is not None:
+      before_change()
     tenant = {**tenant, "allow_pentester": allow_pentester,
               "allow_pentester_changed_by": account.account_id,
               "allow_pentester_changed_at": datetime.now(timezone.utc).isoformat()}
@@ -694,12 +740,14 @@ class TenantAdministrationService:
     return self._detail(tenant, account)
 
   @_endpoint
-  def update_tenant_node_failure_policy(self, actor, tenant_id, node_failure_policy):
+  def update_tenant_node_failure_policy(self, actor, tenant_id, node_failure_policy, before_change=None):
     tenant, account = self._authorized_tenant(actor, tenant_id, "node_failure_policy:update")
     if not isinstance(node_failure_policy, str) or node_failure_policy not in ("stop", "continue"):
       raise AdministrationDenied(400, "invalid_request")
     if self._node_failure_policy(tenant) == node_failure_policy:
       return self._detail(tenant, account)
+    if before_change is not None:
+      before_change()
     tenant = {**tenant, "node_failure_policy": node_failure_policy,
               "node_failure_policy_changed_by": account.account_id,
               "node_failure_policy_changed_at": datetime.now(timezone.utc).isoformat()}
@@ -1360,7 +1408,7 @@ class TenantAdministrationService:
   @_endpoint
   def create_engagement(self, actor, tenant_id, request_id, display_name, valid_from,
                         valid_until, context, assets, documents=None, supersedes=None, contract_id=None,
-                        exclusions=None, window_tz=None, declared_source_ips=None):
+                        exclusions=None, window_tz=None, declared_source_ips=None, before_change=None, on_replay=None):
     """`documents` are the references `services.engagement_documents.resolve_engagement_document`
     verified outside this lock, in the order they are numbered (`ed_1`, `ed_2`, ...). RM-133:
     `contract_id` picks one of the tenant's contracts; absent, `c_1` as before. RM-248: a replacement
@@ -1372,7 +1420,7 @@ class TenantAdministrationService:
     if self._pending_pick(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_not_active")
     contract_sha256 = self._tenant_contract_sha256(tenant, contract_id)
-    request_id = _request_id(request_id)
+    request_id = _request_id(request_id, require_v4=True)
     engagement_id = engagement_id_for(request_id)
     documents = [] if documents is None else documents
     request = self._engagement_request(
@@ -1383,6 +1431,8 @@ class TenantAdministrationService:
     # Replay is decided on the request alone.
     existing = self.store.get("engagement", tenant_id, engagement_id)
     if existing is not None:
+      if on_replay is not None:
+        on_replay()
       if (existing["create_intent_digest"] != record["create_intent_digest"]
           or existing["created_by"] != account.account_id):
         raise AdministrationDenied(409, "conflict")
@@ -1391,6 +1441,8 @@ class TenantAdministrationService:
     self._roe_checked(assets, stored)
     self._exclusions_checked(stored, request.get("exclusions"))
     record = self._with_assets(record, stored)
+    if before_change is not None:
+      before_change()
     self.store.put("engagement", tenant_id, engagement_id, record=record)
     # `replayed` says whether this call wrote, decided under the lock (the plugin audits on it).
     return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant),
@@ -1482,7 +1534,7 @@ class TenantAdministrationService:
             "canDownloadDocuments": self._permission(account, tenant, "engagements:documents")}
 
   @_endpoint
-  def revoke_engagement(self, actor, tenant_id, engagement_id, reason):
+  def revoke_engagement(self, actor, tenant_id, engagement_id, reason, audit=None):
     tenant, account = self._authorized_tenant(actor, tenant_id, "engagements:revoke")
     engagement_id = self._engagement_id(engagement_id)
     try:
@@ -1494,6 +1546,10 @@ class TenantAdministrationService:
       raise AdministrationDenied(404, "not_found")
     if not row["active"]:
       return {**self._engagement_row(row, tenant), "replayed": True}
+    if audit:
+      audit.before("engagement_revoked", account, "engagement", engagement_id,
+                   {"tenant_id": tenant_id, "engagement_id": engagement_id, "engagement_hash": row["engagement_hash"]},
+                   tenant_id=tenant_id, payload={"reason": reason})
     # RM-248: a revoke ends the suspend state with the engagement.
     self.store.put("engagement", tenant_id, engagement_id, record={
       **{key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS},
@@ -1502,7 +1558,7 @@ class TenantAdministrationService:
     return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant),
             "replayed": False}
 
-  def _change_suspension(self, actor, tenant_id, engagement_id, reason, suspend):
+  def _change_suspension(self, actor, tenant_id, engagement_id, reason, suspend, audit):
     """RM-248: suspend or resume an engagement (`engagements:revoke`, a Super-Tenant Admin, D-02).
 
     Replay-safe: suspending a suspended engagement, or resuming one that is not, writes nothing. A
@@ -1527,6 +1583,10 @@ class TenantAdministrationService:
     if row is None or not row["active"]:
       raise AdministrationDenied(400, "engagement_revoked")
     now = datetime.now(timezone.utc).isoformat()
+    if audit:
+      audit.before("engagement_suspended" if suspend else "engagement_resumed", account, "engagement", engagement_id,
+                   {"tenant_id": tenant_id, "engagement_id": engagement_id, "engagement_hash": row["engagement_hash"]},
+                   tenant_id=tenant_id, payload={"reason": reason})  # operator text only in the hashed payload
     kept = {key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS}
     self.store.put("engagement", tenant_id, engagement_id, record={
       **kept, **({"suspended": True, "suspended_by": account.account_id, "suspended_at": now,
@@ -1536,15 +1596,15 @@ class TenantAdministrationService:
             "replayed": False}
 
   @_endpoint
-  def suspend_engagement(self, actor, tenant_id, engagement_id, reason):
-    return self._change_suspension(actor, tenant_id, engagement_id, reason, True)
+  def suspend_engagement(self, actor, tenant_id, engagement_id, reason, audit=None):
+    return self._change_suspension(actor, tenant_id, engagement_id, reason, True, audit)
 
   @_endpoint
-  def resume_engagement(self, actor, tenant_id, engagement_id, reason):
-    return self._change_suspension(actor, tenant_id, engagement_id, reason, False)
+  def resume_engagement(self, actor, tenant_id, engagement_id, reason, audit=None):
+    return self._change_suspension(actor, tenant_id, engagement_id, reason, False, audit)
 
   @_endpoint
-  def stop_engagement_jobs(self, actor, tenant_id, engagement_id, request_id, reason):
+  def stop_engagement_jobs(self, actor, tenant_id, engagement_id, request_id, reason, before_change=None):
     """RM-165 stop-all (contracts/roe-targeting-and-reach.md): one row write sets the RM-248 suspend and the
     stop-all marker. `tasks:stop`, not `engagements:revoke`: a tester halts, only a Super-Tenant Admin resumes.
 
@@ -1556,7 +1616,7 @@ class TenantAdministrationService:
     """
     _, account = self._authorized_tenant(actor, tenant_id, "tasks:stop")
     engagement_id = self._engagement_id(engagement_id)
-    request_id = _request_id(request_id)
+    request_id = _request_id(request_id, require_v4=True)
     try:
       reason = normalize_name(reason, 500)
     except (ValueError, TypeError):
@@ -1564,10 +1624,19 @@ class TenantAdministrationService:
     row = self.store.get("engagement", tenant_id, engagement_id)
     if row is None:
       raise AdministrationDenied(404, "not_found")
+    decision = before_change(stop_all_generation(row)) if before_change is not None else None  # compared (or written) before any branch writes
     if row.get("stop_all_request_id") != request_id:
       row = self.store.get("engagement", tenant_id, engagement_id)
       if row is None:
         raise AdministrationDenied(404, "not_found")
+    if row.get("stop_all_request_id") != request_id:  # on the re-read: this request's own marker may have landed
+      if decision and decision.get("_already_decided") and _marker_superseded(row, decision):
+        # An older request replayed after a newer marker landed: answered as replayed, nothing written or served.
+        # A marker that never landed (none, or one of an earlier decision) still falls through to the retry.
+        return {"tenantId": tenant_id, "engagementId": engagement_id, "stopAllAt": row["stop_all_at"],
+                "stopAllGeneration": row["stop_all_generation"], "stopAllReason": row["stop_all_reason"],
+                "requestId": request_id, "actor": account.account_id, "replayed": True, "confirmed": True,
+                "stale": True}
       now = datetime.now(timezone.utc).isoformat()
       record = dict(row)
       if row["active"] and row.get("suspended") is not True:
@@ -1647,7 +1716,7 @@ class TenantAdministrationService:
             "existing": None if existing is None else supporting_documents.dto(existing, True, True)}
 
   @_endpoint
-  def add_supporting_document(self, actor, tenant_id, owner_id, request_id, document):
+  def add_supporting_document(self, actor, tenant_id, owner_id, request_id, document, before_change=None):
     """Write the row for a stored file (`document`: its reference and labels, as `store_engagement_document`
     answers plus `store`). A replay answers the stored row; `ref` is the file the row holds, so the plugin
     discards a second file of the same request."""
@@ -1664,12 +1733,14 @@ class TenantAdministrationService:
       row = supporting_documents.new_row(tenant_id, owner_id, document_id, document)
     except ValueError:
       raise AdministrationDenied(400, "document_invalid") from None
+    if before_change:
+      before_change(supporting_documents.dto(row, True, True), account.account_id)
     self.store.put("supporting_document", tenant_id, owner_id, document_id, record=row)
     return {"document": supporting_documents.dto(self.store.get("supporting_document", tenant_id, owner_id, document_id), True, True),
             "replayed": False, "ref": row["ref"]}
 
   @_endpoint
-  def withdraw_supporting_document(self, actor, tenant_id, owner_id, document_id, reason):
+  def withdraw_supporting_document(self, actor, tenant_id, owner_id, document_id, reason, before_change=None):
     """Withdraw once: a repeat answers the row and the plugin audits nothing. The file stays."""
     _, account = self._supporting_owner(actor, tenant_id, owner_id, "engagements:create")
     row = self._supporting_row(tenant_id, owner_id, document_id)
@@ -1679,6 +1750,8 @@ class TenantAdministrationService:
         withdrawn = supporting_documents.withdraw(row, reason, account.account_id, datetime.now(timezone.utc).isoformat())
       except (ValueError, TypeError):
         raise AdministrationDenied(400, "invalid_request") from None
+      if before_change:
+        before_change(supporting_documents.dto(withdrawn, True, True), account.account_id)
       self.store.put("supporting_document", tenant_id, owner_id, document_id, record=withdrawn)
       row = self.store.get("supporting_document", tenant_id, owner_id, document_id)
     return {"document": supporting_documents.dto(row, True, True), "replayed": replayed}
@@ -1809,7 +1882,19 @@ class TenantAdministrationService:
         if live:
           raise AdministrationDenied(409, "node_shared_assigned")
 
-  def _release_node(self, account, tenant_id, node_address, row):
+  @staticmethod
+  def _audit_contract_node(audit, account, tenant_id, contract_id, address, state):
+    # A valid configured address can be Unicode and up to 256 code points. A digest fits
+    # the audit schema's 128-character ASCII object id without truncation or collisions by prefix.
+    identifier = canonical_digest(address)
+    event = "node_" + state
+    if (event, identifier) not in audit.decisions:
+      audit.before(event, account, "node", identifier,
+                   {"tenant_id": tenant_id, "node_address": address, "contract_id": contract_id},
+                   tenant_id=tenant_id, payload={"node_digest": identifier, "contract_id": contract_id})
+    return event, identifier
+
+  def _release_node(self, account, tenant_id, node_address, row, audit=None, contract_id=None):
     """RM-102 release: inactive is idempotent; an active row with running jobs enters (or stays)
     `draining`; one with none releases, including a draining row whose jobs just ended."""
     if row is None:
@@ -1828,7 +1913,12 @@ class TenantAdministrationService:
       new_row = {**row, "active": False, "draining": False, "mode": node_assignment_mode(row),
                  "changed_by": account.account_id,
                  "changed_at": datetime.now(timezone.utc).isoformat()}
+    if audit:
+      state = "draining" if new_row["draining"] else "released"
+      node_decision = self._audit_contract_node(audit, account, tenant_id, contract_id, node_address, state)
     self.store.put("tenant_node", tenant_id, node_address, record=new_row)
+    if audit:
+      audit.applied(*node_decision)
     return {"tenantId": tenant_id, "nodeAddress": node_address, "active": False,
             "mode": node_assignment_mode(new_row), "state": "draining" if new_row["draining"] else "released"}
 
@@ -1976,17 +2066,22 @@ class TenantAdministrationService:
     return [unique[key] for key in sorted(unique)]
 
   @_endpoint
-  def begin_tenant_delete(self, actor, tenant_id, mark=False):
+  def begin_tenant_delete(self, actor, tenant_id, mark=False, before_change=None, after_mark=None):
     """Check the delete; with `mark`, make the tenant inactive to everything but this delete."""
     tenant, account = self._tenant_for_delete(actor, tenant_id)
     if mark and not isinstance(tenant.get("deleting"), dict):
+      if before_change:
+        before_change()
       tenant = {**tenant, "active": False, "deleting": {
         "by": account.account_id, "at": datetime.now(timezone.utc).isoformat(), "deleted_refs": []}}
       self.store.put("tenant", tenant_id, record=tenant)
-    return {"tenantId": tenant_id, "accountId": account.account_id,
+    result = {"tenantId": tenant_id, "accountId": account.account_id,
             "marked": isinstance(tenant.get("deleting"), dict),
             "documentRefs": self._tenant_document_refs(tenant),
             "engagementAssets": self._tenant_engagement_assets(tenant_id)}
+    if mark and after_mark:
+      after_mark()
+    return result
 
   def _tenant_engagement_assets(self, tenant_id):
     """RM-121: `[{engagementId, engagementAssetId}]` of every engagement row of the tenant, read raw
@@ -2056,17 +2151,17 @@ class TenantAdministrationService:
   # `framework_assessment_artifact_ref` resolved it under the lock.
 
   @_endpoint
-  def get_framework_assessment_review(self, actor, tenant_id, pack_id, revision, snapshot, assessment_id="default"):
+  def get_framework_assessment_review(self, actor, tenant_id, pack_id, revision, snapshot, assessment_id="default", before_repair=None):
     from . import compliance_review
-    return compliance_review.read(self, actor, tenant_id, pack_id, revision, snapshot, assessment_id)
+    return compliance_review.read(self, actor, tenant_id, pack_id, revision, snapshot, assessment_id, before_repair)
 
   @_endpoint
   def mutate_framework_assessment_review(self, actor, tenant_id, pack_id, revision, snapshot, action,
                                          expected_review_revision, request_id, control_id=None, comment=None,
-                                         assessment_id="default"):
+                                         assessment_id="default", before_change=None, before_repair=None, on_replay=None):
     from . import compliance_review
     return compliance_review.mutate(self, actor, tenant_id, pack_id, revision, snapshot, action,
-      expected_review_revision, request_id, control_id, comment, assessment_id)
+      expected_review_revision, request_id, control_id, comment, assessment_id, before_change, before_repair, on_replay)
 
   @_endpoint
   def get_tenant_compliance_profile(self, actor, tenant_id):
@@ -2093,15 +2188,15 @@ class TenantAdministrationService:
 
   @_endpoint
   def create_framework_assessment(self, actor, tenant_id, pack_id, request_id, name, assurance_level=None,
-                                  level_provenance=None, country=None):
+                                  level_provenance=None, country=None, audit=None):
     return compliance_catalogue.create_assessment(self, actor, tenant_id, pack_id, request_id, name,
-                                                  assurance_level, level_provenance, country)
+                                                  assurance_level, level_provenance, country, audit)
 
   @_endpoint
   def archive_framework_assessment(self, actor, tenant_id, pack_id, assessment_id, archived,
-                                   expected_assessment_revision):
+                                   expected_assessment_revision, audit=None):
     return compliance_catalogue.archive_assessment(self, actor, tenant_id, pack_id, assessment_id, archived,
-                                                   expected_assessment_revision)
+                                                   expected_assessment_revision, audit)
 
   @_endpoint
   def authorize_framework_assessment_manage(self, actor, tenant_id, pack_id):
@@ -2109,15 +2204,15 @@ class TenantAdministrationService:
 
   @_endpoint
   def save_framework_assessment_draft(self, actor, tenant_id, pack_id, patch, expected_assessment_revision,
-                                      assessment_id="default"):
+                                      assessment_id="default", audit=None):
     return compliance.save_draft(self, actor, tenant_id, pack_id, patch, expected_assessment_revision,
-                                 assessment_id=assessment_id)
+                                 assessment_id=assessment_id, audit=audit)
 
   @_endpoint
   def prepare_framework_assessment_submit(self, actor, tenant_id, pack_id, expected_assessment_revision, request_id,
-                                          assessment_id="default"):
+                                          assessment_id="default", audit=None):
     return compliance.prepare_submit(self, actor, tenant_id, pack_id, expected_assessment_revision, request_id,
-                                     assessment_id=assessment_id)
+                                     assessment_id=assessment_id, audit=audit)
 
   @_endpoint
   def record_framework_assessment_submit(self, actor, tenant_id, pack_id, request_id, ref, expected_assessment_revision,
@@ -2126,24 +2221,24 @@ class TenantAdministrationService:
                                     assessment_id=assessment_id)
 
   @_endpoint
-  def clear_framework_assessment_pending(self, actor, tenant_id, pack_id, assessment_id="default"):
-    return compliance.clear_pending(self, actor, tenant_id, pack_id, assessment_id=assessment_id)
+  def clear_framework_assessment_pending(self, actor, tenant_id, pack_id, assessment_id="default", audit=None):
+    return compliance.clear_pending(self, actor, tenant_id, pack_id, assessment_id=assessment_id, audit=audit)
 
   @_endpoint
   def reopen_framework_assessment(self, actor, tenant_id, pack_id, expected_assessment_revision, request_id,
-                                  assessment_id="default"):
+                                  assessment_id="default", audit=None):
     return compliance.reopen(self, actor, tenant_id, pack_id, expected_assessment_revision, request_id,
-                             assessment_id=assessment_id)
+                             assessment_id=assessment_id, audit=audit)
 
   @_endpoint
   def framework_assessment_artifact_ref(self, actor, tenant_id, pack_id, revision, assessment_id="default"):
     return compliance.artifact_ref(self, actor, tenant_id, pack_id, revision, assessment_id=assessment_id)
 
   @_endpoint
-  def authorize_platform(self, actor):
+  def authorize_platform(self, actor, *, on_resolved=None):
     """RM-095. The caller is a full-portfolio Super-Tenant Admin; the contract calls do their
     storage I/O outside this lock after it."""
-    return {"accountId": self._actor(actor, creator=True).account_id}
+    return {"accountId": self._actor(actor, creator=True, on_resolved=on_resolved).account_id}
 
   @_endpoint
   def check_tenant_domain(self, actor, domain_id):
@@ -2170,7 +2265,7 @@ class TenantAdministrationService:
     return {"profile": profile, "permissions": self._super_tenant_permissions()}
 
   @_endpoint
-  def update_super_tenant_profile(self, actor, changes):
+  def update_super_tenant_profile(self, actor, changes, before_change=None):
     """Partial `changes`, formats checked, emptiness allowed. Answers the profile and the keys whose
     value changed (the plugin audits those, never the values); nothing changed, nothing written.
     RM-132: refused while the deployment locks the company details, before any read of the row."""
@@ -2185,6 +2280,8 @@ class TenantAdministrationService:
     except drafts.DraftInvalid as exc:
       raise AdministrationDenied(400, exc.code) from None
     if changed:
+      if before_change:
+        before_change(account.account_id, None, changed)
       row = {**row, "updated_by": account.account_id, "updated_at": datetime.now(timezone.utc).isoformat()}
       self.store.put("super_tenant_profile", super_tenant_profile.RECORD_ID, record=row)
       row = self.store.get("super_tenant_profile", super_tenant_profile.RECORD_ID)
@@ -2282,7 +2379,7 @@ class TenantAdministrationService:
     return self._profile_dto(target, self._own_profile_row(target))
 
   @_endpoint
-  def update_account_profile(self, actor, account_id=None, changes=None):
+  def update_account_profile(self, actor, account_id=None, changes=None, before_change=None):
     """Partial `changes` (`account_profile.apply_changes`). Answers the profile and the keys that
     changed (the plugin audits those, never the values) and the files of removed qualifications."""
     caller, target = self._profile_target(actor, account_id)
@@ -2296,13 +2393,15 @@ class TenantAdministrationService:
     if "signature" in changed and caller.account_id != target.account_id:
       raise AdministrationDenied(403, "signature_holder_only")  # owner 2026-11-09: each user signs for themself
     if changed or stale is not None:
+      if before_change:
+        before_change(caller.account_id, target.account_id, changed)
       row = self._write_profile(target, updated, caller.account_id)
     leftovers = account_profile.certificate_refs(stale) if stale is not None else []
     return {"profile": self._profile_dto(target, row),
             "changed": changed, "accountId": caller.account_id, "targetId": target.account_id,
             "dropped": [cert["ref"] for cert in dropped] + leftovers}
 
-  def _set_reviewer(self, actor, account_id, enabled, field):
+  def _set_reviewer(self, actor, account_id, enabled, field, before_change=None):
     """Tick or untick a reviewer designation (`field`). A full-portfolio Super-Tenant Admin only, on any
     account that exists (active or archived); a change is written and reported, a repeat is not."""
     caller = self._actor(actor, creator=True)
@@ -2317,6 +2416,8 @@ class TenantAdministrationService:
       return {"profile": self._profile_dto(target, row), "changed": False, "accountId": caller.account_id,
               "targetId": target.account_id, "dropped": []}
     stale = self._stale_profile(target)
+    if before_change is not None:
+      before_change()
     row = self._write_profile(target, {**(row or account_profile.new_row(target.created_at)),
                                        field: enabled}, caller.account_id)
     return {"profile": self._profile_dto(target, row), "changed": True, "accountId": caller.account_id,
@@ -2324,12 +2425,12 @@ class TenantAdministrationService:
             "dropped": account_profile.certificate_refs(stale) if stale is not None else []}
 
   @_endpoint
-  def set_compliance_reviewer(self, actor, account_id=None, enabled=None):
-    return self._set_reviewer(actor, account_id, enabled, "compliance_reviewer")
+  def set_compliance_reviewer(self, actor, account_id=None, enabled=None, before_change=None):
+    return self._set_reviewer(actor, account_id, enabled, "compliance_reviewer", before_change)
 
   @_endpoint
-  def set_report_reviewer(self, actor, account_id=None, enabled=None):
-    return self._set_reviewer(actor, account_id, enabled, "report_reviewer")
+  def set_report_reviewer(self, actor, account_id=None, enabled=None, before_change=None):
+    return self._set_reviewer(actor, account_id, enabled, "report_reviewer", before_change)
 
   def _qualification_row(self, target, qualification_id):
     row = self._own_profile_row(target)
@@ -2359,6 +2460,12 @@ class TenantAdministrationService:
     row = self._write_profile(target, {**row, "qualifications": qualifications}, caller.account_id)
     return {"profile": self._profile_dto(target, row), "replaced": replaced, "accountId": caller.account_id,
             "targetId": target.account_id, "documentId": certificate["document_id"]}
+
+  @_endpoint
+  def account_certificate_referenced(self, actor, account_id, ref):
+    _, target = self._profile_target(actor, account_id)
+    row = self.store.get(account_profile.KIND, target.account_id)
+    return row is not None and ref in account_profile.certificate_refs(row)
 
   @_endpoint
   def account_certificate_ref(self, actor, account_id=None, document_id=None):
@@ -2469,12 +2576,22 @@ class TenantAdministrationService:
     return logo
 
   @_endpoint
-  def authorize_super_tenant_branding_update(self, actor):
-    """Step 1 of a logo write: refused before the plugin stores any bytes."""
-    return {"accountId": self._branding_writer(actor).account_id}
+  def authorize_super_tenant_branding_update(self, actor, logo_changes=None, audit=None):
+    """Authorize both the upload and its settings change before the file write outside the lock."""
+    account = self._branding_writer(actor)
+    if logo_changes is not None:
+      try:
+        _, changed = super_tenant_branding.apply_changes(self._branding_row(), {**logo_changes, "logo": None})
+      except drafts.DraftInvalid as exc:
+        raise AdministrationDenied(400, exc.code) from None
+      audit.before("document_uploaded", account, "document", "branding",
+                   {"document_id": "branding", "object_kind": "document"}, payload={"sha256": logo_changes["logo"]})
+      audit.before("super_tenant_branding_updated", account, "branding", "deployment",
+                   {"changed": sorted(set(changed) | {"logo"})}, payload=logo_changes)
+    return {"accountId": account.account_id}
 
   @_endpoint
-  def update_super_tenant_branding(self, actor, changes):
+  def update_super_tenant_branding(self, actor, changes, audit=None):
     """`changes` = `{theme?, logo?, display_name?, name_in?}`, `logo` the plugin's stored reference or None. Answers the DTO,
     the keys whose value changed and the reference the write dropped (the plugin deletes its file);
     nothing changed, nothing written."""
@@ -2487,6 +2604,9 @@ class TenantAdministrationService:
     replaced = None
     if changed:
       row = {**row, "updated_by": account.account_id, "updated_at": datetime.now(timezone.utc).isoformat()}
+      if audit:
+        audit.before("super_tenant_branding_updated", account, "branding", "deployment", {"changed": changed},
+                     payload={key: row[key] for key in changed})
       self.store.put("super_tenant_branding", super_tenant_branding.RECORD_ID, record=row)
       row = self.store.get("super_tenant_branding", super_tenant_branding.RECORD_ID)
       if "logo" in changed and previous["logo"] is not None:
@@ -2524,7 +2644,7 @@ class TenantAdministrationService:
       for integration_id in integration_ids()]}
 
   @_endpoint
-  def put_super_tenant_integration(self, actor, integration_id, changes, expected_version=None):
+  def put_super_tenant_integration(self, actor, integration_id, changes, expected_version=None, audit=None):
     """Apply `changes` (see `super_tenant_integrations.apply_changes`) to one override. Absent
     `expected_version` means no row yet; a stale one is 409. Answers the DTO and the names of the
     keys that changed (the plugin audits those, never the values); a row cleared of every override
@@ -2544,6 +2664,18 @@ class TenantAdministrationService:
     except super_tenant_integrations.OverrideInvalid as exc:
       raise AdministrationDenied(400, exc.code) from None
     if changed:
+      if audit:
+        # Integration config accepts fractional timeouts. Audit canonical JSON supports integer
+        # numbers only; the validated numeric-only config keys make their decimal strings unambiguous.
+        public = super_tenant_integrations.withheld_for_backup({"integration_id": integration_id, **changes})
+        payload = {key: public[key] for key in ("config", "auto_export", "sharing_groups") if key in public}
+        if isinstance(payload.get("config"), dict):
+          payload["config"] = {key: str(value) if isinstance(value, float) else value
+                               for key, value in payload["config"].items()}
+        if "clear_secrets" in changes:
+          payload["cleared_fields"] = sorted(changes["clear_secrets"])
+        audit.before("super_tenant_integration_updated", account, "integration", integration_id,
+                     {"integration_id": integration_id, "changed": changed}, payload=payload)
       if super_tenant_integrations.is_empty(merged):
         self.store.delete(kind, integration_id)
         row = None
@@ -2558,7 +2690,7 @@ class TenantAdministrationService:
   # RM-109 phase 2: tenant drafts. A full-portfolio Super-Tenant Admin only, as tenant creation; a
   # draft has no tenant, so these are not rows of the tenant policy matrix. Every document read,
   # write and delete is the plugin's, outside this lock: these methods return stored rows and the
-  # refs whose files the plugin deletes after the write. Phase 3 sets `activation`; while it is set
+  # references affected by the write. Phase 3 sets `activation`; while it is set
   # the draft is locked. No method here reads the document store, and a stored row never changes
   # because a file could not be read (contract §Missing files).
 
@@ -2659,7 +2791,7 @@ class TenantAdministrationService:
   @_endpoint
   def attach_tenant_draft_document(self, actor, draft_id, document_kind, document):
     """Bind an uploaded file (`store_draft_document`) to its slot and sign the item. Answers the row
-    and the ref the slot held before, whose file the plugin deletes after this write."""
+    and the prior reference for the replaced slot."""
     account = self._actor(actor, creator=True)
     previous = self._unlocked_tenant_draft(draft_id)
     kind = self._draft_document_kind(document_kind)
@@ -2682,7 +2814,7 @@ class TenantAdministrationService:
     return document
 
   @_endpoint
-  def begin_tenant_draft_delete(self, actor, draft_id):
+  def begin_tenant_draft_delete(self, actor, draft_id, audit=None):
     """RM-109 phase 4: the delete cascades, so the children and their files are listed too; the
     plugin deletes the children (files, then rows) before the draft's own files and row. RM-112: a
     draft holding a signed document (its agreement pack or a child's engagement pack) is kept; the
@@ -2693,7 +2825,12 @@ class TenantAdministrationService:
     if (any(item["state"] == "signed" for item in row["items"].values())
         or any(child["document"]["state"] == "signed" for child in children)):
       raise AdministrationDenied(409, "draft_has_signed_documents")
-    return {"accountId": account.account_id, "documentRefs": drafts.document_refs(row),
+    refs = drafts.document_refs(row)
+    if audit:
+      audit.before("tenant_draft_deleted", account, "tenant_draft", draft_id,
+                   {"draft_id": draft_id, "child_count": len(children),
+                    "file_count": len(refs) + sum(len(engagement_drafts.document_refs(child)) for child in children)})
+    return {"accountId": account.account_id, "documentRefs": refs,
             "children": [{"engagement_draft_id": child["engagement_draft_id"],
                           "documentRefs": engagement_drafts.document_refs(child)}
                          for child in children]}
@@ -2715,7 +2852,7 @@ class TenantAdministrationService:
     return {"draft_id": draft_id, "assets_deleted": len(asset_ids)}
 
   @_endpoint
-  def release_tenant_draft_activation(self, actor, draft_id):
+  def release_tenant_draft_activation(self, actor, draft_id, audit=None):
     """Undo a stuck activation, any full-portfolio Super-Tenant Admin. The receipt is the marker's,
     never the caller's. Deletes the inactive tenant row, the domain reservation bound to the receipt
     and the receipt, in that order, and no document file: the files stay the draft's.
@@ -2736,12 +2873,16 @@ class TenantAdministrationService:
       return {"draft_id": draft_id, "released": draft["last_release"], "cleared": False, "rows_deleted": 0}
     receipt, tenant = self._marker_tenant(marker)
     deleted = 0
-    if receipt is not None:
-      if tenant is not None and "deleting" in tenant:
+    if tenant is not None:
+      if "deleting" in tenant:
         # Being deleted: `delete_tenant` finishes it, and its rows are not this release's.
         raise AdministrationDenied(409, "tenant_deleting")
-      if tenant is not None and tenant.get("active") is True:
+      if tenant.get("active") is True:
         raise AdministrationDenied(409, "tenant_active")
+    if audit:
+      audit.before("tenant_draft_activation_released", account, "tenant_draft", draft_id,
+                   {"draft_id": draft_id, "request_id": marker["request_id"]})
+    if receipt is not None:
       release = {"actor_id": account.account_id, "released_at": datetime.now(timezone.utc).isoformat(),
                  "request_id": marker["request_id"], "tenant_id": receipt["tenant_id"],
                  "initial_admin_id": receipt["initial_admin_id"]}
@@ -2779,8 +2920,7 @@ class TenantAdministrationService:
         "request_id": marker["request_id"], "tenant_id": None, "initial_admin_id": None}}
     draft = {**draft, "activation": None}
     self.store.put("tenant_draft", draft_id, record=draft)
-    # `cleared`: this call cleared the marker, which every release does exactly once; the plugin
-    # audits on it. `rows_deleted` counts this call's deletes only.
+    # `rows_deleted` counts this call's deletes only.
     return {"draft_id": draft_id, "released": draft["last_release"], "cleared": True, "rows_deleted": deleted}
 
   @_endpoint
@@ -3025,7 +3165,7 @@ class TenantAdministrationService:
   @_endpoint
   def attach_engagement_draft_document(self, actor, engagement_draft_id, document):
     """Bind an uploaded pack (`store_engagement_pack`) to the slot and sign it. Answers the row and
-    the ref the slot held before, whose file the plugin deletes after this write."""
+    the prior reference for the replaced slot."""
     account = self._actor(actor, creator=True)
     previous = self._unlocked_engagement_draft(engagement_draft_id)
     if not valid_doc_ref(document) or document["uploaded_by"] != account.account_id:
@@ -3075,13 +3215,18 @@ class TenantAdministrationService:
     return document
 
   @_endpoint
-  def begin_engagement_draft_delete(self, actor, engagement_draft_id):
+  def begin_engagement_draft_delete(self, actor, engagement_draft_id, audit=None):
     """RM-112: a draft whose pack is signed is kept, as a tenant draft holding a signed document."""
     account = self._actor(actor, creator=True)
     row = self._unlocked_engagement_draft(engagement_draft_id)
     if row["document"]["state"] == "signed":
       raise AdministrationDenied(409, "draft_has_signed_documents")
-    return {"accountId": account.account_id, "documentRefs": engagement_drafts.document_refs(row)}
+    refs = engagement_drafts.document_refs(row)
+    if audit:
+      audit.before("engagement_draft_deleted", account, "engagement_draft", engagement_draft_id,
+                   {"engagement_draft_id": engagement_draft_id, "file_count": len(refs)},
+                   tenant_id=row["parent"].get("tenant_id"))
+    return {"accountId": account.account_id, "documentRefs": refs}
 
   @_endpoint
   def finish_engagement_draft_delete(self, actor, engagement_draft_id, deleted_refs):
@@ -3162,7 +3307,7 @@ class TenantAdministrationService:
     return self.store.get("tenant_asset", row["asset_id"])
 
   @_endpoint
-  def create_tenant_asset(self, actor, parent, request_id, display_name, target, notes="", environment=None):
+  def create_tenant_asset(self, actor, parent, request_id, display_name, target, notes="", environment=None, audit=None):
     account, parent, _ = self._asset_parent(actor, parent, "assets:manage")
     asset_id = tenant_assets.asset_id_for(_request_id(request_id))
     existing = self.store.get("tenant_asset", asset_id)
@@ -3177,11 +3322,16 @@ class TenantAdministrationService:
     except tenant_assets.TenantAssetInvalid as exc:
       raise AdministrationDenied(400, exc.code) from None
     self._check_asset_unique(row)
+    if audit:
+      audit.before("tenant_asset_created", account, "asset", asset_id,
+                   {"asset_id": asset_id, "parent": parent, "environment": row["environment"]},
+                   tenant_id=parent.get("tenant_id"), payload={"display_name": row["display_name"], "notes": notes,
+                                                              "target_digest": row["target_digest"], "environment": row["environment"]})
     self.store.put("tenant_asset", asset_id, record=row)
     return {"asset": self._asset_dto(self.store.get("tenant_asset", asset_id)), "changed": True}
 
   @_endpoint
-  def update_tenant_asset(self, actor, asset_id, changes):
+  def update_tenant_asset(self, actor, asset_id, changes, audit=None):
     """Name and notes always; the target and the environment only while no engagement or engagement
     draft names it (RM-131: the environment may change what the engagement agreed to)."""
     previous, account, _ = self._tenant_asset(actor, asset_id, "assets:manage")
@@ -3195,26 +3345,38 @@ class TenantAdministrationService:
       self._check_asset_unique(row)
     elif row.get("environment") != previous.get("environment") and self._asset_linked(previous):
       raise AdministrationDenied(409, "asset_linked")
+    if audit and row != previous:
+      details = {"asset_id": asset_id, "parent": row["parent"], "fields": sorted(changes)}
+      if "environment" in changes:
+        details["environment"] = row["environment"]
+      audit.before("tenant_asset_updated", account, "asset", asset_id, details,
+                   tenant_id=row["parent"].get("tenant_id"), payload=changes)
     return {"asset": self._asset_dto(self._write_tenant_asset(row, account, previous)), "changed": row != previous}
 
   @_endpoint
-  def archive_tenant_asset(self, actor, asset_id, archived):
+  def archive_tenant_asset(self, actor, asset_id, archived, audit=None):
     """Archived assets are hidden from the pickers and refused on new entries; reversible."""
     if type(archived) is not bool:
       raise AdministrationDenied(400, "invalid_request")
     previous, account, _ = self._tenant_asset(actor, asset_id, "assets:manage")
     if (previous["archived_at"] is not None) == archived:
       return {"asset": self._asset_dto(previous), "changed": False}
+    if audit:
+      audit.before("tenant_asset_archived" if archived else "tenant_asset_unarchived", account, "asset", asset_id,
+                   {"asset_id": asset_id, "parent": previous["parent"]}, tenant_id=previous["parent"].get("tenant_id"))
     marker = ({"archived_at": datetime.now(timezone.utc).isoformat(), "archived_by": account.account_id}
               if archived else {"archived_at": None, "archived_by": None})
     return {"asset": self._asset_dto(self._write_tenant_asset({**previous, **marker}, account, previous)),
             "changed": True}
 
   @_endpoint
-  def delete_tenant_asset(self, actor, asset_id):
+  def delete_tenant_asset(self, actor, asset_id, audit=None):
     row, account, _ = self._tenant_asset(actor, asset_id, "assets:manage")
     if self._asset_linked(row):
       raise AdministrationDenied(409, "asset_linked")
+    if audit:
+      audit.before("tenant_asset_deleted", account, "asset", asset_id, {"asset_id": asset_id, "parent": row["parent"]},
+                   tenant_id=row["parent"].get("tenant_id"))
     self.store.delete("tenant_asset", asset_id)
     return {"asset_id": asset_id, "parent": row["parent"], "deleted": True, "deleted_by": account.account_id}
 
@@ -3237,8 +3399,7 @@ class TenantAdministrationService:
 
   # RM-110: the generated pack (`store_generated_document`), one operation for both draft kinds. The
   # same split as the uploads: the plugin stores the bytes (with the snapshot, one envelope) outside
-  # this lock between `authorize_generated_document` and `attach_generated_document`, and discards
-  # the file when the attach is refused. The slot's previous generated file goes after the write.
+  # this lock between `authorize_generated_document` and `attach_generated_document`.
 
   def _generated_slot(self, draft_id, engagement_draft_id, document_kind, tenant_id=None, contract_id=None):
     """The unlocked draft a generated pack goes to, its slot and the slot's refusal code: exactly one
@@ -3357,7 +3518,7 @@ class TenantAdministrationService:
     """Write the `generated` block (the stored ref plus the baseline stamps; `uploaded_by` and
     `generated_by` are the generating admin) and set the item `generated`, from `missing`,
     `generated` or `awaiting_signature` (never from `signed`). Answers the row and the ref of the
-    generated file the slot held before, whose file the plugin deletes after this write."""
+    generated file the slot held before."""
     account = self._actor(actor, creator=True)
     previous, slot, refusal = self._generated_slot(draft_id, engagement_draft_id, document_kind, tenant_id, contract_id)
     if not isinstance(document, dict):
@@ -3427,7 +3588,7 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "engagement_superseded")
     return old
 
-  def _finish_replacement(self, new):
+  def _finish_replacement(self, new, account=None, audit=None):
     """RM-248: the steps after the replacement row `new` is written, each skipped once done, so a
     replayed activation finishes what a crash left. The old engagement gets `superseded_by` and,
     with `revoke_superseded`, is revoked "Replaced by <new id>" in the same write (a revoke ends a
@@ -3448,14 +3609,25 @@ class TenantAdministrationService:
       record = {**{key: value for key, value in record.items() if key not in SUSPEND_STATE_KEYS},
                 "active": False, "revoked_by": new["created_by"], "revoked_at": datetime.now(timezone.utc).isoformat(),
                 "revoke_reason": reason}
+    details = {"tenant_id": tenant_id, "engagement_id": old["engagement_id"], "engagement_hash": old["engagement_hash"],
+               "actor": record.get("revoked_by"), "reason": reason}
+    # Only this replacement's own decision covers the revoke, not a manual one of the same engagement.
+    if audit and revoke:
+      if audit.decided(tenant_id, "engagement_revoked", old["engagement_id"], details):
+        # Kept as the pending decision, so a failed write below records a failure linked to it.
+        audit.adopt(tenant_id, "engagement_revoked", account, "engagement", old["engagement_id"], details, details)
+      else:
+        audit.before("engagement_revoked", account, "engagement", old["engagement_id"], details, tenant_id=tenant_id)
     self.store.put("engagement", tenant_id, old["engagement_id"], record=record)
+    if audit and revoke:
+      audit.applied("engagement_revoked", old["engagement_id"])
     return self._engagement_row(self.store.get("engagement", tenant_id, old["engagement_id"])) if revoke else None
 
   @_endpoint
   def activate_engagement_draft(self, actor, engagement_draft_id, documents=None, revoke_superseded=False):
     return self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded)
 
-  def _activate_draft(self, actor, engagement_draft_id, documents, revoke_superseded, amendment=False, preflight=False):
+  def _activate_draft(self, actor, engagement_draft_id, documents, revoke_superseded, amendment=False, preflight=False, audit=None):
     """One locked step, no marker. `documents` are the draft's packs (`signed`, `generated`) as
     `resolve_engagement_pack` verified them outside this lock, each bound to this draft and the
     pack slot; this method never reads the document store.
@@ -3485,7 +3657,14 @@ class TenantAdministrationService:
     if existing is not None:
       if preflight:
         return None
-      revoked = self._finish_replacement(existing)
+      if audit:
+        # A decision an earlier, crashed call already made is not made again.
+        if not audit.decided(tenant_id, "engagement_created", engagement_id):
+          audit.before("engagement_created", account, "engagement", engagement_id,
+                       {"tenant_id": tenant_id, "engagement_id": engagement_id, "engagement_hash": existing["engagement_hash"]},
+                       tenant_id=tenant_id)
+        audit.applied("engagement_created", engagement_id)
+      revoked = self._finish_replacement(existing, account, audit)
       self.store.delete("engagement_draft", engagement_draft_id)
       return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": True,
               "engagementHash": existing["engagement_hash"], "actor": account.account_id, "revoked": revoked}
@@ -3557,8 +3736,14 @@ class TenantAdministrationService:
     record = self._with_assets(record, stored)
     if supersedes is not None:
       record["revoke_superseded"] = revoke_superseded
+    if audit:
+      audit.before("engagement_created", account, "engagement", engagement_id,
+                   {"tenant_id": tenant_id, "engagement_id": engagement_id, "engagement_hash": record["engagement_hash"]},
+                   tenant_id=tenant_id)
     self.store.put("engagement", tenant_id, engagement_id, record=record)
-    revoked = self._finish_replacement(record)
+    if audit:
+      audit.applied("engagement_created", engagement_id)
+    revoked = self._finish_replacement(record, account, audit)
     self.store.delete("engagement_draft", engagement_draft_id)
     return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": False,
             "engagementHash": record["engagement_hash"], "actor": account.account_id, "revoked": revoked}
@@ -3688,7 +3873,7 @@ class TenantAdministrationService:
   @_endpoint
   def attach_tenant_contract_document(self, actor, tenant_id, contract_id, document):
     """Bind an uploaded signed copy (`store_tenant_contract_document`) and sign the draft. Answers
-    the row and the ref the slot held before, whose file the plugin deletes after this write."""
+    the row and the prior reference for the replaced slot."""
     tenant, account = self._platform_tenant(actor, tenant_id)
     previous = self._open_contract_draft(tenant_id, contract_id)
     if not valid_doc_ref(document) or document["uploaded_by"] != account.account_id:
@@ -3714,7 +3899,7 @@ class TenantAdministrationService:
     return document
 
   @_endpoint
-  def begin_tenant_contract_draft_delete(self, actor, tenant_id, contract_id):
+  def begin_tenant_contract_draft_delete(self, actor, tenant_id, contract_id, audit=None):
     """A draft holding a signed copy is kept, as the other drafts; the number is not given back."""
     _, account = self._platform_tenant(actor, tenant_id)
     row = self._open_contract_draft(tenant_id, contract_id)
@@ -3722,8 +3907,11 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "draft_has_signed_documents")
     if self._draft_named(tenant_id, contract_id):
       raise AdministrationDenied(409, "contract_draft_in_use")
-    return {"accountId": account.account_id,
-            "documentRefs": [*tenant_contracts.document_refs(row), *self._supporting_refs(tenant_id, contract_id)]}
+    refs = [*tenant_contracts.document_refs(row), *self._supporting_refs(tenant_id, contract_id)]
+    if audit:
+      audit.before("tenant_contract_draft_deleted", account, "contract", contract_id,
+                   {"tenant_id": tenant_id, "contract_id": contract_id, "file_count": len(refs)}, tenant_id=tenant_id)
+    return {"accountId": account.account_id, "documentRefs": refs}
 
   @_endpoint
   def finish_tenant_contract_draft_delete(self, actor, tenant_id, contract_id, deleted_refs):
@@ -3738,7 +3926,7 @@ class TenantAdministrationService:
     return {"contract_id": contract_id}
 
   @_endpoint
-  def activate_tenant_contract(self, actor, tenant_id, contract_id, documents=None, copies=None):
+  def activate_tenant_contract(self, actor, tenant_id, contract_id, documents=None, copies=None, audit=None):
     """One further contract's activation (`tenant-contracts.md` 11-11b). `documents` and `copies` (the packs
     of each engagement draft picking this contract) are as the plugin verified them outside this lock.
     Every check runs before the first write; the writes follow in order, each skipped when done:
@@ -3752,8 +3940,13 @@ class TenantAdministrationService:
     if contract_id in blocks:
       if self.store.get("tenant_contract_draft", tenant_id, contract_id) is None:
         return {"tenantId": tenant_id, "contractId": contract_id, "replayed": True, "actor": account.account_id, "moves": None}
-      return self._amendment_writes(actor, account, tenant_id, contract_id, copies or {},
-                                    write=contract_id == _contract_in_force(tenant))
+      in_force = contract_id == _contract_in_force(tenant)
+      if audit:
+        if in_force:
+          self._assign_contract_nodes(account, tenant, blocks[contract_id]["nodes"], check_only=True)
+        audit.before("tenant_contract_activated", account, "contract", contract_id,
+                     {"tenant_id": tenant_id, "contract_id": contract_id}, tenant_id=tenant_id)
+      return self._amendment_writes(actor, account, tenant_id, contract_id, copies or {}, write=in_force, audit=audit)
     row = self._tenant_contract_draft(tenant_id, contract_id)
     stored = {"signed": row["document"], "generated": self._generated_ref(row["generated"])}
     resolved = documents if isinstance(documents, dict) else {}
@@ -3783,8 +3976,11 @@ class TenantAdministrationService:
       blocks = {**blocks, row["supersedes"]: {**blocks[row["supersedes"]], "superseded_by": contract_id}}
     now = datetime.now(timezone.utc).isoformat()
     block = tenant_contracts.block_for(row, row["document"], row["generated"], account.account_id, now)
+    if audit:
+      audit.before("tenant_contract_activated", account, "contract", contract_id,
+                   {"tenant_id": tenant_id, "contract_id": contract_id}, tenant_id=tenant_id)
     self.store.put("tenant", tenant_id, record={**tenant, **replaced, "contracts": {**blocks, contract_id: block}})
-    return self._amendment_writes(actor, account, tenant_id, contract_id, copies or {})
+    return self._amendment_writes(actor, account, tenant_id, contract_id, copies or {}, audit=audit)
 
   def _amendment_copies(self, tenant_id, contract_id):
     """RM-249: the replacement drafts that pick this contract draft (no marker). A copy of an engagement no
@@ -3824,7 +4020,7 @@ class TenantAdministrationService:
       except AdministrationDenied as exc:
         raise AdministrationDenied(exc.status_code, exc.error, **{**exc.details, "engagementDraftId": draft_id, "reason": exc.error}) from None
 
-  def _amendment_writes(self, actor, account, tenant_id, contract_id, copies, write=True):
+  def _amendment_writes(self, actor, account, tenant_id, contract_id, copies, write=True, audit=None):
     """Steps 2-4, then every move derived from the rows. A contract no longer in force (`write` false)
     writes nothing and answers the engagement moves alone: the finish only deletes its draft row."""
     tenant = self.store.get("tenant", tenant_id)
@@ -3834,13 +4030,15 @@ class TenantAdministrationService:
     for draft in self._amendment_copies(tenant_id, contract_id) if write else ():
       draft_id = draft["engagement_draft_id"]
       try:
-        self._activate_draft(actor, draft_id, copies.get(draft_id), True, amendment=True)
+        self._activate_draft(actor, draft_id, copies.get(draft_id), True, amendment=True, audit=audit)
+      except AdministrationAuditDenied:
+        raise
       except AdministrationDenied as exc:
         raise AdministrationDenied(409, "copy_failed", engagementDraftId=draft_id, reason=exc.error) from None
     listed = {entry["node_address"] for entry in block["nodes"]}
     for held in sorted(self.store.list_node_assignments(tenant_id), key=lambda item: item["node_address"]):
       if write and held["active"] is True and held["node_address"] not in listed:
-        self._release_node(account, tenant_id, held["node_address"], held)
+        self._release_node(account, tenant_id, held["node_address"], held, audit, contract_id)
     engagements = []
     for new in sorted(self.store.list_engagements(tenant_id), key=lambda item: item["engagement_id"]):
       old = self.store.get("engagement", tenant_id, new["supersedes"]) if new.get("supersedes") else None
@@ -3856,14 +4054,32 @@ class TenantAdministrationService:
             "moves": {"engagements": engagements, "nodes": nodes}}
 
   @_endpoint
-  def finish_tenant_contract_activation(self, actor, tenant_id, contract_id):
+  def finish_tenant_contract_activation(self, actor, tenant_id, contract_id, audit=None, moves=None):
     """RM-249 step 5. The plugin calls it only after the audit of a successful `activate_tenant_contract`
     (a resume), so the moves are audited before the draft row goes. Refused while the block is not on
     the tenant row, or while the contract is in force and a copy has not moved yet."""
-    tenant, _ = self._platform_tenant(actor, tenant_id)
+    tenant, account = self._platform_tenant(actor, tenant_id)
     if contract_id not in _contract_blocks(tenant) or (
         contract_id == _contract_in_force(tenant) and self._amendment_copies(tenant_id, contract_id)):
       raise AdministrationDenied(409, "conflict")
+    # A resumed pre-upgrade activation can already contain moved records. Preserve the existing
+    # at-least-once evidence before removing the draft that permits the resume.
+    if audit:
+      # Decisions of an earlier, crashed call are durable evidence of their moves; only the missing ones are backfilled.
+      for move in moves["engagements"]:
+        for event, row in (("engagement_created", move), ("engagement_revoked", move["revoked"])):
+          if row is None:
+            continue
+          details = {"tenant_id": tenant_id, "engagement_id": row["engagementId"], "engagement_hash": row["engagementHash"]}
+          if event == "engagement_revoked":
+            details.update(actor=row["revokedBy"], reason=row["revokeReason"])
+          if (event, row["engagementId"]) not in audit.decisions.keys() and not audit.decided(
+              tenant_id, event, row["engagementId"], details if event == "engagement_revoked" else None):
+            audit.before(event, account, "engagement", row["engagementId"], details, tenant_id=tenant_id)
+            audit.applied(event, row["engagementId"])
+      for node in moves["nodes"]:
+        decision = self._audit_contract_node(audit, account, tenant_id, contract_id, node["nodeAddress"], node["state"])
+        audit.applied(*decision)
     self.store.delete("tenant_contract_draft", tenant_id, contract_id)
     return {"contract_id": contract_id}
 

@@ -171,6 +171,31 @@ def mock_plugin_modules():
   class FakeBasePlugin:
     CONFIG = {'VALIDATION_RULES': {}}
     endpoint = staticmethod(endpoint_decorator)
+    cfg_instance_id = "test-instance"
+    ee_addr = "test-node"
+    ee_id = "test-node"
+
+    def P(self, *_args, **_kwargs):
+      pass
+
+    def json_dumps(self, value):
+      import json
+      return json.dumps(value)
+
+    def chainstore_hget(self, *, hkey, key):
+      return getattr(self, "_fake_audit_fields", {}).get((hkey, key))
+
+    def chainstore_hset(self, *, hkey, key, value, **_kwargs):
+      if not hasattr(self, "_fake_audit_fields"):
+        self._fake_audit_fields = {}
+      self._fake_audit_fields[(hkey, key)] = value
+      return True
+
+    def chainstore_hkeys(self, *, hkey):
+      storage = getattr(getattr(self, "chainstore_hget", None), "__self__", None)
+      if storage is not None and storage is not self and callable(getattr(storage, "chainstore_hkeys", None)):
+        return storage.chainstore_hkeys(hkey=hkey)
+      return [key for bucket, key in getattr(self, "_fake_audit_fields", {}) if bucket == hkey]
 
     def create_postponed_request(self, solver_method, method_kwargs=None):
       return {

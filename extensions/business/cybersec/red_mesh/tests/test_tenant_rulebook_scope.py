@@ -14,7 +14,8 @@ from uuid import uuid4
 
 import pytest
 
-from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer, read_endpoint_fixture
+from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer
+from .audit_fixtures import audited_read_endpoint_fixture as read_endpoint_fixture
 from .contract_fixture import contract_terms
 
 PROFILE = "nis2.eu_baseline.v1"

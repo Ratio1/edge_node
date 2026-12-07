@@ -136,7 +136,7 @@ def engagement_jobs(owner, tenant_id, engagement_id):
   return sorted(jobs, key=lambda job: job.get("job_id") or "")
 
 
-def serve_stop_all(owner, data):
+def serve_stop_all(owner, data, *, ref_seq=None):
   """The serving node, after the row write landed: list the engagement's jobs, audit this call, then stop the
   jobs it launched (before the answer). `data` is the administration answer.
 
@@ -146,16 +146,22 @@ def serve_stop_all(owner, data):
   """
   from .finalization import stop_for_stop_all  # finalization imports this module
   jobs = engagement_jobs(owner, data["tenantId"], data["engagementId"])
-  listed = [{"jobId": job.get("job_id"), "launcher": job.get("launcher"), "jobStatus": job.get("job_status")}
-            for job in jobs]
-  owner._log_audit_event("engagement_stop_all", {
-    "tenant_id": data["tenantId"], "engagement_id": data["engagementId"], "reason": data["stopAllReason"],
-    "actor": data["actor"], "job_count": len(listed), "request_id": data["requestId"], "replayed": data["replayed"],
-    "confirmed": data.get("confirmed", True)})
+  answer = _public_stop_all(data, jobs)  # the listing as it was before this node stops its own jobs
   state = {"generation": data["stopAllGeneration"], "stop_all_at": data["stopAllAt"]}
   for job in jobs:
     if job.get("launcher") == getattr(owner, "ee_addr", None) and stop_all_due(job, state):
-      stop_for_stop_all(owner, job, state)
+      stop_for_stop_all(owner, job, state, ref_seq=ref_seq)
+  return answer
+
+
+def read_stop_all(owner, data):
+  """The same public answer without serving: for an older request replayed after a newer marker."""
+  return _public_stop_all(data, engagement_jobs(owner, data["tenantId"], data["engagementId"]))
+
+
+def _public_stop_all(data, jobs):
+  listed = [{"jobId": job.get("job_id"), "launcher": job.get("launcher"), "jobStatus": job.get("job_status")}
+            for job in jobs]
   return {"engagementId": data["engagementId"], "stopAllAt": data["stopAllAt"], "replayed": data["replayed"],
           "jobs": listed}
 

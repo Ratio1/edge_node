@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 from .contract_fixture import contract_terms
+from .audit_fixtures import AuditOwner, install_audit_store
 
 SECRET = "mock-only-b9-canary"
 
@@ -51,7 +52,7 @@ class PurgeAdmissionCase(unittest.TestCase):
       "job_id": "job-1", "job_status": "FINALIZED", "job_cid": "archive-ref",
       "execution_binding": {**binding_payload(), "tenant_id": self.tenant_id}}
     self.actor = {"account_id": "reader"}
-    self.owner = SimpleNamespace(
+    self.owner = AuditOwner(
       cfg_instance_id=self.store.cfg_instance_id, _stream_id="deployment",
       cfg_tenant_execution_enabled=False, cfg_tenant_execution_stage="compatibility",
       chainstore_hget=self.store.chainstore_hget, chainstore_hgetall=self.store.chainstore_hgetall,
@@ -59,6 +60,7 @@ class PurgeAdmissionCase(unittest.TestCase):
     self.owner._normalize_job_record = (
       lambda key, record, **kwargs: PentesterApi01Plugin._normalize_job_record(
         self.owner, key, record, **kwargs))
+    self.audit_fields = install_audit_store(self.owner, PentesterApi01Plugin)
 
   def as_role(self, role):
     scope = None if role == "super_tenant_admin" else self.tenant_id  # RM-083: STA is full-portfolio

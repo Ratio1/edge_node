@@ -269,12 +269,18 @@ class Inventory:
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
     names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
+    names.extend([f"{self._instance}:audit:{self._namespace}",
+                  f"{self._instance}:audit-req:{self._namespace}",
+                  f"{self._instance}:audit-quarantine:{self._namespace}"])
+    names.extend(f"{self._instance}:audit-idx:{self._namespace}:{tenant}" for tenant in self.tenant_ids())
     names.extend(sorted(self.ledgers()))
     return names
 
   def accepts(self, hkey):
     """Restore writes only into registry hkeys, a deleted tenant's status hkey included."""
     if hkey == self._account_hkey or not isinstance(hkey, str):
+      return False
+    if hkey.startswith(f"{self._instance}:audit"):
       return False
     prefix = f"{self._instance}:integrations:"
     return (hkey in self.hkeys()
@@ -462,6 +468,9 @@ class Inventory:
     return isinstance(hkey, str) and hkey.startswith(f"{self._instance}:integrations")
 
   def classify(self, hkey, field, value):
+    # Audit chain, indexes and quarantine are append-only and never maintenance cleanup targets.
+    if hkey in self.hkeys() and hkey.startswith(f"{self._instance}:audit"):
+      return CURRENT, "audit"
     if value is None:
       return TOMBSTONE, ""
     if hkey == self._account_hkey:
@@ -729,7 +738,12 @@ def read_stored_file(cid, ipfs_home):
           "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
 
 
-def write_stored_file(cid, filename, content_b64, sha256, ipfs_home):
+@contextmanager
+def _unobserved_change(payload):
+  yield lambda reason: None
+
+
+def write_stored_file(cid, filename, content_b64, sha256, ipfs_home, changing=_unobserved_change):
   """Add the bytes back under their file name, only when that gives the CID the records hold."""
   if (not valid_cid(cid) or not isinstance(filename, str) or not _FILENAME.match(filename)
       or not isinstance(content_b64, str) or not isinstance(sha256, str)):
@@ -748,9 +762,10 @@ def write_stored_file(cid, filename, content_b64, sha256, ipfs_home):
     computed = _ipfs(["add", "-q", "-w", "--only-hash", "--", filename], ipfs_home, cwd=folder)
     if (computed.strip().splitlines() or [""])[-1].strip() != cid:
       raise MaintenanceError(409, "cid_mismatch")
-    added = _ipfs(["add", "-q", "-w", "--", filename], ipfs_home, cwd=folder)
-    if (added.strip().splitlines() or [""])[-1].strip() != cid:
-      raise MaintenanceError(409, "cid_mismatch")
+    with changing({"cid": cid, "sha256": sha256}):
+      added = _ipfs(["add", "-q", "-w", "--", filename], ipfs_home, cwd=folder)
+      if (added.strip().splitlines() or [""])[-1].strip() != cid:
+        raise MaintenanceError(409, "cid_mismatch")
   return {"cid": cid, "outcome": "written"}
 
 
@@ -810,7 +825,7 @@ def _checked_targets(targets):
   return targets
 
 
-def cleanup(owner, inventory, targets, delete_file, job_lock):
+def cleanup(owner, inventory, targets, delete_file, job_lock, changing=_unobserved_change):
   """Delete rows that are still old or orphan and unchanged since the operator's scan.
 
   Each target is exactly one row: a job's other rows are targets of their own, each with the hash
@@ -827,14 +842,14 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
       continue
     job_id = inventory.job_of(hkey, field)
     if job_id is None:
-      outcomes.append(_clean_row(owner, inventory, target, delete_file))
+      outcomes.append(_clean_row(owner, inventory, target, delete_file, changing))
     else:
       with job_lock(job_id):
-        outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
+        outcomes.append(_clean_row(owner, inventory, target, delete_file, changing, job_id=job_id))
   return {"outcomes": outcomes}
 
 
-def _clean_row(owner, inventory, target, delete_file, job_id=None):
+def _clean_row(owner, inventory, target, delete_file, changing, job_id=None):
   hkey, field = target["hkey"], target["field"]
   result = {"hkey": hkey, "field": field, "outcome": "deleted", "files_deleted": 0, "files_kept": 0,
             "files_unverified": 0}
@@ -858,27 +873,30 @@ def _clean_row(owner, inventory, target, delete_file, job_id=None):
   if files and not kept_complete:
     return {**result, "outcome": "files_unknown"}
   result["files_kept"] = len(files & kept)
-  # Leaf files first, the config, archive and pass reports last; stop at the first failure.
-  for cid in sorted(files - kept, key=lambda item: (inventory.is_container(item), item)):
-    if cid in inventory.deleted:
-      continue
-    try:
-      state = delete_file(cid)
-    except Exception:
-      state = "failed"
-    if state not in ("deleted", "unverified"):
-      return {**result, "outcome": "partial"}
-    inventory.deleted.add(cid)
-    result["files_deleted" if state == "deleted" else "files_unverified"] += 1
-  owner.chainstore_hset(hkey=hkey, key=field, value=None)
-  remaining = owner.chainstore_hget(hkey=hkey, key=field)
-  inventory.refresh(hkey, field, remaining)
-  if remaining is not None:
-    return {**result, "outcome": "resurrected"}
+  with changing(target) as failed:
+    # Leaf files first, the config, archive and pass reports last; stop at the first failure.
+    for cid in sorted(files - kept, key=lambda item: (inventory.is_container(item), item)):
+      if cid in inventory.deleted:
+        continue
+      try:
+        state = delete_file(cid)
+      except Exception:
+        state = "failed"
+      if state not in ("deleted", "unverified"):
+        failed("partial")
+        return {**result, "outcome": "partial"}
+      inventory.deleted.add(cid)
+      result["files_deleted" if state == "deleted" else "files_unverified"] += 1
+    owner.chainstore_hset(hkey=hkey, key=field, value=None)
+    remaining = owner.chainstore_hget(hkey=hkey, key=field)
+    inventory.refresh(hkey, field, remaining)
+    if remaining is not None:
+      failed("resurrected")
+      return {**result, "outcome": "resurrected"}
   return result
 
 
-def maintain_ledgers(owner, inventory, artifacts, now):
+def maintain_ledgers(owner, inventory, artifacts, now, changing=_unobserved_change):
   """RM-121 (continuous-monitoring.md §2.1): for each finding ledger of a live tenant, fill the
   `skipped` entries a dead launcher left out (24 hours after a later pass of the job) and run the folds
   and replays the post-pass hook and the reads left pending, with no replay cap."""
@@ -888,7 +906,8 @@ def maintain_ledgers(owner, inventory, artifacts, now):
       continue
     store = EngagementLedgerStore(owner, inventory.namespace(), tenant_id, engagement_id, asset_id)
     try:
-      filled, written = EngagementLedgerRecorder(owner, store, None).maintain(artifacts, now)
+      with changing({"tenant_id": tenant_id, "engagement_id": engagement_id, "asset_id": asset_id}):
+        filled, written = EngagementLedgerRecorder(owner, store, None).maintain(artifacts, now)
       outcome = "folded" if written else "current"
     except (LedgerStoreError, LedgerFoldError, KeyError, TypeError, ValueError) as exc:
       # A malformed restored checkpoint or artifact fails this asset only. Type and hkey, no values.
@@ -909,7 +928,7 @@ def _is_pruned_triage_audit(owner, inventory, listed, hkey, field):
   return field in listed[hkey] and owner.chainstore_hget(hkey=hkey, key=field) is None
 
 
-def restore_records(owner, inventory, rows):
+def restore_records(owner, inventory, rows, changing=_unobserved_change):
   if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_TARGETS:
     raise MaintenanceError(400, "invalid_request")
   outcomes = []
@@ -933,7 +952,9 @@ def restore_records(owner, inventory, rows):
         same = inventory.row_hash(hkey, field, stored) == inventory.row_hash(hkey, field, value)
         outcome = "same" if same else "conflict"
       else:
-        owner.chainstore_hset(hkey=hkey, key=field, value=value)
+        with changing({"hkey": hkey, "field": field, "sha256": inventory.row_hash(hkey, field, value)}):
+          if owner.chainstore_hset(hkey=hkey, key=field, value=value) is False:
+            raise MaintenanceError(503, "unavailable")
     outcomes.append({"hkey": hkey, "field": field, "outcome": outcome})
   return {"outcomes": outcomes}
 
@@ -950,7 +971,7 @@ def _purge_lock(owner, job_id):
     yield
 
 
-def run(owner, namespace, operation, **arguments):
+def run(owner, namespace, operation, *, changing=_unobserved_change, **arguments):
   """One authorized maintenance call, in the tenant-administration envelope."""
   def ipfs_home():
     return getattr(getattr(owner, "r1fs", None), "ipfs_home", None) or os.environ.get("IPFS_PATH")
@@ -977,15 +998,15 @@ def run(owner, namespace, operation, **arguments):
       if arguments.pop("confirm", None) is not True:
         raise MaintenanceError(400, "invalid_request")
       data = cleanup(owner, inventory(), arguments["targets"], delete_file,
-                     lambda job_id: _purge_lock(owner, job_id))
+                     lambda job_id: _purge_lock(owner, job_id), changing)
     elif operation == "restore_file":
-      data = write_stored_file(ipfs_home=ipfs_home(), **arguments)
+      data = write_stored_file(ipfs_home=ipfs_home(), changing=changing, **arguments)
     elif operation == "restore_records":
-      data = restore_records(owner, inventory(), arguments["rows"])
+      data = restore_records(owner, inventory(), arguments["rows"], changing)
     elif operation == "maintain_ledgers":
       if arguments.pop("confirm", None) is not True:
         raise MaintenanceError(400, "invalid_request")
-      data = maintain_ledgers(owner, inventory(), owner._get_artifact_repository(), owner.time())
+      data = maintain_ledgers(owner, inventory(), owner._get_artifact_repository(), owner.time(), changing)
     else:
       raise MaintenanceError(400, "invalid_request")
   except MaintenanceError as exc:

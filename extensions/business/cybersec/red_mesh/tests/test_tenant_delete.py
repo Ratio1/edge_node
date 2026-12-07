@@ -29,8 +29,7 @@ class TestTenantDelete(unittest.TestCase):
     self.plugin.P = lambda *args, **kwargs: None
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
-    self.events = []
-    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
+    self.plugin.ee_addr = "test-node"
     self.actor = {"account_id": "creator"}
     self.request = str(uuid4())
     prepared = self.plugin.prepare_tenant(self.actor, self.request, "Example", "example", "initial",
@@ -48,7 +47,7 @@ class TestTenantDelete(unittest.TestCase):
       "2027-10-01T00:00:00Z", {"client_name": "Example"}, [pick(asset_id)], refs)
     self.assertTrue(created["success"], created)
     self.engagement_refs = refs
-    self.events.clear()
+    self.audit_cursor = self.plugin._audit_store().list()["entries"][-1]["seq"]
 
   def upload(self, title, kind="agreement", raw=PDF):
     uploaded = self.plugin.upload_engagement_document(self.actor, self.tenant, "doc.pdf",
@@ -88,7 +87,7 @@ class TestTenantDelete(unittest.TestCase):
       self.assertTrue(registered["success"], registered)
     field = json.dumps(["tenant_asset", "deployment", registered["data"]["asset_id"]], separators=(",", ":"))
     self.storage.data[(TENANCY_HKEY, field)]["target_digest"] = "0" * 64
-    self.events.clear()
+    self.audit_cursor = self.plugin._audit_store().list()["entries"][-1]["seq"]
     self.remove_members()
     self.put_job("other-job", "tn_" + str(uuid4()))
     result = self.plugin.delete_tenant(self.actor, self.tenant)
@@ -106,12 +105,22 @@ class TestTenantDelete(unittest.TestCase):
     self.refused(self.plugin.get_tenant(self.actor, self.tenant), 404, "not_found")
     self.assertEqual(self.plugin.list_tenants(self.actor)["data"], [])
     self.assertEqual(self.plugin.check_tenant_domain(self.actor, "example")["data"], {"available": False})
-    # A retried creation finds no receipt and the domain still taken: the tenant cannot come back.
+    # RM-115 writer step 3: a true hit "is returned as already decided ... to make a change that is missing, it
+    # sends a new `request_id`". The deleted tenant's request is decided and has no receipt, so its retry is the
+    # concealed refusal. A fresh request finds the domain still taken: the tenant cannot come back.
     self.refused(self.plugin.prepare_tenant(self.actor, self.request, "Example", "example", "initial",
+                                            **install_contract(self.plugin)), 404, "not_found")
+    self.refused(self.plugin.prepare_tenant(self.actor, str(uuid4()), "Example", "example", "initial",
                                             **install_contract(self.plugin)), 409, "domain_conflict")
-    self.assertEqual(self.events, [("tenant_deleted", {
-      "tenant_id": self.tenant, "actor": "creator", "engagements": 1, "integrations": 0, "assets": 2,
-      "nodeAssignments": 0, "assessments": 0, "documents": 3})])
+    # The mark is the tenant's; the completed delete is deployment-level (contract §Chain): `tenant_id` null,
+    # the tenant as its object, visible in the full-portfolio view and not in the tenant's own.
+    self.assertEqual([e["action"] for e in self.plugin._audit_store().list(
+      tenant_id=self.tenant, cursor=self.audit_cursor)["entries"]], ["tenant_delete_marked"])
+    decisions = self.plugin._audit_store().list(cursor=self.audit_cursor)["entries"]
+    self.assertEqual([entry["action"] for entry in decisions], ["tenant_delete_marked", "tenant_deleted"])
+    self.assertEqual([entry["tenant_id"] for entry in decisions], [self.tenant, None])
+    self.assertTrue(all(entry["actor"]["account_id"] == "creator" and
+                        entry["object"] == {"kind": "tenant", "id": self.tenant} for entry in decisions))
     self.refused(self.plugin.delete_tenant(self.actor, self.tenant), 404, "not_found")
 
   def test_a_retired_integration_row_is_left_to_the_start_up_cleanup_and_the_count_stays_zero(self):
@@ -134,7 +143,8 @@ class TestTenantDelete(unittest.TestCase):
     self.assertTrue(self.plugin.get_tenant(self.actor, self.tenant)["success"])
     self.assertEqual(self.documents.deleted, [])
     self.storage.data[("jobs", "job-1")] = None  # purged
-    self.assertTrue(self.plugin.delete_tenant(self.actor, self.tenant)["success"])
+    retried = self.plugin.delete_tenant(self.actor, self.tenant)
+    self.assertTrue(retried["success"])
 
   def test_a_job_written_after_the_mark_gives_the_tenant_back(self):
     self.remove_members()
@@ -143,7 +153,25 @@ class TestTenantDelete(unittest.TestCase):
       self.refused(self.plugin.delete_tenant(self.actor, self.tenant), 409, "tenant_has_jobs")
     self.assertTrue(self.plugin.get_tenant(self.actor, self.tenant)["success"])
     self.assertNotIn("deleting", self.tenancy_rows()["tenant"][0])
+    decisions = self.plugin._audit_store().list(tenant_id=self.tenant, cursor=self.audit_cursor)["entries"]
+    self.assertEqual([entry["action"] for entry in decisions], ["tenant_delete_marked"])
     self.assertEqual(self.documents.deleted, [])
+
+  def test_missing_delete_decision_restores_new_marker_before_removing_documents(self):
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+    self.remove_members()
+    append = CstoreAuditStore.append
+    def reject_delete(store, body):
+      if body["action"] == "tenant_deleted":
+        raise AuditStoreError("fixture failure")
+      return append(store, body)
+    with patch.object(CstoreAuditStore, "append", reject_delete):
+      self.refused(self.plugin.delete_tenant(self.actor, self.tenant), 404, "not_found")
+    self.assertNotIn("deleting", self.tenancy_rows()["tenant"][0])
+    self.assertEqual(self.documents.deleted, [])
+    decisions = self.plugin._audit_store().list(tenant_id=self.tenant, cursor=self.audit_cursor)["entries"]
+    self.assertEqual([entry["action"] for entry in decisions], ["tenant_delete_marked"])
 
   def test_a_failed_give_back_is_finished_by_a_retry(self):
     self.remove_members()
@@ -182,12 +210,14 @@ class TestTenantDelete(unittest.TestCase):
     self.refused(self.plugin.activate_tenant(self.actor, self.request), 409, "tenant_deleting")
     first = list(self.documents.deleted)
     self.documents.fail_delete = set()
-    self.assertTrue(self.plugin.delete_tenant(self.actor, self.tenant)["success"])
+    retried = self.plugin.delete_tenant(self.actor, self.tenant)
+    self.assertTrue(retried["success"])
     self.assertNotIn(self.engagement_refs[1], first)
     # Every document is deleted, none twice.
     self.assertEqual(sorted(self.documents.deleted), sorted(["doc-fixture", *self.engagement_refs]))
     self.assertEqual(self.documents.deleted[:len(first)], first)
-    self.assertEqual(self.events[-1][1]["documents"], 3)
+    self.assertEqual(retried["data"]["documents"], 3)
+    self.assertEqual(self.plugin._audit_store().list(action="tenant_deleted")["entries"][-1]["object"]["id"], self.tenant)
 
   def test_a_record_delete_that_stopped_after_the_receipt_is_finished_by_a_retry(self):
     from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import (

@@ -45,7 +45,7 @@ class _Case(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
     self.events = []
-    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
+    self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
     self.actor = {"account_id": "creator"}
 
   def listed(self, actor=None):
@@ -333,3 +333,26 @@ class TestTestEventExportAuthority(_Case):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestIntegrationWriteAhead(_Case):
+  def test_create_update_and_clear_decide_before_the_override_changes(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    probe = AdministrativeAuditProbe(self.plugin)
+    for value in (True, False, None):
+      version = self.version("misp")
+      probe.check_change(self, lambda: self.put("misp", {"auto_export": value}, version),
+                         "super_tenant_integration_updated", lambda: self.store.data.get(row_key("misp")),
+                         object_kind="integration", object_id="misp")
+
+  def test_fractional_timeout_is_auditable_and_credential_values_do_not_affect_the_digest(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    probe = AdministrativeAuditProbe(self.plugin)
+    for value in (1.25, 2.5):
+      version = self.version("misp")
+      probe.check_change(self, lambda: self.put("misp", {"config": {"TIMEOUT": value}}, version),
+                         "super_tenant_integration_updated", lambda: self.store.data.get(row_key("misp")))
+    self.assertNotEqual(probe.entries()[0]["payload_hash"], probe.entries()[1]["payload_hash"])
+    for value in ("synthetic-A", "synthetic-B"):
+      ok(self, self.put("misp", {"config": {"MISP_API_KEY": value}}, self.version("misp")))
+    self.assertEqual(probe.entries()[-1]["payload_hash"], probe.entries()[-2]["payload_hash"])

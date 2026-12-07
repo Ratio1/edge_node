@@ -24,7 +24,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from .read_endpoint_fixtures import as_role, read_endpoint_fixture
+from .read_endpoint_fixtures import as_role
+from .audit_fixtures import audited_read_endpoint_fixture as read_endpoint_fixture
 from .test_tenant_read_native import (  # noqa: F401  (read_native is a fixture)
   install, read_native, request, scheduler_comms,
 )
@@ -193,8 +194,7 @@ def test_the_delivered_state_is_recorded_once_a_document_is_gone():
   raise after the delete loop must report the stronger one, or the caller is told a retry is safe
   when documents are already gone.
 
-  Driven by making the audit branch's own logging raise, which is the one way an exception escapes
-  after deletion: every other post-delete failure is caught and answered with counts.
+  Driven by a job-record write failure after document deletion.
   """
   with read_endpoint_fixture(bound=True, archived=False, role="super_tenant_admin") as fixture:
     fixture.owner.ee_addr = "node-a"
@@ -212,10 +212,6 @@ def test_the_delivered_state_is_recorded_once_a_document_is_gone():
         raise RuntimeError("audit write failed")
       return {"ok": True}
 
-    def _raising_printer(*_args, **_kwargs):
-      raise RuntimeError("printer unavailable")
-
-    fixture.owner.P = _raising_printer
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(module, "collect_engagement_document_cids", Mock(return_value=["doc-a"])), \
          patch.object(fixture.Plugin, "_write_job_record", _write):

@@ -2833,7 +2833,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
       "job_id": job_specs["job_id"],
       "pass_nr": MAX_CONTINUOUS_PASSES,
       "max_continuous_passes": MAX_CONTINUOUS_PASSES,
-    })
+    }, required=False)
     event_types = [c.args[1] for c in plugin._emit_timeline_event.call_args_list]
     self.assertIn("pass_cap_reached", event_types)
     self.assertIn("stopped", event_types)
@@ -5169,7 +5169,7 @@ class TestPhase5Endpoints(unittest.TestCase):
       "current_revision": 5,
       "context": "close_job",
       "write_mode": "launcher_single_writer",
-    })
+    }, required=False)
 
   def test_shared_job_write_rejects_non_launcher(self):
     Plugin = self._get_plugin_class()

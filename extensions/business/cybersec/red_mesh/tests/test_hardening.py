@@ -531,7 +531,7 @@ class TestLlmRetryHardening(unittest.TestCase):
       def Pd(self, *_args, **_kwargs):
         return None
 
-      def _log_audit_event(self, event, payload):
+      def _log_audit_event(self, event, payload, *, required=True):
         self.audit_events.append((event, payload))
 
     host = MockHost()
@@ -641,11 +641,15 @@ class TestAuditLogHardening(unittest.TestCase):
     plugin.ee_id = "node-1"
     plugin.json_dumps = json.dumps
     plugin.P = lambda *_args, **_kwargs: None
+    plugin.cfg_instance_id = "audit-hardening"
+    plugin._stream_id = "audit-hardening"
+    from .audit_fixtures import install_audit_store
+    install_audit_store(plugin, PentesterApi01Plugin)
 
     for idx in range(5):
-      plugin._log_audit_event(f"event-{idx}", {"ordinal": idx})
+      plugin._log_audit_event("scan_completed", {"tenant_id": f"tenant-{idx}"})
 
     self.assertIsInstance(plugin._audit_log, deque)
     self.assertEqual(plugin._audit_log.maxlen, 3)
     self.assertEqual(len(plugin._audit_log), 3)
-    self.assertEqual([entry["event"] for entry in plugin._audit_log], ["event-2", "event-3", "event-4"])
+    self.assertEqual([entry["tenant_id"] for entry in plugin._audit_log], ["tenant-2", "tenant-3", "tenant-4"])

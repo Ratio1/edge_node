@@ -79,7 +79,7 @@ class TestDataMaintenance(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
     self.events = []
-    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
+    self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
     self.actor = {"account_id": "creator"}
     request = str(uuid4())
     prepared = self.plugin.prepare_tenant(self.actor, request, "Example", "example", "initial",
@@ -282,8 +282,20 @@ class TestDataMaintenance(unittest.TestCase):
     # `:triage:t:{tenant}` is a per-tenant family like `:integrations:{tenant}`: the tenant names are asserted below.
     self.assertIn(":triage:t", built)
     built.discard(":triage:t")
+    # Audit is one namespace-scoped deployment chain, not a bare `jobs:audit` hkey.
+    self.assertIn(":audit", built)
+    built.discard(":audit")
     hkeys = self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]
     names = {item["hkey"] for item in hkeys}
+    self.assertLessEqual({f"{JOBS}:audit:deployment", f"{JOBS}:audit-req:deployment",
+                          f"{JOBS}:audit-idx:deployment:{self.tenant}",
+                          f"{JOBS}:audit-quarantine:deployment"}, names)
+    inventory = data_maintenance.Inventory(self.plugin, "deployment", lambda _cid: None)
+    for hkey in names:
+      if hkey.startswith(f"{JOBS}:audit"):
+        self.assertEqual(inventory.classify(hkey, "000000000001", {"entry_hash": "opaque"})[0],
+                         data_maintenance.CURRENT)
+        self.assertFalse(inventory.accepts(hkey))
     self.assertEqual({JOBS + suffix for suffix in built} - names, set())
     self.assertLessEqual({JOBS, TENANCY, COMPLIANCE, "deployment:auth", f"{JOBS}:integrations:{self.tenant}",
                           f"{JOBS}:triage:t:{self.tenant}", f"{JOBS}:triage:audit:{self.tenant}"}, names)
@@ -936,7 +948,7 @@ class TestDataMaintenance(unittest.TestCase):
   def test_audit_details_from_the_caller_are_bounded(self):
     self.plugin.export_redmesh_file({"account_id": "x" * 500}, JOBS, "old1", {"not": "a cid"})
     self.plugin.export_redmesh_records(self.actor, 0, "y" * 500, 10)
-    self.assertEqual(self.events[0][1], {"actor": "x" * 128, "cid": None, "status_code": 404})
+    self.assertEqual(self.events[0][1], {"actor": None, "cid": None, "status_code": 404})
     self.assertEqual(self.events[1][1]["offset"], "y" * 128)
 
   def test_the_files_of_a_running_old_job_are_kept(self):
@@ -947,7 +959,7 @@ class TestDataMaintenance(unittest.TestCase):
     self.assertEqual(outcome["outcome"], "deleted")
     self.assertNotIn(BUNDLE, self.files.deleted)
 
-  def test_a_refused_call_is_audited_with_the_account_it_claimed(self):
+  def test_a_refused_call_is_audited_with_its_resolved_account(self):
     self.plugin.export_redmesh_records({"account_id": "pentester"}, 0, 0, 10)
     self.assertEqual(self.events, [("data_exported", {"actor": "pentester", "hkey_index": 0, "offset": 0,
                                                       "status_code": 403})])
@@ -1006,7 +1018,7 @@ class TestDataMaintenance(unittest.TestCase):
                      ["written", "conflict", "refused", "refused", "written"])
     self.assertEqual(self.storage.data[(JOBS, "old1")], rows[(JOBS, "old1")]["value"])
     self.assertEqual(self.storage.data[(JOBS, "new1")]["job_status"], "STOPPED")
-    self.assertEqual(self.events[0], ("data_restored", {"actor": "creator", "rows": 5, "status_code": 200,
+    self.assertEqual(self.events[-1], ("data_restored", {"actor": "creator", "rows": 5, "status_code": 200,
                                                         "outcomes": {"written": 2, "conflict": 1, "refused": 2}}))
     again = self.plugin.restore_redmesh_records(self.actor, saved[:1])
     self.assertEqual(again["data"]["outcomes"][0]["outcome"], "same")

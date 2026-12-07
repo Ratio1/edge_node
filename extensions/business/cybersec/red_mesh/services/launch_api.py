@@ -1437,6 +1437,26 @@ def announce_launch(
 
   validate_effective_config(job_config.to_dict(), target=target,
                             engagement=engagement if execution_context is not None else None)
+  # Append decision before R1FS persistence, attestation and job publication.
+  audit_decision = None
+  try:
+    audit_decision = owner._log_audit_event("scan_launched", {
+      "job_id": job_id, "tenant_id": binding.to_dict()["tenant_id"] if binding is not None else None,
+      "engagement_id": engagement["engagement_id"] if engagement is not None else None,
+      "engagement_hash": engagement["engagement_hash"] if engagement is not None else None,
+      "engagement_asset_id": binding.to_dict()["engagement_asset_id"] if binding is not None else None,
+      "actor": created_by_id, "change_payload": {
+        "target": target, "start_port": start_port, "end_port": end_port,
+        "enabled_features": enabled_features, "redact_credentials": redact_credentials,
+        "ics_safe_mode": ics_safe_mode, "target_allowlist": target_allowlist}}, required=True)
+  except Exception:
+    return {"success": False, "error": "not_found", "status_code": 404}
+  def audit_launch_failure(reason):
+    if audit_decision is not None:
+      owner._log_audit_event("scan_launched_failed", {"job_id": job_id, "actor": created_by_id,
+        "tenant_id": binding.to_dict()["tenant_id"] if binding is not None else None,
+        "outcome": "failed", "reason": reason, "ref_seq": audit_decision["seq"]}, required=False)
+
   persisted_config, job_config_cid = persist_job_config_with_secrets(
     owner,
     job_id=job_id,
@@ -1447,6 +1467,7 @@ def announce_launch(
   )
   if not job_config_cid:
     owner.P("Failed to store job config in R1FS — aborting launch", color='r')
+    audit_launch_failure("job_config_unavailable")
     return {"error": "Failed to store job config in R1FS"}
 
   assignment_summary = summarize_graybox_worker_assignments(workers) if scan_type == ScanType.WEBAPP.value else {}
@@ -1505,6 +1526,7 @@ def announce_launch(
         isinstance(redmesh_job_start_attestation, dict)
         and redmesh_job_start_attestation.get("tx_hash")
       ):
+        audit_launch_failure("attestation_failed")
         return {
           "error": "attestation_failed",
           "message": "Required job-start blockchain attestation was not submitted",
@@ -1540,33 +1562,21 @@ def announce_launch(
         network=owner.REDMESH_ATTESTATION_NETWORK,
         pass_nr=1,
       )
+      audit_launch_failure("attestation_failed")
       return {
         "error": "attestation_failed",
         "message": "Required job-start blockchain attestation failed",
       }
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
-  if callable(write_job_record):
-    write_job_record(owner, job_id, job_specs, context="launch_test")
-  else:
-    _job_repo(owner).put_job(job_id, job_specs)
-
-  owner._log_audit_event("scan_launched", {
-    "job_id": job_id,
-    "target": target,
-    "start_port": start_port,
-    "end_port": end_port,
-    "launcher": owner.ee_addr,
-    "enabled_features_count": len(enabled_features),
-    "redact_credentials": redact_credentials,
-    "ics_safe_mode": ics_safe_mode,
-    "has_target_allowlist": bool(target_allowlist),
-    **({"engagement_id": engagement["engagement_id"], "engagement_hash": engagement["engagement_hash"]}
-       if engagement is not None else {}),
-    "safety_warning_count": len((safety_policy or {}).get("warnings", [])),
-    **({"tenant_id": binding.to_dict()["tenant_id"],
-        "engagement_asset_id": binding.to_dict()["engagement_asset_id"]} if binding is not None else {}),
-  })
+  try:
+    if callable(write_job_record):
+      write_job_record(owner, job_id, job_specs, context="launch_test")
+    else:
+      _job_repo(owner).put_job(job_id, job_specs)
+  except Exception:
+    audit_launch_failure("job_write_failed")
+    raise
 
   # RM-108 phase 5: admission never yields an unbound launch, so the response never lists the
   # other current jobs a pre-tenancy console once needed to find its own job in.
