@@ -40,7 +40,8 @@ from ..graybox.scenario_runtime import (
   build_graybox_worker_assignments,
   summarize_graybox_worker_assignments,
 )
-from .config import get_graybox_budgets_config
+from .config import attestation_refusal, attestation_status_code, effective_attestation_request, get_graybox_budgets_config
+from .redmesh_registry import public_attestation, strip_plaintext
 from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
 from ..tenancy.engagements import (ROE_ENFORCEMENT_UNAVAILABLE, ROE_STRICT, SAFETY_PROFILES, SCAN_MODES,
@@ -1274,6 +1275,9 @@ def announce_launch(
   redmesh_release, release_error = _redmesh_release(console_version, report_pipeline_version)
   if release_error:
     return release_error
+  # RM-295: without a usable registry the launch runs with on-chain proof disabled instead of refused.
+  blockchain_attestation_enabled, attestation_disabled_code = effective_attestation_request(
+    owner, blockchain_attestation_enabled)
   safety_profile = safety_profile or None
   if (safety_profile or "") not in SAFETY_PROFILES:
     return validation_error("safety_profile must be 'roe_strict' or absent")
@@ -1478,6 +1482,9 @@ def announce_launch(
     safety_profile=safety_profile,
     engagement_stop_generation=engagement.get("stop_all_generation") if engagement is not None else None,
   ).to_dict()
+  if attestation_disabled_code:
+    job_specs["attestation_status"] = "disabled"
+    job_specs["attestation_failure_reason"] = attestation_disabled_code
   owner._emit_timeline_event(
     job_specs, "created",
     f"Job created by {created_by_name}",
@@ -1505,16 +1512,13 @@ def announce_launch(
         isinstance(redmesh_job_start_attestation, dict)
         and redmesh_job_start_attestation.get("tx_hash")
       ):
-        return {
-          "error": "attestation_failed",
-          "message": "Required job-start blockchain attestation was not submitted",
-        }
+        return attestation_refusal(owner, job_specs, "Required job-start blockchain attestation was not submitted")
       job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
       owner._emit_timeline_event(
         job_specs, "blockchain_submit",
         "Job-start attestation submitted",
         actor_type="system",
-        meta={**redmesh_job_start_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
+        meta={**public_attestation(redmesh_job_start_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
       )
       emit_attestation_status_event(
         owner,
@@ -1542,7 +1546,7 @@ def announce_launch(
       )
       return {
         "error": "attestation_failed",
-        "message": "Required job-start blockchain attestation failed",
+        "message": f"Required job-start blockchain attestation failed (attestation status: {attestation_status_code(owner)})",
       }
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
@@ -1570,7 +1574,7 @@ def announce_launch(
 
   # RM-108 phase 5: admission never yields an unbound launch, so the response never lists the
   # other current jobs a pre-tenancy console once needed to find its own job in.
-  return {"job_specs": job_specs, "worker": owner.ee_addr, "job_config": persisted_config}
+  return {"job_specs": strip_plaintext(job_specs), "worker": owner.ee_addr, "job_config": persisted_config}
 
 
 def launch_network_scan(
