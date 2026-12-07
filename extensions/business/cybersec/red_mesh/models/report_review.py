@@ -28,6 +28,19 @@ def _optional_text(value):
   return value[:200] if isinstance(value, str) else None
 
 
+def _wallet_signature(value):
+  """`{address, signature, typed_data, verified_at}` of a wallet-signed approval, or None.
+
+  A malformed stored value reads as no signature rather than failing the row (RM-292 phase 3)."""
+  if (not isinstance(value, dict) or not isinstance(value.get("address"), str) or len(value["address"]) != 42
+      or not isinstance(value.get("signature"), str) or len(value["signature"]) != 132
+      or not isinstance(value.get("typed_data"), dict)
+      or not isinstance(value.get("verified_at"), str) or not 0 < len(value["verified_at"]) <= 40):
+    return None
+  return {"address": value["address"], "signature": value["signature"], "typed_data": value["typed_data"],
+          "verified_at": value["verified_at"]}
+
+
 def _submission_ref(value):
   """`{profile_id, revision, cid}` of the NIS2 submission an approval rested on, or ""."""
   if not isinstance(value, dict) or not value.get("cid"):
@@ -56,6 +69,9 @@ class ReportReviewState:
   reviewer_signature: str | None = None
   reviewer_org: str | None = None
   self_approved: bool | None = None
+  # RM-292 phase 3, optional within 2.0.0: the reviewer's EIP-712 signature of this approval, left
+  # out of the dict when absent. A later profile edit never rewrites it.
+  wallet_signature: dict | None = None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -85,6 +101,7 @@ class ReportReviewState:
       reviewer_signature=_optional_text(payload.get("reviewer_signature")),
       reviewer_org=_optional_text(payload.get("reviewer_org")),
       self_approved=payload["self_approved"] if type(payload.get("self_approved")) is bool else None,
+      wallet_signature=_wallet_signature(payload.get("wallet_signature")),
     )
 
 

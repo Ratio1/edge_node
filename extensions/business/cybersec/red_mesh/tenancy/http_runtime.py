@@ -188,7 +188,8 @@ _READ_PATHS = {"/" + name: fields
 # read -- `Cache-Control: no-store` -- and `get_raw_model_test_evidence` needs it most of all: it
 # returns the decrypted restricted artifact, the raw prompts and model responses of a model test.
 # Header-only: no field validation, no error rebuild, no status rewriting.
-_NO_STORE_PATHS = ("/analyze_job", "/get_raw_model_test_evidence", "/delete_job_engagement")
+_NO_STORE_PATHS = ("/analyze_job", "/get_raw_model_test_evidence", "/delete_job_engagement",
+                   "/get_report_content")
 _LIST_METHODS = ("list_network_jobs", "list_local_jobs")
 # Typed codes that must survive the guard's error rebuild, keyed by path. Without an entry here a
 # status outside {400,401,403,404,405,503} collapses to `unavailable` and the code is destroyed --

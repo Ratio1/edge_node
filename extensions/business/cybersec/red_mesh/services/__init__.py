@@ -102,6 +102,8 @@ from .event_hooks import (
 )
 from .report_review import (
   approve_report,
+  get_report_approval_payload,
+  get_report_content,
   get_report_review,
   reject_report,
 )
@@ -284,6 +286,8 @@ __all__ = [
   "list_rulebook_profiles",
   "reopen_rulebook_review",
   "approve_report",
+  "get_report_approval_payload",
+  "get_report_content",
   "get_report_review",
   "reject_report",
   "save_rulebook_review_draft",
