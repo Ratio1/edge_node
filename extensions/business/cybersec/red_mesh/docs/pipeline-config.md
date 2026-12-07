@@ -91,11 +91,12 @@ call.
 Live jobs attest on the node's own network (`EE_EVM_NET`). An empty key skips live attestation.
 
 `REGISTRY_DEPLOY_BLOCK` (int >= 0, default 0) is the lowest block a reconcile searches when a submit finds the
-key already anchored. Set it to the registry's create block on a deployment whose RPC has pruned old history
-(the public Base Sepolia RPC does); with 0 on such an RPC the search fails and the attestation is recorded
-as failed with reason `reconcile_rpc_error`, with nothing sent. A value above the block that anchored the key,
-or above the chain head, is recorded as `reconcile_deploy_block_too_high`, also with nothing sent: use the
-create block, never a later one.
+key already anchored. Set it to the registry's create block. Blocks a pruned RPC no longer serves (the public
+Base Sepolia RPC prunes old history) count as older than the anchor, so the search still finds an anchoring
+block the RPC can read; if the anchoring block itself cannot be read, the attestation is recorded as failed
+with reason `reconcile_rpc_error`, with nothing sent. A value above the block that anchored the key, or above
+the chain head, is recorded as `reconcile_deploy_block_too_high`, also with nothing sent: use the create block,
+never a later one.
 
 ### `DEMO`: what the edge does for the Navigator Demo
 

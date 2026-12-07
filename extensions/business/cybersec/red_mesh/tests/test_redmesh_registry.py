@@ -385,14 +385,17 @@ class TestJobStartAndTestAttestations(unittest.TestCase):
 
 
 class TestSubmitPath(unittest.TestCase):
-  def test_a_pruned_rpc_reconciles_from_the_deploy_block_and_fails_typed_without_it(self):
+  def test_a_pruned_rpc_reconciles_a_readable_anchor_and_fails_typed_when_the_anchor_block_is_pruned(self):
     host, specs, message = self._anchored()
     host.w3.eth.logs = [event_log("JobStarted", message)]
     host.w3.eth.pruned_below = 40  # the anchor is in block 50
-    host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": 45}
-    again = self._resubmit(host, specs)
-    self.assertEqual(again["tx_hash"], "0x" + "ee" * 32)
-    host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": 0}
+    for deploy_block in (45, 0, 49):  # unreadable blocks before the anchor do not stop the search
+      host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": deploy_block}
+      self.assertEqual(self._resubmit(host, specs)["tx_hash"], "0x" + "ee" * 32, deploy_block)
+    host.w3.eth.pruned_below = 50
+    host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": 49}
+    self.assertEqual(self._resubmit(host, specs)["tx_hash"], "0x" + "ee" * 32)  # deploy block pruned, anchor readable
+    host.w3.eth.pruned_below = 51  # the anchor block itself is no longer served
     self.assertIsNone(self._resubmit(host, specs))
     self.assertEqual(host.w3.eth.sent, [])
     self.assertEqual(host._attestation_failure_code, "reconcile_rpc_error")
@@ -435,6 +438,17 @@ class TestSubmitPath(unittest.TestCase):
     host.w3.eth.lying_rpc = True
     self.assertEqual(self._resubmit(host, specs)["tx_hash"], "0x" + "ee" * 32)
     self.assertEqual(host.w3.eth.sent, [])
+
+  def test_a_malformed_same_key_log_does_not_hide_a_valid_mismatching_anchor(self):
+    for malformed_first in (True, False):
+      host, specs, message = self._anchored(workerSetHash=bytes([1]) * 32)
+      broken = dict(event_log("JobStarted", message))
+      del broken["data"]
+      valid = event_log("JobStarted", message, tx_hash=bytes.fromhex("dd" * 32))
+      host.w3.eth.logs = [broken, valid] if malformed_first else [valid, broken]
+      self.assertIsNone(self._resubmit(host, specs))
+      self.assertEqual(specs["redmesh_attestation_conflict"]["tx_hash"], "0x" + "dd" * 32)  # the evidence is kept
+      self.assertEqual(host.w3.eth.sent, [])
 
   def test_a_matching_log_without_data_is_a_typed_reconcile_error(self):
     host, specs, message = self._anchored()

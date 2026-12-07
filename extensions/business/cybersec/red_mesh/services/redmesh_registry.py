@@ -339,6 +339,16 @@ def event_evidence(tx_hash: str, event: dict) -> dict:
                     for name, value in event.items()}}
 
 
+def _block_time(w3, number: int):
+  """A block's timestamp, or None when the RPC does not serve it. Pruning removes a prefix of history, so an
+  unreadable block is treated as older than any readable one; a transient error only makes the exact
+  timestamp check after the search fail."""
+  try:
+    return int(w3.eth.get_block(number)["timestamp"])
+  except Exception:
+    return None
+
+
 def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash: bytes, identity_hash: bytes,
                       expected: dict, from_block: int = 0):
   """The event that anchored a key, found from `anchoredAt` (a timestamp) by binary search to the one
@@ -346,7 +356,8 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
   qualifies. A log qualifies only when the configured registry emitted it and its topics are the
   anchor's own tenant and execution; `matches` is True when its signed fields all equal `expected`
   (a mismatch is returned, not hidden, so the caller can keep it as evidence). The search starts at
-  `from_block` (the registry's create block). An RPC error or a malformed log is `RegistryError
+  `from_block` (the registry's create block); blocks a pruned RPC no longer serves count as older than the
+  anchor. An RPC error, an unreadable anchoring block, or only malformed logs is `RegistryError
   ("reconcile_rpc_error")`, and a `from_block` above the anchoring block or the chain head is
   `RegistryError("reconcile_deploy_block_too_high")`: never None, so neither is taken for "not anchored"."""
   event_name = EVENT_NAMES[function_name]
@@ -355,25 +366,33 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
     if anchored == 0:
       return None
     start, high = int(from_block), int(w3.eth.block_number)
-    low, too_high = start, start > high
+    low, too_high, found_block = start, start > high, False
     while not too_high and low < high:
       mid = (low + high) // 2
-      if int(w3.eth.get_block(mid)["timestamp"]) < anchored:
+      at = _block_time(w3, mid)
+      if at is None or at < anchored:
         low = mid + 1
       else:
         high = mid
-    # The deploy block is read only when the search ends on it: an older block a pruned RPC no longer serves
-    # does not hide an anchor it can still read. Ending there after the anchor time means the value is too high.
-    too_high = too_high or (low == start and int(w3.eth.get_block(low)["timestamp"]) > anchored)
-    logs = None if too_high else w3.eth.get_logs({"address": registry_address, "fromBlock": low, "toBlock": low,
-                            "topics": [_hex(event_topic(event_name)), _hex(scope_hash), _hex(identity_hash)]})
+    if not too_high:
+      # anchoredAt is the anchoring block's timestamp, so only that block may be searched for logs. Ending on
+      # the start block after the anchor time means the deploy block is too high; any other difference means
+      # the anchoring block could not be read.
+      at = _block_time(w3, low)
+      found_block = at == anchored
+      too_high = not found_block and low == start and at is not None and at > anchored
+    logs = w3.eth.get_logs({"address": registry_address, "fromBlock": low, "toBlock": low,
+                            "topics": [_hex(event_topic(event_name)), _hex(scope_hash), _hex(identity_hash)]}) if found_block else None
   except Exception as exc:
     raise RegistryError("reconcile_rpc_error", f"the anchoring event could not be searched ({type(exc).__name__})") from None
   if too_high:
     raise RegistryError("reconcile_deploy_block_too_high",
                         "ATTESTATION.REGISTRY_DEPLOY_BLOCK is above the anchoring block or the chain head")
-  # A malformed log is skipped, so it cannot hide a valid anchor in the same response. If no matching
-  # event is found and any log was malformed, the result is unknown: reconcile_rpc_error, never None.
+  if not found_block:
+    raise RegistryError("reconcile_rpc_error", "the anchoring block could not be read")
+  # A malformed log is skipped, so it cannot hide a valid anchor in the same response. The registry anchors a
+  # key once, so a valid same-key event from it is the anchor even when it does not match. If no valid event
+  # is found and any log was malformed, the result is unknown: reconcile_rpc_error, never None.
   first, malformed = None, False
   for log in logs or []:
     try:
@@ -395,7 +414,7 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
     if found["matches"]:
       return found
     first = first or found
-  if malformed:
+  if first is None and malformed:
     raise RegistryError("reconcile_rpc_error", "the RPC returned a malformed log")
   return first
 
