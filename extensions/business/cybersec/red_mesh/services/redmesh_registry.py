@@ -354,14 +354,17 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
     anchored = int(_call(w3, registry_address, "anchoredAt", [anchor_key(function_name, scope_hash, identity_hash)])[0])
     if anchored == 0:
       return None
-    low, high = int(from_block), int(w3.eth.block_number)
-    too_high = low > high or int(w3.eth.get_block(low)["timestamp"]) > anchored
+    start, high = int(from_block), int(w3.eth.block_number)
+    low, too_high = start, start > high
     while not too_high and low < high:
       mid = (low + high) // 2
       if int(w3.eth.get_block(mid)["timestamp"]) < anchored:
         low = mid + 1
       else:
         high = mid
+    # The deploy block is read only when the search ends on it: an older block a pruned RPC no longer serves
+    # does not hide an anchor it can still read. Ending there after the anchor time means the value is too high.
+    too_high = too_high or (low == start and int(w3.eth.get_block(low)["timestamp"]) > anchored)
     logs = None if too_high else w3.eth.get_logs({"address": registry_address, "fromBlock": low, "toBlock": low,
                             "topics": [_hex(event_topic(event_name)), _hex(scope_hash), _hex(identity_hash)]})
   except Exception as exc:
@@ -369,12 +372,15 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
   if too_high:
     raise RegistryError("reconcile_deploy_block_too_high",
                         "ATTESTATION.REGISTRY_DEPLOY_BLOCK is above the anchoring block or the chain head")
-  first = None
+  # A malformed log is skipped, so it cannot hide a valid anchor in the same response. If no matching
+  # event is found and any log was malformed, the result is unknown: reconcile_rpc_error, never None.
+  first, malformed = None, False
   for log in logs or []:
     try:
       address, topics, tx_hash = str(log["address"]), _log_topics(log), _tx_hash_hex(log["transactionHash"])
-    except Exception as exc:
-      raise RegistryError("reconcile_rpc_error", f"the RPC returned a malformed log ({type(exc).__name__})") from None
+    except Exception:
+      malformed = True
+      continue
     if address.lower() != registry_address.lower():
       continue
     if len(topics) != 3 or topics[0] != event_topic(event_name) or topics[1] != scope_hash or topics[2] != identity_hash:
@@ -382,12 +388,15 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
     try:
       event = decode_event(event_name, log)
     except Exception:
+      malformed = True
       continue
     found = {"tx_hash": tx_hash, "event": event,
              "matches": event_matches(event_name, event, expected)}
     if found["matches"]:
       return found
     first = first or found
+  if malformed:
+    raise RegistryError("reconcile_rpc_error", "the RPC returned a malformed log")
   return first
 
 

@@ -419,6 +419,32 @@ class TestSubmitPath(unittest.TestCase):
     self.assertEqual(host._attestation_failure_code, "reconcile_rpc_error")
     self.assertEqual(host.w3.eth.sent, [])
 
+  def test_a_deploy_block_below_the_rpc_history_still_reconciles_a_readable_anchor(self):
+    host, specs, message = self._anchored()
+    host.w3.eth.logs = [event_log("JobStarted", message)]  # the anchor is in block 50
+    host.w3.eth.pruned_below = 40  # the deploy block itself is no longer served
+    host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": 35}
+    self.assertEqual(self._resubmit(host, specs)["tx_hash"], "0x" + "ee" * 32)
+    self.assertEqual(host.w3.eth.sent, [])
+
+  def test_a_malformed_foreign_log_does_not_hide_a_valid_anchor_in_the_same_response(self):
+    host, specs, message = self._anchored()
+    foreign = dict(event_log("JobStarted", message, address=SHARED_REGISTRY))
+    del foreign["topics"]
+    host.w3.eth.logs = [foreign, event_log("JobStarted", message)]
+    host.w3.eth.lying_rpc = True
+    self.assertEqual(self._resubmit(host, specs)["tx_hash"], "0x" + "ee" * 32)
+    self.assertEqual(host.w3.eth.sent, [])
+
+  def test_a_matching_log_without_data_is_a_typed_reconcile_error(self):
+    host, specs, message = self._anchored()
+    log = dict(event_log("JobStarted", message))
+    del log["data"]
+    host.w3.eth.logs = [log]
+    self.assertIsNone(self._resubmit(host, specs))
+    self.assertEqual(host._attestation_failure_code, "reconcile_rpc_error")
+    self.assertEqual(host.w3.eth.sent, [])
+
   def test_the_nonce_is_pending_and_nonce_too_low_is_retried_with_a_fresh_one(self):
     host = make_host()
     host.w3.eth.send_errors = [Exception("nonce too low: next nonce 8")]
