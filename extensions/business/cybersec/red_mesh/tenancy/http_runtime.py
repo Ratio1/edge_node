@@ -172,7 +172,8 @@ _EFFECT_FIELDS = {
   # One schema: the endpoint's parameters after `token`, and `tenancy/audit_emitter.py` validates the values.
   "record_audit_event": (("event", str, ""), ("request_id", str, ""), ("tenant_id", str, None),
                          ("actor", dict, None), ("object_ref", dict, None), ("outcome", str, "allowed"),
-                         ("reason", str, None), ("payload", dict, None)),
+                         ("reason", str, None), ("payload", dict, None),
+                         ("ref_seq", int, 0), ("decision", bool, False)),
   "update_finding_triage": _JOB_FIELD + (("finding_ids", list, _REQUIRED), ("status", str, _REQUIRED),
                                          ("note", str, ""), ("review_at", int, 0), ("confirm", bool, False),
                                          ("request_actor", dict, None), ("tenant_id", str, None)),

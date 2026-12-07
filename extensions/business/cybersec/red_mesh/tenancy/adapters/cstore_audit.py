@@ -83,8 +83,14 @@ class CstoreAuditStore:
     if not self._is_failure(child) or reference is None or reference > committed:
       return False
     parent = self._entry(reference)
-    return (parent is not None and child["action"] == parent["action"] + "_failed"
-            and child["tenant_id"] == parent["tenant_id"])
+    if (parent is None or child["action"] != parent["action"] + "_failed"
+        or child["tenant_id"] != parent["tenant_id"]):
+      return False
+    if child["actor"]["source"] == "console":
+      # A Navigator failure follows only its own write-ahead decision (RM-115 phase 4): marked, allowed,
+      # same object. Other emitters' links keep the older rule.
+      return parent.get("decision") is True and parent["outcome"] == "allowed" and child["object"] == parent["object"]
+    return True
 
   def failed_request(self, request_id, action, tenant_id):
     """Check linked failure evidence after recovering interrupted indexes."""

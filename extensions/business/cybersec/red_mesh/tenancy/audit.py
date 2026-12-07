@@ -16,7 +16,8 @@ _ACTION = re.compile(r"[a-z][a-z0-9_]{0,127}\Z")
 _ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}\Z")
 _REQUIRED = frozenset({"tenant_id", "actor", "action", "object", "payload_hash", "outcome", "request_id", "occurred_at"})
 _OPTIONAL = frozenset({"reason", "actor_signature", "wallet_signed", "ref_seq",
-                       "quarantined_body_hash", "quarantined_entry_hash", "observed_generation"})
+                       "quarantined_body_hash", "quarantined_entry_hash", "observed_generation",
+                       "decision"})
 
 
 def canonical(value):
@@ -94,7 +95,7 @@ def validate_body(body):
       raise AuditStoreError("Invalid audit reference")
     if field == "observed_generation" and (type(value) is not int or value < 0):
       raise AuditStoreError("Invalid audit generation")
-    if field == "wallet_signed" and type(value) is not bool:
+    if field in ("wallet_signed", "decision") and type(value) is not bool:
       raise AuditStoreError("Invalid audit signature flag")
     if field in ("reason", "actor_signature") and (not isinstance(value, str) or not _id(value)):
       raise AuditStoreError("Invalid audit metadata")

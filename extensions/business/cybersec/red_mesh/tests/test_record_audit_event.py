@@ -8,7 +8,7 @@ import pytest
 
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.audit import entry_hash
-from extensions.business.cybersec.red_mesh.tenancy.audit_emitter import EMITTED_ACTIONS
+from extensions.business.cybersec.red_mesh.tenancy.audit_emitter import EMITTED_ACTIONS, FAILURE_ACTIONS
 from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
 
 from .audit_fixtures import AuditOwner, install_audit_store
@@ -86,14 +86,19 @@ def test_same_request_id_gives_one_entry_and_the_stored_answer(plugin):
 
 @pytest.mark.parametrize("action", sorted(EMITTED_ACTIONS))
 def test_every_allowed_action_is_accepted(plugin, action):
-  result = plugin.endpoint(**call(event=action))
+  extra = {}
+  if action in FAILURE_ACTIONS:  # a failure entry names an existing decision of its parent action
+    parent = plugin.endpoint(**call(event=action[:-len("_failed")], decision=True))
+    extra = {"ref_seq": parent["data"]["seq"], "outcome": "failed"}
+  result = plugin.endpoint(**call(event=action, **extra))
   assert result["success"] is True
   assert chain(plugin)[-1]["action"] == action
 
 
 def test_navigator_wallet_and_password_mark_events_are_allowed():
-  assert {"wallet_set", "wallet_confirmed", "wallet_removed", "wallet_refused", "wallet_write_unconfirmed",
-          "account_own_password_mark_failed"} <= EMITTED_ACTIONS
+  assert {"account_wallet_changed", "account_wallet_changed_failed", "wallet_refused",
+          "wallet_write_unconfirmed", "account_own_password_mark_failed"} <= EMITTED_ACTIONS
+  assert not {"wallet_set", "wallet_confirmed", "wallet_removed"} & EMITTED_ACTIONS  # one refused-class event
 
 
 @pytest.mark.parametrize("token,configured,status,error_class", [
@@ -224,3 +229,99 @@ def test_route_is_registered_with_bearer_and_strict_transport():
     p.default for p in list(inspect.signature(endpoint).parameters.values())[2:]]
   assert (503, "audit_append_failed") in http_runtime._TYPED_READ_ERRORS["/record_audit_event"]
   assert "/record_audit_event" not in http_runtime._NO_STORE_PATHS  # the strict transport stamps no-store
+
+
+# --- phase 4: write-ahead decision, `<event>_failed` with `ref_seq` -------------------------------
+
+def decision(plugin, **overrides):
+  return plugin.endpoint(**call(decision=True, **overrides))
+
+
+def failed(plugin, parent_seq, **overrides):
+  return plugin.endpoint(**call(event="membership_changed_failed", outcome="failed", ref_seq=parent_seq,
+                                **overrides))
+
+
+def test_decision_flag_is_stored_and_hashed_with_the_entry(plugin):
+  marked = decision(plugin)
+  plain = plugin.endpoint(**call())
+  marked_entry, plain_entry = chain(plugin)
+  assert marked_entry["decision"] is True and "decision" not in plain_entry
+  body = {key: value for key, value in marked_entry.items() if key not in ("prev_hash", "entry_hash")}
+  assert entry_hash(body, marked_entry["prev_hash"]) == marked_entry["entry_hash"]
+  without = {key: value for key, value in body.items() if key != "decision"}
+  assert entry_hash(without, marked_entry["prev_hash"]) != marked_entry["entry_hash"]  # the flag is in the hash
+  assert marked["success"] and plain["success"]
+
+
+def test_failed_entry_links_to_its_decision_and_writes_the_ref_index(plugin):
+  parent = decision(plugin)["data"]["seq"]
+  child = failed(plugin, parent)
+  assert child["success"] is True
+  entry = chain(plugin)[1]
+  assert entry["ref_seq"] == parent and entry["outcome"] == "failed" and entry["action"] == "membership_changed_failed"
+  assert plugin.fields[(plugin._audit_store().request_key, f"ref:{parent}")] == child["data"]["seq"]
+
+
+def test_replay_of_a_request_referenced_by_a_failed_entry_is_refused(plugin):
+  request = call(decision=True)
+  parent = plugin.endpoint(**request)["data"]["seq"]
+  failed(plugin, parent)
+  again = plugin.endpoint(**request)
+  assert again == {"success": False, "error": "not_found", "status_code": 404} and len(chain(plugin)) == 2
+
+
+@pytest.mark.parametrize("overrides", [
+  {"event": "membership_changed", "ref_seq": 1},                       # not a _failed event
+  {"event": "membership_changed_failed", "outcome": "failed"},          # a _failed event must reference
+  {"event": "membership_changed_failed", "outcome": "allowed", "ref_seq": 1},
+  {"event": "membership_changed_failed", "outcome": "failed", "ref_seq": 1, "decision": True},
+  {"decision": True, "outcome": "refused"},                             # a decision is an allowed entry
+])
+def test_ref_seq_and_decision_shape_is_refused_when_wrong(plugin, overrides):
+  plugin.endpoint(**call())
+  result = plugin.endpoint(**call(**overrides))
+  assert result == {"success": False, "error": "invalid_request", "status_code": 400}
+  assert len(chain(plugin)) == 1
+
+
+@pytest.mark.parametrize("seq", [99, 2])
+def test_ref_seq_must_name_an_existing_decision_of_the_same_action_and_tenant(plugin, seq):
+  plugin.endpoint(**call())
+  plugin.endpoint(**call(event="account_removed", object_ref={"kind": "account", "id": "x"}))  # seq 2: other action
+  result = failed(plugin, seq)
+  assert result["success"] is False and result["status_code"] == 503
+  assert len(chain(plugin)) == 2
+
+
+def test_ref_seq_of_another_tenant_is_refused(plugin):
+  other = "tn_3a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d"
+  parent = decision(plugin, tenant_id=other)["data"]["seq"]
+  assert failed(plugin, parent)["success"] is False and len(chain(plugin)) == 1
+
+
+def test_second_failure_for_one_decision_is_refused(plugin):
+  parent = decision(plugin)["data"]["seq"]
+  assert failed(plugin, parent)["success"] is True
+  assert failed(plugin, parent)["success"] is False and len(chain(plugin)) == 2
+
+
+# --- phase 4 fix 1: a Navigator `_failed` entry may follow only its own account's decision ---------
+
+@pytest.mark.parametrize("parent_overrides", [
+  {},                                                          # unmarked: not a write-ahead decision
+  {"decision": True, "object_ref": {"kind": "account", "id": "carol"}},   # another account's decision
+])
+def test_failed_entry_cannot_reference_an_unmarked_or_foreign_decision(plugin, parent_overrides):
+  parent = plugin.endpoint(**call(**parent_overrides))["data"]["seq"]
+  result = failed(plugin, parent)
+  assert result["success"] is False
+  assert len(chain(plugin)) == 1 and (plugin._audit_store().request_key, f"ref:{parent}") not in plugin.fields
+  # the unrelated request is not poisoned: its replay still returns the stored entry
+  assert plugin.endpoint(**call(request_id=chain(plugin)[0]["request_id"], **parent_overrides))["success"] is True
+
+
+def test_failed_entry_cannot_reference_a_bootstrap_entry(plugin):
+  parent = plugin.endpoint(**call(event="account_created", tenant_id=None, payload={"bootstrap": True}))["data"]["seq"]
+  result = plugin.endpoint(**call(event="account_created_failed", outcome="failed", ref_seq=parent, tenant_id=None))
+  assert result["success"] is False and len(chain(plugin)) == 1
