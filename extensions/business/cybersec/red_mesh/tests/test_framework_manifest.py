@@ -67,8 +67,8 @@ class TestShippedManifest(unittest.TestCase):
 
   def test_pack_ids_and_the_dnsc_entry_come_from_the_manifest(self):
     manifest = packs.load_manifest()
-    self.assertEqual((manifest["schema"], manifest["manifest_version"]), ("redmesh.framework_manifest.v1", 4))
-    self.assertEqual(packs.list_framework_pack_ids(), (DNSC, "eu.ec.ir-2024-2690", "us.nist.csf-2.0"))
+    self.assertEqual((manifest["schema"], manifest["manifest_version"]), ("redmesh.framework_manifest.v1", 5))
+    self.assertEqual(packs.list_framework_pack_ids(), (DNSC, "eu.ec.ir-2024-2690", "us.nist.csf-2.0", "us.aicpa.tsc-2017-r2022"))
     dnsc = packs.manifest_pack(DNSC)
     self.assertEqual((dnsc["version"], dnsc["status"], dnsc["scoring"], dnsc["languages"]), (2, "active", "maturity_two_axis.v1", ["ro"]))
     self.assertEqual(dnsc["rules"]["entity_fields"], ["dnsc_unique_id", "external_supplier"])
@@ -100,12 +100,16 @@ class TestShippedManifest(unittest.TestCase):
       "pack:eu.ec.ir-2024-2690@2": "3ff9e6a1bf2790e74dd597710a0091654f31212707c3046f7e5a7bfbd8849e05",
       "text:eu.ec.ir-2024-2690@2": "25c2012253fa19dde2495c1bea396876fec9fb03ff3bf852d760b1402254b9da",
       "pack:us.nist.csf-2.0@2": "c8649acc218f1cc1ffdc5176c08bca96775112bea9eea54c235da793f4c10e92",
-      "text:us.nist.csf-2.0@2": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d"}
+      "text:us.nist.csf-2.0@2": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d",
+      "pack:us.aicpa.tsc-2017-r2022@1": "653dff4cf6d58f6e35d098282fd89f564184e7523f1056e9d10b7eb53182738f",
+      "text:us.aicpa.tsc-2017-r2022@1": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88"}
     actual = {}
     for pack in packs.load_manifest()["packs"]:
       pid, version = pack["pack_id"], pack["version"]
       actual[f"pack:{pid}@{version}"] = sha(SHIPPED / f"framework-pack.{pid}.json")
-      actual[f"text:{pid}@{version}"] = sha(SHIPPED / f"framework-text.{pid}.json")
+      text_path = SHIPPED / f"framework-text.{pid}.json"
+      if text_path.is_file() or pack["licence"]["ship_text"]:  # an ids-only pack may ship no text
+        actual[f"text:{pid}@{version}"] = sha(text_path)
     self.assertEqual(actual, pinned)
 
   def test_fixture_packs_match_their_manifest_hashes(self):
@@ -139,6 +143,8 @@ class TestManifestSchema(unittest.TestCase):
     ]
     for bad_title in (None, "", 5, "x" * 121):  # a display title of 1..120 characters
       cases.append((lambda m, t=bad_title: m["packs"][0].update(title=t), None))
+    for bad_label in ("", "  ", 5):  # optional page label: a non-empty string when present
+      cases.append((lambda m, t=bad_label: m["packs"][0].update(assessment_label=t), "assessment_label"))
     for number, (edit, key) in enumerate(cases):
       with self.subTest(case=number, key=key):
         static_dir(self, with_fixtures=False, edit=edit)
