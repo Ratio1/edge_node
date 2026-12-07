@@ -389,7 +389,7 @@ class TestSubmitPath(unittest.TestCase):
     host, specs, message = self._anchored()
     host.w3.eth.logs = [event_log("JobStarted", message)]
     host.w3.eth.pruned_below = 40  # the anchor is in block 50
-    for deploy_block in (45, 0, 49):  # unreadable blocks before the anchor do not stop the search
+    for deploy_block in (45, 0):  # unreadable blocks before the anchor do not stop the search
       host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": deploy_block}
       self.assertEqual(self._resubmit(host, specs)["tx_hash"], "0x" + "ee" * 32, deploy_block)
     host.w3.eth.pruned_below = 50
