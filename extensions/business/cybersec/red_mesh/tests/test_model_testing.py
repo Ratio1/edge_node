@@ -1442,13 +1442,14 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
   def test_launch_start_attestation_exception_fails_closed(self):
     owner = _owner(
       cfg_model_testing={"ENABLED": True},
-      _submit_redmesh_job_start_attestation=MagicMock(side_effect=RuntimeError("chain offline")),
+      _submit_redmesh_job_start_attestation=MagicMock(side_effect=RuntimeError("rpc https://node.example/v2/APIKEY123 failed")),
     )
 
     result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
 
     self.assertEqual(result["error"], "attestation_failed")
-    self.assertIn("chain offline", result["message"])
+    self.assertIn("RuntimeError", result["message"])  # the type only: a web3 message can carry the RPC URL
+    self.assertNotIn("APIKEY123", result["message"])
     owner.chainstore_hset.assert_not_called()
 
   def test_launch_persists_model_test_start_attestation_when_enabled(self):

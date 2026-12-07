@@ -6,8 +6,10 @@ from math import isfinite
 from ..constants import JOB_STATUS_RUNNING, RUN_MODE_SINGLEPASS
 from ..models import CStoreJobRunning, WorkerProgress
 from ..repositories import ArtifactRepository, JobStateRepository
-from ..services.config import get_model_testing_config
+from ..services.config import (attestation_refusal, attestation_status_code, effective_attestation_request,
+                               get_model_testing_config)
 from ..services.launch_api import scope_exceeded
+from ..services.redmesh_registry import strip_plaintext
 from ..services.soc_export_policy import required_soc_launch_error
 from ..tenancy.effective_targets import resolve_model_launch_provider, validate_model_provider
 from .artifacts import MODEL_TEST_JOB_CONFIG_SCHEMA
@@ -418,6 +420,9 @@ def launch_model_test(
     }
   if authorized is not True:
     return _validation_error("authorized must be true")
+  # RM-295: without a usable registry the launch runs with on-chain proof disabled instead of refused.
+  blockchain_attestation_enabled, attestation_disabled_code = effective_attestation_request(
+    owner, blockchain_attestation_enabled)
   task_name, err = _bounded_text(task_name, "task_name")
   if err:
     return err
@@ -605,6 +610,9 @@ def launch_model_test(
     engagement_stop_generation=(engagement or {}).get("stop_all_generation"),
     execution_binding=execution_binding,
   ).to_dict()
+  if attestation_disabled_code:
+    job_specs["attestation_status"] = "disabled"
+    job_specs["attestation_failure_reason"] = attestation_disabled_code
   if blockchain_attestation_enabled:
     submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)
     try:
@@ -616,16 +624,15 @@ def launch_model_test(
     except Exception as exc:
       return {
         "error": "attestation_failed",
-        "message": f"Blockchain attestation is required but the model-test start attestation failed: {exc}",
+        "message": f"Blockchain attestation is required but the model-test start attestation failed: {type(exc).__name__} "
+                   f"(attestation status: {attestation_status_code(owner)})",
       }
     if not (
       isinstance(redmesh_job_start_attestation, dict)
       and redmesh_job_start_attestation.get("tx_hash")
     ):
-      return {
-        "error": "attestation_failed",
-        "message": "Blockchain attestation is required but the model-test start attestation failed.",
-      }
+      return attestation_refusal(
+        owner, job_specs, "Blockchain attestation is required but the model-test start attestation failed")
     job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
   _emit_timeline(
     owner,
@@ -646,7 +653,7 @@ def launch_model_test(
   persisted_specs = _write_job_record(owner, job_id, job_specs)
   _write_initial_progress(owner, job_id, execution_node, created_at)
   return {
-    "job_specs": persisted_specs,
+    "job_specs": strip_plaintext(persisted_specs),
     "worker": execution_node,
     "job_type": MODEL_TEST_JOB_TYPE,
     "job_config": sanitize_model_test_job_config_for_archive(sanitized_config),

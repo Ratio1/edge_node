@@ -118,8 +118,14 @@ DEFAULT_LLM_AGENT_CONFIG = {
   "STRUCTURED_TEMPERATURE": None,
 }
 
+# RM-295: `PROOF` is `enabled` (default) or `disabled` (the intended opt-out, no address expected).
+# `REGISTRY_ADDRESS` is the deployment's RedMesh registry, set by hand in the plugin config (not a
+# secret, never an `R1EN_` name). `ENABLED=false` is the legacy form of `PROOF: disabled`.
+ATTESTATION_PROOF_VALUES = ("enabled", "disabled")
 DEFAULT_ATTESTATION_CONFIG = {
   "ENABLED": True,
+  "PROOF": "enabled",
+  "REGISTRY_ADDRESS": "",
   "PRIVATE_KEY": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400.0,
   "RETRIES": 2,
@@ -462,10 +468,86 @@ def get_demo_only(owner):
   return config_flag(value, False)
 
 
+def _registry_address_state(value):
+  """RM-295: (address, state) for a configured registry address; state is ok, missing or invalid.
+  The address must be `0x` plus 40 hex digits with a valid EIP-55 checksum."""
+  address = value.strip() if isinstance(value, str) else ""
+  if not address:
+    return "", "missing"
+  from eth_utils import is_checksum_address
+  if not is_checksum_address(address):
+    return "", "invalid"
+  return address, "ok"
+
+
+def effective_attestation_request(owner, requested, *, finalizing=False):
+  """RM-295: (required, disabled_code) for a launch or a finalization that asks for on-chain proof.
+
+  Without a usable registry (no or invalid address, the shared registry's address, a wrong chain, no
+  code, or `PROOF: disabled`) the job runs normally with proof disabled: `required` is False and
+  `disabled_code` names why. An RPC error is the one exception that depends on when it happens. At
+  launch it disables proof for that launch. At finalization the proof stays required: the submit then
+  submits nothing and the attestation is marked `failed` with reason `rpc_unavailable`, which
+  `retry_job_attestation` accepts once the RPC recovers (the job's start proof may already be on chain).
+  """
+  if not requested:
+    return False, None
+  get_status = getattr(owner, "get_attestation_status", None)
+  if not callable(get_status):
+    return True, None
+  status = get_status()
+  if status["state"] == "disabled":
+    if finalizing and status["code"] == "rpc_unavailable":
+      return True, None
+    return False, status["code"]
+  return True, None
+
+
+def attestation_status_code(owner):
+  """The node's attestation status code (`ok`, `rpc_unavailable`, ...), for a refusal message."""
+  try:
+    return owner.get_attestation_status()["code"]
+  except Exception:
+    return "unknown"
+
+
+def attestation_refusal(owner, job_specs, message):
+  """The launch refusal for a required start attestation that was not submitted.
+
+  When the key is already anchored with other commitments (`redmesh_attestation_conflict`, set while
+  sending), the reason is `anchor_mismatch` and the public event travels in the refusal body and in a
+  log line: the job record is never written for a refused launch, so this is the only place it survives.
+  """
+  conflict = job_specs.get("redmesh_attestation_conflict") if isinstance(job_specs, dict) else None
+  if not isinstance(conflict, dict):
+    return {"error": "attestation_failed", "message": f"{message} (attestation status: {attestation_status_code(owner)})"}
+  # The conflict is the cause: the generic status ("ok") would contradict it, so it is not looked up.
+  refusal = {"error": "attestation_failed", "reason": "anchor_mismatch", "conflict": conflict,
+             "message": f"{message}: the key is already anchored on chain with other commitments (anchor_mismatch)"}
+  owner.P(f"[ATTESTATION] Launch refused, anchor_mismatch: {conflict.get('function')} is anchored on chain "
+          f"with other commitments (tx {conflict.get('tx_hash')}, event {conflict.get('event')}).", color='r')
+  return refusal
+
+
 def get_attestation_config(owner):
-  """Return normalized attestation config."""
+  """Return normalized attestation config.
+
+  RM-295: `PROOF` and `REGISTRY_ADDRESS` are normalized here. `ENABLED` stays as the one switch the
+  callers read: true only for `PROOF: enabled`. `ENABLED=false` maps to `PROOF: disabled` and sets
+  `LEGACY_ENABLED_FALSE` so the caller can log the deprecation. `REGISTRY_ADDRESS_STATE` says why an
+  address is empty (`missing` or `invalid`); the address itself is never required here.
+  """
   def _normalize(merged, defaults):
-    enabled = bool(merged.get("ENABLED", defaults["ENABLED"]))
+    legacy_off = not bool(merged.get("ENABLED", defaults["ENABLED"]))
+    proof = str(merged.get("PROOF") or defaults["PROOF"]).strip().lower()
+    proof_invalid = proof not in ATTESTATION_PROOF_VALUES
+    if proof_invalid:
+      proof = defaults["PROOF"]
+    legacy_off = legacy_off and proof == "enabled"
+    if legacy_off:
+      proof = "disabled"
+    enabled = proof == "enabled"
+    registry_address, registry_state = _registry_address_state(merged.get("REGISTRY_ADDRESS"))
     private_key = str(merged.get("PRIVATE_KEY") or defaults["PRIVATE_KEY"])
 
     try:
@@ -486,6 +568,11 @@ def get_attestation_config(owner):
 
     return {
       "ENABLED": enabled,
+      "PROOF": proof,
+      "PROOF_INVALID": proof_invalid,
+      "LEGACY_ENABLED_FALSE": legacy_off,
+      "REGISTRY_ADDRESS": registry_address,
+      "REGISTRY_ADDRESS_STATE": registry_state,
       "PRIVATE_KEY": private_key,
       "MIN_SECONDS_BETWEEN_SUBMITS": min_seconds,
       "RETRIES": retries,

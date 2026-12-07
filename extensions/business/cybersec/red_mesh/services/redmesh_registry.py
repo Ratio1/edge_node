@@ -1,0 +1,514 @@
+"""RM-295: the edge-node side of the per-deployment RedMesh registry (RM-294).
+
+Pure helpers first (commitments, EIP-712 digest, node signature), then the chain calls through a
+`w3` object (a `web3.Web3`, or a fake in tests). Nothing here reads the node's EVM key: the
+deployment key `ATTESTATION.PRIVATE_KEY` signs the typed data and sends the transaction.
+
+Commitments follow the `redmesh-attestation-sc` README ("Encoding and commitments"). The preimage
+and the salt of each commitment stay on the node, in the attestation's metadata
+(`commitment_plaintext`); only hashes go on chain.
+"""
+import hmac
+import re
+from hashlib import sha256
+
+from .redmesh_registry_abi import CONTRACT_VERSION, REGISTRY_ABI
+
+# The EVM chain an edge `evm_network` must be on for the registry to be usable. Base Sepolia serves
+# testnet and devnet (RM-141 uses the same mapping); Base is mainnet.
+EVM_NETWORK_CHAIN_IDS = {"mainnet": 8453, "testnet": 84532, "devnet": 84532}
+
+# simplicity: one fixed sentinel for a launch without an engagement hash (the contract rejects zero);
+# revisit when RM-105 makes every attested job carry an engagement.
+NO_ENGAGEMENT_TEXT = "redmesh.engagement/none"
+
+TYPE_STRINGS = {
+  "JobStarted": ("JobStarted(bytes32 executionIdHash,bytes32 tenantIdHash,bytes32 operationDigest,"
+                 "bytes32 workerSetHash,uint8 testMode,uint32 nodeCount,bytes32 engagementHash,"
+                 "bytes32 nodeAddressHash)"),
+  "TestCompleted": ("TestCompleted(bytes32 executionIdHash,bytes32 tenantIdHash,bytes32 reportCommitment,"
+                    "bytes32 vulnerabilityScoreCommitment,uint8 testMode,uint32 nodeCount,"
+                    "bytes32 nodeAddressHash)"),
+}
+TYPE_FIELDS = {
+  "JobStarted": [("executionIdHash", "bytes32"), ("tenantIdHash", "bytes32"), ("operationDigest", "bytes32"),
+                 ("workerSetHash", "bytes32"), ("testMode", "uint8"), ("nodeCount", "uint32"),
+                 ("engagementHash", "bytes32"), ("nodeAddressHash", "bytes32")],
+  "TestCompleted": [("executionIdHash", "bytes32"), ("tenantIdHash", "bytes32"), ("reportCommitment", "bytes32"),
+                    ("vulnerabilityScoreCommitment", "bytes32"), ("testMode", "uint8"), ("nodeCount", "uint32"),
+                    ("nodeAddressHash", "bytes32")],
+}
+EVENT_NAMES = {"jobStarted": "JobStarted", "testCompleted": "TestCompleted"}
+
+
+class RegistryError(Exception):
+  """A registry call failed; `name` is the decoded contract error or a local reason."""
+
+  def __init__(self, name, message=None, args_=None):
+    super().__init__(message or name)
+    self.name = name
+    self.error_args = args_ or ()
+
+
+# --- hashing -----------------------------------------------------------------------------------
+
+def keccak(data: bytes) -> bytes:
+  from eth_utils import keccak as _keccak
+  return _keccak(data)
+
+
+def abi_encode(types, values) -> bytes:
+  from eth_abi import encode
+  return encode(types, values)
+
+
+def derive_salt(private_key: str, purpose: str, job_id: str) -> bytes:
+  """A 32-byte salt that depends only on the deployment key, the purpose and the job.
+
+  The source of a NEW salt; once a job's inputs are stored (`redmesh_attestation_inputs`) every retry
+  reads them back and never derives again. The key is normalised to its 32 raw bytes (`0x...` and bare
+  hex are one key) and a subkey `HMAC(key, "redmesh.salt-key/1")` does the work, so the signing key is
+  never the HMAC key of the salt. Nobody without the key can recompute a salt.
+  """
+  key = _bytes(private_key.strip())
+  if len(key) != 32:
+    raise ValueError("the deployment key must be 32 bytes of hex")
+  subkey = hmac.new(key, b"redmesh.salt-key/1", sha256).digest()
+  return hmac.new(subkey, f"redmesh.salt/1|{purpose}|{job_id}".encode("utf-8"), sha256).digest()
+
+
+def _hex(data: bytes) -> str:
+  return "0x" + data.hex()
+
+
+def _bytes(value) -> bytes:
+  """Bytes of a 0x hex string (or bytes), for stored hashes and salts."""
+  if isinstance(value, (bytes, bytearray)):
+    return bytes(value)
+  return bytes.fromhex(value[2:] if value.startswith("0x") else value)
+
+
+NODE_SIGNATURE_DOMAIN = keccak(b"redmesh.node-signature/1")
+
+
+def tenant_id_hash(tenant_id: str) -> bytes:
+  return keccak(b"redmesh.tenant/1" + tenant_id.encode("utf-8"))
+
+
+def _salted(domain: str, salt: bytes, canonical: bytes) -> bytes:
+  return keccak(abi_encode(["string", "bytes32", "bytes32"], [domain, salt, keccak(canonical)]))
+
+
+def execution_id_hash(job_id: str, salt: bytes) -> bytes:
+  return _salted("redmesh.execution/1", salt, job_id.encode("utf-8"))
+
+
+def report_sha256(report_bytes) -> bytes:
+  """SHA-256 of the exact report bytes (the file stored in R1FS), as the RM-294 README names it."""
+  if not isinstance(report_bytes, (bytes, bytearray)) or not report_bytes:
+    raise ValueError("a report commitment needs the report bytes")
+  return sha256(bytes(report_bytes)).digest()
+
+
+def report_commitment(report_digest: bytes, salt: bytes) -> bytes:
+  """keccak256(abi.encode("redmesh.report/1", salt, reportSha256)); `report_digest` is `report_sha256(...)`."""
+  return keccak(abi_encode(["string", "bytes32", "bytes32"], ["redmesh.report/1", salt, report_digest]))
+
+
+def score_commitment(score: int, salt: bytes) -> bytes:
+  return _salted("redmesh.vulnerability-score/1", salt, abi_encode(["uint256"], [score]))
+
+
+def node_address_hash(eth_address: str) -> bytes:
+  return keccak(abi_encode(["string", "address"], ["redmesh.node/1", eth_address]))
+
+
+def worker_set_hash(eth_addresses) -> bytes:
+  """keccak256(abi.encodePacked(address[])) over the lowercased, de-duplicated, sorted addresses;
+  32 zero bytes for an empty set."""
+  unique = sorted({addr.lower() for addr in eth_addresses})
+  if not unique:
+    return bytes(32)
+  return keccak(b"".join(bytes(12) + bytes.fromhex(addr[2:]) for addr in unique))
+
+
+def no_engagement_hash() -> bytes:
+  return keccak(NO_ENGAGEMENT_TEXT.encode("utf-8"))
+
+
+# --- typed data and node signature -------------------------------------------------------------
+
+def eip712_digest(chain_id: int, registry_address: str, primary: str, message: dict) -> bytes:
+  domain_separator = keccak(abi_encode(
+    ["bytes32", "bytes32", "bytes32", "uint256", "address"],
+    [keccak(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+     keccak(b"RedMeshRegistry"), keccak(b"1"), chain_id, registry_address]))
+  fields = TYPE_FIELDS[primary]
+  struct_hash = keccak(abi_encode(
+    ["bytes32"] + [kind for _, kind in fields],
+    [keccak(TYPE_STRINGS[primary].encode("utf-8"))] + [message[name] for name, _ in fields]))
+  return keccak(b"\x19\x01" + domain_separator + struct_hash)
+
+
+def node_signature(private_key: str, digest: bytes) -> bytes:
+  """EIP-191 signature, by the deployment key, over keccak256(NODE_SIGNATURE_DOMAIN || eip712Digest)."""
+  from eth_account import Account
+  from eth_account.messages import encode_defunct
+  signed = Account.sign_message(encode_defunct(primitive=keccak(NODE_SIGNATURE_DOMAIN + digest)), private_key)
+  return bytes(signed.signature)
+
+
+# --- ABI helpers -------------------------------------------------------------------------------
+
+def _abi_entry(kind, name):
+  for entry in REGISTRY_ABI:
+    if entry["type"] == kind and entry.get("name") == name:
+      return entry
+  raise KeyError(f"{kind} {name} is not in the vendored registry ABI")
+
+
+def _signature(entry):
+  return f"{entry['name']}({','.join(item['type'] for item in entry['inputs'])})"
+
+
+def encode_call(function_name: str, args) -> bytes:
+  entry = _abi_entry("function", function_name)
+  return keccak(_signature(entry).encode())[:4] + abi_encode([i["type"] for i in entry["inputs"]], list(args))
+
+
+def _error_selectors():
+  return {keccak(_signature(e).encode())[:4]: e for e in REGISTRY_ABI if e["type"] == "error"}
+
+
+def decode_revert(exc) -> RegistryError | None:
+  """The registry error named by a revert, from the exception's data, or None when it carries none."""
+  texts = [str(item) for item in getattr(exc, "args", ())] + [str(exc)]
+  data = getattr(exc, "data", None)
+  if isinstance(data, str):
+    texts.insert(0, data)
+  selectors = _error_selectors()
+  for text in texts:
+    for match in re.finditer(r"0x([0-9a-fA-F]{8,})", text):
+      digits = match.group(1)
+      raw = bytes.fromhex(digits[:len(digits) - len(digits) % 2])
+      entry = selectors.get(raw[:4])
+      if entry is None:
+        continue
+      types = [i["type"] for i in entry["inputs"]]
+      try:
+        from eth_abi import decode
+        values = tuple(decode(types, raw[4:])) if types else ()
+      except Exception:
+        values = ()
+      return RegistryError(entry["name"], f"registry reverted: {entry['name']}", values)
+  return None
+
+
+# --- chain calls -------------------------------------------------------------------------------
+
+def _tx_hash_hex(value) -> str:
+  if isinstance(value, str):
+    return value if value.startswith("0x") else "0x" + value
+  return "0x" + bytes(value).hex()
+
+
+def send_registry_call(w3, private_key: str, registry_address: str, function_name: str, args, *,
+                       nonce_retries: int = 2, receipt_timeout: int = 120) -> str:
+  """Send one registry transaction from the deployment key; the transaction hash.
+
+  Pending nonce, retried when the node says "nonce too low" (several nodes share the key); a gas
+  estimate that reverts raises the decoded `RegistryError` (an `AlreadyAnchored` among them); the
+  sender's balance must cover the gas; a mined revert raises.
+  """
+  from eth_account import Account
+  account = Account.from_key(private_key)
+  data = encode_call(function_name, args)
+  chain_id = int(w3.eth.chain_id)
+  attempt = 0
+  while True:
+    tx = {"from": account.address, "to": registry_address, "data": _hex(data), "value": 0,
+          "chainId": chain_id, "nonce": int(w3.eth.get_transaction_count(account.address, "pending"))}
+    try:
+      gas = int(w3.eth.estimate_gas(tx))
+    except Exception as exc:
+      decoded = decode_revert(exc)
+      if decoded is not None:
+        raise decoded from exc
+      raise
+    gas_price = int(w3.eth.gas_price)
+    tx["gas"], tx["gasPrice"] = gas + gas // 5, gas_price
+    if int(w3.eth.get_balance(account.address)) < tx["gas"] * gas_price:
+      raise RegistryError("insufficient_funds", "the transaction key cannot pay for the gas")
+    tx.pop("from")
+    signed = Account.sign_transaction(tx, private_key)
+    raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+    try:
+      tx_hash = w3.eth.send_raw_transaction(raw)
+    except Exception as exc:
+      if "nonce too low" in str(exc).lower() and attempt < nonce_retries:
+        attempt += 1
+        continue
+      raise
+    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=receipt_timeout)
+    if receipt["status"] != 1:
+      raise RegistryError("reverted", f"registry transaction {_tx_hash_hex(tx_hash)} was mined as a revert")
+    if receipt_event(receipt, registry_address, function_name, expected_message(function_name, args)) is None:
+      # A status-1 receipt from a contract that does not emit the event anchored nothing.
+      raise RegistryError("event_missing_in_receipt",
+                          f"registry transaction {_tx_hash_hex(tx_hash)} holds no {EVENT_NAMES[function_name]} event "
+                          "from the configured registry")
+    return _tx_hash_hex(tx_hash)
+
+
+def expected_message(function_name: str, args) -> dict:
+  """The signed fields of a call's arguments (the node signature is not one of them), by name."""
+  return {name: value for (name, _), value in zip(TYPE_FIELDS[EVENT_NAMES[function_name]], args)}
+
+
+def event_matches(event_name: str, event: dict, expected: dict) -> bool:
+  """True when every signed field of `expected` (commitments, mode, count) equals the event's."""
+  for name, kind in TYPE_FIELDS[event_name]:
+    onchain = event.get(name)
+    if onchain is None:
+      return False
+    if kind == "bytes32":
+      if bytes(onchain) != bytes(expected[name]):
+        return False
+    elif int(onchain) != int(expected[name]):
+      return False
+  return True
+
+
+def _log_topics(log):
+  return [bytes(t) if not isinstance(t, str) else _bytes(t) for t in log["topics"]]
+
+
+def receipt_event(receipt, registry_address: str, function_name: str, expected: dict):
+  """The decoded event of the configured registry in a receipt that equals `expected`, else None."""
+  event_name = EVENT_NAMES[function_name]
+  for log in receipt.get("logs") or []:
+    if str(log["address"]).lower() != registry_address.lower():
+      continue  # an event of another contract is never read
+    try:
+      event = decode_event(event_name, log)
+    except Exception:
+      continue
+    if event_matches(event_name, event, expected):
+      return event
+  return None
+
+
+def anchor_key(action_tag: str, scope_hash: bytes, identity_hash: bytes) -> bytes:
+  return keccak(abi_encode(["string", "string", "bytes32", "bytes32"],
+                           ["redmesh.anchor/1", action_tag, scope_hash, identity_hash]))
+
+
+def _call(w3, registry_address, function_name, args):
+  entry = _abi_entry("function", function_name)
+  raw = w3.eth.call({"to": registry_address, "data": _hex(encode_call(function_name, args))})
+  from eth_abi import decode
+  return decode([o["type"] for o in entry["outputs"]], bytes(raw))
+
+
+def event_topic(event_name: str) -> bytes:
+  return keccak(_signature(_abi_entry("event", event_name)).encode())
+
+
+def decode_event(event_name: str, log) -> dict:
+  """The named arguments of one registry log."""
+  from eth_abi import decode
+  entry = _abi_entry("event", event_name)
+  topics = [bytes(t) if not isinstance(t, str) else _bytes(t) for t in log["topics"]]
+  if topics[0] != event_topic(event_name):
+    raise RegistryError("unexpected_event", f"log is not a {event_name} event")
+  indexed = [i for i in entry["inputs"] if i["indexed"]]
+  plain = [i for i in entry["inputs"] if not i["indexed"]]
+  out = {}
+  for item, topic in zip(indexed, topics[1:]):
+    out[item["name"]] = decode([item["type"]], topic)[0]
+  data = log["data"]
+  values = decode([i["type"] for i in plain], _bytes(data) if isinstance(data, str) else bytes(data))
+  out.update({item["name"]: value for item, value in zip(plain, values)})
+  return out
+
+
+def event_evidence(tx_hash: str, event: dict) -> dict:
+  """A decoded event as JSON-safe evidence (bytes as hex)."""
+  return {"tx_hash": tx_hash,
+          "event": {name: (_hex(bytes(value)) if isinstance(value, (bytes, bytearray)) else value)
+                    for name, value in event.items()}}
+
+
+def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash: bytes, identity_hash: bytes,
+                      expected: dict):
+  """The event that anchored a key, found from `anchoredAt` (a timestamp) by binary search to the one
+  block that holds it. `{"tx_hash", "event", "matches"}`, or None when the key is not anchored or no log
+  qualifies. A log qualifies only when the configured registry emitted it and its topics are the
+  anchor's own tenant and execution; `matches` is True when its signed fields all equal `expected`
+  (a mismatch is returned, not hidden, so the caller can keep it as evidence)."""
+  event_name = EVENT_NAMES[function_name]
+  anchored = int(_call(w3, registry_address, "anchoredAt", [anchor_key(function_name, scope_hash, identity_hash)])[0])
+  if anchored == 0:
+    return None
+  low, high = 0, int(w3.eth.block_number)
+  while low < high:
+    mid = (low + high) // 2
+    if int(w3.eth.get_block(mid)["timestamp"]) < anchored:
+      low = mid + 1
+    else:
+      high = mid
+  logs = w3.eth.get_logs({"address": registry_address, "fromBlock": low, "toBlock": low,
+                          "topics": [_hex(event_topic(event_name)), _hex(scope_hash), _hex(identity_hash)]})
+  first = None
+  for log in logs or []:
+    if str(log["address"]).lower() != registry_address.lower():
+      continue
+    topics = _log_topics(log)
+    if len(topics) != 3 or topics[0] != event_topic(event_name) or topics[1] != scope_hash or topics[2] != identity_hash:
+      continue
+    try:
+      event = decode_event(event_name, log)
+    except Exception:
+      continue
+    found = {"tx_hash": _tx_hash_hex(log["transactionHash"]), "event": event,
+             "matches": event_matches(event_name, event, expected)}
+    if found["matches"]:
+      return found
+    first = first or found
+  return first
+
+
+def check_registry(w3, registry_address: str, expected_chain_id) -> tuple[bool, str]:
+  """Startup check: the RPC is on the node's EVM chain and the address holds contract code."""
+  chain_id = int(w3.eth.chain_id)
+  if expected_chain_id is None or chain_id != int(expected_chain_id):
+    return False, f"chain_id_mismatch (rpc {chain_id}, expected {expected_chain_id})"
+  code = w3.eth.get_code(registry_address)
+  if not bytes(code):
+    return False, "registry_has_no_code"
+  return True, "ok"
+
+
+# --- verification ------------------------------------------------------------------------------
+
+def recompute_commitments(kind: str, plaintext: dict) -> dict:
+  """Every commitment of one attestation, recomputed from its stored preimage and salts; hex strings."""
+  execution_salt = _bytes(plaintext["execution_salt"])
+  out = {
+    "executionIdHash": execution_id_hash(plaintext["job_id"], execution_salt),
+    "tenantIdHash": tenant_id_hash(plaintext["tenant_id"]),
+    "nodeAddressHash": node_address_hash(plaintext["node_eth_address"]),
+  }
+  if kind == "job_start":
+    out["operationDigest"] = _bytes(plaintext["operation_digest"])
+    out["workerSetHash"] = worker_set_hash(plaintext["worker_eth_addresses"])
+    out["engagementHash"] = _bytes(plaintext["engagement_hash"])
+  else:
+    out["reportCommitment"] = report_commitment(_bytes(plaintext["report_sha256"]), _bytes(plaintext["report_salt"]))
+    out["vulnerabilityScoreCommitment"] = score_commitment(
+      int(plaintext["vulnerability_score"]), _bytes(plaintext["score_salt"]))
+  return {name: _hex(value) for name, value in out.items()}
+
+
+def verify_attestation_record(w3, kind: str, record: dict, *, configured_registry=None, report_bytes=None,
+                              job_id=None) -> dict:
+  """Check one stored attestation against the chain.
+
+  `record` is the attestation metadata with its `commitment_plaintext`. Returns `{"ok", "checks"}`;
+  `checks` maps a check name to a bool, so a caller can name what failed. Checks: the stored hashes
+  equal the recomputed ones; a registry is pinned in the configuration and is the recorded one; the
+  record's chain id is the RPC's; the receipt holds the registry's event; the event's hashes equal the
+  stored ones; the event's node is in the registry node set; for a job start, the node is in the
+  worker-set preimage; for a test, `report_bytes` (when given) hash to the stored report digest.
+  With `job_id`, the preimage's job is the requested one.
+  """
+  checks = {}
+  plaintext = record.get("commitment_plaintext") or {}
+  stored = record.get("commitments") or {}
+  try:
+    recomputed = recompute_commitments(kind, plaintext)
+  except Exception:
+    return {"ok": False, "checks": {"preimage_readable": False}}
+  if job_id is not None:
+    # The proof is for the requested job, not another job whose archive the record points at.
+    checks["plaintext_is_requested_job"] = plaintext.get("job_id") == job_id and record.get("job_id") in (None, job_id)
+  checks["preimage_matches_stored_hashes"] = all(
+    str(stored.get(name, "")).lower() == value.lower() for name, value in recomputed.items())
+  registry = record.get("registry_address") or ""
+  checks["registry_is_pinned"] = bool(configured_registry)
+  checks["registry_is_configured_registry"] = bool(configured_registry) and registry.lower() == configured_registry.lower()
+  try:
+    checks["chain_id_is_rpc_chain"] = int(record.get("chain_id")) == int(w3.eth.chain_id)
+  except Exception:
+    checks["chain_id_is_rpc_chain"] = False
+  if kind == "test" and report_bytes is not None:
+    checks["report_bytes_match_digest"] = (
+      bool(report_bytes) and sha256(bytes(report_bytes)).hexdigest() == str(plaintext.get("report_sha256", ""))[2:].lower())
+  event_name = "JobStarted" if kind == "job_start" else "TestCompleted"
+  event = None
+  try:
+    receipt = w3.eth.get_transaction_receipt(record["tx_hash"])
+    for log in receipt["logs"]:
+      if str(log["address"]).lower() != registry.lower():
+        continue  # an event of another contract is never read
+      try:
+        event = decode_event(event_name, log)
+        break
+      except RegistryError:
+        continue
+  except Exception:
+    event = None
+  checks["event_found_on_registry"] = event is not None
+  if event is not None:
+    for name, value in recomputed.items():
+      onchain = event.get(name)
+      checks[f"event_{name}"] = onchain is not None and _hex(bytes(onchain)).lower() == value.lower()
+    try:
+      checks["node_in_registry_node_set"] = bool(_call(w3, registry, "nodes", [event["node"]])[0])
+    except Exception:
+      checks["node_in_registry_node_set"] = False
+  if kind == "job_start":
+    checks["node_in_worker_set"] = plaintext.get("node_eth_address", "").lower() in {
+      a.lower() for a in plaintext.get("worker_eth_addresses", [])}
+  return {"ok": all(checks.values()), "checks": checks}
+
+
+def verify_linkage(start: dict, test: dict) -> dict:
+  """The job-start and end attestations of one job name the same job, tenant and execution, and the
+  end attestation's node is one of the start's workers."""
+  start_plain, test_plain = start["commitment_plaintext"], test["commitment_plaintext"]
+  start_hashes, test_hashes = start.get("commitments") or {}, test.get("commitments") or {}
+  workers = {a.lower() for a in start_plain.get("worker_eth_addresses", [])}
+  checks = {
+    "same_job": start_plain.get("job_id") == test_plain.get("job_id"),
+    "same_tenant": start_hashes.get("tenantIdHash") == test_hashes.get("tenantIdHash"),
+    "same_execution": bool(start_hashes.get("executionIdHash"))
+                      and start_hashes.get("executionIdHash") == test_hashes.get("executionIdHash"),
+    "same_registry": (start.get("registry_address") or "").lower() == (test.get("registry_address") or "").lower(),
+    "end_node_in_start_worker_set": str(test_plain.get("node_eth_address", "")).lower() in workers,
+  }
+  return {"ok": all(checks.values()), "checks": checks}
+
+
+def public_attestation(attestation: dict) -> dict:
+  """The attestation without its local plaintext (preimages and salts), for timeline events."""
+  return {key: value for key, value in attestation.items() if key != "commitment_plaintext"}
+
+
+def has_plaintext(value) -> bool:
+  """True when a stored value carries an attestation's `commitment_plaintext` anywhere inside."""
+  if isinstance(value, dict):
+    return "commitment_plaintext" in value or any(has_plaintext(item) for item in value.values())
+  if isinstance(value, (list, tuple)):
+    return any(has_plaintext(item) for item in value)
+  return False
+
+
+def strip_plaintext(value):
+  """`value` without any `commitment_plaintext` (preimages and salts) at any depth, for every outward
+  representation. The stored value is not touched; a value without one is returned as it is."""
+  if not has_plaintext(value):
+    return value
+  if isinstance(value, dict):
+    return {key: strip_plaintext(item) for key, item in value.items() if key != "commitment_plaintext"}
+  return type(value)(strip_plaintext(item) for item in value)
