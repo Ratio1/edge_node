@@ -120,12 +120,14 @@ DEFAULT_LLM_AGENT_CONFIG = {
 
 # RM-295: `PROOF` is `enabled` (default) or `disabled` (the intended opt-out, no address expected).
 # `REGISTRY_ADDRESS` is the deployment's RedMesh registry, set by hand in the plugin config (not a
-# secret, never an `R1EN_` name). `ENABLED=false` is the legacy form of `PROOF: disabled`.
+# secret, never an `R1EN_` name). `REGISTRY_DEPLOY_BLOCK` (int >= 0) is the lowest block a reconcile
+# searches, for an RPC that has pruned older history. `ENABLED=false` is the legacy form of `PROOF: disabled`.
 ATTESTATION_PROOF_VALUES = ("enabled", "disabled")
 DEFAULT_ATTESTATION_CONFIG = {
   "ENABLED": True,
   "PROOF": "enabled",
   "REGISTRY_ADDRESS": "",
+  "REGISTRY_DEPLOY_BLOCK": 0,
   "PRIVATE_KEY": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400.0,
   "RETRIES": 2,
@@ -548,6 +550,9 @@ def get_attestation_config(owner):
       proof = "disabled"
     enabled = proof == "enabled"
     registry_address, registry_state = _registry_address_state(merged.get("REGISTRY_ADDRESS"))
+    deploy_block = merged.get("REGISTRY_DEPLOY_BLOCK", defaults["REGISTRY_DEPLOY_BLOCK"])
+    if type(deploy_block) is not int or deploy_block < 0:
+      deploy_block = defaults["REGISTRY_DEPLOY_BLOCK"]
     private_key = str(merged.get("PRIVATE_KEY") or defaults["PRIVATE_KEY"])
 
     try:
@@ -573,6 +578,7 @@ def get_attestation_config(owner):
       "LEGACY_ENABLED_FALSE": legacy_off,
       "REGISTRY_ADDRESS": registry_address,
       "REGISTRY_ADDRESS_STATE": registry_state,
+      "REGISTRY_DEPLOY_BLOCK": deploy_block,
       "PRIVATE_KEY": private_key,
       "MIN_SECONDS_BETWEEN_SUBMITS": min_seconds,
       "RETRIES": retries,

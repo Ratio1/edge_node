@@ -67,6 +67,7 @@ class FakeEth:
     self.receipt_errors = []     # exceptions to raise from the next wait_for_transaction_receipt calls
     self.receipt_logs = None     # logs of every receipt; None = the event of the last estimated call
     self.lying_rpc = False       # True: get_logs ignores its filters, as a faulty or hostile RPC might
+    self.pruned_below = 0        # get_block of an older block fails, as on a pruned public RPC
 
   def get_code(self, address):
     return self.code
@@ -116,6 +117,8 @@ class FakeEth:
   nodes = {}
 
   def get_block(self, number):
+    if number < self.pruned_below:
+      raise Exception("pruned history unavailable")
     return {"timestamp": 1000 + number}
 
   def get_logs(self, query):
@@ -231,6 +234,12 @@ class TestAttestationConfig(unittest.TestCase):
     self.assertEqual(self._config(REGISTRY_ADDRESS=bad_case)["REGISTRY_ADDRESS_STATE"], "invalid")
     self.assertEqual(self._config(REGISTRY_ADDRESS="0x123")["REGISTRY_ADDRESS"], "")
     self.assertEqual(self._config()["REGISTRY_ADDRESS_STATE"], "missing")
+
+  def test_deploy_block_is_a_non_negative_int_defaulting_to_zero(self):
+    self.assertEqual(self._config()["REGISTRY_DEPLOY_BLOCK"], 0)
+    self.assertEqual(self._config(REGISTRY_DEPLOY_BLOCK=68714778)["REGISTRY_DEPLOY_BLOCK"], 68714778)
+    for bad in (-1, "x", None, 1.5, True):
+      self.assertEqual(self._config(REGISTRY_DEPLOY_BLOCK=bad)["REGISTRY_DEPLOY_BLOCK"], 0, bad)
 
   def test_proof_enum_and_the_legacy_enabled_false(self):
     self.assertEqual(self._config()["PROOF"], "enabled")
@@ -376,6 +385,40 @@ class TestJobStartAndTestAttestations(unittest.TestCase):
 
 
 class TestSubmitPath(unittest.TestCase):
+  def test_a_pruned_rpc_reconciles_from_the_deploy_block_and_fails_typed_without_it(self):
+    host, specs, message = self._anchored()
+    host.w3.eth.logs = [event_log("JobStarted", message)]
+    host.w3.eth.pruned_below = 40  # the anchor is in block 50
+    host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": 45}
+    again = self._resubmit(host, specs)
+    self.assertEqual(again["tx_hash"], "0x" + "ee" * 32)
+    host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": 0}
+    self.assertIsNone(self._resubmit(host, specs))
+    self.assertEqual(host.w3.eth.sent, [])
+    self.assertEqual(host._attestation_failure_code, "reconcile_rpc_error")
+    with self.assertRaises(rr.RegistryError) as raised:
+      rr.find_anchor_event(host.w3, REGISTRY, "jobStarted", message["tenantIdHash"], message["executionIdHash"], message)
+    self.assertEqual(raised.exception.name, "reconcile_rpc_error")
+
+  def test_a_deploy_block_above_the_anchor_or_the_head_is_a_typed_misconfiguration(self):
+    host, specs, message = self._anchored()
+    host.w3.eth.logs = [event_log("JobStarted", message)]  # the anchor is in block 50
+    for deploy_block in (51, 101):  # above the anchor block; above the chain head (100)
+      host.cfg_attestation = {**host.cfg_attestation, "REGISTRY_DEPLOY_BLOCK": deploy_block}
+      self.assertIsNone(self._resubmit(host, specs))
+      self.assertEqual(host._attestation_failure_code, "reconcile_deploy_block_too_high")
+    self.assertEqual(host.w3.eth.sent, [])
+
+  def test_a_malformed_log_from_the_rpc_is_a_typed_reconcile_error(self):
+    host, specs, message = self._anchored()
+    log = dict(event_log("JobStarted", message))
+    del log["topics"]
+    host.w3.eth.logs = [log]
+    host.w3.eth.lying_rpc = True  # the RPC returns the log unfiltered, so the reconcile reads it
+    self.assertIsNone(self._resubmit(host, specs))
+    self.assertEqual(host._attestation_failure_code, "reconcile_rpc_error")
+    self.assertEqual(host.w3.eth.sent, [])
+
   def test_the_nonce_is_pending_and_nonce_too_low_is_retried_with_a_fresh_one(self):
     host = make_host()
     host.w3.eth.send_errors = [Exception("nonce too low: next nonce 8")]

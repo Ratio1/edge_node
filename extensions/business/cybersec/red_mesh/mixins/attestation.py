@@ -348,7 +348,8 @@ class _AttestationMixin:
       except registry.RegistryError as exc:
         if exc.name != "AlreadyAnchored":
           raise
-      found = registry.find_anchor_event(w3, registry_address, function_name, scope_hash, identity_hash, message)
+      found = registry.find_anchor_event(w3, registry_address, function_name, scope_hash, identity_hash, message,
+                                         from_block=get_attestation_config(self)["REGISTRY_DEPLOY_BLOCK"])
       if found is None:
         raise registry.RegistryError("already_anchored_event_not_found", "anchored, but its event was not found")
       if not found["matches"]:
@@ -361,7 +362,10 @@ class _AttestationMixin:
         return _send()
       except Exception as exc:
         # The code the finalization records: an unreachable RPC stays retryable, anything else is a failed submit.
-        self._attestation_failure_code = "rpc_unavailable" if isinstance(exc, (OSError, TimeoutError)) else "submit_failed"
+        if isinstance(exc, registry.RegistryError) and exc.name in ("reconcile_rpc_error", "reconcile_deploy_block_too_high"):
+          self._attestation_failure_code = exc.name
+        else:
+          self._attestation_failure_code = "rpc_unavailable" if isinstance(exc, (OSError, TimeoutError)) else "submit_failed"
         raise
 
     sent = run_bounded_retry(self, self._ATTESTATION_RETRY_ACTIONS[function_name], retries, _send_and_note_why_it_failed)

@@ -340,37 +340,50 @@ def event_evidence(tx_hash: str, event: dict) -> dict:
 
 
 def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash: bytes, identity_hash: bytes,
-                      expected: dict):
+                      expected: dict, from_block: int = 0):
   """The event that anchored a key, found from `anchoredAt` (a timestamp) by binary search to the one
   block that holds it. `{"tx_hash", "event", "matches"}`, or None when the key is not anchored or no log
   qualifies. A log qualifies only when the configured registry emitted it and its topics are the
   anchor's own tenant and execution; `matches` is True when its signed fields all equal `expected`
-  (a mismatch is returned, not hidden, so the caller can keep it as evidence)."""
+  (a mismatch is returned, not hidden, so the caller can keep it as evidence). The search starts at
+  `from_block` (the registry's create block). An RPC error or a malformed log is `RegistryError
+  ("reconcile_rpc_error")`, and a `from_block` above the anchoring block or the chain head is
+  `RegistryError("reconcile_deploy_block_too_high")`: never None, so neither is taken for "not anchored"."""
   event_name = EVENT_NAMES[function_name]
-  anchored = int(_call(w3, registry_address, "anchoredAt", [anchor_key(function_name, scope_hash, identity_hash)])[0])
-  if anchored == 0:
-    return None
-  low, high = 0, int(w3.eth.block_number)
-  while low < high:
-    mid = (low + high) // 2
-    if int(w3.eth.get_block(mid)["timestamp"]) < anchored:
-      low = mid + 1
-    else:
-      high = mid
-  logs = w3.eth.get_logs({"address": registry_address, "fromBlock": low, "toBlock": low,
-                          "topics": [_hex(event_topic(event_name)), _hex(scope_hash), _hex(identity_hash)]})
+  try:
+    anchored = int(_call(w3, registry_address, "anchoredAt", [anchor_key(function_name, scope_hash, identity_hash)])[0])
+    if anchored == 0:
+      return None
+    low, high = int(from_block), int(w3.eth.block_number)
+    too_high = low > high or int(w3.eth.get_block(low)["timestamp"]) > anchored
+    while not too_high and low < high:
+      mid = (low + high) // 2
+      if int(w3.eth.get_block(mid)["timestamp"]) < anchored:
+        low = mid + 1
+      else:
+        high = mid
+    logs = None if too_high else w3.eth.get_logs({"address": registry_address, "fromBlock": low, "toBlock": low,
+                            "topics": [_hex(event_topic(event_name)), _hex(scope_hash), _hex(identity_hash)]})
+  except Exception as exc:
+    raise RegistryError("reconcile_rpc_error", f"the anchoring event could not be searched ({type(exc).__name__})") from None
+  if too_high:
+    raise RegistryError("reconcile_deploy_block_too_high",
+                        "ATTESTATION.REGISTRY_DEPLOY_BLOCK is above the anchoring block or the chain head")
   first = None
   for log in logs or []:
-    if str(log["address"]).lower() != registry_address.lower():
+    try:
+      address, topics, tx_hash = str(log["address"]), _log_topics(log), _tx_hash_hex(log["transactionHash"])
+    except Exception as exc:
+      raise RegistryError("reconcile_rpc_error", f"the RPC returned a malformed log ({type(exc).__name__})") from None
+    if address.lower() != registry_address.lower():
       continue
-    topics = _log_topics(log)
     if len(topics) != 3 or topics[0] != event_topic(event_name) or topics[1] != scope_hash or topics[2] != identity_hash:
       continue
     try:
       event = decode_event(event_name, log)
     except Exception:
       continue
-    found = {"tx_hash": _tx_hash_hex(log["transactionHash"]), "event": event,
+    found = {"tx_hash": tx_hash, "event": event,
              "matches": event_matches(event_name, event, expected)}
     if found["matches"]:
       return found
