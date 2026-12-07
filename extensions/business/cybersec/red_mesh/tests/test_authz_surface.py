@@ -6,8 +6,10 @@ from unittest.mock import MagicMock, patch
 from .conftest import mock_plugin_modules
 
 TEST_CHANNEL_TOKEN = "test-model-token-material-at-least-32-bytes"
-EXPECTED_ENDPOINTS = 172  # +2 report approval payload and report content (RM-292 phase 3); +3 audit read, repair, quarantine read (RM-115 phase 2); +1 stop_engagement_jobs (RM-165 stop-all); +2 engagement findings list and ledger maintenance (RM-121 phase 2); +3 compliance review/read/designation (RM-183); +1 list_framework_packs (RM-182 phase 4); +3 framework assessment list, create, archive (RM-120 phase 10b); +6 framework assessment (RM-120 phases 3 and 5); +7 account profile, reviewer designation and certificates (RM-155 phase 1); +1 super-tenant provider read for every account's reports; +2 STA deployment integrations, -3 tenant integrations (RM-139); +2 Demo attestation bridge (RM-141); +2 public branding for the sign-in page; +3 super-tenant branding (RM-134); +1 list_deployment_nodes (RM-126); +5 data maintenance (RM-108, temporary); +3 tenant contract (RM-095 phase 1); +6 engagements (RM-095 phase 2); +1 delete_tenant, -4 tenant assets (RM-107); +7 tenant drafts (RM-109 phase 2); +3 draft release/close and tenant document download (RM-109 phase 3); +8 engagement drafts (RM-109 phase 4); +3 super-tenant profile and generated pack (RM-110 phase 1); +6 tenant assets (RM-125); +1 retry_job_attestation (RM-221); +1 get_triage_rates (RM-206); +1 get_engagement_launch_nodes (RM-211); +2 suspend and resume engagement (RM-248); +5 supporting documents and documents added to an engagement draft (RM-261)
+EXPECTED_ENDPOINTS = 173  # +1 record_audit_event (RM-115 phase 3); +2 report approval payload and report content (RM-292 phase 3); +3 audit read, repair, quarantine read (RM-115 phase 2); +1 stop_engagement_jobs (RM-165 stop-all); +2 engagement findings list and ledger maintenance (RM-121 phase 2); +3 compliance review/read/designation (RM-183); +1 list_framework_packs (RM-182 phase 4); +3 framework assessment list, create, archive (RM-120 phase 10b); +6 framework assessment (RM-120 phases 3 and 5); +7 account profile, reviewer designation and certificates (RM-155 phase 1); +1 super-tenant provider read for every account's reports; +2 STA deployment integrations, -3 tenant integrations (RM-139); +2 Demo attestation bridge (RM-141); +2 public branding for the sign-in page; +3 super-tenant branding (RM-134); +1 list_deployment_nodes (RM-126); +5 data maintenance (RM-108, temporary); +3 tenant contract (RM-095 phase 1); +6 engagements (RM-095 phase 2); +1 delete_tenant, -4 tenant assets (RM-107); +7 tenant drafts (RM-109 phase 2); +3 draft release/close and tenant document download (RM-109 phase 3); +8 engagement drafts (RM-109 phase 4); +3 super-tenant profile and generated pack (RM-110 phase 1); +6 tenant assets (RM-125); +1 retry_job_attestation (RM-221); +1 get_triage_rates (RM-206); +1 get_engagement_launch_nodes (RM-211); +2 suspend and resume engagement (RM-248); +5 supporting documents and documents added to an engagement draft (RM-261)
 TOKEN_ENDPOINTS = {"launch_model_test", "preflight_model_test_provider"}
+# The Navigator audit emitter shares the bearer; its denial tests are in test_record_audit_event.py.
+EMITTER_ENDPOINTS = {"record_audit_event"}
 LAUNCH_ENDPOINTS = ("launch_network_scan", "launch_webapp_scan", "launch_test", "launch_model_test")
 # Pre-RM-075 public positional contract; account actor fields are appended to launches.
 ENDPOINT_FIRST_ARGS = {
@@ -200,6 +202,7 @@ ENDPOINT_FIRST_ARGS = {
   'list_audit_events': 'request_actor',
   'repair_audit_chain': 'request_actor',
   'list_audit_quarantine': 'request_actor',
+  'record_audit_event': 'token',
   'stop_monitoring': 'job_id',
   'analyze_job': 'job_id',
   'retry_job_attestation': 'job_id',
@@ -282,7 +285,7 @@ class TestAuthzSurface(unittest.TestCase):
 
   def test_only_the_original_model_endpoints_require_the_bearer(self):
     protected = {n for n, fn in self.endpoints.items() if getattr(fn, "__require_token__", False)}
-    self.assertEqual(protected, TOKEN_ENDPOINTS)
+    self.assertEqual(protected, TOKEN_ENDPOINTS | EMITTER_ENDPOINTS)
 
   def test_model_endpoints_have_token_first_and_ordinary_endpoints_have_no_token(self):
     # Mirrors fast_api_web_app.py registration: all_params[0] must be 'token' under require_token.
@@ -290,7 +293,8 @@ class TestAuthzSurface(unittest.TestCase):
     for name, fn in self.endpoints.items():
       params = [p.name for p in inspect.signature(fn).parameters.values()
                 if p.kind is not inspect.Parameter.VAR_KEYWORD]
-      if (name in TOKEN_ENDPOINTS and params[:2] != ["self", "token"]) or (name not in TOKEN_ENDPOINTS and "token" in params):
+      bearer = name in TOKEN_ENDPOINTS | EMITTER_ENDPOINTS
+      if (bearer and params[:2] != ["self", "token"]) or (not bearer and "token" in params):
         bad.append((name, params[:3]))
     self.assertEqual(bad, [])
 

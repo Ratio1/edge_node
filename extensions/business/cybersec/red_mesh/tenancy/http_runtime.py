@@ -167,6 +167,12 @@ _EFFECT_FIELDS = {
                                    ("tenant_id", str, None)),
   # RM-169 step 4a finding triage (`findings:triage`). `review_at` is whole epoch seconds: the guard
   # checks exact types, so a float is a 400.
+  # RM-115 phase 3: the Navigator audit emitter. The Bearer is a header, so `token` is not a body field;
+  # a null `tenant_id` is sent as an absent key (the guard checks exact types).
+  # One schema: the endpoint's parameters after `token`, and `tenancy/audit_emitter.py` validates the values.
+  "record_audit_event": (("event", str, ""), ("request_id", str, ""), ("tenant_id", str, None),
+                         ("actor", dict, None), ("object_ref", dict, None), ("outcome", str, "allowed"),
+                         ("reason", str, None), ("payload", dict, None)),
   "update_finding_triage": _JOB_FIELD + (("finding_ids", list, _REQUIRED), ("status", str, _REQUIRED),
                                          ("note", str, ""), ("review_at", int, 0), ("confirm", bool, False),
                                          ("request_actor", dict, None), ("tenant_id", str, None)),
@@ -195,6 +201,8 @@ _LIST_METHODS = ("list_network_jobs", "list_local_jobs")
 # status outside {400,401,403,404,405,503} collapses to `unavailable` and the code is destroyed --
 # the failure B6 shipped and had to revert.
 _TYPED_READ_ERRORS = {
+  # RM-115 phase 3: the Navigator tells "entry not appended" from an outage of the endpoint itself.
+  "/record_audit_event": {(503, "audit_append_failed")},
   "/get_rulebook_assessment_status": {(400, "invalid_profile"), (400, "unsupported_job_type")},
   "/get_rulebook_artifact": {(400, "invalid_profile"), (400, "unsupported_job_type")},
   "/get_rulebook_review": {(400, "invalid_profile"), (400, "unsupported_job_type"),
