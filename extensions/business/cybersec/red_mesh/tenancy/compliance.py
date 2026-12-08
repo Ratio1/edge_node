@@ -697,6 +697,10 @@ def get_assessment(service, actor, tenant_id, pack_id, include_pack=True, assess
   if include_pack:
     view["pack"].update(languageServed=served, fallback=fallback,
                         textSha256=entry["text_sha256"].get(served) if text else None)
+    # RM-290 P10: the unofficial-translation label's source and date; absent for an official or frozen text.
+    translation = ((text or {}).get("provenance") or {}).get("translation")
+    if translation and served not in entry["official"]:
+      view["pack"]["translation"] = {"source": translation["source"], "translatedOn": translation["translated_on"]}
   return view
 
 

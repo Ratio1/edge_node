@@ -232,6 +232,25 @@ class TestFrameworkAssessment(FrameworkAssessmentFixture):
       fallback = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, PACK, language="en"))["pack"]
     self.assertEqual((fallback["languageServed"], fallback["fallback"], fallback["language"]), ("ro", True, "ro"))
 
+  def test_pack_list_carries_official_and_an_unofficial_text_carries_its_translation(self):
+    listed = {p["packId"]: p for p in self.ok(self.plugin.list_framework_packs(self.admin, self.tenant))["packs"]}
+    self.assertEqual(listed[PACK]["official"], ["ro"])
+    self.assertEqual(listed["us.nist.csf-2.0"]["official"], ["en"])
+    en = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, PACK, language="en"))["pack"]
+    self.assertEqual(set(en["translation"]), {"source", "translatedOn"})
+    self.assertTrue(en["translation"]["source"] and en["translation"]["translatedOn"])
+    nist_ro = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, "us.nist.csf-2.0", language="ro"))["pack"]
+    self.assertEqual(nist_ro["translation"]["translatedOn"], "2026-12-02")
+    # official text, a fallback to the frozen language and a plain read carry none
+    for pack_id, language in ((PACK, "ro"), (PACK, None), ("us.nist.csf-2.0", "en")):
+      with self.subTest(pack=pack_id, language=language):
+        view = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, pack_id, language=language))["pack"]
+        self.assertNotIn("translation", view)
+    entry = dict(compliance.manifest_pack(PACK), languages=["ro"])
+    with patch.object(compliance, "manifest_pack", return_value=entry):
+      self.assertNotIn("translation", self.ok(self.plugin.get_framework_assessment(
+        self.admin, self.tenant, PACK, language="en"))["pack"])
+
   def test_nist_tier_labels_follow_the_requested_language(self):
     pack_id = "us.nist.csf-2.0"
     made = self.ok(self.plugin.create_framework_assessment(
