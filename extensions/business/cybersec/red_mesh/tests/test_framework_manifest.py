@@ -23,18 +23,43 @@ def sha(path):
   return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def disk_files(directory, manifest):
+  """Every framework-pack/text file on disk, as ({(kind, pack_id): files}, orphans). A file belongs to the
+  longest declared pack id that prefixes its name, so a language suffix never clashes with another id."""
+  ids = [pack["pack_id"] for pack in manifest["packs"]]
+  owned, orphans = {}, []
+  for kind in ("pack", "text"):
+    head = f"framework-{kind}."
+    for path in sorted(directory.glob(f"{head}*.json")):
+      rest = path.name[len(head):-len(".json")]
+      owner = max((i for i in ids if rest == i or rest.startswith(i + ".")), key=len, default=None)
+      if owner is None:
+        orphans.append(path)
+      else:
+        owned.setdefault((kind, owner), set()).add(path)
+  return owned, orphans
+
+
 def hash_mismatches(directory, manifest):
-  """Pack and text files whose SHA-256 differs from the manifest (a text file per language)."""
+  """Pack and text files whose SHA-256 differs from the manifest (a text file per language), and files
+  on disk that no declared pack owns."""
+  owned, orphans = disk_files(directory, manifest)
   bad = []
   for pack in manifest["packs"]:
     pid = pack["pack_id"]
-    if sha(directory / f"framework-pack.{pid}.json") != pack["pack_sha256"]:
+    pack_path = directory / f"framework-pack.{pid}.json"
+    if sha(pack_path) != pack["pack_sha256"]:
       bad.append(f"pack:{pid}")
+    checked = {pack_path}
     for language, digest in pack["text_sha256"].items():
       path = next((p for p in (directory / f"framework-text.{pid}.{language}.json",
                                directory / f"framework-text.{pid}.json") if p.is_file()), None)
       if path is None or sha(path) != digest:
         bad.append(f"text:{pid}:{language}")  # a missing file counts as a mismatch
+      checked.add(path)
+    for path in sorted((owned.get(("pack", pid), set()) | owned.get(("text", pid), set())) - checked):
+      bad.append(f"stray:{path.name}")  # a file on disk the manifest has no hash for
+  bad += [f"orphan:{path.name}" for path in orphans]  # a file for a pack the manifest does not declare
   return bad
 
 
@@ -67,8 +92,8 @@ class TestShippedManifest(unittest.TestCase):
 
   def test_pack_ids_and_the_dnsc_entry_come_from_the_manifest(self):
     manifest = packs.load_manifest()
-    self.assertEqual((manifest["schema"], manifest["manifest_version"]), ("redmesh.framework_manifest.v1", 4))
-    self.assertEqual(packs.list_framework_pack_ids(), (DNSC, "eu.ec.ir-2024-2690", "us.nist.csf-2.0"))
+    self.assertEqual((manifest["schema"], manifest["manifest_version"]), ("redmesh.framework_manifest.v1", 5))
+    self.assertEqual(packs.list_framework_pack_ids(), (DNSC, "eu.ec.ir-2024-2690", "us.nist.csf-2.0", "us.aicpa.tsc-2017-r2022"))
     dnsc = packs.manifest_pack(DNSC)
     self.assertEqual((dnsc["version"], dnsc["status"], dnsc["scoring"], dnsc["languages"]), (2, "active", "maturity_two_axis.v1", ["ro"]))
     self.assertEqual(dnsc["rules"]["entity_fields"], ["dnsc_unique_id", "external_supplier"])
@@ -100,12 +125,22 @@ class TestShippedManifest(unittest.TestCase):
       "pack:eu.ec.ir-2024-2690@2": "3ff9e6a1bf2790e74dd597710a0091654f31212707c3046f7e5a7bfbd8849e05",
       "text:eu.ec.ir-2024-2690@2": "25c2012253fa19dde2495c1bea396876fec9fb03ff3bf852d760b1402254b9da",
       "pack:us.nist.csf-2.0@2": "c8649acc218f1cc1ffdc5176c08bca96775112bea9eea54c235da793f4c10e92",
-      "text:us.nist.csf-2.0@2": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d"}
+      "text:us.nist.csf-2.0@2": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d",
+      "pack:us.aicpa.tsc-2017-r2022@1": "653dff4cf6d58f6e35d098282fd89f564184e7523f1056e9d10b7eb53182738f",
+      "text:us.aicpa.tsc-2017-r2022@1": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88"}
     actual = {}
-    for pack in packs.load_manifest()["packs"]:
+    manifest = packs.load_manifest()
+    owned, orphans = disk_files(SHIPPED, manifest)
+    self.assertEqual(orphans, [])  # no pack or text file for an undeclared pack id
+    for pack in manifest["packs"]:
       pid, version = pack["pack_id"], pack["version"]
       actual[f"pack:{pid}@{version}"] = sha(SHIPPED / f"framework-pack.{pid}.json")
-      actual[f"text:{pid}@{version}"] = sha(SHIPPED / f"framework-text.{pid}.json")
+      files = owned.get(("text", pid), set())
+      if not files and pack["licence"]["ship_text"]:  # an ids-only pack may ship no text
+        actual[f"text:{pid}@{version}"] = None
+      for path in files:  # every text file, so a language-suffixed one is pinned too
+        suffix = path.name[len(f"framework-text.{pid}"):-len(".json")]
+        actual[f"text:{pid}@{version}{suffix}"] = sha(path)
     self.assertEqual(actual, pinned)
 
   def test_fixture_packs_match_their_manifest_hashes(self):
@@ -139,6 +174,8 @@ class TestManifestSchema(unittest.TestCase):
     ]
     for bad_title in (None, "", 5, "x" * 121):  # a display title of 1..120 characters
       cases.append((lambda m, t=bad_title: m["packs"][0].update(title=t), None))
+    for bad_label in ("", "  ", 5):  # optional page label: a non-empty string when present
+      cases.append((lambda m, t=bad_label: m["packs"][0].update(assessment_label=t), "assessment_label"))
     for number, (edit, key) in enumerate(cases):
       with self.subTest(case=number, key=key):
         static_dir(self, with_fixtures=False, edit=edit)
