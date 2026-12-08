@@ -50,6 +50,9 @@ VECTORS = {
 }
 
 
+PART_A_TYPES = ("engagement_scope_change", "tenant_delete")  # the access types are in test_membership_signing.py
+
+
 def message(action_type, **override):
   specific = ({"engagementDraftId": DRAFT, "supersedesId": OLD, "revokeSuperseded": False, "scopeHash": SCOPE_HASH}
               if action_type == "engagement_scope_change" else {})
@@ -80,7 +83,7 @@ def test_the_type_strings_are_the_contracts():
   assert action.SCHEMA == "redmesh.action/1"
 
 
-@pytest.mark.parametrize("action_type", action.ACTION_TYPES)
+@pytest.mark.parametrize("action_type", PART_A_TYPES)
 def test_each_vector_hashes_signs_recovers_and_commits_exactly(action_type):
   vector = VECTORS[action_type]
   good = signed(action_type)
@@ -100,7 +103,7 @@ def refusal_of(call):
   return refusal.value
 
 
-@pytest.mark.parametrize("action_type", action.ACTION_TYPES)
+@pytest.mark.parametrize("action_type", PART_A_TYPES)
 @pytest.mark.parametrize("mutate", (
   lambda w: {**w, "address": w["address"].lower()},
   lambda w: {**w, "signature": w["signature"][:-2]},

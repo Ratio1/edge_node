@@ -29,6 +29,7 @@ from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, Engageme
                           asset_allows_unauthenticated, build_engagement_assets, check_credential_attempts, credential_attempts_of, normalize_engagement_assets, valid_doc_ref, valid_engagement_id,
                           ROE_RECORD_KEYS, check_conditional_cleared, is_conditional, normalize_declared_source_ips, normalize_exclusions,
                           normalize_local_window, normalize_window_tz, stop_all_generation, target_excluded)
+from . import access_change
 from . import (account_profile, drafts, engagement_drafts, super_tenant_branding, super_tenant_integrations, super_tenant_profile,
                supporting_documents, tenant_assets, tenant_contracts)
 
@@ -1071,12 +1072,32 @@ class TenantAdministrationService:
           result["unconfirmed"].append(tenant_id)
     return result
 
+  def _strictest_mode(self, action_type, tenant_ids):
+    """`user_wallet` when any of these tenants' maps says so for the action, else `node` (a tenant with no
+    record asks nothing). No tenants: the deployment default (RM-292 phase 4b, contract §14.1)."""
+    if not tenant_ids:
+      default = self._signing_default()
+      return default["policy"][action_type], default["revision"]
+    rows = [self.store.get("tenant", tenant_id) for tenant_id in tenant_ids]
+    policies = [tenant_signing_policy(row) for row in rows if row is not None]
+    mode = "user_wallet" if any(policy["policy"][action_type] == "user_wallet" for policy in policies) else "node"
+    return mode, max((policy["revision"] for policy in policies), default=0)
+
   @_endpoint
-  def get_signing_requirement(self, actor, action_type, tenant_id=None):
+  def get_signing_requirement(self, actor, action_type, tenant_id=None, tenant_ids=None):
     """One mode for one action, for a caller admitted to that action's own authority. `tenant_id` None is a
-    platform change: the Super-Tenant Admin reads the deployment default's mode."""
+    platform change: the Super-Tenant Admin reads the deployment default's mode. (B) `tenant_ids` is a
+    platform-console operation on a tenant member: the strictest mode of those tenants' maps (contract §14.1)."""
     if not isinstance(action_type, str) or action_type not in SIGNING_ACTION_TYPES:
       raise AdministrationDenied(400, "unknown_action_type")
+    if tenant_ids is not None:
+      listed = (isinstance(tenant_ids, list) and tenant_id is None and 0 < len(tenant_ids) <= 64
+                and all(isinstance(item, str) and item.startswith("tn_") for item in tenant_ids))
+      if not listed or action_type not in access_change.POLICY_TYPES:
+        raise AdministrationDenied(400, "invalid_request")
+      self._default_manager(actor)
+      mode, revision = self._strictest_mode(action_type, sorted(set(tenant_ids)))
+      return {"action_type": action_type, "mode": mode, "revision": revision}
     if tenant_id is None:
       self._default_manager(actor)
       default = self._signing_default()
@@ -1104,6 +1125,65 @@ class TenantAdministrationService:
     if isinstance(tenant.get("deleting"), dict):
       raise AdministrationDenied(409, "signature_not_needed")
     return {"tenantId": tenant_id, "accountId": account.account_id}
+
+  # RM-292 phase 4b (contract §14.1, §14.3, §14.4): an access change of one account, read from the identity view.
+
+  def _access_view(self, operation, target_account_id, tenant_id, role, state):
+    """The edge's reading of the change, with its signing mode. Raises `invalid_request` for a malformed intent."""
+    if (operation not in access_change.OPERATION_EVENT or canonical_account_id(target_account_id) != target_account_id
+        or (tenant_id is not None and not (isinstance(tenant_id, str) and tenant_id.startswith("tn_")))):
+      raise AdministrationDenied(400, "invalid_request")
+    unscoped = operation == "account_create" and tenant_id is None and role in (None, "")  # a tenant's initial admin, born with no scope
+    if operation in access_change.ROLE_OPERATIONS and not unscoped:
+      allowed = PLATFORM_ROLES if tenant_id is None else _MEMBER_ROLES
+      if role not in allowed or (operation == "account_attach" and tenant_id is None):
+        raise AdministrationDenied(400, "invalid_request")
+    elif role not in (None, ""):
+      raise AdministrationDenied(400, "invalid_request")
+    if state not in (None, "", access_change.STATE_OF.get(operation)):
+      raise AdministrationDenied(400, "invalid_request")
+    account = self.accounts.get_account(target_account_id)
+    view = access_change.compute(account, operation, tenant_id, role or "")
+    unreadable = False
+    try:
+      mode, _ = self._strictest_mode(view["policy_type"], view["signing_tenants"])
+    except TenantStoreError:
+      # An unreadable policy row never blocks the decision: it is recorded unsigned, marked `wallet_signed: false`
+      # because the mode could not be read (contract §14.6).
+      mode, unreadable = "node", True
+    return {**view, "mode": mode, "policy_unreadable": unreadable, "target_exists": account is not None}
+
+  @_endpoint
+  def access_change_view(self, operation, target_account_id, tenant_id=None, role=None, state=None):
+    """`record_audit_event`: the edge's computation of a forwarded access change (the Navigator already
+    authorized it; nothing here is an admission)."""
+    return self._access_view(operation, target_account_id, tenant_id, role, state)
+
+  @_endpoint
+  def authorize_access_change(self, actor, change, target_account_id, tenant_id=None, role=None, state=None):
+    """`get_action_signing_payload`: the same authorization as the write it precedes
+    (`authorize_tenant_account_creation`, `authorize_tenant_membership`, `authorize_account_state_change`, or the
+    platform check), then the computation. Writes nothing."""
+    cls = type(self)
+    if change not in access_change.OPERATION_EVENT or canonical_account_id(target_account_id) != target_account_id:
+      raise AdministrationDenied(400, "invalid_request")
+    if change == "account_create" and tenant_id is not None:
+      approved = cls.authorize_tenant_account_creation.__wrapped__(self, actor, tenant_id, target_account_id, role)
+    elif change in ("account_attach", "role_set", "role_remove") and tenant_id is not None:
+      approved = cls.authorize_tenant_membership.__wrapped__(self, actor, tenant_id, target_account_id, role,
+                                                              remove=change == "role_remove")
+    elif change in access_change.STATE_OF:
+      approved = cls.authorize_account_state_change.__wrapped__(self, actor, target_account_id,
+                                                                access_change.STATE_OF[change], tenant_id)
+    else:  # a platform change: account creation, a platform role, or a removal
+      approved = {"accountId": self._actor(actor, creator=True).account_id}
+      if change == "account_create" and self.accounts.get_account(target_account_id) is not None:
+        raise AdministrationDenied(409, "account_exists")
+    view = self._access_view(change, target_account_id, tenant_id, role, state)
+    if change in access_change.ROLE_OPERATIONS | {"account_remove"} and not view["target_exists"] and change != "account_create":
+      raise AdministrationDenied(404, "not_found")
+    view.pop("policy_unreadable")
+    return {"accountId": self._actor(actor).account_id, **view, "approved": bool(approved)}
 
   @_endpoint
   def resolve_known_actor(self, actor):

@@ -363,7 +363,8 @@ class TestSignedActivation(SigningActionCase, _EngagementDraftCase):
     params = self.scope_params(draft_id)
     for args, status, error in (
         (("report_approval", self.tenant_id, ATTEMPT, params), 400, "unknown_action_type"),
-        (("role_grant", self.tenant_id, ATTEMPT, params), 400, "unknown_action_type"),
+        (("engagement_approval", self.tenant_id, ATTEMPT, params), 400, "unknown_action_type"),  # reserved for RM-068 phase 3
+        (("role_grant", self.tenant_id, ATTEMPT, params), 400, "invalid_request"),  # an access type takes access params (phase 4b)
         (("engagement_scope_change", self.tenant_id, "not-a-uuid", params), 400, "invalid_request"),
         (("engagement_scope_change", self.tenant_id, "11111111-1111-1111-8111-111111111111", params), 400, "invalid_request"),
         (("engagement_scope_change", self.tenant_id, None, params), 400, "invalid_request"),

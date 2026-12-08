@@ -89,7 +89,9 @@ class CstoreAuditStore:
     if child["actor"]["source"] == "console":
       # A Navigator failure follows only its own write-ahead decision (RM-115 phase 4): marked, allowed,
       # same object. Other emitters' links keep the older rule.
-      return parent.get("decision") is True and parent["outcome"] == "allowed" and child["object"] == parent["object"]
+      # The signature rides on the decision, so a failure is also the same actor's (RM-292 phase 4b).
+      return (parent.get("decision") is True and parent["outcome"] == "allowed" and child["object"] == parent["object"]
+              and child["actor"]["account_id"] == parent["actor"]["account_id"])
     return True
 
   def failed_request(self, request_id, action, tenant_id):

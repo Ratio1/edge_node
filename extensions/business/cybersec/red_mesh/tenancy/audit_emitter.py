@@ -1,15 +1,18 @@
 """Validation of Navigator-originated audit events (`record_audit_event`, RM-115 phase 3).
 
 Pure checks, no store access. The field names and types are `http_runtime._EFFECT_FIELDS
-["record_audit_event"]` (the HTTP guard refuses any other top-level field); RM-292 phase 4 adds
-`actor_signature` and `wallet_signed` there and in `validate_emitted`. The chain fields (`seq`, hashes, `node`, `chain_id`), `source` and
+["record_audit_event"]` (the HTTP guard refuses any other top-level field); RM-292 phase 4b adds
+`wallet_signature` and `reviewed_intent` there and in `validate_emitted`. A client never sends `actor_signature`
+or `wallet_signed`: the edge sets them from a signature it verified. The chain fields (`seq`, hashes, `node`, `chain_id`), `source` and
 `occurred_at` are never accepted: the edge sets them.
 """
 import json
 import re
 
+from .access_change import ACCESS_EVENTS, OPERATION_EVENT
 from .audit import new_body, request_id as checked_request_id
 from .engagement_drafts import valid_tenant_id
+from .identity import canonical_account_id
 from .ports import AuditStoreError
 
 # Action names the Navigator may emit (contract §Audit; Navigator `logAuthEvent` mapping in the
@@ -30,14 +33,47 @@ EMITTED_ACTIONS = REFUSED_ACTIONS | FAILURE_ACTIONS | frozenset({
 })
 MAX_PAYLOAD_BYTES = 4096
 _REASON = re.compile(r"[a-z0-9_]{1,128}\Z")
+_HASH = re.compile(r"0x[0-9a-f]{64}\Z")
+# RM-292 phase 4b (contract §14.4): the payload of an access decision, whatever it is signed or not.
+_ACCESS_KEYS = frozenset({"operation", "target_account_id", "role", "state", "before_roles", "after_roles",
+                          "prior_state_hash"})
+_ACCESS_OPTIONAL = frozenset({"tenant_ids", "released"})
 
 
 class EmitterInvalid(ValueError):
   """The call is malformed; nothing is recorded. Carries no input."""
 
 
+def is_access_decision(event, decision):
+  """A write-ahead decision of an account, membership or role change: the entries phase 4b signs."""
+  return decision is True and event in ACCESS_EVENTS
+
+
+def _check_access(event, tenant_id, object_ref, payload):
+  """The static part of an access decision, before any lookup: the payload's key set and types, the event the
+  operation fixes, the object it names and the scope it needs. The account itself is read later."""
+  if not isinstance(payload, dict) or not _ACCESS_KEYS <= payload.keys() or payload.keys() - _ACCESS_KEYS - _ACCESS_OPTIONAL:
+    raise EmitterInvalid("payload")
+  operation, target = payload["operation"], payload["target_account_id"]
+  if not isinstance(operation, str) or OPERATION_EVENT.get(operation) != event:
+    raise EmitterInvalid("operation")
+  if not isinstance(target, str) or canonical_account_id(target) != target or object_ref != {"kind": "account", "id": target}:
+    raise EmitterInvalid("object")
+  if not all(isinstance(payload[key], str) for key in ("role", "state", "before_roles", "after_roles")):
+    raise EmitterInvalid("payload")
+  if not isinstance(payload["prior_state_hash"], str) or not _HASH.fullmatch(payload["prior_state_hash"]):
+    raise EmitterInvalid("payload")
+  listed = payload.get("tenant_ids")
+  if "tenant_ids" in payload and (not isinstance(listed, list) or not all(valid_tenant_id(item) for item in listed)):
+    raise EmitterInvalid("payload")
+  if "released" in payload and type(payload["released"]) is not bool:
+    raise EmitterInvalid("payload")
+  if tenant_id is None and operation == "account_attach":
+    raise EmitterInvalid("tenant_id")
+
+
 def validate_emitted(*, event, request_id, tenant_id, actor, object_ref, outcome, reason, payload,
-                     ref_seq=0, decision=False):
+                     ref_seq=0, decision=False, wallet_signature=None, reviewed_intent=None):
   """Return the `_log_audit_event` details for a valid call; raise `EmitterInvalid` otherwise."""
   if not isinstance(event, str) or event not in EMITTED_ACTIONS:
     raise EmitterInvalid("event")
@@ -57,6 +93,11 @@ def validate_emitted(*, event, request_id, tenant_id, actor, object_ref, outcome
     raise EmitterInvalid("outcome")
   if decision is not False and (decision is not True or event not in REFUSED_ACTIONS or outcome != "allowed"):
     raise EmitterInvalid("decision")
+  access = is_access_decision(event, decision)
+  if (wallet_signature is not None or reviewed_intent is not None) and not access:  # a signature rides on one decision only
+    raise EmitterInvalid("wallet_signature")
+  if access:
+    _check_access(event, tenant_id, object_ref, payload)
   if reason is not None and (not isinstance(reason, str) or not _REASON.fullmatch(reason)
                              or outcome == "allowed"):  # the writer drops a reason on an allowed entry
     raise EmitterInvalid("reason")

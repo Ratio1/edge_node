@@ -19,7 +19,10 @@ from ..tenancy import tenancy_namespace
 
 SCHEMA = "redmesh.action/1"
 DOMAIN = {"name": "RedMesh Action", "version": "1"}
-ACTION_TYPES = ("engagement_scope_change", "tenant_delete")
+# Part B (RM-292 phase 4b): the four access types share one primary type, `MembershipAction`.
+MEMBERSHIP_TYPES = ("role_grant", "role_revoke", "membership_grant", "membership_revoke")
+ACTION_TYPES = ("engagement_scope_change", "tenant_delete") + MEMBERSHIP_TYPES
+ZERO_HASH = "0x" + "00" * 32
 
 _COMMON = (("schema", "string"), ("deployment", "string"), ("tenantIdHash", "bytes32"), ("requestId", "string"),
            ("actionType", "string"), ("actorAccountId", "string"))
@@ -27,8 +30,12 @@ _SPECIFIC = {
   "engagement_scope_change": (("engagementDraftId", "string"), ("supersedesId", "string"),
                               ("revokeSuperseded", "bool"), ("scopeHash", "bytes32")),
   "tenant_delete": (),
+  **dict.fromkeys(MEMBERSHIP_TYPES, (("operation", "string"), ("targetAccountId", "string"), ("role", "string"),
+                                     ("state", "string"), ("beforeRoles", "string"), ("afterRoles", "string"),
+                                     ("priorStateHash", "bytes32"))),
 }
-PRIMARY_TYPES = {"engagement_scope_change": "EngagementScopeChange", "tenant_delete": "TenantDelete"}
+PRIMARY_TYPES = {"engagement_scope_change": "EngagementScopeChange", "tenant_delete": "TenantDelete",
+                 **dict.fromkeys(MEMBERSHIP_TYPES, "MembershipAction")}
 # The order the edge names the first differing field in `wallet_typed_data_mismatch` (`signedAt` is bounded
 # by freshness instead).
 _MATCH_ORDER = {action: tuple(name for name, _ in _COMMON + _SPECIFIC[action]) for action in ACTION_TYPES}
@@ -46,7 +53,9 @@ def build_message(action_type, *, deployment, tenant_id, request_id, actor_accou
   `supersedesId`, `revokeSuperseded`, `scopeHash`); `tenant_delete` has none."""
   if set(specific) != {name for name, _ in _SPECIFIC[action_type]}:
     raise ValueError("Wrong specific fields for " + action_type)
-  return {"schema": SCHEMA, "deployment": deployment, "tenantIdHash": wallet.tenant_id_hash(tenant_id),
+  # A deployment-level change (a platform account) has no tenant: 32 zero bytes (contract §14.3).
+  return {"schema": SCHEMA, "deployment": deployment,
+          "tenantIdHash": ZERO_HASH if tenant_id is None else wallet.tenant_id_hash(tenant_id),
           "requestId": request_id, "actionType": action_type, "actorAccountId": actor_account_id,
           **specific, "signedAt": signed_at}
 
@@ -59,6 +68,34 @@ def build_typed_data(action_type, message):
 def scope_hash(scope):
   """`0x` + sha256(JCS(scope)): the frozen preimage is `administration._scope_of_draft`'s."""
   return wallet.sha256_hex(canonicalize(scope))
+
+
+def prior_state_hash(account):
+  """Contract §14.1: `0x` + sha256(JCS({generation, state, memberships})), the memberships `{role, tenant_id}`
+  sorted by tenant id (none first) then role; 32 zero bytes for an account that does not exist. `account` is the
+  identity view (`generation`, `state`, `tenant_memberships`)."""
+  if account is None:
+    return ZERO_HASH
+  rows = sorted(({"role": m.role, "tenant_id": m.tenant_id} for m in account.tenant_memberships),
+                key=lambda row: (row["tenant_id"] or "", row["role"]))
+  return scope_hash({"generation": account.account_generation, "state": account.state, "memberships": rows})
+
+
+def roles_text(roles):
+  """`beforeRoles` / `afterRoles`: the distinct roles, sorted, comma-joined (`""` for none)."""
+  return ",".join(sorted(set(roles)))
+
+
+def policy_type(operation, before_roles, after_roles):
+  """The §14.1 type of an access operation. A `role_set` that drops a role it had is `role_revoke` (the
+  stricter key wins)."""
+  if operation in ("account_create", "account_attach", "account_restore"):
+    return "membership_grant"
+  if operation in ("account_archive", "account_remove"):
+    return "membership_revoke"
+  if operation == "role_remove":
+    return "role_revoke"
+  return "role_revoke" if set(before_roles) - set(after_roles) else "role_grant"
 
 
 def _check_shape(action_type):

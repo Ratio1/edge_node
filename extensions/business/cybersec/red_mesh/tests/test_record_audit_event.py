@@ -9,6 +9,7 @@ import pytest
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.audit import entry_hash
 from extensions.business.cybersec.red_mesh.tenancy.audit_emitter import EMITTED_ACTIONS, FAILURE_ACTIONS
+from extensions.business.cybersec.red_mesh.tenancy.access_change import ACCESS_EVENTS
 from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
 
 from .audit_fixtures import AuditOwner, install_audit_store
@@ -84,7 +85,8 @@ def test_same_request_id_gives_one_entry_and_the_stored_answer(plugin):
   assert other["success"] is False and other["status_code"] == 404 and len(chain(plugin)) == 1
 
 
-@pytest.mark.parametrize("action", sorted(EMITTED_ACTIONS))
+# the access events carry a strict payload and an access decision parent: test_membership_signing.py shows them
+@pytest.mark.parametrize("action", sorted(a for a in EMITTED_ACTIONS if not (a in FAILURE_ACTIONS and a.removesuffix("_failed") in ACCESS_EVENTS)))
 def test_every_allowed_action_is_accepted(plugin, action):
   extra = {}
   if action in FAILURE_ACTIONS:  # a failure entry names an existing decision of its parent action
@@ -233,13 +235,18 @@ def test_route_is_registered_with_bearer_and_strict_transport():
 
 # --- phase 4: write-ahead decision, `<event>_failed` with `ref_seq` -------------------------------
 
+# The generic write-ahead plumbing is shown with a refused-class event that is not an access change; an access
+# decision has a strict payload (RM-292 phase 4b) and is tested in test_membership_signing.py.
+GENERIC = {"event": "account_wallet_changed", "payload": {"action": "set"}}
+
+
 def decision(plugin, **overrides):
-  return plugin.endpoint(**call(decision=True, **overrides))
+  return plugin.endpoint(**call(decision=True, **{**GENERIC, **overrides}))
 
 
 def failed(plugin, parent_seq, **overrides):
-  return plugin.endpoint(**call(event="membership_changed_failed", outcome="failed", ref_seq=parent_seq,
-                                **overrides))
+  return plugin.endpoint(**call(**{**GENERIC, "event": "account_wallet_changed_failed", "payload": None},
+                                outcome="failed", ref_seq=parent_seq, **overrides))
 
 
 def test_decision_flag_is_stored_and_hashed_with_the_entry(plugin):
@@ -259,12 +266,12 @@ def test_failed_entry_links_to_its_decision_and_writes_the_ref_index(plugin):
   child = failed(plugin, parent)
   assert child["success"] is True
   entry = chain(plugin)[1]
-  assert entry["ref_seq"] == parent and entry["outcome"] == "failed" and entry["action"] == "membership_changed_failed"
+  assert entry["ref_seq"] == parent and entry["outcome"] == "failed" and entry["action"] == "account_wallet_changed_failed"
   assert plugin.fields[(plugin._audit_store().request_key, f"ref:{parent}")] == child["data"]["seq"]
 
 
 def test_replay_of_a_request_referenced_by_a_failed_entry_is_refused(plugin):
-  request = call(decision=True)
+  request = call(decision=True, **GENERIC)
   parent = plugin.endpoint(**request)["data"]["seq"]
   failed(plugin, parent)
   again = plugin.endpoint(**request)
@@ -313,12 +320,12 @@ def test_second_failure_for_one_decision_is_refused(plugin):
   {"decision": True, "object_ref": {"kind": "account", "id": "carol"}},   # another account's decision
 ])
 def test_failed_entry_cannot_reference_an_unmarked_or_foreign_decision(plugin, parent_overrides):
-  parent = plugin.endpoint(**call(**parent_overrides))["data"]["seq"]
+  parent = plugin.endpoint(**call(**GENERIC, **parent_overrides))["data"]["seq"]
   result = failed(plugin, parent)
   assert result["success"] is False
   assert len(chain(plugin)) == 1 and (plugin._audit_store().request_key, f"ref:{parent}") not in plugin.fields
   # the unrelated request is not poisoned: its replay still returns the stored entry
-  assert plugin.endpoint(**call(request_id=chain(plugin)[0]["request_id"], **parent_overrides))["success"] is True
+  assert plugin.endpoint(**call(request_id=chain(plugin)[0]["request_id"], **GENERIC, **parent_overrides))["success"] is True
 
 
 def test_failed_entry_cannot_reference_a_bootstrap_entry(plugin):
