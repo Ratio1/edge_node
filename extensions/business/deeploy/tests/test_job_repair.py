@@ -280,6 +280,9 @@ class RepairTests(unittest.TestCase):
     self.assertEqual(self.c.commands, [])
     self.state.now = max(child["preparation_deadline"], child["deadline"]) + 1
     self.c._advance_deployment_operation(child)
+    self.assertEqual(child["phase"], "repair_v1_retiring_previous")  # Keep the one-hour worker grace.
+    self.state.now = child["deadline"] + 3600
+    self.c._advance_deployment_operation(child)
     self.assertEqual((child["phase"], child["error"]["code"]), ("completed", "ADMISSION_PREPARATION_FAILED"))
     self.assertEqual(self.c.commands, [])
     self.c._advance_serialized_operation(self.c._operation_records()[self.oid])
@@ -306,7 +309,7 @@ class RepairTests(unittest.TestCase):
     retire_key = (NODE_OPERATIONS_HKEY, child["operation_id"] + "|retire|newA")
     self.state.public.pop(retire_key)  # No signed evidence establishes what happened to the dispatched STOP.
     inspection = self.c._load_operation_plan(child)["repair_evidence"]["inspections"]["newA"]
-    self.state.now = max(child["deadline"], inspection["expires_at"]) + 1
+    self.state.now = max(child["deadline"], inspection["expires_at"], self.state.now + 600) + 1
 
     def changed_checkout(config, node_address):
       self.transport(config, node_address)
@@ -453,14 +456,40 @@ class RepairTests(unittest.TestCase):
     self.assertEqual(latest[self.oid]["phase"], "holding_for_repair")
     self.assertEqual(self.c.commands, [])
 
+  def test_expired_same_host_stop_accepts_only_the_original_condition_after_restart(self):
+    child = self.admit()
+    self.state.now += 1  # Same-host retirement uses the worker phase's own deadline.
+    self.c._advance_deployment_operation(child)
+    self.assertEqual(child["deadline"], self.state.now + self.c.cfg_deployment_readiness_timeout)
+    key = (NODE_OPERATIONS_HKEY, child["operation_id"] + "|retire|newA")
+    actual = self.state.public.pop(key)
+    self.state.now = child["deadline"] + 3600
+    self.c._advance_deployment_operation(child)
+    self.assertEqual((child["outcome"], child["recovery"], child["unconfirmed_nodes"]), ("failed", "blocked", ["newA"]))
+    self.c._reconcile_coordinator_operations()
+    self.c._reconcile_coordinator_operations()
+    child = self.c._operation_records()[child["operation_id"]]
+    self.assertNotIn("abandoned_deploy_revocation_pending", child)
+    self.assertEqual(self.c._get_pipeline_from_cstore(31), self.cid)
+    count = len(self.c.commands)
+    wrong = dict(actual, challenge="not-issued")
+    Engine("newA").sign(wrong)
+    self.state.public[key] = wrong
+    self.assertFalse(self.c._record_late_handoff_stops(child))
+    self.state.public[key] = actual
+    self.assertTrue(self.c._record_late_handoff_stops(child))
+    self.assertEqual(child["late_handoff_stops"], ["newA"])
+    self.assertEqual(len(self.c.commands), count)
+    self.assertEqual(child["outcome"], "failed")
+
   def test_delayed_original_stop_is_honored_after_a_renewal(self):
     child = self.admit()
     self.c._advance_deployment_operation(child)
     # The first retire was actually delivered; delay just that report in the replica.
     key = (NODE_OPERATIONS_HKEY, child["operation_id"]+"|retire|newA")
     delayed = self.state.public.pop(key)
-    self.state.now += 115
-    self.c._advance_deployment_operation(child)  # Non-blocking inspection renewal.
+    self.state.now += 600
+    self.c._advance_deployment_operation(child)  # Non-blocking inspection renewal after the retry interval.
     self.state.now += 11
     self.c._advance_deployment_operation(child)
     self.assertEqual(len(child["retire_challenges"]["newA"]), 2)
