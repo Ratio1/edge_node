@@ -30,6 +30,9 @@ class MemoryOwner:
   def chainstore_hkeys(self, *, hkey):
     return [key for store, key in self.fields if store == hkey]
 
+  def chainstore_hgetall(self, *, hkey):
+    return {key: value for (store, key), value in self.fields.items() if store == hkey}
+
 
 @pytest.fixture
 def owner():
@@ -303,6 +306,7 @@ def plugin_fixture(owner):
   plugin.chainstore_hget = owner.chainstore_hget
   plugin.chainstore_hset = owner.chainstore_hset
   plugin.chainstore_hkeys = owner.chainstore_hkeys
+  plugin.chainstore_hgetall = owner.chainstore_hgetall
   return plugin, PentesterApi01Plugin
 
 

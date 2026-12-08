@@ -188,19 +188,23 @@ class _AttestationMixin:
       return None
     return address if isinstance(address, str) else None
 
-  def _attestation_registry_check(self, address, web3_options=None):
+  def _attestation_registry_check(self, address, web3_options=None, wrap=None, raises=False):
     """The cached startup check of a configured address; runs on first use, once per address.
 
     A definitive failure (wrong chain, no contract code) is cached. An RPC error is not, so the next
-    call tries again; until then the status is `disabled` with the reason (`ok` is None).
+    call tries again; until then the status is `disabled` with the reason (`ok` is None). `wrap` is applied to
+    the client before the check (the anchor sweep passes its budgeted one); with `raises` an RPC error propagates
+    to the caller instead of becoming that status.
     """
     cached = self.__dict__.get("_redmesh_registry_check")
     if isinstance(cached, dict) and cached.get("address") == address:
       return cached
     try:
       w3 = self._attestation_web3(**(web3_options or {}))
-      ok, reason = registry.check_registry(w3, address, self._attestation_expected_chain_id())
+      ok, reason = registry.check_registry(wrap(w3) if wrap else w3, address, self._attestation_expected_chain_id())
     except Exception as exc:
+      if raises:
+        raise
       return {"address": address, "ok": None, "reason": f"rpc_unavailable ({type(exc).__name__})"}
     result = {"address": address, "ok": ok, "reason": reason}
     self._redmesh_registry_check = result

@@ -17,8 +17,10 @@ from ..tenant_assets import validate_tenant_asset
 from ..tenant_contracts import validate_tenant_contract_draft
 from ..supporting_documents import validate_supporting_document
 from ..engagement_anchors import validate_engagement_anchor
+from ..audit_checkpoints import AUDIT_CHECKPOINT_KIND, validate_audit_checkpoint
 
 MAX_ENUMERATED_RECORDS = 10000
+CHECKPOINT_ROWS_WARNING = 8000  # RM-291: the checkpoint hkey is listed whole; warn well before the limit
 # RM-107 retired the tenant `asset` kind (the engagement owns its targets): a kind outside this list
 # is never read or written, so a leftover row cannot come back through a new code path.
 # RM-109: `tenant_draft` is keyed by its draft id alone; a draft has no tenant. `engagement_draft`
@@ -33,10 +35,13 @@ MAX_ENUMERATED_RECORDS = 10000
 # RM-292 phase 4a: `signing_policy_default` is one row per deployment, keyed `deployment`; the service reads it.
 # RM-105 phase 2: `engagement_anchor` and `engagement_revoke_anchor` are keyed `(tenant_id, engagement_id)`, one row
 # each, written by the anchor sweep; no row means pending, and the engagement row is never rewritten for them.
+# RM-291 phase 2: `audit_checkpoint` is keyed `(chain_id, seq_to padded to 12 digits)`; the cutter writes it `pending`.
+# Its rows live in their own hkey (`_location`): their count follows the audit volume and is never pruned.
 _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration", "engagement", "tenant_draft",
                     "engagement_draft", "super_tenant_profile", "tenant_asset", "tenant_contract_draft",
                     "super_tenant_branding", "super_tenant_integration", "account_profile", "supporting_document",
-                    "signing_policy_default", "engagement_anchor", "engagement_revoke_anchor"})
+                    "signing_policy_default", "engagement_anchor", "engagement_revoke_anchor",
+                    AUDIT_CHECKPOINT_KIND})
 
 
 class CstoreTenantAdministrationStore:
@@ -53,7 +58,8 @@ class CstoreTenantAdministrationStore:
         or kind not in _KINDS or not ids
         or any(not isinstance(value, str) or not value.strip() for value in ids)):
       raise TenantStoreError("Invalid tenant storage binding")
-    hkey = json.dumps(["redmesh", "tenancy", 1, self._namespace], separators=(",", ":"))
+    scope = ["redmesh", "audit-checkpoints", 1] if kind == AUDIT_CHECKPOINT_KIND else ["redmesh", "tenancy", 1]
+    hkey = json.dumps([*scope, self._namespace], separators=(",", ":"))
     key = json.dumps([kind, self._namespace, *ids], separators=(",", ":"))
     return hkey, key
 
@@ -142,6 +148,11 @@ class CstoreTenantAdministrationStore:
         validate_engagement_anchor(raw, ids)
       except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         raise TenantStoreError("Invalid engagement anchor storage record") from exc
+    if kind == AUDIT_CHECKPOINT_KIND:
+      try:
+        validate_audit_checkpoint(raw, ids, self._namespace)
+      except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        raise TenantStoreError("Invalid audit checkpoint storage record") from exc
     return raw
 
   def put(self, kind, *ids, record):
@@ -217,8 +228,8 @@ class CstoreTenantAdministrationStore:
         rows.append(decoded)
     return rows
 
-  def _records(self):
-    hkey, _ = self._location("tenant", ("enumeration",))
+  def _records(self, kind):
+    hkey, _ = self._location(kind, ("enumeration",))
     try:
       records = self._owner.chainstore_hgetall(hkey=hkey)
     except Exception as exc:
@@ -227,10 +238,11 @@ class CstoreTenantAdministrationStore:
       raise TenantStoreError("Tenant storage enumeration is unavailable")
     return records
 
-  def _fields(self, kind, tenant_id=None, node_address=None, on_invalid_field=None):
-    for key, raw in self._records().items():
-      # A deleted record (RM-107 `delete`) is a tombstone, not a row.
-      if raw is None:
+  def _fields(self, kind, tenant_id=None, node_address=None, on_invalid_field=None, unreadable_invalid=False):
+    for key, raw in self._records(kind).items():
+      # A deleted record (RM-107 `delete`) is a tombstone, not a row. `unreadable_invalid`: a kind that is never deleted
+      # reports such a key as invalid instead (the real CStore keeps keys whose value reads as None).
+      if raw is None and not unreadable_invalid:
         continue
       try:
         field = json.loads(key) if isinstance(key, str) else None
@@ -252,6 +264,9 @@ class CstoreTenantAdministrationStore:
           if on_invalid_field is None:
             raise
           on_invalid_field(field[2:])  # the caller makes it that row's failure and the scan goes on
+          continue
+        if raw is None:
+          on_invalid_field(field[2:])  # `unreadable_invalid`: an enumerated key with no readable value
           continue
         yield field[2:], raw
 
@@ -296,6 +311,35 @@ class CstoreTenantAdministrationStore:
       except TenantStoreError:
         continue
     return found
+
+  def list_audit_checkpoints(self, chain_id, recent=None):
+    """RM-291 phase 2: `(rows, invalid)`: the checkpoints of one audit chain as `{(chain_id, padded seq_to): row}` in
+    `seq_to` order, and the ids of the rows that do not validate (as `list_all_engagements`), so a corrupt row costs
+    only itself and the caller still counts it. The rows have their own hkey, so their number never touches the
+    tenancy enumeration. `recent`: keep the rows not yet `verified` and the newest `recent` ones, which is all the
+    sweep reads; the verifier passes None and reads every row."""
+    self._location(AUDIT_CHECKPOINT_KIND, (chain_id,))
+    found, invalid = {}, []
+    for ids, raw in sorted(self._fields(AUDIT_CHECKPOINT_KIND, chain_id, on_invalid_field=lambda ids: invalid.append(tuple(ids)),
+                                 unreadable_invalid=True),
+                           key=lambda item: item[0]):
+      try:
+        found[tuple(ids)] = self._validate(raw, AUDIT_CHECKPOINT_KIND, ids)
+      except TenantStoreError:
+        invalid.append(tuple(ids))
+    # simplicity: every checkpoint row is read and validated per call, and the hkey fails past MAX_ENUMERATED_RECORDS
+    # rows (about 1M audit entries at 100 per checkpoint, far above the expected volume); revisit with bucketed
+    # hkeys (one per range of seqs) when a deployment's checkpoint count nears CHECKPOINT_ROWS_WARNING.
+    over = len(found) + len(invalid) > CHECKPOINT_ROWS_WARNING
+    if over != self._owner.__dict__.get("_audit_checkpoint_rows_over", False):
+      self._owner._audit_checkpoint_rows_over = over  # one log line per change of state
+      if over:
+        self._owner.P(f"[AUDIT] The audit checkpoint store holds more than {CHECKPOINT_ROWS_WARNING} rows; "
+                      f"listing stops at {MAX_ENUMERATED_RECORDS}.", color='y')
+    if recent is not None:
+      newest = set(list(found)[-recent:]) if recent else set()
+      found = {ids: row for ids, row in found.items() if ids in newest or row["status"] != "verified"}
+    return found, invalid
 
   def list_supporting_documents(self, tenant_id, owner_id):
     """RM-261. One owner's supporting documents, oldest first; a malformed one fails the read closed."""

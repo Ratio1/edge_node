@@ -146,6 +146,11 @@ DEFAULT_ATTESTATION_CONFIG = {
   "ANCHOR_DROP_SECONDS": 1800.0,
   # Seconds one RPC call of the sweep may take (the web3 client's timeout); the sweep also stops at its budget.
   "ANCHOR_RPC_TIMEOUT": 10.0,
+  # RM-291 phase 2 (audit checkpoints): a checkpoint is cut after this many new audit entries or this many seconds
+  # since the last one, whichever comes first, and only when the chain has new entries. Recorded default of
+  # 2026-12-08 (coordinator ruling); the owner may change it.
+  "AUDIT_CHECKPOINT_ENTRIES": 100,
+  "AUDIT_CHECKPOINT_SECONDS": 86400.0,
 }
 
 # The `DEMO` block holds what the edge does on behalf of the Navigator's Demo, one sub-block per
@@ -586,12 +591,14 @@ def get_attestation_config(owner):
     if retries < 0:
       retries = defaults["RETRIES"]
 
-    def _anchor_setting(name, kind, minimum):
+    from ..tenancy.audit_checkpoints import MAX_CHECKPOINT_RANGE
+
+    def _anchor_setting(name, kind, minimum, maximum=None):
       try:
         value = kind(merged.get(name, defaults[name]))
       except (TypeError, ValueError):
         return defaults[name]
-      return value if value >= minimum else defaults[name]
+      return value if value >= minimum and (maximum is None or value <= maximum) else defaults[name]
 
     return {
       "ENABLED": enabled,
@@ -608,9 +615,11 @@ def get_attestation_config(owner):
       "ANCHOR_SWEEP_SECONDS": _anchor_setting("ANCHOR_SWEEP_SECONDS", float, 1.0),
       "ANCHOR_BATCH": _anchor_setting("ANCHOR_BATCH", int, 1),
       "ANCHOR_REREAD_SECONDS": _anchor_setting("ANCHOR_REREAD_SECONDS", float, 1.0),
-      "ANCHOR_BUDGET_SECONDS": _anchor_setting("ANCHOR_BUDGET_SECONDS", float, 0.1),
+      "ANCHOR_BUDGET_SECONDS": _anchor_setting("ANCHOR_BUDGET_SECONDS", float, 2.0),  # one per-RPC floor (`engagement_anchor.MIN_RPC_SECONDS`) plus the time setup takes
       "ANCHOR_DROP_SECONDS": _anchor_setting("ANCHOR_DROP_SECONDS", float, 1.0),
       "ANCHOR_RPC_TIMEOUT": _anchor_setting("ANCHOR_RPC_TIMEOUT", float, 1.0),
+      "AUDIT_CHECKPOINT_ENTRIES": _anchor_setting("AUDIT_CHECKPOINT_ENTRIES", int, 1, MAX_CHECKPOINT_RANGE),
+      "AUDIT_CHECKPOINT_SECONDS": _anchor_setting("AUDIT_CHECKPOINT_SECONDS", float, 1.0),
     }
 
   return resolve_config_block(

@@ -1,0 +1,192 @@
+"""RM-291 phase 2: re-walk a deployment audit chain and compare it with its checkpoints.
+
+Pure: no store, no chain client. The caller supplies the entries (as stored or as an export holds them), the
+checkpoints, and, when it read them, the roots the registry holds. Encoding is that of `audit.py`:
+`body_hash = sha256(canonical(body))` and `entry_hash = sha256(prev ‖ body_hash)` over the raw 32-byte digests,
+with 32 zero bytes before `seq` 1.
+
+Two modes (contract multi-tenant-workspaces.md §Audit anchoring):
+- `full`: every item is an entry as stored; every `body_hash` is recomputed.
+- `tenant`: the tenant's own entries are full; every other item is `{seq, body_hash, entry_hash}`. Only the own
+  entries are recomputed. A break in a foreign item is reported as "chain break before/after your entry seq X",
+  never with the foreign `seq` or any content.
+"""
+import hashlib
+import re
+
+from .audit import canonical, validate_stored_shape
+from .ports import AuditStoreError
+
+_HEX = re.compile(r"[0-9a-f]{64}\Z")
+_REDACTED = frozenset({"seq", "body_hash", "entry_hash"})
+_ZERO = bytes(32)
+
+
+def body_hash(entry):
+  """`sha256(canonical(body))`, hex, of a stored entry."""
+  body = {key: value for key, value in entry.items() if key not in ("prev_hash", "entry_hash")}
+  return hashlib.sha256(canonical(body).encode("utf-8")).hexdigest()
+
+
+def link_hash(prev_hash, body_digest):
+  return hashlib.sha256((bytes.fromhex(prev_hash) if prev_hash else _ZERO) + bytes.fromhex(body_digest)).hexdigest()
+
+
+def _is_hash(value):
+  return isinstance(value, str) and _HEX.match(value) is not None
+
+
+def _is_redacted(item):
+  """A foreign item of a tenant view: `{seq, body_hash, entry_hash}` as an export holds it, or with `prev_hash` as the
+  endpoint reads it from the stored chain (so the link to the entry before is checked as well)."""
+  return isinstance(item, dict) and item.keys() in (_REDACTED, _REDACTED | {"prev_hash"})
+
+
+def _step(item, chain_id, prev, expected_seq):
+  """`(entry_hash, break_reason)` for one item over the running `prev`; the reason is None when the item holds."""
+  if not isinstance(item, dict) or type(item.get("seq")) is not int:
+    return None, "malformed"
+  if item["seq"] != expected_seq:
+    return None, "sequence"
+  if _is_redacted(item):
+    if not (_is_hash(item["body_hash"]) and _is_hash(item["entry_hash"])):
+      return None, "malformed"
+    if "prev_hash" in item and item["prev_hash"] != prev:
+      return item["entry_hash"], "link"
+    return item["entry_hash"], (None if link_hash(prev, item["body_hash"]) == item["entry_hash"] else "link")
+  try:
+    validate_stored_shape(item, chain_id)  # what the store applies on append, body fields included
+    if not _is_hash(item["entry_hash"]):
+      return None, "malformed"
+    if item.get("prev_hash") != prev:
+      return item["entry_hash"], "link"
+    return item["entry_hash"], (None if link_hash(prev, body_hash(item)) == item["entry_hash"] else "entry_hash")
+  except (AuditStoreError, TypeError, ValueError, AttributeError):
+    return None, "malformed"
+
+
+def _nearest_own(own, seq):
+  """The own entry nearest to `seq`, the earlier one on a tie; None when there is none."""
+  return min(own, key=lambda value: (abs(value - seq), value), default=None)
+
+
+def _describe(seq, reason, own, mode, through=None):
+  """The break as the caller may see it. A tenant caller never gets the seq of an entry that is not its own."""
+  if mode == "full" or seq in own:
+    return {"kind": "entry", "seq": seq, "reason": reason, **({"through": through} if mode == "full" and through else {})}
+  following = min((value for value in own if value > seq), default=None)  # the caller's next own entry, by the own index
+  if following is not None:
+    return {"kind": "foreign", "message": f"chain break before your entry seq {following}"}
+  near = _nearest_own(own, seq)
+  if near is None:
+    return {"kind": "foreign", "message": "chain break in the exported range"}
+  return {"kind": "foreign", "message": f"chain break after your entry seq {near}"}
+
+
+_UNSET = object()
+_END = float("inf")
+
+
+def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
+                   head=_UNSET, top=0, invalid=0, slots=None):
+  """Verify `items` (in `seq` order) and each checkpoint against them.
+
+  `checkpoints`: dicts in `seq_to` order with `seq_from`, `seq_to`, `root_hash` (hex) and, when stored, `status` and
+  `reason`. `chain_checks`: `{seq_to: result}` for the checkpoints the caller read from the registry: `verified`,
+  `not_final` (mined, not yet final) or the name of the check that failed; a checkpoint missing from it was not read
+  (`local_only`). `anchor_root`: `{"seq", "entry_hash"}` when the range starts after an earlier checkpoint; it is the
+  predecessor of the first item and counts only because the caller checked it on chain. `head`: the stored head
+  pointer as it is (None: none stored); left out, it is not judged. `top`: the highest seq the store claims (the
+  head or the last checkpoint's `seq_to`); entries the walk does not reach up to it are a break. `invalid`: the
+  number of stored checkpoint rows that did not validate. `slots`: the seq of the slot each item was read from (default:
+  consecutive from the first); a tenant's own slots are these, never the seq an item claims.
+
+  Returns `{"ok", "mode", "entries", "break", "checkpoints", "not_anchored", "anchored_through", "invalid_checkpoints"}` (and `not_anchored_own` in `tenant` mode). `break` is the lowest-positioned
+  problem or None. A problem is a broken or missing entry, a checkpoint whose root differs (from the chain or from
+  the registry) or whose anchor is `mismatched` or `failed`, checkpoint ranges that overlap or leave a gap, a
+  head that does not match, or a row that did not validate. A mismatched checkpoint carries its `reason`, and the
+  count of rows that did not validate is always in the result (`invalid_checkpoints`), whatever problem comes first. Each checkpoint reads `verified` (root equals the
+  recomputed entry hash and every check on the registry's record held), `not_final`, `local_only` (equals the entry
+  hash, registry not read), `mismatched`, `not_checked` (beyond a break or outside the range). In `tenant` mode the
+  counts are those of the tenant's own entries. `anchored_through` is the `seq_to` of the highest `verified` checkpoint (0 when none): every entry at or below it
+  is covered, so a caller reads per-entry coverage as `seq <= anchored_through`. `not_anchored` counts the counted
+  entries above it; in `tenant` mode `not_anchored_own` repeats that count for the tenant's own entries.
+  """
+  if mode not in ("full", "tenant"):
+    raise AuditStoreError("Invalid verification mode")
+  chain_checks = chain_checks or {}
+  items = list(items)
+  # The tenant's own slots are the slots they sit in, never the seq a damaged row claims for itself: a break is
+  # worded from slots, so no foreign seq can be named through a lying own row.
+  first = anchor_root["seq"] + 1 if anchor_root else 1
+  slots = list(slots) if slots is not None else range(first, first + len(items))  # the slot each item was read from
+  own = {slot for slot, item in zip(slots, items) if isinstance(item, dict) and not _is_redacted(item)}
+  hashes = {}
+  prev = anchor_root["entry_hash"] if anchor_root else None
+  expected = anchor_root["seq"] + 1 if anchor_root else 1
+  if anchor_root:
+    hashes[anchor_root["seq"]] = anchor_root["entry_hash"]
+  broken = None
+  for item in items:
+    if mode == "full" and _is_redacted(item):
+      broken = (expected, "malformed")
+      break
+    entry_hash, reason = _step(item, chain_id, prev, expected)
+    if reason is not None:
+      broken = (expected, reason)
+      break
+    hashes[expected] = prev = entry_hash
+    expected += 1
+  if broken is None and expected - 1 < top:
+    broken = (expected, "missing")  # the store claims entries the walk did not find (the chain's tail is gone)
+  problems = [(broken[0], 0, _describe(broken[0], broken[1], own, mode, top if broken[1] == "missing" else None))] if broken else []
+  results, previous = [], anchor_root["seq"] if anchor_root else 0
+  for checkpoint in checkpoints:
+    seq_to, root = checkpoint["seq_to"], checkpoint["root_hash"]
+    reason = checkpoint.get("reason")  # a mismatch carries its own cause; else the row's stored one, when it has any
+    if checkpoint["seq_from"] != previous + 1:
+      problems.append((seq_to, 0.5, {"kind": "continuity", "seq_to": seq_to,
+                                     "reason": "gap" if checkpoint["seq_from"] > previous + 1 else "overlap",
+                                     "expected_from": previous + 1, "seq_from": checkpoint["seq_from"]}))
+    previous = seq_to
+    state = "not_checked"
+    if seq_to in hashes:
+      check = chain_checks.get(seq_to)
+      if hashes[seq_to] != root:
+        state, reason = "mismatched", "root_mismatch"
+        problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
+      elif check not in (None, "verified", "not_final"):
+        state, reason = "mismatched", check
+        problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
+      else:
+        state = {None: "local_only", "verified": "verified", "not_final": "not_final"}[check]
+    if checkpoint.get("status") in ("mismatched", "failed"):
+      problems.append((seq_to, 2, {"kind": "checkpoint", "seq_to": seq_to, "reason": "anchor_" + checkpoint["status"],
+                                   **({"detail": checkpoint["reason"]} if "reason" in checkpoint else {})}))
+    results.append({"seq_from": checkpoint["seq_from"], "seq_to": seq_to, "status": state,
+                    **({"reason": reason} if reason else {})})
+  last = expected - 1
+  if head is not _UNSET:
+    stored = head if (isinstance(head, dict) and head.keys() == {"seq", "entry_hash"} and type(head["seq"]) is int
+                      and head["seq"] >= 0 and isinstance(head["entry_hash"], str)
+                      and (head["seq"] >= 1 or head["entry_hash"] in ("", "0" * 64))) else None  # seq 0 is the empty chain
+    if head is None:
+      if top > 0:
+        problems.append((_END, 0, {"kind": "head", "reason": "head_missing"}))
+    elif stored is None:
+      problems.append((_END, 0, {"kind": "head", "reason": "head_invalid"}))
+    elif stored["seq"] in hashes and hashes[stored["seq"]] != stored["entry_hash"]:
+      problems.append((_END, 0, {"kind": "head", "reason": "head_mismatch"}))
+    elif stored["seq"] < top:
+      problems.append((_END, 0, {"kind": "head", "reason": "head_behind"}))  # a checkpoint lies beyond the head
+  if invalid:
+    problems.append((_END, 1, {"kind": "checkpoint_rows", "reason": "invalid", "count": invalid}))
+  problems.sort(key=lambda problem: problem[:2])
+  start = anchor_root["seq"] + 1 if anchor_root else 1
+  # A verified checkpoint proves every entry up to its `seq_to` through the links, so one covers all before it.
+  covered = max([start - 1] + [result["seq_to"] for result in results if result["status"] == "verified"])
+  counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
+  return {"ok": not problems, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
+          "break": problems[0][2] if problems else None, "checkpoints": results,
+          "anchored_through": covered, "not_anchored": (above := sum(1 for seq in counted if seq > covered)),
+          **({"not_anchored_own": above} if mode == "tenant" else {})}

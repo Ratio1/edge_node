@@ -118,7 +118,8 @@ def entry_hash(body, prev_hash):
   return hashlib.sha256((bytes.fromhex(prev_hash) if prev_hash else bytes(32)) + digest).hexdigest()
 
 
-def validate_entry(entry, chain_id=None):
+def validate_stored_shape(entry, chain_id=None):
+  """Everything the store checks about a stored entry except that its hash recomputes (`validate_entry` adds that)."""
   if not isinstance(entry, dict) or entry.keys() - ({"prev_hash", "entry_hash"} | _REQUIRED | _OPTIONAL | {"seq", "chain_id", "node"}):
     raise AuditStoreError("Invalid stored audit entry")
   body = {key: value for key, value in entry.items() if key not in ("prev_hash", "entry_hash")}
@@ -129,6 +130,11 @@ def validate_entry(entry, chain_id=None):
     raise AuditStoreError("Wrong audit chain")
   if entry["seq"] == 1 and entry["prev_hash"] is not None:
     raise AuditStoreError("Invalid first audit link")
+  return body
+
+
+def validate_entry(entry, chain_id=None):
+  body = validate_stored_shape(entry, chain_id)
   if entry_hash(body, entry["prev_hash"]) != entry["entry_hash"]:
     raise AuditStoreError("Audit entry hash mismatch")
   return entry

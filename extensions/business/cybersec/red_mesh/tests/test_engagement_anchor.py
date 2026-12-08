@@ -162,10 +162,22 @@ def chain_host(chain=None, **attestation):
   return host, chain
 
 
+class FixtureClock(datetime):
+  """`datetime` whose `now()` is the day before `T0`: the instant the fixtures stamp rows with."""
+
+  @classmethod
+  def now(cls, tz=None):
+    return T0 - timedelta(days=1)
+
+
 class AnchorCase(unittest.TestCase):
   def setUp(self):
     self.fx = TestTenantEngagements("setUp")
     self.fx.setUp()
+    # The sweep ranks a row never visited by its `created_at`: the test clock stamps it, never the real one.
+    patcher = patch("extensions.business.cybersec.red_mesh.tenancy.administration.datetime", FixtureClock)
+    patcher.start()
+    self.addCleanup(patcher.stop)
     self.store = self.fx.store
     self.host, self.chain = chain_host()
     self.tenant = self.fx.tenant
@@ -433,6 +445,62 @@ class TestFairness(AnchorCase):
     self.chain.get_transaction_receipt = working
     self.sweep(minutes=due + 1)  # the next sweep reads it again, not six hours later
     self.assertEqual(self.anchor()["checked_at"], (T0 + timedelta(minutes=due + 1)).isoformat())
+
+
+class TestCreatedAtFollowsTheTestClock(AnchorCase):
+  def test_a_fixture_engagement_is_stamped_by_the_test_clock_not_the_real_one(self):
+    self.assertEqual(self.store.get("engagement", self.tenant, self.eid)["created_at"], (T0 - timedelta(days=1)).isoformat())
+
+
+class TestBudgetFloor(unittest.TestCase):
+  def test_a_budget_below_the_per_rpc_floor_falls_back_to_the_default(self):
+    from extensions.business.cybersec.red_mesh.services.config import get_attestation_config
+    for value in (0.5, 1.0):
+      host, _ = chain_host(ANCHOR_BUDGET_SECONDS=value)
+      self.assertEqual(get_attestation_config(host)["ANCHOR_BUDGET_SECONDS"], 10.0)
+    host, _ = chain_host(ANCHOR_BUDGET_SECONDS=2.0)
+    self.assertEqual(get_attestation_config(host)["ANCHOR_BUDGET_SECONDS"], 2.0)
+
+
+class TestSweepAtTheBudgetFloor(AnchorCase):
+  def test_a_sweep_at_the_smallest_budget_makes_its_first_rpc(self):
+    from extensions.business.cybersec.red_mesh.services.config import get_attestation_config
+    for value in (0.1, 0.5, 1.0, 1.5, 2.0):  # the smallest budget the config accepts
+      host, chain = chain_host(ANCHOR_BUDGET_SECONDS=value)
+      if get_attestation_config(host)["ANCHOR_BUDGET_SECONDS"] == value:
+        break
+    ea.sweep(host, self.store, now=T0)
+    self.assertEqual(len(chain.estimates), 1)  # the engagement was submitted: an RPC ran within the budget
+
+
+class TestColdReadiness(AnchorCase):
+  def test_the_cold_registry_check_runs_under_the_budget(self):
+    host, chain = chain_host(ANCHOR_BUDGET_SECONDS=10)
+    clock = iter([0.0] + [9.1] * 50)  # 0.9 s left once the sweep has started
+    code = MagicMock(wraps=chain.get_code)
+    chain.get_code = code
+    with patch.object(ea, "_monotonic", side_effect=lambda: next(clock)):
+      summary = ea.sweep(host, self.store, now=T0)
+    self.assertEqual(summary, {"read": 0, "submitted": 0})
+    code.assert_not_called()
+    self.assertIsNone(self.anchor())
+
+
+class TestFairnessAcrossKinds(AnchorCase):
+  def test_an_engagement_that_failed_once_is_retried_before_a_later_checkpoint(self):
+    from .test_audit_checkpoint import AuditChain, Memory, append
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+    host, chain = chain_host(ANCHOR_BATCH=1, AUDIT_CHECKPOINT_ENTRIES=10)
+    audit = CstoreAuditStore(Memory(), self.store.namespace)
+    chain.estimate_error = ConnectionError("down")  # the engagement is visited first and the call fails once
+    append(audit, 10)
+    ea.sweep(host, self.store, now=T0, audit=audit)
+    self.assertEqual(self.anchor()["status"], "pending")
+    chain.estimate_error = None
+    for sweep in range(1, 4):
+      append(audit, 10)  # a fresh checkpoint each sweep; with batch 1 each could take the only slot
+      ea.sweep(host, self.store, now=T0 + timedelta(minutes=sweep), audit=audit)
+    self.assertIn(self.anchor()["status"], ("submitted", "verified"))
 
 
 class TestSlowLookup(AnchorCase):

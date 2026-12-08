@@ -42,8 +42,15 @@ TYPE_FIELDS = {
 # entry. Their signed fields are the call's arguments, which is what the receipt read-back compares.
 _ENGAGEMENT_FIELDS = [("tenantIdHash", "bytes32"), ("engagementIdHash", "bytes32"), ("engagementHash", "bytes32")]
 TYPE_FIELDS["EngagementAnchored"] = TYPE_FIELDS["EngagementRevoked"] = _ENGAGEMENT_FIELDS
+# RM-291 phase 2: the audit checkpoint is signed by a node (EIP-712 `AuditCheckpoint`) and anchored under the
+# `AuditCheckpointAnchored` event, whose signed fields are the same four. `nodeSignature` is the call's fifth
+# argument and not one of them.
+TYPE_STRINGS["AuditCheckpoint"] = "AuditCheckpoint(bytes32 chainIdHash,uint64 seqFrom,uint64 seqTo,bytes32 rootHash)"
+_AUDIT_FIELDS = [("chainIdHash", "bytes32"), ("seqFrom", "uint64"), ("seqTo", "uint64"), ("rootHash", "bytes32")]
+TYPE_FIELDS["AuditCheckpoint"] = TYPE_FIELDS["AuditCheckpointAnchored"] = _AUDIT_FIELDS
 EVENT_NAMES = {"jobStarted": "JobStarted", "testCompleted": "TestCompleted",
-               "anchorEngagement": "EngagementAnchored", "revokeEngagement": "EngagementRevoked"}
+               "anchorEngagement": "EngagementAnchored", "revokeEngagement": "EngagementRevoked",
+               "anchorAuditCheckpoint": "AuditCheckpointAnchored"}
 
 
 class RegistryError(Exception):
@@ -98,6 +105,15 @@ NODE_SIGNATURE_DOMAIN = keccak(b"redmesh.node-signature/1")
 
 def tenant_id_hash(tenant_id: str) -> bytes:
   return keccak(b"redmesh.tenant/1" + tenant_id.encode("utf-8"))
+
+
+def audit_chain_id_hash(chain_id: str) -> bytes:
+  """keccak256 of the UTF-8 tag `redmesh.audit-chain/1` followed by the UTF-8 audit chain id; no separator."""
+  return keccak(b"redmesh.audit-chain/1" + chain_id.encode("utf-8"))
+
+
+def audit_checkpoint_key(chain_id_hash: bytes, seq_to: int) -> bytes:
+  return keccak(abi_encode(["string", "bytes32", "uint64"], ["redmesh.audit-checkpoint/1", chain_id_hash, seq_to]))
 
 
 def _salted(domain: str, salt: bytes, canonical: bytes) -> bytes:
@@ -157,6 +173,12 @@ def eip712_digest(chain_id: int, registry_address: str, primary: str, message: d
     ["bytes32"] + [kind for _, kind in fields],
     [keccak(TYPE_STRINGS[primary].encode("utf-8"))] + [message[name] for name, _ in fields]))
   return keccak(b"\x19\x01" + domain_separator + struct_hash)
+
+
+def audit_checkpoint_args(private_key: str, chain_id: int, registry_address: str, message: dict) -> list:
+  """The five arguments of `anchorAuditCheckpoint`: the four signed fields and the node's signature."""
+  signature = node_signature(private_key, eip712_digest(chain_id, registry_address, "AuditCheckpoint", message))
+  return [message[name] for name, _ in _AUDIT_FIELDS] + [signature]
 
 
 def node_signature(private_key: str, digest: bytes) -> bytes:

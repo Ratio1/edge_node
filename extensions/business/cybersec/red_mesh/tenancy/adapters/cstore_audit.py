@@ -66,6 +66,39 @@ class CstoreAuditStore:
         raise AuditStoreError("Audit head link mismatch")
     return value["seq"], value["entry_hash"]
 
+  def head(self):
+    """RM-291: `(seq, entry_hash)` of the committed head, `(0, None)` for an empty chain. Reads only: no lock and no
+    recovery, so the checkpoint cutter never holds up an append."""
+    return self._head()
+
+  def entry(self, seq):
+    """RM-291: the validated entry at `seq`, or None; an entry that fails its own hash check raises."""
+    return self._entry(seq)
+
+  def _stored(self, hkey, key):
+    """The value as CStore holds it. A string that does not decode (bad JSON, nesting too deep) comes back as that
+    string, for the verifier to name; only a failing read of CStore raises."""
+    try:
+      value = self.owner.chainstore_hget(hkey=hkey, key=key)
+    except Exception as exc:
+      raise AuditStoreError("Audit read unavailable") from exc
+    if isinstance(value, (str, bytes)):
+      try:
+        return json.loads(value)
+      except (ValueError, RecursionError):
+        return value
+    return value
+
+  def raw_head(self):
+    """RM-291: the head pointer exactly as CStore holds it, with no check of the entry it names; None when there is
+    none. The verifier judges its shape and walks the chain itself, so a damaged head is named, not an error."""
+    return self._stored(self.chain_key, "head")
+
+  def raw_entry(self, seq):
+    """RM-291: the stored entry at `seq` exactly as CStore holds it, without validation, for the verifier, which
+    must see a tampered or undecodable entry instead of an error; None when the slot is empty."""
+    return self._stored(self.chain_key, f"{seq:012d}")
+
   def _indexes(self, value):
     seq = value["seq"]
     if value["tenant_id"] is not None:
@@ -200,6 +233,14 @@ class CstoreAuditStore:
         except AuditStoreError:
           if attempt:
             raise
+
+  def own_seqs(self, tenant_id):
+    """The seqs the tenant's index names, sorted (the index only: no entry is read)."""
+    try:
+      fields = self.owner.chainstore_hkeys(hkey=self._tenant_key(tenant_id)) or []
+    except Exception as exc:
+      raise AuditStoreError("Audit listing unavailable") from exc
+    return sorted(int(field) for field in fields if isinstance(field, str) and len(field) == 12 and field.isdecimal())
 
   def list(self, *, tenant_id=None, actor=None, action=None, from_ms=None, to_ms=None,
            cursor=0, limit=100):
