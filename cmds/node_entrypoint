@@ -1,0 +1,62 @@
+#!/bin/sh
+###
+### node_entrypoint:
+###   The entrypoint of the node images (the ENTRYPOINT of the node Dockerfiles). It starts the inner Docker
+###   daemon with the unchanged base image entrypoint, then runs the node command as process 1.
+###
+###   The daemon keeps its store (images, containers, volumes) across node restarts. When it cannot start after
+###   a retry, this script stops the container and leaves the store available for the next start or inspection.
+###
+###   First of all it takes a lock beside the store, which the container then holds until it ends. A second
+###   container started on the cache folder of a running node stops at that lock: it starts no daemon and removes
+###   nothing.
+###
+###   Not an operator command: the container runtime runs it, once, when the node container starts.
+###
+
+# Create the parent folder on first start. The lock file stays beside the store so it can also protect offline
+# maintenance of the store directory.
+mkdir -p /edge_node/_local_cache/_bin/docker
+# Open the lock file (created empty when missing, never written) on descriptor 9 of this shell. Every process the
+# shell starts inherits that descriptor: the base entrypoint, dockerd and what dockerd starts, and the node command
+# that replaces the shell. A lock belongs to the open file, so it is held for as long as one of them runs, that is,
+# until the container ends, a kill included: nothing has to release or remove it. When the file cannot be opened
+# the shell stops here, non-zero.
+exec 9>>/edge_node/_local_cache/_bin/docker/29.lock
+# Take the lock, exclusive and without waiting. Another container that runs a node on this cache folder holds it,
+# and its daemon is using the store: stop here, non-zero, before a daemon is started and without removing anything.
+# A missing flock or a file system that refuses the lock stops the start in the same way. The lock is taken with
+# EE_DD=0 too: one node container per cache folder, whether it runs a daemon or not.
+flock -n 9 || { echo "The kept Docker store is locked by another container on this cache folder, or could not be locked: not starting." >&2; exit 1; }
+# Remove the file in which dockerd keeps the process number of the containerd it started (under its default
+# exec-root, /var/run/docker; docker/daemon.json sets no other), once, before the first try: at its start dockerd
+# takes a live process of that number for its containerd. A node container restarted in place (docker stop and
+# start, docker restart, a restart policy) keeps /var/run, which is on its own layer, and the base entrypoint removes
+# only docker*.pid there. In the container's new pid namespace processes are numbered from 1 again, in nearly the
+# same order, so the old number is often alive at the next start, as the new containerd itself ("failed to save
+# daemon pid to disk: process with PID ... is still running") or as another process ("containerd is still running",
+# then "timeout waiting for containerd to start"), and dockerd exits 1 on a healthy store. Safe after the lock: no
+# other node container uses this store, and no process of an earlier run of this container outlives its pid
+# namespace. The second try below needs no removal: the containerd of a failed first try does not outlive its
+# dockerd (stopped by it, or killed with it when the entrypoint's timeout or the kernel ends dockerd), so the file
+# holds at most a dead number, which dockerd passes over, as the processes of the second try get higher numbers.
+# Nothing else in /var/run/docker needs removing: dockerd and containerd remove each of their sockets before they
+# listen on it, and containerd cleans up, at its start, its state of tasks whose shim is gone.
+rm -f /var/run/docker/containerd/containerd.pid
+# One try to start the daemon, the same for both tries below; it ends with the base entrypoint's exit code.
+start_daemon() {
+  # The base image entrypoint launches dockerd in the background, waits until it answers (at most
+  # DOCKERD_READY_TIMEOUT, 120 s by default) and then runs the command it is given. That command is `true`, so the
+  # entrypoint returns here and dockerd stays behind as a child of process 1. With EE_DD=0 it starts no daemon and
+  # runs `true`. Only the node command below consumes the oracle secret and private update token. Remove them
+  # from the base entrypoint's environment so its long-lived daemon never inherits locally provisioned values.
+  env -u EE_ORACLE_R1FS_SECRET -u EE_GITVER /usr/local/bin/entrypoint.sh true
+}
+# Retry once for a transient failure. The base entrypoint's failure status cannot distinguish store damage from
+# configuration, privilege or readiness failures. Stop after the retry so the node does not run without Docker
+# and a corrected startup can reopen the same store.
+start_daemon || { echo "The inner Docker daemon did not start: trying once more." >&2; start_daemon; } || { echo "The inner Docker daemon did not start a second time. Kept Docker store preserved. Check the preceding daemon errors before restarting." >&2; exit 1; }
+# Run the node command the way the base entrypoint ran it: it replaces this shell, so the node is process 1,
+# receives the stop signal itself and has dockerd as its child, as before. Descriptor 9 stays open in it, and with
+# it the lock.
+exec "$@"

@@ -20,7 +20,7 @@ Notify app owners before rollout. Upgrade nodes (Core and runners), then coordin
 4. Add exactly one public polling endpoint. It returns progress, per-node and per-plugin state, errors, recent events, and recovery status together. Do not add separate status, history, event-stream, or discovery endpoints.
 5. Show deployment progress across every target node in Deeploy, including errors, cleanup, and restoration progress. Polling is sufficient; SSE and WebSockets are outside this scope.
 6. A create succeeds only when every required instance on every planned target node is ready. If a source-following workload is kept, commit the revision with outcome `waiting_for_source`. On a terminal failure, stop its pipeline on nodes where it started and prevent pending starts from completing afterward.
-7. A terminal update failure stops the rollout and restores the previous configuration. A kept workload failure commits the new revision and releases the previous revision's secrets.
+7. A failed update stops the rollout and restores the previous configuration after every required stop is confirmed. A kept workload failure commits the new revision and releases the previous revision's secrets.
 8. All affected components will be deployed together. No legacy deployment response handling, opt-in asynchronous flags, dual deployment protocols, or migration scripts are required. Decision 14 defines the narrow exception for existing pipelines resolving secrets after restart.
 9. Implementation and pull requests are authorized from current `develop` (Edge/frontend) and `main` (Core). Live deployments, chain writes, remote configuration changes, and production data changes remain outside scope.
 10. **2026-10-14 implementation clarification:** the coordinator is the oracle receiving each create/update request. Do not implement distributed locking, consensus, stable coordinator assignment, or automatic failover. Polling remains available through any oracle. Concurrent submissions through different oracles are not globally serialized; the client must reuse a request ID and discover an existing operation before deliberate retries.
@@ -195,6 +195,7 @@ A response must contain:
 - Last known workload health separately from operation outcome.
 - Observation timestamps, stale flags, source/authority version, and a suggested poll interval.
 - Structured errors with code, safe message, scope, failed phase, retryability, attempt count, and next retry time where applicable.
+- An ended blocked operation reports `phase: completed`, `outcome: failed`, `recovery: blocked`, and the non-retryable error `BLOCKED_OPERATION_ENDED`. `blocked_phase` identifies the expired retirement, failed-rollout stop, or restoration phase. `unconfirmed_nodes` lists every worker address whose stop or readiness made that phase incomplete.
 - Cleanup/restoration state for each affected node; metadata state.
 - Bounded recent events and continuation information.
 
@@ -268,7 +269,7 @@ Keep execution phase, outcome, recovery state, and current workload health separ
 | Kept create/update | Every planned instance is ready or kept. Commit the target revision and complete with outcome `waiting_for_source` and no recovery. |
 | Terminal create failure | failure detected → aborting → stopping_failed_rollout → finalizing_cleanup → completed; outcome `failed`, recovery `completed`, workloads confirmed stopped. |
 | Terminal update failure | failure detected → aborting → stopping_failed_rollout → restoring_previous → verifying_previous → finalizing_recovery → completed; outcome `failed`, recovery `completed`, previous configuration in effect. |
-| Incomplete cleanup/restoration | Remain in the applicable recovery phase with `recovery=blocked` or `in_progress`; preserve unresolved nodes, errors, retained secrets, and retry schedule. Do not claim completion. |
+| Incomplete cleanup/restoration | While recovery is active, report `recovery=blocked` or `in_progress`. On expiry, stop sending workload commands and finish with `BLOCKED_OPERATION_ENDED`, preserving unresolved nodes. |
 
 An operation can have an explicit failure reason while recovery is still active. Restoring the old revision does not turn the requested update into a success. A later runtime crash after an already completed successful operation changes current health; it does not rewrite historical rollout success or automatically trigger a new rollout policy.
 
@@ -281,9 +282,24 @@ Distinguish HTTP request timeout, node observation freshness, rollout readiness 
 - A source-following instance that reports a workload start, health, image pull or source-access failure stays deployed. At the deadline a reporting source-following instance can also be kept while it is starting. Use the stored plan to determine eligibility and require a matching mode from the node. Infrastructure and bound-instance failures abort the whole operation.
 - If a required node never reports before the rollout deadline, abort with a reason such as `READINESS_DEADLINE_EXCEEDED`. This proves policy failure, not that the node never started.
 - Once aborted, no further forward-deployment retries are allowed for that attempt. Recovery commands take precedence over delayed readiness success.
-- If recovery exceeds its budget, expose the unresolved state and required action. Continue scheduled reconciliation where safe; do not discard the operation or declare unreachable workloads stopped.
+- Missing previous-retirement or failed-rollout STOP receipts allow one extra hour beyond their phase deadline, including signed repairs and replacements. At default settings execution ends after 75 minutes with the missing workers named. Actual restoration readiness allows 24 additional readiness timeouts, six additional hours at the default. During a blocked phase a coordinator resends the same command or snapshot at most every 600 seconds. A restart may resend once before the next interval. An ended automatic relink does not retry the same move. An already-authorized repair or replacement follows its own signed handoff and publication rules.
+- Whole-job delete allows one additional hour after its retirement deadline, or 75 minutes from phase start at defaults. Admission returns `202`. A conflicting mutation to the same job returns `409` while the operation is active. Every planned worker must confirm shutdown for deletion to succeed. On failure the coordinator preserves the job metadata and published credentials, and names the workers whose shutdown remained unconfirmed.
 
-Implemented defaults: preparation deadline 120 seconds; deployment/restoration readiness deadline 900 seconds (15 minutes; `DEPLOYMENT_READINESS_TIMEOUT`); worker wake-up 2 seconds using local operation/report replicas without namespace repair; CStore write timeout 5 seconds with one retry; nodes publish signed reports only on state change (15-second confirmation wait, retried until confirmed) and continue to report source-following status and version changes after readiness. The node replays its latest signed current field to an intended oracle that missed the observation or whose restart NetMon detected, preserving its sequence and timestamp. Bound instances stop reporting after confirmed readiness. Readiness pairs the latest ready report with NetMon command/control liveness instead of report age. Cleanup deadlines expose blocked recovery and keep reconciliation running; they never substitute for stop evidence. Operation events retain 128 entries and each signed record uses eight sequence slots. Abort/history identities have no automatic expiry.
+The first worker pass through retirement saves its deadline after preparation, custody preflight, and queueing. An in-progress retirement keeps that deadline across a restart.
+
+The coordinator checks the per-job deletion plan with a compatible custodian before dispatch. A signed publication names the coordinator to contact when ingress lacks the job's history. A legacy CID-only job proceeds with its recorded placement when there are no known handoff attempts. Signed handoffs and their custody reservations extend the same checks to that job. A surviving reservation defers dependent operations until custody has the corresponding terminal signed history, including when the new pointer has already published.
+
+An ordinary wallet update with a different target set is a placement change even when its signed operation has no mutation name. If cleanup loses B, a later stateless proposal includes B and the published workers. Custody checks the same saved history. A new review cannot accept an unconfirmed worker whose attempted configuration introduced persistent storage. An ordinary update of a job already known to have unresolved workers requires their disposition or a fresh signed stateless review. The delete sends an exact deploy or restore stop against each abandoned attempt before completing whole-job retirement.
+
+An accepted ordinary update checks newly available handoff history before retiring the published workers. If the history shows a missing worker, the queued update fails without starting a rollout. An update that sent no retirement commands releases its unused deploy and restore grants while preserving the published credentials.
+
+Paid scale-up and confirmed license relink have the same worker-disposition requirement. Scale-up adds workers to the signed deployment target set. A relink moves an existing workload to a new address and already uses that new address for its retirement and restore plans. New signed relinks also retain the original published addresses. Earlier relinks identify that transition through the signed relink operation. For both operations a missing deploy STOP or a missing restoration keeps the exact worker and attempt in the next review and deletion. An authorized same-host repair or stateless child can inherit the active relink only through its verified signed parent reservation. An owner transfer or resource redistribution that retains the same workers adds no placement reservation.
+
+When a signed publication identifies a placement coordinator, another receiving oracle forwards a genuine placement update or scale-up over the bounded encrypted relay. The automatic relink monitor on the signed writer handles its own confirmed ChainDist event. The designated writer rechecks the original wallet body in the ordinary update domain. If it cannot be reached the API returns a retryable per-job response. A same-placement settings request on a healthy job can publish locally and preserves that worker-history route. A stock-only custodian cannot confirm an upgraded coordinator's new placement reservation. No worker receives a command for that move while preparation waits. After preparation expires and its staged grants are cleaned, the owner can submit a new request to an upgraded custodian through the ordinary update endpoint.
+
+Upgrade workers, then at least one serving dAuth seed, then the receiving coordinators. Until a compatible custodian can check the plan, an upgraded coordinator defers new whole-job deletes before dispatch. A cold ingress with only a CID cannot tell whether a capable custodian reserved a move. An older coordinator can send retirement commands before an upgraded custodian checks publication. The upgraded custodian rejects a tombstone that omits a known handoff. Independent paid creates continue normally during this interval.
+
+Implemented defaults: preparation deadline 120 seconds; deployment/restoration readiness deadline 900 seconds (15 minutes; `DEPLOYMENT_READINESS_TIMEOUT`); worker wake-up 2 seconds using local operation/report replicas without namespace repair; CStore write timeout 5 seconds with one retry; nodes publish signed reports only on state change (15-second confirmation wait, retried until confirmed) and continue to report source-following status and version changes after readiness. The node replays its latest signed current field to an intended oracle that missed the observation or whose restart NetMon detected, preserving its sequence and timestamp. Bound instances stop reporting after confirmed readiness. Readiness pairs the latest ready report with NetMon command/control liveness instead of report age. Operation events retain 128 entries and each signed record uses eight sequence slots. Abort/history identities have no automatic expiry.
 
 ### Terminal create failure cleanup
 
@@ -319,8 +335,8 @@ The existing per-job mutable dAuth bundle is insufficient if both previous and a
 - Keep secrets protected and bind each bundle to its configuration revision and authorization scope.
 - Stage a new immutable revision without prematurely replacing the authoritative current revision or deleting the previous bundle.
 - During a successful update, retain the previous version until the rollback obligation and active-use conditions permit cleanup.
-- During a failed update, retain both versions until all affected nodes are confirmed restored/stopped and neither needs the attempted bundle.
-- During failed-create cleanup, retain the attempt's secrets while any dispatched instance could still be running or stopping.
+- During active recovery, retain the credentials needed for cleanup or restoration.
+- When a blocked ordinary operation ends, revoke its abandoned deploy revision. Preserve the previous and restore credentials that a workload can still need. An update whose failed targets have not all stopped ends without starting restoration.
 - Cleanup must be retryable and reference-aware. A deadline alone never establishes that secrets are unused.
 - Existing secret-path selection, redaction, owner checks, and reveal rules remain security requirements. No plaintext secrets in operation events, errors, polling responses, logs, or ordinary R1FS definitions.
 
@@ -336,6 +352,8 @@ monitoring already recorded that job as started. Owner and resource validation
 still apply. Incomplete cleanup, unrelated jobs/owners, and newer successful
 operations do not grant this reuse permission.
 
+After a blocked create ends, the coordinator can still confirm cleanup once it has revoked the abandoned deploy revision and received signed stop evidence for the exact attempt from every planned worker. It checks its local reports once a minute and preserves the final failure and its original `unconfirmed_nodes`. Only the cleanup state changes, and the user can then submit a manual retry. Late reports never trigger more workload commands for an ended operation.
+
 Deployment operations do not prepare, broadcast, reconcile, cancel or track blockchain transactions. Completion and subsequent operation admission depend only on the coordinator's runtime, metadata and recovery state. Polling does not expose settlement fields, and the UI does not show settlement indicators.
 
 The existing ChainDistMonitor continues its independent pending-job confirmation, launch-recovery and closable-job handling. This lifecycle does not promise blockchain reconciliation for arbitrary changes to an already-active job's placement. Payment/ownership/resource validation at admission remains unchanged. Runtime cleanup never implies a refund or payment reversal.
@@ -349,6 +367,7 @@ The existing ChainDistMonitor continues its independent pending-job confirmation
 - On a lost acceptance response, look up by request ID or resubmit the same signed semantic request/key. Do not generate a fresh request ID automatically.
 - Reopen active/latest tracking by job ID after refresh, navigation, logout/login where authorized, or oracle change.
 - A paid draft becomes a tracked deployment after acceptance. Keep enough identifiers to resume it; do not leave a second actionable create draft for the same accepted operation.
+- The dashboard lists failed creates tracked by a paid draft in the browser. Show `Deployment failed · Paid` with cleanup progress and a link to the operation. A failed delete shows `Delete failed` and identifies every worker whose shutdown remained unconfirmed. A create retry requires confirmed cleanup, reopens the saved configuration, and signs a new create under the same paid job ID. A successful retry supersedes the failed draft on the dashboard.
 - UI polling failures affect a connection/freshness indicator only. Keep the last observed result and avoid repeated failure toasts.
 
 ### Progress presentation
@@ -521,6 +540,7 @@ To resume after compaction:
 - Container readiness reports actual health and build/pull failures. Cleanup verifies Docker absence and preserves volumes. Managed CockroachDB additionally verifies planned certificate fingerprints and authenticated verify-full SQL before readiness. Its isolated real-binary old/new/old certificate recovery test passed with data preservation; see the linked recovery document for the exact offline command and limitations.
 - Canonical pointers and current dAuth bundles carry signed monotonic storage generations. A restored runtime retains its previous content revision while its metadata commit advances the storage generation; later creates/updates/deletes advance beyond it. Delete tombstones reject stale repair, and explicit higher generations permit paid job reuse. Every new attempt also advances beyond all verified observed attempts for the job, including failed preparation/create attempts, so clock skew cannot hide a retry in job-only polling. The receiving oracle also coordinates existing CSP owner transfer through the revision lifecycle; rollback preserves the newly authorized owner.
 - A generic worker or container app follows its branch or image tag unless its instance has `PINNED_VERSION: true`. A pinned worker takes `VCS_DATA.COMMIT` (40 lowercase hex digits). A pinned container takes `IMAGE_DIGEST` (a registry digest beginning with `sha256:` and 64 lowercase hex digits). Both fields name content in the configured repository. The worker's base image follows its own pull policy. Catalogue services keep their existing runtime bindings.
+- A bound container restores its recorded image by local ID or exact saved registry digest. The same digest can have different local IDs across Docker image stores. The configured tag can recover the binding when it resolves to the recorded ID.
 - Deployment transaction tracking and consensus gates were removed per the completion clarification. Existing blockchain monitor and SDK transaction submission behavior remain unchanged; no deployment nonce reservation, cancellation or prepared-transaction API is introduced.
 - Frontend implementation initially delegated to Claude; Codex completed final retry work after the specialist session limit. Persisted request identity, uncertain acceptance lookup, refresh/account/oracle-scoped polling, node/instance/recovery progress, and create/update/delete integration are implemented. Scale-up uses the update lifecycle. Unknown update acceptance blocks new payments/allocations; an exact signed resend is held in memory only. Missing replica state or elapsed time cannot authorize discarding an unresolved submission. Escrow node count is refreshed before another node-extension payment. These safeguards do not provide cross-tab or cross-oracle consensus.
 - Offline verification: Container Apps 484 tests passed; Worker 17 passed; dAuth/reveal 63 passed; SDK direct-client 6 and secret-client 19 passed; transaction-specific additions and their tests were removed. Core focused lifecycle/CStore/secrets checks after transaction removal: 95 passed (lifecycle module now 45 tests). HSync 9 passed. Before removal, Core broad discovery ran 467 tests with eight errors and one skip; an isolated base-HEAD run (415 tests) reproduced the identical eight errors and skip. Failures: five node-oracle fixtures missing `evm_network`, one shutdown fixture missing `config_data`, absent structured training pipeline module, and Torch stub missing `dtype`. These remain outside this change. Final full Deeploy suite after transaction decoupling: 371 tests passed, including retry-generation ordering under clock skew.
@@ -760,6 +780,38 @@ received the replacement and keeps the previous saved pointer. Status carries
 forward `unconfirmed_previous_nodes` and clears a reused address after
 successful takeover. This operation updates the Deeploy runtime
 placement. On-chain node allocation and rewards follow the existing contract.
+
+A failed, previously published handoff keeps the prior publication and its signed
+history. The owner can review a fresh stateless move. The proposal names the
+previous placement and every unresolved handoff worker, and the receiving
+coordinator checks that scope again on approval. A late authenticated STOP can
+reduce this set. Each signed replacement keeps the previous published worker
+bindings in its plan before changing the pointer, including on the first move.
+A heartbeat or elapsed time supplies no shutdown evidence.
+Jobs with persistent volumes and managed services retain their state and require
+their normal recovery procedure. A never-published paid successor retains its
+single reservation until both attempts have confirmed cleanup and abandoned
+grants have been revoked.
+
+Whole-job deletion on a previously published job checks the escrow owner,
+signed revision, saved placement and prior handoff attempts. Its custodian
+checks this job’s scope before the first command. The new delete can reissue
+STOP for an exact abandoned deploy or restore attempt, including a worker that
+came online after missing the command. It then obtains fresh retirement
+receipts for the whole placement before publishing a tombstone. The historical
+failed attempt stays terminal throughout. If deletion also times out, the
+published pointer and remaining workers are retained.
+
+A receiving oracle uses the authenticated publication writer when its local
+handoff history is cold. An available signed unresolved history takes
+precedence. A custodian with a retained job marker waits for matching signed
+history before accepting the scope. A legacy CID-only pointer does not identify
+its writer. Sites should deploy a capable custodian after updating workers and
+before enabling updated coordinators. A new coordinator paired only with stock
+custody returns retryable HTTP 503 for new whole-job delete requests, including
+healthy jobs. The owner can reuse the same request ID on a capable custodian.
+Ordinary paid creation remains available during that interval.
+
 The coordinator uploads the redacted R1FS metadata before persisting the signed
 publication pointer and sending it to dAuth. A retry uses that exact pointer.
 When readiness or placement can no longer be verified after a possible custody
@@ -801,3 +853,15 @@ Publish Core 7.7.363 before building Edge. Upgrade the target workers, the
 serving oracles, and dAuth before enabling the updated editor. Stateless
 operations use versioned phases so earlier coordinators and custodians cannot
 interpret a persisted replacement as an ordinary update.
+
+### Recovering a failed first paid create
+
+An escrow owner or authorized job editor can start a stateless successor after a failed first rollout when the chain already records a start and active workers, the paid execution term remains current, and Deeploy never published a pipeline. The chain monitor can record a start when it sees one of the original workers, before the deployment passes readiness. A registered start fences ordinary create on an oracle with an empty operation replica. A terminal failed rollout with a paid job still marked unstarted remains blocked until its workers supply signed cleanup evidence. Stateful and managed services retain the confirmed-cleanup path.
+
+1. Request `POST get_failed_create_recovery_preview` in wallet domain `get failed create recovery preview`. Sign the normal versioned wallet envelope with a fresh hexadecimal timestamp nonce and the fields `network`, `job_id`, `coordinator`, `source_operation_id` and an ordered `target_nodes` array. Read the original operation and coordinator from `get_deployment_status`. Select one distinct online licensed worker per paid slot. Core 7.7.363 introduced the fenced worker command. The original coordinator checks the direct heartbeat for that capability.
+2. A signed `status=reviewable` response includes a `proposal` containing `version`, `network`, `job_id`, `app_id`, `coordinator`, `parent` (operation ID, sequence and plan CID), `expected_revision`, `unconfirmed_nodes`, `target_nodes`, `replacement_licenses`, `paid_nodes` and `components` (signature and instance ID pairs). Before offering this review the original coordinator obtains a fresh signed dAuth status for the exact failed source and abandoned deployment revision. The custodian verifies the revocation marker and the erased grant. A missing row, unavailable custodian or older custodian produces a blocked response with a reason. The preview carries only public metadata.
+3. Display the unresolved workers and the possibility that an old copy can continue to run. Submit a fresh create configuration in wallet domain `recover failed create` to `POST recover_failed_create`. Include the original job, stable component IDs, ordered targets, fresh protected inputs and a new stable `request_id`. Add `repair` with `recover_failed_create: true`, `accept_unconfirmed_stop: true`, and the complete reviewed `proposal`. The usual create payment, resource and node checks apply. Before writing the new plan, child or source hold, the original coordinator obtains fresh custody confirmation and binds it to the same signed source at reservation. If confirmation is unavailable, the endpoint returns HTTP 503 and the same request can be retried after custody recovers. After an uncertain response, resend the same signed input and request ID.
+4. HTTP 202 returns the normal operation identifiers. Poll `get_deployment_status` by operation ID or by job, request ID and kind `create`. The successor has mutation `failed_create_replacement_v1`, its own higher revision, `source_operation_id` and `unconfirmed_previous_nodes`. The source continues to report its original failed outcome, failed phase and unresolved workers, with an additional `successor_operation_id`. HTTP 400 reports invalid input, 409 reports a conflict and 503 indicates uncertain availability.
+5. The custodian verifies the signed source reservation and reads both the revocation and erasure of the abandoned deploy grant. Fresh grants bind the reviewed licenses, recipients and source. Only compatible custodians can stage or serve them. The coordinator records dispatch intent before a fenced worker start. Readiness and signed custody publication precede the deployment pointer. An interrupted or failed child retains its own cleanup and the older unresolved history. The original paid retry becomes available after full signed cleanup when no successor has published or remains active. An ingress that has received only a signed source carrying a successor hold forwards an ordinary create request to the signing coordinator. Until that coordinator can resolve the child, the retry returns HTTP 503. A published successor retains the job. A failed successor and its source must both confirm cleanup before the coordinator can reuse the payment.
+
+The new operation uses versioned internal phase and grant fields. Earlier coordinators cannot advance it and earlier custodians cannot authorize its grants. During rollout, direct the new endpoints to upgraded Deeploy and dAuth services. If the original coordinator or an authorized route to it is unavailable, the client retains the same request ID for retry.

@@ -87,6 +87,8 @@ Key groups in `.env.template`:
 - MQTT: `EE_MQTT_*`
 - Tunnel/auth/token settings: `EE_NGROK_*`, `EE_GITVER`, `EE_OPENAI`, `EE_HF_TOKEN`
 
+A seed can provision `EE_GITVER` for private update reads. The signed dAuth reply supplies a configured token to admitted Edge nodes and SDK clients. An absent value leaves the client's local setting intact. The node’s inner Docker daemon and managed apps do not inherit this token. Managed apps can use credentials supplied by their own job configuration.
+
 dAuth distributes an ordered broker list alongside the legacy single host.
 See [MQTT broker failover](docs/mqtt-broker-failover.md) for allocation order,
 receiver dependencies, validation, and rollout/rollback guidance.
@@ -130,6 +132,20 @@ Most runtime artifacts are written under `_local_cache/` (mounted volume):
 
 - Kubernetes manifests require manual validation before production use:
   - `k8s/README.md`, `k8s/edgenode-deploy.yaml`, `k8s/edgenode-sa.yaml`, and `k8s/edgenode-storage.yaml` contain naming/path mismatches that should be reconciled first.
+
+#### Inner Docker startup fails
+
+Check the daemon errors in the node's container logs. The entrypoint retries once and preserves the inner Docker
+store if startup fails again. Correct the settings, host prerequisites or readiness timeout and restart the node
+with the same `_local_cache` mount to reuse its images, containers and volumes.
+
+If the store itself is confirmed unusable, stop the node service and every other container that uses the cache.
+Keep them stopped during maintenance. In the mounted cache, acquire an exclusive `flock` on `_bin/docker/29.lock`
+and hold it while moving `_bin/docker/29` to a new sibling path on the same filesystem. Keep the saved store and
+the lock file in place. The next start creates an empty inner Docker store. To restore the saved store, stop the
+cache users again, take the same lock, move the replacement store to its own sibling path, then move the saved
+store back to `_bin/docker/29`. An older image that removes the store after a failed retry can still erase the
+active store if restarted against this cache.
 
 ## Technical Details
 
