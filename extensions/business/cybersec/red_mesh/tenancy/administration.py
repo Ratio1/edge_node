@@ -23,6 +23,7 @@ from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_addre
 from .deployment_nodes import named_entry, node_readiness
 from .assets import canonical_digest, normalize_name, valid_digest
 from .integrations import integration_ids, valid_integration_id
+from .engagement_anchors import RESUBMITTABLE_STATES, anchor_view
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
                           engagement_id_for, normalize_asset_requests,
                           normalize_context, asset_scope, with_scope,
@@ -1684,6 +1685,13 @@ class TenantAdministrationService:
         return contract_id, block["superseded_by"]
     return None, None
 
+  def _anchor_view(self, kind, row):
+    """RM-105 phase 2: the DTO block of one anchor row. A row that cannot be read does not hide the engagement."""
+    try:
+      return anchor_view(self.store.get(kind, row["tenant_id"], row["engagement_id"]))
+    except TenantStoreError:
+      return {"status": "pending", "reason": "anchor_unreadable"}
+
   def _engagement_row(self, row, tenant=None):
     if row is None:
       raise TenantStoreError("Engagement readback is unavailable")
@@ -1715,8 +1723,9 @@ class TenantAdministrationService:
       # RM-165: each only when the row has it.
       **{camel: row[key] for key, camel in (("exclusions", "exclusions"), ("window_tz", "windowTz"),
                                             ("declared_source_ips", "declaredSourceIps")) if key in row},
-      # No registry function anchors an arbitrary hash yet (owner, 2026-09-28): always pending.
-      "anchor": {"status": "pending"},
+      # RM-105 phase 2: the anchor rows, read as they are; the engagement row never holds them.
+      "anchor": self._anchor_view("engagement_anchor", row),
+      **({} if row["active"] else {"revokeAnchor": self._anchor_view("engagement_revoke_anchor", row)}),
       "active": row["active"], "createdBy": row["created_by"], "createdAt": row["created_at"],
       "status": self._engagement_status(row), "contractId": contract_id, "contractSupersededBy": superseded_by,
       "contractArchived": contract_id is not None and contract_id != _contract_in_force(tenant),
@@ -2010,6 +2019,37 @@ class TenantAdministrationService:
       "active": False, "revoked_by": account.account_id,
       "revoked_at": datetime.now(timezone.utc).isoformat(), "revoke_reason": reason})
     return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant),
+            "replayed": False}
+
+  @_endpoint
+  def resubmit_engagement_anchor(self, actor, tenant_id, engagement_id, anchor="engagement", audit=None):
+    """RM-105 phase 2: ask the anchor sweep to send a `failed` or `mismatched` anchor again. A full-portfolio
+    Super-Tenant Admin only. The request only marks the row (`resubmit_requested_*`); the sweep reads the
+    registry, then sends, so this call never touches the chain. `anchor` is `engagement` or `revoke`. The registry
+    anchors a key once: a resubmit cannot repair an attester or digest mismatch (the sweep finds the existing
+    event and the read-back returns the row to `mismatched`); it repairs a failed send or a lost read."""
+    tenant, account = self._platform_tenant(actor, tenant_id)
+    engagement_id = self._engagement_id(engagement_id)
+    kind = {"engagement": "engagement_anchor", "revoke": "engagement_revoke_anchor"}.get(anchor) \
+      if isinstance(anchor, str) else None
+    if kind is None:
+      raise AdministrationDenied(400, "invalid_request")
+    engagement = self.store.get("engagement", tenant_id, engagement_id)
+    if engagement is None:
+      raise AdministrationDenied(404, "not_found")
+    record = self.store.get(kind, tenant_id, engagement_id)
+    if record is None or record["status"] not in RESUBMITTABLE_STATES:
+      raise AdministrationDenied(409, "anchor_not_resubmittable")
+    if "resubmit_requested_at" in record:
+      return {"engagementId": engagement_id, "anchor": anchor_view(record), "replayed": True}
+    if audit:
+      audit.before("engagement_anchor_resubmit_requested", account, "engagement", engagement_id,
+                   {"tenant_id": tenant_id, "engagement_id": engagement_id, "anchor": anchor,
+                    "engagement_hash": engagement["engagement_hash"]}, tenant_id=tenant_id)
+    self.store.put(kind, tenant_id, engagement_id, record={
+      **record, "resubmit_requested_by": account.account_id,
+      "resubmit_requested_at": datetime.now(timezone.utc).isoformat()})
+    return {"engagementId": engagement_id, "anchor": anchor_view(self.store.get(kind, tenant_id, engagement_id)),
             "replayed": False}
 
   def _change_suspension(self, actor, tenant_id, engagement_id, reason, suspend, audit):
@@ -2465,7 +2505,9 @@ class TenantAdministrationService:
   # RM-133: the tenant's contract drafts go with it (their files are in `_tenant_document_refs`).
   # RM-139: the retired tenant `integration` rows are deleted at plugin start, not here.
   # RM-261: the supporting documents of its engagements and contracts go with it, rows and files.
-  _DELETABLE_KINDS = ("engagement", "tenant_node", "tenant_contract_draft", "supporting_document")
+  # RM-105 phase 2: the engagement anchor rows go with their engagements.
+  _DELETABLE_KINDS = ("engagement", "tenant_node", "tenant_contract_draft", "supporting_document",
+                      "engagement_anchor", "engagement_revoke_anchor")
 
   def _tenant_for_delete(self, actor, tenant_id):
     account = self._actor(actor)

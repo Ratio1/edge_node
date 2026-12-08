@@ -16,6 +16,7 @@ from ..super_tenant_profile import validate_super_tenant_profile
 from ..tenant_assets import validate_tenant_asset
 from ..tenant_contracts import validate_tenant_contract_draft
 from ..supporting_documents import validate_supporting_document
+from ..engagement_anchors import validate_engagement_anchor
 
 MAX_ENUMERATED_RECORDS = 10000
 # RM-107 retired the tenant `asset` kind (the engagement owns its targets): a kind outside this list
@@ -30,10 +31,12 @@ MAX_ENUMERATED_RECORDS = 10000
 # RM-155: `account_profile` is the person behind an account, keyed by the account id.
 # RM-261: `supporting_document` is keyed `(tenant_id, owner_id, sd_<uuid>)`; its owner is an engagement or a contract.
 # RM-292 phase 4a: `signing_policy_default` is one row per deployment, keyed `deployment`; the service reads it.
+# RM-105 phase 2: `engagement_anchor` and `engagement_revoke_anchor` are keyed `(tenant_id, engagement_id)`, one row
+# each, written by the anchor sweep; no row means pending, and the engagement row is never rewritten for them.
 _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration", "engagement", "tenant_draft",
                     "engagement_draft", "super_tenant_profile", "tenant_asset", "tenant_contract_draft",
                     "super_tenant_branding", "super_tenant_integration", "account_profile", "supporting_document",
-                    "signing_policy_default"})
+                    "signing_policy_default", "engagement_anchor", "engagement_revoke_anchor"})
 
 
 class CstoreTenantAdministrationStore:
@@ -134,6 +137,11 @@ class CstoreTenantAdministrationStore:
         validate_supporting_document(raw, ids)
       except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         raise TenantStoreError("Invalid supporting document storage record") from exc
+    if kind in ("engagement_anchor", "engagement_revoke_anchor"):
+      try:
+        validate_engagement_anchor(raw, ids)
+      except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+        raise TenantStoreError("Invalid engagement anchor storage record") from exc
     return raw
 
   def put(self, kind, *ids, record):
@@ -263,6 +271,31 @@ class CstoreTenantAdministrationStore:
   def list_engagements(self, tenant_id):
     self._location("engagement", (tenant_id,))
     return [self._validate(raw, "engagement", ids) for ids, raw in self._fields("engagement", tenant_id)]
+
+  def list_all_engagements(self):
+    """RM-105 phase 2: `(rows, unreadable)`: every validated engagement of the namespace, and the ids of the rows
+    that do not validate, so one corrupt row costs only itself in the anchor sweep (as `list_tenant_records`)."""
+    rows, unreadable = [], []
+    for ids, raw in self._fields("engagement", on_invalid_field=unreadable.append):
+      try:
+        rows.append(self._validate(raw, "engagement", ids))
+      except TenantStoreError:
+        unreadable.append(ids)
+    return rows, unreadable
+
+  def list_engagement_anchors(self, kind):
+    """RM-105 phase 2: every anchor row of one kind (`engagement_anchor` or `engagement_revoke_anchor`) as
+    `{(tenant_id, engagement_id): row}`; a row that does not validate is left out, so the sweep treats it as
+    absent and the chain read decides (the registry anchors a key once)."""
+    if kind not in ("engagement_anchor", "engagement_revoke_anchor"):
+      raise TenantStoreError("Invalid tenant storage binding")
+    found = {}
+    for ids, raw in self._fields(kind, on_invalid_field=lambda ids: None):  # a malformed key skips only its row
+      try:
+        found[tuple(ids)] = self._validate(raw, kind, ids)
+      except TenantStoreError:
+        continue
+    return found
 
   def list_supporting_documents(self, tenant_id, owner_id):
     """RM-261. One owner's supporting documents, oldest first; a malformed one fails the read closed."""

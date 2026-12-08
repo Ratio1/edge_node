@@ -131,6 +131,21 @@ DEFAULT_ATTESTATION_CONFIG = {
   "PRIVATE_KEY": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400.0,
   "RETRIES": 2,
+  # RM-105 phase 2 (engagement anchors). `ANCHOR_CONFIRMATIONS` is the one confirmation threshold: a submitted
+  # anchor is `verified` once its receipt block is at or below the chain's `finalized` block; an RPC with no
+  # finalized tag counts this many blocks on top of the receipt block instead. The sweep runs every
+  # `ANCHOR_SWEEP_SECONDS`, submits at most `ANCHOR_BATCH` anchor attempts (submits and re-reads) per run, and re-reads a verified anchor
+  # every `ANCHOR_REREAD_SECONDS`.
+  "ANCHOR_CONFIRMATIONS": 12,
+  "ANCHOR_SWEEP_SECONDS": 60.0,
+  "ANCHOR_BATCH": 20,
+  "ANCHOR_REREAD_SECONDS": 21600.0,
+  # Per-sweep time budget (checked between rows) and how long a submitted anchor may have no receipt before
+  # the sweep reads the registry and, when the key is not anchored and the node lost the transaction, sends again.
+  "ANCHOR_BUDGET_SECONDS": 10.0,
+  "ANCHOR_DROP_SECONDS": 1800.0,
+  # Seconds one RPC call of the sweep may take (the web3 client's timeout); the sweep also stops at its budget.
+  "ANCHOR_RPC_TIMEOUT": 10.0,
 }
 
 # The `DEMO` block holds what the edge does on behalf of the Navigator's Demo, one sub-block per
@@ -571,6 +586,13 @@ def get_attestation_config(owner):
     if retries < 0:
       retries = defaults["RETRIES"]
 
+    def _anchor_setting(name, kind, minimum):
+      try:
+        value = kind(merged.get(name, defaults[name]))
+      except (TypeError, ValueError):
+        return defaults[name]
+      return value if value >= minimum else defaults[name]
+
     return {
       "ENABLED": enabled,
       "PROOF": proof,
@@ -582,6 +604,13 @@ def get_attestation_config(owner):
       "PRIVATE_KEY": private_key,
       "MIN_SECONDS_BETWEEN_SUBMITS": min_seconds,
       "RETRIES": retries,
+      "ANCHOR_CONFIRMATIONS": _anchor_setting("ANCHOR_CONFIRMATIONS", int, 1),
+      "ANCHOR_SWEEP_SECONDS": _anchor_setting("ANCHOR_SWEEP_SECONDS", float, 1.0),
+      "ANCHOR_BATCH": _anchor_setting("ANCHOR_BATCH", int, 1),
+      "ANCHOR_REREAD_SECONDS": _anchor_setting("ANCHOR_REREAD_SECONDS", float, 1.0),
+      "ANCHOR_BUDGET_SECONDS": _anchor_setting("ANCHOR_BUDGET_SECONDS", float, 0.1),
+      "ANCHOR_DROP_SECONDS": _anchor_setting("ANCHOR_DROP_SECONDS", float, 1.0),
+      "ANCHOR_RPC_TIMEOUT": _anchor_setting("ANCHOR_RPC_TIMEOUT", float, 1.0),
     }
 
   return resolve_config_block(

@@ -162,11 +162,16 @@ class _AttestationMixin:
 
   # --- RM-295: the deployment's RedMesh registry ---------------------------------------------
 
-  def _attestation_web3(self):
-    """A Web3 on the node's EVM network RPC (`EE_DAUTH_RPC`)."""
+  def _attestation_web3(self, timeout=30, retries=True):
+    """A Web3 on the node's EVM network RPC (`EE_DAUTH_RPC`); `timeout` is the seconds one RPC call may take.
+
+    `retries=False` turns the provider's own request retries off, so one call posts its bytes once (a broadcast
+    whose answer is lost must not be posted again by the client; the anchor sweep decides what happens next).
+    """
     from web3 import Web3
     rpc_url = self.bc.get_network_data()["EE_DAUTH_RPC"]
-    return Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": 30}))
+    kwargs = {} if retries else {"exception_retry_configuration": None}
+    return Web3(Web3.HTTPProvider(rpc_url, request_kwargs={"timeout": timeout}, **kwargs))
 
   def _attestation_expected_chain_id(self):
     return registry.EVM_NETWORK_CHAIN_IDS.get(self.bc.get_evm_network())
@@ -183,7 +188,7 @@ class _AttestationMixin:
       return None
     return address if isinstance(address, str) else None
 
-  def _attestation_registry_check(self, address):
+  def _attestation_registry_check(self, address, web3_options=None):
     """The cached startup check of a configured address; runs on first use, once per address.
 
     A definitive failure (wrong chain, no contract code) is cached. An RPC error is not, so the next
@@ -193,7 +198,8 @@ class _AttestationMixin:
     if isinstance(cached, dict) and cached.get("address") == address:
       return cached
     try:
-      ok, reason = registry.check_registry(self._attestation_web3(), address, self._attestation_expected_chain_id())
+      w3 = self._attestation_web3(**(web3_options or {}))
+      ok, reason = registry.check_registry(w3, address, self._attestation_expected_chain_id())
     except Exception as exc:
       return {"address": address, "ok": None, "reason": f"rpc_unavailable ({type(exc).__name__})"}
     result = {"address": address, "ok": ok, "reason": reason}
@@ -202,7 +208,7 @@ class _AttestationMixin:
       self.P(f"[ATTESTATION] Registry {address} is not usable: {reason}. On-chain proof is disabled.", color='y')
     return result
 
-  def get_attestation_status(self, *, check_registry=True):
+  def get_attestation_status(self, *, check_registry=True, web3_options=None):
     """What the node says about on-chain proof: `state` (`enabled` or `disabled`) and why.
 
     A disabled state never blocks a job, launch or report: an unusable registry, a failed startup check
@@ -229,34 +235,39 @@ class _AttestationMixin:
               "reason": "ATTESTATION.REGISTRY_ADDRESS is the shared Ratio1 attestation registry"}
     if not check_registry:
       return {**base, "state": "enabled", "code": "ok", "reason": "enabled"}
-    check = self._attestation_registry_check(cfg["REGISTRY_ADDRESS"])
+    check = self._attestation_registry_check(cfg["REGISTRY_ADDRESS"], web3_options)
     if check["ok"] is None:
       return {**base, "state": "disabled", "code": "rpc_unavailable", "reason": check["reason"]}
     if not check["ok"]:
       return {**base, "state": "disabled", "code": "registry_check_failed", "reason": check["reason"]}
     return {**base, "state": "enabled", "code": "ok", "reason": "enabled"}
 
-  def _attestation_ready(self, label):
-    """(config, key) when a registry attestation may be submitted now, else None after logging why."""
+  def _attestation_ready(self, label, reasons=None, web3_options=None):
+    """(config, key) when a registry attestation may be submitted now, else None after logging why.
+
+    A list as `reasons` takes the refusal text instead of the log (the periodic anchor sweep logs once per change);
+    `web3_options` are the `_attestation_web3` keywords (`timeout`, `retries`) of the startup registry check.
+    """
+    note = self.P if reasons is None else (lambda message, **_: reasons.append(message))
     cfg = get_attestation_config(self)
     if cfg["LEGACY_ENABLED_FALSE"]:
-      self.P("[ATTESTATION] ATTESTATION.ENABLED=false is deprecated; use ATTESTATION.PROOF=\"disabled\".", color='y')
+      note("[ATTESTATION] ATTESTATION.ENABLED=false is deprecated; use ATTESTATION.PROOF=\"disabled\".", color='y')
     if cfg["PROOF_INVALID"]:
-      self.P("[ATTESTATION] ATTESTATION.PROOF is not 'enabled' or 'disabled'; 'enabled' is used.", color='y')
+      note("[ATTESTATION] ATTESTATION.PROOF is not 'enabled' or 'disabled'; 'enabled' is used.", color='y')
     self._attestation_failure_code = None  # each attempt records why it submitted nothing
-    status = self.get_attestation_status()
+    status = self.get_attestation_status() if web3_options is None else self.get_attestation_status(web3_options=web3_options)
     if status["state"] == "disabled" and status["code"] == "proof_disabled":
       self._attestation_failure_code = "attestation_disabled"
-      self.P(f"[ATTESTATION] On-chain proof disabled. {label} skipped.")
+      note(f"[ATTESTATION] On-chain proof disabled. {label} skipped.")
       return None
     if status["state"] != "enabled":
       self._attestation_failure_code = "rpc_unavailable" if status["code"] == "rpc_unavailable" else "attestation_disabled"
-      self.P(f"[ATTESTATION] {status['reason']}. {label} skipped.", color='y')
+      note(f"[ATTESTATION] {status['reason']}. {label} skipped.", color='y')
       return None
     key = self._attestation_get_tenant_private_key()
     if key is None:
       self._attestation_failure_code = "no_tenant_key"
-      self.P("[ATTESTATION] ATTESTATION.PRIVATE_KEY is missing. " f"{label} skipped.", color='y')
+      note("[ATTESTATION] ATTESTATION.PRIVATE_KEY is missing. " f"{label} skipped.", color='y')
       return None
     return cfg, key
 

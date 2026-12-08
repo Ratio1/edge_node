@@ -38,7 +38,12 @@ TYPE_FIELDS = {
                     ("vulnerabilityScoreCommitment", "bytes32"), ("testMode", "uint8"), ("nodeCount", "uint32"),
                     ("nodeAddressHash", "bytes32")],
 }
-EVENT_NAMES = {"jobStarted": "JobStarted", "testCompleted": "TestCompleted"}
+# RM-105 phase 2: the attestor-only engagement anchors carry no node signature, so they have no `TYPE_STRINGS`
+# entry. Their signed fields are the call's arguments, which is what the receipt read-back compares.
+_ENGAGEMENT_FIELDS = [("tenantIdHash", "bytes32"), ("engagementIdHash", "bytes32"), ("engagementHash", "bytes32")]
+TYPE_FIELDS["EngagementAnchored"] = TYPE_FIELDS["EngagementRevoked"] = _ENGAGEMENT_FIELDS
+EVENT_NAMES = {"jobStarted": "JobStarted", "testCompleted": "TestCompleted",
+               "anchorEngagement": "EngagementAnchored", "revokeEngagement": "EngagementRevoked"}
 
 
 class RegistryError(Exception):
@@ -101,6 +106,10 @@ def _salted(domain: str, salt: bytes, canonical: bytes) -> bytes:
 
 def execution_id_hash(job_id: str, salt: bytes) -> bytes:
   return _salted("redmesh.execution/1", salt, job_id.encode("utf-8"))
+
+
+def engagement_id_hash(engagement_id: str, salt: bytes) -> bytes:
+  return _salted("redmesh.engagement-id/1", salt, engagement_id.encode("utf-8"))
 
 
 def report_sha256(report_bytes) -> bytes:
@@ -212,52 +221,75 @@ def _tx_hash_hex(value) -> str:
   return "0x" + bytes(value).hex()
 
 
-def send_registry_call(w3, private_key: str, registry_address: str, function_name: str, args, *,
-                       nonce_retries: int = 2, receipt_timeout: int = 120) -> str:
-  """Send one registry transaction from the deployment key; the transaction hash.
+def sign_registry_call(w3, private_key: str, registry_address: str, function_name: str, args) -> tuple[bytes, str, int]:
+  """Sign one registry transaction from the deployment key without sending it; `(raw bytes, tx hash, nonce)`.
 
-  Pending nonce, retried when the node says "nonce too low" (several nodes share the key); a gas
-  estimate that reverts raises the decoded `RegistryError` (an `AlreadyAnchored` among them); the
-  sender's balance must cover the gas; a mined revert raises.
+  The hash is the keccak of the signed bytes, so a caller can record it before `w3.eth.send_raw_transaction(raw)`
+  (RM-105 phase 2: the row is written first, so a lost response never leaves a sent transaction unrecorded).
+  """
+  raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, int(w3.eth.chain_id))
+  return raw, "0x" + keccak(bytes(raw)).hex(), nonce
+
+
+def _prepare(w3, private_key, registry_address, function_name, args, chain_id):
+  """The signed raw transaction and its nonce.
+
+  Pending nonce; a gas estimate that reverts raises the decoded `RegistryError` (an `AlreadyAnchored` among
+  them); the sender's balance must cover the gas.
   """
   from eth_account import Account
   account = Account.from_key(private_key)
-  data = encode_call(function_name, args)
+  nonce = int(w3.eth.get_transaction_count(account.address, "pending"))
+  tx = {"from": account.address, "to": registry_address, "data": _hex(encode_call(function_name, args)), "value": 0,
+        "chainId": chain_id, "nonce": nonce}
+  try:
+    gas = int(w3.eth.estimate_gas(tx))
+  except Exception as exc:
+    decoded = decode_revert(exc)
+    if decoded is not None:
+      raise decoded from exc
+    raise
+  gas_price = int(w3.eth.gas_price)
+  tx["gas"], tx["gasPrice"] = gas + gas // 5, gas_price
+  if int(w3.eth.get_balance(account.address)) < tx["gas"] * gas_price:
+    raise RegistryError("insufficient_funds", "the transaction key cannot pay for the gas")
+  tx.pop("from")
+  signed = Account.sign_transaction(tx, private_key)
+  return getattr(signed, "raw_transaction", None) or signed.rawTransaction, nonce
+
+
+def _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries):
+  """Sign and send; the hash as the RPC returned it. Retried when the node says "nonce too low" (several nodes
+  share the key). `send_registry_call` adds the wait."""
   chain_id = int(w3.eth.chain_id)
   attempt = 0
   while True:
-    tx = {"from": account.address, "to": registry_address, "data": _hex(data), "value": 0,
-          "chainId": chain_id, "nonce": int(w3.eth.get_transaction_count(account.address, "pending"))}
+    raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, chain_id)
     try:
-      gas = int(w3.eth.estimate_gas(tx))
-    except Exception as exc:
-      decoded = decode_revert(exc)
-      if decoded is not None:
-        raise decoded from exc
-      raise
-    gas_price = int(w3.eth.gas_price)
-    tx["gas"], tx["gasPrice"] = gas + gas // 5, gas_price
-    if int(w3.eth.get_balance(account.address)) < tx["gas"] * gas_price:
-      raise RegistryError("insufficient_funds", "the transaction key cannot pay for the gas")
-    tx.pop("from")
-    signed = Account.sign_transaction(tx, private_key)
-    raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
-    try:
-      tx_hash = w3.eth.send_raw_transaction(raw)
+      return w3.eth.send_raw_transaction(raw), nonce
     except Exception as exc:
       if "nonce too low" in str(exc).lower() and attempt < nonce_retries:
         attempt += 1
         continue
       raise
-    receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=receipt_timeout)
-    if receipt["status"] != 1:
-      raise RegistryError("reverted", f"registry transaction {_tx_hash_hex(tx_hash)} was mined as a revert")
-    if receipt_event(receipt, registry_address, function_name, expected_message(function_name, args)) is None:
-      # A status-1 receipt from a contract that does not emit the event anchored nothing.
-      raise RegistryError("event_missing_in_receipt",
-                          f"registry transaction {_tx_hash_hex(tx_hash)} holds no {EVENT_NAMES[function_name]} event "
-                          "from the configured registry")
-    return _tx_hash_hex(tx_hash)
+
+
+def send_registry_call(w3, private_key: str, registry_address: str, function_name: str, args, *,
+                       nonce_retries: int = 2, receipt_timeout: int = 120) -> str:
+  """Send one registry transaction from the deployment key and wait for it; the transaction hash.
+
+  A mined revert raises; so does a status-1 receipt without the registry's event.
+  """
+  tx_hash, _ = _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries)
+  receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=receipt_timeout)
+  if receipt["status"] != 1:
+    raise RegistryError("reverted", f"registry transaction {_tx_hash_hex(tx_hash)} was mined as a revert")
+  if receipt_event(receipt, registry_address, function_name, expected_message(function_name, args)) is None:
+    # A status-1 receipt from a contract that does not emit the event anchored nothing.
+    raise RegistryError("event_missing_in_receipt",
+                        f"registry transaction {_tx_hash_hex(tx_hash)} holds no {EVENT_NAMES[function_name]} event "
+                        "from the configured registry")
+  return _tx_hash_hex(tx_hash)
 
 
 def expected_message(function_name: str, args) -> dict:
@@ -345,12 +377,19 @@ def _block_time(w3, number: int):
   timestamp check after the search fail."""
   try:
     return int(w3.eth.get_block(number)["timestamp"])
-  except Exception:
+  except Exception as exc:
+    if getattr(exc, "propagate", False):
+      raise  # a caller's own stop (the anchor sweep's time budget) is not a missing block
     return None
 
 
+def anchored_at(w3, registry_address: str, function_name: str, scope_hash: bytes, identity_hash: bytes) -> int:
+  """The block timestamp the registry holds for an anchor key; 0 when it is not anchored."""
+  return int(_call(w3, registry_address, "anchoredAt", [anchor_key(function_name, scope_hash, identity_hash)])[0])
+
+
 def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash: bytes, identity_hash: bytes,
-                      expected: dict, from_block: int = 0):
+                      expected: dict, from_block: int = 0, progress: dict = None):
   """The event that anchored a key, found from `anchoredAt` (a timestamp) by binary search to the one
   block that holds it. `{"tx_hash", "event", "matches"}`, or None when the key is not anchored or no log
   qualifies. A log qualifies only when the configured registry emitted it and its topics are the
@@ -359,14 +398,25 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
   `from_block` (the registry's create block); blocks a pruned RPC no longer serves count as older than the
   anchor. An RPC error, an unreadable anchoring block, or only malformed logs is `RegistryError
   ("reconcile_rpc_error")`, and a `from_block` above the anchoring block or the chain head is
-  `RegistryError("reconcile_deploy_block_too_high")`: never None, so neither is taken for "not anchored"."""
+  `RegistryError("reconcile_deploy_block_too_high")`: never None, so neither is taken for "not anchored".
+
+  `progress` is a dict the caller keeps for this key between calls: the bisection saves its `low` and `high`
+  there after every step, and the anchoring `block` once identified, so a call that is cut short (a time
+  budget) resumes where it stopped instead of starting over. It is cleared when the search ends, found or
+  failed, and when the key reads as not anchored."""
   event_name = EVENT_NAMES[function_name]
   try:
     anchored = int(_call(w3, registry_address, "anchoredAt", [anchor_key(function_name, scope_hash, identity_hash)])[0])
     if anchored == 0:
+      if progress is not None:
+        progress.clear()  # not anchored (any more): a saved range belongs to nothing
       return None
-    start, high = int(from_block), int(w3.eth.block_number)
-    low, too_high, found_block = start, start > high, False
+    start, head = int(from_block), int(w3.eth.block_number)
+    resume = progress is not None and progress.get("anchored") == anchored and progress.get("start") == start
+    if progress is not None and not resume:
+      progress.clear()  # a new search: nothing of an older one (its range or candidate block) carries over
+    low, high = (progress["low"], progress["high"]) if resume else (start, head)
+    too_high, found_block = start > head, False
     while not too_high and low < high:
       mid = (low + high) // 2
       at = _block_time(w3, mid)
@@ -374,17 +424,25 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
         low = mid + 1
       else:
         high = mid
-    if not too_high:
+      if progress is not None:
+        progress.update(anchored=anchored, start=start, low=low, high=high)
+    if not too_high and resume and "block" in progress:
+      low, found_block = progress["block"], True  # an earlier call identified the block; only the logs are left
+    elif not too_high:
       # anchoredAt is the anchoring block's timestamp, so only that block may be searched for logs. Ending on
       # the start block after the anchor time means the deploy block is too high; any other difference means
       # the anchoring block could not be read.
       at = _block_time(w3, low)
       found_block = at == anchored
       too_high = not found_block and low == start and at is not None and at > anchored
+      if found_block and progress is not None:
+        progress.update(anchored=anchored, start=start, low=low, high=high, block=low)
     logs = w3.eth.get_logs({"address": registry_address, "fromBlock": low, "toBlock": low,
                             "topics": [_hex(event_topic(event_name)), _hex(scope_hash), _hex(identity_hash)]}) if found_block else None
   except Exception as exc:
     raise RegistryError("reconcile_rpc_error", f"the anchoring event could not be searched ({type(exc).__name__})") from None
+  if progress is not None:
+    progress.clear()  # the search ended; an error above keeps the narrowed range for the next call
   if too_high:
     raise RegistryError("reconcile_deploy_block_too_high",
                         "ATTESTATION.REGISTRY_DEPLOY_BLOCK is above the anchoring block or the chain head")

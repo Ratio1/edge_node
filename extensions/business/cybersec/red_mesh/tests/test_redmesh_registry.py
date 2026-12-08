@@ -202,7 +202,7 @@ def make_host(attestation=None, w3=None):
       self.job_records[job_id] = persisted
       return persisted
 
-    def _attestation_web3(self):
+    def _attestation_web3(self, timeout=30, retries=True):
       return self.w3
 
   return Host()
