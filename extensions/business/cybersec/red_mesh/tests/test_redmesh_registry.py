@@ -110,11 +110,17 @@ class FakeEth:
     data = bytes.fromhex(tx["data"][2:])
     if data[:4] == keccak(b"anchoredAt(bytes32)")[:4]:
       return encode(["uint64"], [self.anchored_at])
+    if data[:4] == keccak(b"attestors(address)")[:4]:
+      if self.attestors is None:
+        from web3.exceptions import BadFunctionCallOutput
+        raise BadFunctionCallOutput("Could not transact with/call contract function")  # the registry has no such view
+      return encode(["bool"], [self.attestors.get(decode(["address"], data[4:])[0].lower(), False)])
     if data[:4] == keccak(b"nodes(address)")[:4]:
       return encode(["bool"], [self.nodes.get(decode(["address"], data[4:])[0].lower(), False)])
     raise AssertionError("unexpected call")
 
   nodes = {}
+  attestors = {}  # lowercase address -> the registry's attestor role
 
   def get_block(self, number):
     if number < self.pruned_below:

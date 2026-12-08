@@ -4,8 +4,12 @@ public test keys."""
 import copy
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -704,6 +708,15 @@ class TestCadence(CheckpointCase):
     with patch.object(self.store, "list_audit_checkpoints", return_value=({}, [])):
       self.assertEqual(self.cut(minutes=5), [])
     self.assertEqual(self.rows(), [first])
+
+
+class TestImportOrder(unittest.TestCase):
+  def test_the_administration_adapter_imports_first_in_a_fresh_interpreter(self):
+    root = Path(__file__).resolve().parents[5]  # the edge_node checkout
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}  # the suite's own import paths
+    done = subprocess.run([sys.executable, "-c", "import extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration"],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    self.assertEqual(done.returncode, 0, done.stderr[-600:])  # no cycle through the services package
 
 
 class TestCheckpointRecord(CheckpointCase):

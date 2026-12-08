@@ -6,6 +6,11 @@ from ..audit import AUDIT_LOCK, canonical, entry_hash, new_body, validate_body, 
 from ..ports import AuditRequestConflict, AuditStoreError
 
 
+class AuditReadUnavailable(AuditStoreError):
+  """CStore could not be read. Raised only by the read wrapper: any other `AuditStoreError` on a value that was read is
+  a validation failure."""
+
+
 class CstoreAuditStore:
   PAGE_SCAN = 1000  # candidate entries one page reads, matching or not (above the 500 page limit)
 
@@ -27,9 +32,12 @@ class CstoreAuditStore:
   def _get(self, hkey, key):
     try:
       value = self.owner.chainstore_hget(hkey=hkey, key=key)
+    except Exception as exc:
+      raise AuditReadUnavailable("Audit read unavailable") from exc  # only the CStore call itself
+    try:
       return json.loads(value) if isinstance(value, (str, bytes)) else value
     except Exception as exc:
-      raise AuditStoreError("Audit read unavailable") from exc
+      raise AuditStoreError("Audit read unavailable") from exc  # it read, and the value does not decode
 
   def _put(self, hkey, key, value):
     try:
@@ -50,7 +58,11 @@ class CstoreAuditStore:
     return value
 
   def _head(self):
-    value = self._get(self.chain_key, "head")
+    return self.validate_head(self._get(self.chain_key, "head"))
+
+  def validate_head(self, value):
+    """RM-291: the check `head()` applies, on a head pointer already read (`raw_head()`): `(seq, entry_hash)`, or
+    `(0, None)` for none; raises AuditStoreError when it does not validate."""
     if value is None:
       return 0, None
     if (not isinstance(value, dict) or value.keys() != {"seq", "entry_hash"}

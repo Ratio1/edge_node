@@ -88,14 +88,14 @@ _END = float("inf")
 
 
 def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
-                   head=_UNSET, top=0, invalid=0, slots=None):
+                   anchor_verified=False, head=_UNSET, top=0, invalid=0, slots=None):
   """Verify `items` (in `seq` order) and each checkpoint against them.
 
   `checkpoints`: dicts in `seq_to` order with `seq_from`, `seq_to`, `root_hash` (hex) and, when stored, `status` and
   `reason`. `chain_checks`: `{seq_to: result}` for the checkpoints the caller read from the registry: `verified`,
   `not_final` (mined, not yet final) or the name of the check that failed; a checkpoint missing from it was not read
   (`local_only`). `anchor_root`: `{"seq", "entry_hash"}` when the range starts after an earlier checkpoint; it is the
-  predecessor of the first item and counts only because the caller checked it on chain. `head`: the stored head
+  predecessor of the first item; it is credited to `anchored_through` only when the caller says `anchor_verified` (its receipt was read and held). `head`: the stored head
   pointer as it is (None: none stored); left out, it is not judged. `top`: the highest seq the store claims (the
   head or the last checkpoint's `seq_to`); entries the walk does not reach up to it are a break. `invalid`: the
   number of stored checkpoint rows that did not validate. `slots`: the seq of the slot each item was read from (default:
@@ -184,7 +184,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   problems.sort(key=lambda problem: problem[:2])
   start = anchor_root["seq"] + 1 if anchor_root else 1
   # A verified checkpoint proves every entry up to its `seq_to` through the links, so one covers all before it.
-  covered = max([start - 1] + [result["seq_to"] for result in results if result["status"] == "verified"])
+  covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"])
   counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
   return {"ok": not problems, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
           "break": problems[0][2] if problems else None, "checkpoints": results,

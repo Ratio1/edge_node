@@ -77,7 +77,8 @@ def _check_row(chain, row):
     return "no_event"
   event = next((item for item in events if bytes(item["chainIdHash"]) == message["chainIdHash"]
                 and int(item["seqTo"]) == message["seqTo"]), events[0])
-  if str(event["attestor"]).lower() != row["attester"].lower():
+  if str(event["attestor"]).lower() != row["attester"].lower() and not (
+      chain.attestor_role and chain.attestor_role(str(event["attestor"]))):  # an export also accepts a registry attestor
     return "wrong_attestor"
   if int(event["seqFrom"]) != message["seqFrom"] or int(event["seqTo"]) != message["seqTo"]:
     return "wrong_range"
@@ -93,12 +94,16 @@ def _check_row(chain, row):
   return "confirmation_lost" if row["status"] == "verified" else "not_final"  # the sweep's rule: a verified row lost its finality
 
 
-def read_chain_checks(owner, rows, started=None):
+def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   """`({seq_to: check}, state, unchecked)`: what the registry says of each submitted checkpoint. `state` is `checked`,
   `partial` (the budget or an RPC error stopped the reading; `unchecked` rows were left) or `not_checked` (nothing was
   read: no row is `submitted` or `verified`, or no usable RPC: on-chain proof is off or the registry unusable by
   configuration, the RPC is unreachable or on another chain). `checked` means at least one receipt was read and none
-  was left unread.
+  was left unread. `attestor_role`: a receipt whose attestor is not the row's attester is also accepted when the
+  registry's `attestors` view holds that address (the export check, where the row's attester is the node's pin).
+  The result is keyed by `key(row)` (default `seq_to`): an export keys by the row's identity. Any failure of the
+  `attestors` call (a spent budget, a timeout, a decode failure) leaves the row unchecked: the registry has that view,
+  and no error shape tells a missing view from a node-side or truncated answer.
   Needs no signing key. Every RPC, the setup ones too, runs under the budget counted from `started`. Never raises."""
   due = [row for row in rows if row["status"] in ("submitted", "verified") and "tx_hash" in row]
   if not due:
@@ -119,14 +124,40 @@ def read_chain_checks(owner, rows, started=None):
       return {}, "not_checked", len(due)
   except Exception:
     return {}, "not_checked", len(due)
-  chain = SimpleNamespace(w3=w3, config=config, expected_chain_id=expected)
+  def role(address):
+    return bool(registry._call(w3, config["REGISTRY_ADDRESS"], "attestors", [address])[0])  # a failure leaves the row unchecked
+
+  role = role if attestor_role else None
+  chain = SimpleNamespace(w3=w3, config=config, expected_chain_id=expected, attestor_role=role)
   checks = {}
   for row in reversed(due):  # newest first: the rows beyond the budget are the oldest
     try:
-      checks[row["seq_to"]] = _check_row(chain, row)
+      checks[key(row) if key else row["seq_to"]] = _check_row(chain, row)
     except Exception:
       break
   return checks, ("partial" if len(checks) < len(due) else "checked"), len(due) - len(checks)
+
+
+def project_foreign(audit, entry, seq, *, link):
+  """A foreign entry as a tenant view holds it: `{seq, body_hash, entry_hash}` (and `prev_hash` when `link`), nothing
+  of its content. An entry that is not a valid one of its slot becomes empty hashes: the verifier reports it, naming
+  nothing of it."""
+  try:
+    validate_stored_shape(entry, audit.namespace)  # what the store applies on append, before the body is dropped
+    if entry["seq"] != seq:
+      raise ValueError("the entry is not the one of its slot")  # checked before the projection drops the field
+    if not (audit_verify._is_hash(entry["entry_hash"]) and (not link or entry["prev_hash"] is None or audit_verify._is_hash(entry["prev_hash"]))):
+      raise ValueError("the entry's hashes are not digests")
+    return {"seq": seq, "body_hash": audit_verify.body_hash(entry), "entry_hash": entry["entry_hash"],
+            **({"prev_hash": entry["prev_hash"]} if link else {})}
+  except (AuditStoreError, KeyError, TypeError, AttributeError, ValueError):
+    return {"seq": seq, "body_hash": "", "entry_hash": ""}
+
+
+def anchors_note(rows):
+  """Why `anchors` is `not_checked`, for a caller to show."""
+  return ("anchors not checked" if any(row["status"] in ("submitted", "verified") and "tx_hash" in row for row in rows)
+          else "no checkpoint has been submitted to the registry yet")
 
 
 def _walk(audit, top, tenant_id):
@@ -150,14 +181,7 @@ def _walk(audit, top, tenant_id):
         seq = ahead - 1
       continue
     if tenant_id is not None and not (isinstance(entry, dict) and entry.get("tenant_id") == tenant_id):
-      try:
-        validate_stored_shape(entry, audit.namespace)  # what the store applies on append, before the body is dropped
-        if entry["seq"] != seq:
-          raise ValueError("the entry is not the one of its slot")  # checked before the projection drops the field
-        entry = {"seq": seq, "body_hash": audit_verify.body_hash(entry), "entry_hash": entry["entry_hash"],
-                 "prev_hash": entry["prev_hash"]}  # the link too: the endpoint holds the stored chain
-      except (AuditStoreError, KeyError, TypeError, AttributeError, ValueError):
-        entry = {"seq": seq, "body_hash": "", "entry_hash": ""}  # unreadable: the walk reports it, naming nothing of it
+      entry = project_foreign(audit, entry, seq, link=True)  # the link too: the endpoint holds the stored chain
     items.append(entry)
     slots.append(seq)
   return items, slots
@@ -178,6 +202,17 @@ def _cached(cache, key, now, ttl, make):
     cache.pop(next(iter(cache)))
   cache[key] = (now, copy.deepcopy(value))
   return value
+
+
+def chain_top(audit, head, rows):
+  """`(head_seq, top)`: the head pointer's seq (0 when its shape is not a head) and the highest seq the store claims, the
+  head or the last valid checkpoint's `seq_to`. A missing head is not an empty chain when entry 1 exists. The one rule of
+  the verifier and of an export: `head is None and top > 0` is `head_missing`, `head_seq < top` is `head_behind`."""
+  head_seq = head["seq"] if isinstance(head, dict) and type(head.get("seq")) is int and head["seq"] >= 1 else 0
+  top = max([head_seq] + [row["seq_to"] for row in rows])
+  if head is None and top == 0 and audit.raw_entry(1) is not None:
+    top = 1
+  return head_seq, top
 
 
 def verify_chain(owner, store, audit, *, tenant_id=None):
@@ -203,10 +238,7 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
   key = (audit.namespace, tenant_id, json.dumps(head, sort_keys=True, default=str), rows_key, len(invalid))
 
   def make():
-    head_seq = head["seq"] if isinstance(head, dict) and type(head.get("seq")) is int and head["seq"] >= 1 else 0
-    top = max([head_seq] + [row["seq_to"] for row in rows])
-    if head is None and top == 0 and audit.raw_entry(1) is not None:
-      top = 1  # a missing head is not an empty chain when entry 1 exists: the walk reports `head_missing`
+    head_seq, top = chain_top(audit, head, rows)
     mode = "full" if tenant_id is None else "tenant"
     checks, anchors, unchecked = _cached(owner.__dict__.setdefault("_audit_chain_check_cache", {}), rows_key, now, ttl,
                                          lambda: read_chain_checks(owner, rows, started))
@@ -218,10 +250,7 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
     return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked,
             "checked_at": datetime.now(timezone.utc).isoformat(),
             **({"head_seq": head_seq} if mode == "full" else {}),
-            **({"anchors_note": ("anchors not checked" if any(row["status"] in ("submitted", "verified") and "tx_hash" in row
-                                                               for row in rows)
-                                 else "no checkpoint has been submitted to the registry yet")}
-               if anchors == "not_checked" else {})}
+            **({"anchors_note": anchors_note(rows)} if anchors == "not_checked" else {})}
 
   if head is None:
     return make()  # never cached, either way: the entry-1 probe must run on every call

@@ -8,7 +8,6 @@ The rows live in their own CStore hkey (`cstore_administration._location`), apar
 checkpoint is cut for every 100 entries and never pruned, so a count that grows with the audit volume must not
 share the enumeration limit of the tenant, engagement and anchor rows.
 """
-from ..services.redmesh_registry import audit_chain_id_hash
 from .engagement_anchors import _HEX32, _instant, validate_anchor_state
 
 AUDIT_CHECKPOINT_KIND = "audit_checkpoint"
@@ -27,6 +26,7 @@ def validate_audit_checkpoint(row, ids, namespace):
   """Refuse a stored checkpoint that the cutter and the sweep could not have written. The chain is this deployment's
   (`namespace`), and its hash is the one of that chain id: a row that names another commitment is never signed. A
   range longer than `MAX_CHECKPOINT_RANGE` is refused: the cutter never cuts one."""
+  from ..services.redmesh_registry import audit_chain_id_hash  # not at load: the services package imports this adapter
   if (len(ids) != 2 or not isinstance(row.get("chain_id"), str) or row["chain_id"] != ids[0] or row["chain_id"] != namespace
       or type(row.get("seq_from")) is not int or type(row.get("seq_to")) is not int
       or not 1 <= row["seq_from"] <= row["seq_to"] or ids[1] != f"{row['seq_to']:012d}"
