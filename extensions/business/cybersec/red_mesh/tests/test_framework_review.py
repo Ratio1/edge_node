@@ -194,6 +194,32 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
           stack.enter_context(item)
         self.assertEqual(self.ok(self.review())['historical_context'], context)
 
+  def test_history_carries_the_stored_frozen_context_digest_as_stored(self):
+    import hashlib
+    from extensions.business.cybersec.red_mesh.tenancy import compliance as c
+    self.submitted()
+    entry = self.ok(self.get())['history'][0]
+    stored = self.stored_row()['submissions'][0]['context_sha256']
+    self.assertEqual(entry['contextSha256'], stored)
+    self.assertEqual(stored, c.context_digest(self.ok(self.review())['historical_context']))
+    # Read, never recomputed: a different stored value comes back unchanged.
+    row = self.stored_row()
+    row['submissions'][0]['context_sha256'] = 'a' * 64
+    self.write_row(row)
+    self.assertEqual(self.ok(self.get())['history'][0]['contextSha256'], 'a' * 64)
+    # Float thresholds keep Python's text (3.0, not 3), the bytes the digest covers.
+    context = {'pack': {'extras': {'thresholds': {'a': 2.5, 'b': 3.0}}}}
+    self.assertEqual(c.context_digest(context),
+                     hashlib.sha256('{"pack":{"extras":{"thresholds":{"a":2.5,"b":3.0}}}}'.encode()).hexdigest())
+
+  def test_history_omits_the_digest_for_a_revision_frozen_without_one(self):
+    self.submitted()
+    row = self.stored_row()
+    row['submissions'][0].pop('context_sha256')
+    row['submissions'][0].pop('assessable_ids')
+    self.write_row(row)
+    self.assertNotIn('contextSha256', self.ok(self.get())['history'][0])
+
   def test_legacy_snapshot_missing_provenance_is_honest(self):
     self.submitted()
     # Simulate a pre-RM183 receipt and immutable snapshot.

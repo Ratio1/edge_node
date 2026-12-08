@@ -518,7 +518,10 @@ def _no_names(account_id):
 def _history(row, names):
   return [{"revision": sub["revision"], "submittedAt": sub["submitted_at"], "actor": sub["actor"],
            "actorName": names(sub["actor"]), "assuranceLevel": sub["assurance_level"], "verdict": sub["verdict"],
-           "packActs": sub["pack_acts"]} for sub in reversed(row["submissions"])]
+           "packActs": sub["pack_acts"],
+           # RM-290: the digest stored at freeze time, read as stored; absent for a revision frozen before it was kept.
+           **({"contextSha256": sub["context_sha256"]} if "context_sha256" in sub else {})}
+          for sub in reversed(row["submissions"])]
 
 
 def _pending_view(pending, names=_no_names):
