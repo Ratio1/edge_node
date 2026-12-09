@@ -430,7 +430,8 @@ class CstoreTenantAdministrationStore:
 
   def check_folded_audit_checkpoints(self, chain_id, records, live=None, spent=lambda: False):
     """RM-291 phase 5: raise `AuditConflict` when a live checkpoint row of the given segment `records` disagrees with the copy the
-    record folded in (the compactor calls it before it touches a segment, so a disagreement stops the sweep). `live`: the
+    record folded in (the compactor calls it before it touches a segment, so a disagreement stops the sweep). A row that reads
+    nothing does not stop the check of the later rows: a conflict is raised first, else the first `AuditReadUnavailable`. `live`: the
     listing of `audit_checkpoint_fields` (listed here when None); `spent()` is checked before each row read
     (`AuditBudgetSpent`)."""
     live = self._checkpoint_fields(chain_id) if live is None else live
@@ -438,11 +439,17 @@ class CstoreTenantAdministrationStore:
       return
     folded = {row["seq_to"]: row for record in records for row in record["checkpoints"]}
     hkey = self._location(AUDIT_CHECKPOINT_KIND, (chain_id, f"{0:012d}"))[0]
+    unavailable = None
     for seq in sorted(live):
       if seq in folded:
         if spent():
           raise AuditBudgetSpent()
-        self._folded_row_agrees(live[seq][0], live[seq][1], folded[seq], hkey)
+        try:
+          self._folded_row_agrees(live[seq][0], live[seq][1], folded[seq], hkey)
+        except AuditReadUnavailable as exc:
+          unavailable = unavailable or exc  # read past it: a later row may disagree, and a conflict beats unavailability
+    if unavailable:
+      raise unavailable
 
   def drop_folded_audit_checkpoints(self, chain_id, records, spent=lambda: False, live=None):
     """RM-291 phase 5: remove the checkpoint rows that the given (settled) segment `records` folded in, so the checkpoint

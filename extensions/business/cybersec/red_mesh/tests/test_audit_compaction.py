@@ -1833,6 +1833,19 @@ class TestFixRound20(CompactionCase):
         self.assertFalse(any(self.in_cstore(n) for n in range(21, 41)))  # the healthy 21-40 is removed
         self.assertNotIn(40, self.row_keys())  # and folded
 
+  def test_a_cleaned_row_that_reads_none_does_not_hide_a_later_cleaned_row_that_disagrees(self):
+    first, second = self.two_segments()  # 1-20 and 21-40, both held as cleaned; a peer still lists their rows
+    self.held()["cleaned"] = (40, [first, second], self.clock[0], 0)
+    key = self.row_key(30)
+    self.mem.fields[key] = {**self.mem.fields[key], "status": "confirmation_lost"}  # in 21-40: not its folded copy
+    self.hget_where(self.row_key(10), None)  # in 1-20: listed, reads nothing
+    live = self.store.audit_checkpoint_fields(self.audit.namespace)
+    with self.assertRaises(cstore_audit.AuditConflict):  # the conflict beats the unavailable row before it
+      self.store.check_folded_audit_checkpoints(self.audit.namespace, [first, second], live)
+    self.assertEqual(self.go(), 0)
+    self.assertIsNone(self.host.__dict__.get("_audit_segment_held", {}).get(NAMESPACE))  # held state dropped
+    self.assertEqual(len(self.records()), 2)  # 41-60 is not written
+
   def test_a_stored_null_at_the_head_predecessor_during_removal_is_a_conflict_even_when_the_next_read_is_good(self):
     self.two_segments()
     self.clock[0] += 25 * 3600
