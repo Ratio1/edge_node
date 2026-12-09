@@ -538,6 +538,50 @@ def check_factory(w3, config) -> tuple[bool, str]:
   return False, "registry_not_created_by_factory"
 
 
+AUDIT_EVENT_PAGE_BLOCKS = 5000  # one getLogs call spans at most this many blocks (public RPCs cap the range)
+AUDIT_EVENT_MAX_PAGES = 20      # one call reads at most this many pages: the scan is bounded, not exhaustive
+
+
+def audit_checkpoint_events(w3, registry_address: str, chain_id_hash: bytes, from_block: int):
+  """RM-291 phase 8: `(events, complete)` for every `AuditCheckpointAnchored` log of the audit chain `chain_id_hash`, read
+  from `from_block` (`REGISTRY_DEPLOY_BLOCK`, as `check_factory` does) to the head in pages of `AUDIT_EVENT_PAGE_BLOCKS`
+  blocks. Each event is `{seq_from, seq_to, root_hash, attestor, tx_hash, block}` (hex for bytes). `complete` is False when
+  the `AUDIT_EVENT_MAX_PAGES` cap ended the scan before the head. Only the event and chain topics are filtered on; each
+  returned log is checked again (address, topics, not removed), so a node that ignores the filter adds and hides nothing.
+  Fails closed: an RPC error, a malformed log from the registry or a `from_block` above the head is a `RegistryError`
+  (`audit_events_rpc_error`, `audit_events_malformed`, `reconcile_deploy_block_too_high`), never an empty list."""
+  topic = event_topic("AuditCheckpointAnchored")
+  try:
+    head = int(w3.eth.block_number)
+    start = int(from_block)
+    if start > head:
+      raise RegistryError("reconcile_deploy_block_too_high", "ATTESTATION.REGISTRY_DEPLOY_BLOCK is above the chain head")
+    events, pages = [], 0
+    while start <= head and pages < AUDIT_EVENT_MAX_PAGES:
+      end = min(head, start + AUDIT_EVENT_PAGE_BLOCKS - 1)
+      logs = w3.eth.get_logs({"address": registry_address, "fromBlock": start, "toBlock": end,
+                              "topics": [_hex(topic), _hex(chain_id_hash)]})
+      for log in logs:
+        try:
+          topics = _log_topics(log)
+          mine = str(log["address"]).lower() == registry_address.lower() and topics[:2] == [topic, chain_id_hash]
+          if not mine or log.get("removed") or not start <= int(log["blockNumber"]) <= end:
+            continue
+          event, tx_hash = decode_event("AuditCheckpointAnchored", log), _tx_hash_hex(log["transactionHash"])
+          events.append({"seq_from": int(event["seqFrom"]), "seq_to": int(event["seqTo"]), "root_hash": _hex(bytes(event["rootHash"])),
+                         "attestor": str(event["attestor"]), "tx_hash": tx_hash, "block": int(log["blockNumber"])})
+        except Exception:
+          raise RegistryError("audit_events_malformed", "the registry returned a malformed AuditCheckpointAnchored log") from None
+      start, pages = end + 1, pages + 1
+  except RegistryError:
+    raise
+  except Exception as exc:
+    if getattr(exc, "propagate", False):
+      raise
+    raise RegistryError("audit_events_rpc_error", f"the checkpoint events could not be read ({type(exc).__name__})") from None
+  return events, start > head
+
+
 # --- verification ------------------------------------------------------------------------------
 
 def recompute_commitments(kind: str, plaintext: dict) -> dict:

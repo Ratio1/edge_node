@@ -28,6 +28,9 @@ Rules the code below keeps:
   that failed (`audit_verify`). Rows are read newest first under the sweep's time budget
   (`ANCHOR_BUDGET_SECONDS`, counted from the start of the call, the setup calls included); `anchors` says `checked`, `partial` (and `unchecked` how many rows were left) or
   `not_checked` (no usable RPC: "anchors not checked"). `factory_check` says `checked`, `skipped` (no pin, or no RPC read) or `invalid` (bad pin), so an unpinned node never reads as a clean factory check.
+- RM-291 phase 8: the verifier also reads the registry's `AuditCheckpointAnchored` logs for the chain (`registry.audit_checkpoint_events`, paged and
+  capped) and reports those no local row accounts for (`read_onchain_extras`: `onchain_scan`, `onchain_unknown`, and `onchain_extra` in full mode). It is a finding,
+  never a change to `ok`; a failed or capped read is `not_checked` or `partial`, never "none".
 - A call runs on the plugin's loop thread (naeural_core's FastAPI plugin calls an endpoint inline from its
   `_process`, the thread that also runs the sweep). It is therefore bounded: the chain read has the time budget above,
   and the result is cached per `(chain id, tenant, head pointer, every field of every checkpoint row, proof setting,
@@ -152,6 +155,41 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   return checks, ("partial" if len(checks) < len(due) else "checked"), len(due) - len(checks)
 
 
+def read_onchain_extras(owner, chain_id, rows, started=None):
+  """RM-291 phase 8: `(extra, state)`. `extra` lists the `AuditCheckpointAnchored` events of this deployment chain that no local
+  row accounts for: `{seq_from, seq_to, root_hash, attestor, tx_hash, block, reason}`, `reason` `no_local_record` (no row at that
+  `seq_to`) or `differs_from_local` (a row at that `seq_to` has another range or root). A row accounts for an event whatever
+  its status. `state` is `checked`, `partial` (the page cap ended the scan before the chain head: events past it are unread)
+  or `not_checked` (proof off, no usable RPC, the pinned factory does not name the registry or the read failed: never
+  taken for "none found"). Same pins and start block as `check_factory`; the budget counts from `started`. Never raises."""
+  config = get_attestation_config(owner)
+  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"], "retries": False}
+  started = _monotonic() if started is None else started
+  check_budget = budget_check(lambda: _monotonic(), started, config["ANCHOR_BUDGET_SECONDS"])
+  try:
+    if owner.get_attestation_status(check_registry=False)["state"] != "enabled":
+      return [], "not_checked"
+    expected = owner._attestation_expected_chain_id()
+    w3 = _BudgetedWeb3(owner._attestation_web3(**options), check_budget)
+    ok, _ = registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected)
+    named, _ = registry.check_factory(w3, config) if ok else (False, "")
+    if not named:
+      return [], "not_checked"  # a registry the factory does not vouch for is not read for events
+    events, complete = registry.audit_checkpoint_events(
+      w3, config["REGISTRY_ADDRESS"], registry.audit_chain_id_hash(chain_id), config["REGISTRY_DEPLOY_BLOCK"])
+  except Exception:
+    return [], "not_checked"
+  local = {row["seq_to"]: row for row in rows}
+  extra = []
+  for event in events:
+    row = local.get(event["seq_to"])
+    if row is None:
+      extra.append({**event, "reason": "no_local_record"})
+    elif (row["seq_from"], row["root_hash"].lower()) != (event["seq_from"], event["root_hash"][2:].lower()):
+      extra.append({**event, "reason": "differs_from_local"})
+  return extra, ("checked" if complete else "partial")
+
+
 def project_foreign(audit, entry, seq, *, link):
   """A foreign entry as a tenant view holds it: `{seq, body_hash, entry_hash}` (and `prev_hash` when `link`), nothing
   of its content. An entry that is not a valid one of its slot becomes empty hashes: the verifier reports it, naming
@@ -245,12 +283,14 @@ def _fingerprint(rows):
   return json.dumps(rows, sort_keys=True, default=str)
 
 
-def _cached(cache, key, now, ttl, make):
-  """`make()` unless `cache` holds `key` made less than `ttl` seconds ago (and not in the future)."""
+def _cached(cache, key, now, ttl, make, keep=lambda value: True):
+  """`make()` unless `cache` holds `key` made less than `ttl` seconds ago (and not in the future). A value `keep` refuses is returned, never stored."""
   hit = cache.get(key)
   if hit is not None and 0 <= now - hit[0] < ttl:
     return copy.deepcopy(hit[1])
   value = make()
+  if not keep(value):
+    return value
   if len(cache) >= CACHE_ENTRIES:
     cache.pop(next(iter(cache)))
   cache[key] = (now, copy.deepcopy(value))
@@ -299,7 +339,11 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
     head_seq, top = chain_top(audit, head, rows)
     mode = "full" if tenant_id is None else "tenant"
     checks, anchors, unchecked = _cached(owner.__dict__.setdefault("_audit_chain_check_cache", {}), rows_key, now, ttl,
-                                         lambda: read_chain_checks(owner, rows, started))
+                                         lambda: read_chain_checks(owner, rows, started),
+                                         lambda value: value[1] == "checked")  # a failed or budget-capped read is retried, never remembered
+    extra, onchain = _cached(owner.__dict__.setdefault("_audit_onchain_cache", {}), rows_key, now, ttl,
+                             lambda: read_onchain_extras(owner, audit.namespace, rows, started),
+                             lambda value: value[1] != "not_checked")  # `partial` is the page cap: the same on every call
     gaps = _gaps(audit, top)
     items, slots = _walk(audit, top, tenant_id, gaps)
     result = audit_verify.verify_entries(
@@ -310,6 +354,10 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
     if any(status == "unavailable" for *_, status in lost):
       result["ok"], result["status"] = False, "partial"  # never `ok` over data that could not be read
     return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked, "factory_check": factory_check(owner, anchors),
+            # RM-291 phase 8: on-chain checkpoints no local row accounts for are a finding, never a failure of `ok`. A tenant reader
+            # is told how many, never which (the ranges are the deployment's).
+            "onchain_scan": onchain, "onchain_unknown": len(extra),
+            **({"onchain_extra": extra} if mode == "full" and extra else {}),
             "checked_at": datetime.now(timezone.utc).isoformat(),
             # A segment R1FS could not return is no break; a tenant reader is told how many, never where.
             **({"unavailable_segments": [{"reason": "segment_unavailable"} if mode == "tenant" else
@@ -326,7 +374,12 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
   # is an outage the key cannot see, so availability is checked first (one read per segment, once per store object).
   if any(audit.removed_runs(record) and audit.segment_entries(record)[0] != "ok" for record in audit.segments()):
     cache.pop(key, None)
-  result = _cached(cache, key, now, ttl, make)
+  due = any(row["status"] in ("submitted", "verified") and "tx_hash" in row for row in rows)
+
+  def conclusive(value):  # with proof on, a failed or budget-capped chain read is retried on the next call, never remembered
+    return not (config["PROOF"] == "enabled" and (value["anchors"] == "partial" or value["onchain_scan"] == "not_checked" or (due and value["anchors"] == "not_checked")))
+
+  result = _cached(cache, key, now, ttl, make, conclusive)
   if result.get("status") == "partial" or (result.get("break") or {}).get("kind") == "segment":
     cache.pop(key, None)  # an outage or a segment break is never remembered: the next call reads R1FS again
   return result

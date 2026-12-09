@@ -1216,6 +1216,98 @@ class TestFactoryCheck(CheckpointCase):
     self.assertEqual(_factory_pin_state("", "")[2], "unpinned")
 
 
+class TestOnchainEnumeration(CheckpointCase):
+  """RM-291 phase 8: `AuditCheckpointAnchored` events of the chain with no local row are a finding, not a failure."""
+
+  def setUp(self):
+    super().setUp()
+    self.add(10)
+    self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
+    self.sweep()
+    self.sweep(minutes=1)
+
+  def foreign(self, seq_from, seq_to, *, block=60, root=b"\x07" * 32, chain_hash=None, address=None):
+    message = {"chainIdHash": chain_hash or bytes.fromhex(self.hash), "seqFrom": seq_from, "seqTo": seq_to, "rootHash": root}
+    log = audit_log(message, attestor=OTHER_REGISTRY, address=address or REGISTRY, tx_hash=bytes([seq_to]) * 32, block=block)
+    self.chain.logs.append(log)
+    return log
+
+  def verify(self):
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    self.host.__dict__.pop("_audit_onchain_cache", None)
+    return acv.verify_chain(self.host, self.store, self.audit)
+
+  def test_a_chain_with_only_our_checkpoints_reports_none(self):
+    result = self.verify()
+    self.assertEqual((result["ok"], result["onchain_scan"], result["onchain_unknown"]), (True, "checked", 0))
+    self.assertNotIn("onchain_extra", result)
+
+  def test_an_event_with_no_local_row_is_a_finding_and_the_result_stays_ok(self):
+    self.foreign(11, 20)
+    result = self.verify()
+    self.assertTrue(result["ok"])
+    self.assertEqual(result["onchain_unknown"], 1)
+    self.assertEqual(result["onchain_extra"], [{
+      "seq_from": 11, "seq_to": 20, "root_hash": "0x" + "07" * 32, "attestor": OTHER_REGISTRY.lower(),
+      "tx_hash": "0x" + "14" * 32, "block": 60, "reason": "no_local_record"}])
+
+  def test_an_event_at_a_known_seq_with_another_root_differs_from_local(self):
+    self.foreign(1, 10, root=b"\x08" * 32, block=61)
+    result = self.verify()
+    self.assertEqual([item["reason"] for item in result["onchain_extra"]], ["differs_from_local"])
+
+  def test_events_of_another_chain_or_another_contract_are_not_ours(self):
+    self.foreign(11, 20, chain_hash=b"\x09" * 32)
+    self.foreign(21, 30, address=OTHER_REGISTRY)
+    self.chain.lying_rpc = True  # the node ignores every filter
+    self.assertEqual(self.verify()["onchain_unknown"], 0)
+
+  def test_the_scan_pages_through_the_blocks_and_finds_an_event_on_a_late_page(self):
+    self.chain.block_number = rr.AUDIT_EVENT_PAGE_BLOCKS * 2 + 7
+    self.foreign(11, 20, block=rr.AUDIT_EVENT_PAGE_BLOCKS * 2 + 3)
+    queries = []
+    get_logs = self.chain.get_logs
+    self.chain.get_logs = lambda query: (queries.append(query), get_logs(query))[1]
+    result = self.verify()
+    self.assertEqual(result["onchain_unknown"], 1)
+    self.assertTrue(all(q["toBlock"] - q["fromBlock"] < rr.AUDIT_EVENT_PAGE_BLOCKS for q in queries))
+    self.assertEqual(queries[0]["fromBlock"], self.host.cfg_attestation.get("REGISTRY_DEPLOY_BLOCK", 0))  # starts at the deploy block, as the factory check
+    self.assertTrue(any(q["toBlock"] == self.chain.block_number for q in queries))
+
+  def test_the_page_cap_makes_the_scan_partial_and_never_clean(self):
+    self.chain.block_number = rr.AUDIT_EVENT_PAGE_BLOCKS * 5
+    self.foreign(11, 20, block=60)
+    with patch.object(rr, "AUDIT_EVENT_MAX_PAGES", 2):
+      result = self.verify()
+    self.assertEqual((result["onchain_scan"], result["onchain_unknown"]), ("partial", 1))
+
+  def test_an_rpc_error_fails_closed_to_not_checked(self):
+    get_logs = self.chain.get_logs
+    self.chain.get_logs = lambda query: (_ for _ in ()).throw(ConnectionError("rpc down"))
+    result = self.verify()
+    self.assertEqual((result["onchain_scan"], result["onchain_unknown"]), ("not_checked", 0))
+    self.chain.get_logs = get_logs
+
+  def test_a_malformed_log_from_the_registry_fails_closed(self):
+    log = self.foreign(11, 20)
+    log["data"] = b"\x01"
+    self.assertEqual(self.verify()["onchain_scan"], "not_checked")
+
+  def test_a_registry_the_pinned_factory_does_not_name_is_not_read_for_events(self):
+    pin_factory(self, named=OTHER_REGISTRY)
+    self.foreign(11, 20)
+    result = self.verify()
+    self.assertEqual((result["onchain_scan"], result["onchain_unknown"]), ("not_checked", 0))
+
+  def test_a_tenant_reader_gets_the_count_and_no_range(self):
+    self.foreign(11, 20)
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    self.host.__dict__.pop("_audit_onchain_cache", None)
+    result = acv.verify_chain(self.host, self.store, self.audit, tenant_id="t-none")
+    self.assertEqual(result["onchain_unknown"], 1)
+    self.assertNotIn("onchain_extra", result)
+
+
 class TestVerifyChain(CheckpointCase):
   """`verify_chain` on the stored chain, with the fake registry as the chain value."""
 
@@ -1940,3 +2032,27 @@ class TestMixedBatch(unittest.TestCase):
     self.assertIn(left_pending, (0, 1, 2))
     self.assertIn(case.anchor()["status"], ("submitted", "verified"))
     self.assertGreaterEqual(len(list(case.store.list_audit_checkpoints(case.store.namespace)[0])), 3)
+
+
+class TestInconclusiveResultsAreNotCached(CheckpointCase):
+  """RM-291 phase 8 fix 1: a failed or refused read is retried on the next call, not remembered for a sweep interval."""
+
+  def setUp(self):
+    super().setUp()
+    self.add(10)
+    self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
+    self.sweep()
+    self.sweep(minutes=1)
+
+  def test_an_unpinned_factory_still_scans_the_chain_for_events(self):
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["factory_check"], result["onchain_scan"]), ("skipped", "checked"))
+
+  def test_an_rpc_failure_is_not_remembered_for_the_sweep_interval(self):
+    get_logs = self.chain.get_logs
+    self.chain.get_logs = lambda query: (_ for _ in ()).throw(ConnectionError("rpc down"))
+    self.assertEqual(acv.verify_chain(self.host, self.store, self.audit)["onchain_scan"], "not_checked")
+    self.chain.get_logs = get_logs  # the clock has not moved: a cached answer would still say not_checked
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual(result["onchain_scan"], "checked")
+    self.assertEqual(result["anchors"], "checked")
