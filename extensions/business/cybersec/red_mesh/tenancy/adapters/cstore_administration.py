@@ -17,6 +17,8 @@ from ..tenant_assets import validate_tenant_asset
 from ..tenant_contracts import validate_tenant_contract_draft
 from ..supporting_documents import validate_supporting_document
 from ..engagement_anchors import validate_engagement_anchor
+from .. import audit_segments
+from .cstore_audit import AuditBudgetSpent, AuditConflict, AuditReadUnavailable
 from ..audit_checkpoints import AUDIT_CHECKPOINT_KIND, validate_audit_checkpoint
 
 MAX_ENUMERATED_RECORDS = 10000
@@ -69,9 +71,27 @@ class CstoreTenantAdministrationStore:
       raw = self._owner.chainstore_hget(hkey=hkey, key=key)
     except Exception as exc:
       raise TenantStoreError("Tenant storage cannot be read") from exc
+    if raw is None and kind == AUDIT_CHECKPOINT_KIND:
+      raw = self._folded_checkpoint(ids)  # RM-291 phase 5: a row a segment record has folded in
     if raw is None:
       return None
     return self._validate(raw, kind, ids)
+
+  def _folded_checkpoint(self, ids):
+    """The checkpoint row at `ids` as the segment record that covers it holds it, or None."""
+    if len(ids) != 2 or not isinstance(ids[1], str) or not ids[1].isdecimal():
+      return None
+    records, _ = self._segment_records()
+    record = next((record for record in records if record["seq_to"] >= int(ids[1])), None)
+    return None if record is None else next((row for row in record["checkpoints"] if row["seq_to"] == int(ids[1])), None)
+
+  def _segment_records(self):
+    """`(records, invalid)` of the deployment audit segments; a failing read of CStore raises TenantStoreError."""
+    try:
+      raw = self._owner.chainstore_hgetall(hkey=audit_segments.segment_hkey(self._namespace))
+    except Exception as exc:
+      raise TenantStoreError("Tenant storage cannot be read") from exc
+    return audit_segments.parse_records(raw if isinstance(raw, dict) else {}, self._namespace)
 
   def _validate(self, raw, kind, ids):
     self._location(kind, ids)
@@ -320,6 +340,11 @@ class CstoreTenantAdministrationStore:
     sweep reads; the verifier passes None and reads every row."""
     self._location(AUDIT_CHECKPOINT_KIND, (chain_id,))
     found, invalid = {}, []
+    # RM-291 phase 5: a row a segment record has folded in leaves this hkey; the host removes its local field on
+    # `hset(..., None)` and the peers delete asynchronously, so a listing may still name the key for a while and read None, which is
+    # not an invalid row. The sweep's window (`recent`) leaves folded rows out.
+    folded = self._segment_records()[0]
+    covered = {row["seq_to"] for record in folded for row in record["checkpoints"]}
     for ids, raw in sorted(self._fields(AUDIT_CHECKPOINT_KIND, chain_id, on_invalid_field=lambda ids: invalid.append(tuple(ids)),
                                  unreadable_invalid=True),
                            key=lambda item: item[0]):
@@ -327,10 +352,19 @@ class CstoreTenantAdministrationStore:
         found[tuple(ids)] = self._validate(raw, AUDIT_CHECKPOINT_KIND, ids)
       except TenantStoreError:
         invalid.append(tuple(ids))
-    # simplicity: every checkpoint row is read and validated per call, and the hkey fails past MAX_ENUMERATED_RECORDS
-    # rows (about 1M audit entries at 100 per checkpoint, far above the expected volume); revisit with bucketed
-    # hkeys (one per range of seqs) when a deployment's checkpoint count nears CHECKPOINT_ROWS_WARNING.
-    over = len(found) + len(invalid) > CHECKPOINT_ROWS_WARNING
+    invalid = [ids for ids in invalid if not self._removed_by_fold(ids, covered)]
+    live = len(found) + len(invalid)  # the rows of this hkey; the folded ones are held by the segment records
+    if recent is None:
+      for record in folded:
+        for row in record["checkpoints"]:
+          found.setdefault((chain_id, f"{row['seq_to']:012d}"), self._validate(row, AUDIT_CHECKPOINT_KIND, (chain_id, f"{row['seq_to']:012d}")))
+      found = dict(sorted(found.items()))
+    # simplicity: the checkpoint hkey now holds only the rows no segment has folded in (a few hundred at most, while the
+    # compactor runs), so its 10,000-row enumeration limit is no longer reached by audit volume. The segment hkey is
+    # read whole per call, one record (about five rows) per 500 entries, and every row is validated per call; revisit
+    # when that hkey passes about 2,000 records (1M entries) or when compaction cannot run (R1FS down for long) and
+    # the live rows near CHECKPOINT_ROWS_WARNING.
+    over = live > CHECKPOINT_ROWS_WARNING
     if over != self._owner.__dict__.get("_audit_checkpoint_rows_over", False):
       self._owner._audit_checkpoint_rows_over = over  # one log line per change of state
       if over:
@@ -340,6 +374,97 @@ class CstoreTenantAdministrationStore:
       newest = set(list(found)[-recent:]) if recent else set()
       found = {ids: row for ids, row in found.items() if ids in newest or row["status"] != "verified"}
     return found, invalid
+
+  def _removed_by_fold(self, ids, covered):
+    """Whether the checkpoint field `ids` is one a fold removed: a row a record folded in whose field now reads nothing.
+    A malformed row that is still there is reported, whatever record covers its seq."""
+    if not (len(ids) == 2 and isinstance(ids[1], str) and ids[1].isdecimal() and int(ids[1]) in covered):
+      return False
+    hkey, key = self._location(AUDIT_CHECKPOINT_KIND, ids)
+    try:
+      return self._owner.chainstore_hget(hkey=hkey, key=key) is None
+    except Exception:
+      return False
+
+  def _checkpoint_fields(self, chain_id):
+    """`{seq_to: (ids, key)}` of the checkpoint rows that are fields of the checkpoint hkey: the field listing decides what is
+    there (a host `hget` also reads `None` when its backend fails, so it never decides that a row is gone)."""
+    hkey = self._location(AUDIT_CHECKPOINT_KIND, (chain_id, f"{0:012d}"))[0]
+    try:
+      keys = self._owner.chainstore_hkeys(hkey=hkey) or []
+    except Exception as exc:
+      raise TenantStoreError("Tenant storage cannot be read") from exc
+    found = {}
+    for key in keys:
+      try:
+        field = json.loads(key) if isinstance(key, str) else None
+      except (ValueError, RecursionError):
+        continue
+      if (isinstance(field, list) and len(field) == 4 and field[:3] == [AUDIT_CHECKPOINT_KIND, self._namespace, chain_id]
+          and isinstance(field[3], str) and field[3].isdecimal() and key == self._location(AUDIT_CHECKPOINT_KIND, field[2:])[1]):
+        found[int(field[3])] = (field[2:], key)
+    return found
+
+  def audit_checkpoint_fields(self, chain_id):
+    """RM-291 phase 5: `{seq_to: (ids, key)}` of every checkpoint row still in the checkpoint hkey (a folded copy in a segment record
+    is not one). The compactor lists once per sweep and passes the listing to the two calls below."""
+    return self._checkpoint_fields(chain_id)
+
+  def _folded_row_agrees(self, ids, key, copy, hkey):
+    """Read the live row at `key` and compare it with the folded copy. A row that does not validate, is not `verified`, or is not
+    the copy (`confirmation_lost` included) is a conflict (`AuditConflict`): stored data disagrees. A listed row that reads
+    nothing, or a failing read, is unavailable (`AuditReadUnavailable`)."""
+    try:
+      raw = self._owner.chainstore_hget(hkey=hkey, key=key)
+    except Exception as exc:
+      raise AuditReadUnavailable("Tenant storage cannot be read") from exc
+    if raw is None:
+      raise AuditReadUnavailable("A listed checkpoint row reads nothing")
+    try:
+      row = self._validate(raw, AUDIT_CHECKPOINT_KIND, ids)
+      expected = self._validate(copy, AUDIT_CHECKPOINT_KIND, ids)
+    except Exception as exc:
+      raise AuditConflict("A live checkpoint row does not validate") from exc
+    if expected["status"] != "verified" or not audit_segments.same(row, expected):
+      raise AuditConflict("A live checkpoint row is not the folded copy")
+
+  def check_folded_audit_checkpoints(self, chain_id, records, live=None, spent=lambda: False):
+    """RM-291 phase 5: raise `AuditConflict` when a live checkpoint row of the given segment `records` disagrees with the copy the
+    record folded in (the compactor calls it before it touches a segment, so a disagreement stops the sweep). `live`: the
+    listing of `audit_checkpoint_fields` (listed here when None); `spent()` is checked before each row read
+    (`AuditBudgetSpent`)."""
+    live = self._checkpoint_fields(chain_id) if live is None else live
+    if not live:
+      return
+    folded = {row["seq_to"]: row for record in records for row in record["checkpoints"]}
+    hkey = self._location(AUDIT_CHECKPOINT_KIND, (chain_id, f"{0:012d}"))[0]
+    for seq in sorted(live):
+      if seq in folded:
+        if spent():
+          raise AuditBudgetSpent()
+        self._folded_row_agrees(live[seq][0], live[seq][1], folded[seq], hkey)
+
+  def drop_folded_audit_checkpoints(self, chain_id, records, spent=lambda: False, live=None):
+    """RM-291 phase 5: remove the checkpoint rows that the given (settled) segment `records` folded in, so the checkpoint
+    hkey is bounded by the rows no segment holds. A row goes only when it is `verified` and equals the folded copy, read
+    again right before its deletion (CStore has no compare-and-set, so a write between that read and the deletion is the
+    one residual); a row that disagrees is a conflict (`AuditConflict`) and stays. `spent()` is checked before each
+    deletion. `live`: the listing of `audit_checkpoint_fields` (listed here when None). Returns how many were deleted."""
+    folded = {row["seq_to"]: row for record in records for row in record["checkpoints"]}
+    live = self._checkpoint_fields(chain_id) if live is None else live
+    hkey = self._location(AUDIT_CHECKPOINT_KIND, (chain_id, f"{0:012d}"))[0]
+    dropped = 0
+    for seq in sorted(folded):
+      if seq not in live:
+        continue
+      ids, key = live[seq]
+      self._folded_row_agrees(ids, key, folded[seq], hkey)
+      if spent():
+        break
+      self._folded_row_agrees(ids, key, folded[seq], hkey)  # again, right before the deletion
+      self.delete(AUDIT_CHECKPOINT_KIND, *ids)
+      dropped += 1
+    return dropped
 
   def list_supporting_documents(self, tenant_id, owner_id):
     """RM-261. One owner's supporting documents, oldest first; a malformed one fails the read closed."""

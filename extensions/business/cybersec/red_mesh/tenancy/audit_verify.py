@@ -51,6 +51,8 @@ def _step(item, chain_id, prev, expected_seq):
   if _is_redacted(item):
     if not (_is_hash(item["body_hash"]) and _is_hash(item["entry_hash"])):
       return None, "malformed"
+    if prev is _ANY:
+      prev = item.get("prev_hash")  # the link into the range cannot be checked: the entry's own is taken
     if "prev_hash" in item and item["prev_hash"] != prev:
       return item["entry_hash"], "link"
     return item["entry_hash"], (None if link_hash(prev, item["body_hash"]) == item["entry_hash"] else "link")
@@ -58,6 +60,8 @@ def _step(item, chain_id, prev, expected_seq):
     validate_stored_shape(item, chain_id)  # what the store applies on append, body fields included
     if not _is_hash(item["entry_hash"]):
       return None, "malformed"
+    if prev is _ANY:
+      prev = item.get("prev_hash")
     if item.get("prev_hash") != prev:
       return item["entry_hash"], "link"
     return item["entry_hash"], (None if link_hash(prev, body_hash(item)) == item["entry_hash"] else "entry_hash")
@@ -84,11 +88,19 @@ def _describe(seq, reason, own, mode, through=None):
 
 
 _UNSET = object()
+_ANY = object()  # the hash that links into a compacted range is not known: the next entry's own link is taken
 _END = float("inf")
 
 
+def _segment_break(seq_from, seq_to, own, mode, reason="segment_mismatch"):
+  """A compacted segment whose content or link is not the one its record names. A tenant caller is not told its range."""
+  if mode == "full":
+    return {"kind": "segment", "seq_from": seq_from, "seq_to": seq_to, "reason": reason}
+  return _describe(seq_from, reason, own, mode)
+
+
 def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
-                   anchor_verified=False, head=_UNSET, top=0, invalid=0, slots=None):
+                   anchor_verified=False, head=_UNSET, top=0, invalid=0, slots=None, gaps=None):
   """Verify `items` (in `seq` order) and each checkpoint against them.
 
   `checkpoints`: dicts in `seq_to` order with `seq_from`, `seq_to`, `root_hash` (hex) and, when stored, `status` and
@@ -99,7 +111,11 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   pointer as it is (None: none stored); left out, it is not judged. `top`: the highest seq the store claims (the
   head or the last checkpoint's `seq_to`); entries the walk does not reach up to it are a break. `invalid`: the
   number of stored checkpoint rows that did not validate. `slots`: the seq of the slot each item was read from (default:
-  consecutive from the first); a tenant's own slots are these, never the seq an item claims.
+  consecutive from the first); a tenant's own slots are these, never the seq an item claims. `gaps` (RM-291 phase 5):
+  `{seq_from: (seq_to, entry_hash, status, prev_hash)}` for the compacted ranges whose segment was not read: `items` holds none of
+  them, and the walk steps over each with the segment record's `entry_hash` as the entry that ends it, so the entries
+  after it are still linked and checked. `status` `unavailable` is no problem (R1FS did not return the segment);
+  `mismatch` (it returned another document) is a break at the range's first seq, and so is a record whose `prev_hash` is not the hash the walk carried in. `entry_hash` None: the range's end is not known (live entries follow the removed ones): the next entry's own link is taken.
 
   Returns `{"ok", "mode", "entries", "break", "checkpoints", "not_anchored", "anchored_through", "invalid_checkpoints"}` (and `not_anchored_own` in `tenant` mode). `break` is the lowest-positioned
   problem or None. A problem is a broken or missing entry, a checkpoint whose root differs (from the chain or from
@@ -127,7 +143,25 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   if anchor_root:
     hashes[anchor_root["seq"]] = anchor_root["entry_hash"]
   broken = None
+  gaps = gaps or {}
+  segment_problems = []
+
+  def step_over_gaps():
+    nonlocal prev, expected
+    while expected in gaps:
+      seq_to, ends_with, status, record_prev = gaps[expected][:4]
+      if status == "mismatch":
+        segment_problems.append((expected, 0, _segment_break(expected, seq_to, own, mode)))
+      elif prev is not _ANY and record_prev is not _ANY and record_prev != prev:  # the record's link must be the hash the walk carried in
+        segment_problems.append((expected, 0, _segment_break(expected, seq_to, own, mode, "segment_link")))
+      if ends_with is None:
+        prev = _ANY  # the live entries after the removed ones carry the link on
+      else:
+        hashes[seq_to] = prev = ends_with
+      expected = seq_to + 1
+
   for item in items:
+    step_over_gaps()
     if mode == "full" and _is_redacted(item):
       broken = (expected, "malformed")
       break
@@ -137,10 +171,18 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
       break
     hashes[expected] = prev = entry_hash
     expected += 1
+  if broken is None:
+    step_over_gaps()
   if broken is None and expected - 1 < top:
     broken = (expected, "missing")  # the store claims entries the walk did not find (the chain's tail is gone)
   problems = [(broken[0], 0, _describe(broken[0], broken[1], own, mode, top if broken[1] == "missing" else None))] if broken else []
+  problems += segment_problems
   results, previous = [], anchor_root["seq"] if anchor_root else 0
+  # An unread or mismatched segment proves nothing: a checkpoint inside it or ending it is credited by no one (its end hash is the
+  # record's claim, not a recomputed one), a receipt failure there is still a problem, and coverage stops before it.
+  # A gap's fifth item is the start of its segment: credit stops there, not at the first missing slot inside it.
+  first_lost = min((gap[4] if len(gap) > 4 else start for start, gap in gaps.items() if gap[2] in ("unavailable", "mismatch")),
+                   default=None)
   for checkpoint in checkpoints:
     seq_to, root = checkpoint["seq_to"], checkpoint["root_hash"]
     reason = checkpoint.get("reason")  # a mismatch carries its own cause; else the row's stored one, when it has any
@@ -150,15 +192,16 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
                                      "expected_from": previous + 1, "seq_from": checkpoint["seq_from"]}))
     previous = seq_to
     state = "not_checked"
-    if seq_to in hashes:
+    unread = first_lost is not None and seq_to >= first_lost  # no credit at or past the first unread range: coverage stops there
+    if seq_to in hashes or unread:
       check = chain_checks.get(seq_to)
-      if hashes[seq_to] != root:
+      if seq_to in hashes and hashes[seq_to] != root:
         state, reason = "mismatched", "root_mismatch"
         problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
       elif check not in (None, "verified", "not_final"):
         state, reason = "mismatched", check
         problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
-      else:
+      elif not unread:
         state = {None: "local_only", "verified": "verified", "not_final": "not_final"}[check]
     if checkpoint.get("status") in ("mismatched", "failed"):
       problems.append((seq_to, 2, {"kind": "checkpoint", "seq_to": seq_to, "reason": "anchor_" + checkpoint["status"],
@@ -184,7 +227,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   problems.sort(key=lambda problem: problem[:2])
   start = anchor_root["seq"] + 1 if anchor_root else 1
   # A verified checkpoint proves every entry up to its `seq_to` through the links, so one covers all before it.
-  covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"])
+  covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
+                                                          and (first_lost is None or result["seq_to"] < first_lost)])
   counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
   return {"ok": not problems, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
           "break": problems[0][2] if problems else None, "checkpoints": results,

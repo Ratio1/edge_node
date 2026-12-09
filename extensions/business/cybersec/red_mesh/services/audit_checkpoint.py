@@ -176,7 +176,7 @@ def cut_due(owner, store, audit, *, now=None, spent=None):
   last = _last_in_range(owner, list(rows.values()), head)
   seq_from = last["seq_to"] + 1 if last else 1
   count, every_ms = config["AUDIT_CHECKPOINT_ENTRIES"], max(1, int(config["AUDIT_CHECKPOINT_SECONDS"] * 1000))
-  origin = _occurred(audit, 1) if head >= 1 else 0
+  origin = audit.first_occurred_at() if head >= 1 else 0  # entry 1 may be in a segment: its record holds the time
   cut = []
   while head >= seq_from and len(cut) < MAX_CUTS_PER_RUN and not (spent and spent(len(cut))):
     step = _next_cut(audit, seq_from, head, origin, now_ms, count, every_ms)

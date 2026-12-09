@@ -125,6 +125,7 @@ def _checkpoint_view(row):
 
 def export_chain(owner, store, audit, *, tenant_id=None, seq_from=None, seq_to=None):
   """The export document of `seq_from..seq_to`. A failing store read raises."""
+  audit.read_budget = get_attestation_config(owner)["ANCHOR_BUDGET_SECONDS"]  # the segment reads share the request budget
   raw = audit.raw_head()  # the one read of the head pointer: its check, the range and `head_seq` all use it
   try:
     audit.validate_head(raw)  # the check `head()` applies, on the value just read
@@ -144,7 +145,8 @@ def export_chain(owner, store, audit, *, tenant_id=None, seq_from=None, seq_to=N
     raise ExportRefused(409, "head_inconsistent")  # the verifier's `head_missing` or `head_behind`: never exported
   head = head_seq
   seq_from = 1 if seq_from is None else seq_from
-  if not _int(seq_from) or not 1 <= seq_from <= head + 1 or (seq_to is not None and (
+  # past the chain's top there is nothing to export, and the audit_exported entry would move the top
+  if not _int(seq_from) or not 1 <= seq_from <= max(head, 1) or (seq_to is not None and (
       not _int(seq_to) or not seq_from - 1 <= seq_to <= head)):
     raise ExportRefused(400, "invalid_range")
   ends = {row["seq_to"] for row in rows}
@@ -162,6 +164,11 @@ def export_chain(owner, store, audit, *, tenant_id=None, seq_from=None, seq_to=N
     raise ExportRefused(400, "range_not_aligned")  # an end below the head is a checkpoint's
   elif seq_to - seq_from + 1 > MAX_EXPORT_ENTRIES:
     raise ExportRefused(400, "range_too_large")
+  # RM-291 phase 5: a compacted range comes from its segments; one R1FS cannot return, or that is not the record's, is no export
+  bad = audit.bad_segments(seq_from - 1 if anchor is not None else seq_from, seq_to)
+  if bad:
+    raise ExportRefused(503 if all(status == "unavailable" for _, status in bad) else 409,
+                        "segment_unavailable" if all(status == "unavailable" for _, status in bad) else "segment_mismatch")
   before = None  # the stored hash of the slot before the next entry
   if anchor is not None:
     stored = audit.raw_entry(seq_from - 1)
