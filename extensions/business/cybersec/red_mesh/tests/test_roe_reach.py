@@ -128,13 +128,13 @@ class TestAllowlistForCidrPinAndVhosts(unittest.TestCase):
     self.assertIsNone(self.check(["192.0.2.0/30"], "192.0.2.0/30"))
     for allowlist in (["192.0.2.0/29"], ["example.com"], ["2.0/30"], ["/api/"], ["192.0.2.1"]):
       with self.subTest(allowlist=allowlist):
-        self.assertIn("allowlist", self.check(allowlist, "192.0.2.0/30")["message"])
+        self.assertIn("allowlist", self.check(allowlist, "192.0.2.0/30")["detail"])
 
   def test_the_pin_and_every_vhost_are_checked_beside_the_address(self):
     self.assertIsNone(self.check(["shop.example.com", "198.51.100.7"], "shop.example.com",
                                  ["198.51.100.7", "www.shop.example.com"]))
-    self.assertIn("allowlist", self.check(["shop.example.com"], "shop.example.com", ["198.51.100.7"])["message"])
-    self.assertIn("allowlist", self.check(["shop.example.com"], "shop.example.com", ["evil.example.net"])["message"])
+    self.assertIn("allowlist", self.check(["shop.example.com"], "shop.example.com", ["198.51.100.7"])["detail"])
+    self.assertIn("allowlist", self.check(["shop.example.com"], "shop.example.com", ["evil.example.net"])["detail"])
 
 
 class TestAllowlistAtLaunch(unittest.TestCase):
@@ -153,13 +153,13 @@ class TestAllowlistAtLaunch(unittest.TestCase):
 
   def test_the_launch_checks_the_pin_and_the_vhosts_of_the_bound_target(self):
     target = network(address="shop.example.test", pinIp="198.51.100.7", vhosts=["www.example.test"])
-    self.assertIn("allowlist", self.launch(["shop.example.test"], target)["message"])
-    self.assertIn("allowlist", self.launch(["shop.example.test", "198.51.100.7"], target)["message"])
+    self.assertIn("allowlist", self.launch(["shop.example.test"], target)["detail"])
+    self.assertIn("allowlist", self.launch(["shop.example.test", "198.51.100.7"], target)["detail"])
     self.assertNotIn("error", self.launch(["shop.example.test", "198.51.100.7", "example.test"], target))
 
   def test_the_launch_of_a_cidr_needs_that_exact_cidr_in_the_allowlist(self):
     cidr = network(cidr="192.0.2.0/30")
-    self.assertIn("allowlist", self.launch(["192.0.2.1"], cidr)["message"])
+    self.assertIn("allowlist", self.launch(["192.0.2.1"], cidr)["detail"])
     self.assertNotIn("error", self.launch(["192.0.2.0/30"], cidr))
 
 

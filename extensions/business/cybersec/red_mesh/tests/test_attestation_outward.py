@@ -128,8 +128,8 @@ class TestLaunchWithoutAUsableRegistry(unittest.TestCase):
       self.assertEqual(refusal["conflict"], evidence, label)
       self.assertNotIn("commitment_plaintext", str(refusal), label)
       # The conflict is the cause: the message never reads "attestation status: ok" beside it.
-      self.assertIn("anchor_mismatch", refusal["message"], label)
-      self.assertNotIn("attestation status", refusal["message"], label)
+      self.assertIn("anchor_mismatch", refusal["detail"], label)
+      self.assertNotIn("attestation status", refusal["detail"], label)
     self.assertEqual(len([m for m in logged if "anchor_mismatch" in m and evidence["tx_hash"] in m]), 2)
 
 

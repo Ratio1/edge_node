@@ -64,9 +64,10 @@ def _foreign_launcher_error(owner, job_id, job_specs, action, actor=None):
   })
   return {
     "error": "job_launcher_mismatch",
-    "message": f"{action.replace('_', ' ').capitalize()} must be handled by the job launcher.",
+    "detail": f"{action.replace('_', ' ').capitalize()} must be handled by the job launcher.",
     "status_code": 409,
     "job_id": job_id,
+    "action": action,
   }
 
 
@@ -77,7 +78,7 @@ def stop_refusal(owner, job_id, job, actor=None):
     return None
   _, job = owner._normalize_job_record(job_id, job)
   if job is None:
-    return {"error": "Job not found", "job_id": job_id}
+    return {"error": "job_not_found", "detail": "Job not found", "job_id": job_id}
   return _foreign_launcher_error(owner, job_id, job, "stop_and_delete", actor)
 
 
@@ -92,7 +93,7 @@ def purge_refusal(owner, job_id, job, actor=None):
   workers = job.get("workers", {})
   if job.get("job_status", "") not in (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED):
     if workers and any(not w.get("finished") for w in workers.values()):
-      return {"status": "error", "message": "Cannot purge a running job. Stop it first."}
+      return {"status": "error", "error_code": "job_running", "detail": "Cannot purge a running job. Stop it first."}
   return None
 
 
@@ -121,7 +122,7 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     # side effect -- it is not the same as no record at all, which the branch below treats as
     # already-stopped success.
     if job_specs is None:
-      return {"error": "Job not found", "job_id": job_id}
+      return {"error": "job_not_found", "detail": "Job not found", "job_id": job_id}
     owner_error = _foreign_launcher_error(owner, job_id, job_specs, "stop_and_delete")
     if owner_error:
       return owner_error
@@ -215,10 +216,10 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None, deci
   else:
     raw = _job_repo(owner).get_job(job_id)
     if not isinstance(raw, dict):
-      return {"status": "error", "message": f"Job {job_id} not found."}
+      return {"status": "error", "error_code": "job_not_found", "job_id": job_id, "detail": f"Job {job_id} not found."}
     _, job_specs = owner._normalize_job_record(job_id, raw)
     if job_specs is None:
-      return {"status": "error", "message": f"Job {job_id} not found."}
+      return {"status": "error", "error_code": "job_not_found", "job_id": job_id, "detail": f"Job {job_id} not found."}
   refusal = purge_refusal(owner, job_id, job_specs)
   if refusal:
     return refusal
@@ -321,7 +322,8 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None, deci
         "cids_deleted": 0,
         "cids_failed": len(shared_cids),
         "cids_total": len(cids),
-        "message": "Submission artifacts are referenced by another job; CStore was kept for retry.",
+        "error_code": "submission_artifacts_shared",
+        "detail": "Submission artifacts are referenced by another job; CStore was kept for retry.",
       }
 
   for ri, ref in enumerate(job_specs.get("pass_reports", [])):
@@ -378,7 +380,8 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None, deci
       "cids_total": len(cids),
       # Contract 7: counts by kind only; the CIDs stay in the log above.
       "unreadable": counts,
-      "message": "Unreadable artifacts; nothing deleted, CStore kept for retry.",
+      "error_code": "purge_artifacts_unreadable",
+      "detail": "Unreadable artifacts; nothing deleted, CStore kept for retry.",
     }
 
   deleted, failed = 0, 0
@@ -424,7 +427,8 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None, deci
       "cids_deleted": deleted,
       "cids_failed": failed,
       "cids_total": len(cids),
-      "message": "Some R1FS artifacts could not be deleted. Retry purge later.",
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Some R1FS artifacts could not be deleted. Retry purge later.",
     }
 
   all_live = _job_repo(owner).list_live_progress()
@@ -550,11 +554,11 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
   try:
     submission_rows = owner.chainstore_hgetall(hkey=submission_hkey) or {}
   except Exception as exc:
-    errors.append({"job_id": job_id, "scope": submission_hkey, "message": type(exc).__name__})
+    errors.append({"job_id": job_id, "scope": submission_hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
     owner.P(f"[PURGE_ALL_FORCE] Could not inspect submission registry for {job_id}; retaining rows.", color='r')
     return 0, 1
   if not isinstance(submission_rows, dict):
-    errors.append({"job_id": job_id, "scope": submission_hkey, "message": "unexpected non-dict submission registry"})
+    errors.append({"job_id": job_id, "scope": submission_hkey, "error": "purge_item_failed", "detail": "unexpected non-dict submission registry"})
     owner.P(f"[PURGE_ALL_FORCE] Invalid submission registry for {job_id}; retaining rows.", color='r')
     return 0, 1
   shared_submission_cids = set()
@@ -577,7 +581,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
           other_submission_cids.update(_collect_cids_from_raw(other_payload))
       shared_submission_cids = job_submission_cids & other_submission_cids
     except Exception as exc:
-      errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "message": type(exc).__name__})
+      errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed", "detail": type(exc).__name__})
       owner.P(f"[PURGE_ALL_FORCE] Could not inspect shared CID references for {job_id}; retaining rows.", color='r')
       return 0, len(job_submission_cids)
   cids.update(job_submission_cids - shared_submission_cids)
@@ -599,7 +603,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
   if unreadable_reports:
     cids -= unreadable_reports
     errors.append({"job_id": job_id, "scope": "r1fs",
-                   "message": f"kept unreadable reports: {sorted(unreadable_reports)}"})
+                   "error": "purge_item_failed", "detail": f"kept unreadable reports: {sorted(unreadable_reports)}"})
   cids = sorted(cids)
   cids_deleted = 0
   cids_failed = len(shared_submission_cids)
@@ -607,7 +611,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
     errors.append({
       "job_id": job_id,
       "scope": submission_hkey,
-      "message": f"retained shared submission CIDs: {sorted(shared_submission_cids)}",
+      "error": "purge_item_failed", "detail": f"retained shared submission CIDs: {sorted(shared_submission_cids)}",
     })
   artifacts = _artifact_repo(owner)
   failed_submission_cids = set(shared_submission_cids)
@@ -629,7 +633,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
       if cid in job_submission_cids:
         failed_submission_cids.add(cid)
       owner.P(f"[PURGE_ALL_FORCE] Failed to delete CID {cid} ({job_id}): {exc}", color='r')
-      errors.append({"job_id": job_id, "scope": "r1fs", "message": type(exc).__name__})
+      errors.append({"job_id": job_id, "scope": "r1fs", "error": "purge_item_failed", "detail": type(exc).__name__})
 
   if failed_submission_cids:
     owner.P(
@@ -652,7 +656,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
     try:
       rows = owner.chainstore_hgetall(hkey=hkey)
     except Exception as exc:
-      errors.append({"job_id": job_id, "scope": hkey, "message": type(exc).__name__})
+      errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
       continue
     if not isinstance(rows, dict):
       continue
@@ -661,7 +665,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
         try:
           owner.chainstore_hset(hkey=hkey, key=key, value=None)
         except Exception as exc:
-          errors.append({"job_id": job_id, "scope": hkey, "message": type(exc).__name__})
+          errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
 
   # The progress row is the only pointer to a recorded child whose parent is gone: keep it until those
   # children are deleted, so a later purge-all can retry them.
@@ -669,7 +673,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
     try:
       owner.chainstore_hset(hkey=hkey, key=job_id, value=None)
     except Exception as exc:
-      errors.append({"job_id": job_id, "scope": hkey, "message": type(exc).__name__})
+      errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
 
   owner.P(f"[PURGE_ALL_FORCE] Force-purged {job_id}: {cids_deleted}/{len(cids)} CIDs deleted.")
   return cids_deleted, cids_failed
@@ -732,7 +736,8 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     row = {"job_id": job_id, "outcome": outcome,
            "cids_deleted": int(cids_deleted or 0), "cids_failed": int(cids_failed or 0)}
     if message:
-      row["message"] = str(message)
+      row["error"] = f"purge_{outcome}"
+      row["detail"] = str(message)
     outcomes.append(row)
 
   terminal_statuses = (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED)
@@ -743,9 +748,9 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
       failed_job_ids.add(job_id)
       errors.append({
         "job_id": job_id,
-        "message": owner_error["message"],
+        "error": "purge_item_failed", "detail": owner_error["detail"],
       })
-      _outcome(job_id, "refused", message=owner_error["message"])
+      _outcome(job_id, "refused", message=owner_error["detail"])
       continue
     raw_status = raw_payload.get("job_status") if isinstance(raw_payload, dict) else None
     use_direct_purge = raw_status in terminal_statuses
@@ -756,7 +761,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
         result = stop_and_delete_job(owner, job_id, decided=decided)
     except Exception as exc:
       owner.P(f"[PURGE_ALL] stop_and_delete_job({job_id}) raised: {exc}; falling back to force-purge.", color='y')
-      errors.append({"job_id": job_id, "message": type(exc).__name__})
+      errors.append({"job_id": job_id, "error": "purge_item_failed", "detail": type(exc).__name__})
       fc_deleted, fc_failed = _force_purge_job(owner, job_id, raw_payload, errors)
       cids_deleted += fc_deleted
       cids_failed += fc_failed
@@ -769,7 +774,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
       continue
 
     if not isinstance(result, dict):
-      errors.append({"job_id": job_id, "message": f"unexpected non-dict response: {type(result).__name__}"})
+      errors.append({"job_id": job_id, "error": "purge_item_failed", "detail": f"unexpected non-dict response: {type(result).__name__}"})
       fc_deleted, fc_failed = _force_purge_job(owner, job_id, raw_payload, errors)
       cids_deleted += fc_deleted
       cids_failed += fc_failed
@@ -793,8 +798,8 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     elif status == "partial":
       jobs_failed += 1
       failed_job_ids.add(job_id)
-      message = result.get("message") or "purge returned status='partial'"
-      errors.append({"job_id": job_id, "message": message})
+      message = result.get("detail") or "purge returned status='partial'"
+      errors.append({"job_id": job_id, "error": "purge_item_failed", "detail": message})
       # "retained", not "failed": a partial purge deliberately keeps the CStore rows so the
       # operator can retry artifact deletion, which is a different state from a force-wipe.
       _outcome(job_id, "retained", cids_deleted=item_deleted, cids_failed=item_failed,
@@ -802,7 +807,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     else:
       errors.append({
         "job_id": job_id,
-        "message": result.get("message") or f"purge returned status={status!r}",
+        "error": "purge_item_failed", "detail": result.get("detail") or f"purge returned status={status!r}",
       })
       fc_deleted, fc_failed = _force_purge_job(owner, job_id, raw_payload, errors)
       cids_deleted += fc_deleted
@@ -851,7 +856,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
         rows_deleted += 1
       except Exception as exc:
         owner.P(f"[PURGE_ALL] failed to tombstone {hkey}/{key}: {exc}", color='r')
-        errors.append({"job_id": job_id_prefix or "", "scope": hkey, "message": type(exc).__name__})
+        errors.append({"job_id": job_id_prefix or "", "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
     return rows_deleted
 
   def _host_triage_tenants():
@@ -869,7 +874,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
       try:
         rows = owner.chainstore_hgetall(hkey=tenancy_hkey)
       except Exception as exc:
-        errors.append({"job_id": "", "scope": tenancy_hkey, "message": type(exc).__name__})
+        errors.append({"job_id": "", "scope": tenancy_hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
         rows = None
       for field, value in (rows.items() if isinstance(rows, dict) else ()):
         try:
@@ -906,10 +911,10 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
                      if value is not None and owner.chainstore_hset(hkey=hkey, key=key, value=None) is not True]
           if refused:  # the store did not confirm the delete: the rows may still be readable
             swept = False
-            errors.append({"job_id": "", "scope": hkey, "message": "delete_not_confirmed"})
+            errors.append({"job_id": "", "scope": hkey, "error": "purge_item_failed", "detail": "delete_not_confirmed"})
         except Exception as exc:
           swept = False
-          errors.append({"job_id": "", "scope": hkey, "message": type(exc).__name__})
+          errors.append({"job_id": "", "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
       if not swept:
         host_triage_failed = True
       else:
@@ -930,7 +935,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
       errors.append({
         "job_id": "",
         "scope": rulebook_review_submissions_hkey,
-        "message": type(exc).__name__,
+        "error": "purge_item_failed", "detail": type(exc).__name__,
       })
       return 0
     if not isinstance(initial_rows, dict):
@@ -939,7 +944,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
       errors.append({
         "job_id": "",
         "scope": rulebook_review_submissions_hkey,
-        "message": "unexpected non-dict submission registry",
+        "error": "purge_item_failed", "detail": "unexpected non-dict submission registry",
       })
       return 0
 
@@ -972,7 +977,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
         errors.append({
           "job_id": "",
           "scope": rulebook_review_submissions_hkey,
-          "message": type(exc).__name__,
+          "error": "purge_item_failed", "detail": type(exc).__name__,
         })
         return 0
       if not isinstance(rows, dict):
@@ -981,7 +986,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
         errors.append({
           "job_id": "",
           "scope": rulebook_review_submissions_hkey,
-          "message": "unexpected non-dict submission registry",
+          "error": "purge_item_failed", "detail": "unexpected non-dict submission registry",
         })
         return 0
 
@@ -1011,7 +1016,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
           errors.append({
             "job_id": job_id_prefix,
             "scope": rulebook_review_submissions_hkey,
-            "message": f"retained orphan registry with shared CIDs: {sorted(shared_cids)}",
+            "error": "purge_item_failed", "detail": f"retained orphan registry with shared CIDs: {sorted(shared_cids)}",
           })
           continue
 
@@ -1026,7 +1031,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
               errors.append({
                 "job_id": job_id_prefix,
                 "scope": "r1fs",
-                "message": type(exc).__name__,
+                "error": "purge_item_failed", "detail": type(exc).__name__,
               })
             deletion_results[cid] = success
             if success:
@@ -1040,7 +1045,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
           errors.append({
             "job_id": job_id_prefix,
             "scope": rulebook_review_submissions_hkey,
-            "message": "orphan submission CID deletion was not acknowledged",
+            "error": "purge_item_failed", "detail": "orphan submission CID deletion was not acknowledged",
           })
           continue
         try:
@@ -1050,7 +1055,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
           errors.append({
             "job_id": job_id_prefix,
             "scope": rulebook_review_submissions_hkey,
-            "message": type(exc).__name__,
+            "error": "purge_item_failed", "detail": type(exc).__name__,
           })
     return rows_deleted
 
@@ -1077,7 +1082,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
         owner.chainstore_hset(hkey=cfg_instance_id, key=key, value=None)
       except Exception as exc:
         owner.P(f"[PURGE_ALL] failed to tombstone job record {key}: {exc}", color='r')
-        errors.append({"job_id": key, "scope": cfg_instance_id, "message": type(exc).__name__})
+        errors.append({"job_id": key, "scope": cfg_instance_id, "error": "purge_item_failed", "detail": type(exc).__name__})
 
   status = "success" if jobs_failed == 0 and cids_failed == 0 and not host_triage_failed else "partial"
 
@@ -1099,6 +1104,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
 
   return {
     "status": status,
+    **({"error_code": "purge_partial"} if status == "partial" else {}),
     "jobs_total": jobs_total,
     "jobs_succeeded": jobs_succeeded,
     "jobs_failed": jobs_failed,
@@ -1124,10 +1130,10 @@ def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=
   if checked_job is None:
     raw_job_specs = _job_repo(owner).get_job(job_id)
     if not raw_job_specs:
-      return {"error": "Job not found", "job_id": job_id}
+      return {"error": "job_not_found", "detail": "Job not found", "job_id": job_id}
     _, job_specs = owner._normalize_job_record(job_id, raw_job_specs)
     if job_specs is None:
-      return {"error": "Job not found", "job_id": job_id}
+      return {"error": "job_not_found", "detail": "Job not found", "job_id": job_id}
   else:
     job_specs = checked_job
   owner_error = _foreign_launcher_error(owner, job_id, job_specs, "stop_monitoring")
@@ -1141,12 +1147,13 @@ def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=
   if is_terminal_job_status(job_specs.get("job_status")):
     return {
       "error": "job_not_running",
-      "message": f"Job is already {job_specs.get('job_status')}.",
+      "detail": f"Job is already {job_specs.get('job_status')}.",
       "status_code": 409,
       "job_id": job_id,
+      "job_status": job_specs.get("job_status"),
     }
   if stop_type != "HARD" and not is_continuous:
-    return {"error": "SOFT stop is only supported for CONTINUOUS_MONITORING jobs", "job_id": job_id}
+    return {"error": "soft_stop_unsupported", "detail": "SOFT stop is only supported for CONTINUOUS_MONITORING jobs", "job_id": job_id}
 
   if before_change is not None:
     before_change()

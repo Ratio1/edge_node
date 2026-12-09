@@ -1573,7 +1573,7 @@ def test_wave14_refused_purge_requests_write_no_decision(owner):
   with _admitted(Plugin, {"job_id": "job-1"}):
     assert Plugin.purge_all_redmesh_data(plugin, confirm=False, **caller)["status"] == "error"
   with _admitted(Plugin, running):
-    assert "running" in Plugin.purge_job(plugin, "job-1", **caller)["message"]
+    assert "running" in Plugin.purge_job(plugin, "job-1", **caller)["detail"]
   binding = {"job_id": "job-1", "execution_binding": {"namespace": "namespace", "tenant_id": "tenant-x"}}
   repository = type("Jobs", (), {"get_job": lambda self, _job_id: binding})()
   with _admitted(Plugin, foreign), patch.object(Plugin, "_get_job_state_repository", return_value=repository):
@@ -1903,7 +1903,7 @@ def test_wave15_stop_refuses_a_record_the_service_would_not_normalize_without_a_
   binding = {"job_id": "job-1", "execution_binding": {"namespace": "namespace", "tenant_id": "tenant-x"}}
   repository = type("Jobs", (), {"get_job": lambda self, _job_id: binding})()
   with _admitted(Plugin, no_launcher), patch.object(Plugin, "_get_job_state_repository", return_value=repository):
-    assert Plugin.stop_and_delete_job(plugin, "job-1", **caller) == {"error": "Job not found", "job_id": "job-1"}
+    assert Plugin.stop_and_delete_job(plugin, "job-1", **caller) == {"error": "job_not_found", "detail": "Job not found", "job_id": "job-1"}
   assert plugin._audit_store().list()["entries"] == []
 
 

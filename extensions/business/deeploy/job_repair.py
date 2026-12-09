@@ -13,8 +13,8 @@ from extensions.utils.per_node_config import PER_NODE_TARGET_NODES_KEY
 
 from .deeploy_const import WORKER_APP_RUNNER_SIGNATURE
 from .deployment_operations import (
-  DeploymentConflictError, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT,
-  replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
+  DeploymentConflictError, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT, STATELESS_MUTATIONS,
+  REVIEWED_HANDOFF_MUTATIONS, check_unconfirmed_stateless_worker, outstanding_handoffs, STOP_GRACE_SECONDS, OPEN_REPAIR_SECONDS, replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
 )
 
 MUTATION = "same_host_repair_v1"
@@ -530,8 +530,14 @@ class _JobRepairMixin:
     if any(stateless_worker_identities(config) != identities
            for config in self._previous_deployment_configs(pipeline, reports={}).values()):
       raise ValueError("The saved workers have different component IDs. This replacement cannot match them to new targets.")
-    pending = [op for op in self._operation_records(job_id=job_id).values()
-               if str(op["job_id"]) == str(job_id) and op["phase"] != "completed"]
+    records = [op for op in self._operation_records(job_id=job_id).values() if str(op["job_id"]) == str(job_id)]
+    pending = [op for op in records if op["phase"] != "completed"]
+    outstanding = outstanding_handoffs(records)
+    for node, rows in outstanding.items():
+      for row in rows:
+        if row.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
+          # A failed ordinary edit may have given the missing worker persistent state absent from the published job.
+          check_unconfirmed_stateless_worker(row, node, self._load_operation_plan(row))
     parent = None
     if pending:
       if len(pending) != 1:
@@ -544,6 +550,12 @@ class _JobRepairMixin:
         raise DeploymentConflictError("The active operation cannot be replaced.")
       coordinator = previous["coordinator"]
       parent = {key: previous[key] for key in ("operation_id", "sequence", "plan_cid")}
+    elif outstanding:
+      # Route further handoffs to the writer which can authoritatively recheck the failed attempt.
+      latest = max((op for rows in outstanding.values() for op in rows), key=lambda op: (op["target_revision"], op["operation_id"]))
+      coordinator = latest["coordinator"]
+    elif writer := self._published_placement_writer(job_id, self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))):
+      coordinator = writer  # A cold preview routes approval to the coordinator retaining earlier ordinary moves.
     else:
       # Elect before looking up an internal address, using the same registered roster on every ingress.
       registered = {address.lower() for address in self.bc.get_eth_oracles()}
@@ -555,7 +567,7 @@ class _JobRepairMixin:
       if not coordinator:
         raise DeploymentConflictError("The selected replacement coordinator is not reachable from this oracle.")
     # The wallet binds the published configuration and parent, separately from live worker sightings.
-    previous_nodes = sorted(set(nodes) | (set(previous["previous_nodes"]) if parent else set()))
+    previous_nodes = sorted(set(nodes) | set(outstanding) | (set(previous["previous_nodes"]) if parent else set()))
     proposal = dict(job_id=job_id, app_id=app_id, coordinator=coordinator, pipeline_cid=cid,
                     network=self.evm_network, expected_revision=specs.get("revision", 0), parent=parent,
                     previous_nodes=previous_nodes, paid_nodes=count)
@@ -581,7 +593,7 @@ class _JobRepairMixin:
     observed = {node for node, reports in self._job_reports(pipeline).items() if reports}
     job_id = pipeline["DEEPLOY_SPECS"]["job_id"]
     older = (record for record in self._operation_records(job_id=job_id).values()
-             if record.get("mutation") == STATELESS_REPLACEMENT and record["phase"] == "completed")
+             if record.get("mutation") in STATELESS_MUTATIONS and record["phase"] == "completed")
     latest = max(older, key=lambda record: (record["target_revision"], record["operation_id"]), default=None)
     if latest:
       # Keep unresolved workers visible even when the current config and NetMon no longer name them.
@@ -714,7 +726,7 @@ class _JobRepairMixin:
             parent.pop("repair_child", None)  # No replacement command could have reached a worker.
             self._save_operation(parent, "retiring_previous", "Recovery ended before changing workers.")
           else:
-            parent.update(outcome="superseded", recovery="completed")
+            parent.update(outcome="superseded", recovery="blocked" if child.get("recovery") == "blocked" else "completed")
             self._save_operation(parent, "completed", "A signed recovery superseded this retirement.")
         return True
       if (parent["phase"] == "retiring_previous" and child["phase"] != "completed"
@@ -774,7 +786,9 @@ class _JobRepairMixin:
     evidence = plan["repair_evidence"]
     reports = self._node_operation_reports(child, "retire")
     runtime = {}
-    if self._get_pipeline_from_cstore(child["job_id"]) != child["previous_pipeline_cid"]:
+    stop_expired = self.time() >= child["deadline"] + STOP_GRACE_SECONDS
+    pointer_changed = self._get_pipeline_from_cstore(child["job_id"]) != child["previous_pipeline_cid"]
+    if pointer_changed and not stop_expired:
       self._record_repair_block(child, "REPAIR_PLACEMENT_UNCONFIRMED", "The published job changed during repair.")
       raise DeploymentConflictError("The published job changed before recovery retirement.")
     for node, config in plan["previous_configs"].items():
@@ -800,6 +814,8 @@ class _JobRepairMixin:
           and report["instances"][0].get("runtime_artifacts", {}).get("git_commit") == pin):
         runtime[node] = {identity: report["instances"][0]["runtime_artifacts"]}
         continue
+      if stop_expired:
+        continue  # Collect every outstanding worker before ending the operation; send no further commands.
       if report.get("status") in ("failed", "stopped") or self.time() >= child["deadline"]:
         child["recovery"] = "blocked"
         child["error"] = dict(code="PREVIOUS_STOP_UNCONFIRMED", message="Exact worker retirement has not been confirmed.", retryable=True)
@@ -807,13 +823,17 @@ class _JobRepairMixin:
         # Never convert a contradictory durable receipt into permission for another stop.
         if report.get("status") in ("failed", "stopped"):
           continue
+      interval = OPEN_REPAIR_SECONDS if child.get("recovery") == "blocked" else 10
       key = child["operation_id"] + "|retire|" + node
-      if 0 <= self.time() - self._operations_sent_at.get(key, 0) < 10:
+      if key in self._operations_sent_at and 0 <= self.time() - self._operations_sent_at[key] < interval:
         continue
-      self._operations_sent_at[key] = self.time()
       if observation["expires_at"] <= self.time() + 3:
         renewal = child.get("pending_inspections", {}).get(node)
         if not renewal or renewal["expires_at"] <= self.time() + 3:
+          inspect_key = child["operation_id"] + "|inspect|" + node
+          if inspect_key in self._operations_sent_at and 0 <= self.time() - self._operations_sent_at[inspect_key] < interval:
+            continue
+          self._operations_sent_at[inspect_key] = self.time()
           renewal = self._request_worker_inspection(parent, node, config, seal)
           child.setdefault("pending_inspections", {})[node] = renewal
           self._save_operation(child)  # Lost probes are harmless; after expiry the worker receives a new challenge.
@@ -826,6 +846,7 @@ class _JobRepairMixin:
           raise DeploymentConflictError("The worker changed since the CSP approved recovery.")
         child.setdefault("repair_observations", {})[node] = observation
         del child["pending_inspections"][node]
+      self._operations_sent_at[key] = self.time()  # A fresh inspection and its conditional stop are distinct commands.
       meta = self._operation_metadata(child, "retire", "retire_worker_v1")
       meta.update(parent_operation_id=parent["operation_id"], node_addr=node, instance_id=source["instance_id"],
                   challenge=observation["challenge"], expires_at=observation["expires_at"],
@@ -840,6 +861,11 @@ class _JobRepairMixin:
       self._save_operation(child)  # Crash recovery must recognize the challenge before the stop leaves the coordinator.
       self.cmdapi_start_pipeline(config={"NAME": child["app_id"], "TYPE": config["TYPE"], "DEEPLOY_OPERATION": meta},
                                  node_address=node)
+    if stop_expired and set(runtime) != set(plan["previous_configs"]):
+      return self._end_blocked_operation(child, set(plan["previous_configs"]) - set(runtime))
+    if pointer_changed:
+      self._record_repair_block(child, "REPAIR_PLACEMENT_UNCONFIRMED", "The published job changed during repair.")
+      raise DeploymentConflictError("The published job changed before recovery retirement.")
     if set(runtime) == set(plan["previous_configs"]):
       self._recheck_repair_placement(child)
       child["retired_runtime"] = runtime

@@ -13,7 +13,7 @@ def unsupported_model_test_response(job_id, operation):
     "status": "error",
     "error": MODEL_TEST_ERROR_UNSUPPORTED_JOB_TYPE,
     "error_class": MODEL_TEST_ERROR_UNSUPPORTED_JOB_TYPE,
-    "message": "Model Testing jobs are not supported by this scan-only operation.",
+    "detail": "Model Testing jobs are not supported by this scan-only operation.",
     "job_id": job_id,
     "job_type": MODEL_TEST_JOB_TYPE,
     "operation": operation,

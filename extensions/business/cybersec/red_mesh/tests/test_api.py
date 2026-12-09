@@ -138,7 +138,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
         result = launch_test(owner, execution_context=context(saved), scan_type=scan_type,
                             start_port=1, end_port=4, authorized=True, **alias)
         self.assertEqual(result.get("error"), "validation_error")
-        self.assertEqual(result.get("message"), "Execution target mismatch")
+        self.assertEqual(result.get("detail"), "Execution target mismatch")
         owner.r1fs.add_json.assert_not_called()
         owner.chainstore_hset.assert_not_called()
 
@@ -511,7 +511,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="scope-ports")
     result = self._launch_network(plugin, engagement=engagement, end_port=2000, exceptions=[1500])
     self._refused(plugin, result, "scope_exceeded", ports=[[1025, 1499], [1501, 2000]], tests=[])
-    self.assertIn("1025-1499", result["message"])
+    self.assertIn("1025-1499", result["detail"])
     self.assertEqual(plugin._log_audit_event.call_args.args[0], "launch_refused")
     audited = plugin._log_audit_event.call_args.args[1]
     self.assertEqual((audited["reason"], audited["ports"], audited["tests"]),
@@ -613,7 +613,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
                      ([[1, 1024]], "all"))
 
   def test_until_rollout_an_auth_only_or_roe_strict_launch_is_refused_and_audited_with_no_job_persisted(self):
-    # RM-281 launcher refusal, kept by RM-164 behind `ROE_ENFORCEMENT_ROLLED_OUT` (default False): an old worker in
+    # RM-281 launcher refusal, kept by RM-164 behind `ROE_ENFORCEMENT_ROLLED_OUT` (False here; RM-300: default True): an old worker in
     # a mixed-version network would run the job lax. Before `persist_job_config_with_secrets`.
     for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
       for engagement, profile in ((self._scoped(credential_attempts="auth_only"), None), (self._scoped(), "roe_strict"),
@@ -750,12 +750,22 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="anon-required")
     result = self._launch_webapp(plugin, regular_bearer_token="t", regular_username="", regular_password="",
                                  target_config=target_config)
-    self.assertIn("confirmation", result["message"])
+    self.assertIn("confirmation", result["detail"])
 
   def test_a_none_launch_is_refused_roe_enforcement_unavailable_until_the_rollout_flag_is_on(self):
     plugin, result = self._anonymous_launch()
     self._refused(plugin, result, "roe_enforcement_unavailable")
     self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+
+  def test_rm300_the_rollout_flag_defaults_to_true_and_an_unmarked_asset_still_refuses_a_none_launch(self):
+    # RM-300: the node config default flips (a node that sets False is the test above); an asset stored without
+    # `allow_unauthenticated` (every pre-release row) still refuses, with the RoE refusal off.
+    self._mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import _CONFIG
+    self.assertIs(_CONFIG["ROE_ENFORCEMENT_ROLLED_OUT"], True)
+    plugin, result = self._anonymous_launch(roe=False, allow=False)
+    self._refused(plugin, result, "anonymous_not_allowed")
+    self.assertEqual(self._audited_reason(plugin), "anonymous_not_allowed")
 
   def test_a_roe_strict_launch_with_no_engagement_snapshots_auth_only(self):
     # A launch with no execution context fails the binding check today; the snapshot rule still must not depend on it.
@@ -824,7 +834,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
         plugin = self._build_mock_plugin(job_id="unknown-feature")
         result = launch(plugin, excluded_features=["graybox", "no_such_test"])
         self._refused(plugin, result, "unknown_feature", features=["graybox", "no_such_test"])
-        self.assertIn("graybox", result["message"])
+        self.assertIn("graybox", result["detail"])
 
   def test_another_scan_types_method_is_a_known_exclusion(self):
     # The console sends exclusions from the all-types catalog, so a webapp method on a network launch
@@ -911,7 +921,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     invalid_plugin = self._build_mock_plugin(job_id="test-job-invalid-timeout")
     invalid = self._launch_network(invalid_plugin, timeout_profile="patient")
     self.assertEqual(invalid["error"], "validation_error")
-    self.assertIn("STANDARD or THOROUGH", invalid["message"])
+    self.assertIn("STANDARD or THOROUGH", invalid["detail"])
     invalid_plugin.r1fs.add_json.assert_not_called()
 
   def test_cstore_has_no_static_config(self):
@@ -992,7 +1002,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-private")
     result = self._launch_webapp(plugin, target_url="https://10.0.0.5/app")
     self.assertEqual(result.get("error"), "validation_error")
-    self.assertIn("allow_private_targets", result.get("message", ""))
+    self.assertIn("allow_private_targets", result.get("detail", ""))
 
     plugin = self._build_mock_plugin(job_id="test-job-private")
     allowed = {**_engagement("webapp"), "context": {"client_name": "Example", "allow_private_targets": True}}
@@ -1098,7 +1108,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("MIRROR with stateful", result["message"])
+    self.assertIn("MIRROR with stateful", result["detail"])
 
   def test_launch_webapp_scan_neutralizes_network_only_fields(self):
     """Webapp config does not persist bogus network defaults like exceptions='64297'."""
@@ -1229,10 +1239,10 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("dune-delay-below-production", result["message"])
-    self.assertIn("redact-credentials-off", result["message"])
-    self.assertIn("ics-safe-mode-off", result["message"])
-    self.assertIn("threads-per-node-raised", result["message"])
+    self.assertIn("dune-delay-below-production", result["detail"])
+    self.assertIn("redact-credentials-off", result["detail"])
+    self.assertIn("ics-safe-mode-off", result["detail"])
+    self.assertIn("threads-per-node-raised", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_rejects_dune_delay_below_webapp_threshold(self):
@@ -1245,7 +1255,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("dune-delay-below-production", result["message"])
+    self.assertIn("dune-delay-below-production", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_accepts_confirmed_unsafe_network_settings(self):
@@ -1273,7 +1283,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     result = self._launch_webapp(plugin, regular_username="", regular_password="")
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("regular credentials", result["message"])
+    self.assertIn("regular credentials", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
     plugin = self._build_mock_plugin(job_id="test-job-form-admin-optional")
@@ -1310,7 +1320,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("regular_bearer_token", result["message"])
+    self.assertIn("regular_bearer_token", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
     plugin = self._build_mock_plugin(job_id="test-job-api-key-regular-required")
@@ -1331,7 +1341,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("regular_api_key", result["message"])
+    self.assertIn("regular_api_key", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_basic_auth_rules(self):
@@ -1340,7 +1350,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
     from extensions.business.cybersec.red_mesh.graybox.models.target_config import AuthDescriptor
     basic = AuthDescriptor(auth_type="basic")
-    self.assertIn("authenticated_probe_path", _validate_api_auth_descriptor(basic)["message"])
+    self.assertIn("authenticated_probe_path", _validate_api_auth_descriptor(basic)["detail"])
     self.assertIsNone(_validate_api_auth_descriptor(
       AuthDescriptor(auth_type="basic", authenticated_probe_path="/me")))
     self.assertEqual(_auth_descriptor_carrier(basic)[:2], ("header", "authorization"))
@@ -1351,7 +1361,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       target_config={"api_security": {"auth": {
         "auth_type": "basic", "authenticated_probe_path": "/me"}}})
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("regular credentials", result["message"])
+    self.assertIn("regular credentials", result["detail"])
 
   def test_launch_webapp_rejects_unconfirmed_security_downgrades(self):
     plugin = self._build_mock_plugin(job_id="test-job-webapp-unsafe")
@@ -1372,9 +1382,9 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("tls-verification-off", result["message"])
-    self.assertIn("stateful-probes-on", result["message"])
-    self.assertIn("unverified-auth-on", result["message"])
+    self.assertIn("tls-verification-off", result["detail"])
+    self.assertIn("stateful-probes-on", result["detail"])
+    self.assertIn("unverified-auth-on", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_attestation_disabled_does_not_submit_start_attestation(self):
@@ -1557,7 +1567,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("gateway_api_key", result["message"])
+    self.assertIn("gateway_api_key", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_rejects_same_authorization_carrier(self):
@@ -1584,8 +1594,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("same carrier", result["message"])
-    self.assertIn("Authorization", result["message"])
+    self.assertIn("same carrier", result["detail"])
+    self.assertIn("Authorization", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_rejects_same_query_carrier(self):
@@ -1617,8 +1627,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("same carrier", result["message"])
-    self.assertIn("shared_key", result["message"])
+    self.assertIn("same carrier", result["detail"])
+    self.assertIn("shared_key", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_allows_gateway_query_key_plus_app_bearer(self):
@@ -1694,7 +1704,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("authenticated_probe_path", result["message"])
+    self.assertIn("authenticated_probe_path", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_allows_explicit_unverified_bearer(self):
@@ -1746,7 +1756,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("authenticated_probe_method", result["message"])
+    self.assertIn("authenticated_probe_method", result["detail"])
 
   def test_launch_webapp_scan_allows_explicit_non_readonly_validation(self):
     plugin = self._build_mock_plugin(job_id="test-job-bearer-post-override")
@@ -1795,7 +1805,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("target_config", result["message"])
+    self.assertIn("target_config", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_rejects_unknown_target_config_key(self):
@@ -1814,7 +1824,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("unknown field", result["message"])
+    self.assertIn("unknown field", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_persists_target_config_secret_ref_value_only_in_secret_payload(self):
@@ -1869,7 +1879,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("missing", result["message"])
+    self.assertIn("missing", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_rejects_unknown_target_config_secret_value(self):
@@ -1882,7 +1892,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("unknown secret_ref", result["message"])
+    self.assertIn("unknown secret_ref", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_rejects_secret_ref_outside_approved_body(self):
@@ -1901,7 +1911,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("outside an approved request body", result["message"])
+    self.assertIn("outside an approved request body", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_records_default_plugin_key_metadata(self):
@@ -1946,7 +1956,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-webbadurl")
     result = self._launch_webapp(plugin, target_url="ftp://example.com/app")
     self.assertEqual(result["error"], "validation_error")
-    self.assertEqual(result["message"], "Execution target mismatch")
+    self.assertEqual(result["detail"], "Execution target mismatch")
     plugin.r1fs.add_json.assert_not_called()
 
   def test_launch_network_scan_requires_authorization_with_structured_error(self):
@@ -1954,7 +1964,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-noauth")
     result = self._launch_network(plugin, authorized=False)
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("authorization", result["message"].lower())
+    self.assertIn("authorization", result["detail"].lower())
 
   def test_required_soc_rejects_network_launch_before_persistence(self):
     plugin = self._build_mock_plugin(job_id="soc-required-network")
@@ -2024,7 +2034,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-confirm")
     result = self._launch_network(plugin, target="192.0.2.10", target_confirmation="192.0.2.11", authorized=True)
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("target_confirmation", result["message"])
+    self.assertIn("target_confirmation", result["detail"])
 
   def test_launch_webapp_scan_enforces_target_allowlist(self):
     """Webapp targets outside the allowlist are rejected before launch."""
@@ -2035,7 +2045,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       target_url="https://example.com/app",
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("allowlist", result["message"])
+    self.assertIn("allowlist", result["detail"])
 
   def test_launch_webapp_scan_rejects_out_of_scope_api_paths(self):
     """Path-scoped authorization applies to configured API probe paths."""
@@ -2056,7 +2066,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("outside authorized scope", result["message"])
+    self.assertIn("outside authorized scope", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_accepts_in_scope_templated_api_paths(self):
@@ -2199,12 +2209,12 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-bad-request-budget")
     result = self._launch_webapp(plugin, request_budget="abc")
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("request_budget", result["message"])
+    self.assertIn("request_budget", result["detail"])
 
     plugin = self._build_mock_plugin(job_id="test-job-bad-weak-attempts")
     result = self._launch_webapp(plugin, max_weak_attempts=0)
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("max_weak_attempts", result["message"])
+    self.assertIn("max_weak_attempts", result["detail"])
 
   def test_launch_webapp_scan_rejects_invalid_target_config_numeric_values(self):
     plugin = self._build_mock_plugin(job_id="test-job-bad-max-requests")
@@ -2213,7 +2223,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       target_config={"api_security": {"max_total_requests": "abc"}},
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("api_security.max_total_requests", result["message"])
+    self.assertIn("api_security.max_total_requests", result["detail"])
 
     plugin = self._build_mock_plugin(job_id="test-job-bad-discovery")
     result = self._launch_webapp(
@@ -2221,7 +2231,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       target_config={"discovery": {"scope_prefix": "/api/", "max_pages": -1}},
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("discovery.max_pages", result["message"])
+    self.assertIn("discovery.max_pages", result["detail"])
 
     plugin = self._build_mock_plugin(job_id="test-job-bad-payload-size")
     result = self._launch_webapp(
@@ -2239,7 +2249,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       },
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("oversized_payload_bytes", result["message"])
+    self.assertIn("oversized_payload_bytes", result["detail"])
 
   def test_launch_webapp_scan_normalizes_numeric_strings(self):
     plugin = self._build_mock_plugin(job_id="test-job-numeric-strings")
@@ -2275,7 +2285,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-badtype")
     result = self._launch(plugin, scan_type="invalid-scan-type")
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("Invalid scan_type", result["message"])
+    self.assertIn("Invalid scan_type", result["detail"])
 
   def test_launch_test_routes_to_scan_type_specific_endpoint(self):
     """Compatibility launch_test routes to network/webapp launch methods."""
@@ -3186,7 +3196,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
 
     result = stop_monitoring(plugin, job_specs["job_id"], stop_type="HARD")
 
-    self.assertEqual(result.get("error"), "Job not found")
+    self.assertEqual(result.get("error"), "job_not_found")
     plugin._emit_timeline_event.assert_not_called()
     plugin._log_audit_event.assert_not_called()
 

@@ -108,7 +108,7 @@ def _job_repo(owner):
 
 def validation_error(message: str):
   """Return a consistent validation error payload."""
-  return {"error": "validation_error", "message": message}
+  return {"error": "validation_error", "detail": message}
 
 
 def _raw_socket_available():
@@ -143,7 +143,7 @@ def resolve_network_scan_mode(value):
     return None, error
   if mode == "syn" and not _raw_socket_available():
     return None, {"error": "scan_mode_unavailable",
-                  "message": "SYN scan mode requires a raw socket (CAP_NET_RAW) on the node"}
+                  "detail": "SYN scan mode requires a raw socket (CAP_NET_RAW) on the node"}
   return mode, None
 
 
@@ -622,7 +622,7 @@ def require_engagement(execution_context):
   if engagement is None:
     return None, {
       "error": "engagement_required", "status_code": 400,
-      "message": "A tenant launch requires an engagement_id.",
+      "detail": "A tenant launch requires an engagement_id.",
     }
   return engagement, None
 
@@ -642,7 +642,7 @@ def environment_floor_error(execution_context, scan_type, options):
     return None
   return {
     "error": "environment_dune_floor", "status_code": 400,
-    "message": (f"A {environment} asset keeps Dune sand walking on, with probe delays of at least "
+    "detail": (f"A {environment} asset keeps Dune sand walking on, with probe delays of at least "
                 f"{profile['min_seconds']:g}s (min) and {profile['max_seconds']:g}s (max)."),
     "environment": environment,
     "min_seconds": profile["min_seconds"],
@@ -760,7 +760,7 @@ def unknown_feature_error(owner, requested):
   unknown = unknown[:20]  # a bounded echo of the request
   return {
     "error": "unknown_feature", "status_code": 400,
-    "message": f"Unknown excluded feature(s): {', '.join(unknown)}.",
+    "detail": f"Unknown excluded feature(s): {', '.join(unknown)}.",
     "features": unknown,
   }
 
@@ -1104,7 +1104,7 @@ def scope_exceeded(owner, execution_context, scan_type, target, *, ports=(), tes
   named = [", ".join(f"{start}-{end}" for start, end in ports), ", ".join(tests)]
   return {
     "error": "scope_exceeded", "status_code": 400,
-    "message": "The launch is outside the engagement's authorized scope: " + "; ".join(n for n in named if n) + ".",
+    "detail": "The launch is outside the engagement's authorized scope: " + "; ".join(n for n in named if n) + ".",
     "ports": ports, "tests": tests,
   }
 
@@ -1144,7 +1144,7 @@ def _roe_unavailable(owner, execution_context, effective, scan_type, target):
     tenant_id=facts.get("tenant_id"), engagement_id=facts.get("engagement_id"),
     engagement_asset_id=facts.get("engagement_asset_id"), actor=facts.get("actor_id"))
   return {"error": ROE_ENFORCEMENT_UNAVAILABLE, "status_code": 400,
-          "message": "The asset allows credential attempts only with authentication, which this network cannot "
+          "detail": "The asset allows credential attempts only with authentication, which this network cannot "
                      "enforce yet."}
 
 
@@ -1159,7 +1159,7 @@ def _anonymous_refusal(owner, execution_context, reason, message, target):
   log_launch_refusal(owner, reason=reason, scan_type=ScanType.WEBAPP.value, target=target,
     tenant_id=facts.get("tenant_id"), engagement_id=facts.get("engagement_id"),
     engagement_asset_id=facts.get("engagement_asset_id"), actor=facts.get("actor_id"))
-  return {"error": reason, "status_code": 400, "message": message}
+  return {"error": reason, "status_code": 400, "detail": message}
 
 
 def anonymous_admission_error(auth_mode):
@@ -1472,7 +1472,7 @@ def announce_launch(
   if not job_config_cid:
     owner.P("Failed to store job config in R1FS — aborting launch", color='r')
     audit_launch_failure("job_config_unavailable")
-    return {"error": "Failed to store job config in R1FS"}
+    return {"error": "job_config_store_failed", "detail": "Failed to store job config in R1FS"}
 
   assignment_summary = summarize_graybox_worker_assignments(workers) if scan_type == ScanType.WEBAPP.value else {}
   job_specs = CStoreJobRunning(
@@ -1569,7 +1569,7 @@ def announce_launch(
       audit_launch_failure("attestation_failed")
       return {
         "error": "attestation_failed",
-        "message": f"Required job-start blockchain attestation failed (attestation status: {attestation_status_code(owner)})",
+        "detail": f"Required job-start blockchain attestation failed (attestation status: {attestation_status_code(owner)})",
       }
 
   write_job_record = getattr(type(owner), "_write_job_record", None)

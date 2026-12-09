@@ -47,7 +47,7 @@ class TestTimeoutProfileContract(unittest.TestCase):
     value, error = normalize_network_timeout_profile("patient")
     self.assertIsNone(value)
     self.assertEqual(error["error"], "validation_error")
-    self.assertIn("STANDARD or THOROUGH", error["message"])
+    self.assertIn("STANDARD or THOROUGH", error["detail"])
 
   def test_job_config_roundtrip_and_legacy_default(self):
     thorough = JobConfig(**_minimal_job_config(timeout_profile=TIMEOUT_PROFILE_THOROUGH))

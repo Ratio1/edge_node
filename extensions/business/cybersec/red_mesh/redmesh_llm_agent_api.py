@@ -717,7 +717,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
 
     if not isinstance(response, dict):
       return {
-        "error": "LLM provider returned a non-object response",
+        "error": "llm_provider_returned_non_object_response", "detail": "LLM provider returned a non-object response",
         "status": LLM_API_STATUS_ERROR,
       }
 
@@ -727,7 +727,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     content = self._extract_assistant_content(response)
     if content is None:
       return {
-        "error": "LLM provider response did not contain assistant content",
+        "error": "llm_empty_response", "detail": "LLM provider response did not contain assistant content",
         "status": LLM_API_STATUS_ERROR,
         "provider": self._selected_provider(),
       }
@@ -776,7 +776,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if not self._api_key:
       self._error_count += 1
       return {
-        "error": "Remote LLM API key not configured",
+        "error": "remote_llm_api_key_missing", "detail": "Remote LLM API key not configured",
         "status": LLM_API_STATUS_ERROR,
         "provider": "remote",
         "remote_provider": self._selected_remote_provider(),
@@ -804,7 +804,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         except Exception:
           pass
         return {
-          "error": f"Remote LLM provider returned status {response.status_code}",
+          "error": "remote_llm_provider_returned_status", "upstream_status": response.status_code, "detail": f"Remote LLM provider returned status {response.status_code}",
           "status": LLM_API_STATUS_ERROR,
           "provider": "remote",
           "remote_provider": self._selected_remote_provider(),
@@ -817,7 +817,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self._error_count += 1
       self.P("Remote LLM provider request timed out", color='r')
       return {
-        "error": "Remote LLM provider request timed out",
+        "error": "remote_llm_provider_request_timed_out", "detail": "Remote LLM provider request timed out",
         "status": LLM_API_STATUS_TIMEOUT,
         "provider": "remote",
         "remote_provider": self._selected_remote_provider(),
@@ -826,7 +826,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self._error_count += 1
       self.P(f"Remote LLM provider request failed: {e}", color='r')
       return {
-        "error": str(e),
+        "error": "llm_request_failed", "detail": str(e),
         "status": LLM_API_STATUS_ERROR,
         "provider": "remote",
         "remote_provider": self._selected_remote_provider(),
@@ -835,7 +835,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self._error_count += 1
       self.P(f"Unexpected error calling remote LLM provider: {e}\n{traceback.format_exc()}", color='r')
       return {
-        "error": f"Unexpected error: {e}",
+        "error": "unexpected_error", "detail": f"Unexpected error: {e}",
         "status": LLM_API_STATUS_ERROR,
         "provider": "remote",
         "remote_provider": self._selected_remote_provider(),
@@ -850,7 +850,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if not url:
       self._error_count += 1
       return {
-        "error": "Local LLM API port or URL not configured",
+        "error": "local_llm_endpoint_missing", "detail": "Local LLM API port or URL not configured",
         "status": "config_error",
         "provider": "local",
       }
@@ -871,7 +871,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         except Exception:
           pass
         return {
-          "error": f"Local LLM API returned status {response.status_code}",
+          "error": "local_llm_api_returned_status", "upstream_status": response.status_code, "detail": f"Local LLM API returned status {response.status_code}",
           "status": LLM_API_STATUS_ERROR,
           "provider": "local",
           "details": error_detail,
@@ -887,7 +887,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self._error_count += 1
       self.P("Local LLM API request timed out", color='r')
       return {
-        "error": "Local LLM API request timed out",
+        "error": "local_llm_api_request_timed_out", "detail": "Local LLM API request timed out",
         "status": LLM_API_STATUS_TIMEOUT,
         "provider": "local",
       }
@@ -895,7 +895,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self._error_count += 1
       self.P(f"Local LLM API request failed: {e}", color='r')
       return {
-        "error": str(e),
+        "error": "llm_request_failed", "detail": str(e),
         "status": LLM_API_STATUS_ERROR,
         "provider": "local",
       }
@@ -903,7 +903,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self._error_count += 1
       self.P(f"Unexpected error calling local LLM API: {e}\n{traceback.format_exc()}", color='r')
       return {
-        "error": f"Unexpected error: {e}",
+        "error": "unexpected_error", "detail": f"Unexpected error: {e}",
         "status": LLM_API_STATUS_ERROR,
         "provider": "local",
       }
@@ -915,7 +915,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       if remote_provider != "deepseek":
         self._error_count += 1
         return {
-          "error": f"Unsupported remote LLM provider '{remote_provider}'",
+          "error": "unsupported_remote_llm_provider", "detail": f"Unsupported remote LLM provider '{remote_provider}'",
           "status": "config_error",
           "provider": "remote",
           "remote_provider": remote_provider,
@@ -991,7 +991,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         **(
           {
             "status": "config_error",
-            "error": f"Unsupported remote LLM provider '{remote_provider}'",
+            "error": "unsupported_remote_llm_provider", "remote_provider": remote_provider, "detail": f"Unsupported remote LLM provider '{remote_provider}'",
           }
           if remote_provider != "deepseek" else {}
         ),
@@ -1009,7 +1009,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       return {
         **local_status,
         "status": "config_error",
-        "error": "Local LLM API port or URL not configured",
+        "error": "local_llm_endpoint_missing", "detail": "Local LLM API port or URL not configured",
       }
 
     try:
@@ -1027,13 +1027,15 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
           local_status["local_llm_health"] = {"status": "non_json_health"}
       else:
         local_status["status"] = LLM_API_STATUS_ERROR
-        local_status["error"] = f"Local LLM API returned status {response.status_code}"
+        local_status["error"] = "local_llm_api_returned_status"
+        local_status["upstream_status"] = response.status_code
+        local_status["detail"] = f"Local LLM API returned status {response.status_code}"
       return local_status
     except requests.exceptions.RequestException as exc:
       return {
         **local_status,
         "status": LLM_API_STATUS_ERROR,
-        "error": str(exc),
+        "error": "llm_request_failed", "detail": str(exc),
       }
 
   @BasePlugin.endpoint(method="GET")
@@ -1113,7 +1115,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     err = self._validate_messages(messages)
     if err is not None:
       return {
-        "error": err,
+        "error": "invalid_messages", "detail": err,
         "status": LLM_API_STATUS_ERROR,
       }
 
@@ -1184,7 +1186,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     # Validate scan_results
     if not isinstance(scan_results, dict):
       return {
-        "error": "`scan_results` must be a dict containing scan data.",
+        "error": "scan_results_invalid", "detail": "`scan_results` must be a dict containing scan data.",
         "status": LLM_API_STATUS_ERROR,
       }
 
@@ -1197,7 +1199,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     ]
     if analysis_type not in valid_types:
       return {
-        "error": f"Invalid analysis_type '{analysis_type}'. Must be one of: {valid_types}",
+        "error": "analysis_type_invalid", "analysis_type": analysis_type, "valid_types": valid_types, "detail": f"Invalid analysis_type '{analysis_type}'. Must be one of: {valid_types}",
         "status": LLM_API_STATUS_ERROR,
       }
 
@@ -1220,7 +1222,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       scan_json = json.dumps(llm_context, indent=2, default=str)
     except Exception as e:
       return {
-        "error": f"Failed to serialize scan_results: {e}",
+        "error": "failed_serialize_scan_results", "detail": f"Failed to serialize scan_results: {e}",
         "status": LLM_API_STATUS_ERROR,
       }
 

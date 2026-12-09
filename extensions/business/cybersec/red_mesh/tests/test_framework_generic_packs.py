@@ -3,6 +3,7 @@ on the real plugin endpoints with no pack-specific production code: a tier-less 
 test-only status scorer, and a CyFun-family pack on the two-axis scorer with its own levels,
 thresholds and rule switches. Also the null-level gates and `field_not_in_regime`.
 """
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -11,6 +12,7 @@ from extensions.business.cybersec.red_mesh.references import framework_packs as 
 from extensions.business.cybersec.red_mesh.services.framework_scoring import SCORERS
 
 from extensions.business.cybersec.red_mesh.services.framework_scoring import AssessmentInvalid
+from extensions.business.cybersec.red_mesh.tenancy import compliance
 
 from .test_framework_assessment import PACK as DNSC, FrameworkAssessmentFixture
 from .test_framework_manifest import static_dir
@@ -106,6 +108,11 @@ class TestTierlessStatusPack(GenericPackFixture):
     data = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, STATUS, aid))
     self.assertEqual([c["refId"] for c in data["pack"]["controls"]], [f"ST-0{i}" for i in range(1, 5)])
     self.assertEqual((data["pack"]["controls"][0]["requirement"], data["pack"]["language"]), (None, "en"))
+    self.assertEqual((data["pack"]["languageServed"], data["pack"]["fallback"], data["pack"]["textSha256"]),
+                     ("en", False, None))
+    fallback = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, STATUS, aid, language="ro"))
+    self.assertEqual((fallback["pack"]["languageServed"], fallback["pack"]["fallback"], fallback["pack"]["textSha256"]),
+                     ("en", True, None))
 
   def test_a_level_or_provenance_is_refused_for_a_pack_with_no_levels(self):
     self.refused(self.create(STATUS, provenance={"kind": "declared"}), 400, "assessment_invalid")
@@ -188,6 +195,28 @@ class TestCyfunFamilyPack(GenericPackFixture):
     texts = {c["refId"]: (c["requirement"], c["guidance"]) for c in pack["controls"]}
     self.assertEqual(texts["TC.A-01.1"], ("Synthetic requirement text.", None))
     self.assertEqual(texts["TC.A-01.2"], (None, None))
+
+  def test_two_official_languages_serve_the_requested_text(self):
+    made = self.ok(self.create(CYFUN, level="base"))
+    aid = made["assessmentId"]
+    saved = self.ok(self.save_to(CYFUN, aid, {"scores": self.scores("base"), "completion_date": "2026-10-06"},
+                                 made["assessmentRevision"]))
+    self.ok(self.submit_to(CYFUN, aid, saved["assessmentRevision"]))
+    stored = deepcopy(self.stored_row())
+    digest = stored["submissions"][0]["context_sha256"]
+    expected = packs.manifest_pack(CYFUN)["text_sha256"]
+    for language, requirement in (("en", "Synthetic requirement text."), ("ro", "Cerință sintetică.")):
+      with self.subTest(language=language):
+        data = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, CYFUN, aid, language=language))
+        view = data["pack"]
+        self.assertEqual((view["language"], view["languageServed"], view["fallback"], view["textSha256"]),
+                         (language, language, False, expected[language]))
+        self.assertEqual(view["controls"][0]["requirement"], requirement)
+        self.assertEqual((data["assessmentRevision"], data["scores"]),
+                         (stored["assessment_revision"], saved["scores"]))
+        self.assertEqual(self.stored_row(), stored)
+        self.assertEqual(compliance.context_digest(compliance.frozen_context(stored, packs.load_framework_pack(CYFUN))),
+                         digest)
 
   def test_the_view_carries_scorer_levels_and_rules_and_entity_keys_only_where_listed(self):
     """RM-194: the form picks itself from the read; the DNSC read keeps its entity keys, the CyFun-like read has none."""

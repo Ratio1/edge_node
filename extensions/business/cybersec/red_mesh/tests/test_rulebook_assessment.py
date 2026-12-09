@@ -22,6 +22,7 @@ _install_pymisp_stub()
 
 from extensions.business.cybersec.red_mesh.services.control import purge_job
 from extensions.business.cybersec.red_mesh.models import (
+  RULEBOOK_ASSESSMENT_SCHEMA,
   RULEBOOK_ASSESSMENT_SCHEMA_VERSION,
   RULEBOOK_SUBMISSION_CONTRACT_VERSION,
   RulebookPendingSubmission,
@@ -31,6 +32,9 @@ from extensions.business.cybersec.red_mesh.models import (
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services.rulebook_assessment import (
   DEFAULT_RULEBOOK_PROFILE_ID,
+  _checked_last_error,
+  _sanitize_error,
+  _submission_error,
   build_rulebook_assessment,
   ensure_rulebook_assessment,
   generate_rulebook_assessment,
@@ -272,6 +276,30 @@ class _Owner:
 
 
 class TestRulebookAssessment(unittest.TestCase):
+
+  def test_submission_error_uses_code_and_detail(self):
+    result = _submission_error("submission_persist_failed", "job-1", DEFAULT_RULEBOOK_PROFILE_ID,
+                               "Unable to persist the review submission artifact.", retryable=True)
+    self.assertEqual(result["error"], "submission_persist_failed")
+    self.assertEqual(result["detail"], "Unable to persist the review submission artifact.")
+    self.assertNotIn("message", result)
+    self.assertEqual(result["profile_id"], DEFAULT_RULEBOOK_PROFILE_ID)
+
+  def test_historical_error_message_remains_readable(self):
+    owner = _Owner()
+    old_error = {"error": "artifact_write_failed", "message": "Artifact write failed.",
+                 "retryable": True, "at": "2026-01-01T00:00:00Z"}
+    owner.job_specs["rulebook_assessments"] = {DEFAULT_RULEBOOK_PROFILE_ID: {
+      "schema": RULEBOOK_ASSESSMENT_SCHEMA,
+      "schema_version": RULEBOOK_ASSESSMENT_SCHEMA_VERSION,
+      "profile_id": DEFAULT_RULEBOOK_PROFILE_ID,
+      "run_state": "failed",
+      "last_error": old_error,
+    }}
+    status = get_rulebook_assessment_status(owner, "job-1")
+    self.assertEqual(status["last_error"], old_error)
+    _checked_last_error(old_error, "job-1", DEFAULT_RULEBOOK_PROFILE_ID)
+    self.assertEqual(_sanitize_error(owner, old_error)["message"], old_error["message"])
 
   def test_generate_persists_artifact_metadata_and_redacts_sensitive_values(self):
     owner = _Owner()

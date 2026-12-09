@@ -121,6 +121,63 @@ class Admission(_DeploymentOperationsMixin, _DeeployMixin):
 
 
 class DeploymentAdmissionTests(unittest.TestCase):
+  def test_legacy_stack_carries_rounded_origin_only_across_conserved_canonical_updates(self):
+    from extensions.business.deeploy.container_allocations import LEGACY_STACK_RAM
+    paid = {"cpu": 1, "memory": "2g", "storage": "8g"}
+
+    def stack(limits):
+      cfg = config("A", revision=0, secret_revision=None)
+      cfg["DEEPLOY_SPECS"].update(job_app_type="stack", current_target_nodes=["A"], node_res_req=paid)
+      cfg["PLUGINS"] = [{"SIGNATURE": "CONTAINER_APP_RUNNER", "INSTANCES": [
+        {"INSTANCE_ID": str(index), "CONTAINER_RESOURCES": {"cpu": .25, "memory": value, "storage": "0g"}}
+        for index, value in enumerate(limits)]}]
+      return cfg
+
+    def submit(saved, desired, previous_plan=None, owner="owner"):
+      plugin = Admission()
+      # Use the product pointer and plan reader for initial, restored and subsequent revisions.
+      plugin._previous_deployment_configs = _DeploymentOperationsMixin._previous_deployment_configs.__get__(plugin)
+      if previous_plan:
+        plugin.plans["previous-plan"] = previous_plan
+        plugin.storage["DEEPLOY_DEPLOYED_JOBS", "7"] = {"pipeline_cid": "previous", "plan_cid": "previous-plan"}
+      else:
+        plugin.storage["DEEPLOY_DEPLOYED_JOBS", "7"] = "previous"
+      result = plugin._admit_prepared_deployment(
+        {"job_id": 7, "request_id": "edit", "expected_revision": saved["DEEPLOY_SPECS"]["revision"],
+         "plugins": [{"instance_id": item["INSTANCE_ID"]} for item in desired["PLUGINS"][0]["INSTANCES"]]},
+        {DEEPLOY_KEYS.ESCROW_OWNER: owner}, "app", {"A": desired}, saved, False, resource_tier=paid)
+      self.assertEqual(result["status_code"], 202)
+      return plugin.plans["plan-cid"]
+
+    original = stack(["922m", "922m", "205m"])
+    first = submit(original, original)
+    self.assertTrue(first[LEGACY_STACK_RAM])
+    self.assertEqual(first["configs"]["A"]["DEEPLOY_SPECS"][LEGACY_STACK_RAM], [9, 9, 2])
+    different = stack(["921m", "923m", "205m"])
+    redistributed = submit(first["configs"]["A"], different, first)
+    current = redistributed["configs"]["A"]
+    changed = copy.deepcopy(current)
+    changed["APP_ALIAS"] = "settings-only"
+    after = submit(current, changed, redistributed)
+    self.assertEqual(after["configs"]["A"]["DEEPLOY_SPECS"][LEGACY_STACK_RAM], [9, 9, 2])
+
+    with self.assertRaisesRegex(ValueError, "saved revision|paid RAM"):
+      submit(original, stack(["922m", "922m", "206m"]))
+    with self.assertRaisesRegex(ValueError, "paid RAM"):
+      submit(original, original, owner="another-owner")
+    # Neither a client-supplied field nor a projection in a pre-feature plan can vouch for a nonwriter-shaped job.
+    claim = copy.deepcopy(different)
+    claim["DEEPLOY_SPECS"][LEGACY_STACK_RAM] = [9, 9, 2]
+    for prior_plan in (None, {"configs": {"A": claim}, "previous_configs": {"A": claim}}):
+      with self.subTest(plan=bool(prior_plan)), self.assertRaisesRegex(ValueError, "paid RAM"):
+        submit(claim, claim, prior_plan)
+    with self.assertRaisesRegex(ValueError, "paid RAM"):
+      submit(different, claim)
+    other_nodes = copy.deepcopy(original)
+    other_nodes["DEEPLOY_SPECS"]["spare_nodes"] = ["B"]
+    with self.assertRaisesRegex(ValueError, "same workers"):
+      submit(original, other_nodes)
+
   def test_admitted_pin_projection_is_available_on_local_replicas(self):
     plugin = Admission()
     cfg = config("A")

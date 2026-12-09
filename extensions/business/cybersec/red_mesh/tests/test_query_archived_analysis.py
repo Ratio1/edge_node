@@ -109,7 +109,7 @@ class TestArchivedAnalysisReportCid(unittest.TestCase):
     }
     result, owner = self._call(job_specs, archive_payload)
     self.assertIn("error", result)
-    self.assertIn("No LLM analysis", result["error"])
+    self.assertEqual(result["error"], "llm_analysis_unavailable")
     # No integrity warning — we never reached the CID branch.
     integrity_msgs = [m for m in owner.messages if "[ARCHIVE-INTEGRITY]" in m]
     self.assertEqual(integrity_msgs, [])

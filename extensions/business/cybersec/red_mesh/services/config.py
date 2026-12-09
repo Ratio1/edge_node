@@ -564,10 +564,10 @@ def attestation_refusal(owner, job_specs, message):
   """
   conflict = job_specs.get("redmesh_attestation_conflict") if isinstance(job_specs, dict) else None
   if not isinstance(conflict, dict):
-    return {"error": "attestation_failed", "message": f"{message} (attestation status: {attestation_status_code(owner)})"}
+    return {"error": "attestation_failed", "detail": f"{message} (attestation status: {attestation_status_code(owner)})"}
   # The conflict is the cause: the generic status ("ok") would contradict it, so it is not looked up.
   refusal = {"error": "attestation_failed", "reason": "anchor_mismatch", "conflict": conflict,
-             "message": f"{message}: the key is already anchored on chain with other commitments (anchor_mismatch)"}
+             "detail": f"{message}: the key is already anchored on chain with other commitments (anchor_mismatch)"}
   owner.P(f"[ATTESTATION] Launch refused, anchor_mismatch: {conflict.get('function')} is anchored on chain "
           f"with other commitments (tx {conflict.get('tx_hash')}, event {conflict.get('event')}).", color='r')
   return refusal

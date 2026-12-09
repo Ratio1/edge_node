@@ -1,12 +1,97 @@
 """Lifecycle preparation and finalization through real SDK and Core wrapper APIs."""
 import copy
+# Store encrypted files by their checksum in the offline transport.
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from ratio1.bc.base import BaseBlockEngine
 from ratio1.const.base import dAuth
+from ratio1.ipfs.r1fs import R1FSEngine
+# The error type of a secret record the chain store refused for its size.
+from extensions.business.dauth.deployment_secrets import DeploymentSecretRecordTooLarge
 from extensions.business.deeploy.tests.lifecycle_custody_support import (
-  Coordinator, Custodian, State, pipeline, connect, report,
+  Coordinator, Custodian, Engine, State, pipeline, connect, report,
 )
+
+
+def ciphertext_transport(folder):
+  """Keep the SDK encryption and replace only its IPFS command boundary.
+
+  Parameters
+  ----------
+  folder : str
+    Private SDK download root for this test.
+
+  Returns
+  -------
+  tuple[R1FSEngine, dict]
+    The SDK engine and the immutable bytes captured from uploads.
+
+  Examples
+  --------
+  >>> sdk, blobs = ciphertext_transport(folder)  # doctest: +SKIP
+  """
+  # Skip daemon startup and configure only the fields used by these file operations.
+  sdk = object.__new__(R1FSEngine)
+  # Preserve each synthetic CID even when the application stops pinning it.
+  blobs = {}
+  # No external relay, storage daemon or network configuration is needed.
+  sdk._R1FSEngine__ipfs_started = True
+  sdk._R1FSEngine__downloads_dir = folder
+  sdk._R1FSEngine__downloaded_files = {}
+  sdk._R1FSEngine__uploaded_files = {}
+  sdk._R1FSEngine__relay_publication_status = {}
+  sdk._R1FSEngine__DEFAULT_SECRET = "ratio1"
+  # Record execution without side effects from the logger, relay or in-memory upload bookkeeping.
+  sdk.P = sdk.Pd = Mock()
+  sdk._R1FSEngine__set_upload_status = Mock()
+  sdk._R1FSEngine__publish_cid_to_relay = Mock()
+  sdk._R1FSEngine__relay_in_background = Mock()
+  sdk.delete_file = Mock(return_value=True)
+
+  def run(command, **kwargs):
+    """Save and restore the SDK's real ciphertext at the IPFS command boundary.
+
+    Parameters
+    ----------
+    command : list
+      Command passed by the SDK to IPFS.
+    **kwargs : dict
+      SDK command options.
+
+    Returns
+    -------
+    str
+      A synthetic CID or the expected command result.
+
+    Examples
+    --------
+    >>> run(["ipfs", "pin", "add", "FixtureCid"])
+    'ok'
+    """
+    if command[1] == "add":
+      # Capture actual SDK AES-GCM output before its temporary file is cleaned up.
+      contents = Path(command[-1]).read_bytes()
+      # Pick a valid bare CID in the SDK's input contract.
+      cid = hashlib.sha256(contents).hexdigest()
+      # Retain old ciphertext to test whether it remains decryptable after rewrite.
+      blobs[cid] = contents
+      return cid
+    if command[1] == "get":
+      # Replicate the wrapped one-file directory created by Kubo.
+      output = Path(command[-1])
+      # The SDK has removed any older downloads of this CID.
+      output.mkdir()
+      # Restore the same bytes that were uploaded.
+      (output / "ciphertext").write_bytes(blobs[command[2]])
+    return "ok"
+
+  # Record exactly how many network-bound commands a request would have executed.
+  sdk._R1FSEngine__run_command = Mock(side_effect=run)
+  return sdk, blobs
 
 
 class LifecycleDauthCustodyTests(unittest.TestCase):
@@ -17,6 +102,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.dauth.chainstore_hsync = Mock(side_effect=AssertionError('Custody requests must not synchronize namespaces.'))
     self.addCleanup(self.dauth.chainstore_hsync.assert_not_called)
     self.http = connect(self, self.state, self.dauth)
+    self.coordinator.netmon.request_capacity_observation = lambda node: None
 
   def legacy(self, secret=dAuth.DAUTH_SECRET_PLACEHOLDER, with_bundle=True):
     canonical = pipeline(secret)
@@ -37,8 +123,27 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       prior_pipeline=previous, is_create=previous is None,
     )
 
-  def operation(self):
-    return copy.deepcopy(next(iter(self.coordinator._operation_records().values())))
+  def operation(self, operation_id=None):
+    """Reload a persisted operation from the fixture coordinator.
+
+    Select a specific operation for jobs with more than one revision.
+
+    Parameters
+    ----------
+    operation_id : str, optional
+      Signed operation identifier. A fixture with one operation may omit it.
+
+    Returns
+    -------
+    dict
+      An independent copy of the stored coordinator snapshot.
+
+    Examples
+    --------
+    >>> snapshot = self.operation()  # doctest: +SKIP
+    """
+    # Select the requested snapshot when an earlier published operation belongs to the same job.
+    return copy.deepcopy(next(iter(self.coordinator._operation_records(operation_id=operation_id).values())))
 
   def token(self, bundle):
     return bundle['job_secrets']['PLUGINS'][0]['INSTANCES'][0]['ENV']['CF_TUNNEL_TOKEN']
@@ -61,6 +166,419 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
   def active(self):
     pointer = self.state.public['DEEPLOY_DEPLOYED_JOBS', '7']
     return self.state.blobs.get_json(pointer['pipeline_cid'])
+
+  def _admit_resource_removal(self, storage_mb=0, survivor_memory="1g", publish_previous=False):
+    """Admit a balanced two-container Stack edit through the coordinator.
+
+    Move the second container's budget to the survivor using the existing working pipeline.
+
+    Parameters
+    ----------
+    storage_mb : int, optional
+      Starting storage per container in MiB.
+    survivor_memory : str, optional
+      Memory requested for the surviving container.
+    publish_previous : bool, optional
+      Publish the source revision through normal custody before editing it. By default use a legacy source.
+
+    Returns
+    -------
+    dict
+      The accepted resource redistribution operation.
+
+    Examples
+    --------
+    >>> edit = self._admit_resource_removal(publish_previous=True)  # doctest: +SKIP
+    """
+    # Two same-signature rows, with different protected credentials, occupy the initial placement.
+    previous = pipeline()
+    previous["DEEPLOY_SPECS"].update(job_app_type="stack", node_res_req={"cpu": 1, "memory": "2g"})
+    group = previous["PLUGINS"][0]
+    group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+    kept = group["INSTANCES"][0]
+    kept.update(CONTAINER_RESOURCES={"cpu": ".4", "memory": "512m", "storage": f"{storage_mb}m"})
+    removed = copy.deepcopy(kept)
+    removed.update(INSTANCE_ID="removed", ENV={"CF_TUNNEL_TOKEN": "removed-token"})
+    group["INSTANCES"].insert(0, removed)
+    if publish_previous:
+      # Start from a versioned working grant published by the normal custody and lifecycle paths.
+      accepted = self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": "initial"}, auth_result={"escrow_owner": "owner"},
+        app_id="app", configs={"A": previous}, prior_pipeline=None, is_create=True)
+      self.finalize(self.operation(accepted['operation_id']))  # Observe worker readiness before publication.
+      previous = self.active()  # A real edit sees the stored, redacted working revision.
+    else:
+      cid = self.state.blobs.add_json(previous)  # Existing fixtures cover upgrades from legacy jobs.
+      self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = cid
+      self.coordinator.known = {"A": [previous]}
+    desired = copy.deepcopy(previous)
+    desired["PLUGINS"][0]["INSTANCES"].pop(0)
+    survivor = desired["PLUGINS"][0]["INSTANCES"][0]
+    survivor.update(CONTAINER_RESOURCES={"cpu": ".8", "memory": survivor_memory, "storage": f"{2 * storage_mb}m"},
+                    ENV={"CF_TUNNEL_TOKEN": dAuth.DAUTH_SECRET_PLACEHOLDER})
+    accepted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "split", "expected_revision": previous["DEEPLOY_SPECS"]["revision"],
+               "plugins": [{"instance_id": "worker"}]}, auth_result={"escrow_owner": "owner"},
+      app_id="app", configs={"A": desired}, prior_pipeline=previous, is_create=False,
+      resource_tier={"cpu": 1, "memory": "2g"}, deferred_capacity=True)
+    self.assertEqual(accepted["status_code"], 202)
+    return self.operation(accepted['operation_id'])  # A versioned source and its update have separate histories.
+
+  def test_redistribution_stages_by_identity_and_restores_on_capacity_timeout(self):
+    from datetime import datetime, timezone
+    from naeural_core import constants as ct
+    from extensions.business.deeploy.deployment_operations import deployment_operation_phase
+    operation = self._admit_resource_removal()
+    self.assertEqual(operation["mutation"], "resource_redistribution_v1")
+    self.coordinator._advance_deployment_operation(operation)
+    report(self.state, operation, "retire", "stopped")
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")
+    # The old packet has ample capacity. Its sender timestamp makes it unusable after a stop.
+    sampled = datetime.fromtimestamp(self.state.now - 1, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+    sample = {"DEPLOYMENT_CAPACITY_OBSERVATION": [self.state.now - 1, self.state.now],
+              ct.HB.CURRENT_TIME: sampled, ct.PAYLOAD_DATA.EE_TIMEZONE: "UTC+0",
+              ct.HB.CPU_NR_CORES: 4, ct.HB.CPU_USED: 10, ct.HB.AVAILABLE_MEMORY: 16, ct.HB.AVAILABLE_DISK: 3}
+    self.coordinator.netmon.network_node_last_heartbeat = lambda node: sample
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")
+    self.assertFalse(any(command[1]["DEEPLOY_OPERATION"]["action"] == "start" for command in self.coordinator.commands))
+    self.state.now += 2
+    sample[ct.HB.CURRENT_TIME] = datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+    sample["DEPLOYMENT_CAPACITY_OBSERVATION"] = [self.state.now, self.state.now]
+    self.assertEqual(self.coordinator._post_retirement_capacity("A", operation["capacity_after"]["A"],
+                                                              [".8", "1073741824", "0"]), (self.state.now, True))
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")  # First post-stop sample is the fence.
+    self.state.now += 1
+    sample[ct.HB.CURRENT_TIME] = datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+    sample["DEPLOYMENT_CAPACITY_OBSERVATION"] = [self.state.now, self.state.now]
+    sample[ct.HB.AVAILABLE_MEMORY] = 0.01
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")
+    self.state.now = operation["deadline"]
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(deployment_operation_phase(operation), "restoring_previous")
+    self.assertEqual(operation["error"]["code"], "POST_RETIRE_CAPACITY_UNCONFIRMED")
+    report(self.state, operation, "restore", "ready")
+    self.coordinator._advance_deployment_operation(operation)
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(operation["recovery"], "completed")
+    self.assertEqual(len(self.active()["PLUGINS"][0]["INSTANCES"]), 2)
+
+  def _end_resource_removal(self):
+    """Leave a balanced resource removal waiting for one worker's stop.
+
+    Advance the coordinator through its actual grace deadline and reload the signed record.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    dict
+      The persisted terminal update before any attempt to release custody.
+
+    Examples
+    --------
+    >>> operation = self._end_resource_removal()  # doctest: +SKIP
+    """
+    operation = self._admit_resource_removal(publish_previous=True)  # Stage both attempts over a working grant.
+    self.coordinator._advance_deployment_operation(operation)  # Enter retirement without a worker receipt.
+    self.assertEqual(operation['phase'], 'resources_v1_retiring_previous')
+    self.state.now = operation['deadline'] + 3600  # One hour beyond the missing-stop deadline.
+    self.coordinator._advance_deployment_operation(operation)  # Save the failure before contacting custody.
+    self.assertEqual(operation['phase'], 'completed')  # Older coordinators also store this unprefixed form.
+    return self.operation(operation['operation_id'])  # Reload the durable snapshot of this specific edit.
+
+  def test_ended_redistribution_retries_only_the_deploy_grant_and_repairs_final_status(self):
+    """Drain terminal cleanup after a partial custody write and coordinator restart.
+
+    The private restore grant and working pipeline survive. Final signed repair resumes without dispatching work.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_ended_redistribution_retries_only_the_deploy_grant_and_repairs_final_status()  # doctest: +SKIP
+    """
+    terminal = self._end_resource_removal()  # Establish the accepted balanced edit and the durable stop failure.
+    deploy_revision = terminal['operation_id'] + ':deploy'  # Custody derives the revision from the signed operation.
+    deploy_key = '7|' + deploy_revision  # The private registry namespaces each revision under its job.
+    restore_revision = terminal['operation_id'] + ':restore'  # This grant must remain available for the old workers.
+    restore = self.dauth._deployment_secret_record('7', restore_revision)  # Read through the custody accessor.
+    self.assertTrue(restore['job_secrets'])  # An empty record would make the preservation check vacuous.
+    pointer = self.state.public['DEEPLOY_DEPLOYED_JOBS', '7']  # The job continues to point to its last working revision.
+    working = self.dauth._deployment_secret_record('7', terminal['previous_secret_revision'])  # Published grant.
+    self.assertTrue(working['job_secrets'])  # Verify there are distinct working credentials at risk.
+    self.assertTrue(self.dauth._deployment_secret_record('7', deploy_revision))  # There is a staged grant to erase.
+    self.coordinator = Coordinator(self.state)  # Start a new coordinator instance from the shared persisted state.
+    self.state.fail_write = lambda bucket, field: 'before' if field == deploy_key else None  # Interrupt erasure only.
+    self.coordinator._reconcile_coordinator_operations()  # The revocation marker can succeed before erasure does.
+    marker = dict(job_id='7', revision=deploy_revision)  # This is all the nonsecret identity the marker should retain.
+    self.assertEqual(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', deploy_key + '|revoked'], marker)
+    self.assertTrue(self.operation(terminal['operation_id'])['abandoned_deploy_revocation_pending'])  # Retry required.
+    # Let erasure finish, then interrupt the coordinator's save so that it must replay the completed custody request.
+    self.state.fail_write = lambda bucket, field: 'before' if bucket == 'DEEPLOY_OPERATIONS' else None
+    self.state.now += 10
+    self.coordinator._reconcile_coordinator_operations()  # Repeating the marker write finishes the erasure.
+    self.assertEqual(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', deploy_key], dict(marker, revoked=True))
+    self.assertTrue(self.operation(terminal['operation_id'])['abandoned_deploy_revocation_pending'])  # Save failed.
+    self.state.fail_write = None  # The repeated request must converge even after both private writes already succeeded.
+    self.state.now += 20
+    self.coordinator._reconcile_coordinator_operations()  # Persist the confirmed terminal result and restart peer repair.
+    self.assertEqual(self.dauth._deployment_secret_record('7', restore_revision), restore)  # Still usable via custody.
+    self.assertEqual(self.dauth._deployment_secret_record('7', terminal['previous_secret_revision']), working)
+    self.assertEqual(self.state.public['DEEPLOY_DEPLOYED_JOBS', '7'], pointer)  # Existing job still owns its publication.
+    final = self.operation(terminal['operation_id'])  # Only the pending cleanup is resolved.
+    self.assertNotIn('abandoned_deploy_revocation_pending', final)
+    self.assertEqual((final['outcome'], final['recovery'], final['unconfirmed_nodes']), ('failed', 'blocked', ['A']))
+    writes = len(self.state.writes)  # Distinguish the following repair from the successful cleanup save.
+    self.state.now += 31  # Pass the completed-snapshot resend throttle.
+    self.coordinator._reconcile_coordinator_operations()  # Only the existing terminal record is republished.
+    slot = final['operation_id'] + '|' + str(final['sequence'] % 8)  # Repair uses the same bounded sequence slot.
+    self.assertIn(('oracle', 'DEEPLOY_OPERATIONS', slot), self.state.writes[writes:])  # Peers get the cleared record.
+    self.assertTrue(all(bucket == 'DEEPLOY_OPERATIONS' for _, bucket, _ in self.state.writes[writes:]))  # No custody retries.
+    self.assertEqual(self.operation(terminal['operation_id']), final)  # Repair retains the same signature and sequence.
+    self.assertFalse(self.coordinator.commands)  # The restarted coordinator issued no workload commands.
+
+  def test_queued_redistribution_releases_unused_grants_before_retirement(self):
+    operation = self._admit_resource_removal(publish_previous=True)
+    pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+    prior = self.dauth._deployment_secret_record("7", operation["previous_secret_revision"])
+    refs = [operation["operation_id"] + ":" + attempt for attempt in ("deploy", "restore")]
+    self.assertTrue(all(self.dauth._deployment_secret_record("7", ref) for ref in refs))
+    count = len(self.coordinator.commands)
+    # The coordinator's verified history becomes available only after this edit was accepted.
+    with patch("extensions.business.deeploy.deployment_operations.outstanding_handoffs", return_value={"B": []}):
+      self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual((operation["phase"], operation["outcome"], operation["unconfirmed_nodes"]), ("completed", "failed", []))
+    self.assertEqual(len(self.coordinator.commands), count)
+    self.assertEqual(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"], pointer)
+    restarted = Coordinator(self.state)  # Cleanup uses only the signed queued operation after restart.
+    restarted._reconcile_coordinator_operations()
+    final = restarted._operation_records()[operation["operation_id"]]
+    self.assertNotIn("abandoned_deploy_revocation_pending", final)
+    self.assertEqual(self.dauth._deployment_secret_record("7", operation["previous_secret_revision"]), prior)
+    for ref in refs:
+      with self.assertRaisesRegex(ValueError, "revoked"):
+        self.dauth._deployment_secret_record("7", ref)
+    self.assertFalse(restarted.commands)
+
+  def test_terminal_redistribution_refuses_incomplete_cleanup_authority(self):
+    """Refuse terminal actions without the recorded abandonment and intact custody binding.
+
+    Submit each negative control through the normal SDK with a fresh request signature. The private registry
+    must not receive any writes when a request fails.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> self.test_terminal_redistribution_refuses_incomplete_cleanup_authority()  # doctest: +SKIP
+    """
+    terminal = self._end_resource_removal()  # Common correctly signed baseline for each independent refusal.
+    for action, changes, active in (
+      ('status', {}, None), ('prepare', {}, None), ('commit', {}, None), ('delete', {}, None),
+      ('revoke', {}, 'restore'), ('revoke', {'kind': 'create'}, None), ('revoke', {'outcome': 'succeeded'}, None),
+      ('revoke', {'abandoned_deploy_revocation_pending': False}, None), ('revoke', {'error': {}}, None),
+      ('revoke', {'recovery': 'completed'}, None), ('revoke', {'blocked_phase': 'accepted'}, None),
+      ('revoke', {'unconfirmed_nodes': []}, None), ('revoke', {'unconfirmed_nodes': ['other']}, None),
+      ('revoke', {'mutation': 'same_host_repair_v1'}, None), ('revoke', {'target_revision': terminal['target_revision'] + 1}, None),
+      ('revoke', {'phase': 'resources_v1_completed'}, None), ('revoke', {'sequence': terminal['sequence'] - 1}, None),
+    ):
+      with self.subTest(action=action, changes=changes, active=active):
+        candidate = dict(terminal, **changes)  # Change only the named aspect of the signed record.
+        self.coordinator.bc.sign(candidate)  # Exercise the phase, plan and freshness checks after authentication.
+        writes = len(self.state.writes)  # No custody change may precede the refusal.
+        with self.assertRaises(RuntimeError):  # The SDK reports dAuth refusal at the coordinator boundary.
+          # Supply the SDK's required publication envelope so commit/delete reach the dAuth phase guard too.
+          self.coordinator._deployment_secret_request(action, candidate, active_attempt=active, pointer={})
+        self.assertEqual(len(self.state.writes), writes)
+
+  def test_capacity_expiry_uses_receiver_clock_and_worker_proof_age(self):
+    from naeural_core import constants as ct
+
+    for skew in (-300, 300):
+      with self.subTest(worker_skew_seconds=skew):
+        now = self.state.now
+        sampled = now + skew
+        proof = dict(layout="layout", checked_at=sampled - 2, fits=True)
+        Engine("A").sign(proof)
+        frame = {"DEPLOYMENT_CAPACITY_OBSERVATION": [sampled, now - 1], ct.HB.CPU_NR_CORES: 4,
+                 ct.HB.CPU_USED: 5, ct.HB.AVAILABLE_MEMORY: 8, "DEPLOYMENT_VOLUME_CAPACITY_V1": {"layout": proof}}
+        self.coordinator.netmon.network_node_last_heartbeat = lambda node: frame
+        check = self.coordinator._post_retirement_capacity
+        self.assertEqual(check("A", sampled - 4, ["1", "100", "1"], "layout"), (sampled, True))
+        self.assertEqual(check("A", sampled, ["1", "100", "1"], "layout"), (None, False))
+        frame["DEPLOYMENT_CAPACITY_OBSERVATION"][1] = now - 59  # A two-second-old proof was already 61s old here.
+        self.assertEqual(check("A", sampled - 4, ["1", "100", "1"], "layout"), (sampled, False))
+        frame["DEPLOYMENT_CAPACITY_OBSERVATION"][1] = now - 61
+        self.assertEqual(check("A", sampled - 4, ["1", "100", "0"]), (None, False))
+
+  def test_positive_storage_requires_fresh_signed_proof_for_the_exact_desired_layout(self):
+    from datetime import datetime, timezone
+    from naeural_core import constants as ct
+    from extensions.business.container_apps.volume_capacity import layout_key
+    from extensions.business.deeploy.deployment_operations import deployment_operation_phase
+    op = self._admit_resource_removal(storage_mb=16)
+    self.coordinator._advance_deployment_operation(op)
+    report(self.state, op, "retire", "stopped")
+    self.coordinator._advance_deployment_operation(op)
+    sample = {ct.PAYLOAD_DATA.EE_TZ: "UTC", ct.HB.CPU_NR_CORES: 4, ct.HB.CPU_USED: 0,
+              ct.HB.AVAILABLE_MEMORY: 2, ct.HB.AVAILABLE_DISK: 10000}
+    self.coordinator.netmon.network_node_last_heartbeat = lambda node: sample
+    def advance():
+      self.state.now += 1
+      sample[ct.HB.CURRENT_TIME] = datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT)
+      sample["DEPLOYMENT_CAPACITY_OBSERVATION"] = [self.state.now, self.state.now]
+      self.coordinator._advance_deployment_operation(op)
+      return deployment_operation_phase(op)
+    self.assertEqual(advance(), "waiting_for_capacity")  # Root disk alone cannot release the deployment.
+    node, payload = self.coordinator.commands[-1]
+    command = payload["DEEPLOY_OPERATION"]
+    self.assertEqual(command["action"], "check_volume_capacity_v1")
+    self.assertEqual(command["volume_rows"], [["worker", str(32 * 1024 ** 2), {}, [], {}]])
+    key = layout_key(node, op["operation_id"], command["volume_rows"])
+    for signer, layout, when, enough in (("other", key, self.state.now, True),
+                                        (node, "wrong", self.state.now, True),
+                                        (node, key, self.state.now - 61, True),
+                                        (node, key, self.state.now, False)):
+      proof = dict(layout=layout, checked_at=when, fits=enough)
+      Engine(signer).sign(proof)
+      sample["DEPLOYMENT_VOLUME_CAPACITY_V1"] = {key: proof}
+      self.assertEqual(advance(), "waiting_for_capacity")
+    proof["fits"] = True  # Altering a worker's negative result invalidates its signature.
+    self.assertEqual(advance(), "waiting_for_capacity")
+    proof.update(checked_at=self.state.now)
+    Engine(node).sign(proof)
+    sample[ct.HB.AVAILABLE_DISK] = 0  # The root filesystem cannot veto a positive signed volume result.
+    self.assertEqual(advance(), "waiting_for_readiness")
+
+  def test_legacy_native_update_recovers_worker_ceiling_when_both_requests_omit_it(self):
+    previous = pipeline()
+    previous["DEEPLOY_SPECS"]["job_app_type"] = "native"  # This older client never sent node_res_req.
+    group = previous["PLUGINS"][0]
+    group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+    group["INSTANCES"] = [{"INSTANCE_ID": iid, "CONTAINER_RESOURCES": {"cpu": 1, "memory": "7g"}}
+                          for iid in ("first", "second")]
+    self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = self.state.blobs.add_json(previous)
+    self.coordinator.known = {"A": [previous]}  # The saved revision and worker report agree.
+
+    def admit_pair(first, second):
+      desired = copy.deepcopy(previous)
+      rows = desired["PLUGINS"][0]["INSTANCES"]
+      for row, memory in zip(rows, (first, second)):
+        row["CONTAINER_RESOURCES"]["memory"] = memory
+      request_rows = [{"plugin_signature": group["SIGNATURE"], "instance_id": row["INSTANCE_ID"],
+                       "CONTAINER_RESOURCES": row["CONTAINER_RESOURCES"]} for row in rows]
+      return self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": "legacy-" + first, "expected_revision": 0, "plugins": request_rows},
+        auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired}, prior_pipeline=previous,
+        is_create=False, resource_tier={"cpu": 3, "memory": "14g"})
+
+    with self.assertRaisesRegex(ValueError, "worker tier"):
+      admit_pair("11g", "3g")  # Balanced total; one row exceeds the historical N-ENTRY usable limit.
+    self.assertFalse(self.coordinator._operation_records())
+    self.assertEqual(admit_pair("10g", "4g")["status_code"], 202)
+    self.assertEqual(self.operation()["mutation"], "resource_redistribution_v1")
+
+  def test_redistribution_publishes_one_survivor_after_two_fresh_worker_samples(self):
+    from datetime import datetime, timezone
+    from naeural_core import constants as ct
+    from extensions.business.deeploy.deployment_operations import deployment_operation_phase
+    with self.assertRaisesRegex(ValueError, "minimum 6 MiB"):
+      self._admit_resource_removal(survivor_memory="6m")  # Its 90% reservation is below Docker's minimum.
+    self.assertFalse(self.coordinator.commands)  # No retirement was issued for that unlaunchable config.
+    operation = self._admit_resource_removal(survivor_memory=".0009765625T")
+    self.coordinator._advance_deployment_operation(operation)
+    report(self.state, operation, "retire", "stopped")
+    self.coordinator._advance_deployment_operation(operation)
+    def fresh(node):
+      return {"DEPLOYMENT_CAPACITY_OBSERVATION": [self.state.now, self.state.now],
+              ct.HB.CURRENT_TIME: datetime.fromtimestamp(self.state.now, timezone.utc).strftime(ct.HB.TIMESTAMP_FORMAT),
+              ct.PAYLOAD_DATA.EE_TZ: "UTC", ct.HB.CPU_NR_CORES: 2, ct.HB.CPU_USED: 30,
+              ct.HB.AVAILABLE_MEMORY: 1, ct.HB.AVAILABLE_DISK: 0}
+    self.coordinator.netmon.network_node_last_heartbeat = fresh
+    self.state.now += 1
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(deployment_operation_phase(operation), "waiting_for_capacity")
+    operation = self.operation()  # A coordinator restart reloads the first heartbeat fence.
+    self.state.now += 1
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(deployment_operation_phase(operation), "waiting_for_readiness")
+    self.coordinator._advance_deployment_operation(operation)
+    _, command = self.coordinator.commands[-1]
+    self.assertEqual(command["PLUGINS"][0]["INSTANCES"][0]["CONTAINER_RESOURCES"]["memory"], "1024m")
+    report(self.state, operation, "deploy", "ready")
+    self.coordinator._advance_deployment_operation(operation)
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual(operation["outcome"], "succeeded")
+    self.assertEqual([i["INSTANCE_ID"] for i in self.active()["PLUGINS"][0]["INSTANCES"]], ["worker"])
+    self.assertEqual(self.token(self.state.secrets["DAUTH_JOB_SECRETS", "7"]), "fresh-token")
+
+  def test_ordinary_deploy_and_restore_translate_saved_terabyte_memory(self):
+    from extensions.business.deeploy.tests.test_deployment_operations import Coordinator as CommandRecorder
+    for raw, wire in ((".00048828125TB", "512m"), ("0.001t", "1048.57599925994873046875m"), ("512m", "512m")):
+      with self.subTest(raw=raw):
+        recorder = CommandRecorder()
+        operation = recorder.operation("update")  # An ordinary edit can load a previously saved terabyte spelling.
+        config = pipeline()
+        group = config["PLUGINS"][0]
+        group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+        resources = group["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": raw}
+        for attempt in ("deploy", "restore"):
+          recorder._send_operation_commands(operation, {"A": config}, attempt, "start", {})
+          sent = recorder.commands[-1][1]["PLUGINS"][0]["INSTANCES"][0]["CONTAINER_RESOURCES"]
+          self.assertEqual(sent["memory"], wire)  # Both starts must work on a pre-terabyte runner.
+        self.assertEqual(resources["memory"], raw)  # Keep the original plan intact for reloads and retries.
+
+  def test_irrepresentable_terabyte_limit_refused_before_saving_or_stopping(self):
+    previous = pipeline()
+    previous["PLUGINS"][0]["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+    desired = copy.deepcopy(previous)
+    self.coordinator.netmon.network_node_last_heartbeat = lambda node: {"VERSION": "2.10.843 | 7.7.364 | sdk"}
+    for config in (desired, previous):
+      with self.subTest(saved=config is previous):
+        config["PLUGINS"][0]["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": "8192.000000000001T"}
+        self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = self.state.blobs.add_json(previous)
+        self.coordinator.known = {"A": [previous]}
+        with self.assertRaisesRegex(ValueError, "exact.*memory|memory.*exact"):
+          self.coordinator._admit_prepared_deployment(
+            request={"job_id": 7, "request_id": "unrepresentable-ram", "expected_revision": 0},
+            auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired},
+            prior_pipeline=previous, is_create=False,
+          )
+        self.assertFalse(self.coordinator.commands)  # Neither the rejected edit nor its restore retired the job.
+        self.assertFalse(self.coordinator._operation_records(job_id=7))
+        config["PLUGINS"][0]["INSTANCES"][0].pop("CONTAINER_RESOURCES")
+
+  def test_current_worker_keeps_unrounded_large_historical_cap(self):
+    config = pipeline()
+    group = config["PLUGINS"][0]
+    group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+    raw = "8192.000000000001T"  # One byte beyond the exact-integer boundary of older Docker's float parser.
+    group["INSTANCES"][0]["CONTAINER_RESOURCES"] = {"memory": raw}
+    self.coordinator.netmon.network_node_supports_exact_container_memory = lambda node: node == "A"
+    self.assertEqual(self.coordinator._worker_memory_overrides(config, "A"), [])
+    with self.assertRaisesRegex(ValueError, "exact"):
+      self.coordinator._worker_memory_overrides(config, "B")  # Each target needs its own observation.
+    self.coordinator.netmon.network_node_supports_exact_container_memory = lambda node: False
+    self.assertEqual(self.coordinator._worker_memory_overrides(config), [])  # An accepted restore can outlive that check.
+    self.assertEqual(group["INSTANCES"][0]["CONTAINER_RESOURCES"]["memory"], raw)
 
   def test_create_stages_only_on_dauth_and_publishes_after_readiness(self):
     self.assertEqual(self.admit()['status_code'], 202)
@@ -190,6 +708,129 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     restored_ref = '7|' + operation['operation_id'] + ':restore'
     self.assertNotIn('revoked', self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', restored_ref])
 
+  def test_blocked_update_ends_without_restoring_and_revokes_only_the_deploy_revision(self):
+    """Verify a failed rollout across the real SDK and dAuth custody boundary.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> LifecycleDauthCustodyTests('test_blocked_update_ends_without_restoring_and_revokes_only_the_deploy_revision').run()
+    """
+    # Prepare two scoped revisions over the signed custody endpoint.
+    previous, cid = self.legacy()
+    self.admit(previous)
+    operation = self.operation()
+    self.coordinator._advance_deployment_operation(operation)
+    report(self.state, operation, 'retire', 'stopped')
+    self.coordinator._advance_deployment_operation(operation)
+    report(self.state, operation, 'deploy', 'failed')
+    self.coordinator._advance_deployment_operation(operation)
+    # No signed stop arrives after failure. The operation is still open one second before grace expires.
+    readiness = self.coordinator.cfg_deployment_readiness_timeout
+    self.state.now = operation['recovery_started_at'] + readiness + 3600 - 1
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual((operation['phase'], operation['recovery']), ('stopping_failed_rollout', 'blocked'))
+    # At the deadline execution ends independently of secret-store availability.
+    self.state.now += 1
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual((operation['phase'], operation['outcome'], operation['unconfirmed_nodes']), ('completed', 'failed', ['A']))
+    key = '7|' + operation['operation_id']
+    deploy = key + ':deploy'
+    restore = key + ':restore'
+    self.state.fail_write = lambda namespace, field: 'before' if field == deploy + '|revoked' else None
+    self.coordinator._reconcile_coordinator_operations()
+    self.assertTrue(self.operation()['abandoned_deploy_revocation_pending'])
+    # The next successful custody call revokes the attempted revision and keeps the previous plan available.
+    self.state.fail_write = None
+    self.state.now += 10
+    self.coordinator._reconcile_coordinator_operations()
+    self.assertTrue(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', deploy]['revoked'])
+    self.assertNotIn('revoked', self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', restore])
+    self.assertNotIn('abandoned_deploy_revocation_pending', self.operation())
+    self.assertEqual(self.state.public['DEEPLOY_DEPLOYED_JOBS', '7'], cid)
+    self.assertNotIn('restore', [cmd['DEEPLOY_OPERATION']['attempt'] for _, cmd in self.coordinator.commands])
+
+  def test_late_signed_create_stops_unlock_paid_retry_only_after_custody_release(self):
+    """Verify that late receipts can complete cleanup without resuming execution.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> LifecycleDauthCustodyTests('test_late_signed_create_stops_unlock_paid_retry_only_after_custody_release').run()
+    """
+    # Admit a paid create whose worker misses both readiness and cleanup deadlines.
+    self.admit()
+    operation = self.operation()
+    self.coordinator._advance_deployment_operation(operation)
+    self.state.now = operation['deadline']
+    self.coordinator._advance_deployment_operation(operation)
+    self.state.now += self.coordinator.cfg_deployment_readiness_timeout + 3600
+    self.coordinator._advance_deployment_operation(operation)
+    self.assertEqual((operation['phase'], operation['outcome'], operation['recovery']), ('completed', 'failed', 'blocked'))
+    commands = len(self.coordinator.commands)
+    # A signed stop by itself does not release the retry if custody cannot yet revoke the abandoned revision.
+    report(self.state, operation, 'deploy', 'stopped')
+    deploy = '7|' + operation['operation_id'] + ':deploy'
+    self.state.fail_write = lambda namespace, field: 'before' if field == deploy + '|revoked' else None
+    self.coordinator._reconcile_coordinator_operations()
+    self.assertEqual(self.operation()['recovery'], 'blocked')
+    request = {'job_id': 7, 'request_id': 'retry', 'expected_revision': 0}
+    with self.assertRaisesRegex(ValueError, 'unconfirmed cleanup'):
+      self.coordinator._find_request_operation(request, 'owner', 'create')
+    # A valid signature for the wrong revision cannot prove this attempt stopped.
+    receipt = self.state.public['DEEPLOY_NODE_OPERATIONS', 'A|deploy']
+    exact = copy.deepcopy(receipt)
+    receipt['revision'] += 1
+    Engine('A').sign(receipt)
+    self.state.fail_write = None
+    self.state.now += 10
+    self.coordinator._reconcile_coordinator_operations()
+    self.assertTrue(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', deploy]['revoked'])
+    self.assertEqual(self.operation()['recovery'], 'blocked')
+    # A fresh matching aggregate with an individually running instance also leaves the retry locked.
+    partial = copy.deepcopy(exact)
+    partial['instances'][0]['status'] = 'stopping'
+    Engine('A').sign(partial)
+    self.state.public['DEEPLOY_NODE_OPERATIONS', 'A|deploy'] = partial
+    self.state.now += 60
+    self.coordinator._reconcile_coordinator_operations()
+    self.assertEqual(self.operation()['recovery'], 'blocked')
+    # Matching signed evidence completes cleanup without changing the terminal outcome, or sending any command.
+    self.state.now += 60
+    report(self.state, operation, 'deploy', 'stopped')
+    self.coordinator._reconcile_coordinator_operations()
+    ended = self.operation()
+    self.assertEqual((ended['phase'], ended['outcome'], ended['recovery']), ('completed', 'failed', 'completed'))
+    self.assertEqual(ended['error']['code'], 'BLOCKED_OPERATION_ENDED')
+    self.assertEqual(ended['unconfirmed_nodes'], ['A'])
+    self.assertEqual(len(self.coordinator.commands), commands)
+    self.assertIsNone(self.coordinator._find_request_operation(request, 'owner', 'create'))
+
+    # Reuse the paid job with a fresh request and prove its new revision completes normally.
+    accepted = self.coordinator._admit_prepared_deployment(
+      request=request, auth_result={'escrow_owner': 'owner'}, app_id='app', configs={'A': pipeline('retry-token')},
+      prior_pipeline=None, is_create=True,
+    )
+    self.assertEqual(accepted['status_code'], 202)
+    retry = self.coordinator._operation_records()[accepted['operation_id']]
+    self.assertNotEqual(retry['operation_id'], operation['operation_id'])
+    self.finalize(retry)
+    self.assertEqual((retry['job_id'], retry['outcome']), (operation['job_id'], 'succeeded'))
+
   def test_first_update_without_bundle_preserves_plaintext_values(self):
     previous, cid = self.legacy('old-token', with_bundle=False)
     self.admit(previous, secret=dAuth.DAUTH_SECRET_PLACEHOLDER)
@@ -200,6 +841,87 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.finalize(operation)
     self.assertEqual(operation['outcome'], 'succeeded')
     self.assertEqual(self.token(self.state.secrets['DAUTH_JOB_SECRETS', '7']), 'old-token')
+
+  def test_first_successful_edit_publishes_protected_bytes_and_owner_notice(self):
+    """Keep historical ciphertext readable but publish an oracle-only copy on first edit.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> LifecycleDauthCustodyTests("test_first_successful_edit_publishes_protected_bytes_and_owner_notice").run()
+    """
+    # Give the coordinator and custodian the same synthetic ciphertext transport.
+    with TemporaryDirectory() as folder:
+      # Run both writers and readers through the real SDK encryption code.
+      sdk, blobs = ciphertext_transport(folder)
+      # Replace the plaintext fixture store at both sides of custody.
+      self.state.blobs = self.coordinator.r1fs = self.dauth.r1fs = sdk
+      # The old copy and its selected credentials were stored before this switch.
+      prior, old_cid = self.legacy()
+      # A reader with only the default key can still read the old bytes.
+      self.assertEqual(sdk.get_json(old_cid, pin=False, show_logs=False), prior)
+      # Activate the new default against a synthetic locally provisioned secret.
+      secret = "synthetic-shared-oracle-passphrase-only"
+      with patch.object(BaseBlockEngine, "oracle_secret", return_value=secret), \
+           patch("extensions.business.deeploy.r1fs_documents.ORACLE_R1FS_WRITES", True):
+        # Admission publishes the new operation plan without claiming the canonical rewrite happened.
+        self.admit(prior)
+        # The status snapshot before readiness carries no credential notice.
+        operation = self.operation()
+        self.assertNotIn("credential_rotation_required", operation)
+        # The custodian will read the plan with the local key, while a default reader cannot.
+        self.assertIsNone(sdk.get_json(operation["plan_cid"], pin=False, show_logs=False))
+        # Process the signed worker confirmations and commit the protected pointer through dAuth.
+        self.finalize(operation)
+        # The successful completion is bound to the replacement ciphertext, not the old pointer.
+        current = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+        # This stable signed marker supports notice recovery after an interrupted finalization.
+        self.assertEqual(current["r1fs_encryption"], "oracle_rewrote_legacy")
+        # The user is notified only after custody confirmed the rewrite.
+        self.assertIs(operation["credential_rotation_required"], True)
+        # The replacement and its plan each use a different random 96-bit nonce.
+        ids = (old_cid, operation["plan_cid"], current["pipeline_cid"])
+        # Use exact captured ciphertext headers to exclude fixed or reused nonces.
+        self.assertEqual(len({blobs[cid][:12] for cid in ids}), 3)
+        # A default reader cannot decrypt the new canonical copy.
+        self.assertIsNone(sdk.get_json(current["pipeline_cid"], pin=False, show_logs=False))
+        # A reader with the correct key can decrypt it using the unchanged public file format.
+        protected = sdk.get_json(current["pipeline_cid"], secret=secret, pin=False, show_logs=False)
+        # The protected copy contains the new deployment revision.
+        self.assertEqual(protected["DEEPLOY_SPECS"]["revision"], 1)
+        # Edit the protected revision. A new upload is required but no legacy migration remains.
+        self.coordinator._admit_prepared_deployment(
+          request={"job_id": 7, "request_id": "second-request", "expected_revision": 1},
+          auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": pipeline("new-synthetic-value")},
+          prior_pipeline=protected, is_create=False,
+        )
+        # Identify the new operation by request ID so older completion snapshots can remain visible.
+        second = next(record for record in self.coordinator._operation_records().values()
+                      if record["request_id"] == "second-request")
+        # Drive it through real custody again.
+        self.finalize(second)
+        # The next signed pointer remains protected without a repeated migration notice.
+        self.assertEqual(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]["r1fs_encryption"], "oracle")
+        self.assertNotIn("credential_rotation_required", second)
+        # Whole-job delete uses the third protected writer, for the plan holding the previous configuration.
+        accepted = self.coordinator._admit_delete_operation(
+          {"job_id": 7, "request_id": "delete", "expected_revision": 2}, {"escrow_owner": "owner"},
+        )
+        # The scope preflight can use the current protected publication without its raw predecessor.
+        delete_cid = self.operation(accepted["operation_id"])["plan_cid"]
+        # The default passphrase cannot open the delete plan either.
+        self.assertIsNone(sdk.get_json(delete_cid, pin=False, show_logs=False))
+        # The oracle can restore the exact previous placement it needs for retirement.
+        delete_plan = sdk.get_json(delete_cid, secret=secret, pin=False, show_logs=False)
+        # The signed plan keeps the prior revision intact.
+        self.assertEqual(delete_plan["previous_configs"]["A"]["DEEPLOY_SPECS"]["revision"], 2)
+        # All three writer paths used independent nonces across the captured uploads.
+        self.assertEqual(len({contents[:12] for contents in blobs.values()}), len(blobs))
+      # The old record remains readable if it was previously retained elsewhere.
+      self.assertEqual(sdk.get_json(old_cid, pin=False, show_logs=False), prior)
 
   def test_failed_first_update_without_bundle_restores_plaintext_values(self):
     previous, _ = self.legacy('old-token', with_bundle=False)
@@ -322,6 +1044,140 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     reference = '7|' + operation['operation_id'] + ':deploy'
     self.assertEqual(self.token(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', reference]), 'fresh-token')
 
+  def check_missing_placement_worker(self, mode, lost_restore=False):
+    from extensions.business.deeploy.deployment_operations import outstanding_handoffs
+    from extensions.business.deeploy.tests.test_update_requests import DeeployUpdateRequestPreparationTests
+    self.admit()
+    created = self.operation()
+    self.finalize(created)
+    c = self.coordinator
+    if mode == "scale_up":
+      endpoint, _ = DeeployUpdateRequestPreparationTests()._make_process_update_plugin([], nodes=["B"])
+      endpoint._find_request_operation = c._find_request_operation
+      endpoint.deeploy_get_auth_result = lambda inputs: {"escrow_owner": "owner"}
+      endpoint._admit_scale_up_operation = c._admit_scale_up_operation
+      endpoint.chainstore_hget = c.chainstore_hget
+      endpoint._published_placement_writer = c._published_placement_writer
+      endpoint.bc = c.bc
+      ingress = copy.copy(endpoint)
+      from types import SimpleNamespace
+      ingress.bc = SimpleNamespace(address="cold")
+      ingress._is_repair_relay_oracle = lambda writer: writer == c.bc.address
+      envelope = dict(job_id=7, request_id="grow", expected_revision=1, target_nodes=["B"])
+      def relay(wallet, writer, method):
+        self.assertEqual((wallet, writer, method), (envelope, c.bc.address, "scale"))
+        return endpoint._process_scale_up_request(wallet, relayed=True)
+      ingress._queue_job_repair_request = relay
+      result = ingress.scale_up_job_workers(envelope)
+      self.assertEqual(result.get("status_code"), 202, result)
+      move = self.operation(result["operation_id"])
+      self.assertEqual((move["previous_nodes"], move["nodes"]), (["A"], ["A", "B"]))
+    else:
+      from extensions.business.deeploy.deployment_mutations import NODE_RELINKS_SHMEM_KEY
+      c.known = {"B": [self.active()]}  # The verified new address reports the earlier workload's identity.
+      c.plugins_shmem = {NODE_RELINKS_SHMEM_KEY: {7: ("A", "B")}}
+      c.netmon.network_node_is_online = lambda peer: peer == c.bc.address
+      c._maybe_admit_node_relinks()
+      move, = [op for op in c._operation_records().values() if op.get("mutation") == "node_relink"]
+      self.assertEqual((move["previous_nodes"], move["nodes"]), (["B"], ["B"]))
+    self.assertEqual(move["mutation"], mode)
+    c._advance_deployment_operation(move)
+    report(self.state, move, "retire", "stopped")
+    c._advance_deployment_operation(move)
+    c._advance_deployment_operation(move)
+    self.assertTrue(any(node == "B" and data["DEEPLOY_OPERATION"]["action"] == "start" for node, data in c.commands))
+    report(self.state, move, "deploy", "failed")
+    c._advance_deployment_operation(move)
+    c._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "stopped")
+    if lost_restore:
+      c._advance_deployment_operation(move)
+      c._advance_deployment_operation(move)
+      self.assertEqual(move["phase"], "restoring_previous")
+      missing = move["previous_nodes"][0]
+      attempt, revision = "restore", move["previous_revision"]
+      self.state.now = move["restore_deadline"] + 24 * c.cfg_deployment_readiness_timeout
+      phase = "restoring_previous"
+    else:
+      missing, attempt, revision = "B", "deploy", move["target_revision"]
+      del self.state.public["DEEPLOY_NODE_OPERATIONS", "B|deploy"]
+      self.state.now = move["recovery_started_at"] + c.cfg_deployment_readiness_timeout + 3600
+      phase = "stopping_failed_rollout"
+    c._advance_deployment_operation(move)
+    self.assertEqual((move["outcome"], move["blocked_phase"], move["unconfirmed_nodes"]), ("failed", phase, [missing]))
+    c._reconcile_coordinator_operations()
+    self.assertIn(missing, outstanding_handoffs(c._operation_records().values()))
+    self.assertEqual(self.state.secrets["DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"][move["operation_id"]], c.bc.address)
+    if mode == "scale_up" and not lost_restore:
+      other = pipeline()
+      other["NAME"] = "independent"
+      other["DEEPLOY_SPECS"]["job_id"] = 8
+      accepted = c._admit_prepared_deployment(
+        request={"job_id": 8, "request_id": "unrelated"}, auth_result={"escrow_owner": "owner"}, app_id="independent",
+        configs={"A": other}, prior_pipeline=None, is_create=True)
+      unrelated = self.operation(accepted["operation_id"])
+      self.finalize(unrelated)
+      self.assertEqual(unrelated["outcome"], "succeeded")
+      self.assertNotIn(("DAUTH_JOB_SECRET_REVISIONS", "8|handoff_scope"), self.state.secrets)
+    # Older signed relinks carry folded worker lists and neither a separate custody scope marker nor original-node field.
+    self.state.secrets.pop(("DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"))
+    for key, row in self.state.public.items():
+      if key[0] == "DEEPLOY_OPERATIONS" and row.get("operation_id") == move["operation_id"]:
+        row.pop("published_previous_nodes", None)
+        row.pop("require_handoff_scope", None)
+        c.bc.sign(row)
+    from extensions.business.deeploy.job_repair import _JobRepairMixin
+    from types import SimpleNamespace
+    c.netmon.epoch_manager = SimpleNamespace(get_current_epoch=lambda: 10)
+    c.bc.get_job_details = lambda job_id: dict(escrowOwner="owner", numberOfNodesRequested=2, lastExecutionEpoch=20)
+    c.get_pipeline_from_r1fs = self.state.blobs.get_json
+    proposal, _ = _JobRepairMixin._stateless_replacement_proposal(c, 7, "owner")
+    self.assertEqual(set(proposal["previous_nodes"]), {"A", missing})
+    c.known.clear()
+    response = c._admit_delete_operation({"job_id": 7, "request_id": "delete", "expected_revision": 1}, {"escrow_owner": "owner"})
+    deletion = self.operation(response["operation_id"])
+    self.assertEqual(set(deletion["previous_nodes"]), {"A", missing})
+    self.assertEqual(deletion["handoff_sources"][missing], [dict(source_operation_id=move["operation_id"],
+                     expected_operation_id=move["operation_id"], revision=revision)])
+    sent = []
+    c.cmdapi_start_pipeline = lambda config, node_address: sent.append((node_address, config["DEEPLOY_OPERATION"]))
+    c._advance_delete_operation(deletion)
+    self.assertTrue(any(node == missing and cmd["operation_id"] == move["operation_id"] and cmd["attempt"] == attempt
+                        and cmd["action"] == "stop" and cmd["revision"] == revision for node, cmd in sent))
+    report(self.state, deletion, "retire", "stopped")
+    c._advance_delete_operation(deletion)
+    self.assertFalse(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]["deleted"])
+    report(self.state, move, attempt, "stopped")
+    proof = self.state.public["DEEPLOY_NODE_OPERATIONS", missing + "|retire"]
+    proof["revision"] = revision
+    Engine(missing).sign(proof)
+    c._advance_delete_operation(deletion)
+    self.assertTrue(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]["deleted"])
+
+  def test_placement_history_follows_worker_sets_and_the_reviewed_contract(self):
+    from extensions.business.deeploy.deployment_operations import tracks_placement_handoff
+    for mutation in (None, "owner_transfer", "resource_redistribution_v1", "scale_up"):
+      with self.subTest(mutation=mutation):
+        self.assertFalse(tracks_placement_handoff(dict(kind="update", mutation=mutation, nodes=["A"], previous_nodes=["A"])))
+        self.assertTrue(tracks_placement_handoff(dict(kind="update", mutation=mutation, nodes=["B"], previous_nodes=["A"])))
+    for mutation in ("same_host_repair_v1", "stateless_replacement_v1"):
+      self.assertTrue(tracks_placement_handoff(dict(kind="update", mutation=mutation, nodes=["A"], previous_nodes=["A"])))
+    self.assertFalse(tracks_placement_handoff(dict(kind="create", mutation="failed_create_replacement_v1", nodes=["B"])))
+    self.assertTrue(tracks_placement_handoff(dict(kind="update", mutation="node_relink", nodes=["B"], previous_nodes=["B"])))
+    self.assertTrue(tracks_placement_handoff(dict(kind="update", nodes=["B"], previous_nodes=["B"], published_previous_nodes=["A"])))
+
+  def test_public_scale_up_lost_destination_remains_in_whole_job_scope(self):
+    self.check_missing_placement_worker("scale_up")
+
+  def test_automatic_relink_lost_destination_remains_in_whole_job_scope(self):
+    self.check_missing_placement_worker("node_relink")
+
+  def test_scale_up_lost_restoration_retires_the_previous_revision(self):
+    self.check_missing_placement_worker("scale_up", lost_restore=True)
+
+  def test_relink_lost_restoration_retires_the_remapped_previous_revision(self):
+    self.check_missing_placement_worker("node_relink", lost_restore=True)
+
   def test_scale_up_reuses_hidden_values_for_generated_identity_on_dauth(self):
     self.admit()
     original = self.operation()
@@ -347,6 +1203,76 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
                    and call.kwargs['json']['body']['operation']['operation_id'] == operation['operation_id'])
     self.assertTrue(any(pair[0][1] == new_identity and pair[1][1] == 'worker' for pair in aliases))
     self.assertTrue(self.state.secrets['DAUTH_JOB_SECRET_REVISIONS', '7|' + original['operation_id'] + ':deploy']['revoked'])
+
+  def test_legacy_delete_uses_recorded_placement_without_known_handoffs(self):
+    for persistent in (False, True):
+      with self.subTest(persistent=persistent):
+        original, _ = self.legacy()
+        if persistent:
+          original["PLUGINS"][0]["INSTANCES"][0]["VOLUMES"] = {"saved": "/data"}
+        # Exercise the unchanged legacy retirement for both stateless and persistent configurations.
+        original["DEEPLOY_SPECS"]["job_type"] = 50
+        cid = self.state.blobs.add_json(original)
+        self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = cid
+        self.coordinator.known = {"A": [original]}
+        accepted = self.coordinator._admit_delete_operation(
+          {"job_id": 7, "request_id": "cold", "expected_revision": 0}, {"escrow_owner": "owner"},
+        )
+        deletion = self.operation(accepted["operation_id"])
+        self.assertEqual(deletion["previous_nodes"], ["A"])
+        self.assertNotIn("handoff_sources", deletion)
+        self.coordinator._advance_delete_operation(deletion)
+        self.assertEqual(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"], cid)
+        report(self.state, deletion, "retire", "stopped")
+        self.coordinator._advance_delete_operation(deletion)
+        self.assertEqual(deletion["outcome"], "succeeded")
+        self.assertTrue(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]["deleted"])
+        # Each subtest starts from a separate raw job replica with no previous request ID.
+        self.state.public.clear()
+        self.state.secrets.clear()
+        self.coordinator.commands.clear()
+
+  def test_settings_publication_on_another_ingress_keeps_the_placement_writer(self):
+    self.admit()
+    created = self.operation()
+    self.finalize(created)
+    saved = self.active()
+    other = Coordinator(self.state)
+    other.configure(self.state, "other")
+    self.dauth.engine.web3_get_oracles = lambda: ["0xoracle", "0xother"]
+    other.engine.web3_get_oracles = self.dauth.engine.web3_get_oracles
+    other.known = self.coordinator.known
+    self.coordinator = other
+    accepted = other._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "settings-at-another-ingress", "expected_revision": 1},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": pipeline()},
+      prior_pipeline=saved, is_create=False)
+    edit = self.operation(accepted["operation_id"])
+    self.assertNotIn("require_handoff_scope", edit)
+    self.finalize(edit)
+    pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+    self.assertEqual((edit["outcome"], pointer["coordinator"], other._published_placement_writer(7, pointer)),
+                     ("succeeded", "other", "oracle"))
+    self.assertNotIn(("DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"), self.state.secrets)
+
+  def test_settings_save_without_known_handoffs_does_not_require_the_original_cid_for_delete(self):
+    previous, cid = self.legacy()
+    self.admit(previous=previous)
+    update = self.operation()
+    self.finalize(update)
+    self.assertNotIn("require_handoff_scope", update)
+    self.assertNotIn(("DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"), self.state.secrets)
+    self.assertEqual(update["outcome"], "succeeded")
+    self.state.blobs.data.pop(cid, None)  # An ordinary update released the original publication.
+    accepted = self.coordinator._admit_delete_operation(
+      {"job_id": 7, "request_id": "cold", "expected_revision": 1}, {"escrow_owner": "owner"},
+    )
+    deletion = self.operation(accepted["operation_id"])
+    self.assertEqual(deletion["previous_nodes"], ["A"])
+    self.coordinator._advance_delete_operation(deletion)
+    report(self.state, deletion, "retire", "stopped")
+    self.coordinator._advance_delete_operation(deletion)
+    self.assertEqual(deletion["outcome"], "succeeded")
 
   def test_delete_retains_secrets_until_stop_then_dauth_publishes_tombstone(self):
     self.admit()
@@ -768,3 +1694,127 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(self.state.writes, [])
     self.assertEqual(self.state.blobs.data, {})
     self.assertEqual(self.http.call_count, 0)
+
+  def prepare_with_failed_write(self, word, attempt='deploy'):
+    """
+    Admit a deployment one of whose secret records' write fails as ``word``, on a fresh fixture.
+
+    The target copy is tried with a create; the restoration copy, which only an update has, with an update of a
+    job stored before versioned secrets (see ``legacy``).
+
+    Parameters
+    ----------
+    word : str
+      How the write of that copy ends: 'before' or 'after' (see ``Node.chainstore_hset``), or one of the
+      chain store's outcome words, such as 'refused_too_large'.
+    attempt : str, optional
+      The copy whose write fails: 'deploy' (the default), the target copy, or 'restore', the restoration copy.
+
+    Returns
+    -------
+    list of Exception
+      What the dAuth node raised while it served the preparation: one error.
+
+    Examples
+    --------
+    >>> [type(error).__name__ for error in self.prepare_with_failed_write('after')]
+    ['RuntimeError']
+    >>> [type(error).__name__ for error in self.prepare_with_failed_write('refused_too_large', 'restore')]
+    ['DeploymentSecretRecordTooLarge']
+    """
+    # A fresh coordinator, dAuth node and stores: the sub-tests of one test must not see each other's operation.
+    self.setUp()
+    # The job's stored revision for an update, which has a restoration copy; none for a create.
+    previous = self.legacy()[0] if attempt == 'restore' else None
+    # Only that copy of the secret record fails; every other write is stored and confirmed.
+    self.state.fail_write = lambda namespace, key: (
+      # The word for the write of the copy named by ``attempt``; None, a stored write, for every other.
+      word if namespace == 'DAUTH_JOB_SECRET_REVISIONS' and key.endswith(':' + attempt) else None)
+    # The dAuth node's own handler of a custody request, wrapped below.
+    serve = self.dauth.process_dauth_reconcile_secrets_request
+    # What it raised, in order.
+    raised = []
+
+    def recording(body):
+      """
+      Serve a custody request as the dAuth node does and keep the error it raises.
+
+      Parameters
+      ----------
+      body : dict
+        The signed request body.
+
+      Returns
+      -------
+      dict
+        The dAuth node's result, when it does not raise.
+
+      Examples
+      --------
+      >>> recording(body)["status"]
+      'success'
+      """
+      try:
+        # The real handler.
+        return serve(body)
+      except Exception as error:
+        # Kept for the test.
+        raised.append(error)
+        # Raised on: the fixture's HTTP side answers every refusal with one fixed text and no reason code.
+        raise
+
+    # The fixture's HTTP side looks the handler up on the node at each request.
+    self.dauth.process_dauth_reconcile_secrets_request = recording
+    # So the coordinator gets the SDK's error of a refusal without a reason, whatever the dAuth node raised;
+    # the real endpoint, which names the size refusal, is under test in test_secret_record_size_refusal.py.
+    with self.assertRaises(RuntimeError):
+      # A create (or an update) of job 7 on node A with one fresh secret value, 'fresh-token'.
+      self.admit(previous)
+    # The dAuth node's errors.
+    return raised
+
+  def test_a_secret_record_refused_for_its_size_ends_in_an_error_that_names_the_cause_and_no_value(self):
+    """When the chain store refuses a deployment's secret record for its size, the dAuth node's preparation ends in
+    an error of a type of its own (a ValueError) that carries no text, so no job id, node, key or secret value;
+    before, it ended in the same "pending" error as a write that was not confirmed."""
+    # The chain store's outcome word for a record over its size cap.
+    raised = self.prepare_with_failed_write('refused_too_large')
+    # One error of the type the dAuth endpoint names to the caller, without a text: the client words it.
+    self.assertEqual([(type(error), str(error)) for error in raised], [(DeploymentSecretRecordTooLarge, '')])
+    # Final for the request, like every ValueError of the custody code.
+    self.assertIsInstance(raised[0], ValueError)
+    # The operation the coordinator recorded.
+    operation = self.operation()
+    # The refused record is not held, and the secret value is in no public store.
+    self.assertNotIn(('DAUTH_JOB_SECRET_REVISIONS', '7|' + operation['operation_id'] + ':deploy'), self.state.secrets)
+    # Nor in the plan or the operation record.
+    self.assertNotIn('fresh-token', str(self.state.public) + str(self.state.blobs.data))
+
+  def test_a_restoration_copy_refused_for_its_size_ends_in_the_same_error(self):
+    """The copy of the job's current revision that a failed update restores, refused for its size, ends in the same
+    error type as the target copy, and nothing of the update is stored (that copy is written first); refused for
+    another reason, it keeps the "pending" error."""
+    # An update whose restoration copy the chain store refuses for its size.
+    raised = self.prepare_with_failed_write('refused_too_large', 'restore')
+    # The size refusal's own type, which the dAuth endpoint names to the caller.
+    self.assertEqual([type(error) for error in raised], [DeploymentSecretRecordTooLarge])
+    # No secret record of the update is held: the target copy was not written either.
+    self.assertEqual([key for namespace, key in self.state.secrets if namespace == 'DAUTH_JOB_SECRET_REVISIONS'], [])
+    # The same copy refused for its depth: the retryable error of before.
+    self.assertEqual([(type(error), str(error)) for error in self.prepare_with_failed_write('refused_too_deep', 'restore')],
+                     [(RuntimeError, 'Deployment secret preparation is pending.')])
+
+  def test_every_other_failed_write_of_a_secret_record_keeps_the_pending_error(self):
+    """A secret record's write that fails for any reason but its size still ends in the retryable error
+    "Deployment secret preparation is pending.": lost before or after the store took it, refused by another rule
+    of the chain store, not confirmed, or a call that raised."""
+    # 'before' and 'after' are the fixture's two failures; the others are outcome words of the chain store.
+    for word in ('before', 'after', 'unconfirmed', 'refused_by_peers', 'refused_not_member', 'refused_secret_rule',
+                 'refused_unencodable', 'refused_too_deep', 'refused_no_peers', 'error'):
+      # One sub-test each, on its own fixture.
+      with self.subTest(failure=word):
+        # What the dAuth node raised.
+        raised = self.prepare_with_failed_write(word)
+        # Today's type and text, unchanged.
+        self.assertEqual([(type(error), str(error)) for error in raised],
+                         [(RuntimeError, 'Deployment secret preparation is pending.')])

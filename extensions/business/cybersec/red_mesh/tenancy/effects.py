@@ -143,6 +143,10 @@ _PUBLIC_CONFIGURATION_ERRORS = frozenset({
   # authorization_upload outcome codes: structured, and the prose that accompanied them embedded
   # R1FS and virus-scan exception text.
   "invalid_base64", "empty", "too_large", "bad_mime", "virus_detected", "storage_failed",
+  # Archive and outbound export outcomes are stable codes without target data.
+  "archive_passes_missing", "job_archive_fetch_failed", "job_has_no_completed_passes",
+  "opencti_export_disabled", "pass_not_found", "pass_report_cid_missing",
+  "pass_report_fetch_failed", "taxii_export_disabled",
 })
 
 # invalid_jsonl_line_<n> carries a bounded line index, not caller text.
@@ -171,6 +175,9 @@ def public_effect_result(result):
     reason = result.get("disabled_reason")
     if isinstance(reason, str) and reason in _PUBLIC_DISABLED_REASONS:
       return {"status": "disabled", "disabled_reason": reason}
+    # OpenCTI/TAXII carry their typed code in `error`; publish it as configuration_error.
+    if isinstance(error, str) and error in _PUBLIC_CONFIGURATION_ERRORS:
+      return {"status": "disabled", "configuration_error": error}
     return {"status": "disabled"}
   if isinstance(error, str) and error in _EFFECT_DENIALS:
     status_code, code = _EFFECT_DENIALS[error]

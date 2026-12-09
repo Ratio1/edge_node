@@ -114,7 +114,7 @@ def list_packs(service, actor, tenant_id):
                   "levels": list(pack_levels(pack)), "rules": rules, "exports": list(entry["rules"]["exports"]),
                   "licence": {"id": licence["id"], "attribution": licence["attribution"],
                               "shipText": licence["ship_text"]},
-                  "languages": list(entry["languages"]), "status": entry["status"],
+                  "languages": list(entry["languages"]), "official": list(entry["official"]), "status": entry["status"],
                   "entries": [{k: v for k, v in e.items() if k != "verified_by"} for e in entry["entries"]], "capabilities": scorer_for(pack).capabilities()})
   return {"schema": "redmesh.framework_pack_list.v1", "manifestVersion": load_manifest()["manifest_version"],
           "sectorTaxonomy": load_manifest()["sector_taxonomy"], "packs": packs}

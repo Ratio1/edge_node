@@ -165,7 +165,9 @@ class TestTenantEngagementLaunch(unittest.TestCase):
     from extensions.business.cybersec.red_mesh.tenancy.engagements import engagement_hash, feature_ids_for_kind
     def legacy(ports, tests):
       row = self.store.get("engagement", self.tenant, self.engagement["engagementId"])
-      row = {**row, "assets": [{key: value for key, value in entry.items() if not key.startswith("authorized_")}
+      # RM-300: a 2.10.810 row predates `allow_unauthenticated` too, so the copy drops the write-time default.
+      row = {**row, "assets": [{key: value for key, value in entry.items()
+                                if not key.startswith("authorized_") and key != "allow_unauthenticated"}
                                for entry in row["assets"]], "authorized_ports": ports, "authorized_tests": tests}
       row["engagement_hash"] = engagement_hash(row)
       self.store.put("engagement", self.tenant, row["engagement_id"], record=row)
