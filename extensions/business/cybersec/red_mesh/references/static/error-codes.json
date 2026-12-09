@@ -1099,7 +1099,9 @@
     },
     {
       "code": "write_failed",
-      "params": []
+      "params": [
+        "tenant_id"
+      ]
     }
   ]
 }
