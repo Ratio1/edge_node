@@ -10,6 +10,7 @@ from unittest.mock import patch
 from extensions.business.cybersec.red_mesh.services import audit_checkpoint as ac
 from extensions.business.cybersec.red_mesh.services import audit_chain_verify as acv
 from extensions.business.cybersec.red_mesh.services import audit_compaction as compaction
+from extensions.business.cybersec.red_mesh.services import engagement_anchor as ea
 from extensions.business.cybersec.red_mesh.services.audit_export import ExportRefused, export_chain
 from extensions.business.cybersec.red_mesh.services.config import get_attestation_config
 from extensions.business.cybersec.red_mesh.tenancy import audit_segments
@@ -342,6 +343,19 @@ class TestFailures(CompactionCase):
     self.assertEqual(export_chain(self.host, self.store, audit, seq_from=11, seq_to=20)["entries"][0]["seq"], 11)
     with self.assertRaises(ExportRefused):
       export_chain(self.host, self.store, audit, seq_from=1, seq_to=10)  # the removed slots are the segment's alone
+
+  def test_a_verified_row_whose_entries_left_cstore_keeps_its_state_while_r1fs_is_down(self):
+    """A live verified row over a compacted range: an unreadable segment is unavailable, never a digest mismatch."""
+    with patch.object(self.store, "drop_folded_audit_checkpoints", lambda *args, **kwargs: None):
+      self.compact()  # 1-60 leave CStore, their rows stay live
+    self.assertFalse(self.in_cstore(5))
+    before, reads = self.row(10), self.r1fs.reads
+    self.r1fs.down = True
+    ea.sweep(self.host, self.store, now=T0 + timedelta(hours=7), audit=self.fresh())  # past the re-read interval
+    self.assertEqual(self.r1fs.reads, reads)  # the sweep before a launch reads no segment
+    self.assertEqual((self.row(10)["status"], self.row(10).get("reason")), ("verified", None))
+    self.assertEqual(self.row(10), before)  # no status, reason or stamp change
+
 
 class TestTwoNodes(CompactionCase):
   def test_two_nodes_compact_one_range_once(self):

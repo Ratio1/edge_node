@@ -249,6 +249,10 @@ class _PredecessorBlocked(Exception):
     self.reason = reason
 
 
+class _EntryUnavailable(Exception):
+  """An entry of the range is compacted out of CStore: its root cannot be recomputed here, which never changes the row."""
+
+
 def _note_blocked(chain, record, reason, outcome):
   """Log that a checkpoint's predecessor row blocks its root check, once per change of state for the range."""
   blocked = chain.owner.__dict__.setdefault("_audit_predecessor_blocked", {})  # seq_to -> reason last logged
@@ -296,7 +300,8 @@ class _Chain:
     missing row cannot be told from an unreadable one. A missing or invalid predecessor row raises
     `_PredecessorBlocked` and the range is not signed this sweep. None when the range does not hold. A range longer
     than `MAX_CHECKPOINT_RANGE` is refused before anything is read, so the cost is bounded. A store failure
-    propagates and leaves the row."""
+    propagates and leaves the row. Entries are read from CStore only; one compacted into a segment raises
+    `_EntryUnavailable` (the row is left as it is)."""
     namespace = self.audit.namespace
     if seq_to - seq_from + 1 > MAX_CHECKPOINT_RANGE:
       return None
@@ -317,7 +322,9 @@ class _Chain:
     return prev
 
   def _valid_entry(self, seq, namespace):
-    entry = self.audit.raw_entry(seq)
+    entry = self.audit.raw_entry(seq, segments=False)  # CStore only: this sweep runs before a launch, never R1FS
+    if entry is None and self.audit.segment_of(seq) is not None:
+      raise _EntryUnavailable()  # compacted: not judged here (the folded copy and `verify_audit_chain` cover it)
     try:
       validate_entry(entry, namespace)
     except AuditStoreError:
@@ -438,6 +445,8 @@ class _Checkpoint:
       return record["root_hash"] == chain.audit_root(record["seq_from"], record["seq_to"])
     except _PredecessorBlocked as exc:
       _note_blocked(chain, record, exc.reason, "its root is not checked")
+      return None
+    except _EntryUnavailable:
       return None
 
 

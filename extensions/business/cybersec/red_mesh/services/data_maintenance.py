@@ -27,6 +27,7 @@ from ..tenancy.adapters.cstore_administration import CstoreTenantAdministrationS
 from ..tenancy.adapters.cstore_compliance import CstoreComplianceStore
 from ..tenancy.compliance import KIND as ASSESSMENT_KIND
 from ..tenancy.adapters.cstore_identity import CstoreAuthAccountReader
+from ..tenancy.audit_segments import segment_hkey
 from ..tenancy.execution import BINDING_SCHEMA_VERSION, ExecutionBinding
 from ..tenancy.super_tenant_integrations import KIND as INTEGRATION_OVERRIDE_KIND, withheld_for_backup
 from .engagement_ledger import LedgerFoldError
@@ -144,6 +145,9 @@ class Inventory:
     self._compliance = CstoreComplianceStore(owner, namespace)
     self._compliance_hkey = self._compliance.hkey
     self._account_hkey = CstoreAuthAccountReader(owner)._hkey()
+    # RM-291: the checkpoint rows and the segment records (the CIDs of the compacted chain), audit like the chain.
+    self._audit_hkeys = (json.dumps(["redmesh", "audit-checkpoints", 1, namespace], separators=(",", ":")),
+                         segment_hkey(namespace))
     self._rows = {}
     self._files = {}
     self._tenancy = None
@@ -273,6 +277,7 @@ class Inventory:
                   f"{self._instance}:audit-req:{self._namespace}",
                   f"{self._instance}:audit-quarantine:{self._namespace}"])
     names.extend(f"{self._instance}:audit-idx:{self._namespace}:{tenant}" for tenant in self.tenant_ids())
+    names.extend(self._audit_hkeys)
     names.extend(sorted(self.ledgers()))
     return names
 
@@ -280,7 +285,7 @@ class Inventory:
     """Restore writes only into registry hkeys, a deleted tenant's status hkey included."""
     if hkey == self._account_hkey or not isinstance(hkey, str):
       return False
-    if hkey.startswith(f"{self._instance}:audit"):
+    if hkey.startswith(f"{self._instance}:audit") or hkey in self._audit_hkeys:
       return False
     prefix = f"{self._instance}:integrations:"
     return (hkey in self.hkeys()
@@ -469,7 +474,7 @@ class Inventory:
 
   def classify(self, hkey, field, value):
     # Audit chain, indexes and quarantine are append-only and never maintenance cleanup targets.
-    if hkey in self.hkeys() and hkey.startswith(f"{self._instance}:audit"):
+    if hkey in self._audit_hkeys or hkey in self.hkeys() and hkey.startswith(f"{self._instance}:audit"):
       return CURRENT, "audit"
     if value is None:
       return TOMBSTONE, ""

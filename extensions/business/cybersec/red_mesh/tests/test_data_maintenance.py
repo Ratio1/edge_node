@@ -290,9 +290,12 @@ class TestDataMaintenance(unittest.TestCase):
     self.assertLessEqual({f"{JOBS}:audit:deployment", f"{JOBS}:audit-req:deployment",
                           f"{JOBS}:audit-idx:deployment:{self.tenant}",
                           f"{JOBS}:audit-quarantine:deployment"}, names)
+    # RM-291: the checkpoint rows and the segment records, so a backup after compaction holds the CIDs of the history.
+    audit_json = {'["redmesh","audit-checkpoints",1,"deployment"]', '["redmesh","audit-segments",1,"deployment"]'}
+    self.assertLessEqual(audit_json, names)
     inventory = data_maintenance.Inventory(self.plugin, "deployment", lambda _cid: None)
     for hkey in names:
-      if hkey.startswith(f"{JOBS}:audit"):
+      if hkey.startswith(f"{JOBS}:audit") or hkey in audit_json:
         self.assertEqual(inventory.classify(hkey, "000000000001", {"entry_hash": "opaque"})[0],
                          data_maintenance.CURRENT)
         self.assertFalse(inventory.accepts(hkey))

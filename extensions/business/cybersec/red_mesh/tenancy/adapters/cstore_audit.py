@@ -205,12 +205,13 @@ class CstoreAuditStore:
     none. The verifier judges its shape and walks the chain itself, so a damaged head is named, not an error."""
     return self._stored(self.chain_key, "head")
 
-  def raw_entry(self, seq):
+  def raw_entry(self, seq, segments=True):
     """RM-291: the stored entry at `seq` exactly as CStore holds it, without validation, for the verifier, which
     must see a tampered or undecodable entry instead of an error; None when the slot is empty. A compacted seq reads
-    from its segment (none when the segment cannot be read or does not match its record)."""
+    from its segment (none when the segment cannot be read or does not match its record). `segments=False`: CStore
+    only (the anchor sweep runs before a launch and never reads R1FS)."""
     value = self._stored(self.chain_key, f"{seq:012d}")
-    return self._segment_entry(seq) if value is None else value
+    return self._segment_entry(seq) if value is None and segments else value
 
   # --- RM-291 phase 5: segments -----------------------------------------------------------------------------------
 
