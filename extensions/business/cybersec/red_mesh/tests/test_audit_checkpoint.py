@@ -1641,6 +1641,7 @@ class PluginCase(CheckpointCase):
     accounts = {
       "alice": AccountView("alice", True, tenant_memberships=(TenantMembership("tenant_admin", "tenant-x"),)),
       "admin": AccountView("admin", True, tenant_memberships=(TenantMembership("super_tenant_admin", None),)),
+      "gone": AccountView("gone", False, tenant_memberships=(TenantMembership("super_tenant_admin", None),)),
     }
 
     class Service:
@@ -1755,6 +1756,118 @@ class TestVerifyAuditChainEndpoint(PluginCase):
   def test_a_failing_store_is_unavailable(self):
     with patch.object(CstoreAuditStore, "raw_head", side_effect=AuditStoreError("down")):
       self.assertEqual(self.plugin.verify_audit_chain(self.admin)["status_code"], 503)
+
+
+class TestResubmitAuditCheckpoint(PluginCase):
+  """RM-291 phase 7: the operator marks a failed or mismatched checkpoint; the sweep sends it again."""
+
+  def setUp(self):
+    super().setUp()
+    self.add(100)
+    self.chain.estimate_error = revert_with("NodeNotListed", KEY_ADDRESS)
+    self.sweep()
+    self.chain.estimate_error = None
+
+  def actions(self):
+    return [entry["action"] for entry in self.audit.list(limit=500)["entries"]]
+
+  def test_a_failed_checkpoint_is_marked_audited_and_sent_again_once(self):
+    result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    self.assertTrue(result["success"], result)
+    self.assertEqual((result["data"]["anchor"]["status"], result["data"]["replayed"]), ("failed", False))
+    self.assertEqual(result["data"]["anchor"]["resubmit_requested_by"], "admin")
+    self.assertEqual(self.actions().count("audit_checkpoint_resubmit_requested"), 1)
+    self.sweep(minutes=1)
+    self.sweep(minutes=2)
+    row = self.row(100)
+    self.assertEqual(row["status"], "verified")
+    self.assertNotIn("resubmit_requested_at", row)
+    self.assertEqual(len(self.chain.sent), 1)
+
+  def test_a_replay_records_nothing_more(self):
+    self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    self.assertEqual((result["success"], result["data"]["replayed"]), (True, True))
+    self.assertEqual(self.actions().count("audit_checkpoint_resubmit_requested"), 1)
+
+  def test_a_verified_checkpoint_is_never_resubmitted(self):
+    self.chain.estimate_error = None
+    self.row_put(100, {"status": "pending", "attempts": 0})
+    self.sweep(minutes=1)
+    self.sweep(minutes=2)
+    self.assertEqual(self.row(100)["status"], "verified")
+    before = self.actions()
+    result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    self.assertEqual((result["status_code"], result["error"]), (409, "checkpoint_not_resubmittable"))
+    self.assertEqual(self.actions(), before)
+
+  def test_only_the_administrator_and_a_known_checkpoint_and_seq(self):
+    self.assertEqual(self.plugin.resubmit_audit_checkpoint(self.alice, seq_to=100)["status_code"], 404)
+    self.assertEqual(self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=200)["status_code"], 404)
+    self.assertEqual(self.plugin.resubmit_audit_checkpoint(self.admin, chain_id="other", seq_to=100)["status_code"], 404)
+    for bad in (None, True, "100", 0, 1.0):
+      self.assertEqual(self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=bad)["status_code"], 400, bad)
+    self.assertNotIn("resubmit_requested_at", self.row(100))
+    self.assertNotIn("audit_checkpoint_resubmit_requested", self.actions())
+
+  def test_a_row_the_sweep_moved_meanwhile_is_not_overwritten_and_the_refusal_is_linked(self):
+    real = self.store.get
+    moved = []
+
+    def racing(kind, *ids):
+      row = real(kind, *ids)
+      if kind == "audit_checkpoint" and "audit_checkpoint_resubmit_requested" in self.actions() and not moved:
+        moved.append(1)
+        self.store.put(kind, *ids, record={**row, "checked_at": "2026-12-08T10:00:00+00:00"})
+        return real(kind, *ids)
+      return row
+    with patch.object(CstoreTenantAdministrationStore, "get", lambda this, kind, *ids: racing(kind, *ids)):
+      result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    self.assertEqual((result["status_code"], result["error"]), (409, "checkpoint_changed"))
+    self.assertNotIn("resubmit_requested_at", self.row(100))
+    self.assertIn("audit_checkpoint_resubmit_requested_failed", self.actions())
+
+  def test_a_mismatched_checkpoint_is_resubmittable(self):
+    self.row_put(100, {"status": "mismatched", "reason": "root_mismatch"})
+    result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    self.assertEqual((result["success"], result["data"]["anchor"]["status"]), (True, "mismatched"))
+    self.assertEqual(self.actions().count("audit_checkpoint_resubmit_requested"), 1)
+
+  def test_a_pending_or_submitted_checkpoint_is_refused_and_records_nothing(self):
+    states = {"pending": {"attempts": 0},
+              "submitted": {"attempts": 1, "tx_hash": "0x" + "ab" * 32, "submitted_at": "2026-12-08T10:00:00+00:00"}}
+    for status, fields in states.items():
+      self.row_put(100, {"status": status, **fields})
+      result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+      self.assertEqual((result["status_code"], result["error"]), (409, "checkpoint_not_resubmittable"), status)
+    self.assertNotIn("audit_checkpoint_resubmit_requested", self.actions())
+
+  def test_any_failure_after_the_decision_is_linked_and_answers_503(self):
+    with patch("extensions.business.cybersec.red_mesh.pentester_api_01.audit_checkpoint_resubmit_view",
+               side_effect=KeyError("resubmit_requested_at")):
+      result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    self.assertEqual((result["status_code"], result["error"]), (503, "unavailable"))
+    actions = self.actions()
+    self.assertEqual(actions.count("audit_checkpoint_resubmit_requested"), 1)
+    self.assertEqual(actions.count("audit_checkpoint_resubmit_requested_failed"), 1)
+
+  def test_a_store_error_after_the_decision_is_linked_and_answers_503(self):
+    with patch.object(CstoreTenantAdministrationStore, "put", side_effect=TenantStoreError("down")):
+      result = self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=100)
+    self.assertEqual(result["status_code"], 503)
+    self.assertIn("audit_checkpoint_resubmit_requested_failed", self.actions())
+
+  def test_a_missing_or_inactive_actor_and_a_non_administrator_get_the_same_404_body(self):
+    bodies = [self.plugin.resubmit_audit_checkpoint(actor, seq_to=100)
+              for actor in ({"account_id": "ghost"}, {"account_id": "gone"}, self.alice)]
+    self.assertEqual({repr(body) for body in bodies}, {repr({"success": False, "error": "not_found", "status_code": 404})})
+    self.assertEqual(repr(self.plugin.resubmit_audit_checkpoint(self.admin, seq_to=200)), repr(bodies[0]))
+
+  def row_put(self, seq_to, fields):
+    row = self.row(seq_to)
+    keep = {k: v for k, v in row.items() if k not in ("schemaVersion", "namespace", "kind", "ids", "tx_hash", "nonce",
+                                                       "submitted_at", "reason", "block", "verified_at")}
+    self.store.put("audit_checkpoint", NAMESPACE, f"{seq_to:012d}", record={**keep, **fields})
 
 
 class TestProductionWiring(PluginCase):

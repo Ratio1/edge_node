@@ -62,7 +62,8 @@ Limits, accepted:
 """
 from datetime import datetime, timezone
 
-from ..tenancy.audit_checkpoints import AUDIT_CHECKPOINT_FUNCTION, AUDIT_CHECKPOINT_KIND, checkpoint_ids
+from ..tenancy.audit_checkpoints import AUDIT_CHECKPOINT_FUNCTION, AUDIT_CHECKPOINT_KIND, checkpoint_anchor, checkpoint_ids
+from ..tenancy.engagement_anchors import RESUBMITTABLE_STATES
 from ..tenancy.ports import TenantStoreError
 from . import redmesh_registry as registry
 from .config import get_attestation_config
@@ -202,3 +203,52 @@ def cut_due(owner, store, audit, *, now=None, spent=None):
     seq_from = seq_to + 1
   _note_skipped(owner, skipped)
   return cut
+
+
+class ResubmitRefused(Exception):
+  """The resubmit request is refused: `status_code` and `error` are the answer."""
+
+  def __init__(self, status_code, error):
+    super().__init__(error)
+    self.status_code, self.error = status_code, error
+
+
+def _resubmit_state(row):
+  """What a concurrent sweep or request would change: compared before the write, as the sweep does."""
+  return row["status"], row.get("tx_hash"), row.get("checked_at"), row.get("resubmit_requested_at")
+
+
+def request_resubmit(store, chain_id, seq_to, account_id, before=None):
+  """RM-291 phase 7: mark a `failed` or `mismatched` checkpoint for the sweep to send again, as an engagement anchor
+  resubmit does (`resubmit_requested_*`); this call never touches the chain, so the sweep reads the registry first
+  and adopts an anchor that exists. A `verified`, `pending` or `submitted` row is refused (409
+  `checkpoint_not_resubmittable`): a verified checkpoint is never sent again. A row already marked is a replay and
+  writes nothing. `before(row)` records the decision (the audit entry) and runs only when a write follows; the row is
+  read again after it, and one that another node or the sweep moved meanwhile is refused (409 `checkpoint_changed`),
+  never overwritten. CStore has no compare-and-set, so a write that races this put is last-writer-wins, the limit
+  the sweep itself has. Returns `(row, replayed)`."""
+  if type(seq_to) is not int or seq_to < 1:
+    raise ResubmitRefused(400, "invalid_request")
+  ids = checkpoint_ids(chain_id, seq_to)
+  row = store.get(AUDIT_CHECKPOINT_KIND, *ids)
+  if row is None:
+    raise ResubmitRefused(404, "not_found")
+  if row["status"] not in RESUBMITTABLE_STATES:
+    raise ResubmitRefused(409, "checkpoint_not_resubmittable")
+  if "resubmit_requested_at" in row:
+    return row, True
+  if before:
+    before(row)
+  latest = store.get(AUDIT_CHECKPOINT_KIND, *ids)
+  if latest is None or _resubmit_state(latest) != _resubmit_state(row):
+    raise ResubmitRefused(409, "checkpoint_changed")
+  store.put(AUDIT_CHECKPOINT_KIND, *ids, record={
+    **latest, "resubmit_requested_by": account_id, "resubmit_requested_at": datetime.now(timezone.utc).isoformat()})
+  return store.get(AUDIT_CHECKPOINT_KIND, *ids), False
+
+
+def resubmit_view(row, replayed):
+  """The answer of a resubmit request: the row's `anchor` block (as an audit entry carries it) and the request."""
+  return {"chain_id": row["chain_id"], "anchor": {**checkpoint_anchor(row),
+          "resubmit_requested_at": row["resubmit_requested_at"], "resubmit_requested_by": row["resubmit_requested_by"]},
+          "replayed": replayed}
