@@ -128,7 +128,8 @@ def _write_segment(owner, store, audit, group, entries, previous, spent, key, me
             "compacted_at": datetime.now(timezone.utc).isoformat(), "key_id": meta["key_id"],
             "key_version": meta["key_version"]}
   for row in group:  # the rows the record folds in must still be what they were when the entries were checked
-    if not audit_segments.same(store.get("audit_checkpoint", namespace, f"{row['seq_to']:012d}"), row):
+    live = store.get("audit_checkpoint", namespace, f"{row['seq_to']:012d}")
+    if live is None or not audit_segments.same_folded_checkpoint(live, row):
       raise AuditStoreError("a checkpoint row changed while the segment was uploaded")
   if spent():  # after the rereads, and put_segment checks again after its lookup: an expired budget writes nothing
     raise _Spent()

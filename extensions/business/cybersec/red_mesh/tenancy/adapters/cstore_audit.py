@@ -434,12 +434,12 @@ class CstoreAuditStore:
     return self._live_values(record)[1]
 
   def differs(self, record):
-    """Whether the archive reads and a live slot that is an entry holds one other than the archive's (type-strict)."""
+    """The lowest live slot that is an entry other than the archive's (type-strict), when the archive reads; else None."""
     values, _ = self._live_values(record)
     if not values:
-      return False
+      return None
     status, entries = self.segment_entries(record)
-    return status == "ok" and any(not self._same(value, entries[seq]) for seq, value in values.items())
+    return next((seq for seq, value in sorted(values.items()) if not self._same(value, entries[seq])), None) if status == "ok" else None
 
   def diverged(self, record):
     """Whether a slot still in CStore is not the archive's entry or is not an entry at all: the live value is kept and verify

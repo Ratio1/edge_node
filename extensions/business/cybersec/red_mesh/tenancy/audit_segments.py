@@ -47,6 +47,18 @@ def same(first, second):
     return False
 
 
+# The fields of a live checkpoint row that must equal the copy a segment record folded in before the row is dropped: its
+# range, root, chain and anchor identity, status and receipt. The rest is bookkeeping the anchor sweep rewrites on a
+# healthy row (`checked_at` at every re-read, an `event_pending` reason), so a difference there is no conflict.
+FOLDED_CHECKPOINT_FIELDS = ("chain_id", "chain_id_hash", "chain_id_evm", "function", "seq_from", "seq_to", "boundary", "cut_at",
+                            "root_hash", "status", "network", "registry", "attester", "tx_hash", "block")
+
+
+def same_folded_checkpoint(live, folded):
+  """Whether a live checkpoint row is still the folded copy: `same` over `FOLDED_CHECKPOINT_FIELDS` only."""
+  return same(*({key: row[key] for key in FOLDED_CHECKPOINT_FIELDS if key in row} for row in (live, folded)))
+
+
 def segment_field(seq_to):
   return f"{seq_to:012d}"
 

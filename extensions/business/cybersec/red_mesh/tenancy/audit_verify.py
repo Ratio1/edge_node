@@ -92,10 +92,11 @@ _ANY = object()  # the hash that links into a compacted range is not known: the 
 _END = float("inf")
 
 
-def _segment_break(seq_from, seq_to, own, mode, reason="segment_mismatch"):
-  """A compacted segment whose content or link is not the one its record names. A tenant caller is not told its range."""
+def _segment_break(seq_from, seq_to, own, mode, reason="segment_mismatch", seq=None):
+  """A compacted segment whose content or link is not the one its record names; `seq`, when known, the first live entry
+  that differs from the archive. A tenant caller is not told its range (nor that entry)."""
   if mode == "full":
-    return {"kind": "segment", "seq_from": seq_from, "seq_to": seq_to, "reason": reason}
+    return {"kind": "segment", "seq_from": seq_from, "seq_to": seq_to, **({"seq": seq} if seq is not None else {}), "reason": reason}
   return _describe(seq_from, reason, own, mode)
 
 
@@ -115,7 +116,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   `{seq_from: (seq_to, entry_hash, status, prev_hash)}` for the compacted ranges whose segment was not read: `items` holds none of
   them, and the walk steps over each with the segment record's `entry_hash` as the entry that ends it, so the entries
   after it are still linked and checked. `status` `unavailable` is no problem (R1FS did not return the segment);
-  `mismatch` (it returned another document) is a break at the range's first seq, and so is a record whose `prev_hash` is not the hash the walk carried in. `entry_hash` None: the range's end is not known (live entries follow the removed ones): the next entry's own link is taken.
+  `mismatch` (it returned another document) is a break at the range's first seq (an optional sixth item names the first live
+  entry that differs from the archive), and so is a record whose `prev_hash` is not the hash the walk carried in. `entry_hash` None: the range's end is not known (live entries follow the removed ones): the next entry's own link is taken.
 
   Returns `{"ok", "mode", "entries", "break", "checkpoints", "not_anchored", "anchored_through", "invalid_checkpoints"}` (and `not_anchored_own` in `tenant` mode). `break` is the lowest-positioned
   problem or None. A problem is a broken or missing entry, a checkpoint whose root differs (from the chain or from
@@ -151,7 +153,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
     while expected in gaps:
       seq_to, ends_with, status, record_prev = gaps[expected][:4]
       if status == "mismatch":
-        segment_problems.append((expected, 0, _segment_break(expected, seq_to, own, mode)))
+        segment_problems.append((expected, 0, _segment_break(expected, seq_to, own, mode, seq=gaps[expected][5] if len(gaps[expected]) > 5 else None)))
       elif prev is not _ANY and record_prev is not _ANY and record_prev != prev:  # the record's link must be the hash the walk carried in
         segment_problems.append((expected, 0, _segment_break(expected, seq_to, own, mode, "segment_link")))
       if ends_with is None:

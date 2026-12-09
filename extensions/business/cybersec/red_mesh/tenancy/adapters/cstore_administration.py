@@ -412,7 +412,7 @@ class CstoreTenantAdministrationStore:
 
   def _folded_row_agrees(self, ids, key, copy, hkey):
     """Read the live row at `key` and compare it with the folded copy. A row that does not validate, is not `verified`, or is not
-    the copy (`confirmation_lost` included) is a conflict (`AuditConflict`): stored data disagrees. A listed row that reads
+    the copy (`audit_segments.FOLDED_CHECKPOINT_FIELDS`; `confirmation_lost` included) is a conflict (`AuditConflict`): stored data disagrees. A listed row that reads
     nothing, or a failing read, is unavailable (`AuditReadUnavailable`)."""
     try:
       raw = self._owner.chainstore_hget(hkey=hkey, key=key)
@@ -425,7 +425,7 @@ class CstoreTenantAdministrationStore:
       expected = self._validate(copy, AUDIT_CHECKPOINT_KIND, ids)
     except Exception as exc:
       raise AuditConflict("A live checkpoint row does not validate") from exc
-    if expected["status"] != "verified" or not audit_segments.same(row, expected):
+    if expected["status"] != "verified" or not audit_segments.same_folded_checkpoint(row, expected):
       raise AuditConflict("A live checkpoint row is not the folded copy")
 
   def check_folded_audit_checkpoints(self, chain_id, records, live=None, spent=lambda: False):

@@ -171,7 +171,7 @@ def anchors_note(rows):
 
 
 def _gaps(audit, top):
-  """RM-291 phase 5: `{seq_from: (seq_to, last_entry_hash, status, prev_hash)}` of the compacted ranges that cannot be read
+  """RM-291 phase 5: `{seq_from: (seq_to, last_entry_hash, status, prev_hash, segment_from[, first_changed_seq])}` of the compacted ranges that cannot be read
   as their record names them: `unavailable` (R1FS returned nothing) or `mismatch` (it returned another document, or
   bytes that are not JSON). A slot still in CStore is read from CStore: each run of removed slots is a gap (deletions may reach a replica in any
   order), and when live entries follow a run its end hash is None (the verifier takes the next entry's own link). The verifier steps over each gap."""
@@ -180,8 +180,9 @@ def _gaps(audit, top):
     if record["seq_from"] > top:
       continue
     status = audit.segment_entries(record)[0]
-    if audit.differs(record):  # a live slot that is another entry than the archive's: the whole range is a mismatch
-      found[record["seq_from"]] = (record["seq_to"], record["last_entry_hash"], "mismatch", record["prev_hash"], record["seq_from"])
+    changed = audit.differs(record)
+    if changed is not None:  # a live slot that is another entry than the archive's: the whole range is a mismatch, naming it
+      found[record["seq_from"]] = (record["seq_to"], record["last_entry_hash"], "mismatch", record["prev_hash"], record["seq_from"], changed)
       continue
     for slot in audit.malformed_slots(record):  # a live slot that is no entry (JSON, a float, a shape): named, archive or not
       archived = audit.segment_entries(record)[1].get(slot) if status == "ok" else None

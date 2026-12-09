@@ -454,7 +454,41 @@ class TestRemovalModel(CompactionCase):
     self.assertEqual(self.mem.fields[(self.audit.chain_key, f"{5:012d}")]["object"]["id"], "forged")
     result = self.verify()
     self.assertFalse(result["ok"])
-    self.assertEqual(result["break"], {"kind": "segment", "seq_from": 1, "seq_to": 20, "reason": "segment_mismatch"})
+    self.assertEqual(result["break"], {"kind": "segment", "seq_from": 1, "seq_to": 20, "seq": 5, "reason": "segment_mismatch"})
+
+  def test_a_healthy_recheck_inside_the_settle_window_does_not_stop_compaction(self):
+    self.compact(sweeps=1)
+    before = self.row(10)["checked_at"]
+    self.sweep(hours=7)  # past ANCHOR_REREAD_SECONDS: every verified row is read back and re-stamped `checked_at`
+    self.assertNotEqual(self.row(10)["checked_at"], before)
+    self.compact(sweeps=3)
+    self.assertFalse(self.in_cstore(5))
+    self.assertEqual([(r["seq_from"], r["seq_to"]) for r in self.records()][:2], [(1, 20), (21, 40)])
+
+  def test_a_recheck_during_the_upload_does_not_fail_the_sweep_and_a_changed_root_does(self):
+    key = self.store._location("audit_checkpoint", (NAMESPACE, f"{10:012d}"))
+    kept, real = self.mem.fields[key], self.r1fs.get_json
+    for field, value, written in (("root_hash", "ab" * 32, []), ("checked_at", "2099-01-01T00:00:00+00:00", [(1, 20)])):
+      with self.subTest(field=field):
+        def get_json(cid, secret=None, timeout=None):  # the read-back: after the group was read, before the rereads
+          self.mem.fields[key] = {**kept, field: value}
+          return real(cid, secret=secret, timeout=timeout)
+        with patch.object(self.r1fs, "get_json", get_json):
+          self.compact(sweeps=1)
+        self.assertEqual([(r["seq_from"], r["seq_to"]) for r in self.records()], written)
+        self.mem.fields[key] = kept
+
+  def test_a_changed_compared_field_of_a_verified_row_is_a_conflict(self):
+    self.compact(sweeps=1)
+    key = self.store._location("audit_checkpoint", (NAMESPACE, f"{10:012d}"))
+    for field, value in (("root_hash", "ab" * 32), ("tx_hash", "0x" + "cd" * 32), ("block", 1)):
+      with self.subTest(field=field):
+        kept = self.mem.fields[key]
+        self.mem.fields[key] = {**kept, field: value}
+        self.assertEqual(self.row(10)[field], value)  # still a valid row: the conflict is the comparison, not validation
+        with self.assertRaises(cstore_audit.AuditConflict):
+          self.store.check_folded_audit_checkpoints(NAMESPACE, self.records()[:1])
+        self.mem.fields[key] = kept
 
   def test_a_checkpoint_row_that_is_not_the_folded_copy_is_never_deleted(self):
     self.compact(sweeps=1)
@@ -921,7 +955,7 @@ class TestFixRound7(CompactionCase):
       self.assertIsNone(first["break"])
       self.restore([5], object={"kind": "tenant", "id": "forged"})  # head and records unchanged
       second = acv.verify_chain(self.host, self.store, self.fresh())
-    self.assertEqual(second["break"], {"kind": "segment", "seq_from": 1, "seq_to": 20, "reason": "segment_mismatch"})
+    self.assertEqual(second["break"], {"kind": "segment", "seq_from": 1, "seq_to": 20, "seq": 5, "reason": "segment_mismatch"})
 
   def test_c6_a_live_slot_in_a_range_whose_last_slot_is_gone_is_checked_during_an_outage(self):
     self.compact(sweeps=2)
