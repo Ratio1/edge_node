@@ -175,6 +175,9 @@ def public_effect_result(result):
     reason = result.get("disabled_reason")
     if isinstance(reason, str) and reason in _PUBLIC_DISABLED_REASONS:
       return {"status": "disabled", "disabled_reason": reason}
+    # OpenCTI/TAXII carry their typed code in `error`; publish it as configuration_error.
+    if isinstance(error, str) and error in _PUBLIC_CONFIGURATION_ERRORS:
+      return {"status": "disabled", "configuration_error": error}
     return {"status": "disabled"}
   if isinstance(error, str) and error in _EFFECT_DENIALS:
     status_code, code = _EFFECT_DENIALS[error]
