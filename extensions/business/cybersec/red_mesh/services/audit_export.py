@@ -17,7 +17,7 @@ Rules the code below keeps:
 - The expected attester is the node's own pin, never the document's: the address of the configured signing key, the
   one the sweep submits with (`engagement_anchor._Chain.attester`). A receipt whose attestor is another address is
   also accepted when the pinned registry's `attestors(address)` view lists it (`RedMeshRegistry.attestors`); else the
-  checkpoint is `wrong_attestor`. The factory's `RegistryCreated` check stays a follow-up (contract).
+  checkpoint is `wrong_attestor`. The factory's `RegistryCreated` check (RM-291 phase 6) runs when the factory is pinned and fails every row.
 - `anchor_root` counts only when the checkpoint that ends at it is in the list, has a `tx_hash`, its `root_hash` is the
   anchor's `entry_hash` and its receipt is `verified`. Without a `tx_hash`, or `not_final`, the result is not ok
   (`checkpoint`, reason `anchor_root_unverified`); with the chain unreachable the result is ok on hashes alone and
@@ -53,7 +53,7 @@ from ..tenancy.engagement_anchors import TX_HASH, _ADDRESS, _HEX32
 from ..tenancy.ports import AuditStoreError
 from . import redmesh_registry as registry
 from ..tenancy.adapters.cstore_audit import AuditReadUnavailable
-from .audit_chain_verify import _cached, anchors_note, chain_top, project_foreign, read_chain_checks
+from .audit_chain_verify import _cached, anchors_note, chain_top, factory_check, project_foreign, read_chain_checks
 from .config import get_attestation_config
 
 FORMAT = "redmesh.audit-export"
@@ -80,7 +80,8 @@ _FIELD_TYPES = {  # every checkpoint field an export carries, and what it must b
   "status": lambda value: isinstance(value, str) and 0 < len(value) <= 32,
 }
 _FAILED_CHECKS = frozenset({"wrong_registry", "wrong_chain", "no_receipt", "reverted", "no_event", "wrong_attestor",
-                            "wrong_range", "wrong_chain_id_hash", "wrong_root", "block_changed", "confirmation_lost"})
+                            "wrong_range", "wrong_chain_id_hash", "wrong_root", "block_changed", "confirmation_lost",
+                            "registry_not_created_by_factory", "factory_pin_invalid"})
 
 
 class ExportRefused(Exception):
@@ -316,7 +317,7 @@ def verify_export(owner, export):
   from the cache is node-wide: one at a time, and at least `UNCACHED_SPACING_FACTOR * ANCHOR_BUDGET_SECONDS` after the
   last one, whoever asks; otherwise 429 `rate_limited`."""
   config = get_attestation_config(owner)
-  pins = [config["REGISTRY_ADDRESS"], config["PROOF"], _pinned_attester(owner)]
+  pins = [config["REGISTRY_ADDRESS"], config["PROOF"], _pinned_attester(owner), config["FACTORY_ADDRESS"], config["DEPLOYMENT_ID_HASH"], config["FACTORY_STATE"]]
   digest = hashlib.sha256(json.dumps({"export": export, "pins": pins}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
   def make():
@@ -379,4 +380,4 @@ def _verify(owner, export):
     result["ok"], result["break"] = False, {"kind": "checkpoint", "seq_to": anchor["seq"], "reason": problem}
   note = anchors_note(rows) if any("tx_hash" in row for row in rows) else "the export carries no anchor references"
   return {**result, "chain_id": chain_id, **({"tenant_id": export["tenant_id"]} if mode == "tenant" else {}), "anchors": anchors, "unchecked": unchecked,
-          "checked_at": datetime.now(timezone.utc).isoformat(), **({"anchors_note": note} if anchors == "not_checked" else {})}
+          "factory_check": factory_check(owner, anchors), "checked_at": datetime.now(timezone.utc).isoformat(), **({"anchors_note": note} if anchors == "not_checked" else {})}

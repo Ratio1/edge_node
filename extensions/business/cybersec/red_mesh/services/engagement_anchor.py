@@ -47,6 +47,9 @@ Rules the code below keeps:
   sending it would leave a phantom `submitted` row until the drop window; it is bounded by `ANCHOR_RPC_TIMEOUT`.
 - An anchor lookup the budget cuts short keeps its bisection range in memory (per node and key) and resumes at
   the next sweep, so a slow RPC cannot keep an anchored row from ever being found.
+- RM-291 phase 6: with `FACTORY_ADDRESS` and `DEPLOYMENT_ID_HASH` pinned, the sweep first requires the factory's
+  `RegistryCreated` log for the configured registry (`registry.check_factory`); a registry it does not name, or a
+  malformed pin, skips the whole sweep and sends nothing. No pin means no check.
 - `failed` and `mismatched` rows are sent again only after the Super-Tenant Admin's resubmit operation set
   `resubmit_requested_at` on the row.
 - RM-291 phase 2: the `audit_checkpoint` rows (tenancy/audit_checkpoints.py) ride the same sweep, one more kind
@@ -224,6 +227,14 @@ def sweep(owner, store, *, now=None, audit=None):
   if chain.chain_id != chain.expected_chain_id:
     # A node on the wrong chain judges no row and sends nothing (a primed readiness check cannot see a switch).
     _note_skip(owner, f"The RPC is on chain {chain.chain_id}, not {chain.expected_chain_id}; the sweep is skipped.")
+    return summary
+  try:
+    named, why = registry.check_factory(w3, config)  # RM-291 phase 6: the pinned factory must name the registry
+  except Exception as exc:
+    _note_skip(owner, f"rpc_unavailable ({type(exc).__name__}). Engagement anchor sweep skipped.")
+    return summary
+  if not named:
+    _note_skip(owner, f"The registry {config['REGISTRY_ADDRESS']} is not named by the pinned factory ({why}); the sweep is skipped.")
     return summary
   _note_skip(owner, None)
   attempts = 0

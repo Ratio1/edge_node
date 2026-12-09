@@ -98,6 +98,15 @@ with reason `reconcile_rpc_error`, with nothing sent. A value above the block th
 the chain head, is recorded as `reconcile_deploy_block_too_high`, also with nothing sent: use the create block,
 never a later one.
 
+`FACTORY_ADDRESS` (the canonical factory, EIP-55 checksummed or all lowercase) and `DEPLOYMENT_ID_HASH` (`0x` + 64 hex)
+pin the registry's origin (RM-291). With both set, the anchor sweep and the audit verify and export require the factory's
+`RegistryCreated` log for `REGISTRY_ADDRESS` and that hash; a registry it does not name sends nothing and fails every
+checkpoint as `registry_not_created_by_factory`. One set, or either malformed, fails as `factory_pin_invalid`. With neither
+set the check does not run and verify and export report `factory_check: "skipped"`. The check reads factory logs from
+`REGISTRY_DEPLOY_BLOCK` to the head in one `getLogs` call, so set `REGISTRY_DEPLOY_BLOCK` to the factory's deploy block:
+the default 0 can hit an RPC range cap (the sweep then skips and verify reports `not_checked`), and a value above the
+block of the `RegistryCreated` log refuses the real registry.
+
 ### `DEMO`: what the edge does for the Navigator Demo
 
 One root block, one sub-block per capability. Today it has `ATTESTATION`; later Demo capabilities sit

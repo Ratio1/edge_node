@@ -23,10 +23,11 @@ Rules the code below keeps:
   `attestor` is the row's attester, `seqFrom`, `seqTo`, `rootHash` and `chainIdHash` equal the row's, a `verified`
   row's block is the one it was verified in (`block_changed`) and is still final (`confirmation_lost`, as the sweep reads it; a row never verified is `not_final` until then), and the block is final by the sweep's rule
   (`engagement_anchor._final`). Reading needs a reachable RPC on the node's chain and a usable configured registry;
-  it needs no signing key. A row is `verified` only when all of these hold; otherwise the status is the check
+  it needs no signing key. RM-291 phase 6: with the factory pinned (`FACTORY_ADDRESS`, `DEPLOYMENT_ID_HASH`) every row also needs the
+  factory's `RegistryCreated` log for the registry, else it is `registry_not_created_by_factory`. A row is `verified` only when all of these hold; otherwise the status is the check
   that failed (`audit_verify`). Rows are read newest first under the sweep's time budget
   (`ANCHOR_BUDGET_SECONDS`, counted from the start of the call, the setup calls included); `anchors` says `checked`, `partial` (and `unchecked` how many rows were left) or
-  `not_checked` (no usable RPC: "anchors not checked").
+  `not_checked` (no usable RPC: "anchors not checked"). `factory_check` says `checked`, `skipped` (no pin, or no RPC read) or `invalid` (bad pin), so an unpinned node never reads as a clean factory check.
 - A call runs on the plugin's loop thread (naeural_core's FastAPI plugin calls an endpoint inline from its
   `_process`, the thread that also runs the sweep). It is therefore bounded: the chain read has the time budget above,
   and the result is cached per `(chain id, tenant, head pointer, every field of every checkpoint row, proof setting,
@@ -132,6 +133,9 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
     ok, _ = registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected)
     if not ok:
       return {}, "not_checked", len(due)
+    named, why = registry.check_factory(w3, config)  # RM-291 phase 6: every row fails when the pinned factory does not name the registry
+    if not named:
+      return {row["seq_to"] if key is None else key(row): why for row in due}, "checked", 0
   except Exception:
     return {}, "not_checked", len(due)
   def role(address):
@@ -162,6 +166,12 @@ def project_foreign(audit, entry, seq, *, link):
             **({"prev_hash": entry["prev_hash"]} if link else {})}
   except (AuditStoreError, KeyError, TypeError, AttributeError, ValueError):
     return {"seq": seq, "body_hash": "", "entry_hash": ""}
+
+
+def factory_check(owner, anchors):
+  """`checked` when the pinned factory was read for this result, `skipped` when no pin is set or no RPC was read, else `invalid` (bad pin)."""
+  state = get_attestation_config(owner)["FACTORY_STATE"]
+  return "skipped" if anchors == "not_checked" or state == "unpinned" else ("checked" if state == "ok" else "invalid")
 
 
 def anchors_note(rows):
@@ -279,7 +289,7 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
   config = get_attestation_config(owner)
   now = owner.time()
   ttl = config["ANCHOR_SWEEP_SECONDS"]
-  settings = (config["PROOF"], config["REGISTRY_ADDRESS"])
+  settings = (config["PROOF"], config["REGISTRY_ADDRESS"], config["FACTORY_ADDRESS"], config["DEPLOYMENT_ID_HASH"], config["FACTORY_STATE"])
   rows_key = (audit.namespace, _fingerprint(rows), settings)
   # every field of every segment record: a record changed in any field (the link, the hash, the CID) is another key
   identity = hashlib.sha256(json.dumps([audit.segments(), audit.live_digest()], sort_keys=True, default=str).encode()).hexdigest()  # and every live slot inside a compacted range
@@ -299,7 +309,7 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
     lost = [(start, gap[0], gap[1], gap[2]) for start, gap in gaps.items()]  # (seq_from, seq_to, hash, status)
     if any(status == "unavailable" for *_, status in lost):
       result["ok"], result["status"] = False, "partial"  # never `ok` over data that could not be read
-    return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked,
+    return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked, "factory_check": factory_check(owner, anchors),
             "checked_at": datetime.now(timezone.utc).isoformat(),
             # A segment R1FS could not return is no break; a tenant reader is told how many, never where.
             **({"unavailable_segments": [{"reason": "segment_unavailable"} if mode == "tenant" else

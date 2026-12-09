@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from eth_account.messages import encode_typed_data
+from eth_utils import to_checksum_address
 
 from extensions.business.cybersec.red_mesh.services import audit_chain_verify as acv
 from extensions.business.cybersec.red_mesh.services import audit_checkpoint as ac
@@ -1097,6 +1098,122 @@ def plain(row, **changes):
   """A checkpoint row as a `pending` record: no transaction, no read-back."""
   gone = ("schemaVersion", "namespace", "kind", "ids", "tx_hash", "nonce", "submitted_at", "verified_at", "block", "reason")
   return {**{key: value for key, value in row.items() if key not in gone}, "status": "pending", **changes}
+
+
+FACTORY = to_checksum_address("0x" + "fa" * 20)
+OTHER_REGISTRY = to_checksum_address("0x" + "cd" * 20)
+ID_HASH = "0x" + "5d" * 32
+
+
+def pin_factory(case, named=REGISTRY, **extra):
+  """Pin the factory and its deployment hash; the fake factory emitted `RegistryCreated` for `named` (None: nothing)."""
+  case.host.cfg_attestation.update({"FACTORY_ADDRESS": FACTORY, "DEPLOYMENT_ID_HASH": ID_HASH, **extra})
+  if named is not None:
+    case.chain.logs.append({"address": FACTORY, "blockNumber": 40, "data": b"",
+                            "topics": [rr.REGISTRY_CREATED_TOPIC, bytes.fromhex(ID_HASH[2:]), bytes.fromhex(named[2:]).rjust(32, b"\0")]})
+
+
+class TestFactoryCheck(CheckpointCase):
+  """RM-291 phase 6: the pinned factory must name the registry, in the sweep and in verify."""
+
+  def test_a_registry_the_factory_names_anchors_and_verifies(self):
+    pin_factory(self)
+    self.add(10)
+    self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
+    self.sweep()
+    self.sweep(minutes=1)
+    self.assertEqual(self.row(10)["status"], "verified")
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["ok"], result["anchors"], result["anchored_through"]), (True, "checked", 10))
+
+  def test_a_registry_the_factory_does_not_name_is_refused_by_the_sweep_and_by_verify(self):
+    self.add(10)
+    self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
+    self.sweep()  # unpinned: anchors and verifies as before
+    self.sweep(minutes=1)
+    pin_factory(self, named=OTHER_REGISTRY)  # a look-alike: the factory named another address
+    self.add(10)
+    sent = len(self.chain.sent)
+    self.sweep(minutes=2)
+    self.assertEqual(len(self.chain.sent), sent)  # nothing was sent
+    self.assertTrue(any("not named by the pinned factory" in line for line in self.host.logs))
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["ok"], result["break"]), (False, {"kind": "checkpoint", "seq_to": 10, "reason": "registry_not_created_by_factory"}))
+
+  def anchored_then(self):
+    """Anchor 1-10 unpinned, then apply the pins and add 10 more entries."""
+    self.add(10)
+    self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
+    self.sweep()
+    self.sweep(minutes=1)
+    self.add(10)
+
+  def test_a_half_set_pin_is_refused(self):
+    self.anchored_then()
+    self.host.cfg_attestation["FACTORY_ADDRESS"] = FACTORY
+    sent = len(self.chain.sent)
+    self.sweep(minutes=2)
+    self.assertEqual(len(self.chain.sent), sent)
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["ok"], result["break"]["reason"], result["factory_check"]), (False, "factory_pin_invalid", "invalid"))
+
+  def test_a_wrong_deployment_hash_is_refused(self):
+    self.anchored_then()
+    pin_factory(self, DEPLOYMENT_ID_HASH="0x" + "5e" * 32)  # the factory's log carries ID_HASH
+    sent = len(self.chain.sent)
+    self.sweep(minutes=2)
+    self.assertEqual(len(self.chain.sent), sent)
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual(result["break"]["reason"], "registry_not_created_by_factory")
+
+  def test_a_node_that_ignores_the_filter_cannot_vouch_for_another_registry(self):
+    self.anchored_then()
+    pin_factory(self, named=OTHER_REGISTRY)
+    self.chain.lying_rpc = True  # get_logs returns every log, the wrong-topic one included
+    sent = len(self.chain.sent)
+    self.sweep(minutes=2)
+    self.assertEqual(len(self.chain.sent), sent)
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    self.assertEqual(acv.verify_chain(self.host, self.store, self.audit)["break"]["reason"], "registry_not_created_by_factory")
+
+  def test_an_rpc_error_reading_the_factory_fails_closed(self):
+    pin_factory(self)
+    self.add(10)
+    self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
+    self.sweep()
+    self.sweep(minutes=1)  # anchored and verified, then the RPC breaks
+    self.chain.get_logs = lambda query: (_ for _ in ()).throw(ConnectionError("rpc down"))
+    self.add(10)
+    sent = len(self.chain.sent)
+    self.sweep(minutes=2)
+    self.assertEqual(len(self.chain.sent), sent)
+    self.assertTrue(any("rpc_unavailable" in line for line in self.host.logs))
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["anchors"], result["factory_check"]), ("not_checked", "skipped"))
+
+  def test_an_unpinned_node_says_the_factory_check_was_skipped_and_a_pinned_one_that_it_ran(self):
+    self.add(10)
+    self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
+    self.sweep()
+    self.sweep(minutes=1)
+    self.assertEqual(acv.verify_chain(self.host, self.store, self.audit)["factory_check"], "skipped")
+    pin_factory(self, named=REGISTRY)
+    self.host.__dict__.pop("_audit_chain_check_cache", None)
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["ok"], result["factory_check"]), (True, "checked"))
+
+  def test_the_pin_state_takes_lowercase_and_refuses_a_bad_checksum(self):
+    from extensions.business.cybersec.red_mesh.services.config import _factory_pin_state
+    self.assertEqual(_factory_pin_state(FACTORY.lower(), ID_HASH.upper().replace("0X", "0x")), (FACTORY, ID_HASH, "ok"))
+    swapped = FACTORY[:5] + FACTORY[5:].swapcase()  # mixed case, wrong checksum
+    self.assertEqual(_factory_pin_state(swapped, ID_HASH)[2], "invalid")
+    self.assertEqual(_factory_pin_state(FACTORY, "0x12")[2], "invalid")
+    self.assertEqual(_factory_pin_state("", "")[2], "unpinned")
 
 
 class TestVerifyChain(CheckpointCase):

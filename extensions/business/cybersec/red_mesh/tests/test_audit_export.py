@@ -10,7 +10,7 @@ from extensions.business.cybersec.red_mesh.services.engagement_anchor import _Bu
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
 
-from .test_audit_checkpoint import NAMESPACE, PluginCase
+from .test_audit_checkpoint import FACTORY, NAMESPACE, OTHER_REGISTRY, PluginCase, pin_factory
 from .test_redmesh_registry import KEY_ADDRESS
 
 
@@ -231,6 +231,30 @@ class TestPinnedAttester(ExportCase):
     self.chain.attestors = {KEY_ADDRESS.lower(): True}
     result = self.verify(self.doc())["data"]
     self.assertEqual((result["ok"], result["anchors"]), (True, "checked"))
+
+
+class TestFactoryPin(ExportCase):
+  """RM-291 phase 6: the factory check in the export verifier."""
+
+  def test_an_unpinned_node_says_skipped_and_a_pinned_one_checked(self):
+    document = self.doc()
+    self.assertEqual(self.verify(document)["data"]["factory_check"], "skipped")
+    pin_factory(self)
+    self.assertEqual(self.verify(document)["data"]["factory_check"], "checked")
+
+  def test_a_registry_the_factory_does_not_name_fails_the_anchor_root(self):
+    document = self.doc()
+    pin_factory(self, named=OTHER_REGISTRY)
+    result = self.verify(document)["data"]
+    self.assertEqual((result["ok"], result["factory_check"]), (False, "checked"))
+    self.assertIn("registry_not_created_by_factory", {row.get("reason") for row in result["checkpoints"]})
+
+  def test_a_half_set_pin_fails_as_factory_pin_invalid(self):
+    document = self.doc()
+    self.host.cfg_attestation["FACTORY_ADDRESS"] = FACTORY
+    result = self.verify(document)["data"]
+    self.assertEqual((result["ok"], result["factory_check"]), (False, "invalid"))
+    self.assertIn("factory_pin_invalid", {row.get("reason") for row in result["checkpoints"]})
 
 
 class TestTenantBinding(ExportCase):

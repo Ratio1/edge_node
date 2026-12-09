@@ -510,6 +510,34 @@ def check_registry(w3, registry_address: str, expected_chain_id) -> tuple[bool, 
   return True, "ok"
 
 
+REGISTRY_CREATED_TOPIC = keccak(b"RegistryCreated(bytes32,address,address,address,uint64)")
+
+
+def check_factory(w3, config) -> tuple[bool, str]:
+  """RM-291 phase 6: the pinned factory emitted `RegistryCreated` for the configured registry and the pinned
+  `deploymentIdHash`. `(True, "unpinned")` when no pin is configured, `(False, "factory_pin_invalid")` for a
+  half-set or malformed pin, `(False, "registry_not_created_by_factory")` when no such log exists. An RPC
+  error propagates (the caller keeps its state). Only the registry and hash topics are filtered on; each
+  returned log is checked again, so a node that ignores the filter cannot vouch for a look-alike."""
+  state = config["FACTORY_STATE"]
+  if state != "ok":
+    return (True, "unpinned") if state == "unpinned" else (False, "factory_pin_invalid")
+  factory = config["FACTORY_ADDRESS"]
+  topics = [REGISTRY_CREATED_TOPIC, _bytes(config["DEPLOYMENT_ID_HASH"]), _bytes(config["REGISTRY_ADDRESS"]).rjust(32, b"\0")]
+  # simplicity: one getLogs from the registry's create block to the head; an RPC that caps the range needs
+  # REGISTRY_DEPLOY_BLOCK near the create block; revisit when a deployment's RPC refuses the range.
+  logs = w3.eth.get_logs({"address": factory, "fromBlock": config["REGISTRY_DEPLOY_BLOCK"],
+                          "toBlock": int(w3.eth.block_number), "topics": [_hex(t) for t in topics]})
+  for log in logs:
+    try:
+      have = [bytes(t) if not isinstance(t, str) else _bytes(t) for t in log["topics"][:3]]
+    except Exception:
+      continue
+    if str(log["address"]).lower() == factory.lower() and have == topics and not log.get("removed"):
+      return True, "ok"
+  return False, "registry_not_created_by_factory"
+
+
 # --- verification ------------------------------------------------------------------------------
 
 def recompute_commitments(kind: str, plaintext: dict) -> dict:

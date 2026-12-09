@@ -1,3 +1,4 @@
+import re
 from math import isfinite
 from urllib.parse import urlsplit
 
@@ -122,12 +123,18 @@ DEFAULT_LLM_AGENT_CONFIG = {
 # `REGISTRY_ADDRESS` is the deployment's RedMesh registry, set by hand in the plugin config (not a
 # secret, never an `R1EN_` name). `REGISTRY_DEPLOY_BLOCK` (int >= 0) is the lowest block a reconcile
 # searches, for an RPC that has pruned older history. `ENABLED=false` is the legacy form of `PROOF: disabled`.
+# RM-291 phase 6: `FACTORY_ADDRESS` (the canonical factory) and `DEPLOYMENT_ID_HASH` (0x + 64 hex) are the out-of-band
+# pins the audit-anchor checks use to prove the factory emitted `RegistryCreated` for `REGISTRY_ADDRESS`. Both empty
+# means no pin (`FACTORY_STATE` `unpinned`, the check is not run); one set or either malformed is `invalid`. The address is
+# EIP-55 checksummed or all lowercase (normalized to checksum); mixed case with a bad checksum is `invalid`.
 ATTESTATION_PROOF_VALUES = ("enabled", "disabled")
 DEFAULT_ATTESTATION_CONFIG = {
   "ENABLED": True,
   "PROOF": "enabled",
   "REGISTRY_ADDRESS": "",
   "REGISTRY_DEPLOY_BLOCK": 0,
+  "FACTORY_ADDRESS": "",
+  "DEPLOYMENT_ID_HASH": "",
   "PRIVATE_KEY": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400.0,
   "RETRIES": 2,
@@ -502,6 +509,21 @@ def _registry_address_state(value):
   return address, "ok"
 
 
+def _factory_pin_state(address, id_hash):
+  """RM-291 phase 6: (address, id hash, state) of the factory pin; state is `ok`, `unpinned` or `invalid`."""
+  address = address.strip() if isinstance(address, str) else ""
+  id_hash = id_hash.strip().lower() if isinstance(id_hash, str) else ""
+  if not address and not id_hash:
+    return "", "", "unpinned"
+  from eth_utils import is_address, is_checksum_address, to_checksum_address
+  # an all-lowercase address is taken and normalized to EIP-55; mixed case must carry a valid checksum
+  if is_address(address) and address[2:] == address[2:].lower() and not is_checksum_address(address):
+    address = to_checksum_address(address)
+  if not (is_checksum_address(address) and re.fullmatch(r"0x[0-9a-f]{64}", id_hash)):
+    return "", "", "invalid"
+  return address, id_hash, "ok"
+
+
 def effective_attestation_request(owner, requested, *, finalizing=False):
   """RM-295: (required, disabled_code) for a launch or a finalization that asks for on-chain proof.
 
@@ -573,6 +595,8 @@ def get_attestation_config(owner):
     deploy_block = merged.get("REGISTRY_DEPLOY_BLOCK", defaults["REGISTRY_DEPLOY_BLOCK"])
     if type(deploy_block) is not int or deploy_block < 0:
       deploy_block = defaults["REGISTRY_DEPLOY_BLOCK"]
+    factory_address, deployment_id_hash, factory_state = _factory_pin_state(
+      merged.get("FACTORY_ADDRESS"), merged.get("DEPLOYMENT_ID_HASH"))
     private_key = str(merged.get("PRIVATE_KEY") or defaults["PRIVATE_KEY"])
 
     try:
@@ -608,6 +632,9 @@ def get_attestation_config(owner):
       "REGISTRY_ADDRESS": registry_address,
       "REGISTRY_ADDRESS_STATE": registry_state,
       "REGISTRY_DEPLOY_BLOCK": deploy_block,
+      "FACTORY_ADDRESS": factory_address,
+      "DEPLOYMENT_ID_HASH": deployment_id_hash,
+      "FACTORY_STATE": factory_state,
       "PRIVATE_KEY": private_key,
       "MIN_SECONDS_BETWEEN_SUBMITS": min_seconds,
       "RETRIES": retries,
