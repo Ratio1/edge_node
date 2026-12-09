@@ -22,6 +22,12 @@ from .cstore_audit import AuditBudgetSpent, AuditConflict, AuditReadUnavailable
 from ..audit_checkpoints import AUDIT_CHECKPOINT_KIND, validate_audit_checkpoint
 
 MAX_ENUMERATED_RECORDS = 10000
+
+def checkpoint_hkey(namespace):
+  """The hkey of one namespace's audit checkpoint rows (also read by the data-maintenance export)."""
+  return json.dumps(["redmesh", "audit-checkpoints", 1, namespace], separators=(",", ":"))
+
+
 CHECKPOINT_ROWS_WARNING = 8000  # RM-291: the checkpoint hkey is listed whole; warn well before the limit
 # RM-107 retired the tenant `asset` kind (the engagement owns its targets): a kind outside this list
 # is never read or written, so a leftover row cannot come back through a new code path.
@@ -60,8 +66,7 @@ class CstoreTenantAdministrationStore:
         or kind not in _KINDS or not ids
         or any(not isinstance(value, str) or not value.strip() for value in ids)):
       raise TenantStoreError("Invalid tenant storage binding")
-    scope = ["redmesh", "audit-checkpoints", 1] if kind == AUDIT_CHECKPOINT_KIND else ["redmesh", "tenancy", 1]
-    hkey = json.dumps([*scope, self._namespace], separators=(",", ":"))
+    hkey = checkpoint_hkey(self._namespace) if kind == AUDIT_CHECKPOINT_KIND else json.dumps(["redmesh", "tenancy", 1, self._namespace], separators=(",", ":"))
     key = json.dumps([kind, self._namespace, *ids], separators=(",", ":"))
     return hkey, key
 

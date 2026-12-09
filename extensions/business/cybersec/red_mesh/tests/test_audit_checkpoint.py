@@ -1196,6 +1196,13 @@ class TestFactoryCheck(CheckpointCase):
     result = acv.verify_chain(self.host, self.store, self.audit)
     self.assertEqual((result["anchors"], result["factory_check"]), ("not_checked", "skipped"))
 
+  def test_a_malformed_pin_is_invalid_even_when_the_rpc_was_not_read(self):
+    self.anchored_then()
+    self.host.cfg_attestation["FACTORY_ADDRESS"] = FACTORY  # half set: no deployment hash
+    self.chain.down = True
+    result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["anchors"], result["factory_check"]), ("not_checked", "invalid"))
+
   def test_an_unpinned_node_says_the_factory_check_was_skipped_and_a_pinned_one_that_it_ran(self):
     self.add(10)
     self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
@@ -1210,8 +1217,14 @@ class TestFactoryCheck(CheckpointCase):
   def test_the_pin_state_takes_lowercase_and_refuses_a_bad_checksum(self):
     from extensions.business.cybersec.red_mesh.services.config import _factory_pin_state
     self.assertEqual(_factory_pin_state(FACTORY.lower(), ID_HASH.upper().replace("0X", "0x")), (FACTORY, ID_HASH, "ok"))
-    swapped = FACTORY[:5] + FACTORY[5:].swapcase()  # mixed case, wrong checksum
-    self.assertEqual(_factory_pin_state(swapped, ID_HASH)[2], "invalid")
+    # mixed case whose checksum is wrong whatever FACTORY is: the checksum casing of the lowercase address, with one letter flipped
+    right = to_checksum_address(FACTORY.lower())
+    at = next(i for i, ch in enumerate(right) if i > 1 and ch.isalpha())
+    wrong = right[:at] + right[at].swapcase() + right[at + 1:]
+    self.assertNotEqual(wrong, right)
+    self.assertNotEqual(wrong, wrong.lower())
+    self.assertNotEqual(wrong, wrong.upper())
+    self.assertEqual(_factory_pin_state(wrong, ID_HASH)[2], "invalid")
     self.assertEqual(_factory_pin_state(FACTORY, "0x12")[2], "invalid")
     self.assertEqual(_factory_pin_state("", "")[2], "unpinned")
 
@@ -2056,3 +2069,28 @@ class TestInconclusiveResultsAreNotCached(CheckpointCase):
     result = acv.verify_chain(self.host, self.store, self.audit)
     self.assertEqual(result["onchain_scan"], "checked")
     self.assertEqual(result["anchors"], "checked")
+
+  def cached_results(self):
+    return len(self.host.__dict__.get("_audit_verify_cache", {}))
+
+  def test_a_conclusive_result_is_remembered(self):
+    acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual(self.cached_results(), 1)
+
+  def test_a_result_after_the_budget_was_spent_is_not_remembered(self):
+    ticks = iter([0.0] + [1000.0] * 100)
+    with patch.object(acv, "_monotonic", lambda: next(ticks)):
+      result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["anchors"], result["onchain_scan"]), ("not_checked", "not_checked"))
+    self.assertEqual(self.cached_results(), 0)
+
+  def test_partial_anchors_are_not_remembered(self):
+    with patch.object(acv, "read_chain_checks", lambda *args: ({}, "partial", 1)):
+      self.assertEqual(acv.verify_chain(self.host, self.store, self.audit)["anchors"], "partial")
+    self.assertEqual(self.cached_results(), 0)
+
+  def test_unread_anchors_are_not_remembered_while_a_row_is_due(self):
+    with patch.object(acv, "read_chain_checks", lambda *args: ({}, "not_checked", 1)):  # the on-chain scan is real: checked
+      result = acv.verify_chain(self.host, self.store, self.audit)
+    self.assertEqual((result["anchors"], result["onchain_scan"]), ("not_checked", "checked"))
+    self.assertEqual(self.cached_results(), 0)

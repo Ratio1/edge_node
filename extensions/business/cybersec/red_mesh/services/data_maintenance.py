@@ -23,7 +23,7 @@ import subprocess
 import tempfile
 
 from ..constants import JOB_STATUS_FAILED, JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED
-from ..tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
+from ..tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore, checkpoint_hkey
 from ..tenancy.adapters.cstore_compliance import CstoreComplianceStore
 from ..tenancy.compliance import KIND as ASSESSMENT_KIND
 from ..tenancy.adapters.cstore_identity import CstoreAuthAccountReader
@@ -146,7 +146,7 @@ class Inventory:
     self._compliance_hkey = self._compliance.hkey
     self._account_hkey = CstoreAuthAccountReader(owner)._hkey()
     # RM-291: the checkpoint rows and the segment records (the CIDs of the compacted chain), audit like the chain.
-    self._audit_hkeys = (json.dumps(["redmesh", "audit-checkpoints", 1, namespace], separators=(",", ":")),
+    self._audit_hkeys = (checkpoint_hkey(namespace),
                          segment_hkey(namespace))
     self._rows = {}
     self._files = {}

@@ -207,9 +207,11 @@ def project_foreign(audit, entry, seq, *, link):
 
 
 def factory_check(owner, anchors):
-  """`checked` when the pinned factory was read for this result, `skipped` when no pin is set or no RPC was read, else `invalid` (bad pin)."""
+  """`invalid` for a malformed pin, else `checked` when the pinned factory was read for this result, `skipped` when no pin is set or no RPC was read."""
   state = get_attestation_config(owner)["FACTORY_STATE"]
-  return "skipped" if anchors == "not_checked" or state == "unpinned" else ("checked" if state == "ok" else "invalid")
+  if state == "invalid":
+    return "invalid"  # a malformed pin is reported whether or not the RPC was read
+  return "skipped" if anchors == "not_checked" or state == "unpinned" else "checked"
 
 
 def anchors_note(rows):
