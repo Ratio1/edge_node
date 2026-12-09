@@ -431,12 +431,16 @@ def frozen_context(row, pack):
   """Whitelist display provenance; never freeze operator verification identities or file paths."""
   from .compliance_review import CONTEXT_BYTES_MAX
   manifest = manifest_pack(row["pack_id"])
+  frozen_language = pack["language"]
   context = {"assessable_ids": [control["ref_id"] for control in
                (controls_for_level(pack, row["assurance_level"]) if row["assurance_level"] else pack["controls"])],
-    "pack": pack_view(pack, load_framework_text(row["pack_id"]) or {}, row["assurance_level"]),
+    "pack": pack_view(pack, load_framework_text(row["pack_id"], frozen_language) or {}, row["assurance_level"]),
     "manifest_version": framework_packs.load_manifest()["manifest_version"],
     "manifest": {key: manifest[key] for key in ("title", "pack_sha256", "text_sha256", "licence", "version",
                   "pack_version", "text_version", "scoring", "pack_schema", "text_schema", "languages") if key in manifest}}
+  context["manifest"]["text_sha256"] = ({frozen_language: manifest["text_sha256"][frozen_language]}
+                                          if frozen_language in manifest["text_sha256"] else {})
+  context["manifest"]["languages"] = [frozen_language]
   context["manifest"]["exports"] = list(manifest["rules"]["exports"])
   context["manifest"]["entries"] = [
     {key: entry[key] for key in ("country", "jurisdiction", "sectors", "legal_force", "accepted_alternatives",
@@ -514,7 +518,10 @@ def _no_names(account_id):
 def _history(row, names):
   return [{"revision": sub["revision"], "submittedAt": sub["submitted_at"], "actor": sub["actor"],
            "actorName": names(sub["actor"]), "assuranceLevel": sub["assurance_level"], "verdict": sub["verdict"],
-           "packActs": sub["pack_acts"]} for sub in reversed(row["submissions"])]
+           "packActs": sub["pack_acts"],
+           # RM-290: the digest stored at freeze time, read as stored; absent for a revision frozen before it was kept.
+           **({"contextSha256": sub["context_sha256"]} if "context_sha256" in sub else {})}
+          for sub in reversed(row["submissions"])]
 
 
 def _pending_view(pending, names=_no_names):
@@ -526,7 +533,7 @@ def _pending_view(pending, names=_no_names):
 
 def pack_view(pack, text, level):
   """The controls the form renders (the chosen level, or the whole catalogue before one is chosen)
-  with the official text, plus the titles and the five maturity definitions. Only `get` carries it:
+  with the selected text, plus the titles and the five maturity definitions. Only `get` carries it:
   a save or reopen answer leaves it out, the client keeps the copy it loaded."""
   controls = controls_for_level(pack, level) if level else pack["controls"]
   texts = text.get("controls") or {}  # a pack's text is optional, per control too
@@ -552,6 +559,10 @@ def pack_view(pack, text, level):
   if "hierarchy" in text:  # the generic hierarchy of any depth (contract §Pack and text schema)
     view["hierarchy"] = [dict(n) for n in text["hierarchy"]]
   view["extras"] = scorer_for(pack).pack_view_extras(pack, text)
+  if "tiers" in view["extras"] and text.get("tiers"):
+    labels = {tier["value"]: tier["label"] for tier in text["tiers"]}
+    for tier in view["extras"]["tiers"]:
+      tier["label"] = labels.get(tier["value"], tier["label"])
   return view
 
 
@@ -662,20 +673,38 @@ def _not_archived(row):
     raise _denied(409, "assessment_archived")
 
 
-def get_assessment(service, actor, tenant_id, pack_id, include_pack=True, assessment_id=DEFAULT_ID):
-  """The current row as the DTO; with `include_pack` the official text rides along (a console read)."""
+def get_assessment(service, actor, tenant_id, pack_id, include_pack=True, assessment_id=DEFAULT_ID, language=None):
+  """The current row as the DTO; a read may select display text without changing the row."""
   tenant, account = service._authorized_tenant(actor, tenant_id, VIEW)
   pack = pack_for(pack_id)
+  if language is not None and (not isinstance(language, str) or language not in ("", "ro", "en")):
+    raise _denied(400, "language_invalid")
   text = None
+  served = pack["language"]
+  fallback = False
   if include_pack:
     try:
-      text = load_framework_text(pack_id) or {}
+      entry = manifest_pack(pack_id)
+      if language and language != served:
+        if language in entry["languages"] and load_framework_text(pack_id, language) is not None:
+          served = language
+        else:
+          fallback = True
+      text = load_framework_text(pack_id, served) or {}
     except FrameworkPackError as exc:
       raise TenantStoreError("Framework pack text unavailable") from exc
   stored = _row(service, tenant_id, pack_id, assessment_id)
   row = stored if stored is not None else new_row(tenant_id, pack, actor=account.account_id, now=_now_iso())
-  return assessment_view(row, pack, can_manage=service._permission(account, tenant, MANAGE), text=text,
+  view = assessment_view(row, pack, can_manage=service._permission(account, tenant, MANAGE), text=text,
                          names=name_resolver(service), tenant=tenant, persisted=stored is not None)
+  if include_pack:
+    view["pack"].update(languageServed=served, fallback=fallback,
+                        textSha256=entry["text_sha256"].get(served) if text else None)
+    # RM-290 P10: the unofficial-translation label's source and date; absent for an official or frozen text.
+    translation = ((text or {}).get("provenance") or {}).get("translation")
+    if translation and served not in entry["official"]:
+      view["pack"]["translation"] = {"source": translation["source"], "translatedOn": translation["translated_on"]}
+  return view
 
 
 def authorize_manage(service, actor, tenant_id, pack_id):

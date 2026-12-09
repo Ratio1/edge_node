@@ -1,6 +1,6 @@
 {
   "schema": "redmesh.framework_manifest.v1",
-  "manifest_version": 5,
+  "manifest_version": 6,
   "packs": [
     {
       "pack_id": "ro.dnsc.o1-2026",
@@ -14,9 +14,14 @@
       "text_schema": "redmesh.framework_text.v1",
       "pack_sha256": "0b9e8c60011be5fbc447f5a89933586db750273f6752771df0fafb94d88e6a62",
       "text_sha256": {
-        "ro": "92fe6d9ed20ef5dfd63a32ad4dab375bcf3e991a749f4383d27bc74bbaeff8ec"
+        "ro": "92fe6d9ed20ef5dfd63a32ad4dab375bcf3e991a749f4383d27bc74bbaeff8ec",
+        "en": "75f067a66d7e613016f8ad9d50be759e28eb0fb770141f610f1cee72d7dae161"
       },
       "languages": [
+        "ro",
+        "en"
+      ],
+      "official": [
         "ro"
       ],
       "licence": {
@@ -76,9 +81,15 @@
       "text_schema": "redmesh.framework_text.v1",
       "pack_sha256": "3ff9e6a1bf2790e74dd597710a0091654f31212707c3046f7e5a7bfbd8849e05",
       "text_sha256": {
-        "en": "25c2012253fa19dde2495c1bea396876fec9fb03ff3bf852d760b1402254b9da"
+        "en": "25c2012253fa19dde2495c1bea396876fec9fb03ff3bf852d760b1402254b9da",
+        "ro": "2b3e9bec034af9005f914ad2b03f3c00893ebb91ac241cca73ad42dfbff4f0fa"
       },
       "languages": [
+        "en",
+        "ro"
+      ],
+      "official": [
+        "ro",
         "en"
       ],
       "licence": {
@@ -135,9 +146,14 @@
       "text_schema": "redmesh.framework_text.v1",
       "pack_sha256": "c8649acc218f1cc1ffdc5176c08bca96775112bea9eea54c235da793f4c10e92",
       "text_sha256": {
-        "en": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d"
+        "en": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d",
+        "ro": "9b77a64cb5ddcd98a1bd7d0d7b71856cf43854b910beb9c9ba3bd7ac6c9adee0"
       },
       "languages": [
+        "en",
+        "ro"
+      ],
+      "official": [
         "en"
       ],
       "licence": {
@@ -190,9 +206,14 @@
       "text_schema": "redmesh.framework_text.v1",
       "pack_sha256": "653dff4cf6d58f6e35d098282fd89f564184e7523f1056e9d10b7eb53182738f",
       "text_sha256": {
-        "en": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88"
+        "en": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88",
+        "ro": "150c34f3ad4c828506ea13542d22d799bc4bc0cece77e0b8f13fb2b69b76a0d9"
       },
       "languages": [
+        "en",
+        "ro"
+      ],
+      "official": [
         "en"
       ],
       "licence": {

@@ -582,7 +582,7 @@ class TestLlmRetryHardening(unittest.TestCase):
       requests.get = original_get
 
     self.assertEqual(result["status"], "retry_exhausted")
-    self.assertIn("exhausted retries", result["message"])
+    self.assertIn("exhausted retries", result["detail"])
 
   def test_call_llm_agent_api_does_not_retry_non_retryable_provider_rejection(self):
     from extensions.business.cybersec.red_mesh.mixins.redmesh_llm_agent import _RedMeshLlmAgentMixin

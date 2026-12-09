@@ -39,7 +39,7 @@ _RFC5737_NETWORKS = tuple(
 
 
 def _error(status_code, error_class, message):
-  return {"status": "error", "status_code": status_code, "error_class": error_class, "message": message}
+  return {"status": "error", "status_code": status_code, "error_class": error_class, "error": error_class, "detail": message}
 
 
 def demo_execution_id(job_id):

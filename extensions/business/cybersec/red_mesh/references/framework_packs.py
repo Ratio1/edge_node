@@ -79,6 +79,7 @@ def _validate_manifest_pack(pack: dict, taxonomy: dict) -> None:
     "pack_schema": pack.get("pack_schema") in PACK_SCHEMAS, "text_schema": pack.get("text_schema") in TEXT_SCHEMAS,
     "pack_sha256": isinstance(pack.get("pack_sha256"), str), "text_sha256": isinstance(pack.get("text_sha256"), dict),
     "languages": isinstance(pack.get("languages"), list) and bool(pack["languages"]),
+    "official": isinstance(pack.get("official"), list) and bool(pack["official"]),
     "licence.id": isinstance(licence.get("id"), str), "licence.attribution": isinstance(licence.get("attribution"), str),
     "licence.ship_text": type(licence.get("ship_text")) is bool,
     "entries": isinstance(pack.get("entries"), list),
@@ -90,6 +91,13 @@ def _validate_manifest_pack(pack: dict, taxonomy: dict) -> None:
   for key, ok in checks.items():
     if not ok:
       raise FrameworkPackError(f"manifest pack {pid}: bad or missing {key}")
+  if (not all(isinstance(lang, str) for lang in pack["languages"])
+      or len(set(pack["languages"])) != len(pack["languages"])):
+    raise FrameworkPackError(f"manifest pack {pid}: bad languages")
+  if (not all(isinstance(lang, str) for lang in pack["official"])
+      or len(set(pack["official"])) != len(pack["official"])
+      or not set(pack["official"]) <= set(pack["languages"])):
+    raise FrameworkPackError(f"manifest pack {pid}: bad or missing official")
   for entry in pack["entries"]:
     missing = [k for k in _ENTRY_KEYS if not isinstance(entry, dict) or k not in entry]
     if (missing or bool(entry["country"]) == bool(entry["jurisdiction"]) or entry["jurisdiction"] not in (None, "EU", "WORLDWIDE")
@@ -165,6 +173,9 @@ def _validate_pack(data: dict, pack_id: str) -> dict:
     raise FrameworkPackError(f"{pack_id}: pack missing keys {missing}")
   if data["pack_id"] != pack_id:
     raise FrameworkPackError(f"{pack_id}: pack_id field is {data['pack_id']!r}")
+  entry = manifest_pack(pack_id)
+  if data["language"] not in entry["official"]:
+    raise FrameworkPackError(f"{pack_id}: pack language must be official")
   levels = data.get("levels") or []
   if not isinstance(levels, list) or not all(isinstance(v, str) for v in levels) or len(set(levels)) != len(levels):
     raise FrameworkPackError(f"{pack_id}: levels must be a list of distinct ids")
@@ -196,13 +207,15 @@ def _validate_hierarchy(nodes, pack_id: str) -> None:
         raise FrameworkPackError(f"{pack_id}: text hierarchy node {node_id} has an unknown parent or a cycle")
 
 
-def _validate_text(data: dict, pack_id: str, pack: dict) -> dict:
+def _validate_text(data: dict, pack_id: str, pack: dict, language: str) -> dict:
   from ..services.framework_scoring import scorer_for
   missing = [k for k in _TEXT_KEYS if k not in data]
   if missing:
     raise FrameworkPackError(f"{pack_id}: text missing keys {missing}")
   if data["pack_id"] != pack_id:
     raise FrameworkPackError(f"{pack_id}: text pack_id field is {data['pack_id']!r}")
+  if data["language"] != language:
+    raise FrameworkPackError(f"{pack_id}: text language {data['language']!r} != requested {language!r}")
   controls = data["controls"]
   if not isinstance(controls, dict) or not all(isinstance(e, dict) for e in controls.values()):
     raise FrameworkPackError(f"{pack_id}: text controls must map ids to objects")
@@ -226,21 +239,21 @@ def load_framework_pack(pack_id: str) -> dict:
 
 @lru_cache(maxsize=16)
 def load_framework_text(pack_id: str, language: str | None = None) -> dict | None:
-  """The text dict of `pack_id` in `language` (default: the first manifest language), or None when the
-  licence ships no text and no file exists. The first language may sit in `framework-text.<id>.json`."""
+  """The text dict of `pack_id` in `language` (default: the pack's frozen language), or None when the
+  licence ships no text and no file exists. The frozen language may sit in `framework-text.<id>.json`."""
   entry, pack = manifest_pack(pack_id), load_framework_pack(pack_id)
-  language = language or entry["languages"][0]
+  language = language or pack["language"]
   if language not in entry["languages"]:
     raise FrameworkPackError(f"{pack_id}: no text language {language!r}")
   names = [f"framework-text.{pack_id}.{language}.json"]
-  if language == entry["languages"][0]:
+  if language == pack["language"]:
     names.append(f"framework-text.{pack_id}.json")
   path = next((_STATIC_DIR / n for n in names if (_STATIC_DIR / n).is_file()), None)
   if path is None:
     if entry["licence"]["ship_text"]:
       raise FrameworkPackError(f"missing pack file: {names[0]}")
     return None
-  return _validate_text(_read(path), pack_id, pack)
+  return _validate_text(_read(path), pack_id, pack, language)
 
 
 def list_framework_pack_ids(include_retired: bool = False) -> tuple[str, ...]:

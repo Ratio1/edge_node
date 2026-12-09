@@ -17,6 +17,9 @@
    "languages": [
     "en"
    ],
+   "official": [
+    "en"
+   ],
    "licence": {
     "id": "TEST-ONLY",
     "attribution": "Synthetic fixture, not a real framework",
@@ -61,10 +64,16 @@
    "text_schema": "redmesh.framework_text.v1",
    "pack_sha256": "141f56bd9463c67ae038d1c53c8102778e2af2f71873ed2b51ee760e46ea14a9",
    "text_sha256": {
-    "en": "7ac192639d3041e5995268cfd4a623d6c086e5388c7b44a8870d92728a54b926"
+    "en": "7ac192639d3041e5995268cfd4a623d6c086e5388c7b44a8870d92728a54b926",
+    "ro": "208bd7d557b35fc94d442d9a2731bc18923df6971a0a2ded46a42d82a880f49c"
    },
    "languages": [
-    "en"
+    "en",
+    "ro"
+   ],
+   "official": [
+    "en",
+    "ro"
    ],
    "licence": {
     "id": "TEST-ONLY",

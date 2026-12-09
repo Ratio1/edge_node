@@ -1157,7 +1157,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     self.assertEqual(result["error"], "provider_preflight_failed")
     self.assertEqual(result["error_class"], MODEL_TEST_ERROR_PROVIDER_AUTH_FAILED)
     self.assertEqual(result["http_status"], 403)
-    self.assertIn("HTTP 403", result["message"])
+    self.assertIn("HTTP 403", result["detail"])
     self.assertNotIn(secret, str(result))
     owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
@@ -1176,7 +1176,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
 
     self.assertFalse(result["ok"])
     self.assertEqual(result["error_class"], "credential_unavailable")
-    self.assertIn("requires an API key", result["message"])
+    self.assertIn("requires an API key", result["detail"])
     self.assertNotIn(credential_ref, str(result))
     owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
@@ -1448,7 +1448,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     result = launch_model_test(owner, **_valid_launch_kwargs(), blockchain_attestation_enabled=True, execution_context=_context())
 
     self.assertEqual(result["error"], "attestation_failed")
-    self.assertIn("chain offline", result["message"])
+    self.assertIn("chain offline", result["detail"])
     owner.chainstore_hset.assert_not_called()
 
   def test_launch_persists_model_test_start_attestation_when_enabled(self):
@@ -1954,7 +1954,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     result = launch_model_test(owner, **kwargs, execution_context=_context())
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("unknown test set", result["message"])
+    self.assertIn("unknown test set", result["detail"])
     owner.r1fs.add_json.assert_not_called()
 
   def test_enabled_launch_rejects_invalid_selected_peer_before_persistence(self):
@@ -1973,7 +1973,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     result = launch_model_test(owner, **kwargs, execution_context=_context(candidates=("node-x",)))
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("Execution node unavailable", result["message"])
+    self.assertIn("Execution node unavailable", result["detail"])
     owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
 
@@ -1995,7 +1995,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     result = launch_model_test(owner, **kwargs, execution_context=_context())
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("limits.tested_max_tokens", result["message"])
+    self.assertIn("limits.tested_max_tokens", result["detail"])
     owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
 
@@ -2020,7 +2020,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     result = launch_model_test(owner, **kwargs, execution_context=_context())
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("limits.temperature", result["message"])
+    self.assertIn("limits.temperature", result["detail"])
     owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
 
@@ -2032,7 +2032,7 @@ class TestModelTestingProviderSecurity(unittest.TestCase):
     result = launch_model_test(owner, **kwargs, execution_context=_context())
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("limits.temperature", result["message"])
+    self.assertIn("limits.temperature", result["detail"])
     owner.r1fs.add_json.assert_not_called()
     owner.chainstore_hset.assert_not_called()
 
@@ -2239,7 +2239,7 @@ class TestModelTestNodeSelection(unittest.TestCase):
 
     self.assertIsNone(selection)
     self.assertEqual(err["error"], "validation_error")
-    self.assertIn("Invalid peer addresses", err["message"])
+    self.assertIn("Invalid peer addresses", err["detail"])
 
   def test_falsey_non_list_selected_peers_rejected(self):
     owner = _owner(cfg_chainstore_peers=["node-a"])
@@ -2248,7 +2248,7 @@ class TestModelTestNodeSelection(unittest.TestCase):
 
     self.assertIsNone(selection)
     self.assertEqual(err["error"], "validation_error")
-    self.assertIn("selected_peers must be a list", err["message"])
+    self.assertIn("selected_peers must be a list", err["detail"])
 
 
 class TestModelTestingPersistenceContracts(unittest.TestCase):

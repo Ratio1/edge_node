@@ -36,7 +36,7 @@ _FORBIDDEN_METADATA_IPS = {
 
 
 def _validation_error(message: str, *, error="validation_error", error_class=None):
-  result = {"error": error, "message": message}
+  result = {"error": error, "detail": message}
   if error_class:
     result["error_class"] = error_class
   return result
@@ -157,7 +157,7 @@ def _backend_auth_error(*, status_code, error, error_class, message):
     "status_code": status_code,
     "error": error,
     "error_class": error_class,
-    "message": message,
+    "detail": message,
   }
 
 

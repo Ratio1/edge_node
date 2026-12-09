@@ -2144,9 +2144,9 @@ class TenantAdministrationService:
     return compliance_profile.save(self, actor, tenant_id, profile, expected_revision, request_id)
 
   @_endpoint
-  def get_framework_assessment(self, actor, tenant_id, pack_id, include_pack=True, assessment_id="default"):
+  def get_framework_assessment(self, actor, tenant_id, pack_id, include_pack=True, assessment_id="default", language=None):
     return compliance.get_assessment(self, actor, tenant_id, pack_id, include_pack=include_pack,
-                                     assessment_id=assessment_id)
+                                     assessment_id=assessment_id, language=language)
 
   @_endpoint
   def list_framework_assessments(self, actor, tenant_id, pack_id="", include_archived=False):

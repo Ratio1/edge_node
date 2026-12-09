@@ -47,7 +47,7 @@ class _MispExportMixin:
       return export_misp_json(self, job_id, pass_nr=pass_nr)
     except Exception as exc:
       self.P(f"[MISP] JSON export exception for job {job_id}: {exc}", color='r')
-      return {"status": "error", "error": str(exc)}
+      return {"status": "error", "error": "misp_export_failed", "detail": str(exc)}
 
   def _get_misp_export_status(self, job_id):
     """Check whether a job has been exported to MISP."""
