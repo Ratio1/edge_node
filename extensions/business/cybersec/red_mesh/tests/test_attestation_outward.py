@@ -227,5 +227,32 @@ class TestNothingOutwardCarriesThePlaintext(unittest.TestCase):
         self.assertNotIn(SALT, str(submitted[0]))
 
 
+class TestAttestationNeedsThePinnedFactory(unittest.TestCase):
+  """RM-291 phase 11: a registry the pinned factory does not name receives no attestation."""
+  CFG = {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": REGISTRY}
+
+  def _status(self, **patch_kwargs):
+    owner = bind_attestation(MagicMock(), dict(self.CFG), FakeW3())
+    with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.check_factory", **patch_kwargs) as check:
+      return owner.get_attestation_status(), owner._attestation_ready("job start"), check
+
+  def test_a_factory_that_does_not_name_the_registry_disables_proof(self):
+    status, ready, check = self._status(return_value=(False, "registry_not_created_by_factory"))
+    self.assertEqual((status["state"], status["code"]), ("disabled", "registry_check_failed"))
+    self.assertIn("registry_not_created_by_factory", status["reason"])
+    self.assertIsNone(ready)
+
+  def test_a_factory_read_failure_fails_closed(self):
+    status, ready, _ = self._status(side_effect=ConnectionError("down"))
+    self.assertEqual((status["state"], status["code"]), ("disabled", "rpc_unavailable"))
+    self.assertIsNone(ready)
+
+  def test_a_valid_factory_leaves_proof_enabled(self):
+    status, ready, check = self._status(return_value=(True, "ok"))
+    self.assertEqual((status["state"], status["code"]), ("enabled", "ok"))
+    self.assertIsNotNone(ready)
+    check.assert_called_once()
+
+
 if __name__ == "__main__":
   unittest.main()

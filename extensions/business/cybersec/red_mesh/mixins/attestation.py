@@ -201,7 +201,12 @@ class _AttestationMixin:
       return cached
     try:
       w3 = self._attestation_web3(**(web3_options or {}))
-      ok, reason = registry.check_registry(wrap(w3) if wrap else w3, address, self._attestation_expected_chain_id())
+      w3 = wrap(w3) if wrap else w3
+      ok, reason = registry.check_registry(w3, address, self._attestation_expected_chain_id())
+      if ok:
+        # RM-291 phase 11: as the audit checkpoints (phase 6), the pinned factory must name the registry; unpinned passes.
+        ok, why = registry.check_factory(w3, get_attestation_config(self))
+        reason = reason if ok else f"factory_check_failed ({why})"
     except Exception as exc:
       if raises:
         raise
