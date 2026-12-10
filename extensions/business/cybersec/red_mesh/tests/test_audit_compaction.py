@@ -60,8 +60,14 @@ has two CIDs). It has no `get_file`: a read that reached for one would fail."""
 class CompactionCase(CheckpointCase):
   """70 entries, a checkpoint per 10, every range anchored and verified; segments of 20 entries."""
 
+  proven = True  # the relay read-back gate (`_remote_copy_proven`) is open, to exercise the removal; TestRemovalGate leaves it shut
+
   def setUp(self):
     super().setUp()
+    if self.proven:
+      patcher = patch.object(compaction, "_remote_copy_proven", return_value=True)
+      patcher.start()
+      self.addCleanup(patcher.stop)
     self.r1fs = FakeR1fs()
     self.host.r1fs = self.r1fs
     self.host.cfg_redmesh_secret_store_key = "segment-key-0001"  # a dedicated deployment key
@@ -845,33 +851,6 @@ class TestFixRound3(CompactionCase):
     self.host.cfg_redmesh_secret_store_key_id = "config:other"
     self.assertEqual(self.fresh().segment_entries(record)[0], "unavailable")
 
-  def test_an_uploader_removes_only_what_the_relay_has_published(self):
-    self.r1fs.relay = False
-    self.compact()
-    self.assertEqual(len(self.records()), 1)  # one unpublished upload at a time
-    self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 61)))  # 24 h and more later, nothing is removed
-    self.r1fs.relay = True
-    self.compact(sweeps=1)
-    self.assertFalse(any(self.in_cstore(seq) for seq in range(1, 21)))
-
-  def test_a_node_that_did_not_upload_the_cid_goes_by_the_read_back(self):
-    self.r1fs.relay = False
-    self.compact(sweeps=1)
-    self.host.__dict__.pop("_audit_segment_uploads")  # another node: not this process's upload
-    self.host.ee_addr = "node-2"  # and not the node the record names as its uploader
-    self.compact(sweeps=2)
-    self.assertFalse(any(self.in_cstore(seq) for seq in range(1, 21)))
-
-  def test_a_restarted_uploader_with_only_its_local_pin_removes_nothing(self):
-    # RM-291 final repair C2: after a restart the uploader's read-back can be served by its own local pin, so it is no
-    # proof of a copy elsewhere. The record names the uploader; that node waits for another node to clean up.
-    self.r1fs.relay = False
-    self.compact(sweeps=1)
-    self.assertEqual(self.records()[0]["uploader"], self.host.ee_addr)
-    self.host.__dict__.pop("_audit_segment_uploads")  # restarted: the in-process upload set and relay status are gone
-    self.compact(sweeps=2)
-    self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 21)))
-
   def test_a_mismatched_segment_gives_no_coverage(self):
     self.compact()
     record = self.records()[1]
@@ -943,10 +922,7 @@ class TestFixRound7(CompactionCase):
     self.r1fs.down = True
     self.compact(sweeps=2)
     self.assertTrue(row(10) and row(20))  # the rows stay: the archive cannot be checked
-    self.r1fs.down, self.r1fs.relay = False, False  # readable, but the uploader's relay publish is not confirmed
-    self.compact(sweeps=1)
-    self.assertTrue(row(10) and row(20))
-    self.r1fs.relay = True
+    self.r1fs.down = False
     self.compact(sweeps=1)
     self.assertFalse(row(10) or row(20))
 
@@ -1904,8 +1880,7 @@ class TestFinalRepair1(CompactionCase):
 
 
 class TestLegacyRecordWithoutUploader(CompactionCase):
-  """RM-291 final repair round 2: a record written before `uploader` existed stays valid for every read; cleanup treats its
-  uploader as unknown and removes nothing for it."""
+  """RM-291 final repair round 2: a record written before `uploader` existed stays valid for every read."""
 
   hget_where = TestFixRound20.hget_where
 
@@ -1913,12 +1888,6 @@ class TestLegacyRecordWithoutUploader(CompactionCase):
     for (hkey, field), value in list(self.mem.fields.items()):
       if hkey == self.audit.segment_key and isinstance(value, dict):
         self.mem.fields[(hkey, field)] = {key: item for key, item in value.items() if key != "uploader"}
-
-  def as_other_node(self):
-    """Another node, which sees the legacy records as written (no memory of them, of uploads or of sweeps)."""
-    for name in [name for name in self.host.__dict__ if name.startswith("_audit_segment")]:
-      self.host.__dict__.pop(name)
-    self.host.ee_addr = "node-2"
 
   def test_reads_export_and_verify_see_the_legacy_range(self):
     self.compact()  # 1-60 left CStore
@@ -1932,34 +1901,6 @@ class TestLegacyRecordWithoutUploader(CompactionCase):
     with patch.object(acv, "read_chain_checks", return_value=(verified, "checked", 0)):
       result = acv.verify_chain(self.host, self.store, self.fresh())
     self.assertEqual((result["ok"], result["break"]), (True, None))
-
-  def test_the_c1_guard_still_refuses_over_a_legacy_record(self):
-    self.compact()
-    self.strip_uploader()
-    head = self.mem.fields[(self.audit.chain_key, "head")]
-    self.hget_where((self.audit.chain_key, "head"), None)
-    with self.assertRaises(cstore_audit.AuditReadUnavailable):
-      self.add(1)
-    self.assertEqual(self.mem.fields[(self.audit.chain_key, "head")], head)
-    self.assertFalse(self.in_cstore(1))
-
-  def test_cleanup_removes_no_entries_for_a_legacy_record(self):
-    self.compact(sweeps=1)  # the record of 1-20 is written; nothing removed yet
-    self.strip_uploader()
-    self.as_other_node()  # read-back only, on a node that is not the uploader
-    self.compact(sweeps=3)
-    self.assertEqual(len(self.records()), 3)  # the records validate: the sweep goes on
-    self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 21)))  # the legacy segment keeps its entries
-
-  def test_cleanup_keeps_the_rows_of_a_legacy_record_whose_entries_are_gone(self):
-    with patch.object(self.store, "drop_folded_audit_checkpoints", lambda *args, **kwargs: None):
-      self.compact()  # entries 1-60 removed, their rows still live
-    self.strip_uploader()
-    self.as_other_node()
-    self.compact(sweeps=2)
-    row = self.store._location("audit_checkpoint", (NAMESPACE, f"{10:012d}"))
-    self.assertIsNotNone(self.mem.fields.get(row))
-
 
 class TestPluginReads(PluginCase):
   def test_list_audit_events_reads_the_same_page_after_compaction(self):
@@ -1993,19 +1934,54 @@ class TestRepair5(CompactionCase):
     self.assertEqual(self.mem.fields[(self.audit.chain_key, "head")], head)
     self.assertFalse(self.in_cstore(1))
 
-  def test_c2_a_reprovisioned_uploader_with_its_pin_and_volume_removes_nothing(self):
-    import tempfile
+
+class TestRemovalGate(CompactionCase):
+  """RM-291 repair 6: every removal waits for a positive relay read-back (`_remote_copy_proven`). Local evidence never
+  authorizes one: the SDK reports a publish as done, the node's own pin serves the read-back, its ledger and address change."""
+
+  proven = False
+
+  def test_a_published_segment_is_written_and_anchored_but_no_entry_or_row_is_removed(self):
+    self.assertEqual(self.compact(), 3)
+    self.assertEqual(len(self.records()), 3)
+    self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 61)))
+    self.assertEqual([row["status"] for row in self.rows()], ["verified"] * 7)
+
+  def restart_with(self, tmp, subfolder, address):
+    """The node after a restart: its process memory gone, its volume at `tmp`, its address and instance as given."""
+    for name in [name for name in self.host.__dict__ if name.startswith("_audit_segment")]:
+      self.host.__dict__.pop(name)
+    self.host.get_data_folder = lambda: tmp
+    self.host._get_instance_data_subfolder = lambda: subfolder
+    self.host.ee_addr = address
+
+  def test_c1_a_ledger_full_of_greater_cids_does_not_let_a_reprovisioned_node_delete(self):
+    import os, tempfile
     with tempfile.TemporaryDirectory() as tmp:
-      self.host.get_data_folder = lambda: tmp
-      self.host._get_instance_data_subfolder = lambda: "inst"
+      self.restart_with(tmp, "inst", self.host.ee_addr)
+      os.makedirs(os.path.join(tmp, "inst"))
+      with open(os.path.join(tmp, "inst", "audit_segment_uploads.json"), "w") as fh:
+        json.dump([f"Qz{n:040d}" for n in range(1000)], fh)  # 1000 CIDs that sort above any new one
       self.r1fs.relay = False
       self.compact(sweeps=1)
-      for name in [name for name in self.host.__dict__ if name.startswith("_audit_segment")]:
-        self.host.__dict__.pop(name)  # restarted
-      self.host.ee_addr = "node-reprovisioned"  # and a new address, the same volume
+      self.restart_with(tmp, "inst", "node-reprovisioned")
       self.compact(sweeps=2)
       self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 21)))
 
+  def test_c2_a_changed_instance_id_does_not_let_the_retained_pin_authorize_a_delete(self):
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+      self.restart_with(tmp, "inst-a", self.host.ee_addr)
+      self.r1fs.relay = False
+      self.compact(sweeps=1)
+      self.restart_with(tmp, "inst-b", "node-reprovisioned")
+      self.compact(sweeps=2)
+      self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 21)))
+
+
+
+if __name__ == "__main__":
+  unittest.main()
 
 
 if __name__ == "__main__":

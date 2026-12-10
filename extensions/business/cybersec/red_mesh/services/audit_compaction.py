@@ -22,12 +22,13 @@ delete" can race; the compactor therefore never deletes on a single look.
   and equals the folded copy; any other row stays and wins on read.
 - The budget is checked before the enumeration and before every step, cleanup included; R1FS reads get the remaining time
   as their timeout. Residual: the SDK upload takes no timeout, so one upload can run past the budget.
+- Every removal passes one gate, `_remote_copy_proven`: a positive read-back of the segment from the relay, a copy this node
+  does not serve. Local evidence (own pin, own upload ledger, `uploader`, instance id) only vetoes, never authorizes; no relay
+  or any doubt keeps the rows. The SDK offers no such read-back yet, so the gate is closed and nothing is removed.
 - R1FS failing, a read-back differing, or a record not yet settled keeps every entry in CStore and holds up no append: the
   next sweep starts again.
 """
 import copy
-import json
-import os
 import time
 from datetime import datetime, timezone
 
@@ -106,13 +107,12 @@ def _write_segment(owner, store, audit, group, entries, previous, spent, key, me
     if cid is None:
       # The SDK drains its relay retry queue before every download and ignores the download's timeout: one CID that
       # is not published yet is all this process adds to that queue.
-      if any(not _relay_published(owner, other) for other in owner.__dict__.get("_audit_segment_uploads", ())):
+      if any(_upload_unpublished(owner, other) for other in owner.__dict__.get("_audit_segment_uploads", ())):
         raise AuditStoreError("an earlier upload is not published to the relay yet")
       cid = repo.put_json(document, secret=key)
       if not isinstance(cid, str) or not cid:
         raise AuditStoreError("R1FS returned no CID")
       owner.__dict__.setdefault("_audit_segment_uploads", set()).add(cid)  # this process uploaded it
-      _remember_upload(owner, cid)
       pending[(namespace, seq_to)] = (cid, meta["key_id"], meta["key_version"])
     # The upload stands until its record is written: a failed read-back or write is retried at every sweep on the
     # same CID, never by uploading again.
@@ -159,59 +159,23 @@ def _settled(owner, audit, record, now):
   return not item["conflict"] and now - item["first"] >= audit_segments.SEGMENT_SETTLE_SECONDS
 
 
-_UPLOADS_FILE = "audit_segment_uploads.json"
-_UPLOADS_KEPT = 1000
-
-
-def _uploads_path(owner):
-  return os.path.join(owner.get_data_folder(), owner._get_instance_data_subfolder(), _UPLOADS_FILE)
-
-
-def _persisted_uploads(owner):
-  """CIDs this node uploaded in any process, kept on its data volume: a node reprovisioned under a new address keeps its
-  IPFS pins and this file together, so it still knows the pin is its own. Unreadable means none known."""
+def _upload_unpublished(owner, cid):
+  """Whether a CID this process uploaded is not yet reported published by the SDK (`get_upload_status`, this process only).
+  It only holds back the next upload, so the SDK's relay retry queue holds one CID at most. It never authorizes a removal."""
   try:
-    with open(_uploads_path(owner), "r", encoding="utf-8") as fh:
-      data = json.load(fh)
-    return {item for item in data if isinstance(item, str)} if isinstance(data, list) else set()
+    return owner.r1fs.get_upload_status(cid).get("relay_published") is not True
   except Exception:
-    return set()
+    return True
 
 
-def _remember_upload(owner, cid):
-  """Best effort: a failed write only leaves the older, weaker check (the record's `uploader`)."""
-  try:
-    path = _uploads_path(owner)
-    kept = sorted(_persisted_uploads(owner) | {cid})[-_UPLOADS_KEPT:]
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-      json.dump(kept, fh)
-    os.replace(tmp, path)
-  except Exception:
-    pass
-
-
-def _relay_published(owner, cid, record=None):
-  """A CID this process uploaded is removed for only once the SDK reports it published to the relay (`add_json`
-  publishes synchronously and queues a retry on failure; the outcome is in `get_upload_status`, in this process only).
-  `not-configured` never removes. A CID another node uploaded has only its R1FS read-back to go on, as that node did the
-  publishing. The node the record names as `uploader` that no longer knows the upload (a restart) never removes: its own
-  local pin can serve its read-back, which then proves no copy elsewhere (RM-291 final repair C2).
-  A `record` that names no uploader (written before that repair) has an unknown uploader: no node removes for it.
-  simplicity: that node leaves the removal to the other nodes; revisit when a single-node deployment must compact after
-  an uploader restart, or when segments of records without an uploader must leave CStore."""
-  uploader = (record or {}).get("uploader")
-  if record is not None and uploader is None:
-    return False
-  if cid not in owner.__dict__.get("_audit_segment_uploads", ()):
-    if cid in _persisted_uploads(owner):
-      return False  # uploaded by this node under an earlier process or address: its own pin is no copy elsewhere (C2)
-    return uploader != owner.ee_addr
-  try:
-    return owner.r1fs.get_upload_status(cid).get("relay_published") is True
-  except Exception:
-    return False
+def _remote_copy_proven(owner, record):
+  """The one gate of every removal of CStore audit data: a positive read-back of the segment from the relay, a copy that
+  this node does not serve. Local evidence (this node's own pin, a ledger of its uploads, the record's `uploader`, the
+  instance id) can only veto a removal, never authorize it; no relay, an unreachable one or any doubt keeps the rows.
+  The SDK has no such read-back (`get_upload_status` reports this node's own publish attempt, and `get_json` can be
+  served by its own pin), so this is False until it has one: segments and anchors are written, and nothing is removed.
+  simplicity: wire the relay read-back here when the SDK offers one; the removal below is kept for it."""
+  return False
 
 
 def _archive_confirmed(audit, held, record):
@@ -258,8 +222,8 @@ def _clean(owner, store, audit, held, record, settled, live, spent):
     if not settled:
       return False
     if audit.entries_in_cstore(record):
-      if not _relay_published(owner, record["cid"], record):
-        _note(owner, f"the upload of the segment {record['seq_from']}-{record['seq_to']} is not published to the relay")
+      if not _remote_copy_proven(owner, record):
+        _note(owner, f"the segment {record['seq_from']}-{record['seq_to']} has no read-back from the relay: its entries are kept")
       elif audit.point_index(record, spent):
         audit.remove_entries(record, spent)
     if audit.entries_in_cstore(record):
@@ -268,8 +232,8 @@ def _clean(owner, store, audit, held, record, settled, live, spent):
       held["confirmed"].pop(record["seq_to"], None)  # entries and rows are both gone: no archive is read again
       return True
     # The entries are gone, here or on another node. The rows go only on the terms of every other removal: the archive reads
-    # back and matches, and the relay has the upload.
-    if _relay_published(owner, record["cid"], record) and _archive_confirmed(audit, held, record):
+    # back and matches, and the relay read-back proves a remote copy.
+    if _remote_copy_proven(owner, record) and _archive_confirmed(audit, held, record):
       store.drop_folded_audit_checkpoints(audit.namespace, [record], spent, live)
     else:
       _note(owner, f"the checkpoint rows of the segment {record['seq_from']}-{record['seq_to']} are kept: its archive is not confirmed")
