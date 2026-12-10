@@ -1180,6 +1180,21 @@ class TestFactoryCheck(CheckpointCase):
     self.host.__dict__.pop("_audit_chain_check_cache", None)
     self.assertEqual(acv.verify_chain(self.host, self.store, self.audit)["break"]["reason"], "registry_not_created_by_factory")
 
+  def test_the_factory_check_pages_so_an_rpc_that_caps_the_range_still_answers(self):
+    from extensions.business.cybersec.red_mesh.services.config import get_attestation_config
+    pin_factory(self)
+    self.chain.block_number = rr.AUDIT_EVENT_PAGE_BLOCKS * 3 + 7
+    spans, get_logs = [], self.chain.get_logs
+
+    def capped(query):
+      spans.append(query["toBlock"] - query["fromBlock"])
+      if query["toBlock"] - query["fromBlock"] >= rr.AUDIT_EVENT_PAGE_BLOCKS:
+        raise ValueError("query exceeds max block range")
+      return get_logs(query)
+    self.chain.get_logs = capped
+    self.assertEqual(rr.check_factory(SimpleNamespace(eth=self.chain), get_attestation_config(self.host)), (True, "ok"))
+    self.assertTrue(spans)
+
   def test_an_rpc_error_reading_the_factory_fails_closed(self):
     pin_factory(self)
     self.add(10)
@@ -1304,6 +1319,11 @@ class TestOnchainEnumeration(CheckpointCase):
   def test_a_malformed_log_from_the_registry_fails_closed(self):
     log = self.foreign(11, 20)
     log["data"] = b"\x01"
+    self.assertEqual(self.verify()["onchain_scan"], "not_checked")
+
+  def test_a_log_without_its_indexed_checkpoint_key_fails_closed(self):
+    log = self.foreign(11, 20)
+    log["topics"] = log["topics"][:2]  # event and chain topics only: `decode_event` would drop `checkpointKey` silently
     self.assertEqual(self.verify()["onchain_scan"], "not_checked")
 
   def test_a_registry_the_pinned_factory_does_not_name_is_not_read_for_events(self):

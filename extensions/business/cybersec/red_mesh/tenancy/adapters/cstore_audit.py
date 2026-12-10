@@ -668,6 +668,9 @@ class CstoreAuditStore:
 
   def _recover_head(self):
     seq, previous = self._head(segments=False)
+    if seq == 0 and self.segment_record_of(1) is not None:
+      # A compacted chain has a head: a head that reads None is the host's failed read, never an empty chain.
+      raise AuditReadUnavailable("Audit head reads nothing after compaction")
     while True:
       orphan = self._entry(seq + 1, segments=False)
       if orphan is None:

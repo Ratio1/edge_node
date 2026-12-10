@@ -5,7 +5,7 @@ one segment record per segment, in its own hkey, keyed by `seq_to` zero-padded a
 holds the CID, the hash that links the segment to the entry before it (`prev_hash`) and its last entry's hash, the
 `occurred_at` of its first entry (the cutter's time grid starts at entry 1), the key of the last checkpoint it ends
 on, the checkpoint rows it covers, folded in, and the id and version of the key that encrypts the document (never the
-key; a read with another key reads the segment `unavailable`) (contract multi-tenant-workspaces.md §Audit, Storage).
+key; a read with another key reads the segment `unavailable`), and the address of the node that uploaded the document (absent from a record written before RM-291 final repair) (contract multi-tenant-workspaces.md §Audit, Storage).
 
 Pure: the stores read the hkey and hand its fields to `parse_records`.
 """
@@ -29,6 +29,8 @@ _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _FIELD = re.compile(r"[0-9]{12}\Z")
 _KEYS = frozenset({"chain_id", "seq_from", "seq_to", "cid", "prev_hash", "last_entry_hash", "first_occurred_at",
                    "checkpoint_key", "checkpoints", "compacted_at", "key_id", "key_version"})
+# Optional: a record written before RM-291 final repair names no uploader; it stays valid, and cleanup removes nothing for it.
+_OPTIONAL_KEYS = frozenset({"uploader"})
 
 
 def segment_hkey(namespace):
@@ -66,7 +68,7 @@ def segment_field(seq_to):
 def validate_record(record, namespace, field):
   """Refuse a stored segment record that the compactor could not have written; ValueError. The folded checkpoint rows
   are the rows of the checkpoint store: valid, `verified`, contiguous from `seq_from` and ending on `seq_to`."""
-  if (not isinstance(record, dict) or record.keys() != _KEYS or record["chain_id"] != namespace
+  if (not isinstance(record, dict) or record.keys() - _OPTIONAL_KEYS != _KEYS or record["chain_id"] != namespace
       or type(record["seq_from"]) is not int or type(record["seq_to"]) is not int
       or not 1 <= record["seq_from"] <= record["seq_to"] or field != segment_field(record["seq_to"])
       or not isinstance(record["cid"], str) or not record["cid"]
@@ -76,6 +78,7 @@ def validate_record(record, namespace, field):
       or record["checkpoint_key"] != field or not isinstance(record["compacted_at"], str)
       or not isinstance(record["key_id"], str) or not record["key_id"]
       or not isinstance(record["key_version"], str) or not record["key_version"]
+      or "uploader" in record and (not isinstance(record["uploader"], str) or not record["uploader"])
       or not isinstance(record["checkpoints"], list) or not record["checkpoints"]):
     raise ValueError("Invalid audit segment record")
   expected = record["seq_from"]

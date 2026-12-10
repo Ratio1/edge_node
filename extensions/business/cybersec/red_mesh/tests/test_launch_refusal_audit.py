@@ -169,6 +169,18 @@ def test_admitted_launch_logs_only_scan_launched():
     assert events == ["scan_launched"]
 
 
+def test_a_job_config_that_cannot_be_stored_is_refused_and_audited():
+  # RM-291 D2: the R1FS write returns no CID; the launch answers with the error dict and audits the failure
+  from unittest.mock import patch
+  with launch_fixture() as fixture:
+    with patch("extensions.business.cybersec.red_mesh.services.launch_api.persist_job_config_with_secrets",
+               return_value=({}, None)):
+      result = launch(fixture)
+    assert result["error"] == "job_config_store_failed", result
+    events = [(call[0][0], call[0][1].get("reason")) for call in fixture.owner_plugin._log_audit_event.call_args_list]
+    assert events == [("scan_launched", None), ("scan_launched_failed", "job_config_unavailable")]
+
+
 def test_tenant_audit_read_returns_only_that_tenants_refusals():
   with read_endpoint_fixture() as fixture:
     mine = {"event": "launch_refused", "tenant_id": fixture.tenant_id, "reason": "engagement_revoked"}

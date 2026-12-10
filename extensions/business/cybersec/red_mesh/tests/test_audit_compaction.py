@@ -857,9 +857,20 @@ class TestFixRound3(CompactionCase):
   def test_a_node_that_did_not_upload_the_cid_goes_by_the_read_back(self):
     self.r1fs.relay = False
     self.compact(sweeps=1)
-    self.host.__dict__.pop("_audit_segment_uploads")  # as after a restart, or another node: not this process's upload
+    self.host.__dict__.pop("_audit_segment_uploads")  # another node: not this process's upload
+    self.host.ee_addr = "node-2"  # and not the node the record names as its uploader
     self.compact(sweeps=2)
     self.assertFalse(any(self.in_cstore(seq) for seq in range(1, 21)))
+
+  def test_a_restarted_uploader_with_only_its_local_pin_removes_nothing(self):
+    # RM-291 final repair C2: after a restart the uploader's read-back can be served by its own local pin, so it is no
+    # proof of a copy elsewhere. The record names the uploader; that node waits for another node to clean up.
+    self.r1fs.relay = False
+    self.compact(sweeps=1)
+    self.assertEqual(self.records()[0]["uploader"], self.host.ee_addr)
+    self.host.__dict__.pop("_audit_segment_uploads")  # restarted: the in-process upload set and relay status are gone
+    self.compact(sweeps=2)
+    self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 21)))
 
   def test_a_mismatched_segment_gives_no_coverage(self):
     self.compact()
@@ -1855,6 +1866,99 @@ class TestFixRound20(CompactionCase):
     self.assertIn("holds null", self.host.__dict__.get("_audit_compaction_note") or "")
     self.assertTrue(all(self.in_cstore(n) for n in range(1, 41)))  # no entry is removed
     self.assertEqual(len(self.records()), 2)  # and 41-60 is not written
+
+
+class TestFinalRepair1(CompactionCase):
+  """RM-291 final Codex peer: a head read of None after compaction, and two different slot faults in one segment."""
+
+  hget_where = TestFixRound20.hget_where
+
+  def test_c1_a_head_that_reads_none_after_compaction_refuses_the_append_and_writes_nothing(self):
+    self.compact()  # 1-60 left CStore; the head is 70
+    head = self.mem.fields[(self.audit.chain_key, "head")]
+    self.hget_where((self.audit.chain_key, "head"), None)  # the host's failed read: None on every try
+    with self.assertRaises(cstore_audit.AuditReadUnavailable):
+      self.add(1)
+    self.assertEqual(self.mem.fields[(self.audit.chain_key, "head")], head)  # not reset to 1
+    self.assertFalse(self.in_cstore(1))  # no new genesis
+    self.assertFalse(self.in_cstore(71))
+
+  def test_c1_one_none_head_read_after_compaction_is_retried_and_appends_after_the_head(self):
+    self.compact()
+    self.hget_where((self.audit.chain_key, "head"), None, times=2)  # the helper's own head read, then the first attempt
+    self.add(1)
+    self.assertEqual(self.mem.fields[(self.audit.chain_key, "head")]["seq"], 71)
+    self.assertFalse(self.in_cstore(1))
+
+  def test_i3_the_first_break_is_the_lower_of_a_malformed_and_an_edited_slot(self):
+    self.compact(sweeps=1)  # 1-20 has its record; its slots are still live
+    self.mem.fields[(self.audit.chain_key, f"{7:012d}")] = "not json{"
+    self.mem.fields[(self.audit.chain_key, f"{9:012d}")] = {**self.snapshot[8], "object": {"kind": "tenant", "id": "forged"}}
+    for name in ("_audit_verify_cache", "_audit_chain_check_cache"):
+      self.host.__dict__.pop(name, None)
+    verified = {row["seq_to"]: "verified" for row in self.rows()}
+    with patch.object(acv, "read_chain_checks", return_value=(verified, "checked", 0)):
+      result = acv.verify_chain(self.host, self.store, self.fresh())
+    self.assertFalse(result["ok"])
+    self.assertEqual(result["break"]["seq"], 7)
+
+
+class TestLegacyRecordWithoutUploader(CompactionCase):
+  """RM-291 final repair round 2: a record written before `uploader` existed stays valid for every read; cleanup treats its
+  uploader as unknown and removes nothing for it."""
+
+  hget_where = TestFixRound20.hget_where
+
+  def strip_uploader(self):
+    for (hkey, field), value in list(self.mem.fields.items()):
+      if hkey == self.audit.segment_key and isinstance(value, dict):
+        self.mem.fields[(hkey, field)] = {key: item for key, item in value.items() if key != "uploader"}
+
+  def as_other_node(self):
+    """Another node, which sees the legacy records as written (no memory of them, of uploads or of sweeps)."""
+    for name in [name for name in self.host.__dict__ if name.startswith("_audit_segment")]:
+      self.host.__dict__.pop(name)
+    self.host.ee_addr = "node-2"
+
+  def test_reads_export_and_verify_see_the_legacy_range(self):
+    self.compact()  # 1-60 left CStore
+    self.strip_uploader()
+    self.assertEqual([(r["seq_from"], r["seq_to"]) for r in self.records()], [(1, 20), (21, 40), (41, 60)])
+    self.assertEqual(self.fresh().list(limit=500)["entries"][0], self.snapshot[0])
+    self.assertEqual(export_chain(self.host, self.store, self.fresh(), seq_from=1, seq_to=40)["entries"], self.snapshot[:40])
+    for name in ("_audit_verify_cache", "_audit_chain_check_cache"):
+      self.host.__dict__.pop(name, None)
+    verified = {row["seq_to"]: "verified" for row in self.rows()}
+    with patch.object(acv, "read_chain_checks", return_value=(verified, "checked", 0)):
+      result = acv.verify_chain(self.host, self.store, self.fresh())
+    self.assertEqual((result["ok"], result["break"]), (True, None))
+
+  def test_the_c1_guard_still_refuses_over_a_legacy_record(self):
+    self.compact()
+    self.strip_uploader()
+    head = self.mem.fields[(self.audit.chain_key, "head")]
+    self.hget_where((self.audit.chain_key, "head"), None)
+    with self.assertRaises(cstore_audit.AuditReadUnavailable):
+      self.add(1)
+    self.assertEqual(self.mem.fields[(self.audit.chain_key, "head")], head)
+    self.assertFalse(self.in_cstore(1))
+
+  def test_cleanup_removes_no_entries_for_a_legacy_record(self):
+    self.compact(sweeps=1)  # the record of 1-20 is written; nothing removed yet
+    self.strip_uploader()
+    self.as_other_node()  # read-back only, on a node that is not the uploader
+    self.compact(sweeps=3)
+    self.assertEqual(len(self.records()), 3)  # the records validate: the sweep goes on
+    self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 21)))  # the legacy segment keeps its entries
+
+  def test_cleanup_keeps_the_rows_of_a_legacy_record_whose_entries_are_gone(self):
+    with patch.object(self.store, "drop_folded_audit_checkpoints", lambda *args, **kwargs: None):
+      self.compact()  # entries 1-60 removed, their rows still live
+    self.strip_uploader()
+    self.as_other_node()
+    self.compact(sweeps=2)
+    row = self.store._location("audit_checkpoint", (NAMESPACE, f"{10:012d}"))
+    self.assertIsNotNone(self.mem.fields.get(row))
 
 
 class TestPluginReads(PluginCase):

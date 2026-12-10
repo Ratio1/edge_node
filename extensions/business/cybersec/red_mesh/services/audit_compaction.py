@@ -126,7 +126,7 @@ def _write_segment(owner, store, audit, group, entries, previous, spent, key, me
             "last_entry_hash": entries[-1]["entry_hash"], "first_occurred_at": entries[0]["occurred_at"],
             "checkpoint_key": f"{seq_to:012d}", "checkpoints": group,
             "compacted_at": datetime.now(timezone.utc).isoformat(), "key_id": meta["key_id"],
-            "key_version": meta["key_version"]}
+            "key_version": meta["key_version"], "uploader": owner.ee_addr}
   for row in group:  # the rows the record folds in must still be what they were when the entries were checked
     live = store.get("audit_checkpoint", namespace, f"{row['seq_to']:012d}")
     if live is None or not audit_segments.same_folded_checkpoint(live, row):
@@ -156,13 +156,20 @@ def _settled(owner, audit, record, now):
   return not item["conflict"] and now - item["first"] >= audit_segments.SEGMENT_SETTLE_SECONDS
 
 
-def _relay_published(owner, cid):
+def _relay_published(owner, cid, record=None):
   """A CID this process uploaded is removed for only once the SDK reports it published to the relay (`add_json`
   publishes synchronously and queues a retry on failure; the outcome is in `get_upload_status`, in this process only).
-  `not-configured` never removes. A CID this process did not upload has only its R1FS read-back to go on, as the node
-  that uploaded it did the publishing; after a restart the set is empty and that read is a fetch."""
+  `not-configured` never removes. A CID another node uploaded has only its R1FS read-back to go on, as that node did the
+  publishing. The node the record names as `uploader` that no longer knows the upload (a restart) never removes: its own
+  local pin can serve its read-back, which then proves no copy elsewhere (RM-291 final repair C2).
+  A `record` that names no uploader (written before that repair) has an unknown uploader: no node removes for it.
+  simplicity: that node leaves the removal to the other nodes; revisit when a single-node deployment must compact after
+  an uploader restart, or when segments of records without an uploader must leave CStore."""
+  uploader = (record or {}).get("uploader")
+  if record is not None and uploader is None:
+    return False
   if cid not in owner.__dict__.get("_audit_segment_uploads", ()):
-    return True
+    return uploader != owner.ee_addr
   try:
     return owner.r1fs.get_upload_status(cid).get("relay_published") is True
   except Exception:
@@ -213,7 +220,7 @@ def _clean(owner, store, audit, held, record, settled, live, spent):
     if not settled:
       return False
     if audit.entries_in_cstore(record):
-      if not _relay_published(owner, record["cid"]):
+      if not _relay_published(owner, record["cid"], record):
         _note(owner, f"the upload of the segment {record['seq_from']}-{record['seq_to']} is not published to the relay")
       elif audit.point_index(record, spent):
         audit.remove_entries(record, spent)
@@ -224,7 +231,7 @@ def _clean(owner, store, audit, held, record, settled, live, spent):
       return True
     # The entries are gone, here or on another node. The rows go only on the terms of every other removal: the archive reads
     # back and matches, and the relay has the upload.
-    if _relay_published(owner, record["cid"]) and _archive_confirmed(audit, held, record):
+    if _relay_published(owner, record["cid"], record) and _archive_confirmed(audit, held, record):
       store.drop_folded_audit_checkpoints(audit.namespace, [record], spent, live)
     else:
       _note(owner, f"the checkpoint rows of the segment {record['seq_from']}-{record['seq_to']} are kept: its archive is not confirmed")

@@ -232,7 +232,8 @@ def _gaps(audit, top):
     status = audit.segment_entries(record)[0]
     changed = audit.differs(record)
     if changed is not None:  # a live slot that is another entry than the archive's: the whole range is a mismatch, naming it
-      found[record["seq_from"]] = (record["seq_to"], record["last_entry_hash"], "mismatch", record["prev_hash"], record["seq_from"], changed)
+      first = min([changed, *audit.malformed_slots(record)])  # a malformed slot below the edited one is the first break
+      found[record["seq_from"]] = (record["seq_to"], record["last_entry_hash"], "mismatch", record["prev_hash"], record["seq_from"], first)
       continue
     for slot in audit.malformed_slots(record):  # a live slot that is no entry (JSON, a float, a shape): named, archive or not
       archived = audit.segment_entries(record)[1].get(slot) if status == "ok" else None

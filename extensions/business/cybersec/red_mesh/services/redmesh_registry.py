@@ -513,6 +513,9 @@ def check_registry(w3, registry_address: str, expected_chain_id) -> tuple[bool, 
 REGISTRY_CREATED_TOPIC = keccak(b"RegistryCreated(bytes32,address,address,address,uint64)")
 
 
+AUDIT_EVENT_PAGE_BLOCKS = 5000  # one getLogs call spans at most this many blocks (public RPCs cap the range)
+
+
 def check_factory(w3, config) -> tuple[bool, str]:
   """RM-291 phase 6: the pinned factory emitted `RegistryCreated` for the configured registry and the pinned
   `deploymentIdHash`. `(True, "unpinned")` when no pin is configured, `(False, "factory_pin_invalid")` for a
@@ -524,21 +527,26 @@ def check_factory(w3, config) -> tuple[bool, str]:
     return (True, "unpinned") if state == "unpinned" else (False, "factory_pin_invalid")
   factory = config["FACTORY_ADDRESS"]
   topics = [REGISTRY_CREATED_TOPIC, _bytes(config["DEPLOYMENT_ID_HASH"]), _bytes(config["REGISTRY_ADDRESS"]).rjust(32, b"\0")]
-  # simplicity: one getLogs from the registry's create block to the head; an RPC that caps the range needs
-  # REGISTRY_DEPLOY_BLOCK near the create block; revisit when a deployment's RPC refuses the range.
-  logs = w3.eth.get_logs({"address": factory, "fromBlock": config["REGISTRY_DEPLOY_BLOCK"],
-                          "toBlock": int(w3.eth.block_number), "topics": [_hex(t) for t in topics]})
-  for log in logs:
-    try:
-      have = [bytes(t) if not isinstance(t, str) else _bytes(t) for t in log["topics"][:3]]
-    except Exception:
-      continue
-    if str(log["address"]).lower() == factory.lower() and have == topics and not log.get("removed"):
-      return True, "ok"
+  # Pages of `AUDIT_EVENT_PAGE_BLOCKS` blocks from the registry's create block to the head (public RPCs cap the
+  # getLogs range); stops at the first page with a match. A read error propagates from any page. A negative
+  # answer reads every page up to the head, so `REGISTRY_DEPLOY_BLOCK` should sit near the create block.
+  head = int(w3.eth.block_number)
+  start = int(config["REGISTRY_DEPLOY_BLOCK"])
+  while start <= head:
+    end = min(head, start + AUDIT_EVENT_PAGE_BLOCKS - 1)
+    logs = w3.eth.get_logs({"address": factory, "fromBlock": start, "toBlock": end,
+                            "topics": [_hex(t) for t in topics]})
+    for log in logs:
+      try:
+        have = [bytes(t) if not isinstance(t, str) else _bytes(t) for t in log["topics"][:3]]
+      except Exception:
+        continue
+      if str(log["address"]).lower() == factory.lower() and have == topics and not log.get("removed"):
+        return True, "ok"
+    start = end + 1
   return False, "registry_not_created_by_factory"
 
 
-AUDIT_EVENT_PAGE_BLOCKS = 5000  # one getLogs call spans at most this many blocks (public RPCs cap the range)
 AUDIT_EVENT_MAX_PAGES = 20      # one call reads at most this many pages: the scan is bounded, not exhaustive
 
 
@@ -567,6 +575,8 @@ def audit_checkpoint_events(w3, registry_address: str, chain_id_hash: bytes, fro
           mine = str(log["address"]).lower() == registry_address.lower() and topics[:2] == [topic, chain_id_hash]
           if not mine or log.get("removed") or not start <= int(log["blockNumber"]) <= end:
             continue
+          if len(topics) != 3:  # every indexed field; `decode_event` would drop a missing one silently
+            raise ValueError("AuditCheckpointAnchored log without all its topics")
           event, tx_hash = decode_event("AuditCheckpointAnchored", log), _tx_hash_hex(log["transactionHash"])
           events.append({"seq_from": int(event["seqFrom"]), "seq_to": int(event["seqTo"]), "root_hash": _hex(bytes(event["rootHash"])),
                          "attestor": str(event["attestor"]), "tx_hash": tx_hash, "block": int(log["blockNumber"])})
