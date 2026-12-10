@@ -103,8 +103,11 @@ pin the registry's origin (RM-291). With both set, the anchor sweep and the audi
 `RegistryCreated` log for `REGISTRY_ADDRESS` and that hash; a registry it does not name sends nothing and fails every
 checkpoint as `registry_not_created_by_factory`. One set, or either malformed, fails as `factory_pin_invalid`. With neither
 set the check does not run and verify and export report `factory_check: "skipped"`. The check reads factory logs from
-`REGISTRY_DEPLOY_BLOCK` to the head in one `getLogs` call, so set `REGISTRY_DEPLOY_BLOCK` to the factory's deploy block:
-the default 0 can hit an RPC range cap (the sweep then skips and verify reports `not_checked`), and a value above the
+`REGISTRY_DEPLOY_BLOCK` to the head in pages of 5000 blocks, at most 20 pages (100000 blocks). `REGISTRY_DEPLOY_BLOCK` MUST
+be the registry's create block (the block of its `RegistryCreated` log; Base Sepolia dev registry
+`0x6c0aa8508e8865a2A8D622b22fa8102FE0Ea20B5`: `68714778`). The default 0 on a long chain cannot finish the scan within the
+cap: the check ends `rpc_unavailable` (not cached; the sweep skips, verify reports `not_checked`, a launch runs without
+proof). A scan that finds no matching log inside its range answers `registry_not_created_by_factory`, and a value above the
 block of the `RegistryCreated` log refuses the real registry.
 
 ### `DEMO`: what the edge does for the Navigator Demo

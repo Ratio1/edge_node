@@ -516,11 +516,14 @@ REGISTRY_CREATED_TOPIC = keccak(b"RegistryCreated(bytes32,address,address,addres
 AUDIT_EVENT_PAGE_BLOCKS = 5000  # one getLogs call spans at most this many blocks (public RPCs cap the range)
 
 
+FACTORY_MAX_PAGES = 20          # the factory check reads at most this many pages (a launch-path call): the scan is bounded
+
+
 def check_factory(w3, config) -> tuple[bool, str]:
   """RM-291 phase 6: the pinned factory emitted `RegistryCreated` for the configured registry and the pinned
   `deploymentIdHash`. `(True, "unpinned")` when no pin is configured, `(False, "factory_pin_invalid")` for a
   half-set or malformed pin, `(False, "registry_not_created_by_factory")` when no such log exists. An RPC
-  error propagates (the caller keeps its state). Only the registry and hash topics are filtered on; each
+  error or an unfinished scan (`RegistryError` `factory_scan_incomplete`) propagates (the caller keeps its state). Only the registry and hash topics are filtered on; each
   returned log is checked again, so a node that ignores the filter cannot vouch for a look-alike."""
   state = config["FACTORY_STATE"]
   if state != "ok":
@@ -529,10 +532,15 @@ def check_factory(w3, config) -> tuple[bool, str]:
   topics = [REGISTRY_CREATED_TOPIC, _bytes(config["DEPLOYMENT_ID_HASH"]), _bytes(config["REGISTRY_ADDRESS"]).rjust(32, b"\0")]
   # Pages of `AUDIT_EVENT_PAGE_BLOCKS` blocks from the registry's create block to the head (public RPCs cap the
   # getLogs range); stops at the first page with a match. A read error propagates from any page. A negative
-  # answer reads every page up to the head, so `REGISTRY_DEPLOY_BLOCK` should sit near the create block.
+  # answer reads every page up to the head, so `REGISTRY_DEPLOY_BLOCK` should sit near the create block. The scan
+  # is bounded to `FACTORY_MAX_PAGES` pages; a scan that ends there unanswered raises (an unanswered scan is not a "no").
   head = int(w3.eth.block_number)
   start = int(config["REGISTRY_DEPLOY_BLOCK"])
+  pages = 0
   while start <= head:
+    if pages >= FACTORY_MAX_PAGES:
+      raise RegistryError("factory_scan_incomplete", "the factory log scan hit its page cap: set ATTESTATION.REGISTRY_DEPLOY_BLOCK near the registry's create block")
+    pages += 1
     end = min(head, start + AUDIT_EVENT_PAGE_BLOCKS - 1)
     logs = w3.eth.get_logs({"address": factory, "fromBlock": start, "toBlock": end,
                             "topics": [_hex(t) for t in topics]})

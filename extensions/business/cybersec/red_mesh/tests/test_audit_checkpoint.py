@@ -1195,6 +1195,17 @@ class TestFactoryCheck(CheckpointCase):
     self.assertEqual(rr.check_factory(SimpleNamespace(eth=self.chain), get_attestation_config(self.host)), (True, "ok"))
     self.assertTrue(spans)
 
+  def test_the_factory_check_scan_is_bounded_and_an_unanswered_scan_is_an_error_never_a_no(self):
+    from extensions.business.cybersec.red_mesh.services.config import get_attestation_config
+    pin_factory(self, named=OTHER_REGISTRY)
+    self.chain.block_number = rr.AUDIT_EVENT_PAGE_BLOCKS * (rr.FACTORY_MAX_PAGES + 30)
+    queries, get_logs = [], self.chain.get_logs
+    self.chain.get_logs = lambda query: (queries.append(query), get_logs(query))[1]
+    with self.assertRaises(rr.RegistryError) as raised:
+      rr.check_factory(SimpleNamespace(eth=self.chain), get_attestation_config(self.host))
+    self.assertEqual(raised.exception.name, "factory_scan_incomplete")
+    self.assertEqual(len(queries), rr.FACTORY_MAX_PAGES)
+
   def test_an_rpc_error_reading_the_factory_fails_closed(self):
     pin_factory(self)
     self.add(10)
