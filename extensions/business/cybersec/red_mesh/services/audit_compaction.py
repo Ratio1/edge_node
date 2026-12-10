@@ -26,6 +26,8 @@ delete" can race; the compactor therefore never deletes on a single look.
   next sweep starts again.
 """
 import copy
+import json
+import os
 import time
 from datetime import datetime, timezone
 
@@ -110,6 +112,7 @@ def _write_segment(owner, store, audit, group, entries, previous, spent, key, me
       if not isinstance(cid, str) or not cid:
         raise AuditStoreError("R1FS returned no CID")
       owner.__dict__.setdefault("_audit_segment_uploads", set()).add(cid)  # this process uploaded it
+      _remember_upload(owner, cid)
       pending[(namespace, seq_to)] = (cid, meta["key_id"], meta["key_version"])
     # The upload stands until its record is written: a failed read-back or write is retried at every sweep on the
     # same CID, never by uploading again.
@@ -156,6 +159,39 @@ def _settled(owner, audit, record, now):
   return not item["conflict"] and now - item["first"] >= audit_segments.SEGMENT_SETTLE_SECONDS
 
 
+_UPLOADS_FILE = "audit_segment_uploads.json"
+_UPLOADS_KEPT = 1000
+
+
+def _uploads_path(owner):
+  return os.path.join(owner.get_data_folder(), owner._get_instance_data_subfolder(), _UPLOADS_FILE)
+
+
+def _persisted_uploads(owner):
+  """CIDs this node uploaded in any process, kept on its data volume: a node reprovisioned under a new address keeps its
+  IPFS pins and this file together, so it still knows the pin is its own. Unreadable means none known."""
+  try:
+    with open(_uploads_path(owner), "r", encoding="utf-8") as fh:
+      data = json.load(fh)
+    return {item for item in data if isinstance(item, str)} if isinstance(data, list) else set()
+  except Exception:
+    return set()
+
+
+def _remember_upload(owner, cid):
+  """Best effort: a failed write only leaves the older, weaker check (the record's `uploader`)."""
+  try:
+    path = _uploads_path(owner)
+    kept = sorted(_persisted_uploads(owner) | {cid})[-_UPLOADS_KEPT:]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+      json.dump(kept, fh)
+    os.replace(tmp, path)
+  except Exception:
+    pass
+
+
 def _relay_published(owner, cid, record=None):
   """A CID this process uploaded is removed for only once the SDK reports it published to the relay (`add_json`
   publishes synchronously and queues a retry on failure; the outcome is in `get_upload_status`, in this process only).
@@ -169,6 +205,8 @@ def _relay_published(owner, cid, record=None):
   if record is not None and uploader is None:
     return False
   if cid not in owner.__dict__.get("_audit_segment_uploads", ()):
+    if cid in _persisted_uploads(owner):
+      return False  # uploaded by this node under an earlier process or address: its own pin is no copy elsewhere (C2)
     return uploader != owner.ee_addr
   try:
     return owner.r1fs.get_upload_status(cid).get("relay_published") is True

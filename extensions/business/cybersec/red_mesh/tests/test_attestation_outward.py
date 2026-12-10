@@ -247,6 +247,14 @@ class TestAttestationNeedsThePinnedFactory(unittest.TestCase):
     self.assertEqual((status["state"], status["code"]), ("disabled", "rpc_unavailable"))
     self.assertIsNone(ready)
 
+  def test_a_factory_scan_past_its_page_cap_keeps_its_name_in_the_reason(self):
+    # RM-291 repair 5: the operator is told to set REGISTRY_DEPLOY_BLOCK, not only that the RPC was unavailable.
+    from extensions.business.cybersec.red_mesh.services.redmesh_registry import RegistryError
+    status, ready, _ = self._status(side_effect=RegistryError("factory_scan_incomplete", "set ATTESTATION.REGISTRY_DEPLOY_BLOCK"))
+    self.assertEqual((status["state"], status["code"]), ("disabled", "rpc_unavailable"))
+    self.assertIn("factory_scan_incomplete", status["reason"])
+    self.assertIsNone(ready)
+
   def test_a_valid_factory_leaves_proof_enabled(self):
     status, ready, check = self._status(return_value=(True, "ok"))
     self.assertEqual((status["state"], status["code"]), ("enabled", "ok"))

@@ -1977,6 +1977,36 @@ class TestPluginReads(PluginCase):
     self.assertEqual(self.plugin.list_audit_events(self.admin, limit=100)["data"], before)
     self.assertEqual(self.plugin.list_audit_events(self.alice, tenant_id="tenant-x", limit=100)["data"], tenant_before)
 
+class TestRepair5(CompactionCase):
+  """RM-291 repair 5 (direct Codex review of 8559c193): C1 with an invalid first record, C2 with a reprovisioned uploader."""
+
+  hget_where = TestFixRound20.hget_where
+
+  def test_c1_an_empty_key_version_in_the_first_record_still_refuses_a_head_that_reads_none(self):
+    self.compact()
+    field = audit_segments.segment_field(20)
+    self.mem.fields[(self.audit.segment_key, field)] = {**self.mem.fields[(self.audit.segment_key, field)], "key_version": ""}
+    head = self.mem.fields[(self.audit.chain_key, "head")]
+    self.hget_where((self.audit.chain_key, "head"), None)
+    with self.assertRaises(cstore_audit.AuditReadUnavailable):
+      self.add(1)
+    self.assertEqual(self.mem.fields[(self.audit.chain_key, "head")], head)
+    self.assertFalse(self.in_cstore(1))
+
+  def test_c2_a_reprovisioned_uploader_with_its_pin_and_volume_removes_nothing(self):
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+      self.host.get_data_folder = lambda: tmp
+      self.host._get_instance_data_subfolder = lambda: "inst"
+      self.r1fs.relay = False
+      self.compact(sweeps=1)
+      for name in [name for name in self.host.__dict__ if name.startswith("_audit_segment")]:
+        self.host.__dict__.pop(name)  # restarted
+      self.host.ee_addr = "node-reprovisioned"  # and a new address, the same volume
+      self.compact(sweeps=2)
+      self.assertTrue(all(self.in_cstore(seq) for seq in range(1, 21)))
+
+
 
 if __name__ == "__main__":
   unittest.main()

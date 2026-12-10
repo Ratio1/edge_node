@@ -210,7 +210,9 @@ class _AttestationMixin:
     except Exception as exc:
       if raises:
         raise
-      return {"address": address, "ok": None, "reason": f"rpc_unavailable ({type(exc).__name__})"}
+      # a RegistryError carries a reason of its own (`factory_scan_incomplete`: set REGISTRY_DEPLOY_BLOCK); keep it
+      name = getattr(exc, "name", None) if isinstance(exc, registry.RegistryError) else None
+      return {"address": address, "ok": None, "reason": f"rpc_unavailable ({name or type(exc).__name__})"}
     result = {"address": address, "ok": ok, "reason": reason}
     self._redmesh_registry_check = result
     if not ok:

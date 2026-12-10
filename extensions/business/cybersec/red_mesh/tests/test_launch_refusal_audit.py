@@ -171,12 +171,14 @@ def test_admitted_launch_logs_only_scan_launched():
 
 def test_a_job_config_that_cannot_be_stored_is_refused_and_audited():
   # RM-291 D2: the R1FS write returns no CID; the launch answers with the error dict and audits the failure
-  from unittest.mock import patch
+  from unittest.mock import MagicMock, patch
   with launch_fixture() as fixture:
-    with patch("extensions.business.cybersec.red_mesh.services.launch_api.persist_job_config_with_secrets",
-               return_value=({}, None)):
+    repo = MagicMock()
+    repo.put_job_config.return_value = None  # the persistence helper itself runs: only the R1FS repository returns no CID
+    with patch("extensions.business.cybersec.red_mesh.services.secrets._artifact_repo", return_value=repo):
       result = launch(fixture)
     assert result["error"] == "job_config_store_failed", result
+    assert result["detail"] == "Failed to store job config in R1FS"
     events = [(call[0][0], call[0][1].get("reason")) for call in fixture.owner_plugin._log_audit_event.call_args_list]
     assert events == [("scan_launched", None), ("scan_launched_failed", "job_config_unavailable")]
 

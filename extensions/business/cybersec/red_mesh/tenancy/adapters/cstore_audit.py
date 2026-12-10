@@ -250,6 +250,13 @@ class CstoreAuditStore:
         self.partial[field] = raw[field]
     return raw
 
+  def _any_segment_field(self):
+    try:
+      fields = self.owner.chainstore_hkeys(hkey=self.segment_key) or []
+    except Exception as exc:
+      raise AuditStoreError("Audit segments unavailable") from exc
+    return bool(audit_segments.fields_of({field: True for field in fields}))
+
   def segment_record_of(self, seq):
     """The one segment record that covers `seq`, or None: a listing of the record keys and one read, validated alone (no other
     record is read). For the append that races the compactor, under `AUDIT_LOCK`."""
@@ -668,8 +675,9 @@ class CstoreAuditStore:
 
   def _recover_head(self):
     seq, previous = self._head(segments=False)
-    if seq == 0 and self.segment_record_of(1) is not None:
-      # A compacted chain has a head: a head that reads None is the host's failed read, never an empty chain.
+    if seq == 0 and self._any_segment_field():
+      # A compacted chain has a head: a head that reads None is the host's failed read, never an empty chain. Any record
+      # key counts, valid or not: a first record that does not validate must not let the chain restart at 1.
       raise AuditReadUnavailable("Audit head reads nothing after compaction")
     while True:
       orphan = self._entry(seq + 1, segments=False)
