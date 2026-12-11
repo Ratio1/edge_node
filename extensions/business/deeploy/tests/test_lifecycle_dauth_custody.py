@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from ratio1.bc.base import BaseBlockEngine
 from ratio1.const.base import dAuth
 from ratio1.ipfs.r1fs import R1FSEngine
+from naeural_core.config.runtime_secret_resolution import build_runtime_pipeline_config
 # The error type of a secret record the chain store refused for its size.
 from extensions.business.dauth.deployment_secrets import DeploymentSecretRecordTooLarge
 from extensions.business.deeploy.tests.lifecycle_custody_support import (
@@ -229,6 +230,95 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.finalize(self.operation(accepted["operation_id"]))
     bundle = self.state.secrets["DAUTH_JOB_SECRETS", "7"]
     self.assertTrue(bundle["job_secrets"]["PLUGINS"][0]["INSTANCES"][0]["ENV"][key] == expected)
+
+  def test_cstore_override_aliases_and_omission_preserve_only_owned_settings(self):
+    self.coordinator.sanitize_name = str
+    initial = pipeline()
+    initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    owned = "synthetic-explicit-node-secret" + "0" * 24
+    modes = [
+      {"byIndex": {"1": {"CSTORE_ENABLED": True, "ENV": {key: owned, "NODE_APP_ONLY": "old"}}}},
+      {"BY_INDEX": {"01": {"CSTORE_ENABLED": True, "env": {}}}},  # Same selector, different custody spelling.
+      None,  # Old client omits the entire override map while changing placement order.
+      {},  # Explicitly removing the selector disables B.
+    ]
+    previous = None
+    for index, overrides in enumerate(modes):
+      placement = ["A", "B"] if index < 2 else ["B", "A"]
+      desired = copy.deepcopy(initial)
+      desired["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+      instance = desired["PLUGINS"][0]["INSTANCES"][0]
+      instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement)
+      if overrides is not None:
+        instance["PER_NODE_CONFIG"] = overrides
+      accepted = self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": f"storage-overlay-{index}", "expected_revision": index},
+        auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: desired for node in placement},
+        prior_pipeline=previous, is_create=previous is None,
+      )
+      operation = self.operation(accepted["operation_id"])
+      self.finalize(operation)
+      self.assertEqual(operation["outcome"], "succeeded")
+      previous = self.active()
+      for node in placement:
+        saved = self.coordinator.known[node][0]
+        self.assertFalse(owned in str(saved))  # Keep the fixture value out of failure output.
+        bundle = self.dauth._load_revision_runner_secret_bundle(
+          "7", saved["DEEPLOY_SPECS"]["secret_revision"], node,
+        )
+        runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+        materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, placement.index(node))
+        effective = materialized[0]["INSTANCES"][0]
+        opted_in = node == "B" and index < 3
+        self.assertIs(effective["CSTORE_ENABLED"], opted_in)
+        if opted_in:
+          self.assertTrue(effective["ENV"].get(key) == owned)
+        elif node == "A" or index == 3:
+          self.assertNotIn(key, effective["ENV"])
+        if index:
+          self.assertNotIn("NODE_APP_ONLY", effective["ENV"])
+
+  def test_scaled_storage_redistribution_accepts_signed_logical_survivor(self):
+    self.coordinator.sanitize_name = str
+    unique = iter(range(10))
+    self.coordinator.uuid = lambda size: f"replica-{next(unique)}".ljust(size, "x")
+    initial = pipeline()
+    initial["DEEPLOY_SPECS"].update(job_app_type="stack", node_res_req={"cpu": 1, "memory": "1g"})
+    group = initial["PLUGINS"][0]
+    group["SIGNATURE"] = "WORKER_APP_RUNNER"
+    group["INSTANCES"][0].update(
+      CSTORE_ENABLED=True, CONTAINER_RESOURCES={"cpu": ".25", "memory": "256m", "storage": "0g"},
+    )
+    second = copy.deepcopy(group["INSTANCES"][0])
+    second["INSTANCE_ID"] = "second"
+    group["INSTANCES"].append(second)
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "storage-redistribution-create"},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": initial},
+      prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    accepted = self.coordinator._admit_scale_up_operation(
+      {"job_id": 7, "request_id": "storage-redistribution-scale", "expected_revision": 1},
+      {"escrow_owner": "owner"}, ["B"],
+    )
+    scaled = self.operation(accepted["operation_id"])
+    self.finalize(scaled)
+    previous = self.active()
+    desired = copy.deepcopy(previous)
+    survivor = desired["PLUGINS"][0]["INSTANCES"].pop()
+    survivor.update(CONTAINER_RESOURCES={"cpu": ".5", "memory": "512m", "storage": "0g"}, ENV={})
+    desired["PLUGINS"][0]["INSTANCES"] = [survivor]
+    accepted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "storage-redistribution-edit", "expected_revision": 2,
+               "plugins": [{"instance_id": "second"}]},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired, "B": desired},
+      prior_pipeline=previous, is_create=False, resource_tier={"cpu": 1, "memory": "1g"},
+    )
+    edited = self.operation(accepted["operation_id"])
+    self.assertEqual(edited["mutation"], "resource_redistribution_v1")
+    self.assertEqual(edited["instances"], {node: [identities[1]] for node, identities in scaled["instances"].items()})
 
   def operation(self, operation_id=None):
     """Reload a persisted operation from the fixture coordinator.

@@ -2507,7 +2507,7 @@ class _DeeployMixin:
     Returns
     -------
     dict
-        Raw overlay dictionaries indexed by selector.
+        Raw relative paths and overlay dictionaries indexed by selector.
 
     Examples
     --------
@@ -2516,18 +2516,40 @@ class _DeeployMixin:
     """
     raw = instance.get(CANONICAL_PER_NODE_CONFIG_KEY) or {}
     if not any(key in raw for key in PER_NODE_CONFIG_STRUCTURED_KEYS):
-      return {("node", str(node)): overlay for node, overlay in raw.items()}
+      return {("node", str(node)): ((node,), overlay) for node, overlay in raw.items()}
     overlays = {}
     for section, entries in raw.items():
       kind = section.replace("_", "").lower()  # Treat API section aliases as the same selector.
       if kind == "default":
         if entries:
-          overlays[("default", None)] = entries
+          overlays[("default", None)] = ((section,), entries)
       elif entries:
         for key, overlay in entries.items():
           selector = ("index", int(key)) if kind == "byindex" else ("node", str(key))
-          overlays[selector] = overlay
+          overlays[selector] = ((section, key), overlay)
     return overlays
+
+  @staticmethod
+  def _runner_storage_targets(instance):
+    """Read the ordered targets used for a runner's per-node storage settings.
+
+    Parameters
+    ----------
+    instance : dict
+        Desired or saved runner configuration.
+
+    Returns
+    -------
+    list
+        Explicit target order or the legacy ChainStore peer order.
+
+    Examples
+    --------
+    >>> _DeeployMixin._runner_storage_targets({"CHAINSTORE_PEERS": ["node"]})
+    ['node']
+    """
+    targets = instance.get("PER_NODE_TARGET_NODES") or instance.get("CHAINSTORE_PEERS") or []
+    return targets if isinstance(targets, list) else []
 
   def _prepare_runner_storage_configs(
     self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None,
@@ -2570,6 +2592,43 @@ class _DeeployMixin:
           if key in prior_env and isinstance(current.get(env_key, {}), dict):
             current.setdefault(env_key, {}).setdefault(key, prior_env[key])
 
+    def retain_omitted_overlays(instance, previous, previous_overlays, targets):
+      retained = {}
+      by_address = {}
+      old_targets = self._runner_storage_targets(previous)
+      for (kind, selector), (raw_path, overlay) in previous_overlays.items():
+        storage = {}
+        inherit(storage, overlay, overlay=True)  # Keep storage settings only.
+        if not storage:
+          continue
+        if kind == "node" and targets and not any(address in targets for address in lookup_keys(selector)):
+          continue  # A removed target cannot retain an address-specific binding.
+        if kind == "index" and old_targets and targets:
+          if selector >= len(old_targets):
+            continue
+          address = old_targets[selector]
+          new_index = next((targets.index(key) for key in lookup_keys(address) if key in targets), None)
+          if new_index is None:
+            continue
+          if new_index != selector:
+            # Keep the prior authorized target when the owner omitted the map during a placement edit.
+            by_address[targets[new_index]] = storage
+            continue
+        if len(raw_path) == 1:
+          retained[raw_path[0]] = storage
+        else:
+          retained.setdefault(raw_path[0], {})[raw_path[1]] = storage
+
+      if by_address:
+        # A previous byNode overlay already had precedence over byIndex for its target.
+        section = next((key for key in ("byNode", "BY_NODE") if key in retained), "byNode")
+        for node, storage in by_address.items():
+          nodes = retained.setdefault(section, {})
+          key = next((address for address in lookup_keys(node) if address in nodes), node)
+          nodes[key] = deep_merge_config(storage, nodes.get(key, {}))
+      if retained:
+        instance[CANONICAL_PER_NODE_CONFIG_KEY] = retained
+
     prepared = {node: copy.deepcopy(pipeline) for node, pipeline in pipeline_configs.items()}
     canonical = list(iter_instances(prior_pipeline))
     logical_sources = {}
@@ -2602,12 +2661,13 @@ class _DeeployMixin:
         previous = prior.get(source, {})
         inherit(instance, previous)
         previous_overlays = self._runner_storage_overlays(previous)
-        for selector, overlay in self._runner_storage_overlays(instance).items():
-          inherit(overlay, previous_overlays.get(selector, {}), overlay=True)
-
-        targets = instance.get("PER_NODE_TARGET_NODES") or instance.get("CHAINSTORE_PEERS") or []
-        if not isinstance(targets, list):
-          targets = []  # Match the runner's handling of older non-list target metadata.
+        targets = self._runner_storage_targets(instance)
+        if CANONICAL_PER_NODE_CONFIG_KEY not in instance:
+          retain_omitted_overlays(instance, previous, previous_overlays, targets)
+        else:
+          for selector, (_, overlay) in self._runner_storage_overlays(instance).items():
+            _, previous_overlay = previous_overlays.get(selector, ((), {}))
+            inherit(overlay, previous_overlay, overlay=True)
         node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
         raw_overlay = instance.get(CANONICAL_PER_NODE_CONFIG_KEY)
         overlay = self._overlay_for_node(raw_overlay, node, node_index)
@@ -5108,6 +5168,51 @@ class _DeeployMixin:
           yield from walk(item, path + [idx])
     yield from walk(payload, [])
 
+  def _prior_runner_storage_overlay_path(self, current, previous, relative_path):
+    """Find a saved CStore ENV value at the same authorized overlay selector.
+
+    Parameters
+    ----------
+    current, previous : dict
+        Desired and authenticated saved configs of the same logical runner.
+    relative_path : list
+        Managed CStore placeholder path relative to the runner instance.
+
+    Returns
+    -------
+    list
+        The stored equivalent path, or the unchanged path when no match is available.
+
+    Examples
+    --------
+    >>> coordinator._prior_runner_storage_overlay_path({}, {}, ["ENV", "R1EN_CSTORE_AUTH_SECRET"])  # doctest: +SKIP
+    ['ENV', 'R1EN_CSTORE_AUTH_SECRET']
+    """
+    if relative_path[:1] != [CANONICAL_PER_NODE_CONFIG_KEY]:
+      return relative_path
+    raw_selector = tuple(relative_path[1:-2])
+    selector = next((key for key, (path, _) in self._runner_storage_overlays(current).items()
+                     if path == raw_selector), None)
+    if selector is None:
+      return relative_path
+    previous_overlays = self._runner_storage_overlays(previous)
+    candidates = [selector]
+    if selector[0] == "node":
+      # An omitted index overlay can become address-bound when its target moves in the order.
+      addresses = lookup_keys(selector[1])
+      new_targets = self._runner_storage_targets(current)
+      old_targets = self._runner_storage_targets(previous)
+      new_index = next((new_targets.index(address) for address in addresses if address in new_targets), None)
+      old_index = next((old_targets.index(address) for address in addresses if address in old_targets), None)
+      if old_index is not None and new_index is not None and old_index != new_index:
+        candidates.append(("index", old_index))
+    for candidate in candidates:
+      raw, overlay = previous_overlays.get(candidate, ((), {}))
+      for env_key, env in overlay.items():
+        if env_key.upper() == "ENV" and isinstance(env, dict) and relative_path[-1] in env:
+          return [CANONICAL_PER_NODE_CONFIG_KEY, *raw, env_key, relative_path[-1]]
+    return relative_path
+
   def _build_complete_dauth_job_secret_bundle(
     self,
     job_id,
@@ -5149,7 +5254,13 @@ class _DeeployMixin:
             unresolved.append("/".join(str(part) for part in path))
             continue
           pi, ii = matches[0]
-          prior_path = ["PLUGINS", pi, "INSTANCES", ii, *path[4:]]
+          relative_path = path[4:]
+          if managed_cstore and identity[0] in CONTAINERIZED_APPS_SIGNATURES:
+            current_instance = redacted_pipeline["PLUGINS"][path[1]]["INSTANCES"][path[3]]
+            prior_group = source.get("PLUGINS", source.get("plugins", []))[pi]
+            prior_instance = prior_group.get("INSTANCES", prior_group.get("instances", []))[ii]
+            relative_path = self._prior_runner_storage_overlay_path(current_instance, prior_instance, relative_path)
+          prior_path = ["PLUGINS", pi, "INSTANCES", ii, *relative_path]
         found, value = self._get_dauth_secret_fragment_value(prior_job_secrets, prior_path)
         if found and not self._same_dauth_secret_path_identity(
           path,

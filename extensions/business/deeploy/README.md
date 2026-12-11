@@ -45,7 +45,9 @@ in `plugins[]` or `app_params` for a legacy single-plugin request. Missing
 flags default to `false` on new and flagless saved configurations. An update
 that omits a flag inherits its saved value for the retained instance or retained
 per-node selector. An explicit `false` takes effect with the new deployment.
-The usual `PER_NODE_CONFIG` precedence applies.
+An omitted `PER_NODE_CONFIG` keeps the saved storage flags and managed auth
+bindings for retained targets. To remove an override, submit a replacement map
+without that selector. The usual per-node precedence applies.
 
 Deeploy prepares missing CStore auth defaults for opted-in targets and keeps
 existing auth bindings available for re-enable. Owners can supply explicit auth
@@ -53,10 +55,10 @@ values in `ENV`. The auth secret and bootstrap password use existing dAuth
 custody. Job status publication and the pipeline's `CHAINSTORE_PEERS`
 configuration are independent of workload CStore injection.
 
-Upgrade the coordinators and all target workers to a build that supports both
-flags. Older workers still inject their previous defaults, including when a newer
-coordinator sends the flags. See the [runner environment contract](../container_apps/README.md#storage-environment)
-for the exact names.
+Upgrade the coordinators, dAuth, and all target workers to a build that supports
+the storage settings. Older workers still inject their previous defaults, including
+when a newer coordinator sends the flags. See the
+[runner environment contract](../container_apps/README.md#storage-environment) for the exact names.
 
 ## Updates and Hidden Values
 

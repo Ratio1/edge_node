@@ -1480,15 +1480,16 @@ class _DeploymentOperationsMixin:
 
     Returns
     -------
-    dict
-        Desired configs with existing replicas' exact instance IDs.
+    tuple[dict, dict]
+        Desired configs with exact replica IDs, and the signed identities they represent by node.
 
     Examples
     --------
     >>> _DeploymentOperationsMixin._retain_storage_runner_replica_ids({}, {}, {})
-    {}
+    ({}, {})
     """
     updated = {node: copy.deepcopy(config) for node, config in configs.items()}
+    signed_ids = {}
     canonical_groups = prior_pipeline.get("PLUGINS", [])
     slots = {
       (group["SIGNATURE"], instance["INSTANCE_ID"]): (group_index, instance_index, instance)
@@ -1524,10 +1525,11 @@ class _DeploymentOperationsMixin:
           if replica.get("plugin_name") != canonical.get("plugin_name"):
             raise ValueError("Cannot match a storage runner to its saved replica identity.")
           instance["INSTANCE_ID"] = replica["INSTANCE_ID"]
+          signed_ids.setdefault(node, {})[(signature, replica["INSTANCE_ID"])] = identity[1]
       identities = required_instances(config)
       if len(set(identities)) != len(identities):
         raise ValueError("The update would assign the same identity to multiple runner replicas.")
-    return updated
+    return updated, signed_ids
 
   def _previous_deployment_configs(self, pipeline, reports=None):
     """Load each target node's exact config of the stored revision from R1FS.
@@ -1782,8 +1784,11 @@ class _DeploymentOperationsMixin:
         )
     # Bring forward exact authorized auth bindings before dAuth classifies the desired revision.
     # The saved rollback configs above keep their original flags and credential paths.
+    signed_replica_ids = {}
     if not is_create and mutation is None:
-      configs = self._retain_storage_runner_replica_ids(configs, prior_pipeline, storage_prior_configs)
+      configs, signed_replica_ids = self._retain_storage_runner_replica_ids(
+        configs, prior_pipeline, storage_prior_configs,
+      )
     configs = self._prepare_runner_storage_configs(configs, prior_pipeline, storage_prior_configs, identity_aliases)
     configs, new_secrets = self._prepare_deployment_secret_configs(
       configs, prior_pipeline, identity_aliases, storage_prior_configs,
@@ -1811,7 +1816,8 @@ class _DeploymentOperationsMixin:
       explicit = {row.get("instance_id") or row.get("INSTANCE_ID") for row in rows}
       for node, config in configs.items():
         previous_ids = set(required_instances(previous_configs[node]))
-        survivors = {iid for sig, iid in required_instances(config)
+        logical_ids = signed_replica_ids.get(node, {})  # A signed logical row represents every exact replica.
+        survivors = {logical_ids.get((sig, iid), iid) for sig, iid in required_instances(config)
                      if sig in CONTAINERIZED_APPS_SIGNATURES and (sig, iid) in previous_ids}
         if not survivors <= explicit:
           raise ValueError("A container redistribution must explicitly identify every surviving instance_id.")
