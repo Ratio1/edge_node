@@ -533,16 +533,13 @@ class TestRemovalModel(CompactionCase):
     second = acv.verify_chain(self.host, self.store, self.fresh())
     self.assertEqual((second["ok"], second["status"]), (False, "partial"))
 
-  def test_the_cache_key_covers_every_field_of_every_record(self):
+  def test_every_call_walks_again_and_a_changed_record_breaks(self):
     self.compact()
     self.assertTrue(acv.verify_chain(self.host, self.store, self.fresh())["ok"])
     record = self.records()[1]
     with patch.object(acv, "_walk", wraps=acv._walk) as walk:
       acv.verify_chain(self.host, self.store, self.fresh())
-      self.assertEqual(walk.call_count, 0)  # the same records: a cache hit
-      self.put_record({**record, "compacted_at": "2030-01-01T00:00:00+00:00"})  # a field nothing reads
-      acv.verify_chain(self.host, self.store, self.fresh())
-      self.assertEqual(walk.call_count, 1)  # still another key
+      self.assertEqual(walk.call_count, 1)  # nothing is cached
     self.put_record({**record, "prev_hash": "ab" * 32})  # only the link changes
     second = acv.verify_chain(self.host, self.store, self.fresh())
     self.assertFalse(second["ok"])

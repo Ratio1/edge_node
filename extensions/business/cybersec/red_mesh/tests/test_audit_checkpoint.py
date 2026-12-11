@@ -216,11 +216,6 @@ class TestVerifier(unittest.TestCase):
     self.assertEqual(result["break"], {"kind": "checkpoint", "seq_to": 5, "reason": "wrong_root"})
     self.assertEqual([c["status"] for c in result["checkpoints"]], ["mismatched", "verified"])
 
-  def test_a_checkpoint_mined_but_not_final_is_not_checked_and_not_a_problem(self):
-    result = self.verify(chain_checks={5: "not_final", 10: "verified"})
-    self.assertEqual((result["ok"], result["status"], [c["status"] for c in result["checkpoints"]]), (False, "partial", ["not_checked", "verified"]))  # not final yet proves nothing
-    self.assertEqual((result["anchored_through"], result["not_anchored"]), (0, 12))  # coverage stops before the range that is not proven
-
   def test_a_checkpoint_beyond_the_walked_chain_is_an_incomplete_replica_naming_the_first_missing_slot(self):
     result = self.verify(self.items[:8], top=10)  # the tail 9..10 is absent, and checkpoint 6-10 claims it
     self.assertEqual((result["ok"], result["break"], result["status"], result["first_missing_seq"]), (False, None, "replica_incomplete", 9))
@@ -1631,13 +1626,13 @@ class TestVerifyChain(CheckpointCase):
     self.restate(20, seq_from=12)  # same seq_to, root, status, transaction and block
     self.assertFalse(self.verify(cached=True)["ok"])
 
-  def test_the_registry_is_not_read_again_for_an_append_or_another_tenant(self):
+  def test_every_call_reads_the_registry_fresh(self):
     with patch.object(acv, "read_chain_checks", wraps=acv.read_chain_checks) as read:
-      self.verify(cached=True)
+      self.verify()
+      self.verify()
       self.add(1)
-      self.verify(cached=True)
-      self.verify(cached=True, tenant_id="tenant-x")
-      self.assertEqual(read.call_count, 1)
+      self.verify(tenant_id="tenant-x")
+      self.assertEqual(read.call_count, 3)  # nothing is remembered, not even within a sweep interval
 
   def test_the_setup_calls_of_the_registry_read_run_under_the_budget(self):
     ticks = iter([0.0] + [1000.0] * 100)  # the budget is gone as soon as the first RPC would run
@@ -1752,17 +1747,6 @@ class TestVerifyChain(CheckpointCase):
     host, _ = chain_host(AuditChain(), PROOF="disabled")
     result = self.verify(host=host)
     self.assertEqual((result["ok"], result["status"], result["anchors"]), (False, "partial", "not_checked"))
-
-  def test_repeated_calls_cost_one_chain_read_for_one_sweep_interval(self):
-    with patch.object(acv, "read_chain_checks", wraps=acv.read_chain_checks) as read:
-      first = self.verify(cached=True)
-      self.assertEqual(self.verify(cached=True), first)
-      self.assertEqual(read.call_count, 1)
-      self.host.time = lambda: 1000.0 + 61  # ANCHOR_SWEEP_SECONDS is 60
-      self.verify(cached=True)
-      self.assertEqual(read.call_count, 2)
-      self.verify(cached=True, tenant_id="tenant-x")  # another view is another result, but the same chain reads
-      self.assertEqual(read.call_count, 2)
 
   def test_the_tenant_view_recomputes_only_its_entries_names_no_foreign_seq_and_counts_only_its_own(self):
     own = [seq for seq in range(1, 31) if self.audit.raw_entry(seq)["tenant_id"] == "tenant-x"]
@@ -2197,8 +2181,8 @@ class TestMixedBatch(unittest.TestCase):
     self.assertGreaterEqual(len(list(case.store.list_audit_checkpoints(case.store.namespace)[0])), 3)
 
 
-class TestInconclusiveResultsAreNotCached(CheckpointCase):
-  """RM-291 phase 8 fix 1: a failed or refused read is retried on the next call, not remembered for a sweep interval."""
+class TestInconclusiveResultsAreRetried(CheckpointCase):
+  """RM-291 phase 8 fix 1: a failed or refused read is retried on the next call (nothing is cached)."""
 
   def setUp(self):
     super().setUp()
@@ -2220,27 +2204,8 @@ class TestInconclusiveResultsAreNotCached(CheckpointCase):
     self.assertEqual(result["onchain_scan"], "checked")
     self.assertEqual(result["anchors"], "checked")
 
-  def cached_results(self):
-    return len(self.host.__dict__.get("_audit_verify_cache", {}))
-
-  def test_a_conclusive_result_is_remembered(self):
-    acv.verify_chain(self.host, self.store, self.audit)
-    self.assertEqual(self.cached_results(), 1)
-
-  def test_a_result_after_the_budget_was_spent_is_not_remembered(self):
+  def test_a_result_after_the_budget_was_spent_is_unchecked(self):
     ticks = iter([0.0] + [1000.0] * 100)
     with patch.object(acv, "_monotonic", lambda: next(ticks)):
       result = acv.verify_chain(self.host, self.store, self.audit)
     self.assertEqual((result["anchors"], result["onchain_scan"]), ("not_checked", "not_checked"))
-    self.assertEqual(self.cached_results(), 0)
-
-  def test_partial_anchors_are_not_remembered(self):
-    with patch.object(acv, "read_chain_checks", lambda *args: ({}, "partial", 1)):
-      self.assertEqual(acv.verify_chain(self.host, self.store, self.audit)["anchors"], "partial")
-    self.assertEqual(self.cached_results(), 0)
-
-  def test_unread_anchors_are_not_remembered_while_a_row_is_due(self):
-    with patch.object(acv, "read_chain_checks", lambda *args: ({}, "not_checked", 1)):  # the on-chain scan is real: checked
-      result = acv.verify_chain(self.host, self.store, self.audit)
-    self.assertEqual((result["anchors"], result["onchain_scan"]), ("not_checked", "checked"))
-    self.assertEqual(self.cached_results(), 0)

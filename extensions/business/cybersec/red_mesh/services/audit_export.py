@@ -32,8 +32,7 @@ Rules the code below keeps:
   integer belongs is a malformed entry.
 - A document is bounded: `MAX_EXPORT_BYTES` of serialized size, `MAX_EXPORT_ENTRIES` entries and checkpoints. The
   builder refuses a larger document with 413 `export_too_large` before the export is logged; the verifier checks the
-  caller's access before it serializes the document to measure it. Results are cached by the document's sha256 for
-  `ANCHOR_SWEEP_SECONDS`, and one account may make `EXPORT_CALLS_PER_MINUTE` export and verify-with-export calls a
+  caller's access before it serializes the document to measure it. Nothing is cached, and one account may make `EXPORT_CALLS_PER_MINUTE` export and verify-with-export calls a
   minute (429 `rate_limited`).
 
 Accepted limits:
@@ -41,7 +40,6 @@ Accepted limits:
   own that this code could read, so the bound on what is read from the wire is the HTTP transport's.
 - The rate limit is in memory, per node and per process: a restart resets it, and each node counts on its own.
 """
-import hashlib
 import json
 import time
 from datetime import datetime, timezone
@@ -53,7 +51,7 @@ from ..tenancy.engagement_anchors import TX_HASH, _ADDRESS, _HEX32
 from ..tenancy.ports import AuditStoreError
 from . import redmesh_registry as registry
 from ..tenancy.adapters.cstore_audit import AuditReadUnavailable
-from .audit_chain_verify import _cached, anchors_note, chain_top, factory_check, project_foreign, read_chain_checks
+from .audit_chain_verify import anchors_note, chain_top, factory_check, project_foreign, read_chain_checks
 from .config import get_attestation_config
 
 FORMAT = "redmesh.audit-export"
@@ -311,28 +309,20 @@ def _pinned_attester(owner):
 
 
 def verify_export(owner, export):
-  """Verify a document that `check_export` accepted; the result is that of `verify_chain`. Cached by the document's
-  sha256 and the node's pins (registry, proof setting, attester) for `ANCHOR_SWEEP_SECONDS`. A call that is not served
-  from the cache is node-wide: one at a time, and at least `UNCACHED_SPACING_FACTOR * ANCHOR_BUDGET_SECONDS` after the
-  last one, whoever asks; otherwise 429 `rate_limited`."""
+  """Verify a document that `check_export` accepted; the result is that of `verify_chain`. Nothing is cached: every call
+  reads the chain fresh. A call is node-wide: one at a time, and at least `UNCACHED_SPACING_FACTOR * ANCHOR_BUDGET_SECONDS`
+  after the last one, whoever asks; otherwise 429 `rate_limited`."""
   config = get_attestation_config(owner)
-  pins = [config["REGISTRY_ADDRESS"], config["PROOF"], _pinned_attester(owner), config["FACTORY_ADDRESS"], config["DEPLOYMENT_ID_HASH"], config["FACTORY_STATE"]]
-  digest = hashlib.sha256(json.dumps({"export": export, "pins": pins}, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-  def make():
-    now = owner.time()
-    last = owner.__dict__.get("_audit_export_last_uncached")
-    if owner.__dict__.get("_audit_export_running") or (
-        last is not None and 0 <= now - last < UNCACHED_SPACING_FACTOR * config["ANCHOR_BUDGET_SECONDS"]):
-      raise ExportRefused(429, "rate_limited")
-    owner._audit_export_running, owner._audit_export_last_uncached = True, now
-    try:
-      return _verify(owner, export)
-    finally:
-      owner._audit_export_running = False
-
-  return _cached(owner.__dict__.setdefault("_audit_export_verify_cache", {}), digest, owner.time(),
-                 config["ANCHOR_SWEEP_SECONDS"], make)
+  now = owner.time()
+  last = owner.__dict__.get("_audit_export_last_uncached")
+  if owner.__dict__.get("_audit_export_running") or (
+      last is not None and 0 <= now - last < UNCACHED_SPACING_FACTOR * config["ANCHOR_BUDGET_SECONDS"]):
+    raise ExportRefused(429, "rate_limited")
+  owner._audit_export_running, owner._audit_export_last_uncached = True, now
+  try:
+    return _verify(owner, export)
+  finally:
+    owner._audit_export_running = False
 
 
 def _verify(owner, export):

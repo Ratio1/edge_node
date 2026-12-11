@@ -1,10 +1,11 @@
 """RM-308 Codex gate 3 r3 -> g4: one exhaustive table over small chains instead of one test per counterexample.
 
 Every chain of up to four slots, each slot present or missing, every layout of checkpoint ranges, every state of the proof of each
-checkpoint (`proven_match`, `proven_mismatch`, `unavailable`, `not_final`), a right or a wrong root, and (for the pure verifier) a
-stored head one behind and an unreadable compacted range, runs the REAL verifier and compares its reply with one oracle written
-from the contract (design/tenancy/audit-trail.md). The service level (`verify_chain`, with its caches) runs the same table cold,
-warm and after the proofs and the slots a first call lacked have arrived.
+checkpoint (`proven_match`, `proven_mismatch`, `unavailable`, `not_final`), a defect of one checkpoint (a wrong root, or a stored
+status `mismatched` or `failed`), and (for the pure verifier) a stored head one behind and an unreadable compacted range, runs the
+REAL verifier and compares its reply with one oracle written from the contract (design/tenancy/audit-trail.md). The service level
+(`verify_chain`, which caches nothing) runs the same table under an RPC budget (unlimited, none, one receipt), twice, and again
+after the proofs and the slots a first call lacked have arrived.
 
 Invariants (each is also asserted on its own, so a wrong oracle cannot hide a wrong reply):
 - `ok` and `verified` only with full proof over the whole range: no hole, no unreadable range, every checkpoint proven;
@@ -12,8 +13,9 @@ Invariants (each is also asserted on its own, so a wrong oracle cannot hide a wr
 - nothing at or after the first hole is anything but `not_checked`, and no receipt there is read;
 - coverage (`anchored_through`) stops before every range that is not proven, whatever verifies after it;
 - every reply validates against schema v2;
-- a second call (warm cache) never differs from the first, a result that proved less than everything is never remembered, and
-  when the missing proof or slot arrives the next call says so.
+- a stored `mismatched` or `failed` checkpoint is a break and coverage stops before its range;
+- a spent RPC budget leaves the receipts it did not read unproven (`partial`, never `ok`, never `broken`);
+- every call reads every receipt fresh (a second call reads the same ones), and when the missing proof or slot arrives the next call says so.
 """
 import itertools
 import unittest
@@ -30,6 +32,8 @@ from .test_audit_checkpoint import NAMESPACE, Memory, append, stored
 MATCH, MISMATCH, UNAVAILABLE, NOT_FINAL = av.MATCH, av.MISMATCH, av.UNAVAILABLE, "not_final"
 PROOFS = (MATCH, MISMATCH, UNAVAILABLE, NOT_FINAL)
 CHECK = {MATCH: "verified", MISMATCH: "no_receipt", UNAVAILABLE: "unavailable", NOT_FINAL: "not_final"}  # what `_check_row` answers
+STORED = ("mismatched", "failed")  # a checkpoint row's own stored status: never read from the chain
+DEFECTS = ("root",) + STORED
 INF = float("inf")
 TX = "0x" + "ab" * 32
 WRONG_ROOT = "ab" * 32
@@ -47,11 +51,15 @@ def layouts(n):
 
 
 def checkpoint_sets(n, proofs):
-  """`[(seq_from, seq_to, proof, wrong_root)]`: every layout x every proof per range x no wrong root or exactly one."""
+  """`[(seq_from, seq_to, proof, defect)]`: every layout x every proof per range x no defect or exactly one (`DEFECTS`).
+  A stored status is never read from the chain, so its row carries only the proof `MATCH`."""
   for ranges in layouts(n):
     for states in itertools.product(proofs, repeat=len(ranges)):
-      for wrong in [None] + list(range(len(ranges))):
-        yield tuple((low, high, state, index == wrong) for index, ((low, high), state) in enumerate(zip(ranges, states)))
+      for wrong in [None] + [(index, kind) for index in range(len(ranges)) for kind in DEFECTS]:
+        if wrong and wrong[1] in STORED and states[wrong[0]] != MATCH:
+          continue
+        yield tuple((low, high, state, wrong[1] if wrong and wrong[0] == index else False)
+                    for index, ((low, high), state) in enumerate(zip(ranges, states)))
 
 
 def slot_sets(n, outside=()):
@@ -69,10 +77,15 @@ def expect(scenario):
   hole = next((seq for seq in range(1, top + 1) if seq not in present and seq not in gapped), None)
   limit = INF if hole is None else hole
   lost = min(limit, gap[0] if gap else INF)  # the first slot nothing proves
-  states, mismatched, unproven = [], [], []
+  states, mismatched, unproven, stored = [], [], [], []
   for low, high, proof, wrong in cps:
     if high >= limit:  # past the hole nothing is read, judged or credited
       states.append("not_checked")
+      continue
+    if wrong in STORED:  # the row's own stored failure is a break whatever it holds, and no receipt was read for it
+      stored.append(low)
+    if wrong in STORED:
+      states.append("not_checked" if high >= lost else "local_only")
     elif (high < lost and wrong) or proof == MISMATCH:  # a hash inside an unread range is a claim, never compared
       states.append("mismatched")
       mismatched.append(low)
@@ -84,10 +97,10 @@ def expect(scenario):
       states.append("not_checked")
       unproven.append(low)
   behind = head < max([high for _, high, _, _ in cps if high < limit], default=0)
-  broken = bool(mismatched) or behind
+  broken = bool(mismatched) or bool(stored) or behind
   partial = (gap is not None and gap[0] < limit) or bool(unproven)
   status = "broken" if broken else "replica_incomplete" if hole else "partial" if partial else "ok"
-  stop = min([lost] + unproven + mismatched)
+  stop = min([lost] + unproven + mismatched + stored)  # coverage ends at the start of a range nothing proves, a stored failure too
   covered = max([0] + [high for state, (_, high, _, _) in zip(states, cps) if state == "verified" and high < stop])
   last = hole - 1 if hole else top
   return {"status": status, "hole": hole, "states": states, "covered": covered, "entries": last, "not_anchored": last - covered, "broken": broken}
@@ -98,9 +111,9 @@ def invariants(test, reply, scenario, expected):
   _, _, gap, _, cps = scenario
   hole = expected["hole"]
   states = [item["status"] for item in reply["checkpoints"]]
-  test.assertEqual(schema.errors({**reply, "chain_id": NAMESPACE, "anchors": "not_checked", "unchecked": 0, "factory_check": "skipped",
-                                  "checked_at": "2026-12-11T00:00:00+00:00",
-                                  "checkpoints": [{**item, "anchor_status": "submitted"} for item in reply["checkpoints"]]}), [], reply)
+  # the pure verifier lacks the service's fields: they are added only where absent, so a service reply is validated as returned
+  fields = {"chain_id": NAMESPACE, "anchors": "not_checked", "unchecked": 0, "factory_check": "skipped", "checked_at": "2026-12-11T00:00:00+00:00"}
+  test.assertEqual(schema.errors({**fields, **reply, "checkpoints": [{"anchor_status": "submitted", **item} for item in reply["checkpoints"]]}), [], reply)
   if reply["ok"]:  # full proof over the whole range
     test.assertTrue(hole is None and gap is None and set(states) <= {"verified"} and reply["status"] == "ok", (scenario, reply))
   test.assertEqual(reply["ok"], reply["status"] == "ok")
@@ -113,6 +126,10 @@ def invariants(test, reply, scenario, expected):
     found = reply["break"]
     test.assertTrue(found["kind"] in ("checkpoint", "head") and (found["kind"] == "head" or hole is None or found["seq_to"] < hole), (scenario, reply))
   covered = reply["anchored_through"]
+  for (low, high, _, wrong), state in zip(cps, states):
+    if wrong in STORED and (hole is None or high < hole):  # a stored failure is a break and ends the coverage at its range start
+      test.assertNotEqual(reply["status"], "ok", (scenario, reply))
+      test.assertTrue(covered < low, (scenario, reply))
   if covered:
     test.assertTrue(hole is None or covered < hole)
     test.assertTrue(all(state == "verified" for (_, high, _, _), state in zip(cps, states) if high <= covered), (scenario, reply))
@@ -127,10 +144,10 @@ def pure(scenario):
   top = max([head] + [high for _, high, _, _ in cps])
   slots = [seq for seq in range(1, top + 1) if seq in present]
   gaps = {gap[0]: (gap[1], ITEMS[gap[1] - 1]["entry_hash"], "unavailable", ITEMS[gap[0] - 2]["entry_hash"] if gap[0] > 1 else None, gap[0])} if gap else None
-  rows = [{"seq_from": low, "seq_to": high, "root_hash": WRONG_ROOT if wrong else ITEMS[high - 1]["entry_hash"], "status": "submitted", "tx_hash": TX}
-          for low, high, _, wrong in cps]
+  rows = [{"seq_from": low, "seq_to": high, "root_hash": WRONG_ROOT if wrong == "root" else ITEMS[high - 1]["entry_hash"],
+           "status": wrong if wrong in STORED else "submitted", "tx_hash": TX} for low, high, _, wrong in cps]
   return av.verify_entries([ITEMS[seq - 1] for seq in slots], chain_id=NAMESPACE, checkpoints=rows,
-                           chain_checks={high: CHECK[proof] for _, high, proof, _ in cps},
+                           chain_checks={high: CHECK[proof] for _, high, proof, wrong in cps if wrong not in STORED},
                            head={"seq": head, "entry_hash": ITEMS[head - 1]["entry_hash"]}, top=top, slots=slots, gaps=gaps)
 
 
@@ -161,8 +178,9 @@ def base_fields(n):
 class Service:
   """`verify_chain` over a real CStore chain and stubbed registry reads: each row answers what its scenario says."""
 
-  def __init__(self, scenario):
+  def __init__(self, scenario, budget=None):
     self.n, self.present, _, _, self.cps = scenario
+    self.budget = budget  # receipts the RPC budget allows before it is spent (None: no limit)
     self.table = {high: proof for _, high, proof, _ in self.cps}
     self.reads = []
     self.memory = Memory()
@@ -171,8 +189,8 @@ class Service:
     for seq in range(1, self.n + 1):
       if seq not in self.present:
         del self.memory.fields[(self.audit.chain_key, f"{seq:012d}")]
-    rows = {f"{high:012d}": {"seq_from": low, "seq_to": high, "root_hash": WRONG_ROOT if wrong else ITEMS[high - 1]["entry_hash"],
-                             "status": "submitted", "tx_hash": TX} for low, high, _, wrong in self.cps}
+    rows = {f"{high:012d}": {"seq_from": low, "seq_to": high, "root_hash": WRONG_ROOT if wrong == "root" else ITEMS[high - 1]["entry_hash"],
+                             "status": wrong if wrong in STORED else "submitted", "tx_hash": TX} for low, high, _, wrong in self.cps}
     self.store = SimpleNamespace(list_audit_checkpoints=lambda namespace: (dict(rows), []))
     self.owner = SimpleNamespace(time=lambda: 1000.0, get_attestation_status=lambda check_registry=False: {"state": "enabled"},
                                  _attestation_expected_chain_id=lambda: 1, _attestation_web3=lambda **options: SimpleNamespace(eth=SimpleNamespace()))
@@ -188,23 +206,27 @@ class Service:
     self.reads.clear()
 
     def check_row(chain, row):
+      if self.budget is not None and len(self.reads) >= self.budget:
+        raise TimeoutError("the RPC budget is spent")  # what `_BudgetedWeb3` raises: the reading stops, the rest is unchecked
       self.reads.append(row["seq_to"])
       return CHECK[self.table[row["seq_to"]]]
     with patch.object(acv, "get_attestation_config", lambda owner: self.config), patch.object(acv, "_check_row", check_row), \
          patch.object(acv, "read_onchain_extras", lambda *args, **kwargs: ([], "checked")), \
          patch.object(acv.registry, "check_registry", lambda *args: (True, "")), patch.object(acv.registry, "check_factory", lambda *args: (True, "")):
       reply = acv.verify_chain(self.owner, self.store, self.audit)
-    return {key: value for key, value in reply.items() if key != "checked_at"}
+    return reply
 
 
 def service_scenarios():
+  """`(scenario, budget)`: the RPC budget is unlimited, spent at once, or spent after one receipt."""
   for n in (1, 2, 3):
     for cps in checkpoint_sets(n, PROOFS):
       for present in slot_sets(n):
-        yield (n, present, None, n, cps)
+        for budget in (None, 0, 1):
+          yield (n, present, None, n, cps), budget
   for cps in checkpoint_sets(4, (MATCH, UNAVAILABLE)):
     for present in slot_sets(4):
-      yield (4, present, None, 4, cps)
+      yield (4, present, None, 4, cps), None
 
 
 # the nine counterexamples of Codex gate 3 r3 that a chain of up to four slots can show (the others: the predecessor of an export is
@@ -213,7 +235,7 @@ ALL4 = frozenset({1, 2, 3, 4})
 COUNTEREXAMPLES = {
   "1 unavailable range 1-2, 3-4 verified": (4, ALL4, None, 4, ((1, 2, UNAVAILABLE, False), (3, 4, MATCH, False))),
   "5 hole at 2, head 3, checkpoint ending at 4": (4, frozenset({1, 3, 4}), None, 3, ((1, 4, MATCH, False),)),
-  "6 checkpoint 1-4 over an unreadable range at 2, endpoint differs": (4, frozenset({1, 3, 4}), (2, 2), 4, ((1, 4, MATCH, True),)),
+  "6 checkpoint 1-4 over an unreadable range at 2, endpoint differs": (4, frozenset({1, 3, 4}), (2, 2), 4, ((1, 4, MATCH, "root"),)),
 }
 SERVICE_COUNTEREXAMPLES = {
   "2 indexing receipt, then readable": (3, frozenset({1, 2, 3}), None, 3, ((1, 3, UNAVAILABLE, False),)),
@@ -240,26 +262,29 @@ class TestEveryProofState(unittest.TestCase):
     self.assertGreater(count, 100000)
     print(f"[property] pure verifier scenarios: {count}")
 
-  def test_verify_chain_keeps_every_invariant_cold_warm_and_after_the_proof_or_the_slots_arrive(self):
+  def test_verify_chain_keeps_every_invariant_fresh_under_every_budget_and_after_the_proof_or_the_slots_arrive(self):
     count, seen, failures = 0, set(), []
-    for scenario in service_scenarios():
+    for scenario, budget in service_scenarios():
       count += 1
-      if scenario in SERVICE_COUNTEREXAMPLES.values():
+      if budget is None and scenario in SERVICE_COUNTEREXAMPLES.values():
         seen.add(scenario)
-      service, expected = Service(scenario), expect(scenario)
+      service = Service(scenario, budget)
       try:
+        hole = expect(scenario)["hole"]
+        # The receipts one call may read: newest first, none past the hole, none for a stored status. The budget cuts the rest.
+        readable = sorted((high for _, high, _, wrong in scenario[4] if wrong not in STORED and (hole is None or high < hole)), reverse=True)
+        reads = readable if budget is None else readable[:budget]
+        cut = {high for high in readable if high not in reads}
+        effective = (*scenario[:4], tuple((low, high, UNAVAILABLE if high in cut else proof, wrong) for low, high, proof, wrong in scenario[4]))
+        expected = expect(effective)
         cold = service.call()
-        invariants(self, cold, scenario, expected)
-        hole = expected["hole"]
-        self.assertTrue(all(hole is None or seq < hole for seq in service.reads), (scenario, service.reads))  # no receipt past the hole is read
-        warm_reads = service.call(), list(service.reads)
-        self.assertEqual(warm_reads[0], cold, scenario)  # a second call never differs without new proof
-        final = hole is None and all(proof in (MATCH, MISMATCH) for _, _, proof, _ in scenario[4])
-        if final:
-          self.assertEqual(warm_reads[1], [], scenario)  # a final proven result is remembered
-        unproven = [high for _, high, proof, _ in scenario[4] if proof in (UNAVAILABLE, NOT_FINAL) and (hole is None or high < hole)]
-        self.assertTrue(set(unproven) <= set(warm_reads[1]), (scenario, warm_reads))  # an unavailable or not final answer is never remembered
+        invariants(self, cold, effective, expected)
+        self.assertEqual(service.reads, reads, scenario)  # every receipt is read fresh, none past the hole
+        self.assertEqual(cold["anchors"] == "partial", bool(cut or any(proof in (UNAVAILABLE, NOT_FINAL) for _, high, proof, _ in effective[4] if high in readable)), scenario)
+        again = service.call()
+        self.assertEqual((service.reads, {k: v for k, v in again.items() if k != "checked_at"}), (reads, {k: v for k, v in cold.items() if k != "checked_at"}), scenario)  # nothing remembered: the same fresh read
         service.table = {high: MATCH if proof in (UNAVAILABLE, NOT_FINAL) else proof for high, proof in service.table.items()}
+        service.budget = None
         service.backfill()
         arrived = (scenario[0], service.present, None, scenario[3],
                    tuple((low, high, MATCH if proof in (UNAVAILABLE, NOT_FINAL) else proof, wrong) for low, high, proof, wrong in scenario[4]))

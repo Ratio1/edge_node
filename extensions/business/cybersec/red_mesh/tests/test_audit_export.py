@@ -364,12 +364,11 @@ class TestVerifyCost(ExportCase):
     self.assertEqual(self.verify({"mode": "full", "format": "junk"}, self.alice)["error"], "not_found")
     self.assertEqual(self.verify({"mode": "tenant", "tenant_id": "tenant-y", "format": "junk"}, self.alice)["error"], "not_found")
 
-  def test_one_document_is_checked_against_the_chain_once_per_sweep_interval(self):
+  def test_every_verify_checks_the_document_against_the_chain_fresh(self):
     document = self.doc()
     with patch.object(audit_export, "read_chain_checks", wraps=audit_export.read_chain_checks) as read:
-      first, second = self.verify(document), self.verify(copy.deepcopy(document))
-    self.assertEqual(read.call_count, 1)
-    self.assertEqual(first["data"]["checked_at"], second["data"]["checked_at"])
+      self.verify(document), self.verify(copy.deepcopy(document))
+    self.assertEqual(read.call_count, 2)  # nothing is cached
 
   def test_export_and_verify_calls_of_one_account_share_a_limit_of_six_a_minute(self):
     document = self.doc()  # the first of the admin's six calls
@@ -551,13 +550,13 @@ class TestReceiptKeyedByRow(ExportCase):
 
 
 class TestNodeWideBound(ExportCase):
-  def test_uncached_verifies_are_spaced_across_accounts_and_a_cached_repeat_is_free(self):
+  def test_verifies_are_spaced_across_accounts(self):
     mine, hers = self.doc(), self.doc(self.alice, tenant_id="tenant-x")
     with patch.object(audit_export, "UNCACHED_SPACING_FACTOR", 3):
       self.assertTrue(self.verify(mine)["success"])
       limited = self.verify(hers, self.alice)
       self.assertEqual((limited["status_code"], limited["error"]), (429, "rate_limited"))
-      self.assertTrue(self.verify(copy.deepcopy(mine))["success"])  # cached: no work, no slot
+      self.assertEqual(self.verify(copy.deepcopy(mine))["error"], "rate_limited")  # a repeat takes a slot like any other
       self.plugin.time = lambda: 1000.0
       self.assertTrue(self.verify(hers, self.alice)["success"])
 
@@ -681,12 +680,12 @@ class TestExportNeverHidesBrokenState(ExportCase):
         self.assertEqual(self.verify(document)["error"], "export_invalid")
 
 
-class TestCacheKeyAndBinding(ExportCase):
-  def test_the_cache_key_holds_the_pinned_attester(self):
+class TestPinsAndBinding(ExportCase):
+  def test_the_pinned_attester_changes_the_answer(self):
     document = self.doc()
     self.assertTrue(self.verify(document)["data"]["ok"])
     self.plugin._attestation_get_tenant_private_key = lambda: KEY2
-    self.assertFalse(self.verify(copy.deepcopy(document))["data"]["ok"])  # not the answer cached for the other pin
+    self.assertFalse(self.verify(copy.deepcopy(document))["data"]["ok"])
 
   def test_the_result_names_the_mode_and_the_tenant_of_the_document(self):
     tenant = self.verify(self.doc(self.alice, tenant_id="tenant-x"), self.alice)["data"]
