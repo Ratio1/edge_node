@@ -488,12 +488,56 @@ class _DauthDeploymentSecretsMixin:
             and type(row.get("sequence")) is int and row["sequence"] > 0
             and self.bc.verify(row, return_full_info=True, log_hash_sign_fails=False).valid)
 
-  def _accepted_fallback_lineage(self, job_id, operation, plan, latest, known):
+  def _fallback_before_settings(self, operation, pointer, records):
+    """Trace successful same-placement settings edits to an earlier fallback.
+
+    Parameters
+    ----------
+    operation, pointer, records
+      Authorized mutation, authenticated current publication and locally signed history.
+
+    Returns
+    -------
+    dict or None
+      Earlier fallback snapshot with its exact signed publication.
+
+    Examples
+    --------
+    >>> dauth._fallback_before_settings(operation, pointer, records)  # doctest: +SKIP
+    """
+    source, cid = pointer["operation_id"], pointer["pipeline_cid"]
+    revision, writer = pointer["revision"], pointer["coordinator"]
+    scoped = {}
+    for row in records:
+      if (isinstance(row, dict) and isinstance(row.get("operation_id"), str)
+          and all(row.get(field) == operation.get(field) for field in ("job_id", "owner", "app_id", "network"))):
+        scoped.setdefault(row["operation_id"], []).append(row)
+    while isinstance(source, str) and source and type(revision) is int:
+      matched = [row for row in scoped.get(source, ()) if self._signed_handoff_row(row)]
+      row = max(matched, key=lambda item: item["sequence"], default={})
+      if (not row or (writer is not None and row["coordinator"] != writer) or row.get("target_revision") != revision
+          or row.get("phase") != "completed" or row.get("outcome") != "succeeded"
+          or any(other["sequence"] == row["sequence"] and other != row for other in matched)):
+        return None  # An ambiguous, unfinished or mismatched settings edit cannot carry previous scope.
+      if row.get("stateless_fallback") is True:
+        published = row.get("replacement_publication") or {}
+        return row if published.get("pipeline_cid") == cid else None
+      if (row.get("kind") != "update" or row.get("mutation") is not None
+          or not row.get("nodes") or set(row["nodes"]) != set(row.get("previous_nodes", ()))):
+        return None  # Only ordinary edits that retained their placement can bridge to the earlier fallback.
+      previous, generation = row.get("previous_operation_id"), row.get("previous_revision")
+      if (not isinstance(previous, str) or row.get("previous_secret_revision") != previous + ":deploy"
+          or type(generation) is not int or not 0 <= generation < revision):
+        return None
+      source, cid, revision, writer = previous, row.get("previous_pipeline_cid"), generation, None
+    return None
+
+  def _accepted_fallback_lineage(self, job_id, operation, plan, records, latest, known):
     """Follow authenticated fallback publications from the exact predecessor of this action.
 
     Parameters
     ----------
-    job_id, operation, plan, latest, known
+    job_id, operation, plan, records, latest, known
       Escrow job, authenticated action and plan, verified local snapshots and protected custody markers.
 
     Returns
@@ -503,7 +547,7 @@ class _DauthDeploymentSecretsMixin:
 
     Examples
     --------
-    >>> dauth._accepted_fallback_lineage("7", operation, plan, history, markers)  # doctest: +SKIP
+    >>> dauth._accepted_fallback_lineage("7", operation, plan, records, history, markers)  # doctest: +SKIP
     """
     fallback = operation.get("stateless_fallback") is True
     pointer = plan.get("stateless_prior_pointer" if fallback else "canonical_record")
@@ -524,7 +568,14 @@ class _DauthDeploymentSecretsMixin:
       if child is not None and (row is None or row.get("phase") != "completed"):
         row = fallback_prior_publication(self, child, child_plan) or row  # Verify the original publisher's frozen snapshot.
       if not row or row.get("stateless_fallback") is not True:
-        break  # Other lifecycle operations cannot confer rights over an unrelated foreign handoff.
+        prior = self._fallback_before_settings(operation, pointer, records)
+        if not prior or prior.get("target_revision", 0) >= pointer["revision"]:
+          break  # No exact earlier fallback can be reached through completed settings edits.
+        pointer = prior["replacement_publication"]
+        expected_cid = pointer["pipeline_cid"]
+        child, child_plan = None, None  # The authenticated settings chain has already linked this older publication.
+        latest[prior["operation_id"]] = prior
+        continue
       if (not self._signed_handoff_row(row) or row.get("mutation") != STATELESS_REPLACEMENT
           or row.get("phase") != "completed" or row.get("outcome") != "succeeded" or known.get(source) != writer
           or row.get("coordinator") != writer or row.get("replacement_publication") != pointer
@@ -597,7 +648,7 @@ class _DauthDeploymentSecretsMixin:
       # Use the original signed snapshot from the plan even while its author cannot serve the replica.
       latest.setdefault(fallback_parent["operation_id"], fallback_parent)
     offline_delete = operation["kind"] == "delete" and operation.get("stateless_fallback_delete") is True
-    lineage = self._accepted_fallback_lineage(job_id, operation, plan, latest, known) if fallback or offline_delete else {}
+    lineage = self._accepted_fallback_lineage(job_id, operation, plan, records, latest, known) if fallback or offline_delete else {}
     for source, (row, _) in lineage.items():
       latest[source] = row  # A signed plan can recover the exact departed publisher after its replica disappears.
     if fallback and any(

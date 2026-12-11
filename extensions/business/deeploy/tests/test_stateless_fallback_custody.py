@@ -286,6 +286,60 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
     self.assertTrue(self.state.secrets[REVISIONS, grant]["revoked"])
 
+  def test_settings_after_fallback_still_allow_whole_job_delete(self):
+    """Keep normal edit and delete available after a fallback settles every worker.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      A successful ordinary settings publication retains the accepted fallback history.
+
+    Examples
+    --------
+    >>> case.test_settings_after_fallback_still_allow_whole_job_delete()  # doctest: +SKIP
+    """
+    _, _, first, plan = self._scenario(linked=False)
+    config = plan["configs"].pop(TARGET)
+    config["DEEPLOY_SPECS"]["current_target_nodes"] = [SAVED]
+    plan["configs"][SAVED] = config
+    first.update(nodes=[SAVED], instances={SAVED: first["instances"][TARGET]}, replacement_licenses={SAVED: [71, "license-owner"]},
+                 plan_cid=self.state.blobs.add_json(plan))  # Reuse the exact historical worker and settle the previous placement.
+    self._save_row(self.new, first)
+    self._custody("prepare", first)
+    pointer = self._publication(first, plan)
+    self._custody("commit", first, pointer=pointer)
+    first.update(phase="completed", outcome="succeeded", sequence=3)
+    self._save_row(self.new, first)
+
+    for policy in ("always", "unless-stopped"):
+      published = self.state.blobs.get_json(pointer["pipeline_cid"])
+      config = copy.deepcopy(published)
+      config["PLUGINS"][0]["INSTANCES"][0]["RESTART_POLICY"] = policy
+      request = dict(job_id=7, expected_revision=pointer["revision"], request_id="ordinary-" + policy)
+      self.assertIsNone(self.new._find_request_operation(request, "owner", "update"))
+      accepted = self.new._admit_prepared_deployment(request, {"escrow_owner": "owner"}, "app", {SAVED: config}, published, False)
+      update = self.new._operation_records(operation_id=accepted["operation_id"], own_only=True)[accepted["operation_id"]]
+      report(self.state, update, "retire", "stopped")
+      self.new._advance_deployment_operation(update)
+      report(self.state, update, "deploy", "ready")
+      self.new._advance_deployment_operation(update)
+      self.new._advance_deployment_operation(update)
+      pointer = self.state.public[POINTERS, "7"]
+      self.assertEqual((update["outcome"], pointer["operation_id"]), ("succeeded", update["operation_id"]))
+
+    request = dict(job_id=7, request_id="authorized-delete", expected_revision=pointer["revision"])
+    accepted = self.new._admit_delete_operation(request, {"escrow_owner": "owner"})
+    deletion = self.new._operation_records(operation_id=accepted["operation_id"], own_only=True)[accepted["operation_id"]]
+    self.assertEqual(deletion["previous_nodes"], [SAVED])
+    self.new._advance_delete_operation(deletion)
+    report(self.state, deletion, "retire", "stopped")
+    self.new._advance_delete_operation(deletion)
+    self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
+
   def test_successive_fallback_then_delete_recovers_both_departed_writers(self):
     _, parent, first, first_plan = self._scenario()
     self._custody("prepare", first)
