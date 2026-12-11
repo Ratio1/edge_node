@@ -629,6 +629,127 @@ class JobRepairHttpTests(unittest.TestCase):
     child = self.replay.c._operation_records()[result["operation_id"]]
     self.assertIn("late-worker", child["unconfirmed_previous_nodes"])
 
+  def _prepare_presence_relay(self):
+    """Provide disposable transport inputs for the normal preview and update handlers.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    Mock
+      Captured outgoing encrypted envelopes.
+
+    Examples
+    --------
+    >>> case._prepare_presence_relay()  # doctest: +SKIP
+    """
+    self.api._repair_relay_pending = {}
+    self.api.const = self.replay.c.const
+    self.api.create_postponed_request = PostponedRequest  # The fixture has no running HTTP plugin monitor.
+    self.api._is_repair_relay_oracle = lambda oracle: oracle in ("oracle", "original")
+    self.api.receive_and_decrypt_payload = lambda payload: payload
+    self.api.send_encrypted_payload = Mock()
+    return self.api.send_encrypted_payload
+
+  def test_stateless_preview_keeps_original_after_timely_presence_reply(self):
+    """Keep the original route when its released handler gave a timely reply.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Executes the preview solver past its bound after recording a valid reply.
+
+    Examples
+    --------
+    >>> case.test_stateless_preview_keeps_original_after_timely_presence_reply()  # doctest: +SKIP
+    """
+    request = self.replacement_request()
+    outgoing = self._prepare_presence_relay()
+    original = dict(request["repair"]["proposal"], coordinator="original")
+    self.api._stateless_replacement_proposal = lambda *_: (original, self.replay.stored)
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      pending = self.api.get_job_repair_preview(dict(self.read, replace_stateless=True))
+      self.assertIsInstance(pending, PostponedRequest)
+      envelope = outgoing.call_args.kwargs[_RELAY_KEY]
+      self.assertEqual((envelope["method"], envelope["request"]), ("preview", {"coordinator": "original"}))
+      clock.return_value = 107.9
+      reply = {"id": envelope["id"], "method": "reply", "result": {"status": "blocked", "reason": "A nonce is required."}}
+      self.api._handle_job_repair_peer({self.api.const.PAYLOAD_DATA.EE_SENDER: "original", _RELAY_KEY: reply}, authenticated=True)
+      clock.return_value = 108.1
+      result = pending.get_solver_method()(**pending.get_method_kwargs())
+    self.assertEqual(result["status"], "reviewable")
+    self.assertEqual(result["proposal"], original)
+    self.assertEqual(self.replay.c.commands, [])
+
+  def test_stateless_fallback_first_admission_rechecks_returning_original(self):
+    """Offer the local oracle after timeout and refuse first admission if the original returns.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Duplicate attempts share one probe and stop before custody.
+
+    Examples
+    --------
+    >>> case.test_stateless_fallback_first_admission_rechecks_returning_original()  # doctest: +SKIP
+    """
+    request = self.replacement_request()
+    outgoing = self._prepare_presence_relay()
+    original = dict(request["repair"]["proposal"], coordinator="original")
+    self.api._stateless_replacement_proposal = lambda *_: (original, self.replay.stored)
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      preview = self.api.get_job_repair_preview(dict(self.read, replace_stateless=True))
+      clock.return_value = 108.1
+      fallback = preview.get_solver_method()(**preview.get_method_kwargs())["proposal"]
+      self.assertEqual(fallback, dict(original, coordinator=self.api.bc.address))
+      request["repair"]["proposal"] = fallback
+      pending = self.api.repair_update_pipeline(request)
+      self.assertIsInstance(pending, PostponedRequest)
+      self.assertIsInstance(self.api.repair_update_pipeline(request), PostponedRequest)
+      self.assertEqual(outgoing.call_count, 2)  # One preview probe and one shared admission probe.
+      envelope = outgoing.call_args.kwargs[_RELAY_KEY]
+      reply = {"id": envelope["id"], "method": "reply", "result": {"status": "blocked"}}
+      self.api._handle_job_repair_peer({self.api.const.PAYLOAD_DATA.EE_SENDER: "original", _RELAY_KEY: reply}, authenticated=True)
+      refused = pending.get_solver_method()(**pending.get_method_kwargs())
+    self.assertEqual(refused["error"]["code"], "REPLACEMENT_REVIEW_STALE")
+    self.assertFalse(self.replay.http.called)
+    self.assertEqual(self.replay.c.commands, [])
+
+  def test_stateless_exact_retry_skips_presence_after_acceptance(self):
+    """Keep the original accepting oracle and ID on an exact retry.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      A remembered fallback review cannot re-trigger first-admission checks.
+
+    Examples
+    --------
+    >>> case.test_stateless_exact_retry_skips_presence_after_acceptance()  # doctest: +SKIP
+    """
+    request = self.replacement_request()
+    accepted = self.api.repair_update_pipeline(copy.deepcopy(request))
+    self.assertEqual(accepted["status_code"], 202)
+    outgoing = self._prepare_presence_relay()
+    original = dict(request["repair"]["proposal"], coordinator="original")
+    self.api._replacement_fallback_preview(dict(status="reviewable", proposal=original))
+    self.assertEqual(self.api.repair_update_pipeline(request)["operation_id"], accepted["operation_id"])
+    outgoing.assert_not_called()
+
   def test_stateless_replacement_does_not_elect_a_local_fallback(self):
     self.replacement_request()
     c = self.replay.c

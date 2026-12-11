@@ -167,6 +167,41 @@ def tracks_placement_handoff(operation):
   return operation.get("mutation") == "node_relink" and "published_previous_nodes" not in operation
 
 
+def fallback_prior_publication(plugin, replacement, plan):
+  """Authenticate the immediate older fallback publication preserved in a signed plan.
+
+  Parameters
+  ----------
+  plugin, replacement, plan
+    Oracle verifier, authenticated successor and its immutable plan.
+
+  Returns
+  -------
+  dict or None
+    An exact signed prior fallback publication from another generation.
+
+  Examples
+  --------
+  >>> fallback_prior_publication(plugin, replacement, plan)  # doctest: +SKIP
+  """
+  prior, pointer = plan.get("stateless_prior_snapshot"), plan.get("stateless_prior_pointer")
+  if not isinstance(prior, dict) or not isinstance(pointer, dict):
+    return None
+  if (prior.get("stateless_fallback") is not True or prior.get("outcome") != "succeeded" or prior.get("phase") != "completed"
+      or prior.get("coordinator") != prior.get("EE_SENDER") or pointer.get("coordinator") != pointer.get("EE_SENDER")
+      or pointer.get("operation_id") != prior.get("operation_id") or pointer.get("coordinator") != prior.get("coordinator")
+      or str(pointer.get("job_id")) != str(replacement.get("job_id")) or pointer.get("deleted") is not False
+      or pointer.get("pipeline_cid") != replacement.get("previous_pipeline_cid")
+      or pointer.get("EE_SIGN") != replacement.get("predecessor_pointer_signature")
+      or pointer.get("plan_cid") != prior.get("plan_cid") or pointer.get("revision") != prior.get("target_revision")
+      or type(prior.get("target_revision")) is not int or prior["target_revision"] >= replacement["target_revision"]
+      or any(prior.get(field) != replacement.get(field) for field in ("job_id", "app_id", "owner", "network"))
+      or not plugin.bc.verify(prior, return_full_info=True, log_hash_sign_fails=False).valid
+      or not plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
+    return None
+  return prior
+
+
 def foreign_stateless_child(parent, records, *, terminal=False):
   """Match a verified replacement snapshot to its original retirement.
 
@@ -1118,11 +1153,18 @@ class _DeploymentOperationsMixin:
     >>> plugin._stateless_replacement_history(31, 'saved-cid', 'app', owner)  # doctest: +SKIP
     """
     records = self._operation_records(job_id=job_id)
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+    tracked = (isinstance(pointer, dict) and pointer.get("pipeline_cid") == cid and not pointer.get("deleted")
+               and str(pointer.get("job_id")) == str(job_id) and self._verify_operation_record(pointer, "coordinator"))
     for row in (self.chainstore_hgetall(OPERATIONS_HKEY) or {}).values():
-      # Only a historical relink associated with this exact saved publication is recoverable.
-      if (not isinstance(row, dict) or row.get("mutation") != "node_relink" or row.get("kind") != "update"
-          or row.get("job_id") != job_id or row.get("network") != self.evm_network or row.get("app_id") != app_id
-          or row.get("previous_pipeline_cid") != cid or str(row.get("owner", "")).lower() != owner.lower()):
+      if (not isinstance(row, dict) or row.get("job_id") != job_id or row.get("network") != self.evm_network
+          or row.get("app_id") != app_id or str(row.get("owner", "")).lower() != owner.lower()):
+        continue
+      published = (tracked and row.get("operation_id") == pointer.get("operation_id")
+                   and row.get("coordinator") == pointer["coordinator"] and row.get("target_revision") == pointer.get("revision")
+                   and row.get("plan_cid") == pointer.get("plan_cid", row.get("plan_cid")))
+      relink = row.get("mutation") == "node_relink" and row.get("kind") == "update" and row.get("previous_pipeline_cid") == cid
+      if not (published or relink):
         continue
       op_id, sequence, coordinator = (row.get(key) for key in ("operation_id", "sequence", "coordinator"))
       if (type(sequence) is not int or not isinstance(op_id, str) or not isinstance(coordinator, str)
@@ -1154,13 +1196,20 @@ class _DeploymentOperationsMixin:
     >>> coordinator._with_stateless_fallback_sources({})
     {}
     """
-    for replacement in tuple(records.values()):
+    pending = list(records.values())
+    for replacement in pending:
       ref = replacement.get("repair_parent") or {}
       if (replacement.get("stateless_fallback") is not True or replacement.get("phase") != "completed"
-          or (replacement.get("outcome") != "succeeded" and not replacement.get("dispatched_nodes"))
-          or not ref.get("operation_id") or ref["operation_id"] in records):
+          or (replacement.get("outcome") != "succeeded" and not replacement.get("dispatched_nodes"))):
         continue
-      original = self._load_operation_plan(replacement).get("stateless_parent_snapshot")
+      plan = self._load_operation_plan(replacement)
+      prior = fallback_prior_publication(self, replacement, plan)
+      if prior and prior["operation_id"] not in records:
+        records[prior["operation_id"]] = prior  # The exact prior pointer identifies the departed publisher.
+        pending.append(prior)  # Follow only older authenticated fallback publications.
+      if not ref.get("operation_id") or ref["operation_id"] in records:
+        continue
+      original = plan.get("stateless_parent_snapshot")
       if (not self._verify_operation_record(original, "coordinator")
           or any(original.get(key) != value for key, value in ref.items())
           or not foreign_stateless_child(original, (replacement,), terminal=True)):
@@ -1924,9 +1973,10 @@ class _DeploymentOperationsMixin:
     historical_parent = None
     operation_id = hashlib.sha256(self.bc.address.encode()).hexdigest()[:16] + "-" + uuid.uuid4().hex
     revision = self._next_deployment_revision(job_id, previous_revision)
-    if fallback and (ref := replacement["proposal"].get("parent")):
+    if fallback:
       cid = replacement["proposal"]["pipeline_cid"]
       history = self._stateless_replacement_history(job_id, cid, app_id, owner)
+    if fallback and (ref := replacement["proposal"].get("parent")):
       historical_parent = history.get(ref["operation_id"])
       if not historical_parent or any(historical_parent.get(key) != value for key, value in ref.items()):
         raise StaleReplacementReviewError("The historical retirement changed while preparing the replacement.")
@@ -2041,6 +2091,8 @@ class _DeploymentOperationsMixin:
           or pointer.get("deleted") or not self._verify_operation_record(pointer, "coordinator")):
         raise StaleReplacementReviewError("The signed publication changed during the fallback review.")
       plan["stateless_prior_pointer"] = pointer  # Keep the exact pointer for custody retries after publication.
+      if isinstance(pointer, dict) and (published := history.get(pointer.get("operation_id"))):
+        plan["stateless_prior_snapshot"] = published  # Later successors retain this signed publication without its writer.
       if historical_parent:
         plan["stateless_parent_snapshot"] = historical_parent  # Preserve A's own signature and alias source plan.
     if certified_stack:
