@@ -15,7 +15,10 @@ Rules the code below keeps:
   (a bare hex file, or a `NAME=value` line, `--key-var`), never prints it and never puts it in an error.
 - `--eth-cap` (default 0.0005 ETH) bounds the spend: the plan is refused when its estimate is over the cap, and the run
   stops when the spend so far plus the next estimate would pass it. Nothing is written after a stop; a rerun skips
-  what is already anchored.
+  what is already anchored. Each send counts its L2 worst case plus the L1 data fee (the GasPriceOracle's quote, +25%);
+  the L1 fee can rise between quote and inclusion, so the cap is enforced with a 2x per-tx headroom: a send goes out
+  only when the remaining budget is at least twice its quoted cost. An overshoot is impossible unless the L1 fee more
+  than doubles within one block. A receipt without `l1Fee` counts the quoted L1 fee (with margin), with a warning.
 - A checkpoint already on chain with the same range and root is skipped and its transaction reused; the same end with
   another root is a refusal (the registry keeps one anchor per `(chain, seq_to)`, so it cannot be corrected).
 - The document is written only after every transaction has a successful receipt read back.
@@ -191,8 +194,8 @@ def _estimate_wei(w3, address, registry_address, args):
 
 
 def _quantity(value):
-  """A JSON-RPC quantity (`0x` hex string or int; absent is 0), such as the receipt's `l1Fee` on Base."""
-  return int(value, 16) if isinstance(value, str) else int(value or 0)
+  """A JSON-RPC quantity (`0x` hex string or int), such as the receipt's `l1Fee` on Base."""
+  return int(value, 16) if isinstance(value, str) else int(value)
 
 
 def _hex(value):
@@ -244,7 +247,7 @@ def send(args, entries, rows, out):
   if not complete:
     raise SeedError("the checkpoint events were not read to the chain head; raise --deploy-block")
   anchored = {event["seq_to"]: event for event in events}
-  cap, spent, document_rows = _wei(args.eth_cap), 0, []
+  cap, spent, sent, document_rows = _wei(args.eth_cap), 0, 0, []
   pending = []
   for row in rows:
     event = anchored.get(row["seq_to"])
@@ -267,18 +270,27 @@ def send(args, entries, rows, out):
     event = anchored.get(row["seq_to"])
     if event is None:
       call = registry.audit_checkpoint_args(key, BASE_SEPOLIA_CHAIN_ID, args.registry, message(row))
+      quote = {}
+      so_far = lambda: f"{sent} sent, {spent / 10**18:.3g} ETH spent so far"
       try:  # the sender checks the cap against the gas limit and price it signs: no read between check and signature
         tx_hash = registry.send_registry_call(w3, key, args.registry, FUNCTION, call, chain_id=BASE_SEPOLIA_CHAIN_ID,
-                                              max_cost_wei=cap - spent)
+                                              max_cost_wei=cap - spent, quote=quote)
       except registry.RegistryError as exc:
         if exc.name == "over_cost_cap":
-          raise SeedError(f"the next send would pass the cap ({args.eth_cap:g} ETH); stopped, nothing written; "
+          raise SeedError(f"the next send would pass the cap ({args.eth_cap:g} ETH); stopped, nothing written ({so_far()}); "
                           "rerun skips what is anchored") from None
         if exc.name == "l1_fee_unavailable":
-          raise SeedError("the L1 data fee cannot be read, so the cap cannot be kept; nothing sent") from None
+          raise SeedError(f"the L1 data fee cannot be read, so the cap cannot be kept; stopped ({so_far()}); "
+                          "rerun skips what is anchored") from None
         raise
       receipt = _verified_receipt(w3, tx_hash)
-      spent += int(receipt["gasUsed"]) * int(receipt["effectiveGasPrice"]) + _quantity(receipt.get("l1Fee"))
+      if receipt.get("l1Fee") is None:  # fail closed: count the quoted L1 fee (with margin), never zero
+        print(f"warning: the receipt of {_hex(tx_hash)} has no l1Fee; counting the quoted L1 fee", file=sys.stderr)
+        l1_fee = quote.get("l1_fee", 0)  # no quote only when the sender is a test double
+      else:
+        l1_fee = _quantity(receipt["l1Fee"])
+      spent += int(receipt["gasUsed"]) * int(receipt["effectiveGasPrice"]) + l1_fee
+      sent += 1
       if spent > cap:
         raise SeedError(f"the spend passed the cap ({args.eth_cap:g} ETH) after seq_to {row['seq_to']}; stopped, nothing written")
       print(f"anchored {row['seq_from']}-{row['seq_to']}: {tx_hash}")
@@ -304,7 +316,7 @@ def main(argv=None):
   parser.add_argument("--rpc-url", default=os.environ.get("BASE_SEPOLIA_RPC_URL"))
   parser.add_argument("--registry", help="the DEMO.AUDIT registry address")
   parser.add_argument("--deploy-block", type=int, default=None, help="block to scan checkpoint events from")
-  parser.add_argument("--eth-cap", type=float, default=DEFAULT_ETH_CAP, help="most ETH this run may spend")
+  parser.add_argument("--eth-cap", type=float, default=DEFAULT_ETH_CAP, help="most ETH this run may spend; a send needs 2x its quoted cost left (L1 fee can rise before inclusion)")
   parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
   args = parser.parse_args(argv)
   entries = build_entries()

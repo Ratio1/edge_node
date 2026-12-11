@@ -254,6 +254,7 @@ def sign_registry_call(w3, private_key: str, registry_address: str, function_nam
 
 
 L1_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000F"  # OP-stack (Base) predeploy
+CAP_HEADROOM = 2  # a send needs this multiple of its quoted worst case left in the budget
 L1_FEE_MARGIN_PERCENT = 25  # on the L1 part: the oracle's answer moves with the L1 base fee until the block
 
 
@@ -270,13 +271,16 @@ def _l1_fee_wei(w3, raw) -> int:
     raise RegistryError("l1_fee_unavailable", f"the L1 data fee could not be read: {type(exc).__name__}") from None
 
 
-def _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei=None):
+def _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei=None, quote=None):
   """The signed raw transaction and its nonce.
 
   Pending nonce; a gas estimate that reverts raises the decoded `RegistryError` (an `AlreadyAnchored` among
   them); the sender's balance must cover the gas. `max_cost_wei` bounds the worst-case cost (gas limit times
   price) of the values that are signed, plus the L1 data fee of the signed bytes (OP-stack chains only: a cap
-  makes the oracle call, and a failing oracle refuses).
+  makes the oracle call, and a failing oracle refuses). Headroom rule: the L2 worst case plus the L1 fee with its
+  margin, times `CAP_HEADROOM`, must fit `max_cost_wei`; the L1 fee can rise between quote and inclusion, so the
+  cap cannot be exact, but an overshoot needs the L1 fee to more than double within one block. A `quote` dict, when
+  given, receives `l1_fee` (with margin) for the caller's own accounting.
   """
   from eth_account import Account
   account = Account.from_key(private_key)
@@ -301,12 +305,16 @@ def _prepare(w3, private_key, registry_address, function_name, args, chain_id, m
   raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
   if max_cost_wei is not None:
     l1_fee = _l1_fee_wei(w3, raw)
-    if tx["gas"] * gas_price + l1_fee + l1_fee * L1_FEE_MARGIN_PERCENT // 100 > max_cost_wei:
+    l1_quoted = l1_fee + l1_fee * L1_FEE_MARGIN_PERCENT // 100
+    if quote is not None:
+      quote["l1_fee"] = l1_quoted
+    if CAP_HEADROOM * (tx["gas"] * gas_price + l1_quoted) > max_cost_wei:
       raise RegistryError("over_cost_cap", "the transaction's worst-case cost is over the allowed cost")
   return raw, nonce
 
 
-def _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries, chain_id=None, max_cost_wei=None):
+def _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries, chain_id=None, max_cost_wei=None,
+               quote=None):
   """Sign and send; the hash as the RPC returned it. Retried when the node says "nonce too low" (several nodes
   share the key). `send_registry_call` adds the wait. A pinned `chain_id` is signed as given and refused when
   the RPC answers another one."""
@@ -316,7 +324,7 @@ def _broadcast(w3, private_key, registry_address, function_name, args, nonce_ret
   chain_id = live
   attempt = 0
   while True:
-    raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei)
+    raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei, quote)
     try:
       return w3.eth.send_raw_transaction(raw), nonce
     except Exception as exc:
@@ -327,13 +335,13 @@ def _broadcast(w3, private_key, registry_address, function_name, args, nonce_ret
 
 
 def send_registry_call(w3, private_key: str, registry_address: str, function_name: str, args, *,
-                       nonce_retries: int = 2, receipt_timeout: int = 120, chain_id=None, max_cost_wei=None) -> str:
+                       nonce_retries: int = 2, receipt_timeout: int = 120, chain_id=None, max_cost_wei=None, quote=None) -> str:
   """Send one registry transaction from the deployment key and wait for it; the transaction hash.
 
   A mined revert raises; so does a status-1 receipt without the registry's event.
   """
   tx_hash, _ = _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries,
-                              chain_id, max_cost_wei)
+                              chain_id, max_cost_wei, quote)
   receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=receipt_timeout)
   if receipt["status"] != 1:
     raise RegistryError("reverted", f"registry transaction {_tx_hash_hex(tx_hash)} was mined as a revert")

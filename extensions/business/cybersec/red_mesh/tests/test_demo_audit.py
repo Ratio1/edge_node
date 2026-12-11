@@ -13,7 +13,7 @@ from eth_account import Account
 
 from extensions.business.cybersec.red_mesh.services import demo_audit as da
 from extensions.business.cybersec.red_mesh.services import engagement_anchor as ea
-from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, export_chain
+from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, MAX_EXPORT_ENTRIES, export_chain
 from extensions.business.cybersec.red_mesh.services.config import get_demo_audit_config
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
@@ -499,6 +499,22 @@ class TestEndpoints(PluginCase):
     for call in range(EXPORT_CALLS_PER_MINUTE + 2):
       answer = self.plugin.verify_audit_chain(self.admin, export=document)
       self.assertEqual((answer["error"], answer["status_code"]), ("not_found", 404), call)
+
+  def test_an_exhausted_quota_is_answered_before_the_demo_scan_and_an_oversized_document_is_not_scanned(self):
+    # RM-308 Codex r3: the cheap quota and size checks run before the Demo entries scan
+    document = {"mode": "full", "chain_id": da.SAMPLE_CHAIN_ID, "entries": []}
+    with patch.object(da, "is_demo_document", wraps=da.is_demo_document) as scan, \
+         patch("extensions.business.cybersec.red_mesh.pentester_api_01.is_demo_document", scan):
+      big = {"mode": "full", "chain_id": "x", "entries": [{}] * (MAX_EXPORT_ENTRIES + 1)}
+      answer = self.plugin.verify_audit_chain(self.admin, export=big)
+      self.assertEqual(answer["status_code"], 400)
+      self.assertEqual(scan.call_count, 0)
+      for _ in range(EXPORT_CALLS_PER_MINUTE):
+        self.plugin.verify_audit_chain(self.admin, export={"mode": "full", "chain_id": "x", "entries": []})
+      scan.reset_mock()
+      answer = self.plugin.verify_audit_chain(self.admin, export=document)
+      self.assertEqual((answer["error"], answer["status_code"]), ("rate_limited", 429))
+      self.assertEqual(scan.call_count, 0)
 
   def test_the_endpoints_answer_through_the_service(self):
     self.assertTrue(self.append_entry()["success"])

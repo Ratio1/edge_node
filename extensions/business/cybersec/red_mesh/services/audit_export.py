@@ -92,14 +92,16 @@ class ExportRefused(Exception):
     self.status_code, self.error = status_code, error
 
 
-def take_call(owner, account_id):
-  """Count one export or verify-with-export call of `account_id`; over the limit it raises 429 `rate_limited`."""
+def take_call(owner, account_id, count=True):
+  """Count one export or verify-with-export call of `account_id`; over the limit it raises 429 `rate_limited`.
+  With `count=False` it only checks the limit (a refusal that costs the caller no call, after a cheap early check)."""
   now = owner.time()
   calls = owner.__dict__.setdefault("_audit_export_calls", {}).setdefault(account_id, [])
   calls[:] = [moment for moment in calls if 0 <= now - moment < 60]
   if len(calls) >= EXPORT_CALLS_PER_MINUTE:
     raise ExportRefused(429, "rate_limited")
-  calls.append(now)
+  if count:
+    calls.append(now)
 
 
 def _intact(chain_id, entry, seq, before):

@@ -255,7 +255,7 @@ class TestSend(SeedCase):
     eth = self._real_sender_eth(10**10)
     eth.wait_for_transaction_receipt = lambda h, timeout: {"status": 1}
     with patch.object(rr, "receipt_event", lambda *a: {}):
-      self._send_real(eth, 2 * 10**14)
+      self._send_real(eth, 3 * 10**14)
     self.assertEqual(len(eth.sent_raw), 1)
 
   def test_an_l1_fee_oracle_that_fails_refuses_the_send(self):
@@ -264,6 +264,45 @@ class TestSend(SeedCase):
       self._send_real(eth, 2 * 10**14)
     self.assertEqual(raised.exception.name, "l1_fee_unavailable")
     self.assertEqual(eth.sent_raw, [])
+
+  def test_a_quote_that_fits_the_budget_exactly_but_lacks_2x_headroom_refuses(self):
+    # RM-308 Codex r3: L2 worst case 1.2e14 + L1 1e10 (+25%): fits 2e14 once, but not twice
+    eth = self._real_sender_eth(10**10)
+    with self.assertRaises(rr.RegistryError) as raised:
+      self._send_real(eth, 2 * 10**14)
+    self.assertEqual(raised.exception.name, "over_cost_cap")
+    self.assertEqual(eth.sent_raw, [])
+
+  def test_a_receipt_without_l1_fee_counts_the_quoted_l1_fee_and_warns(self):
+    # RM-308 Codex r3: fail closed. Each send quotes an L1 fee of 1e14 (+25%); the receipts carry no l1Fee.
+    def quoting(w3, key, registry_address, function_name, args, **kwargs):
+      kwargs["quote"]["l1_fee"] = 125 * 10**12  # what `_prepare` would have put there
+      return fake_send(self.eth)(w3, key, registry_address, function_name, args, **kwargs)
+
+    with patch.object(seed.registry, "send_registry_call", quoting):
+      code, _, err = self.run_cli(*self.send_args("--eth-cap", "0.0005"))
+    # 6e13 L2 + 1.25e14 quoted L1 = 1.85e14 per send: the third pushes the spend over 5e14
+    self.assertNotEqual(code, 0)
+    self.assertIn("no l1Fee", err)
+    self.assertIn("cap", err)
+    self.assertFalse(self.out.exists())
+
+  def test_a_stop_after_some_sends_reports_how_many_were_sent_and_spent(self):
+    # RM-308 Codex r3: the second send's oracle fails; the first was mined
+    real = fake_send(self.eth)
+    calls = []
+
+    def second_fails(*args, **kwargs):
+      calls.append(1)
+      if len(calls) == 2:
+        raise rr.RegistryError("l1_fee_unavailable", "oracle down")
+      return real(*args, **kwargs)
+
+    with patch.object(seed.registry, "send_registry_call", second_fails):
+      code, _, err = self.run_cli(*self.send_args())
+    self.assertNotEqual(code, 0)
+    self.assertIn("1 sent", err)
+    self.assertNotIn("nothing sent", err)
 
   def test_the_l1_fee_in_a_receipt_counts_toward_the_spend(self):
     # each send: 60_000 gas * 1 gwei = 6e13 wei; four (2.4e14) fit the 5e14 cap; with 8e13 of L1 fee each (5.6e14) they pass it
