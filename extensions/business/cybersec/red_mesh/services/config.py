@@ -172,8 +172,18 @@ DEFAULT_DEMO_ATTESTATION_CONFIG = {
   "RETRIES": 2,
   "SETTLE_SECONDS": 5.0,
 }
+# RM-308: `DEMO.AUDIT`, the Demo audit trail anchored on Base Sepolia (contract `multi-tenant-workspaces.md` §Demo audit
+# trail). It has no wallet or network of its own: the signing and paying wallet and the network are those of
+# `DEMO.ATTESTATION`. `ANCHORING` is the demo-anchoring switch; `DAILY_ANCHOR_CAP` bounds the checkpoints cut in 24 hours.
+DEFAULT_DEMO_AUDIT_CONFIG = {
+  "ENABLED": False,
+  "ANCHORING": False,
+  "REGISTRY_ADDRESS": "",
+  "DAILY_ANCHOR_CAP": 24,
+}
 DEFAULT_DEMO_CONFIG = {
   "ATTESTATION": DEFAULT_DEMO_ATTESTATION_CONFIG,
+  "AUDIT": DEFAULT_DEMO_AUDIT_CONFIG,
 }
 
 # RM-132: what the super-tenant may still edit about itself (contract: `onboarding-drafts.md`
@@ -692,6 +702,59 @@ def get_demo_attestation_config(owner):
     DEFAULT_DEMO_CONFIG,
     normalizer=_normalize,
   )
+
+
+def _key_material(key):
+  key = key.strip().lower() if isinstance(key, str) else ""
+  return key[2:] if key.startswith("0x") else key
+
+
+def get_demo_audit_config(owner):
+  """RM-308: the normalized `DEMO.AUDIT` block with the wallet and network it takes from `DEMO.ATTESTATION`.
+
+  `STATE` is `ok` or the first reason the Demo trail is off: `disabled`, `demo_network_refused` (the
+  `DEMO.ATTESTATION` network is not a testnet; `get_demo_attestation_config` would silently fall back, so the raw
+  value is read here) or `demo_wallet_shared` (the Demo wallet is the Live one). `ACTIVE` is `STATE == "ok"`: entries
+  may be appended and read. `ANCHOR_STATE` is `ok` or why anchoring cannot run (`demo_wallet_missing`,
+  `registry_address_missing`, `registry_address_invalid`); `ANCHOR_READY` needs `ACTIVE`, `ANCHORING` and `ok`. The key
+  is for the anchoring path only."""
+  demo = get_demo_attestation_config(owner)
+  raw_demo = resolve_config_block(owner, "DEMO", DEFAULT_DEMO_CONFIG)
+  raw_attestation = raw_demo.get("ATTESTATION") if isinstance(raw_demo.get("ATTESTATION"), dict) else {}
+  raw_network = raw_attestation.get("NETWORK")
+  raw_network = raw_network.strip().lower() if isinstance(raw_network, str) else ""
+  block = raw_demo.get("AUDIT") if isinstance(raw_demo.get("AUDIT"), dict) else {}
+  defaults = DEFAULT_DEMO_AUDIT_CONFIG
+  registry_address, registry_state = _registry_address_state(block.get("REGISTRY_ADDRESS"))
+  try:
+    cap = int(block.get("DAILY_ANCHOR_CAP", defaults["DAILY_ANCHOR_CAP"]))
+  except (TypeError, ValueError):
+    cap = defaults["DAILY_ANCHOR_CAP"]
+  if cap < 1:
+    cap = defaults["DAILY_ANCHOR_CAP"]
+  enabled = config_flag(block.get("ENABLED"), defaults["ENABLED"])
+  anchoring = config_flag(block.get("ANCHORING"), defaults["ANCHORING"])
+  key = demo["PRIVATE_KEY"]
+  if not enabled:
+    state = "disabled"
+  elif raw_network and raw_network not in DEMO_ATTESTATION_NETWORKS:
+    state = "demo_network_refused"
+  elif key and _key_material(key) == _key_material(get_attestation_config(owner)["PRIVATE_KEY"]):
+    state = "demo_wallet_shared"
+  else:
+    state = "ok"
+  if not key:
+    anchor_state = "demo_wallet_missing"
+  elif registry_state != "ok":
+    anchor_state = "registry_address_" + registry_state
+  else:
+    anchor_state = "ok"
+  return {
+    "ENABLED": enabled, "ANCHORING": anchoring, "REGISTRY_ADDRESS": registry_address, "REGISTRY_STATE": registry_state,
+    "DAILY_ANCHOR_CAP": cap, "NETWORK": demo["NETWORK"], "PRIVATE_KEY": key, "RETRIES": demo["RETRIES"],
+    "STATE": state, "ACTIVE": state == "ok", "ANCHOR_STATE": anchor_state,
+    "ANCHOR_READY": state == "ok" and anchoring and anchor_state == "ok",
+  }
 
 
 def get_graybox_budgets_config(owner):
