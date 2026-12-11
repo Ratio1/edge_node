@@ -16,7 +16,8 @@ Rules the code below keeps:
   `segment` break at the range's first seq. A tenant caller is told how many segments were unavailable, never where.
   An unavailable segment makes the result `partial`, never `ok`: coverage (`anchored_through`) stops before the first one,
   nothing inside or at the end of it is credited, and a receipt failure inside it is still a break. A live slot that
-  differs from the archive's entry is a `segment_mismatch`. A cached result stands only while every compacted segment still
+  differs from the archive's entry is a `segment_mismatch`. A segment is read only when the walk reaches its first slot: nothing after a replica hole is
+  fetched, and a hole result is never cached. A cached result stands only while every compacted segment still
   reads (checked first), and its key covers every field of every segment record.
 - The registry is read once per submitted or verified row, by the row's own `tx_hash`: the row names the configured
   registry and EVM chain, the receipt succeeded, the log is the configured registry's `AuditCheckpointAnchored`, its
@@ -51,7 +52,7 @@ from ..tenancy.ports import AuditStoreError
 from . import redmesh_registry as registry
 from .audit_checkpoint import audit_message
 from .config import get_attestation_config
-from .engagement_anchor import _BudgetedWeb3, _final, budget_check
+from .engagement_anchor import _BudgetedWeb3, _final, budget_check, chain_lookup
 
 _monotonic = time.monotonic
 CACHE_ENTRIES = 16
@@ -69,19 +70,29 @@ def _events(receipt, address):
   return found
 
 
+def _waiting(chain, row):
+  """A submitted row inside `ANCHOR_DROP_SECONDS` of its submission (the sweep's own rule): its transaction may not be mined
+  yet, so a missing receipt proves nothing. An export row carries no `submitted_at`: there is no such window."""
+  try:
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(row["submitted_at"])
+  except (KeyError, TypeError, ValueError):
+    return False
+  return row["status"] == "submitted" and age.total_seconds() < chain.config["ANCHOR_DROP_SECONDS"]
+
+
 def _check_row(chain, row):
-  """`verified`, `not_final` or the name of the first check that failed for one submitted checkpoint."""
+  """`verified`, `not_final`, `unavailable` (a receipt that cannot yet be told absent) or the name of the first check that
+  failed for one submitted checkpoint. The receipt is read through `chain_lookup`; `audit_verify.chain_proof` reads the result."""
   address = chain.config["REGISTRY_ADDRESS"]
   if row["registry"].lower() != address.lower():
     return "wrong_registry"
   if row["chain_id_evm"] != chain.expected_chain_id:
     return "wrong_chain"  # the sweep's `chain` check: the row was anchored on the chain this node is on
-  try:
-    receipt = chain.w3.eth.get_transaction_receipt(row["tx_hash"])
-  except Exception as exc:
-    if type(exc).__name__ != "TransactionNotFound":
-      raise  # still indexing, a timeout or an RPC error: the receipt is unread, not absent
-    return "no_receipt"
+  proof, receipt = chain_lookup(chain.w3.eth.get_transaction_receipt, row["tx_hash"])  # a timeout or RPC error raises: unread, not absent
+  if proof == audit_verify.UNAVAILABLE:
+    return "unavailable"
+  if proof == audit_verify.MISMATCH:
+    return "unavailable" if _waiting(chain, row) else "no_receipt"
   if receipt["status"] != 1:
     return "reverted"
   message = audit_message(row)
@@ -219,46 +230,47 @@ def anchors_note(rows):
           else "no checkpoint has been submitted to the registry yet")
 
 
-def _gaps(audit, top):
-  """RM-291 phase 5: `{seq_from: (seq_to, last_entry_hash, status, prev_hash, segment_from[, first_changed_seq])}` of the compacted ranges that cannot be read
-  as their record names them: `unavailable` (R1FS returned nothing) or `mismatch` (it returned another document, or
+def _record_gaps(audit, record):
+  """RM-291 phase 5: `{seq_from: (seq_to, last_entry_hash, status, prev_hash, segment_from[, first_changed_seq])}` of ONE compacted range that cannot be read
+  as its record names it: `unavailable` (R1FS returned nothing) or `mismatch` (it returned another document, or
   bytes that are not JSON). A slot still in CStore is read from CStore: each run of removed slots is a gap (deletions may reach a replica in any
   order), and when live entries follow a run its end hash is None (the verifier takes the next entry's own link). The verifier steps over each gap."""
   found = {}
-  for record in audit.segments():
-    if record["seq_from"] > top:
-      continue
-    status = audit.segment_entries(record)[0]
-    changed = audit.differs(record)
-    if changed is not None:  # a live slot that is another entry than the archive's: the whole range is a mismatch, naming it
-      first = min([changed, *audit.malformed_slots(record)])  # a malformed slot below the edited one is the first break
-      found[record["seq_from"]] = (record["seq_to"], record["last_entry_hash"], "mismatch", record["prev_hash"], record["seq_from"], first)
-      continue
-    for slot in audit.malformed_slots(record):  # a live slot that is no entry (JSON, a float, a shape): named, archive or not
-      archived = audit.segment_entries(record)[1].get(slot) if status == "ok" else None
-      found[slot] = (slot, archived["entry_hash"] if archived else None, "mismatch", audit_verify._ANY, record["seq_from"])
-    if status == "ok":
-      continue
-    runs = audit.removed_runs(record)  # every run of removed slots, whatever order the deletions arrived in
-    for first, last in runs:
-      # The run that opens the range is linked to the record's `prev_hash`; one that ends it ends with the record's hash.
-      # Any other end is unknown (a live entry follows it: the verifier takes that entry's own link), and so is the link
-      # into an interior run. The live slots between the runs are read and checked one by one.
-      found[first] = (last, record["last_entry_hash"] if last == record["seq_to"] else None, status,
-                      record["prev_hash"] if first == record["seq_from"] else audit_verify._ANY, record["seq_from"])
+  status = audit.segment_entries(record)[0]
+  changed = audit.differs(record)
+  if changed is not None:  # a live slot that is another entry than the archive's: the whole range is a mismatch, naming it
+    first = min([changed, *audit.malformed_slots(record)])  # a malformed slot below the edited one is the first break
+    return {record["seq_from"]: (record["seq_to"], record["last_entry_hash"], "mismatch", record["prev_hash"], record["seq_from"], first)}
+  for slot in audit.malformed_slots(record):  # a live slot that is no entry (JSON, a float, a shape): named, archive or not
+    archived = audit.segment_entries(record)[1].get(slot) if status == "ok" else None
+    found[slot] = (slot, archived["entry_hash"] if archived else None, "mismatch", audit_verify._ANY, record["seq_from"])
+  if status == "ok":
+    return found
+  for first, last in audit.removed_runs(record):  # every run of removed slots, whatever order the deletions arrived in
+    # The run that opens the range is linked to the record's `prev_hash`; one that ends it ends with the record's hash.
+    # Any other end is unknown (a live entry follows it: the verifier takes that entry's own link), and so is the link
+    # into an interior run. The live slots between the runs are read and checked one by one.
+    found[first] = (last, record["last_entry_hash"] if last == record["seq_to"] else None, status,
+                    record["prev_hash"] if first == record["seq_from"] else audit_verify._ANY, record["seq_from"])
   return found
 
 
 def _walk(audit, top, tenant_id, gaps=None):
   """`(items, slots)`: the stored entries `1..top` as the verifier takes them, in slot order. The walk STOPS at the first
   empty slot (a replica hole): nothing after it is read, and the verifier reports the first missing slot. A compacted entry
-  comes through `raw_entry` from its segment; the range of a segment in `gaps` (`_gaps`) is not read, and the verifier
-  steps over it. In a tenant walk an entry that is not the caller's is projected to `{seq, body_hash, entry_hash, prev_hash}`."""
+  comes through `raw_entry` from its segment. `gaps` (a dict the walk fills, `_record_gaps`): a compacted segment is read only when the
+  walk reaches its first slot, so a hole before it keeps its archive unread; the range of a segment that cannot be read is
+  not walked, and the verifier steps over it. In a tenant walk an entry that is not the caller's is projected to
+  `{seq, body_hash, entry_hash, prev_hash}`."""
+  pending = [] if gaps is None else sorted((record for record in audit.segments() if record["seq_from"] <= top), key=lambda record: record["seq_from"])
+  gaps = {} if gaps is None else gaps
   items, slots = [], []
   seq = 0
   while seq < top:
     seq += 1
-    if gaps and seq in gaps:
+    while pending and pending[0]["seq_from"] <= seq:
+      gaps.update(_record_gaps(audit, pending.pop(0)))
+    if seq in gaps:
       seq = gaps[seq][0]
       continue
     entry = audit.raw_entry(seq)
@@ -337,7 +349,7 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
     extra, onchain = _cached(owner.__dict__.setdefault("_audit_onchain_cache", {}), rows_key, now, ttl,
                              lambda: read_onchain_extras(owner, audit.namespace, rows, started),
                              lambda value: value[1] != "not_checked")  # `partial` is the page cap: the same on every call
-    gaps = _gaps(audit, top)
+    gaps = {}
     items, slots = _walk(audit, top, tenant_id, gaps)
     result = audit_verify.verify_entries(
       items, chain_id=audit.namespace, mode=mode, checkpoints=rows, chain_checks=checks,
@@ -357,12 +369,13 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
   cache = owner.__dict__.setdefault("_audit_verify_cache", {})
   # A cached result stands only while every segment it stepped over or read can still be read: R1FS going away since
   # is an outage the key cannot see, so availability is checked first (one read per segment, once per store object).
-  if any(audit.removed_runs(record) and audit.segment_entries(record)[0] != "ok" for record in audit.segments()):
+  # Only when there is a result to stand: a replica hole is never cached, so no archive is read ahead of the walk.
+  if key in cache and any(audit.removed_runs(record) and audit.segment_entries(record)[0] != "ok" for record in audit.segments()):
     cache.pop(key, None)
   due = any(row["status"] in ("submitted", "verified") and "tx_hash" in row for row in rows)
 
-  def conclusive(value):  # with proof on, a failed or budget-capped chain read is retried on the next call, never remembered
-    return not (config["PROOF"] == "enabled" and (value["anchors"] == "partial" or value["onchain_scan"] == "not_checked" or (due and value["anchors"] == "not_checked")))
+  def conclusive(value):  # with proof on, a failed or budget-capped chain read is retried on the next call, never remembered; a replica hole is re-read too
+    return value["status"] != "replica_incomplete" and not (config["PROOF"] == "enabled" and (value["anchors"] == "partial" or value["onchain_scan"] == "not_checked" or (due and value["anchors"] == "not_checked")))
 
   result = _cached(cache, key, now, ttl, make, conclusive)
   if result.get("unavailable_segments") or (result.get("break") or {}).get("kind") == "segment":

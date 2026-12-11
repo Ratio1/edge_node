@@ -23,6 +23,21 @@ _ZERO = bytes(32)
 SCHEMA_VERSION = 2  # `schemas/audit_verify_reply.schema.json`: the one definition of a verify reply (design/tenancy/audit-trail.md)
 
 
+MATCH, MISMATCH, UNAVAILABLE = "proven_match", "proven_mismatch", "unavailable"  # the three answers a chain proof can give
+
+
+def chain_proof(check):
+  """The ONE reading of what the registry said of a submitted checkpoint (`chain_checks` value) or of a predecessor, as a tri-state.
+  `proven_match`: `verified`. `unavailable`: the chain did not answer in time or at all (`None`, an RPC error, a timeout, a budget,
+  indexing), or a receipt that cannot yet be told absent. `not_final` (mined, not final yet) is also unavailable and the one such answer a
+  checkpoint reports by its own state (`not_final`) without making the result `partial`. `proven_mismatch`: the chain answered
+  and the answer is no (a failed check named by its reason). Only `proven_mismatch` may become a break, only `proven_match` may
+  become `verified` or `anchored`; `unavailable` is `partial` or `not_checked`, never `broken` and never `ok`."""
+  if check == "verified":
+    return MATCH
+  return UNAVAILABLE if check in (None, "not_final", "unavailable") else MISMATCH
+
+
 def derive_status(*, broken, missing, partial):
   """The one place a verify reply's `status` is decided, from the facts a verifier collected. Precedence: a break is
   `broken`; else a slot the replica lacks (the walk stopped at the first one) is `replica_incomplete`; else a range the walk could not
@@ -114,7 +129,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   """Verify `items` (in `seq` order) and each checkpoint against them.
 
   `checkpoints`: dicts in `seq_to` order with `seq_from`, `seq_to`, `root_hash` (hex) and, when stored, `status` and
-  `reason`. `chain_checks`: `{seq_to: result}` for the checkpoints the caller read from the registry: `verified`,
+  `reason`. `chain_checks`: `{seq_to: result}` for the checkpoints the caller read from the registry (None: it read none, a local re-walk; a submitted
+  checkpoint of a caller that tried and is missing here is `unavailable`, not `local_only`): `verified`,
   `not_final` (mined, not yet final) or the name of the check that failed; a checkpoint missing from it was not read
   (`local_only`). `anchor_root`: `{"seq", "entry_hash"}` when the range starts after an earlier checkpoint; it is the
   predecessor of the first item; it is credited to `anchored_through` only when the caller says `anchor_verified` (its receipt was read and held). `head`: the stored head
@@ -152,6 +168,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   """
   if mode not in ("full", "tenant"):
     raise AuditStoreError("Invalid verification mode")
+  consulted = chain_checks is not None  # None: the caller did not read the registry at all (a local re-walk); {}: it tried and got nothing
   chain_checks = chain_checks or {}
   items = list(items)
   # The tenant's own slots are the slots they sit in, never the seq a damaged row claims for itself: a break is
@@ -160,6 +177,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   slots = list(slots) if slots is not None else range(first, first + len(items))  # the slot each item was read from
   own = {slot for slot, item in zip(slots, items) if isinstance(item, dict) and not _is_redacted(item)}
   hashes = {}
+  proven = set()  # the slots whose hash this walk recomputed (a segment record's claim is in `hashes`, never here)
   prev = anchor_root["entry_hash"] if anchor_root else None
   expected = anchor_root["seq"] + 1 if anchor_root else 1
   if anchor_root:
@@ -196,6 +214,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
       broken = (expected, reason)
       break
     hashes[expected] = prev = entry_hash
+    proven.add(expected)
     expected += 1
   if broken is None and first_missing is None:
     step_over_gaps()
@@ -215,10 +234,15 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   # An unread or mismatched segment proves nothing: a checkpoint inside it or ending it is credited by no one (its end hash is the
   # record's claim, not a recomputed one), a receipt failure there is still a problem, and coverage stops before it.
   # A gap's fifth item is the start of its segment: credit stops there, not at the first missing slot inside it.
-  first_lost = min([gap[4] if len(gap) > 4 else start for start, gap in gaps.items() if gap[2] in ("unavailable", "mismatch")]
+  first_lost = min(([anchor_root["seq"]] if anchor_unproven else [])  # an anchor whose proof is unavailable credits nothing after it
+                   + [gap[4] if len(gap) > 4 else start for start, gap in gaps.items() if gap[2] in ("unavailable", "mismatch")]
                    + ([first_missing] if first_missing is not None else []) + [start for start, _ in unwalked], default=None)  # a hole also stops the credit
   for checkpoint in checkpoints:
     seq_to, root = checkpoint["seq_to"], checkpoint["root_hash"]
+    if first_missing is not None and seq_to >= first_missing:  # past the hole nothing is read, so nothing is judged or credited
+      previous = seq_to
+      results.append({"seq_from": checkpoint["seq_from"], "seq_to": seq_to, "status": "not_checked"})
+      continue
     reason = checkpoint.get("reason")  # a mismatch carries its own cause; else the row's stored one, when it has any
     if checkpoint["seq_from"] != previous + 1:
       problems.append((seq_to, 0.5, {"kind": "continuity", "seq_to": seq_to,
@@ -229,14 +253,18 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
     unread = first_lost is not None and seq_to >= first_lost  # no credit at or past the first unread range: coverage stops there
     if seq_to in hashes or unread:
       check = chain_checks.get(seq_to)
-      if seq_to in hashes and hashes[seq_to] != root:
+      due = check is not None or (consulted and checkpoint.get("status") in ("submitted", "verified") and "tx_hash" in checkpoint)  # a receipt was read, or was to be
+      proof = chain_proof(check) if due else None
+      if seq_to in proven and hashes[seq_to] != root:
         state, reason = "mismatched", "root_mismatch"
         problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
-      elif check not in (None, "verified", "not_final"):
+      elif proof == MISMATCH:
         state, reason = "mismatched", check
         problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
       elif not unread:
-        state = {None: "local_only", "verified": "verified", "not_final": "not_final"}[check]
+        state = "local_only" if proof is None else "verified" if proof == MATCH else "not_final" if check == "not_final" else "not_checked"
+        if state == "not_checked":  # the receipt could not be read: the range is not proven, so the result is partial
+          unavailable.append((checkpoint["seq_from"], seq_to))
     if checkpoint.get("status") in ("mismatched", "failed"):
       problems.append((seq_to, 2, {"kind": "checkpoint", "seq_to": seq_to, "reason": "anchor_" + checkpoint["status"],
                                    **({"detail": checkpoint["reason"]} if "reason" in checkpoint else {})}))
@@ -252,7 +280,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
         problems.append((_END, 0, {"kind": "head", "reason": "head_missing"}))
     elif stored is None:
       problems.append((_END, 0, {"kind": "head", "reason": "head_invalid"}))
-    elif stored["seq"] in hashes and hashes[stored["seq"]] != stored["entry_hash"]:
+    elif stored["seq"] in proven and hashes[stored["seq"]] != stored["entry_hash"]:
       problems.append((_END, 0, {"kind": "head", "reason": "head_mismatch"}))
     elif stored["seq"] < top:
       problems.append((_END, 0, {"kind": "head", "reason": "head_behind"}))  # a checkpoint lies beyond the head

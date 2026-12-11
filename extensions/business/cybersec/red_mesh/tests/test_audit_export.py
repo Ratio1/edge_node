@@ -185,7 +185,8 @@ class TestAnchorRoot(ExportCase):
   def test_an_anchor_that_is_not_final_is_unverified_and_not_ok(self):
     self.chain.finalized = 0
     result = self.verify(self.doc(seq_from=11))["data"]
-    self.assertEqual((result["ok"], result["break"]["reason"]), (False, "anchor_root_unverified"))
+    self.assertEqual((result["ok"], result["status"], result["break"], result["anchored_through"]), (False, "partial", None, 0))  # not final yet is unproven, not a break
+    self.assertEqual(result["checkpoints"][0]["status"], "not_final")
 
   def test_with_the_chain_unreachable_the_anchor_root_is_unproven_not_broken(self):
     # Codex gate 3 r1 C4 + ruling: the predecessor row carries a transaction hash that cannot be read. Unproven is
@@ -204,6 +205,22 @@ class TestAnchorRoot(ExportCase):
     with patch.object(self.chain, "get_transaction_receipt", side_effect=TransactionIndexingInProgress("0x")):
       result = self.verify(document)["data"]
     self.assertEqual((result["ok"], result["status"], result["break"]), (False, "partial", None))
+
+  def test_an_unreadable_predecessor_receipt_credits_nothing_even_when_later_receipts_verify(self):
+    # Codex gate 3 r2 C2: the predecessor's read times out, the later checkpoints' receipts read fine
+    document = self.doc(seq_from=11)
+    real = self.chain.get_transaction_receipt
+    predecessor = next(row["tx_hash"] for row in document["checkpoints"] if row["seq_to"] == 10)
+
+    def reading(tx_hash):
+      if tx_hash == predecessor:
+        raise TimeoutError("rpc")
+      return real(tx_hash)
+    with patch.object(self.chain, "get_transaction_receipt", side_effect=reading):
+      result = self.verify(document)["data"]
+    self.assertEqual((result["ok"], result["status"], result["break"], result["anchored_through"]), (False, "partial", None, 0))
+    self.assertEqual(result["checkpoints"][0]["status"], "not_checked")
+    self.assertNotIn("verified", {row["status"] for row in result["checkpoints"]})
 
   def test_a_receipt_the_chain_does_not_know_is_still_a_break(self):
     self.chain.hide_receipts = True  # the chain answered: no such transaction

@@ -64,6 +64,7 @@ Rules the code below keeps:
 import time
 from datetime import datetime, timedelta, timezone
 
+from ..tenancy import audit_verify
 from ..tenancy.audit import validate_entry
 from ..tenancy.audit_checkpoints import AUDIT_CHECKPOINT_FUNCTION, AUDIT_CHECKPOINT_KIND, MAX_CHECKPOINT_RANGE, checkpoint_ids
 from ..tenancy.ports import AuditStoreError, TenantStoreError
@@ -711,8 +712,20 @@ def _submit(chain, store, kind, row):
 
 # --- receipt read-back ------------------------------------------------------------------------------------
 
-def _not_found(exc):
-  return type(exc).__name__ in ("TransactionNotFound", "TransactionIndexingInProgress")
+def chain_lookup(read, tx_hash):
+  """The ONE tri-state read of a transaction (RM-308): `(proof, value)`. `proven_match`: the chain returned it.
+  `proven_mismatch`: the chain answered "no such transaction" (`TransactionNotFound`). `unavailable`: the chain could not
+  answer yet (`TransactionIndexingInProgress`); any other RPC error or timeout propagates and the caller leaves the row as it is.
+  Only a proven mismatch is evidence of loss; an unavailable answer is never one."""
+  try:
+    return audit_verify.MATCH, read(tx_hash)
+  except Exception as exc:
+    name = type(exc).__name__
+    if name == "TransactionNotFound":
+      return audit_verify.MISMATCH, None
+    if name == "TransactionIndexingInProgress":
+      return audit_verify.UNAVAILABLE, None
+    raise
 
 
 def _rpc_code(exc):
@@ -760,12 +773,9 @@ def _read_back(chain, store, kind, row, record):
 def _judge(chain, store, kind, row, record):
   subject = _SUBJECTS[kind]
   ids = subject.ids(row)
-  try:
-    receipt = chain.w3.eth.get_transaction_receipt(record["tx_hash"])
-  except Exception as exc:
-    if not _not_found(exc):
-      raise
-    receipt = None
+  proof, receipt = chain_lookup(chain.w3.eth.get_transaction_receipt, record["tx_hash"])
+  if proof == audit_verify.UNAVAILABLE:
+    return False  # still indexing: nothing is proven either way, the row is left as it is
   was_verified = record["status"] == "verified"
   retry = record["status"] == "mismatched"  # a digest mismatch re-read (`_read_due`): only a clean read changes it
   message = subject.message(row, record)
@@ -829,12 +839,9 @@ def _missing_receipt(chain, store, kind, ids, record, subject, message):
         return _write(chain, store, kind, ids, record, "mismatched", reason="receipt_unavailable")
       return False
     return _adopt(chain, store, kind, ids, record, found)
-  try:
-    chain.w3.eth.get_transaction(record["tx_hash"])
-    return False  # still in the pool
-  except Exception as exc:
-    if not _not_found(exc):
-      raise
+  proof, _ = chain_lookup(chain.w3.eth.get_transaction, record["tx_hash"])
+  if proof != audit_verify.MISMATCH:
+    return False  # still in the pool, or the node cannot say yet
   return _write(chain, store, kind, ids, record, "pending", reason="dropped", attempts=record["attempts"] + 1,
                 drop=("tx_hash", "nonce", "submitted_at", "block"))
 

@@ -1611,7 +1611,7 @@ class TestVerifyChain(CheckpointCase):
   def test_an_rpc_on_another_chain_checks_no_anchor(self):
     self.chain.chain_id = 1
     result = self.verify()
-    self.assertEqual((result["ok"], result["anchors"]), (True, "not_checked"))
+    self.assertEqual((result["ok"], result["status"], result["anchors"]), (False, "partial", "not_checked"))  # submitted rows, receipts unread: unproven
 
   def test_anchored_through_is_the_computed_coverage_in_both_modes(self):
     full, tenant = self.verify(), self.verify(tenant_id="tenant-x")
@@ -1643,7 +1643,7 @@ class TestVerifyChain(CheckpointCase):
     ticks = iter([0.0] + [1000.0] * 100)  # the budget is gone as soon as the first RPC would run
     with patch.object(acv, "_monotonic", lambda: next(ticks)):
       result = self.verify()
-    self.assertEqual((result["ok"], result["anchors"], result["unchecked"]), (True, "not_checked", 3))
+    self.assertEqual((result["ok"], result["anchors"], result["unchecked"]), (False, "not_checked", 3))  # unread receipts: partial
 
   def test_a_node_without_a_signing_key_still_reads_the_registry(self):
     self.host._attestation_get_tenant_private_key = lambda: None
@@ -1664,8 +1664,8 @@ class TestVerifyChain(CheckpointCase):
     real = CstoreAuditStore.raw_entry
     with patch.object(CstoreAuditStore, "raw_entry", counted):
       result = self.verify()
-    # the forged row is a continuity gap (a break), so it dominates; the first absent slot is still named
-    self.assertEqual((result["status"], result["break"]["kind"], result["first_missing_seq"]), ("broken", "continuity", 31))
+    # the forged row lies past the hole, so only its range is judged against the head (`head_behind`), not as continuity; the first absent slot is still named
+    self.assertEqual((result["status"], result["break"]["kind"], result["first_missing_seq"]), ("broken", "head", 31))
 
   def test_each_check_of_the_registry_record_names_itself_when_it_fails(self):
     cases = {"wrong_attestor": {"attestor": "0x" + "11" * 20}, "no_event": {"address": "0x" + "22" * 20},
@@ -1702,6 +1702,21 @@ class TestVerifyChain(CheckpointCase):
                      (True, "checked", ["not_final"] * 3))
     self.assertEqual((result["not_anchored"], result["anchored_through"]), (30, 0))
 
+  def test_a_missing_receipt_is_a_break_only_after_the_drop_window_of_a_submitted_row(self):
+    # Codex gate 3 r2: a transaction sent a moment ago may not be mined yet; that is unproven, not tampering
+    self.chain.hide_receipts = True
+    for submitted_at, expected in ((datetime.now(timezone.utc).isoformat(), ("partial", None)),
+                                   ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+                                    ("broken", {"kind": "checkpoint", "seq_to": 10, "reason": "no_receipt"}))):
+      with self.subTest(submitted_at):
+        for seq_to in (10, 20, 30):
+          row = {key: value for key, value in self.row(seq_to).items()
+                 if key not in ("schemaVersion", "namespace", "kind", "ids", "verified_at", "block")}
+          self.store.put("audit_checkpoint", NAMESPACE, f"{seq_to:012d}", record={**row, "status": "submitted", "submitted_at": submitted_at})
+        self.host.__dict__.pop("_audit_chain_check_cache", None)
+        result = self.verify()
+        self.assertEqual((result["status"], result["break"]), expected)
+
   def test_a_row_the_sweep_verified_that_lost_its_finality_is_mismatched_as_the_sweep_reads_it(self):
     self.chain.finalized = 5
     result = self.verify()
@@ -1721,21 +1736,21 @@ class TestVerifyChain(CheckpointCase):
     self.chain.get_block = get_block
     with patch.object(acv, "_monotonic", lambda: clock["now"]):
       result = self.verify()
-    self.assertEqual((result["ok"], result["anchors"], result["unchecked"]), (True, "partial", 2))
-    self.assertEqual([c["status"] for c in result["checkpoints"]], ["local_only", "local_only", "verified"])
+    self.assertEqual((result["ok"], result["anchors"], result["unchecked"]), (False, "partial", 2))
+    self.assertEqual([c["status"] for c in result["checkpoints"]], ["not_checked", "not_checked", "verified"])
 
   def test_an_unreachable_chain_still_re_walks_the_local_chain_and_says_anchors_not_checked(self):
     self.chain.down = True
     result = self.verify()
-    self.assertEqual((result["ok"], result["anchors"], result["anchors_note"]), (True, "not_checked", "anchors not checked"))
-    self.assertEqual([c["status"] for c in result["checkpoints"]], ["local_only"] * 3)
+    self.assertEqual((result["ok"], result["status"], result["anchors"], result["anchors_note"]), (False, "partial", "not_checked", "anchors not checked"))
+    self.assertEqual([c["status"] for c in result["checkpoints"]], ["not_checked"] * 3)
     self.tamper(7, object={"kind": "tenant", "id": "forged"})
     self.assertEqual(self.verify()["break"]["seq"], 7)
 
   def test_proof_disabled_still_re_walks_the_local_chain(self):
     host, _ = chain_host(AuditChain(), PROOF="disabled")
     result = self.verify(host=host)
-    self.assertEqual((result["ok"], result["anchors"]), (True, "not_checked"))
+    self.assertEqual((result["ok"], result["status"], result["anchors"]), (False, "partial", "not_checked"))
 
   def test_repeated_calls_cost_one_chain_read_for_one_sweep_interval(self):
     with patch.object(acv, "read_chain_checks", wraps=acv.read_chain_checks) as read:

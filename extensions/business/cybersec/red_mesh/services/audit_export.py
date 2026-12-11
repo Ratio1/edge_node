@@ -79,9 +79,6 @@ _FIELD_TYPES = {  # every checkpoint field an export carries, and what it must b
   "network": lambda value: isinstance(value, str) and 0 < len(value) <= 64,
   "status": lambda value: isinstance(value, str) and 0 < len(value) <= 32,
 }
-_FAILED_CHECKS = frozenset({"wrong_registry", "wrong_chain", "no_receipt", "reverted", "no_event", "wrong_attestor",
-                            "wrong_range", "wrong_chain_id_hash", "wrong_root", "block_changed", "confirmation_lost",
-                            "registry_not_created_by_factory", "factory_pin_invalid"})
 
 
 class ExportRefused(Exception):
@@ -361,23 +358,24 @@ def _verify(owner, export):
       problem = "anchor_root_unproven"
     else:
       check = checks.get(anchor["seq"])
+      proof = audit_verify.chain_proof(check)
       if ending[0]["root_hash"] != anchor["entry_hash"]:
         problem = "anchor_root_mismatch"
-      elif "tx_hash" not in ending[0] or check == "not_final":
-        problem = "anchor_root_unverified"  # nothing on chain proves it, or not yet final
-      elif check in _FAILED_CHECKS:
+      elif "tx_hash" not in ending[0]:
+        problem = "anchor_root_unverified"  # nothing on chain can prove it
+      elif proof == audit_verify.MISMATCH:
         problem = check
-      elif check is None:
-        unproven = True  # the receipt was not read (the chain is unreachable): not proven, never ok, and no evidence of tampering
-      verified = problem is None and check == "verified"
+      else:
+        unproven = proof == audit_verify.UNAVAILABLE  # not read, or not final yet: not proven, never ok, no evidence of tampering
+      verified = proof == audit_verify.MATCH and problem is None
   result = audit_verify.verify_entries(
     export["entries"], chain_id=chain_id, mode=mode, checkpoints=rest, chain_checks=checks, anchor_root=anchor,
     anchor_verified=verified, top=export["seq_to"], anchor_problem=problem, anchor_unproven=unproven)
   result["checkpoints"] = [{**item, "anchor_status": row["exported_status"]} for item, row in zip(result["checkpoints"], rest)]
   if ending:
     check = checks.get(anchor["seq"])
-    state = "mismatched" if problem and problem != "anchor_root_unverified" else (
-      "not_final" if check == "not_final" else {"verified": "verified", None: "local_only"}.get(check, "not_checked"))
+    state = ("local_only" if problem == "anchor_root_unverified" else "mismatched" if problem
+             else "verified" if verified else "not_final" if check == "not_final" else "not_checked")
     result["checkpoints"].insert(0, {"seq_from": ending[0]["seq_from"], "seq_to": anchor["seq"], "status": state,
                                      **({"reason": problem} if problem else {}), "anchor_status": ending[0]["exported_status"]})
   note = anchors_note(rows) if any("tx_hash" in row for row in rows) else "the export carries no anchor references"

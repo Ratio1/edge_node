@@ -102,15 +102,6 @@ class TestCoverage(unittest.TestCase):
     self.assertEqual((result["status"], result["first_missing_seq"], result["entries"], result["break"]), ("replica_incomplete", 3, 2, None))
     self.assertNotIn("unwalked_ranges", result)
 
-  def test_a_break_after_the_hole_is_not_read_the_hole_wins(self):
-    # Codex gate 3 r1 C1: slots 1-2 absent, slot 3 malformed
-    result = self.conforms(self.verify([{**self.items[2], "body": "x"}], slots=[3], top=4))
-    self.assertEqual((result["status"], result["first_missing_seq"], result["break"]), ("replica_incomplete", 1, None))
-
-  def test_a_break_before_the_hole_is_broken(self):
-    result = self.conforms(self.verify([{**self.items[0], "entry_hash": "00" * 32}, self.items[2]], slots=[1, 3], top=3))
-    self.assertEqual((result["status"], result["break"]["seq"]), ("broken", 1))
-
   def test_a_checkpoint_over_a_range_with_a_hole_is_not_checked_never_a_root_mismatch(self):
     # Codex gate 3 r1 C3: checkpoint 1-3, slot 2 absent, slot 3 present with another hash
     row = {"seq_from": 1, "seq_to": 3, "root_hash": "ab" * 32}
@@ -136,19 +127,93 @@ class TestCoverage(unittest.TestCase):
     self.assertEqual((result["status"], result["unwalked_ranges"]), ("partial", [{"reason": "walk_cap"}]))
     self.assertNotIn("500", json.dumps(result))
 
-  def test_a_tenant_reader_is_never_told_which_slot_is_missing(self):
-    redacted = [{"seq": item["seq"], "body_hash": av.body_hash(item), "entry_hash": item["entry_hash"]} for item in self.items[:2]]
-    result = self.conforms(self.verify(redacted, mode="tenant", top=8))
-    self.assertEqual(result["status"], "replica_incomplete")
-    self.assertNotIn("first_missing_seq", result)
-
   def test_an_anchor_problem_is_a_break_in_the_status_not_added_after_it(self):
     anchor = {"seq": 1, "entry_hash": "0" * 64}
     result = self.conforms(av.verify_entries([], chain_id=NAMESPACE, anchor_root=anchor, checkpoints=[], anchor_problem="anchor_root_unproven"))
     self.assertEqual((result["ok"], result["status"], result["break"]), (False, "broken", {"kind": "checkpoint", "seq_to": 1, "reason": "anchor_root_unproven"}))
 
 
+TX = "0x" + "ab" * 32
+
+
+def submitted(items, seq_to, **change):
+  return {"seq_from": 1, "seq_to": seq_to, "root_hash": items[seq_to - 1]["entry_hash"], "status": "submitted", "tx_hash": TX, **change}
+
+
+class TestChainProof(unittest.TestCase):
+  """Codex gate 3 r2: one tri-state reading of the registry's answer. Only a proven mismatch is a break, only a proven match
+  is `verified` or `anchored`; an unavailable proof is `partial` or `not_checked`, never `broken` and never `ok`."""
+
+  def setUp(self):
+    self.items = stored(append(CstoreAuditStore(Memory(), NAMESPACE), 8))
+
+  def verify(self, items=None, **kwargs):
+    return av.verify_entries(self.items if items is None else items, chain_id=NAMESPACE, **kwargs)
+
+  def test_the_reading_is_a_tri_state(self):
+    self.assertEqual(av.chain_proof("verified"), av.MATCH)
+    for unread in (None, "not_final", "unavailable"):
+      self.assertEqual(av.chain_proof(unread), av.UNAVAILABLE, unread)
+    for failed in ("no_receipt", "reverted", "wrong_root", "confirmation_lost", "registry_not_created_by_factory"):
+      self.assertEqual(av.chain_proof(failed), av.MISMATCH, failed)
+
+  def test_only_a_proven_mismatch_is_a_break_and_only_a_proven_match_is_verified(self):
+    for check, expected in (("verified", ("ok", "verified", 8)), ("no_receipt", ("broken", "mismatched", 0)),
+                            (None, ("partial", "not_checked", 0)), ("unavailable", ("partial", "not_checked", 0)),
+                            ("not_final", ("ok", "not_final", 0))):
+      with self.subTest(check):
+        result = self.verify(checkpoints=[submitted(self.items, 8)], chain_checks={} if check is None else {8: check})
+        self.assertEqual((result["status"], result["checkpoints"][0]["status"], result["anchored_through"]), expected)
+        self.assertEqual(result["break"] is not None, expected[0] == "broken")
+
+  def test_a_submitted_checkpoint_whose_receipt_could_not_be_read_is_never_ok_local_only(self):
+    # Codex gate 3 r2 C5: an intact local range, the receipt read timed out
+    result = self.verify(checkpoints=[submitted(self.items, 8)], chain_checks={})
+    self.assertEqual((result["ok"], result["status"], result["unavailable_segments"]),
+                     (False, "partial", [{"seq_from": 1, "seq_to": 8, "reason": "segment_unavailable"}]))
+    local = self.verify(checkpoints=[submitted(self.items, 8)])  # a caller that read no registry at all: a local re-walk
+    self.assertEqual((local["status"], local["checkpoints"][0]["status"]), ("ok", "local_only"))
+
+  def test_a_hole_hides_every_judgement_of_a_checkpoint_at_or_past_it(self):
+    # Codex gate 3 r2 C1: slot 2 absent; checkpoint 1-3 has a missing receipt, a stored mismatch and a gap before it
+    rows = [submitted(self.items, 3, seq_from=1, status="mismatched", reason="x")]
+    result = self.verify(self.items[:1], top=3, checkpoints=rows, chain_checks={3: "no_receipt"})
+    self.assertEqual((result["status"], result["break"], result["first_missing_seq"], result["checkpoints"]),
+                     ("replica_incomplete", None, 2, [{"seq_from": 1, "seq_to": 3, "status": "not_checked"}]))
+    self.assertEqual(self.verify(self.items[:1], top=3, checkpoints=[submitted(self.items, 3, seq_from=2)])["break"], None)
+
+  def test_a_root_is_never_compared_with_a_hash_the_walk_did_not_recompute(self):
+    # Codex gate 3 r2 C4: slots 2-3 are an unreadable segment; the record claims its end hash, the checkpoint says another
+    gaps = {2: (3, self.items[2]["entry_hash"], "unavailable", self.items[0]["entry_hash"], 2)}
+    rows = [{"seq_from": 1, "seq_to": 3, "root_hash": "ab" * 32}]
+    result = self.verify([self.items[0]] + self.items[3:], slots=[1, 4, 5, 6, 7, 8], top=8, checkpoints=rows, gaps=gaps)
+    self.assertEqual((result["status"], result["break"], result["checkpoints"][0]["status"]), ("partial", None, "not_checked"))
+    # nor is the head: it names the last slot of the unreadable range, and the record's claim is not a recomputed hash
+    head = {"seq": 3, "entry_hash": "cd" * 32}
+    result = self.verify([self.items[0]], top=3, gaps=gaps, head=head)
+    self.assertEqual((result["status"], result["break"]), ("partial", None))
+
+  def test_an_anchor_whose_proof_is_unavailable_credits_nothing_after_it(self):
+    more = stored(append(CstoreAuditStore(Memory(), NAMESPACE), 12))
+    anchor = {"seq": 8, "entry_hash": more[7]["entry_hash"]}
+    rows = [{"seq_from": 9, "seq_to": 12, "root_hash": more[11]["entry_hash"], "status": "submitted", "tx_hash": TX}]
+    result = av.verify_entries(more[8:], chain_id=NAMESPACE, anchor_root=anchor, checkpoints=rows, chain_checks={12: "verified"},
+                               top=12, anchor_unproven=True)
+    self.assertEqual((result["status"], result["anchored_through"], result["checkpoints"][0]["status"]), ("partial", 0, "not_checked"))
+
+
 class TestWalk(unittest.TestCase):
+  def test_a_compacted_segment_after_the_first_missing_slot_is_never_read(self):
+    # Codex gate 3 r2 C3: slot 1 absent, a segment starts at 3: its archive is not fetched
+    reads = []
+    record = {"seq_from": 3, "seq_to": 4}
+    audit = SimpleNamespace(namespace=NAMESPACE, raw_entry=lambda seq: None, segments=lambda: [record],
+                            segment_entries=lambda rec: reads.append(rec) or ("ok", {}), differs=lambda rec: reads.append(rec),
+                            malformed_slots=lambda rec: reads.append(rec) or [], removed_runs=lambda rec: reads.append(rec) or [])
+    gaps = {}
+    self.assertEqual(acv._walk(audit, 4, None, gaps), ([], []))
+    self.assertEqual((reads, gaps), ([], {}))
+
   def audit(self, present):
     def raw_entry(seq):
       return {"seq": seq, "tenant_id": "tenant-x", "chain_id": NAMESPACE} if seq in present else None

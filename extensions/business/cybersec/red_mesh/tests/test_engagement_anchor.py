@@ -890,6 +890,34 @@ class TestReceiptReadBack(AnchorCase):
     self.sweep(minutes=6 * 60 + 2)
     self.assertEqual((self.anchor()["status"], self.anchor()["reason"]), ("mismatched", "confirmation_lost"))
 
+  def test_a_verified_anchor_whose_receipt_is_still_indexing_is_left_unchanged(self):
+    # Codex gate 3 r2 C6: an indexing node has not answered "no such transaction"; nothing is lost
+    class TransactionIndexingInProgress(Exception):
+      pass
+    self.sweep()
+    self.sweep(minutes=1)
+    before = self.anchor()
+    with patch.object(self.chain, "get_transaction_receipt", side_effect=TransactionIndexingInProgress("0x")):
+      self.sweep(minutes=6 * 60 + 2)
+    self.assertEqual(self.anchor(), before)
+
+  def test_chain_lookup_is_a_tri_state_and_only_an_answer_of_no_is_a_mismatch(self):
+    class TransactionNotFound(Exception):
+      pass
+    class TransactionIndexingInProgress(Exception):
+      pass
+    def reading(error):
+      def read(tx_hash):
+        if error:
+          raise error("0x")
+        return {"hash": tx_hash}
+      return read
+    self.assertEqual(ea.chain_lookup(reading(None), "0x1"), ("proven_match", {"hash": "0x1"}))
+    self.assertEqual(ea.chain_lookup(reading(TransactionNotFound), "0x1"), ("proven_mismatch", None))
+    self.assertEqual(ea.chain_lookup(reading(TransactionIndexingInProgress), "0x1"), ("unavailable", None))
+    with self.assertRaises(TimeoutError):
+      ea.chain_lookup(reading(TimeoutError), "0x1")  # an RPC error or timeout is the caller's to keep the row on
+
   def test_a_verified_anchor_that_no_longer_meets_finality_is_mismatched(self):
     self.sweep()
     self.sweep(minutes=1)
