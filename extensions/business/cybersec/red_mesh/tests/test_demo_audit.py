@@ -475,6 +475,24 @@ class TestEndpoints(PluginCase):
         self.assertEqual((answer["success"], answer["error"], answer["status_code"]), (False, "not_found", 404))
     self.assertEqual(self.audit.raw_head(), head)
 
+  def test_no_live_event_type_appends_a_demo_tenant_id_to_the_deployment_chain(self):
+    # RM-308 Codex r1: the shared Live append refuses a Demo id for every event, not one emitter
+    for event in ("report_exported", "scan_completed", "document_downloaded"):
+      with self.assertRaises(da.AuditStoreError):
+        self.plugin._log_audit_event(event, {"tenant_id": DEMO_TENANT}, required=True)
+      self.assertIsNone(self.plugin._log_audit_event(event, {"tenant_id": DEMO_TENANT}, required=False))
+    self.assertIsNone(self.audit.raw_head())
+
+  def test_live_verify_answers_404_for_a_full_demo_document(self):
+    # RM-308 Codex r1: the full-document branch authorizes with no tenant, so a Demo document got a 200
+    body = new_body(tenant_id=DEMO_TENANT, actor={"account_id": "demo-admin", "role": "tenant_admin", "source": "console"},
+                    action="settings_changed", object_kind="tenant", object_id=DEMO_TENANT, occurred_at=MS0)
+    for document in ({"mode": "full", "chain_id": da.SAMPLE_CHAIN_ID, "entries": []},
+                     {"mode": "full", "chain_id": "x", "entries": [body]},
+                     {"mode": "full", "chain_id": "demo:" + NAMESPACE, "entries": []}):
+      answer = self.plugin.verify_audit_chain(self.admin, export=document)
+      self.assertEqual((answer["success"], answer["error"], answer["status_code"]), (False, "not_found", 404), document)
+
   def test_the_endpoints_answer_through_the_service(self):
     self.assertTrue(self.append_entry()["success"])
     listed = self.plugin.demo_audit_list("good", tenant_id=DEMO_TENANT)["data"]["entries"]

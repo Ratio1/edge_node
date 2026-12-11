@@ -332,3 +332,11 @@ def test_failed_entry_cannot_reference_a_bootstrap_entry(plugin):
   parent = plugin.endpoint(**call(event="account_created", tenant_id=None, payload={"bootstrap": True}))["data"]["seq"]
   result = plugin.endpoint(**call(event="account_created_failed", outcome="failed", ref_seq=parent, tenant_id=None))
   assert result["success"] is False and len(chain(plugin)) == 1
+
+
+@pytest.mark.parametrize("event", ["report_exported", "membership_changed", "evidence_exported"])
+def test_a_demo_tenant_id_is_refused_and_nothing_reaches_the_deployment_chain(plugin, event):
+  # RM-308 Codex r1: the Live emitter appended a reserved Demo tenant id to the Live chain
+  answer = plugin.endpoint(**call(event=event, tenant_id="tn_00000000-0000-4000-8000-0000000000de"))
+  assert (answer["success"], answer["status_code"]) == (False, 400)
+  assert chain(plugin) == []

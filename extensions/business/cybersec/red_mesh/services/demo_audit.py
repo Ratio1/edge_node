@@ -64,6 +64,19 @@ def is_demo_tenant_id(value):
   return tenant == _DEMO_TENANT or tenant.startswith(_DEMO_TENANT_PREFIX)
 
 
+def is_demo_document(document):
+  """Whether an export document is a Demo one: a Demo chain id, a Demo tenant, or any entry in the Demo range."""
+  if not isinstance(document, dict):
+    return False
+  chain_id = document.get("chain_id")
+  if isinstance(chain_id, str) and (chain_id == SAMPLE_CHAIN_ID or chain_id.startswith(SESSION_CHAIN_PREFIX)):
+    return True
+  entries = document.get("entries")
+  return (is_demo_tenant_id(document.get("tenant_id"))
+          or (isinstance(entries, list) and any(isinstance(entry, dict) and is_demo_tenant_id(entry.get("tenant_id"))
+                                                for entry in entries)))
+
+
 # --- the Demo pins ----------------------------------------------------------------------------------------------------
 
 class _DemoBc:
