@@ -222,7 +222,7 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
     Supports package managers: apk, apt-get, apt, yum, dnf, microdnf,
     pacman, and zypper.
     """
-    if getattr(self, "cfg_writable_root", False) is not True:
+    if not self._runner_permission_enabled("WRITABLE_ROOT"):
       if not getattr(self, "cfg_setup_repo", True) and self._deployment_source_mode != "pinned":
         return "true"  # Prebuilt or mounted workloads can run without a Git checkout.
       return (
@@ -483,7 +483,7 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
     if self.cfg_setup_repo:
       explicit_mounts = {normpath(spec["bind"]) for spec in self.volumes.values()}
       managed_workspace = not any(path == repo_path or path.startswith(repo_path + "/") for path in explicit_mounts)
-      if managed_workspace and getattr(self, "cfg_writable_root", False) is True:
+      if managed_workspace and self._runner_permission_enabled("WRITABLE_ROOT"):
         commands.append(f"rm -rf {repo_path}")
       # Never erase user-managed mount contents. Git requires an empty destination when cloning.
       commands.append(self._build_git_clone_command(repo_path))

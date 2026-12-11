@@ -30,7 +30,7 @@ from ratio1.const.base import BCct, dAuth
 # The SDK client's error for a secret record a dAuth server refused for its size: it ends a preparation at once.
 from ratio1.bc.base import DauthSecretRecordTooLarge
 from extensions.business.container_apps.container_utils import (
-  CSTORE_AUTH_ENV_KEYS, STORAGE_ENV_FLAGS, configured_image_ref, image_repository,
+  configured_image_ref, image_repository,
 )
 from extensions.utils.memory_formatter import docker_memory_limits
 from extensions.utils.per_node_config import iter_overlays, normalize_config, PER_NODE_CONFIG_KEYS
@@ -1509,16 +1509,7 @@ class _DeploymentOperationsMixin:
           if identity in previous_ids or identity not in slots or not previous_groups:
             continue
           group_index, instance_index, canonical = slots[identity]
-          # Only storage rows need the replica binding for this update path.
-          settings = [instance, canonical]
-          for config_instance in (instance, canonical):
-            settings.extend(iter_overlays(config_instance.get("PER_NODE_CONFIG")))
-          if not any(
-            set(STORAGE_ENV_FLAGS).intersection(item)
-            or (isinstance(item.get("ENV"), dict) and set(CSTORE_AUTH_ENV_KEYS).intersection(item["ENV"]))
-            for item in settings
-          ):
-            continue
+          # Security and custody belong to the exact saved replica, including old flagless rows.
           if [(item["SIGNATURE"], len(item["INSTANCES"])) for item in previous_groups] != layout:
             raise ValueError("Cannot match a storage runner to its saved replica layout.")
           replica = previous_groups[group_index]["INSTANCES"][instance_index]
@@ -1764,9 +1755,12 @@ class _DeploymentOperationsMixin:
             raise ValueError("A previous target does not report its workload at the current address. "
                              "Automatic relink requires an observed workload on every previous target.")
           raise ValueError("A previous target no longer reports this job. Restore connectivity or resolve its relink before updating.")
-      storage_prior_configs = previous_configs  # A legacy saved credential can still be inline at this point.
+      # Materialize only the authenticated prior rows. An old runtime credential can still be inline here.
+      storage_prior_configs = {
+        node: self._materialize_saved_runner_security(config) for node, config in previous_configs.items()
+      }
       previous_configs, previous_new_secrets = self._prepare_deployment_secret_configs(
-        previous_configs, prior_pipeline,
+        storage_prior_configs, prior_pipeline,
       )
       if set(previous_configs) != set(previous_nodes) or any(
         config.get("NAME") != app_id or
@@ -1792,10 +1786,12 @@ class _DeploymentOperationsMixin:
         configs, prior_pipeline, storage_prior_configs,
       )
     runner_prior = next(iter((recovery_runner_configs or {}).values()), prior_pipeline)
+    owner_settings = is_create or mutation in (None, STATELESS_REPLACEMENT) or repair is not None
     configs = self._prepare_runner_storage_configs(
       configs, runner_prior, recovery_runner_configs or storage_prior_configs, identity_aliases,
       not is_create and (mutation in (None, STATELESS_REPLACEMENT) or repair is not None),
       not recovery_runner_configs,
+      issue_cstore_auth=owner_settings, trusted_inputs=not owner_settings,
     )
     configs, new_secrets = self._prepare_deployment_secret_configs(
       configs, prior_pipeline, identity_aliases, storage_prior_configs,

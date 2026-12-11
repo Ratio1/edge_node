@@ -43,6 +43,21 @@ class RunnerSecurityTests(unittest.TestCase):
     runner._apply_runner_security_options(arguments)
     self.assertEqual(arguments, {})
 
+  def test_unversioned_wire_format_uses_legacy_permissions_before_merging_defaults(self):
+    runner, _, _ = make_lifecycle_runner()
+    runner.config_data = {"INSTANCE_ID": "runner"}
+    runner._upstream_config = {"INSTANCE_ID": "runner", "ENV": {"APP_KEY": "fixture"}}
+    self.assertEqual(runner._resolve_runner_network(), (True, []))
+    self.assertTrue(runner._runner_permission_enabled("CSTORE_ENABLED"))
+    arguments = {}
+    runner._apply_runner_security_options(arguments)
+    self.assertEqual(arguments, {})
+    for settings in ({"WRITABLE_ROOT": None}, {"RUNNER_SECURITY_V": 1},
+                     {"PER_NODE_CONFIG": {"default": {"CSTORE_ENABLED": False}}}):
+      runner._upstream_config = {"INSTANCE_ID": "runner", **settings}
+      self.assertEqual(runner._resolve_runner_network(), (False, []))
+      self.assertFalse(runner._runner_permission_enabled("CSTORE_ENABLED"))
+
   def test_worker_workspace_and_cache_defaults_preserve_explicit_config(self):
     runner, _, _ = make_lifecycle_runner()
     runner.__class__ = worker_app_runner.WorkerAppRunnerPlugin

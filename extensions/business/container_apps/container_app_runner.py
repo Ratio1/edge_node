@@ -88,7 +88,7 @@ from .runner_security import (
   DEEPLOY_GENERATED_SEMAPHORE_WAITS, RUNNER_SECURITY_FLAGS, edge_networking_enabled,
   explicit_semaphore_wait_keys, runner_identity, semaphore_network_participants, semaphore_wait_keys,
 )
-from .restricted_network import ensure_restricted_network
+from .restricted_network import ensure_restricted_network, maintain_restricted_network
 from .fixed_volume import safe_path_component
 from .docker_store import uses_store
 from .cockroachdb_readiness import is_cockroachdb_service, probe_cockroachdb_readiness
@@ -1682,6 +1682,8 @@ class ContainerAppRunnerPlugin(
       if isinstance(row.get("SEMAPHORE"), str) and row["SEMAPHORE"]
     }
     waits = semaphore_wait_keys(instance, provider_keys)
+    if self._uses_legacy_runner_security():
+      return True, waits  # The old wire format used Docker's regular network.
     required = identity in semaphore_network_participants(groups)
     return edge_networking_enabled(instance, semaphore_required=required), waits
 
@@ -1709,15 +1711,15 @@ class ContainerAppRunnerPlugin(
       return
     if not self._edge_networking_enabled():
       run_kwargs["network"] = ensure_restricted_network(self.docker_client)
-    if getattr(self, "cfg_writable_root", False) is not True:
+    if not self._runner_permission_enabled("WRITABLE_ROOT"):
       run_kwargs["read_only"] = True
       explicit_mounts = {normpath(spec["bind"]) for spec in self.volumes.values()}
       tmpfs = self._read_only_tmpfs(explicit_mounts)
       if tmpfs:
         run_kwargs["tmpfs"] = tmpfs
-    if getattr(self, "cfg_full_container_capabilities", False) is not True:
+    if not self._runner_permission_enabled("FULL_CONTAINER_CAPABILITIES"):
       run_kwargs["cap_drop"] = ["ALL"]
-    if getattr(self, "cfg_allow_new_privileges", False) is not True:
+    if not self._runner_permission_enabled("ALLOW_NEW_PRIVILEGES"):
       run_kwargs["security_opt"] = ["no-new-privileges"]
 
   def _preflight_runner_policy(self):
@@ -3160,6 +3162,7 @@ class ContainerAppRunnerPlugin(
         **run_kwargs,
       )
 
+      self._active_restricted_network_id = run_kwargs.get("network")  # Record the network actually used by this launch.
       self.container_id = self.container.short_id
       self._capture_deployment_image()
       self.P(f"Container started (ID: {self.container.short_id})")
@@ -5487,6 +5490,10 @@ class ContainerAppRunnerPlugin(
       # to avoid triggering restart logic
       if not self.container:
         return
+
+    network_id = getattr(self, "_active_restricted_network_id", None)
+    if network_id:
+      maintain_restricted_network(self.docker_client, network_id, self.P)  # Share verification across running CARs and WARs.
 
     # Readiness applies to private workloads as well as tunneled apps.
     self._maybe_execute_build_and_run()

@@ -5,6 +5,8 @@ from unittest.mock import patch
 from extensions.business.container_apps.runner_security import (
   DEEPLOY_GENERATED_SEMAPHORE_WAITS,
   RUNNER_SECURITY_FLAGS,
+  RUNNER_SECURITY_LEGACY_KEY,
+  RUNNER_SECURITY_VERSION_KEY,
   edge_networking_enabled,
   semaphore_network_participants,
 )
@@ -113,7 +115,8 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     cleared = self.prepare([(CAR, desired)], prior=edited, clear=True)[NODES[0]]
     row = cleared["PLUGINS"][0]["INSTANCES"][0]
     self.assertNotIn("EDGE_NODE_NETWORKING", row)
-    self.assertEqual(row["PER_NODE_CONFIG"]["byNode"][NODES[1]], {"R1FS_ENABLED": False})
+    self.assertEqual(row["PER_NODE_CONFIG"]["byNode"][NODES[1]],
+                     {"EDGE_NODE_NETWORKING": None, "R1FS_ENABLED": False})
     self.assertEqual(self.effective(cleared, NODES[0]), {"runner": False})
     self.assertEqual(self.effective(cleared, NODES[1]), {"runner": False})
     self.assertIs(edited["PLUGINS"][0]["INSTANCES"][0]["EDGE_NODE_NETWORKING"], True)
@@ -140,6 +143,48 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
                             DEEPLOY_GENERATED_SEMAPHORE_WAITS: ["native"]}]}
     self.coordinator._normalize_signed_runner_security(request)
     self.assertEqual(request["plugins"][0][DEEPLOY_GENERATED_SEMAPHORE_WAITS], [])
+    for fields in ({"runner_security_v": 1}, {"PER_NODE_CONFIG": {"DEFAULT": {"runner_security_legacy": True}}}):
+      with self.assertRaisesRegex(ValueError, "security provenance"):
+        self.coordinator._normalize_signed_runner_security({"plugins": [{"plugin_signature": CAR, **fields}]})
+
+  def test_flagless_previous_rows_keep_permissions_and_auth_absence(self):
+    prior = {"NAME": "app", "PLUGINS": [
+      {"SIGNATURE": CAR, "INSTANCES": [{"INSTANCE_ID": "existing", "ENV": {"APP_VALUE": "fixture"}}]},
+      {"SIGNATURE": WAR, "INSTANCES": [{"INSTANCE_ID": "current", "WRITABLE_ROOT": None,
+                                      "PER_NODE_CONFIG": {"byIndex": {"1": {"EDGE_NODE_NETWORKING": True}}}}]},
+    ]}
+    settings = [(CAR, {"INSTANCE_ID": "existing"}), (WAR, {"INSTANCE_ID": "current"}),
+                (CAR, {"INSTANCE_ID": "new"})]
+    with patch("extensions.business.deeploy.deeploy_mixin.token_urlsafe") as random_secret:
+      edited = self.prepare(settings, prior=prior)[NODES[0]]
+      random_secret.assert_not_called()
+    existing, current, new = (group["INSTANCES"][0] for group in edited["PLUGINS"])
+    self.assertIs(existing[RUNNER_SECURITY_LEGACY_KEY], True)
+    self.assertTrue(all(existing[key] is True for key in RUNNER_SECURITY_FLAGS))
+    self.assertNotIn("ENV", existing)  # Legacy endpoint access alone issues no CStore credentials.
+    self.assertIsNone(current["WRITABLE_ROOT"])
+    self.assertTrue(all(row[RUNNER_SECURITY_VERSION_KEY] == 1 for row in (existing, current, new)))
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, current)
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, new)
+    self.assertEqual(self.effective(edited, NODES[0]), {"existing": True, "current": False, "new": False})
+    self.assertEqual(self.effective(edited, NODES[1]), {"existing": True, "current": True, "new": False})
+
+    transition = {**dict.fromkeys(RUNNER_SECURITY_FLAGS, False), "EDGE_NODE_NETWORKING": None}
+    migrated = self.prepare([(CAR, {"INSTANCE_ID": "existing", **transition})], prior=edited, clear=True)[NODES[0]]
+    refreshed = self.prepare([(CAR, {"INSTANCE_ID": "existing"})], prior=migrated)[NODES[0]]
+    protected = refreshed["PLUGINS"][0]["INSTANCES"][0]
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, protected)
+    self.assertNotIn("EDGE_NODE_NETWORKING", protected)
+    self.assertFalse(any(protected[key] for key in RUNNER_SECURITY_FLAGS[:-1]))
+
+  def test_target_automatic_overrides_base_manual_networking_and_is_sticky(self):
+    initial = {"INSTANCE_ID": "runner", "EDGE_NODE_NETWORKING": True}
+    prior = self.prepare([(CAR, initial)])[NODES[0]]
+    desired = {"INSTANCE_ID": "runner", "PER_NODE_CONFIG": {"byNode": {NODES[1]: {"EDGE_NODE_NETWORKING": None}}}}
+    edited = self.prepare([(CAR, desired)], prior=prior, clear=True)[NODES[0]]
+    unchanged = self.prepare([(CAR, {"INSTANCE_ID": "runner"})], prior=edited)[NODES[0]]
+    self.assertEqual(self.effective(unchanged, NODES[0]), {"runner": True})
+    self.assertEqual(self.effective(unchanged, NODES[1]), {"runner": False})
 
   def test_paid_recovery_reads_saved_preferences_without_old_cstore_auth(self):
     source = {
@@ -155,4 +200,11 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     )
     recovered = prepared[NODES[1]]["PLUGINS"][0]["INSTANCES"][0]
     self.assertTrue(recovered["CSTORE_ENABLED"] and recovered["WRITABLE_ROOT"] and recovered["EDGE_NODE_NETWORKING"])
-    self.assertTrue(recovered["ENV"]["R1EN_CSTORE_AUTH_SECRET"] != "erased-source-value")
+    self.assertNotIn("ENV", recovered)  # An inherited opt-in does not authorize credential issuance.
+    new["PLUGINS"][0]["INSTANCES"][0]["CSTORE_ENABLED"] = True
+    with patch("extensions.business.deeploy.deeploy_mixin.token_urlsafe", return_value="fresh-synthetic-value"):
+      explicit = self.coordinator._prepare_runner_storage_configs(
+        {NODES[1]: new}, prior_pipeline=source, inherit_cstore_auth=False,
+      )
+    self.assertEqual(explicit[NODES[1]]["PLUGINS"][0]["INSTANCES"][0]["ENV"]["R1EN_CSTORE_AUTH_SECRET"],
+                     "fresh-synthetic-value")

@@ -8,6 +8,7 @@ import os
 import socket
 
 from extensions.business.container_apps.fixed_volume import safe_path_component
+from extensions.business.container_apps.runner_security import runner_uses_legacy_security
 
 # Path for container volumes
 CONTAINER_VOLUMES_PATH = "/edge_node/_local_cache/_data/container_volumes"
@@ -239,10 +240,9 @@ class _ContainerUtilsMixin:
     if self._workload_gets_edge_networking():
       dct_env.update(dict.fromkeys(EDGE_HOST_IP_ENV_KEYS, localhost_ip))
 
-    # Only an actual boolean true opts in, even on a runner configured without Deeploy validation.
-    if not self._storage_env_opt_in or getattr(self, "cfg_r1fs_enabled", False) is True:
+    if not self._storage_env_opt_in or self._runner_permission_enabled("R1FS_ENABLED"):
       dct_env.update(dict.fromkeys(R1FS_ENV_KEYS, f"http://{localhost_ip}:31235"))
-    if not self._storage_env_opt_in or getattr(self, "cfg_cstore_enabled", False) is True:
+    if not self._storage_env_opt_in or self._runner_permission_enabled("CSTORE_ENABLED"):
       peers = self.json_dumps(getattr(self, "cfg_chainstore_peers", []))  # Keep the existing JSON peer encoding.
       dct_env.update(dict.fromkeys(CSTORE_ENDPOINT_ENV_KEYS, f"http://{localhost_ip}:31234"))
       dct_env.update(dict.fromkeys(CSTORE_PEER_ENV_KEYS, peers))
@@ -266,6 +266,15 @@ class _ContainerUtilsMixin:
       disabled.update(EDGE_HOST_IP_ENV_KEYS)
     return disabled
 
+  def _uses_legacy_runner_security(self):
+    # Core keeps the authoritative wire row before defaults and local overlay materialization.
+    raw = getattr(self, "_upstream_config", None)
+    return isinstance(raw, dict) and runner_uses_legacy_security(raw)
+
+  def _runner_permission_enabled(self, key):
+    # Only a true boolean enables a current permission, including after a per-node override.
+    return self._uses_legacy_runner_security() or getattr(self, f"cfg_{key.lower()}", False) is True
+
   def _disabled_storage_env_keys(self):
     """Return exact storage names suppressed for this workload.
 
@@ -285,9 +294,9 @@ class _ContainerUtilsMixin:
     """
     disabled = set()
     if self._storage_env_opt_in:
-      if getattr(self, "cfg_r1fs_enabled", False) is not True:  # Fail closed for stored non-boolean values.
+      if not self._runner_permission_enabled("R1FS_ENABLED"):
         disabled.update(R1FS_ENV_KEYS)
-      if getattr(self, "cfg_cstore_enabled", False) is not True:
+      if not self._runner_permission_enabled("CSTORE_ENABLED"):
         disabled.update(CSTORE_ENDPOINT_ENV_KEYS + CSTORE_PEER_ENV_KEYS + CSTORE_AUTH_ENV_KEYS)
     return disabled
 

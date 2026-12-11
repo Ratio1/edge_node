@@ -223,8 +223,9 @@ Legacy `HOST`, `PORT`, and `URL` remain available for backward compatibility.
 
 ### Storage environment
 
-`R1FS_ENABLED` and `CSTORE_ENABLED` default to `false` for both Container App
-Runner and Worker App Runner. Only the boolean `true` enables a service.
+`R1FS_ENABLED` and `CSTORE_ENABLED` default to `false` in the current Container
+App Runner and Worker App Runner profile. The boolean `true` enables the
+corresponding settings.
 
 | Flag | Workload environment supplied when enabled |
 | --- | --- |
@@ -266,16 +267,45 @@ Automatic semaphore networking applies within one pipeline. For a directly
 configured cross-pipeline wait, set `EDGE_NODE_NETWORKING` to `true` on each
 runner that needs to reach Edge.
 
-Restricted workloads use the node-managed Linux Docker daemon and a
-dedicated bridge. An interface-scoped INPUT rule blocks new connections to
-Edge and preserves replies to Edge-initiated connections. Docker forwarding
-continues to handle application egress. The two host-IP aliases are withheld
-from the container environment. An existing image can still declare its own
-values. The runner verifies the bridge and firewall before launching a
-restricted workload. Use a private outer network namespace and Docker's
-iptables backend with its matching `iptables-restore` executable. A host
-network or remote Docker endpoint cannot run the restricted profile. The
-admin runner retains its existing launch policy.
+Restricted workloads use the node-managed Linux Docker daemon and a dedicated
+inner bridge. Its INPUT policy limits new connections from that bridge to
+locally delivered services in the Edge network namespace and allows replies to
+Edge-initiated health and upstream connections. The runner withholds the two
+managed host-IP aliases. Docker forwarding, published ports and operator-host
+services have their own listening and forwarding policies. Operators should
+scope their published services at those boundaries. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+The policy requires a private Linux namespace and a local daemon with the
+iptables backend and matching `iptables-restore` executable. The node verifies
+the managed bridge, applicable address families and INPUT rules before each
+restricted launch. While restricted workloads are active it performs one
+shared check every 30 seconds. The check repairs missing owned rules when it
+can verify their ownership and ordering. The node logs unresolved drift, blocks
+new restricted launches until verification succeeds and reports recovery.
+Already-running workloads remain active during recovery and may lose the
+restriction until repaired. If the warning persists, inspect the node-managed
+bridge and firewall and stop any affected workload that requires isolation.
+
+### Upgrading existing runners
+
+The old flagless CAR/WAR format retains a writable root, Docker's usual
+capabilities and exec behavior, ordinary Docker networking, and the node's
+R1FS/CStore endpoint and peer settings. The direct SDK never issues CStore
+credentials. An existing direct SDK workload keeps only its configured
+credentials. A partial saved policy honors its supplied settings with the
+current defaults for omitted fields.
+
+Current Deeploy coordinators and supported new SDK runner creations send
+`RUNNER_SECURITY_V: 1` or explicit current permissions. For hand-authored
+new SDK configurations, set `RUNNER_SECURITY_V: 1` in the runner instance
+config, or send explicit permission flags. Leave `EDGE_NODE_NETWORKING`
+unset for Automatic. To upgrade an existing direct SDK runner, set all five
+boolean permissions explicitly and use a null networking preference for
+Automatic. Use an instance update so saved fields and other settings are kept.
+If you replace the pipeline's full plugin list, include the desired policy
+on each existing runner. Older workers accept the fields and keep using
+their prior runtime behavior. Deploy onto a worker build that supports the
+policy before relying on enforcement.
 
 ### Local Env Overrides
 

@@ -53,8 +53,12 @@ from extensions.business.container_apps.container_utils import (
 from extensions.business.container_apps.runner_security import (
   DEEPLOY_GENERATED_SEMAPHORE_WAITS as GENERATED_SEMAPHORE_WAITS,
   RUNNER_SECURITY_FLAGS,
+  RUNNER_SECURITY_LEGACY_KEY,
+  RUNNER_SECURITY_VERSION,
+  RUNNER_SECURITY_VERSION_KEY,
   edge_networking_enabled,
   explicit_semaphore_wait_keys,
+  runner_uses_legacy_security,
   semaphore_network_participants,
   semaphore_wait_keys,
 )
@@ -2482,7 +2486,7 @@ class _DeeployMixin:
           pass
     return inputs
 
-  def _validate_runner_security_fields(self, instance, label, *, allow_network_reset=False):
+  def _validate_runner_security_fields(self, instance, label, *, allow_network_reset=False, allow_saved_null=False):
     """Validate all requested security fields, including superseded target overlays.
 
     Parameters
@@ -2493,6 +2497,8 @@ class _DeeployMixin:
         Instance path to include in a validation error.
     allow_network_reset : bool, optional
         Permit the temporary update instruction before consuming it.
+    allow_saved_null : bool, optional
+        Keep legacy null values that were already stored.
 
     Returns
     -------
@@ -2518,8 +2524,8 @@ class _DeeployMixin:
         if flag in seen:
           raise ValueError(f"{prefix}.{flag} has duplicate spellings.")
         seen.add(flag)
-        if flag == "EDGE_NODE_NETWORKING" and allow_network_reset and value is None:
-          continue  # Signed updates can remove the preference at this layer.
+        if value is None and (allow_saved_null or (flag == "EDGE_NODE_NETWORKING" and allow_network_reset)):
+          continue  # A signed reset or an exact value copied from storage.
         if type(value) is not bool:
           raise ValueError(f"{prefix}.{flag}, when present, must be a JSON boolean.")
 
@@ -2542,12 +2548,18 @@ class _DeeployMixin:
     --------
     >>> coordinator._normalize_signed_runner_security({"plugins": []})  # doctest: +SKIP
     """
+    if any(key.upper() in (RUNNER_SECURITY_VERSION_KEY, RUNNER_SECURITY_LEGACY_KEY) for key in request):
+      raise ValueError("Runner security provenance is assigned by the Deeploy coordinator.")
     rows = request.get(DEEPLOY_KEYS.PLUGINS)
     if not isinstance(rows, list):
       return  # The existing plugin validator reports a malformed array.
     for index, row in enumerate(rows):
       if not isinstance(row, dict):
         continue
+      raw = next((row[key] for key in PER_NODE_CONFIG_KEYS if key in row), None)
+      for settings in (row, *iter_per_node_overlays(raw)):
+        if any(key.upper() in (RUNNER_SECURITY_VERSION_KEY, RUNNER_SECURITY_LEGACY_KEY) for key in settings):
+          raise ValueError(f"plugins[{index}]: Runner security provenance is assigned by the Deeploy coordinator.")
       signature = row.get(DEEPLOY_KEYS.PLUGIN_SIGNATURE)
       if str(signature).upper() in CONTAINERIZED_APPS_SIGNATURES:
         self._validate_runner_security_fields(row, f"plugins[{index}]", allow_network_reset=allow_network_reset)
@@ -2558,7 +2570,6 @@ class _DeeployMixin:
       for key in list(row):
         if key.upper() == GENERATED_SEMAPHORE_WAITS:
           row.pop(key)
-      raw = next((row[key] for key in PER_NODE_CONFIG_KEYS if key in row), None)
       if any(GENERATED_SEMAPHORE_WAITS in overlay for overlay in iter_per_node_overlays(raw)):
         raise ValueError(f"plugins[{index}].PER_NODE_CONFIG cannot override coordinator-generated semaphore waits.")
       if DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS in row:
@@ -2653,9 +2664,37 @@ class _DeeployMixin:
       targets = instance.get("CHAINSTORE_PEERS")  # Mirror the overlay order selected by a legacy worker.
     return targets if isinstance(targets, list) else []
 
+  @staticmethod
+  def _materialize_saved_runner_security(pipeline):
+    """Make the policy of a proven saved revision explicit in its restore copy.
+
+    Parameters
+    ----------
+    pipeline : dict
+        Copy of the exact prior published config for an authorized target.
+
+    Returns
+    -------
+    dict
+        The updated copy, keeping all existing permissions and auth paths.
+
+    Examples
+    --------
+    >>> _DeeployMixin._materialize_saved_runner_security({"PLUGINS": []})
+    {'PLUGINS': []}
+    """
+    for (signature, _), row in iter_instances(pipeline):
+      if signature not in CONTAINERIZED_APPS_SIGNATURES:
+        continue
+      if runner_uses_legacy_security(row):
+        row.update(dict.fromkeys(RUNNER_SECURITY_FLAGS, True))  # Keep the old Docker and endpoint behavior.
+        row[RUNNER_SECURITY_LEGACY_KEY] = True  # Expose compatibility only on the authenticated saved row.
+      row.setdefault(RUNNER_SECURITY_VERSION_KEY, RUNNER_SECURITY_VERSION)
+    return pipeline
+
   def _prepare_runner_storage_configs(
     self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None, allow_network_reset=False,
-    inherit_cstore_auth=True,
+    inherit_cstore_auth=True, issue_cstore_auth=True, trusted_inputs=False,
   ):
     """
     Preserve owner runner settings, validate the effective target and prepare CStore auth.
@@ -2674,6 +2713,10 @@ class _DeeployMixin:
         Consume null from an authenticated update to clear its network preference.
     inherit_cstore_auth : bool, optional
         Carry existing CStore bindings only when the previous custody remains valid.
+    issue_cstore_auth : bool, optional
+        Allow only settings from a signed create or settings edit to issue missing values.
+    trusted_inputs : bool, optional
+        The desired configs are copies of previously saved rows for an internal mutation.
 
     Returns
     -------
@@ -2757,6 +2800,7 @@ class _DeeployMixin:
               logical = logical_sources.get(identity, identity)
               prior_auth.setdefault(logical, {}).setdefault(key, env[key])
 
+    cstore_requests = set()
     for node, pipeline in prepared.items():
       prior = dict(iter_instances((prior_configs or {}).get(node, prior_pipeline)))
       for identity, instance in iter_instances(pipeline):
@@ -2764,7 +2808,15 @@ class _DeeployMixin:
         if signature not in CONTAINERIZED_APPS_SIGNATURES:
           continue
         source = (identity_aliases or {}).get(identity, identity)
-        previous = prior.get(source, {})
+        previous = prior.get(identity, prior.get(source, {}))
+        label = f"{signature}/{instance_id}"
+        self._validate_runner_security_fields(
+          instance, label, allow_network_reset=allow_network_reset, allow_saved_null=trusted_inputs,
+        )
+        authored = copy.deepcopy(instance)
+        if previous and runner_uses_legacy_security(previous):
+          previous = {**previous, **dict.fromkeys(RUNNER_SECURITY_FLAGS, True), RUNNER_SECURITY_LEGACY_KEY: True}
+        # A saved row's explicit policy survives omissions, including a previously cleared preference.
         inherit(instance, previous)
         previous_overlays = self._runner_storage_overlays(previous)
         targets = self._runner_storage_targets(instance)
@@ -2772,16 +2824,40 @@ class _DeeployMixin:
           retain_omitted_overlays(instance, previous, previous_overlays, targets)
         else:
           for selector, (_, overlay) in self._runner_storage_overlays(instance).items():
-            _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, selector)
+            prior_selector = selector
+            old_targets = self._runner_storage_targets(previous)
+            kind, index = selector
+            if kind == "index" and old_targets and index < len(targets):
+              # An index is authorized for its previous target address, independent of order.
+              index = next((old_targets.index(address) for address in lookup_keys(targets[index])
+                            if address in old_targets), None)
+              prior_selector = ("index", index)
+            _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, prior_selector)
             inherit(overlay, previous_overlay, overlay=True)
-        label = f"{signature}/{instance_id}"
-        self._validate_runner_security_fields(instance, label, allow_network_reset=allow_network_reset)
-        if allow_network_reset:
-          # Remove update instructions after inheritance so they cannot copy back the saved choice.
-          for settings in (instance, *(overlay for _, overlay in self._runner_storage_overlays(instance).values())):
-            for key, value in list(settings.items()):
-              if key.upper() == "EDGE_NODE_NETWORKING" and value is None:
-                del settings[key]
+        authored_overlays = self._runner_storage_overlays(authored)
+        if allow_network_reset and "EDGE_NODE_NETWORKING" in authored and authored["EDGE_NODE_NETWORKING"] is None:
+          instance.pop("EDGE_NODE_NETWORKING")  # Clearing the base leaves Automatic as its fallback.
+        # A null overlay is retained so Automatic takes precedence over a lower manual preference.
+        instance[RUNNER_SECURITY_VERSION_KEY] = RUNNER_SECURITY_VERSION
+        legacy = previous.get(RUNNER_SECURITY_LEGACY_KEY) is True
+        if legacy and (trusted_inputs or not set(RUNNER_SECURITY_FLAGS).issubset(authored)):
+          instance[RUNNER_SECURITY_LEGACY_KEY] = True
+        else:
+          instance.pop(RUNNER_SECURITY_LEGACY_KEY, None)
+
+        if issue_cstore_auth:
+          # Discover the winning signed setting at this target without mistaking an inherited opt-in for consent.
+          flag = "CSTORE_ENABLED"
+          node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
+          raw = copy.deepcopy(instance.get(CANONICAL_PER_NODE_CONFIG_KEY))
+          for selector, (_, settings) in self._runner_storage_overlays({CANONICAL_PER_NODE_CONFIG_KEY: raw}).items():
+            sent = {key.upper(): value for key, value in authored_overlays.get(selector, ((), {}))[1].items()}
+            for key in list(settings):
+              if key.upper() == flag:
+                settings[key] = sent.get(flag) is True  # False marks a saved flag that wins over a signed lower layer.
+          permission = self._overlay_for_node(raw, node, node_index)
+          if permission.get(flag, authored.get(flag)) is True:
+            cstore_requests.add((node, identity))
       self._prepare_node_runner_semaphore_waits(pipeline, node)
 
     # Validate each target before generating CStore auth or handing the plan to custody.
@@ -2789,7 +2865,7 @@ class _DeeployMixin:
     for node, pipeline in prepared.items():
       for identity, instance in iter_instances(pipeline):
         signature, instance_id = identity
-        if signature not in CONTAINERIZED_APPS_SIGNATURES:
+        if (node, identity) not in cstore_requests:
           continue
         source = (identity_aliases or {}).get(identity, identity)
         targets = self._runner_storage_targets(instance)
@@ -5322,11 +5398,15 @@ class _DeeployMixin:
       return relative_path
     previous_overlays = self._runner_storage_overlays(previous)
     candidates = [selector]
-    if selector[0] == "node":
+    new_targets = self._runner_storage_targets(current)
+    old_targets = self._runner_storage_targets(previous)
+    if selector[0] == "index" and old_targets and selector[1] < len(new_targets):
+      addresses = lookup_keys(new_targets[selector[1]])
+      old_index = next((old_targets.index(address) for address in addresses if address in old_targets), None)
+      candidates = [("index", old_index)] if old_index is not None else []
+    elif selector[0] == "node":
       # An omitted index overlay can become address-bound when its target moves in the order.
       addresses = lookup_keys(selector[1])
-      new_targets = self._runner_storage_targets(current)
-      old_targets = self._runner_storage_targets(previous)
       new_index = next((new_targets.index(address) for address in addresses if address in new_targets), None)
       old_index = next((old_targets.index(address) for address in addresses if address in old_targets), None)
       if old_index is not None and new_index is not None and old_index != new_index:
@@ -5336,7 +5416,7 @@ class _DeeployMixin:
       for env_key, env in overlay.items():
         if env_key.upper() == "ENV" and isinstance(env, dict) and relative_path[-1] in env:
           return [CANONICAL_PER_NODE_CONFIG_KEY, *raw, env_key, relative_path[-1]]
-    return relative_path
+    return None  # The same raw index can now belong to another target.
 
   def _build_complete_dauth_job_secret_bundle(
     self,
@@ -5385,6 +5465,9 @@ class _DeeployMixin:
             prior_group = source.get("PLUGINS", source.get("plugins", []))[pi]
             prior_instance = prior_group.get("INSTANCES", prior_group.get("instances", []))[ii]
             relative_path = self._prior_runner_storage_overlay_path(current_instance, prior_instance, relative_path)
+            if relative_path is None:
+              unresolved.append("/".join(str(part) for part in path))
+              continue
           prior_path = ["PLUGINS", pi, "INSTANCES", ii, *relative_path]
         found, value = self._get_dauth_secret_fragment_value(prior_job_secrets, prior_path)
         if found and not self._same_dauth_secret_path_identity(

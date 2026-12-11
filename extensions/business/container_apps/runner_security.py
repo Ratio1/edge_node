@@ -7,7 +7,35 @@ RUNNER_SECURITY_FLAGS = (
   "ALLOW_NEW_PRIVILEGES", "EDGE_NODE_NETWORKING",
 )
 RUNNER_SIGNATURES = ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER")
+RUNNER_SECURITY_VERSION_KEY = "RUNNER_SECURITY_V"
+RUNNER_SECURITY_LEGACY_KEY = "RUNNER_SECURITY_LEGACY"
+RUNNER_SECURITY_VERSION = 1
 DEEPLOY_GENERATED_SEMAPHORE_WAITS = "DEEPLOY_GENERATED_SEMAPHORE_WAITS"
+
+
+def runner_uses_legacy_security(instance):
+  """Recognize the flagless runner format used by pre-policy senders.
+
+  Parameters
+  ----------
+  instance : dict
+      Raw runner configuration before plugin defaults are merged.
+
+  Returns
+  -------
+  bool
+      True when the row has no security schema or authored permission.
+
+  Examples
+  --------
+  >>> runner_uses_legacy_security({"INSTANCE_ID": "existing"})
+  True
+  >>> runner_uses_legacy_security({"RUNNER_SECURITY_V": 1})
+  False
+  """
+  raw = next((instance[key] for key in PER_NODE_CONFIG_KEYS if key in instance), None)
+  fields = (*RUNNER_SECURITY_FLAGS, RUNNER_SECURITY_VERSION_KEY)
+  return not any(key.upper() in fields for settings in (instance, *iter_overlays(raw)) for key in settings)
 
 
 def runner_identity(signature, instance_id):
@@ -52,8 +80,8 @@ def edge_networking_enabled(instance, *, semaphore_required=False):
   True
   """
   preference = instance.get("EDGE_NODE_NETWORKING")
-  if "EDGE_NODE_NETWORKING" in instance and type(preference) is not bool:
-    raise ValueError("EDGE_NODE_NETWORKING must be a boolean when present.")
+  if preference is not None and type(preference) is not bool:
+    raise ValueError("EDGE_NODE_NETWORKING must be a boolean or Automatic.")
   required = semaphore_required or any(instance.get(flag) is True for flag in RUNNER_SECURITY_FLAGS[:2])
   if preference is False and required:
     raise ValueError("EDGE_NODE_NETWORKING cannot be false while R1FS, CStore, or a semaphore relationship requires it.")
