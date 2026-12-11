@@ -1946,7 +1946,7 @@ class TestPhase14Purge(unittest.TestCase):
     with patch.object(control_module, "purge_job", purge_mock):
       result = _stop_and_delete_service(plugin, "job-1")
 
-    self.assertEqual(result.get("error"), "Job not found")
+    self.assertEqual(result.get("error"), "job_not_found")
     # No worker was stopped, no record written, no purge attempted, no false-success audit.
     for worker in plugin.scan_jobs["job-1"].values():
       worker.stop.assert_not_called()
@@ -2173,7 +2173,8 @@ class TestPurgeAllJobs(unittest.TestCase):
     self.assertEqual(result["cids_deleted"], 3)
     self.assertGreaterEqual(len(result["errors"]), 1)
     self.assertEqual(result["errors"][0]["job_id"], "job-explode")
-    self.assertIn("RuntimeError", result["errors"][0]["message"])
+    self.assertEqual(result["errors"][0]["error"], "purge_item_failed")
+    self.assertIn("RuntimeError", result["errors"][0]["detail"])
     # job-explode force-purged: cstore + secondary rows tombstoned
     self.assertNotIn("job-explode", plugin._hashes["test-instance"])
     self.assertNotIn("job-explode:node-X", plugin._hashes["test-instance:live"])
@@ -2486,7 +2487,7 @@ class TestPurgeAllJobs(unittest.TestCase):
       result = Plugin.purge_all_redmesh_data(plugin, request_actor={"account_id": "reader"},
                                              tenant_id="tn_7bd2f70d-0000-4000-8000-000000000002")
     self.assertEqual(result["status"], "error")
-    self.assertIn("confirm", result["message"].lower())
+    self.assertIn("confirm", result["detail"].lower())
     plugin.stop_and_delete_job.assert_not_called()
     # cstore untouched
     self.assertIn("job-1", plugin._hashes["test-instance"])

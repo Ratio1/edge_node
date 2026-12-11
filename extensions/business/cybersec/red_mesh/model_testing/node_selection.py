@@ -16,7 +16,7 @@ MODEL_TEST_REASON_RANDOM = "random_no_usable_telemetry"
 
 
 def _validation_error(message: str):
-  return {"error": "validation_error", "message": message}
+  return {"error": "validation_error", "detail": message}
 
 
 def normalize_peer_ids(peer_ids, *, field_path):

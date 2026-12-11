@@ -1,0 +1,334 @@
+{
+  "source": "https://www.aicpa-cima.com/resources/landing/system-and-organization-controls-soc-suite-of-services",
+  "version": "TSC 2017 (revised points of focus, 2022)",
+  "last_refreshed": "2026-12-07",
+  "pack_id": "us.aicpa.tsc-2017-r2022",
+  "language": "ro",
+  "provenance": {
+    "generated_by": "hand-authored",
+    "generated_on": "2026-12-07",
+    "attribution": "Criterion ids from the AICPA 2017 Trust Services Criteria (revised points of focus, 2022), © AICPA. Labels by RedMesh. Only a licensed CPA firm issues a SOC 2 report. Labels are topic names, not the criteria: assess each criterion against the full AICPA text.",
+    "transformation": "Etichete scurte proprii RedMesh, traduse din engleză; nu sunt formulările AICPA.",
+    "translation": {
+      "official": false,
+      "status": "draft",
+      "label": "Traducere neoficială",
+      "source": "https://www.aicpa-cima.com/resources/landing/system-and-organization-controls-soc-suite-of-services",
+      "source_text_sha256": "b6671042e72a48e64f53d75fe3e17f2065e237bd363181262220284f55e68c88",
+      "translated_on": "2026-12-07",
+      "translator": "agent draft (Claude), pending owner review"
+    }
+  },
+  "hierarchy": [
+    {
+      "id": "CC",
+      "parent": null,
+      "label": "Criterii comune (securitate)"
+    },
+    {
+      "id": "CC1",
+      "parent": "CC",
+      "label": "Mediul de control"
+    },
+    {
+      "id": "CC2",
+      "parent": "CC",
+      "label": "Informare și comunicare"
+    },
+    {
+      "id": "CC3",
+      "parent": "CC",
+      "label": "Evaluarea riscurilor"
+    },
+    {
+      "id": "CC4",
+      "parent": "CC",
+      "label": "Activități de monitorizare"
+    },
+    {
+      "id": "CC5",
+      "parent": "CC",
+      "label": "Activități de control"
+    },
+    {
+      "id": "CC6",
+      "parent": "CC",
+      "label": "Acces logic și fizic"
+    },
+    {
+      "id": "CC7",
+      "parent": "CC",
+      "label": "Operarea sistemelor"
+    },
+    {
+      "id": "CC8",
+      "parent": "CC",
+      "label": "Managementul schimbărilor"
+    },
+    {
+      "id": "CC9",
+      "parent": "CC",
+      "label": "Atenuarea riscurilor"
+    },
+    {
+      "id": "A",
+      "parent": null,
+      "label": "Disponibilitate"
+    },
+    {
+      "id": "A1",
+      "parent": "A",
+      "label": "Disponibilitate"
+    },
+    {
+      "id": "C",
+      "parent": null,
+      "label": "Confidențialitate"
+    },
+    {
+      "id": "C1",
+      "parent": "C",
+      "label": "Confidențialitate"
+    },
+    {
+      "id": "PI",
+      "parent": null,
+      "label": "Integritatea procesării"
+    },
+    {
+      "id": "PI1",
+      "parent": "PI",
+      "label": "Integritatea procesării"
+    },
+    {
+      "id": "P",
+      "parent": null,
+      "label": "Confidențialitatea datelor personale"
+    },
+    {
+      "id": "P1",
+      "parent": "P",
+      "label": "Date personale: notificare"
+    },
+    {
+      "id": "P2",
+      "parent": "P",
+      "label": "Date personale: opțiune și consimțământ"
+    },
+    {
+      "id": "P3",
+      "parent": "P",
+      "label": "Date personale: colectare"
+    },
+    {
+      "id": "P4",
+      "parent": "P",
+      "label": "Date personale: utilizare, păstrare și eliminare"
+    },
+    {
+      "id": "P5",
+      "parent": "P",
+      "label": "Date personale: acces"
+    },
+    {
+      "id": "P6",
+      "parent": "P",
+      "label": "Date personale: divulgare și notificare"
+    },
+    {
+      "id": "P7",
+      "parent": "P",
+      "label": "Date personale: calitate"
+    },
+    {
+      "id": "P8",
+      "parent": "P",
+      "label": "Date personale: monitorizare și aplicare"
+    }
+  ],
+  "controls": {
+    "CC1.1": {
+      "requirement": "Cultura eticii și a integrității"
+    },
+    "CC1.2": {
+      "requirement": "Supravegherea controlului intern de către conducere"
+    },
+    "CC1.3": {
+      "requirement": "Structura organizației, autoritatea și responsabilitatea"
+    },
+    "CC1.4": {
+      "requirement": "Angajarea, dezvoltarea și păstrarea personalului competent"
+    },
+    "CC1.5": {
+      "requirement": "Răspunderea pentru atribuțiile de control intern"
+    },
+    "CC2.1": {
+      "requirement": "Informații de calitate pentru controlul intern"
+    },
+    "CC2.2": {
+      "requirement": "Comunicarea internă despre control"
+    },
+    "CC2.3": {
+      "requirement": "Comunicarea externă despre control"
+    },
+    "CC3.1": {
+      "requirement": "Obiective care susțin evaluarea riscurilor"
+    },
+    "CC3.2": {
+      "requirement": "Identificarea și analiza riscurilor"
+    },
+    "CC3.3": {
+      "requirement": "Evaluarea riscului de fraudă"
+    },
+    "CC3.4": {
+      "requirement": "Evaluarea schimbărilor care afectează controlul intern"
+    },
+    "CC4.1": {
+      "requirement": "Verificări periodice și continue ale controalelor"
+    },
+    "CC4.2": {
+      "requirement": "Raportarea și remedierea deficiențelor de control"
+    },
+    "CC5.1": {
+      "requirement": "Alegerea măsurilor de protecție care reduc riscul"
+    },
+    "CC5.2": {
+      "requirement": "Măsuri de protecție la nivelul tehnologiei"
+    },
+    "CC5.3": {
+      "requirement": "Politici și proceduri scrise care aplică măsurile de protecție"
+    },
+    "CC6.1": {
+      "requirement": "Securitatea accesului logic la sisteme și informații"
+    },
+    "CC6.2": {
+      "requirement": "Înregistrarea utilizatorilor, emiterea acreditărilor și retragerea accesului"
+    },
+    "CC6.3": {
+      "requirement": "Acces pe roluri, privilegiu minim și separarea atribuțiilor"
+    },
+    "CC6.4": {
+      "requirement": "Restricții de acces fizic"
+    },
+    "CC6.5": {
+      "requirement": "Eliminarea sigură a activelor și a datelor"
+    },
+    "CC6.6": {
+      "requirement": "Apărarea perimetrului împotriva atacurilor externe"
+    },
+    "CC6.7": {
+      "requirement": "Manipularea sigură a datelor în tranzit și în mișcare"
+    },
+    "CC6.8": {
+      "requirement": "Protecția împotriva programelor malițioase"
+    },
+    "CC7.1": {
+      "requirement": "Detectarea modificărilor de configurare și a vulnerabilităților noi"
+    },
+    "CC7.2": {
+      "requirement": "Monitorizarea sistemelor pentru anomalii"
+    },
+    "CC7.3": {
+      "requirement": "Evaluarea evenimentelor de securitate ca posibile incidente"
+    },
+    "CC7.4": {
+      "requirement": "Răspunsul la incidente"
+    },
+    "CC7.5": {
+      "requirement": "Recuperarea după incidente"
+    },
+    "CC8.1": {
+      "requirement": "Managementul schimbărilor"
+    },
+    "CC9.1": {
+      "requirement": "Atenuarea riscului de întrerupere a activității"
+    },
+    "CC9.2": {
+      "requirement": "Managementul riscului furnizorilor și partenerilor de afaceri"
+    },
+    "A1.1": {
+      "requirement": "Managementul capacității și al cererii"
+    },
+    "A1.2": {
+      "requirement": "Protecția mediului, copii de rezervă și infrastructură de recuperare"
+    },
+    "A1.3": {
+      "requirement": "Testarea planului de recuperare"
+    },
+    "C1.1": {
+      "requirement": "Inventarul și protejarea datelor confidențiale"
+    },
+    "C1.2": {
+      "requirement": "Distrugerea datelor confidențiale la sfârșitul duratei de viață"
+    },
+    "PI1.1": {
+      "requirement": "Definițiile datelor de procesare și informații despre calitate"
+    },
+    "PI1.2": {
+      "requirement": "Completitudinea și corectitudinea datelor de intrare"
+    },
+    "PI1.3": {
+      "requirement": "Completitudinea, validitatea și actualitatea procesării"
+    },
+    "PI1.4": {
+      "requirement": "Completitudinea și corectitudinea rezultatelor"
+    },
+    "PI1.5": {
+      "requirement": "Stocarea datelor de intrare, a lucrărilor în curs și a rezultatelor"
+    },
+    "P1.1": {
+      "requirement": "Notificarea privind confidențialitatea pentru persoanele vizate"
+    },
+    "P2.1": {
+      "requirement": "Opțiune și consimțământ pentru datele personale"
+    },
+    "P3.1": {
+      "requirement": "Domeniul datelor personale colectate"
+    },
+    "P3.2": {
+      "requirement": "Consimțământ explicit pentru colectarea datelor personale, când este necesar"
+    },
+    "P4.1": {
+      "requirement": "Limite de scop pentru utilizarea datelor personale"
+    },
+    "P4.2": {
+      "requirement": "Păstrarea datelor personale"
+    },
+    "P4.3": {
+      "requirement": "Eliminarea datelor personale"
+    },
+    "P5.1": {
+      "requirement": "Posibilitatea persoanelor de a-și vedea propriile înregistrări"
+    },
+    "P5.2": {
+      "requirement": "Corectarea de către persoana vizată a informațiilor proprii"
+    },
+    "P6.1": {
+      "requirement": "Consimțământ pentru divulgarea către terți"
+    },
+    "P6.2": {
+      "requirement": "Registrul divulgărilor aprobate"
+    },
+    "P6.3": {
+      "requirement": "Registrul divulgărilor făcute fără aprobare"
+    },
+    "P6.4": {
+      "requirement": "Angajamente de confidențialitate obținute de la destinatarii externi"
+    },
+    "P6.5": {
+      "requirement": "Raportarea de către furnizori a divulgărilor neautorizate"
+    },
+    "P6.6": {
+      "requirement": "Notificarea încălcărilor către persoanele vizate și autorități"
+    },
+    "P6.7": {
+      "requirement": "Situația datelor personale deținute și divulgate, furnizată la cerere"
+    },
+    "P7.1": {
+      "requirement": "Calitatea datelor personale"
+    },
+    "P8.1": {
+      "requirement": "Monitorizarea respectării regulilor de confidențialitate; reclamații și dispute"
+    }
+  }
+}

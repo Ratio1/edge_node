@@ -1025,10 +1025,10 @@ class _RedMeshLlmAgentMixin(object):
     """
     llm_cfg = self._get_llm_agent_config()
     if not llm_cfg["ENABLED"]:
-      return {"error": "LLM Agent API is not enabled", "status": "disabled"}
+      return {"error": "llm_agent_disabled", "detail": "LLM Agent API is not enabled", "status": "disabled"}
 
     if not self.cfg_llm_agent_api_port:
-      return {"error": "LLM Agent API port not configured", "status": "config_error"}
+      return {"error": "llm_agent_port_not_configured", "detail": "LLM Agent API port not configured", "status": "config_error"}
 
     url = self._get_llm_agent_api_url(endpoint)
     timeout = timeout or llm_cfg["TIMEOUT"]
@@ -1057,7 +1057,7 @@ class _RedMeshLlmAgentMixin(object):
           pass
 
         result = {
-          "error": f"LLM Agent API returned status {response.status_code}",
+          "error": "llm_agent_api_returned_status", "upstream_status": response.status_code, "detail": f"LLM Agent API returned status {response.status_code}",
           "status": "api_error",
           "details": details,
           "http_status": response.status_code,
@@ -1093,25 +1093,25 @@ class _RedMeshLlmAgentMixin(object):
       result = run_bounded_retry(self, "llm_agent_api", retries, _attempt, is_success=_is_success)
     except requests.exceptions.ConnectionError:
       self.P(f"LLM Agent API not reachable at {url}", color='y')
-      return {"error": "LLM Agent API not reachable", "status": "connection_error"}
+      return {"error": "llm_agent_unreachable", "detail": "LLM Agent API not reachable", "status": "connection_error"}
     except requests.exceptions.Timeout:
       self.P("LLM Agent API request timed out", color='y')
-      return {"error": "LLM Agent API request timed out", "status": "timeout"}
+      return {"error": "llm_agent_timeout", "detail": "LLM Agent API request timed out", "status": "timeout"}
     except Exception as e:
       self.P(f"Error calling LLM Agent API: {e}", color='r')
-      return {"error": str(e), "status": "error"}
+      return {"error": "llm_request_failed", "detail": str(e), "status": "error"}
 
     if result is None:
       self.P("LLM Agent API call exhausted retries without a response", color='y')
       return {
-        "error": "LLM Agent API call exhausted retries without a response",
+        "error": "llm_agent_no_response", "detail": "LLM Agent API call exhausted retries without a response",
         "status": "retry_exhausted",
         "retryable": True,
       }
     if not isinstance(result, dict):
       self.P("LLM Agent API returned an invalid response", color='y')
       return {
-        "error": "LLM Agent API returned an invalid response",
+        "error": "llm_agent_invalid_response", "detail": "LLM Agent API returned an invalid response",
         "status": "invalid_response",
         "retryable": True,
       }
@@ -1374,7 +1374,10 @@ class _RedMeshLlmAgentMixin(object):
       if not isinstance(response, dict) or "error" in response:
         status = response.get("status") if isinstance(response, dict) else "invalid_response"
         error = response.get("error") if isinstance(response, dict) else "invalid response"
-        raise RuntimeError(f"LLM Agent API {status}: {error}")
+        detail = response.get("detail") if isinstance(response, dict) else None
+        upstream_status = (response.get("upstream_status", response.get("http_status"))
+                           if isinstance(response, dict) else None)
+        raise RuntimeError(f"LLM Agent API {status}: {error}; HTTP status {upstream_status}; {detail}")
       choices = response.get("choices") or []
       if not choices:
         return ""
@@ -1568,14 +1571,14 @@ class _RedMeshLlmAgentMixin(object):
       return {
         "enabled": False,
         "status": "disabled",
-        "message": "LLM Agent API integration is disabled",
+        "error_code": "llm_agent_disabled", "detail": "LLM Agent API integration is disabled",
       }
 
     if not self.cfg_llm_agent_api_port:
       return {
         "enabled": True,
         "status": "config_error",
-        "message": "LLM Agent API port not configured",
+        "error_code": "llm_agent_port_not_configured", "detail": "LLM Agent API port not configured",
       }
 
     result = self._call_llm_agent_api(endpoint="/health", method="GET", timeout=5)
@@ -1584,7 +1587,8 @@ class _RedMeshLlmAgentMixin(object):
       return {
         "enabled": True,
         "status": result.get("status", "error"),
-        "message": result.get("error"),
+        "error_code": result.get("error"),
+        "detail": result.get("detail"),
         "host": self.cfg_llm_agent_api_host,
         "port": self.cfg_llm_agent_api_port,
       }

@@ -1,0 +1,34 @@
+{
+ "pack_id": "test.cyfun-like.v1",
+ "language": "ro",
+ "hierarchy": [
+  {
+   "id": "TC",
+   "parent": null,
+   "label": "Familie de test"
+  },
+  {
+   "id": "TC.A",
+   "parent": "TC",
+   "label": "Domeniul A"
+  },
+  {
+   "id": "TC.A-01",
+   "parent": "TC.A",
+   "label": "Subiectul A1"
+  },
+  {
+   "id": "TC.B",
+   "parent": "TC",
+   "label": "Domeniul B"
+  }
+ ],
+ "controls": {
+  "TC.A-01.1": {
+   "requirement": "Cerință sintetică."
+  },
+  "TC.B-01.1": {
+   "guidance": "Doar îndrumare sintetică."
+  }
+ }
+}

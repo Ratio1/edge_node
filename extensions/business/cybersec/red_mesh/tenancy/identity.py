@@ -68,7 +68,7 @@ def _denial(*, status_code, error, error_class, message):
     "status_code": status_code,
     "error": error,
     "error_class": error_class,
-    "message": message,
+    "detail": message,
   }
 
 

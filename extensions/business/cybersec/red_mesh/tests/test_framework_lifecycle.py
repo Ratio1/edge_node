@@ -83,12 +83,12 @@ class TestPackList(LifecycleFixture):
 
   def test_the_list_carries_the_active_packs_with_levels_rules_licence_and_capabilities(self):
     data = self.packs()
-    self.assertEqual((data["schema"], data["manifestVersion"]), ("redmesh.framework_pack_list.v1", 5))
+    self.assertEqual((data["schema"], data["manifestVersion"]), ("redmesh.framework_pack_list.v1", 6))
     by_id = {p["packId"]: p for p in data["packs"]}
     self.assertEqual(set(by_id), set(packs.list_framework_pack_ids()))
     dnsc = by_id[DNSC]
     self.assertEqual((dnsc["scoring"], dnsc["levels"], dnsc["status"], dnsc["languages"]),
-                     ("maturity_two_axis.v1", ["basic", "important", "essential"], "active", ["ro"]))
+                     ("maturity_two_axis.v1", ["basic", "important", "essential"], "active", ["ro", "en"]))
     for pack_id, listed in by_id.items():  # the hash a draft export prints as its pack hash
       self.assertEqual(listed["packSha256"], packs.manifest_pack(pack_id)["pack_sha256"])
     self.assertEqual((dnsc["exports"], dnsc["licence"]["shipText"], dnsc["title"]),
@@ -108,7 +108,7 @@ class TestPackList(LifecycleFixture):
     self.assertEqual((by_id[STATUS]["levels"], by_id[STATUS]["capabilities"]["has_levels"]), ([], False))
 
   def test_it_needs_the_view_permission_and_a_member_tenant(self):
-    self.assertEqual(self.packs(self.viewer)["manifestVersion"], 5)
+    self.assertEqual(self.packs(self.viewer)["manifestVersion"], 6)
     self.assertFalse(self.plugin.list_framework_packs(self.stranger, self.tenant)["success"])
     result = self.plugin.list_framework_packs(self.pentester, self.tenant)
     self.assertFalse(result["success"], result)
