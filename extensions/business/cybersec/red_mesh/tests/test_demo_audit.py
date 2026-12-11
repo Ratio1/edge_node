@@ -262,6 +262,13 @@ class TestList(SampleCase):
     self.assertEqual([entry["source"] for entry in da.demo_audit_list(self.host, tenant_id=DEMO_TENANT, source="session")["data"]["entries"]],
                      ["session"] * 3)
 
+  def test_a_session_chain_longer_than_the_scan_cap_lists_its_newest_entries_and_still_verifies(self):
+    self.append(12)
+    with patch.object(da, "MAX_SESSION_SCAN", 5):
+      listed = da.demo_audit_list(self.host, tenant_id=DEMO_TENANT, source="session")["data"]["entries"]
+    self.assertEqual([entry["seq"] for entry in listed], [8, 9, 10, 11, 12])  # the newest, never the oldest
+    self.assertTrue(da.demo_audit_verify(self.host, source="session")["data"]["ok"])  # the chain itself is whole
+
   def test_paging_walks_the_merged_list_once(self):
     self.ship()
     self.append(5)

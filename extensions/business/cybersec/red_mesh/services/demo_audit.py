@@ -40,8 +40,9 @@ SESSION_CHAIN_PREFIX = "demo:"
 SOURCES = ("sample", "session")
 SEED_PATH = Path(__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"
 APPENDS_PER_MINUTE = 60
-# simplicity: one list call reads at most this many session entries of the tenant and merges them with the sample in
-# memory; revisit when a Demo tenant's session chain regularly outgrows it (60 appends a minute cap it at 3,600 an hour).
+# simplicity: one list call reads the newest this many session entries of the tenant (older ones are not listed; the
+# chain keeps them and verify walks them all) and merges them with the sample in memory; revisit when a Demo tenant
+# needs paging back past them (60 appends a minute cap it at 3,600 an hour).
 MAX_SESSION_SCAN = 5000
 # The ids the Navigator mints Demo tenants in (`lib/demo/persona.ts`): the fixed Demo tenant and `..8000-de...` ids.
 _DEMO_TENANT = "tn_00000000-0000-4000-8000-0000000000de"
@@ -252,8 +253,9 @@ def _sample_entries(document, tenant_id, actor, action, from_ms, to_ms):
 
 def _session_entries(owner, config, tenant_id, actor, action, from_ms, to_ms):
   store, audit = _session(owner)
-  entries, cursor = [], 0
-  while cursor is not None and len(entries) < MAX_SESSION_SCAN:
+  own = audit.own_seqs(tenant_id)  # the tenant's index only: no entry is read
+  entries, cursor = [], (own[-MAX_SESSION_SCAN - 1] if len(own) > MAX_SESSION_SCAN else 0)  # start after all but the newest
+  while cursor is not None:
     page = audit.list(tenant_id=tenant_id, actor=actor, action=action, from_ms=from_ms, to_ms=to_ms, cursor=cursor, limit=500)
     entries += page["entries"]
     cursor = page["next_cursor"]
