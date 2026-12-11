@@ -399,7 +399,7 @@ def _location_origin(location):
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
       return None
     host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-    return f"{parsed.scheme}://{host}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}"[:200]
+    return f"{parsed.scheme}://{host}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}"
   except ValueError:
     return None
 

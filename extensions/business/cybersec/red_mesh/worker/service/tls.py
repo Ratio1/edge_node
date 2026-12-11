@@ -175,9 +175,9 @@ class _ServiceTlsMixin(_ServiceProbeBase):
 
   def _tls_https_redirect_to(self, target, port):
     """RM-266: (http_port, origin) of a probed HTTP port whose first answer redirected to https on `port` at the
-    scanned target or one of its authorized vhosts. Origin is the stored `scheme://host:port` only."""
+    scanned target or one of its authorized vhosts or the worker's scanned address. Origin is the stored `scheme://host:port` only."""
     web_root = ((getattr(self, "state", None) or {}).get("scan_metadata") or {}).get("web_root") or {}
-    hosts = {str(h).lower() for h in [target, *(getattr(self, "target_vhosts", None) or [])]}
+    hosts = {str(h).lower() for h in [target, getattr(self, "target", None), *(getattr(self, "target_vhosts", None) or [])] if h}
     for http_port, facts in web_root.items():
       try:
         parsed = urlparse((facts or {}).get("location") or "")
@@ -213,7 +213,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     firm = bool(sni) and kind in ("reset", "timeout") and bool(redirect or protocol == "https")
     evidence = f"failure: {kind} ({failure['detail']}); SNI hostname: {sni or 'none'}"
     if redirect:
-      evidence += f"; HTTP port {redirect[0]} redirects to {redirect[1]}"
+      evidence += f"; HTTP port {redirect[0]} redirects to {redirect[1][:200]}"
     return probe_result(
       raw_data={"tls_failure": {"kind": kind, "detail": failure["detail"], "sni_hostname": sni}},
       findings=[Finding(

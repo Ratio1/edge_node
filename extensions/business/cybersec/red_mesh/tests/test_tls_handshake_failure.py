@@ -184,5 +184,53 @@ class TestHandshakeFailureFinding(unittest.TestCase):
     self.assertIsNone(_probe_for(port, protocol="https")._service_info_tls("127.0.0.1", port))
 
 
+class TestWorkerHandoff(unittest.TestCase):
+  """The IP probe and the vhost pass of a real worker, with only the socket and handshake layer mocked."""
+
+  def _run(self, handshake):
+    from unittest.mock import MagicMock, patch
+    from extensions.business.cybersec.red_mesh.tests.test_probes import DummyOwner
+    from extensions.business.cybersec.red_mesh.worker import PentestLocalWorker
+    worker = PentestLocalWorker(owner=DummyOwner(), target="10.0.0.1", job_id="j", initiator="i",
+                                local_id_prefix="1", worker_target_ports=[9443])
+    worker.target_vhosts = ["crm.test"]
+    worker.state.update(open_ports=[9443], port_protocols={9443: "unknown"})
+    worker.state["scan_metadata"] = {"web_root": {80: {"location": "https://10.0.0.1:9443"}}}
+    worker.stop_event = __import__("threading").Event()
+    worker._web_pass = MagicMock()
+    worker._get_enabled_feature_methods = MagicMock(return_value=["_service_info_tls"])
+    worker._interruptible_sleep = MagicMock(return_value=False)
+    for name in ("_tls_check_protocol", "_tls_check_certificate", "_tls_check_expiry", "_tls_check_default_cn",
+                 "_tls_check_downgrade"):
+      setattr(worker, name, MagicMock(return_value=[]))
+    worker._tls_check_heartbleed = MagicMock(return_value=None)
+    tls = "extensions.business.cybersec.red_mesh.worker.service.tls"
+    with patch(f"{tls}.dial_within_budget", return_value=MagicMock()), \
+         patch(f"{tls}.ssl.SSLContext.wrap_socket", autospec=True, side_effect=handshake):
+      ip_info = worker._service_info_tls("10.0.0.1", 9443)
+      worker._run_web_tests()
+    found = [f for info in [ip_info, *(v.get("_service_info_tls") for v in worker.state["service_info"].values())]
+             for f in (info or {}).get("findings", []) if f["title"] == TITLE]
+    return found, worker
+
+  def test_both_handshakes_reset_gives_one_finding_under_the_vhost(self):
+    def reset(ctx, sock, server_hostname=None, **kw):
+      raise ssl.SSLEOFError("EOF")
+    found, worker = self._run(reset)
+    self.assertEqual(len(found), 1)
+    self.assertIn("SNI hostname: crm.test", found[0]["evidence"])
+    self.assertIn("redirects to https://10.0.0.1:9443", found[0]["evidence"])
+    self.assertIn("9443/crm.test", worker.state["service_info"])
+
+  def test_a_handshake_that_works_with_the_name_gives_no_failure_finding(self):
+    from unittest.mock import MagicMock
+    def needs_sni(ctx, sock, server_hostname=None, **kw):
+      if server_hostname == "crm.test":
+        return MagicMock()
+      raise ssl.SSLEOFError("EOF")
+    found, _ = self._run(needs_sni)
+    self.assertEqual(found, [])
+
+
 if __name__ == "__main__":
   unittest.main()
