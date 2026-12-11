@@ -1955,6 +1955,7 @@ class _DeeployMixin:
             pipeline_configs=prepared_pipeline_configs,
             prior_bundle=prior_bundle,
             prior_pipeline=pipeline,
+            issue_cstore_auth=False,  # Ownership reconciliation replays saved bindings or their absence.
           )
         )
         node_plugins_by_addr = prepared_deploy_plan.get("node_plugins_by_addr", {})
