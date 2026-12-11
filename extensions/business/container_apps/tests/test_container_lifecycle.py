@@ -694,6 +694,52 @@ class TestLifecycleStop(unittest.TestCase):
     plugin, _, _ = make_lifecycle_runner()
     self.assertTrue(plugin.stop_container())  # should not raise
 
+  def test_stop_without_handle_removes_deterministically_named_container(self):
+    plugin, client, container = make_lifecycle_runner()
+    client.containers.get.side_effect = None
+    client.containers.get.return_value = container  # Docker still has the workload after local handle loss.
+
+    self.assertTrue(plugin.stop_container())
+    client.containers.get.assert_called_once_with(plugin.container_name)
+    container.remove.assert_called_once_with(v=True)
+    self.assertIsNone(plugin.container)
+
+  def test_stop_only_still_works_when_replacement_policy_is_unavailable(self):
+    plugin, _, container = self._launch()
+    plugin._preflight_runner_policy = MagicMock(return_value=False)
+    plugin._cleanup_fixed_size_volumes = MagicMock()
+
+    self.assertFalse(plugin._stop_container_runtime_for_restart())
+    container.remove.assert_not_called()  # A failed reset/sync preflight leaves the workload intact.
+    plugin._preflight_runner_policy.reset_mock()
+
+    plugin.on_command('STOP')
+
+    plugin._preflight_runner_policy.assert_not_called()
+    container.remove.assert_called_once_with(v=True)
+    plugin._cleanup_fixed_size_volumes.assert_called_once_with()
+    self.assertEqual(plugin.container_state, ContainerState.PAUSED)
+
+  def test_stop_exceptions_leave_volume_cleanup_blocked(self):
+    plugin, _, container = self._launch()
+    plugin.stop_container = MagicMock(side_effect=RuntimeError("Docker stop interrupted"))
+    plugin._cleanup_fixed_size_volumes = MagicMock()
+    plugin._runtime_stop_degraded = False  # A prior successful operation must not authorize this cleanup.
+
+    self.assertFalse(plugin._stop_container_and_save_logs_to_disk())
+    self.assertTrue(plugin._runtime_stop_degraded)
+    self.assertIs(plugin.container, container)
+    plugin._cleanup_fixed_size_volumes.assert_not_called()
+
+  def test_unknown_docker_state_leaves_volume_cleanup_blocked_without_handle(self):
+    plugin, client, _ = make_lifecycle_runner()
+    client.containers.get.side_effect = RuntimeError("Docker query unavailable")
+    plugin._cleanup_fixed_size_volumes = MagicMock()
+
+    self.assertFalse(plugin._stop_container_and_save_logs_to_disk())
+    self.assertTrue(plugin._runtime_stop_degraded)
+    plugin._cleanup_fixed_size_volumes.assert_not_called()
+
   def test_stop_failure_returns_false_and_keeps_container_reference(self):
     plugin, _, container = self._launch()
     container.stop.side_effect = RuntimeError("docker timeout")

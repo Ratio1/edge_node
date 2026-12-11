@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from ratio1.bc.base import BaseBlockEngine
 from ratio1.const.base import dAuth
 from ratio1.ipfs.r1fs import R1FSEngine
+from naeural_core.config.runtime_secret_resolution import build_runtime_pipeline_config
 # The error type of a secret record the chain store refused for its size.
 from extensions.business.dauth.deployment_secrets import DeploymentSecretRecordTooLarge
 from extensions.business.deeploy.tests.lifecycle_custody_support import (
@@ -122,6 +123,257 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       auth_result={'escrow_owner': 'owner'}, app_id='app', configs={'A': pipeline(secret)},
       prior_pipeline=previous, is_create=previous is None,
     )
+
+  def test_cstore_opt_in_and_toggles_preserve_dauth_binding_through_unrelated_edits(self):
+    self.coordinator.sanitize_name = str  # The fixture instance ID already has safe characters.
+    canonical = pipeline()
+    canonical["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    initial = canonical["PLUGINS"][0]["INSTANCES"][0]
+    initial["R1FS_ENABLED"] = True
+    initial["ENV"]["R1EN_CSTORE_AUTH_HKEY"] = "owner-auth-namespace"
+    initial["ENV"]["R1EN_CSTORE_AUTH_TOKEN"] = "unrelated-app-env"
+    expected_secret = None
+    previous = None
+    for index, setting in enumerate((None, True, None, False, None, True)):
+      desired = copy.deepcopy(canonical)
+      instance = desired["PLUGINS"][0]["INSTANCES"][0]
+      if previous:
+        instance.pop("R1FS_ENABLED")  # An older client can omit flags and managed credentials.
+        instance["ENV"].pop("R1EN_CSTORE_AUTH_HKEY")
+      if setting is not None:
+        instance["CSTORE_ENABLED"] = setting
+      accepted = self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": f"storage-{index}",
+                 "expected_revision": (previous or canonical)["DEEPLOY_SPECS"]["revision"]},
+        auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired},
+        prior_pipeline=previous, is_create=previous is None,
+      )
+      operation = self.operation(accepted["operation_id"])
+      plan = self.coordinator._load_operation_plan(operation)
+      if previous:
+        restored = plan["previous_configs"]["A"]["PLUGINS"][0]["INSTANCES"][0]
+        self.assertEqual(restored.get("CSTORE_ENABLED"), previous["PLUGINS"][0]["INSTANCES"][0].get("CSTORE_ENABLED"))
+      self.finalize(operation)
+      previous = self.active()
+      saved = previous["PLUGINS"][0]["INSTANCES"][0]
+      self.assertIs(saved["R1FS_ENABLED"], True)
+      self.assertEqual(saved.get("CSTORE_ENABLED"), (None, True, True, False, False, True)[index])
+      self.assertEqual(saved["ENV"]["R1EN_CSTORE_AUTH_HKEY"], "owner-auth-namespace")
+      self.assertEqual(saved["ENV"]["R1EN_CSTORE_AUTH_TOKEN"], "unrelated-app-env")
+      managed_secret = "R1EN_CSTORE_AUTH_SECRET"
+      if index == 0:
+        self.assertNotIn(managed_secret, saved["ENV"])
+      else:
+        self.assertEqual(saved["ENV"][managed_secret], dAuth.DAUTH_SECRET_PLACEHOLDER)
+        bundle = self.state.secrets["DAUTH_JOB_SECRETS", "7"]
+        actual = bundle["job_secrets"]["PLUGINS"][0]["INSTANCES"][0]["ENV"][managed_secret]
+        if expected_secret is None:
+          expected_secret = actual
+        self.assertTrue(actual == expected_secret)  # A failure never prints generated auth material.
+
+    # Scale-up gives the new worker a distinct instance ID, which a later canonical edit must retain.
+    accepted = self.coordinator._admit_scale_up_operation(
+      {"job_id": 7, "request_id": "storage-scale", "expected_revision": previous["DEEPLOY_SPECS"]["revision"]},
+      {"escrow_owner": "owner"}, ["B"],
+    )
+    scaled = self.operation(accepted["operation_id"])
+    self.finalize(scaled)
+    previous = self.active()
+    desired = copy.deepcopy(canonical)
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = ["A", "B"]
+    instance = desired["PLUGINS"][0]["INSTANCES"][0]
+    instance["ENV"].pop("R1EN_CSTORE_AUTH_HKEY")
+    accepted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "storage-after-scale",
+               "expected_revision": previous["DEEPLOY_SPECS"]["revision"]},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired, "B": desired},
+      prior_pipeline=previous, is_create=False,
+    )
+    edited = self.operation(accepted["operation_id"])
+    self.assertEqual(edited["instances"], scaled["instances"])
+    self.finalize(edited)
+    bundle = self.state.secrets["DAUTH_JOB_SECRETS", "7"]
+    self.assertTrue(bundle["job_secrets"]["PLUGINS"][0]["INSTANCES"][0]["ENV"][managed_secret] == expected_secret)
+
+  def test_per_node_cstore_enable_keeps_fallback_out_of_never_enabled_replica(self):
+    self.coordinator.sanitize_name = str
+    placement = ["A", "B"]
+    initial = pipeline()
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    group = initial["PLUGINS"][0]
+    group["SIGNATURE"] = "CONTAINER_APP_RUNNER"
+    instance = group["INSTANCES"][0]
+    instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement,
+                    PER_NODE_CONFIG={"byNode": {"B": {"CSTORE_ENABLED": True}}})
+    accepted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "mixed-storage-create"},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: initial for node in placement},
+      prior_pipeline=None, is_create=True,
+    )
+    operation = self.operation(accepted["operation_id"])
+    configs = self.coordinator._load_operation_plan(operation)["configs"]
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    self.assertNotIn(key, configs["A"]["PLUGINS"][0]["INSTANCES"][0]["ENV"])
+    self.assertEqual(configs["B"]["PLUGINS"][0]["INSTANCES"][0]["ENV"][key], dAuth.DAUTH_SECRET_PLACEHOLDER)
+    self.finalize(operation)
+    bundle = self.state.secrets["DAUTH_JOB_SECRETS", "7"]
+    expected = bundle["job_secrets"]["PLUGINS"][0]["INSTANCES"][0]["ENV"][key]
+    self.assertFalse(expected in str(configs))  # Keep generated secrets out of assertion output.
+
+    previous = self.active()
+    instance["CSTORE_ENABLED"] = True  # Activate the first worker without asking dAuth to rotate the second.
+    accepted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "mixed-storage-update", "expected_revision": 1},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: initial for node in placement},
+      prior_pipeline=previous, is_create=False,
+    )
+    self.finalize(self.operation(accepted["operation_id"]))
+    bundle = self.state.secrets["DAUTH_JOB_SECRETS", "7"]
+    self.assertTrue(bundle["job_secrets"]["PLUGINS"][0]["INSTANCES"][0]["ENV"][key] == expected)
+
+  def test_cstore_override_aliases_and_omission_preserve_only_owned_settings(self):
+    self.coordinator.sanitize_name = str
+    initial = pipeline()
+    initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    owned = "synthetic-explicit-node-secret" + "0" * 24
+    modes = [
+      {"byIndex": {"1": {"CSTORE_ENABLED": True, "ENV": {key: owned, "NODE_APP_ONLY": "old"}}}},
+      {"BY_INDEX": {"01": {"CSTORE_ENABLED": True, "env": {}}}},  # Same selector, different custody spelling.
+      None,  # Old client omits the entire override map while changing placement order.
+      {},  # Explicitly removing the selector disables B.
+    ]
+    previous = None
+    for index, overrides in enumerate(modes):
+      placement = ["A", "B"] if index < 2 else ["B", "A"]
+      desired = copy.deepcopy(initial)
+      desired["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+      instance = desired["PLUGINS"][0]["INSTANCES"][0]
+      instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement)
+      if overrides is not None:
+        instance["PER_NODE_CONFIG"] = overrides
+      accepted = self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": f"storage-overlay-{index}", "expected_revision": index},
+        auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: desired for node in placement},
+        prior_pipeline=previous, is_create=previous is None,
+      )
+      operation = self.operation(accepted["operation_id"])
+      self.finalize(operation)
+      self.assertEqual(operation["outcome"], "succeeded")
+      previous = self.active()
+      for node in placement:
+        saved = self.coordinator.known[node][0]
+        self.assertFalse(owned in str(saved))  # Keep the fixture value out of failure output.
+        bundle = self.dauth._load_revision_runner_secret_bundle(
+          "7", saved["DEEPLOY_SPECS"]["secret_revision"], node,
+        )
+        runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+        materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, placement.index(node))
+        effective = materialized[0]["INSTANCES"][0]
+        opted_in = node == "B" and index < 3
+        self.assertIs(effective["CSTORE_ENABLED"], opted_in)
+        if opted_in:
+          self.assertTrue(effective["ENV"].get(key) == owned)
+        elif node == "A" or index == 3:
+          self.assertNotIn(key, effective["ENV"])
+        if index:
+          self.assertNotIn("NODE_APP_ONLY", effective["ENV"])
+
+  def test_cstore_node_address_aliases_reuse_only_the_same_target_binding(self):
+    self.coordinator.sanitize_name = str
+    initial = pipeline()
+    initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    placement = ["0xai_A", "0xai_B"]
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    owned = "synthetic-explicit-node-secret" + "0" * 24
+    alternate = "synthetic-compact-node-secret" + "1" * 24
+    selectors = [
+      {"0xai_B": {"CSTORE_ENABLED": True, "ENV": {key: owned}}},
+      {"B": {}},  # The same target can be identified without the address prefix.
+      {"0xai_B": {}},  # The fully qualified spelling must also find the compact binding.
+      {"B": {"CSTORE_ENABLED": True, "ENV": {key: alternate}}, "0xai_B": {}},
+      {"B": {}, "0xai_B": {}},  # Keep both exact authored bindings and the runner's full-address precedence.
+      # Removing the full selector exposes the retained compact one. A must provision its own binding.
+      {"B": {}, "A": {"CSTORE_ENABLED": True}},
+    ]
+    previous = None
+    for index, by_node in enumerate(selectors):
+      desired = copy.deepcopy(initial)
+      instance = desired["PLUGINS"][0]["INSTANCES"][0]
+      instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement,
+                      PER_NODE_CONFIG={"byNode": by_node})
+      accepted = self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": f"storage-address-{index}", "expected_revision": index},
+        auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: desired for node in placement},
+        prior_pipeline=previous, is_create=previous is None,
+      )
+      operation = self.operation(accepted["operation_id"])
+      self.finalize(operation)
+      self.assertEqual(operation["outcome"], "succeeded")
+      previous = self.active()
+      for node in placement:
+        saved = self.coordinator.known[node][0]
+        bundle = self.dauth._load_revision_runner_secret_bundle(
+          "7", saved["DEEPLOY_SPECS"]["secret_revision"], node,
+        )
+        runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+        materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, placement.index(node))
+        effective = materialized[0]["INSTANCES"][0]
+        actual = effective["ENV"].get(key)
+        if node == "0xai_B":
+          self.assertIs(effective["CSTORE_ENABLED"], True)
+          self.assertTrue(actual == (alternate if index == 5 else owned))
+          if index in (3, 4):
+            explicit = runtime["PLUGINS"][0]["INSTANCES"][0]["PER_NODE_CONFIG"]["byNode"]["B"]
+            self.assertTrue(explicit["ENV"][key] == alternate)
+        elif index == 5:
+          self.assertIs(effective["CSTORE_ENABLED"], True)
+          self.assertTrue(actual is not None and actual not in (owned, alternate))
+        else:
+          self.assertIs(effective["CSTORE_ENABLED"], False)
+          self.assertTrue(actual is None)  # Keep credential material out of failed assertions.
+
+  def test_scaled_storage_redistribution_accepts_signed_logical_survivor(self):
+    self.coordinator.sanitize_name = str
+    unique = iter(range(10))
+    self.coordinator.uuid = lambda size: f"replica-{next(unique)}".ljust(size, "x")
+    initial = pipeline()
+    initial["DEEPLOY_SPECS"].update(job_app_type="stack", node_res_req={"cpu": 1, "memory": "1g"})
+    group = initial["PLUGINS"][0]
+    group["SIGNATURE"] = "WORKER_APP_RUNNER"
+    group["INSTANCES"][0].update(
+      CSTORE_ENABLED=True, CONTAINER_RESOURCES={"cpu": ".25", "memory": "256m", "storage": "0g"},
+    )
+    second = copy.deepcopy(group["INSTANCES"][0])
+    second["INSTANCE_ID"] = "second"
+    group["INSTANCES"].append(second)
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "storage-redistribution-create"},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": initial},
+      prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    accepted = self.coordinator._admit_scale_up_operation(
+      {"job_id": 7, "request_id": "storage-redistribution-scale", "expected_revision": 1},
+      {"escrow_owner": "owner"}, ["B"],
+    )
+    scaled = self.operation(accepted["operation_id"])
+    self.finalize(scaled)
+    previous = self.active()
+    desired = copy.deepcopy(previous)
+    survivor = desired["PLUGINS"][0]["INSTANCES"].pop()
+    survivor.update(CONTAINER_RESOURCES={"cpu": ".5", "memory": "512m", "storage": "0g"}, ENV={})
+    desired["PLUGINS"][0]["INSTANCES"] = [survivor]
+    accepted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "storage-redistribution-edit", "expected_revision": 2,
+               "plugins": [{"instance_id": "second"}]},
+      auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": desired, "B": desired},
+      prior_pipeline=previous, is_create=False, resource_tier={"cpu": 1, "memory": "1g"},
+    )
+    edited = self.operation(accepted["operation_id"])
+    self.assertEqual(edited["mutation"], "resource_redistribution_v1")
+    self.assertEqual(edited["instances"], {node: [identities[1]] for node, identities in scaled["instances"].items()})
 
   def operation(self, operation_id=None):
     """Reload a persisted operation from the fixture coordinator.

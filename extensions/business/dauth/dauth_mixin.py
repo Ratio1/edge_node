@@ -887,7 +887,7 @@ class _DauthMixin(object):
       prior_bundle = self._load_current_dauth_secret_bundle(job_id, pipeline_cid, prior_pipeline)
     configs, bundle = self._redact_pipeline_configs_and_build_secret_bundle(
       job_id, configs, prior_bundle, prior_pipeline=prior_pipeline,
-      current_identity_aliases=aliases,
+      current_identity_aliases=aliases, issue_cstore_auth=False,  # Custody accepts already-authorized runner values.
     )
     if self._get_pipeline_from_cstore(job_id) != pipeline_cid:
       raise ValueError("Persisted pipeline changed during secret reconciliation.")

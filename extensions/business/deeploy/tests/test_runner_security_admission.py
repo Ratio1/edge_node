@@ -1,0 +1,213 @@
+import copy
+import unittest
+from unittest.mock import patch
+
+from extensions.business.container_apps.runner_security import (
+  DEEPLOY_GENERATED_SEMAPHORE_WAITS,
+  RUNNER_SECURITY_FLAGS,
+  RUNNER_SECURITY_LEGACY_KEY,
+  RUNNER_SECURITY_VERSION_KEY,
+  edge_networking_enabled,
+  semaphore_network_participants,
+)
+from extensions.business.deeploy.tests.support import make_deeploy_plugin
+
+
+CAR = "CONTAINER_APP_RUNNER"
+WAR = "WORKER_APP_RUNNER"
+NATIVE = "NATIVE_FIXTURE"
+NODES = ["0xai_target_a", "0xai_target_b"]
+
+
+class RunnerSecurityAdmissionTests(unittest.TestCase):
+  def setUp(self):
+    self.coordinator = make_deeploy_plugin()
+
+  def prepare(self, rows, *, job_type="stack", prior=None, clear=False):
+    # Simulate the planner's canonical inputs on each target, with an isolated saved revision.
+    plugins = [
+      {"SIGNATURE": signature, "INSTANCES": [{"PER_NODE_TARGET_NODES": NODES, **row}]}
+      for signature, row in rows
+    ]
+    self.coordinator._resolve_deployment_semaphore_wiring(plugins, "app", job_type)
+    pipeline = {"NAME": "app", "PLUGINS": plugins}
+    return self.coordinator._prepare_runner_storage_configs(
+      dict.fromkeys(NODES, pipeline), prior_pipeline=prior, allow_network_reset=clear,
+    )
+
+  def effective(self, pipeline, node):
+    plugins = self.coordinator._materialize_plugins_for_node(pipeline["PLUGINS"], node_addr=node)
+    required = semaphore_network_participants(plugins)
+    return {
+      row["INSTANCE_ID"]: edge_networking_enabled(
+        row, semaphore_required=(group["SIGNATURE"], row["INSTANCE_ID"]) in required,
+      )
+      for group in plugins if group["SIGNATURE"] in (CAR, WAR)
+      for row in group["INSTANCES"]
+    }
+
+  def test_target_shmem_controls_both_runners_and_rebuilds_saved_legacy_waits(self):
+    producer = {"INSTANCE_ID": "producer", "plugin_name": "producer", "SEMAPHORE": "stale-provider"}
+    consumer = {
+      "INSTANCE_ID": "consumer", "plugin_name": "consumer",
+      "PER_NODE_CONFIG": {"BY_INDEX": {"1": {
+        "dynamic_env": {"SOURCE": [{"type": "shmem", "path": ["stale-provider", "CONTAINER_IP"]}]},
+      }}},
+    }
+    unrelated = {"INSTANCE_ID": "unrelated", "plugin_name": "unrelated",
+                 "DYNAMIC_ENV": {"HOST": [{"type": "host_ip"}]}}
+    configs = self.prepare([(CAR, producer), (WAR, consumer), (CAR, unrelated)])
+    first, second = (configs[node] for node in NODES)
+    self.assertEqual(self.effective(first, NODES[0]), {"producer": False, "consumer": False, "unrelated": False})
+    self.assertEqual(self.effective(second, NODES[1]), {"producer": True, "consumer": True, "unrelated": False})
+    for pipeline, expected in ((first, []), (second, ["app__producer"])):
+      row = pipeline["PLUGINS"][1]["INSTANCES"][0]
+      self.assertEqual(row.get("SEMAPHORED_KEYS", []), expected)
+      self.assertEqual(row.get(DEEPLOY_GENERATED_SEMAPHORE_WAITS, []), expected)
+      self.assertNotIn("EDGE_NODE_NETWORKING", row)  # Derived values never become owner preferences.
+      self.assertEqual(row["PER_NODE_CONFIG"]["BY_INDEX"]["1"]["dynamic_env"]["SOURCE"][0]["path"],
+                       ["app__producer", "CONTAINER_IP"])
+
+    # An old snapshot copied the generated waits for every overlay into a single base list.
+    legacy = copy.deepcopy(second)
+    legacy_consumer = legacy["PLUGINS"][1]["INSTANCES"][0]
+    legacy_consumer.pop(DEEPLOY_GENERATED_SEMAPHORE_WAITS)
+    migrated = self.coordinator._prepare_runner_storage_configs(dict.fromkeys(NODES, legacy))
+    self.assertEqual(self.effective(migrated[NODES[0]], NODES[0]), {"producer": False, "consumer": False, "unrelated": False})
+    self.assertEqual(migrated[NODES[0]]["PLUGINS"][1]["INSTANCES"][0].get("SEMAPHORED_KEYS"), [])
+
+  def test_native_in_both_roles_and_authored_waits(self):
+    runner = {"INSTANCE_ID": "runner", "plugin_name": "runner"}
+    native = {"INSTANCE_ID": "native", "plugin_name": "native"}
+    for consumer_signature, producer_signature, consumer, producer in [
+      (CAR, NATIVE, runner, native), (NATIVE, WAR, native, runner),
+    ]:
+      with self.subTest(consumer=consumer_signature):
+        consumer = {**consumer, "SEMAPHORED_KEYS": [producer["plugin_name"]], DEEPLOY_GENERATED_SEMAPHORE_WAITS: []}
+        configs = self.prepare([(consumer_signature, consumer), (producer_signature, producer)], job_type="native")
+        self.assertEqual(self.effective(configs[NODES[0]], NODES[0]), {"runner": True})
+        row = configs[NODES[0]]["PLUGINS"][0]["INSTANCES"][0]
+        self.assertEqual(row["SEMAPHORED_KEYS"], [f"app__{producer['plugin_name']}"])
+        self.assertEqual(row[DEEPLOY_GENERATED_SEMAPHORE_WAITS], [])
+
+    auto = self.prepare([(NATIVE, native), (WAR, runner)], job_type="native")
+    row = auto[NODES[0]]["PLUGINS"][1]["INSTANCES"][0]
+    self.assertEqual(row[DEEPLOY_GENERATED_SEMAPHORE_WAITS], ["app__native"])
+    self.assertEqual(self.effective(auto[NODES[0]], NODES[0]), {"runner": True})
+
+  def test_preference_inheritance_and_update_only_clear(self):
+    initial = {"INSTANCE_ID": "runner", "WRITABLE_ROOT": True, "FULL_CONTAINER_CAPABILITIES": True,
+               "ALLOW_NEW_PRIVILEGES": True, "EDGE_NODE_NETWORKING": True, "R1FS_ENABLED": True,
+               "PER_NODE_CONFIG": {"BY_NODE": {"target_b": {"edge_node_networking": False, "r1fs_enabled": False}}}}
+    created = self.prepare([(CAR, initial)])[NODES[0]]
+    self.assertEqual(self.effective(created, NODES[1]), {"runner": False})
+    edited = self.prepare([(CAR, {"INSTANCE_ID": "runner"})], prior=created)[NODES[0]]
+    row = edited["PLUGINS"][0]["INSTANCES"][0]
+    self.assertTrue(all(row[key] for key in RUNNER_SECURITY_FLAGS if key != "CSTORE_ENABLED"))
+    self.assertEqual(self.effective(edited, NODES[1]), {"runner": False})
+
+    desired = {"INSTANCE_ID": "runner", "EDGE_NODE_NETWORKING": None, "R1FS_ENABLED": False,
+               "perNodeConfig": {"byNode": {NODES[1]: {"EDGE_NODE_NETWORKING": None}}}}
+    # The signed boundary canonicalizes the spelling before storage inheritance.
+    self.coordinator._canonicalize_per_node_config_key(desired)
+    with self.assertRaisesRegex(ValueError, "must be a JSON boolean"):
+      self.prepare([(CAR, desired)], prior=edited)
+    cleared = self.prepare([(CAR, desired)], prior=edited, clear=True)[NODES[0]]
+    row = cleared["PLUGINS"][0]["INSTANCES"][0]
+    self.assertNotIn("EDGE_NODE_NETWORKING", row)
+    self.assertEqual(row["PER_NODE_CONFIG"]["byNode"][NODES[1]],
+                     {"EDGE_NODE_NETWORKING": None, "R1FS_ENABLED": False})
+    self.assertEqual(self.effective(cleared, NODES[0]), {"runner": False})
+    self.assertEqual(self.effective(cleared, NODES[1]), {"runner": False})
+    self.assertIs(edited["PLUGINS"][0]["INSTANCES"][0]["EDGE_NODE_NETWORKING"], True)
+
+  def test_conflict_after_per_target_inheritance_precedes_cstore_credentials(self):
+    first = ("0xai_target_a", {"CSTORE_ENABLED": True})
+    second = ("0xai_target_b", {"R1FS_ENABLED": True, "EDGE_NODE_NETWORKING": False})
+    row = {"INSTANCE_ID": "runner", "PER_NODE_CONFIG": {"byNode": dict((first, second))}}
+    with patch("extensions.business.deeploy.deeploy_mixin.token_urlsafe") as random_secret:
+      with self.assertRaisesRegex(ValueError, "runner on target '0xai_target_b': EDGE_NODE_NETWORKING cannot be false"):
+        self.prepare([(CAR, row)])
+      random_secret.assert_not_called()
+
+  def test_signed_wire_checks_every_selector_and_reserves_generated_wait_provenance(self):
+    for flag in RUNNER_SECURITY_FLAGS:
+      request = {"plugins": [{
+        "plugin_signature": CAR,
+        "PER_NODE_CONFIG": {"default": {flag: "true"}, "byIndex": {"0": {flag: False}}},
+      }]}
+      with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, rf"plugins\[0\]\.PER_NODE_CONFIG\.default\.{flag}"):
+        self.coordinator._normalize_signed_runner_security(request)
+    request = {"plugins": [{"plugin_signature": WAR,
+                            "SEMAPHORED_KEYS": ["native"],
+                            DEEPLOY_GENERATED_SEMAPHORE_WAITS: ["native"]}]}
+    self.coordinator._normalize_signed_runner_security(request)
+    self.assertEqual(request["plugins"][0][DEEPLOY_GENERATED_SEMAPHORE_WAITS], [])
+    for fields in ({"runner_security_v": 1}, {"PER_NODE_CONFIG": {"DEFAULT": {"runner_security_legacy": True}}}):
+      with self.assertRaisesRegex(ValueError, "security provenance"):
+        self.coordinator._normalize_signed_runner_security({"plugins": [{"plugin_signature": CAR, **fields}]})
+
+  def test_flagless_previous_rows_keep_permissions_and_auth_absence(self):
+    prior = {"NAME": "app", "PLUGINS": [
+      {"SIGNATURE": CAR, "INSTANCES": [{"INSTANCE_ID": "existing", "ENV": {"APP_VALUE": "fixture"}}]},
+      {"SIGNATURE": WAR, "INSTANCES": [{"INSTANCE_ID": "current", "WRITABLE_ROOT": None,
+                                      "PER_NODE_CONFIG": {"byIndex": {"1": {"EDGE_NODE_NETWORKING": True}}}}]},
+    ]}
+    settings = [(CAR, {"INSTANCE_ID": "existing"}), (WAR, {"INSTANCE_ID": "current"}),
+                (CAR, {"INSTANCE_ID": "new"})]
+    with patch("extensions.business.deeploy.deeploy_mixin.token_urlsafe") as random_secret:
+      edited = self.prepare(settings, prior=prior)[NODES[0]]
+      replayed = self.coordinator._prepare_runner_storage_configs({NODES[0]: edited}, prior_pipeline=edited)
+      random_secret.assert_not_called()
+    existing, current, new = (group["INSTANCES"][0] for group in edited["PLUGINS"])
+    self.assertIs(existing[RUNNER_SECURITY_LEGACY_KEY], True)
+    self.assertTrue(all(existing[key] is True for key in RUNNER_SECURITY_FLAGS))
+    self.assertNotIn("ENV", existing)  # Legacy endpoint access alone issues no CStore credentials.
+    self.assertNotIn("ENV", replayed[NODES[0]]["PLUGINS"][0]["INSTANCES"][0])
+    self.assertIs(replayed[NODES[0]]["PLUGINS"][0]["INSTANCES"][0][RUNNER_SECURITY_LEGACY_KEY], True)
+    self.assertIsNone(current["WRITABLE_ROOT"])
+    self.assertTrue(all(row[RUNNER_SECURITY_VERSION_KEY] == 1 for row in (existing, current, new)))
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, current)
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, new)
+    self.assertEqual(self.effective(edited, NODES[0]), {"existing": True, "current": False, "new": False})
+    self.assertEqual(self.effective(edited, NODES[1]), {"existing": True, "current": True, "new": False})
+
+    transition = {**dict.fromkeys(RUNNER_SECURITY_FLAGS, False), "EDGE_NODE_NETWORKING": None}
+    migrated = self.prepare([(CAR, {"INSTANCE_ID": "existing", **transition})], prior=edited, clear=True)[NODES[0]]
+    refreshed = self.prepare([(CAR, {"INSTANCE_ID": "existing"})], prior=migrated)[NODES[0]]
+    protected = refreshed["PLUGINS"][0]["INSTANCES"][0]
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, protected)
+    self.assertNotIn("EDGE_NODE_NETWORKING", protected)
+    self.assertFalse(any(protected[key] for key in RUNNER_SECURITY_FLAGS[:-1]))
+
+  def test_target_automatic_overrides_base_manual_networking_and_is_sticky(self):
+    initial = {"INSTANCE_ID": "runner", "EDGE_NODE_NETWORKING": True}
+    prior = self.prepare([(CAR, initial)])[NODES[0]]
+    desired = {"INSTANCE_ID": "runner", "PER_NODE_CONFIG": {"byNode": {NODES[1]: {"EDGE_NODE_NETWORKING": None}}}}
+    edited = self.prepare([(CAR, desired)], prior=prior, clear=True)[NODES[0]]
+    unchanged = self.prepare([(CAR, {"INSTANCE_ID": "runner"})], prior=edited)[NODES[0]]
+    self.assertEqual(self.effective(unchanged, NODES[0]), {"runner": True})
+    self.assertEqual(self.effective(unchanged, NODES[1]), {"runner": False})
+
+  def test_paid_recovery_reads_saved_preferences_without_old_cstore_auth(self):
+    source = {
+      "NAME": "app",
+      "PLUGINS": [{"SIGNATURE": WAR, "INSTANCES": [{
+        "INSTANCE_ID": "runner", "CSTORE_ENABLED": True, "WRITABLE_ROOT": True, "EDGE_NODE_NETWORKING": True,
+        "ENV": {"R1EN_CSTORE_AUTH_SECRET": "erased-source-value"},
+      }]}],
+    }
+    new = {"NAME": "app", "PLUGINS": [{"SIGNATURE": WAR, "INSTANCES": [{"INSTANCE_ID": "runner"}]}]}
+    prepared = self.coordinator._prepare_runner_storage_configs(
+      {NODES[1]: new}, prior_pipeline=source, inherit_cstore_auth=False,
+    )
+    recovered = prepared[NODES[1]]["PLUGINS"][0]["INSTANCES"][0]
+    self.assertTrue(recovered["CSTORE_ENABLED"] and recovered["WRITABLE_ROOT"] and recovered["EDGE_NODE_NETWORKING"])
+    self.assertNotIn("ENV", recovered)  # An inherited opt-in does not authorize credential issuance.
+    new["PLUGINS"][0]["INSTANCES"][0]["CSTORE_ENABLED"] = True
+    with patch("extensions.business.deeploy.deeploy_mixin.token_urlsafe", return_value="fresh-synthetic-value"):
+      explicit = self.coordinator._prepare_runner_storage_configs(
+        {NODES[1]: new}, prior_pipeline=source, inherit_cstore_auth=False,
+      )
+    self.assertEqual(explicit[NODES[1]]["PLUGINS"][0]["INSTANCES"][0]["ENV"]["R1EN_CSTORE_AUTH_SECRET"],
+                     "fresh-synthetic-value")

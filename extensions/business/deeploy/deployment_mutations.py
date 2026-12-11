@@ -6,7 +6,8 @@ import uuid
 from .deeploy_const import DEEPLOY_KEYS
 from .deeploy_mixin import COCKROACHDB_CERT_ENV_KEYS, COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
 from .deeploy_job_mixin import DEEPLOY_JOBS_CSTORE_HKEY
-from .deployment_operations import (BLOCKED_OPERATION_ENDED, STOP_GRACE_SECONDS, DeploymentConflictError, DeploymentCustodyError,
+from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
+                                    DeploymentConflictError, DeploymentCustodyError, failed_deploy_stopped,
                                     handoff_retirement, outstanding_handoffs, report_confirms_retirement, request_digest, required_instances)
 from .relink_placement import relink_configs
 # Delete plans hold the same oracle-only configuration as update plans.
@@ -478,11 +479,16 @@ class _DeploymentMutationsMixin:
         reports = self._node_operation_reports(source, attempt)
         stop = reports.get(node) or {}
         identities = source["instances" if attempt == "deploy" else "previous_instances"][node]
-        if stop.get("status") == "stopped" and (stop.get("instances") == [] or report_confirms_retirement(stop, identities)):
+        stopped = (failed_deploy_stopped(source, node, stop) if attempt == "deploy"
+                   else report_confirms_retirement(stop, identities))
+        if stopped:
           continue  # A pre-existing signed STOP or a late report also satisfies this exact source/worker.
         pending.add(node)
         if self.time() < deletion["deadline"] + DELETE_STOP_GRACE_SECONDS:
+          if attempt == "deploy" and source.get("mutation") in STATELESS_MUTATIONS:
+            self._query_stateless_abort(source, [node])  # Give a historical fence a chance to publish its own evidence.
           config = self._load_operation_plan(source)[section][node]
+          # This separate authorization can actively shut down a returned worker of the exact abandoned attempt.
           self._send_operation_commands(source, {node: config}, attempt, "stop", {}, stop_request=deletion["operation_id"])
     return pending
 

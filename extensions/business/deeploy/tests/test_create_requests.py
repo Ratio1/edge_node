@@ -44,6 +44,50 @@ class _KeyErrorOnMissingAttrInputs(dict):
 
 class DeeployCreateRequestPreparationTests(unittest.TestCase):
 
+  def test_storage_flags_require_json_booleans_in_base_and_per_node_config(self):
+    plugin = make_deeploy_plugin()
+    required = {"IMAGE": "app:local", "CONTAINER_RESOURCES": {"cpu": 1, "memory": "512m"}}
+    for signature in ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER"):
+      for flag in ("R1FS_ENABLED", "CSTORE_ENABLED"):
+        for invalid in ("true", 1, None):
+          with self.subTest(signature=signature, flag=flag, invalid=invalid):
+            with self.assertRaisesRegex(ValueError, flag):
+              plugin._validate_plugins_array([make_plugin_entry(signature, **required, **{flag: invalid})])
+            with self.assertRaisesRegex(ValueError, flag):
+              plugin._validate_plugins_array([make_plugin_entry(
+                signature, **required,
+                PER_NODE_CONFIG={"default": {flag.lower(): invalid}, "byIndex": {"0": {flag: True}}},
+              )])
+        self.assertTrue(plugin._validate_plugins_array([make_plugin_entry(signature, **required, **{flag: False})]))
+
+  def test_storage_settings_and_first_cstore_enable_are_resolved_by_instance_and_node(self):
+    plugin = make_deeploy_plugin()
+    nodes = ["0xai_node_a", "0xai_node_b"]
+    off = {"INSTANCE_ID": "off", "ENV": {"APP_VALUE": "preserved"}}
+    optional = {
+      "INSTANCE_ID": "optional", "PER_NODE_TARGET_NODES": nodes,
+      "R1FS_ENABLED": True, "CSTORE_ENABLED": False,
+      "ENV": {"R1EN_CSTORE_AUTH_HKEY": "owner-specified-hkey"},
+      "PER_NODE_CONFIG": {"byIndex": {"1": {"cstore_enabled": True, "ENV": {"NODE_ROLE": "secondary"}}}},
+    }
+    configs = {node: {"NAME": "app", "PLUGINS": [
+      {"SIGNATURE": "CONTAINER_APP_RUNNER", "INSTANCES": [off, optional]},
+      {"SIGNATURE": "WORKER_APP_RUNNER", "INSTANCES": [{"INSTANCE_ID": "worker", "CSTORE_ENABLED": True}]},
+    ]} for node in nodes}
+    prepared = plugin._prepare_runner_storage_configs(configs)
+    for index, node in enumerate(nodes):
+      materialized = plugin._materialize_plugins_for_node(prepared[node]["PLUGINS"], node, index)
+      untouched, opted_in = materialized[0]["INSTANCES"]
+      self.assertEqual(untouched["ENV"], {"APP_VALUE": "preserved"})
+      self.assertIs(opted_in["R1FS_ENABLED"], True)
+      self.assertIs(opted_in["CSTORE_ENABLED"], index == 1)
+      self.assertEqual(opted_in["ENV"]["R1EN_CSTORE_AUTH_HKEY"], "owner-specified-hkey")
+      if index == 1:
+        self.assertTrue(len(opted_in["ENV"]["R1EN_CSTORE_AUTH_SECRET"]) >= 32)
+      else:
+        self.assertNotIn("R1EN_CSTORE_AUTH_SECRET", opted_in["ENV"])
+    self.assertNotIn("R1EN_CSTORE_AUTH_SECRET", optional["ENV"])  # Do not mutate the request.
+
   def _make_cockroachdb_secure_inputs(self, client_url="tcp.ratio1.link:30472"):
     return make_inputs(
       pipeline_params={
