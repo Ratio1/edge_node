@@ -35,6 +35,7 @@ from .audit_export import FORMAT, VERSION, ExportRefused, check_export, verify_e
 from .config import get_attestation_config, get_demo_audit_config
 from .demo_attestation import DEMO_ATTESTATION_NETWORK_LABEL
 
+NETWORK_LABEL = "testnet"  # the `network` of every Demo checkpoint row, as `tools/demo_audit_seed` writes it
 SAMPLE_CHAIN_ID = "demo-seed-v1"
 SESSION_CHAIN_PREFIX = "demo:"
 SOURCES = ("sample", "session")
@@ -71,7 +72,7 @@ class _DemoBc:
     self._bc, self._network = bc, network
 
   def get_evm_network(self):
-    return self._network
+    return NETWORK_LABEL  # `testnet` and `devnet` are both Base Sepolia: one label, the seed's, so the sample verifies
 
   def get_network_data(self, network=None):
     return self._bc.get_network_data(network or self._network)

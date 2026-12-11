@@ -224,6 +224,12 @@ class TestSample(SampleCase):
     self.assertEqual((result["data"]["ok"], result["data"]["anchors"], result["data"]["source"]),
                      (True, "checked", "sample"))
 
+  def test_the_sample_verifies_on_a_node_whose_demo_network_is_devnet(self):
+    self.ship()
+    self.host.cfg_demo["ATTESTATION"]["NETWORK"] = "devnet"  # also Base Sepolia; the rows say `testnet` either way
+    self.assertEqual(self.view.bc.get_evm_network(), "testnet")
+    self.assertTrue(da.demo_audit_verify(self.host, source="sample")["data"]["ok"])
+
   def test_a_sample_checkpoint_on_another_registry_is_not_verified_as_the_demo_one(self):
     document = self.ship()
     document["checkpoints"][0]["registry"] = REGISTRY  # the Live registry
@@ -420,8 +426,7 @@ class TestEndpoints(PluginCase):
     self.assertEqual(self.plugin.export_audit_chain(self.admin, chain_id=demo_chain)["status_code"], 404)
     for caller in (self.alice, self.admin):  # a tenant member and the platform role
       answer = self.plugin.list_audit_events(caller, tenant_id=DEMO_TENANT)
-      entries = answer["data"]["entries"] if answer["success"] else []
-      self.assertEqual((answer.get("status_code"), entries), (404, []) if caller is self.alice else (None, []))
+      self.assertEqual((answer["success"], answer["error"], answer["status_code"]), (False, "not_found", 404))
     live = self.plugin.list_audit_events(self.admin)["data"]["entries"]
     self.assertEqual([entry["tenant_id"] for entry in live], ["tenant-x"])
 
