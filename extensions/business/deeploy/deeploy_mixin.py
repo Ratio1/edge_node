@@ -48,8 +48,15 @@ from extensions.utils.memory_formatter import parse_memory_to_mb, size_bytes
 from extensions.business.container_apps.container_utils import (
   CSTORE_AUTH_ENV_KEYS,
   CSTORE_AUTH_SECRET_ENV_KEYS,
-  STORAGE_ENV_FLAGS,
   validate_exposed_ports_origin_tls_options,
+)
+from extensions.business.container_apps.runner_security import (
+  DEEPLOY_GENERATED_SEMAPHORE_WAITS as GENERATED_SEMAPHORE_WAITS,
+  RUNNER_SECURITY_FLAGS,
+  edge_networking_enabled,
+  explicit_semaphore_wait_keys,
+  semaphore_network_participants,
+  semaphore_wait_keys,
 )
 from extensions.utils.per_node_config import (
   CANONICAL_PER_NODE_CONFIG_KEY,
@@ -945,14 +952,7 @@ class _DeeployMixin:
         node_index = fallback_index
       # Nodes to peer with for CHAINSTORE
       nodes_to_peer = nodes
-      node_plugins = self.deepcopy(plugins)
-      if self._has_shmem_dynamic_env(node_plugins):
-        node_plugins = self._resolve_shmem_in_plugins(node_plugins, app_id)
-      node_plugins = self._autowire_native_container_semaphore(
-        app_id=app_id,
-        plugins=node_plugins,
-        job_app_type=detected_job_app_type,
-      )
+      node_plugins = self._resolve_deployment_semaphore_wiring(self.deepcopy(plugins), app_id, detected_job_app_type)
       self._validate_final_emitted_semaphore_keys(node_plugins)
       validation_plugins = self._materialize_plugins_for_node(
         plugins=node_plugins,
@@ -1041,12 +1041,6 @@ class _DeeployMixin:
     pipeline_kwargs = self.deepcopy(prepared_deploy_plan.get("pipeline_kwargs", {}))
     node_plugins_by_addr = prepared_deploy_plan.get("node_plugins_by_addr", {})
 
-    if enable_chainstore_response and not skip_response_key_reset:
-      self._reset_chainstore_response_keys(
-        prepared_response_keys,
-        context=f"create pipeline '{app_alias}'",
-      )
-
     if prepared_pipeline_configs is None:
       prepared_pipeline_configs = self._build_create_pipeline_configs(
         inputs=inputs,
@@ -1057,6 +1051,12 @@ class _DeeployMixin:
         prepared_deploy_plan=prepared_deploy_plan,
       )
       prepared_pipeline_configs = self._prepare_runner_storage_configs(prepared_pipeline_configs)
+
+    if enable_chainstore_response and not skip_response_key_reset:
+      self._reset_chainstore_response_keys(
+        prepared_response_keys,
+        context=f"create pipeline '{app_alias}'",
+      )
 
     saved_pipeline = None
     for addr, pipeline_config in prepared_pipeline_configs.items():
@@ -1114,12 +1114,14 @@ class _DeeployMixin:
     prior_bundle,
     prior_pipeline=None,
     current_identity_aliases=None,
+    allow_network_reset=False,
   ):
     """Redact exact command metadata and reconstruct its complete bundle."""
     redacted_configs = {}
     merged_new_secrets = None
     pipeline_configs = self._prepare_runner_storage_configs(
       pipeline_configs, prior_pipeline, identity_aliases=current_identity_aliases,
+      allow_network_reset=allow_network_reset,
     )
     for node, pipeline in pipeline_configs.items():
       pipeline = self.deepcopy(pipeline)
@@ -1352,13 +1354,7 @@ class _DeeployMixin:
         node_index = unique_nodes.index(addr)
       except ValueError:
         node_index = 0
-      if self._has_shmem_dynamic_env(node_plugins):
-        node_plugins = self._resolve_shmem_in_plugins(node_plugins, app_id)
-      node_plugins = self._autowire_native_container_semaphore(
-        app_id=app_id,
-        plugins=node_plugins,
-        job_app_type=detected_job_app_type,
-      )
+      node_plugins = self._resolve_deployment_semaphore_wiring(node_plugins, app_id, detected_job_app_type)
       self._validate_final_emitted_semaphore_keys(node_plugins)
       validation_plugins = self._materialize_plugins_for_node(
         plugins=node_plugins,
@@ -1402,6 +1398,7 @@ class _DeeployMixin:
         # endfor each plugin instance
       # endfor each plugin
 
+      self._prepare_node_runner_semaphore_waits({"PLUGINS": node_plugins}, addr)
       node_plugins_ready[addr] = node_plugins
     prepared_response_keys = self._normalize_chainstore_response_mapping(response_keys)
     if enable_chainstore_response:
@@ -2279,13 +2276,8 @@ class _DeeployMixin:
     index_str = f" at index {index}" if index is not None else ""
 
     if str(signature).upper() in CONTAINERIZED_APPS_SIGNATURES:
-      # Validate all signed selectors, including an override hidden by a more specific one.
-      for settings in (plugin_instance, *iter_per_node_overlays(
-        next((plugin_instance[key] for key in PER_NODE_CONFIG_KEYS if key in plugin_instance), None),
-      )):
-        for flag in STORAGE_ENV_FLAGS:
-          if flag in settings and type(settings[flag]) is not bool:
-            raise ValueError(f"{flag}, when present, must be a JSON boolean.")
+      # The signed boundary separately gates update-only clears before materialization.
+      self._validate_runner_security_fields(plugin_instance, f"plugin{index_str}", allow_network_reset=True)
 
     # Type-specific validation
     if signature in CONTAINERIZED_APPS_SIGNATURES:
@@ -2490,6 +2482,88 @@ class _DeeployMixin:
           pass
     return inputs
 
+  def _validate_runner_security_fields(self, instance, label, *, allow_network_reset=False):
+    """Validate all requested security fields, including superseded target overlays.
+
+    Parameters
+    ----------
+    instance : dict
+        Signed or persisted runner configuration.
+    label : str
+        Instance path to include in a validation error.
+    allow_network_reset : bool, optional
+        Permit the temporary update instruction before consuming it.
+
+    Returns
+    -------
+    None
+        Raise ValueError with the submitted path if a value is invalid.
+
+    Examples
+    --------
+    >>> coordinator._validate_runner_security_fields({"EDGE_NODE_NETWORKING": True}, "plugins[0]")  # doctest: +SKIP
+    """
+    raw_key = next((key for key in PER_NODE_CONFIG_KEYS if key in instance), CANONICAL_PER_NODE_CONFIG_KEY)
+    raw = instance.get(raw_key)
+    if raw is not None:
+      self._normalize_per_node_config(raw)  # Check selector shape and reject duplicate aliases first.
+    overlays = self._runner_storage_overlays({CANONICAL_PER_NODE_CONFIG_KEY: raw})
+    for path, settings in [((), instance), *overlays.values()]:
+      prefix = ".".join([label, raw_key, *map(str, path)]) if path else label
+      seen = set()
+      for key, value in settings.items():
+        flag = key.upper()  # Core uses the same case-insensitive spelling for overlays.
+        if flag not in RUNNER_SECURITY_FLAGS:
+          continue
+        if flag in seen:
+          raise ValueError(f"{prefix}.{flag} has duplicate spellings.")
+        seen.add(flag)
+        if flag == "EDGE_NODE_NETWORKING" and allow_network_reset and value is None:
+          continue  # Signed updates can remove the preference at this layer.
+        if type(value) is not bool:
+          raise ValueError(f"{prefix}.{flag}, when present, must be a JSON boolean.")
+
+  def _normalize_signed_runner_security(self, request, *, allow_network_reset=False):
+    """Validate the signed runner fields and initialize clean semaphore provenance.
+
+    Parameters
+    ----------
+    request : dict
+        Normalized copy of the signed request used to prepare the deployment.
+    allow_network_reset : bool, optional
+        The request is a signed update that can clear a saved preference.
+
+    Returns
+    -------
+    None
+        Update the copied rows in place.
+
+    Examples
+    --------
+    >>> coordinator._normalize_signed_runner_security({"plugins": []})  # doctest: +SKIP
+    """
+    rows = request.get(DEEPLOY_KEYS.PLUGINS)
+    if not isinstance(rows, list):
+      return  # The existing plugin validator reports a malformed array.
+    for index, row in enumerate(rows):
+      if not isinstance(row, dict):
+        continue
+      signature = row.get(DEEPLOY_KEYS.PLUGIN_SIGNATURE)
+      if str(signature).upper() in CONTAINERIZED_APPS_SIGNATURES:
+        self._validate_runner_security_fields(row, f"plugins[{index}]", allow_network_reset=allow_network_reset)
+        for key in list(row):
+          if key.upper() in RUNNER_SECURITY_FLAGS and key != key.upper():
+            row[key.upper()] = row.pop(key)  # Dispatch the one canonical spelling.
+      # A caller's wait list is authored input. Only the coordinator writes provenance.
+      for key in list(row):
+        if key.upper() == GENERATED_SEMAPHORE_WAITS:
+          row.pop(key)
+      raw = next((row[key] for key in PER_NODE_CONFIG_KEYS if key in row), None)
+      if any(GENERATED_SEMAPHORE_WAITS in overlay for overlay in iter_per_node_overlays(raw)):
+        raise ValueError(f"plugins[{index}].PER_NODE_CONFIG cannot override coordinator-generated semaphore waits.")
+      if DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS in row:
+        row[GENERATED_SEMAPHORE_WAITS] = []  # Distinguish authored keys from old saved unions.
+
 
   @staticmethod
   def _runner_storage_overlays(instance):
@@ -2574,14 +2648,17 @@ class _DeeployMixin:
     >>> _DeeployMixin._runner_storage_targets({"CHAINSTORE_PEERS": ["node"]})
     ['node']
     """
-    targets = instance.get("PER_NODE_TARGET_NODES") or instance.get("CHAINSTORE_PEERS") or []
+    targets = instance.get("PER_NODE_TARGET_NODES")
+    if not isinstance(targets, list) or not targets:
+      targets = instance.get("CHAINSTORE_PEERS")  # Mirror the overlay order selected by a legacy worker.
     return targets if isinstance(targets, list) else []
 
   def _prepare_runner_storage_configs(
-    self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None,
+    self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None, allow_network_reset=False,
+    inherit_cstore_auth=True,
   ):
     """
-    Preserve owner-authorized storage settings and prepare missing CStore auth.
+    Preserve owner runner settings, validate the effective target and prepare CStore auth.
 
     Parameters
     ----------
@@ -2593,6 +2670,10 @@ class _DeeployMixin:
         Exact previous configurations of retained targets.
     identity_aliases : dict, optional
         Approved mappings from a new replica identity to its source.
+    allow_network_reset : bool, optional
+        Consume null from an authenticated update to clear its network preference.
+    inherit_cstore_auth : bool, optional
+        Carry existing CStore bindings only when the previous custody remains valid.
 
     Returns
     -------
@@ -2606,14 +2687,14 @@ class _DeeployMixin:
     """
     def inherit(current, previous, overlay=False):
       # The per-node contract accepts any casing for configuration keys; ENV variable names stay exact.
-      current_keys = {key.upper() if overlay else key: key for key in current}
-      previous_keys = {key.upper() if overlay else key: key for key in previous}
-      for flag in STORAGE_ENV_FLAGS:
+      current_keys = {key.upper(): key for key in current}
+      previous_keys = {key.upper(): key for key in previous}
+      for flag in RUNNER_SECURITY_FLAGS:
         if flag in previous_keys and flag not in current_keys:
           current[flag] = previous[previous_keys[flag]]  # Omitted fields keep their saved setting.
-      env_key = current_keys.get("ENV", "ENV")
-      prior_env = previous.get(previous_keys.get("ENV", "ENV"))
-      if isinstance(prior_env, dict):
+      env_key = current_keys.get("ENV", "ENV") if overlay else "ENV"
+      prior_env = previous.get(previous_keys.get("ENV", "ENV") if overlay else "ENV")
+      if inherit_cstore_auth and isinstance(prior_env, dict):
         for key in CSTORE_AUTH_ENV_KEYS:
           if key in prior_env and isinstance(current.get(env_key, {}), dict):
             current.setdefault(env_key, {}).setdefault(key, prior_env[key])
@@ -2667,16 +2748,15 @@ class _DeeployMixin:
       ]:
         for (identity, _), (logical, _) in zip(instances, canonical):
           if identity[0] in CONTAINERIZED_APPS_SIGNATURES and logical_sources.setdefault(identity, logical) != logical:
-            raise ValueError("A runner replica has an ambiguous saved storage identity.")
+            raise ValueError("A runner replica has an ambiguous saved configuration identity.")
       for identity, previous in instances:
         env = previous.get("ENV", {})
-        if identity[0] in CONTAINERIZED_APPS_SIGNATURES and isinstance(env, dict):
+        if inherit_cstore_auth and identity[0] in CONTAINERIZED_APPS_SIGNATURES and isinstance(env, dict):
           for key in CSTORE_AUTH_ENV_KEYS:
             if key in env:
               logical = logical_sources.get(identity, identity)
               prior_auth.setdefault(logical, {}).setdefault(key, env[key])
 
-    defaults = {}
     for node, pipeline in prepared.items():
       prior = dict(iter_instances((prior_configs or {}).get(node, prior_pipeline)))
       for identity, instance in iter_instances(pipeline):
@@ -2694,6 +2774,25 @@ class _DeeployMixin:
           for selector, (_, overlay) in self._runner_storage_overlays(instance).items():
             _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, selector)
             inherit(overlay, previous_overlay, overlay=True)
+        label = f"{signature}/{instance_id}"
+        self._validate_runner_security_fields(instance, label, allow_network_reset=allow_network_reset)
+        if allow_network_reset:
+          # Remove update instructions after inheritance so they cannot copy back the saved choice.
+          for settings in (instance, *(overlay for _, overlay in self._runner_storage_overlays(instance).values())):
+            for key, value in list(settings.items()):
+              if key.upper() == "EDGE_NODE_NETWORKING" and value is None:
+                del settings[key]
+      self._prepare_node_runner_semaphore_waits(pipeline, node)
+
+    # Validate each target before generating CStore auth or handing the plan to custody.
+    defaults = {}
+    for node, pipeline in prepared.items():
+      for identity, instance in iter_instances(pipeline):
+        signature, instance_id = identity
+        if signature not in CONTAINERIZED_APPS_SIGNATURES:
+          continue
+        source = (identity_aliases or {}).get(identity, identity)
+        targets = self._runner_storage_targets(instance)
         node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
         raw_overlay = instance.get(CANONICAL_PER_NODE_CONFIG_KEY)
         overlay = self._overlay_for_node(raw_overlay, node, node_index)
@@ -3813,7 +3912,7 @@ class _DeeployMixin:
   def _validate_dynamic_env_container(self, container):
     if not isinstance(container, dict):
       return
-    dynamic_env = container.get(DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV)
+    dynamic_env = next((value for key, value in container.items() if key.upper() == DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV), None)
     if dynamic_env is None:
       return
     if not isinstance(dynamic_env, dict):
@@ -5415,19 +5514,23 @@ class _DeeployMixin:
   def _overlay_for_node(self, raw_config, node_addr, node_index):
     return per_node_overlay_for_node(raw_config, node_addr, node_index, copy_fn=self.deepcopy)
 
-  def _materialize_plugins_for_node(self, plugins, node_addr, node_index):
+  def _materialize_plugins_for_node(self, plugins, node_addr, node_index=None):
     materialized = self.deepcopy(plugins)
     for plugin in materialized:
-      instances = plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []
+      instances = plugin.get(ct.CONFIG_PLUGIN.K_INSTANCES) or []
       for instance in instances:
         if not isinstance(instance, dict):
           continue
+        targets = self._runner_storage_targets(instance)
+        index = node_index if node_index is not None else next(
+          (targets.index(address) for address in lookup_keys(node_addr) if address in targets), None,
+        )
         secret_paths = (
-          materialized_selections(instance, node_addr, node_index)
+          materialized_selections(instance, node_addr, index)
           if "SECRET_PATHS" in instance else None
         )
         raw_config = self._pop_per_node_config(instance)
-        overlay = self._overlay_for_node(raw_config, node_addr, node_index)
+        overlay = self._overlay_for_node(raw_config, node_addr, index)
         if overlay:
           merged = deep_merge_config(instance, overlay, copy_fn=self.deepcopy)
           instance.clear()
@@ -5435,6 +5538,60 @@ class _DeeployMixin:
         if secret_paths is not None:
           instance["SECRET_PATHS"] = secret_paths
     return materialized
+
+  def _prepare_node_runner_semaphore_waits(self, pipeline, node):
+    """Validate the actual target graph and replace synthetic waits with local waits.
+
+    Parameters
+    ----------
+    pipeline : dict
+        Desired target config with inherited owner settings and canonical plugin identities.
+    node : str
+        Target address, as recorded by the deployment planner.
+
+    Returns
+    -------
+    None
+        Update only generated wait metadata and reject incompatible runner preferences.
+
+    Examples
+    --------
+    >>> coordinator._prepare_node_runner_semaphore_waits({"PLUGINS": []}, "node")  # doctest: +SKIP
+    """
+    rows = dict(iter_instances(pipeline))
+    if not any(signature in CONTAINERIZED_APPS_SIGNATURES for signature, _ in rows):
+      return  # The security contract leaves native-only pipelines on their existing wait behavior.
+    for row in rows.values():
+      if DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS in row:
+        # Separate real authored waits from an older coordinator's generated union.
+        explicit = explicit_semaphore_wait_keys(row)
+        row[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = explicit
+        # Native fallback remains an actual wait when no shmem reference drives that row.
+        row[GENERATED_SEMAPHORE_WAITS] = [
+          key for key in row.get(GENERATED_SEMAPHORE_WAITS, []) if key in explicit
+        ]
+    plugins = pipeline.get("PLUGINS", pipeline.get("plugins", [])) or []
+    materialized = self._materialize_plugins_for_node(plugins, node_addr=node)
+    effective_rows = dict(iter_instances({"PLUGINS": materialized}))
+    participants = semaphore_network_participants(materialized)
+    provider_keys = [row[DEEPLOY_RUNTIME_KEYS.SEMAPHORE] for row in effective_rows.values()
+                     if row.get(DEEPLOY_RUNTIME_KEYS.SEMAPHORE)]
+    for identity, effective in effective_rows.items():
+      signature, instance_id = identity
+      if signature in CONTAINERIZED_APPS_SIGNATURES:
+        try:
+          edge_networking_enabled(effective, semaphore_required=identity in participants)
+        except ValueError as exc:
+          raise ValueError(f"{signature}/{instance_id} on target '{node}': {exc}") from exc
+      raw = rows[identity]
+      authored = raw.get(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, [])
+      waits = semaphore_wait_keys(effective, provider_keys)
+      if waits or DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS in raw:
+        # Native plugins still consume ordinary Core wait keys. Label only synthetic additions.
+        raw[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = waits
+        raw[GENERATED_SEMAPHORE_WAITS] = sorted(
+          (set(waits) - set(authored)) | set(raw.get(GENERATED_SEMAPHORE_WAITS, [])),
+        )
 
   def _validate_materialized_plugins_for_node(self, plugins, node_addr=None):
     self._validate_dynamic_env_config(plugins)
@@ -5722,98 +5879,91 @@ class _DeeployMixin:
             )
           explicit_key_to_provider[sem] = provider_id
 
-    if not name_to_key:
-      # Still allow semaphored references when only direct SEMAPHORE references exist.
-      # Known limitation: this fallback scans only top-level DYNAMIC_ENV. Per-node
-      # DYNAMIC_ENV overlays are resolved in the plugin_name provider path below.
-      known_keys = sorted(explicit_key_to_provider.keys())
-      for plugin in plugins:
-        for instance in plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []:
-          if not isinstance(instance, dict):
-            continue
-          instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
-          dynamic_env = instance.get(DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV)
-          if not isinstance(dynamic_env, dict):
-            continue
-
-          consumer_sem_keys = set()
-          for var_name, entries in dynamic_env.items():
-            if not isinstance(entries, list):
-              continue
-            for entry in entries:
-              if (
-                not self._is_shmem_dynamic_env_entry(entry)
-              ):
-                continue
-              path = entry.get(DEEPLOY_DYNAMIC_ENV_KEYS.PATH)
-              provider_name, target_key = self._validate_dynamic_env_shmem_path(path, var_name)
-              if provider_name not in explicit_key_to_provider:
-                raise ValueError(
-                  "DYNAMIC_ENV shmem references unknown plugin '{}'. "
-                  "Available providers: {}".format(provider_name, known_keys)
-                )
-              sem_key = provider_name
-              entry["path"] = [sem_key, target_key]
-              consumer_sem_keys.add(sem_key)
-
-          instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(consumer_sem_keys)
-      return plugins
-
-    def resolve_dynamic_env(container, update_container_keys=True):
-      if update_container_keys:
-        container.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
-      dynamic_env = container.get(DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV)
+    def resolve_dynamic_env(container):
+      # Overlay config keys are normalized before worker materialization.
+      dynamic_env = next((value for key, value in container.items() if key.upper() == DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV), None)
       if not isinstance(dynamic_env, dict):
-        return set()
+        return []
 
-      consumer_sem_keys = set()
+      providers = []
       for var_name, entries in dynamic_env.items():
-        if not isinstance(entries, list):
-          continue
         for entry in entries:
-          if (
-            not self._is_shmem_dynamic_env_entry(entry)
-          ):
+          if not self._is_shmem_dynamic_env_entry(entry):
             continue
           path = entry.get(DEEPLOY_DYNAMIC_ENV_KEYS.PATH)
           provider_name, target_key = self._validate_dynamic_env_shmem_path(path, var_name)
           sem_key = resolve_provider_key(provider_name)
           if sem_key is None:
+            available = sorted(
+              set(name_to_key) | set(canonical_key_to_name) | set(stale_alias_to_names) | set(explicit_key_to_provider)
+            )
             raise ValueError(
-              "DYNAMIC_ENV shmem references unknown plugin '{}'. "
-              "Available providers: {}".format(
-                provider_name,
-                sorted(
-                  set(name_to_key.keys())
-                  | set(canonical_key_to_name.keys())
-                  | set(stale_alias_to_names.keys())
-                  | set(explicit_key_to_provider.keys())
-                ),
-              )
+              f"DYNAMIC_ENV shmem references unknown plugin '{provider_name}'. Available providers: {available}"
             )
           entry[DEEPLOY_DYNAMIC_ENV_KEYS.PATH] = [sem_key, target_key]
-          consumer_sem_keys.add(sem_key)
+          providers.append(sem_key)
+      return providers
 
-      if update_container_keys:
-        container[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(consumer_sem_keys)
-      return consumer_sem_keys
-
-    # Resolve shmem paths and collect consumer dependencies.
-    # Per-node overlays are resolved in place but not otherwise materialized.
-    for plugin in plugins:
-      for instance in plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []:
-        if not isinstance(instance, dict):
-          continue
-        consumer_sem_keys = resolve_dynamic_env(instance)
-        for key in PER_NODE_CONFIG_KEYS:
-          if key not in instance:
-            continue
-          for overlay in iter_per_node_overlays(instance[key]):
-            consumer_sem_keys.update(resolve_dynamic_env(overlay, update_container_keys=False))
-        if consumer_sem_keys:
-          instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(consumer_sem_keys)
+    provider_keys = [*name_to_key.values(), *explicit_key_to_provider]
+    has_shmem = self._has_shmem_dynamic_env(plugins)
+    mixed_with_runners = any(str(group["SIGNATURE"]).upper() in CONTAINERIZED_APPS_SIGNATURES for group in plugins)
+    for _, instance in iter_instances({"PLUGINS": plugins}):
+      # Read saved wait provenance before rewriting aliases or shmem paths.
+      authored = set()
+      for key in explicit_semaphore_wait_keys(instance):
+        resolved = resolve_provider_key(key)
+        if resolved or not has_shmem or GENERATED_SEMAPHORE_WAITS in instance:
+          authored.add(resolved or key)
+      resolve_dynamic_env(instance)
+      overlay_waits = []
+      for overlay in self._iter_per_node_dynamic_env_containers(
+        next((instance[key] for key in PER_NODE_CONFIG_KEYS if key in instance), None),
+      ):
+        overlay_waits.extend(resolve_dynamic_env(overlay))  # Resolve in the original selector map.
+      instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
+      if authored:
+        instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(authored)
+      instance[GENERATED_SEMAPHORE_WAITS] = []  # Coarser legacy overlay waits must never become explicit.
+      # Base waits still work for consumers of this pure preparation path. Final planning refreshes them per target.
+      waits = semaphore_wait_keys(instance, provider_keys)
+      if not mixed_with_runners:
+        waits = sorted(set(waits) | set(overlay_waits))  # Preserve the existing native-only wait list.
+      if waits:
+        instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = waits
+        instance[GENERATED_SEMAPHORE_WAITS] = sorted(set(waits) - authored)
+      elif not authored:
+        instance.pop(GENERATED_SEMAPHORE_WAITS, None)
 
     return plugins
+
+  def _resolve_deployment_semaphore_wiring(self, plugins, app_id, job_app_type):
+    """Canonicalize explicit dependencies before applying the ordinary Native fallback.
+
+    Parameters
+    ----------
+    plugins : list
+        Desired plugin groups with unmaterialized selector maps.
+    app_id : str
+        Pipeline identifier used by derived semaphore names.
+    job_app_type : str
+        Validated deployment type used to decide whether to autowire.
+
+    Returns
+    -------
+    list
+        Plugin groups with resolvable aliases and legacy fallback waits.
+
+    Examples
+    --------
+    >>> coordinator._resolve_deployment_semaphore_wiring([], "app", "native")  # doctest: +SKIP
+    []
+    """
+    rows = (row for _, row in iter_instances({"PLUGINS": plugins}))
+    if self._has_shmem_dynamic_env(plugins) or any(row.get(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS) for row in rows):
+      plugins = self._resolve_shmem_in_plugins(plugins, app_id)
+      if semaphore_network_participants(plugins):
+        return plugins  # A real authored relationship supersedes the default pairing.
+    return self._autowire_native_container_semaphore(app_id, plugins, job_app_type)
 
   def _validate_dependency_tree(self, inputs):
     """
@@ -5945,6 +6095,7 @@ class _DeeployMixin:
           # end if
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORE, None)
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
+          instance.pop(GENERATED_SEMAPHORE_WAITS, None)
           instance_id = instance.get(self.ct.CONFIG_INSTANCE.K_INSTANCE_ID)
           if not instance_id:
             continue
@@ -5975,6 +6126,7 @@ class _DeeployMixin:
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORE, None)
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
           instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = list(semaphore_keys)
+          instance[GENERATED_SEMAPHORE_WAITS] = list(semaphore_keys)  # Recompute fallback after a signed edit.
         # end for instance
       # end for container_plugin
 

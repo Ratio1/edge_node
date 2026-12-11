@@ -37,17 +37,33 @@ the effective variables using the same default/index/node precedence as values.
 dAuth retains its existing scalar same-path bundle format; no Core protocol change
 is required.
 
-## Runner storage environment
+## Runner security settings
 
-Set `R1FS_ENABLED` and `CSTORE_ENABLED` as independent JSON booleans on each
-`CONTAINER_APP_RUNNER` or `WORKER_APP_RUNNER` instance. Use the plugin entry
-in `plugins[]` or `app_params` for a legacy single-plugin request. Missing
-flags default to `false` on new and flagless saved configurations. An update
-that omits a flag inherits its saved value for the retained instance or retained
-per-node selector. An explicit `false` takes effect with the new deployment.
-An omitted `PER_NODE_CONFIG` keeps the saved storage flags and managed auth
-bindings for retained targets. To remove an override, submit a replacement map
-without that selector. The usual per-node precedence applies.
+Set these independent JSON booleans on each standard `CONTAINER_APP_RUNNER`
+or `WORKER_APP_RUNNER` instance. Use the plugin entry in `plugins[]` or
+`app_params` for a legacy single-plugin request.
+
+| Field | Behavior when enabled |
+| --- | --- |
+| `WRITABLE_ROOT` | Allow writes to the container root filesystem. |
+| `FULL_CONTAINER_CAPABILITIES` | Use Docker's default capability set. |
+| `ALLOW_NEW_PRIVILEGES` | Allow Docker's normal behavior for new privileges. |
+| `R1FS_ENABLED` | Supply workload R1FS settings. |
+| `CSTORE_ENABLED` | Supply workload CStore settings. |
+| `EDGE_NODE_NETWORKING` | Permit new connections from the workload to Edge and expose the managed Edge host aliases. |
+
+Omitted fields use the secure defaults on new and flagless configurations.
+An omitted networking preference enables access only where effective R1FS,
+CStore, or a semaphore relationship requires it. Deeploy computes those
+requirements independently for each worker and involved standard runner.
+An explicit networking denial that conflicts with a dependency fails admission.
+
+An update that omits a field keeps the saved preference for the retained
+instance or matching selector. In a signed update, set `EDGE_NODE_NETWORKING`
+to `null` to remove its saved preference at that layer. The remaining selector
+precedence is base, default, by-index, then by-node. An omitted `PER_NODE_CONFIG`
+keeps saved security choices and managed auth bindings for retained targets.
+Submit a replacement map to remove selectors from it.
 
 Deeploy prepares missing CStore auth defaults for opted-in targets and keeps
 existing auth bindings available for re-enable. Owners can supply explicit auth
@@ -55,10 +71,9 @@ values in `ENV`. The auth secret and bootstrap password use existing dAuth
 custody. Job status publication and the pipeline's `CHAINSTORE_PEERS`
 configuration are independent of workload CStore injection.
 
-Upgrade the coordinators, dAuth, and all target workers to a build that supports
-the storage settings. Older workers still inject their previous defaults, including
-when a newer coordinator sends the flags. See the
-[runner environment contract](../container_apps/README.md#storage-environment) for the exact names.
+Upgrade the coordinators, dAuth, and all target workers to a build with
+runner security support. Older workers continue to use their prior Docker and
+environment defaults. [Runner configuration](../container_apps/README.md)
 
 ## Updates and Hidden Values
 

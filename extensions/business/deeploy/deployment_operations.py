@@ -1623,7 +1623,7 @@ class _DeploymentOperationsMixin:
   def _admit_prepared_deployment(self, request, auth_result, app_id, configs,
                                  prior_pipeline, is_create, mutation=None,
                                  restore_owner=None, identity_aliases=None, node_aliases=None, repair=None, replacement=None,
-                                 resource_tier=None, deferred_capacity=False):
+                                 resource_tier=None, deferred_capacity=False, recovery_runner_configs=None):
     """Save exact redacted plans and secret revisions before accepting work.
 
     Builds the operation's redacted plan (the target configs and, for an update,
@@ -1663,6 +1663,8 @@ class _DeploymentOperationsMixin:
       Chain-confirmed ceiling for ordinary Native and Stack edits.
     deferred_capacity : bool
       Require a balanced resource edit before deferring a failed pre-retirement capacity check.
+    recovery_runner_configs : dict, optional
+      Reviewed failed-create placement used to inherit the owner's runner preferences without erased credentials.
 
     Returns
     -------
@@ -1789,7 +1791,12 @@ class _DeploymentOperationsMixin:
       configs, signed_replica_ids = self._retain_storage_runner_replica_ids(
         configs, prior_pipeline, storage_prior_configs,
       )
-    configs = self._prepare_runner_storage_configs(configs, prior_pipeline, storage_prior_configs, identity_aliases)
+    runner_prior = next(iter((recovery_runner_configs or {}).values()), prior_pipeline)
+    configs = self._prepare_runner_storage_configs(
+      configs, runner_prior, recovery_runner_configs or storage_prior_configs, identity_aliases,
+      not is_create and (mutation in (None, STATELESS_REPLACEMENT) or repair is not None),
+      not recovery_runner_configs,
+    )
     configs, new_secrets = self._prepare_deployment_secret_configs(
       configs, prior_pipeline, identity_aliases, storage_prior_configs,
     )
@@ -2130,7 +2137,11 @@ class _DeploymentOperationsMixin:
     if deployment_operation_phase(child) == "preparing" and self.time() < child["preparation_deadline"]:
       self._hold_failed_create_source(child)  # Repair the second durable write before touching credentials.
       if not self._deployment_secret_request("status", child).get("prepared"):
-        configs = self._prepare_runner_storage_configs(configs)  # Reapply defaults before the first successful custody prepare.
+        planned = self._load_operation_plan(child)["configs"]
+        # A retry starts from the same authorized preferences as its already-saved redacted plan.
+        configs = self._prepare_runner_storage_configs(
+          configs, next(iter(planned.values())), planned, inherit_cstore_auth=False,
+        )
         _, fragments = self._prepare_deployment_secret_configs(configs)
         self._deployment_secret_request("prepare", child, new_secrets=fragments)
       self._deployment_operations_event.set()  # The worker is the single writer for a resumed phase.
