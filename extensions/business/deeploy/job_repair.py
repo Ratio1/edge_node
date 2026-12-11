@@ -790,6 +790,12 @@ class _JobRepairMixin:
                       late_handoff_stops=sorted(stopped))
         self._save_operation(parent, "completed", "A signed stateless fallback superseded this retirement.")
       return True  # A visible fallback holds the original side effects without requiring the original's participation.
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(parent["job_id"]))
+    if (parent["phase"] == "retiring_previous" and isinstance(pointer, dict)
+        and pointer.get("coordinator") != self.bc.address and pointer.get("pipeline_cid") != parent["previous_pipeline_cid"]
+        and str(pointer.get("job_id")) == str(parent["job_id"])
+        and self._verify_operation_record(pointer, "coordinator")):
+      return True  # A newer signed foreign pointer can reach the old owner before its operation history does.
     children = [op for op in self._operation_records(job_id=parent["job_id"], own_only=True).values()
                 if op.get("mutation") in (MUTATION, STATELESS_REPLACEMENT)
                 and op["coordinator"] == self.bc.address and op["job_id"] == parent["job_id"]
