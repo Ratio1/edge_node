@@ -15,6 +15,7 @@ from extensions.business.deeploy.tests.lifecycle_custody_support import Coordina
 SAVED = "saved-worker"
 ALIAS = "relinked-worker"
 TARGET = "new-worker"
+NEXT = "later-worker"
 
 
 class StatelessFallbackCustodyTests(unittest.TestCase):
@@ -149,13 +150,13 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     (signer or self.new).bc.sign(body, add_data=True, use_digest=True)
     return self.dauth.process_dauth_reconcile_secrets_request(body)
 
-  def _publication(self, child, plan):
+  def _publication(self, child, plan, signer=None):
     """Create the exact signed pointer and operation expected by a custody commit.
 
     Parameters
     ----------
-    child, plan
-      Prepared replacement and its immutable redacted plan.
+    child, plan, signer
+      Prepared replacement, immutable redacted plan and optional signing coordinator.
 
     Returns
     -------
@@ -166,12 +167,15 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     --------
     >>> pointer = case._publication(child, plan)  # doctest: +SKIP
     """
-    published = self.new._recursively_sort_pipeline_data(self.new.extract_invariable_data_from_pipeline(plan["configs"][TARGET]))
-    pointer = dict(job_id="7", operation_id=child["operation_id"], coordinator=child["coordinator"], revision=3, deleted=False,
+    signer = signer or self.new
+    target, config = next(iter(plan["configs"].items()))
+    published = signer._recursively_sort_pipeline_data(signer.extract_invariable_data_from_pipeline(config))
+    pointer = dict(job_id="7", operation_id=child["operation_id"], coordinator=child["coordinator"],
+                   revision=child["target_revision"], deleted=False,
                    pipeline_cid=self.state.blobs.add_json(published), plan_cid=child["plan_cid"])
-    self.new.bc.sign(pointer, add_data=True, use_digest=True)
-    child.update(phase="stateless_v1_finalizing", sequence=2, dispatched_nodes=[TARGET], replacement_publication=pointer)
-    self._save_row(self.new, child)
+    signer.bc.sign(pointer, add_data=True, use_digest=True)
+    child.update(phase="stateless_v1_finalizing", sequence=2, dispatched_nodes=[target], replacement_publication=pointer)
+    self._save_row(signer, child)
     return pointer
 
   def test_published_replacements_with_and_without_parent(self):
@@ -281,3 +285,81 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.new._advance_delete_operation(operation)
     self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
     self.assertTrue(self.state.secrets[REVISIONS, grant]["revoked"])
+
+  def test_successive_fallback_then_delete_recovers_both_departed_writers(self):
+    _, parent, first, first_plan = self._scenario()
+    self._custody("prepare", first)
+    first_pointer = self._publication(first, first_plan)
+    self._custody("commit", first, pointer=first_pointer)
+    first.update(phase="completed", outcome="succeeded", recovery="completed", sequence=3)
+    self._save_row(self.new, first)
+
+    third = Coordinator(self.state)
+    third.configure(self.state, "third")
+    third.engine.web3_get_oracles = lambda: self.registered
+    third.engine.web3_get_job_details = self.dauth.engine.web3_get_job_details
+    self.registered[:] = ["0xthird"]  # Both previous writers have departed.
+    op_id = hashlib.sha256(third.bc.address.encode()).hexdigest()[:16] + "-second-fallback"
+    revision = first_pointer["revision"] + 1
+    target = pipeline(dAuth.DAUTH_SECRET_PLACEHOLDER, revision=revision)
+    target["DEEPLOY_SPECS"].update(current_target_nodes=[NEXT], secret_revision=op_id + ":deploy")
+    prior = first_plan["configs"][TARGET]
+    plan = dict(configs={NEXT: target}, previous_configs={}, handoff_previous={TARGET: prior},
+                stateless_prior_pointer=first_pointer, stateless_prior_snapshot=first)
+    child = dict(
+      operation_id=op_id, request_id="second-move", request_hash="second-approved-move",
+      coordinator=third.bc.address, job_id=7, app_id=first["app_id"], owner=first["owner"], network=first["network"],
+      phase="stateless_fallback_v1_preparing", kind="update", stateless_fallback=True, require_handoff_scope=True,
+      mutation="stateless_replacement_v1", target_revision=revision, previous_revision=first_pointer["revision"],
+      previous_pipeline_cid=first_pointer["pipeline_cid"], previous_secret_revision=first["operation_id"] + ":deploy",
+      predecessor_pointer_signature=first_pointer["EE_SIGN"], plan_cid=self.state.blobs.add_json(plan),
+      nodes=[NEXT], previous_nodes=[], previous_instances={}, instances={NEXT: required_instances(target)},
+      replacement_licenses={NEXT: [71, "license-owner"]}, reviewed_previous_nodes=[TARGET, SAVED, ALIAS],
+      handoff_previous_nodes=[TARGET], unconfirmed_previous_nodes=[TARGET, SAVED, ALIAS], dispatched_nodes=[],
+      preparation_deadline=self.state.now + 30, sequence=1,
+    )
+    for (namespace, key) in tuple(self.state.public):
+      if namespace == OPERATIONS_HKEY and key.split("|")[0] in (first["operation_id"], parent["operation_id"]):
+        del self.state.public[namespace, key]  # The current signed plan is the only readable trail to A and B.
+    omitted = dict(child, reviewed_previous_nodes=[TARGET, SAVED])
+    third.bc.sign(omitted, add_data=True, use_digest=True)
+    with self.assertRaisesRegex(ValueError, "omits an unresolved worker"):
+      self._custody("prepare", omitted, signer=third)
+    missing = dict(child, plan_cid=self.state.blobs.add_json(dict(plan, stateless_prior_snapshot=None)))
+    third.bc.sign(missing, add_data=True, use_digest=True)
+    with self.assertRaisesRegex(RuntimeError, "handoff history is pending"):
+      self._custody("prepare", missing, signer=third)
+    self._save_row(third, child)
+    self.assertIs(self._custody("prepare", child, signer=third)["stateless_fallback_confirmed"], True)
+    pointer = self._publication(child, plan, signer=third)
+    self._custody("commit", child, signer=third, pointer=pointer)
+    child.update(phase="completed", outcome="succeeded", recovery="completed", sequence=3)
+    self._save_row(third, child)
+
+    grants = ["7|" + row["operation_id"] + ":restore" for row in (parent, first)]
+    for grant in grants:
+      self.state.secrets[REVISIONS, grant] = {"job_id": "7", "fixture": "historical-grant"}
+    accepted = third._admit_delete_operation({"job_id": 7, "request_id": "late-delete", "expected_revision": revision},
+                                             {"escrow_owner": "owner"})
+    deletion = third._operation_records(operation_id=accepted["operation_id"], own_only=True)[accepted["operation_id"]]
+    self.assertEqual(set(deletion["previous_nodes"]), {SAVED, ALIAS, TARGET, NEXT})
+    third._advance_delete_operation(deletion)
+    metadata = {node: config["DEEPLOY_OPERATION"] for node, config in third.commands}
+    self.assertEqual(set(metadata), {SAVED, ALIAS, TARGET, NEXT})
+    report(self.state, deletion, "retire", "stopped")
+    for node in metadata:
+      receipt = self.state.public[NODE_OPERATIONS_HKEY, node + "|retire"]
+      receipt["revision"] = metadata[node]["revision"]
+      if node == SAVED:
+        receipt["instances"][0]["instance_id"] = "different-instance"
+      Engine(node).sign(receipt)
+    third._advance_delete_operation(deletion)
+    self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+    self.assertTrue(all("fixture" in self.state.secrets[REVISIONS, grant] for grant in grants))
+    receipt = self.state.public[NODE_OPERATIONS_HKEY, SAVED + "|retire"]
+    receipt["instances"][0]["instance_id"] = "worker"
+    receipt["sequence"] += 1
+    Engine(SAVED).sign(receipt)
+    third._advance_delete_operation(deletion)
+    self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
+    self.assertTrue(all(self.state.secrets[REVISIONS, grant]["revoked"] for grant in grants))

@@ -6,7 +6,7 @@ import uuid
 from .deeploy_const import DEEPLOY_KEYS
 from .deeploy_mixin import COCKROACHDB_CERT_ENV_KEYS, COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
 from .deeploy_job_mixin import DEEPLOY_JOBS_CSTORE_HKEY
-from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
+from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STATELESS_REPLACEMENT, STOP_GRACE_SECONDS,
                                     DeploymentConflictError, DeploymentCustodyError, failed_deploy_stopped,
                                     handoff_retirement, outstanding_handoffs, report_confirms_retirement, request_digest, required_instances)
 from .relink_placement import relink_configs
@@ -469,11 +469,21 @@ class _DeploymentMutationsMixin:
     """
     history = {row["operation_id"]: row for row in self._operation_records(job_id=job_id).values()
                if str(row["job_id"]) == str(job_id) and row["owner"].lower() == owner.lower()}
+    self._with_stateless_fallback_sources(history)  # Walk the signed prior publications even while older writers are absent.
     adopted = {}
     for row in tuple(history.values()):
       ref = row.get("repair_parent") or {}
       if (row.get("stateless_fallback") is not True or row.get("phase") != "completed"
-          or row.get("outcome") != "succeeded" or not ref.get("operation_id")):
+          or row.get("outcome") != "succeeded" or row.get("mutation") != STATELESS_REPLACEMENT):
+        continue
+      pointer = row.get("replacement_publication")
+      if (not self._verify_operation_record(pointer, "coordinator") or pointer.get("deleted") is not False
+          or str(pointer.get("job_id")) != str(job_id) or pointer.get("operation_id") != row["operation_id"]
+          or pointer.get("coordinator") != row["coordinator"] or pointer.get("revision") != row["target_revision"]
+          or pointer.get("plan_cid") != row["plan_cid"]):
+        raise DeploymentConflictError("The published offline replacement evidence is unavailable for deletion.")
+      adopted[row["operation_id"]] = row  # Its immutable plan names the workers of its own previous publication.
+      if not ref.get("operation_id"):
         continue
       original = self._load_operation_plan(row).get("stateless_parent_snapshot")
       if (not self._verify_operation_record(original, "coordinator")
@@ -523,8 +533,10 @@ class _DeploymentMutationsMixin:
         original = adopted.get(binding["source_operation_id"])
         if original:
           # The deletion owns this fresh stop command while the historical writer is unavailable.
-          retirement = dict(original, blocked_phase="retiring_previous")
-          if (node not in original["previous_nodes"] or handoff_retirement(retirement)[1] != binding
+          phase = "published_previous" if binding.get("published_previous") else "retiring_previous"
+          nodes = original.get("handoff_previous_nodes" if phase == "published_previous" else "previous_nodes", ())
+          retirement = dict(original, blocked_phase=phase)
+          if (node not in nodes or handoff_retirement(retirement)[1] != binding
               or any(original[field] != deletion[field] for field in ("job_id", "network", "app_id", "owner"))):
             pending.add(node)
           elif (deletion.get("handoff_retirements", {}).get(node) != binding
@@ -581,13 +593,14 @@ class _DeploymentMutationsMixin:
     retirement = dict(deletion, operation_id=deletion["operation_id"][:17] + suffix[:32], previous_nodes=[node],
                       previous_revision=binding["revision"], previous_operation_id=binding["expected_operation_id"],
                       handoff_retirements={})
+    section, _ = handoff_retirement(source)
+    config = self._load_operation_plan(source)[section][node]
     report = self._node_operation_reports(retirement, "retire").get(node) or {}
-    expected = source["previous_instances"][node]
+    expected = required_instances(config) if binding.get("published_previous") else source["previous_instances"][node]
     if report_confirms_retirement(report, expected) or (report.get("status") == "stopped" and report.get("instances") == []):
       return True  # A signed empty aggregate is the existing absence acknowledgement for an untracked worker.
     if self.time() >= deletion["deadline"] + DELETE_STOP_GRACE_SECONDS or self._deployment_operations_stop.is_set():
       return False
-    config = self._load_operation_plan(source)["previous_configs"][node]
     key = f"{retirement['operation_id']}|retire|{node}"
     now = self.time()
     if key not in self._operations_sent_at or not 0 <= now - self._operations_sent_at[key] < 10:
