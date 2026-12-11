@@ -62,6 +62,21 @@ def checkpoint_sets(n, proofs):
                     for index, ((low, high), state) in enumerate(zip(ranges, states)))
 
 
+def overlap_sets(n, proofs):
+  """Two checkpoint rows over any ranges of `1..n`, overlapping or not, each with a proof and no defect or one."""
+  spans = [(low, high) for high in range(1, n + 1) for low in range(1, high + 1)]
+  for first, second in itertools.combinations(spans, 2):
+    if first[1] == second[1]:
+      continue  # a row is stored per `seq_to`: two of them never end at the same slot
+    ranges = sorted((first, second), key=lambda span: (span[1], span[0]))
+    for states in itertools.product(proofs, repeat=2):
+      for wrong in [None] + [(index, kind) for index in range(2) for kind in DEFECTS]:
+        if wrong and wrong[1] in STORED and states[wrong[0]] != MATCH:
+          continue
+        yield tuple((low, high, state, wrong[1] if wrong and wrong[0] == index else False)
+                    for index, ((low, high), state) in enumerate(zip(ranges, states)))
+
+
 def slot_sets(n, outside=()):
   slots = [seq for seq in range(1, n + 1) if seq not in outside]
   for count in range(len(slots) + 1):
@@ -78,10 +93,14 @@ def expect(scenario):
   limit = INF if hole is None else hole
   lost = min(limit, gap[0] if gap else INF)  # the first slot nothing proves
   states, mismatched, unproven, stored = [], [], [], []
+  previous, continuity = 0, False
   for low, high, proof, wrong in cps:
     if high >= limit:  # past the hole nothing is read, judged or credited
       states.append("not_checked")
+      previous = high
       continue
+    continuity = continuity or low != previous + 1  # a range that does not start where the last ended
+    previous = high
     if wrong in STORED:  # the row's own stored failure is a break whatever it holds, and no receipt was read for it
       stored.append(low)
     if wrong in STORED:
@@ -97,7 +116,7 @@ def expect(scenario):
       states.append("not_checked")
       unproven.append(low)
   behind = head < max([high for _, high, _, _ in cps if high < limit], default=0)
-  broken = bool(mismatched) or bool(stored) or behind
+  broken = bool(mismatched) or bool(stored) or behind or continuity
   partial = (gap is not None and gap[0] < limit) or bool(unproven)
   status = "broken" if broken else "replica_incomplete" if hole else "partial" if partial else "ok"
   stop = min([lost] + unproven + mismatched + stored)  # coverage ends at the start of a range nothing proves, a stored failure too
@@ -106,14 +125,14 @@ def expect(scenario):
   return {"status": status, "hole": hole, "states": states, "covered": covered, "entries": last, "not_anchored": last - covered, "broken": broken}
 
 
-def invariants(test, reply, scenario, expected):
+def invariants(test, reply, scenario, expected, fill=False):
   """What every reply must satisfy, stated on its own and then against the oracle."""
   _, _, gap, _, cps = scenario
   hole = expected["hole"]
   states = [item["status"] for item in reply["checkpoints"]]
-  # the pure verifier lacks the service's fields: they are added only where absent, so a service reply is validated as returned
+  # the pure verifier lacks the service's fields (`fill`); a service reply is validated exactly as returned
   fields = {"chain_id": NAMESPACE, "anchors": "not_checked", "unchecked": 0, "factory_check": "skipped", "checked_at": "2026-12-11T00:00:00+00:00"}
-  test.assertEqual(schema.errors({**fields, **reply, "checkpoints": [{"anchor_status": "submitted", **item} for item in reply["checkpoints"]]}), [], reply)
+  test.assertEqual(schema.errors({**fields, **reply, "checkpoints": [{"anchor_status": "submitted", **item} for item in reply["checkpoints"]]} if fill else reply), [], reply)
   if reply["ok"]:  # full proof over the whole range
     test.assertTrue(hole is None and gap is None and set(states) <= {"verified"} and reply["status"] == "ok", (scenario, reply))
   test.assertEqual(reply["ok"], reply["status"] == "ok")
@@ -124,7 +143,7 @@ def invariants(test, reply, scenario, expected):
       test.assertTrue(hole is None or high < hole)
   if reply["status"] == "broken":  # a proven mismatch inside the verified prefix, or a head the prefix contradicts
     found = reply["break"]
-    test.assertTrue(found["kind"] in ("checkpoint", "head") and (found["kind"] == "head" or hole is None or found["seq_to"] < hole), (scenario, reply))
+    test.assertTrue(found["kind"] in ("checkpoint", "head", "continuity") and (found["kind"] == "head" or hole is None or found["seq_to"] < hole), (scenario, reply))
   covered = reply["anchored_through"]
   for (low, high, _, wrong), state in zip(cps, states):
     if wrong in STORED and (hole is None or high < hole):  # a stored failure is a break and ends the coverage at its range start
@@ -159,6 +178,10 @@ def pure_scenarios():
           top = max([head] + [high for _, high, _, _ in cps])
           if all(seq <= top for seq in present):  # a slot beyond the claimed top is never read
             yield (n, present, None, head, cps)
+  for n in (3, 4):  # overlapping or detached ranges, the stored failures of Codex gate 4 r2 among them
+    for cps in overlap_sets(n, (MATCH, UNAVAILABLE)):
+      for present in slot_sets(n):
+        yield (n, present, None, n, cps)
   for n in (3, 4):  # an unreadable compacted range anywhere in the chain
     for low, high in itertools.combinations_with_replacement(range(1, n + 1), 2):
       for cps in checkpoint_sets(n, (MATCH, UNAVAILABLE)):
@@ -235,6 +258,7 @@ ALL4 = frozenset({1, 2, 3, 4})
 COUNTEREXAMPLES = {
   "1 unavailable range 1-2, 3-4 verified": (4, ALL4, None, 4, ((1, 2, UNAVAILABLE, False), (3, 4, MATCH, False))),
   "5 hole at 2, head 3, checkpoint ending at 4": (4, frozenset({1, 3, 4}), None, 3, ((1, 4, MATCH, False),)),
+  "g4-1 verified 1-2 before a hole at 3, a stored failure over 2-4": (4, frozenset({1, 2, 4}), None, 4, ((1, 2, MATCH, False), (2, 4, MATCH, "failed"))),
   "6 checkpoint 1-4 over an unreadable range at 2, endpoint differs": (4, frozenset({1, 3, 4}), (2, 2), 4, ((1, 4, MATCH, "root"),)),
 }
 SERVICE_COUNTEREXAMPLES = {
@@ -252,7 +276,7 @@ class TestEveryProofState(unittest.TestCase):
       if scenario in COUNTEREXAMPLES.values():
         seen.add(scenario)
       try:
-        invariants(self, pure(scenario), scenario, expect(scenario))
+        invariants(self, pure(scenario), scenario, expect(scenario), fill=True)
       except AssertionError as error:
         failures.append(str(error)[:600])
         if len(failures) > 3:

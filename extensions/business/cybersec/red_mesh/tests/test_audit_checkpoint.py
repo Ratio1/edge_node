@@ -1626,13 +1626,10 @@ class TestVerifyChain(CheckpointCase):
     self.restate(20, seq_from=12)  # same seq_to, root, status, transaction and block
     self.assertFalse(self.verify(cached=True)["ok"])
 
-  def test_every_call_reads_the_registry_fresh(self):
+  def test_a_tenant_verify_reads_the_registry_too(self):
     with patch.object(acv, "read_chain_checks", wraps=acv.read_chain_checks) as read:
-      self.verify()
-      self.verify()
-      self.add(1)
       self.verify(tenant_id="tenant-x")
-      self.assertEqual(read.call_count, 3)  # nothing is remembered, not even within a sweep interval
+      self.assertEqual(read.call_count, 1)
 
   def test_the_setup_calls_of_the_registry_read_run_under_the_budget(self):
     ticks = iter([0.0] + [1000.0] * 100)  # the budget is gone as soon as the first RPC would run
@@ -1697,6 +1694,17 @@ class TestVerifyChain(CheckpointCase):
     self.assertEqual((result["ok"], result["anchors"], result["unchecked"], [c["status"] for c in result["checkpoints"]]),
                      (False, "partial", 3, ["not_checked"] * 3))
     self.assertEqual((result["not_anchored"], result["anchored_through"]), (30, 0))
+
+  def test_a_revert_in_a_block_that_is_not_final_is_not_a_break(self):
+    for seq_to in (20, 30):  # never verified, so a lost finality is no confirmation lost
+      row = {key: value for key, value in self.row(seq_to).items() if key not in ("schemaVersion", "namespace", "kind", "ids", "verified_at", "block")}
+      self.store.put("audit_checkpoint", NAMESPACE, f"{seq_to:012d}", record={**row, "status": "submitted"})
+      self.chain.mined[row["tx_hash"]]["status"] = 0 if seq_to == 20 else 1
+    self.chain.finalized = self.row(10)["block"]  # a reorg may still replace the receipt of 20: nothing is judged against it
+    result = self.verify()
+    self.assertEqual((result["status"], result["break"], result["checkpoints"][1]["status"]), ("partial", None, "not_checked"))
+    self.chain.finalized = 1000  # final: the revert stands
+    self.assertEqual(self.verify()["break"], {"kind": "checkpoint", "seq_to": 20, "reason": "reverted"})
 
   def test_a_missing_receipt_is_a_break_only_after_the_drop_window_of_a_submitted_row(self):
     # Codex gate 3 r2: a transaction sent a moment ago may not be mined yet; that is unproven, not tampering

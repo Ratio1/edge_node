@@ -86,6 +86,11 @@ def _check_row(chain, row):
     return "unavailable"
   if proof == audit_verify.MISMATCH:
     return "unavailable" if _waiting(chain, row) else "no_receipt"
+  block = int(receipt["blockNumber"])
+  if row["status"] == "verified" and row.get("block") is not None and block != row["block"]:
+    return "block_changed"  # the sweep's rule: a verified receipt that moved is a lost confirmation
+  if not _final(chain, block):  # a reorg may still change a receipt in a block that is not final: nothing is judged against it
+    return "confirmation_lost" if row["status"] == "verified" else "not_final"  # the sweep's rule: a verified row lost its finality
   if receipt["status"] != 1:
     return "reverted"
   message = audit_message(row)
@@ -103,12 +108,7 @@ def _check_row(chain, row):
     return "wrong_chain_id_hash"
   if bytes(event["rootHash"]) != message["rootHash"]:
     return "wrong_root"
-  block = int(receipt["blockNumber"])
-  if row["status"] == "verified" and row.get("block") is not None and block != row["block"]:
-    return "block_changed"  # the sweep's rule: a verified receipt that moved is a lost confirmation
-  if _final(chain, block):
-    return "verified"
-  return "confirmation_lost" if row["status"] == "verified" else "not_final"  # the sweep's rule: a verified row lost its finality
+  return "verified"
 
 
 def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):

@@ -41,7 +41,6 @@ Accepted limits:
 - The rate limit is in memory, per node and per process: a restart resets it, and each node counts on its own.
 """
 import json
-import time
 from datetime import datetime, timezone
 
 from ..tenancy import audit_verify
@@ -59,8 +58,6 @@ VERSION = 1
 MAX_EXPORT_ENTRIES = MAX_CHECKPOINT_RANGE
 MAX_EXPORT_BYTES = 8 * 1024 * 1024
 EXPORT_CALLS_PER_MINUTE = 6
-UNCACHED_SPACING_FACTOR = 3
-_monotonic = time.monotonic
 def _int(value):
   return type(value) is int
 
@@ -310,15 +307,10 @@ def _pinned_attester(owner):
 
 def verify_export(owner, export):
   """Verify a document that `check_export` accepted; the result is that of `verify_chain`. Nothing is cached: every call
-  reads the chain fresh. A call is node-wide: one at a time, and at least `UNCACHED_SPACING_FACTOR * ANCHOR_BUDGET_SECONDS`
-  after the last one, whoever asks; otherwise 429 `rate_limited`."""
-  config = get_attestation_config(owner)
-  now = owner.time()
-  last = owner.__dict__.get("_audit_export_last_uncached")
-  if owner.__dict__.get("_audit_export_running") or (
-      last is not None and 0 <= now - last < UNCACHED_SPACING_FACTOR * config["ANCHOR_BUDGET_SECONDS"]):
+  reads the chain fresh, within the per-call RPC budget. A call is node-wide: one at a time (429 `rate_limited` while another runs)."""
+  if owner.__dict__.get("_audit_export_running"):
     raise ExportRefused(429, "rate_limited")
-  owner._audit_export_running, owner._audit_export_last_uncached = True, now
+  owner._audit_export_running = True
   try:
     return _verify(owner, export)
   finally:
@@ -326,7 +318,6 @@ def verify_export(owner, export):
 
 
 def _verify(owner, export):
-  started = _monotonic()
   chain_id, mode, anchor = export["chain_id"], export["mode"], export.get("anchor_root")
   attester = _pinned_attester(owner)
   rows = []
@@ -338,7 +329,8 @@ def _verify(owner, export):
                  "exported_status": row["status"] if isinstance(row.get("status"), str) and row["status"] else "unknown"})
   for index, row in enumerate(rows):
     row["index"] = index
-  by_row, anchors, unchecked = read_chain_checks(owner, rows, started, attestor_role=True, key=lambda row: row["index"])
+  # the RPC clock starts here, after the local preparation
+  by_row, anchors, unchecked = read_chain_checks(owner, rows, attestor_role=True, key=lambda row: row["index"])
   checks = {row["seq_to"]: by_row[row["index"]] for row in rows if row["index"] in by_row}  # each result is its row's
   ending = [row for row in rows if anchor and row["seq_to"] == anchor["seq"]]  # the checkpoint the range starts after
   rest = [row for row in rows if row not in ending]

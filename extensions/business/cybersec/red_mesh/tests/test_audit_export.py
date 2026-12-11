@@ -24,10 +24,9 @@ class ExportCase(PluginCase):
                  "_attestation_get_tenant_private_key", "bc"):
       setattr(self.plugin, name, getattr(self.host, name))
     self.plugin.cfg_attestation = self.host.cfg_attestation
-    for name, value in (("EXPORT_CALLS_PER_MINUTE", 1000), ("UNCACHED_SPACING_FACTOR", 0)):  # each has its own test
-      patcher = patch.object(audit_export, name, value)
-      patcher.start()
-      self.addCleanup(patcher.stop)
+    patcher = patch.object(audit_export, "EXPORT_CALLS_PER_MINUTE", 1000)  # it has its own test
+    patcher.start()
+    self.addCleanup(patcher.stop)
 
   def export(self, caller=None, **kwargs):
     result = self.plugin.export_audit_chain(caller or self.admin, **kwargs)
@@ -550,15 +549,12 @@ class TestReceiptKeyedByRow(ExportCase):
 
 
 class TestNodeWideBound(ExportCase):
-  def test_verifies_are_spaced_across_accounts(self):
-    mine, hers = self.doc(), self.doc(self.alice, tenant_id="tenant-x")
-    with patch.object(audit_export, "UNCACHED_SPACING_FACTOR", 3):
-      self.assertTrue(self.verify(mine)["success"])
-      limited = self.verify(hers, self.alice)
-      self.assertEqual((limited["status_code"], limited["error"]), (429, "rate_limited"))
-      self.assertEqual(self.verify(copy.deepcopy(mine))["error"], "rate_limited")  # a repeat takes a slot like any other
-      self.plugin.time = lambda: 1000.0
-      self.assertTrue(self.verify(hers, self.alice)["success"])
+  def test_repeat_verifies_are_not_spaced_and_each_reads_the_chain(self):
+    doc = self.doc()
+    with patch.object(audit_export, "read_chain_checks", wraps=audit_export.read_chain_checks) as read:
+      for _ in range(3):
+        self.assertTrue(self.verify(copy.deepcopy(doc))["success"])
+      self.assertEqual(read.call_count, 3)
 
   def test_a_verify_inside_a_running_verify_is_refused(self):
     other, inner = self.doc(), []

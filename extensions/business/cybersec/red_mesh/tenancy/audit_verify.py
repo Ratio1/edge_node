@@ -292,7 +292,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   # Coverage stops before the first range no proof covers: an unavailable or mismatched receipt too, whatever verifies after it.
   stop = min(([first_lost] if first_lost is not None else []) + [low for low, _ in unavailable]
              + [result["seq_from"] for result in results if result["status"] == "mismatched"]
-             + [row["seq_from"] for row in checkpoints if row.get("status") in ("mismatched", "failed")], default=None)  # a stored failure ends coverage at its range start
+             + [row["seq_from"] for row in checkpoints if row.get("status") in ("mismatched", "failed")
+                                              and (first_missing is None or row["seq_to"] < first_missing)], default=None)  # a stored failure ends coverage at its range start; one past the hole was never judged
   covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
                                                           and (stop is None or result["seq_to"] < stop)])
   counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
