@@ -509,7 +509,7 @@ class TestEndpoints(PluginCase):
       count = MAX_EXPORT_ENTRIES + 1  # well formed in every way but the entry count: refused as export_invalid
       big = {"format": FORMAT, "version": VERSION, "mode": "full", "chain_id": "x", "chain_id_hash": audit_chain_id_hash("x").hex(),
              "seq_from": 1, "seq_to": count, "head_seq": count, "exported_at": "2026-01-01T00:00:00+00:00",
-             "entries": [{}] * count, "checkpoints": []}
+             "entries": [{"seq": seq} for seq in range(1, count + 1)], "checkpoints": []}
       answer = self.plugin.verify_audit_chain(self.admin, export=big)
       self.assertEqual((answer["error"], answer["status_code"]), ("export_invalid", 400))
       self.assertEqual(scan.call_count, 0)
