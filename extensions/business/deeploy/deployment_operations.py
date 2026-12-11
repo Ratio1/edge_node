@@ -15,6 +15,7 @@ import json
 import os
 import re
 import threading
+from weakref import WeakValueDictionary
 # The call path of an error that stops an operation is logged (function names only).
 import traceback
 import uuid
@@ -71,6 +72,7 @@ class DeploymentAuthenticationError(ValueError):
 
 
 STATELESS_REPLACEMENT = "stateless_replacement_v1"
+STATELESS_FALLBACK_PREPARATION_PREFIX = "stateless_fallback_v1_"
 FAILED_CREATE_REPLACEMENT = "failed_create_replacement_v1"
 STATELESS_MUTATIONS = (STATELESS_REPLACEMENT, FAILED_CREATE_REPLACEMENT)
 QUERY_STATELESS_ABORT = "query_stateless_abort_v1"
@@ -86,6 +88,29 @@ _OPERATION_PHASE_PREFIXES = {
   FAILED_CREATE_REPLACEMENT: "failed_create_v1_",
   RESOURCE_REDISTRIBUTION: "resources_v1_",
 }
+_FALLBACK_JOB_LOCKS = WeakValueDictionary()
+_FALLBACK_JOB_LOCKS_GUARD = threading.Lock()
+
+
+def _fallback_job_lock(network, job_id):
+  """Keep fallback admissions serialized within one job on this oracle.
+
+  Parameters
+  ----------
+  network, job_id
+    Local processing scope.
+
+  Returns
+  -------
+  object
+    A lock held only by concurrent admissions for the same job.
+
+  Examples
+  --------
+  >>> lock = _fallback_job_lock('testnet', 31)
+  """
+  with _FALLBACK_JOB_LOCKS_GUARD:
+    return _FALLBACK_JOB_LOCKS.setdefault((network, str(job_id)), threading.RLock())
 
 
 def deployment_operation_phase(operation):
@@ -107,6 +132,8 @@ def deployment_operation_phase(operation):
   'accepted'
   """
   phase = operation["phase"]
+  if operation.get("stateless_fallback") is True and phase.startswith(STATELESS_FALLBACK_PREPARATION_PREFIX):
+    return phase.removeprefix(STATELESS_FALLBACK_PREPARATION_PREFIX)  # Older custody cannot stage this operation.
   return phase.removeprefix(_OPERATION_PHASE_PREFIXES.get(operation.get("mutation"), ""))
 
 
@@ -140,6 +167,46 @@ def tracks_placement_handoff(operation):
   return operation.get("mutation") == "node_relink" and "published_previous_nodes" not in operation
 
 
+def foreign_stateless_child(parent, records, *, terminal=False):
+  """Match a verified replacement snapshot to its original retirement.
+
+  Parameters
+  ----------
+  parent : dict
+    Latest authenticated original relink record.
+  records : iterable
+    Authenticated operation snapshots for the same job.
+  terminal : bool
+    Require a completed replacement that actually published or sent a start.
+
+  Returns
+  -------
+  dict or None
+    An exact authorized successor, if visible in the replicated history.
+
+  Examples
+  --------
+  >>> foreign_stateless_child({}, [])
+  """
+  if parent.get("mutation") != "node_relink" or parent.get("phase") not in ("retiring_previous", "completed"):
+    return None
+  for child in records:
+    ref = child.get("repair_parent") or {}
+    if (child.get("mutation") != STATELESS_REPLACEMENT or child.get("stateless_fallback") is not True
+        or child["coordinator"] == parent["coordinator"] or ref.get("coordinator") != parent["coordinator"]
+        or ref.get("operation_id") != parent["operation_id"] or ref.get("plan_cid") != parent.get("plan_cid")
+        or (parent["phase"] == "completed" and parent.get("foreign_stateless_child") != child["operation_id"])
+        or type(ref.get("sequence")) is not int or ref["sequence"] > parent["sequence"]
+        or any(child.get(key) != parent.get(key) for key in ("job_id", "owner", "app_id", "network", "previous_pipeline_cid"))):
+      continue
+    if child["phase"] == "completed":
+      if child.get("outcome") == "succeeded" or child.get("dispatched_nodes"):
+        return child  # A failed attempt that may have started still supersedes the old automatic retry.
+    elif not terminal:
+      return child  # The returning original can see this signed reservation before sending more commands.
+  return None
+
+
 def outstanding_handoffs(records):
   """Find signed terminal handoffs which still require an exact worker disposition.
 
@@ -159,9 +226,16 @@ def outstanding_handoffs(records):
   {}
   """
   pending = {}
-  for row in sorted(records, key=lambda r: (r.get("target_revision", 0), r["operation_id"])):
+  history = {row["operation_id"]: row for row in records}
+  for row in sorted(history.values(), key=lambda r: (r.get("target_revision", 0), r["operation_id"])):
     if row["phase"] != "completed":
       continue
+    original = history.get((row.get("repair_parent") or {}).get("operation_id")) or {}
+    if foreign_stateless_child(original, (row,), terminal=True):
+      # Relink aliases can still run even though they never appeared in the canonical publication.
+      aliases = set(original["previous_nodes"]) - set(row.get("handoff_previous_nodes", ()))
+      for node in sorted(aliases - set(original.get("late_handoff_stops", ()))):
+        pending.setdefault(node, []).append(dict(original, blocked_phase="retiring_previous"))
     if row.get("outcome") == "succeeded":
       # A confirmed fresh retirement or completed stateless takeover accounts only for its own targets.
       if row.get("kind") == "delete":
@@ -1088,6 +1162,8 @@ class _DeploymentOperationsMixin:
     1
     """
     prefix = _OPERATION_PHASE_PREFIXES.get(operation.get("mutation"))
+    if operation.get("stateless_fallback") is True and phase in ("preparing", "cleaning_up_preparation"):
+      prefix = STATELESS_FALLBACK_PREPARATION_PREFIX  # Keep the existing worker-visible dispatch and STOP phases.
     if prefix and phase not in (None, "completed"):
       phase = prefix + phase.removeprefix(prefix)  # Older coordinators cannot dispatch this phase.
     if operation["coordinator"] != self.bc.address:
@@ -1288,7 +1364,8 @@ class _DeploymentOperationsMixin:
       raise DeploymentConflictError("A previous deployment still has unconfirmed cleanup for this paid job.")
     if kind == "update" and outstanding_handoffs(records) and not stateless_handoff:
       raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review stateless replacement or delete the entire job.")
-    if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent) for record in records):
+    if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent)
+           and not foreign_stateless_child(record, records, terminal=True) for record in records):
       raise DeploymentConflictError("A deployment operation or recovery is already active for this job.")
     return None
 
@@ -1488,6 +1565,9 @@ class _DeploymentOperationsMixin:
       if operation.get("mutation") == "same_host_repair_v1" and (
           type(result.get("repair_protocol")) is not int or result["repair_protocol"] != 1):
         raise DeploymentCustodyError("The custodian did not confirm same-host repair support.")
+      if (operation.get("stateless_fallback") and action in ("prepare", "status")
+          and deployment_operation_phase(operation) == "preparing" and result.get("stateless_fallback_confirmed") is not True):
+        raise DeploymentCustodyError("The custodian did not confirm stateless fallback support.")
       if (operation.get("require_handoff_scope") and action in ("prepare", "status")
           and deployment_operation_phase(operation) == "preparing" and result.get("handoff_scope_confirmed") is not True):
         raise DeploymentCustodyError("The custodian could not confirm the job's handoff scope.")
@@ -1770,8 +1850,17 @@ class _DeploymentOperationsMixin:
       node_aliases = repair["aliases"]
     stored_pipeline = prior_pipeline
     prior_pipeline = relink_pipeline(prior_pipeline, node_aliases or {})
+    fallback = bool(replacement and replacement.get("stateless_fallback"))
+    historical_parent = None
     operation_id = hashlib.sha256(self.bc.address.encode()).hexdigest()[:16] + "-" + uuid.uuid4().hex
     revision = self._next_deployment_revision(job_id, previous_revision)
+    if fallback and (ref := replacement["proposal"].get("parent")):
+      cid = replacement["proposal"]["pipeline_cid"]
+      history = self._stateless_replacement_history(job_id, cid, app_id, owner)
+      historical_parent = history.get(ref["operation_id"])
+      if not historical_parent or any(historical_parent.get(key) != value for key, value in ref.items()):
+        raise StaleReplacementReviewError("The historical retirement changed while preparing the replacement.")
+      revision = max(revision, historical_parent["target_revision"] + 1)
     revision_prefix = operation_id + (":repair_v1" if repair else "")
     secret_revision = revision_prefix + ":deploy"
     previous_configs = {}
@@ -1876,6 +1965,14 @@ class _DeploymentOperationsMixin:
       for node, config in placement.items():
         self._worker_memory_overrides(config, node)  # Check both starts before an existing workload can be retired.
     plan = dict(configs=configs, previous_configs=previous_configs)
+    if fallback:
+      pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+      if isinstance(pointer, dict) and (pointer.get("pipeline_cid") != replacement["proposal"]["pipeline_cid"]
+          or pointer.get("deleted") or not self._verify_operation_record(pointer, "coordinator")):
+        raise StaleReplacementReviewError("The signed publication changed during the fallback review.")
+      plan["stateless_prior_pointer"] = pointer  # Keep the exact pointer for custody retries after publication.
+      if historical_parent:
+        plan["stateless_parent_snapshot"] = historical_parent  # Preserve A's own signature and alias source plan.
     if certified_stack:
       plan[LEGACY_STACK_RAM] = True  # Each certified replica retains the original tenths across later conserved edits.
     if not is_create:
@@ -1965,7 +2062,13 @@ class _DeploymentOperationsMixin:
                        unconfirmed_previous_nodes=replacement["unconfirmed_previous_nodes"],
                        replacement_licenses=replacement["licenses"], dispatched_nodes=[])
       if proposal["parent"]:
-        operation["repair_parent"] = proposal["parent"]  # Reserve the active retirement before any side effect.
+        operation["repair_parent"] = dict(proposal["parent"])
+      if fallback:
+        operation.update(stateless_fallback=True, phase=STATELESS_FALLBACK_PREPARATION_PREFIX + "preparing")
+        if historical_parent:
+          operation["repair_parent"]["coordinator"] = historical_parent["coordinator"]  # Preserve the released wallet format.
+        if isinstance(pointer, dict):
+          operation["predecessor_pointer_signature"] = pointer["EE_SIGN"]  # Include restored content under a higher publication generation.
       predecessor = canonical_predecessor(self, operation, plan.get("handoff_previous", {}))
       if predecessor:
         # Pin the authority observed at admission. A review's repair parent can name another attempt.
@@ -2001,7 +2104,8 @@ class _DeploymentOperationsMixin:
           self._hold_failed_create_source(operation, confirmed_source_signature)
       elif replacement:
         from .job_repair import HANDOFF_LOCK
-        with HANDOFF_LOCK:  # Serialize the short reservation, leaving chain and custody calls outside the lock.
+        review_lock = _fallback_job_lock(self.evm_network, job_id) if fallback else HANDOFF_LOCK
+        with review_lock:  # A fallback has no local original and cannot block another job's reconciliation.
           parent = (operation.get("repair_parent") or {}).get("operation_id")
           existing = self._find_request_operation(request, owner, "update", repair_parent=parent, stateless_handoff=True)
           if existing:
@@ -2010,9 +2114,11 @@ class _DeploymentOperationsMixin:
           if refusal:
             return self._replacement_refusal_response(refusal)
           current, _ = self._stateless_replacement_proposal(request["job_id"], owner)
-          if current != proposal:
+          if not self._matches_stateless_replacement_review(current, proposal):
             raise StaleReplacementReviewError("The previous placement changed during replacement review.")
-          if parent:
+          if fallback:
+            self._save_operation(operation, message="Preparing stateless replacement while its previous coordinator is unavailable.")
+          elif parent:
             existing = self._hold_repair_parent(operation, replacement)
             if existing:
               return self._accepted_operation_response(existing)
@@ -2668,7 +2774,7 @@ class _DeploymentOperationsMixin:
     redistributing = operation.get("mutation") == RESOURCE_REDISTRIBUTION
     # Signed repair and replacement retain their own durable handoff and publication barriers.
     recovery_grace = self.cfg_deployment_readiness_timeout * BLOCKED_RECOVERY_GRACE_PERIODS
-    if (repair or (replacing and operation.get("repair_parent"))) and not self._repair_parent_is_held(operation):
+    if (repair or (replacing and operation.get("repair_parent") and not operation.get("stateless_fallback"))) and not self._repair_parent_is_held(operation):
       return  # A crash between reservation writes is repaired from the parent pass.
     phase = deployment_operation_phase(operation)
     if phase == "preparing" and self.time() >= operation["preparation_deadline"]:

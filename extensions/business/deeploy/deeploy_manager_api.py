@@ -953,6 +953,12 @@ class DeeployManagerApiPlugin(
                      and deployment_operation_phase(existing_operation) == "preparing")
       if existing_operation and not resume_paid:
         return self._accepted_operation_response(existing_operation)
+      if replacing:
+        preferred = self._stateless_fallback_source(proposal)
+        if preferred:
+          waiting = self._check_stateless_fallback_presence(request, preferred)
+          if waiting is not None:
+            return waiting  # Existing exact admissions already returned without any liveness check.
       prior_pipeline = None
       if not is_create and not repair_update and inputs.get(DEEPLOY_KEYS.TARGET_NODES):
         pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
@@ -1725,7 +1731,16 @@ class DeeployManagerApiPlugin(
       if replacing:
         proposal, pipeline = self._stateless_replacement_proposal(job_id, owner)
         observed = self._stateless_replacement_observations(pipeline)
-        return self._get_response(dict(status="reviewable", proposal=proposal, observed_previous_nodes=observed))
+        review = dict(status="reviewable", proposal=proposal, observed_previous_nodes=observed)
+        preferred = proposal["coordinator"]
+        if preferred == self.bc.address:
+          return self._get_response(review)
+        if not self._is_repair_relay_oracle(self.bc.address):
+          return self._get_response(review)  # This ingress can route the review but cannot become its executor.
+        if not self._is_repair_relay_oracle(preferred):
+          return self._replacement_fallback_preview(review)  # A departed historical writer cannot accept a new request.
+        # A harmless authenticated reply keeps the original route. Only absence permits a new signed route.
+        return self._queue_job_repair_request({"coordinator": preferred}, preferred, "stateless_presence", presence=review)
       if coordinator != self.bc.address:
         forwarded = self._forward_job_repair(request, owner, "preview")
         if forwarded is not None:

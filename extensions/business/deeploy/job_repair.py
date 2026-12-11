@@ -14,12 +14,14 @@ from extensions.utils.per_node_config import PER_NODE_TARGET_NODES_KEY
 from .deeploy_const import WORKER_APP_RUNNER_SIGNATURE
 from .deployment_operations import (
   DeploymentConflictError, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT, STATELESS_MUTATIONS,
+  OPERATIONS_HKEY, foreign_stateless_child,
   REVIEWED_HANDOFF_MUTATIONS, check_unconfirmed_stateless_worker, outstanding_handoffs, STOP_GRACE_SECONDS, OPEN_REPAIR_SECONDS, replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
 )
 
 MUTATION = "same_host_repair_v1"
 # The original coordinator owns its parent. Serialize reservation against that coordinator's relink dispatch.
 HANDOFF_LOCK = threading.RLock()
+STATELESS_PREVIEW_RETRY_SECONDS = 300
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
@@ -530,9 +532,10 @@ class _JobRepairMixin:
     if any(stateless_worker_identities(config) != identities
            for config in self._previous_deployment_configs(pipeline, reports={}).values()):
       raise ValueError("The saved workers have different component IDs. This replacement cannot match them to new targets.")
-    records = [op for op in self._operation_records(job_id=job_id).values() if str(op["job_id"]) == str(job_id)]
-    pending = [op for op in records if op["phase"] != "completed"]
-    outstanding = outstanding_handoffs(records)
+    records = self._stateless_replacement_history(job_id, cid, app_id, owner)
+    pending = [op for op in records.values() if op["phase"] != "completed"
+               and not foreign_stateless_child(op, records.values(), terminal=True)]
+    outstanding = outstanding_handoffs(records.values())
     for node, rows in outstanding.items():
       for row in rows:
         if row.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
@@ -565,13 +568,112 @@ class _JobRepairMixin:
       coordinator = (self.bc.address if self.bc.node_address_to_eth_address(self.bc.address).lower() == selected
                      else self.bc.eth_addr_to_internal_addr(self.bc.eth_addr_to_checksum_address(selected)))
       if not coordinator:
-        raise DeploymentConflictError("The selected replacement coordinator is not reachable from this oracle.")
+        if self.bc.node_address_to_eth_address(self.bc.address).lower() not in registered:
+          raise DeploymentConflictError("The selected replacement coordinator is not reachable from this oracle.")
+        coordinator = self.bc.address  # There is no resolvable historical writer for this CID-only job.
     # The wallet binds the published configuration and parent, separately from live worker sightings.
     previous_nodes = sorted(set(nodes) | set(outstanding) | (set(previous["previous_nodes"]) if parent else set()))
     proposal = dict(job_id=job_id, app_id=app_id, coordinator=coordinator, pipeline_cid=cid,
                     network=self.evm_network, expected_revision=specs.get("revision", 0), parent=parent,
                     previous_nodes=previous_nodes, paid_nodes=count)
     return proposal, pipeline
+
+  def _stateless_replacement_history(self, job_id, cid, app_id, owner):
+    """Recover a verified relink for this exact published job after its writer leaves.
+
+    Parameters
+    ----------
+    job_id, cid, app_id, owner
+      Identity of the authenticated published job being reviewed.
+
+    Returns
+    -------
+    dict
+      Current operation records and matching authenticated historical relinks.
+
+    Examples
+    --------
+    >>> plugin._stateless_replacement_history(31, 'saved-cid', 'app', owner)  # doctest: +SKIP
+    """
+    records = self._operation_records(job_id=job_id)
+    for row in (self.chainstore_hgetall(OPERATIONS_HKEY) or {}).values():
+      # Only a historical relink associated with this exact saved publication is recoverable.
+      if (not isinstance(row, dict) or row.get("mutation") != "node_relink" or row.get("kind") != "update"
+          or row.get("job_id") != job_id or row.get("network") != self.evm_network or row.get("app_id") != app_id
+          or row.get("previous_pipeline_cid") != cid or str(row.get("owner", "")).lower() != owner.lower()):
+        continue
+      op_id, sequence, coordinator = (row.get(key) for key in ("operation_id", "sequence", "coordinator"))
+      if (type(sequence) is not int or not isinstance(op_id, str) or not isinstance(coordinator, str)
+          or not op_id.startswith(hashlib.sha256(coordinator.encode()).hexdigest()[:16] + "-")
+          or not self._verify_operation_record(row, "coordinator")):
+        continue
+      current = records.get(op_id)
+      if not current or sequence > current["sequence"]:
+        records[op_id] = row  # dAuth separately authenticates the historical reservation before grants.
+      elif sequence == current["sequence"] and current != row:
+        raise DeploymentConflictError("The historical retirement has conflicting signed snapshots.")
+    return records
+
+  def _replacement_fallback_preview(self, response):
+    """Offer this trusted receiver after the preferred oracle could not answer.
+
+    Parameters
+    ----------
+    response : dict
+      Authorized preview containing only public job and placement fields.
+
+    Returns
+    -------
+    dict
+      The preview for this executor or a blocked response.
+
+    Examples
+    --------
+    >>> plugin._replacement_fallback_preview(review)  # doctest: +SKIP
+    """
+    if not self._is_repair_relay_oracle(self.bc.address):
+      return self._get_response(dict(status="blocked", reason="No trusted replacement coordinator answered."))
+    original = response["proposal"]
+    proposal = dict(original, coordinator=self.bc.address)
+    reviews = getattr(self, "_stateless_fallback_reviews", {})
+    now = time.monotonic()
+    reviews = {key: value for key, value in reviews.items() if value[1] > now}
+    if len(reviews) >= 128:
+      del reviews[next(iter(reviews))]  # This is short-lived public routing evidence, never wallet or secret data.
+    reviews[json.dumps(proposal, sort_keys=True)] = (original["coordinator"], now + STATELESS_PREVIEW_RETRY_SECONDS)
+    self._stateless_fallback_reviews = reviews
+    return self._get_response(dict(response, proposal=proposal))
+
+  def _matches_stateless_replacement_review(self, current, reviewed):
+    """Match the exact wallet review against the current preferred route or local fallback.
+
+    Parameters
+    ----------
+    current, reviewed : dict
+      Current validated proposal and the proposal approved by the wallet.
+
+    Returns
+    -------
+    bool
+      Whether the compared proposal names this authorized executor.
+
+    Examples
+    --------
+    >>> plugin._matches_stateless_replacement_review(current, approved)  # doctest: +SKIP
+    """
+    if not isinstance(reviewed, dict) or reviewed.get("coordinator") != self.bc.address:
+      return False
+    if current == reviewed:
+      return True
+    verified_here = self._stateless_fallback_source(reviewed) == current["coordinator"]
+    return (verified_here and self._is_repair_relay_oracle(self.bc.address)
+            and dict(current, coordinator=self.bc.address) == reviewed)
+
+  def _stateless_fallback_source(self, proposal):
+    # Look up only the exact public review that this process offered to the authorized wallet.
+    remembered = getattr(self, "_stateless_fallback_reviews", {})
+    coordinator, expiry = remembered.get(json.dumps(proposal, sort_keys=True), (None, 0))
+    return coordinator if expiry > time.monotonic() else None
 
   def _stateless_replacement_observations(self, pipeline):
     """Collect current sightings and earlier unresolved workers for review and progress.
@@ -628,7 +730,8 @@ class _JobRepairMixin:
     if approval.get("accept_unconfirmed_stop") is not True:
       raise ValueError("Confirm that a previous copy may still be running.")
     proposal, pipeline = self._stateless_replacement_proposal(request["job_id"], owner)
-    if proposal != approval.get("proposal") or proposal["coordinator"] != self.bc.address:
+    reviewed = approval.get("proposal")
+    if not self._matches_stateless_replacement_review(proposal, reviewed):
       raise StaleReplacementReviewError("The reviewed job or its operation changed. Review replacement again.")
     if len(configs) != proposal["paid_nodes"] or not request.get("target_nodes"):
       raise ValueError("Select exactly the number of targets paid for by the job.")
@@ -646,7 +749,8 @@ class _JobRepairMixin:
       if config.get("NAME") != proposal["app_id"] or stateless_worker_identities(config) != expected_ids:
         raise ValueError("Replacement must preserve the job and its component instance IDs.")
     observed = self._stateless_replacement_observations(pipeline)
-    return {"proposal": proposal, "prior": pipeline, "licenses": licenses,
+    return {"proposal": reviewed, "prior": pipeline, "licenses": licenses,
+            "stateless_fallback": proposal["coordinator"] != self.bc.address,
             "unconfirmed_previous_nodes": sorted(set(proposal["previous_nodes"]).union(observed))}
 
   def _hold_repair_parent(self, operation, repair):
@@ -711,6 +815,17 @@ class _JobRepairMixin:
     if parent["phase"] != "holding_for_repair" and (parent["phase"] != "retiring_previous"
         or (parent.get("error") or {}).get("code") != "PREVIOUS_STOP_UNCONFIRMED"):
       return False  # Only the blocked relink can acquire a repair child.
+    history = self._operation_records(job_id=parent["job_id"])
+    foreign = foreign_stateless_child(parent, history.values())
+    if foreign:
+      if foreign["phase"] == "completed":
+        reports = self._node_operation_reports(parent, "retire")
+        stopped = {node for node, report in reports.items() if report.get("status") == "stopped"}
+        parent.update(outcome="superseded", recovery="completed", foreign_stateless_child=foreign["operation_id"],
+                      blocked_phase="retiring_previous", unconfirmed_nodes=sorted(set(parent["previous_nodes"]) - stopped),
+                      late_handoff_stops=sorted(stopped))
+        self._save_operation(parent, "completed", "A signed stateless fallback superseded this retirement.")
+      return True  # A visible fallback holds the original side effects without requiring the original's participation.
     children = [op for op in self._operation_records(job_id=parent["job_id"], own_only=True).values()
                 if op.get("mutation") in (MUTATION, STATELESS_REPLACEMENT)
                 and op["coordinator"] == self.bc.address and op["job_id"] == parent["job_id"]
