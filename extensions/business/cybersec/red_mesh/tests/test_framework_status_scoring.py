@@ -119,12 +119,6 @@ class TestStatusScoring(unittest.TestCase):
     self.assertEqual(status.pack_view_extras(load_framework_pack(SOC2), "")["assessment_label"], "SOC 2 readiness self-assessment")
     self.assertEqual(status.pack_view_extras(self.pack, "")["applicability_values"], ["applies", "not_applicable"])
 
-  def test_a_pack_missing_from_the_manifest_shows_the_default_label(self):
-    from unittest.mock import patch
-    from extensions.business.cybersec.red_mesh.references.framework_packs import FrameworkPackError
-    with patch.object(status, "manifest_pack", side_effect=FrameworkPackError("unknown framework pack")):
-      self.assertEqual(status.pack_view_extras(load_framework_pack(SOC2), "")["assessment_label"], "Annex self-assessment")
-
   def test_justification_required_only_for_applicable_controls_with_a_status(self):
     rules = {**self.rules, "justification_required": True, "exclusion_reason_required": False}
     scores = status.normalise_patch(self.pack, rules, {self.ids[0]: {"applicability": "not_applicable"},

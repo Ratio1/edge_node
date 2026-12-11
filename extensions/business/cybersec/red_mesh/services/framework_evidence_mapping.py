@@ -41,18 +41,17 @@ CONTROL_SIGNALS = {
   },
 }
 
-# SOC 2 (AICPA TSC 2017, 2022 points of focus): reviewed TSC criterion -> CSF 2.0 subcategory pairs.
+# SOC 2 (AICPA TSC 2017, 2022 points of focus): reviewed TSC criterion -> one CSF 2.0 subcategory.
 # AICPA publishes no usable mapping to CSF 2.0, so each pair is a conservative RedMesh reading, kept to
 # criteria a network or web scan can plausibly evidence. The signal is the CSF row's signal in
 # BASE_SIGNALS. Rationale per pair and the unmapped series: RM-301 phase-5 crosswalk.
 TSC_TO_CSF = {
-  "CC4.1": ("ID.IM-02",),              # ongoing evaluations of controls: a completed scan is one
-  "CC6.1": ("PR.AA-03", "PR.AA-05"),   # logical access security: authentication and access findings
-  "CC6.7": ("PR.DS-02",),              # data in transit: transport and crypto findings
-  "CC7.1": ("ID.RA-01",),              # detecting new vulnerabilities: open vulnerability records
+  "CC6.1": "PR.AA-03",  # logical access security: authentication and access findings
+  "CC6.7": "PR.DS-02",  # data in transit: transport and crypto findings
+  "CC7.1": "ID.RA-01",  # detecting new vulnerabilities: open vulnerability records
 }
 SOC2_PACK = "us.aicpa.tsc-2017-r2022"
-CONTROL_SIGNALS[SOC2_PACK] = {tsc: BASE_SIGNALS[csf[0]] for tsc, csf in TSC_TO_CSF.items()}
+CONTROL_SIGNALS[SOC2_PACK] = {tsc: BASE_SIGNALS[csf] for tsc, csf in TSC_TO_CSF.items()}
 
 PACK_STRATEGIES = {
   "ro.dnsc.o1-2026": {"authoritative": True,
@@ -88,5 +87,4 @@ def candidate_presentation(pack_id):
 
 
 assert all(kind in SIGNAL_KINDS for kind in BASE_SIGNALS.values())
-assert all(len({BASE_SIGNALS[c] for c in csf}) == 1 for csf in TSC_TO_CSF.values())
 assert all(kind in SIGNAL_KINDS for mapping in CONTROL_SIGNALS.values() for kind in mapping.values())

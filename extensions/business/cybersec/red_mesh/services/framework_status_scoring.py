@@ -114,10 +114,7 @@ def verdict_summary(computed):
 
 
 def pack_view_extras(pack, text):
-  try:
-    label = manifest_pack(pack["pack_id"]).get("assessment_label")
-  except FrameworkPackError:  # defensive: callers normally resolve the pack first
-    label = None
+  label = manifest_pack(pack["pack_id"]).get("assessment_label")
   return {"status_values": list(STATUS_VALUES), "applicability_values": list(APPLICABILITY_VALUES), "assessment_label": label or DEFAULT_LABEL}
 
 

@@ -21,16 +21,15 @@ class TestSoc2Crosswalk(unittest.TestCase):
   # Series a scan cannot speak to: governance, communication, risk policy, safeguards policy, physical,
   # disposal, malware, monitoring, incident, change, vendor, availability, confidentiality, integrity, privacy.
   EXCLUDED = ('CC1', 'CC2', 'CC3', 'CC5', 'CC6.2', 'CC6.3', 'CC6.4', 'CC6.5', 'CC6.6', 'CC6.8', 'CC7.2', 'CC7.3', 'CC7.4',
-              'CC7.5', 'CC8', 'CC9', 'A1', 'C1', 'PI1', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'CC4.2')
+              'CC7.5', 'CC8', 'CC9', 'A1', 'C1', 'PI1', 'P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'CC4.1', 'CC4.2')
 
   def test_every_pair_names_a_real_criterion_and_a_csf_row_with_a_signal(self):
     ids = {c['ref_id'] for c in load_framework_pack(self.SOC2)['controls']}
     csf_ids = {c['ref_id'] for c in load_framework_pack(CSF)['controls']}
-    self.assertTrue(mapping.TSC_TO_CSF)
-    for tsc, targets in mapping.TSC_TO_CSF.items():
+    self.assertEqual(mapping.TSC_TO_CSF, {'CC6.1': 'PR.AA-03', 'CC6.7': 'PR.DS-02', 'CC7.1': 'ID.RA-01'})
+    for tsc, csf in mapping.TSC_TO_CSF.items():
       self.assertIn(tsc, ids)
-      for csf in targets:
-        self.assertIn(csf, csf_ids)
+      self.assertIn(csf, csf_ids)
     self.assertEqual(set(mapping.resolve(self.SOC2, [{'ref_id': r} for r in ids])), set(mapping.TSC_TO_CSF))
     self.assertTrue(mapping.candidate_presentation(self.SOC2))
 
