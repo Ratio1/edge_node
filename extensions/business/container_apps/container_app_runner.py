@@ -3203,7 +3203,8 @@ class ContainerAppRunnerPlugin(
 
     Notes
     -----
-    If no container exists, logs a warning and returns.
+    Without a local container handle, check the exact Docker name before
+    treating the workload as absent.
     Clears container and container_id attributes after successful removal.
     The container is removed with its anonymous volumes (one per `VOLUME` of the image that no configured app
     volume covers). The next container gets new ones, so the old ones would only fill the node's Docker store,
@@ -3215,8 +3216,14 @@ class ContainerAppRunnerPlugin(
     True
     """
     if not self.container:
-      self.P("No container to stop", color='r')
-      return True
+      try:
+        self.container = self.docker_client.containers.get(self.container_name)
+      except docker.errors.NotFound:
+        self.container_id = None
+        return True
+      except Exception as exc:
+        self.P(f"Cannot confirm the container is absent before cleanup: {exc}", color='r')
+        return False
 
     stopped_ok = True
     removed_ok = True
@@ -3907,14 +3914,38 @@ class ContainerAppRunnerPlugin(
 
   def _stop_container_runtime_for_restart(self):
     """
-    Stop runtime sidecars and remove the Docker container.
+    Preflight the replacement before stopping the runtime for reset or sync.
 
-    Performs the shared pre-restart shutdown sequence:
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      Whether policy verification and runtime stop both succeeded.
+
+    Examples
+    --------
+    >>> runner._stop_container_runtime_for_restart()  # doctest: +SKIP
+    True
+    """
+    return self._preflight_runner_policy() and self._stop_container_runtime()
+
+  def _stop_container_runtime(self):
+    """
+    Stop runtime sidecars and remove the Docker container without launch checks.
+
+    Performs the shared shutdown sequence:
     - Clears semaphore (signals dependent plugins container is stopping)
     - Stops log streaming threads
     - Stops main tunnel engine
     - Stops all extra tunnels
     - Stops and removes container
+
+    Parameters
+    ----------
+    None
 
     Returns
     -------
@@ -3922,9 +3953,13 @@ class ContainerAppRunnerPlugin(
       True when all runtime cleanup steps completed. False can mean either the
       Docker container may still be present (tracked by ``_runtime_stop_degraded``)
       or a sidecar/log-reader step still needs retry after Docker removal.
+
+    Examples
+    --------
+    >>> runner._stop_container_runtime()  # doctest: +SKIP
+    True
     """
-    if not self._preflight_runner_policy():
-      return False  # Volume reset and synchronization must also check before stopping the workload.
+    self._runtime_stop_degraded = True  # Never infer Docker removal from a skipped or failed call.
     self.P(f"Stopping container app '{self.container_id}' ...")
 
     cleanup_errors = []
@@ -4022,10 +4057,10 @@ class ContainerAppRunnerPlugin(
     bool
         True when cleanup completed without required-step failures, False otherwise.
     """
-    runtime_ok = self._stop_container_runtime_for_restart()
+    runtime_ok = self._stop_container_runtime()
     cleanup_errors = []
 
-    if runtime_ok or not self._runtime_stop_degraded:
+    if not self._runtime_stop_degraded and self.container is None:
       try:
         if not runtime_ok:
           # Fixed-size volume mutation only depends on the Docker container no

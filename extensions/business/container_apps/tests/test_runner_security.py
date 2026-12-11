@@ -1,5 +1,6 @@
 import errno
 import struct
+import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -120,6 +121,26 @@ class RunnerSecurityTests(unittest.TestCase):
         firewall.assert_not_called()
         client.networks.list.assert_not_called()
         client.networks.create.assert_not_called()
+
+  def test_interrupted_first_input_install_retries_from_an_empty_snapshot(self):
+    chain = restricted_network._CHAIN
+    jump = ["-A", "INPUT", "-i", restricted_network.BRIDGE_NAME, "-j", chain]
+    established = ["-A", chain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"]
+    reject = ["-A", chain, "-j", "REJECT", "--reject-with", "icmp-port-unreachable"]
+    installed = [["-N", chain], jump, established, reject]
+    interruption = subprocess.CalledProcessError(1, "iptables-restore")
+    tool = "/usr/sbin/iptables"
+    with (
+      patch.object(restricted_network, "_iptables", side_effect=[[], [], [], installed]) as inspect,
+      patch.object(restricted_network, "_install_input_transaction", side_effect=[interruption, None]) as install,
+    ):
+      with self.assertRaises(subprocess.CalledProcessError):
+        restricted_network._install_input_policy(tool)
+      restricted_network._install_input_policy(tool)
+
+    self.assertEqual(install.call_count, 2)
+    install.assert_called_with(tool, [established, reject, ["-I", "INPUT", "1", *jump[2:]]])
+    self.assertEqual([attempt.args for attempt in inspect.call_args_list], [(tool, "-S")] * 4)
 
   def test_incompatible_edit_does_not_stop_a_healthy_container(self):
     runner, _, container = make_lifecycle_runner(cfg_edge_node_networking=False, cfg_r1fs_enabled=True)

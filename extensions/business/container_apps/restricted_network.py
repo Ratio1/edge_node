@@ -110,6 +110,51 @@ def _iptables(binary, *arguments):
   return [shlex.split(line) for line in result.stdout.splitlines()]
 
 
+def _install_input_transaction(binary, rules):
+  """Install the chain, its rules and its INPUT jump in one batch.
+
+  Parameters
+  ----------
+  binary : str
+      Absolute iptables or ip6tables path selected by the local daemon.
+  rules : list[list[str]]
+      Rules to add to the filter table before committing the new chain.
+
+  Returns
+  -------
+  None
+
+  Examples
+  --------
+  >>> _install_input_transaction(binary, rules)  # doctest: +SKIP
+  """
+  def backend(executable):
+    version = subprocess.run([executable, "--version"], timeout=5, capture_output=True, text=True, check=True)
+    return version.stdout.rstrip().rsplit(" ", 1)[-1]
+
+  command = Path(binary)
+  family = "ip6tables" if command.name.startswith("ip6tables") else "iptables"
+  current_backend = backend(binary)
+  variant = {"(legacy)": "legacy", "(nf_tables)": "nft"}.get(current_backend)
+  if variant is None:
+    raise ValueError("the node cannot identify the Docker iptables-restore backend")
+  # dockerd may use an alternatives directory containing only the iptables symlink.
+  restore_name = f"{family}-{variant}-restore"
+  restores = (
+    command.with_name(f"{command.name}-restore"),
+    command.resolve().with_name(restore_name),
+    Path("/usr/sbin") / restore_name,
+  )
+  restore = next((str(tool) for tool in restores if tool.is_file() and backend(str(tool)) == current_backend), None)
+  if restore is None:
+    raise ValueError("the node needs an iptables-restore tool matching Docker's firewall backend")
+  # -N preserves a concurrently created chain by failing the whole transaction if its name already exists.
+  # A colon-style chain declaration can flush an existing chain even with --noflush.
+  payload = "\n".join(("*filter", f"-N {_CHAIN}", *(" ".join(rule) for rule in rules), "COMMIT", ""))
+  subprocess.run([restore, "--noflush", "--wait", "2"], input=payload, timeout=5,
+                 capture_output=True, text=True, check=True)
+
+
 def _restricted_bridge(client):
   matches = [network for network in client.networks.list(names=[NETWORK_NAME]) if network.name == NETWORK_NAME]
   if not matches:
@@ -136,26 +181,37 @@ def _restricted_bridge(client):
 
 
 def _install_input_policy(binary):
+  reject = "icmp6-port-unreachable" if Path(binary).name.startswith("ip6tables") else "icmp-port-unreachable"
   jump = ["-A", "INPUT", "-i", BRIDGE_NAME, "-j", _CHAIN]
   expected = [
     ["-A", _CHAIN, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
-    ["-A", _CHAIN, "-j", "REJECT", "--reject-with", "icmp6-port-unreachable" if "ip6tables" in binary else "icmp-port-unreachable"],
+    ["-A", _CHAIN, "-j", "REJECT", "--reject-with", reject],
   ]
-  policy = _iptables(binary, "-S")  # Inspect all references before claiming or reusing the reserved chain.
-  rules = [rule for rule in policy if rule[:2] == ["-A", _CHAIN]]
-  references = [rule for rule in policy if rule[-2:] == ["-j", _CHAIN] or rule[-2:] == ["-g", _CHAIN]]
-  if ["-N", _CHAIN] not in policy:
-    _iptables(binary, "-N", _CHAIN)
-    for rule in expected:
-      _iptables(binary, *rule)
-  elif rules != expected or references not in ([], [jump]):
-    raise ValueError(f"{_CHAIN} conflicts with the expected restricted bridge rules")
-  if not references:
-    _iptables(binary, "-I", "INPUT", "1", *jump[2:])  # Guard the bridge before any general INPUT accept rules.
-  input_rules = [rule for rule in _iptables(binary, "-S", "INPUT") if rule[:2] == ["-A", "INPUT"]]
-  chain_rules = [rule for rule in _iptables(binary, "-S", _CHAIN) if rule[:2] == ["-A", _CHAIN]]
-  if input_rules[:1] != [jump] or chain_rules != expected:
-    raise ValueError(f"{_CHAIN} is not the first effective INPUT guard for the restricted bridge")
+
+  def require_verified_policy(snapshot):
+    # Inspect one snapshot for the exact rules, their precedence and any foreign references.
+    rules = [rule for rule in snapshot if rule[:2] == ["-A", _CHAIN]]
+    references = [rule for rule in snapshot if rule[-2:] in (["-j", _CHAIN], ["-g", _CHAIN])]
+    if rules != expected or references != [jump]:
+      raise ValueError(f"{_CHAIN} conflicts with the expected restricted bridge rules")
+    input_rules = [rule for rule in snapshot if rule[:2] == ["-A", "INPUT"]]
+    if input_rules[:1] != [jump]:
+      raise ValueError(f"{_CHAIN} is not the first effective INPUT guard for the restricted bridge")
+
+  policy = _iptables(binary, "-S")
+  if ["-N", _CHAIN] in policy:
+    require_verified_policy(policy)  # An existing chain can be reused only with its original validated jump.
+    return
+  insert = ["-I", "INPUT", "1", *jump[2:]]
+  try:
+    _install_input_transaction(binary, [*expected, insert])
+  except subprocess.SubprocessError:
+    policy = _iptables(binary, "-S")
+    if ["-N", _CHAIN] not in policy:
+      raise  # The transaction left no state to reset before retrying.
+    require_verified_policy(policy)  # Another installer may have committed the complete batch.
+    return
+  require_verified_policy(_iptables(binary, "-S"))
 
 
 def _bridge_has_ipv6():

@@ -262,6 +262,9 @@ An unset networking preference allows connectivity when R1FS, CStore, or an
 active local semaphore relationship needs it on that target. An explicit
 `false` conflicts with those dependencies. A standalone `host_ip` dynamic
 value leaves the workload restricted and supplies no host address.
+Automatic semaphore networking applies within one pipeline. For a directly
+configured cross-pipeline wait, set `EDGE_NODE_NETWORKING` to `true` on each
+runner that needs to reach Edge.
 
 Restricted workloads use the node-managed Linux Docker daemon and a
 dedicated bridge. An interface-scoped INPUT rule blocks new connections to
@@ -270,8 +273,9 @@ continues to handle application egress. The two host-IP aliases are withheld
 from the container environment. An existing image can still declare its own
 values. The runner verifies the bridge and firewall before launching a
 restricted workload. Use a private outer network namespace and Docker's
-iptables backend. A host network or remote Docker endpoint cannot run the
-restricted profile. The admin runner retains its existing launch policy.
+iptables backend with its matching `iptables-restore` executable. A host
+network or remote Docker endpoint cannot run the restricted profile. The
+admin runner retains its existing launch policy.
 
 ### Local Env Overrides
 
