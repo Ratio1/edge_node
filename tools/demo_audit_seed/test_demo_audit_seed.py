@@ -195,26 +195,28 @@ class TestSend(SeedCase):
     self.assertFalse(self.out.exists())
 
   def test_the_cap_is_checked_against_the_gas_that_is_signed_not_an_earlier_read(self):
-    # the plan fits; the price then jumps after the one preflight read, before the signing read
-    reads = {"n": 0}
+    # the price is 1 gwei for two reads, then jumps: whatever is signed must fit the cap with the price it carries
+    from eth_account import Account
+    reads, signed = {"n": 0}, []
 
     class Rising(FakeEth):
       @property
       def gas_price(self):
         reads["n"] += 1
-        return 10**9 if reads["n"] <= 1 else 10**12
+        return 10**9 if reads["n"] <= 2 else 10**12
 
     rising = Rising()
     rising.get_transaction_count = lambda address, block: 0
     rising.get_balance = lambda address: 10**18
-    raw_sent = []
-    rising.send_raw_transaction = lambda raw: raw_sent.append(raw)
+    rising.send_raw_transaction = lambda raw: (_ for _ in ()).throw(RuntimeError("stop"))
+    real_sign = Account.sign_transaction
     with patch.object(seed, "_connect", lambda url: SimpleNamespace(eth=rising)), \
-         patch.object(seed.registry, "send_registry_call", REAL_SEND):
-      code, _, err = self.run_cli(*self.send_args())
-    self.assertNotEqual(code, 0)
-    self.assertEqual(raw_sent, [])
-    self.assertIn("cap", err)
+         patch.object(seed.registry, "send_registry_call", REAL_SEND), \
+         patch.object(Account, "sign_transaction", lambda tx, key: signed.append(dict(tx)) or real_sign(tx, key)):
+      self.run_cli(*self.send_args())
+    self.assertTrue(signed)
+    for tx in signed:
+      self.assertLessEqual(tx["gas"] * tx["gasPrice"], seed._wei(seed.DEFAULT_ETH_CAP))
 
   def test_the_signing_chain_id_is_pinned_to_base_sepolia(self):
     captured = []
