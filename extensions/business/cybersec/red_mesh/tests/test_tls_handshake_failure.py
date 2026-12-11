@@ -97,34 +97,78 @@ class TestHandshakeFailureFinding(unittest.TestCase):
         if text:
           self.assertIn(text, finding["evidence"])
 
-  def test_a_hostname_that_makes_the_handshake_succeed_gives_no_finding(self):
-    result, _ = self._scan(_sni_only, vhosts=["crm.example.test"])
-    self.assertIsNone(result)
+  def test_an_ip_target_with_vhosts_leaves_the_finding_to_the_vhost_pass(self):
+    failure = {"kind": "reset", "detail": "x"}
+    probe = _probe_for(443, vhosts=["crm.example.test"], protocol="https")
+    self.assertIsNone(probe._tls_handshake_failure("127.0.0.1", 443, failure))  # IP probe: nothing
+    result = probe._tls_handshake_failure("crm.example.test", 443, failure)  # vhost pass: SNI is the name
+    self.assertIn("SNI hostname: crm.example.test", result["findings"][0]["evidence"])
+    self.assertEqual(len(result["findings"]), 1)
 
-  def test_a_hostname_that_fails_too_is_named_in_the_finding(self):
-    result, _ = self._scan(_reset, vhosts=["crm.example.test"])
-    (finding,) = result["findings"]
-    self.assertIn("SNI hostname: crm.example.test", finding["evidence"])
-    self.assertEqual(finding["confidence"], "firm")
+  def test_confidence_is_firm_only_for_a_named_host_reset_or_timeout_on_https_evidence(self):
+    cases = (
+      ("reset", "crm.test", "https", "firm"),
+      ("timeout", "crm.test", "https", "firm"),
+      ("alert", "crm.test", "https", "tentative"),  # could be a client-certificate demand
+      ("reset", "crm.test", None, "tentative"),  # 443 guess, no protocol or redirect
+      ("reset", "127.0.0.1", "https", "tentative"),  # no SNI sent
+    )
+    for kind, host, protocol, expected in cases:
+      with self.subTest(kind=kind, host=host, protocol=protocol):
+        result = _probe_for(443, protocol=protocol)._tls_handshake_failure(host, 443, {"kind": kind, "detail": "x"})
+        self.assertEqual(result["findings"][0]["confidence"], expected)
+        self.assertIn("mTLS", result["findings"][0]["description"])
 
-  def test_without_a_hostname_an_sni_only_server_is_reported_as_tentative(self):
-    result, _ = self._scan(_sni_only)
-    self.assertEqual(result["findings"][0]["confidence"], "tentative")
+  def test_a_failure_before_the_handshake_is_never_a_finding(self):
+    self.assertIsNone(_probe_for(443, protocol="https")._tls_handshake_failure("crm.test", 443, {"kind": "other", "detail": "x"}))
 
-  def test_the_redirect_that_points_to_the_port_is_named(self):
+  def test_the_redirect_is_named_by_origin_only_and_only_for_an_authorized_host(self):
     peer = _Peer(_reset)
     self.addCleanup(peer.close)
-    web_root = {80: {"location": f"https://crm.example.test:{peer.port}/login"},
+    web_root = {80: {"location": f"https://127.0.0.1:{peer.port}"},
                 8080: {"location": "https://other.example.test/"}, 81: {"location": None}}
     result = _probe_for(peer.port, web_root=web_root)._service_info_tls("127.0.0.1", peer.port)
-    self.assertIn(f"HTTP port 80 redirects to https://crm.example.test:{peer.port}/login", result["findings"][0]["evidence"])
+    self.assertIn(f"HTTP port 80 redirects to https://127.0.0.1:{peer.port}", result["findings"][0]["evidence"])
+    foreign = {80: {"location": f"https://evil.test:{peer.port}"}}
+    self.assertIsNone(_probe_for(peer.port, web_root=foreign)._tls_https_redirect_to("127.0.0.1", peer.port))
+    vhost = _probe_for(peer.port, vhosts=["evil.test"], web_root=foreign)
+    self.assertEqual(vhost._tls_https_redirect_to("127.0.0.1", peer.port)[0], 80)
+    default = {80: {"location": "https://127.0.0.1"}}  # https without a port is 443
+    self.assertIsNotNone(_probe_for(443, web_root=default)._tls_https_redirect_to("127.0.0.1", 443))
 
-  def test_a_redirect_alone_is_evidence_and_its_absence_is_not_mentioned(self):
+  def test_the_redirect_is_remembered_when_its_https_port_resets(self):
+    """The motivating case: HTTP answers 302 to the https port, following it raises, the TLS probe still sees it."""
+    from unittest.mock import patch
+    from extensions.business.cybersec.red_mesh.worker.service.common import _ServiceCommonMixin
     peer = _Peer(_reset)
     self.addCleanup(peer.close)
-    web_root = {80: {"location": f"https://x.test:{peer.port}/"}}
-    result = _probe_for(peer.port, web_root=web_root)._service_info_tls("127.0.0.1", peer.port)  # no fingerprint
-    self.assertEqual(len(result["findings"]), 1)
+    probe = _probe_for(peer.port)
+    probe.__class__ = type("P", (_ServiceCommonMixin, type(probe)), {})
+    probe.scanner_user_agent = ""
+    first = type("R", (), {"status_code": 302, "headers": {"Location": f"https://127.0.0.1:{peer.port}/a?token=SECRET"}})()
+
+    def get(url, hooks=None, **kw):
+      for hook in hooks["response"]:
+        hook(first)
+      raise ConnectionResetError("redirect target reset")
+    with patch("extensions.business.cybersec.red_mesh.worker.service.common.requests.get", side_effect=get):
+      probe._service_info_http("127.0.0.1", 80)
+    fact = probe.state["scan_metadata"]["web_root"][80]
+    self.assertEqual(fact["location"], f"https://127.0.0.1:{peer.port}")
+    self.assertNotIn("SECRET", str(probe.state))
+    result = probe._service_info_tls("127.0.0.1", peer.port)  # no fingerprint: the redirect is the evidence
+    self.assertIn("redirects to", result["findings"][0]["evidence"])
+    self.assertNotIn("SECRET", str(result))
+
+  def test_recording_the_web_root_keeps_an_earlier_tls_fact(self):
+    from extensions.business.cybersec.red_mesh.worker.service.common import _ServiceCommonMixin
+    probe = _probe_for(443)
+    probe.state["scan_metadata"]["web_root"] = {443: {"tls": True}}
+    resp = type("R", (), {"status_code": 200, "headers": {}, "history": [], "url": "http://x/", "content": b"a"})()
+    _ServiceCommonMixin._record_web_root(probe, 443, "http://x/", resp)
+    self.assertTrue(probe.state["scan_metadata"]["web_root"][443]["tls"])
+
+  def test_without_a_redirect_none_is_mentioned(self):
     result, _ = self._scan(_reset)
     self.assertNotIn("redirects to", result["findings"][0]["evidence"])
 

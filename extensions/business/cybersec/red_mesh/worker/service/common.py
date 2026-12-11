@@ -392,35 +392,48 @@ def _smtp_banner_verdict(mta, ehlo_features):
   return True, ""
 
 
+def _location_origin(location):
+  """RM-266: `scheme://host:port` of a Location header, or None; userinfo, path, query and fragment are dropped."""
+  try:
+    parsed = urlparse(location)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+      return None
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    return f"{parsed.scheme}://{host}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}"[:200]
+  except ValueError:
+    return None
+
+
 class _ServiceCommonMixin(_ServiceProbeBase):
   """HTTP, FTP, SSH, SMTP, Telnet and Rsync service probes."""
 
-  def _record_web_root(self, port, url, resp):
+  def _record_web_root(self, port, url, resp, first=None):
     """RM-265: facts for the host-level "HTTP without redirect to HTTPS" rule, from a GET already sent.
 
     `location_scheme` is read only from a 3xx first answer (a Location on a 200 redirects nothing);
-    `same_host` is False when the redirect chain ended on another host. Never raises: a bad
-    response leaves the probe as it was.
+    `same_host` is False when the redirect chain ended on another host. `first` is the first hop captured by a
+    response hook, for a GET that raised after the redirect (`resp` None). RM-266: `location` keeps only
+    `scheme://host:port` of the Location. Never raises: a bad response leaves the probe as it was.
     """
     try:
       meta = (getattr(self, "state", None) or {}).get("scan_metadata")
       if meta is None:
         return
-      history = resp.history if isinstance(resp.history, (list, tuple)) else ()
-      first = history[0] if history else resp
+      history = resp.history if resp is not None and isinstance(resp.history, (list, tuple)) else ()
+      first = first or (history[0] if history else resp)
       location = str(first.headers.get("Location") or "") if 300 <= first.status_code < 400 else ""
-      final_url = urlparse(str(resp.url))
-      meta.setdefault("web_root", {})[port] = {
+      final_url = urlparse(str(resp.url)) if resp is not None else None
+      meta.setdefault("web_root", {}).setdefault(port, {}).update({
         "url": url,
         "status": first.status_code,
         "location_scheme": (urlparse(location).scheme.lower() or None) if location else None,
-        "location": location or None,  # RM-266: names the https port a redirect points to
-        "final_status": resp.status_code,
-        "final_scheme": final_url.scheme.lower() or None,
-        "same_host": final_url.hostname == urlparse(url).hostname,
-        "empty": not bytes(resp.content or b"").strip(),
+        "location": _location_origin(location),  # RM-266: names the https port a redirect points to
+        "final_status": resp.status_code if resp is not None else None,
+        "final_scheme": (final_url.scheme.lower() or None) if final_url else None,
+        "same_host": final_url.hostname == urlparse(url).hostname if final_url else None,
+        "empty": not bytes(resp.content or b"").strip() if resp is not None else None,
         "catch_all": None,
-      }
+      })
     except Exception as exc:
       self.P(f"web_root facts not recorded for port {port}: {type(exc).__name__}", color='y')
 
@@ -467,11 +480,13 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     }
 
     # --- 1. GET request — banner, server, title, tech fingerprint ---
+    resp, first_hop = None, []
     try:
       self.P(f"Fetching {url} for banner...")
       ua = getattr(self, 'scanner_user_agent', '')
       headers = {'User-Agent': ua} if ua else {}
-      resp = requests.get(url, timeout=self._target_timeout(5), verify=False, allow_redirects=True, headers=headers)
+      resp = requests.get(url, timeout=self._target_timeout(5), verify=False, allow_redirects=True, headers=headers,
+                          hooks={"response": [lambda r, *a, **kw: first_hop.append(r) if not first_hop else None]})  # RM-266: first answer survives a failing redirect target
 
       if scheme == "http":
         self._record_web_root(port, url, resp)
@@ -526,6 +541,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       result["technologies"] = techs
 
     except Exception as e:
+      if scheme == "http" and first_hop and resp is None:
+        self._record_web_root(port, url, None, first=first_hop[0])
       # HTTP library failed (e.g. empty reply, connection reset).
       # Fall back to raw socket probe — try HTTP/1.0 without Host header
       # (some servers like nginx drop requests with unrecognized Host values).
