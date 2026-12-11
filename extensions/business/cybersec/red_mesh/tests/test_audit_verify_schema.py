@@ -160,19 +160,15 @@ class TestChainProof(unittest.TestCase):
   def test_only_a_proven_mismatch_is_a_break_and_only_a_proven_match_is_verified(self):
     for check, expected in (("verified", ("ok", "verified", 8)), ("no_receipt", ("broken", "mismatched", 0)),
                             (None, ("partial", "not_checked", 0)), ("unavailable", ("partial", "not_checked", 0)),
-                            ("not_final", ("ok", "not_final", 0))):
+                            ("not_final", ("partial", "not_checked", 0))):
       with self.subTest(check):
         result = self.verify(checkpoints=[submitted(self.items, 8)], chain_checks={} if check is None else {8: check})
         self.assertEqual((result["status"], result["checkpoints"][0]["status"], result["anchored_through"]), expected)
         self.assertEqual(result["break"] is not None, expected[0] == "broken")
-
-  def test_a_submitted_checkpoint_whose_receipt_could_not_be_read_is_never_ok_local_only(self):
-    # Codex gate 3 r2 C5: an intact local range, the receipt read timed out
-    result = self.verify(checkpoints=[submitted(self.items, 8)], chain_checks={})
-    self.assertEqual((result["ok"], result["status"], result["unavailable_segments"]),
-                     (False, "partial", [{"seq_from": 1, "seq_to": 8, "reason": "segment_unavailable"}]))
-    local = self.verify(checkpoints=[submitted(self.items, 8)])  # a caller that read no registry at all: a local re-walk
-    self.assertEqual((local["status"], local["checkpoints"][0]["status"]), ("ok", "local_only"))
+        if check is None:  # Codex gate 3 r2 C5: the receipt read timed out on an intact range: never ok, and the range is named
+          self.assertEqual((result["ok"], result["unavailable_segments"]), (False, [{"seq_from": 1, "seq_to": 8, "reason": "segment_unavailable"}]))
+          local = self.verify(checkpoints=[submitted(self.items, 8)])  # a caller that read no registry at all: a local re-walk
+          self.assertEqual((local["status"], local["checkpoints"][0]["status"]), ("ok", "local_only"))
 
   def test_a_hole_hides_every_judgement_of_a_checkpoint_at_or_past_it(self):
     # Codex gate 3 r2 C1: slot 2 absent; checkpoint 1-3 has a missing receipt, a stored mismatch and a gap before it

@@ -120,7 +120,7 @@ def _check_row(chain, row):
 
 def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   """`({seq_to: check}, state, unchecked)`: what the registry says of each submitted checkpoint. `state` is `checked`,
-  `partial` (the budget or an RPC error stopped the reading; `unchecked` rows were left) or `not_checked` (nothing was
+  `partial` (the budget or an RPC error stopped the reading, or a receipt cannot be told yet (indexing, not final); `unchecked` rows were left or unproven) or `not_checked` (nothing was
   read: no row is `submitted` or `verified`, or no usable RPC: on-chain proof is off or the registry unusable by
   configuration, the RPC is unreachable or on another chain). `checked` means at least one receipt was read and none
   was left unread. `attestor_role`: a receipt whose attestor is not the row's attester is also accepted when the
@@ -162,7 +162,8 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
       checks[key(row) if key else row["seq_to"]] = _check_row(chain, row)
     except Exception:
       break
-  return checks, ("partial" if len(checks) < len(due) else "checked"), len(due) - len(checks)
+  unproven = len(due) - len(checks) + sum(1 for check in checks.values() if audit_verify.chain_proof(check) == audit_verify.UNAVAILABLE)
+  return checks, ("partial" if unproven else "checked"), unproven  # an answer that proves nothing yet is not a check
 
 
 def read_onchain_extras(owner, chain_id, rows, started=None):
@@ -255,13 +256,13 @@ def _record_gaps(audit, record):
   return found
 
 
-def _walk(audit, top, tenant_id, gaps=None):
+def _walk(audit, top, tenant_id, gaps=None, holes=None):
   """`(items, slots)`: the stored entries `1..top` as the verifier takes them, in slot order. The walk STOPS at the first
   empty slot (a replica hole): nothing after it is read, and the verifier reports the first missing slot. A compacted entry
   comes through `raw_entry` from its segment. `gaps` (a dict the walk fills, `_record_gaps`): a compacted segment is read only when the
   walk reaches its first slot, so a hole before it keeps its archive unread; the range of a segment that cannot be read is
   not walked, and the verifier steps over it. In a tenant walk an entry that is not the caller's is projected to
-  `{seq, body_hash, entry_hash, prev_hash}`."""
+  `{seq, body_hash, entry_hash, prev_hash}`. `holes` (a list the walk fills): the slot it stopped at."""
   pending = [] if gaps is None else sorted((record for record in audit.segments() if record["seq_from"] <= top), key=lambda record: record["seq_from"])
   gaps = {} if gaps is None else gaps
   items, slots = [], []
@@ -275,6 +276,8 @@ def _walk(audit, top, tenant_id, gaps=None):
       continue
     entry = audit.raw_entry(seq)
     if entry is None:
+      if holes is not None:
+        holes.append(seq)
       break
     if tenant_id is not None and not (isinstance(entry, dict) and entry.get("tenant_id") == tenant_id):
       entry = project_foreign(audit, entry, seq, link=True)  # the link too: the endpoint holds the stored chain
@@ -340,17 +343,21 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
   identity = hashlib.sha256(json.dumps([audit.segments(), audit.live_digest()], sort_keys=True, default=str).encode()).hexdigest()  # and every live slot inside a compacted range
   key = (audit.namespace, tenant_id, json.dumps(head, sort_keys=True, default=str), rows_key, len(invalid), identity)
 
+  holes = []  # the slot a walk stopped at (a replica hole), set by `make`
+
   def make():
     head_seq, top = chain_top(audit, head, rows)
     mode = "full" if tenant_id is None else "tenant"
-    checks, anchors, unchecked = _cached(owner.__dict__.setdefault("_audit_chain_check_cache", {}), rows_key, now, ttl,
-                                         lambda: read_chain_checks(owner, rows, started),
-                                         lambda value: value[1] == "checked")  # a failed or budget-capped read is retried, never remembered
+    holes.clear()
+    gaps = {}
+    items, slots = _walk(audit, top, tenant_id, gaps, holes)  # the walk first: a receipt past the hole is never read
+    readable = [row for row in rows if not holes or row["seq_to"] < holes[0]]
+    checks, anchors, unchecked = _cached(owner.__dict__.setdefault("_audit_chain_check_cache", {}), (*rows_key, holes[0] if holes else None), now, ttl,
+                                         lambda: read_chain_checks(owner, readable, started),
+                                         lambda value: value[1] == "checked")  # the one gate: only a read that proved every receipt is remembered
     extra, onchain = _cached(owner.__dict__.setdefault("_audit_onchain_cache", {}), rows_key, now, ttl,
                              lambda: read_onchain_extras(owner, audit.namespace, rows, started),
                              lambda value: value[1] != "not_checked")  # `partial` is the page cap: the same on every call
-    gaps = {}
-    items, slots = _walk(audit, top, tenant_id, gaps)
     result = audit_verify.verify_entries(
       items, chain_id=audit.namespace, mode=mode, checkpoints=rows, chain_checks=checks,
       head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps)
@@ -374,8 +381,8 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
     cache.pop(key, None)
   due = any(row["status"] in ("submitted", "verified") and "tx_hash" in row for row in rows)
 
-  def conclusive(value):  # with proof on, a failed or budget-capped chain read is retried on the next call, never remembered; a replica hole is re-read too
-    return value["status"] != "replica_incomplete" and not (config["PROOF"] == "enabled" and (value["anchors"] == "partial" or value["onchain_scan"] == "not_checked" or (due and value["anchors"] == "not_checked")))
+  def conclusive(value):  # with proof on, a failed or budget-capped chain read is retried on the next call, never remembered; a replica hole is re-read too, whatever else it found
+    return not holes and value["status"] != "replica_incomplete" and not (config["PROOF"] == "enabled" and (value["anchors"] == "partial" or value["onchain_scan"] == "not_checked" or (due and value["anchors"] == "not_checked")))
 
   result = _cached(cache, key, now, ttl, make, conclusive)
   if result.get("unavailable_segments") or (result.get("break") or {}).get("kind") == "segment":

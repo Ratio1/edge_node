@@ -373,9 +373,8 @@ def _verify(owner, export):
     anchor_verified=verified, top=export["seq_to"], anchor_problem=problem, anchor_unproven=unproven)
   result["checkpoints"] = [{**item, "anchor_status": row["exported_status"]} for item, row in zip(result["checkpoints"], rest)]
   if ending:
-    check = checks.get(anchor["seq"])
     state = ("local_only" if problem == "anchor_root_unverified" else "mismatched" if problem
-             else "verified" if verified else "not_final" if check == "not_final" else "not_checked")
+             else "verified" if verified else "not_checked")
     result["checkpoints"].insert(0, {"seq_from": ending[0]["seq_from"], "seq_to": anchor["seq"], "status": state,
                                      **({"reason": problem} if problem else {}), "anchor_status": ending[0]["exported_status"]})
   note = anchors_note(rows) if any("tx_hash" in row for row in rows) else "the export carries no anchor references"

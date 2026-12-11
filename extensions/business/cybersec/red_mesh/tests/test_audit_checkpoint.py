@@ -216,10 +216,10 @@ class TestVerifier(unittest.TestCase):
     self.assertEqual(result["break"], {"kind": "checkpoint", "seq_to": 5, "reason": "wrong_root"})
     self.assertEqual([c["status"] for c in result["checkpoints"]], ["mismatched", "verified"])
 
-  def test_a_checkpoint_mined_but_not_final_is_not_final_and_not_a_problem(self):
+  def test_a_checkpoint_mined_but_not_final_is_not_checked_and_not_a_problem(self):
     result = self.verify(chain_checks={5: "not_final", 10: "verified"})
-    self.assertEqual((result["ok"], [c["status"] for c in result["checkpoints"]]), (True, ["not_final", "verified"]))
-    self.assertEqual(result["not_anchored"], 2)  # only a verified checkpoint covers entries
+    self.assertEqual((result["ok"], result["status"], [c["status"] for c in result["checkpoints"]]), (False, "partial", ["not_checked", "verified"]))  # not final yet proves nothing
+    self.assertEqual((result["anchored_through"], result["not_anchored"]), (0, 12))  # coverage stops before the range that is not proven
 
   def test_a_checkpoint_beyond_the_walked_chain_is_an_incomplete_replica_naming_the_first_missing_slot(self):
     result = self.verify(self.items[:8], top=10)  # the tail 9..10 is absent, and checkpoint 6-10 claims it
@@ -1664,8 +1664,9 @@ class TestVerifyChain(CheckpointCase):
     real = CstoreAuditStore.raw_entry
     with patch.object(CstoreAuditStore, "raw_entry", counted):
       result = self.verify()
-    # the forged row lies past the hole, so only its range is judged against the head (`head_behind`), not as continuity; the first absent slot is still named
-    self.assertEqual((result["status"], result["break"]["kind"], result["first_missing_seq"]), ("broken", "head", 31))
+    # the forged row lies past the hole, so nothing of it is judged (not continuity, not the head); the first absent slot is named
+    self.assertEqual((result["status"], result["break"], result["first_missing_seq"]), ("replica_incomplete", None, 31))
+    self.assertEqual(result["checkpoints"][-1]["status"], "not_checked")
 
   def test_each_check_of_the_registry_record_names_itself_when_it_fails(self):
     cases = {"wrong_attestor": {"attestor": "0x" + "11" * 20}, "no_event": {"address": "0x" + "22" * 20},
@@ -1698,8 +1699,8 @@ class TestVerifyChain(CheckpointCase):
       self.store.put("audit_checkpoint", NAMESPACE, f"{seq_to:012d}", record={**row, "status": "submitted"})
     self.chain.finalized = 5
     result = self.verify()
-    self.assertEqual((result["ok"], result["anchors"], [c["status"] for c in result["checkpoints"]]),
-                     (True, "checked", ["not_final"] * 3))
+    self.assertEqual((result["ok"], result["anchors"], result["unchecked"], [c["status"] for c in result["checkpoints"]]),
+                     (False, "partial", 3, ["not_checked"] * 3))
     self.assertEqual((result["not_anchored"], result["anchored_through"]), (30, 0))
 
   def test_a_missing_receipt_is_a_break_only_after_the_drop_window_of_a_submitted_row(self):

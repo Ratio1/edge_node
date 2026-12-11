@@ -901,6 +901,18 @@ class TestReceiptReadBack(AnchorCase):
       self.sweep(minutes=6 * 60 + 2)
     self.assertEqual(self.anchor(), before)
 
+  def test_a_submitted_anchor_whose_receipt_is_still_indexing_keeps_its_status_and_transaction(self):
+    # Codex gate 3 r3 I8: only the visit stamp (`checked_at`, the fairness rank) moves; nothing is decided
+    class TransactionIndexingInProgress(Exception):
+      pass
+    self.sweep()
+    before = self.anchor()
+    self.assertEqual(before["status"], "submitted")
+    with patch.object(self.chain, "get_transaction_receipt", side_effect=TransactionIndexingInProgress("0x")):
+      self.sweep(minutes=1)
+    keep = ("status", "tx_hash", "submitted_at", "block", "reason")
+    self.assertEqual({key: self.anchor().get(key) for key in keep}, {key: before.get(key) for key in keep})
+
   def test_chain_lookup_is_a_tri_state_and_only_an_answer_of_no_is_a_mismatch(self):
     class TransactionNotFound(Exception):
       pass

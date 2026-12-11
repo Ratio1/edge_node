@@ -186,7 +186,7 @@ class TestAnchorRoot(ExportCase):
     self.chain.finalized = 0
     result = self.verify(self.doc(seq_from=11))["data"]
     self.assertEqual((result["ok"], result["status"], result["break"], result["anchored_through"]), (False, "partial", None, 0))  # not final yet is unproven, not a break
-    self.assertEqual(result["checkpoints"][0]["status"], "not_final")
+    self.assertEqual(result["checkpoints"][0]["status"], "not_checked")
 
   def test_with_the_chain_unreachable_the_anchor_root_is_unproven_not_broken(self):
     # Codex gate 3 r1 C4 + ruling: the predecessor row carries a transaction hash that cannot be read. Unproven is

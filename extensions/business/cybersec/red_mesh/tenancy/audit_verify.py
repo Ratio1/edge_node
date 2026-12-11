@@ -29,8 +29,8 @@ MATCH, MISMATCH, UNAVAILABLE = "proven_match", "proven_mismatch", "unavailable" 
 def chain_proof(check):
   """The ONE reading of what the registry said of a submitted checkpoint (`chain_checks` value) or of a predecessor, as a tri-state.
   `proven_match`: `verified`. `unavailable`: the chain did not answer in time or at all (`None`, an RPC error, a timeout, a budget,
-  indexing), or a receipt that cannot yet be told absent. `not_final` (mined, not final yet) is also unavailable and the one such answer a
-  checkpoint reports by its own state (`not_final`) without making the result `partial`. `proven_mismatch`: the chain answered
+  indexing), or a receipt that cannot yet be told absent. `not_final` (mined, not final yet) is unavailable too: a checkpoint reads
+  `not_checked` and the result is `partial`. `proven_mismatch`: the chain answered
   and the answer is no (a failed check named by its reason). Only `proven_mismatch` may become a break, only `proven_match` may
   become `verified` or `anchored`; `unavailable` is `partial` or `not_checked`, never `broken` and never `ok`."""
   if check == "verified":
@@ -255,14 +255,14 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
       check = chain_checks.get(seq_to)
       due = check is not None or (consulted and checkpoint.get("status") in ("submitted", "verified") and "tx_hash" in checkpoint)  # a receipt was read, or was to be
       proof = chain_proof(check) if due else None
-      if seq_to in proven and hashes[seq_to] != root:
+      if not unread and seq_to in proven and hashes[seq_to] != root:  # inside an unread range the hash is a claim, never compared
         state, reason = "mismatched", "root_mismatch"
         problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
       elif proof == MISMATCH:
         state, reason = "mismatched", check
         problems.append((seq_to, 1, {"kind": "checkpoint", "seq_to": seq_to, "reason": reason}))
       elif not unread:
-        state = "local_only" if proof is None else "verified" if proof == MATCH else "not_final" if check == "not_final" else "not_checked"
+        state = "local_only" if proof is None else "verified" if proof == MATCH else "not_checked"
         if state == "not_checked":  # the receipt could not be read: the range is not proven, so the result is partial
           unavailable.append((checkpoint["seq_from"], seq_to))
     if checkpoint.get("status") in ("mismatched", "failed"):
@@ -282,15 +282,18 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
       problems.append((_END, 0, {"kind": "head", "reason": "head_invalid"}))
     elif stored["seq"] in proven and hashes[stored["seq"]] != stored["entry_hash"]:
       problems.append((_END, 0, {"kind": "head", "reason": "head_mismatch"}))
-    elif stored["seq"] < top:
+    elif stored["seq"] < (top if first_missing is None else max([row["seq_to"] for row in checkpoints if row["seq_to"] < first_missing], default=0)):  # past a hole nothing is judged against the head
       problems.append((_END, 0, {"kind": "head", "reason": "head_behind"}))  # a checkpoint lies beyond the head
   if invalid:
     problems.append((_END, 1, {"kind": "checkpoint_rows", "reason": "invalid", "count": invalid}))
   problems.sort(key=lambda problem: problem[:2])
   start = anchor_root["seq"] + 1 if anchor_root else 1
   # A verified checkpoint proves every entry up to its `seq_to` through the links, so one covers all before it.
+  # Coverage stops before the first range no proof covers: an unavailable or mismatched receipt too, whatever verifies after it.
+  stop = min(([first_lost] if first_lost is not None else []) + [low for low, _ in unavailable]
+             + [result["seq_from"] for result in results if result["status"] == "mismatched"], default=None)
   covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
-                                                          and (first_lost is None or result["seq_to"] < first_lost)])
+                                                          and (stop is None or result["seq_to"] < stop)])
   counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
   status = derive_status(broken=problems, missing=first_missing is not None, partial=unwalked or unavailable)
   cover = lambda low, high, reason: {"reason": reason} if mode == "tenant" else {"seq_from": low, "seq_to": high, "reason": reason}
