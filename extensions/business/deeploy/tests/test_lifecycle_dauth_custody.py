@@ -279,6 +279,61 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
         if index:
           self.assertNotIn("NODE_APP_ONLY", effective["ENV"])
 
+  def test_cstore_node_address_aliases_reuse_only_the_same_target_binding(self):
+    self.coordinator.sanitize_name = str
+    initial = pipeline()
+    initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    placement = ["0xai_A", "0xai_B"]
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    owned = "synthetic-explicit-node-secret" + "0" * 24
+    alternate = "synthetic-compact-node-secret" + "1" * 24
+    selectors = [
+      {"0xai_B": {"CSTORE_ENABLED": True, "ENV": {key: owned}}},
+      {"B": {}},  # The same target can be identified without the address prefix.
+      {"0xai_B": {}},  # The fully qualified spelling must also find the compact binding.
+      {"B": {"CSTORE_ENABLED": True, "ENV": {key: alternate}}, "0xai_B": {}},
+      {"B": {}, "0xai_B": {}},  # Keep both exact authored bindings and the runner's full-address precedence.
+      # Removing the full selector exposes the retained compact one. A must provision its own binding.
+      {"B": {}, "A": {"CSTORE_ENABLED": True}},
+    ]
+    previous = None
+    for index, by_node in enumerate(selectors):
+      desired = copy.deepcopy(initial)
+      instance = desired["PLUGINS"][0]["INSTANCES"][0]
+      instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement,
+                      PER_NODE_CONFIG={"byNode": by_node})
+      accepted = self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": f"storage-address-{index}", "expected_revision": index},
+        auth_result={"escrow_owner": "owner"}, app_id="app", configs={node: desired for node in placement},
+        prior_pipeline=previous, is_create=previous is None,
+      )
+      operation = self.operation(accepted["operation_id"])
+      self.finalize(operation)
+      self.assertEqual(operation["outcome"], "succeeded")
+      previous = self.active()
+      for node in placement:
+        saved = self.coordinator.known[node][0]
+        bundle = self.dauth._load_revision_runner_secret_bundle(
+          "7", saved["DEEPLOY_SPECS"]["secret_revision"], node,
+        )
+        runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+        materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, placement.index(node))
+        effective = materialized[0]["INSTANCES"][0]
+        actual = effective["ENV"].get(key)
+        if node == "0xai_B":
+          self.assertIs(effective["CSTORE_ENABLED"], True)
+          self.assertTrue(actual == (alternate if index == 5 else owned))
+          if index in (3, 4):
+            explicit = runtime["PLUGINS"][0]["INSTANCES"][0]["PER_NODE_CONFIG"]["byNode"]["B"]
+            self.assertTrue(explicit["ENV"][key] == alternate)
+        elif index == 5:
+          self.assertIs(effective["CSTORE_ENABLED"], True)
+          self.assertTrue(actual is not None and actual not in (owned, alternate))
+        else:
+          self.assertIs(effective["CSTORE_ENABLED"], False)
+          self.assertTrue(actual is None)  # Keep credential material out of failed assertions.
+
   def test_scaled_storage_redistribution_accepts_signed_logical_survivor(self):
     self.coordinator.sanitize_name = str
     unique = iter(range(10))

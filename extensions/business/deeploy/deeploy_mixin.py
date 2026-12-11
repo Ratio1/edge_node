@@ -2530,6 +2530,32 @@ class _DeeployMixin:
     return overlays
 
   @staticmethod
+  def _match_runner_storage_overlay(overlays, selector):
+    """Find a saved storage overlay using the runtime's address spellings.
+
+    Parameters
+    ----------
+    overlays : dict
+        Saved raw paths and settings indexed by selector.
+    selector : tuple
+        Desired selector kind and address or index.
+
+    Returns
+    -------
+    tuple
+        Saved path and settings, preferring the exact submitted selector.
+
+    Examples
+    --------
+    >>> _DeeployMixin._match_runner_storage_overlay({}, ("node", "0xai_node"))
+    ((), {})
+    """
+    kind, key = selector
+    keys = lookup_keys(key) if kind == "node" else (key,)
+    # Keep a separately authored exact overlay even when it omits a managed key.
+    return next((overlays[(kind, address)] for address in keys if (kind, address) in overlays), ((), {}))
+
+  @staticmethod
   def _runner_storage_targets(instance):
     """Read the ordered targets used for a runner's per-node storage settings.
 
@@ -2666,7 +2692,7 @@ class _DeeployMixin:
           retain_omitted_overlays(instance, previous, previous_overlays, targets)
         else:
           for selector, (_, overlay) in self._runner_storage_overlays(instance).items():
-            _, previous_overlay = previous_overlays.get(selector, ((), {}))
+            _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, selector)
             inherit(overlay, previous_overlay, overlay=True)
         node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
         raw_overlay = instance.get(CANONICAL_PER_NODE_CONFIG_KEY)
@@ -5207,7 +5233,7 @@ class _DeeployMixin:
       if old_index is not None and new_index is not None and old_index != new_index:
         candidates.append(("index", old_index))
     for candidate in candidates:
-      raw, overlay = previous_overlays.get(candidate, ((), {}))
+      raw, overlay = self._match_runner_storage_overlay(previous_overlays, candidate)
       for env_key, env in overlay.items():
         if env_key.upper() == "ENV" and isinstance(env, dict) and relative_path[-1] in env:
           return [CANONICAL_PER_NODE_CONFIG_KEY, *raw, env_key, relative_path[-1]]
