@@ -318,22 +318,26 @@ class _Chain:
     is no fallback to the local entry before the range: the production CStore read turns a read error into None, so a
     missing row cannot be told from an unreadable one. A missing slot inside the range raises `_SlotMissing` (not
     decidable: never a mismatch). A missing or invalid predecessor row raises
-    `_PredecessorBlocked` and the range is not signed this sweep. None when the range does not hold. A range longer
+    `_PredecessorBlocked` and the range is not signed this sweep, unless the entries inside it already break (None). None when the range does not hold. A range longer
     than `MAX_CHECKPOINT_RANGE` is refused before anything is read, so the cost is bounded. A store failure
     propagates and leaves the row. Entries are read from CStore only; one compacted into a segment raises
     `_EntryUnavailable` (the row is left as it is)."""
     namespace = self.audit.namespace
     if seq_to - seq_from + 1 > MAX_CHECKPOINT_RANGE:
       return None
-    prev = None
+    prev, blocked = None, None
     if seq_from > 1:
       try:
         earlier = self.store.get(AUDIT_CHECKPOINT_KIND, *checkpoint_ids(namespace, seq_from - 1))
       except TenantStoreError as exc:
-        raise _PredecessorBlocked("predecessor_invalid") from exc
+        earlier, blocked = None, _PredecessorBlocked("predecessor_invalid")
+        blocked.__cause__ = exc
       if earlier is None:
-        raise _PredecessorBlocked("predecessor_missing")
-      prev = earlier["root_hash"]
+        blocked = blocked or _PredecessorBlocked("predecessor_missing")
+      else:
+        prev = earlier["root_hash"]
+      if blocked:
+        prev = _UNLINKED  # the link into the range cannot be checked; the entries inside it still are
     # The same precedence as the verifier: the whole range is walked first. A hash or link that does not hold (a slot
     # present after a hole included) is a break (None); else an absent slot is not decidable (`_SlotMissing`); else the root.
     broken = missing = unavailable = False
@@ -351,7 +355,9 @@ class _Chain:
         break
       prev = entry["entry_hash"]
     if broken:
-      return None
+      return None  # a break inside the range is a mismatch, whether or not the predecessor row can be read
+    if blocked:
+      raise blocked  # else the range waits for its predecessor row
     if missing:
       raise _SlotMissing()
     if unavailable:

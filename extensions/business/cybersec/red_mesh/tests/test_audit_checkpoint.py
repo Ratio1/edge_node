@@ -1125,6 +1125,13 @@ class TestCheckpointSweep(CheckpointCase):
     self.sweep(hours=7)
     self.assertEqual((self.row(200)["status"], self.row(200)["reason"]), ("mismatched", "confirmation_lost"))
 
+  def test_a_hash_invalid_entry_inside_a_range_whose_predecessor_row_is_missing_is_a_mismatch_not_a_deferral(self):
+    self.verified_pair_without_the_first_row()
+    entry = self.audit.raw_entry(150)
+    self.mem.fields[(self.audit.chain_key, f"{150:012d}")] = {**entry, "object": {"kind": "tenant", "id": "forged"}}
+    self.sweep(hours=7)
+    self.assertEqual((self.row(200)["status"], self.row(200)["reason"]), ("mismatched", "mismatch: digest"))
+
   def test_a_verified_row_whose_predecessor_is_missing_is_left_as_it_is_when_nothing_was_lost(self):
     self.verified_pair_without_the_first_row()
     before = self.row(200)
@@ -1524,7 +1531,7 @@ class TestVerifyChain(CheckpointCase):
         raise AuditStoreError("Audit entry unavailable")
       return None if seq == 1 else real(seq)
     audit = SimpleNamespace(namespace=NAMESPACE, own_seqs=lambda tenant: [], raw_entry=raw_entry)
-    items, slots = acv._walk(audit, 1, None)
+    items, slots, _ = acv._walk(audit, 1, None)
     self.assertEqual((items, slots, reads), ([], [], [1]))
 
   def test_an_anchored_chain_verifies_against_the_values_read_from_the_chain(self):
@@ -1819,7 +1826,7 @@ class TestVerifyChain(CheckpointCase):
     audit = SimpleNamespace(namespace=NAMESPACE, own_seqs=lambda tenant: index,
                             raw_entry=lambda seq: {"seq": seq, "tenant_id": "tenant-x", "chain_id": NAMESPACE} if seq % 3 == 0 else None)
     from extensions.business.cybersec.red_mesh.services import audit_chain_verify as acv
-    items, slots = acv._walk(audit, top, "tenant-x")
+    items, slots, _ = acv._walk(audit, top, "tenant-x")
     self.assertEqual(len(items), 1000)
     self.assertLess(Counting.reads, 1000 * 40)  # n log n with a wide margin; the restart-from-the-start search read ~500,000
 

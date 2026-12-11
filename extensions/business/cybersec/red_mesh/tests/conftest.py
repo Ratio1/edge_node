@@ -3,6 +3,8 @@ import sys
 import struct
 import types
 import unittest
+
+import pytest
 from unittest.mock import MagicMock, patch
 
 from extensions.business.cybersec.red_mesh.worker import PentestLocalWorker
@@ -222,3 +224,32 @@ def mock_plugin_modules():
   }
   for mod_name, mod in modules_to_mock.items():
     sys.modules.setdefault(mod_name, mod)
+
+
+@pytest.fixture(autouse=True)
+def audit_verify_replies_conform(request, monkeypatch):
+  """Every reply a verifier gives in an audit or Demo test validates against `schemas/audit_verify_reply.schema.json`."""
+  if not any(word in request.module.__name__ for word in ("audit", "demo")):
+    yield
+    return
+  from extensions.business.cybersec.red_mesh.services import audit_chain_verify, audit_export, demo_audit
+  from . import audit_reply_schema
+
+  def checked(function, unwrap=lambda reply: reply):
+    def call(*args, **kwargs):
+      reply = function(*args, **kwargs)
+      data = unwrap(reply)
+      if data is not None:
+        problems = audit_reply_schema.errors(data)
+        assert not problems, f"{function.__name__} reply breaks the schema: {problems[:5]}"
+      return reply
+    call.__name__ = function.__name__
+    return call
+
+  for module, name in ((audit_chain_verify, "verify_chain"), (audit_export, "verify_export"), (demo_audit, "verify_chain"),
+                       (demo_audit, "verify_export")):
+    monkeypatch.setattr(module, name, checked(getattr(module, name)))
+  # the plugin binds these names when it is imported (after this fixture, by the test's setUp), so it gets the wrappers
+  monkeypatch.setattr(demo_audit, "demo_audit_verify", checked(
+    demo_audit.demo_audit_verify, lambda reply: reply["data"] if isinstance(reply, dict) and reply.get("success") else None))
+  yield

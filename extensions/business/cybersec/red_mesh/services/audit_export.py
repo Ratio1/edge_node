@@ -370,7 +370,7 @@ def _verify(owner, export):
       verified = problem is None and check == "verified"  # unread (the chain is unreachable): ok on hashes, no credit
   result = audit_verify.verify_entries(
     export["entries"], chain_id=chain_id, mode=mode, checkpoints=rest, chain_checks=checks, anchor_root=anchor,
-    anchor_verified=verified, top=export["seq_to"])
+    anchor_verified=verified, top=export["seq_to"], anchor_problem=problem)
   result["checkpoints"] = [{**item, "anchor_status": row["exported_status"]} for item, row in zip(result["checkpoints"], rest)]
   if ending:
     check = checks.get(anchor["seq"])
@@ -378,8 +378,6 @@ def _verify(owner, export):
       "not_final" if check == "not_final" else {"verified": "verified", None: "local_only"}.get(check, "not_checked"))
     result["checkpoints"].insert(0, {"seq_from": ending[0]["seq_from"], "seq_to": anchor["seq"], "status": state,
                                      **({"reason": problem} if problem else {}), "anchor_status": ending[0]["exported_status"]})
-  if problem:  # the anchor is the lowest position of the document
-    result["ok"], result["break"] = False, {"kind": "checkpoint", "seq_to": anchor["seq"], "reason": problem}
   note = anchors_note(rows) if any("tx_hash" in row for row in rows) else "the export carries no anchor references"
   return {**result, "chain_id": chain_id, **({"tenant_id": export["tenant_id"]} if mode == "tenant" else {}), "anchors": anchors, "unchecked": unchecked,
           "factory_check": factory_check(owner, anchors), "checked_at": datetime.now(timezone.utc).isoformat(), **({"anchors_note": note} if anchors == "not_checked" else {})}

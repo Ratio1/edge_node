@@ -254,12 +254,15 @@ MAX_EMPTY_RUN = 256  # a forged `top` costs at most this many empty reads
 
 
 def _walk(audit, top, tenant_id, gaps=None):
-  """The stored entries `1..top` as the verifier takes them. A gap with an entry after it stays a gap (the verifier
-  names it, and `slots` says where each item sat). A full walk goes on over empty slots up to `MAX_EMPTY_RUN` in a row, so an entry after a hole is still checked; a tenant walk ends at two empty slots with no own entry after.
-  Across two empty slots in a row a tenant walk goes on to its next own entry from the tenant's index. The index can
-  lag the chain (CStore has no compare-and-set), so the "before your entry seq N" wording is best effort from the
-  index: it never names a foreign seq, and the break itself is reported either way. A compacted entry comes through
-  `raw_entry` from its segment; the range of a segment in `gaps` (`_gaps`) is not read, and the verifier steps over it."""
+  """`(items, slots, walked_to)`: the stored entries `1..top` as the verifier takes them, and the last slot the walk read.
+  A gap with an entry after it stays a gap (the verifier names it, and `slots` says where each item sat). The walk goes on
+  over empty slots up to `MAX_EMPTY_RUN` in a row, so an entry after a hole is still checked; a longer run ends it, and the
+  slots after `walked_to` are reported as not walked (`partial`), never as missing or fine. A tenant walk jumps across two
+  empty slots to its next own entry from the tenant's index. The index can lag the chain (CStore has no compare-and-set),
+  so the "before your entry seq N" wording is best effort from the index: it never names a foreign seq, and the break
+  itself is reported either way; with no own entry after, it reads on slot by slot as a full walk does. A compacted entry
+  comes through `raw_entry` from its segment; the range of a segment in `gaps` (`_gaps`) is not read, and the verifier
+  steps over it."""
   items, slots = [], []
   later = audit.own_seqs(tenant_id) if tenant_id is not None else []  # the caller's own entries, from its index
   seq, empty = 0, 0
@@ -271,23 +274,19 @@ def _walk(audit, top, tenant_id, gaps=None):
     entry = audit.raw_entry(seq)
     if entry is None:
       empty += 1
-      if tenant_id is None:
-        if empty > MAX_EMPTY_RUN:
-          break  # simplicity: a longer run of absent slots ends the walk (the tail is reported absent); revisit when a replica hole can span more
-        continue  # a hole: the entries after it are still read, so a break after it is found
-      if seq >= top or audit.raw_entry(seq + 1) is None:  # never a read above `top`
-        index = bisect_right(later, seq)  # two empty slots: go on only to the next own entry (a binary search)
-        if index == len(later) or later[index] > top:
-          break
-        ahead = later[index]
-        seq = ahead - 1
+      if empty > MAX_EMPTY_RUN:
+        return items, slots, seq  # simplicity: a longer run of absent slots ends the walk (the rest is reported not walked); revisit when a replica hole can span more
+      if tenant_id is not None and seq < top and audit.raw_entry(seq + 1) is None:  # never a read above `top`
+        index = bisect_right(later, seq)  # two empty slots: go on to the next own entry (a binary search)
+        if index < len(later) and later[index] <= top:
+          seq = later[index] - 1
       continue
     empty = 0
     if tenant_id is not None and not (isinstance(entry, dict) and entry.get("tenant_id") == tenant_id):
       entry = project_foreign(audit, entry, seq, link=True)  # the link too: the endpoint holds the stored chain
     items.append(entry)
     slots.append(seq)
-  return items, slots
+  return items, slots, top
 
 
 def _fingerprint(rows):
@@ -357,25 +356,17 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
                              lambda: read_onchain_extras(owner, audit.namespace, rows, started),
                              lambda value: value[1] != "not_checked")  # `partial` is the page cap: the same on every call
     gaps = _gaps(audit, top)
-    items, slots = _walk(audit, top, tenant_id, gaps)
+    items, slots, walked_to = _walk(audit, top, tenant_id, gaps)
     result = audit_verify.verify_entries(
       items, chain_id=audit.namespace, mode=mode, checkpoints=rows, chain_checks=checks,
-      head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps)
+      head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps, walked_to=walked_to)
     result["checkpoints"] = [{**item, "anchor_status": row["status"]} for item, row in zip(result["checkpoints"], rows)]
-    lost = [(start, gap[0], gap[1], gap[2]) for start, gap in gaps.items()]  # (seq_from, seq_to, hash, status)
-    if any(status == "unavailable" for *_, status in lost) and result["status"] != "broken":
-      result["ok"], result["status"] = False, "partial"  # never `ok` over data that could not be read; a break still dominates
     return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked, "factory_check": factory_check(owner, anchors),
             # RM-291 phase 8: on-chain checkpoints no local row accounts for are a finding, never a failure of `ok`. A tenant reader
             # is told how many, never which (the ranges are the deployment's).
             "onchain_scan": onchain, "onchain_unknown": len(extra),
             **({"onchain_extra": extra} if mode == "full" and extra else {}),
             "checked_at": datetime.now(timezone.utc).isoformat(),
-            # A segment R1FS could not return is no break; a tenant reader is told how many, never where.
-            **({"unavailable_segments": [{"reason": "segment_unavailable"} if mode == "tenant" else
-                                         {"seq_from": start, "seq_to": end, "reason": "segment_unavailable"}
-                                         for start, end, _, status in lost if status == "unavailable"]}
-               if any(status == "unavailable" for *_, status in lost) else {}),
             **({"head_seq": head_seq} if mode == "full" else {}),
             **({"anchors_note": anchors_note(rows)} if anchors == "not_checked" else {})}
 
@@ -392,6 +383,6 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
     return not (config["PROOF"] == "enabled" and (value["anchors"] == "partial" or value["onchain_scan"] == "not_checked" or (due and value["anchors"] == "not_checked")))
 
   result = _cached(cache, key, now, ttl, make, conclusive)
-  if result.get("status") == "partial" or (result.get("break") or {}).get("kind") == "segment":
+  if result.get("unavailable_segments") or (result.get("break") or {}).get("kind") == "segment":
     cache.pop(key, None)  # an outage or a segment break is never remembered: the next call reads R1FS again
   return result
