@@ -253,12 +253,30 @@ def sign_registry_call(w3, private_key: str, registry_address: str, function_nam
   return raw, "0x" + keccak(bytes(raw)).hex(), nonce
 
 
+L1_GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000F"  # OP-stack (Base) predeploy
+L1_FEE_MARGIN_PERCENT = 25  # on the L1 part: the oracle's answer moves with the L1 base fee until the block
+
+
+def _l1_fee_wei(w3, raw) -> int:
+  """The L1 data fee of one signed raw transaction, from Base's GasPriceOracle `getL1Fee(bytes)`.
+
+  Fails closed: any oracle error is `l1_fee_unavailable`, never a zero fee."""
+  from eth_abi import decode, encode
+  try:
+    data = keccak(b"getL1Fee(bytes)")[:4] + encode(["bytes"], [bytes(raw)])
+    answer = w3.eth.call({"to": L1_GAS_PRICE_ORACLE, "data": "0x" + data.hex()})
+    return int(decode(["uint256"], bytes(answer))[0])
+  except Exception as exc:
+    raise RegistryError("l1_fee_unavailable", f"the L1 data fee could not be read: {type(exc).__name__}") from None
+
+
 def _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei=None):
   """The signed raw transaction and its nonce.
 
   Pending nonce; a gas estimate that reverts raises the decoded `RegistryError` (an `AlreadyAnchored` among
   them); the sender's balance must cover the gas. `max_cost_wei` bounds the worst-case cost (gas limit times
-  price) of the values that are signed.
+  price) of the values that are signed, plus the L1 data fee of the signed bytes (OP-stack chains only: a cap
+  makes the oracle call, and a failing oracle refuses).
   """
   from eth_account import Account
   account = Account.from_key(private_key)
@@ -280,7 +298,12 @@ def _prepare(w3, private_key, registry_address, function_name, args, chain_id, m
     raise RegistryError("insufficient_funds", "the transaction key cannot pay for the gas")
   tx.pop("from")
   signed = Account.sign_transaction(tx, private_key)
-  return getattr(signed, "raw_transaction", None) or signed.rawTransaction, nonce
+  raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+  if max_cost_wei is not None:
+    l1_fee = _l1_fee_wei(w3, raw)
+    if tx["gas"] * gas_price + l1_fee + l1_fee * L1_FEE_MARGIN_PERCENT // 100 > max_cost_wei:
+      raise RegistryError("over_cost_cap", "the transaction's worst-case cost is over the allowed cost")
+  return raw, nonce
 
 
 def _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries, chain_id=None, max_cost_wei=None):

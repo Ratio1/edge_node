@@ -208,6 +208,7 @@ class TestSend(SeedCase):
     rising = Rising()
     rising.get_transaction_count = lambda address, block: 0
     rising.get_balance = lambda address: 10**18
+    rising.call = lambda tx: (0).to_bytes(32, "big")  # the L1 data fee oracle: nothing
     rising.send_raw_transaction = lambda raw: (_ for _ in ()).throw(RuntimeError("stop"))
     real_sign = Account.sign_transaction
     with patch.object(seed, "_connect", lambda url: SimpleNamespace(eth=rising)), \
@@ -217,6 +218,67 @@ class TestSend(SeedCase):
     self.assertTrue(signed)
     for tx in signed:
       self.assertLessEqual(tx["gas"] * tx["gasPrice"], seed._wei(seed.DEFAULT_ETH_CAP))
+
+  def _real_sender_eth(self, l1_fee):
+    """A fake chain the real sender runs against; `l1_fee` is what the GasPriceOracle answers (or raises)."""
+    eth = FakeEth()
+    eth.get_transaction_count = lambda address, block: 0
+    eth.get_balance = lambda address: 10**18
+    eth.sent_raw = []
+    eth.send_raw_transaction = lambda raw: eth.sent_raw.append(raw) or b"\x01" * 32
+    eth.oracle_calls = []
+
+    def call(tx):
+      eth.oracle_calls.append(tx)
+      if isinstance(l1_fee, Exception):
+        raise l1_fee
+      return int(l1_fee).to_bytes(32, "big")
+
+    eth.call = call
+    return eth
+
+  def _send_real(self, eth, cap_wei):
+    call = seed.registry.audit_checkpoint_args(KEY, 84532, REGISTRY, {
+      "chainIdHash": b"\x01" * 32, "seqFrom": 1, "seqTo": 2, "rootHash": b"\x02" * 32})
+    return REAL_SEND(SimpleNamespace(eth=eth), KEY, REGISTRY, seed.FUNCTION, call, chain_id=84532, max_cost_wei=cap_wei)
+
+  def test_the_l1_data_fee_of_the_signed_transaction_counts_against_the_cap(self):
+    # L2 worst case: 120_000 gas * 1 gwei = 1.2e14 wei; cap 2e14 fits it. An L1 fee of 1e14 (+25% margin) does not.
+    eth = self._real_sender_eth(10**14)
+    with self.assertRaises(rr.RegistryError) as raised:
+      self._send_real(eth, 2 * 10**14)
+    self.assertEqual(raised.exception.name, "over_cost_cap")
+    self.assertEqual(eth.sent_raw, [])
+    self.assertEqual(eth.oracle_calls[0]["to"], rr.L1_GAS_PRICE_ORACLE)
+
+  def test_a_small_l1_data_fee_within_the_cap_is_sent(self):
+    eth = self._real_sender_eth(10**10)
+    eth.wait_for_transaction_receipt = lambda h, timeout: {"status": 1}
+    with patch.object(rr, "receipt_event", lambda *a: {}):
+      self._send_real(eth, 2 * 10**14)
+    self.assertEqual(len(eth.sent_raw), 1)
+
+  def test_an_l1_fee_oracle_that_fails_refuses_the_send(self):
+    eth = self._real_sender_eth(RuntimeError("no oracle"))
+    with self.assertRaises(rr.RegistryError) as raised:
+      self._send_real(eth, 2 * 10**14)
+    self.assertEqual(raised.exception.name, "l1_fee_unavailable")
+    self.assertEqual(eth.sent_raw, [])
+
+  def test_the_l1_fee_in_a_receipt_counts_toward_the_spend(self):
+    # each send: 60_000 gas * 1 gwei = 6e13 wei; four (2.4e14) fit the 5e14 cap; with 8e13 of L1 fee each (5.6e14) they pass it
+    real = fake_send(self.eth)
+
+    def with_l1(*args, **kwargs):
+      tx_hash = real(*args, **kwargs)
+      self.eth.receipts[tx_hash]["l1Fee"] = hex(8 * 10**13)  # RPCs return the quantity as hex
+      return tx_hash
+
+    with patch.object(seed.registry, "send_registry_call", with_l1):
+      code, _, err = self.run_cli(*self.send_args("--eth-cap", "0.0005"))
+    self.assertNotEqual(code, 0)
+    self.assertIn("cap", err)
+    self.assertFalse(self.out.exists())
 
   def test_the_signing_chain_id_is_pinned_to_base_sepolia(self):
     captured = []

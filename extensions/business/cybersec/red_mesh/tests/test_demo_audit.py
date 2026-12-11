@@ -13,7 +13,7 @@ from eth_account import Account
 
 from extensions.business.cybersec.red_mesh.services import demo_audit as da
 from extensions.business.cybersec.red_mesh.services import engagement_anchor as ea
-from extensions.business.cybersec.red_mesh.services.audit_export import export_chain
+from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, export_chain
 from extensions.business.cybersec.red_mesh.services.config import get_demo_audit_config
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
@@ -492,6 +492,13 @@ class TestEndpoints(PluginCase):
                      {"mode": "full", "chain_id": "demo:" + NAMESPACE, "entries": []}):
       answer = self.plugin.verify_audit_chain(self.admin, export=document)
       self.assertEqual((answer["success"], answer["error"], answer["status_code"]), (False, "not_found", 404), document)
+
+  def test_a_refused_demo_document_does_not_use_up_the_callers_rate_limit(self):
+    # RM-308 Codex r2: the 404 came after `take_call`, so the seventh refusal was a 429
+    document = {"mode": "full", "chain_id": da.SAMPLE_CHAIN_ID, "entries": []}
+    for call in range(EXPORT_CALLS_PER_MINUTE + 2):
+      answer = self.plugin.verify_audit_chain(self.admin, export=document)
+      self.assertEqual((answer["error"], answer["status_code"]), ("not_found", 404), call)
 
   def test_the_endpoints_answer_through_the_service(self):
     self.assertTrue(self.append_entry()["success"])

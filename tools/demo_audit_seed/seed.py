@@ -190,6 +190,11 @@ def _estimate_wei(w3, address, registry_address, args):
   return int(gas * GAS_MARGIN) * int(w3.eth.gas_price)
 
 
+def _quantity(value):
+  """A JSON-RPC quantity (`0x` hex string or int; absent is 0), such as the receipt's `l1Fee` on Base."""
+  return int(value, 16) if isinstance(value, str) else int(value or 0)
+
+
 def _hex(value):
   return value if isinstance(value, str) else "0x" + bytes(value).hex()
 
@@ -269,9 +274,11 @@ def send(args, entries, rows, out):
         if exc.name == "over_cost_cap":
           raise SeedError(f"the next send would pass the cap ({args.eth_cap:g} ETH); stopped, nothing written; "
                           "rerun skips what is anchored") from None
+        if exc.name == "l1_fee_unavailable":
+          raise SeedError("the L1 data fee cannot be read, so the cap cannot be kept; nothing sent") from None
         raise
       receipt = _verified_receipt(w3, tx_hash)
-      spent += int(receipt["gasUsed"]) * int(receipt["effectiveGasPrice"])
+      spent += int(receipt["gasUsed"]) * int(receipt["effectiveGasPrice"]) + _quantity(receipt.get("l1Fee"))
       if spent > cap:
         raise SeedError(f"the spend passed the cap ({args.eth_cap:g} ETH) after seq_to {row['seq_to']}; stopped, nothing written")
       print(f"anchored {row['seq_from']}-{row['seq_to']}: {tx_hash}")
