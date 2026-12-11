@@ -84,7 +84,15 @@ class DemoChainView(_AttestationMixin):
 
   `cfg_attestation` is the Demo registry, wallet and network with the Live cadence and budgets; every other attribute
   (log, clock, CStore) is the node's. `__dict__` is the view's own, so the sweep's caches, the registry check and the
-  verifier's caches of the Demo chain never mix with the Live ones."""
+  verifier's caches of the Demo chain never mix with the Live ones.
+
+  The state the Live code keeps on the node as an attribute, and reads back with `getattr`, is declared here as `None`:
+  without it the first read falls through `__getattr__` to the Live value (RM-308 review r1 C1: the Live sweep's
+  last-run time starved the Demo sweep). A new per-chain attribute of that kind must be added to this list."""
+
+  _last_engagement_anchor_sweep = None  # `engagement_anchor.sweep_if_due`
+  _engagement_anchor_skip = None  # `engagement_anchor._note_skip`
+  _attestation_failure_code = None  # `_AttestationMixin` submit attempts
 
   def __init__(self, owner):
     self._owner = owner
@@ -341,14 +349,16 @@ def demo_audit_status(owner):
 # --- the sweep --------------------------------------------------------------------------------------------------------
 
 class _CappedStore:
-  """The checkpoint store with the daily cap on the cutter's writes: a new `pending` row is refused once the session
-  chain has cut `DAILY_ANCHOR_CAP` in 24 hours. Every other write (the sweep's submit and read-back) goes through."""
+  """The checkpoint store with the daily cap on the cutter's writes: a new `pending` row (none stored under its ids) is
+  refused once the session chain has cut `DAILY_ANCHOR_CAP` in 24 hours. Every other write goes through: the sweep's
+  submit and read-back, and the reset of a dropped row, which was counted when it was cut."""
 
   def __init__(self, store, chain_id, cap):
     self._store, self._chain_id, self._cap, self._left = store, chain_id, cap, None
 
   def put(self, kind, *ids, record):
-    if kind == AUDIT_CHECKPOINT_KIND and record.get("status") == "pending" and "tx_hash" not in record:
+    if (kind == AUDIT_CHECKPOINT_KIND and record.get("status") == "pending" and "tx_hash" not in record
+        and self._store.get(kind, *ids) is None):  # a new cut: a reset or stamp of a row already counted passes
       if self._left is None:
         self._left = self._cap - _cuts_today(self._store, self._chain_id)
       if self._left <= 0:

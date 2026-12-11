@@ -18,6 +18,7 @@ from extensions.business.cybersec.red_mesh.services.config import get_demo_audit
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.audit import new_body
+from extensions.business.cybersec.red_mesh.tenancy.audit_checkpoints import checkpoint_ids
 
 from .test_audit_checkpoint import (
   MS0, NAMESPACE, CheckpointCase, PluginCase, T0, append)
@@ -315,6 +316,32 @@ class TestAnchoring(DemoCase):
     self.host.cfg_demo = demo_config(DAILY_ANCHOR_CAP=3)  # the cap raised: the next cut goes through
     self.sweep()
     self.assertEqual([row["seq_to"] for row in self.rows()], [10, 20, 30])
+
+  def test_a_demo_checkpoint_is_cut_even_when_the_live_sweep_ran_just_before_it(self):
+    # RM-308 review r1 C1: the Live sweep's throttle time must not reach the Demo view through the node.
+    self.append(10)
+    for _ in range(3):
+      self.clock += 1000.0
+      ea.sweep_if_due(self.host, self.store, audit=self.audit)  # the process loop runs the Live sweep first
+      da.sweep_demo_audit(self.host)
+    self.assertEqual([row["seq_to"] for row in self.rows()], [10])
+
+  def test_the_demo_view_forwards_no_sweep_state_of_the_node(self):
+    self.host._last_engagement_anchor_sweep = self.clock
+    self.host._engagement_anchor_skip = "live reason"
+    self.host._attestation_failure_code = "live_failure"
+    for name in ("_last_engagement_anchor_sweep", "_engagement_anchor_skip", "_attestation_failure_code"):
+      self.assertIsNone(getattr(self.view, name), name)
+
+  def test_a_dropped_checkpoint_is_reset_after_the_cap_is_reached_and_a_new_cut_is_still_bounded(self):
+    self.append(10)
+    self.sweep()
+    row = self.rows()[0]
+    capped = da._CappedStore(self.session_store, self.session.namespace, 1)  # one cut today: the cap is reached
+    kept = {k: v for k, v in row.items() if k not in ("tx_hash", "nonce", "submitted_at", "block", *ea._RECORD_ENVELOPE)}
+    capped.put(da.AUDIT_CHECKPOINT_KIND, *checkpoint_ids(self.session.namespace, row["seq_to"]), record={**kept, "status": "pending", "reason": "dropped"})
+    with self.assertRaises(da.TenantStoreError):
+      capped.put(da.AUDIT_CHECKPOINT_KIND, *checkpoint_ids(self.session.namespace, 20), record={**kept, "status": "pending", "seq_from": 11, "seq_to": 20})
 
   def test_the_demo_sweep_never_touches_the_deployment_chain(self):
     append(self.audit, 10)
