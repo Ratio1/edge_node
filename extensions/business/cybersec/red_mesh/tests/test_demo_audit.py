@@ -275,6 +275,15 @@ class TestList(SampleCase):
     self.assertEqual([entry["seq"] for entry in listed], [8, 9, 10, 11, 12])  # the newest, never the oldest
     self.assertTrue(da.demo_audit_verify(self.host, source="session")["data"]["ok"])  # the chain itself is whole
 
+  def test_a_sample_with_a_malformed_checkpoint_row_is_invalid_and_the_session_entries_still_list(self):
+    document = self.ship()
+    for rows in ([None], [{"seq_to": "ten"}], [[1]]):
+      self.path.write_text(json.dumps({**document, "checkpoints": rows}))
+      self.assertEqual(da.load_sample()[1], "sample_invalid", rows)
+      self.append(1)
+      listed = da.demo_audit_list(self.host, tenant_id=DEMO_TENANT)["data"]["entries"]
+      self.assertTrue(listed and all(entry["source"] == "session" for entry in listed))
+
   def test_paging_walks_the_merged_list_once(self):
     self.ship()
     self.append(5)
@@ -340,6 +349,26 @@ class TestAnchoring(DemoCase):
     self.host.cfg_demo = demo_config(DAILY_ANCHOR_CAP=3)  # the cap raised: the next cut goes through
     self.sweep()
     self.assertEqual([row["seq_to"] for row in self.rows()], [10, 20, 30])
+
+  def test_a_second_sweep_with_an_older_view_of_the_cap_does_not_pass_the_cap(self):
+    # RM-308 Codex r1: sweep A counted its slots before sweep B cut; A then spent a slot B had taken.
+    self.append(10)
+    self.sweep()  # one cut today
+    row = self.rows()[0]
+    kept = {k: v for k, v in row.items() if k not in ("tx_hash", "nonce", "submitted_at", "block", *ea._RECORD_ENVELOPE)}
+    cut = lambda store, seq: store.put(da.AUDIT_CHECKPOINT_KIND, *checkpoint_ids(self.session.namespace, seq),
+                                       record={**kept, "status": "pending", "seq_from": seq - 9, "seq_to": seq})
+    first = da._CappedStore(self.session_store, self.session.namespace, 3)
+    second = da._CappedStore(self.session_store, self.session.namespace, 3)
+    cut(first, 20)
+    cut(second, 30)  # three cuts: the cap
+    with self.assertRaises(da.TenantStoreError):
+      cut(first, 40)
+
+  def test_the_demo_checkpoint_row_warning_state_is_not_the_nodes(self):
+    self.host._audit_checkpoint_rows_over = True  # the Live store is over its threshold
+    self.session_store.list_audit_checkpoints(self.session.namespace)  # a Demo read, under the threshold
+    self.assertTrue(self.host._audit_checkpoint_rows_over)
 
   def test_a_demo_checkpoint_is_cut_even_when_the_live_sweep_ran_just_before_it(self):
     # RM-308 review r1 C1: the Live sweep's throttle time must not reach the Demo view through the node.

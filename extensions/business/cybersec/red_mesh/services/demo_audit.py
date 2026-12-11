@@ -19,6 +19,7 @@ Rules the code below keeps:
   checkpoints cut in any 24 hours, by refusing the cutter's write once the cap is reached.
 """
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -143,7 +144,8 @@ def _session_chain_id(owner):
 
 def _session(owner):
   chain_id = _session_chain_id(owner)
-  return CstoreTenantAdministrationStore(owner, chain_id), CstoreAuditStore(owner, chain_id)
+  view = chain_view(owner)  # the stores keep per-chain state (the row-count warning) on their owner: the view's own
+  return CstoreTenantAdministrationStore(view, chain_id), CstoreAuditStore(view, chain_id)
 
 
 def load_sample():
@@ -169,7 +171,8 @@ def _read_sample():
   if (not isinstance(document, dict) or document.get("format") != FORMAT or document.get("version") != VERSION
       or document.get("chain_id") != SAMPLE_CHAIN_ID or document.get("mode") != "full"
       or document.get("anchor_root") is not None
-      or not isinstance(document.get("entries"), list) or not isinstance(document.get("checkpoints"), list)):
+      or not isinstance(document.get("entries"), list) or not isinstance(document.get("checkpoints"), list)
+      or any(not isinstance(row, dict) or type(row.get("seq_to")) is not int for row in document["checkpoints"])):
     return None, "sample_invalid"
   for position, entry in enumerate(document["entries"], start=1):
     try:
@@ -350,22 +353,26 @@ def demo_audit_status(owner):
 
 # --- the sweep --------------------------------------------------------------------------------------------------------
 
+_CAP_LOCK = threading.Lock()
+
+
 class _CappedStore:
   """The checkpoint store with the daily cap on the cutter's writes: a new `pending` row (none stored under its ids) is
   refused once the session chain has cut `DAILY_ANCHOR_CAP` in 24 hours. Every other write goes through: the sweep's
   submit and read-back, and the reset of a dropped row, which was counted when it was cut."""
 
   def __init__(self, store, chain_id, cap):
-    self._store, self._chain_id, self._cap, self._left = store, chain_id, cap, None
+    self._store, self._chain_id, self._cap = store, chain_id, cap
 
   def put(self, kind, *ids, record):
-    if (kind == AUDIT_CHECKPOINT_KIND and record.get("status") == "pending" and "tx_hash" not in record
-        and self._store.get(kind, *ids) is None):  # a new cut: a reset or stamp of a row already counted passes
-      if self._left is None:
-        self._left = self._cap - _cuts_today(self._store, self._chain_id)
-      if self._left <= 0:
-        raise TenantStoreError("demo_audit_daily_cap")
-      self._left -= 1
+    if (kind == AUDIT_CHECKPOINT_KIND and record.get("status") == "pending" and "tx_hash" not in record):
+      # simplicity: the lock covers the sweeps of this process only; two nodes sharing a CStore can still both read
+      # "one slot left"; revisit when Demo runs on more than one node (the cap is a cost bound of a few cuts)
+      with _CAP_LOCK:  # count, check and write as one step, with no count carried over from before another sweep
+        if self._store.get(kind, *ids) is None:  # a new cut: a reset or stamp of a row already counted passes
+          if _cuts_today(self._store, self._chain_id) >= self._cap:
+            raise TenantStoreError("demo_audit_daily_cap")
+        return self._store.put(kind, *ids, record=record)
     return self._store.put(kind, *ids, record=record)
 
   def __getattr__(self, name):
