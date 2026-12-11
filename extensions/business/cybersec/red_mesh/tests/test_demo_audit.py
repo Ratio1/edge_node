@@ -13,13 +13,14 @@ from eth_account import Account
 
 from extensions.business.cybersec.red_mesh.services import demo_audit as da
 from extensions.business.cybersec.red_mesh.services import engagement_anchor as ea
-from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, FORMAT, MAX_EXPORT_ENTRIES, VERSION, export_chain
+from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, FORMAT, MAX_EXPORT_ENTRIES, VERSION, check_export, export_chain
 from extensions.business.cybersec.red_mesh.services.config import get_demo_audit_config
 from extensions.business.cybersec.red_mesh.services.redmesh_registry import audit_chain_id_hash
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.audit import new_body
 from extensions.business.cybersec.red_mesh.tenancy.audit_checkpoints import checkpoint_ids
+from extensions.business.cybersec.red_mesh.tenancy.audit_verify import verify_entries
 
 from .test_audit_checkpoint import (
   MS0, NAMESPACE, CheckpointCase, PluginCase, T0, append)
@@ -85,11 +86,22 @@ class TestConfig(unittest.TestCase):
     self.assertEqual((config["ACTIVE"], config["ANCHOR_READY"]), (True, False))
 
 
+def isolate_seed(case):
+  """Point `da.SEED_PATH` at a per-test temp path (no file yet, so no sample) instead of the shipped `seed_v1.json`."""
+  directory = tempfile.TemporaryDirectory()
+  case.addCleanup(directory.cleanup)
+  case.path = Path(directory.name) / "seed_v1.json"
+  patcher = patch.object(da, "SEED_PATH", case.path)
+  patcher.start()
+  case.addCleanup(patcher.stop)
+
+
 class DemoCase(CheckpointCase):
   """The Demo chains over the memory CStore and the fake chain; the Demo registry and wallet are the Demo ones."""
 
   def setUp(self):
     super().setUp()
+    isolate_seed(self)
     self.host.cfg_demo = demo_config()
     self.host._stream_id = NAMESPACE
     self.host.cfg_attestation["AUDIT_CHECKPOINT_ENTRIES"] = 10
@@ -192,12 +204,6 @@ class SampleCase(DemoCase):
     self.sample_store = CstoreTenantAdministrationStore(self.host, da.SAMPLE_CHAIN_ID)
     self.sample_audit = CstoreAuditStore(self.host, da.SAMPLE_CHAIN_ID)
     self.append(10, audit=self.sample_audit, start_ms=MS0 - 10**9)
-    self.directory = tempfile.TemporaryDirectory()
-    self.addCleanup(self.directory.cleanup)
-    self.path = Path(self.directory.name) / "seed_v1.json"
-    patcher = patch.object(da, "SEED_PATH", self.path)
-    patcher.start()
-    self.addCleanup(patcher.stop)
 
   def ship(self):
     for minutes in (0, 1):
@@ -254,6 +260,26 @@ class TestSample(SampleCase):
     document = export_chain(self.view, self.sample_store, self.sample_audit)
     self.path.write_text(json.dumps(document))
     self.assertEqual(da.load_sample(), (None, "sample_invalid"))
+
+
+class TestShippedSeed(DemoCase):
+  """The `seed_v1.json` in the repo, read from its real path: it stays a valid sample. Its anchors name the real Base
+  Sepolia registry and chain, which the fake chain here is not, so the pins are set to the file's own and the entries
+  are walked without reading the chain."""
+
+  def test_the_shipped_seed_loads_passes_check_export_and_its_entries_verify(self):
+    shipped = Path(da.__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"
+    with patch.object(da, "SEED_PATH", shipped):
+      document, reason = da.load_sample()
+    self.assertEqual((reason, document["chain_id"]), (None, da.SAMPLE_CHAIN_ID))
+    row = document["checkpoints"][0]
+    self.host.cfg_demo["AUDIT"]["REGISTRY_ADDRESS"] = row["registry"]
+    self.view._attestation_expected_chain_id = lambda: row["chain_id_evm"]
+    check_export(self.view, document)
+    result = verify_entries(document["entries"], chain_id=document["chain_id"], mode="full",
+                            checkpoints=document["checkpoints"], head=None)
+    self.assertTrue(result["ok"], result)
+    self.assertEqual(result["entries"], len(document["entries"]))
 
 
 class TestList(SampleCase):
@@ -436,6 +462,7 @@ class TestEndpoints(PluginCase):
 
   def setUp(self):
     super().setUp()
+    isolate_seed(self)
     self.plugin.cfg_demo = demo_config()
     self.plugin.cfg_attestation = {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": REGISTRY}
     patcher = patch("extensions.business.cybersec.red_mesh.pentester_api_01.validate_backend_token",
