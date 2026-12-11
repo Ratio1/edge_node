@@ -440,6 +440,11 @@ class TestEndpoints(PluginCase):
       self.assertEqual((answer["success"], answer["error"], answer["status_code"]), (False, "not_found", 404))
     live = self.plugin.list_audit_events(self.admin)["data"]["entries"]
     self.assertEqual([entry["tenant_id"] for entry in live], ["tenant-x"])
+    for caller in (self.alice, self.admin):  # verify and export refuse a Demo tenant id too, and export writes nothing
+      for call in (self.plugin.verify_audit_chain, self.plugin.export_audit_chain):
+        answer = call(caller, tenant_id=DEMO_TENANT)
+        self.assertEqual((answer["success"], answer["error"], answer["status_code"]), (False, "not_found", 404))
+    self.assertEqual(self.audit.raw_head(), head)
 
   def test_the_endpoints_answer_through_the_service(self):
     self.assertTrue(self.append_entry()["success"])
