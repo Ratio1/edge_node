@@ -1,8 +1,8 @@
 kmonitor
-# The SDK provides bounded R1FS reads, compatible document decryption, and the in-memory oracle credential.
-ratio1>=3.5.74
-# The runtime supports explicit HTTP acceptance, signed worker observations, and credential-safe startup.
-naeural_core>=7.7.365
+# The SDK supports private dAuth intake for stock node and standalone MQTT consumers.
+ratio1>=3.5.77
+# Core supplies the node credential holder and scoped handoffs to stock consumers.
+naeural_core>=7.7.368
 decentra-vision
 python-telegram-bot[rate-limiter]
 protobuf
