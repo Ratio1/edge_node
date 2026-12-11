@@ -23,6 +23,7 @@ KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 KEY_ADDRESS = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
 REGISTRY = to_checksum_address("0x" + "ab" * 20)
 RPC = "https://rpc.invalid.example/never-called"
+REAL_SEND = rr.send_registry_call  # setUp patches the module attribute
 
 
 class FakeEth:
@@ -192,6 +193,45 @@ class TestSend(SeedCase):
     self.assertIn("cap", err)
     self.assertLess(len(self.eth.sent), 4)
     self.assertFalse(self.out.exists())
+
+  def test_the_cap_is_checked_against_the_gas_that_is_signed_not_an_earlier_read(self):
+    # the plan fits; the price then jumps after the one preflight read, before the signing read
+    reads = {"n": 0}
+
+    class Rising(FakeEth):
+      @property
+      def gas_price(self):
+        reads["n"] += 1
+        return 10**9 if reads["n"] <= 1 else 10**12
+
+    rising = Rising()
+    rising.get_transaction_count = lambda address, block: 0
+    rising.get_balance = lambda address: 10**18
+    raw_sent = []
+    rising.send_raw_transaction = lambda raw: raw_sent.append(raw)
+    with patch.object(seed, "_connect", lambda url: SimpleNamespace(eth=rising)), \
+         patch.object(seed.registry, "send_registry_call", REAL_SEND):
+      code, _, err = self.run_cli(*self.send_args())
+    self.assertNotEqual(code, 0)
+    self.assertEqual(raw_sent, [])
+    self.assertIn("cap", err)
+
+  def test_the_signing_chain_id_is_pinned_to_base_sepolia(self):
+    captured = []
+    real = fake_send(self.eth)
+
+    def spy(*args, **kwargs):
+      captured.append(kwargs.get("chain_id"))
+      return real(*args, **kwargs)
+
+    with patch.object(seed.registry, "send_registry_call", spy):
+      self.run_cli(*self.send_args())
+    self.assertEqual(set(captured), {84532})
+
+  def test_a_chain_id_that_changes_after_the_check_is_refused_by_the_sender(self):
+    self.eth.chain_id = 8453
+    with self.assertRaises(rr.RegistryError):
+      REAL_SEND(SimpleNamespace(eth=self.eth), KEY, REGISTRY, seed.FUNCTION, [], chain_id=84532)
 
   def test_a_failure_that_is_not_a_seed_refusal_prints_one_clean_line_and_exits_nonzero(self):
     def reverted(*args, **kwargs):

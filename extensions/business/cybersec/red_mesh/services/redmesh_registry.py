@@ -253,11 +253,12 @@ def sign_registry_call(w3, private_key: str, registry_address: str, function_nam
   return raw, "0x" + keccak(bytes(raw)).hex(), nonce
 
 
-def _prepare(w3, private_key, registry_address, function_name, args, chain_id):
+def _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei=None):
   """The signed raw transaction and its nonce.
 
   Pending nonce; a gas estimate that reverts raises the decoded `RegistryError` (an `AlreadyAnchored` among
-  them); the sender's balance must cover the gas.
+  them); the sender's balance must cover the gas. `max_cost_wei` bounds the worst-case cost (gas limit times
+  price) of the values that are signed.
   """
   from eth_account import Account
   account = Account.from_key(private_key)
@@ -273,6 +274,8 @@ def _prepare(w3, private_key, registry_address, function_name, args, chain_id):
     raise
   gas_price = int(w3.eth.gas_price)
   tx["gas"], tx["gasPrice"] = gas + gas // 5, gas_price
+  if max_cost_wei is not None and tx["gas"] * gas_price > max_cost_wei:
+    raise RegistryError("over_cost_cap", "the transaction's worst-case cost is over the allowed cost")
   if int(w3.eth.get_balance(account.address)) < tx["gas"] * gas_price:
     raise RegistryError("insufficient_funds", "the transaction key cannot pay for the gas")
   tx.pop("from")
@@ -280,13 +283,17 @@ def _prepare(w3, private_key, registry_address, function_name, args, chain_id):
   return getattr(signed, "raw_transaction", None) or signed.rawTransaction, nonce
 
 
-def _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries):
+def _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries, chain_id=None, max_cost_wei=None):
   """Sign and send; the hash as the RPC returned it. Retried when the node says "nonce too low" (several nodes
-  share the key). `send_registry_call` adds the wait."""
-  chain_id = int(w3.eth.chain_id)
+  share the key). `send_registry_call` adds the wait. A pinned `chain_id` is signed as given and refused when
+  the RPC answers another one."""
+  live = int(w3.eth.chain_id)
+  if chain_id is not None and live != chain_id:
+    raise RegistryError("wrong_chain", f"the RPC is on chain {live}, not the pinned {chain_id}")
+  chain_id = live
   attempt = 0
   while True:
-    raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, chain_id)
+    raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei)
     try:
       return w3.eth.send_raw_transaction(raw), nonce
     except Exception as exc:
@@ -297,12 +304,13 @@ def _broadcast(w3, private_key, registry_address, function_name, args, nonce_ret
 
 
 def send_registry_call(w3, private_key: str, registry_address: str, function_name: str, args, *,
-                       nonce_retries: int = 2, receipt_timeout: int = 120) -> str:
+                       nonce_retries: int = 2, receipt_timeout: int = 120, chain_id=None, max_cost_wei=None) -> str:
   """Send one registry transaction from the deployment key and wait for it; the transaction hash.
 
   A mined revert raises; so does a status-1 receipt without the registry's event.
   """
-  tx_hash, _ = _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries)
+  tx_hash, _ = _broadcast(w3, private_key, registry_address, function_name, args, nonce_retries,
+                              chain_id, max_cost_wei)
   receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=receipt_timeout)
   if receipt["status"] != 1:
     raise RegistryError("reverted", f"registry transaction {_tx_hash_hex(tx_hash)} was mined as a revert")

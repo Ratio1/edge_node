@@ -262,9 +262,14 @@ def send(args, entries, rows, out):
     event = anchored.get(row["seq_to"])
     if event is None:
       call = registry.audit_checkpoint_args(key, BASE_SEPOLIA_CHAIN_ID, args.registry, message(row))
-      if spent + _estimate_wei(w3, address, args.registry, call) > cap:
-        raise SeedError(f"the next send would pass the cap ({args.eth_cap:g} ETH); stopped, nothing written; rerun skips what is anchored")
-      tx_hash = registry.send_registry_call(w3, key, args.registry, FUNCTION, call)
+      try:  # the sender checks the cap against the gas limit and price it signs: no read between check and signature
+        tx_hash = registry.send_registry_call(w3, key, args.registry, FUNCTION, call, chain_id=BASE_SEPOLIA_CHAIN_ID,
+                                              max_cost_wei=cap - spent)
+      except registry.RegistryError as exc:
+        if exc.name == "over_cost_cap":
+          raise SeedError(f"the next send would pass the cap ({args.eth_cap:g} ETH); stopped, nothing written; "
+                          "rerun skips what is anchored") from None
+        raise
       receipt = _verified_receipt(w3, tx_hash)
       spent += int(receipt["gasUsed"]) * int(receipt["effectiveGasPrice"])
       if spent > cap:
