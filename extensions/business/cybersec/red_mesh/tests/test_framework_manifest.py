@@ -221,7 +221,9 @@ class TestManifestSchema(unittest.TestCase):
     for bad_title in (None, "", 5, "x" * 121):  # a display title of 1..120 characters
       cases.append((lambda m, t=bad_title: m["packs"][0].update(title=t), None))
     for bad_label in ("", "  ", 5):  # optional page label: a non-empty string when present
-      cases.append((lambda m, t=bad_label: m["packs"][0].update(assessment_label=t), "assessment_label"))
+      cases.append((lambda m, t=bad_label: m["packs"][0].update(scoring="compliance_status.v1", assessment_label=t), "assessment_label"))
+    cases.append((lambda m: m["packs"][0].update(scoring="compliance_status.v1", assessment_label="x" * 81), "assessment_label"))  # too long
+    cases.append((lambda m: m["packs"][0].update(scoring="other.v1", assessment_label="Fine"), "assessment_label"))  # not a status pack
     for number, (edit, key) in enumerate(cases):
       with self.subTest(case=number, key=key):
         static_dir(self, with_fixtures=False, edit=edit)
