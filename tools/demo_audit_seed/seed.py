@@ -315,6 +315,9 @@ def main(argv=None):
   except SeedError as exc:
     print(f"refused: {exc}", file=sys.stderr)
     return 1
+  except Exception as exc:  # a revert, a receipt timeout, an RPC error: the type only, a message may carry a transaction
+    print(f"failed: {type(exc).__name__} (nothing written; a rerun skips what is anchored)", file=sys.stderr)
+    return 1
   args.out.parent.mkdir(parents=True, exist_ok=True)
   args.out.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
   print(f"wrote {args.out}")

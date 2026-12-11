@@ -193,6 +193,18 @@ class TestSend(SeedCase):
     self.assertLess(len(self.eth.sent), 4)
     self.assertFalse(self.out.exists())
 
+  def test_a_failure_that_is_not_a_seed_refusal_prints_one_clean_line_and_exits_nonzero(self):
+    def reverted(*args, **kwargs):
+      raise seed.registry.RegistryError("reverted " + KEY)  # even a message that carried key material is never echoed
+
+    with patch.object(seed.registry, "send_registry_call", reverted):
+      code, out, err = self.run_cli(*self.send_args())
+    self.assertEqual(code, 1)
+    self.assertEqual(err.strip(), "failed: RegistryError (nothing written; a rerun skips what is anchored)")
+    self.assertNotIn(KEY, out + err)
+    self.assertNotIn("Traceback", out + err)
+    self.assertFalse(self.out.exists())
+
   def test_a_checkpoint_already_anchored_is_skipped_and_its_transaction_reused(self):
     entries = seed.build_entries()
     rows = seed.cut_checkpoints(entries)
