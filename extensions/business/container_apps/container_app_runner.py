@@ -300,6 +300,8 @@ _CONFIG = {
   },
   "ENV": {},                # dict of env vars for the container
   "DYNAMIC_ENV": {},        # backend dynamic env definition; Deeploy may compile DYNAMIC_ENV_UI into this
+  "R1FS_ENABLED": False,    # Opt in to the node's R1FS endpoints in this container.
+  "CSTORE_ENABLED": False,  # Opt in to the node's ChainStore endpoints, peers, and managed auth environment.
   "PER_NODE_CONFIG": {},    # Deeploy per-node overlays; materialized locally by node address/index
   "PER_NODE_TARGET_NODES": [], # Full Deeploy target order used for PER_NODE_CONFIG.byIndex
   "ENV_OVERRIDES": {
@@ -2981,10 +2983,11 @@ class ContainerAppRunnerPlugin(
     # any prior container with this name before each launch, and
     # stop_container() explicitly removes on graceful stop -- so the
     # cleanup story is covered without Docker auto-removing.
+    disabled_storage_keys = self._disabled_storage_env_keys()  # Reset and sync can start with a cached environment.
     run_kwargs = dict(
       detach=True,
       ports=self.inverted_ports_mapping,
-      environment=self.env,
+      environment={key: value for key, value in self.env.items() if key not in disabled_storage_keys},
       volumes=self.volumes,
       name=self.container_name,
       nano_cpus=nano_cpu_limit,

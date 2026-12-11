@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from math import isfinite
+from secrets import token_urlsafe
 
 from naeural_core.constants import BASE_CT
 from naeural_core.main.net_mon import NetMonCt
@@ -44,13 +45,19 @@ from extensions.business.deeploy.selected_secrets import (
 
 from extensions.business.deeploy.container_allocations import allocated_resources, legacy_stack_ram_witness, validate_native_limits
 from extensions.utils.memory_formatter import parse_memory_to_mb, size_bytes
-from extensions.business.container_apps.container_utils import validate_exposed_ports_origin_tls_options
+from extensions.business.container_apps.container_utils import (
+  CSTORE_AUTH_ENV_KEYS,
+  CSTORE_AUTH_SECRET_ENV_KEYS,
+  STORAGE_ENV_FLAGS,
+  validate_exposed_ports_origin_tls_options,
+)
 from extensions.utils.per_node_config import (
   CANONICAL_PER_NODE_CONFIG_KEY,
   PER_NODE_CONFIG_KEYS,
   PER_NODE_CONFIG_STRUCTURED_KEYS,
   deep_merge_config,
   iter_overlays as iter_per_node_overlays,
+  lookup_keys,
   normalize_config as normalize_per_node_config,
   overlay_for_node as per_node_overlay_for_node,
   validate_selectors as validate_per_node_selectors,
@@ -93,10 +100,8 @@ DEEPLOY_DAUTH_SECRET_PATH_SUFFIXES = (
   ("EXPOSED_PORTS", "*", "tunnel", "token"),
   ("VCS_DATA", "TOKEN"),
   ("CR_DATA", "PASSWORD"),
-  ("ENV", "R1EN_CSTORE_AUTH_SECRET"),
   # A volume-sync set's secret: kept out of the stored pipeline even when a client sends no secret_paths for it.
   ("ENV", "R1EN_SYNC_SECRET"),
-  ("ENV", "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD"),
   ("ENV", "CF_TUNNEL_TOKEN"),
   ("ENV", "CRDB_PASSWORD"),
   ("ENV", "CRDB_CA_CRT"),
@@ -868,10 +873,6 @@ class _DeeployMixin:
     )
     plugins = self.deeploy_prepare_plugins(inputs, app_id=app_id)
     self._validate_dependency_tree(inputs)
-    plugins = self._ensure_runner_cstore_auth_env(
-      app_id=app_id,
-      prepared_plugins=plugins,
-    )
     job_id = inputs.get(DEEPLOY_KEYS.JOB_ID, None)
     project_id = inputs.get(DEEPLOY_KEYS.PROJECT_ID, None)
     job_tags = inputs.get(DEEPLOY_KEYS.JOB_TAGS, [])
@@ -1055,6 +1056,7 @@ class _DeeployMixin:
         owner=owner,
         prepared_deploy_plan=prepared_deploy_plan,
       )
+      prepared_pipeline_configs = self._prepare_runner_storage_configs(prepared_pipeline_configs)
 
     saved_pipeline = None
     for addr, pipeline_config in prepared_pipeline_configs.items():
@@ -1116,6 +1118,9 @@ class _DeeployMixin:
     """Redact exact command metadata and reconstruct its complete bundle."""
     redacted_configs = {}
     merged_new_secrets = None
+    pipeline_configs = self._prepare_runner_storage_configs(
+      pipeline_configs, prior_pipeline, identity_aliases=current_identity_aliases,
+    )
     for node, pipeline in pipeline_configs.items():
       pipeline = self.deepcopy(pipeline)
       inherit_selections(
@@ -1130,15 +1135,20 @@ class _DeeployMixin:
       )
     if not redacted_configs:
       raise ValueError("Cannot stage Deeploy metadata without target pipeline configs.")
-    representative = next(iter(redacted_configs.values()))
-    bundle = self._build_complete_dauth_job_secret_bundle(
-      job_id=job_id,
-      redacted_pipeline=representative,
-      new_job_secrets=merged_new_secrets,
-      prior_bundle=prior_bundle,
-      prior_pipeline=prior_pipeline,
-      current_identity_aliases=current_identity_aliases,
-    )
+    bundle = {"job_id": str(job_id), "job_secrets": {}}
+    for pipeline in redacted_configs.values():
+      # A credential needed only on one opt-in target may be absent from the representative config.
+      target_bundle = self._build_complete_dauth_job_secret_bundle(
+        job_id=job_id,
+        redacted_pipeline=pipeline,
+        new_job_secrets=merged_new_secrets,
+        prior_bundle=prior_bundle,
+        prior_pipeline=prior_pipeline,
+        current_identity_aliases=current_identity_aliases,
+      )
+      bundle["job_secrets"] = self._merge_deeploy_dauth_secret_fragments(
+        bundle["job_secrets"], target_bundle["job_secrets"], reject_conflicts=True,
+      )
     return redacted_configs, bundle
 
   def _reconcile_dauth_job_secrets(self, job_id, pipeline_configs, current_identity_aliases=None):
@@ -2268,6 +2278,15 @@ class _DeeployMixin:
     """
     index_str = f" at index {index}" if index is not None else ""
 
+    if str(signature).upper() in CONTAINERIZED_APPS_SIGNATURES:
+      # Validate all signed selectors, including an override hidden by a more specific one.
+      for settings in (plugin_instance, *iter_per_node_overlays(
+        next((plugin_instance[key] for key in PER_NODE_CONFIG_KEYS if key in plugin_instance), None),
+      )):
+        for flag in STORAGE_ENV_FLAGS:
+          if flag in settings and type(settings[flag]) is not bool:
+            raise ValueError(f"{flag}, when present, must be a JSON boolean.")
+
     # Type-specific validation
     if signature in CONTAINERIZED_APPS_SIGNATURES:
       # Check IMAGE field
@@ -2472,74 +2491,148 @@ class _DeeployMixin:
     return inputs
 
 
-  def _ensure_runner_cstore_auth_env(self, app_id, prepared_plugins):
+  @staticmethod
+  def _runner_storage_overlays(instance):
     """
-    Ensure container/worker runners get default CSTORE auth env vars when missing.
+    Index a runner's per-node settings by selector.
+
+    The returned values refer to the original dictionaries so credential paths
+    preserve their submitted spelling through secret extraction.
 
     Parameters
     ----------
-    app_id : str
-      Pipeline identifier used to build deterministic auth keys.
-    prepared_plugins : list
-      Prepared plugins payload (list of plugin dicts).
+    instance : dict
+        Runner configuration containing an optional canonical PER_NODE_CONFIG.
 
     Returns
     -------
-    list | None
-      Plugins list with injected defaults when applicable.
+    dict
+        Raw overlay dictionaries indexed by selector.
+
+    Examples
+    --------
+    >>> _DeeployMixin._runner_storage_overlays({})
+    {}
     """
-    try:
-      if not app_id or not isinstance(prepared_plugins, list):
-        return prepared_plugins
+    raw = instance.get(CANONICAL_PER_NODE_CONFIG_KEY) or {}
+    if not any(key in raw for key in PER_NODE_CONFIG_STRUCTURED_KEYS):
+      return {("node", str(node)): overlay for node, overlay in raw.items()}
+    overlays = {}
+    for section, entries in raw.items():
+      kind = section.replace("_", "").lower()  # Treat API section aliases as the same selector.
+      if kind == "default":
+        if entries:
+          overlays[("default", None)] = entries
+      elif entries:
+        for key, overlay in entries.items():
+          selector = ("index", int(key)) if kind == "byindex" else ("node", str(key))
+          overlays[selector] = overlay
+    return overlays
 
-      target_signatures = set(CONTAINERIZED_APPS_SIGNATURES)
-      hkey_name = "R1EN_CSTORE_AUTH_HKEY"
-      secret_name = "R1EN_CSTORE_AUTH_SECRET"
-      admin_pwd_name = "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD"
-      admin_user_name = "REDMESH_BOOTSTRAP_ADMIN_USERNAME"
+  def _prepare_runner_storage_configs(
+    self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None,
+  ):
+    """
+    Preserve owner-authorized storage settings and prepare missing CStore auth.
 
-      for plugin in prepared_plugins:
-        signature = plugin.get(self.ct.CONFIG_PLUGIN.K_SIGNATURE)
-        normalized_signature = str(signature).upper() if signature else None
-        if normalized_signature not in target_signatures:
+    Parameters
+    ----------
+    pipeline_configs : dict
+        Desired pipeline configurations by target node.
+    prior_pipeline : dict, optional
+        Published configuration used for legacy or newly added targets.
+    prior_configs : dict, optional
+        Exact previous configurations of retained targets.
+    identity_aliases : dict, optional
+        Approved mappings from a new replica identity to its source.
+
+    Returns
+    -------
+    dict
+        Copies with retained owner values and any new credentials, ready for dAuth redaction.
+
+    Examples
+    --------
+    >>> coordinator._prepare_runner_storage_configs({})  # doctest: +SKIP
+    {}
+    """
+    def inherit(current, previous, overlay=False):
+      # The per-node contract accepts any casing for configuration keys; ENV variable names stay exact.
+      current_keys = {key.upper() if overlay else key: key for key in current}
+      previous_keys = {key.upper() if overlay else key: key for key in previous}
+      for flag in STORAGE_ENV_FLAGS:
+        if flag in previous_keys and flag not in current_keys:
+          current[flag] = previous[previous_keys[flag]]  # Omitted fields keep their saved setting.
+      env_key = current_keys.get("ENV", "ENV")
+      prior_env = previous.get(previous_keys.get("ENV", "ENV"))
+      if isinstance(prior_env, dict):
+        for key in CSTORE_AUTH_ENV_KEYS:
+          if key in prior_env and isinstance(current.get(env_key, {}), dict):
+            current.setdefault(env_key, {}).setdefault(key, prior_env[key])
+
+    prepared = {node: copy.deepcopy(pipeline) for node, pipeline in pipeline_configs.items()}
+    canonical = list(iter_instances(prior_pipeline))
+    logical_sources = {}
+    prior_auth = {}
+    for prior_config in [prior_pipeline, *(prior_configs or {}).values()]:
+      instances = list(iter_instances(prior_config))
+      # Authorized scale-up copies have the same slots and names but can carry distinct replica IDs.
+      if [(identity[0], row.get("plugin_name")) for identity, row in instances] == [
+        (identity[0], row.get("plugin_name")) for identity, row in canonical
+      ]:
+        for (identity, _), (logical, _) in zip(instances, canonical):
+          if identity[0] in CONTAINERIZED_APPS_SIGNATURES and logical_sources.setdefault(identity, logical) != logical:
+            raise ValueError("A runner replica has an ambiguous saved storage identity.")
+      for identity, previous in instances:
+        env = previous.get("ENV", {})
+        if identity[0] in CONTAINERIZED_APPS_SIGNATURES and isinstance(env, dict):
+          for key in CSTORE_AUTH_ENV_KEYS:
+            if key in env:
+              logical = logical_sources.get(identity, identity)
+              prior_auth.setdefault(logical, {}).setdefault(key, env[key])
+
+    defaults = {}
+    for node, pipeline in prepared.items():
+      prior = dict(iter_instances((prior_configs or {}).get(node, prior_pipeline)))
+      for identity, instance in iter_instances(pipeline):
+        signature, instance_id = identity
+        if signature not in CONTAINERIZED_APPS_SIGNATURES:
           continue
-        # endif signature check
+        source = (identity_aliases or {}).get(identity, identity)
+        previous = prior.get(source, {})
+        inherit(instance, previous)
+        previous_overlays = self._runner_storage_overlays(previous)
+        for selector, overlay in self._runner_storage_overlays(instance).items():
+          inherit(overlay, previous_overlays.get(selector, {}), overlay=True)
 
-        instances = plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []
-        if not isinstance(instances, list) or not instances:
+        targets = instance.get("PER_NODE_TARGET_NODES") or instance.get("CHAINSTORE_PEERS") or []
+        if not isinstance(targets, list):
+          targets = []  # Match the runner's handling of older non-list target metadata.
+        node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
+        raw_overlay = instance.get(CANONICAL_PER_NODE_CONFIG_KEY)
+        overlay = self._overlay_for_node(raw_overlay, node, node_index)
+        if overlay.get("CSTORE_ENABLED", instance.get("CSTORE_ENABLED")) is not True:
           continue
-        # endif instances list
-
-        for instance in instances:
-          if not isinstance(instance, dict):
-            continue
-          # endif instance is dict
-          env_cfg = instance.get("ENV")
-          env_cfg = env_cfg if isinstance(env_cfg, dict) else {}
-          instance_id = instance.get(self.ct.CONFIG_INSTANCE.K_INSTANCE_ID)
-          if not instance_id:
-            continue
-          # endif instance id
-          plugin_id = self.sanitize_name(str(instance_id))
-          env_cfg.setdefault(hkey_name, f"{app_id}_{plugin_id}:auth")
-          # RM-084 P6: the auth secret is the argon2 pepper and the session-signing key, and the
-          # Navigator now refuses anything under 32 bytes rather than deriving a weak key from it.
-          # This generated 8 characters, which that rule would reject outright -- a deployment
-          # provisioned here would have come up with authentication unavailable.
-          env_cfg.setdefault(secret_name, self.uuid(48))
-          # The first Super-Tenant Admin is created from these two, once, into an empty store. The
-          # password must satisfy the Navigator's 12-256 character rule.
-          env_cfg.setdefault(admin_pwd_name, self.uuid(24))
-          env_cfg.setdefault(admin_user_name, "redmesh-admin")
-          # endif set missing creds
-          instance["ENV"] = env_cfg
-        # endfor each instance
-      # endfor each plugin
-
-      return prepared_plugins
-    except Exception as exc:
-      self.Pd(f"Failed to inject CSTORE auth env vars: {exc}", color='y')
-      return prepared_plugins
+        base_env, overlay_env = instance.get("ENV", {}), overlay.get("ENV", {})
+        if not isinstance(base_env, dict) or not isinstance(overlay_env, dict):
+          raise ValueError("A runner with CSTORE_ENABLED must configure ENV as a dictionary.")
+        # A newly opted-in replica can reuse the same logical instance's established, authorized binding.
+        logical = logical_sources.get(source, source)
+        values = defaults.setdefault(logical, dict(prior_auth.get(logical, {})))
+        hkey, secret, password, username = CSTORE_AUTH_ENV_KEYS
+        # Generate only missing effective values. Secrets must satisfy Navigator's minimum lengths.
+        if hkey not in base_env and hkey not in overlay_env and hkey not in values:
+          values[hkey] = f"{pipeline['NAME']}_{self.sanitize_name(instance_id)}:auth"
+        if secret not in base_env and secret not in overlay_env and secret not in values:
+          values[secret] = token_urlsafe(36)
+        if password not in base_env and password not in overlay_env and password not in values:
+          values[password] = token_urlsafe(18)
+        if username not in base_env and username not in overlay_env and username not in values:
+          values[username] = "redmesh-admin"
+        for key in CSTORE_AUTH_ENV_KEYS:
+          if key not in base_env and key not in overlay_env:
+            instance.setdefault("ENV", {})[key] = values[key]
+    return prepared
 
 
   def _ensure_deeploy_specs_job_config(self, deeploy_specs, pipeline_params=None):
@@ -4825,6 +4918,8 @@ class _DeeployMixin:
 
   def _matches_deeploy_dauth_secret_path(self, path):
     path = [str(part) for part in path]
+    if len(path) >= 2 and path[-2].upper() == "ENV" and path[-1] in CSTORE_AUTH_SECRET_ENV_KEYS:
+      return True  # Per-node config accepts a case-insensitive ENV field.
     for suffix in DEEPLOY_DAUTH_SECRET_PATH_SUFFIXES:
       if len(path) < len(suffix):
         continue
@@ -5038,9 +5133,13 @@ class _DeeployMixin:
       found, value = self._get_dauth_secret_fragment_value(new_job_secrets, path)
       if not found:
         prior_path = path
-        if match_prior_instance and len(path) >= 4 and path[0] == "PLUGINS" and path[2] == "INSTANCES":
+        managed_cstore = (
+          len(path) >= 2 and str(path[-2]).upper() == "ENV" and path[-1] in CSTORE_AUTH_SECRET_ENV_KEYS
+        )
+        if (match_prior_instance or managed_cstore) and len(path) >= 4 and path[0] == "PLUGINS" and path[2] == "INSTANCES":
           # Move only the positional prefix. Every secret still needs the same owning identity and local path.
           identity = self._dauth_secret_path_identity(redacted_pipeline, path)
+          identity = (current_identity_aliases or {}).get(identity, identity)
           source = prior_pipeline or {}
           matches = [(pi, ii) for pi, group in enumerate(source.get("PLUGINS", source.get("plugins", [])))
                      for ii, instance in enumerate(group.get("INSTANCES", group.get("instances", [])))

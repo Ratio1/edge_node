@@ -221,6 +221,23 @@ When a container app acts as the provider, new consumers should prefer these exp
 
 Legacy `HOST`, `PORT`, and `URL` remain available for backward compatibility.
 
+### Storage environment
+
+`R1FS_ENABLED` and `CSTORE_ENABLED` default to `false` for both Container App
+Runner and Worker App Runner. Only the boolean `true` enables a service.
+
+| Flag | Workload environment supplied when enabled |
+| --- | --- |
+| `R1FS_ENABLED` | `EE_R1FS_API_URL`, `R1EN_R1FS_API_URL` |
+| `CSTORE_ENABLED` | `EE_CHAINSTORE_API_URL`, `R1EN_CHAINSTORE_API_URL`, `EE_CHAINSTORE_PEERS`, `R1EN_CHAINSTORE_PEERS` |
+| `CSTORE_ENABLED` (Deeploy auth) | `R1EN_CSTORE_AUTH_HKEY`, `R1EN_CSTORE_AUTH_SECRET`, `R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD`, `REDMESH_BOOTSTRAP_ADMIN_USERNAME` |
+
+When a service is off, the runner excludes its listed names from the
+environment it passes to Docker. This includes configured, dynamic, semaphore,
+and local override values. Other application variables such as
+`R1EN_CSTORE_AUTH_TOKEN` continue through the usual environment merge. A Docker
+image can still define its own environment or set variables in its entrypoint.
+
 ### Local Env Overrides
 
 `ENV_OVERRIDES` lets an app add or override its own container environment

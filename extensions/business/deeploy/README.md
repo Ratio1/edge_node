@@ -37,6 +37,27 @@ the effective variables using the same default/index/node precedence as values.
 dAuth retains its existing scalar same-path bundle format; no Core protocol change
 is required.
 
+## Runner storage environment
+
+Set `R1FS_ENABLED` and `CSTORE_ENABLED` as independent JSON booleans on each
+`CONTAINER_APP_RUNNER` or `WORKER_APP_RUNNER` instance. Use the plugin entry
+in `plugins[]` or `app_params` for a legacy single-plugin request. Missing
+flags default to `false` on new and flagless saved configurations. An update
+that omits a flag inherits its saved value for the retained instance or retained
+per-node selector. An explicit `false` takes effect with the new deployment.
+The usual `PER_NODE_CONFIG` precedence applies.
+
+Deeploy prepares missing CStore auth defaults for opted-in targets and keeps
+existing auth bindings available for re-enable. Owners can supply explicit auth
+values in `ENV`. The auth secret and bootstrap password use existing dAuth
+custody. Job status publication and the pipeline's `CHAINSTORE_PEERS`
+configuration are independent of workload CStore injection.
+
+Upgrade the coordinators and all target workers to a build that supports both
+flags. Older workers still inject their previous defaults, including when a newer
+coordinator sends the flags. See the [runner environment contract](../container_apps/README.md#storage-environment)
+for the exact names.
+
 ## Updates and Hidden Values
 
 - Omitted `secret_paths` preserves existing valid selection metadata for retained

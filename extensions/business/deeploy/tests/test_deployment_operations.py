@@ -552,6 +552,7 @@ class DeploymentOperationTests(unittest.TestCase):
     # every other error (deeploy_manager_api.py). A custody call dAuth could not do stays a RuntimeError (503)
     # with its text; an invalid answer stays the same ValueError (400).
     plugin = Coordinator()
+    plugin._prepare_runner_storage_configs = lambda configs, *args: configs  # This fixture has no standard runners.
     plugin._prepare_deployment_secret_configs = lambda configs, *args: (copy.deepcopy(configs), {})
     plugin.r1fs.add_json = lambda plan, **kw: "plan"
     plugin._get_pipeline_from_cstore = lambda job_id: None
