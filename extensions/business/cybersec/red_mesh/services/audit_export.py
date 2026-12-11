@@ -21,7 +21,8 @@ Rules the code below keeps:
 - `anchor_root` counts only when the checkpoint that ends at it is in the list, has a `tx_hash`, its `root_hash` is the
   anchor's `entry_hash` and its receipt is `verified`. Without a `tx_hash`, or `not_final`, the result is not ok
   (`checkpoint`, reason `anchor_root_unverified`). A receipt that was not read (the chain is unreachable) leaves the root
-  unproven: `anchor_root_unproven`, never ok. `anchor_root_mismatch` and a failed check are breaks too.
+  unproven: `partial` with an unavailable segment at the anchor, never ok and never a break (unavailable is not
+  tampering). `anchor_root_unproven` (no row ends at the anchor), `anchor_root_mismatch` and a failed check are breaks.
 - One row per range: the checkpoint ranges of a document are disjoint, none lies outside `[anchor_root.seq or 1,
   seq_to]`, and no entry lies beyond `seq_to`. A receipt result therefore belongs to exactly one row.
 - A tenant document holds, in full, only entries that validate and carry the authorized tenant; the others are
@@ -354,7 +355,7 @@ def _verify(owner, export):
   checks = {row["seq_to"]: by_row[row["index"]] for row in rows if row["index"] in by_row}  # each result is its row's
   ending = [row for row in rows if anchor and row["seq_to"] == anchor["seq"]]  # the checkpoint the range starts after
   rest = [row for row in rows if row not in ending]
-  problem, verified = None, False
+  problem, verified, unproven = None, False, False
   if anchor:
     if not ending:
       problem = "anchor_root_unproven"
@@ -367,11 +368,11 @@ def _verify(owner, export):
       elif check in _FAILED_CHECKS:
         problem = check
       elif check is None:
-        problem = "anchor_root_unproven"  # the receipt was not read (the chain is unreachable): the root is not proven, never ok
+        unproven = True  # the receipt was not read (the chain is unreachable): not proven, never ok, and no evidence of tampering
       verified = problem is None and check == "verified"
   result = audit_verify.verify_entries(
     export["entries"], chain_id=chain_id, mode=mode, checkpoints=rest, chain_checks=checks, anchor_root=anchor,
-    anchor_verified=verified, top=export["seq_to"], anchor_problem=problem)
+    anchor_verified=verified, top=export["seq_to"], anchor_problem=problem, anchor_unproven=unproven)
   result["checkpoints"] = [{**item, "anchor_status": row["exported_status"]} for item, row in zip(result["checkpoints"], rest)]
   if ending:
     check = checks.get(anchor["seq"])

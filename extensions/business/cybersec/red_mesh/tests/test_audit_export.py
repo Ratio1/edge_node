@@ -187,13 +187,28 @@ class TestAnchorRoot(ExportCase):
     result = self.verify(self.doc(seq_from=11))["data"]
     self.assertEqual((result["ok"], result["break"]["reason"]), (False, "anchor_root_unverified"))
 
-  def test_with_the_chain_unreachable_the_anchor_root_is_unproven_never_ok(self):
-    # Codex gate 3 r1 C4: the predecessor row carries a transaction hash that cannot be read
+  def test_with_the_chain_unreachable_the_anchor_root_is_unproven_not_broken(self):
+    # Codex gate 3 r1 C4 + ruling: the predecessor row carries a transaction hash that cannot be read. Unproven is
+    # partial (never ok), not tampering.
     document = self.doc(seq_from=11)
     with patch.object(self.plugin, "get_attestation_status", return_value={"state": "disabled"}):
       result = self.verify(document)["data"]
-    self.assertEqual((result["ok"], result["status"], result["anchors"], result["anchored_through"], result["break"]),
-                     (False, "broken", "not_checked", 0, {"kind": "checkpoint", "seq_to": 10, "reason": "anchor_root_unproven"}))
+    self.assertEqual((result["ok"], result["status"], result["break"], result["anchors"], result["anchored_through"]),
+                     (False, "partial", None, "not_checked", 0))
+    self.assertEqual(result["unavailable_segments"], [{"seq_from": 10, "seq_to": 10, "reason": "segment_unavailable"}])
+
+  def test_a_receipt_still_being_indexed_is_unproven_not_a_missing_receipt(self):
+    class TransactionIndexingInProgress(Exception):
+      pass
+    document = self.doc(seq_from=11)
+    with patch.object(self.chain, "get_transaction_receipt", side_effect=TransactionIndexingInProgress("0x")):
+      result = self.verify(document)["data"]
+    self.assertEqual((result["ok"], result["status"], result["break"]), (False, "partial", None))
+
+  def test_a_receipt_the_chain_does_not_know_is_still_a_break(self):
+    self.chain.hide_receipts = True  # the chain answered: no such transaction
+    result = self.verify(self.doc(seq_from=11))["data"]
+    self.assertEqual((result["status"], result["break"]), ("broken", {"kind": "checkpoint", "seq_to": 10, "reason": "no_receipt"}))
 
 
 class TestOneRowPerRange(ExportCase):

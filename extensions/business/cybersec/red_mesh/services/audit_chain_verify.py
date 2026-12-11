@@ -51,7 +51,7 @@ from ..tenancy.ports import AuditStoreError
 from . import redmesh_registry as registry
 from .audit_checkpoint import audit_message
 from .config import get_attestation_config
-from .engagement_anchor import _BudgetedWeb3, _final, _not_found, budget_check
+from .engagement_anchor import _BudgetedWeb3, _final, budget_check
 
 _monotonic = time.monotonic
 CACHE_ENTRIES = 16
@@ -79,8 +79,8 @@ def _check_row(chain, row):
   try:
     receipt = chain.w3.eth.get_transaction_receipt(row["tx_hash"])
   except Exception as exc:
-    if not _not_found(exc):
-      raise
+    if type(exc).__name__ != "TransactionNotFound":
+      raise  # still indexing, a timeout or an RPC error: the receipt is unread, not absent
     return "no_receipt"
   if receipt["status"] != 1:
     return "reverted"

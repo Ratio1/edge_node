@@ -110,7 +110,7 @@ def _segment_break(seq_from, seq_to, own, mode, reason="segment_mismatch", seq=N
 
 def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
                    anchor_verified=False, head=_UNSET, top=0, invalid=0, slots=None, gaps=None, walked_to=None,
-                   anchor_problem=None):
+                   anchor_problem=None, anchor_unproven=False):
   """Verify `items` (in `seq` order) and each checkpoint against them.
 
   `checkpoints`: dicts in `seq_to` order with `seq_from`, `seq_to`, `root_hash` (hex) and, when stored, `status` and
@@ -129,7 +129,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   entry that differs from the archive), and so is a record whose `prev_hash` is not the hash the walk carried in. `entry_hash` None: the range's end is not known (live entries follow the removed ones): the next entry's own link is taken.
 
   `walked_to`: the last slot the caller's walk read (default `top`); the slots after it up to `top` are `unwalked_ranges`
-  (the walk cap). `anchor_problem`: the reason an export's anchor root does not hold; it is the lowest break.
+  (the walk cap). `anchor_problem`: the reason an export's anchor root does not hold; it is the lowest break. `anchor_unproven`: the
+  anchor root's receipt could not be read (no chain answer): an unavailable segment at the anchor, so `partial`, never a break or ok.
 
   The walk goes in slot order and STOPS at the first slot the local replica lacks (a CStore replication gap): that is
   `replica_incomplete`, with `first_missing_seq` in `full` mode (the verified prefix is the slots before it); nothing
@@ -204,6 +205,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   unwalked = [(walked_to + 1, top)] if first_missing is None and walked_to < top else []  # the walk stopped (cap): these slots were not read
   reached = _END if first_missing is None else first_missing  # a range after the hole was never reached
   unavailable = [(start, gap[0]) for start, gap in sorted(gaps.items()) if gap[2] == "unavailable" and start < reached]
+  if anchor_unproven:  # the anchor's receipt could not be read: its proof is unavailable, which is not a break
+    unavailable.insert(0, (anchor_root["seq"], anchor_root["seq"]))
   problems = [(broken[0], 0, _describe(broken[0], broken[1], own, mode))] if broken else []
   problems += segment_problems
   if anchor_problem:  # the anchor is the lowest position of an export
