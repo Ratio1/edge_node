@@ -1,4 +1,5 @@
 import os
+import secrets
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -152,11 +153,16 @@ class ContainerAppRunnerTunnelRuntimeTests(unittest.TestCase):
     process = MagicMock(pid=123, stdout=object(), stderr=object())
     # The subprocess stub reads the real descriptor before Popen returns.
     pipe_reads = []
+    unrelated = secrets.token_hex(24)  # Simulate a copied value from the node holder under an ordinary name.
 
-    with patch(
-      "extensions.business.container_apps.container_app_runner.subprocess.Popen",
-      side_effect=lambda **kwargs: (pipe_reads.append(os.read(kwargs["stdin"], 4096)) or process),
-    ) as popen:
+    with (
+      patch.dict(os.environ, RUNTIME_ALIAS=unrelated),
+      patch("extensions.business.container_apps.container_app_runner.dauth_redaction_values", return_value=(unrelated,)),
+      patch(
+        "extensions.business.container_apps.container_app_runner.subprocess.Popen",
+        side_effect=lambda **kwargs: (pipe_reads.append(os.read(kwargs["stdin"], 4096)) or process),
+      ) as popen,
+    ):
       started = plugin._start_extra_tunnel(8080, {
         "token": "dashboard-secret-token",
         "protocol": "https",
@@ -165,6 +171,7 @@ class ContainerAppRunnerTunnelRuntimeTests(unittest.TestCase):
       })
 
     self.assertTrue(started)
+    self.assertNotIn("RUNTIME_ALIAS", popen.call_args.kwargs["env"])
     self.assertNotIn("dashboard-secret-token", popen.call_args.kwargs["args"])
     self.assertEqual(pipe_reads, [b"dashboard-secret-token"])
     self.assertNotIn("dashboard-secret-token", "\n".join(plugin.logged_messages))
@@ -234,14 +241,20 @@ class ContainerAppRunnerTunnelRuntimeTests(unittest.TestCase):
     process = MagicMock(pid=321, stdout=object(), stderr=object())
     # Pull the bytes from the standard-input descriptor without using Cloudflare.
     pipe_reads = []
+    unrelated = secrets.token_hex(24)  # The main connector must filter aliases just like the extra connector.
 
-    with patch(
-      "extensions.business.container_apps.container_app_runner.subprocess.Popen",
-      side_effect=lambda **kwargs: (pipe_reads.append(os.read(kwargs["stdin"], 4096)) or process),
-    ) as popen:
+    with (
+      patch.dict(os.environ, RUNTIME_ALIAS=unrelated),
+      patch("extensions.business.container_apps.container_app_runner.dauth_redaction_values", return_value=(unrelated,)),
+      patch(
+        "extensions.business.container_apps.container_app_runner.subprocess.Popen",
+        side_effect=lambda **kwargs: (pipe_reads.append(os.read(kwargs["stdin"], 4096)) or process),
+      ) as popen,
+    ):
       started = plugin.run_tunnel_engine()
 
     self.assertIs(started, process)
+    self.assertNotIn("RUNTIME_ALIAS", popen.call_args.kwargs["env"])
     self.assertEqual(popen.call_args.kwargs["args"][4:6], ["--token-file", "/dev/stdin"])
     self.assertEqual(pipe_reads, [token.encode()])
     self.assertNotIn("shell", popen.call_args.kwargs)
