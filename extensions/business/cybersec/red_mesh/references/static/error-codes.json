@@ -242,11 +242,23 @@
       "params": []
     },
     {
+      "code": "demo_audit_daily_cap",
+      "params": []
+    },
+    {
+      "code": "demo_audit_disabled",
+      "params": []
+    },
+    {
       "code": "demo_job_required",
       "params": []
     },
     {
       "code": "demo_only_deployment",
+      "params": []
+    },
+    {
+      "code": "demo_tenant_required",
       "params": []
     },
     {
@@ -778,6 +790,10 @@
         "cid",
         "job_id"
       ]
+    },
+    {
+      "code": "rate_limited",
+      "params": []
     },
     {
       "code": "raw_evidence_invalid",
