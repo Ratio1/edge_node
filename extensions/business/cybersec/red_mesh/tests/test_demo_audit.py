@@ -13,8 +13,9 @@ from eth_account import Account
 
 from extensions.business.cybersec.red_mesh.services import demo_audit as da
 from extensions.business.cybersec.red_mesh.services import engagement_anchor as ea
-from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, MAX_EXPORT_ENTRIES, export_chain
+from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, FORMAT, MAX_EXPORT_ENTRIES, VERSION, export_chain
 from extensions.business.cybersec.red_mesh.services.config import get_demo_audit_config
+from extensions.business.cybersec.red_mesh.services.redmesh_registry import audit_chain_id_hash
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.audit import new_body
@@ -505,9 +506,16 @@ class TestEndpoints(PluginCase):
     document = {"mode": "full", "chain_id": da.SAMPLE_CHAIN_ID, "entries": []}
     with patch.object(da, "is_demo_document", wraps=da.is_demo_document) as scan, \
          patch("extensions.business.cybersec.red_mesh.pentester_api_01.is_demo_document", scan):
-      big = {"mode": "full", "chain_id": "x", "entries": [{}] * (MAX_EXPORT_ENTRIES + 1)}
+      count = MAX_EXPORT_ENTRIES + 1  # well formed in every way but the entry count: refused as export_invalid
+      big = {"format": FORMAT, "version": VERSION, "mode": "full", "chain_id": "x", "chain_id_hash": audit_chain_id_hash("x").hex(),
+             "seq_from": 1, "seq_to": count, "head_seq": count, "exported_at": "2026-01-01T00:00:00+00:00",
+             "entries": [{}] * count, "checkpoints": []}
       answer = self.plugin.verify_audit_chain(self.admin, export=big)
-      self.assertEqual(answer["status_code"], 400)
+      self.assertEqual((answer["error"], answer["status_code"]), ("export_invalid", 400))
+      self.assertEqual(scan.call_count, 0)
+      with patch("extensions.business.cybersec.red_mesh.services.audit_export.MAX_EXPORT_BYTES", 100):  # too many and too big: size wins
+        answer = self.plugin.verify_audit_chain(self.admin, export=big)
+      self.assertEqual((answer["error"], answer["status_code"]), ("export_too_large", 413))
       self.assertEqual(scan.call_count, 0)
       for _ in range(EXPORT_CALLS_PER_MINUTE):
         self.plugin.verify_audit_chain(self.admin, export={"mode": "full", "chain_id": "x", "entries": []})

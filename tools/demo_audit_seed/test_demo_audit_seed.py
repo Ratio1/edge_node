@@ -243,10 +243,11 @@ class TestSend(SeedCase):
     return REAL_SEND(SimpleNamespace(eth=eth), KEY, REGISTRY, seed.FUNCTION, call, chain_id=84532, max_cost_wei=cap_wei)
 
   def test_the_l1_data_fee_of_the_signed_transaction_counts_against_the_cap(self):
-    # L2 worst case: 120_000 gas * 1 gwei = 1.2e14 wei; cap 2e14 fits it. An L1 fee of 1e14 (+25% margin) does not.
+    # L2 worst case: 120_000 gas * 1 gwei = 1.2e14 wei; 2x headroom (2.4e14) fits the 3e14 cap alone.
+    # An L1 fee of 1e14 (+25% margin) makes it 4.9e14: only the L1 fee pushes it over.
     eth = self._real_sender_eth(10**14)
     with self.assertRaises(rr.RegistryError) as raised:
-      self._send_real(eth, 2 * 10**14)
+      self._send_real(eth, 3 * 10**14)
     self.assertEqual(raised.exception.name, "over_cost_cap")
     self.assertEqual(eth.sent_raw, [])
     self.assertEqual(eth.oracle_calls[0]["to"], rr.L1_GAS_PRICE_ORACLE)
@@ -316,7 +317,8 @@ class TestSend(SeedCase):
     with patch.object(seed.registry, "send_registry_call", with_l1):
       code, _, err = self.run_cli(*self.send_args("--eth-cap", "0.0005"))
     self.assertNotEqual(code, 0)
-    self.assertIn("cap", err)
+    self.assertIn("passed the cap", err)
+    self.assertRegex(err, r"\d+ sent, [\d.e+-]+ ETH spent so far")
     self.assertFalse(self.out.exists())
 
   def test_the_signing_chain_id_is_pinned_to_base_sepolia(self):

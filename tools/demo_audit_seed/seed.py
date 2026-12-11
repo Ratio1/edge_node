@@ -292,7 +292,8 @@ def send(args, entries, rows, out):
       spent += int(receipt["gasUsed"]) * int(receipt["effectiveGasPrice"]) + l1_fee
       sent += 1
       if spent > cap:
-        raise SeedError(f"the spend passed the cap ({args.eth_cap:g} ETH) after seq_to {row['seq_to']}; stopped, nothing written")
+        raise SeedError(f"the spend passed the cap ({args.eth_cap:g} ETH) after seq_to {row['seq_to']}; stopped, nothing written ({so_far()}); "
+                        "rerun skips what is anchored")
       print(f"anchored {row['seq_from']}-{row['seq_to']}: {tx_hash}")
     else:
       tx_hash = event["tx_hash"]
