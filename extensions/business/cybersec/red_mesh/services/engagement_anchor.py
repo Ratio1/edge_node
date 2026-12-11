@@ -693,7 +693,11 @@ def _submit(chain, store, kind, row):
   elif "mismatched" in outcome:
     record = compose("mismatched", reason=outcome["mismatched"])
   elif "found" in outcome:
+    if not outcome["found"]["matches"] and not _found_final(chain, outcome["found"]):
+      _stamp(chain, store, kind, ids, existing)  # another digest anchored in a block that is not final: no terminal state yet
+      return False
     adopted = _adopted(outcome["found"])
+    adopted.update({"final": True} if not outcome["found"]["matches"] else {})
     status = adopted.pop("status")
     record = compose(status, **adopted, attempts=max(attempts, 1),
                      **({"submitted_at": chain.instant()} if status == "submitted" else {}))
@@ -749,6 +753,11 @@ def _final(chain, block):
   return int(chain.w3.eth.block_number) - block >= chain.config["ANCHOR_CONFIRMATIONS"]
 
 
+def _found_final(chain, found):
+  """Whether the block of an anchoring event the registry returned is final."""
+  return _final(chain, found["block"])
+
+
 def _checks(chain, subject, record, row, receipt):
   """The receipt checks by name; each True when it holds. `receipt_event` reads only the configured registry's
   event and requires every committed value to equal ours (the subject's signed message)."""
@@ -785,30 +794,35 @@ def _judge(chain, store, kind, row, record):
     if was_verified:
       return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost")
     return _missing_receipt(chain, store, kind, ids, record, subject, message)
+  block = int(receipt["blockNumber"])
+  final = _final(chain, block)  # a reorg may still change a receipt in a block that is not final: no terminal state from it
   if receipt["status"] != 1:
     if was_verified:
-      return _write(chain, store, kind, ids, record, "mismatched", reason="reverted")
+      return _write(chain, store, kind, ids, record, "mismatched", reason="reverted" if final else "confirmation_lost", **({"final": True} if final else {}))
     # A revert of a key that is anchored (another node's transaction won) is adopted, never `failed`.
     found = _find(chain, subject, ids, message)
     if found is not None:
       return _adopt(chain, store, kind, ids, record, found)
-    return _write(chain, store, kind, ids, record, "failed", reason="reverted")
+    if not final:
+      return False  # the row stays submitted and is read again
+    return _write(chain, store, kind, ids, record, "failed", reason="reverted", final=True)
   checks = _checks(chain, subject, record, row, receipt)
   failed = [name for name, held in checks.items() if held is False]  # None: not decidable now, so it fails nothing
   if None not in checks.values():
     _clear_blocked(chain, record)  # the root was decided, whatever the finality says
-  block = int(receipt["blockNumber"])
   if failed:
-    return _write(chain, store, kind, ids, record, "mismatched", reason="mismatch: " + ",".join(failed), block=block)
+    if not final:
+      return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost") if was_verified else False
+    return _write(chain, store, kind, ids, record, "mismatched", reason="mismatch: " + ",".join(failed), block=block, final=True)
   if was_verified:
-    if block != record.get("block") or not _final(chain, block):
+    if block != record.get("block") or not final:
       return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost")
     if None in checks.values():
       return None  # nothing lost, but the root could not be recomputed: the row is not re-stamped as read
     return _write(chain, store, kind, ids, record, "verified", block=block)
   if None in checks.values():
     return None  # undecided on this node (an incomplete replica): kept node-local, never stamped on the replicated row
-  if not _final(chain, block):
+  if not final:
     return False  # a row is verified only once every check held, the root among them
   return _write(chain, store, kind, ids, record, "verified", block=block, verified_at=chain.instant())
 
@@ -816,8 +830,10 @@ def _judge(chain, store, kind, row, record):
 def _adopt(chain, store, kind, ids, record, found):
   """Take the transaction that anchored the key. Its nonce is not known, so the row drops ours."""
   if not found["matches"]:
+    if not _found_final(chain, found):
+      return False  # another digest anchored in a block that is not final: no terminal state yet
     return _write(chain, store, kind, ids, record, "mismatched", tx_hash=found["tx_hash"],
-                  reason="anchored_with_other_digest", drop=("nonce", "block"))
+                  reason="anchored_with_other_digest", final=True, drop=("nonce", "block"))
   if found["tx_hash"] == record.get("tx_hash"):
     return _write(chain, store, kind, ids, record, "submitted")  # same hash: the drop clock keeps running
   return _write(chain, store, kind, ids, record, "submitted", tx_hash=found["tx_hash"], submitted_at=chain.instant(),
@@ -852,6 +868,6 @@ def _write(chain, store, kind, ids, record, status, *, drop=(), **fields):
   if latest is None or (latest["status"], latest.get("tx_hash")) != (record["status"], record.get("tx_hash")):
     return False
   kept = {key: value for key, value in record.items()
-          if key not in (*_RECORD_ENVELOPE, "reason", "resubmit_requested_by", "resubmit_requested_at", *drop)}
+          if key not in (*_RECORD_ENVELOPE, "reason", "final", "resubmit_requested_by", "resubmit_requested_at", *drop)}
   store.put(kind, *ids, record={**kept, "status": status, "checked_at": chain.instant(), **fields})
   return True

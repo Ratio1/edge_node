@@ -248,7 +248,7 @@ class TestVerifier(unittest.TestCase):
 
   def test_rows_anchored_mismatched_or_failed_make_the_result_not_ok_and_are_listed(self):
     for status in ("mismatched", "failed"):
-      rows = [{**self.checkpoints[0], "status": status, "reason": "reverted"}, self.checkpoints[1]]
+      rows = [{**self.checkpoints[0], "status": status, "reason": "reverted", "final": True}, self.checkpoints[1]]
       result = self.verify(checkpoints=rows)
       self.assertEqual((result["ok"], result["break"]),
                        (False, {"kind": "checkpoint", "seq_to": 5, "reason": "anchor_" + status, "detail": "reverted"}))
@@ -1052,6 +1052,19 @@ class TestCheckpointSweep(CheckpointCase):
     self.assertEqual((self.row(100)["status"], self.row(100)["reason"], self.chain.estimates),
                      ("mismatched", "anchored_with_other_digest", []))
 
+  def test_another_root_anchored_in_a_block_that_is_not_final_is_no_terminal_state_yet(self):
+    chain_hash = bytes.fromhex(self.hash)
+    key = rr.anchor_key("anchorAuditCheckpoint", chain_hash, rr.audit_checkpoint_key(chain_hash, 100))
+    self.chain.logs.append(audit_log({"chainIdHash": chain_hash, "seqFrom": 1, "seqTo": 100, "rootHash": b"\x09" * 32},
+                                     attestor=KEY_ADDRESS, address=REGISTRY, tx_hash=b"\xaa" * 32, block=77))
+    self.chain.anchored[key] = 77
+    self.chain.finalized = 76
+    self.sweep()
+    self.assertNotIn(self.row(100).get("status") if self.row(100) else None, ("mismatched", "failed"))
+    self.chain.finalized = 77
+    self.sweep(minutes=1)
+    self.assertEqual((self.row(100)["status"], self.row(100)["final"]), ("mismatched", True))
+
   def test_a_verified_checkpoint_whose_local_root_changes_is_found_at_the_slow_reread(self):
     self.sweep()
     self.sweep(minutes=1)
@@ -1705,6 +1718,23 @@ class TestVerifyChain(CheckpointCase):
     self.assertEqual((result["status"], result["break"], result["checkpoints"][1]["status"]), ("partial", None, "not_checked"))
     self.chain.finalized = 1000  # final: the revert stands
     self.assertEqual(self.verify()["break"], {"kind": "checkpoint", "seq_to": 20, "reason": "reverted"})
+
+  def test_a_verified_row_whose_receipt_moved_into_a_block_that_is_not_final_is_confirmation_lost(self):
+    self.chain.mined[self.row(20)["tx_hash"]]["status"] = 0  # reverted and moved: a reorg may still undo it
+    self.chain.mined[self.row(20)["tx_hash"]]["blockNumber"] = self.row(20)["block"] + 2
+    self.chain.finalized = self.row(20)["block"] + 1
+    result = self.verify()
+    self.assertEqual(result["break"], {"kind": "checkpoint", "seq_to": 20, "reason": "confirmation_lost"})
+
+  def test_a_stored_revert_without_finality_is_not_proven_and_one_with_it_is_a_break(self):
+    row = {key: value for key, value in self.row(20).items() if key not in ("schemaVersion", "namespace", "kind", "ids", "verified_at", "block")}
+    failed = {**row, "status": "failed", "reason": "reverted"}
+    self.store.put("audit_checkpoint", NAMESPACE, f"{20:012d}", record=failed)  # an old row, or one written without finality
+    result = self.verify()
+    self.assertNotEqual((result["break"] or {}).get("reason"), "anchor_failed")
+    self.assertEqual(result["checkpoints"][1]["status"], "not_checked")
+    self.store.put("audit_checkpoint", NAMESPACE, f"{20:012d}", record={**failed, "final": True})
+    self.assertEqual(self.verify()["break"], {"kind": "checkpoint", "seq_to": 20, "reason": "anchor_failed", "detail": "reverted"})
 
   def test_a_missing_receipt_is_a_break_only_after_the_drop_window_of_a_submitted_row(self):
     # Codex gate 3 r2: a transaction sent a moment ago may not be mined yet; that is unproven, not tampering

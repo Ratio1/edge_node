@@ -123,6 +123,14 @@ def _segment_break(seq_from, seq_to, own, mode, reason="segment_mismatch", seq=N
   return _describe(seq_from, reason, own, mode)
 
 
+def _unproven_stored(row):
+  """A stored `failed` or `mismatched` row whose verdict came from the chain (a revert, a receipt mismatch) and that does not record
+  `final: True`: an old row, or one the sweep wrote before it checked finality. Nothing is judged against it (RM-308)."""
+  reason = row.get("reason")
+  return (row.get("status") in ("mismatched", "failed") and isinstance(reason, str)
+          and (reason in ("reverted", "anchored_with_other_digest") or reason.startswith("mismatch:")) and row.get("final") is not True)
+
+
 def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
                    anchor_verified=False, head=_UNSET, top=0, invalid=0, slots=None, gaps=None, walked_to=None,
                    anchor_problem=None, anchor_unproven=False):
@@ -265,7 +273,12 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
         state = "local_only" if proof is None else "verified" if proof == MATCH else "not_checked"
         if state == "not_checked":  # the receipt could not be read: the range is not proven, so the result is partial
           unavailable.append((checkpoint["seq_from"], seq_to))
-    if checkpoint.get("status") in ("mismatched", "failed"):
+    if _unproven_stored(checkpoint):  # the sweep stored a chain verdict without recording that its block was final: not proven
+      if state != "mismatched":
+        state = "not_checked"
+        if not unread:
+          unavailable.append((checkpoint["seq_from"], seq_to))
+    elif checkpoint.get("status") in ("mismatched", "failed"):
       problems.append((seq_to, 2, {"kind": "checkpoint", "seq_to": seq_to, "reason": "anchor_" + checkpoint["status"],
                                    **({"detail": checkpoint["reason"]} if "reason" in checkpoint else {})}))
     results.append({"seq_from": checkpoint["seq_from"], "seq_to": seq_to, "status": state,
@@ -292,7 +305,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   # Coverage stops before the first range no proof covers: an unavailable or mismatched receipt too, whatever verifies after it.
   stop = min(([first_lost] if first_lost is not None else []) + [low for low, _ in unavailable]
              + [result["seq_from"] for result in results if result["status"] == "mismatched"]
-             + [row["seq_from"] for row in checkpoints if row.get("status") in ("mismatched", "failed")
+             + [row["seq_from"] for row in checkpoints if row.get("status") in ("mismatched", "failed") and not _unproven_stored(row)
                                               and (first_missing is None or row["seq_to"] < first_missing)], default=None)  # a stored failure ends coverage at its range start; one past the hole was never judged
   covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
                                                           and (stop is None or result["seq_to"] < stop)])

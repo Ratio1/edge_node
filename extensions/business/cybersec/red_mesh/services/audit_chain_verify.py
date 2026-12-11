@@ -87,10 +87,10 @@ def _check_row(chain, row):
   if proof == audit_verify.MISMATCH:
     return "unavailable" if _waiting(chain, row) else "no_receipt"
   block = int(receipt["blockNumber"])
-  if row["status"] == "verified" and row.get("block") is not None and block != row["block"]:
-    return "block_changed"  # the sweep's rule: a verified receipt that moved is a lost confirmation
-  if not _final(chain, block):  # a reorg may still change a receipt in a block that is not final: nothing is judged against it
+  if not _final(chain, block):  # a reorg may still change a receipt in a block that is not final: nothing is judged against it, a moved one too
     return "confirmation_lost" if row["status"] == "verified" else "not_final"  # the sweep's rule: a verified row lost its finality
+  if row["status"] == "verified" and row.get("block") is not None and block != row["block"]:
+    return "block_changed"  # the sweep's rule: a verified receipt that moved, to a final block, is a lost confirmation
   if receipt["status"] != 1:
     return "reverted"
   message = audit_message(row)

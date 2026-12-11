@@ -32,7 +32,10 @@ from .test_audit_checkpoint import NAMESPACE, Memory, append, stored
 MATCH, MISMATCH, UNAVAILABLE, NOT_FINAL = av.MATCH, av.MISMATCH, av.UNAVAILABLE, "not_final"
 PROOFS = (MATCH, MISMATCH, UNAVAILABLE, NOT_FINAL)
 CHECK = {MATCH: "verified", MISMATCH: "no_receipt", UNAVAILABLE: "unavailable", NOT_FINAL: "not_final"}  # what `_check_row` answers
-STORED = ("mismatched", "failed")  # a checkpoint row's own stored status: never read from the chain
+STORED = ("mismatched", "failed", "failed_open", "failed_final")  # a checkpoint row's own stored status: never read from the chain
+# a stored revert verdict: `failed_open` records no finality (an old row: not proven), `failed_final` records `final: True` (a break)
+STORED_FIELDS = {"mismatched": {"status": "mismatched"}, "failed": {"status": "failed"},
+                 "failed_open": {"status": "failed", "reason": "reverted"}, "failed_final": {"status": "failed", "reason": "reverted", "final": True}}
 DEFECTS = ("root",) + STORED
 INF = float("inf")
 TX = "0x" + "ab" * 32
@@ -101,6 +104,8 @@ def expect(scenario):
       continue
     continuity = continuity or low != previous + 1  # a range that does not start where the last ended
     previous = high
+    if wrong == "failed_open":  # a stored revert without finality proves nothing: an unproven range, as an unavailable receipt is
+      proof, wrong = UNAVAILABLE, False
     if wrong in STORED:  # the row's own stored failure is a break whatever it holds, and no receipt was read for it
       stored.append(low)
     if wrong in STORED:
@@ -164,7 +169,7 @@ def pure(scenario):
   slots = [seq for seq in range(1, top + 1) if seq in present]
   gaps = {gap[0]: (gap[1], ITEMS[gap[1] - 1]["entry_hash"], "unavailable", ITEMS[gap[0] - 2]["entry_hash"] if gap[0] > 1 else None, gap[0])} if gap else None
   rows = [{"seq_from": low, "seq_to": high, "root_hash": WRONG_ROOT if wrong == "root" else ITEMS[high - 1]["entry_hash"],
-           "status": wrong if wrong in STORED else "submitted", "tx_hash": TX} for low, high, _, wrong in cps]
+           **STORED_FIELDS.get(wrong, {"status": "submitted"}), "tx_hash": TX} for low, high, _, wrong in cps]
   return av.verify_entries([ITEMS[seq - 1] for seq in slots], chain_id=NAMESPACE, checkpoints=rows,
                            chain_checks={high: CHECK[proof] for _, high, proof, wrong in cps if wrong not in STORED},
                            head={"seq": head, "entry_hash": ITEMS[head - 1]["entry_hash"]}, top=top, slots=slots, gaps=gaps)
@@ -213,7 +218,7 @@ class Service:
       if seq not in self.present:
         del self.memory.fields[(self.audit.chain_key, f"{seq:012d}")]
     rows = {f"{high:012d}": {"seq_from": low, "seq_to": high, "root_hash": WRONG_ROOT if wrong == "root" else ITEMS[high - 1]["entry_hash"],
-                             "status": wrong if wrong in STORED else "submitted", "tx_hash": TX} for low, high, _, wrong in self.cps}
+                             **STORED_FIELDS.get(wrong, {"status": "submitted"}), "tx_hash": TX} for low, high, _, wrong in self.cps}
     self.store = SimpleNamespace(list_audit_checkpoints=lambda namespace: (dict(rows), []))
     self.owner = SimpleNamespace(time=lambda: 1000.0, get_attestation_status=lambda check_registry=False: {"state": "enabled"},
                                  _attestation_expected_chain_id=lambda: 1, _attestation_web3=lambda **options: SimpleNamespace(eth=SimpleNamespace()))

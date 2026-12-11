@@ -305,6 +305,18 @@ class TestAnchorLifecycle(AnchorCase):
     self.assertEqual((failed["status"], failed["reason"]), ("failed", "reverted"))
     self.assertRegex(failed["tx_hash"], r"^0x[a-f0-9]{64}$")
 
+  def test_a_revert_in_a_block_that_is_not_final_is_never_persisted_as_failed(self):
+    self.chain.status = 0
+    self.chain.finalized = 49  # the revert sits in block 50: a reorg may still replace it
+    self.sweep()
+    self.sweep(minutes=1)
+    self.sweep(minutes=2)
+    self.assertEqual(self.anchor()["status"], "submitted")
+    self.chain.finalized = 50
+    self.sweep(minutes=3)
+    failed = self.anchor()
+    self.assertEqual((failed["status"], failed["reason"], failed.get("final")), ("failed", "reverted", True))
+
   def test_a_failed_row_write_sends_nothing_and_the_next_sweep_sends_once(self):
     real_put = self.store.put
     def put(kind, *ids, record):

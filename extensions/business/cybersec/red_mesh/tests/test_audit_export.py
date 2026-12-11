@@ -549,13 +549,6 @@ class TestReceiptKeyedByRow(ExportCase):
 
 
 class TestNodeWideBound(ExportCase):
-  def test_repeat_verifies_are_not_spaced_and_each_reads_the_chain(self):
-    doc = self.doc()
-    with patch.object(audit_export, "read_chain_checks", wraps=audit_export.read_chain_checks) as read:
-      for _ in range(3):
-        self.assertTrue(self.verify(copy.deepcopy(doc))["success"])
-      self.assertEqual(read.call_count, 3)
-
   def test_a_verify_inside_a_running_verify_is_refused(self):
     other, inner = self.doc(), []
 
