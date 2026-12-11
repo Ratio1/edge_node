@@ -264,6 +264,11 @@ class _EntryUnavailable(Exception):
   """An entry of the range is compacted out of CStore: its root cannot be recomputed here, which never changes the row."""
 
 
+class _SlotMissing(_EntryUnavailable):
+  """A slot of the range is not readable on this node (a CStore replica gap, or a read error the adapter turns into None):
+  the root is not decidable here, so the range is neither signed nor judged `mismatched`; it is retried later."""
+
+
 def _note_blocked(chain, record, reason, outcome):
   """Log that a checkpoint's predecessor row blocks its root check, once per change of state for the range."""
   blocked = chain.owner.__dict__.setdefault("_audit_predecessor_blocked", {})  # seq_to -> reason last logged
@@ -308,7 +313,8 @@ class _Chain:
     the first one linked to what the range continues from: genesis when `seq_from` is 1, else the root of the
     checkpoint row that ends at `seq_from - 1` (so a predecessor re-chained together with the range is refused). There
     is no fallback to the local entry before the range: the production CStore read turns a read error into None, so a
-    missing row cannot be told from an unreadable one. A missing or invalid predecessor row raises
+    missing row cannot be told from an unreadable one. A missing slot inside the range raises `_SlotMissing` (not
+    decidable: never a mismatch). A missing or invalid predecessor row raises
     `_PredecessorBlocked` and the range is not signed this sweep. None when the range does not hold. A range longer
     than `MAX_CHECKPOINT_RANGE` is refused before anything is read, so the cost is bounded. A store failure
     propagates and leaves the row. Entries are read from CStore only; one compacted into a segment raises
@@ -336,6 +342,8 @@ class _Chain:
     entry = self.audit.raw_entry(seq, segments=False)  # CStore only: this sweep runs before a launch, never R1FS
     if entry is None and self.audit.segment_of(seq) is not None:
       raise _EntryUnavailable()  # compacted: not judged here (the folded copy and `verify_audit_chain` cover it)
+    if entry is None:
+      raise _SlotMissing()  # absent here: a replica gap cannot be told from a lost entry, so nothing is judged from it
     try:
       validate_entry(entry, namespace)
     except AuditStoreError:
@@ -441,6 +449,10 @@ class _Checkpoint:
     except _PredecessorBlocked as exc:
       _note_blocked(chain, base, exc.reason, "it is not signed and stays pending")
       return {"wait": True}  # not signed this sweep, the row stays pending
+    except _SlotMissing:
+      chain.owner.P(f"[ANCHOR] Audit checkpoint {base['seq_from']}-{base['seq_to']}: a slot of the range is not readable "
+                    "on this node; it is not signed and stays pending.", color='y')
+      return {"wait": True}
     _clear_blocked(chain, base)
     if root != base["root_hash"]:
       return {"mismatched": "root_mismatch"}  # the local chain no longer holds what was cut
@@ -469,7 +481,9 @@ _SUBJECTS = {**{kind: _Engagement(kind, index) for index, kind in enumerate(ANCH
 def _read_due(record, config, now):
   if record["status"] == "submitted":
     return True
-  if record["status"] != "verified":
+  if record["status"] == "mismatched" and record.get("reason") == "mismatch: digest" and "seq_to" in record:
+    pass  # a checkpoint a digest read on an incomplete replica may have failed: re-read at the slow cadence, below
+  elif record["status"] != "verified":
     return False
   last = datetime.fromisoformat(record.get("checked_at") or record["verified_at"])
   return now - last >= timedelta(seconds=config["ANCHOR_REREAD_SECONDS"])
@@ -716,7 +730,10 @@ def _judge(chain, store, kind, row, record):
       raise
     receipt = None
   was_verified = record["status"] == "verified"
+  retry = record["status"] == "mismatched"  # a digest mismatch re-read (`_read_due`): only a clean read changes it
   message = subject.message(row, record)
+  if retry and (receipt is None or receipt["status"] != 1):
+    return False
   if receipt is None:
     if was_verified:
       return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost")

@@ -447,6 +447,22 @@ class TestVerifyUsesTheDemoPins(DemoCase):
                      (True, "checked", "demo:" + NAMESPACE, "session"))
     self.assertEqual(data["checkpoints"][0]["status"], "verified")
 
+  def test_a_replica_gap_in_the_session_chain_is_incomplete_not_broken_and_never_mismatches_the_checkpoint(self):
+    self.append(12)
+    self.sweep()
+    self.sweep()
+    key = (self.session.chain_key, f"{4:012d}")
+    # the Demo chain is one shared CStore hkey: a peer's write may be absent here
+    stored = self.mem.fields.pop(key)
+    data = da.demo_audit_verify(self.host, source="session")["data"]
+    self.assertEqual((data["ok"], data["break"], data["status"], data["missing_seqs"]), (False, None, "replica_incomplete", [4]))
+    self.clock += 8 * 3600  # the slow re-read of the verified checkpoint
+    self.sweep()
+    self.assertEqual({row["status"] for row in self.rows()}, {"verified"})
+    self.mem.fields[key] = stored
+    data = da.demo_audit_verify(self.host, source="session")["data"]
+    self.assertEqual((data["ok"], data["break"]), (True, None))
+
   def test_with_no_demo_registry_the_hash_chain_is_checked_and_the_anchors_are_not(self):
     self.append(3)
     self.host.cfg_demo = demo_config(ANCHORING=False, REGISTRY_ADDRESS="")

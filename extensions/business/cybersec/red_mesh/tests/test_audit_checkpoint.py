@@ -172,6 +172,29 @@ class TestVerifier(unittest.TestCase):
     items = self.items[:3] + self.items[4:]
     self.assertEqual(self.verify(items)["break"], {"kind": "entry", "seq": 4, "reason": "sequence"})
 
+  def test_a_missing_interior_slot_is_an_incomplete_replica_not_a_break(self):
+    items = self.items[:3] + self.items[4:]
+    slots = [seq for seq in range(1, 13) if seq != 4]
+    result = self.verify(items, slots=slots, checkpoints=[])
+    self.assertEqual((result["ok"], result["break"], result["status"], result["missing_seqs"], result["missing_count"]),
+                     (False, None, "replica_incomplete", [4], 1))
+    self.assertEqual(result["entries"], 11)
+
+  def test_a_real_break_after_a_missing_slot_is_still_found_and_no_checkpoint_past_the_hole_is_credited(self):
+    items = copy.deepcopy(self.items[:3] + self.items[4:])
+    items[6]["object"] = {"kind": "tenant", "id": "forged"}  # entry 8
+    slots = [seq for seq in range(1, 13) if seq != 4]
+    result = self.verify(items, slots=slots, chain_checks={5: "verified", 10: "verified"})
+    self.assertEqual(result["break"], {"kind": "entry", "seq": 8, "reason": "entry_hash"})
+    clean = self.verify(self.items[:3] + self.items[4:], slots=slots, chain_checks={5: "verified", 10: "verified"})
+    self.assertEqual((clean["anchored_through"], [c["status"] for c in clean["checkpoints"]]), (0, ["not_checked", "not_checked"]))
+
+  def test_a_tenant_view_of_a_missing_slot_gets_the_count_never_the_seqs(self):
+    items = self.items[:3] + self.items[4:]
+    result = self.verify(items, slots=[seq for seq in range(1, 13) if seq != 4], mode="tenant", checkpoints=[])
+    self.assertEqual((result["status"], result["missing_count"]), ("replica_incomplete", 1))
+    self.assertNotIn("missing_seqs", result)
+
   def test_an_inserted_entry_is_named(self):
     extra = copy.deepcopy(self.items[2])
     items = self.items[:3] + [extra] + self.items[3:]
@@ -920,10 +943,15 @@ class TestCheckpointSweep(CheckpointCase):
 
   def test_a_range_with_a_missing_slot_is_never_signed_though_its_last_entry_is_intact(self):
     ac.cut_due(self.host, self.store, self.audit, now=T0)
+    self.slot99 = self.mem.fields[(self.audit.chain_key, f"{99:012d}")]
     del self.mem.fields[(self.audit.chain_key, f"{99:012d}")]
     self.audit.entry(100)  # entry 100 alone still validates
     self.sweep()
-    self.assertEqual((self.row(100)["status"], self.row(100)["reason"], self.chain.estimates), ("mismatched", "root_mismatch", []))
+    # not decidable here (a replica gap), so it waits unsigned and is never a root mismatch
+    self.assertEqual((self.row(100)["status"], "reason" in self.row(100), self.chain.estimates), ("pending", False, []))
+    self.mem.fields[(self.audit.chain_key, f"{99:012d}")] = self.slot99
+    self.sweep(minutes=1)
+    self.assertEqual(self.row(100)["status"], "submitted")
 
   def test_a_predecessor_re_chained_together_with_the_next_range_is_never_signed(self):
     self.forged_continuation()
@@ -1017,6 +1045,24 @@ class TestCheckpointSweep(CheckpointCase):
     self.mem.fields[(self.audit.chain_key, f"{100:012d}")] = {**entry, "entry_hash": "ab" * 32}
     self.sweep(hours=7)
     self.assertEqual((self.row(100)["status"], self.row(100)["reason"]), ("mismatched", "mismatch: digest"))
+
+  def test_a_verified_checkpoint_with_an_unreadable_slot_in_its_range_stays_verified_and_heals_a_false_mismatch(self):
+    self.sweep()
+    self.sweep(minutes=1)
+    key = (self.audit.chain_key, f"{50:012d}")
+    slot = self.mem.fields.pop(key)  # a replica gap in the range
+    self.sweep(hours=7)
+    self.assertEqual((self.row(100)["status"], "reason" in self.row(100)), ("verified", False))
+    # the row today's replica wrote: mismatched on the digest alone, with the slot still missing it is not re-judged as failed
+    row = self.row(100)
+    self.store.put("audit_checkpoint", NAMESPACE, f"{100:012d}",
+                   record={**{k: v for k, v in row.items() if k not in ("schemaVersion", "namespace", "kind", "ids", "verified_at")},
+                           "status": "mismatched", "reason": "mismatch: digest", "checked_at": (T0 + timedelta(hours=7)).isoformat()})
+    self.sweep(hours=14)
+    self.assertEqual((self.row(100)["status"], self.row(100)["reason"]), ("mismatched", "mismatch: digest"))  # not decidable: left alone
+    self.mem.fields[key] = slot  # the replica is complete
+    self.sweep(hours=21)
+    self.assertEqual((self.row(100)["status"], "reason" in self.row(100)), ("verified", False))
 
   def verified_pair_without_the_first_row(self):
     self.add(100)
@@ -1453,7 +1499,8 @@ class TestVerifyChain(CheckpointCase):
     self.drop(29)
     with self.assertRaises(AuditStoreError):
       self.audit.head()
-    self.assertEqual(self.verify()["break"], {"kind": "entry", "seq": 29, "reason": "sequence"})
+    result = self.verify()
+    self.assertEqual((result["ok"], result["break"], result["status"], result["missing_seqs"]), (False, None, "replica_incomplete", [29]))
 
   def test_a_head_or_an_entry_that_does_not_decode_is_named_not_a_503(self):
     key = (self.audit.chain_key, "head")
@@ -1696,14 +1743,13 @@ class TestVerifyChain(CheckpointCase):
       result = self.verify(tenant_id=tenant)
       self.assertEqual((result["ok"], result["break"]["seq"], result["break"]["reason"]), (False, own, "malformed"), tenant)
 
-  def test_two_missing_slots_before_an_own_entry_are_named_before_that_entry(self):
+  def test_two_missing_slots_before_an_own_entry_are_an_incomplete_replica_counted_not_named(self):
     own = [seq for seq in range(1, 31) if self.audit.raw_entry(seq)["tenant_id"] == "tenant-x"]
     self.drop(5, 6)  # two foreign slots in a row, an own entry (4) before them and the next own entry (7) after
     first_own_after = next(seq for seq in own if seq > 6)
     self.assertEqual((4 in own, first_own_after), (True, 7))
     result = self.verify(tenant_id="tenant-x")
-    self.assertEqual(result["break"]["kind"], "foreign")
-    self.assertIn(f"entry seq {first_own_after}", result["break"]["message"])
+    self.assertEqual((result["break"], result["status"], result["missing_count"]), (None, "replica_incomplete", 2))
 
   def test_the_gap_search_does_not_restart_from_the_start_of_the_index(self):
     class Counting(list):
