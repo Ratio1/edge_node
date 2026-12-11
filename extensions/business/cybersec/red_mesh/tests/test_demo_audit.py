@@ -318,6 +318,17 @@ class TestAnchoring(DemoCase):
     status = da.demo_audit_status(self.host)["data"]
     self.assertEqual((status["enabled"], status["anchoring"], status["anchoring_state"]), (True, False, "off"))
 
+  def test_turning_anchoring_off_keeps_the_anchor_of_entries_already_anchored(self):
+    self.append(10)
+    self.sweep()
+    self.sweep()
+    self.host.cfg_demo = demo_config(ANCHORING=False)
+    self.append(1)
+    listed = da.demo_audit_list(self.host, tenant_id=DEMO_TENANT)["data"]["entries"]
+    self.assertEqual([entry["anchor"]["status"] if entry["anchor"] else None for entry in listed],
+                     ["verified"] * 10 + [None])  # the cut range stays anchored; later entries read "Not anchored"
+    self.assertEqual(len(self.rows()), 1)  # and nothing new was cut
+
   def test_the_daily_cap_stops_the_cutter_and_the_rest_wait(self):
     self.host.cfg_demo = demo_config(DAILY_ANCHOR_CAP=2)
     self.append(50)

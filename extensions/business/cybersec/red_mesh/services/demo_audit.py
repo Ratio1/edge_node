@@ -260,15 +260,14 @@ def _session_entries(owner, config, tenant_id, actor, action, from_ms, to_ms):
     page = audit.list(tenant_id=tenant_id, actor=actor, action=action, from_ms=from_ms, to_ms=to_ms, cursor=cursor, limit=500)
     entries += page["entries"]
     cursor = page["next_cursor"]
-  if not config["ANCHORING"]:
-    anchor_of = lambda seq: None  # contract: with anchoring off an entry reads "Not anchored"
-  else:
-    try:
-      rows = list(store.list_audit_checkpoints(audit.namespace)[0].values())
-      anchor_of = lambda seq: entry_anchor(seq, rows)
-    except Exception as exc:
-      owner.P(f"[DEMO-AUDIT] Checkpoints could not be listed: {type(exc).__name__}", color='y')
-      anchor_of = lambda seq: "unknown"
+  # With anchoring off nothing new is cut, but a checkpoint already recorded stays the anchor of its entries (an entry
+  # after the last one reads None: "Not anchored"), so turning the switch off never relabels an anchored entry.
+  try:
+    rows = list(store.list_audit_checkpoints(audit.namespace)[0].values())
+    anchor_of = lambda seq: entry_anchor(seq, rows)
+  except Exception as exc:
+    owner.P(f"[DEMO-AUDIT] Checkpoints could not be listed: {type(exc).__name__}", color='y')
+    anchor_of = lambda seq: "unknown"
   return [{**entry, "source": "session", "anchor": anchor_of(entry["seq"])} for entry in entries]
 
 
