@@ -37,6 +37,58 @@ the effective variables using the same default/index/node precedence as values.
 dAuth retains its existing scalar same-path bundle format; no Core protocol change
 is required.
 
+## Runner security settings
+
+Set these independent JSON booleans on each standard `CONTAINER_APP_RUNNER`
+or `WORKER_APP_RUNNER` instance. Use the plugin entry in `plugins[]` or
+`app_params` for a legacy single-plugin request.
+
+| Field | Behavior when enabled |
+| --- | --- |
+| `WRITABLE_ROOT` | Allow writes to the container root filesystem. |
+| `FULL_CONTAINER_CAPABILITIES` | Use Docker's default capability set. |
+| `ALLOW_NEW_PRIVILEGES` | Allow Docker's normal behavior for new privileges. |
+| `R1FS_ENABLED` | Supply workload R1FS settings. |
+| `CSTORE_ENABLED` | Supply workload CStore settings. |
+| `EDGE_NODE_NETWORKING` | Permit new connections from the workload to locally delivered services in the Edge network namespace and expose the managed Edge host aliases. |
+
+New runners use the current restrictive defaults, including new rows in an
+existing job. Deeploy writes `RUNNER_SECURITY_V: 1` to each admitted runner
+config. Security provenance fields are coordinator-owned.
+An omitted networking preference enables access only where effective R1FS,
+CStore, or a semaphore relationship requires it. Deeploy computes those
+requirements independently for each worker and involved standard runner.
+An explicit networking denial that conflicts with a dependency fails admission.
+
+An existing flagless runner retains its old Docker settings and workload
+endpoints on restart, edit and rollback. Deeploy records those permissions
+on the saved row and `RUNNER_SECURITY_LEGACY: true` while it carries that
+compatibility profile. An existing partial policy keeps its authored settings.
+To adopt the current profile, set the five booleans to `false` and choose
+Automatic for networking. The saved choices then apply to subsequent edits.
+
+An update that omits a field keeps the saved preference for the retained
+instance or matching selector. In a signed update, set `EDGE_NODE_NETWORKING`
+to `null` to choose Automatic at that layer, even when a lower layer has a
+manual choice. The selector precedence is base, default, by-index, then by-node.
+An omitted `PER_NODE_CONFIG`
+keeps saved security choices and managed auth bindings for retained targets.
+Submit a replacement map to remove selectors from it.
+
+An explicit signed CStore enable can request missing auth defaults for its
+effective target. A compatibility edit keeps each existing auth value or its
+absence. CStore off excludes those values from the workload and keeps the
+existing binding in dAuth custody for re-enable. Owners can supply explicit
+auth values in `ENV`. dAuth protects the auth secret and bootstrap password,
+and reports a restoration error when prior required material is missing.
+Job status publication and the pipeline's `CHAINSTORE_PEERS` configuration
+are independent of workload CStore injection.
+
+Roll out the coordinator change before relying on provenance for new jobs.
+Older workers accept current fields and continue to use their prior Docker
+and environment behavior. Use policy-capable workers for jobs that require
+these settings, including during restore and rollback. [Runner configuration](../container_apps/README.md)
+
 ## Updates and Hidden Values
 
 - Omitted `secret_paths` preserves existing valid selection metadata for retained

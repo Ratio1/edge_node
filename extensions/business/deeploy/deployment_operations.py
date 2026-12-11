@@ -29,7 +29,9 @@ from naeural_core.business.deployment_lifecycle import SOURCE_FAILURES, deployme
 from ratio1.const.base import BCct, dAuth
 # The SDK client's error for a secret record a dAuth server refused for its size: it ends a preparation at once.
 from ratio1.bc.base import DauthSecretRecordTooLarge
-from extensions.business.container_apps.container_utils import configured_image_ref, image_repository
+from extensions.business.container_apps.container_utils import (
+  configured_image_ref, image_repository,
+)
 from extensions.utils.memory_formatter import docker_memory_limits
 from extensions.utils.per_node_config import iter_overlays, normalize_config, PER_NODE_CONFIG_KEYS
 from .selected_secrets import inherit_selections
@@ -1450,16 +1452,75 @@ class _DeploymentOperationsMixin:
       # next call, and it stays a RuntimeError for admission.
       raise DeploymentCustodyError(str(exc)) from exc
 
-  def _prepare_deployment_secret_configs(self, configs, prior_pipeline=None, identity_aliases=None):
+  def _prepare_deployment_secret_configs(self, configs, prior_pipeline=None, identity_aliases=None, prior_configs=None):
     """Extract only fresh input values; reconciliation remains on dAuth."""
     redacted, fragments = {}, None
     for node, config in configs.items():
       config = copy.deepcopy(config)
-      inherit_selections(config, prior_pipeline, dAuth.DAUTH_SECRET_PLACEHOLDER,
+      inherit_selections(config, (prior_configs or {}).get(node, prior_pipeline), dAuth.DAUTH_SECRET_PLACEHOLDER,
                          identity_aliases=identity_aliases)
       redacted[node], values = self._extract_and_redact_deeploy_dauth_secrets(config)
       fragments = self._merge_deeploy_dauth_secret_fragments(fragments, values, reject_conflicts=True)
     return redacted, fragments
+
+  @staticmethod
+  def _retain_storage_runner_replica_ids(configs, prior_pipeline, prior_configs):
+    """Keep retained storage runner rows bound to each worker's exact replica.
+
+    Scale-up allocates new replica IDs by cloning the canonical plugin layout.
+    Ordinary edits identify a row by the canonical ID, so only a matching
+    persisted replica slot with the same signature and name is eligible.
+
+    Parameters
+    ----------
+    configs, prior_configs : dict
+        Desired and authenticated previous configs by worker address.
+    prior_pipeline : dict
+        Canonical published config from the same previous revision.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        Desired configs with exact replica IDs, and the signed identities they represent by node.
+
+    Examples
+    --------
+    >>> _DeploymentOperationsMixin._retain_storage_runner_replica_ids({}, {}, {})
+    ({}, {})
+    """
+    updated = {node: copy.deepcopy(config) for node, config in configs.items()}
+    signed_ids = {}
+    canonical_groups = prior_pipeline.get("PLUGINS", [])
+    slots = {
+      (group["SIGNATURE"], instance["INSTANCE_ID"]): (group_index, instance_index, instance)
+      for group_index, group in enumerate(canonical_groups)
+      for instance_index, instance in enumerate(group["INSTANCES"])
+    }
+    layout = [(group["SIGNATURE"], len(group["INSTANCES"])) for group in canonical_groups]
+    for node, config in updated.items():
+      previous_groups = prior_configs.get(node, {}).get("PLUGINS", [])
+      previous_ids = set(required_instances(prior_configs.get(node, {})))
+      for group in config.get("PLUGINS", []):
+        signature = group["SIGNATURE"]
+        if signature not in CONTAINERIZED_APPS_SIGNATURES:
+          continue
+        for instance in group["INSTANCES"]:
+          identity = (signature, instance["INSTANCE_ID"])
+          if identity in previous_ids or identity not in slots or not previous_groups:
+            continue
+          group_index, instance_index, canonical = slots[identity]
+          # Security and custody belong to the exact saved replica, including old flagless rows.
+          if [(item["SIGNATURE"], len(item["INSTANCES"])) for item in previous_groups] != layout:
+            raise ValueError("Cannot match a storage runner to its saved replica layout.")
+          replica = previous_groups[group_index]["INSTANCES"][instance_index]
+          if replica.get("plugin_name") != canonical.get("plugin_name"):
+            raise ValueError("Cannot match a storage runner to its saved replica identity.")
+          instance["INSTANCE_ID"] = replica["INSTANCE_ID"]
+          signed_ids.setdefault(node, {})[(signature, replica["INSTANCE_ID"])] = identity[1]
+      identities = required_instances(config)
+      if len(set(identities)) != len(identities):
+        raise ValueError("The update would assign the same identity to multiple runner replicas.")
+    return updated, signed_ids
 
   def _previous_deployment_configs(self, pipeline, reports=None):
     """Load each target node's exact config of the stored revision from R1FS.
@@ -1553,7 +1614,7 @@ class _DeploymentOperationsMixin:
   def _admit_prepared_deployment(self, request, auth_result, app_id, configs,
                                  prior_pipeline, is_create, mutation=None,
                                  restore_owner=None, identity_aliases=None, node_aliases=None, repair=None, replacement=None,
-                                 resource_tier=None, deferred_capacity=False):
+                                 resource_tier=None, deferred_capacity=False, recovery_runner_configs=None):
     """Save exact redacted plans and secret revisions before accepting work.
 
     Builds the operation's redacted plan (the target configs and, for an update,
@@ -1593,6 +1654,8 @@ class _DeploymentOperationsMixin:
       Chain-confirmed ceiling for ordinary Native and Stack edits.
     deferred_capacity : bool
       Require a balanced resource edit before deferring a failed pre-retirement capacity check.
+    recovery_runner_configs : dict, optional
+      Reviewed failed-create placement used to inherit the owner's runner preferences without erased credentials.
 
     Returns
     -------
@@ -1664,18 +1727,8 @@ class _DeploymentOperationsMixin:
     revision = self._next_deployment_revision(job_id, previous_revision)
     revision_prefix = operation_id + (":repair_v1" if repair else "")
     secret_revision = revision_prefix + ":deploy"
-    configs, new_secrets = self._prepare_deployment_secret_configs(configs, prior_pipeline, identity_aliases)
-    for config in configs.values():
-      config.get("DEEPLOY_SPECS", {}).pop(LEGACY_STACK_RAM, None)  # Never persist an incoming or worker-reported claim.
-      config.setdefault("DEEPLOY_SPECS", {}).update(
-        revision=revision, secret_revision=secret_revision,
-      )
-      # Node-owned publication replaces plugin-owned deployment responses.
-      for plugin in config.get("PLUGINS", []):
-        for instance in plugin.get("INSTANCES", []):
-          instance.pop("CHAINSTORE_RESPONSE_KEY", None)
-          instance.pop("DEEPLOY_RUNTIME_ARTIFACTS", None)
     previous_configs = {}
+    storage_prior_configs = {}
     previous_operation_id = None
     previous_secret_revision_to_release = None
     if replacement and not is_create:
@@ -1702,8 +1755,12 @@ class _DeploymentOperationsMixin:
             raise ValueError("A previous target does not report its workload at the current address. "
                              "Automatic relink requires an observed workload on every previous target.")
           raise ValueError("A previous target no longer reports this job. Restore connectivity or resolve its relink before updating.")
+      # Materialize only the authenticated prior rows. An old runtime credential can still be inline here.
+      storage_prior_configs = {
+        node: self._materialize_saved_runner_security(config) for node, config in previous_configs.items()
+      }
       previous_configs, previous_new_secrets = self._prepare_deployment_secret_configs(
-        previous_configs, prior_pipeline,
+        storage_prior_configs, prior_pipeline,
       )
       if set(previous_configs) != set(previous_nodes) or any(
         config.get("NAME") != app_id or
@@ -1721,6 +1778,34 @@ class _DeploymentOperationsMixin:
         old_config.setdefault("DEEPLOY_SPECS", {}).update(
           revision=previous_revision, secret_revision=previous_secret_revision,
         )
+    # Bring forward exact authorized auth bindings before dAuth classifies the desired revision.
+    # The saved rollback configs above keep their original flags and credential paths.
+    signed_replica_ids = {}
+    if not is_create and mutation is None:
+      configs, signed_replica_ids = self._retain_storage_runner_replica_ids(
+        configs, prior_pipeline, storage_prior_configs,
+      )
+    runner_prior = next(iter((recovery_runner_configs or {}).values()), prior_pipeline)
+    owner_settings = is_create or mutation in (None, STATELESS_REPLACEMENT) or repair is not None
+    configs = self._prepare_runner_storage_configs(
+      configs, runner_prior, recovery_runner_configs or storage_prior_configs, identity_aliases,
+      not is_create and (mutation in (None, STATELESS_REPLACEMENT) or repair is not None),
+      not recovery_runner_configs,
+      issue_cstore_auth=owner_settings, trusted_inputs=not owner_settings,
+    )
+    configs, new_secrets = self._prepare_deployment_secret_configs(
+      configs, prior_pipeline, identity_aliases, storage_prior_configs,
+    )
+    for config in configs.values():
+      config.get("DEEPLOY_SPECS", {}).pop(LEGACY_STACK_RAM, None)  # Never persist an incoming or worker-reported claim.
+      config.setdefault("DEEPLOY_SPECS", {}).update(
+        revision=revision, secret_revision=secret_revision,
+      )
+      # Node-owned publication replaces plugin-owned deployment responses.
+      for plugin in config.get("PLUGINS", []):
+        for instance in plugin.get("INSTANCES", []):
+          instance.pop("CHAINSTORE_RESPONSE_KEY", None)
+          instance.pop("DEEPLOY_RUNTIME_ARTIFACTS", None)
     # Compare authenticated materialized configs for the exact signed revision on every worker.
     budgets = (redistribution_requirements(previous_configs, configs, resource_tier)
                if resource_tier is not None and mutation is None and not is_create else {})
@@ -1734,7 +1819,8 @@ class _DeploymentOperationsMixin:
       explicit = {row.get("instance_id") or row.get("INSTANCE_ID") for row in rows}
       for node, config in configs.items():
         previous_ids = set(required_instances(previous_configs[node]))
-        survivors = {iid for sig, iid in required_instances(config)
+        logical_ids = signed_replica_ids.get(node, {})  # A signed logical row represents every exact replica.
+        survivors = {logical_ids.get((sig, iid), iid) for sig, iid in required_instances(config)
                      if sig in CONTAINERIZED_APPS_SIGNATURES and (sig, iid) in previous_ids}
         if not survivors <= explicit:
           raise ValueError("A container redistribution must explicitly identify every surviving instance_id.")
@@ -2047,6 +2133,11 @@ class _DeploymentOperationsMixin:
     if deployment_operation_phase(child) == "preparing" and self.time() < child["preparation_deadline"]:
       self._hold_failed_create_source(child)  # Repair the second durable write before touching credentials.
       if not self._deployment_secret_request("status", child).get("prepared"):
+        planned = self._load_operation_plan(child)["configs"]
+        # A retry starts from the same authorized preferences as its already-saved redacted plan.
+        configs = self._prepare_runner_storage_configs(
+          configs, next(iter(planned.values())), planned, inherit_cstore_auth=False,
+        )
         _, fragments = self._prepare_deployment_secret_configs(configs)
         self._deployment_secret_request("prepare", child, new_secrets=fragments)
       self._deployment_operations_event.set()  # The worker is the single writer for a resumed phase.

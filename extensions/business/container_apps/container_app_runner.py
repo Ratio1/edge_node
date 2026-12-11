@@ -73,6 +73,7 @@ import threading
 import time
 import socket
 import subprocess
+from posixpath import normpath
 from naeural_core.utils.process_credentials import child_environment, launch_with_tunnel_token, redact_command
 from enum import Enum
 from dataclasses import dataclass
@@ -83,6 +84,11 @@ from docker.types import DeviceRequest
 from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTunnelEnginePlugin as BasePlugin
 
 from .container_utils import _ContainerUtilsMixin, image_repository
+from .runner_security import (
+  DEEPLOY_GENERATED_SEMAPHORE_WAITS, RUNNER_SECURITY_FLAGS, edge_networking_enabled,
+  explicit_semaphore_wait_keys, runner_identity, semaphore_network_participants, semaphore_wait_keys,
+)
+from .restricted_network import ensure_restricted_network, maintain_restricted_network
 from .fixed_volume import safe_path_component
 from .docker_store import uses_store
 from .cockroachdb_readiness import is_cockroachdb_service, probe_cockroachdb_readiness
@@ -300,6 +306,12 @@ _CONFIG = {
   },
   "ENV": {},                # dict of env vars for the container
   "DYNAMIC_ENV": {},        # backend dynamic env definition; Deeploy may compile DYNAMIC_ENV_UI into this
+  "R1FS_ENABLED": False,    # Opt in to the node's R1FS endpoints in this container.
+  "CSTORE_ENABLED": False,  # Opt in to the node's ChainStore endpoints, peers, and managed auth environment.
+  "WRITABLE_ROOT": False,             # Mount the image filesystem read-only by default.
+  "FULL_CONTAINER_CAPABILITIES": False,  # Drop all capabilities unless the Docker default set is requested.
+  "ALLOW_NEW_PRIVILEGES": False,       # Prevent processes from acquiring privileges through exec by default.
+  # EDGE_NODE_NETWORKING is optional. Its absence permits local dependency inference.
   "PER_NODE_CONFIG": {},    # Deeploy per-node overlays; materialized locally by node address/index
   "PER_NODE_TARGET_NODES": [], # Full Deeploy target order used for PER_NODE_CONFIG.byIndex
   "ENV_OVERRIDES": {
@@ -450,6 +462,7 @@ class ContainerAppRunnerPlugin(
   """
 
   CONFIG = _CONFIG
+  _runner_signature = "CONTAINER_APP_RUNNER"
 
   @property
   def port(self):
@@ -680,6 +693,8 @@ class ContainerAppRunnerPlugin(
     self._fixed_volumes = []  # list of FixedVolume instances for cleanup tracking
     self.env = {}
     self.dynamic_env = {}
+    self._runtime_edge_networking = None  # Resolve permissions again after the target config is materialized.
+    self._runtime_semaphore_waits = None
     self._normalized_exposed_ports = {}
     self._normalized_main_exposed_port = None
 
@@ -1589,27 +1604,11 @@ class ContainerAppRunnerPlugin(
     if raw_config is None:
       return False
 
-    target_nodes = (
-      config_data.get(PER_NODE_TARGET_NODES_KEY)
-      or getattr(self, f"cfg_{PER_NODE_TARGET_NODES_KEY.lower()}", [])
-      or config_data.get("CHAINSTORE_PEERS")
+    fallback_targets = (
+      getattr(self, f"cfg_{PER_NODE_TARGET_NODES_KEY.lower()}", [])
       or getattr(self, "cfg_chainstore_peers", [])
-      or []
     )
-    if not isinstance(target_nodes, list):
-      target_nodes = []
-    node_index = None
-    for lookup_key in lookup_keys(getattr(self, "ee_addr", None)):
-      if lookup_key in target_nodes:
-        node_index = target_nodes.index(lookup_key)
-        break
-    overlay = overlay_for_node(
-      raw_config,
-      getattr(self, "ee_addr", None),
-      node_index,
-      label=CANONICAL_PER_NODE_CONFIG_KEY,
-      config_keys=(CANONICAL_PER_NODE_CONFIG_KEY,),
-    )
+    overlay, node_index = self._local_config_overlay(config_data, fallback_targets)
     config_data.pop(CANONICAL_PER_NODE_CONFIG_KEY, None)
 
     if not overlay:
@@ -1627,6 +1626,120 @@ class ContainerAppRunnerPlugin(
       score=1,
     )
     return True
+
+  def _local_config_overlay(self, config, fallback_targets=()):
+    target_nodes = config.get(PER_NODE_TARGET_NODES_KEY) or config.get("CHAINSTORE_PEERS") or fallback_targets
+    if not isinstance(target_nodes, (list, tuple)):
+      target_nodes = []
+    address = getattr(self, "ee_addr", None)
+    node_index = next((target_nodes.index(key) for key in lookup_keys(address) if key in target_nodes), None)
+    return overlay_for_node(
+      config.get(CANONICAL_PER_NODE_CONFIG_KEY), address, node_index,
+      label=CANONICAL_PER_NODE_CONFIG_KEY, config_keys=(CANONICAL_PER_NODE_CONFIG_KEY,),
+    ), node_index
+
+  def _runner_network_config(self):
+    config = getattr(self, "config_data", None)
+    if isinstance(config, dict):
+      return config
+    keys = (*RUNNER_SECURITY_FLAGS, "DYNAMIC_ENV", "SEMAPHORE", "SEMAPHORED_KEYS", "INSTANCE_ID")
+    return {key: getattr(self, f"cfg_{key.lower()}") for key in keys if hasattr(self, f"cfg_{key.lower()}")}
+
+  def _resolve_runner_network(self):
+    # Core provides the actual local pipeline as a redacted snapshot. Only relationship metadata is consulted.
+    current = self._runner_network_config()
+    identity = runner_identity(getattr(self, "_signature", self._runner_signature),
+                               current.get("INSTANCE_ID", getattr(self, "cfg_instance_id", None)))
+    pipeline = next((row for row in (getattr(self, "node_pipelines", None) or [])
+                     if isinstance(row, dict) and row.get("NAME") == getattr(self, "_stream_id", None)), {})
+    fallback_targets = (pipeline.get("DEEPLOY_SPECS") or {}).get("current_target_nodes", [])
+    groups = []
+    instance = None
+    for group in pipeline.get("PLUGINS", []):
+      group_signature = str(group.get("SIGNATURE", "")).upper()
+      instances = []
+      for raw in group.get("INSTANCES", []):
+        desired = current if runner_identity(group_signature, raw.get("INSTANCE_ID")) == identity else raw
+        overlay, _ = self._local_config_overlay(desired, fallback_targets)
+        effective = deep_merge_config(desired, overlay)
+        # A local update may already have applied its overlay. Get legacy wait provenance from the original row.
+        source = raw if raw.get("SEMAPHORED_KEYS") == desired.get("SEMAPHORED_KEYS") else desired
+        effective["SEMAPHORED_KEYS"] = explicit_semaphore_wait_keys(source)
+        effective[DEEPLOY_GENERATED_SEMAPHORE_WAITS] = []
+        instances.append(effective)
+        if desired is current:
+          instance = effective
+      groups.append({"SIGNATURE": group_signature, "INSTANCES": instances})
+    if instance is None:
+      overlay, _ = self._local_config_overlay(current, fallback_targets)
+      instance = deep_merge_config(current, overlay)
+      instance["INSTANCE_ID"] = identity[1]
+      instance["SEMAPHORED_KEYS"] = explicit_semaphore_wait_keys(current)
+      instance[DEEPLOY_GENERATED_SEMAPHORE_WAITS] = []
+      groups.append({"SIGNATURE": identity[0], "INSTANCES": [instance]})
+    provider_keys = {
+      row["SEMAPHORE"] for group in groups for row in group["INSTANCES"]
+      if isinstance(row.get("SEMAPHORE"), str) and row["SEMAPHORE"]
+    }
+    waits = semaphore_wait_keys(instance, provider_keys)
+    if self._uses_legacy_runner_security():
+      return True, waits  # The old wire format used Docker's regular network.
+    required = identity in semaphore_network_participants(groups)
+    return edge_networking_enabled(instance, semaphore_required=required), waits
+
+  def _refresh_runner_network(self):
+    if self._storage_env_opt_in:  # Keep the separate admin runner's previous network and wait behavior.
+      self._runtime_edge_networking, self._runtime_semaphore_waits = self._resolve_runner_network()
+
+  def _edge_networking_enabled(self):
+    if not self._storage_env_opt_in:
+      return True
+    stored = getattr(self, "_runtime_edge_networking", None)
+    return stored if stored is not None else self._resolve_runner_network()[0]
+
+  def _semaphore_get_keys(self):
+    if not self._storage_env_opt_in:
+      return super()._semaphore_get_keys()
+    waits = getattr(self, "_runtime_semaphore_waits", None)
+    return waits if waits is not None else self._resolve_runner_network()[1]
+
+  def _read_only_tmpfs(self, explicit_mounts):
+    return {} if "/tmp" in explicit_mounts else {"/tmp": "rw,exec,nosuid,nodev,mode=1777"}
+
+  def _apply_runner_security_options(self, run_kwargs):
+    if not self._storage_env_opt_in:
+      return
+    if not self._edge_networking_enabled():
+      run_kwargs["network"] = ensure_restricted_network(self.docker_client)
+    if not self._runner_permission_enabled("WRITABLE_ROOT"):
+      run_kwargs["read_only"] = True
+      explicit_mounts = {normpath(spec["bind"]) for spec in self.volumes.values()}
+      tmpfs = self._read_only_tmpfs(explicit_mounts)
+      if tmpfs:
+        run_kwargs["tmpfs"] = tmpfs
+    if not self._runner_permission_enabled("FULL_CONTAINER_CAPABILITIES"):
+      run_kwargs["cap_drop"] = ["ALL"]
+    if not self._runner_permission_enabled("ALLOW_NEW_PRIVILEGES"):
+      run_kwargs["security_opt"] = ["no-new-privileges"]
+
+  def _preflight_runner_policy(self):
+    if not self._storage_env_opt_in:
+      return True
+    try:
+      networking, _ = self._resolve_runner_network()
+      if not networking:
+        ensure_restricted_network(self.docker_client)
+    except Exception as exc:
+      self.P(f"Cannot apply the container network settings: {exc}", color="r")
+      return False
+    return True
+
+  def _assemble_launch_env(self):
+    self._configure_dynamic_env()
+    self._setup_env_and_ports()
+    self._inject_sync_env_vars()
+    self._inject_env_overrides_env_vars()
+    self._inject_reset_env_vars()
 
 
   @uses_store
@@ -1657,6 +1770,7 @@ class ContainerAppRunnerPlugin(
 
     super(ContainerAppRunnerPlugin, self).on_init()
     self._apply_per_node_config()
+    self._refresh_runner_network()
 
     # Defer chainstore response until container is healthy
     self.set_plugin_ready(False)
@@ -1724,10 +1838,7 @@ class ContainerAppRunnerPlugin(
     # If we have semaphored keys, defer _setup_env_and_ports() until semaphores are ready
     # This ensures we get the env vars from provider plugins before starting the container
     if not self._semaphore_get_keys():
-      self._setup_env_and_ports()
-      self._inject_sync_env_vars()
-      self._inject_env_overrides_env_vars()
-      self._inject_reset_env_vars()
+      self._assemble_launch_env()
     else:
       self.Pd("Deferring _setup_env_and_ports() until semaphores are ready")
 
@@ -1782,6 +1893,8 @@ class ContainerAppRunnerPlugin(
     self.P(f"Command kwargs: {kwargs}")
 
     if data == "RESTART":
+      if not self._preflight_runner_policy():
+        return
       self.P("Restarting container...")
       self._clear_manual_stop_state()  # Clear persistent stop state
       # RESTART is an explicit operator override for a previously failed STOP.
@@ -1870,6 +1983,8 @@ class ContainerAppRunnerPlugin(
       )
       return
 
+    if not self._preflight_runner_policy():
+      return  # Keep the current container when the requested replacement cannot be protected.
     cleanup_ok = self._stop_container_and_save_logs_to_disk()
     if not cleanup_ok:
       self.P("Config restart aborted because previous runtime cleanup failed.", color='r')
@@ -2940,6 +3055,18 @@ class ContainerAppRunnerPlugin(
     Updates container state to RUNNING on success or FAILED on error.
     Records restart success/failure for backoff tracking.
     """
+    previous_networking = getattr(self, "_runtime_edge_networking", None)
+    previous_waits = getattr(self, "_runtime_semaphore_waits", None)
+    try:
+      self._refresh_runner_network()  # Direct reset/sync starts must use the current target relationships too.
+      if previous_networking is not None and (
+        previous_networking != self._runtime_edge_networking or previous_waits != self._runtime_semaphore_waits
+      ):
+        self._assemble_launch_env()  # Replace any cached host fragments and semaphore exports.
+    except ValueError as exc:
+      self.P(f"Cannot apply the container network settings: {exc}", color="r")
+      self.report_deployment_status("failed", error_code="WORKLOAD_START_FAILED")
+      return None
     if self._deployment_source_mode == "following":
       self._deployment_runtime_artifacts = {}  # The previous checkout/image is no longer running.
     if self._follows_image() and not self._ensure_image_available():
@@ -2981,10 +3108,12 @@ class ContainerAppRunnerPlugin(
     # any prior container with this name before each launch, and
     # stop_container() explicitly removes on graceful stop -- so the
     # cleanup story is covered without Docker auto-removing.
+    # Reset and sync can start with a cached environment, so recheck exact exclusions before passing it to Docker.
+    disabled_env_keys = self._disabled_workload_env_keys()
     run_kwargs = dict(
       detach=True,
       ports=self.inverted_ports_mapping,
-      environment=self.env,
+      environment={key: value for key, value in self.env.items() if key not in disabled_env_keys},
       volumes=self.volumes,
       name=self.container_name,
       nano_cpus=nano_cpu_limit,
@@ -3012,6 +3141,7 @@ class ContainerAppRunnerPlugin(
     # endif
 
     try:
+      self._apply_runner_security_options(run_kwargs)
       if self._entrypoint:
         run_kwargs['entrypoint'] = self._entrypoint
 
@@ -3032,6 +3162,7 @@ class ContainerAppRunnerPlugin(
         **run_kwargs,
       )
 
+      self._active_restricted_network_id = run_kwargs.get("network")  # Record the network actually used by this launch.
       self.container_id = self.container.short_id
       self._capture_deployment_image()
       self.P(f"Container started (ID: {self.container.short_id})")
@@ -3075,7 +3206,8 @@ class ContainerAppRunnerPlugin(
 
     Notes
     -----
-    If no container exists, logs a warning and returns.
+    Without a local container handle, check the exact Docker name before
+    treating the workload as absent.
     Clears container and container_id attributes after successful removal.
     The container is removed with its anonymous volumes (one per `VOLUME` of the image that no configured app
     volume covers). The next container gets new ones, so the old ones would only fill the node's Docker store,
@@ -3087,8 +3219,14 @@ class ContainerAppRunnerPlugin(
     True
     """
     if not self.container:
-      self.P("No container to stop", color='r')
-      return True
+      try:
+        self.container = self.docker_client.containers.get(self.container_name)
+      except docker.errors.NotFound:
+        self.container_id = None
+        return True
+      except Exception as exc:
+        self.P(f"Cannot confirm the container is absent before cleanup: {exc}", color='r')
+        return False
 
     stopped_ok = True
     removed_ok = True
@@ -3779,14 +3917,38 @@ class ContainerAppRunnerPlugin(
 
   def _stop_container_runtime_for_restart(self):
     """
-    Stop runtime sidecars and remove the Docker container.
+    Preflight the replacement before stopping the runtime for reset or sync.
 
-    Performs the shared pre-restart shutdown sequence:
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      Whether policy verification and runtime stop both succeeded.
+
+    Examples
+    --------
+    >>> runner._stop_container_runtime_for_restart()  # doctest: +SKIP
+    True
+    """
+    return self._preflight_runner_policy() and self._stop_container_runtime()
+
+  def _stop_container_runtime(self):
+    """
+    Stop runtime sidecars and remove the Docker container without launch checks.
+
+    Performs the shared shutdown sequence:
     - Clears semaphore (signals dependent plugins container is stopping)
     - Stops log streaming threads
     - Stops main tunnel engine
     - Stops all extra tunnels
     - Stops and removes container
+
+    Parameters
+    ----------
+    None
 
     Returns
     -------
@@ -3794,7 +3956,13 @@ class ContainerAppRunnerPlugin(
       True when all runtime cleanup steps completed. False can mean either the
       Docker container may still be present (tracked by ``_runtime_stop_degraded``)
       or a sidecar/log-reader step still needs retry after Docker removal.
+
+    Examples
+    --------
+    >>> runner._stop_container_runtime()  # doctest: +SKIP
+    True
     """
+    self._runtime_stop_degraded = True  # Never infer Docker removal from a skipped or failed call.
     self.P(f"Stopping container app '{self.container_id}' ...")
 
     cleanup_errors = []
@@ -3892,10 +4060,10 @@ class ContainerAppRunnerPlugin(
     bool
         True when cleanup completed without required-step failures, False otherwise.
     """
-    runtime_ok = self._stop_container_runtime_for_restart()
+    runtime_ok = self._stop_container_runtime()
     cleanup_errors = []
 
-    if runtime_ok or not self._runtime_stop_degraded:
+    if not self._runtime_stop_degraded and self.container is None:
       try:
         if not runtime_ok:
           # Fixed-size volume mutation only depends on the Docker container no
@@ -4386,6 +4554,8 @@ class ContainerAppRunnerPlugin(
     if self._fixed_volume_setup_pending:
       self.P("Container initialization is waiting for its image; restart deferred.")
       return False
+    if cleanup_first and not self._preflight_runner_policy():
+      return False
 
     self.P("Restarting container from scratch...")
 
@@ -4416,6 +4586,7 @@ class ContainerAppRunnerPlugin(
 
     self.__reset_vars()
     self._apply_per_node_config()
+    self._refresh_runner_network()
 
     # Reset chainstore response for restart cycle
     self.reset_chainstore_response()
@@ -4467,11 +4638,7 @@ class ContainerAppRunnerPlugin(
       return True
 
     # Non-semaphored containers (providers): configure env and start immediately
-    self._configure_dynamic_env()
-    self._setup_env_and_ports()
-    self._inject_sync_env_vars()
-    self._inject_env_overrides_env_vars()
-    self._inject_reset_env_vars()
+    self._assemble_launch_env()
 
     # Revalidate extra tunnels
     self._validate_extra_tunnels_config()
@@ -5058,11 +5225,7 @@ class ContainerAppRunnerPlugin(
         return  # Still
       # end if
       # Semaphores ready - dynamic env to resolve shmem values, then setup env
-      self._configure_dynamic_env()
-      self._setup_env_and_ports()
-      self._inject_sync_env_vars()
-      self._inject_env_overrides_env_vars()
-      self._inject_reset_env_vars()
+      self._assemble_launch_env()
     # end if
 
     try:
@@ -5327,6 +5490,10 @@ class ContainerAppRunnerPlugin(
       # to avoid triggering restart logic
       if not self.container:
         return
+
+    network_id = getattr(self, "_active_restricted_network_id", None)
+    if network_id:
+      maintain_restricted_network(self.docker_client, network_id, self.P)  # Share verification across running CARs and WARs.
 
     # Readiness applies to private workloads as well as tunneled apps.
     self._maybe_execute_build_and_run()
