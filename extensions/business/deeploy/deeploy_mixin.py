@@ -1119,13 +1119,40 @@ class _DeeployMixin:
     prior_pipeline=None,
     current_identity_aliases=None,
     allow_network_reset=False,
+    issue_cstore_auth=True,
   ):
-    """Redact exact command metadata and reconstruct its complete bundle."""
+    """Redact command metadata and reconstruct its complete secret bundle.
+
+    Parameters
+    ----------
+    job_id : str or int
+        Job whose configs will be sent to workers.
+    pipeline_configs : dict
+        Desired configs keyed by target worker address.
+    prior_bundle, prior_pipeline : dict or None
+        Previously authorized secret values and their saved configuration.
+    current_identity_aliases : dict or None
+        Approved mappings between a current replica and its previous identity.
+    allow_network_reset : bool
+        Treat an explicit null networking choice as Automatic on a settings edit.
+    issue_cstore_auth : bool
+        Permit fresh owner consent to establish a previously missing binding.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        Redacted worker configs and a complete secret bundle.
+
+    Examples
+    --------
+    >>> coordinator._redact_pipeline_configs_and_build_secret_bundle(1, configs, bundle)  # doctest: +SKIP
+    """
     redacted_configs = {}
     merged_new_secrets = None
     pipeline_configs = self._prepare_runner_storage_configs(
       pipeline_configs, prior_pipeline, identity_aliases=current_identity_aliases,
       allow_network_reset=allow_network_reset,
+      issue_cstore_auth=issue_cstore_auth, trusted_inputs=not issue_cstore_auth,
     )
     for node, pipeline in pipeline_configs.items():
       pipeline = self.deepcopy(pipeline)
@@ -2810,8 +2837,9 @@ class _DeeployMixin:
         source = (identity_aliases or {}).get(identity, identity)
         previous = prior.get(identity, prior.get(source, {}))
         label = f"{signature}/{instance_id}"
+        saved_input = trusted_inputs or RUNNER_SECURITY_VERSION_KEY in instance
         self._validate_runner_security_fields(
-          instance, label, allow_network_reset=allow_network_reset, allow_saved_null=trusted_inputs,
+          instance, label, allow_network_reset=allow_network_reset, allow_saved_null=saved_input,
         )
         authored = copy.deepcopy(instance)
         if previous and runner_uses_legacy_security(previous):
@@ -2835,17 +2863,18 @@ class _DeeployMixin:
             _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, prior_selector)
             inherit(overlay, previous_overlay, overlay=True)
         authored_overlays = self._runner_storage_overlays(authored)
-        if allow_network_reset and "EDGE_NODE_NETWORKING" in authored and authored["EDGE_NODE_NETWORKING"] is None:
+        if allow_network_reset and not saved_input and authored.get("EDGE_NODE_NETWORKING", False) is None:
           instance.pop("EDGE_NODE_NETWORKING")  # Clearing the base leaves Automatic as its fallback.
         # A null overlay is retained so Automatic takes precedence over a lower manual preference.
         instance[RUNNER_SECURITY_VERSION_KEY] = RUNNER_SECURITY_VERSION
         legacy = previous.get(RUNNER_SECURITY_LEGACY_KEY) is True
-        if legacy and (trusted_inputs or not set(RUNNER_SECURITY_FLAGS).issubset(authored)):
+        if legacy and (saved_input or not set(RUNNER_SECURITY_FLAGS).issubset(authored)):
           instance[RUNNER_SECURITY_LEGACY_KEY] = True
         else:
           instance.pop(RUNNER_SECURITY_LEGACY_KEY, None)
 
-        if issue_cstore_auth:
+        # A complete coordinator-generated row can be replayed as configuration, not as fresh owner consent.
+        if issue_cstore_auth and not saved_input:
           # Discover the winning signed setting at this target without mistaking an inherited opt-in for consent.
           flag = "CSTORE_ENABLED"
           node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)

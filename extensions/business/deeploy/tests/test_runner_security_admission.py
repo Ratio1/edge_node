@@ -157,11 +157,14 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
                 (CAR, {"INSTANCE_ID": "new"})]
     with patch("extensions.business.deeploy.deeploy_mixin.token_urlsafe") as random_secret:
       edited = self.prepare(settings, prior=prior)[NODES[0]]
+      replayed = self.coordinator._prepare_runner_storage_configs({NODES[0]: edited}, prior_pipeline=edited)
       random_secret.assert_not_called()
     existing, current, new = (group["INSTANCES"][0] for group in edited["PLUGINS"])
     self.assertIs(existing[RUNNER_SECURITY_LEGACY_KEY], True)
     self.assertTrue(all(existing[key] is True for key in RUNNER_SECURITY_FLAGS))
     self.assertNotIn("ENV", existing)  # Legacy endpoint access alone issues no CStore credentials.
+    self.assertNotIn("ENV", replayed[NODES[0]]["PLUGINS"][0]["INSTANCES"][0])
+    self.assertIs(replayed[NODES[0]]["PLUGINS"][0]["INSTANCES"][0][RUNNER_SECURITY_LEGACY_KEY], True)
     self.assertIsNone(current["WRITABLE_ROOT"])
     self.assertTrue(all(row[RUNNER_SECURITY_VERSION_KEY] == 1 for row in (existing, current, new)))
     self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, current)
