@@ -38,7 +38,6 @@ Rules the code below keeps:
   and the settings alone, so an append or another tenant costs a walk and no chain read. The result says when it was
   made (`checked_at`).
 """
-from bisect import bisect_right
 import copy
 import hashlib
 import json
@@ -250,22 +249,13 @@ def _gaps(audit, top):
   return found
 
 
-MAX_EMPTY_RUN = 256  # a forged `top` costs at most this many empty reads
-
-
 def _walk(audit, top, tenant_id, gaps=None):
-  """`(items, slots, walked_to)`: the stored entries `1..top` as the verifier takes them, and the last slot the walk read.
-  A gap with an entry after it stays a gap (the verifier names it, and `slots` says where each item sat). The walk goes on
-  over empty slots up to `MAX_EMPTY_RUN` in a row, so an entry after a hole is still checked; a longer run ends it, and the
-  slots after `walked_to` are reported as not walked (`partial`), never as missing or fine. A tenant walk jumps across two
-  empty slots to its next own entry from the tenant's index. The index can lag the chain (CStore has no compare-and-set),
-  so the "before your entry seq N" wording is best effort from the index: it never names a foreign seq, and the break
-  itself is reported either way; with no own entry after, it reads on slot by slot as a full walk does. A compacted entry
+  """`(items, slots)`: the stored entries `1..top` as the verifier takes them, in slot order. The walk STOPS at the first
+  empty slot (a replica hole): nothing after it is read, and the verifier reports the first missing slot. A compacted entry
   comes through `raw_entry` from its segment; the range of a segment in `gaps` (`_gaps`) is not read, and the verifier
-  steps over it."""
+  steps over it. In a tenant walk an entry that is not the caller's is projected to `{seq, body_hash, entry_hash, prev_hash}`."""
   items, slots = [], []
-  later = audit.own_seqs(tenant_id) if tenant_id is not None else []  # the caller's own entries, from its index
-  seq, empty = 0, 0
+  seq = 0
   while seq < top:
     seq += 1
     if gaps and seq in gaps:
@@ -273,20 +263,12 @@ def _walk(audit, top, tenant_id, gaps=None):
       continue
     entry = audit.raw_entry(seq)
     if entry is None:
-      empty += 1
-      if empty > MAX_EMPTY_RUN:
-        return items, slots, seq  # simplicity: a longer run of absent slots ends the walk (the rest is reported not walked); revisit when a replica hole can span more
-      if tenant_id is not None and seq < top and audit.raw_entry(seq + 1) is None:  # never a read above `top`
-        index = bisect_right(later, seq)  # two empty slots: go on to the next own entry (a binary search)
-        if index < len(later) and later[index] <= top:
-          seq = later[index] - 1
-      continue
-    empty = 0
+      break
     if tenant_id is not None and not (isinstance(entry, dict) and entry.get("tenant_id") == tenant_id):
       entry = project_foreign(audit, entry, seq, link=True)  # the link too: the endpoint holds the stored chain
     items.append(entry)
     slots.append(seq)
-  return items, slots, top
+  return items, slots
 
 
 def _fingerprint(rows):
@@ -356,10 +338,10 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
                              lambda: read_onchain_extras(owner, audit.namespace, rows, started),
                              lambda value: value[1] != "not_checked")  # `partial` is the page cap: the same on every call
     gaps = _gaps(audit, top)
-    items, slots, walked_to = _walk(audit, top, tenant_id, gaps)
+    items, slots = _walk(audit, top, tenant_id, gaps)
     result = audit_verify.verify_entries(
       items, chain_id=audit.namespace, mode=mode, checkpoints=rows, chain_checks=checks,
-      head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps, walked_to=walked_to)
+      head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps)
     result["checkpoints"] = [{**item, "anchor_status": row["status"]} for item, row in zip(result["checkpoints"], rows)]
     return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked, "factory_check": factory_check(owner, anchors),
             # RM-291 phase 8: on-chain checkpoints no local row accounts for are a finding, never a failure of `ok`. A tenant reader

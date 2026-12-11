@@ -187,11 +187,13 @@ class TestAnchorRoot(ExportCase):
     result = self.verify(self.doc(seq_from=11))["data"]
     self.assertEqual((result["ok"], result["break"]["reason"]), (False, "anchor_root_unverified"))
 
-  def test_with_the_chain_unreachable_the_result_is_ok_on_hashes_and_credits_nothing(self):
+  def test_with_the_chain_unreachable_the_anchor_root_is_unproven_never_ok(self):
+    # Codex gate 3 r1 C4: the predecessor row carries a transaction hash that cannot be read
     document = self.doc(seq_from=11)
     with patch.object(self.plugin, "get_attestation_status", return_value={"state": "disabled"}):
       result = self.verify(document)["data"]
-    self.assertEqual((result["ok"], result["anchors"], result["anchored_through"]), (True, "not_checked", 0))
+    self.assertEqual((result["ok"], result["status"], result["anchors"], result["anchored_through"], result["break"]),
+                     (False, "broken", "not_checked", 0, {"kind": "checkpoint", "seq_to": 10, "reason": "anchor_root_unproven"}))
 
 
 class TestOneRowPerRange(ExportCase):

@@ -471,7 +471,7 @@ class TestVerifyUsesTheDemoPins(DemoCase):
     # the Demo chain is one shared CStore hkey: a peer's write may be absent here
     stored = self.mem.fields.pop(key)
     data = da.demo_audit_verify(self.host, source="session")["data"]
-    self.assertEqual((data["ok"], data["break"], data["status"], data["missing_seqs"]), (False, None, "replica_incomplete", [4]))
+    self.assertEqual((data["ok"], data["break"], data["status"], data["first_missing_seq"]), (False, None, "replica_incomplete", 4))
     self.clock += 8 * 3600  # the slow re-read of the verified checkpoint
     self.sweep()
     self.assertEqual({row["status"] for row in self.rows()}, {"verified"})

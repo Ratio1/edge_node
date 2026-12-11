@@ -20,9 +20,8 @@ Rules the code below keeps:
   checkpoint is `wrong_attestor`. The factory's `RegistryCreated` check (RM-291 phase 6) runs when the factory is pinned and fails every row.
 - `anchor_root` counts only when the checkpoint that ends at it is in the list, has a `tx_hash`, its `root_hash` is the
   anchor's `entry_hash` and its receipt is `verified`. Without a `tx_hash`, or `not_final`, the result is not ok
-  (`checkpoint`, reason `anchor_root_unverified`); with the chain unreachable the result is ok on hashes alone and
-  credits nothing (`anchors: not_checked`, `anchored_through` 0). `anchor_root_unproven`, `anchor_root_mismatch` and a
-  failed check are breaks too.
+  (`checkpoint`, reason `anchor_root_unverified`). A receipt that was not read (the chain is unreachable) leaves the root
+  unproven: `anchor_root_unproven`, never ok. `anchor_root_mismatch` and a failed check are breaks too.
 - One row per range: the checkpoint ranges of a document are disjoint, none lies outside `[anchor_root.seq or 1,
   seq_to]`, and no entry lies beyond `seq_to`. A receipt result therefore belongs to exactly one row.
 - A tenant document holds, in full, only entries that validate and carry the authorized tenant; the others are
@@ -348,7 +347,7 @@ def _verify(owner, export):
                  "chain_id_hash": row["chain_id_hash"], "registry": row["registry"], "chain_id_evm": row["chain_id_evm"],
                  "attester": attester, "status": "submitted",  # never the export's own attester or status
                  **({"tx_hash": row["tx_hash"]} if "tx_hash" in row else {}),
-                 "exported_status": row["status"] if isinstance(row.get("status"), str) else "unknown"})
+                 "exported_status": row["status"] if isinstance(row.get("status"), str) and row["status"] else "unknown"})
   for index, row in enumerate(rows):
     row["index"] = index
   by_row, anchors, unchecked = read_chain_checks(owner, rows, started, attestor_role=True, key=lambda row: row["index"])
@@ -367,7 +366,9 @@ def _verify(owner, export):
         problem = "anchor_root_unverified"  # nothing on chain proves it, or not yet final
       elif check in _FAILED_CHECKS:
         problem = check
-      verified = problem is None and check == "verified"  # unread (the chain is unreachable): ok on hashes, no credit
+      elif check is None:
+        problem = "anchor_root_unproven"  # the receipt was not read (the chain is unreachable): the root is not proven, never ok
+      verified = problem is None and check == "verified"
   result = audit_verify.verify_entries(
     export["entries"], chain_id=chain_id, mode=mode, checkpoints=rest, chain_checks=checks, anchor_root=anchor,
     anchor_verified=verified, top=export["seq_to"], anchor_problem=problem)

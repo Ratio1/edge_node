@@ -338,15 +338,15 @@ class _Chain:
         prev = earlier["root_hash"]
       if blocked:
         prev = _UNLINKED  # the link into the range cannot be checked; the entries inside it still are
-    # The same precedence as the verifier: the whole range is walked first. A hash or link that does not hold (a slot
-    # present after a hole included) is a break (None); else an absent slot is not decidable (`_SlotMissing`); else the root.
+    # The same precedence as the verifier: the range is walked in order up to the first absent slot. A hash or link that
+    # does not hold before it is a break (None); else an absent slot is not decidable (`_SlotMissing`); else the root.
     broken = missing = unavailable = False
     for seq in range(seq_from, seq_to + 1):
       try:
         entry = self._valid_entry(seq, namespace)
       except _SlotMissing:
-        missing, prev = True, _UNLINKED  # the link across the hole cannot be checked
-        continue
+        missing = True  # the walk stops at the first hole: nothing after it is read
+        break
       except _EntryUnavailable:
         unavailable, prev = True, _UNLINKED
         continue
@@ -571,12 +571,12 @@ def _visit(chain, store, action, kind, row, record):
     wrote = False
   # a verified row's stamp is its last good re-read; a digest retry is never stamped (the stamp is shared: an incomplete
   # node's undecided read must not hold back a complete peer; this node's own `times` throttle it)
-  if not wrote and record is not None and record["status"] != "verified" and not _digest_retry(record):
+  if wrote is False and record is not None and record["status"] != "verified" and not _digest_retry(record):
     try:
       _stamp(chain, store, kind, _SUBJECTS[kind].ids(row), record)
     except Exception:
       pass  # the next sweep visits it again
-  return wrote
+  return bool(wrote)
 
 
 def _stamp(chain, store, kind, ids, record):
@@ -794,9 +794,11 @@ def _judge(chain, store, kind, row, record):
     if block != record.get("block") or not _final(chain, block):
       return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost")
     if None in checks.values():
-      return False  # nothing lost, but the root could not be recomputed: the row is not re-stamped as read
+      return None  # nothing lost, but the root could not be recomputed: the row is not re-stamped as read
     return _write(chain, store, kind, ids, record, "verified", block=block)
-  if not _final(chain, block) or None in checks.values():
+  if None in checks.values():
+    return None  # undecided on this node (an incomplete replica): kept node-local, never stamped on the replicated row
+  if not _final(chain, block):
     return False  # a row is verified only once every check held, the root among them
   return _write(chain, store, kind, ids, record, "verified", block=block, verified_at=chain.instant())
 

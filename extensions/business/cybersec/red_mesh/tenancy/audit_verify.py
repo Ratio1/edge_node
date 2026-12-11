@@ -20,13 +20,12 @@ from .ports import AuditStoreError
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _REDACTED = frozenset({"seq", "body_hash", "entry_hash"})
 _ZERO = bytes(32)
-MAX_MISSING_LISTED = 100
-SCHEMA_VERSION = 1  # `schemas/audit_verify_reply.schema.json`: the one definition of a verify reply (design/tenancy/audit-trail.md)
+SCHEMA_VERSION = 2  # `schemas/audit_verify_reply.schema.json`: the one definition of a verify reply (design/tenancy/audit-trail.md)
 
 
 def derive_status(*, broken, missing, partial):
   """The one place a verify reply's `status` is decided, from the facts a verifier collected. Precedence: a break is
-  `broken`; else a slot the replica lacks in the walked range is `replica_incomplete`; else a range the walk could not
+  `broken`; else a slot the replica lacks (the walk stopped at the first one) is `replica_incomplete`; else a range the walk could not
   cover (cap, unreadable segment) is `partial`; else `ok`. `ok` of a reply is `status == "ok"`."""
   return "broken" if broken else "replica_incomplete" if missing else "partial" if partial else "ok"
 
@@ -132,13 +131,12 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   `walked_to`: the last slot the caller's walk read (default `top`); the slots after it up to `top` are `unwalked_ranges`
   (the walk cap). `anchor_problem`: the reason an export's anchor root does not hold; it is the lowest break.
 
-  Precedence (`status`, `derive_status`): any break (a hash or link that does not hold, a malformed slot present, a
-  checkpoint or head problem) is `broken`, whatever else is absent. Else any slot the local replica lacks in the walked
-  range, interior or tail (a CStore replication gap), is `replica_incomplete` with `missing_count` (exact) and, in `full`
-  mode, `missing_seqs` (the first `MAX_MISSING_LISTED`, `missing_seqs_truncated` says more exist); the walk goes on over
-  a hole, so tampering after it is still found, and no checkpoint at or past it is credited. Else a range the walk could
-  not cover (`unwalked_ranges`, `unavailable_segments`) is `partial`; they are present whenever they occur. Else `ok`.
-  A `break` is tampering.
+  The walk goes in slot order and STOPS at the first slot the local replica lacks (a CStore replication gap): that is
+  `replica_incomplete`, with `first_missing_seq` in `full` mode (the verified prefix is the slots before it); nothing
+  after the hole is read, so no checkpoint at or past it is judged or credited (`not_checked`).
+  Precedence (`status`, `derive_status`): any break found before the hole (a hash or link that does not hold, a
+  malformed slot, a checkpoint or head problem) is `broken`. Else a hole is `replica_incomplete`. Else a range the walk
+  could not cover (`unwalked_ranges`, `unavailable_segments`) is `partial`. Else `ok`. A `break` is tampering.
 
   Returns `{"ok", "mode", "entries", "break", "checkpoints", "not_anchored", "anchored_through", "invalid_checkpoints"}` (and `not_anchored_own` in `tenant` mode). `break` is the lowest-positioned
   problem or None. A problem is a broken or missing entry, a checkpoint whose root differs (from the chain or from
@@ -168,7 +166,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   broken = None
   gaps = gaps or {}
   segment_problems = []
-  holes = []  # (from, to) ranges of slots the local replica lacks while a later entry is present (replica gap, no tampering)
+  first_missing = None  # the first slot the local replica lacks (a replica gap, no tampering): the walk stops there
 
   def step_over_gaps():
     nonlocal prev, expected
@@ -187,8 +185,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   for item, slot in zip(items, slots):
     step_over_gaps()
     if slot > expected:
-      holes.append((expected, slot))  # the entries between are absent here; the link across them cannot be checked
-      prev, expected = _ANY, slot
+      first_missing = expected  # nothing after the hole is read
+      break
     if mode == "full" and _is_redacted(item):
       broken = (expected, "malformed")
       break
@@ -198,15 +196,14 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
       break
     hashes[expected] = prev = entry_hash
     expected += 1
-  if broken is None:
+  if broken is None and first_missing is None:
     step_over_gaps()
   walked_to = top if walked_to is None else min(walked_to, top)
-  unwalked = []
-  if broken is None and expected - 1 < walked_to:
-    holes.append((expected, walked_to + 1))  # the store claims entries the walk did not find: the tail is absent here, as a hole is
-  if broken is None and walked_to < top:
-    unwalked.append((walked_to + 1, top))  # the walk stopped (cap): these slots were not read
-  unavailable = [(start, gap[0]) for start, gap in sorted(gaps.items()) if gap[2] == "unavailable"]
+  if broken is None and first_missing is None and expected - 1 < walked_to:
+    first_missing = expected  # the store claims entries the walk did not find: the tail is absent here
+  unwalked = [(walked_to + 1, top)] if first_missing is None and walked_to < top else []  # the walk stopped (cap): these slots were not read
+  reached = _END if first_missing is None else first_missing  # a range after the hole was never reached
+  unavailable = [(start, gap[0]) for start, gap in sorted(gaps.items()) if gap[2] == "unavailable" and start < reached]
   problems = [(broken[0], 0, _describe(broken[0], broken[1], own, mode))] if broken else []
   problems += segment_problems
   if anchor_problem:  # the anchor is the lowest position of an export
@@ -216,7 +213,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   # record's claim, not a recomputed one), a receipt failure there is still a problem, and coverage stops before it.
   # A gap's fifth item is the start of its segment: credit stops there, not at the first missing slot inside it.
   first_lost = min([gap[4] if len(gap) > 4 else start for start, gap in gaps.items() if gap[2] in ("unavailable", "mismatch")]
-                   + [start for start, _ in holes] + [start for start, _ in unwalked], default=None)  # a hole also stops the credit: the links over it are unread
+                   + ([first_missing] if first_missing is not None else []) + [start for start, _ in unwalked], default=None)  # a hole also stops the credit
   for checkpoint in checkpoints:
     seq_to, root = checkpoint["seq_to"], checkpoint["root_hash"]
     reason = checkpoint.get("reason")  # a mismatch carries its own cause; else the row's stored one, when it has any
@@ -263,17 +260,13 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   # A verified checkpoint proves every entry up to its `seq_to` through the links, so one covers all before it.
   covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
                                                           and (first_lost is None or result["seq_to"] < first_lost)])
-  counted = [seq for seq in range(start, last + 1)
-             if (mode == "full" or seq in own) and not any(low <= seq < high for low, high in holes)]
-  missing = [seq for low, high in holes for seq in range(low, min(high, low + MAX_MISSING_LISTED))][:MAX_MISSING_LISTED]
-  status = derive_status(broken=problems, missing=holes, partial=unwalked or unavailable)
+  counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
+  status = derive_status(broken=problems, missing=first_missing is not None, partial=unwalked or unavailable)
   cover = lambda low, high, reason: {"reason": reason} if mode == "tenant" else {"seq_from": low, "seq_to": high, "reason": reason}
   return {"schema_version": SCHEMA_VERSION, "ok": status == "ok", "status": status, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
           "break": problems[0][2] if problems else None, "checkpoints": results,
-          **({"missing_count": sum(high - low for low, high in holes),
-              # a tenant reader is told how many, never which: the missing slots may be another tenant's
-              **({"missing_seqs": missing, "missing_seqs_truncated": sum(high - low for low, high in holes) > len(missing)}
-                 if mode == "full" else {})} if holes else {}),
+          # a tenant reader is told that slots are missing, never which: the slot may be another tenant's
+          **({"first_missing_seq": first_missing} if first_missing is not None and mode == "full" else {}),
           # a tenant reader is told that a range was not covered, never where: the slots may be another tenant's
           **({"unavailable_segments": [cover(low, high, "segment_unavailable") for low, high in unavailable]} if unavailable else {}),
           **({"unwalked_ranges": [cover(low, high, "walk_cap") for low, high in unwalked]} if unwalked else {}),
