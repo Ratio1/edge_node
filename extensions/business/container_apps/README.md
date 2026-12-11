@@ -238,6 +238,41 @@ and local override values. Other application variables such as
 `R1EN_CSTORE_AUTH_TOKEN` continue through the usual environment merge. A Docker
 image can still define its own environment or set variables in its entrypoint.
 
+### Container security settings
+
+Container App Runner and Worker App Runner use four additional per-instance
+settings. They take effect when the workload container is created.
+
+| Setting | Default | Effect when enabled |
+| --- | --- | --- |
+| `WRITABLE_ROOT` | `false` | Allows writes to the image filesystem. |
+| `FULL_CONTAINER_CAPABILITIES` | `false` | Uses Docker's default capability set. |
+| `ALLOW_NEW_PRIVILEGES` | `false` | Allows processes to acquire privileges through exec if the image and Docker settings permit it. |
+| `EDGE_NODE_NETWORKING` | Automatic | Allows new connections from the workload to Edge. |
+
+With a read-only root, the runner supplies writable temporary storage at
+`/tmp` unless the application already mounts that destination. A worker
+that clones its repository also uses a writable temporary `/app` when the
+application supplies no mount there. Use an image with Git for that mode,
+or enable `WRITABLE_ROOT` so the worker can install Git. Set `SETUP_REPO` to
+`false` to use a prebuilt or mounted checkout. Git setup requires an empty
+clone destination and preserves explicitly mounted files.
+
+An unset networking preference allows connectivity when R1FS, CStore, or an
+active local semaphore relationship needs it on that target. An explicit
+`false` conflicts with those dependencies. A standalone `host_ip` dynamic
+value leaves the workload restricted and supplies no host address.
+
+Restricted workloads use the node-managed Linux Docker daemon and a
+dedicated bridge. An interface-scoped INPUT rule blocks new connections to
+Edge and preserves replies to Edge-initiated connections. Docker forwarding
+continues to handle application egress. The two host-IP aliases are withheld
+from the container environment. An existing image can still declare its own
+values. The runner verifies the bridge and firewall before launching a
+restricted workload. Use a private outer network namespace and Docker's
+iptables backend. A host network or remote Docker endpoint cannot run the
+restricted profile. The admin runner retains its existing launch policy.
+
 ### Local Env Overrides
 
 `ENV_OVERRIDES` lets an app add or override its own container environment

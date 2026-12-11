@@ -562,6 +562,9 @@ def make_lifecycle_runner(docker_client=None, mock_container=None, **cfg_overrid
     plugin._stream_id, plugin.cfg_instance_id,
   )
   plugin.docker_client = docker_client
+  # Lifecycle unit tests use an engine mock with no private Linux bridge. Explicitly select the legacy bridge there.
+  if isinstance(docker_client, MagicMock):
+    plugin.cfg_edge_node_networking = True
   plugin.container_logs = deque(maxlen=plugin.cfg_max_log_lines)
 
   # Environment and ports (normally populated by _setup_env_and_ports)
@@ -728,6 +731,8 @@ def read_config_like_a_node(plugin, **config_data):
   """
   # The core's own getter, imported here so this module still loads where only the dummy base plugin exists.
   from naeural_core.local_libraries.config_handler_mixin import getter
+  if isinstance(getattr(plugin, "docker_client", None), MagicMock) and hasattr(plugin, "cfg_edge_node_networking"):
+    config_data.setdefault("EDGE_NODE_NETWORKING", plugin.cfg_edge_node_networking)
   # One property per key, named and built as `create_config_handlers` does (`cfg_` plus the key in lower case).
   handlers = {"cfg_" + key.lower(): property(fget=partial(getter, key=key)) for key in config_data}
   # On a node the properties sit on the plugin class; here on a subclass, so other tests keep plain attributes.

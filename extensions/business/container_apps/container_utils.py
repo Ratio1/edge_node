@@ -16,6 +16,7 @@ ALLOWED_TUNNEL_PROTOCOLS = ("http", "https", "tcp", "ssh", "rdp", "smb")
 
 # Exact workload names owned by the runner. Other names under the same prefixes are application inputs.
 R1FS_ENV_KEYS = ("EE_R1FS_API_URL", "R1EN_R1FS_API_URL")
+EDGE_HOST_IP_ENV_KEYS = ("EE_HOST_IP", "R1EN_HOST_IP")
 CSTORE_ENDPOINT_ENV_KEYS = ("EE_CHAINSTORE_API_URL", "R1EN_CHAINSTORE_API_URL")
 CSTORE_PEER_ENV_KEYS = ("EE_CHAINSTORE_PEERS", "R1EN_CHAINSTORE_PEERS")
 CSTORE_AUTH_SECRET_ENV_KEYS = ("R1EN_CSTORE_AUTH_SECRET", "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD")
@@ -216,8 +217,6 @@ class _ContainerUtilsMixin:
       "R1EN_CONTAINER_NAME": self.container_name,
       "R1EN_APP_ID": self._stream_id,
       "R1EN_INSTANCE_ID": self.cfg_instance_id,
-      "EE_HOST_IP": localhost_ip,
-      "R1EN_HOST_IP": localhost_ip,
       "EE_HOST_ID": self.ee_id,
       "R1EN_HOST_ID": self.ee_id,
       "EE_HOST_ADDR": self.ee_addr,
@@ -237,6 +236,9 @@ class _ContainerUtilsMixin:
       #              are legacy from the Edge Node environment itself.
     }
 
+    if self._workload_gets_edge_networking():
+      dct_env.update(dict.fromkeys(EDGE_HOST_IP_ENV_KEYS, localhost_ip))
+
     # Only an actual boolean true opts in, even on a runner configured without Deeploy validation.
     if not self._storage_env_opt_in or getattr(self, "cfg_r1fs_enabled", False) is True:
       dct_env.update(dict.fromkeys(R1FS_ENV_KEYS, f"http://{localhost_ip}:31235"))
@@ -246,13 +248,23 @@ class _ContainerUtilsMixin:
       dct_env.update(dict.fromkeys(CSTORE_PEER_ENV_KEYS, peers))
 
     # Add semaphore keys if present
-    semaphored_keys = getattr(self, 'cfg_semaphored_keys', None)
+    get_semaphores = getattr(self, "_semaphore_get_keys", None)
+    semaphored_keys = get_semaphores() if get_semaphores else getattr(self, "cfg_semaphored_keys", None)
     if semaphored_keys:
       dct_env["R1EN_SEMAPHORED_KEYS"] = self.json_dumps(
         self._sanitize_final_semaphored_keys(semaphored_keys)
       )
 
     return dct_env
+
+  def _workload_gets_edge_networking(self):
+    return getattr(self, "_edge_networking_enabled", lambda: not self._storage_env_opt_in)()
+
+  def _disabled_workload_env_keys(self):
+    disabled = self._disabled_storage_env_keys()
+    if not self._workload_gets_edge_networking():
+      disabled.update(EDGE_HOST_IP_ENV_KEYS)
+    return disabled
 
   def _disabled_storage_env_keys(self):
     """Return exact storage names suppressed for this workload.
@@ -832,7 +844,7 @@ class _ContainerUtilsMixin:
     str
         The localhost IP address
     """
-    return self.log.get_localhost_ip()
+    return self.log.get_localhost_ip() if self._workload_gets_edge_networking() else ""
 
 
   def _setup_dynamic_env_var_shmem(self, path, **kwargs):
@@ -922,6 +934,10 @@ class _ContainerUtilsMixin:
     """
     if len(self.cfg_dynamic_env):
       for variable_name, variable_value_list  in self.cfg_dynamic_env.items():
+        if (variable_value_list and not self._workload_gets_edge_networking()
+            and all(part["type"] == "host_ip" for part in variable_value_list)):
+          self.dynamic_env.pop(variable_name, None)  # A standalone host address has no value while restricted.
+          continue
         variable_value = ''
         for variable_part in variable_value_list:
           part_type = variable_part['type']
@@ -1297,8 +1313,8 @@ class _ContainerUtilsMixin:
     """
     # Environment variables
     default_env = self._get_default_env_vars()
-    disabled_storage_keys = self._disabled_storage_env_keys()
-    protected_env_keys = default_env.keys() | disabled_storage_keys  # Disabled names are reserved as well.
+    disabled_env_keys = self._disabled_workload_env_keys()
+    protected_env_keys = default_env.keys() | disabled_env_keys  # Disabled names are reserved as well.
 
     def filter_runner_owned_env_vars(source, env_vars):
       accepted = {}
@@ -1355,7 +1371,7 @@ class _ContainerUtilsMixin:
 
     if hasattr(self, "_apply_env_overrides_to_env"):
       self._apply_env_overrides_to_env()
-    for key in disabled_storage_keys:
+    for key in disabled_env_keys:
       self.env.pop(key, None)  # The final local layer must also honor the service flags.
 
     # Format ports for Docker API

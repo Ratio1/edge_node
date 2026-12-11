@@ -16,6 +16,7 @@ import subprocess
 
 import requests
 from urllib.parse import quote, urlsplit
+from posixpath import normpath
 
 from extensions.business.container_apps.container_app_runner import (
   ContainerAppRunnerPlugin,
@@ -63,6 +64,32 @@ _CONFIG = {
 class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
 
   CONFIG = _CONFIG
+  _runner_signature = "WORKER_APP_RUNNER"
+
+  def _read_only_tmpfs(self, explicit_mounts):
+    tmpfs = super()._read_only_tmpfs(explicit_mounts)
+    if getattr(self, "cfg_setup_repo", True) and REPO_CLONE_PATH not in explicit_mounts:
+      tmpfs[REPO_CLONE_PATH] = "rw,exec,nosuid,nodev,mode=1777"
+    return tmpfs
+
+  def _apply_runner_security_options(self, run_kwargs):
+    super()._apply_runner_security_options(run_kwargs)
+    if not run_kwargs.get("read_only"):
+      return
+    environment = run_kwargs["environment"]
+    if "npm_config_cache" not in environment and "NPM_CONFIG_CACHE" not in environment:
+      environment["npm_config_cache"] = "/tmp/r1en-npm-cache"  # Package installation needs a writable cache.
+    if REPO_CLONE_PATH in run_kwargs.get("tmpfs", {}):
+      # The private tmpfs mount root is root-owned. The configured user still owns this runner's checkout files.
+      try:
+        count = int(environment.get("GIT_CONFIG_COUNT", 0))
+      except (TypeError, ValueError):
+        raise ValueError("GIT_CONFIG_COUNT must be a non-negative integer for a temporary checkout.") from None
+      if count < 0:
+        raise ValueError("GIT_CONFIG_COUNT must be a non-negative integer for a temporary checkout.")
+      environment[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
+      environment[f"GIT_CONFIG_VALUE_{count}"] = REPO_CLONE_PATH
+      environment["GIT_CONFIG_COUNT"] = str(count + 1)
 
   def Pd(self, s, *args, score=-1, **kwargs):
     """
@@ -195,6 +222,14 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
     Supports package managers: apk, apt-get, apt, yum, dnf, microdnf,
     pacman, and zypper.
     """
+    if getattr(self, "cfg_writable_root", False) is not True:
+      if not getattr(self, "cfg_setup_repo", True) and self._deployment_source_mode != "pinned":
+        return "true"  # Prebuilt or mounted workloads can run without a Git checkout.
+      return (
+        "command -v git >/dev/null 2>&1 || { "
+        "echo 'Git is required for this worker. Use an image that includes Git or enable WRITABLE_ROOT.' >&2; exit 1; }"
+      )
+
     installers = [
       ("apk", "apk add --no-cache git openssh-client"),
       ("apt-get", "apt-get update && apt-get install -y git openssh-client"),
@@ -446,7 +481,11 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
     commands = [self._build_git_bootstrap_command()]
     # With an externally prepared checkout, the bootstrap still enables HEAD validation.
     if self.cfg_setup_repo:
-      commands.append(f"rm -rf {repo_path}")
+      explicit_mounts = {normpath(spec["bind"]) for spec in self.volumes.values()}
+      managed_workspace = not any(path == repo_path or path.startswith(repo_path + "/") for path in explicit_mounts)
+      if managed_workspace and getattr(self, "cfg_writable_root", False) is True:
+        commands.append(f"rm -rf {repo_path}")
+      # Never erase user-managed mount contents. Git requires an empty destination when cloning.
       commands.append(self._build_git_clone_command(repo_path))
     if source_mode not in ("following", "pinned"):
       commands.extend(build)  # Catalogue and legacy workers retain their existing single exec.
