@@ -39,7 +39,8 @@ _INITIAL_PIDNS_INODE = 0xEFFFFFFC  # PID_NS_INIT_INO from linux/nsfs.h.
 
 
 def _require_private_network_namespace():
-  # Recent kernels publish an explicit namespace ID. Older kernels allocate the initial socket cookie first.
+  # NS_GET_ID is preferred. The Docker lab exercised the socket-cookie fallback on x86_64
+  # Linux 5.15.167.4-microsoft-standard-WSL2, where the namespace ioctl returned ENOTTY.
   with Path("/proc/self/ns/net").open("rb") as namespace:
     if Path("/proc/self/ns/net").stat().st_ino == _INITIAL_NETNS_INODE:
       raise ValueError("the node is in the host network namespace")

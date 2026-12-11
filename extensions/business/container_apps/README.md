@@ -286,6 +286,13 @@ Already-running workloads remain active during recovery and may lose the
 restriction until repaired. If the warning persists, inspect the node-managed
 bridge and firewall and stop any affected workload that requires isolation.
 
+The private Docker qualification used Engine 29.5.1 on x86_64 Linux
+`5.15.167.4-microsoft-standard-WSL2`, build `#1 SMP Tue Nov 5 00:21:55 UTC 2024`.
+`NS_GET_ID` returned `ENOTTY` and the real daemon passed the
+`SO_NETNS_COOKIE` fallback. Unit tests simulate initial-namespace rejection
+by inode, cookie and namespace ID. A successful `NS_GET_ID` check on an
+actual kernel remains to be qualified.
+
 ### Upgrading existing runners
 
 The old flagless CAR/WAR format retains a writable root, Docker's usual
