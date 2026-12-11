@@ -360,12 +360,18 @@ class _DeploymentMutationsMixin:
     details = self.bc.get_job_details(int(request["job_id"]))
     if str(details.get("escrowOwner", "")).lower() != owner.lower():
       raise ValueError("Only the current escrow owner can delete this deployment.")
-    history = [row for row in self._operation_records(job_id=request["job_id"]).values()
-               if str(row["job_id"]) == str(request["job_id"]) and row["owner"].lower() == owner.lower()]
+    history, adopted = self._delete_handoff_history(request["job_id"], owner)
     outstanding = outstanding_handoffs(history)
     writers = {row["coordinator"] for rows in outstanding.values() for row in rows}
     canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
-    if not writers:
+    if adopted:
+      # Use the placement writer for the confirmed replacement and its exact inherited retirement.
+      writer = self._published_placement_writer(request["job_id"], canonical_record)
+      if not writer or any(row["coordinator"] != writer and row["operation_id"] not in adopted
+                           for rows in outstanding.values() for row in rows):
+        raise DeploymentConflictError("The previous handoff writers must reconcile this job before deletion.")
+      writers = {writer}
+    elif not writers:
       writer = self._published_placement_writer(request["job_id"], canonical_record)
       if writer:
         writers.add(writer)  # A settings publication on another ingress preserves this route.
@@ -427,6 +433,8 @@ class _DeploymentMutationsMixin:
     )
     if sources:
       operation.update(handoff_retirements=retirements, handoff_sources=sources)
+    if adopted:
+      operation["stateless_fallback_delete"] = True  # Require dAuth support before dispatching an inherited retirement.
     # Ingress can lag the custodian. Check the exact signed plan before sending the first stop.
     operation["check_delete_scope"] = True
     self.bc.sign(operation, add_data=True, use_digest=True)
@@ -434,20 +442,63 @@ class _DeploymentMutationsMixin:
       answer = self._deployment_secret_request("status", operation, check_delete_scope=True)
     except DeploymentCustodyError as exc:
       raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.") from exc
-    if answer.get("delete_scope_confirmed") is not True:
+    if (answer.get("delete_scope_confirmed") is not True
+        or operation.get("stateless_fallback_delete") and answer.get("stateless_fallback_delete_confirmed") is not True):
       raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.")
     operation["retirement_started_at"] = None  # The worker will persist the first actual retirement deadline.
     self._save_operation(operation, message="Whole-job deletion accepted; awaiting confirmed shutdown.")
     self._deployment_operations_event.set()
     return self._accepted_operation_response(operation)
 
-  def _stop_handoff_attempts(self, deletion, plan):
+  def _delete_handoff_history(self, job_id, owner):
+    """Recover the authentic original retirement of a successful offline replacement.
+
+    Parameters
+    ----------
+    job_id, owner
+      Exact escrow job and owner of the current lifecycle.
+
+    Returns
+    -------
+    tuple
+      Verified operation history and the blocked operations inherited through a fallback.
+
+    Examples
+    --------
+    >>> history, adopted = coordinator._delete_handoff_history(7, owner)  # doctest: +SKIP
+    """
+    history = {row["operation_id"]: row for row in self._operation_records(job_id=job_id).values()
+               if str(row["job_id"]) == str(job_id) and row["owner"].lower() == owner.lower()}
+    adopted = {}
+    for row in tuple(history.values()):
+      ref = row.get("repair_parent") or {}
+      if (row.get("stateless_fallback") is not True or row.get("phase") != "completed"
+          or row.get("outcome") != "succeeded" or not ref.get("operation_id")):
+        continue
+      original = self._load_operation_plan(row).get("stateless_parent_snapshot")
+      if (not self._verify_operation_record(original, "coordinator")
+          or any(original.get(key) != value for key, value in ref.items())
+          or any(original.get(key) != row.get(key) for key in (
+            "job_id", "owner", "app_id", "network", "previous_pipeline_cid", "previous_revision"
+          ))
+          or original.get("mutation") != "node_relink" or original.get("phase") != "retiring_previous"
+          or original.get("recovery") != "blocked" or (original.get("error") or {}).get("code") != "PREVIOUS_STOP_UNCONFIRMED"):
+        raise DeploymentConflictError("The exact offline retirement is unavailable for deletion.")
+      adopted[original["operation_id"]] = original  # Durable source identity for a later deletion command.
+      latest = history.get(original["operation_id"]) or {}
+      if not (latest.get("outcome") == "superseded" and latest.get("foreign_stateless_child") == row["operation_id"]):
+        history[original["operation_id"]] = original  # The shared history reader preserves the original signing bytes.
+    return list(history.values()), adopted
+
+  def _stop_handoff_attempts(self, deletion, plan, *, foreign_pending=None):
     """Abort individually tracked attempts on behalf of an explicitly authorized whole-job delete.
 
     Parameters
     ----------
     deletion, plan : dict
       Signed delete and its immutable per-worker source bindings.
+    foreign_pending : set, optional
+      Receives workers whose inherited STOP runs alongside their canonical retirement.
 
     Returns
     -------
@@ -462,10 +513,26 @@ class _DeploymentMutationsMixin:
     if not sources:
       return set()
     rows = self._operation_records(job_id=deletion["job_id"], own_only=True)
+    adopted = {}
+    if deletion.get("stateless_fallback_delete") is True:
+      _, adopted = self._delete_handoff_history(deletion["job_id"], deletion["owner"])
     pending = set()
     for node, bindings in sources.items():
       for binding in bindings:
         source = rows.get(binding["source_operation_id"])
+        original = adopted.get(binding["source_operation_id"])
+        if original:
+          # The deletion owns this fresh stop command while the historical writer is unavailable.
+          retirement = dict(original, blocked_phase="retiring_previous")
+          if (node not in original["previous_nodes"] or handoff_retirement(retirement)[1] != binding
+              or any(original[field] != deletion[field] for field in ("job_id", "network", "app_id", "owner"))):
+            pending.add(node)
+          elif (deletion.get("handoff_retirements", {}).get(node) != binding
+                and not self._stop_offline_handoff_attempt(deletion, node, retirement, binding)):
+            pending.add(node)
+            if foreign_pending is not None:
+              foreign_pending.add(node)
+          continue
         if not source or source.get("phase") != "completed" or source.get("coordinator") != deletion["coordinator"]:
           pending.add(node)  # A lagging replica cannot skip a recorded source.
           continue
@@ -491,6 +558,44 @@ class _DeploymentMutationsMixin:
           # This separate authorization can actively shut down a returned worker of the exact abandoned attempt.
           self._send_operation_commands(source, {node: config}, attempt, "stop", {}, stop_request=deletion["operation_id"])
     return pending
+
+  def _stop_offline_handoff_attempt(self, deletion, node, source, binding):
+    """Stop an exact inherited occupant using a deletion-owned retirement identity.
+
+    Parameters
+    ----------
+    deletion, node, source, binding
+      Signed deletion, worker, authentic original snapshot and its exact previous revision.
+
+    Returns
+    -------
+    bool
+      Whether the worker's signed report confirms that exact instance is stopped or absent.
+
+    Examples
+    --------
+    >>> stopped = coordinator._stop_offline_handoff_attempt(deletion, node, original, binding)  # doctest: +SKIP
+    """
+    # Derive a stable per-source operation ID within the deleting coordinator's own signing scope.
+    suffix = hashlib.sha256(f"{deletion['operation_id']}|{source['operation_id']}|{binding['revision']}".encode()).hexdigest()
+    retirement = dict(deletion, operation_id=deletion["operation_id"][:17] + suffix[:32], previous_nodes=[node],
+                      previous_revision=binding["revision"], previous_operation_id=binding["expected_operation_id"],
+                      handoff_retirements={})
+    report = self._node_operation_reports(retirement, "retire").get(node) or {}
+    expected = source["previous_instances"][node]
+    if report_confirms_retirement(report, expected) or (report.get("status") == "stopped" and report.get("instances") == []):
+      return True  # A signed empty aggregate is the existing absence acknowledgement for an untracked worker.
+    if self.time() >= deletion["deadline"] + DELETE_STOP_GRACE_SECONDS or self._deployment_operations_stop.is_set():
+      return False
+    config = self._load_operation_plan(source)["previous_configs"][node]
+    key = f"{retirement['operation_id']}|retire|{node}"
+    now = self.time()
+    if key not in self._operations_sent_at or not 0 <= now - self._operations_sent_at[key] < 10:
+      metadata = self._operation_metadata(retirement, "retire", "retire")
+      payload = {"NAME": deletion["app_id"], "TYPE": config["TYPE"], "DEEPLOY_OPERATION": metadata}
+      self._operations_sent_at[key] = now
+      self.cmdapi_start_pipeline(config=payload, node_address=node)
+    return False
 
   def _advance_delete_operation(self, operation):
     """Confirm the entire job stopped before deleting its configuration.
@@ -536,7 +641,8 @@ class _DeploymentMutationsMixin:
       started = self.time()
       operation.update(retirement_started_at=started, deadline=started + self.cfg_deployment_readiness_timeout)
       self._save_operation(operation)
-    pending = self._stop_handoff_attempts(operation, plan)
+    foreign_pending = set()
+    pending = self._stop_handoff_attempts(operation, plan, foreign_pending=foreign_pending)
     reports = self._node_operation_reports(operation, "retire")
     for node in operation.get("handoff_retirements", {}):
       report = reports.get(node) or {}
@@ -554,7 +660,9 @@ class _DeploymentMutationsMixin:
         operation.update(recovery="blocked", error=dict(code="STOP_UNCONFIRMED",
                          message="Deletion is waiting for confirmed shutdown on every node.", retryable=True))
         self._save_operation(operation)
-      self._send_operation_commands(operation, {node: cfg for node, cfg in plan["previous_configs"].items() if node not in pending},
+      # On a shared address, the normal retirement may need to remove the current occupant before the older one can be checked.
+      eligible = (set(plan["previous_configs"]) - pending) | (foreign_pending - set(operation.get("handoff_retirements", {})))
+      self._send_operation_commands(operation, {node: cfg for node, cfg in plan["previous_configs"].items() if node in eligible},
                                     "retire", "retire", reports)
       return
     tombstone = dict(job_id=str(operation["job_id"]), deleted=True, pipeline_cid=None,
