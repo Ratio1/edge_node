@@ -739,10 +739,12 @@ An authorized editor signs a read-only `get_job_repair_preview` request with
 `job_id`, `nonce`, `network`, and `replace_stateless: true`. The receiver
 requires its network in the signed payload before looking up placement. The response binds the
 published CID, app ID and revision, previous addresses, paid slot count, and
-coordinator. A blocked relink keeps its original coordinator. Otherwise the
-registered EVM oracle roster and job ID select the coordinator before resolving
-its internal address. An unavailable mapping blocks review until it is
-available. Current worker sightings are returned separately in
+the oracle that will execute the signed request. The preferred coordinator
+keeps that role while it answers the authenticated presence check. When the
+preferred coordinator is no longer registered or does not answer the bounded
+check, the receiving registered oracle can offer the same placement review
+under its own identity. The presence check uses the encrypted repair relay and
+carries no wallet data. Current worker sightings are returned separately in
 `observed_previous_nodes` and stay outside the signed proposal.
 
 The signed `repair_update_pipeline` request includes the ordinary complete
@@ -767,6 +769,14 @@ The path supports ordinary native plugins and app runners. Local mounts,
 runtime commands, synchronization, and managed services make a job ineligible.
 Deeploy uses the normal readiness and shutdown behavior of each component. The
 signer attests that the app can run while a previous copy may still be active.
+
+A fresh fallback submission checks the historical coordinator again before
+admission. If that coordinator answers, the wallet receives a stale-review
+response and can review the original route. Once an operation is admitted,
+exact retries return its existing ID and executor. The capability is based on
+the receiver's observations at the time of the checks. A network partition can
+give oracles different views. Custody and the worker journal retain the signed
+placement and revision checks before publication and start.
 
 Admission stages only the replacement revision and reserves any blocked
 retirement. It sends versioned replacement commands without waiting for old
@@ -811,6 +821,14 @@ before enabling updated coordinators. A new coordinator paired only with stock
 custody returns retryable HTTP 503 for new whole-job delete requests, including
 healthy jobs. The owner can reuse the same request ID on a capable custodian.
 Ordinary paid creation remains available during that interval.
+
+An alternate oracle needs a dAuth backend that understands the stateless
+fallback preparation phase. Earlier backends reject that phase before staging
+credentials. The existing worker command and dashboard signature format also
+apply to a fallback. An upgraded original that returns and sees a signed
+linked replacement keeps its late receipts as history and leaves execution to
+the replacement. The successor preserves exact previous worker bindings for a
+later whole-job delete.
 
 The coordinator uploads the redacted R1FS metadata before persisting the signed
 publication pointer and sending it to dAuth. A retry uses that exact pointer.

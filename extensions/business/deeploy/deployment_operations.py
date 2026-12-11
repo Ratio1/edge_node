@@ -1100,6 +1100,74 @@ class _DeploymentOperationsMixin:
         latest[record_id] = record
     return latest
 
+  def _stateless_replacement_history(self, job_id, cid, app_id, owner):
+    """Recover a verified relink for this exact published job after its writer leaves.
+
+    Parameters
+    ----------
+    job_id, cid, app_id, owner
+      Identity of the authenticated published job being reviewed.
+
+    Returns
+    -------
+    dict
+      Current operation records and matching authenticated historical relinks.
+
+    Examples
+    --------
+    >>> plugin._stateless_replacement_history(31, 'saved-cid', 'app', owner)  # doctest: +SKIP
+    """
+    records = self._operation_records(job_id=job_id)
+    for row in (self.chainstore_hgetall(OPERATIONS_HKEY) or {}).values():
+      # Only a historical relink associated with this exact saved publication is recoverable.
+      if (not isinstance(row, dict) or row.get("mutation") != "node_relink" or row.get("kind") != "update"
+          or row.get("job_id") != job_id or row.get("network") != self.evm_network or row.get("app_id") != app_id
+          or row.get("previous_pipeline_cid") != cid or str(row.get("owner", "")).lower() != owner.lower()):
+        continue
+      op_id, sequence, coordinator = (row.get(key) for key in ("operation_id", "sequence", "coordinator"))
+      if (type(sequence) is not int or not isinstance(op_id, str) or not isinstance(coordinator, str)
+          or not op_id.startswith(hashlib.sha256(coordinator.encode()).hexdigest()[:16] + "-")
+          or not self._verify_operation_record(row, "coordinator")):
+        continue
+      current = records.get(op_id)
+      if not current or sequence > current["sequence"]:
+        records[op_id] = row  # dAuth separately authenticates the historical reservation before grants.
+      elif sequence == current["sequence"] and current != row:
+        raise DeploymentConflictError("The historical retirement has conflicting signed snapshots.")
+    return self._with_stateless_fallback_sources(records)
+
+  def _with_stateless_fallback_sources(self, records):
+    """Restore only the exact departed parents preserved by verified fallback records.
+
+    Parameters
+    ----------
+    records : dict
+      Verified operation snapshots scoped to one job and owner.
+
+    Returns
+    -------
+    dict
+      Operations with their authenticated fallback history restored by ID.
+
+    Examples
+    --------
+    >>> coordinator._with_stateless_fallback_sources({})
+    {}
+    """
+    for replacement in tuple(records.values()):
+      ref = replacement.get("repair_parent") or {}
+      if (replacement.get("stateless_fallback") is not True or replacement.get("phase") != "completed"
+          or (replacement.get("outcome") != "succeeded" and not replacement.get("dispatched_nodes"))
+          or not ref.get("operation_id") or ref["operation_id"] in records):
+        continue
+      original = self._load_operation_plan(replacement).get("stateless_parent_snapshot")
+      if (not self._verify_operation_record(original, "coordinator")
+          or any(original.get(key) != value for key, value in ref.items())
+          or not foreign_stateless_child(original, (replacement,), terminal=True)):
+        raise DeploymentConflictError("The exact offline retirement is unavailable for another replacement.")
+      records[original["operation_id"]] = original  # Preserve aliases after the first fallback moves the published CID.
+    return records
+
   def _save_operation(self, operation, phase=None, message=None):
     """Replicate a signed snapshot in a bounded sequence slot before side effects.
 
@@ -1357,6 +1425,8 @@ class _DeploymentOperationsMixin:
         if record["request_hash"] != digest:
           raise DeploymentConflictError("request_id was already used for different deployment input.")
         return record
+    if kind == "update" and any(row.get("stateless_fallback") for row in records):
+      records = list(self._with_stateless_fallback_sources({row["operation_id"]: row for row in records}).values())
     # Terminal execution never permits an overlapping paid create while its earlier workers may still run.
     if kind == "create" and any((not repair_parent or record.get("operation_id") != repair_parent) and record["kind"] == "create" and record.get("unconfirmed_nodes")
                                 and record["phase"] == "completed" and record.get("recovery") == "blocked"

@@ -14,7 +14,7 @@ from extensions.utils.per_node_config import PER_NODE_TARGET_NODES_KEY
 from .deeploy_const import WORKER_APP_RUNNER_SIGNATURE
 from .deployment_operations import (
   DeploymentConflictError, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT, STATELESS_MUTATIONS,
-  OPERATIONS_HKEY, foreign_stateless_child,
+  foreign_stateless_child,
   REVIEWED_HANDOFF_MUTATIONS, check_unconfirmed_stateless_worker, outstanding_handoffs, STOP_GRACE_SECONDS, OPEN_REPAIR_SECONDS, replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
 )
 
@@ -577,42 +577,6 @@ class _JobRepairMixin:
                     network=self.evm_network, expected_revision=specs.get("revision", 0), parent=parent,
                     previous_nodes=previous_nodes, paid_nodes=count)
     return proposal, pipeline
-
-  def _stateless_replacement_history(self, job_id, cid, app_id, owner):
-    """Recover a verified relink for this exact published job after its writer leaves.
-
-    Parameters
-    ----------
-    job_id, cid, app_id, owner
-      Identity of the authenticated published job being reviewed.
-
-    Returns
-    -------
-    dict
-      Current operation records and matching authenticated historical relinks.
-
-    Examples
-    --------
-    >>> plugin._stateless_replacement_history(31, 'saved-cid', 'app', owner)  # doctest: +SKIP
-    """
-    records = self._operation_records(job_id=job_id)
-    for row in (self.chainstore_hgetall(OPERATIONS_HKEY) or {}).values():
-      # Only a historical relink associated with this exact saved publication is recoverable.
-      if (not isinstance(row, dict) or row.get("mutation") != "node_relink" or row.get("kind") != "update"
-          or row.get("job_id") != job_id or row.get("network") != self.evm_network or row.get("app_id") != app_id
-          or row.get("previous_pipeline_cid") != cid or str(row.get("owner", "")).lower() != owner.lower()):
-        continue
-      op_id, sequence, coordinator = (row.get(key) for key in ("operation_id", "sequence", "coordinator"))
-      if (type(sequence) is not int or not isinstance(op_id, str) or not isinstance(coordinator, str)
-          or not op_id.startswith(hashlib.sha256(coordinator.encode()).hexdigest()[:16] + "-")
-          or not self._verify_operation_record(row, "coordinator")):
-        continue
-      current = records.get(op_id)
-      if not current or sequence > current["sequence"]:
-        records[op_id] = row  # dAuth separately authenticates the historical reservation before grants.
-      elif sequence == current["sequence"] and current != row:
-        raise DeploymentConflictError("The historical retirement has conflicting signed snapshots.")
-    return records
 
   def _replacement_fallback_preview(self, response):
     """Offer this trusted receiver after the preferred oracle could not answer.

@@ -98,6 +98,8 @@ class _RepairRelayMixin:
     probing = method in ("stateless_presence", "stateless_admission_presence")
     timeout = _RELAY_PRESENCE_TIMEOUT if probing else min(_RELAY_TIMEOUT, 10) if method == "status" else _RELAY_TIMEOUT
     self._repair_relay_pending[relay_id] = {"coordinator": coordinator, "deadline": now + timeout, "method": method}
+    if presence is not None:
+      self._repair_relay_pending[relay_id]["retain_until"] = now + timeout + 30
     try:
       self.send_encrypted_payload(node_addr=coordinator, **{_RELAY_KEY: {
         # Released peers immediately answer an existing preview probe that carries no wallet or job data.
@@ -136,6 +138,9 @@ class _RepairRelayMixin:
   def _wait_job_repair_reply(self, relay_id, method, presence=None):
     # Postpone on the FastAPI loop so other HTTP requests and incoming peer messages can advance.
     pending = self._repair_relay_pending.get(relay_id)
+    if presence is not None and pending and "result" in pending:
+      del self._repair_relay_pending[relay_id]
+      return self._get_response(presence)  # A verified timely reply remains evidence after the solver's deadline.
     if pending is None or pending["deadline"] <= time.monotonic():
       self._repair_relay_pending.pop(relay_id, None)
       return self._replacement_fallback_preview(presence) if presence is not None else self._repair_relay_unavailable(method)
@@ -281,7 +286,8 @@ class _RepairRelayMixin:
     if method == "reply":
       pending = self._repair_relay_pending.get(relay_id)
       result = message.get("result")
-      if (pending and pending["coordinator"] == sender and pending.get("retain_until", pending["deadline"]) > time.monotonic()
+      cutoff = (pending.get("retain_until", pending["deadline"]) if pending.get("admission_probe") else pending["deadline"]) if pending else 0
+      if (pending and pending["coordinator"] == sender and cutoff > time.monotonic()
           and "result" not in pending and isinstance(result, dict)):
         pending["result"] = result  # Preserve the original coordinator's signed API response.
         probe = getattr(self, "_stateless_admission_probes", {}).get(pending.get("admission_probe"))
