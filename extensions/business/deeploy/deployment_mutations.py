@@ -486,10 +486,10 @@ class _DeploymentMutationsMixin:
         pending.add(node)
         if self.time() < deletion["deadline"] + DELETE_STOP_GRACE_SECONDS:
           if attempt == "deploy" and source.get("mutation") in STATELESS_MUTATIONS:
-            self._query_stateless_abort(source, [node])  # Only recover a previously established historical abort fence.
-          else:
-            config = self._load_operation_plan(source)[section][node]
-            self._send_operation_commands(source, {node: config}, attempt, "stop", {}, stop_request=deletion["operation_id"])
+            self._query_stateless_abort(source, [node])  # Give a historical fence a chance to publish its own evidence.
+          config = self._load_operation_plan(source)[section][node]
+          # This separate authorization can actively shut down a returned worker of the exact abandoned attempt.
+          self._send_operation_commands(source, {node: config}, attempt, "stop", {}, stop_request=deletion["operation_id"])
     return pending
 
   def _advance_delete_operation(self, operation):

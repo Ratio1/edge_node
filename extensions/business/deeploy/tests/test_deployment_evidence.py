@@ -1,6 +1,7 @@
 """Exercise the normal Deeploy dispatch and report paths with signed-replica doubles."""
 
 import copy
+import time
 import unittest
 from unittest.mock import patch
 
@@ -11,9 +12,10 @@ from web3 import Web3
 from web3.providers import BaseProvider
 
 from extensions.business.deeploy import deployment_evidence as evidence
+from extensions.business.deeploy.deployment_mutations import _DeploymentMutationsMixin
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, QUERY_STATELESS_ABORT,
-  STATELESS_REPLACEMENT, failed_deploy_stopped, report_confirms_retirement,
+  STATELESS_REPLACEMENT, failed_deploy_stopped, handoff_retirement, report_confirms_retirement,
 )
 from extensions.business.deeploy.tests.test_deployment_operations import CONFIG, Coordinator
 
@@ -76,10 +78,28 @@ class HistoricalEvidenceTests(unittest.TestCase):
     self.plugin.storage[OPERATIONS_HKEY, 'prior'] = dict(self.prior, configs=self.published)
     self.assertIsNone(evidence.canonical_predecessor(self.plugin, self.operation, self.published))
 
+  def test_pre_november_6_pointer_binds_the_original_snapshot_and_canonical_roster(self):
+    self.pointer.pop('plan_cid')  # The original writer's separate pointer had no execution plan field.
+    self.plugin.bc.sign(self.pointer)
+    canonical = _config(1)
+    canonical['DEEPLOY_SPECS'].update(current_target_nodes=['A'], secret_revision='original-operation:deploy')
+    self.plugin.get_pipeline_from_r1fs = lambda cid, **_kw: canonical if cid == self.pointer['pipeline_cid'] else None
+    canonical['DEEPLOY_SPECS']['current_target_nodes'] = ['B']
+    self.assertIsNone(evidence.canonical_predecessor(self.plugin, self.operation, self.published))
+    canonical['DEEPLOY_SPECS']['current_target_nodes'] = ['A']
+    self.plugin.storage[OPERATIONS_HKEY, 'other-completion'] = dict(self.prior, sequence=3, plan_cid='conflicting-plan')
+    self.assertIsNone(evidence.canonical_predecessor(self.plugin, self.operation, self.published))
+    del self.plugin.storage[OPERATIONS_HKEY, 'other-completion']
+    with patch('extensions.business.deeploy.deployment_operations.check_replacement_placement'):
+      self.plugin._send_operation_commands(self.operation, {'A': _config(2)}, 'deploy', 'start', {})
+    proof = self.plugin.commands[0][1]['DEEPLOY_OPERATION']['predecessor']
+    self.assertEqual(proof, {'pointer': self.pointer, 'operation': self.prior, 'node_addr': 'A'})
+    self.assertNotIn('plan_cid', proof['pointer'])  # Relaying a new field would invalidate the historical signature.
+
   def test_later_start_can_attach_discovered_relink(self):
     self.operation.update(nodes=['B'], instances={'B': [('RUNNER', 'worker')]}, replacement_licenses={'B': [7, OWNER.lower()]})
     self.plugin.bc.get_network_data = lambda _network: {}
-    def locate(_network, _slots, _targets, _published, result):
+    def locate(_network, _slots, _targets, _published, result, *, deadline):
       result['B'] = {'node_addr': 'A', 'relink': {'tx_hash': TX, 'publication_block': 6}}
 
     with (patch('extensions.business.deeploy.deployment_operations.check_replacement_placement'),
@@ -93,11 +113,47 @@ class HistoricalEvidenceTests(unittest.TestCase):
     self.assertEqual(proof, {'pointer': self.pointer, 'operation': self.prior, 'node_addr': 'A',
                              'relink': {'tx_hash': TX, 'publication_block': 6}})
 
-  def test_late_query_uses_original_terminal_signature_and_exact_dispatch(self):
+  def test_archive_recovery_in_same_process_after_three_failures(self):
+    self.operation.update(nodes=['B'], instances={'B': [('RUNNER', 'worker')]}, replacement_licenses={'B': [7, OWNER.lower()]},
+                          deadline=1000)
+    self.plugin.bc.get_network_data = lambda _network: {}
+    def recovered(_network, _slots, _targets, _published, result, *, deadline):
+      result['B'] = {'node_addr': 'A', 'relink': {'tx_hash': TX, 'publication_block': 6}}
+
+    def send():
+      self.plugin._send_operation_commands(self.operation, {'B': _config(2)}, 'deploy', 'start', {})
+
+    with (patch('extensions.business.deeploy.deployment_operations.check_replacement_placement'),
+          patch.object(evidence.time, 'monotonic', side_effect=lambda: self.plugin.now),
+          patch.object(evidence, '_discover_relinks', side_effect=[OSError(), OSError(), OSError()]) as locator):
+      for _ in range(3):
+        send()
+        self.plugin._stateless_relink_lookup._inflight[1].result(timeout=2)
+        self.plugin.now += 10
+        send()  # Collect the failure but do not spend a new lookup before cooldown.
+        self.plugin.now += 120
+      self.assertEqual(locator.call_count, 3)
+    with (patch('extensions.business.deeploy.deployment_operations.check_replacement_placement'),
+          patch.object(evidence.time, 'monotonic', side_effect=lambda: self.plugin.now),
+          patch.object(evidence, '_discover_relinks', side_effect=recovered) as locator):
+      send()
+      self.plugin._stateless_relink_lookup._inflight[1].result(timeout=2)
+      self.plugin.now += 10
+      send()
+      self.assertEqual(locator.call_count, 1)
+    self.assertEqual(self.plugin.commands[-1][1]['DEEPLOY_OPERATION']['predecessor']['node_addr'], 'A')
+
+  def terminal(self):
+    # The original v1 writer signed STOP phase intent before it sent any worker command.
+    self.plugin._save_operation(self.operation, 'stopping_failed_rollout', 'Cleaning up the failed rollout.')
+    self.plugin.now += 10
     self.operation.update(outcome='failed', recovery='blocked', blocked_phase='stopping_failed_rollout',
                           unconfirmed_nodes=['A', 'B'], dispatched_nodes=['A'],
                           error={'code': BLOCKED_OPERATION_ENDED}, abandoned_deploy_revocation_pending=True)
-    original = copy.deepcopy(self.plugin._save_operation(self.operation, 'completed', 'Terminal rollout.'))
+    return copy.deepcopy(self.plugin._save_operation(self.operation, 'completed', 'Terminal rollout.'))
+
+  def test_late_query_uses_original_terminal_signature_and_exact_dispatch(self):
+    original = self.terminal()
     self.operation.pop('abandoned_deploy_revocation_pending')
     self.plugin._save_operation(self.operation)
     self.plugin._query_stateless_abort(self.operation, ('A', 'B'))
@@ -108,6 +164,36 @@ class HistoricalEvidenceTests(unittest.TestCase):
                      (QUERY_STATELESS_ABORT, 'deploy', 1, 'A'))
     self.assertEqual(metadata['terminal_operation'], original)
     self.assertNotIn('PLUGINS', self.plugin.commands[0][1])
+
+  def test_late_query_after_ring_wrap_requires_original_signed_events(self):
+    original = self.terminal()
+    for index in range(8):
+      self.plugin.now += 1
+      self.plugin._save_operation(self.operation, message=f'Late bookkeeping update {index}.')
+    self.assertEqual(self.operation['sequence'], original['sequence'] + 8)
+    self.plugin._query_stateless_abort(self.operation, ['A'])
+    self.assertEqual(self.plugin.commands[0][1]['DEEPLOY_OPERATION']['terminal_operation'], self.operation)
+    self.plugin.commands.clear()
+    self.plugin.now += 60
+    self.operation['events'] = self.operation['events'][1:]  # Simulate a retained snapshot missing the original STOP phase.
+    self.plugin._save_operation(self.operation)
+    self.plugin._query_stateless_abort(self.operation, ['A'])
+    self.assertEqual(self.plugin.commands, [])
+
+  def test_fresh_whole_job_delete_sends_exact_abandoned_stop_after_query(self):
+    self.operation['operation_id'] = self.plugin.operation()['operation_id']
+    source = self.terminal()
+    deletion = dict(job_id=1, coordinator='oracle', operation_id='delete-attempt', deadline=1000)
+    _, binding = handoff_retirement(source)
+    plan = {'handoff_sources': {'A': [binding]}}
+    self.assertEqual(_DeploymentMutationsMixin._stop_handoff_attempts(self.plugin, deletion, plan), {'A'})
+    metadata = [payload['DEEPLOY_OPERATION'] for _, payload in self.plugin.commands]
+    self.assertEqual([row['action'] for row in metadata], [QUERY_STATELESS_ABORT, 'stop'])
+    self.assertEqual((metadata[1]['operation_id'], metadata[1]['attempt'], metadata[1]['revision'], metadata[1]['job_id']),
+                     (source['operation_id'], 'deploy', source['target_revision'], 1))
+    self.plugin.report(source, 'A', 'stopped')['revision'] = source['target_revision']
+    self.assertEqual(_DeploymentMutationsMixin._stop_handoff_attempts(self.plugin, deletion, plan), set())
+    self.assertEqual(len(self.plugin.commands), 2)
 
   def test_only_latest_uncontradicted_exact_receipt_counts(self):
     self.operation.update(target_revision=1, dispatched_nodes=['A'])
@@ -161,7 +247,10 @@ class ArchiveRPC(BaseProvider):
         value = '0x' + encode(['(uint8,uint256,address,address,uint256,uint256,uint256,uint256,address,bool,uint256,uint256)'], [details]).hex()
     elif method == 'eth_getLogs':
       self.log_queries.append(params[0])
-      value = [self.log('UnlinkNode(address,uint256,address)', OLD, 3)]
+      log = self.log('UnlinkNode(address,uint256,address)', OLD, 3)
+      requested = params[0]['topics']
+      # Apply positional JSON-RPC matching to the installed ND ABI's indexed owner then license ID.
+      value = [log] if all(topic is None or topic == log['topics'][index] for index, topic in enumerate(requested)) else []
     elif method == 'eth_getTransactionReceipt':
       logs = [self.log('UnlinkNode(address,uint256,address)', OLD, 3), self.log('LinkNode(address,uint256,address)', NEW, 4)]
       if self.competing_transfer:
@@ -188,7 +277,8 @@ class ArchiveLocatorTests(unittest.TestCase):
       rpc = ArchiveRPC(competing_transfer)
       result = {}
       with patch.object(Web3, 'HTTPProvider', return_value=rpc):
-        evidence._discover_relinks(network, {OLD: 'old-slot'}, {NEW: ('new-slot', (7, OWNER.lower()))}, 12.5, result)
+        evidence._discover_relinks(network, {OLD: 'old-slot'}, {NEW: ('new-slot', (7, OWNER.lower()))}, 12.5, result,
+                                   deadline=time.monotonic() + 2)
       if competing_transfer:
         self.assertEqual(result, {})
       else:

@@ -36,7 +36,7 @@ from .selected_secrets import inherit_selections
 from .relink_placement import relink_configs, relink_pipeline
 # Share the writer activation and local compatibility reader across Oracle API paths.
 from . import r1fs_documents
-from .deployment_evidence import canonical_predecessor, relayable_snapshot, StatelessRelinkLookup
+from .deployment_evidence import canonical_predecessor, relayable_snapshot, terminal_abort_history, StatelessRelinkLookup
 
 from extensions.business.dauth.dauth_registry import get_dauth_registry_internal_peers
 # The worker signature tells the restoration gate which runtime binding an instance needs.
@@ -2207,20 +2207,30 @@ class _DeploymentOperationsMixin:
                 and len(set(roster)) == len(roster) for roster in (attempted, targets))
         or not set(attempted) <= set(targets)):
       return  # An ambiguous signed dispatch cannot authorize a query.
-    # A later custody save retains the original completion event and the eight-slot signed history.
-    terminal_sequence = next((event["sequence"] for event in operation.get("events", ())
-                              if event.get("phase") == "completed"), operation["sequence"])
+    # Later bookkeeping retains the signed STOP and original completion events even after the slot wraps.
+    stop_phase = _OPERATION_PHASE_PREFIXES[operation["mutation"]] + "stopping_failed_rollout"
+    history = terminal_abort_history(operation, stop_phase)
+    if history is None:
+      return
+    terminal_sequence = history[1][0]
     terminal = operation
     if terminal_sequence != operation["sequence"]:
       key = "{}|{}".format(operation["operation_id"], terminal_sequence % 8)
-      terminal = self.chainstore_hget(OPERATIONS_HKEY, key)
+      previous = self.chainstore_hget(OPERATIONS_HKEY, key)
       scope = ("operation_id", "network", "coordinator", "job_id", "app_id", "target_revision", "mutation",
                "kind", "phase", "outcome", "blocked_phase", "nodes", "instances", "dispatched_nodes", "error",
                "unconfirmed_nodes")
-      if (not relayable_snapshot(terminal) or terminal.get("sequence") != terminal_sequence
-          or any(terminal.get(field) != operation.get(field) for field in scope)
-          or not self._verify_operation_record(terminal, "coordinator")):
-        return  # A newer or unverified record cannot substitute for the original terminal proof.
+      if previous is not None:
+        previous_sequence = previous.get("sequence") if isinstance(previous, dict) else None
+        if (not relayable_snapshot(previous) or type(previous_sequence) is not int
+            or not terminal_sequence <= previous_sequence <= operation["sequence"]
+            or (previous_sequence - terminal_sequence) % 8
+            or any(previous.get(field) != operation.get(field) for field in scope)
+            or terminal_abort_history(previous, stop_phase) != history
+            or not self._verify_operation_record(previous, "coordinator")):
+          return  # An inconsistent or unverified retained slot cannot establish the historical origin.
+        if previous_sequence == terminal_sequence:
+          terminal = previous  # Prefer the exact original completion record while it remains available.
     for node in sorted(set(nodes) & set(attempted) & set(operation.get("unconfirmed_nodes", ()))):
       if not operation["instances"].get(node) or not self._netmon_node_is_online_for_control(node):
         continue  # Wait for the worker and keep the original deadline and diagnosis intact.
@@ -2430,8 +2440,11 @@ class _DeploymentOperationsMixin:
       payload["DEEPLOY_OPERATION"] = self._operation_metadata(operation, attempt, action)
       if predecessor:
         binding = self._stateless_relink_lookup.binding(self, operation, predecessor, node, config)
-        if binding and self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"])) == binding["pointer"]:
-          payload["DEEPLOY_OPERATION"]["predecessor"] = binding  # Relay only the unchanged signed proof for this worker.
+        pointer = predecessor["pointer"]
+        if self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"])) == pointer:
+          operation["predecessor_pointer_signature"] = pointer["EE_SIGN"]  # Pin on first dispatch for a resumed admission.
+          if binding:
+            payload["DEEPLOY_OPERATION"]["predecessor"] = binding  # Relay only unchanged signed metadata for this worker.
       if attempt == "retire" and node in operation.get("handoff_retirements", {}):
         binding = operation["handoff_retirements"][node]
         payload["DEEPLOY_OPERATION"].update(revision=binding["revision"], expected_previous_operation_id=binding["expected_operation_id"])

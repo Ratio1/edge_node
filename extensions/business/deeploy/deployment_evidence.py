@@ -36,7 +36,6 @@ _POINTER_BYTES = 2048  # An ordinary publication pointer carries only CIDs, iden
 _RPC_TIMEOUT = 2  # Each archive call has its own cap inside the overall deadline.
 _LOOKUP_SECONDS = 75
 _LOOKUP_RETRY_SECONDS = 120
-_LOOKUP_MAX_ATTEMPTS = 3
 _LOOKUP_CACHE_ENTRIES = 32
 
 
@@ -73,6 +72,49 @@ def relayable_snapshot(record):
   except (TypeError, ValueError, RecursionError):
     return False
   return True
+
+
+def terminal_abort_history(record, stop_phase):
+  """Find the signed start and earliest completion of terminal abort cleanup.
+
+  Parameters
+  ----------
+  record : dict
+    Original coordinator's authenticated terminal operation snapshot.
+  stop_phase : str
+    Exact historical v1 stopping phase for the signed mutation.
+
+  Returns
+  -------
+  tuple or None
+    Original stopping and completion sequence/time pairs, when both survive.
+
+  Examples
+  --------
+  >>> terminal_abort_history({'sequence': 1, 'events': []}, 'stateless_v1_stopping_failed_rollout')
+  """
+  events, sequence = record.get("events"), record.get("sequence")
+  if not isinstance(events, list) or type(sequence) is not int:
+    return None
+  last = 0
+  stopping = completed = None
+  for event in events:
+    if not isinstance(event, dict):
+      return None
+    event_sequence, timestamp, phase = event.get("sequence"), event.get("time"), event.get("phase")
+    if (type(event_sequence) is not int or not last < event_sequence <= sequence
+        or type(timestamp) not in (int, float) or not math.isfinite(timestamp) or not isinstance(phase, str)
+        or (completed is not None and phase != "completed")
+        or (stopping is not None and phase not in (stop_phase, "completed"))):
+      return None  # The cumulative history cannot contradict the original terminal transition.
+    last = event_sequence
+    if phase == stop_phase and stopping is None:
+      stopping = event_sequence, timestamp
+    elif phase == "completed" and completed is None:
+      if stopping is None or timestamp < stopping[1]:
+        return None  # An accounting event without the original STOP phase cannot recover a fence.
+      completed = event_sequence, timestamp
+  return (stopping, completed) if completed else None
 
 
 def _scoped_components(config, operation, revision):
@@ -166,11 +208,12 @@ def canonical_predecessor(plugin, operation, frozen):
         or type(pointer.get("revision")) is not int or pointer["revision"] != revision
         or pointer.get("deleted") is not False or pointer.get("pipeline_cid") != operation["previous_pipeline_cid"]
         or any(not isinstance(pointer.get(key), str) or not 0 < len(pointer[key]) <= 256
-               for key in ("operation_id", "coordinator", "pipeline_cid", "plan_cid"))
+               for key in ("operation_id", "coordinator", "pipeline_cid"))
         or len(json.dumps(pointer).encode()) > _POINTER_BYTES
         or not plugin._verify_operation_record(pointer, "coordinator")):
       return None
-    if operation.get("predecessor_pointer_signature", pointer["EE_SIGN"]) != pointer["EE_SIGN"]:
+    pinned_signature = operation.get("predecessor_pointer_signature")
+    if pinned_signature is not None and pinned_signature != pointer["EE_SIGN"]:
       return None  # An accepted update cannot adopt a different signed publication.
     # Inspect the underlying signed records. The highest-sequence projection elides equal-sequence forks.
     snapshots = {}
@@ -186,22 +229,40 @@ def canonical_predecessor(plugin, operation, frozen):
     if not snapshots:
       return None
     prior = snapshots[max(snapshots)]
+    plan_cid = prior.get("plan_cid")
     if (not relayable_snapshot(prior) or type(prior.get("job_id")) is not int or prior["job_id"] != job
-        or prior.get("plan_cid") != pointer["plan_cid"] or type(prior.get("target_revision")) is not int
+        or not isinstance(plan_cid, str) or not 0 < len(plan_cid) <= 256 or pointer.get("plan_cid", plan_cid) != plan_cid
+        or type(prior.get("target_revision")) is not int
         or prior["target_revision"] != revision or prior.get("network") != operation["network"]
         or prior.get("owner", "").lower() != operation["owner"].lower() or prior.get("app_id") != operation["app_id"]
         or prior.get("kind") not in ("create", "update") or prior.get("phase") != "completed"
         or prior.get("outcome") != "succeeded"):
       return None  # A restore or failed/superseded review cannot act as the predecessor.
+    scope = ("job_id", "network", "app_id", "owner", "target_revision", "plan_cid", "nodes", "instances")
+    if any(row.get("phase") == "completed" and row.get("outcome") == "succeeded"
+           and any(row.get(field) != prior.get(field) for field in scope) for row in snapshots.values()):
+      return None  # A second successful but conflicting signed view makes the original plan ambiguous.
     slots = _slots(plugin.bc, prior["nodes"])
     targets = _slots(plugin.bc, operation["nodes"])  # Refuse aliased or duplicate plan keys on both sides.
-    published = plugin._load_operation_plan(pointer)["configs"]
+    # The November 2 writer stored the execution plan CID only in the signed operation.
+    published = plugin._load_operation_plan(prior)["configs"]
     if not set(published) == set(frozen) == set(prior["nodes"]) == set(prior["instances"]):
       return None  # Require agreement over the entire old roster, not just the selected worker.
+    canonical_components = None
+    if "plan_cid" not in pointer and pinned_signature is None:
+      # For an old pointer, cross-check its exact canonical R1FS contents before pinning it at admission.
+      canonical = plugin.get_pipeline_from_r1fs(pointer["pipeline_cid"], timeout=10, pin=False,
+                                                raise_on_error=False, show_logs=False)
+      specs = canonical["DEEPLOY_SPECS"]
+      if (_slots(plugin.bc, specs["current_target_nodes"]) != slots
+          or specs.get("secret_revision") != prior["operation_id"] + ":deploy"):
+        return None  # A restored or differently placed canonical copy cannot establish the legacy link.
+      canonical_components = _scoped_components(canonical, operation, revision)
     for node in prior["nodes"]:
       declared = [tuple(pair) for pair in prior["instances"][node]]
       actual = _scoped_components(published[node], operation, revision)
-      if len(declared) != len(actual) or set(declared) != actual or _scoped_components(frozen[node], operation, revision) != actual:
+      if (len(declared) != len(actual) or set(declared) != actual or _scoped_components(frozen[node], operation, revision) != actual
+          or (canonical_components is not None and canonical_components != actual)):
         return None
     return dict(pointer=pointer, operation=prior, slots=slots, targets=targets)
   except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
@@ -228,7 +289,7 @@ class StatelessRelinkLookup:
     --------
     >>> lookup = StatelessRelinkLookup()
     """
-    self._cache = OrderedDict()  # Operation/pointer scope -> attempts, next retry and discovered worker locators.
+    self._cache = OrderedDict()  # Operation/pointer scope -> next retry and discovered worker locators.
     self._inflight = None  # At most one archive reader per coordinator, with no pending queue.
 
   def binding(self, plugin, operation, predecessor, node, config):
@@ -297,11 +358,11 @@ class StatelessRelinkLookup:
     now = time.monotonic()
     if self._inflight and self._inflight[1].done():
       done_scope, future = self._inflight
-      attempts, _, _ = self._cache[done_scope]
-      self._cache[done_scope] = (attempts, now + _LOOKUP_RETRY_SECONDS, future.result())
+      self._cache[done_scope] = (now + _LOOKUP_RETRY_SECONDS, future.result())
       self._inflight = None  # The next operation can now lease the sole reader.
-    attempts, retry_at, locations = self._cache.get(scope, (0, 0, {}))
-    if self._inflight or now < retry_at or attempts >= _LOOKUP_MAX_ATTEMPTS:
+    retry_at, locations = self._cache.get(scope, (0, {}))
+    remaining = operation["deadline"] - plugin.time()
+    if self._inflight or now < retry_at or remaining <= 0:
       return locations
     bindings = {node: tuple(binding) for node, binding in operation["replacement_licenses"].items()}
     if len(set(bindings.values())) != len(bindings):
@@ -311,18 +372,20 @@ class StatelessRelinkLookup:
     if not matches:
       return locations
     network = plugin.bc.get_network_data(operation["network"])
+    deadline = now + min(remaining, _LOOKUP_SECONDS)  # Keep archive work within this rollout's dispatch deadline.
     future = Future()
 
     def locate():
       # Inputs contain chain configuration and identities only. No plugin or protected plan crosses the thread boundary.
       result = dict(locations)
       try:
-        _discover_relinks(network, predecessor["slots"], matches, predecessor["operation"]["updated_at"], result)
+        _discover_relinks(network, predecessor["slots"], matches, predecessor["operation"]["updated_at"], result,
+                          deadline=deadline)
       except Exception:
         pass  # An unavailable archive or an exhausted budget leaves unanswered targets unbound.
       future.set_result(result)
 
-    self._cache[scope] = (attempts + 1, now, locations)
+    self._cache[scope] = (now, locations)
     if len(self._cache) > _LOOKUP_CACHE_ENTRIES:
       self._cache.pop(next(key for key in self._cache if key != scope))
     self._inflight = (scope, future)
@@ -330,7 +393,7 @@ class StatelessRelinkLookup:
     return locations
 
 
-def _discover_relinks(network, slots, targets, publication_time, result):
+def _discover_relinks(network, slots, targets, publication_time, result, *, deadline):
   """Locate a same-transaction ND relink within a bounded archive read budget.
 
   Parameters
@@ -343,6 +406,8 @@ def _discover_relinks(network, slots, targets, publication_time, result):
     Signed completion timestamp of the original published operation.
   result : dict
     Receives candidate locators linked to distinct current target nodes.
+  deadline : float
+    Monotonic end of this lookup's budget.
 
   Returns
   -------
@@ -351,11 +416,10 @@ def _discover_relinks(network, slots, targets, publication_time, result):
 
   Examples
   --------
-  >>> _discover_relinks(network, old_slots, targets, timestamp, result)  # doctest: +SKIP
+  >>> _discover_relinks(network, old_slots, targets, timestamp, result, deadline=deadline)  # doctest: +SKIP
   """
   if type(publication_time) not in (int, float) or not math.isfinite(publication_time):
     return
-  deadline = time.monotonic() + _LOOKUP_SECONDS
   keys = dAuth.EvmNetData
   provider = Web3.HTTPProvider(network[keys.DAUTH_RPC_KEY], request_kwargs={"timeout": _RPC_TIMEOUT},
                               exception_retry_configuration=None)  # Let the lookup budget govern retries.
@@ -418,7 +482,7 @@ def _discover_relinks(network, slots, targets, publication_time, result):
         high = middle  # This is only a locator for a simple transition.
     # Read a single block of indexed events, and verify the whole receipt for competing license events.
     logs = call(eth.get_logs, {"fromBlock": high, "toBlock": high, "address": nd.address,
-                              "topics": [Web3.to_hex(unlink), Web3.to_hex(license_id.to_bytes(32, "big"))]})
+                              "topics": [Web3.to_hex(unlink), None, Web3.to_hex(license_id.to_bytes(32, "big"))]})
     transactions = {bytes(log["transactionHash"]) for log in logs
                     if events[unlink].process_log(log)["args"]["oldNodeAddress"].lower() == old.lower()}
     if len(transactions) != 1:
