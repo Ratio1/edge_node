@@ -414,6 +414,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         "url": url,
         "status": first.status_code,
         "location_scheme": (urlparse(location).scheme.lower() or None) if location else None,
+        "location": location or None,  # RM-266: names the https port a redirect points to
         "final_status": resp.status_code,
         "final_scheme": final_url.scheme.lower() or None,
         "same_host": final_url.hostname == urlparse(url).hostname,
