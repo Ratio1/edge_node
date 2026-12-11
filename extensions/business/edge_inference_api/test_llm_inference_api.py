@@ -84,6 +84,10 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     plugin.cfg_ai_engine = overrides.get("AI_ENGINE", "llama_cpp_small")
     plugin.cfg_served_models = overrides.get("SERVED_MODELS", [])
     plugin.cfg_startup_ai_engine_params = overrides.get("STARTUP_AI_ENGINE_PARAMS", {})
+    plugin.cfg_temperature_min = 0.0
+    plugin.cfg_temperature_max = 1.5
+    plugin.cfg_min_completion_tokens = 16
+    plugin.cfg_max_completion_tokens = 4096
     serving_processes = {"llama_cpp_small": "llama_cpp_llama_1b", "llama_cpp_medium": "llama_cpp_llama_3b"}
 
     def _serving_for(handle):
@@ -94,6 +98,23 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
 
     plugin.get_serving_process_given_ai_engine = _serving_for
     return plugin
+
+  def test_top_k_and_seed_validation_is_bounded_and_rejects_booleans(self):
+    plugin = self._make_plugin()
+
+    self.assertFalse(plugin.check_generation_params(0.7, 512, top_k=20, seed=42))
+    for top_k in (True, 0, 201, 1.5):
+      with self.subTest(top_k=top_k):
+        self.assertEqual(
+          plugin.check_generation_params(0.7, 512, top_k=top_k),
+          "top_k must be an integer between 1 and 200.",
+        )
+    for seed in (True, -1, 2_147_483_648, 1.5):
+      with self.subTest(seed=seed):
+        self.assertEqual(
+          plugin.check_generation_params(0.7, 512, seed=seed),
+          "seed must be an integer between 0 and 2147483647.",
+        )
 
   def test_model_capability_uses_explicit_aliases_and_effective_ai_config(self):
     plugin = self._make_plugin(
@@ -175,6 +196,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
           "temperature": 0.1,
           "max_tokens": 64,
           "top_p": 0.9,
+          "top_k": 20,
           "repeat_penalty": 1.1,
           "response_format": {"type": "json_object"},
           "seed": 123,
@@ -192,6 +214,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertEqual(payload["JEEVES_CONTENT"]["RESPONSE_FORMAT"], {"type": "json_object"})
     self.assertEqual(payload["JEEVES_CONTENT"]["REPETITION_PENALTY"], 1.1)
     self.assertEqual(payload["JEEVES_CONTENT"]["SEED"], 123)
+    self.assertEqual(payload["JEEVES_CONTENT"]["TOP_K"], 20)
     self.assertEqual(payload["JEEVES_CONTENT"]["FREQUENCY_PENALTY"], 0.2)
     self.assertNotIn("MODEL", payload["JEEVES_CONTENT"])
     self.assertNotIn("REPEAT_PENALTY", payload["JEEVES_CONTENT"])
@@ -354,7 +377,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertTrue(plugin.filter_valid_inference(inference))
     self.assertEqual(inference["REQUEST_ID"], "req-3")
 
-  def test_filter_valid_inference_maps_missing_id_to_single_pending_request(self):
+  def test_generic_filter_maps_missing_id_to_single_pending_request(self):
     plugin = LLMInferenceApiPlugin()
     plugin._requests = {"req-4": {"status": "pending"}}  # pylint: disable=protected-access
     inference = {
@@ -379,7 +402,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertFalse(plugin.filter_valid_inference(inference))
     self.assertNotIn("REQUEST_ID", inference)
 
-  def test_filter_valid_inference_maps_unknown_id_to_single_pending_request(self):
+  def test_generic_filter_maps_unknown_id_to_single_pending_request(self):
     plugin = LLMInferenceApiPlugin()
     plugin._requests = {"req-7": {"status": "pending"}}  # pylint: disable=protected-access
     inference = {
@@ -391,7 +414,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertTrue(plugin.filter_valid_inference(inference))
     self.assertEqual(inference["REQUEST_ID"], "req-7")
 
-  def test_filter_valid_inference_accepts_invalid_text_with_single_pending_request(self):
+  def test_generic_filter_maps_invalid_text_without_id_when_unambiguous(self):
     plugin = LLMInferenceApiPlugin()
     plugin._requests = {"req-8": {"status": "pending"}}  # pylint: disable=protected-access
     inference = {
@@ -401,6 +424,27 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
 
     self.assertTrue(plugin.filter_valid_inference(inference))
     self.assertEqual(inference["REQUEST_ID"], "req-8")
+
+  def test_private_filter_requires_exact_pending_request_id(self):
+    plugin = LLMInferenceApiPlugin()
+    plugin.get_instance_id = lambda: "phishops-email-drafts"
+    plugin._requests = {  # pylint: disable=protected-access
+      "req-pending": {"status": "pending"},
+      "req-finished": {"status": "completed"},
+    }
+
+    rejected = (
+      {"text": "{}", "IS_VALID": True},
+      {"REQUEST_ID": "unknown", "text": "{}", "IS_VALID": True},
+      {"REQUEST_ID": "req-finished", "text": "{}", "IS_VALID": True},
+    )
+    for inference in rejected:
+      with self.subTest(inference=inference):
+        self.assertFalse(plugin.filter_valid_inference(inference))
+
+    inference = {"REQUEST_ID": "req-pending", "text": "{}", "IS_VALID": True}
+    self.assertTrue(plugin.filter_valid_inference(inference))
+    self.assertEqual(inference["REQUEST_ID"], "req-pending")
 
   def test_filter_valid_inference_fails_single_pending_on_invalid_empty_output(self):
     plugin = LLMInferenceApiPlugin()

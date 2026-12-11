@@ -127,6 +127,9 @@ _CONFIG = {
   "DEFAULT_NUM_BEAMS" : 1,
   "SKIP_ERRORS"           : True,
   "RELEVANT_SIGNATURES": None,
+  # Private inference profiles may suppress prompt and completion values from logs.
+  # The default preserves existing diagnostics for current serving profiles.
+  "REDACT_CONTENT_LOGS": False,
   "GENERATION_SEED": 42,  # Seed for generation, can be set to None for random seed
   "DETERMINISTIC_MODE": False,  # If True, will use deterministic algorithms in PyTorch
 
@@ -447,9 +450,15 @@ class BaseLlmServing(
 
     jeeves_content = input_dict.get(self.ct.JeevesCt.JEEVES_CONTENT, {})
     if not jeeves_content:
-      self.P(f"[DEBUG]No jeeves content found in input: {self.shorten_str(input_dict)}", color='y')
+      if self.cfg_redact_content_logs:
+        self.P("[DEBUG]No jeeves content found in input.", color='y')
+      else:
+        self.P(f"[DEBUG]No jeeves content found in input: {self.shorten_str(input_dict)}", color='y')
       return False
-    self.P(f"[DEBUG]Extracted jeeves content for relevance check: {self.shorten_str(jeeves_content)}", color='g')
+    if self.cfg_redact_content_logs:
+      self.P("[DEBUG]Extracted jeeves content for relevance check.", color='g')
+    else:
+      self.P(f"[DEBUG]Extracted jeeves content for relevance check: {self.shorten_str(jeeves_content)}", color='g')
     # Every LLM serving on the node sees every 'LLM' request. A request tagged
     # with a serving name is relevant only to that serving; untagged requests
     # keep the legacy any-serving behavior.
@@ -972,7 +981,10 @@ class BaseLlmServing(
       self.processed_requests.add(additional[LlmCT.REQUEST_ID])
 
     if len(text_lst) > 0:
-      self.P(f"Found batch text prediction for {len(text_lst)} texts:\n{self.shorten_str(text_lst)}")
+      if self.cfg_redact_content_logs:
+        self.P(f"Found batch text prediction for {len(text_lst)} texts.")
+      else:
+        self.P(f"Found batch text prediction for {len(text_lst)} texts:\n{self.shorten_str(text_lst)}")
     for i, decoded in enumerate(text_lst):
       dct_result = {
         "IS_VALID": True,
