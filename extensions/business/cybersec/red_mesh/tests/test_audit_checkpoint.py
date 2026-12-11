@@ -217,10 +217,28 @@ class TestVerifier(unittest.TestCase):
     self.assertEqual((result["ok"], [c["status"] for c in result["checkpoints"]]), (True, ["not_final", "verified"]))
     self.assertEqual(result["not_anchored"], 2)  # only a verified checkpoint covers entries
 
-  def test_a_checkpoint_beyond_the_walked_chain_is_a_break_naming_the_missing_range(self):
-    result = self.verify(self.items[:8], top=10)  # the tail 9..10 is gone, and checkpoint 6-10 claims it
-    self.assertEqual(result["break"], {"kind": "entry", "seq": 9, "reason": "missing", "through": 10})
-    self.assertEqual(self.verify(self.items[:8], top=10, checkpoints=[])["break"]["reason"], "missing")
+  def test_a_checkpoint_beyond_the_walked_chain_is_an_incomplete_replica_naming_the_missing_tail(self):
+    result = self.verify(self.items[:8], top=10)  # the tail 9..10 is absent, and checkpoint 6-10 claims it
+    self.assertEqual((result["ok"], result["break"], result["status"], result["missing_seqs"]), (False, None, "replica_incomplete", [9, 10]))
+    self.assertEqual(result["checkpoints"][1]["status"], "not_checked")
+    self.assertEqual(self.verify(self.items[:8], top=10, checkpoints=[])["status"], "replica_incomplete")
+
+  def test_the_precedence_is_break_then_incomplete_then_ok_over_every_hole_and_malformed_slot(self):
+    slots = [seq for seq in range(1, 13) if seq not in (4, 5)]
+    # slots 4 and 5 absent, the rest present: a hole, not a tail
+    result = self.verify(self.items[:3] + self.items[5:], slots=slots, checkpoints=[])
+    self.assertEqual((result["status"], result["missing_seqs"], result["ok"]), ("replica_incomplete", [4, 5], False))
+    # slot 4 absent and slot 5 malformed: the break wins and names slot 5
+    items = copy.deepcopy(self.items[:3] + self.items[4:])
+    items[3] = {"seq": 5, "junk": True}
+    result = self.verify(items, slots=[seq for seq in range(1, 13) if seq != 4], checkpoints=[])
+    self.assertEqual((result["status"], result["ok"], result["break"]), ("broken", False, {"kind": "entry", "seq": 5, "reason": "malformed"}))
+    # a hole and a hash-invalid entry in the tail: broken
+    items = copy.deepcopy(self.items[:3] + self.items[4:])
+    items[-1]["object"] = {"kind": "tenant", "id": "forged"}
+    result = self.verify(items, slots=[seq for seq in range(1, 13) if seq != 4], checkpoints=[], top=12)
+    self.assertEqual((result["status"], result["break"]["seq"]), ("broken", 12))
+    self.assertEqual(self.verify()["status"], "ok")
 
   def test_checkpoint_ranges_that_overlap_or_leave_a_gap_are_a_break_in_continuity(self):
     items = self.items
@@ -1064,6 +1082,34 @@ class TestCheckpointSweep(CheckpointCase):
     self.sweep(hours=21)
     self.assertEqual((self.row(100)["status"], "reason" in self.row(100)), ("verified", False))
 
+  def test_a_hash_invalid_entry_after_a_hole_is_a_mismatch_never_a_verified_checkpoint(self):
+    self.sweep()
+    self.sweep(minutes=1)
+    self.assertEqual(self.row(100)["status"], "verified")
+    self.mem.fields.pop((self.audit.chain_key, f"{50:012d}"))  # a hole ...
+    entry = self.audit.raw_entry(80)
+    self.mem.fields[(self.audit.chain_key, f"{80:012d}")] = {**entry, "object": {"kind": "tenant", "id": "forged"}}  # ... and a forgery after it
+    self.sweep(hours=7)
+    self.assertEqual((self.row(100)["status"], self.row(100)["reason"]), ("mismatched", "mismatch: digest"))
+
+  def test_an_undecided_digest_read_never_stamps_the_replicated_row_so_a_complete_peer_is_not_held_back(self):
+    self.sweep()
+    self.sweep(minutes=1)
+    key = (self.audit.chain_key, f"{50:012d}")
+    slot = self.mem.fields.pop(key)
+    row = self.row(100)
+    stored = {**{k: v for k, v in row.items() if k not in ("schemaVersion", "namespace", "kind", "ids", "verified_at")},
+              "status": "mismatched", "reason": "mismatch: digest", "checked_at": (T0 + timedelta(hours=7)).isoformat()}
+    self.store.put("audit_checkpoint", NAMESPACE, f"{100:012d}", record=stored)
+    self.sweep(hours=14)  # this node's replica is incomplete: nothing decided
+    self.assertEqual(self.row(100)["checked_at"], stored["checked_at"])  # the shared row is untouched
+    self.sweep(hours=15)
+    self.assertEqual(self.row(100)["status"], "mismatched")  # this node's own visit time throttles it
+    self.mem.fields[key] = slot  # a peer with a complete replica, never having visited the row
+    self.host.__dict__.pop("_engagement_anchor_visit_times", None)
+    self.sweep(hours=14, minutes=1)
+    self.assertEqual(self.row(100)["status"], "verified")
+
   def verified_pair_without_the_first_row(self):
     self.add(100)
     self.sweep()
@@ -1502,6 +1548,13 @@ class TestVerifyChain(CheckpointCase):
     result = self.verify()
     self.assertEqual((result["ok"], result["break"], result["status"], result["missing_seqs"]), (False, None, "replica_incomplete", [29]))
 
+  def test_an_append_over_an_interior_hole_is_allowed_and_the_hole_is_still_reported(self):
+    self.drop(4, 5)  # ruling RM-308: availability first; verify reports the hole, backfill is I-372
+    self.add(1)
+    self.assertEqual(self.audit.raw_head()["seq"], 31)
+    result = self.verify()
+    self.assertEqual((result["status"], result["missing_seqs"], result["break"]), ("replica_incomplete", [4, 5], None))
+
   def test_a_head_or_an_entry_that_does_not_decode_is_named_not_a_503(self):
     key = (self.audit.chain_key, "head")
     self.mem.fields[key] = "{not json"
@@ -1591,7 +1644,8 @@ class TestVerifyChain(CheckpointCase):
     real = CstoreAuditStore.raw_entry
     with patch.object(CstoreAuditStore, "raw_entry", counted):
       result = self.verify()
-    self.assertEqual(result["break"], {"kind": "entry", "seq": 31, "reason": "missing", "through": 10 ** 9})
+    # the forged row is a continuity gap (a break), so it dominates; the absent tail is still listed, capped
+    self.assertEqual((result["status"], result["break"]["kind"], result["missing_seqs"][:1]), ("broken", "continuity", [31]))
 
   def test_each_check_of_the_registry_record_names_itself_when_it_fails(self):
     cases = {"wrong_attestor": {"attestor": "0x" + "11" * 20}, "no_event": {"address": "0x" + "22" * 20},
@@ -1793,8 +1847,8 @@ class TestVerifyChain(CheckpointCase):
     own = [seq for seq in range(1, 31) if self.audit.raw_entry(seq)["tenant_id"] == "tenant-x"]
     self.drop(*range(25, 31))
     result = self.verify(tenant_id="tenant-x")
-    self.assertEqual(result["break"]["kind"], "foreign")
-    self.assertNotIn('"through"', json.dumps(result))
+    self.assertEqual((result["status"], result["break"]), ("replica_incomplete", None))
+    self.assertNotIn("missing_seqs", result)  # the count, never which: the slots may be another tenant's
     self.assertTrue(own)
 
 

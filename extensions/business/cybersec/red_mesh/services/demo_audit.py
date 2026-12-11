@@ -18,6 +18,7 @@ Rules the code below keeps:
 - `ANCHORING` off means entries are appended and no checkpoint is cut or sent. `DAILY_ANCHOR_CAP` bounds the
   checkpoints cut in any 24 hours, by refusing the cutter's write once the cap is reached.
 """
+import hashlib
 import json
 import threading
 from datetime import datetime, timedelta, timezone
@@ -40,7 +41,10 @@ NETWORK_LABEL = "testnet"  # the `network` of every Demo checkpoint row, as `too
 SAMPLE_CHAIN_ID = "demo-seed-v1"
 SESSION_CHAIN_PREFIX = "demo:"
 SOURCES = ("sample", "session")
-SEED_PATH = Path(__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"
+SEED_PATH = SHIPPED_SEED_PATH = Path(__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"  # a test points `SEED_PATH` at its own
+# The shipped sample is immutable: its anchors (transaction hashes, blocks) are listed as the file holds them, so the file
+# is pinned. A reshipped seed (`tools/demo_audit_seed`) updates this digest with it; a file that differs is `sample_invalid`.
+SEED_SHA256 = "cd5b1095864203b6c6cdfb87ac9cf2b73f8aef4b9a617cacd3966b9f9f0ad914"
 APPENDS_PER_MINUTE = 60
 # simplicity: one list call reads the newest this many session entries of the tenant (older ones are not listed; the
 # chain keeps them and verify walks them all) and merges them with the sample in memory; revisit when a Demo tenant
@@ -128,7 +132,7 @@ class DemoChainView(_AttestationMixin):
         "ANCHOR_REREAD_SECONDS", "ANCHOR_BUDGET_SECONDS", "ANCHOR_DROP_SECONDS", "ANCHOR_RPC_TIMEOUT",
         "AUDIT_CHECKPOINT_ENTRIES", "AUDIT_CHECKPOINT_SECONDS")},
       "ENABLED": True, "PROOF": "enabled" if demo["REGISTRY_STATE"] == "ok" else "disabled",
-      "REGISTRY_ADDRESS": demo["REGISTRY_ADDRESS"], "REGISTRY_DEPLOY_BLOCK": 0,
+      "REGISTRY_ADDRESS": demo["REGISTRY_ADDRESS"], "REGISTRY_DEPLOY_BLOCK": live["REGISTRY_DEPLOY_BLOCK"],  # the one Live reads from: a scan from 0 is capped as partial
       "FACTORY_ADDRESS": "", "DEPLOYMENT_ID_HASH": "",  # unpinned: the Demo registry has no factory pin
       "PRIVATE_KEY": demo["PRIVATE_KEY"], "RETRIES": demo["RETRIES"],
     }
@@ -178,8 +182,11 @@ def load_sample():
 
 def _read_sample():
   try:
-    document = json.loads(SEED_PATH.read_text(encoding="utf-8"))
+    raw = SEED_PATH.read_bytes()
+    document = json.loads(raw.decode("utf-8"))
   except (OSError, ValueError):
+    return None, "sample_invalid"
+  if SEED_PATH == SHIPPED_SEED_PATH and hashlib.sha256(raw).hexdigest() != SEED_SHA256:
     return None, "sample_invalid"
   if (not isinstance(document, dict) or document.get("format") != FORMAT or document.get("version") != VERSION
       or document.get("chain_id") != SAMPLE_CHAIN_ID or document.get("mode") != "full"

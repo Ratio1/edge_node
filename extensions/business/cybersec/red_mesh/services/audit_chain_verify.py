@@ -250,16 +250,19 @@ def _gaps(audit, top):
   return found
 
 
+MAX_EMPTY_RUN = 256  # a forged `top` costs at most this many empty reads
+
+
 def _walk(audit, top, tenant_id, gaps=None):
   """The stored entries `1..top` as the verifier takes them. A gap with an entry after it stays a gap (the verifier
-  names it, and `slots` says where each item sat); the walk ends at the first empty slot with none after it, so a forged `top` costs nothing.
+  names it, and `slots` says where each item sat). A full walk goes on over empty slots up to `MAX_EMPTY_RUN` in a row, so an entry after a hole is still checked; a tenant walk ends at two empty slots with no own entry after.
   Across two empty slots in a row a tenant walk goes on to its next own entry from the tenant's index. The index can
   lag the chain (CStore has no compare-and-set), so the "before your entry seq N" wording is best effort from the
   index: it never names a foreign seq, and the break itself is reported either way. A compacted entry comes through
   `raw_entry` from its segment; the range of a segment in `gaps` (`_gaps`) is not read, and the verifier steps over it."""
   items, slots = [], []
   later = audit.own_seqs(tenant_id) if tenant_id is not None else []  # the caller's own entries, from its index
-  seq = 0
+  seq, empty = 0, 0
   while seq < top:
     seq += 1
     if gaps and seq in gaps:
@@ -267,6 +270,11 @@ def _walk(audit, top, tenant_id, gaps=None):
       continue
     entry = audit.raw_entry(seq)
     if entry is None:
+      empty += 1
+      if tenant_id is None:
+        if empty > MAX_EMPTY_RUN:
+          break  # simplicity: a longer run of absent slots ends the walk (the tail is reported absent); revisit when a replica hole can span more
+        continue  # a hole: the entries after it are still read, so a break after it is found
       if seq >= top or audit.raw_entry(seq + 1) is None:  # never a read above `top`
         index = bisect_right(later, seq)  # two empty slots: go on only to the next own entry (a binary search)
         if index == len(later) or later[index] > top:
@@ -274,6 +282,7 @@ def _walk(audit, top, tenant_id, gaps=None):
         ahead = later[index]
         seq = ahead - 1
       continue
+    empty = 0
     if tenant_id is not None and not (isinstance(entry, dict) and entry.get("tenant_id") == tenant_id):
       entry = project_foreign(audit, entry, seq, link=True)  # the link too: the endpoint holds the stored chain
     items.append(entry)
@@ -354,8 +363,8 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
       head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps)
     result["checkpoints"] = [{**item, "anchor_status": row["status"]} for item, row in zip(result["checkpoints"], rows)]
     lost = [(start, gap[0], gap[1], gap[2]) for start, gap in gaps.items()]  # (seq_from, seq_to, hash, status)
-    if any(status == "unavailable" for *_, status in lost):
-      result["ok"], result["status"] = False, "partial"  # never `ok` over data that could not be read
+    if any(status == "unavailable" for *_, status in lost) and result["status"] != "broken":
+      result["ok"], result["status"] = False, "partial"  # never `ok` over data that could not be read; a break still dominates
     return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked, "factory_check": factory_check(owner, anchors),
             # RM-291 phase 8: on-chain checkpoints no local row accounts for are a finding, never a failure of `ok`. A tenant reader
             # is told how many, never which (the ranges are the deployment's).

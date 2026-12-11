@@ -252,6 +252,9 @@ def sweep(owner, store, *, now=None, audit=None):
   return summary
 
 
+_UNLINKED = object()  # the hash that links into the entry after an absent slot is not known
+
+
 class _PredecessorBlocked(Exception):
   """The checkpoint row before a range is missing or does not validate: the range is not signed this sweep."""
 
@@ -331,11 +334,28 @@ class _Chain:
       if earlier is None:
         raise _PredecessorBlocked("predecessor_missing")
       prev = earlier["root_hash"]
+    # The same precedence as the verifier: the whole range is walked first. A hash or link that does not hold (a slot
+    # present after a hole included) is a break (None); else an absent slot is not decidable (`_SlotMissing`); else the root.
+    broken = missing = unavailable = False
     for seq in range(seq_from, seq_to + 1):
-      entry = self._valid_entry(seq, namespace)
-      if entry is None or entry["prev_hash"] != prev:
-        return None
+      try:
+        entry = self._valid_entry(seq, namespace)
+      except _SlotMissing:
+        missing, prev = True, _UNLINKED  # the link across the hole cannot be checked
+        continue
+      except _EntryUnavailable:
+        unavailable, prev = True, _UNLINKED
+        continue
+      if entry is None or (prev is not _UNLINKED and entry["prev_hash"] != prev):
+        broken = True
+        break
       prev = entry["entry_hash"]
+    if broken:
+      return None
+    if missing:
+      raise _SlotMissing()
+    if unavailable:
+      raise _EntryUnavailable()
     return prev
 
   def _valid_entry(self, seq, namespace):
@@ -478,14 +498,23 @@ _SUBJECTS = {**{kind: _Engagement(kind, index) for index, kind in enumerate(ANCH
 
 # --- what is due ------------------------------------------------------------------------------------------
 
-def _read_due(record, config, now):
+def _digest_retry(record):
+  """A checkpoint stored `mismatch: digest`: a digest read on an incomplete replica may have failed it."""
+  return record["status"] == "mismatched" and record.get("reason") == "mismatch: digest" and "seq_to" in record
+
+
+def _read_due(record, config, now, local=None):
+  """`local`: when this node last visited the row. A read it could not decide (an incomplete replica) is remembered here
+  only, never in the replicated row, so it never delays a node that can decide."""
   if record["status"] == "submitted":
     return True
-  if record["status"] == "mismatched" and record.get("reason") == "mismatch: digest" and "seq_to" in record:
-    pass  # a checkpoint a digest read on an incomplete replica may have failed: re-read at the slow cadence, below
+  if _digest_retry(record):
+    pass  # re-read at the slow cadence, below
   elif record["status"] != "verified":
     return False
   last = datetime.fromisoformat(record.get("checked_at") or record["verified_at"])
+  if local is not None and _digest_retry(record):
+    last = max(last, local)
   return now - last >= timedelta(seconds=config["ANCHOR_REREAD_SECONDS"])
 
 
@@ -508,7 +537,7 @@ def _work(entries, config, now, visits, times):
   A revoke anchor is due once the engagement is revoked; it follows its engagement anchor, whose row holds the salt."""
   work = []
   for subject, row, record in entries:
-    if record is not None and _read_due(record, config, now):
+    if record is not None and _read_due(record, config, now, times.get((subject.kind, *subject.ids(row)))):
       action = "read"
     elif _needs_submission(record) and subject.may_submit(row):
       action = "submit"
@@ -534,7 +563,9 @@ def _visit(chain, store, action, kind, row, record):
   except Exception as exc:
     chain.owner.P(f"[ANCHOR] {action} of {_SUBJECTS[kind].ids(row)[1]} failed ({type(exc).__name__}); retried at the next sweep.", color='y')
     wrote = False
-  if not wrote and record is not None and record["status"] != "verified":  # a verified row's stamp is its last good re-read
+  # a verified row's stamp is its last good re-read; a digest retry is never stamped (the stamp is shared: an incomplete
+  # node's undecided read must not hold back a complete peer; this node's own `times` throttle it)
+  if not wrote and record is not None and record["status"] != "verified" and not _digest_retry(record):
     try:
       _stamp(chain, store, kind, _SUBJECTS[kind].ids(row), record)
     except Exception:

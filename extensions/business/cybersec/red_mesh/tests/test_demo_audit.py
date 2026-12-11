@@ -282,6 +282,22 @@ class TestShippedSeed(DemoCase):
     self.assertEqual(result["entries"], len(document["entries"]))
 
 
+  def test_a_changed_anchor_in_the_shipped_seed_makes_the_sample_invalid(self):
+    shipped = Path(da.__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"
+    document = json.loads(shipped.read_text(encoding="utf-8"))
+    copy = self.path
+    with patch.object(da, "SHIPPED_SEED_PATH", copy):
+      copy.write_bytes(shipped.read_bytes())
+      self.assertIsNone(da.load_sample()[1])  # the same bytes hold the pin
+      document["checkpoints"][0]["tx_hash"] = "0x" + "ab" * 32
+      copy.write_text(json.dumps(document), encoding="utf-8")
+      self.assertEqual(da.load_sample(), (None, "sample_invalid"))
+
+  def test_the_demo_view_scans_from_the_live_deploy_block(self):
+    self.host.cfg_attestation["REGISTRY_DEPLOY_BLOCK"] = 12345
+    self.assertEqual(self.view.cfg_attestation["REGISTRY_DEPLOY_BLOCK"], 12345)
+
+
 class TestList(SampleCase):
   def test_both_sources_merge_by_time_with_a_source_on_every_entry_and_never_another_tenants_entries(self):
     self.ship()

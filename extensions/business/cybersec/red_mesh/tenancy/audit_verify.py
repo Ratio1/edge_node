@@ -120,9 +120,11 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   `mismatch` (it returned another document) is a break at the range's first seq (an optional sixth item names the first live
   entry that differs from the archive), and so is a record whose `prev_hash` is not the hash the walk carried in. `entry_hash` None: the range's end is not known (live entries follow the removed ones): the next entry's own link is taken.
 
-  A slot the local replica lacks while a later entry is present (a CStore replication gap) is not a break: the result
-  says `status: replica_incomplete` with `missing_count` (and `missing_seqs`, up to `MAX_MISSING_LISTED`, in `full` mode),
-  `ok` is False, the walk goes on over the hole, and no checkpoint at or past it is credited. A `break` is tampering.
+  Precedence (`status`): any break (a hash or link that does not hold, a malformed slot present, a checkpoint or head
+  problem) is `broken`, whatever else is absent. Else any slot the local replica lacks, interior or tail up to `top` (a
+  CStore replication gap), is `replica_incomplete` with `missing_count` (and `missing_seqs`, up to `MAX_MISSING_LISTED`, in
+  `full` mode); the walk goes on over a hole, so tampering after it is still found, and no checkpoint at or past it is
+  credited. Else `ok`. `ok` is `status == "ok"`. A `break` is tampering.
 
   Returns `{"ok", "mode", "entries", "break", "checkpoints", "not_anchored", "anchored_through", "invalid_checkpoints"}` (and `not_anchored_own` in `tenant` mode). `break` is the lowest-positioned
   problem or None. A problem is a broken or missing entry, a checkpoint whose root differs (from the chain or from
@@ -170,8 +172,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
 
   for item, slot in zip(items, slots):
     step_over_gaps()
-    if (slot > expected and isinstance(item, dict) and item.get("seq") == slot
-            and not (mode == "full" and _is_redacted(item))):
+    if slot > expected:
       holes.append((expected, slot))  # the entries between are absent here; the link across them cannot be checked
       prev, expected = _ANY, slot
     if mode == "full" and _is_redacted(item):
@@ -186,8 +187,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   if broken is None:
     step_over_gaps()
   if broken is None and expected - 1 < top:
-    broken = (expected, "missing")  # the store claims entries the walk did not find (the chain's tail is gone)
-  problems = [(broken[0], 0, _describe(broken[0], broken[1], own, mode, top if broken[1] == "missing" else None))] if broken else []
+    holes.append((expected, top + 1))  # the store claims entries the walk did not find: the tail is absent here, as a hole is
+  problems = [(broken[0], 0, _describe(broken[0], broken[1], own, mode))] if broken else []
   problems += segment_problems
   results, previous = [], anchor_root["seq"] if anchor_root else 0
   # An unread or mismatched segment proves nothing: a checkpoint inside it or ending it is credited by no one (its end hash is the
@@ -244,9 +245,12 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   counted = [seq for seq in range(start, last + 1)
              if (mode == "full" or seq in own) and not any(low <= seq < high for low, high in holes)]
   missing = [seq for low, high in holes for seq in range(low, min(high, low + MAX_MISSING_LISTED))][:MAX_MISSING_LISTED]
-  return {"ok": not problems and not holes, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
+  # One precedence for every verifier: a break (hash, link, malformed slot, checkpoint or head problem) dominates; else any
+  # absent slot, interior or tail, is an incomplete replica; else ok. `ok` is derived from the status only.
+  status = "broken" if problems else "replica_incomplete" if holes else "ok"
+  return {"ok": status == "ok", "status": status, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
           "break": problems[0][2] if problems else None, "checkpoints": results,
-          **({"status": "replica_incomplete", "missing_count": sum(high - low for low, high in holes),
+          **({"missing_count": sum(high - low for low, high in holes),
               # a tenant reader is told how many, never which: the missing slots may be another tenant's
               **({"missing_seqs": missing} if mode == "full" else {})} if holes else {}),
           "anchored_through": covered, "not_anchored": (above := sum(1 for seq in counted if seq > covered)),
