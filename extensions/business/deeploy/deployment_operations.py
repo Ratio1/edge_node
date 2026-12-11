@@ -187,6 +187,10 @@ def fallback_prior_publication(plugin, replacement, plan):
   prior, pointer = plan.get("stateless_prior_snapshot"), plan.get("stateless_prior_pointer")
   if not isinstance(prior, dict) or not isinstance(pointer, dict):
     return None
+  writer, prior_id = prior.get("coordinator"), prior.get("operation_id")
+  if (not isinstance(writer, str) or not isinstance(prior_id, str)
+      or not prior_id.startswith(hashlib.sha256(writer.encode()).hexdigest()[:16] + "-")):
+    return None  # The historical operation identifier must belong to its own signing oracle.
   if (prior.get("stateless_fallback") is not True or prior.get("outcome") != "succeeded" or prior.get("phase") != "completed"
       or prior.get("coordinator") != prior.get("EE_SENDER") or pointer.get("coordinator") != pointer.get("EE_SENDER")
       or pointer.get("operation_id") != prior.get("operation_id") or pointer.get("coordinator") != prior.get("coordinator")

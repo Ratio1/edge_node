@@ -797,6 +797,9 @@ previous placement and every unresolved handoff worker, and the receiving
 coordinator checks that scope again on approval. A late authenticated STOP can
 reduce this set. Each signed replacement keeps the previous published worker
 bindings in its plan before changing the pointer, including on the first move.
+A later fallback also carries the exact signed publication of an earlier
+fallback. This keeps inherited worker bindings resolvable if both earlier
+coordinators are unavailable.
 A heartbeat or elapsed time supplies no shutdown evidence.
 Jobs with persistent volumes and managed services retain their state and require
 their normal recovery procedure. A never-published paid successor retains its
