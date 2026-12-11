@@ -267,6 +267,7 @@ def capture_deployment_admission(plugin, captured, counters=None):
     configs, bundle = plugin._redact_pipeline_configs_and_build_secret_bundle(
       request['job_id'], configs, prior_bundle, prior_pipeline=prior_pipeline,
       current_identity_aliases=kwargs.get('identity_aliases'),
+      allow_network_reset=not is_create,
     )
     captured.update(
       inputs=copy.deepcopy(dict(pending['inputs'])),

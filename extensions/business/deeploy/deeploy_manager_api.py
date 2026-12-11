@@ -894,6 +894,7 @@ class DeeployManagerApiPlugin(
         self.deepcopy(request),
         preserve_legacy_instance_id=not is_create or recover_create,
       )
+      self._normalize_signed_runner_security(normalized_request, allow_network_reset=not is_create)
       compile_request_selections(request, normalized_request)
       self._sync_normalized_plugins_input(inputs, normalized_request)
       submitted_job_app_type = inputs.get(DEEPLOY_KEYS.JOB_APP_TYPE, None)
@@ -1349,9 +1350,12 @@ class DeeployManagerApiPlugin(
           raise ValueError("Recovery must preserve the reviewed stateless components and selected workers.")
         if resume_paid:
           return self._resume_failed_create_preparation(existing_operation, prepared_pipeline_configs)
+        # The reviewed source plan preserves owner settings even though its custody was erased.
+        recovery_runner_configs = self._load_operation_plan(history[source_id])["configs"]
         return self._admit_prepared_deployment(
           request=request, auth_result=auth_result, app_id=app_id, configs=prepared_pipeline_configs,
           prior_pipeline=None, is_create=True, mutation=FAILED_CREATE_REPLACEMENT, replacement={"proposal": proposal},
+          recovery_runner_configs=recovery_runner_configs,
         )
       if replacing:
         replacement = self._prepare_stateless_replacement(
