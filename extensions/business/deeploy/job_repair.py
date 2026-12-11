@@ -570,7 +570,7 @@ class _JobRepairMixin:
       if not coordinator:
         if self.bc.node_address_to_eth_address(self.bc.address).lower() not in registered:
           raise DeploymentConflictError("The selected replacement coordinator is not reachable from this oracle.")
-        coordinator = self.bc.address  # There is no resolvable historical writer for this CID-only job.
+        coordinator = selected  # Keep the unmapped preferred signer distinct until the trusted ingress offers a fallback.
     # The wallet binds the published configuration and parent, separately from live worker sightings.
     previous_nodes = sorted(set(nodes) | set(outstanding) | (set(previous["previous_nodes"]) if parent else set()))
     proposal = dict(job_id=job_id, app_id=app_id, coordinator=coordinator, pipeline_cid=cid,
