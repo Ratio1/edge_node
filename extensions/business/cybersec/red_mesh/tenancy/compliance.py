@@ -39,6 +39,7 @@ from ..services.framework_scoring import (  # noqa: F401 - moved with the entry 
   AssessmentInvalid,
   _EVIDENCE_REF,
   bounded_text as _text,
+  normalize_evidence_refs,
   scorer_for,
   validate_scores,
 )
@@ -266,15 +267,17 @@ _EVIDENCE_OPS = ("evidence_add", "evidence_remove")
 
 
 def _canon(field, value):
-  """A value with every empty form (and the default `applies`) as None, so an absent field equals its default."""
+  """A value in the form the scorer stores (text stripped), with every empty form (and the default
+  `applies`) as None, so an absent field equals its default. A shape no entry field has is refused."""
   if field == "evidence_refs":
     return tuple(sorted((r.get("ref") if isinstance(r, dict) else r for r in value or ()), key=repr)) or None
-  if isinstance(value, dict):
-    value = {k: _canon(k, v) for k, v in value.items()}
-    return None if all(v is None for v in value.values()) else value
+  if value is not None and not isinstance(value, (str, bool, int, float)):
+    raise AssessmentInvalid("invalid_request")
+  if isinstance(value, str):
+    value = value.strip()
   # `False` is empty only for `excluded` (absent = not excluded); CSF `included: false` is an explicit exclusion
   empty = (value is None or (value is False and field == "excluded")
-           or (field == "applicability" and value == "applies") or value in ("", []))
+           or (field == "applicability" and value == "applies") or value == "")
   return None if empty else value
 
 
@@ -291,12 +294,16 @@ def _same(field, left, right):
 
 
 def _merge_evidence(stored, add, remove, ref_id):
+  for item in (*add, *remove):  # every item is validated, also one that is added and removed again
+    try:
+      normalize_evidence_refs([item])
+    except AssessmentInvalid:
+      raise AssessmentInvalid("evidence_ref_invalid", [ref_id]) from None
+  remove = {r.get("ref") if isinstance(r, dict) else r for r in remove}
   keep = list(stored)
   seen = {r["ref"] for r in keep}
   for item in add:
     key = item.get("ref") if isinstance(item, dict) else item
-    if not isinstance(key, str):
-      raise AssessmentInvalid("evidence_ref_invalid", [ref_id])
     if key not in seen:
       seen.add(key)
       keep.append(item)
@@ -309,8 +316,16 @@ def _merge_evidence(stored, add, remove, ref_id):
 def _base_shape_ok(seen):
   """What the editor saw must have the shapes the stored entry has, so the comparison cannot raise."""
   refs = seen.get("evidence_refs")
-  return (refs is None or (isinstance(refs, list) and all(isinstance(r, (str, dict)) for r in refs))) \
-      and (seen.get("justification") is None or isinstance(seen["justification"], dict))
+  if not (refs is None or (isinstance(refs, list) and all(isinstance(r, (str, dict)) for r in refs))):
+    return False
+  if not (seen.get("justification") is None or isinstance(seen["justification"], dict)):
+    return False
+  try:
+    for field, value in _flat(seen).items():
+      _canon(field, value)
+  except AssessmentInvalid:
+    return False
+  return True
 
 
 def apply_field_patch(row, patch, base, pack, *, actor, now):

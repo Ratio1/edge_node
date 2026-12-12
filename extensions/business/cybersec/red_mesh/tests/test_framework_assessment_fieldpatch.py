@@ -69,6 +69,26 @@ class TestFieldPatchStatus(FieldPatchFixture):
       self.refused(self.fp(self.aid, {self.ref: None}, bad), 400, "assessment_invalid")
       self.refused(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, bad), 400, "assessment_invalid")
 
+  def test_non_scalar_base_value_is_refused_not_a_server_error(self):
+    self.ok(self.fp(self.aid, {self.ref: {"rationale": "why"}}))
+    for bad in ({"rationale": {"evidence_refs": 1}}, {"rationale": [1]}, {"status": {"a": 1}}):
+      self.refused(self.fp(self.aid, {self.ref: {"rationale": "x"}}, {self.ref: bad}), 400, "assessment_invalid")
+      self.refused(self.fp(self.aid, {self.ref: None}, {self.ref: bad}), 400, "assessment_invalid")
+
+  def test_values_equal_after_normalising_are_not_a_conflict(self):
+    self.ok(self.fp(self.aid, {self.ref: {"rationale": "reason"}}, {self.ref: {"rationale": None}}))
+    self.ok(self.fp(self.aid, {self.ref: {"rationale": " reason "}}, {self.ref: {"rationale": None}}))
+    self.ok(self.fp(self.aid, {self.ref: {"rationale": "reason"}}, {self.ref: {"rationale": "  reason"}}))
+
+  def test_every_evidence_item_is_validated_even_when_added_and_removed(self):
+    for op in ({"evidence_add": ["nope"], "evidence_remove": ["nope"]}, {"evidence_remove": ["nope"]},
+               {"evidence_add": [E1], "evidence_remove": [5]}, {"evidence_add": [E1, {"ref": 3}]}):
+      before = self.storage.data.copy()
+      result = self.fp(self.aid, {self.ref: op})
+      self.refused(result, 400, "assessment_invalid")
+      self.assertEqual(result["errors"], [{"code": "evidence_ref_invalid", "ids": [self.ref]}])
+      self.assertEqual(self.storage.data, before)
+
   def test_field_patch_is_refused_while_a_submit_is_pending(self):
     scores = {c["ref_id"]: {"status": "criteria_met"} for c in load_framework_pack(STATUS)["controls"]}
     saved = self.ok(self.save_status(self.aid, {"scores": scores}, 1))
