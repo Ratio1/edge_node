@@ -409,12 +409,34 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     self.assertNotIn(sentinel, repr(plugin.logs))
 
   def test_persistence_off_never_reads_or_writes_cache(self):
-    plugin = self._make_plugin(PERSISTENCE_ENABLED=False)
+    plugin = BaseInferenceApiPlugin(PERSISTENCE_ENABLED=False)
     plugin.cacheapi_load_pickle = lambda: self.fail("persistence read must stay disabled")
     plugin.cacheapi_save_pickle = lambda *_args, **_kwargs: self.fail("persistence write must stay disabled")
 
-    self.assertIsNone(plugin.load_persistence_data())
+    plugin.on_init()
     self.assertIsNone(plugin.maybe_save_persistence_data(force=True))
+
+  def test_private_process_never_persists_request_content(self):
+    plugin = self._make_plugin(
+      INSTANCE_ID="phishops-email-drafts",
+      PERSISTENCE_ENABLED=False,
+    )
+    sentinel = "PRIVATE-CONTENT-MUST-NOT-BE-PERSISTED"
+    plugin._requests = {"req-private": {"parameters": {"messages": [sentinel]}}}  # pylint: disable=protected-access
+    plugin.cacheapi_save_pickle = lambda *_args, **_kwargs: self.fail("private content persistence is forbidden")
+    plugin.maybe_refresh_metrics = lambda: None
+    plugin.dataapi_struct_datas = lambda: []
+    plugin.dataapi_struct_datas_inferences = lambda: {}
+    plugin._handle_structured_inference_batch = lambda **_kwargs: None  # pylint: disable=protected-access
+    plugin._publish_capacity_record = lambda: None  # pylint: disable=protected-access
+    plugin._reconcile_requests = lambda: None  # pylint: disable=protected-access
+    plugin._publish_executor_results = lambda: None  # pylint: disable=protected-access
+    plugin._cleanup_balancing_state = lambda: None  # pylint: disable=protected-access
+    plugin.cleanup_expired_requests = lambda: None
+
+    plugin.process()
+
+    self.assertIn(sentinel, repr(plugin._requests))  # pylint: disable=protected-access
 
   def test_private_failure_log_redacts_error_while_generic_log_is_unchanged(self):
     sentinel = "PRIVATE_PROMPT_SENTINEL"
