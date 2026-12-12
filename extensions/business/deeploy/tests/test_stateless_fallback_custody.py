@@ -393,7 +393,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         if key[0] == OPERATIONS_HKEY and key[1].split("|")[0] == departed_id:
           del self.state.public[key]  # Removing only the authenticated link leaves the required older scope unresolved.
       before = list(self.new.commands)
-      with self.assertRaisesRegex(DeleteScopeUnavailable, "waiting for verified prior placement history"):
+      with self.assertRaises(DeleteScopeUnavailable):
         self.new._admit_delete_operation(request, authorization)
       self.assertEqual(self.new.commands, before)
       self.assertEqual(self.state.public[POINTERS, "7"], pointer)
@@ -404,6 +404,65 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     report(self.state, deletion, "retire", "stopped")
     self.new._advance_delete_operation(deletion)
     self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
+
+  def test_ordinary_delete_with_missing_settings_predecessor_uses_custody(self):
+    """Keep a safe ordinary edit and delete usable after a replica loses an earlier settings row.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Custody confirms the ordinary job has no inherited fallback and completes its later delete.
+
+    Examples
+    --------
+    >>> case.test_ordinary_delete_with_missing_settings_predecessor_uses_custody()  # doctest: +SKIP
+    """
+    pointer, _, _, _ = self._scenario(linked=False)  # Keep the ordinary publication and omit the prepared fallback attempt.
+    self.registered.append("0xoriginal")
+    writer, authorization = self.old, {"escrow_owner": "owner"}
+    for edit in range(2):
+      saved = self.state.blobs.get_json(pointer["pipeline_cid"])
+      request = dict(job_id=7, expected_revision=saved["DEEPLOY_SPECS"]["revision"], request_id=f"ordinary-{edit}")
+      continued = writer._admit_prepared_deployment(request, authorization, "app", {SAVED: saved}, saved, False)
+      update = writer._operation_records(operation_id=continued["operation_id"], own_only=True)[continued["operation_id"]]
+      report(self.state, update, "retire", "stopped")
+      writer._advance_deployment_operation(update)
+      report(self.state, update, "deploy", "ready")
+      writer._advance_deployment_operation(update)
+      writer._advance_deployment_operation(update)
+      pointer = self.state.public[POINTERS, "7"]
+      self.assertEqual(update["outcome"], "succeeded")
+    preceding = update["previous_operation_id"]
+    for key in tuple(self.state.public):
+      if key[0] == OPERATIONS_HKEY and key[1].split("|")[0] == preceding:
+        del self.state.public[key]  # The current settings publication and saved runtime are intact.
+    self.assertIsNone(writer._find_request_operation(dict(job_id=7, request_id="later-edit"), "owner", "update"))
+    request = dict(job_id=7, request_id="ordinary-delete", expected_revision=pointer["revision"])
+    process = self.dauth.process_dauth_deployment_secrets_request
+
+    def older_custody(body, requester, nonce):
+      result = process(body, requester, nonce)
+      result.pop("delete_history_confirmed", None)  # Released custody sends its ordinary preflight acknowledgement only.
+      return result
+
+    before = list(writer.commands)
+    with patch.object(self.dauth, "process_dauth_deployment_secrets_request", side_effect=older_custody):
+      with self.assertRaises(DeleteScopeUnavailable):
+        writer._admit_delete_operation(request, authorization)
+    self.assertEqual(writer.commands, before)
+    self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+    self.state.secrets[REVISIONS, "7|unrelated:deploy"] = {"job_id": "7", "fixture": "unrelated grant"}
+    accepted = writer._admit_delete_operation(request, authorization)
+    deletion = writer._operation_records(operation_id=accepted["operation_id"], own_only=True)[accepted["operation_id"]]
+    writer._advance_delete_operation(deletion)
+    report(self.state, deletion, "retire", "stopped")
+    writer._advance_delete_operation(deletion)
+    self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
+    self.assertIn("fixture", self.state.secrets[REVISIONS, "7|unrelated:deploy"])
 
   def test_successive_fallback_then_delete_recovers_both_departed_writers(self):
     _, parent, first, first_plan = self._scenario()

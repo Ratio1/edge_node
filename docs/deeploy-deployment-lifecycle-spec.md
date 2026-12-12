@@ -837,6 +837,17 @@ custody returns retryable HTTP 503 for new whole-job delete requests, including
 healthy jobs. The owner can reuse the same request ID on a capable custodian.
 Ordinary paid creation remains available during that interval.
 
+An enrolled coordinator can supply signed placement history while it is offline.
+After a coordinator leaves the registry, preview and deletion use its records
+only when the current signed publication identifies the exact operation or an
+authenticated successor preserves its signed predecessor or parent. Standalone
+retained relinks cannot change the approved workers. For a known custody
+reservation with missing corroboration, the request waits for the matching
+shared evidence. If a settings edit names a preceding operation whose row is
+unavailable, deletion asks custody to confirm that the job has no pending fallback
+scope before sending STOP commands. A custodian without that check returns through
+the retryable deletion-scope path.
+
 An alternate oracle needs a dAuth backend that understands the stateless
 fallback preparation phase. Earlier backends reject that phase before staging
 credentials. The existing worker command and dashboard signature format also

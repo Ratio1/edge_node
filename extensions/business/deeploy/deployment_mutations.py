@@ -360,7 +360,7 @@ class _DeploymentMutationsMixin:
     details = self.bc.get_job_details(int(request["job_id"]))
     if str(details.get("escrowOwner", "")).lower() != owner.lower():
       raise ValueError("Only the current escrow owner can delete this deployment.")
-    history, adopted = self._delete_handoff_history(request["job_id"], owner)
+    history, adopted, missing_predecessor = self._delete_handoff_history(request["job_id"], owner)
     outstanding = outstanding_handoffs(history)
     writers = {row["coordinator"] for rows in outstanding.values() for row in rows}
     canonical_record = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(request["job_id"]))
@@ -435,6 +435,8 @@ class _DeploymentMutationsMixin:
       operation.update(handoff_retirements=retirements, handoff_sources=sources)
     if adopted:
       operation["stateless_fallback_delete"] = True  # Require dAuth support before dispatching an inherited retirement.
+    if missing_predecessor:
+      operation["check_delete_history"] = True  # Only custody can distinguish a missing row from a retained fallback obligation.
     # Ingress can lag the custodian. Check the exact signed plan before sending the first stop.
     operation["check_delete_scope"] = True
     self.bc.sign(operation, add_data=True, use_digest=True)
@@ -443,6 +445,7 @@ class _DeploymentMutationsMixin:
     except DeploymentCustodyError as exc:
       raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.") from exc
     if (answer.get("delete_scope_confirmed") is not True
+        or missing_predecessor and answer.get("delete_history_confirmed") is not True
         or operation.get("stateless_fallback_delete") and answer.get("stateless_fallback_delete_confirmed") is not True):
       raise DeleteScopeUnavailable("The custodian could not confirm this job's deletion scope. Retry with the same request_id on an updated seed.")
     operation["retirement_started_at"] = None  # The worker will persist the first actual retirement deadline.
@@ -463,17 +466,18 @@ class _DeploymentMutationsMixin:
     Returns
     -------
     tuple
-      Verified operation history and the blocked operations inherited through a fallback.
+      Verified operation history, inherited fallback operations, and whether a preceding settings row is unavailable.
 
     Examples
     --------
-    >>> history, adopted = coordinator._delete_handoff_history(7, owner)  # doctest: +SKIP
+    >>> history, adopted, missing = coordinator._delete_handoff_history(7, owner)  # doctest: +SKIP
     """
     history = {row["operation_id"]: row for row in self._operation_records(job_id=job_id).values()
                if str(row["job_id"]) == str(job_id) and row["owner"].lower() == owner.lower()}
-    lineage = []
     try:
-      self._with_stateless_fallback_sources(history, job_id=job_id, owner=owner, lineage=lineage, publication=publication)
+      history, lineage, missing = self._with_stateless_fallback_sources(
+        history, job_id=job_id, owner=owner, publication=publication,
+      )
     except DeploymentConflictError as exc:
       raise DeleteScopeUnavailable("The deletion is waiting for verified prior placement history.") from exc
     adopted = {}
@@ -485,7 +489,7 @@ class _DeploymentMutationsMixin:
       latest = history.get(original["operation_id"]) or {}
       if not (latest.get("outcome") == "superseded" and latest.get("foreign_stateless_child") == row["operation_id"]):
         history[original["operation_id"]] = original  # The shared history reader preserves the original signing bytes.
-    return list(history.values()), adopted
+    return list(history.values()), adopted, missing
 
   def _stop_handoff_attempts(self, deletion, plan, *, foreign_pending=None):
     """Abort individually tracked attempts on behalf of an explicitly authorized whole-job delete.
@@ -525,7 +529,7 @@ class _DeploymentMutationsMixin:
           and self._history_pointer(prior, deletion["job_id"], deletion["previous_pipeline_cid"])
           and deletion["previous_revision"] <= prior["revision"] < deletion["target_revision"]):
         publication = prior  # A lost custody reply must still check every STOP against the original signed placement.
-      _, adopted = self._delete_handoff_history(deletion["job_id"], deletion["owner"], publication=publication)
+      _, adopted, _ = self._delete_handoff_history(deletion["job_id"], deletion["owner"], publication=publication)
     pending = set()
     for node, bindings in sources.items():
       for binding in bindings:

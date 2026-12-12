@@ -7,7 +7,7 @@ from .dauth_registry import dauth_registry_write_kwargs
 from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
-  fallback_prior_publication,
+  fallback_prior_publication, _matches_history_publication,
   SIGNATURE_KEYS, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
 )
 from extensions.business.deeploy.failed_create_recovery import check_failed_source, source_components
@@ -701,6 +701,22 @@ class _DauthDeploymentSecretsMixin:
     pending = outstanding_handoffs(handoff_history.values())
     if operation["kind"] == "delete" and settled and not offline_delete:
       raise ValueError("Deletion must include the exact offline retirement scope.")
+    if operation["kind"] == "delete" and not offline_delete:
+      for source, row in latest.items():
+        published = row.get("replacement_publication")
+        if (row.get("stateless_fallback") is not True or row.get("mutation") != STATELESS_REPLACEMENT
+            or row.get("phase") != "completed" or row.get("outcome") != "succeeded"
+            or row.get("app_id") != operation["app_id"] or known.get(source) != row["coordinator"]
+            or not _matches_history_publication(row, published)
+            or published["revision"] >= operation["target_revision"]
+            or not isinstance(published.get("pipeline_cid"), str) or not published["pipeline_cid"]
+            or not self.bc.verify(published, return_full_info=True, log_hash_sign_fails=False).valid):
+          continue  # Unrelated retained snapshots cannot establish a custody obligation.
+        for attempt in ("deploy", "restore"):
+          reference = _revision_ref(row, attempt)
+          marker = self.chainstore_hget(hkey=REVISIONS, key=f"{job_id}|{reference}|revoked")
+          if marker != dict(job_id=job_id, revision=reference):
+            raise RuntimeError("The accepted offline replacement history is pending for deletion.")
     grants = set()
     if offline_delete:
       if not lineage:
@@ -1638,6 +1654,8 @@ class _DauthDeploymentSecretsMixin:
     elif action == "status":
       if body.get("check_delete_scope") is True and operation["kind"] == "delete":
         result.update(prepared=True, delete_scope_confirmed=True)  # Authenticated scope passed the preflight.
+        if operation.get("check_delete_history") is True:
+          result["delete_history_confirmed"] = True  # This custodian checked for an accepted fallback behind a missing settings row.
         if operation.get("stateless_fallback_delete") is True:
           result["stateless_fallback_delete_confirmed"] = True  # A stock seed cannot attest to the inherited binding.
       elif "erasure_challenge" in body:

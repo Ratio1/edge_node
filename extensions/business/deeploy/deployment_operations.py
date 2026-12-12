@@ -1207,7 +1207,8 @@ class _DeploymentOperationsMixin:
     >>> plugin._stateless_replacement_history(31, 'saved-cid', 'app', owner)  # doctest: +SKIP
     """
     records = self._operation_records(job_id=job_id)
-    return self._with_stateless_fallback_sources(records, job_id=job_id, cid=cid, app_id=app_id, owner=owner)
+    history, _, _ = self._with_stateless_fallback_sources(records, job_id=job_id, cid=cid, app_id=app_id, owner=owner)
+    return history
 
   def _history_slots(self, source):
     """Read only the retained operation slots named by an authenticated link.
@@ -1252,8 +1253,7 @@ class _DeploymentOperationsMixin:
             and pointer.get("pipeline_cid") == cid and type(pointer.get("revision")) is int
             and pointer["revision"] > 0 and self._verify_operation_record(pointer, "coordinator"))
 
-  def _with_stateless_fallback_sources(self, records, *, job_id=None, cid=None, app_id=None, owner=None,
-                                       lineage=None, publication=None):
+  def _with_stateless_fallback_sources(self, records, *, job_id=None, cid=None, app_id=None, owner=None, publication=None):
     """Restore departed history through the current publication and its authenticated predecessors.
 
     Parameters
@@ -1262,35 +1262,34 @@ class _DeploymentOperationsMixin:
       Current registered operation snapshots for one job.
     job_id, cid, app_id, owner : optional
       Scope already established by the saved configuration and paid job.
-    lineage : list, optional
-      Collect each anchored fallback with its exact frozen parent for deletion.
     publication : dict, optional
       Exact prior publication from an admitted delete whose authenticated tombstone is already current.
 
     Returns
     -------
-    dict
-      Current operations and the exact older records reached through the publication.
+    tuple
+      Current and authenticated older operations, the fallback chain, and whether a settings predecessor is unavailable.
 
     Examples
     --------
     >>> coordinator._with_stateless_fallback_sources({})
-    {}
+    ({}, [], False)
     """
+    lineage = []
     if job_id is None:
       current = next(iter(records.values()), None)  # Update and delete supply records scoped to one owner and job.
       if current is None:
-        return records
+        return records, lineage, False
       job_id, owner = current["job_id"], current["owner"]
     pointer = publication if publication is not None else self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
     if not isinstance(pointer, dict):
       if cid is not None and pointer != cid:
         raise DeploymentConflictError("The published job changed during replacement review.")
-      return records  # A raw CID identifies configuration only. It cannot authenticate a departed operation.
+      return records, lineage, False  # A raw CID identifies configuration only.
     if not self._history_pointer(pointer, job_id, pointer.get("pipeline_cid") if cid is None else cid):
       if cid is not None:
         raise DeploymentConflictError("The signed job publication could not be verified.")
-      return records  # Other callers still run their existing publication checks before any mutation.
+      return records, lineage, False  # Other callers still run their existing publication checks before any mutation.
 
     def in_scope(row, source, revision):
       # Scope every candidate before checking its signature or inspecting any of its plan contents.
@@ -1345,8 +1344,9 @@ class _DeploymentOperationsMixin:
         previous_row = records.get(previous)
         candidates = [previous_row] if previous_row else self._history_slots(previous)
         row = completed_snapshot(candidates, previous, revision)
-        if row is None or not isinstance(previous_cid, str) or not previous_cid:
-          raise DeploymentConflictError("The published settings edit's preceding operation is unavailable.")
+        if row is None:
+          # A legacy ordinary job may have no remaining dependency on this row. dAuth can see any real custody marker.
+          return records, lineage, True
         if row.get("stateless_fallback") is True:
           # A fallback must corroborate the signed predecessor link with its own exact publication.
           pointer = row.get("replacement_publication")
@@ -1377,8 +1377,7 @@ class _DeploymentOperationsMixin:
             or not foreign_stateless_child(parent, (row,), terminal=True)):
           raise DeploymentConflictError("The exact offline retirement is unavailable.")
         records.setdefault(parent["operation_id"], parent)  # Preserve current, later signed acknowledgements if visible.
-      if lineage is not None:
-        lineage.append((row, parent))  # Deletion consumes the same verified ancestry as preview and admission.
+      lineage.append((row, parent))  # Deletion consumes the same verified ancestry as preview and admission.
       older, frozen = plan.get("stateless_prior_pointer"), plan.get("stateless_prior_snapshot")
       previous_cid = row.get("previous_pipeline_cid")
       pinned_signature = row.get("predecessor_pointer_signature")
@@ -1390,7 +1389,7 @@ class _DeploymentOperationsMixin:
         raise DeploymentConflictError("The offline predecessor publication could not be verified.")
       pointer = older
       row = published_snapshot(pointer, frozen)  # Verify older rows against this exact frozen pointer before following any plans.
-    return records
+    return records, lineage, False
 
   def _save_operation(self, operation, phase=None, message=None):
     """Replicate a signed snapshot in a bounded sequence slot before side effects.
@@ -1650,7 +1649,8 @@ class _DeploymentOperationsMixin:
           raise DeploymentConflictError("request_id was already used for different deployment input.")
         return record
     if kind == "update" and any(row.get("stateless_fallback") for row in records):
-      records = list(self._with_stateless_fallback_sources({row["operation_id"]: row for row in records}).values())
+      history, _, _ = self._with_stateless_fallback_sources({row["operation_id"]: row for row in records})
+      records = list(history.values())
     # Terminal execution never permits an overlapping paid create while its earlier workers may still run.
     if kind == "create" and any((not repair_parent or record.get("operation_id") != repair_parent) and record["kind"] == "create" and record.get("unconfirmed_nodes")
                                 and record["phase"] == "completed" and record.get("recovery") == "blocked"
