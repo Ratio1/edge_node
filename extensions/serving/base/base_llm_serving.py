@@ -590,7 +590,9 @@ class BaseLlmServing(
       predict_kwargs = self.process_predict_kwargs(predict_kwargs)
 
       if not isinstance(messages, list):
-        msg = f"Each input must have a list of messages. Received {type(messages)}: {self.shorten_str(inp)}"
+        msg = f"Each input must have a list of messages. Received {type(messages)}."
+        if not self.cfg_redact_content_logs:
+          msg = f"{msg} Input: {self.shorten_str(inp)}"
         self.maybe_exception(msg)
       # endif messages not list
 
@@ -714,8 +716,11 @@ class BaseLlmServing(
     fatal = {"PRS", "TMP"}
     has_fatal = any(getattr(v, "rule_code", lambda: None)() in fatal for v in linted.violations)
     if has_fatal:
-      # self.P(f"Invalid SQL: {text}", color='r')
-      self.P(f"Violations: {linted.violations}", color='r')
+      if self.cfg_redact_content_logs:
+        self.P("Generated SQL failed validation.", color='r')
+      else:
+        # self.P(f"Invalid SQL: {text}", color='r')
+        self.P(f"Violations: {linted.violations}", color='r')
     else:
       self.P(f"Valid SQL", color='g')
 
@@ -744,8 +749,11 @@ class BaseLlmServing(
     try:
       regex = re.compile(valid_condition, re.I | re.X | re.M)
       return bool(regex.fullmatch(text))
-    except:
-      self.P(f"Invalid regex condition: {valid_condition}", color='r')
+    except Exception:
+      if self.cfg_redact_content_logs:
+        self.P("Invalid regex condition configured.", color='r')
+      else:
+        self.P(f"Invalid regex condition: {valid_condition}", color='r')
     return False
 
   def extract_sql(self, text: str):
@@ -913,9 +921,19 @@ class BaseLlmServing(
         valid_condition = results[idx_orig][1]
         process_method = results[idx_orig][2]
         current_text = text_lst[idx_curr]
-        self.P(f"Checking condition for object {idx_orig}:\nvalid:`{valid_condition}`|process:`{process_method}`|text:\n{current_text}")
+        if self.cfg_redact_content_logs:
+          self.P(
+            f"Checking generated result {idx_orig}: "
+            f"condition_configured={valid_condition is not None}, "
+            f"process_configured={process_method is not None}."
+          )
+        else:
+          self.P(f"Checking condition for object {idx_orig}:\nvalid:`{valid_condition}`|process:`{process_method}`|text:\n{current_text}")
         current_text = self.maybe_process_text(current_text, process_method)
-        self.P(f"Processed text:\n{current_text}")
+        if self.cfg_redact_content_logs:
+          self.P(f"Processed generated result {idx_orig} (length={len(current_text)}).")
+        else:
+          self.P(f"Processed text:\n{current_text}")
         if ((len(current_text) > 0 and (valid_condition is None or self.check_condition(current_text, valid_condition)))
             or tries >= max_tries):
           # If the condition is satisfied, we can decode the text.

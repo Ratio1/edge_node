@@ -1,5 +1,6 @@
 import ast
 import json
+import re
 import sys
 import tempfile
 import types
@@ -144,6 +145,20 @@ def _load_llm_serving_relevance_gate():
   namespace = {}
   exec(compile(method_source, str(source_path), "exec"), namespace)  # noqa: S102
   return namespace["check_relevant_input"]
+
+
+def _load_llm_serving_method(name, namespace=None):
+  """Compile one BaseLlmServing method without importing the torch dependency chain."""
+  source_path = ROOT / "extensions" / "serving" / "base" / "base_llm_serving.py"
+  source = source_path.read_text(encoding="utf-8")
+  module = ast.parse(source)
+  class_node = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "BaseLlmServing")
+  method = next(node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == name)
+  method_source = ast.get_source_segment(source, method)
+  method_source = "\n".join(line[2:] if line.startswith("  ") else line for line in method_source.splitlines())
+  loaded = dict(namespace or {})
+  exec(compile(method_source, str(source_path), "exec"), loaded)  # noqa: S102
+  return loaded[name]
 
 
 def _load_profile(filename, class_name):
@@ -337,6 +352,73 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
     self.assertTrue(check_relevant_input(generic, request))
     self.assertIn(sentinel, repr(generic.messages))
+
+  def test_private_condition_validation_redacts_regex_and_sql_diagnostics(self):
+    check_condition = _load_llm_serving_method("check_condition", {"re": re})
+    regex_sentinel = "PRIVATE_CONDITION_SENTINEL["
+    private = _FakeLlmServing(
+      server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A",
+      redact_content_logs=True,
+    )
+
+    self.assertFalse(check_condition(private, "generated", regex_sentinel))
+    self.assertNotIn(regex_sentinel, repr(private.messages))
+    self.assertIn("Invalid regex condition configured.", repr(private.messages))
+
+    generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
+    self.assertFalse(check_condition(generic, "generated", regex_sentinel))
+    self.assertIn(regex_sentinel, repr(generic.messages))
+
+    sql_sentinel = "PRIVATE_SQL_DIAGNOSTIC_SENTINEL"
+
+    class _Violation:
+      @staticmethod
+      def rule_code():
+        return "PRS"
+
+      def __repr__(self):
+        return sql_sentinel
+
+    class _Linted:
+      tree = object()
+      violations = [_Violation()]
+
+    class _Linter:
+      def __init__(self, **_kwargs):
+        pass
+
+      @staticmethod
+      def parse_string(_text):
+        return _Linted()
+
+    is_valid_sql = _load_llm_serving_method("is_valid_sql", {"Linter": _Linter})
+    private.messages.clear()
+    self.assertFalse(is_valid_sql(private, "SELECT private_value"))
+    self.assertNotIn(sql_sentinel, repr(private.messages))
+    self.assertIn("Generated SQL failed validation.", repr(private.messages))
+
+    generic.messages.clear()
+    self.assertFalse(is_valid_sql(generic, "SELECT private_value"))
+    self.assertIn(sql_sentinel, repr(generic.messages))
+
+  def test_transformer_private_profile_redacts_invalid_input_and_generated_text(self):
+    source_path = ROOT / "extensions" / "serving" / "base" / "base_llm_serving.py"
+    source = source_path.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    class_node = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "BaseLlmServing")
+    preprocess = next(node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "_pre_process")
+    predict = next(node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "_predict")
+    preprocess_source = ast.get_source_segment(source, preprocess)
+    predict_source = ast.get_source_segment(source, predict)
+
+    self.assertIn("if not self.cfg_redact_content_logs:", preprocess_source)
+    self.assertIn("Input: {self.shorten_str(inp)}", preprocess_source)
+    self.assertIn("if self.cfg_redact_content_logs:", predict_source)
+    self.assertIn("Checking generated result", predict_source)
+    self.assertIn("Processed generated result", predict_source)
+    self.assertNotIn("except:\n", ast.get_source_segment(source, next(
+      node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "check_condition"
+    )))
 
   def test_profiles_are_configuration_only_generic_subclasses(self):
     for filename, class_name in (
