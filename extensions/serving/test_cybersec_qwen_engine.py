@@ -1,4 +1,5 @@
 import ast
+from datetime import datetime, timezone
 import json
 import re
 import sys
@@ -159,6 +160,29 @@ def _load_llm_serving_method(name, namespace=None):
   loaded = dict(namespace or {})
   exec(compile(method_source, str(source_path), "exec"), loaded)  # noqa: S102
   return loaded[name]
+
+
+def _load_llm_tokenizer_mixin():
+  """Load the tokenizer mixin without importing the transformers dependency chain."""
+  source_path = ROOT / "extensions" / "serving" / "mixins_llm" / "llm_tokenizer_mixin.py"
+  source = source_path.read_text(encoding="utf-8")
+  source = source.replace(
+    "from extensions.serving.mixins_llm.llm_utils import LlmCT\n",
+    "",
+  )
+  namespace = {
+    "LlmCT": types.SimpleNamespace(
+      ROLE_KEY="role",
+      DATA_KEY="content",
+      REQUEST_ROLE="user",
+      REPLY_ROLE="assistant",
+      SYSTEM_ROLE="system",
+    ),
+    "__file__": str(source_path),
+    "__name__": "loaded_llm_tokenizer_mixin",
+  }
+  exec(compile(source, str(source_path), "exec"), namespace)  # noqa: S102
+  return namespace["LlmTokenizerMixin"]
 
 
 def _load_profile(filename, class_name):
@@ -419,6 +443,39 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertNotIn("except:\n", ast.get_source_segment(source, next(
       node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "check_condition"
     )))
+
+  def test_transformer_private_profile_redacts_tokenizer_messages(self):
+    tokenizer_mixin = _load_llm_tokenizer_mixin()
+    sentinel = "PRIVATE_TOKENIZER_SENTINEL"
+
+    class _Tokenizer(tokenizer_mixin):
+      def __init__(self, redact):
+        self.cfg_redact_content_logs = redact
+        self.cfg_history_limit = None
+        self.cfg_add_generation_prompt = True
+        self.messages = []
+        self.datetime = datetime
+        self.timezone = timezone
+        self.tokenizer = types.SimpleNamespace(
+          apply_chat_template=lambda chat, **_kwargs: repr(chat),
+        )
+
+      def P(self, message, *_args, **_kwargs):
+        self.messages.append(str(message))
+
+      def maybe_exception(self, message, *_args, **_kwargs):
+        self.messages.append(str(message))
+
+    private = _Tokenizer(True)
+    private._get_prompt_from_template([{"role": "user", "content": sentinel}])
+    private.preprocess_messages([{"role": "user", "content": {"value": sentinel}}])
+    self.assertNotIn(sentinel, repr(private.messages))
+    self.assertIn("Processing chat with 1 message(s).", repr(private.messages))
+
+    generic = _Tokenizer(False)
+    generic._get_prompt_from_template([{"role": "user", "content": sentinel}])
+    generic.preprocess_messages([{"role": "user", "content": {"value": sentinel}}])
+    self.assertIn(sentinel, repr(generic.messages))
 
   def test_profiles_are_configuration_only_generic_subclasses(self):
     for filename, class_name in (
