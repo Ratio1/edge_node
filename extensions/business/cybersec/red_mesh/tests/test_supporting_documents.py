@@ -185,7 +185,7 @@ class TestSupportingRows(_SupportingCase):
     self.swap(self.rows("supporting_document")[0]["ref"])
     refused(self, self.download(tenant_id, engagement_id, document["documentId"]), 409, "document_integrity")
 
-  def test_invalid_upload_and_failed_row_audit_leave_no_supporting_row(self):
+  def test_invalid_upload_leaves_no_row_and_a_missed_row_audit_does_not_refuse(self):
     from unittest.mock import patch
     from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
     from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
@@ -193,7 +193,6 @@ class TestSupportingRows(_SupportingCase):
     del self.plugin._log_audit_event
     self.plugin.cfg_instance_id = "jobs"
     self.plugin.ee_addr = "test-node"
-    previous = set(self.documents.envelopes)
     result = self.add(tenant_id, engagement_id, raw=b"not a PNG")
     self.assertEqual(result["status_code"], 400)
     self.assertEqual(self.plugin._audit_store().list()["entries"], [])
@@ -205,12 +204,10 @@ class TestSupportingRows(_SupportingCase):
       return append(store, body)
 
     with patch.object(CstoreAuditStore, "append", reject_row):
-      refused(self, self.add(tenant_id, engagement_id), 404, "not_found")
-    self.assertEqual(self.rows("supporting_document"), [])
-    self.assertEqual(set(self.documents.envelopes), previous)
-    uploaded, failed = self.plugin._audit_store().list()["entries"]
-    self.assertEqual((uploaded["action"], failed["action"], failed["ref_seq"], failed["outcome"]),
-                     ("document_uploaded", "document_uploaded_failed", uploaded["seq"], "failed"))
+      self.assertTrue(self.add(tenant_id, engagement_id)["success"])  # RM-308: a missed decision never refuses
+    self.assertEqual(len(self.rows("supporting_document")), 1)
+    self.assertEqual([entry["action"] for entry in self.plugin._audit_store().list()["entries"]],
+                     ["document_uploaded"])
 
   def test_two_validated_file_contents_have_distinct_audit_hashes(self):
     tenant_id, engagement_id = self.scenario()

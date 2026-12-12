@@ -353,7 +353,7 @@ class NodeOwner:
   def _normalize_job_record(self, key, value):
     return key, value
 
-  def _log_audit_event(self, event, data, *, required=True, fail_open=False):
+  def _log_audit_event(self, event, data, *, required=False):
     self.audit.append((event, data))
     return {"seq": len(self.audit)}
 

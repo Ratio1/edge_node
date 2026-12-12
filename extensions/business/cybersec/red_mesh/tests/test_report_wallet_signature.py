@@ -402,7 +402,8 @@ def test_a_replay_with_a_garbage_signature_is_still_an_idempotent_replay():
     assert replay["review"]["wallet_signature"] == first["review"]["wallet_signature"]
 
 
-def test_a_failed_append_of_the_wallet_entry_compensates_the_approval_entry():
+def test_a_missed_wallet_entry_append_does_not_refuse_the_approval():
+  # RM-308: the wallet entry is one more audit append; its failure never refuses or compensates the approval.
   with audited_read_endpoint_fixture() as fixture:
     tenant_id = _ready(fixture)
     signed = _wallet(_payload(fixture, tenant_id)["typed_data"])
@@ -415,11 +416,8 @@ def test_a_failed_append_of_the_wallet_entry_compensates_the_approval_entry():
 
     with patch.object(CstoreAuditStore, "append", append):
       _approve(fixture, tenant_id, signed)
-    assert _actions(fixture) == ["review_decision", "report_review_approved",
-                                 "report_review_approved_failed", "review_decision_failed"]
-    entries = _chain(fixture)
-    assert entries[2]["ref_seq"] == entries[1]["seq"] and entries[3]["ref_seq"] == entries[0]["seq"]
-    assert _call(fixture, "get_report_review", tenant_id)["review"] is None
+    assert _actions(fixture) == ["review_decision", "report_review_approved"]
+    assert _call(fixture, "get_report_review", tenant_id)["review"] is not None
 
 
 def test_a_failed_put_compensates_every_entry_newest_first():

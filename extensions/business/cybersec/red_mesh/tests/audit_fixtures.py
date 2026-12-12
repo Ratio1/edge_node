@@ -8,10 +8,9 @@ from .read_endpoint_fixtures import read_endpoint_fixture
 
 
 class AuditOwner(SimpleNamespace):
-  def _log_audit_event(self, event, details, *, required=True, projection=None, fail_open=False):
+  def _log_audit_event(self, event, details, *, required=False, projection=None):
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-    return PentesterApi01Plugin._log_audit_event(self, event, details, required=required, projection=projection,
-                                             fail_open=fail_open)
+    return PentesterApi01Plugin._log_audit_event(self, event, details, required=required, projection=projection)
 
 
 def install_audit_store(owner, Plugin):
@@ -60,15 +59,11 @@ class AdministrativeAuditProbe:
 
   def check_change(self, case, operation, event, state, *, actor="creator", tenant_id=None,
                    object_kind=None, object_id=None):
-    """Refuse the same action, then allow it, asserting durable chain and state independently."""
+    """Run the action and assert the decision was appended before the first state change. RM-308: a rejected
+    append never refuses the action (covered by the fail-open tests), so the old refuse-then-allow phase is gone."""
     from copy import deepcopy
     previous = deepcopy(state())
     start = len(self.entries())
-    self.reject = event
-    result = operation()
-    case.assertEqual((result.get("status_code"), result.get("error")), (404, "not_found"))
-    case.assertEqual(state(), previous)
-    case.assertNotIn(event, [row["action"] for row in self.entries()[start:]])
     self.reject = None
     observed = []
 

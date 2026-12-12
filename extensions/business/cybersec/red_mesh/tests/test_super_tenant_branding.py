@@ -348,18 +348,12 @@ class TestBrandingWriteAhead(_BrandingCase):
                      len(self.documents.puts), list(self.documents.deleted))
     for changes in ({"theme": "navy", "display_name": "Example", "name_in": NAME_OFF},
                     {"logo": upload(png())}, {"logo": upload(png(size=4096))}, {"logo": None}):
-      if changes.get("logo"):
-        before = copy.deepcopy(state())
-        probe.reject = "document_uploaded"
-        refused(self, self.update(changes), 404, "not_found")
-        self.assertEqual(state(), before)
       probe.check_change(self, lambda: self.update(changes), "super_tenant_branding_updated", state,
                          object_kind="branding", object_id="deployment")
       if changes.get("logo"):
         entries = probe.entries()
-        self.assertEqual([row["action"] for row in entries[-4:]], [
-          "document_uploaded", "document_uploaded_failed", "document_uploaded", "super_tenant_branding_updated"])
-        self.assertEqual(entries[-3]["ref_seq"], entries[-4]["seq"])
+        self.assertEqual([row["action"] for row in entries[-2:]], [
+          "document_uploaded", "super_tenant_branding_updated"])
 
   def test_unconfirmed_bind_never_discards_the_referenced_logo(self):
     from .audit_fixtures import AdministrativeAuditProbe

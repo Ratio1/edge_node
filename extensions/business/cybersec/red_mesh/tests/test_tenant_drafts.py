@@ -1391,11 +1391,6 @@ class TestReleaseWriteAhead(_ActivationCase):
     probe = AdministrativeAuditProbe(self.plugin)
     release = lambda: self.plugin.release_tenant_draft_activation({"account_id": "other-sta"}, draft_id)
     state = lambda: (self.store.data, self.documents.envelopes)
-    previous = copy.deepcopy(state())
-    probe.reject = "tenant_draft_activation_released"
-    refused(self, release(), 404, "not_found")
-    self.assertEqual(state(), previous)
-    probe.reject = None
     original = CstoreTenantAdministrationStore.put
 
     def stop_before_clear(store, kind, *ids, record):

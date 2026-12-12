@@ -636,12 +636,6 @@ class TestContractWriteAhead(_ContractSetCase):
           if name == event:
             seen[event] = deepcopy(state())
     probe.observe = observe
-    for event, state in boundaries:
-      probe.reject = event
-      refused(self, activate(), 404, "not_found")
-      self.assertEqual(state(), snapshots[event])
-      self.assertIsNotNone(self.stored_contract(tenant, cid))
-    probe.reject = None
     self.assertFalse(ok(self, activate())["replayed"])
     self.assertEqual(seen, snapshots)
     for event, state in boundaries:

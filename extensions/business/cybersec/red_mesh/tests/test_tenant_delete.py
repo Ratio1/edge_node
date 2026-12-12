@@ -157,7 +157,7 @@ class TestTenantDelete(unittest.TestCase):
     self.assertEqual([entry["action"] for entry in decisions], ["tenant_delete_marked"])
     self.assertEqual(self.documents.deleted, [])
 
-  def test_missing_delete_decision_restores_new_marker_before_removing_documents(self):
+  def test_a_missing_delete_decision_does_not_refuse_the_delete(self):
     from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
     from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
     self.remove_members()
@@ -167,9 +167,7 @@ class TestTenantDelete(unittest.TestCase):
         raise AuditStoreError("fixture failure")
       return append(store, body)
     with patch.object(CstoreAuditStore, "append", reject_delete):
-      self.refused(self.plugin.delete_tenant(self.actor, self.tenant), 404, "not_found")
-    self.assertNotIn("deleting", self.tenancy_rows()["tenant"][0])
-    self.assertEqual(self.documents.deleted, [])
+      self.assertTrue(self.plugin.delete_tenant(self.actor, self.tenant)["success"])  # RM-308: fail-open
     decisions = self.plugin._audit_store().list(tenant_id=self.tenant, cursor=self.audit_cursor)["entries"]
     self.assertEqual([entry["action"] for entry in decisions], ["tenant_delete_marked"])
 

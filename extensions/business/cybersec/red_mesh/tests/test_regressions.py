@@ -41,16 +41,16 @@ class TestRegressionScenarios(unittest.TestCase):
     entries = host._audit_store().list()["entries"]
     self.assertEqual([entry["action"] for entry in entries], ["retry_attempt", "retry_recovered"])
 
-  def test_unrecorded_retry_decision_stops_before_second_attempt(self):
+  def test_unrecorded_retry_decision_never_stops_the_second_attempt(self):
+    # RM-308: a missed audit entry never aborts a bounded retry.
     from .audit_fixtures import AuditOwner, install_audit_store
     from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
     host = AuditOwner(_stream_id="namespace", cfg_instance_id="jobs", ee_addr="test-node")
     install_audit_store(host, self._get_plugin_class())
     attempts = MagicMock(return_value=None)
     host._audit_store = MagicMock(side_effect=AuditStoreError("fixture failure"))
-    with self.assertRaises(AuditStoreError):
-      run_bounded_retry(host, "archive_verify", 2, attempts)
-    attempts.assert_called_once_with()
+    self.assertIsNone(run_bounded_retry(host, "archive_verify", 2, attempts))
+    self.assertEqual(attempts.call_count, 2)
 
 
   def test_failed_recovery_append_does_not_repeat_a_successful_callback(self):
@@ -67,8 +67,8 @@ class TestRegressionScenarios(unittest.TestCase):
         raise AuditStoreError("fixture refusal")
       return append(store, body)
 
-    with patch.object(CstoreAuditStore, "append", fail_recovery), self.assertRaises(AuditStoreError):
-      run_bounded_retry(host, "fixture", 3, callback)
+    with patch.object(CstoreAuditStore, "append", fail_recovery):
+      self.assertIs(run_bounded_retry(host, "fixture", 3, callback), True)  # RM-308: fail-open
     self.assertEqual(callback.call_count, 2)
     self.assertEqual([e["action"] for e in host._audit_store().list()["entries"]], ["retry_attempt"])
 

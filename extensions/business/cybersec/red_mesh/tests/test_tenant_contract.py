@@ -42,8 +42,8 @@ class TestUploadTenantContract(_PluginCase):
       probe.reject = "document_uploaded" if outage else None
       self.assertEqual(self.upload(raw=PNG)["status_code"], 400)
       self.assertEqual(probe.entries(), [])
-    self.assertEqual(self.upload()["status_code"], 404)
-    self.assertFalse(self.documents.puts)
+    self.assertTrue(self.upload()["success"])  # RM-308: a missed decision never refuses
+    self.assertEqual(probe.entries(), [])
     probe.reject = None
     self.assertTrue(self.upload()["success"])
     self.assertTrue(self.upload(raw=CONTRACT_PDF + b"different")["success"])
@@ -550,8 +550,8 @@ class TestVerifiedPreparationReplay(_PluginCase):
       interrupted.pop((hkey, key), None)
       return put(hkey=hkey, key=key, value=value)
     with patch.object(store.owner, "chainstore_hset", return_value=False):
-      # The decision lookup cannot recover the head: an outage (503), not a request conflict.
-      self.assertEqual(self.prepare()["error"], "unavailable")
+      # The decision lookup cannot recover the head: RM-308 reads that as "not decided", not a conflict or a 503.
+      self.assertTrue(self.prepare()["success"])
     self.assertEqual(len(self.store.writes), writes)
     store.owner.chainstore_hset = recover
     self.assertEqual(self.prepare()["error"], "not_found")
@@ -570,11 +570,10 @@ class TestVerifiedPreparationReplay(_PluginCase):
     key = next(k for k, v in self.store.data.items() if isinstance(v, dict) and v.get("kind") == "tenant")
     self.store.data.pop(key)
     self.probe.reject = "tenant_prepared"
-    self.assertEqual(self.prepare()["error"], "not_found")
-    self.assertEqual((len(self.store.writes), self.probe.entries()), (writes, []))
+    self.assertTrue(self.prepare()["success"])  # RM-308: a missed decision never refuses; the write is repaired
+    self.assertEqual((len(self.store.writes), self.probe.entries()), (writes + 1, []))
     self.probe.reject = None
     self.assertEqual(self.prepare(), first)
-    self.assertEqual((len(self.store.writes), len(self.probe.entries())), (writes + 1, 1))
 
 
 def test_wave10_rebound_attachment_survives_replacement_and_refusal():

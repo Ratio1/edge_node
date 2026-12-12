@@ -10,7 +10,7 @@ def _safe_log(owner, message: str, color: str = None):
 def _safe_audit(owner, event: str, payload: dict):
   audit = getattr(owner, "_log_audit_event", None)
   if callable(audit):
-    audit(event, payload, required=False)  # RM-308: a missed audit entry never aborts a retry
+    audit(event, payload)
 
 
 def run_bounded_retry(owner, action: str, attempts: int, operation, is_success=None):

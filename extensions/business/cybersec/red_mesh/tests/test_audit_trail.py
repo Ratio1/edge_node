@@ -10,7 +10,7 @@ import pytest
 
 from extensions.business.cybersec.red_mesh.tenancy.audit import entry_hash, new_body
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
-from extensions.business.cybersec.red_mesh.tenancy.ports import AuditRequestConflict, AuditStoreError
+from extensions.business.cybersec.red_mesh.tenancy.ports import AuditRequestConflict, AuditStoreError, TenantStoreError
 
 
 class MemoryOwner:
@@ -337,7 +337,7 @@ def test_job_event_uses_stored_tenant_binding(owner):
   assert CstoreAuditStore(owner, "namespace").list(tenant_id="tenant-x")["entries"][0]["action"] == "scan_completed"
 
 
-def test_admin_change_proceeds_when_append_fails_but_unlisted_required_event_still_raises(owner):
+def test_admin_change_proceeds_when_append_fails_but_a_required_event_still_raises(owner):
   # RM-308 ruling: the admin decision append is fail-open (was 404 and no change).
   from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
   plugin, _ = plugin_fixture(owner)
@@ -361,8 +361,9 @@ def test_admin_change_proceeds_when_append_fails_but_unlisted_required_event_sti
   plugin.chainstore_hset = lambda **_kwargs: False
   result = plugin.update_tenant_allow_pentester({"account_id": "alice"}, "tenant-x", True)
   assert result == {"success": True} and service.changed
+  assert plugin._log_audit_event("unlisted_change", {"actor": "alice"}) is None
   with pytest.raises(AuditStoreError, match="Audit append unavailable"):
-    plugin._log_audit_event("unlisted_change", {"actor": "alice"})
+    plugin._log_audit_event("audit_exported", {"actor": "alice"}, required=True)
   assert plugin._log_audit_event("login_succeeded", {"actor": "alice"}, required=False) is None
 
 
@@ -419,7 +420,7 @@ def test_access_change_proceeds_when_append_fails(owner):
 
 
 @pytest.mark.parametrize("operation", ("tasks:stop", "jobs:purge", "findings:triage"))
-def test_refused_effects_append_before_mutation(operation, owner):
+def test_effects_proceed_when_the_audit_append_fails(operation, owner):
   plugin, Plugin = plugin_fixture(owner)
   plugin.chainstore_hset = lambda **_kwargs: False
   changed = []
@@ -431,7 +432,7 @@ def test_refused_effects_append_before_mutation(operation, owner):
   with patch.object(Plugin, "_admitted_snapshot", return_value=({"job_id": "job-1"}, "tenant_bound")):
     result = plugin._effect_operation({"account_id": "alice"}, "tenant-x",
       validated_write, job_id="job-1", operation=operation)
-  assert result.get("status_code") == 503 and changed == []
+  assert result == {"status": "success"} and changed == [True]  # RM-308: a missed decision never refuses
 
 
 def test_failed_effect_writes_a_referenced_failure_with_new_request_id(owner):
@@ -449,7 +450,7 @@ def test_failed_effect_writes_a_referenced_failure_with_new_request_id(owner):
   assert entries[1]["request_id"] != entries[0]["request_id"]
 
 
-def test_review_append_failure_refuses_before_mutation(owner):
+def test_review_append_failure_does_not_refuse_the_mutation(owner):
   from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
   plugin, Plugin = plugin_fixture(owner)
   plugin.chainstore_hset = lambda **_kwargs: False
@@ -468,7 +469,7 @@ def test_review_append_failure_refuses_before_mutation(owner):
        patch.object(Plugin, "_execution_service", return_value=Service()):
     result = plugin._review_operation({"account_id": "alice"}, "tenant-x", "job-1",
       validated_review, audit_at_checkpoint=True)
-  assert changed == [] and result.get("status_code") == 503
+  assert changed == [True] and result.get("status") == "success"  # RM-308: a missed decision never refuses
   assert plugin._audit_store().list()["entries"] == []
 
 
@@ -522,7 +523,7 @@ def test_stale_rulebook_draft_preserves_revision_and_decision_chain():
     assert fixture.owner._audit_store().list()["entries"] == []
 
 
-def test_rulebook_draft_requires_durable_decisions_before_write():
+def test_rulebook_draft_proceeds_without_a_decision_and_decides_before_write_when_healthy():
   from .audit_fixtures import audited_read_endpoint_fixture
   from .read_endpoint_fixtures import as_reviewer
 
@@ -531,17 +532,17 @@ def test_rulebook_draft_requires_durable_decisions_before_write():
     tenant_id = as_reviewer(fixture, "super_pentester")
     repo = fixture.owner._get_job_state_repository()
     fixture.owner._get_job_from_cstore = repo.get_job
-    def save():
+    def save(revision):
       return fixture.Plugin.save_rulebook_review_draft(fixture.owner, "job-1", profile_id=profile_id,
-        answers={}, expected_review_revision=0, request_actor=fixture.actor, tenant_id=tenant_id)
+        answers={}, expected_review_revision=revision, request_actor=fixture.actor, tenant_id=tenant_id)
 
     with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("fixture refusal")):
-      assert save()["status_code"] == 503
-    assert repo.get_rulebook_review("job-1", profile_id) is None
+      assert save(0)["status"] == "ok"  # RM-308: the draft is written without a decision
+    assert repo.get_rulebook_review("job-1", profile_id)["review_revision"] == 1
     assert fixture.owner._audit_store().list()["entries"] == []
 
-    assert save()["status"] == "ok"
-    assert repo.get_rulebook_review("job-1", profile_id)["review_revision"] == 1
+    assert save(1)["status"] == "ok"
+    assert repo.get_rulebook_review("job-1", profile_id)["review_revision"] == 2
     assert [row["action"] for row in fixture.owner._audit_store().list()["entries"]] == [
       "review_decision", "rulebook_review_draft_saved"]
     assert fixture.owner._audit_store().list()["entries"][-1]["actor"]["account_id"] == fixture.actor["account_id"]
@@ -578,7 +579,7 @@ def test_stop_all_stops_the_job_when_the_audit_append_fails(owner):
   assert plugin._audit_store().list()["entries"] == []
 
 
-def test_framework_review_append_failure_refuses_before_mutation(owner):
+def test_framework_review_append_failure_does_not_refuse_the_mutation(owner):
   from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
   plugin, Plugin = plugin_fixture(owner)
   plugin.chainstore_hset = lambda **_kwargs: False
@@ -594,6 +595,7 @@ def test_framework_review_append_failure_refuses_before_mutation(owner):
     def mutate_framework_assessment_review(self, *args, **kwargs):
       kwargs["before_change"]()
       self.changed = True
+      return {"success": True}
 
   service = Service()
   with patch.object(Plugin, "_execution_service", return_value=service), \
@@ -601,11 +603,11 @@ def test_framework_review_append_failure_refuses_before_mutation(owner):
          "data": {"snapshot": {}}}):
     result = plugin.mutate_framework_assessment_review({"account_id": "alice"}, "tenant-x", "pack-1",
       revision=1, action="approve", expected_review_revision=1, request_id=str(uuid4()))
-  assert result == {"success": False, "error": "not_found", "status_code": 404} and not service.changed
+  assert result == {"success": True} and service.changed  # RM-308: a missed decision never refuses
   assert plugin._audit_store().list()["entries"] == []
 
 
-def test_delete_tenant_does_not_mark_when_audit_is_unavailable(owner):
+def test_delete_tenant_proceeds_when_audit_is_unavailable(owner):
   plugin, Plugin = plugin_fixture(owner)
 
   class Service:
@@ -627,9 +629,11 @@ def test_delete_tenant_does_not_mark_when_audit_is_unavailable(owner):
   service = Service()
   plugin._execution_service = lambda: service
   plugin.chainstore_hset = lambda **_kwargs: False
-  with patch.object(Plugin, "_tenant_job_ids", return_value=[]):
+  with patch.object(Plugin, "_tenant_job_ids", return_value=[]), \
+       patch.object(Plugin, "_delete_marked_tenant", return_value={"success": True}) as deleted:
     result = plugin.delete_tenant({"account_id": "admin"}, "tenant-x")
-  assert result == {"success": False, "error": "not_found", "status_code": 404} and not service.marked
+  assert result == {"success": True} and service.marked  # RM-308: a missed decision never refuses
+  deleted.assert_called_once()
   assert plugin._audit_store().list()["entries"] == []
 
 
@@ -1016,7 +1020,7 @@ def test_wave8_audit_attributes_granting_role(owner, roles):
   assert plugin._audit_store().list()["entries"][0]["actor"]["role"] == "tenant_admin"
 
 
-def test_wave8_valid_review_transitions_wait_for_audit():
+def test_wave8_valid_review_transitions_do_not_wait_for_audit():
   from copy import deepcopy
   from types import SimpleNamespace
   from .audit_fixtures import install_audit_store
@@ -1039,20 +1043,13 @@ def test_wave8_valid_review_transitions_wait_for_audit():
         expected_profile_version="1.0.0", idempotency_key="submit")
     def reopen():
       return Plugin.reopen_rulebook_review(fixture, "job-1", **common, idempotency_key="reopen")
-    for transition in (submit, reopen):
-      before = deepcopy((fixture.records, fixture.artifacts))
-      chain = fixture._audit_store().list()["entries"]
-      with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("outage")):
-        result = transition()
-      assert result.get("status") != "ok"
-      assert (fixture.records, fixture.artifacts) == before
-      assert fixture._audit_store().list()["entries"] == chain
-      assert transition()["status"] == "ok"
-      entries = fixture._audit_store().list()["entries"]
-      assert len(entries) == len(chain) + 1
-      if chain:
-        assert chain[-1]["payload_hash"] != entries[-1]["payload_hash"]
-      assert entries[-1]["actor"]["account_id"] == "alice"
+    chain = fixture._audit_store().list()["entries"]
+    with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("outage")):
+      assert submit()["status"] == "ok"  # RM-308: a missed decision never refuses the transition
+    assert fixture._audit_store().list()["entries"] == chain
+    assert reopen()["status"] == "ok"
+    entries = fixture._audit_store().list()["entries"]
+    assert len(entries) == len(chain) + 1 and entries[-1]["actor"]["account_id"] == "alice"
 
 
 def test_wave8_file_restore_waits_for_digest_and_cid(owner):
@@ -1318,7 +1315,7 @@ def test_wave10_known_profile_refusal_survives_writer_outage(owner, persist):
     assert metadata.call_count == int(persist)
     with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("outage")):
       assert generate() == healthy
-    assert metadata.call_count == int(persist)
+    assert metadata.call_count == 2 * int(persist)  # RM-308: a missed decision never skips the write
 
 
 def test_wave10_normalized_draft_edits_bind_both_decisions():
@@ -1497,7 +1494,7 @@ def test_wave13_selective_listing_reads_a_bounded_page_and_returns_a_cursor(owne
   assert found == [last] and pages == 3
 
 
-def test_wave13_decision_lookup_outage_is_unavailable_not_a_conflict(owner):
+def test_wave13_decision_lookup_outage_is_not_a_conflict_and_not_decided(owner):
   plugin, *_ = _engagement_plugin(owner)
   arguments = dict(actor={"account_id": "alice"}, tenant_id="tenant-x", request_id=str(uuid4()), assets=[],
                    display_name="Original")
@@ -1505,8 +1502,8 @@ def test_wave13_decision_lookup_outage_is_unavailable_not_a_conflict(owner):
   plugin._audit_log.clear()
   with patch.object(CstoreAuditStore, "lookup_decision", side_effect=AuditStoreError("Audit listing unavailable")):
     outage = plugin.create_engagement(**arguments)
-  assert (outage["status_code"], outage["error"]) == (503, "unavailable")
-  assert [entry["event"] for entry in plugin._audit_log] == ["audit_append_failed"]
+  assert outage["success"] and outage["data"]["replayed"]  # RM-308: an unreadable chain means "not decided"
+  assert [entry["event"] for entry in plugin._audit_log][-1] == "audit_append_failed"
 
 
 def test_wave13_review_decision_names_actor_and_object_when_the_service_skips_the_hook(owner):
@@ -1885,11 +1882,11 @@ def test_wave15_stop_all_retry_of_a_marker_that_never_landed_still_writes_it(own
   assert records["tenant-x", engagement_id]["stop_all_request_id"] == request
 
 
-def test_wave15_audit_outage_on_stop_all_is_retryable_not_a_conflict(owner):
+def test_wave15_audit_outage_on_stop_all_proceeds_and_is_not_a_conflict(owner):
   from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
   plugin, records, engagement_id, arguments = _stop_all_fixture(owner)
   with patch.object(CstoreAuditStore, "append", side_effect=TenantStoreError("outage")):
-    assert plugin.stop_engagement_jobs(**arguments, request_id=str(uuid4()))["status_code"] == 503
+    assert plugin.stop_engagement_jobs(**arguments, request_id=str(uuid4()))["success"]  # RM-308: fail-open
   request = str(uuid4())
   with patch("extensions.business.cybersec.red_mesh.pentester_api_01.serve_stop_all", return_value={}):
     assert plugin.stop_engagement_jobs(**arguments, request_id=request)["success"]
@@ -1966,15 +1963,62 @@ def test_wave15_stop_and_purge_endpoints_with_real_services_leave_one_entry_each
   assert [e["action"] for e in plugin._audit_store().list()["entries"]] == ["scan_stopped", "job_purged"]
 
 
-def test_fail_open_decision_logs_one_error_naming_action_and_actor(owner):
-  # RM-308: a missed append (outage, fork head mismatch) never raises and never leaks the payload.
+def test_a_failed_append_never_refuses_the_action_and_logs_one_error_line(owner):
+  # RM-308: the default. An outage or a fork head mismatch returns None and names action, actor and reason.
   for failure in (RuntimeError("fixture-secret"), AuditStoreError("Audit head mismatch")):
     plugin, _ = plugin_fixture(owner)
     lines = []
     plugin.P = lambda line, **kwargs: lines.append(line)
     with patch.object(CstoreAuditStore, "append", side_effect=failure):
-      assert plugin._log_audit_event("scan_launched", {"actor": "alice", "change_payload": {"token": "fixture-secret"}},
-                                     fail_open=True) is None
-    missed = [line for line in lines if "Audit entry missed" in line]
-    assert len(missed) == 1 and not any("Audit append failed" in line for line in lines)  # one error line per miss and "action=scan_launched" in missed[0] and "actor=alice" in missed[0]
-    assert type(failure).__name__ in missed[0] and "fixture-secret" not in repr(lines)
+      assert plugin._log_audit_event("scan_launched", {"actor": "alice", "change_payload": {"token": "fixture-secret"}}) is None
+      with pytest.raises(AuditStoreError, match="Audit append unavailable"):
+        plugin._log_audit_event("audit_exported", {"actor": "alice"}, required=True)
+    missed = [line for line in lines if "Audit append failed" in line and "action=scan_launched" in line]
+    assert len(missed) == 1 and "actor=alice" in missed[0] and f"reason={type(failure).__name__}" in missed[0]
+    assert "fixture-secret" not in repr(lines)
+
+
+def test_prepare_tenant_replay_lookup_failure_is_not_decided_and_a_good_lookup_still_enforces(owner):
+  # RM-308 option B: a lookup that raises is "not decided" (logged); one that succeeds keeps the replay protection.
+  plugin, _ = plugin_fixture(owner)
+  lines = []
+  plugin.P = lambda line, **kwargs: lines.append(line)
+  details = {"tenant_id": None, "actor": "alice", "audit_request_id": str(uuid4()), "change_payload": {"x": 1}}
+  with patch.object(CstoreAuditStore, "lookup_decision", side_effect=AuditStoreError("Audit head mismatch")):
+    assert plugin._lookup_decision("tenant_prepared", details, details["audit_request_id"], "alice") is None
+    with pytest.raises(TenantStoreError):
+      plugin._lookup_decision("tenant_prepared", details, details["audit_request_id"], "alice", strict=True)
+  assert any("Audit append failed" in line and "actor=alice" in line for line in lines)
+  decided = {"seq": 7}
+  with patch.object(CstoreAuditStore, "lookup_decision", return_value=decided):
+    assert plugin._lookup_decision("tenant_prepared", details, details["audit_request_id"], "alice") == decided
+  with patch.object(CstoreAuditStore, "lookup_decision", side_effect=AuditRequestConflict("conflict")):
+    with pytest.raises(AuditRequestConflict):
+      plugin._lookup_decision("tenant_prepared", details, details["audit_request_id"], "alice")
+
+
+def test_fail_open_hard_stop_and_stop_all_proceed_and_log(owner):
+  # RM-308: stopping a scan is a scan flow; a missed audit entry (fork head mismatch) never blocks it.
+  from extensions.business.cybersec.red_mesh import pentester_api_01 as module
+  plugin, Plugin = plugin_fixture(owner)
+  lines = []
+  plugin.P = lambda line, **kwargs: lines.append(line)
+  stopped = []
+  def fake_stop(_owner, job_id, stop_type, checked_job, ledger, before_change):
+    before_change()
+    stopped.append(stop_type)
+    return {"status": "success"}
+  def administration(_operation, _actor, before_change, **_kwargs):
+    before_change(1)
+    return {"success": True, "data": {"stale": False, "confirmed": True}}
+  with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("Audit head mismatch")), \
+       patch.object(Plugin, "_admitted_snapshot", return_value=({"job_id": "job-1"}, "tenant_bound")), \
+       patch.object(Plugin, "_normalize_job_record", side_effect=lambda key, job: (key, job)), \
+       patch.object(module, "stop_monitoring", side_effect=fake_stop), \
+       patch.object(module, "serve_stop_all", return_value={"jobs": []}), \
+       patch.object(plugin, "_call_tenant_administration", side_effect=administration):
+    assert plugin.stop_monitoring("job-1", "HARD", {"account_id": "alice"}, "tenant-x")["status"] == "success"
+    assert plugin.stop_engagement_jobs({"account_id": "alice"}, "tenant-x", "eg", "request-1")["success"] is True
+  assert stopped == ["HARD"]
+  for action in ("scan_stopped", "engagement_stop_all"):
+    assert any(f"action={action} actor=alice" in line for line in lines), action

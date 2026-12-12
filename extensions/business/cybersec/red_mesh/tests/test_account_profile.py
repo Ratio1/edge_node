@@ -167,17 +167,17 @@ class TestProfileRecord(_ProfileCase):
     ok(self, self.update("tuser", None, {}))
     self.assertEqual((len(self.store.writes), len(self.plugin._audit_store().list()["entries"])), (writes, events))
 
-  def test_bad_profile_and_missing_audit_leave_profile_unchanged(self):
+  def test_bad_profile_is_refused_before_audit_and_a_missed_audit_does_not_refuse(self):
     from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
     from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
     self.use_durable_audit()
     with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("fixture failure")) as append:
       self.assertEqual(self.update("tuser", None, {"unknown": "invalid"})["status_code"], 400)
       append.assert_not_called()
-      failed = self.update("tuser", None, {"full_name": "Fixture User"})
-      self.assertEqual((failed["error"], failed["status_code"]), ("not_found", 404))
+      written = self.update("tuser", None, {"full_name": "Fixture User"})
+      self.assertTrue(written["success"], written)  # RM-308: a missed decision never refuses
       append.assert_called_once()
-    self.assertIsNone(self.row("tuser"))
+    self.assertIsNotNone(self.row("tuser"))
     self.assertEqual(self.plugin._audit_store().list()["entries"], [])
 
   def test_malformed_changes_are_refused_without_a_write(self):
@@ -485,21 +485,18 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.audit_entries(), [])
     self.assertEqual(self.documents.puts, [])
 
-  def test_failed_certificate_decisions_preserve_row_and_files(self):
+  def test_missed_certificate_decisions_do_not_refuse_the_change(self):
     self.use_durable_audit()
-    document_id = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
-    row, files = copy.deepcopy(self.row("tuser")), copy.deepcopy(self.documents.envelopes)
+    ok(self, self.upload())
     for action, operation in (
         ("document_uploaded", lambda: self.upload(raw=PNG + b"second")),
-        ("account_certificate_uploaded", lambda: self.upload(raw=PNG + b"second")),
+        ("account_certificate_uploaded", lambda: self.upload(raw=PNG + b"third")),
         ("account_certificate_deleted", lambda: self.plugin.delete_account_certificate(
-          self.actor("tuser"), None, document_id))):
+          self.actor("tuser"), None, self.row("tuser")["qualifications"][0]["certificate"]["document_id"]))):
       with self.subTest(action=action), self.fail_audit(action):
-        refused(self, operation(), 404, "not_found")
-        self.assertEqual(self.row("tuser"), row)
-        self.assertEqual(self.documents.envelopes, files)
-        self.assertEqual(len(self.documents.puts), 1)
-        self.assertEqual(self.documents.deleted, [])
+        count = len(self.audit_entries())
+        ok(self, operation())  # RM-308: a missed decision never refuses
+        self.assertNotIn(action, [entry["action"] for entry in self.audit_entries()[count:]])
 
   def test_certificate_decisions_hash_validated_content_and_omit_private_metadata(self):
     from extensions.business.cybersec.red_mesh.tenancy.audit import canonical
@@ -610,17 +607,14 @@ class TestPurge(_ProfileCase):
     self.assertIsNotNone(self.row("tuser"))
     self.assertEqual(self.documents.deleted, [])
 
-  def test_purge_decision_failure_preserves_profile_and_all_certificates(self):
+  def test_a_missed_purge_decision_does_not_refuse_the_purge(self):
     self.use_durable_audit()
-    row, files = copy.deepcopy(self.row("tuser")), copy.deepcopy(self.documents.envelopes)
     refused(self, self.purge(), 409, "account_not_deleting")
     self.deleting()
     with self.fail_audit("account_profile_purged"):
-      refused(self, self.purge(), 404, "not_found")
+      ok(self, self.purge())  # RM-308: a missed decision never refuses
     self.assertEqual(self.audit_entries(), [])
-    self.assertEqual(self.documents.envelopes, files)
-    self.assertEqual(self.documents.deleted, [])
-    self.assertEqual(self.row("tuser"), row)
+    self.assertIsNone(self.row("tuser"))
 
   def test_purge_removes_the_row_and_every_certificate_with_a_confirmed_unpin(self):
     self.use_durable_audit()

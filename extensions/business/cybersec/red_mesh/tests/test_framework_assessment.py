@@ -55,7 +55,7 @@ class FrameworkAssessmentFixture(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
     self.events = []
-    def collect(event, details, *, required=True, projection=None, fail_open=False):
+    def collect(event, details, *, required=False, projection=None):
       self.events.append((event, details))
       return {"seq": len(self.events)}
     self.plugin._log_audit_event = collect
@@ -1160,6 +1160,4 @@ class TestAssessmentWriteAhead(FrameworkAssessmentFixture):
     with patch.object(CstoreComplianceStore, "get", disappear):
       self.submit(revision, request)
     self.assertFalse(any(row["action"] == "framework_assessment_submitted" for row in probe.entries()))
-    self.assertNotIn(key, self.storage.data)
-    self.refused(self.submit(revision, request), 404, "not_found")
     self.assertNotIn(key, self.storage.data)

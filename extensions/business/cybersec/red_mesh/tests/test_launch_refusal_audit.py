@@ -176,7 +176,7 @@ def test_a_missed_launch_audit_append_never_blocks_the_launch():
     result = launch(fixture)
     assert result["job_config"]["engagement_id"] == fixture.engagement_id, result
     call = fixture.owner_plugin._log_audit_event.call_args_list[0]
-    assert call[0][0] == "scan_launched" and call[1] == {"fail_open": True}
+    assert call[0][0] == "scan_launched" and call[1] == {}
 
 
 def test_a_job_config_that_cannot_be_stored_is_refused_and_audited():
