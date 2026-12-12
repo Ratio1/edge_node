@@ -1301,8 +1301,16 @@ class _DeploymentOperationsMixin:
               and isinstance(row.get("owner"), str) and row["owner"].lower() == owner.lower()
               and isinstance(row.get("plan_cid"), str) and bool(row["plan_cid"])
               and row.get("kind") in ("create", "update") and type(row.get("sequence")) is int
-              and row["sequence"] > 0 and row.get("phase") == "completed" and row.get("outcome") == "succeeded"
-              and self._verify_operation_record(row, "coordinator"))
+              and row["sequence"] > 0 and self._verify_operation_record(row, "coordinator"))
+
+    def completed_snapshot(candidates, source, revision):
+      matches = [row for row in candidates if in_scope(row, source, revision)]
+      row = max(matches, key=lambda match: match["sequence"], default=None)
+      if row and any(match["sequence"] == row["sequence"] and match != row for match in matches):
+        raise DeploymentConflictError("The published operation has conflicting signed snapshots.")
+      if row and row.get("phase") == "completed" and row.get("outcome") == "succeeded":
+        return row  # An older successful slot cannot conceal a newer inconsistent operation state.
+      return None
 
     def published_snapshot(publication, frozen=None):
       source, revision = publication["operation_id"], publication["revision"]
@@ -1311,11 +1319,8 @@ class _DeploymentOperationsMixin:
         return None  # Older pointers without an exact plan cannot admit a departed source.
       current = records.get(source)
       candidates = [frozen] if frozen is not None else ([current] if current else self._history_slots(source))
-      matches = [row for row in candidates if _matches_history_publication(row, publication)
-                 and in_scope(row, source, revision)]
-      row = max(matches, key=lambda match: match["sequence"], default=None)
-      if row and any(match["sequence"] == row["sequence"] and match != row for match in matches):
-        raise DeploymentConflictError("The published operation has conflicting signed snapshots.")
+      matches = (row for row in candidates if _matches_history_publication(row, publication))
+      row = completed_snapshot(matches, source, revision)
       if row is None:
         # A tracked fallback can publish its pointer before its final signed operation reaches this oracle.
         if frozen is not None or "stateless_prior_pointer" in self._load_operation_plan(publication):
@@ -1325,7 +1330,8 @@ class _DeploymentOperationsMixin:
     row = published_snapshot(pointer)
     while row is not None:
       source = row["operation_id"]
-      records.setdefault(source, row)
+      if _matches_history_publication(row, pointer):
+        records.setdefault(source, row)  # Intermediate settings rows can link the chain without adding obligations.
       if app_id is None:
         app_id = row["app_id"]  # Once the actual publication identifies the app, all ancestors must match it.
       if row.get("stateless_fallback") is not True:
@@ -1337,21 +1343,15 @@ class _DeploymentOperationsMixin:
           break  # Only a successful same-placement settings publication can carry a prior operation reference.
         previous_cid = row.get("previous_pipeline_cid")
         previous_row = records.get(previous)
-        if in_scope(previous_row, previous, revision) and previous_row.get("stateless_fallback") is not True:
-          row = previous_row  # An intermediate settings row must still be a current trusted record.
-          continue
-        # A settings publication names the exact older operation, CID and runtime generation in its signed row.
         candidates = [previous_row] if previous_row else self._history_slots(previous)
-        publications = [candidate.get("replacement_publication") for candidate in candidates
-                        if in_scope(candidate, previous, revision) and candidate.get("stateless_fallback") is True]
-        publications = [item for item in publications if self._history_pointer(item, job_id, previous_cid)
-                        and item["operation_id"] == previous and item["revision"] == revision]
-        if not publications:
-          break
-        pointer = publications[0]
-        if any(item != pointer for item in publications):
-          raise DeploymentConflictError("The previous settings edit names conflicting offline publications.")
-        row = published_snapshot(pointer)
+        row = completed_snapshot(candidates, previous, revision)
+        if row is None or not isinstance(previous_cid, str) or not previous_cid:
+          raise DeploymentConflictError("The published settings edit's preceding operation is unavailable.")
+        if row.get("stateless_fallback") is True:
+          # A fallback must corroborate the signed predecessor link with its own exact publication.
+          pointer = row.get("replacement_publication")
+          if not self._history_pointer(pointer, job_id, previous_cid) or not _matches_history_publication(row, pointer):
+            raise DeploymentConflictError("The published settings edit names a different offline publication.")
         continue
 
       plan = self._load_operation_plan(row)  # The exact signed plan CID freezes both predecessor links.

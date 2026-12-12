@@ -9,6 +9,7 @@ from unittest.mock import patch
 from ratio1.const.base import dAuth
 
 from extensions.business.dauth.deployment_secrets import CURRENT, POINTERS, REVISIONS
+from extensions.business.deeploy.deployment_mutations import DeleteScopeUnavailable
 from extensions.business.deeploy.deployment_operations import (
   DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, required_instances,
 )
@@ -351,24 +352,52 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     first.update(phase="completed", outcome="succeeded", sequence=3)
     self._save_row(self.new, first)
 
-    for policy in ("always", "unless-stopped"):
+    settings_writer = Coordinator(self.state)
+    settings_writer.configure(self.state, "settings-writer")
+    settings_writer.engine.web3_get_oracles = lambda: self.registered
+    settings_writer.engine.web3_get_job_details = self.dauth.engine.web3_get_job_details
+    self.registered.append("0xsettings-writer")
+    authorization = {"escrow_owner": "owner"}
+    departed_id = None
+    for writer, policy in ((settings_writer, "always"), (self.new, "unless-stopped")):
       published = self.state.blobs.get_json(pointer["pipeline_cid"])
       config = copy.deepcopy(published)
       config["PLUGINS"][0]["INSTANCES"][0]["RESTART_POLICY"] = policy
       request = dict(job_id=7, expected_revision=pointer["revision"], request_id="ordinary-" + policy)
-      self.assertIsNone(self.new._find_request_operation(request, "owner", "update"))
-      accepted = self.new._admit_prepared_deployment(request, {"escrow_owner": "owner"}, "app", {SAVED: config}, published, False)
-      update = self.new._operation_records(operation_id=accepted["operation_id"], own_only=True)[accepted["operation_id"]]
+      self.assertIsNone(writer._find_request_operation(request, "owner", "update"))
+      accepted = writer._admit_prepared_deployment(request, authorization, "app", {SAVED: config}, published, False)
+      update = writer._operation_records(operation_id=accepted["operation_id"], own_only=True)[accepted["operation_id"]]
       report(self.state, update, "retire", "stopped")
-      self.new._advance_deployment_operation(update)
+      writer._advance_deployment_operation(update)
       report(self.state, update, "deploy", "ready")
-      self.new._advance_deployment_operation(update)
-      self.new._advance_deployment_operation(update)
+      writer._advance_deployment_operation(update)
+      writer._advance_deployment_operation(update)
       pointer = self.state.public[POINTERS, "7"]
       self.assertEqual((update["outcome"], pointer["operation_id"]), ("succeeded", update["operation_id"]))
+      if writer is settings_writer:
+        departed_id = update["operation_id"]
+        # A corroborated newer settings row cannot disown the fallback or skip its earlier cleanup by getting the CID wrong.
+        with patch.dict(self.state.public):
+          changed = dict(update, previous_pipeline_cid="different-prior-cid", sequence=update["sequence"] + 1)
+          self._save_row(writer, changed)
+          delete = dict(job_id=7, request_id="wrong-cid-delete", expected_revision=pointer["revision"])
+          with self.assertRaisesRegex(DeleteScopeUnavailable, "waiting for verified prior placement history"):
+            self.new._admit_delete_operation(delete, authorization)
+          self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+          self.assertEqual(self.new.commands, [])
 
+    self.registered.remove("0xsettings-writer")  # The accepted exact intermediate settings row survives its signer.
     request = dict(job_id=7, request_id="authorized-delete", expected_revision=pointer["revision"])
-    accepted = self.new._admit_delete_operation(request, {"escrow_owner": "owner"})
+    with patch.dict(self.state.public):
+      for key in tuple(self.state.public):
+        if key[0] == OPERATIONS_HKEY and key[1].split("|")[0] == departed_id:
+          del self.state.public[key]  # Removing only the authenticated link leaves the required older scope unresolved.
+      before = list(self.new.commands)
+      with self.assertRaisesRegex(DeleteScopeUnavailable, "waiting for verified prior placement history"):
+        self.new._admit_delete_operation(request, authorization)
+      self.assertEqual(self.new.commands, before)
+      self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+    accepted = self.new._admit_delete_operation(request, authorization)
     deletion = self.new._operation_records(operation_id=accepted["operation_id"], own_only=True)[accepted["operation_id"]]
     self.assertEqual(deletion["previous_nodes"], [SAVED])
     self.new._advance_delete_operation(deletion)

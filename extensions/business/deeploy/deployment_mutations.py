@@ -472,7 +472,10 @@ class _DeploymentMutationsMixin:
     history = {row["operation_id"]: row for row in self._operation_records(job_id=job_id).values()
                if str(row["job_id"]) == str(job_id) and row["owner"].lower() == owner.lower()}
     lineage = []
-    self._with_stateless_fallback_sources(history, job_id=job_id, owner=owner, lineage=lineage, publication=publication)
+    try:
+      self._with_stateless_fallback_sources(history, job_id=job_id, owner=owner, lineage=lineage, publication=publication)
+    except DeploymentConflictError as exc:
+      raise DeleteScopeUnavailable("The deletion is waiting for verified prior placement history.") from exc
     adopted = {}
     for row, original in lineage:
       adopted[row["operation_id"]] = row  # Its immutable plan names the workers of its own previous publication.
