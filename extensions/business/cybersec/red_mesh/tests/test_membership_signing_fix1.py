@@ -197,8 +197,8 @@ class TestOneDecisionTwoSubmissions(AccessCase):
     real_lookup, real_write = self.Plugin._lookup_decision, action.write_record
     writes, results = [], {}
 
-    def lookup(plugin, *args):
-      found = real_lookup(plugin, *args)
+    def lookup(plugin, *args, **kwargs):
+      found = real_lookup(plugin, *args, **kwargs)
       try:  # both submissions reach here before either appends, unless something serializes them
         barrier.wait()
       except threading.BrokenBarrierError:

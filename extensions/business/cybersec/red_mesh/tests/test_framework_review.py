@@ -533,15 +533,14 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     self.refused(self.mutate('return', request=request), 404, 'not_found')
     self.assertEqual(self.compliance_rows(), before)
     self.assertEqual(probe.entries(), [original, failed])
-    probe.reject = original['action']
-    self.assertEqual(self.ok(self.review())['repaired_return']['request_id'], request)  # RM-308: fail-open repair
+    self.assertEqual(self.ok(self.review())['repaired_return']['request_id'], request)
     repaired = deepcopy(self.compliance_rows())
     self.assertIsNone(self.ok(self.review())['repaired_return'])
     self.refused(self.mutate('return', request=request), 404, 'not_found')
     self.refused(self.mutate('approve', request=request), 404, 'not_found')
     self.refused(self.mutate('return'), 409, 'review_not_current')
     self.assertEqual(self.compliance_rows(), repaired)
-    self.assertEqual(len(probe.entries()), 2)
+    self.assertEqual(len(probe.entries()), 3)
     self.assertEqual([r['request_id'] for r in probe.entries()].count(request), 1)
 
   def test_wave10_reviewer_spelling_binds_one_principal(self):

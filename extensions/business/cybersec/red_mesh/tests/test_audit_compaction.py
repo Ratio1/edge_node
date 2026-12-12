@@ -18,7 +18,7 @@ from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administratio
 from extensions.business.cybersec.red_mesh.tenancy.adapters import cstore_audit
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.audit import AUDIT_LOCK, entry_hash, new_body
-from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError, TenantStoreError
+from extensions.business.cybersec.red_mesh.tenancy.ports import AuditRequestConflict, AuditStoreError, TenantStoreError
 
 from .test_audit_checkpoint import NAMESPACE, PluginCase, T0, CheckpointCase  # noqa: F401
 
@@ -596,9 +596,9 @@ class TestRemovalModel(CompactionCase):
     body = self.replay_body(5)
     self.compact()
     reads = self.r1fs.reads
-    with self.assertRaises(AuditStoreError):
+    with self.assertRaises(AuditRequestConflict):  # RM-308: decided, not an outage; callers conceal it
       self.fresh().append(body)  # never a second entry for the same request, never an R1FS read
-    with self.assertRaises(AuditStoreError):
+    with self.assertRaises(AuditRequestConflict):
       self.fresh().lookup_decision(body)
     self.assertEqual((self.r1fs.reads, self.audit.head()[0]), (reads, 70))
     self.add(1)  # another request is not held up

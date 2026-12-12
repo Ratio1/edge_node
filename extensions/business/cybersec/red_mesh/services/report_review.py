@@ -293,7 +293,7 @@ def _write(owner, repo, state, event_type, ledger, wallet_digest=None):
     pass_nr=state.pass_nr,
     timestamp=_utc_timestamp(_owner_time(owner)),
   ))
-  return payload
+  return signed is not None  # whether an audit entry carries the wallet signature (RM-308: a miss is not a commitment)
 
 
 def _wallet_audit_details(state, decision, digest):
@@ -450,12 +450,12 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       wallet_required=True if wallet_required else None,
       **_snapshot(reviewer, signer, job_specs),
     )
-    _write(owner, repo, state, EVENT_APPROVED if verdict == "approved" else EVENT_REJECTED, ledger,
-           wallet_digest=verified["digest"] if verified else None)
+    signed = _write(owner, repo, state, EVENT_APPROVED if verdict == "approved" else EVENT_REJECTED, ledger,
+                    wallet_digest=verified["digest"] if verified else None)
     rows[latest] = state
     result = _view(owner, job_id, job_specs, rows)
     if verified is not None:
-      result["wallet_signature_committed"] = True
+      result["wallet_signature_committed"] = signed
     return result
 
 

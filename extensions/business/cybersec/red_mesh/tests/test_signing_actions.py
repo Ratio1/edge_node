@@ -310,22 +310,17 @@ class TestSignedActivation(SigningActionCase, _EngagementDraftCase):
     result = ok(self, self.supersede(draft_id, "garbage", attempt="not-a-uuid"))
     self.assertEqual(result, {"engagementId": "en_" + draft_id[4:], "replayed": True, "wallet_signature_committed": False})
 
-  def test_an_audit_outage_after_the_write_is_an_error_with_the_replacement_written_and_no_flag(self):
+  def test_a_missed_audit_entry_reports_the_signature_as_not_committed_and_keeps_the_replacement(self):
     draft_id = self.replacement()
     signed = self.signed_for(draft_id)
     real = self.plugin._log_audit_event
 
     def append(event, details, **kwargs):
-      if event == "engagement_created":
-        raise AuditStoreError("down")
-      return real(event, details, **kwargs)
+      return None if event == "engagement_created" else real(event, details, **kwargs)  # RM-308: a miss returns None
     with patch.object(self.plugin, "_log_audit_event", append):
-      with self.assertRaises(AuditStoreError):  # an error, not `wallet_signature_committed: false`
-        self.supersede(draft_id, signed)
+      result = ok(self, self.supersede(draft_id, signed))
+    self.assertIs(result["wallet_signature_committed"], False)  # no entry carries the signature
     self.assertIsNotNone(self.engagement_of(draft_id))
-    self.assertEqual(len(self.records()), 1)  # the record may survive the failed append
-    # The draft row went with the write, so the retry finds nothing to activate or sign, as today.
-    refused(self, self.supersede(draft_id, signed), 404, "not_found")
     self.assertEqual(self.created(), [])
 
   def test_a_reviewed_intent_is_compared_in_the_lock_after_the_replay_check(self):

@@ -631,7 +631,8 @@ class CstoreAuditStore:
       raise AuditStoreError("Invalid audit request index")
     parent = self._entry(indexed, segments=False)  # CStore only: no R1FS read under `AUDIT_LOCK`
     if parent is None and self.segment_of(indexed) is not None:
-      raise AuditStoreError("Audit request is in a compacted segment")  # fails closed: never a second entry for it
+      # Positively decided, content unknown: a request conflict (concealed), never an outage and never a second entry.
+      raise AuditRequestConflict("Audit request is in a compacted segment")
     if parent is None or parent["request_id"] != request_id:
       raise AuditStoreError("Audit request index mismatch")
     return parent
