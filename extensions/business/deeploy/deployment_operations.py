@@ -167,6 +167,60 @@ def tracks_placement_handoff(operation):
   return operation.get("mutation") == "node_relink" and "published_previous_nodes" not in operation
 
 
+def _historical_operation_identity(record):
+  """Check that the operation ID is namespaced to its claimed writer.
+
+  Parameters
+  ----------
+  record : dict
+    An operation snapshot or publication pointer.
+
+  Returns
+  -------
+  bool
+    Whether the signed identity fields have the expected format.
+
+  Examples
+  --------
+  >>> _historical_operation_identity({})
+  False
+  """
+  if not isinstance(record, dict):
+    return False
+  writer, source = record.get("coordinator"), record.get("operation_id")
+  return (isinstance(writer, str) and bool(writer) and isinstance(source, str)
+          and source.startswith(hashlib.sha256(writer.encode()).hexdigest()[:16] + "-")
+          and record.get("EE_SENDER") == writer and isinstance(record.get("EE_SIGN"), str)
+          and bool(record["EE_SIGN"]))  # Verify the signature separately at the point of use.
+
+
+def _matches_history_publication(row, pointer):
+  """Match a publication to the signed identity fields of its operation.
+
+  Parameters
+  ----------
+  row, pointer : dict
+    An operation snapshot and its proposed publication pointer.
+
+  Returns
+  -------
+  bool
+    Whether both bind the same operation, signing oracle, generation and plan.
+
+  Examples
+  --------
+  >>> _matches_history_publication({}, {})
+  False
+  """
+  return (_historical_operation_identity(row) and _historical_operation_identity(pointer)
+          and pointer.get("job_id") == str(row.get("job_id")) and pointer.get("deleted") is False
+          and type(pointer.get("revision")) is int and pointer["revision"] > 0 and type(row.get("target_revision")) is int
+          and isinstance(pointer.get("plan_cid"), str) and bool(pointer["plan_cid"])
+          and pointer["operation_id"] == row["operation_id"] and pointer["coordinator"] == row["coordinator"]
+          and pointer["revision"] == row["target_revision"] and pointer["plan_cid"] == row.get("plan_cid")
+          and (row.get("stateless_fallback") is not True or row.get("replacement_publication") == pointer))
+
+
 def fallback_prior_publication(plugin, replacement, plan):
   """Authenticate the immediate older fallback publication preserved in a signed plan.
 
@@ -185,20 +239,16 @@ def fallback_prior_publication(plugin, replacement, plan):
   >>> fallback_prior_publication(plugin, replacement, plan)  # doctest: +SKIP
   """
   prior, pointer = plan.get("stateless_prior_snapshot"), plan.get("stateless_prior_pointer")
-  if not isinstance(prior, dict) or not isinstance(pointer, dict):
-    return None
-  writer, prior_id = prior.get("coordinator"), prior.get("operation_id")
-  if (not isinstance(writer, str) or not isinstance(prior_id, str)
-      or not prior_id.startswith(hashlib.sha256(writer.encode()).hexdigest()[:16] + "-")):
-    return None  # The historical operation identifier must belong to its own signing oracle.
-  if (prior.get("stateless_fallback") is not True or prior.get("outcome") != "succeeded" or prior.get("phase") != "completed"
-      or prior.get("coordinator") != prior.get("EE_SENDER") or pointer.get("coordinator") != pointer.get("EE_SENDER")
-      or pointer.get("operation_id") != prior.get("operation_id") or pointer.get("coordinator") != prior.get("coordinator")
-      or str(pointer.get("job_id")) != str(replacement.get("job_id")) or pointer.get("deleted") is not False
+  if not _matches_history_publication(prior, pointer):
+    return None  # Both signatures must identify the exact departed writer and the same operation.
+  if (prior.get("stateless_fallback") is not True or prior.get("mutation") != STATELESS_REPLACEMENT
+      or prior.get("kind") != "update" or prior.get("outcome") != "succeeded" or prior.get("phase") != "completed"
+      or type(prior.get("sequence")) is not int or prior["sequence"] < 1
+      or not isinstance(pointer.get("pipeline_cid"), str) or not pointer["pipeline_cid"]
       or pointer.get("pipeline_cid") != replacement.get("previous_pipeline_cid")
       or pointer.get("EE_SIGN") != replacement.get("predecessor_pointer_signature")
-      or pointer.get("plan_cid") != prior.get("plan_cid") or pointer.get("revision") != prior.get("target_revision")
-      or type(prior.get("target_revision")) is not int or prior["target_revision"] >= replacement["target_revision"]
+      or type(replacement.get("previous_revision")) is not int or type(replacement.get("target_revision")) is not int
+      or not replacement["previous_revision"] <= prior["target_revision"] < replacement["target_revision"]
       or any(prior.get(field) != replacement.get(field) for field in ("job_id", "app_id", "owner", "network"))
       or not plugin.bc.verify(prior, return_full_info=True, log_hash_sign_fails=False).valid
       or not plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
@@ -1140,7 +1190,7 @@ class _DeploymentOperationsMixin:
     return latest
 
   def _stateless_replacement_history(self, job_id, cid, app_id, owner):
-    """Recover a verified relink for this exact published job after its writer leaves.
+    """Select current operations and authenticated history for a published job.
 
     Parameters
     ----------
@@ -1150,75 +1200,193 @@ class _DeploymentOperationsMixin:
     Returns
     -------
     dict
-      Current operation records and matching authenticated historical relinks.
+      Current operation records and exact ancestors of the verified publication.
 
     Examples
     --------
     >>> plugin._stateless_replacement_history(31, 'saved-cid', 'app', owner)  # doctest: +SKIP
     """
     records = self._operation_records(job_id=job_id)
-    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
-    tracked = (isinstance(pointer, dict) and pointer.get("pipeline_cid") == cid and not pointer.get("deleted")
-               and str(pointer.get("job_id")) == str(job_id) and self._verify_operation_record(pointer, "coordinator"))
-    for row in (self.chainstore_hgetall(OPERATIONS_HKEY) or {}).values():
-      if (not isinstance(row, dict) or row.get("job_id") != job_id or row.get("network") != self.evm_network
-          or row.get("app_id") != app_id or str(row.get("owner", "")).lower() != owner.lower()):
-        continue
-      published = (tracked and row.get("operation_id") == pointer.get("operation_id")
-                   and row.get("coordinator") == pointer["coordinator"] and row.get("target_revision") == pointer.get("revision")
-                   and row.get("plan_cid") == pointer.get("plan_cid", row.get("plan_cid")))
-      relink = row.get("mutation") == "node_relink" and row.get("kind") == "update" and row.get("previous_pipeline_cid") == cid
-      if not (published or relink):
-        continue
-      op_id, sequence, coordinator = (row.get(key) for key in ("operation_id", "sequence", "coordinator"))
-      if (type(sequence) is not int or not isinstance(op_id, str) or not isinstance(coordinator, str)
-          or not op_id.startswith(hashlib.sha256(coordinator.encode()).hexdigest()[:16] + "-")
-          or not self._verify_operation_record(row, "coordinator")):
-        continue
-      current = records.get(op_id)
-      if not current or sequence > current["sequence"]:
-        records[op_id] = row  # dAuth separately authenticates the historical reservation before grants.
-      elif sequence == current["sequence"] and current != row:
-        raise DeploymentConflictError("The historical retirement has conflicting signed snapshots.")
-    return self._with_stateless_fallback_sources(records)
+    return self._with_stateless_fallback_sources(records, job_id=job_id, cid=cid, app_id=app_id, owner=owner)
 
-  def _with_stateless_fallback_sources(self, records):
-    """Restore only the exact departed parents preserved by verified fallback records.
+  def _history_slots(self, source):
+    """Read only the retained operation slots named by an authenticated link.
+
+    Parameters
+    ----------
+    source : str
+      Exact operation ID from a verified pointer or successor.
+
+    Returns
+    -------
+    list
+      Candidate snapshots, still requiring signature and scope checks.
+
+    Examples
+    --------
+    >>> coordinator._history_slots(source)  # doctest: +SKIP
+    """
+    keys = [source, *(f"{source}|{slot}" for slot in range(8))]  # Older replicas can also hold the unsuffixed record.
+    return [self.chainstore_hget(OPERATIONS_HKEY, key) for key in keys]
+
+  def _history_pointer(self, pointer, job_id, cid):
+    """Check a signed publication before using its operation and plan as evidence.
+
+    Parameters
+    ----------
+    pointer, job_id, cid
+      Candidate pointer and the expected job and published content.
+
+    Returns
+    -------
+    bool
+      Whether this pointer authenticates the expected live publication.
+
+    Examples
+    --------
+    >>> coordinator._history_pointer({}, 31, 'saved-cid')  # doctest: +SKIP
+    False
+    """
+    return (_historical_operation_identity(pointer) and pointer.get("job_id") == str(job_id)
+            and pointer.get("deleted") is False and isinstance(cid, str) and bool(cid)
+            and pointer.get("pipeline_cid") == cid and type(pointer.get("revision")) is int
+            and pointer["revision"] > 0 and self._verify_operation_record(pointer, "coordinator"))
+
+  def _with_stateless_fallback_sources(self, records, *, job_id=None, cid=None, app_id=None, owner=None, lineage=None):
+    """Restore departed history through the current publication and its authenticated predecessors.
 
     Parameters
     ----------
     records : dict
-      Verified operation snapshots scoped to one job and owner.
+      Current registered operation snapshots for one job.
+    job_id, cid, app_id, owner : optional
+      Scope already established by the saved configuration and paid job.
+    lineage : list, optional
+      Collect each anchored fallback with its exact frozen parent for deletion.
 
     Returns
     -------
     dict
-      Operations with their authenticated fallback history restored by ID.
+      Current operations and the exact older records reached through the publication.
 
     Examples
     --------
     >>> coordinator._with_stateless_fallback_sources({})
     {}
     """
-    pending = list(records.values())
-    for replacement in pending:
-      ref = replacement.get("repair_parent") or {}
-      if (replacement.get("stateless_fallback") is not True or replacement.get("phase") != "completed"
-          or (replacement.get("outcome") != "succeeded" and not replacement.get("dispatched_nodes"))):
+    if job_id is None:
+      current = next(iter(records.values()), None)  # Update and delete supply records scoped to one owner and job.
+      if current is None:
+        return records
+      job_id, owner = current["job_id"], current["owner"]
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+    if not isinstance(pointer, dict):
+      if cid is not None and pointer != cid:
+        raise DeploymentConflictError("The published job changed during replacement review.")
+      return records  # A raw CID identifies configuration only. It cannot authenticate a departed operation.
+    if not self._history_pointer(pointer, job_id, pointer.get("pipeline_cid") if cid is None else cid):
+      if cid is not None:
+        raise DeploymentConflictError("The signed job publication could not be verified.")
+      return records  # Other callers still run their existing publication checks before any mutation.
+
+    def in_scope(row, source, revision):
+      # Scope every candidate before checking its signature or inspecting any of its plan contents.
+      return (_historical_operation_identity(row) and row["operation_id"] == source
+              and type(row.get("target_revision")) is int and row["target_revision"] == revision
+              and str(row.get("job_id")) == str(job_id) and row.get("network") == self.evm_network
+              and isinstance(row.get("app_id"), str) and row["app_id"] and (app_id is None or row["app_id"] == app_id)
+              and isinstance(row.get("owner"), str) and row["owner"].lower() == owner.lower()
+              and isinstance(row.get("plan_cid"), str) and bool(row["plan_cid"])
+              and row.get("kind") in ("create", "update") and type(row.get("sequence")) is int
+              and row["sequence"] > 0 and row.get("phase") == "completed" and row.get("outcome") == "succeeded"
+              and self._verify_operation_record(row, "coordinator"))
+
+    def published_snapshot(publication, frozen=None):
+      source, revision = publication["operation_id"], publication["revision"]
+      plan_cid = publication.get("plan_cid")
+      if not isinstance(plan_cid, str) or not plan_cid:
+        return None  # Older pointers without an exact plan cannot admit a departed source.
+      current = records.get(source)
+      candidates = [frozen] if frozen is not None else ([current] if current else self._history_slots(source))
+      matches = [row for row in candidates if _matches_history_publication(row, publication)
+                 and in_scope(row, source, revision)]
+      row = max(matches, key=lambda match: match["sequence"], default=None)
+      if row and any(match["sequence"] == row["sequence"] and match != row for match in matches):
+        raise DeploymentConflictError("The published operation has conflicting signed snapshots.")
+      if row is None:
+        # A tracked fallback can publish its pointer before its final signed operation reaches this oracle.
+        if frozen is not None or "stateless_prior_pointer" in self._load_operation_plan(publication):
+          raise DeploymentConflictError("The published offline replacement evidence is unavailable.")
+      return row
+
+    row = published_snapshot(pointer)
+    while row is not None:
+      source = row["operation_id"]
+      records.setdefault(source, row)
+      if app_id is None:
+        app_id = row["app_id"]  # Once the actual publication identifies the app, all ancestors must match it.
+      if row.get("stateless_fallback") is not True:
+        previous, revision = row.get("previous_operation_id"), row.get("previous_revision")
+        if (row["kind"] != "update" or row.get("mutation") is not None or not row.get("nodes")
+            or set(row["nodes"]) != set(row.get("previous_nodes", ())) or not isinstance(previous, str)
+            or row.get("previous_secret_revision") != previous + ":deploy"
+            or type(revision) is not int or not 0 < revision < row["target_revision"]):
+          break  # Only a successful same-placement settings publication can carry a prior operation reference.
+        previous_cid = row.get("previous_pipeline_cid")
+        previous_row = records.get(previous)
+        if in_scope(previous_row, previous, revision) and previous_row.get("stateless_fallback") is not True:
+          row = previous_row  # An intermediate settings row must still be a current trusted record.
+          continue
+        # A settings publication names the exact older operation, CID and runtime generation in its signed row.
+        candidates = [previous_row] if previous_row else self._history_slots(previous)
+        publications = [candidate.get("replacement_publication") for candidate in candidates
+                        if in_scope(candidate, previous, revision) and candidate.get("stateless_fallback") is True]
+        publications = [item for item in publications if self._history_pointer(item, job_id, previous_cid)
+                        and item["operation_id"] == previous and item["revision"] == revision]
+        if not publications:
+          break
+        pointer = publications[0]
+        if any(item != pointer for item in publications):
+          raise DeploymentConflictError("The previous settings edit names conflicting offline publications.")
+        row = published_snapshot(pointer)
         continue
-      plan = self._load_operation_plan(replacement)
-      prior = fallback_prior_publication(self, replacement, plan)
-      if prior and prior["operation_id"] not in records:
-        records[prior["operation_id"]] = prior  # The exact prior pointer identifies the departed publisher.
-        pending.append(prior)  # Follow only older authenticated fallback publications.
-      if not ref.get("operation_id") or ref["operation_id"] in records:
-        continue
-      original = plan.get("stateless_parent_snapshot")
-      if (not self._verify_operation_record(original, "coordinator")
-          or any(original.get(key) != value for key, value in ref.items())
-          or not foreign_stateless_child(original, (replacement,), terminal=True)):
-        raise DeploymentConflictError("The exact offline retirement is unavailable for another replacement.")
-      records[original["operation_id"]] = original  # Preserve aliases after the first fallback moves the published CID.
+
+      plan = self._load_operation_plan(row)  # The exact signed plan CID freezes both predecessor links.
+      if (row.get("mutation") != STATELESS_REPLACEMENT or row["kind"] != "update"
+          or set(row.get("nodes", ())) != set(plan["configs"])
+          or set(row.get("handoff_previous_nodes", ())) != set(plan.get("handoff_previous", {}))
+          or any(config.get("NAME") != app_id or str(config.get("OWNER", "")).lower() != owner.lower()
+                 or str(config.get("DEEPLOY_SPECS", {}).get("job_id")) != str(job_id)
+                 or config.get("DEEPLOY_SPECS", {}).get("revision") != row["target_revision"]
+                 for config in plan["configs"].values())):
+        raise DeploymentConflictError("The published offline replacement has inconsistent placement evidence.")
+      ref, parent = row.get("repair_parent"), plan.get("stateless_parent_snapshot")
+      if ref is not None or parent is not None:
+        fields = {"operation_id", "sequence", "plan_cid", "coordinator"}
+        if (not isinstance(ref, dict) or set(ref) != fields or not _historical_operation_identity(parent)
+            or not self._verify_operation_record(parent, "coordinator") or type(parent.get("sequence")) is not int
+            or parent["sequence"] < 1 or any(parent.get(field) != ref[field] for field in fields)
+            or any(parent.get(field) != row.get(field) for field in (
+              "job_id", "owner", "app_id", "network", "previous_pipeline_cid", "previous_revision", "previous_secret_revision"
+            )) or parent.get("kind") != "update" or parent.get("phase") != "retiring_previous"
+            or parent.get("recovery") != "blocked" or (parent.get("error") or {}).get("code") != "PREVIOUS_STOP_UNCONFIRMED"
+            or type(parent.get("target_revision")) is not int or parent["target_revision"] >= row["target_revision"]
+            or not foreign_stateless_child(parent, (row,), terminal=True)):
+          raise DeploymentConflictError("The exact offline retirement is unavailable.")
+        records.setdefault(parent["operation_id"], parent)  # Preserve current, later signed acknowledgements if visible.
+      if lineage is not None:
+        lineage.append((row, parent))  # Deletion consumes the same verified ancestry as preview and admission.
+      older, frozen = plan.get("stateless_prior_pointer"), plan.get("stateless_prior_snapshot")
+      previous_cid = row.get("previous_pipeline_cid")
+      pinned_signature = row.get("predecessor_pointer_signature")
+      if isinstance(older, str) and older == previous_cid and pinned_signature is None and frozen is None:
+        break  # The first tracked publication can be a replacement of a legacy raw CID.
+      if (not self._history_pointer(older, job_id, previous_cid) or older["EE_SIGN"] != pinned_signature
+          or type(row.get("previous_revision")) is not int
+          or not row["previous_revision"] <= older["revision"] < row["target_revision"]):
+        raise DeploymentConflictError("The offline predecessor publication could not be verified.")
+      pointer = older
+      row = published_snapshot(pointer, frozen)  # Verify older rows against this exact frozen pointer before following any plans.
     return records
 
   def _save_operation(self, operation, phase=None, message=None):
@@ -2091,12 +2259,14 @@ class _DeploymentOperationsMixin:
     plan = dict(configs=configs, previous_configs=previous_configs)
     if fallback:
       pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
-      if isinstance(pointer, dict) and (pointer.get("pipeline_cid") != replacement["proposal"]["pipeline_cid"]
-          or pointer.get("deleted") or not self._verify_operation_record(pointer, "coordinator")):
+      unchanged = self._history_pointer(pointer, job_id, cid) if isinstance(pointer, dict) else pointer == cid
+      if not unchanged:
         raise StaleReplacementReviewError("The signed publication changed during the fallback review.")
       plan["stateless_prior_pointer"] = pointer  # Keep the exact pointer for custody retries after publication.
-      if isinstance(pointer, dict) and (published := history.get(pointer.get("operation_id"))):
-        plan["stateless_prior_snapshot"] = published  # Later successors retain this signed publication without its writer.
+      if (isinstance(pointer, dict) and (published := history.get(pointer["operation_id"]))
+          and _matches_history_publication(published, pointer) and published.get("phase") == "completed"
+          and published.get("outcome") == "succeeded"):
+        plan["stateless_prior_snapshot"] = published  # Carry only the exact authenticated publication.
       if historical_parent:
         plan["stateless_parent_snapshot"] = historical_parent  # Preserve A's own signature and alias source plan.
     if certified_stack:

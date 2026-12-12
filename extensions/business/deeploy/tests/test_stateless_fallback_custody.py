@@ -192,6 +192,39 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         self.assertIs(self._custody("status", child, pointer=pointer)["publication_committed"], True)
         self.assertNotIn("stateless_fallback_grant", self.state.secrets[CURRENT, "7"])
 
+  def test_departed_blocked_parent_without_exact_provenance_still_blocks_custody(self):
+    """Preserve the custodian's real reservation when a retired relink cannot be verified for review.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The incomplete history creates neither a deploy grant nor a worker command.
+
+    Examples
+    --------
+    >>> case.test_departed_blocked_parent_without_exact_provenance_still_blocks_custody()  # doctest: +SKIP
+    """
+    pointer, parent, child, plan = self._scenario()  # This is an actual admitted relink with a private custody marker.
+    history = self.new._stateless_replacement_history(7, pointer["pipeline_cid"], "app", "owner")
+    self.assertNotIn(parent["operation_id"], history)  # The current publication authenticates a different operation.
+    plan.pop("stateless_parent_snapshot")
+    child.pop("repair_parent")
+    child.update(reviewed_previous_nodes=[SAVED], unconfirmed_previous_nodes=[SAVED],
+                 plan_cid=self.state.blobs.add_json(plan))
+    self.new.bc.sign(child)
+    with self.assertRaisesRegex(ValueError, "unrelated deployment is still active"):
+      self._custody("prepare", child)
+    self.state.public.pop((OPERATIONS_HKEY, f"{parent['operation_id']}|{parent['sequence'] % 8}"))
+    with self.assertRaisesRegex(RuntimeError, "previous signed handoff history is pending"):
+      self._custody("prepare", child)
+    self.assertNotIn((REVISIONS, "7|" + child["operation_id"] + ":deploy"), self.state.secrets)
+    self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+    self.assertEqual(self.new.commands, [])
+
   def test_rejects_stale_or_forged_lineage_before_staging(self):
     _, parent, child, plan = self._scenario()
     bad = dict(child, predecessor_pointer_signature="incorrect")
@@ -389,6 +422,11 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self._custody("commit", child, signer=third, pointer=pointer)
     child.update(phase="completed", outcome="succeeded", recovery="completed", sequence=3)
     self._save_row(third, child)
+
+    # Neither departed writer is enrolled or has a replica here. The exact published C plan recovers both.
+    history = third._stateless_replacement_history(7, pointer["pipeline_cid"], "app", "owner")
+    self.assertEqual({source: history[source] for source in (parent["operation_id"], first["operation_id"])},
+                     {parent["operation_id"]: parent, first["operation_id"]: first})
 
     grants = ["7|" + row["operation_id"] + ":restore" for row in (parent, first)]
     for grant in grants:

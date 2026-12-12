@@ -23,7 +23,7 @@ from extensions.business.deeploy.deployment_operations import OPERATIONS_HKEY, R
 from extensions.business.deeploy.repair_relay import _RELAY_KEY
 from extensions.business.deeploy.tests import test_update_requests as updates
 from extensions.business.deeploy.tests import test_job_repair as lifecycle
-from extensions.business.deeploy.tests.lifecycle_custody_support import report
+from extensions.business.deeploy.tests.lifecycle_custody_support import Engine, report
 from extensions.business.deeploy.tests.support import make_inputs
 from extensions.business.deeploy.tests.test_same_host_repair_custody import connector
 
@@ -628,6 +628,45 @@ class JobRepairHttpTests(unittest.TestCase):
     self.assertEqual(result.get("status_code"), 202, result)
     child = self.replay.c._operation_records()[result["operation_id"]]
     self.assertIn("late-worker", child["unconfirmed_previous_nodes"])
+
+  def test_stateless_preview_ignores_departed_relink_without_exact_provenance(self):
+    """Keep the editor's approved scope when unrelated signed history survives deregistration.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The regular preview names the same parent and workers before and after the retained row becomes visible.
+
+    Examples
+    --------
+    >>> case.test_stateless_preview_ignores_departed_relink_without_exact_provenance()  # doctest: +SKIP
+    """
+    self.replacement_request()  # Bind the ordinary HTTP test fixture to the real stateless proposal builder.
+    engine = Engine("departed-publisher")
+    prefix = hashlib.sha256(engine.address.encode()).hexdigest()[:16]
+    saved = self.replay.stored
+    plan = dict(configs={node: saved for node in saved["DEEPLOY_SPECS"]["current_target_nodes"]})
+    pointer = dict(job_id="31", revision=1, operation_id=prefix + "-published", coordinator=engine.address,
+                   pipeline_cid=self.replay.cid, deleted=False, plan_cid=self.replay.state.blobs.add_json(plan))
+    engine.sign(pointer)
+    self.replay.state.public["DEEPLOY_DEPLOYED_JOBS", "31"] = pointer  # The publisher is independently authenticated.
+    before = self.api.get_job_repair_preview(dict(self.read, replace_stateless=True))
+    self.assertEqual(before["status"], "reviewable", before)
+    row = dict(self.replay.parent, coordinator=engine.address, operation_id=prefix + "-old-review",
+               previous_nodes=["unrelated-worker"])
+    engine.sign(row)  # Only a retained replica fixture. The original signed publication says nothing about this relink.
+    self.replay.state.public[OPERATIONS_HKEY, f"{row['operation_id']}|{row['sequence'] % 8}"] = row
+
+    after = self.api.get_job_repair_preview(dict(self.read, replace_stateless=True))
+    self.assertEqual(after["status"], "reviewable", after)
+    for field in ("coordinator", "parent", "previous_nodes"):
+      self.assertEqual(after["proposal"][field], before["proposal"][field])
+    self.assertEqual(after["proposal"]["parent"]["operation_id"], self.replay.oid)
+    self.assertEqual(self.replay.c.commands, [])
 
   def _prepare_presence_relay(self):
     """Provide disposable transport inputs for the normal preview and update handlers.

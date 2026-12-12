@@ -6,7 +6,7 @@ import uuid
 from .deeploy_const import DEEPLOY_KEYS
 from .deeploy_mixin import COCKROACHDB_CERT_ENV_KEYS, COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
 from .deeploy_job_mixin import DEEPLOY_JOBS_CSTORE_HKEY
-from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STATELESS_REPLACEMENT, STOP_GRACE_SECONDS,
+from .deployment_operations import (BLOCKED_OPERATION_ENDED, STATELESS_MUTATIONS, STOP_GRACE_SECONDS,
                                     DeploymentConflictError, DeploymentCustodyError, failed_deploy_stopped,
                                     handoff_retirement, outstanding_handoffs, report_confirms_retirement, request_digest, required_instances)
 from .relink_placement import relink_configs
@@ -469,31 +469,13 @@ class _DeploymentMutationsMixin:
     """
     history = {row["operation_id"]: row for row in self._operation_records(job_id=job_id).values()
                if str(row["job_id"]) == str(job_id) and row["owner"].lower() == owner.lower()}
-    self._with_stateless_fallback_sources(history)  # Walk the signed prior publications even while older writers are absent.
+    lineage = []
+    self._with_stateless_fallback_sources(history, job_id=job_id, owner=owner, lineage=lineage)
     adopted = {}
-    for row in tuple(history.values()):
-      ref = row.get("repair_parent") or {}
-      if (row.get("stateless_fallback") is not True or row.get("phase") != "completed"
-          or row.get("outcome") != "succeeded" or row.get("mutation") != STATELESS_REPLACEMENT):
-        continue
-      pointer = row.get("replacement_publication")
-      if (not self._verify_operation_record(pointer, "coordinator") or pointer.get("deleted") is not False
-          or str(pointer.get("job_id")) != str(job_id) or pointer.get("operation_id") != row["operation_id"]
-          or pointer.get("coordinator") != row["coordinator"] or pointer.get("revision") != row["target_revision"]
-          or pointer.get("plan_cid") != row["plan_cid"]):
-        raise DeploymentConflictError("The published offline replacement evidence is unavailable for deletion.")
+    for row, original in lineage:
       adopted[row["operation_id"]] = row  # Its immutable plan names the workers of its own previous publication.
-      if not ref.get("operation_id"):
+      if original is None:
         continue
-      original = self._load_operation_plan(row).get("stateless_parent_snapshot")
-      if (not self._verify_operation_record(original, "coordinator")
-          or any(original.get(key) != value for key, value in ref.items())
-          or any(original.get(key) != row.get(key) for key in (
-            "job_id", "owner", "app_id", "network", "previous_pipeline_cid", "previous_revision"
-          ))
-          or original.get("mutation") != "node_relink" or original.get("phase") != "retiring_previous"
-          or original.get("recovery") != "blocked" or (original.get("error") or {}).get("code") != "PREVIOUS_STOP_UNCONFIRMED"):
-        raise DeploymentConflictError("The exact offline retirement is unavailable for deletion.")
       adopted[original["operation_id"]] = original  # Durable source identity for a later deletion command.
       latest = history.get(original["operation_id"]) or {}
       if not (latest.get("outcome") == "superseded" and latest.get("foreign_stateless_child") == row["operation_id"]):
