@@ -1,4 +1,5 @@
 import unittest
+from copy import deepcopy
 from inspect import signature
 from pathlib import Path
 
@@ -39,6 +40,10 @@ class _FakeBasePlugin:
   @staticmethod
   def shorten_str(value):
     return str(value)
+
+  @staticmethod
+  def _materialize_per_node_config(instance_config):
+    return deepcopy(instance_config)
 
 
 class _FakeLlmCT:
@@ -98,6 +103,99 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
 
     plugin.get_serving_process_given_ai_engine = _serving_for
     return plugin
+
+  def test_phishops_draft_worker_forces_private_serving_log_policy_on_flat_params(self):
+    plugin = self._make_plugin()
+    source = {
+      "INSTANCE_ID": "phishops-email-drafts",
+      "AI_ENGINE": "llama_cpp_gguf",
+      "STARTUP_AI_ENGINE_PARAMS": {
+        "MODEL_NAME": "private-model",
+        "REDACT_CONTENT_LOGS": False,
+        "VERBOSE_MODEL_LOGS": True,
+      },
+    }
+    original = deepcopy(source)
+
+    effective = plugin._materialize_per_node_config(source)  # pylint: disable=protected-access
+
+    self.assertEqual(source, original)
+    self.assertIsNot(effective, source)
+    self.assertEqual(effective["STARTUP_AI_ENGINE_PARAMS"]["MODEL_NAME"], "private-model")
+    self.assertIs(effective["STARTUP_AI_ENGINE_PARAMS"]["REDACT_CONTENT_LOGS"], True)
+    self.assertIs(effective["STARTUP_AI_ENGINE_PARAMS"]["VERBOSE_MODEL_LOGS"], False)
+
+  def test_phishops_draft_worker_forces_private_serving_log_policy_on_engine_keyed_params(self):
+    plugin = self._make_plugin()
+    source = {
+      "INSTANCE_ID": "phishops-email-drafts",
+      "AI_ENGINE": ["llama_cpp_gguf"],
+      "STARTUP_AI_ENGINE_PARAMS": {
+        "llama_cpp_gguf": {"MODEL_NAME": "private-model"},
+      },
+    }
+
+    effective = plugin._materialize_per_node_config(source)  # pylint: disable=protected-access
+    params = effective["STARTUP_AI_ENGINE_PARAMS"]["llama_cpp_gguf"]
+
+    self.assertNotIn("REDACT_CONTENT_LOGS", source["STARTUP_AI_ENGINE_PARAMS"]["llama_cpp_gguf"])
+    self.assertIs(params["REDACT_CONTENT_LOGS"], True)
+    self.assertIs(params["VERBOSE_MODEL_LOGS"], False)
+
+  def test_phishops_log_policy_does_not_change_other_instances_or_engine_sets(self):
+    plugin = self._make_plugin()
+    candidates = (
+      {
+        "INSTANCE_ID": "another-instance",
+        "AI_ENGINE": "llama_cpp_gguf",
+        "STARTUP_AI_ENGINE_PARAMS": {},
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": "llama_cpp_small",
+        "STARTUP_AI_ENGINE_PARAMS": {},
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": ["llama_cpp_gguf", "llama_cpp_small"],
+        "STARTUP_AI_ENGINE_PARAMS": {
+          "llama_cpp_gguf": {},
+          "llama_cpp_small": {},
+        },
+      },
+    )
+
+    for candidate in candidates:
+      with self.subTest(candidate=candidate):
+        self.assertEqual(
+          plugin._materialize_per_node_config(candidate),  # pylint: disable=protected-access
+          candidate,
+        )
+
+  def test_phishops_log_policy_does_not_repair_malformed_startup_params(self):
+    plugin = self._make_plugin()
+    candidates = (
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": "llama_cpp_gguf",
+        "STARTUP_AI_ENGINE_PARAMS": [],
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": ["llama_cpp_gguf"],
+        "STARTUP_AI_ENGINE_PARAMS": {"llama_cpp_gguf": "invalid"},
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": ["llama_cpp_gguf"],
+        "STARTUP_AI_ENGINE_PARAMS": {"MODEL_NAME": "flat-is-not-effective-for-list-engines"},
+      },
+    )
+
+    for candidate in candidates:
+      with self.subTest(candidate=candidate):
+        with self.assertRaisesRegex(ValueError, "private-serving log policy"):
+          plugin._materialize_per_node_config(candidate)  # pylint: disable=protected-access
 
   def test_top_k_and_seed_validation_is_bounded_and_rejects_booleans(self):
     plugin = self._make_plugin()

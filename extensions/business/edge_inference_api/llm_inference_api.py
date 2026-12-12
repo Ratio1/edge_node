@@ -119,6 +119,44 @@ class LLMInferenceApiPlugin(BasePlugin):
   CONFIG = _CONFIG
   PHISHOPS_EXACT_RESULT_IDS = True
 
+  def _materialize_per_node_config(self, instance_config):
+    """Apply the private PhishOps draft worker's non-negotiable log policy.
+
+    This changes only the effective per-node copy. The signed, persisted
+    pipeline configuration remains untouched, while every materialization and
+    restart restores the safe serving flags before the serving manager sees
+    them.
+    """
+    materialized = super()._materialize_per_node_config(instance_config)
+    if materialized.get('INSTANCE_ID') != 'phishops-email-drafts':
+      return materialized
+
+    ai_engine = materialized.get('AI_ENGINE')
+    if configured_engines(ai_engine) != ['llama_cpp_gguf']:
+      return materialized
+
+    startup_params = materialized.get('STARTUP_AI_ENGINE_PARAMS')
+    if not isinstance(startup_params, dict):
+      raise ValueError(
+        "phishops-email-drafts requires a STARTUP_AI_ENGINE_PARAMS mapping "
+        "so its private-serving log policy can be enforced."
+      )
+
+    engine_key = 'llama_cpp_gguf'
+    if isinstance(ai_engine, str) and engine_key not in startup_params:
+      effective_params = startup_params
+    else:
+      effective_params = startup_params.get(engine_key)
+      if not isinstance(effective_params, dict):
+        raise ValueError(
+          "phishops-email-drafts requires a llama_cpp_gguf startup-params mapping "
+          "so its private-serving log policy can be enforced."
+        )
+
+    effective_params['REDACT_CONTENT_LOGS'] = True
+    effective_params['VERBOSE_MODEL_LOGS'] = False
+    return materialized
+
   @staticmethod
   def _model_ids_from_params(params):
     """Collect model identifiers declared in an engine's startup params."""
