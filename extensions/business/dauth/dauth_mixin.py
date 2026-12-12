@@ -21,7 +21,7 @@ import tempfile
 # slow or missing R1FS document no longer holds the single dAuth request thread.
 import threading
 
-from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME
+from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME, HB
 from .dauth_grants import (
   DAUTH_TUNNEL_KEY,
   NODE_CREDENTIAL_KEYS,
@@ -1360,9 +1360,10 @@ class _DauthMixin(object):
     # set node tags
     if is_node:
       tags = self.fetch_node_tags(node_address_eth=sender_eth_address)
-      if isinstance(tags, dict) and len(tags) > 0:
+      if isinstance(tags, dict):
         for key, value in tags.items():
-          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX):
+          # Tags carry node metadata. Grant and broker settings have their own issuer sources.
+          if isinstance(key, str) and key.startswith(HB.PREFIX_EE_NODETAG):
             dauth_data[key] = value
     # end if is_node
     # end set node tags
@@ -1411,11 +1412,8 @@ class _DauthMixin(object):
     for key in STOCK_CREDENTIAL_KEYS - allowed_credential_keys:
       dauth_data.pop(key, None)  # Keep fields outside the recipient's tier off the signed reply.
 
-    # Only the stock issuer may re-serve node-private credentials. Its endpoint checks registry membership.
-    if (
-      runtime_dauth_credentials is not None
-      and getattr(self, "unique_identification", None) == (CONST_ADMIN_PIPELINE_NAME, "DAUTH_MANAGER", "DAUTH_MANAGER_INST")
-    ):
+    # Registry-enabled dAuth managers on the admin pipeline may re-serve node-private credentials.
+    if runtime_dauth_credentials is not None and self._is_admin_dauth_issuer():
       credentials = runtime_dauth_credentials.get_dauth_credentials(self.global_shmem)
       if credentials is not None:
         # Snapshot one grant generation. An absent value must never fall back to a stale local copy or tag.
@@ -1434,6 +1432,29 @@ class _DauthMixin(object):
     if self.cfg_dauth_log_response:
       self.P(f"DAuth returning comm server {dauth_data.get(comm_key)}, {str_allocation_log}")
     return dauth_data
+
+
+  def _is_admin_dauth_issuer(self):
+    """Check whether this plugin belongs to the node's administration pipeline.
+
+    An administrator can configure an additional manager instance on the same pipeline.
+    The endpoint also checks the node's dAuth registry membership.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      True for a dAuth manager on the administration pipeline.
+
+    Examples
+    --------
+    >>> # An instance of DAUTH_MANAGER in admin_pipeline is eligible.
+    """
+    identity = getattr(self, "unique_identification", None)  # Core supplies the pipeline, signature and instance ID.
+    return identity is not None and identity[:2] == (CONST_ADMIN_PIPELINE_NAME, "DAUTH_MANAGER")  # The instance ID may vary.
 
 
   def fill_extra_info(

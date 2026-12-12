@@ -41,7 +41,9 @@ class PrivateDauthIssuerTests(unittest.TestCase):
 
   def test_stock_recipients_receive_only_their_credential_tier(self):
     # A configured tag must neither lower a stock key's eligibility nor replace its authoritative value.
-    self.issuer.fetch_node_tags = lambda **kwargs: {**dict.fromkeys(self.values, "stale-tag"), "EE_NT_IS_KYB": 1}
+    self.issuer.fetch_node_tags = lambda **kwargs: {
+      **dict.fromkeys(self.values, "stale-tag"), "EE_MQTT_HOST": "unrelated-broker", "EE_NT_IS_KYB": 1,
+    }
     shared = {"EE_MQTT", "EE_GITVER"}
     node_only = {"EE_SWARM_KEY_CONTENT_BASE64", "EE_IPFS_API_KEY_BASE64"}
     tunnel_keys = set(DAUTH_CLOUDFLARE_KEYS.values())
@@ -81,18 +83,27 @@ class PrivateDauthIssuerTests(unittest.TestCase):
           self.assertEqual(auth["EE_NT_IS_KYB"], 1)
     self.assertFalse(any(value in line for line in self.messages for value in self.values.values()))
 
-  def test_refused_requests_and_nonstock_issuers_cannot_read_private_values(self):
+  def test_private_grants_require_admin_manager_and_admitted_recipient(self):
     # Revocation exits before private credentials are read.
     rejected = self.issuer.process_dauth_request(_auth_body(REVOKED))[dAuth.DAUTH_SUBKEY]
     self.assertTrue(rejected["error"])
     self.assertTrue(rejected.keys().isdisjoint(STOCK_CREDENTIAL_KEYS))
     self.provider.assert_not_called()
 
-    # A second instance of the same plugin is not the stock admin issuer.
+    # A locally configured second admin manager serves the same grant and requester tier.
     self.issuer.unique_identification = (ct.CONST_ADMIN_PIPELINE_NAME, "DAUTH_MANAGER", "CUSTOM")
     auth = self.issuer.process_dauth_request(_auth_body(ALLOWED))[dAuth.DAUTH_SUBKEY]
-    self.assertIsNone(auth["EE_MQTT"])
-    self.provider.assert_not_called()
+    self.assertTrue(auth["EE_MQTT"] == self.values["EE_MQTT"])
+    self.assertTrue(auth.keys().isdisjoint(DAUTH_CLOUDFLARE_KEYS.values()))
+    self.provider.assert_called_once_with(self.issuer.global_shmem)
+
+    # Neither a manager on an ordinary pipeline nor a different admin plugin has private access.
+    for pipeline, signature in (("ordinary", "DAUTH_MANAGER"), (ct.CONST_ADMIN_PIPELINE_NAME, "CUSTOM_PLUGIN")):
+      with self.subTest(pipeline=pipeline, signature=signature):
+        self.issuer.unique_identification = (pipeline, signature, "CUSTOM")
+        auth = self.issuer.process_dauth_request(_auth_body(ALLOWED))[dAuth.DAUTH_SUBKEY]
+        self.assertIsNone(auth["EE_MQTT"])
+    self.provider.assert_called_once_with(self.issuer.global_shmem)
 
   def test_reduced_source_grant_cannot_reuse_stale_environment_values(self):
     # An authorized requester sees the current private values, even with usable stale local copies.
@@ -102,6 +113,7 @@ class PrivateDauthIssuerTests(unittest.TestCase):
     self.assertTrue(all(before[key] == self.values[key] for key in self.values))
 
     # Exercise a replacement from the Core handoff in the same process, including the optional Git key.
+    self.issuer.fetch_node_tags = lambda **kwargs: dict.fromkeys(self.values, "stale-tag")
     self.values = {"EE_MQTT": secrets.token_hex(24)}
     after = self.issuer.process_dauth_request(_auth_body(ALLOWED))[dAuth.DAUTH_SUBKEY]
     self.assertNotIn("EE_GITVER", after)
@@ -112,9 +124,11 @@ class PrivateDauthIssuerTests(unittest.TestCase):
     # Pretend Core lacks its private credential module, as in the released carrier.
     self.issuer.os_environ.update(self.values)
     self.issuer.bc.protocol_oracles = [ALLOWED]
+    self.issuer.fetch_node_tags = lambda **kwargs: {**dict.fromkeys(self.values, "stale-tag"), "EE_NT_IS_KYB": 1}
     with patch.object(dauth_mixin, "runtime_dauth_credentials", None):
       auth = self.issuer.process_dauth_request(_auth_body(ALLOWED))[dAuth.DAUTH_SUBKEY]
     self.assertTrue(all(auth[key] == self.values[key] for key in self.values))
+    self.assertEqual(auth["EE_NT_IS_KYB"], 1)
     self.provider.assert_not_called()
     for signature, key in DAUTH_CLOUDFLARE_KEYS.items():
       self.assertEqual(ADMIN_PIPELINE[signature]["CLOUDFLARE_TOKEN"], "$" + key)

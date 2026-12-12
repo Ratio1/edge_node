@@ -1,6 +1,6 @@
 kmonitor
 # The SDK supports private dAuth intake for stock node and standalone MQTT consumers.
-ratio1>=3.5.77
+ratio1>=3.5.78
 # Core supplies the node credential holder and scoped handoffs to stock consumers.
 naeural_core>=7.7.368
 decentra-vision

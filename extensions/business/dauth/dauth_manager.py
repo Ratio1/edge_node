@@ -581,6 +581,10 @@ class DauthManagerPlugin(
       })
       return response
 
+    # An ordinary pipeline can run the plugin but cannot issue the node's authentication grants.
+    if not self._is_admin_dauth_issuer():
+      return self.__get_response({'error': 'Use the DAUTH_MANAGER endpoint on admin_pipeline for dAuth grants.'})
+
     try:
       data = self.process_dauth_request(body)
     except Exception as e:
