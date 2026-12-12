@@ -70,6 +70,14 @@ def job_refs(patch, field_patch=False):
   return found
 
 
+def controls_with(patch, refs):
+  """The controls of a field patch whose `evidence_add` holds one of `refs`, sorted: a field-patch refusal names
+  controls, as the service's own `evidence_ref_invalid` does, so the caller can hold those links back and retry."""
+  scores = patch.get("scores") if isinstance(patch, dict) else None
+  return sorted(ref_id for ref_id, entry in (scores.items() if isinstance(scores, dict) else ())
+                if {ref for ref, _job in job_refs({"scores": {ref_id: entry}}, field_patch=True)} & set(refs))
+
+
 def invalid_job_refs(refs, jobs):
   """The refs among `refs` whose job the tenant does not own as a finalized scan.
 

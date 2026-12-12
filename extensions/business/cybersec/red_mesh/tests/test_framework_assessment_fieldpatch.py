@@ -136,6 +136,11 @@ class TestFieldPatchStatus(FieldPatchFixture):
     self.assertEqual(result["conflicts"], [{"ref": self.ref, "fields": ["rationale"]}])
     self.refused(self.fp(self.aid, clash, {other: {}}), 400, "assessment_invalid")  # without the conflict, the combination is a 400
 
+  def test_a_patched_field_absent_from_a_sparse_base_was_not_seen_and_overwrites(self):
+    self.ok(self.fp(self.aid, {self.ref: {"status": "partly_met", "rationale": "theirs"}}, {self.ref: {}}))
+    saved = self.ok(self.fp(self.aid, {self.ref: {"rationale": "mine"}}, {self.ref: {"status": "partly_met"}}))
+    self.assertEqual(saved["scores"][self.ref]["rationale"], "mine")
+
   def test_legacy_save_does_not_read_evidence_add(self):
     result = self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS,
       {"scores": {self.ref: {"evidence_add": ["job:missing:1"]}}}, 1, self.aid)
@@ -241,6 +246,25 @@ class TestFieldPatchOtherScorers(FieldPatchFixture):
     result = self.fp("default", {ref: {"justification": {"documentation": "other"}}}, {ref: {"justification": {}}}, pack=MATURITY)
     self.refused(result, 409, "assessment_field_conflict")
     self.assertEqual(result["conflicts"], [{"ref": ref, "fields": ["justification.documentation"]}])
+
+  def test_an_empty_justification_in_base_is_a_seen_value_not_an_empty_base(self):
+    ref = controls_for_level(self.pack, "basic")[0]["ref_id"]
+    self.ok(self.save({"assurance_level": "basic", "level_provenance": {"kind": "risk_score", "score": 42, "declared_by": "initial"}}, 1))
+    self.ok(self.fp("default", {ref: {"documentation": 3}}, {ref: {}}, pack=MATURITY))
+    saved = self.ok(self.fp("default", {ref: {"documentation": 1}}, {ref: {"justification": {}}}, pack=MATURITY))  # documentation unseen
+    self.assertEqual(saved["scores"][ref]["documentation"], 1)
+
+  def test_a_confirmed_level_reduction_prunes_an_edited_control_like_a_legacy_save(self):
+    provenance = {"kind": "risk_score", "score": 42, "declared_by": "initial"}
+    revision = self.ok(self.save({"assurance_level": "important", "level_provenance": provenance}, 1))["assessmentRevision"]
+    basic = {c["ref_id"] for c in controls_for_level(self.pack, "basic")}
+    outside = next(c["ref_id"] for c in controls_for_level(self.pack, "important") if c["ref_id"] not in basic)
+    revision = self.ok(self.fp("default", {outside: {"documentation": 3}}, {outside: {}}, pack=MATURITY))["assessmentRevision"]
+    # The caller's own patch lowers the level at the current revision (the header keeps the revision check): pruned, not a conflict.
+    saved = self.ok(self.fp("default", {outside: {"documentation": 2}}, {outside: {"documentation": 3}}, revision=revision,
+                            pack=MATURITY, assurance_level="basic"))
+    self.assertEqual(saved["assuranceLevel"], "basic")
+    self.assertNotIn(outside, saved["scores"])
 
   def test_non_dict_justification_is_refused_not_ignored(self):
     ref = controls_for_level(self.pack, "basic")[0]["ref_id"]

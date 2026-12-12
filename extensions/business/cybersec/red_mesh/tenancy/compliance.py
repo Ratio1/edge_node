@@ -316,12 +316,18 @@ def _merge_evidence(stored, add, remove, ref_id):
   return keep
 
 
+def _was_seen(seen, field):
+  """Whether the editor saw `field` (flat): every field when its base is empty (it saw no entry), else a field its
+  base names. A `justification` in the base is a seen value, an empty one included, so every axis of it was seen."""
+  return not seen or field in seen or (field.startswith("justification.") and isinstance(seen.get("justification"), dict))
+
+
 def _moved_since(have, seen):
   """The scorer fields the store changed since the editor's `base` (evidence aside: it never conflicts). A field
-  absent from a non-empty base was not seen and is not counted; an empty base means the editor saw no entry."""
+  the editor did not see (`_was_seen`) is not counted."""
   have_flat, seen_flat = _flat(have), _flat(seen)
-  return sorted(f for f in (seen_flat or have_flat)
-                if f != "evidence_refs" and not _same(f, have_flat.get(f), seen_flat.get(f)))
+  return sorted(f for f in {*seen_flat, *have_flat}
+                if f != "evidence_refs" and _was_seen(seen, f) and not _same(f, have_flat.get(f), seen_flat.get(f)))
 
 
 def _base_shape_ok(seen):
@@ -343,15 +349,17 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   """The row after a field-level scores patch: `scores[ref]` holds only the changed fields plus
   `evidence_add`/`evidence_remove` (or `null` to clear), `base[ref]` the values the editor saw.
   Merges into the stored entry; a field changed on both sides to different values (or a clear after
-  any edit), or a control outside the assurance level, raises 409 `assessment_field_conflict` and
-  nothing is written. Evidence never conflicts. Other keys of `patch` are header fields and go
+  any edit), or on a scores-only patch a control outside the stored assurance level, raises 409
+  `assessment_field_conflict` and nothing is written. With header keys (revision-checked) a control
+  outside the level is pruned, as on a legacy save. Evidence never conflicts. Other keys of `patch` are header fields and go
   through `apply_patch` unchanged.
 
   Order: (1) each patched value alone (type and range, without the stored entry or the other
   values), so an invalid value is a 400 even beside a conflict; (2) conflicts and scope, a 409;
   (3) the merged entries: one the scorer refuses is a 409 naming the fields the store changed since
   `base` when there are any (a cross-field clash with another editor), else a 400.
-  An empty base means the editor saw no entry; a field absent from a non-empty base was not seen.
+  An empty base means the editor saw no entry; a field absent from a non-empty base was not seen and
+  never conflicts (`_was_seen`); a `justification` in the base, `{}` included, is a seen value.
   A clear compares the whole entry, so its non-empty base must name every field the store holds."""
   incoming = patch.get("scores") if isinstance(patch, dict) else None
   if not isinstance(incoming, dict) or not isinstance(base, dict):
@@ -362,7 +370,12 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   rules = pack_rules(pack)
   # The rules that tie one field to another (a rationale required by a status) are checked on the merged entry.
   alone = {**rules, "exclusion_reason_required": False, "justification_required": False}
-  level = normalize_level(patch["assurance_level"], pack) if "assurance_level" in patch else row.get("assurance_level")
+  if "assurance_level" in patch:
+    normalize_level(patch["assurance_level"], pack)  # an invalid level is a 400 before any conflict
+  # A header key keeps the whole-revision check, so the caller saw the stored level: a control its own level change (or the
+  # level it saw) leaves out is pruned, as on a legacy save. A scores-only patch carries no revision, so the level may have
+  # moved since the caller's view: a control outside it conflicts.
+  level = None if set(patch) - {"scores"} else row.get("assurance_level")
   in_scope = {c["ref_id"] for c in controls_for_level(pack, level)} if level is not None else None
   stored_scores = row.get("scores") or {}
   ops, conflicts = {}, []
@@ -373,7 +386,7 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
     have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
     moved = _moved_since(have, seen)
     if op is None:
-      if seen and any(f not in _flat(seen) and _canon(f, v) is not None for f, v in _flat(have).items()):
+      if any(not _was_seen(seen, f) and _canon(f, v) is not None for f, v in _flat(have).items()):
         raise AssessmentInvalid("invalid_request")  # a clear needs the whole entry the editor saw, else no edit since it can be ruled out
       fields = [f for f, v in _flat(have).items() if not _same(f, v, _flat(seen).get(f))]
       ops[ref_id] = None
@@ -389,8 +402,8 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
         scorer_for(pack).normalise_patch(pack, alone, {ref_id: {field: value}}, actor=actor, now=now)
       _check_evidence_items(add, remove, ref_id)
       have_flat, seen_flat = _flat(have), _flat(seen)
-      fields = [f for f, v in _flat(changes).items()
-                if not _same(f, have_flat.get(f), seen_flat.get(f)) and not _same(f, have_flat.get(f), v)]
+      fields = [f for f, v in _flat(changes).items() if _was_seen(seen, f)
+                and not _same(f, have_flat.get(f), seen_flat.get(f)) and not _same(f, have_flat.get(f), v)]
       ops[ref_id] = (have, changes, add, remove, moved)
     if in_scope is not None and ref_id not in in_scope:
       fields = ["assurance_level"]  # a clear included: the level pruned what the editor saw, never a silent success
