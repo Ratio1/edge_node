@@ -21,7 +21,7 @@ import tempfile
 # slow or missing R1FS document no longer holds the single dAuth request thread.
 import threading
 
-from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME, HB
+from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME
 from .dauth_grants import (
   DAUTH_TUNNEL_KEY,
   NODE_CREDENTIAL_KEYS,
@@ -50,6 +50,11 @@ DAUTH_SECRET_REQUEST_MAX_AGE_SECONDS = 120
 DAUTH_SECRET_REVEAL_ACTION = "reveal_job_secrets"
 DAUTH_VIEW_SECRETS_PERMISSION = 1 << 4
 DEEPLOY_WALLET_MESSAGE_PREFIX = "Please sign this message for Deeploy: "
+# A metadata override must not redirect the broker account or change its transport trust settings.
+DAUTH_BROKER_PROFILE_KEYS = frozenset({
+  "EE_MQTT_HOST", "EE_MQTT_HOSTS", "EE_MQTT_HOST_SEED", "EE_MQTT_USER", "EE_MQTT_PORT",
+  "EE_MQTT_CERT", "EE_CERT_PATH", "EE_MQTT_SECURED", "EE_SECURED",
+})
 
 
 def version_to_int(version):
@@ -1357,16 +1362,16 @@ class _DauthMixin(object):
     for key in dct_auth_predefined_keys:
       dauth_data[key] = dct_auth_predefined_keys[key]
 
-    # set node tags
+    omit_git_token = False  # A node override can suppress the optional grant without providing credential material.
     if is_node:
       tags = self.fetch_node_tags(node_address_eth=sender_eth_address)
       if isinstance(tags, dict):
+        protected = STOCK_CREDENTIAL_KEYS | DAUTH_BROKER_PROFILE_KEYS | {comm_key, self.cfg_comms_hosts_key}
         for key, value in tags.items():
-          # Tags carry node metadata. Grant and broker settings have their own issuer sources.
-          if isinstance(key, str) and key.startswith(HB.PREFIX_EE_NODETAG):
+          if key == "EE_GITVER" and (value is None or isinstance(value, str) and not value.strip()):
+            omit_git_token = True  # Preserve explicit per-node withholding after the private read below.
+          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX) and key not in protected:
             dauth_data[key] = value
-    # end if is_node
-    # end set node tags
 
     # set supervisor secrets if this is a protocol oracle; dAuth-only secrets
     # are additionally gated by the dAuth oracle registry.
@@ -1422,7 +1427,7 @@ class _DauthMixin(object):
         dauth_data.update({key: values.get(key) for key in selected_keys})
 
     git_token = dauth_data.get("EE_GITVER")
-    if not isinstance(git_token, str) or not git_token.strip():
+    if omit_git_token or not isinstance(git_token, str) or not git_token.strip():
       dauth_data.pop("EE_GITVER", None)  # Leave a recipient's local update configuration intact.
     # Stale configuration, predefined keys or node tags must not restore retired reply settings.
     for key in tuple(dauth_data):

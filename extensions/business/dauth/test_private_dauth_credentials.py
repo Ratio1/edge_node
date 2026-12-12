@@ -43,6 +43,7 @@ class PrivateDauthIssuerTests(unittest.TestCase):
     # A configured tag must neither lower a stock key's eligibility nor replace its authoritative value.
     self.issuer.fetch_node_tags = lambda **kwargs: {
       **dict.fromkeys(self.values, "stale-tag"), "EE_MQTT_HOST": "unrelated-broker", "EE_NT_IS_KYB": 1,
+      "EE_CUSTOM_SETTING": "retained",
     }
     shared = {"EE_MQTT", "EE_GITVER"}
     node_only = {"EE_SWARM_KEY_CONTENT_BASE64", "EE_IPFS_API_KEY_BASE64"}
@@ -52,7 +53,7 @@ class PrivateDauthIssuerTests(unittest.TestCase):
       "EE_MQTT_HOST", "EE_MQTT_HOSTS", "EE_MQTT_PORT", "EE_MQTT_USER", "EE_MQTT_SUBTOPIC", "EE_MQTT_CERT",
       "EE_SECURED", "EE_SUPERVISOR",
     }
-    node_settings = {"EE_IPFS_RELAY", "EE_IPFS_RELAY_API", "EE_IPFS_CERTIFICATE_BASE64", "EE_NT_IS_KYB"}
+    node_settings = {"EE_IPFS_RELAY", "EE_IPFS_RELAY_API", "EE_IPFS_CERTIFICATE_BASE64", "EE_NT_IS_KYB", "EE_CUSTOM_SETTING"}
     oracle_settings = {
       "EE_NGROK_EDGE_LABEL_EPOCH_MANAGER", "EE_NGROK_EDGE_LABEL_RELEASE_APP", "EE_NGROK_EDGE_LABEL_DAUTH_MANAGER",
       "EE_NGROK_EDGE_LABEL_DEEPLOY_MANAGER", "EE_NGROK_EDGE_LABEL_TUNNELS_MANAGER", "EE_TUNNEL_ENGINE",
@@ -81,6 +82,7 @@ class PrivateDauthIssuerTests(unittest.TestCase):
         self.assertEqual(auth["EE_MQTT_HOSTS"], ["mqtt-a"])
         if role != "SDK":
           self.assertEqual(auth["EE_NT_IS_KYB"], 1)
+          self.assertEqual(auth["EE_CUSTOM_SETTING"], "retained")
     self.assertFalse(any(value in line for line in self.messages for value in self.values.values()))
 
   def test_private_grants_require_admin_manager_and_admitted_recipient(self):
@@ -113,12 +115,21 @@ class PrivateDauthIssuerTests(unittest.TestCase):
     self.assertTrue(all(before[key] == self.values[key] for key in self.values))
 
     # Exercise a replacement from the Core handoff in the same process, including the optional Git key.
-    self.issuer.fetch_node_tags = lambda **kwargs: dict.fromkeys(self.values, "stale-tag")
+    self.issuer.fetch_node_tags = lambda **kwargs: dict.fromkeys(STOCK_CREDENTIAL_KEYS, "stale-tag")
     self.values = {"EE_MQTT": secrets.token_hex(24)}
     after = self.issuer.process_dauth_request(_auth_body(ALLOWED))[dAuth.DAUTH_SUBKEY]
     self.assertNotIn("EE_GITVER", after)
     self.assertTrue(after["EE_MQTT"] == self.values["EE_MQTT"])
     self.assertTrue(all(after[key] is None for key in DAUTH_CLOUDFLARE_KEYS.values()))
+
+  def test_blank_git_tag_withholds_the_optional_grant(self):
+    # Keep the existing per-node suppression even when a verified snapshot has the credential.
+    for blank in (None, "", "  "):
+      with self.subTest(blank=blank):
+        self.issuer.fetch_node_tags = lambda **kwargs: {"EE_GITVER": blank}
+        auth = self.issuer.process_dauth_request(_auth_body(ALLOWED))[dAuth.DAUTH_SUBKEY]
+        self.assertNotIn("EE_GITVER", auth)
+        self.assertTrue(auth["EE_MQTT"] == self.values["EE_MQTT"])
 
   def test_released_core_keeps_environment_backed_issuer_and_stock_references(self):
     # Pretend Core lacks its private credential module, as in the released carrier.
