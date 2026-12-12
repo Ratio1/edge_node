@@ -25,7 +25,7 @@ _OPERATION_FIELDS = frozenset("""
   retire_challenges retirement_started_at retirement_dispatched_nodes capacity_after first_capacity_sample
   waiting_for_source abandoned_deploy_revocation_pending blocked_phase unconfirmed_nodes late_handoff_stops
   recovery_started_at recovery_deadline restore_deadline replacement_publication replacement_publication_started
-  credential_rotation_required predecessor_pointer_signature blocked_before_rollout
+  credential_rotation_required predecessor_pointer_signature blocked_before_rollout stateless_fallback foreign_stateless_child
 """.split())
 _SIGNATURE_FIELDS = frozenset({"EE_SIGN", "EE_SENDER", "EE_HASH", "EE_ETH_SENDER", "EE_ETH_SIGN", BCct.SIGN_CANON_V})
 _POINTER_FIELDS = frozenset({"job_id", "deleted", "pipeline_cid", "plan_cid", "operation_id", "revision", "coordinator"})

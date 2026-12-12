@@ -11,10 +11,11 @@ from extensions.business.deeploy import job_repair
 from extensions.business.deeploy.job_repair import _JobRepairMixin, MUTATION, order_fields, worker
 from extensions.business.deeploy.deployment_operations import NODE_OPERATIONS_HKEY, DeploymentConflictError
 from extensions.business.deeploy.relink_placement import relink_pipeline
+from extensions.business.deeploy.repair_relay import _RepairRelayMixin
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, Engine, State, connect, report
 
 
-class RepairCoordinator(_JobRepairMixin, Coordinator):
+class RepairCoordinator(_JobRepairMixin, _RepairRelayMixin, Coordinator):
   pass
 
 
