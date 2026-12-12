@@ -270,7 +270,7 @@ def _canon(field, value):
   """A value in the form the scorer stores (text stripped), with every empty form (and the default
   `applies`) as None, so an absent field equals its default. A shape no entry field has is refused."""
   if field == "evidence_refs":
-    return tuple(sorted((r.get("ref") if isinstance(r, dict) else r for r in value or ()), key=repr)) or None
+    return frozenset(repr(r.get("ref") if isinstance(r, dict) else r) for r in value or ()) or None  # a set of refs
   if value is not None and not isinstance(value, (str, bool, int, float)):
     raise AssessmentInvalid("invalid_request")
   if isinstance(value, str):
@@ -340,7 +340,7 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   stored_scores = row.get("scores") or {}
   merged, conflicts = {}, []
   for ref_id, op in incoming.items():
-    seen = base.get(ref_id) or {}
+    seen = {} if base.get(ref_id) is None else base[ref_id]  # absent or null = the editor saw nothing
     if not isinstance(seen, dict) or not (op is None or isinstance(op, dict)) or not _base_shape_ok(seen):
       raise AssessmentInvalid("invalid_request")
     have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
@@ -365,10 +365,11 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
         merged[ref_id]["evidence_refs"] = _merge_evidence(have.get("evidence_refs") or [], add, remove, ref_id)
     if fields:
       conflicts.append({"ref": ref_id, "fields": sorted(fields)})
+  # Validate the whole merged patch first, so an invalid value is a 400 even beside a conflict.
+  updated = apply_patch(row, {**patch, "scores": merged}, pack, actor=actor, now=now)
   if conflicts:
     raise _denied(409, "assessment_field_conflict", conflicts=conflicts,
                   current_assessment_revision=row["assessment_revision"])
-  updated = apply_patch(row, {**patch, "scores": merged}, pack, actor=actor, now=now)
   # apply_patch prunes scores outside the level; a patched control that vanished must not be a silent success
   dropped = [{"ref": r, "fields": ["assurance_level"]} for r, e in merged.items()
              if e is not None and r not in updated["scores"]]

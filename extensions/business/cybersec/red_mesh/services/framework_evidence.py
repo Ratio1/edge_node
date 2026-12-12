@@ -54,12 +54,13 @@ def mapped_controls(pack_id, controls, level=None):
   return resolve(pack_id, selected)
 
 
-def job_refs(patch):
-  """The `job:` evidence refs a draft patch carries, as `(ref, job_id)` pairs, in order."""
+def job_refs(patch, field_patch=False):
+  """The `job:` evidence refs a draft patch carries, as `(ref, job_id)` pairs, in order.
+  `evidence_add` is read only for a field-level save; a legacy save has `evidence_refs` alone."""
   scores = patch.get("scores") if isinstance(patch, dict) else None
   found = []
   for entry in (scores or {}).values() if isinstance(scores, dict) else []:
-    for key in ("evidence_refs", "evidence_add"):  # `evidence_add` is the field-level save's list
+    for key in (("evidence_refs", "evidence_add") if field_patch else ("evidence_refs",)):
       refs = entry.get(key) if isinstance(entry, dict) else None
       for item in refs if isinstance(refs, list) else []:
         ref = item.get("ref") if isinstance(item, dict) else item

@@ -75,6 +75,28 @@ class TestFieldPatchStatus(FieldPatchFixture):
       self.refused(self.fp(self.aid, {self.ref: {"rationale": "x"}}, {self.ref: bad}), 400, "assessment_invalid")
       self.refused(self.fp(self.aid, {self.ref: None}, {self.ref: bad}), 400, "assessment_invalid")
 
+  def test_empty_non_dict_base_is_refused_not_read_as_an_empty_object(self):
+    for bad in ([], False, "", 0):
+      self.refused(self.fp(self.aid, {self.ref: {"rationale": "x"}}, {self.ref: bad}), 400, "assessment_invalid")
+
+  def test_evidence_is_compared_as_a_set_of_refs(self):
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E1]}}))
+    cleared = self.fp(self.aid, {self.ref: None}, {self.ref: {"evidence_refs": [E1, E1]}})
+    self.ok(cleared)
+
+  def test_an_invalid_value_beside_a_conflict_is_a_400_not_a_409(self):
+    other = load_framework_pack(STATUS)["controls"][1]["ref_id"]
+    self.ok(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, {self.ref: {"status": None}}))
+    result = self.fp(self.aid, {self.ref: {"status": "criteria_met"}, other: {"documentation": 3}},
+                     {self.ref: {"status": None}, other: {}})
+    self.refused(result, 400, "assessment_invalid")
+
+  def test_legacy_save_does_not_read_evidence_add(self):
+    result = self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS,
+      {"scores": {self.ref: {"evidence_add": ["job:missing:1"]}}}, 1, self.aid)
+    self.refused(result, 400, "assessment_invalid")
+    self.assertNotIn("evidence_ref_invalid", [e["code"] for e in result.get("errors", [])])
+
   def test_values_equal_after_normalising_are_not_a_conflict(self):
     self.ok(self.fp(self.aid, {self.ref: {"rationale": "reason"}}, {self.ref: {"rationale": None}}))
     self.ok(self.fp(self.aid, {self.ref: {"rationale": " reason "}}, {self.ref: {"rationale": None}}))
