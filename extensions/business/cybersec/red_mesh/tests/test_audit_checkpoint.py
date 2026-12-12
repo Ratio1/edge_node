@@ -2056,6 +2056,39 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     self.assertTrue(result["success"])
     self.assertEqual((result["data"]["mode"], result["data"]["ok"], result["data"]["chain_id"]), ("full", True, NAMESPACE))
 
+  def test_verify_reads_keep_the_client_retries_for_a_rate_limited_rpc(self):
+    """A verify only reads, so a 429 from a shared public RPC (the Demo one) is retried by the client, not left as an unproven checkpoint.
+    Only the broadcast path posts once (`retries=False`)."""
+    seen = []
+    real = self.plugin._attestation_web3
+
+    def spy(**options):
+      seen.append(options)
+      return real(**options)
+    self.plugin._attestation_web3 = spy
+    self.plugin.verify_audit_chain(self.admin)
+    self.assertTrue(seen)
+    self.assertTrue(all(options.get("retries", True) for options in seen), seen)
+
+  def test_a_rate_limited_read_is_retried_inside_the_budget(self):
+    """A shared public RPC answers 429 now and then (`HTTPError`): the read is tried again after a pause, so the checkpoint is proven.
+    A second kind of error is not retried."""
+    rate_limited = type("HTTPError", (Exception,), {})
+    real = self.host.w3.eth.get_transaction_receipt if hasattr(self.host.w3, "eth") else None
+    calls = []
+
+    def read(tx):
+      calls.append(tx)
+      if len(calls) == 1:
+        raise rate_limited("429")
+      return real(tx)
+    self.host.w3.eth.get_transaction_receipt = read
+    with patch.object(acv, "_sleep") as pause:
+      result = self.plugin.verify_audit_chain(self.admin)["data"]
+    self.assertGreater(len(calls), 1)
+    self.assertTrue(pause.called)
+    self.assertEqual((result["status"], result["anchors"]), ("ok", "checked"))
+
   def test_a_tenant_caller_runs_only_the_tenant_export_check(self):
     result = self.plugin.verify_audit_chain(self.alice, tenant_id="tenant-x")["data"]
     self.assertEqual((result["mode"], result["ok"]), ("tenant", True))

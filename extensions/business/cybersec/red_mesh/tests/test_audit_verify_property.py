@@ -231,7 +231,7 @@ class Service:
     rows = {f"{high:012d}": {"seq_from": low, "seq_to": high, "root_hash": WRONG_ROOT if wrong == "root" else ITEMS[high - 1]["entry_hash"],
                              **STORED_FIELDS.get(wrong, {"status": "submitted"}), "tx_hash": TX} for low, high, _, wrong in self.cps}
     self.store = SimpleNamespace(list_audit_checkpoints=lambda namespace: (dict(rows), []))
-    self.owner = SimpleNamespace(time=lambda: 1000.0, get_attestation_status=lambda check_registry=False: {"state": "enabled"},
+    self.owner = SimpleNamespace(time=lambda: 1000.0, P=lambda *args, **kwargs: None, get_attestation_status=lambda check_registry=False: {"state": "enabled"},
                                  _attestation_expected_chain_id=lambda: 1, _attestation_web3=lambda **options: SimpleNamespace(eth=SimpleNamespace()))
     self.config = {"PROOF": "enabled", "REGISTRY_ADDRESS": "0x" + "11" * 20, "FACTORY_ADDRESS": "", "DEPLOYMENT_ID_HASH": "", "FACTORY_STATE": "unpinned",
                    "ANCHOR_SWEEP_SECONDS": 300, "ANCHOR_RPC_TIMEOUT": 1, "ANCHOR_BUDGET_SECONDS": 1000}

@@ -50,6 +50,20 @@ from .config import get_attestation_config
 from .engagement_anchor import _BudgetedWeb3, _deep, _final, budget_check, chain_lookup
 
 _monotonic = time.monotonic
+_sleep = time.sleep
+RATE_LIMIT_TRIES = 4  # one read, then three more after 1, 2 and 3 s
+
+def _patiently(read):
+  """`read()`, tried again after a pause when a shared public RPC (the Demo one) rate-limits it (`requests` raises `HTTPError`). Reads only:
+  nothing posted twice. Any other error, and the last `HTTPError`, propagates; the budget check in front of every RPC bounds the whole."""
+  for attempt in range(1, RATE_LIMIT_TRIES + 1):
+    try:
+      return read()
+    except Exception as exc:
+      if type(exc).__name__ != "HTTPError" or attempt == RATE_LIMIT_TRIES:
+        raise
+      _sleep(attempt)
+
 
 def _events(receipt, address):
   found = []
@@ -141,7 +155,7 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   if not due:
     return {}, "not_checked", 0  # nothing was read, so nothing was checked
   config = get_attestation_config(owner)
-  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"], "retries": False}
+  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"]}  # reads only: the client retries a 429 of a shared public RPC (the Demo one); `retries=False` is for a broadcast
   started = _monotonic() if started is None else started
 
   check_budget = budget_check(lambda: _monotonic(), started, config["ANCHOR_BUDGET_SECONDS"])
@@ -151,13 +165,14 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
       return {}, "not_checked", len(due)
     expected = owner._attestation_expected_chain_id()
     w3 = _BudgetedWeb3(owner._attestation_web3(**options), check_budget)
-    ok, _ = registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected)
+    ok, _ = _patiently(lambda: registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected))
     if not ok:
       return {}, "not_checked", len(due)
-    named, why = registry.check_factory(w3, config)  # RM-291 phase 6: every row fails when the pinned factory does not name the registry
+    named, why = _patiently(lambda: registry.check_factory(w3, config))  # RM-291 phase 6: every row fails when the pinned factory does not name the registry
     if not named:
       return {row["seq_to"] if key is None else key(row): why for row in due}, "checked", 0
-  except Exception:
+  except Exception as exc:
+    owner.P(f"[AUDIT-VERIFY] chain setup failed: {type(exc).__name__}", color='y')  # the type only: an RPC error text may carry the endpoint
     return {}, "not_checked", len(due)
   def role(address):
     return bool(registry._call(w3, config["REGISTRY_ADDRESS"], "attestors", [address])[0])  # a failure leaves the row unchecked
@@ -167,8 +182,9 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   checks = {}
   for row in reversed(due):  # newest first: the rows beyond the budget are the oldest
     try:
-      checks[key(row) if key else row["seq_to"]] = _check_row(chain, row)
-    except Exception:
+      checks[key(row) if key else row["seq_to"]] = _patiently(lambda: _check_row(chain, row))
+    except Exception as exc:
+      owner.P(f"[AUDIT-VERIFY] receipt read stopped: {type(exc).__name__}", color='y')
       break
   unproven = len(due) - len(checks) + sum(1 for check in checks.values() if audit_verify.chain_proof(check) == audit_verify.UNAVAILABLE)
   return checks, ("partial" if unproven else "checked"), unproven  # an answer that proves nothing yet is not a check
@@ -182,7 +198,7 @@ def read_onchain_extras(owner, chain_id, rows, started=None):
   or `not_checked` (proof off, no usable RPC, the pinned factory does not name the registry or the read failed: never
   taken for "none found"). Same pins and start block as `check_factory`; the budget counts from `started`. Never raises."""
   config = get_attestation_config(owner)
-  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"], "retries": False}
+  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"]}  # reads only: the client retries a 429 of a shared public RPC (the Demo one); `retries=False` is for a broadcast
   started = _monotonic() if started is None else started
   check_budget = budget_check(lambda: _monotonic(), started, config["ANCHOR_BUDGET_SECONDS"])
   try:
