@@ -3437,6 +3437,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
         "pass_nr": 1,
         "worker_count": 2,
       },
+      required=False,
     )
 
   def test_non_launcher_does_not_recover_stale_intermediate_job(self):
@@ -3518,6 +3519,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
         "pass_nr": 1,
         "worker_count": 2,
       },
+      required=False,
     )
 
   @staticmethod
@@ -3564,6 +3566,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._log_audit_event.assert_called_once_with(
       "stale_finalizing_recovery",
       {"job_id": job_specs["job_id"], "launcher": "launcher-node", "run_mode": "SINGLEPASS", "pass_nr": 1},
+      required=False,
     )
 
   def test_resume_waits_while_the_stored_artifacts_are_unreadable_and_retries_once_a_minute(self):

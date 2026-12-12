@@ -166,9 +166,11 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
   def test_a_missed_audit_entry_never_keeps_an_ended_engagement_running(self):
     # RM-308: the stop decision append is fail-open; None is what the writer returns on a miss.
     owner = EngagementOwner(reason="engagement_expired").running_pass()
-    owner._log_audit_event = lambda event, data, *, required=True, fail_open=False: None
+    flags = []
+    owner._log_audit_event = lambda event, data, *, required=True, fail_open=False: flags.append(fail_open)
     maybe_finalize_pass(owner)
     self.assertEqual(owner.job["job_status"], "STOPPED")
+    self.assertEqual(flags[0], True)
 
   def test_the_next_pass_is_not_started(self):
     owner = EngagementOwner(reason="engagement_revoked")

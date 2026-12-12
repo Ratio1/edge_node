@@ -362,7 +362,7 @@ def _record_stale_intermediate_recovery(owner, job_specs, previous_status, worke
       "previous_status": previous_status,
       "pass_nr": pass_nr,
       "worker_count": worker_count,
-    })
+    }, required=False)  # RM-308: a missed audit entry never blocks recovery
 
 
 def _stop_scheduled(job_specs, job_status):
@@ -393,7 +393,7 @@ def _resume_finalizing_tail(owner, job_key, job_specs, workers, ref):
     if callable(log_audit_event):
       log_audit_event("stale_finalizing_recovery", {
         "job_id": job_id, "launcher": job_specs.get("launcher"),
-        "run_mode": job_specs.get("run_mode", RUN_MODE_SINGLEPASS), "pass_nr": job_pass})
+        "run_mode": job_specs.get("run_mode", RUN_MODE_SINGLEPASS), "pass_nr": job_pass}, required=False)
   artifacts = _artifact_repo(owner)
   stored = artifacts.get_pass_report(ref.get("report_cid"))
   aggregated_cid = stored.get("aggregated_report_cid") if isinstance(stored, dict) else None

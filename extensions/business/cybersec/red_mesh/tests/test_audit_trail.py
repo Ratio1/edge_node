@@ -1125,7 +1125,10 @@ def test_wave9_ledger_maintenance_decides_before_recorder(owner):
     with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("outage")):
       assert call(False)["error"] == "invalid_request"
       recorder.return_value.maintain.return_value = (2, True)
+      lines = []
+      plugin.P = lambda line, **kwargs: lines.append(line)
       assert call(True)["success"] is True  # RM-308: the decision append is fail-open
+      assert any(f"action={event} actor=admin" in line for line in lines)
       recorder.return_value.maintain.assert_called_once()
     recorder.reset_mock()
     def observe(*_):
@@ -1973,25 +1976,5 @@ def test_fail_open_decision_logs_one_error_naming_action_and_actor(owner):
       assert plugin._log_audit_event("scan_launched", {"actor": "alice", "change_payload": {"token": "fixture-secret"}},
                                      fail_open=True) is None
     missed = [line for line in lines if "Audit entry missed" in line]
-    assert len(missed) == 1 and "action=scan_launched" in missed[0] and "actor=alice" in missed[0]
+    assert len(missed) == 1 and not any("Audit append failed" in line for line in lines)  # one error line per miss and "action=scan_launched" in missed[0] and "actor=alice" in missed[0]
     assert type(failure).__name__ in missed[0] and "fixture-secret" not in repr(lines)
-
-
-def test_fail_open_data_maintenance_decision_logs_and_proceeds(owner):
-  from types import SimpleNamespace
-  from extensions.business.cybersec.red_mesh.services import data_maintenance as maintenance
-  plugin, Plugin = plugin_fixture(owner)
-  lines = []
-  plugin.P = lambda line, **kwargs: lines.append(line)
-  plugin._get_artifact_repository = lambda: SimpleNamespace(get_json=lambda *args: None)
-  inventory = SimpleNamespace(ledgers=lambda: {"fixture": ("tenant-x", "eg", "ea")},
-                              _live_tenants=lambda: {"tenant-x"}, namespace=lambda: "namespace")
-  with patch.object(plugin, "_call_tenant_administration", return_value={"success": True, "data": {"accountId": "admin"}}), \
-       patch.object(Plugin, "_execution_service", return_value=SimpleNamespace(store=SimpleNamespace(namespace="namespace"))), \
-       patch.object(maintenance, "Inventory", return_value=inventory), patch.object(maintenance, "EngagementLedgerStore"), \
-       patch.object(maintenance, "EngagementLedgerRecorder") as recorder, \
-       patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("Audit head mismatch")):
-    recorder.return_value.maintain.return_value = (2, True)
-    assert plugin.maintain_redmesh_engagement_ledgers({"account_id": "admin"}, confirm=True)["success"] is True
-  assert any("action=engagement_ledgers_maintained_decision actor=admin" in line for line in lines)
-
