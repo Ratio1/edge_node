@@ -351,7 +351,8 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   Merges into the stored entry; a field changed on both sides to different values (or a clear after
   any edit), or on a scores-only patch a control outside the stored assurance level, raises 409
   `assessment_field_conflict` and nothing is written. With header keys (revision-checked) a control
-  outside the merged level is pruned, as on a legacy save, before any conflict or value check. Evidence never conflicts. Other keys of `patch` are header fields and go
+  outside the merged level is pruned, as on a legacy save: its values are still checked (an invalid one is a 400),
+  but it never conflicts. Evidence never conflicts. Other keys of `patch` are header fields and go
   through `apply_patch` unchanged.
 
   Order: (1) each patched value alone (type and range, without the stored entry or the other
@@ -374,7 +375,8 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   if "assurance_level" in patch:
     merged_level = normalize_level(patch["assurance_level"], pack)  # an invalid level is a 400 before any conflict
   # A header key keeps the whole-revision check, so the caller saw the stored level: a control outside the merged level
-  # (its own level change, or the level it saw) is pruned, as on a legacy save, so it can neither conflict nor be refused.
+  # (its own level change, or the level it saw) is pruned, as on a legacy save. Its values are validated as on that save
+  # (an invalid one is a 400), but it skips the conflict checks: its stored entry goes with the level.
   # A scores-only patch carries no revision, so the level may have moved since the caller's view: a control outside it conflicts.
   header = bool(set(patch) - {"scores"})
   level = None if header else row.get("assurance_level")
@@ -387,12 +389,10 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
     seen = {} if base.get(ref_id) is None else base[ref_id]  # absent or null = the editor saw nothing
     if not isinstance(seen, dict) or not (op is None or isinstance(op, dict)) or not _base_shape_ok(seen):
       raise AssessmentInvalid("invalid_request")
-    if ref_id in pruned:
-      continue  # apply_patch drops its stored entry with the level
     have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
     moved = _moved_since(have, seen)
     if op is None:
-      if any(not _was_seen(seen, f) and _canon(f, v) is not None for f, v in _flat(have).items()):
+      if ref_id not in pruned and any(not _was_seen(seen, f) and _canon(f, v) is not None for f, v in _flat(have).items()):
         raise AssessmentInvalid("invalid_request")  # a clear needs the whole entry the editor saw, else no edit since it can be ruled out
       fields = [f for f, v in _flat(have).items() if not _same(f, v, _flat(seen).get(f))]
       ops[ref_id] = None
@@ -413,7 +413,7 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
       ops[ref_id] = (have, changes, add, remove, moved)
     if in_scope is not None and ref_id not in in_scope:
       fields = ["assurance_level"]  # a clear included: the level pruned what the editor saw, never a silent success
-    if fields:
+    if fields and ref_id not in pruned:
       conflicts.append({"ref": ref_id, "fields": sorted(fields)})
   if conflicts:
     raise _denied(409, "assessment_field_conflict", conflicts=conflicts,
@@ -434,10 +434,12 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
     except AssessmentInvalid:
       if not moved:
         raise  # the editor's own change made the entry invalid
-      conflicts.append({"ref": ref_id, "fields": moved})
+      if ref_id not in pruned:  # a clash with another editor on a pruned control is a conflict, skipped with the others
+        conflicts.append({"ref": ref_id, "fields": moved})
   if conflicts:
     raise _denied(409, "assessment_field_conflict", conflicts=conflicts,
                   current_assessment_revision=row["assessment_revision"])
+  merged = {ref_id: entry for ref_id, entry in merged.items() if ref_id not in pruned}  # apply_patch drops their stored entries with the level
   try:
     return apply_patch(row, {**patch, "scores": merged}, pack, actor=actor, now=now)
   except AssessmentInvalid as exc:  # a shape rule at the level (a cross-field rule of the scorer) on entries another editor changed

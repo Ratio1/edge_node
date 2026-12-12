@@ -16,7 +16,7 @@ class FieldPatchFixture(FrameworkAssessmentFixture):
 
   def fp(self, aid, scores, base=None, revision=None, pack=STATUS, **header):
     return self.plugin.save_framework_assessment_draft(self.admin, self.tenant, pack, {**header, "scores": scores},
-                                                       revision, aid, base=base or {}, field_patch=True)
+                                                       revision, aid, base={} if base is None else base, field_patch=True)
 
   def save_status(self, aid, body, revision):
     return self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS, body, revision, aid)
@@ -78,6 +78,7 @@ class TestFieldPatchStatus(FieldPatchFixture):
   def test_empty_non_dict_base_is_refused_not_read_as_an_empty_object(self):
     for bad in ([], False, "", 0):
       self.refused(self.fp(self.aid, {self.ref: {"rationale": "x"}}, {self.ref: bad}), 400, "assessment_invalid")
+      self.refused(self.fp(self.aid, {self.ref: {"rationale": "x"}}, bad), 400, "assessment_invalid")  # the whole base
 
   def test_evidence_is_compared_as_a_set_of_refs(self):
     self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E1]}}))
@@ -279,6 +280,18 @@ class TestFieldPatchOtherScorers(FieldPatchFixture):
                             pack=MATURITY, assurance_level="basic"))
     self.assertEqual(saved["assuranceLevel"], "basic")
     self.assertNotIn(outside, saved["scores"])
+
+  def test_a_confirmed_level_reduction_still_refuses_an_invalid_value_on_a_control_it_prunes(self):
+    provenance = {"kind": "risk_score", "score": 42, "declared_by": "initial"}
+    revision = self.ok(self.save({"assurance_level": "important", "level_provenance": provenance}, 1))["assessmentRevision"]
+    basic = {c["ref_id"] for c in controls_for_level(self.pack, "basic")}
+    outside = next(c["ref_id"] for c in controls_for_level(self.pack, "important") if c["ref_id"] not in basic)
+    before = self.storage.data.copy()
+    # A status field on a maturity control is a 400 on a legacy save that prunes it; the field patch refuses it the same way.
+    self.refused(self.save({"assurance_level": "basic", "scores": {outside: {"status": "criteria_met"}}}, revision), 400, "assessment_invalid")
+    result = self.fp("default", {outside: {"status": "criteria_met"}}, {outside: {}}, revision=revision, pack=MATURITY, assurance_level="basic")
+    self.refused(result, 400, "assessment_invalid")
+    self.assertEqual(self.storage.data, before)
 
   def test_non_dict_justification_is_refused_not_ignored(self):
     ref = controls_for_level(self.pack, "basic")[0]["ref_id"]
