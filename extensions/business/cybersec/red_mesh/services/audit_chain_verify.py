@@ -37,6 +37,8 @@ Rules the code below keeps:
   of the local walk. A spent budget leaves the remaining checks unchecked (`partial`), never `ok`. The result says when it was
   made (`checked_at`).
 """
+import json
+import threading
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -68,22 +70,56 @@ class BlockNotFound(Exception):
   """`eth_getBlockByNumber` answered null."""
 
 
+def _exchange(url, body, timeout, left):
+  """`(status, bytes)` of one POST that ends by `left` seconds whatever the server does: `requests` bounds only the wait for each socket
+  read, so a body dripped in pieces would outlast it. The exchange runs in a thread the caller stops waiting for at the deadline
+  (`stop` ends the thread's own read at its next chunk). A deadline that passes is `RpcUnavailable`."""
+  box, stop = {}, threading.Event()
+
+  def work():
+    response = None
+    try:
+      response = requests.post(url, json=body, timeout=timeout, allow_redirects=False, stream=True)
+      chunks = []
+      for chunk in response.iter_content(chunk_size=65536):
+        if stop.is_set():
+          return
+        chunks.append(chunk)
+      box["answer"] = (response.status_code, b"".join(chunks))
+    except Exception as exc:
+      box["error"] = exc
+    finally:
+      if response is not None:
+        response.close()
+
+  thread = threading.Thread(target=work, daemon=True)
+  thread.start()
+  thread.join(left)
+  if thread.is_alive():
+    stop.set()
+    raise RpcUnavailable("deadline")
+  if "error" in box:
+    raise box["error"]
+  return box["answer"]
+
+
 def _rpc_post(url, method, params, check, timeout):
   """THE chain read of the verify and export paths (RM-308): one JSON-RPC POST under the call's single wall-clock deadline.
   `check` (the budget's check) runs before every attempt and raises when the budget is spent; the request timeout is
-  `min(timeout, seconds left)`. A redirect is never followed: a 3xx is unavailable. Only a 429 is tried again (after 1, 2, 3 s,
-  and never past the time left); every other non-2xx is unavailable at once. Reads only: nothing is posted twice that matters."""
+  `min(timeout, seconds left)` and the whole exchange, body included, ends by the deadline (`_exchange`). A redirect is never followed: a 3xx is
+  unavailable. Only a 429 is tried again (after 1, 2, 3 s, and never past the time left); every other non-2xx is unavailable at once.
+  Reads only: nothing is posted twice that matters."""
   body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
   for attempt in range(1, RATE_LIMIT_TRIES + 1):
     left = check()
-    response = requests.post(url, json=body, timeout=min(timeout, left), allow_redirects=False)
-    if response.status_code == 429 and attempt < RATE_LIMIT_TRIES:
+    status, content = _exchange(url, body, min(timeout, left), left)
+    if status == 429 and attempt < RATE_LIMIT_TRIES:
       _sleep(min(attempt, check()))
       continue
-    if not 200 <= response.status_code < 300:
-      raise RpcUnavailable(f"status {response.status_code}")
+    if not 200 <= status < 300:
+      raise RpcUnavailable(f"status {status}")
     try:
-      answer = response.json()
+      answer = json.loads(content)
     except ValueError:
       raise RpcUnavailable("not JSON") from None
     if not isinstance(answer, dict) or "error" in answer or "result" not in answer:

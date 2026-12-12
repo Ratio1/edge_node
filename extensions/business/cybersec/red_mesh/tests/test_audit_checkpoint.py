@@ -7,6 +7,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2078,13 +2080,18 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     self.assertEqual((result["data"]["mode"], result["data"]["ok"], result["data"]["chain_id"]), ("full", True, NAMESPACE))
 
   def test_the_verify_path_builds_no_web3_and_no_middleware(self):
-    """The verify reads go through `_rpc_post` only (RM-308): a web3 provider or middleware on that path is a failure."""
+    """The verify reads go through `_rpc_post` only (RM-308): a web3 provider or middleware on that path is a failure. The attempt is
+    recorded, not raised: the verifier's own handlers would swallow an assertion."""
+    built = []
+
     def no_web3(**options):
+      built.append(options)
       raise AssertionError("web3 was constructed on the verify path")
     self.plugin._attestation_web3 = no_web3
+    self.plugin._attestation_rpc_url = lambda: "http://rpc.invalid"
     with patch.object(acv, "_open", _real_open), patch.object(acv.requests, "post", side_effect=ConnectionError("down")) as post:
-      self.plugin._attestation_rpc_url = lambda: "http://rpc.invalid"
       result = self.plugin.verify_audit_chain(self.admin)["data"]
+    self.assertEqual(built, [])
     self.assertTrue(post.called)
     self.assertEqual((result["anchors"], result["onchain_scan"]), ("not_checked", "not_checked"))
 
@@ -2344,7 +2351,8 @@ class TestRpcPost(unittest.TestCase):
     self.requests.append(kwargs)
     status, took = self.script.pop(0) if self.script else (200, 0.0)
     self.clock[0] += took
-    return SimpleNamespace(status_code=status, json=lambda: {"jsonrpc": "2.0", "id": 1, "result": "0x1"})
+    return SimpleNamespace(status_code=status, close=lambda: None,
+                           iter_content=lambda chunk_size: iter([json.dumps({"jsonrpc": "2.0", "id": 1, "result": "0x1"}).encode()]))
 
   def read(self, budget=10.0, timeout=5.0):
     check = ea.budget_check(lambda: self.clock[0], 1000.0, budget)
@@ -2369,6 +2377,20 @@ class TestRpcPost(unittest.TestCase):
     self.assertLessEqual(self.clock[0] - 1000.0, 6.0)
     for call in self.requests:
       self.assertLessEqual(call["timeout"], 5.0)
+
+  def test_a_body_dripped_past_the_deadline_is_unavailable_at_the_deadline(self):
+    """`requests` bounds each socket read, not the exchange: a slow body must still end by the deadline."""
+    release = threading.Event()
+    self.addCleanup(release.set)
+
+    def slow(url, **kwargs):
+      release.wait(5)
+      raise ConnectionError("late")
+    started = time.monotonic()
+    with patch.object(acv, "_monotonic", time.monotonic), patch.object(acv, "requests", SimpleNamespace(post=slow)):
+      with self.assertRaises(acv.RpcUnavailable):
+        self.read(budget=1.05, timeout=5.0)
+    self.assertLess(time.monotonic() - started, 2.0)
 
   def test_a_429_is_retried_and_then_answers(self):
     self.script = [(429, 0.0), (429, 0.0), (200, 0.0)]
