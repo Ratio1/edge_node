@@ -2457,6 +2457,19 @@ class TestRpcPostOverARealSocket(unittest.TestCase):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         case.hits.append(self.path)
         status = int(self.path[1:4])
+        if self.path.endswith(("/exact", "/over")):  # a complete JSON-RPC answer of exactly the cap, or one byte more
+          head = b'{"jsonrpc":"2.0","id":1,"result":"'
+          size = acv.MAX_RPC_BODY_BYTES + (1 if self.path.endswith("/over") else 0)
+          payload = head + b"x" * (size - len(head) - 2) + b'"}'
+          self.send_response(status)
+          self.send_header("Content-Length", str(len(payload)))
+          self.end_headers()
+          try:
+            self.wfile.write(payload)
+            self.wfile.flush()
+          except OSError:
+            pass
+          return
         self.send_response(status)
         self.send_header("Content-Length", str(200 * 1048576 if self.path.endswith("/huge") else 100))
         self.end_headers()
@@ -2500,12 +2513,20 @@ class TestRpcPostOverARealSocket(unittest.TestCase):
     self.assertEqual(self.workers(), [])
 
   def test_an_oversized_body_is_unavailable_and_never_fully_read(self):
-    with self.assertRaises(acv.RpcUnavailable):
+    with self.assertRaises(acv.RpcUnavailable) as refused:
       self.read("/200/huge", 5.0)
+    self.assertEqual(str(refused.exception), "body too large")  # not the deadline, a status or an unreadable body
     self.assertLess(self.elapsed, 2.0)
     time.sleep(0.3)
     self.assertLess(self.sent, 200 * 1048576)
     self.assertEqual(self.workers(), [])
+
+  def test_the_body_cap_is_one_mib_a_body_of_exactly_that_is_read_and_one_byte_more_is_not(self):
+    self.assertEqual(acv.MAX_RPC_BODY_BYTES, 1024 * 1024)
+    self.assertEqual(len(self.read("/200/exact", 5.0)), acv.MAX_RPC_BODY_BYTES - len('{"jsonrpc":"2.0","id":1,"result":"') - 2)  # the padded result
+    with self.assertRaises(acv.RpcUnavailable) as refused:
+      self.read("/200/over", 5.0)
+    self.assertEqual(str(refused.exception), "body too large")
 
   def test_an_error_status_does_not_wait_for_its_body(self):
     with self.assertRaises(acv.RpcUnavailable):
