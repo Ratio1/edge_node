@@ -1,5 +1,6 @@
 """RM-295 phase 2: edge-node wiring to the per-deployment RedMesh registry. The chain is a fake `w3`;
 no call reaches a real RPC and none reaches the shared Ratio1 registry. Keys are public test keys."""
+import hashlib
 import os
 import tempfile
 import unittest
@@ -47,6 +48,11 @@ class Revert(Exception):
   """What web3 raises for a reverting estimate: the custom error's data in the message."""
 
 
+def fake_block_hash(number):
+  """The hash a fake block has until a test reorgs it."""
+  return hashlib.sha256(b"block" + int(number).to_bytes(8, "big")).digest()
+
+
 class FakeEth:
   def __init__(self, chain_id=84532):
     self.chain_id = chain_id
@@ -68,6 +74,7 @@ class FakeEth:
     self.receipt_logs = None     # logs of every receipt; None = the event of the last estimated call
     self.lying_rpc = False       # True: get_logs ignores its filters, as a faulty or hostile RPC might
     self.pruned_below = 0        # get_block of an older block fails, as on a pruned public RPC
+    self.reorged = {}            # block number -> the hash the canonical chain now has there (a receipt keeps the old one)
 
   def get_code(self, address):
     return self.code
@@ -125,7 +132,10 @@ class FakeEth:
   def get_block(self, number):
     if number < self.pruned_below:
       raise Exception("pruned history unavailable")
-    return {"timestamp": 1000 + number}
+    return {"timestamp": 1000 + number, "hash": self.block_hash(number)}
+
+  def block_hash(self, number):
+    return self.reorged.get(number) or fake_block_hash(number)
 
   def get_logs(self, query):
     """The logs a node would return: the address, the block and every given topic are filters."""

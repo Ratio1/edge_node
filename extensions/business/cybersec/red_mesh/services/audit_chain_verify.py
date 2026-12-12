@@ -21,8 +21,8 @@ Rules the code below keeps:
 - The registry is read once per submitted or verified row, by the row's own `tx_hash`: the row names the configured
   registry and EVM chain, the receipt succeeded, the log is the configured registry's `AuditCheckpointAnchored`, its
   `attestor` is the row's attester, `seqFrom`, `seqTo`, `rootHash` and `chainIdHash` equal the row's, a `verified`
-  row's block is the one it was verified in (`block_changed`) and is still final (`confirmation_lost`, as the sweep reads it; a row never verified is `not_final` until then), and the block is final by the sweep's rule
-  (`engagement_anchor._final`). Reading needs a reachable RPC on the node's chain and a usable configured registry;
+  row's block is the one it was verified in (`block_changed`) and is final (`confirmation_lost` when it is not; a row never verified is `not_final` until then; both are unproven, never a break), and the block is final by the sweep's rule
+  (`engagement_anchor._final`: at or below the `finalized` block and the canonical hash at that height is the receipt's). Reading needs a reachable RPC on the node's chain and a usable configured registry;
   it needs no signing key. RM-291 phase 6: with the factory pinned (`FACTORY_ADDRESS`, `DEPLOYMENT_ID_HASH`) every row also needs the
   factory's `RegistryCreated` log for the registry, else it is `registry_not_created_by_factory`. A row is `verified` only when all of these hold; otherwise the status is the check
   that failed (`audit_verify`). Rows are read newest first under the sweep's time budget
@@ -87,7 +87,7 @@ def _check_row(chain, row):
   if proof == audit_verify.MISMATCH:
     return "unavailable" if _waiting(chain, row) else "no_receipt"
   block = int(receipt["blockNumber"])
-  if not _final(chain, block):  # a reorg may still change a receipt in a block that is not final: nothing is judged against it, a moved one too
+  if not _final(chain, block, registry.hex_hash(receipt.get("blockHash"))):  # a reorg may still change a receipt in a block that is not final: nothing is judged against it, a moved one too
     return "confirmation_lost" if row["status"] == "verified" else "not_final"  # the sweep's rule: a verified row lost its finality
   if row["status"] == "verified" and row.get("block") is not None and block != row["block"]:
     return "block_changed"  # the sweep's rule: a verified receipt that moved, to a final block, is a lost confirmation

@@ -152,15 +152,15 @@ class TestChainProof(unittest.TestCase):
 
   def test_the_reading_is_a_tri_state(self):
     self.assertEqual(av.chain_proof("verified"), av.MATCH)
-    for unread in (None, "not_final", "unavailable"):
+    for unread in (None, "not_final", "unavailable", "confirmation_lost", "receipt_unavailable"):  # non-final data proves nothing
       self.assertEqual(av.chain_proof(unread), av.UNAVAILABLE, unread)
-    for failed in ("no_receipt", "reverted", "wrong_root", "confirmation_lost", "registry_not_created_by_factory"):
+    for failed in ("no_receipt", "reverted", "wrong_root", "registry_not_created_by_factory"):
       self.assertEqual(av.chain_proof(failed), av.MISMATCH, failed)
 
   def test_only_a_proven_mismatch_is_a_break_and_only_a_proven_match_is_verified(self):
     for check, expected in (("verified", ("ok", "verified", 8)), ("no_receipt", ("broken", "mismatched", 0)),
                             (None, ("partial", "not_checked", 0)), ("unavailable", ("partial", "not_checked", 0)),
-                            ("not_final", ("partial", "not_checked", 0))):
+                            ("not_final", ("partial", "not_checked", 0)), ("confirmation_lost", ("partial", "not_checked", 0))):
       with self.subTest(check):
         result = self.verify(checkpoints=[submitted(self.items, 8)], chain_checks={} if check is None else {8: check})
         self.assertEqual((result["status"], result["checkpoints"][0]["status"], result["anchored_through"]), expected)

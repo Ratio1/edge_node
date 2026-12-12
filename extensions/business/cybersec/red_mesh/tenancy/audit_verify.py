@@ -26,16 +26,22 @@ SCHEMA_VERSION = 2  # `schemas/audit_verify_reply.schema.json`: the one definiti
 MATCH, MISMATCH, UNAVAILABLE = "proven_match", "proven_mismatch", "unavailable"  # the three answers a chain proof can give
 
 
+# Not proof of anything: no answer, or an answer about data that is not final (a block a reorg may still replace, a receipt not served now).
+_NON_TERMINAL = (None, "not_final", "unavailable", "confirmation_lost", "receipt_unavailable")
+
+
 def chain_proof(check):
   """The ONE reading of what the registry said of a submitted checkpoint (`chain_checks` value) or of a predecessor, as a tri-state.
   `proven_match`: `verified`. `unavailable`: the chain did not answer in time or at all (`None`, an RPC error, a timeout, a budget,
-  indexing), or a receipt that cannot yet be told absent. `not_final` (mined, not final yet) is unavailable too: a checkpoint reads
+  indexing), or a receipt that cannot yet be told absent. `not_final` (mined, not final yet) and `confirmation_lost` (a verified row's
+  receipt moved or reverted in a block that is not final) are unavailable too: only data in a block that is final (`engagement_anchor._final`:
+  at or below the `finalized` block, canonical hash equal to the receipt's) may be a proven answer. A checkpoint reads
   `not_checked` and the result is `partial`. `proven_mismatch`: the chain answered
   and the answer is no (a failed check named by its reason). Only `proven_mismatch` may become a break, only `proven_match` may
   become `verified` or `anchored`; `unavailable` is `partial` or `not_checked`, never `broken` and never `ok`."""
   if check == "verified":
     return MATCH
-  return UNAVAILABLE if check in (None, "not_final", "unavailable") else MISMATCH
+  return UNAVAILABLE if check in _NON_TERMINAL else MISMATCH
 
 
 def derive_status(*, broken, missing, partial):
@@ -124,11 +130,14 @@ def _segment_break(seq_from, seq_to, own, mode, reason="segment_mismatch", seq=N
 
 
 def _unproven_stored(row):
-  """A stored `failed` or `mismatched` row whose verdict came from the chain (a revert, a receipt mismatch) and that does not record
-  `final: True`: an old row, or one the sweep wrote before it checked finality. Nothing is judged against it (RM-308)."""
+  """A stored `failed` or `mismatched` row whose verdict came from the chain (a revert, a receipt mismatch, a lost confirmation) and that does
+  not record `final: True` with the `block_hash` it was final at: an old row, or one the sweep wrote before the finality model (RM-308). Nothing is
+  judged against it. `confirmation_lost` and `receipt_unavailable` are never terminal, whatever else the row says."""
   reason = row.get("reason")
-  return (row.get("status") in ("mismatched", "failed") and isinstance(reason, str)
-          and (reason in ("reverted", "anchored_with_other_digest") or reason.startswith("mismatch:")) and row.get("final") is not True)
+  chain_derived = isinstance(reason, str) and (reason in ("reverted", "anchored_with_other_digest", "block_changed", "confirmation_lost", "receipt_unavailable")
+                                               or reason.startswith("mismatch:"))
+  proven = row.get("final") is True and isinstance(row.get("block_hash"), str) and reason not in ("confirmation_lost", "receipt_unavailable")
+  return row.get("status") in ("mismatched", "failed") and chain_derived and not proven
 
 
 def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
@@ -305,8 +314,8 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   # Coverage stops before the first range no proof covers: an unavailable or mismatched receipt too, whatever verifies after it.
   stop = min(([first_lost] if first_lost is not None else []) + [low for low, _ in unavailable]
              + [result["seq_from"] for result in results if result["status"] == "mismatched"]
-             + [row["seq_from"] for row in checkpoints if row.get("status") in ("mismatched", "failed") and not _unproven_stored(row)
-                                              and (first_missing is None or row["seq_to"] < first_missing)], default=None)  # a stored failure ends coverage at its range start; one past the hole was never judged
+             + [row["seq_from"] for row in checkpoints if row.get("status") in ("mismatched", "failed")
+                and (first_missing is None or row["seq_to"] < first_missing)], default=None)  # a stored failure, proven or not, ends coverage at its range start; one past the hole was never judged
   covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
                                                           and (stop is None or result["seq_to"] < stop)])
   counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]

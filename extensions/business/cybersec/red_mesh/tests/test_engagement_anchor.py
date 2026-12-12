@@ -16,7 +16,7 @@ from extensions.business.cybersec.red_mesh.services.config import get_attestatio
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 
 from .conftest import mock_plugin_modules
-from .test_redmesh_registry import KEY, KEY_ADDRESS, REGISTRY, FakeEth, decoded_call, make_host, revert_with
+from .test_redmesh_registry import KEY, KEY_ADDRESS, REGISTRY, FakeEth, decoded_call, fake_block_hash, make_host, revert_with
 from .test_tenant_engagement_plugin import TestTenantEngagementPlugin
 from .test_tenant_engagements import TestTenantEngagements
 
@@ -100,7 +100,7 @@ class Chain(FakeEth):
     block, self.next_block = self.next_block, self.next_block + 1
     key = rr.anchor_key(name, args[0], args[1])
     ok = self.status == 1 and key not in self.anchored
-    receipt = {"status": 1 if ok else 0, "blockNumber": block, "logs": []}
+    receipt = {"status": 1 if ok else 0, "blockNumber": block, "blockHash": self.block_hash(block), "logs": []}
     if ok:
       message = dict(zip(("tenantIdHash", "engagementIdHash", "engagementHash"), args))
       if self.wrong_digest:
@@ -150,7 +150,7 @@ def engagement_log(event_name, message, *, attestor, address, tx_hash, block):
   plain = [i for i in entry["inputs"] if not i["indexed"]]
   extra = {"attestor": attestor, "occurredAt": 1234}
   data = encode([i["type"] for i in plain], [{**message, **extra}[i["name"]] for i in plain])
-  return {"address": address, "transactionHash": tx_hash, "data": data, "blockNumber": block,
+  return {"address": address, "transactionHash": tx_hash, "data": data, "blockNumber": block, "blockHash": fake_block_hash(block),
           "topics": [rr.event_topic(event_name), message["tenantIdHash"], message["engagementIdHash"]]}
 
 
@@ -316,6 +316,19 @@ class TestAnchorLifecycle(AnchorCase):
     self.sweep(minutes=3)
     failed = self.anchor()
     self.assertEqual((failed["status"], failed["reason"], failed.get("final")), ("failed", "reverted", True))
+
+  def test_a_revert_in_a_block_a_reorg_replaced_is_not_failed_even_below_the_finalized_height(self):
+    # Codex gate 5 r1 finding 2: the receipt is from fork A, block 50 of the finalized fork B has another hash: not final, never `failed`
+    self.chain.status = 0
+    self.sweep()
+    self.chain.reorged[50] = b"\x07" * 32
+    self.sweep(minutes=1)
+    self.sweep(minutes=2)
+    self.assertEqual(self.anchor()["status"], "submitted")
+    del self.chain.reorged[50]  # the canonical block is the receipt's again
+    self.sweep(minutes=3)
+    failed = self.anchor()
+    self.assertEqual((failed["status"], failed["reason"], failed["final"], bool(failed["block_hash"])), ("failed", "reverted", True, True))
 
   def test_a_failed_row_write_sends_nothing_and_the_next_sweep_sends_once(self):
     real_put = self.store.put
@@ -754,15 +767,19 @@ class TestDroppedTransaction(AnchorCase):
     self.assertEqual(len(self.chain.sent), 1)
 
 
-  def test_an_event_with_no_receipt_is_kept_then_mismatched_after_a_second_period(self):
+  def test_an_event_with_no_receipt_is_kept_and_never_persisted_as_receipt_unavailable(self):
+    # Codex gate 5 r1 finding 4: `receipt_unavailable` is no terminal state, whatever the finalized height says
     self.sweep()
     submitted = self.anchor()
     self.chain.hide_receipts = True  # the registry holds the event, the node serves no receipt
     self.sweep(minutes=31)
     self.assertEqual(self.anchor()["submitted_at"], submitted["submitted_at"])  # the drop clock is not reset
     self.assertEqual(self.anchor()["status"], "submitted")
-    self.sweep(minutes=61)
-    self.assertEqual((self.anchor()["status"], self.anchor()["reason"]), ("mismatched", "receipt_unavailable"))
+    for finalized in (1000, 10):
+      self.chain.finalized = finalized
+      self.sweep(minutes=61 + finalized)
+      self.assertEqual((self.anchor()["status"], self.anchor().get("reason")), ("submitted", None))
+      self.assertEqual(self.anchor()["submitted_at"], submitted["submitted_at"])
 
   def test_an_anchored_key_without_a_readable_event_is_never_failed_or_resent(self):
     self.chain.drop = True
@@ -892,7 +909,7 @@ class TestReceiptReadBack(AnchorCase):
     for bad in (0, -1, "x", None):
       self.assertEqual(config(ANCHOR_CONFIRMATIONS=bad), 12, bad)
 
-  def test_a_verified_anchor_is_reread_slowly_and_a_lost_receipt_is_mismatched(self):
+  def test_a_verified_anchor_is_reread_slowly_and_a_lost_receipt_changes_nothing(self):
     self.sweep()
     self.sweep(minutes=1)
     self.assertEqual(self.anchor()["status"], "verified")
@@ -900,7 +917,7 @@ class TestReceiptReadBack(AnchorCase):
     self.sweep(minutes=60)  # inside the six-hour re-read interval: not read
     self.assertEqual(self.anchor()["status"], "verified")
     self.sweep(minutes=6 * 60 + 2)
-    self.assertEqual((self.anchor()["status"], self.anchor()["reason"]), ("mismatched", "confirmation_lost"))
+    self.assertEqual(self.anchor()["status"], "verified")  # `confirmation_lost` is never persisted: an unserved receipt is no final fact
 
   def test_a_verified_anchor_whose_receipt_is_still_indexing_is_left_unchanged(self):
     # Codex gate 3 r2 C6: an indexing node has not answered "no such transaction"; nothing is lost
@@ -942,12 +959,25 @@ class TestReceiptReadBack(AnchorCase):
     with self.assertRaises(TimeoutError):
       ea.chain_lookup(reading(TimeoutError), "0x1")  # an RPC error or timeout is the caller's to keep the row on
 
-  def test_a_verified_anchor_that_no_longer_meets_finality_is_mismatched(self):
+  def test_a_verified_anchor_that_no_longer_meets_finality_is_left_as_it_is(self):
     self.sweep()
     self.sweep(minutes=1)
     self.chain.finalized = 10
     self.sweep(minutes=6 * 60 + 2)
-    self.assertEqual((self.anchor()["status"], self.anchor()["reason"]), ("mismatched", "confirmation_lost"))
+    self.assertEqual(self.anchor()["status"], "verified")
+    self.chain.finalized = 1000
+    self.chain.reorged[self.anchor()["block"]] = b"\x07" * 32  # finalized again, but on another fork: still not final
+    self.sweep(minutes=12 * 60 + 4)
+    self.assertEqual(self.anchor()["status"], "verified")
+
+  def test_a_verified_anchor_whose_receipt_is_final_in_another_block_is_block_changed(self):
+    self.sweep()
+    self.sweep(minutes=1)
+    self.store.put("engagement_anchor", self.tenant, self.eid, record={
+      **{k: v for k, v in self.anchor().items() if k not in ("kind", "ids", "schemaVersion", "namespace")}, "block": 7})
+    self.sweep(minutes=6 * 60 + 2)
+    row = self.anchor()
+    self.assertEqual((row["status"], row["reason"], row["final"], bool(row["block_hash"])), ("mismatched", "block_changed", True, True))
 
   def test_a_verified_anchor_that_still_reads_true_stays_verified(self):
     self.sweep()

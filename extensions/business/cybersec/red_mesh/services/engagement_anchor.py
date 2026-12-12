@@ -24,15 +24,16 @@ Rules the code below keeps:
   node broadcast. The registry anchors a key once, so the loser's transaction reverts and its sweep adopts the
   winner's hash: the final state is right and the cost is gas.
 - A `submitted` row with no receipt after `ANCHOR_DROP_SECONDS` reads the registry: anchored by another
-  transaction means adopt it; anchored by the same hash with no receipt for a second `ANCHOR_DROP_SECONDS`
-  means `mismatched` (`receipt_unavailable`, a resubmit can recover it); not anchored and a transaction the
+  transaction means adopt it; anchored by the same hash with no receipt is read again, never persisted as a
+  terminal state (`receipt_unavailable` is not one); not anchored and a transaction the
   node no longer knows means back to `pending` (`dropped`), sent again.
 - A row is `verified` only after its receipt is read back: chain, registry, attester, event, digest and
-  finality all hold. Finality: the receipt block is at or below the chain's `finalized` block; an RPC that
+  finality all hold. Finality (`_final`, the one model, RM-308): the receipt block is at or below the chain's `finalized` block AND the
+  canonical block at that height has the receipt's `blockHash` (a height alone may be an orphaned block); an RPC that
   answers the `finalized` call with JSON-RPC error -32602 or -32601 needs `ATTESTATION.ANCHOR_CONFIRMATIONS`
   blocks on top (default 12). Any other error reading the tag leaves the row as it is.
-- A `verified` row is read again every `ANCHOR_REREAD_SECONDS` under the same finality rule; a lost receipt or
-  a later mismatch moves it to `mismatched`.
+- A `verified` row is read again every `ANCHOR_REREAD_SECONDS` under the same finality rule; only final data
+  moves it to `mismatched` (a final mismatch, revert or moved block). A lost receipt, or a receipt that is not final, leaves it as it is.
 - One sweep makes at most `ANCHOR_BATCH` attempts (reads and sends alike), stops at `ANCHOR_BUDGET_SECONDS`
   counted from its start (readiness RPCs included; every RPC inside a row checks it first), and visits the row
   this node visited longest ago first (an in-memory map, so a row that cannot be read or written still goes to
@@ -697,7 +698,7 @@ def _submit(chain, store, kind, row):
       _stamp(chain, store, kind, ids, existing)  # another digest anchored in a block that is not final: no terminal state yet
       return False
     adopted = _adopted(outcome["found"])
-    adopted.update({"final": True} if not outcome["found"]["matches"] else {})
+    adopted.update({"final": True, "block_hash": outcome["found"]["block_hash"]} if not outcome["found"]["matches"] else {})
     status = adopted.pop("status")
     record = compose(status, **adopted, attempts=max(attempts, 1),
                      **({"submitted_at": chain.instant()} if status == "submitted" else {}))
@@ -742,20 +743,25 @@ def _rpc_code(exc):
   return code if type(code) is int else None
 
 
-def _final(chain, block):
-  """Whether `block` is final: at or below the `finalized` block; when the RPC answers that call with an
-  unsupported-tag error code, `ANCHOR_CONFIRMATIONS` blocks deep. Any other error propagates and the row stays."""
+def _final(chain, block, block_hash):
+  """THE finality model (RM-308): a block is final when it is at or below the `finalized` block (when the RPC answers that call with
+  an unsupported-tag error code, `ANCHOR_CONFIRMATIONS` blocks deep) AND the canonical block at that height has the hash the receipt
+  or event named. A height alone is not enough: the receipt may sit in an orphaned block. No hash is not final. Any other error
+  propagates and the row stays. Only final data may give a terminal state, positive or broken."""
+  if block_hash is None:
+    return False
   try:
-    return block <= int(chain.w3.eth.get_block("finalized")["number"])
+    deep = block <= int(chain.w3.eth.get_block("finalized")["number"])
   except Exception as exc:
     if _rpc_code(exc) not in _UNSUPPORTED_TAG_CODES:
       raise
-  return int(chain.w3.eth.block_number) - block >= chain.config["ANCHOR_CONFIRMATIONS"]
+    deep = int(chain.w3.eth.block_number) - block >= chain.config["ANCHOR_CONFIRMATIONS"]
+  return deep and registry.hex_hash(chain.w3.eth.get_block(block)["hash"]) == block_hash
 
 
 def _found_final(chain, found):
   """Whether the block of an anchoring event the registry returned is final."""
-  return _final(chain, found["block"])
+  return _final(chain, found["block"], found.get("block_hash"))
 
 
 def _checks(chain, subject, record, row, receipt):
@@ -792,31 +798,34 @@ def _judge(chain, store, kind, row, record):
     return False
   if receipt is None:
     if was_verified:
-      return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost")
+      return False  # a receipt not served now is no final fact: the row is read again
     return _missing_receipt(chain, store, kind, ids, record, subject, message)
   block = int(receipt["blockNumber"])
-  final = _final(chain, block)  # a reorg may still change a receipt in a block that is not final: no terminal state from it
+  block_hash = registry.hex_hash(receipt.get("blockHash"))
+  final = _final(chain, block, block_hash)  # a block that is not final may be reorged away: no terminal state from its receipt
   if receipt["status"] != 1:
     if was_verified:
-      return _write(chain, store, kind, ids, record, "mismatched", reason="reverted" if final else "confirmation_lost", **({"final": True} if final else {}))
+      return _write(chain, store, kind, ids, record, "mismatched", reason="reverted", block_hash=block_hash, final=True) if final else False
     # A revert of a key that is anchored (another node's transaction won) is adopted, never `failed`.
     found = _find(chain, subject, ids, message)
     if found is not None:
       return _adopt(chain, store, kind, ids, record, found)
     if not final:
       return False  # the row stays submitted and is read again
-    return _write(chain, store, kind, ids, record, "failed", reason="reverted", final=True)
+    return _write(chain, store, kind, ids, record, "failed", reason="reverted", block_hash=block_hash, final=True)
   checks = _checks(chain, subject, record, row, receipt)
   failed = [name for name, held in checks.items() if held is False]  # None: not decidable now, so it fails nothing
   if None not in checks.values():
     _clear_blocked(chain, record)  # the root was decided, whatever the finality says
   if failed:
     if not final:
-      return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost") if was_verified else False
-    return _write(chain, store, kind, ids, record, "mismatched", reason="mismatch: " + ",".join(failed), block=block, final=True)
+      return False
+    return _write(chain, store, kind, ids, record, "mismatched", reason="mismatch: " + ",".join(failed), block=block, block_hash=block_hash, final=True)
   if was_verified:
-    if block != record.get("block") or not final:
-      return _write(chain, store, kind, ids, record, "mismatched", reason="confirmation_lost")
+    if not final:
+      return False  # a verified row whose receipt is not final now stays as it is: no terminal state from it
+    if block != record.get("block"):
+      return _write(chain, store, kind, ids, record, "mismatched", reason="block_changed", block=block, block_hash=block_hash, final=True)
     if None in checks.values():
       return None  # nothing lost, but the root could not be recomputed: the row is not re-stamped as read
     return _write(chain, store, kind, ids, record, "verified", block=block)
@@ -833,7 +842,7 @@ def _adopt(chain, store, kind, ids, record, found):
     if not _found_final(chain, found):
       return False  # another digest anchored in a block that is not final: no terminal state yet
     return _write(chain, store, kind, ids, record, "mismatched", tx_hash=found["tx_hash"],
-                  reason="anchored_with_other_digest", final=True, drop=("nonce", "block"))
+                  reason="anchored_with_other_digest", block_hash=found["block_hash"], final=True, drop=("nonce", "block"))
   if found["tx_hash"] == record.get("tx_hash"):
     return _write(chain, store, kind, ids, record, "submitted")  # same hash: the drop clock keeps running
   return _write(chain, store, kind, ids, record, "submitted", tx_hash=found["tx_hash"], submitted_at=chain.instant(),
@@ -851,9 +860,7 @@ def _missing_receipt(chain, store, kind, ids, record, subject, message):
   found = _find(chain, subject, ids, message)
   if found is not None:
     if found["matches"] and found["tx_hash"] == record["tx_hash"]:
-      if age >= 2 * drop:
-        return _write(chain, store, kind, ids, record, "mismatched", reason="receipt_unavailable")
-      return False
+      return False  # the anchor is ours but the receipt is not served: `receipt_unavailable` is no terminal state, the row is read again
     return _adopt(chain, store, kind, ids, record, found)
   proof, _ = chain_lookup(chain.w3.eth.get_transaction, record["tx_hash"])
   if proof != audit_verify.MISMATCH:

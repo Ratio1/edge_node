@@ -372,6 +372,13 @@ def event_matches(event_name: str, event: dict, expected: dict) -> bool:
   return True
 
 
+def hex_hash(value):
+  """A block hash (`HexBytes`, bytes or hex text) as lowercase hex without `0x`; None when there is none."""
+  if value is None:
+    return None
+  return (bytes(value).hex() if isinstance(value, (bytes, bytearray)) else str(value).lower().removeprefix("0x"))
+
+
 def _log_topics(log):
   return [bytes(t) if not isinstance(t, str) else _bytes(t) for t in log["topics"]]
 
@@ -452,7 +459,7 @@ def anchored_at(w3, registry_address: str, function_name: str, scope_hash: bytes
 def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash: bytes, identity_hash: bytes,
                       expected: dict, from_block: int = 0, progress: dict = None):
   """The event that anchored a key, found from `anchoredAt` (a timestamp) by binary search to the one
-  block that holds it. `{"tx_hash", "event", "block", "matches"}`, or None when the key is not anchored or no log
+  block that holds it. `{"tx_hash", "event", "block", "block_hash", "matches"}`, or None when the key is not anchored or no log
   qualifies. A log qualifies only when the configured registry emitted it and its topics are the
   anchor's own tenant and execution; `matches` is True when its signed fields all equal `expected`
   (a mismatch is returned, not hidden, so the caller can keep it as evidence). The search starts at
@@ -528,7 +535,7 @@ def find_anchor_event(w3, registry_address: str, function_name: str, scope_hash:
     except Exception:
       malformed = True
       continue
-    found = {"tx_hash": tx_hash, "event": event, "block": int(low),
+    found = {"tx_hash": tx_hash, "event": event, "block": int(low), "block_hash": hex_hash(log.get("blockHash")),
              "matches": event_matches(event_name, event, expected)}
     if found["matches"]:
       return found

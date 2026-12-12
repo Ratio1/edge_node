@@ -32,10 +32,17 @@ from .test_audit_checkpoint import NAMESPACE, Memory, append, stored
 MATCH, MISMATCH, UNAVAILABLE, NOT_FINAL = av.MATCH, av.MISMATCH, av.UNAVAILABLE, "not_final"
 PROOFS = (MATCH, MISMATCH, UNAVAILABLE, NOT_FINAL)
 CHECK = {MATCH: "verified", MISMATCH: "no_receipt", UNAVAILABLE: "unavailable", NOT_FINAL: "not_final"}  # what `_check_row` answers
-STORED = ("mismatched", "failed", "failed_open", "failed_final")  # a checkpoint row's own stored status: never read from the chain
-# a stored revert verdict: `failed_open` records no finality (an old row: not proven), `failed_final` records `final: True` (a break)
+STORED = ("mismatched", "failed", "failed_open", "failed_final", "legacy_final", "lost", "unavail")  # a checkpoint row's own stored status: never read from the chain
+# A stored chain verdict is proven only with `final: True` AND the `block_hash` it was final at (`failed_final`: a break). `failed_open` records no
+# finality, `legacy_final` has `final` but no block hash (an old row), `lost` and `unavail` are `confirmation_lost` / `receipt_unavailable`, never
+# terminal: all four are not proven (RM-308 finality model).
 STORED_FIELDS = {"mismatched": {"status": "mismatched"}, "failed": {"status": "failed"},
-                 "failed_open": {"status": "failed", "reason": "reverted"}, "failed_final": {"status": "failed", "reason": "reverted", "final": True}}
+                 "failed_open": {"status": "failed", "reason": "reverted"},
+                 "failed_final": {"status": "failed", "reason": "reverted", "final": True, "block_hash": "cd" * 32},
+                 "legacy_final": {"status": "failed", "reason": "reverted", "final": True},
+                 "lost": {"status": "mismatched", "reason": "confirmation_lost", "final": True, "block_hash": "cd" * 32},
+                 "unavail": {"status": "mismatched", "reason": "receipt_unavailable"}}
+UNPROVEN = ("failed_open", "legacy_final", "lost", "unavail")
 DEFECTS = ("root",) + STORED
 INF = float("inf")
 TX = "0x" + "ab" * 32
@@ -95,7 +102,7 @@ def expect(scenario):
   hole = next((seq for seq in range(1, top + 1) if seq not in present and seq not in gapped), None)
   limit = INF if hole is None else hole
   lost = min(limit, gap[0] if gap else INF)  # the first slot nothing proves
-  states, mismatched, unproven, stored = [], [], [], []
+  states, mismatched, unproven, stored, unproven_rows = [], [], [], [], []
   previous, continuity = 0, False
   for low, high, proof, wrong in cps:
     if high >= limit:  # past the hole nothing is read, judged or credited
@@ -104,8 +111,9 @@ def expect(scenario):
       continue
     continuity = continuity or low != previous + 1  # a range that does not start where the last ended
     previous = high
-    if wrong == "failed_open":  # a stored revert without finality proves nothing: an unproven range, as an unavailable receipt is
+    if wrong in UNPROVEN:  # a stored verdict without final data proves nothing: an unproven range, as an unavailable receipt is, and coverage stops at its start even in an unread range
       proof, wrong = UNAVAILABLE, False
+      unproven_rows.append(low)
     if wrong in STORED:  # the row's own stored failure is a break whatever it holds, and no receipt was read for it
       stored.append(low)
     if wrong in STORED:
@@ -124,7 +132,7 @@ def expect(scenario):
   broken = bool(mismatched) or bool(stored) or behind or continuity
   partial = (gap is not None and gap[0] < limit) or bool(unproven)
   status = "broken" if broken else "replica_incomplete" if hole else "partial" if partial else "ok"
-  stop = min([lost] + unproven + mismatched + stored)  # coverage ends at the start of a range nothing proves, a stored failure too
+  stop = min([lost] + unproven + mismatched + stored + unproven_rows)  # coverage ends at the start of a range nothing proves, a stored failure too
   covered = max([0] + [high for state, (_, high, _, _) in zip(states, cps) if state == "verified" and high < stop])
   last = hole - 1 if hole else top
   return {"status": status, "hole": hole, "states": states, "covered": covered, "entries": last, "not_anchored": last - covered, "broken": broken}
@@ -151,7 +159,7 @@ def invariants(test, reply, scenario, expected, fill=False):
     test.assertTrue(found["kind"] in ("checkpoint", "head", "continuity") and (found["kind"] == "head" or hole is None or found["seq_to"] < hole), (scenario, reply))
   covered = reply["anchored_through"]
   for (low, high, _, wrong), state in zip(cps, states):
-    if wrong in STORED and (hole is None or high < hole):  # a stored failure is a break and ends the coverage at its range start
+    if wrong in STORED and (hole is None or high < hole):  # a stored failure ends the coverage at its range start; an unproven one is no break
       test.assertNotEqual(reply["status"], "ok", (scenario, reply))
       test.assertTrue(covered < low, (scenario, reply))
   if covered:
@@ -192,6 +200,9 @@ def pure_scenarios():
       for cps in checkpoint_sets(n, (MATCH, UNAVAILABLE)):
         for present in slot_sets(n, outside=set(range(low, high + 1))):
           yield (n, present, (low, high), n, cps)
+  for slot in range(1, 5):  # overlapping ranges over one unreadable compacted slot, the rest present (Codex gate 5 r1 finding 3)
+    for cps in overlap_sets(4, (MATCH, UNAVAILABLE)):
+      yield (4, frozenset(range(1, 5)) - {slot}, (slot, slot), 4, cps)
 
 
 # --- the service level: `verify_chain` with its caches ----------------------------------------------------
@@ -264,6 +275,10 @@ COUNTEREXAMPLES = {
   "1 unavailable range 1-2, 3-4 verified": (4, ALL4, None, 4, ((1, 2, UNAVAILABLE, False), (3, 4, MATCH, False))),
   "5 hole at 2, head 3, checkpoint ending at 4": (4, frozenset({1, 3, 4}), None, 3, ((1, 4, MATCH, False),)),
   "g4-1 verified 1-2 before a hole at 3, a stored failure over 2-4": (4, frozenset({1, 2, 4}), None, 4, ((1, 2, MATCH, False), (2, 4, MATCH, "failed"))),
+  "g5-3 verified 1-2, slot 3 unreadable, an unproven stored revert over 2-4": (4, frozenset({1, 2, 4}), (3, 3), 4, ((1, 2, MATCH, False), (2, 4, MATCH, "failed_open"))),
+  "g5-3b the same with a legacy final row without a block hash": (4, frozenset({1, 2, 4}), (3, 3), 4, ((1, 2, MATCH, False), (2, 4, MATCH, "legacy_final"))),
+  "g5-4 a stored receipt_unavailable is no break": (2, frozenset({1, 2}), None, 2, ((1, 2, MATCH, "unavail"),)),
+  "g5-1 a stored confirmation_lost is no break": (2, frozenset({1, 2}), None, 2, ((1, 2, MATCH, "lost"),)),
   "6 checkpoint 1-4 over an unreadable range at 2, endpoint differs": (4, frozenset({1, 3, 4}), (2, 2), 4, ((1, 4, MATCH, "root"),)),
 }
 SERVICE_COUNTEREXAMPLES = {
@@ -326,3 +341,53 @@ class TestEveryProofState(unittest.TestCase):
     self.assertEqual(seen, set(SERVICE_COUNTEREXAMPLES.values()))
     self.assertGreater(count, 8000)
     print(f"[property] verify_chain scenarios: {count}")
+
+
+# --- the finality model of one receipt (`_check_row`), then the verifier (Codex gate 5 r1) ---------------------------------------------
+
+class FinalityChain:
+  """Just enough chain for `_check_row`: one receipt, the `finalized` height and the canonical hash of every height."""
+
+  def __init__(self, receipt, finalized, canonical):
+    self.receipt, self.finalized, self.canonical = receipt, finalized, canonical
+    self.eth = SimpleNamespace(get_transaction_receipt=lambda tx: self.receipt, get_block=self.get_block, block_number=10**6)
+
+  def get_block(self, number):
+    return {"number": self.finalized} if number == "finalized" else {"number": number, "hash": self.canonical(number)}
+
+
+def finality_check(*, verified, reverted, moved, tag_covers, canonical_matches):
+  """What `_check_row` answers for a row whose receipt is in block 120 (the row says 120, or 118 when `moved`)."""
+  hash_a, hash_b = b"\xaa" * 32, b"\xbb" * 32
+  receipt = {"status": 0 if reverted else 1, "blockNumber": 120, "blockHash": hash_a, "logs": []}
+  chain = SimpleNamespace(w3=FinalityChain(receipt, 120 if tag_covers else 119, lambda number: hash_a if canonical_matches else hash_b),
+                          config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800, "ANCHOR_CONFIRMATIONS": 12}, expected_chain_id=1, attestor_role=None)
+  row = {"registry": "0x" + "11" * 20, "chain_id_evm": 1, "tx_hash": TX, "status": "verified" if verified else "submitted", "seq_from": 1, "seq_to": 2,
+         "root_hash": "00" * 32, "chain_id_hash": "00" * 32, "attester": "0x" + "22" * 20, **({"block": 118 if moved else 120} if verified else {})}
+  with patch.object(acv, "audit_message", lambda row: {"chainIdHash": b"", "seqFrom": 1, "seqTo": 2, "rootHash": b""}):
+    return acv._check_row(chain, row)
+
+
+class TestFinalityModel(unittest.TestCase):
+  def test_only_a_receipt_at_or_below_the_finalized_block_on_the_canonical_chain_gives_a_terminal_answer(self):
+    count = 0
+    for verified, reverted, moved, tag_covers, canonical_matches in itertools.product((True, False), repeat=5):
+      if moved and not verified:
+        continue  # a submitted row has no recorded block to have moved from
+      count += 1
+      check = finality_check(verified=verified, reverted=reverted, moved=moved, tag_covers=tag_covers, canonical_matches=canonical_matches)
+      final = tag_covers and canonical_matches
+      expected = ("confirmation_lost" if verified else "not_final") if not final else "block_changed" if moved else "reverted" if reverted else "no_event"
+      with self.subTest(verified=verified, reverted=reverted, moved=moved, tag=tag_covers, canonical=canonical_matches):
+        self.assertEqual(check, expected)
+        self.assertEqual(av.chain_proof(check), MISMATCH if final else UNAVAILABLE)  # a break needs final data
+        reply = av.verify_entries(ITEMS[:2], chain_id=NAMESPACE, chain_checks={2: check},
+                                  checkpoints=[{"seq_from": 1, "seq_to": 2, "root_hash": ITEMS[1]["entry_hash"], "status": "verified" if verified else "submitted", "tx_hash": TX}])
+        self.assertEqual((reply["status"] == "broken", reply["checkpoints"][0]["status"]), (final, "mismatched" if final else "not_checked"))
+    self.assertEqual(count, 24)
+
+  def test_a_receipt_with_no_block_hash_is_not_final(self):
+    receipt = {"status": 0, "blockNumber": 120, "logs": []}
+    chain = SimpleNamespace(w3=FinalityChain(receipt, 1000, lambda number: b"\xaa" * 32), config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800, "ANCHOR_CONFIRMATIONS": 12}, expected_chain_id=1)
+    row = {"registry": "0x" + "11" * 20, "chain_id_evm": 1, "tx_hash": TX, "status": "submitted"}
+    self.assertEqual(acv._check_row(chain, row), "not_final")
