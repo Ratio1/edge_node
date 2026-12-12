@@ -53,7 +53,10 @@ DEEPLOY_WALLET_MESSAGE_PREFIX = "Please sign this message for Deeploy: "
 # A metadata override must not redirect the broker account or change its transport trust settings.
 DAUTH_BROKER_PROFILE_KEYS = frozenset({
   "EE_MQTT_HOST", "EE_MQTT_HOSTS", "EE_MQTT_HOST_SEED", "EE_MQTT_USER", "EE_MQTT_PORT",
-  "EE_MQTT_CERT", "EE_CERT_PATH", "EE_MQTT_SECURED", "EE_SECURED",
+  "EE_MQTT_CERT", "EE_MQTT_SECURED", "EE_MQTT_SUBTOPIC",
+  # Standalone SDK sessions also read these operator-provisioned aliases.
+  "EE_HOSTNAME", "EE_HOST", "EE_USERNAME", "EE_USER", "EE_PASSWORD", "EE_PASS", "EE_PWD", "EE_PORT",
+  "EE_CERT_PATH", "EE_SECURED", "EE_SUBTOPIC",
 })
 
 
@@ -1366,7 +1369,9 @@ class _DauthMixin(object):
     if is_node:
       tags = self.fetch_node_tags(node_address_eth=sender_eth_address)
       if isinstance(tags, dict):
-        protected = STOCK_CREDENTIAL_KEYS | DAUTH_BROKER_PROFILE_KEYS | {comm_key, self.cfg_comms_hosts_key}
+        protected = STOCK_CREDENTIAL_KEYS | DAUTH_BROKER_PROFILE_KEYS | {
+          comm_key, self.cfg_comms_hosts_key, self.cfg_comms_host_seed_key,  # Include configured routing aliases.
+        }
         for key, value in tags.items():
           if key == "EE_GITVER" and (value is None or isinstance(value, str) and not value.strip()):
             omit_git_token = True  # Preserve explicit per-node withholding after the private read below.

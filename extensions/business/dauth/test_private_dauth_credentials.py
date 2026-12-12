@@ -1,16 +1,20 @@
 """Exercise the Edge issuer's private credential handoff and recipient scopes."""
 
 import secrets
+import tempfile
 import unittest
-from types import SimpleNamespace
+from datetime import datetime, timedelta, timezone
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from naeural_core import constants as ct
+from ratio1.bc import base as bc_base
 from ratio1.const.base import dAuth
 
 from constants import ADMIN_PIPELINE, DAUTH_CLOUDFLARE_KEYS
 from extensions.business.dauth import dauth_mixin
 from extensions.business.dauth.dauth_grants import STOCK_CREDENTIAL_KEYS
+from extensions.business.dauth.test_dauth_oracle_secret import _engine
 from extensions.business.dauth.test_dauth_registry_gating import DauthManagerPlugin
 from extensions.business.dauth.test_dauth_revoked_nodes import ALLOWED, REVOKED, _auth_body, _harness
 
@@ -43,6 +47,7 @@ class PrivateDauthIssuerTests(unittest.TestCase):
     # A configured tag must neither lower a stock key's eligibility nor replace its authoritative value.
     self.issuer.fetch_node_tags = lambda **kwargs: {
       **dict.fromkeys(self.values, "stale-tag"), "EE_MQTT_HOST": "unrelated-broker", "EE_NT_IS_KYB": 1,
+      "EE_HOSTNAME": "unrelated-broker", "EE_PASSWORD": "stale-alias", "EE_MQTT_SUBTOPIC": "unrelated-topic",
       "EE_CUSTOM_SETTING": "retained",
     }
     shared = {"EE_MQTT", "EE_GITVER"}
@@ -143,3 +148,98 @@ class PrivateDauthIssuerTests(unittest.TestCase):
     self.provider.assert_not_called()
     for signature, key in DAUTH_CLOUDFLARE_KEYS.items():
       self.assertEqual(ADMIN_PIPELINE[signature]["CLOUDFLARE_TOKEN"], "$" + key)
+
+  def test_signed_get_auth_data_at_real_endpoint(self):
+    from extensions.business.dauth.dauth_manager import DauthManagerPlugin as IssuerEndpoint
+    from extensions.utils.runtime_dauth import runtime_dauth_credentials as core_api
+
+    # Bind the actual endpoint, registry result reader and signer around owned test keys and registry facts.
+    with tempfile.TemporaryDirectory() as root:
+      server, server_logs = _engine(root, "managed-issuer")
+      client, client_logs = _engine(root, "licensed-client")
+      issuer = self.issuer
+      # Fixed versions keep the nine-build compatibility fixture useful as the project version advances.
+      issuer.ee_ver, issuer.ee_core_ver, issuer.ee_sdk_ver = "2.10.901", "7.7.368", "3.5.78"
+      issuer.bc.verify, issuer.bc.sign = server.verify, server.sign
+      issuer.bc.node_eth[client.address] = client.eth_address
+      issuer.node_id, issuer.time_alive = "fixture-issuer", 1
+      issuer.datetime, issuer.timezone, issuer.timedelta = datetime, timezone, timedelta
+      issuer.netmon = SimpleNamespace(epoch_manager=SimpleNamespace(get_current_epoch=lambda: 1))
+      for name in (
+        "get_auth_data", "_is_dauth_server_enabled", "_DauthManagerPlugin__get_response",
+        "_DauthManagerPlugin__sign", "_DauthManagerPlugin__get_current_epoch",
+      ):
+        setattr(issuer, name, MethodType(getattr(IssuerEndpoint, name), issuer))  # Keep the production response path.
+
+      def signed_reply(app=issuer.ee_ver, *, old_sdk=False, invalid=False):
+        # Old SDK callers declare only an SDK version. Old Edge callers declare all three versions.
+        request = {
+          "sender_app_ver": None if old_sdk else app,
+          "sender_core_ver": None if old_sdk else "7.7.365",
+          "sender_sdk_ver": "3.5.74" if old_sdk else "3.5.78",
+          "sender_alias": "fixture-client", "nonce": secrets.token_hex(4),
+        }
+        client.sign(request, use_digest=True)  # Sign exactly the request fields the endpoint receives.
+        if invalid:
+          request["sender_alias"] = "changed-after-signing"
+        reply = issuer.get_auth_data(request)
+        self.assertTrue(client.verify(reply, log_hash_sign_fails=False).valid)
+        self.assertEqual(reply["EE_SENDER"], server.address)
+        return reply
+
+      holder = core_api.RuntimeDauthCredentials()
+      holder.accept({**self.values, "EE_SUPERVISOR": True})
+      issuer.global_shmem[core_api.DAUTH_CREDENTIALS_KEY] = holder
+      with patch.object(dauth_mixin, "runtime_dauth_credentials", core_api):
+        issuer._dauth_server_enabled = True  # Supply the result of the registry refresh without network access.
+        node_keys = {"EE_MQTT", "EE_GITVER", "EE_SWARM_KEY_CONTENT_BASE64", "EE_IPFS_API_KEY_BASE64"}
+        self.assertEqual(signed_reply()[dAuth.DAUTH_SUBKEY].keys() & STOCK_CREDENTIAL_KEYS, node_keys)
+        self.assertEqual(signed_reply(app="2.10.900")[dAuth.DAUTH_SUBKEY].keys() & STOCK_CREDENTIAL_KEYS, node_keys)
+        self.assertEqual(signed_reply(old_sdk=True)[dAuth.DAUTH_SUBKEY].keys() & STOCK_CREDENTIAL_KEYS, {"EE_MQTT", "EE_GITVER"})
+        self.assertIn("too old", signed_reply(app="2.10.880")[dAuth.DAUTH_SUBKEY]["error"])
+        invalid_auth = signed_reply(invalid=True)[dAuth.DAUTH_SUBKEY]
+        self.assertIn("Invalid request signature", invalid_auth["error"])
+        self.assertTrue(invalid_auth.keys().isdisjoint(STOCK_CREDENTIAL_KEYS))
+
+        issuer.unique_identification = (ct.CONST_ADMIN_PIPELINE_NAME, "DAUTH_MANAGER", "LOCAL_ALTERNATE")
+        issuer.bc.protocol_oracles = [client.address]  # The same requester can change registration tiers.
+        issuer.bc.dauth_oracle = False
+        auth = signed_reply()[dAuth.DAUTH_SUBKEY]
+        self.assertTrue(auth["EE_MQTT"] == self.values["EE_MQTT"])
+        self.assertNotIn("EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER", auth)
+        self.assertTrue(auth["EE_CLOUDFLARE_TOKEN_RELEASE_APP"] == self.values["EE_CLOUDFLARE_TOKEN_RELEASE_APP"])
+        issuer.bc.dauth_oracle = True
+        auth = signed_reply()[dAuth.DAUTH_SUBKEY]
+        self.assertTrue(auth["EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER"] == self.values["EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER"])
+
+        # A new grant generation removes the old token even if old local sources still advertise it.
+        issuer.os_environ.update(self.values)
+        issuer.fetch_node_tags = lambda **kwargs: self.values
+        rotated_password = secrets.token_hex(24)
+        holder.accept({"EE_MQTT": rotated_password, "EE_SUPERVISOR": False})
+        auth = signed_reply()[dAuth.DAUTH_SUBKEY]
+        self.assertNotIn("EE_GITVER", auth)
+        self.assertTrue(auth["EE_MQTT"] == holder.get("EE_MQTT"))
+        self.assertTrue(all(auth[key] is None for key in DAUTH_CLOUDFLARE_KEYS.values()))
+
+        with patch.object(core_api, "get_dauth_credentials", wraps=core_api.get_dauth_credentials) as lookup:
+          issuer._dauth_server_enabled = False
+          refused = signed_reply()
+          self.assertIn("not registered", refused["error"])
+          self.assertNotIn(dAuth.DAUTH_SUBKEY, refused)
+          issuer._dauth_server_enabled = True
+          issuer.unique_identification = ("workload", "DAUTH_MANAGER", "LOCAL_ALTERNATE")
+          refused = signed_reply()
+          self.assertIn("admin_pipeline", refused["error"])
+          self.assertEqual(refused[dAuth.DAUTH_SUBKEY], {"error": refused["error"]})
+
+          # The ordinary SDK consumes auth.error from the signed response and prints the placement hint.
+          http_reply = Mock(status_code=200)
+          http_reply.json.return_value = {"result": refused}
+          with patch.object(bc_base.requests, "post", return_value=http_reply):
+            self.assertFalse(client.dauth_autocomplete(dauth_endp="https://fixture.invalid/get_auth_data", max_tries=1))
+          self.assertTrue(any("admin_pipeline" in line for line in client_logs))
+          lookup.assert_not_called()
+
+      diagnostics = server_logs + client_logs + self.messages
+      self.assertFalse(any(value in line for value in (*self.values.values(), rotated_password) for line in diagnostics))
