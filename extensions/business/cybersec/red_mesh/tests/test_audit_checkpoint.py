@@ -2378,19 +2378,13 @@ class TestRpcPost(unittest.TestCase):
     for call in self.requests:
       self.assertLessEqual(call["timeout"], 5.0)
 
-  def test_a_body_dripped_past_the_deadline_is_unavailable_at_the_deadline(self):
-    """`requests` bounds each socket read, not the exchange: a slow body must still end by the deadline."""
-    release = threading.Event()
-    self.addCleanup(release.set)
-
-    def slow(url, **kwargs):
-      release.wait(5)
-      raise ConnectionError("late")
-    started = time.monotonic()
-    with patch.object(acv, "_monotonic", time.monotonic), patch.object(acv, "requests", SimpleNamespace(post=slow)):
-      with self.assertRaises(acv.RpcUnavailable):
-        self.read(budget=1.05, timeout=5.0)
-    self.assertLess(time.monotonic() - started, 2.0)
+  def test_an_answer_decoded_after_the_deadline_is_not_accepted(self):
+    """A reply whose decoding ends past the deadline is unavailable, never a late result."""
+    def late(content):
+      self.clock[0] += 100.0
+      return {"result": "0x1"}
+    with patch.object(acv.json, "loads", late), self.assertRaises(acv.RpcUnavailable):
+      self.read()
 
   def test_a_429_is_retried_and_then_answers(self):
     self.script = [(429, 0.0), (429, 0.0), (200, 0.0)]
@@ -2436,3 +2430,71 @@ class TestRpcReaderShapes(unittest.TestCase):
       eth.get_transaction_receipt("0x01")
     with self.assertRaises(acv.BlockNotFound):
       eth.get_block(5)
+
+
+class TestRpcPostOverARealSocket(unittest.TestCase):
+  """`_rpc_post` against a local HTTP server that stalls: `requests` alone bounds only each socket read."""
+
+  def setUp(self):
+    import http.server
+    self.release = threading.Event()
+    self.hits = []
+    case = self
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+      protocol_version = "HTTP/1.1"
+
+      def log_message(self, *args):
+        pass
+
+      def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        case.hits.append(self.path)
+        status = int(self.path[1:4])
+        self.send_response(status)
+        self.send_header("Content-Length", "100")
+        self.end_headers()
+        if self.path.endswith("/drip"):
+          self.wfile.write(b"x" * 10)
+        self.wfile.flush()
+        case.release.wait(5)  # the rest of the body never comes
+    self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    self.url = lambda path: f"http://127.0.0.1:{self.server.server_port}{path}"
+    threading.Thread(target=self.server.serve_forever, daemon=True).start()
+    self.addCleanup(self.server.server_close)
+    self.addCleanup(self.server.shutdown)
+    self.addCleanup(self.release.set)
+    sleeper = patch.object(acv, "_sleep", lambda seconds: None)
+    sleeper.start()
+    self.addCleanup(sleeper.stop)
+
+  def read(self, path, budget):
+    check = ea.budget_check(time.monotonic, time.monotonic(), budget)
+    started = time.monotonic()
+    try:
+      return acv._rpc_post(self.url(path), "eth_chainId", [], check, 5.0)
+    finally:
+      self.elapsed = time.monotonic() - started
+
+  def workers(self):
+    time.sleep(0.3)
+    return [t for t in threading.enumerate() if t.name == "audit-rpc-exchange" and t.is_alive()]
+
+  def test_a_stalled_ok_body_is_unavailable_at_the_deadline_and_the_worker_ends(self):
+    with self.assertRaises(acv.RpcUnavailable):
+      self.read("/200/drip", 1.2)
+    self.assertLess(self.elapsed, 1.8)
+    self.assertEqual(self.workers(), [])
+
+  def test_an_error_status_does_not_wait_for_its_body(self):
+    with self.assertRaises(acv.RpcUnavailable):
+      self.read("/503/stall", 5.0)
+    self.assertLess(self.elapsed, 1.0)
+    self.assertEqual(self.hits, ["/503/stall"])
+    self.assertEqual(self.workers(), [])
+
+  def test_a_429_with_a_stalled_body_is_retried_without_waiting_for_the_body(self):
+    with self.assertRaises(acv.RpcUnavailable):
+      self.read("/429/stall", 5.0)
+    self.assertLess(self.elapsed, 2.0)
+    self.assertEqual(len(self.hits), acv.RATE_LIMIT_TRIES)
