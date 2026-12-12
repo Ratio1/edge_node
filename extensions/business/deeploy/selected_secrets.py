@@ -143,10 +143,11 @@ def restore_per_node_response_shape(original, canonical):
   return result
 
 
-def inherit_selections(pipeline, prior_pipeline, placeholder, identity_aliases=None):
+def inherit_selections(pipeline, prior_pipeline, placeholder, identity_aliases=None, managed_secret_relocations=None):
   """Omission preserves metadata; explicit removal cannot publish a hidden value."""
   prior_instances = dict(iter_instances(prior_pipeline))
   for identity, instance in iter_instances(pipeline):
+    relocations = (managed_secret_relocations or {}).get(identity, {})
     identity = (identity_aliases or {}).get(identity, identity)
     prior = prior_instances.get(identity, {})
     previous = prior.get("SECRET_PATHS", [])
@@ -157,8 +158,17 @@ def inherit_selections(pipeline, prior_pipeline, placeholder, identity_aliases=N
     if not isinstance(current, list):
       raise ValueError("Invalid SECRET_PATHS metadata.")
     canonicalize_selected_per_node_config(instance, previous + current)
+    paths = []
     for path in previous:
       selected_value_paths(prior, path)
+      # Only a verified copy can replace the prior value at the same textual selector.
+      if not relocations.get(tuple(path), (None, False))[1]:
+        paths.append(path)
+    for path, (source, copied) in relocations.items():
+      # Check authored values at their effective prior path on explicit removal, without selecting them.
+      if list(source) in previous and (explicit or copied):
+        paths.append(list(path))
+    for path in paths:
       try:
         path_value(instance, path)
       except ValueError:

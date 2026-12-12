@@ -1149,16 +1149,19 @@ class _DeeployMixin:
     """
     redacted_configs = {}
     merged_new_secrets = None
+    managed_secret_relocations = {}  # Only trusted preparation can record the source of a moved credential.
     pipeline_configs = self._prepare_runner_storage_configs(
       pipeline_configs, prior_pipeline, identity_aliases=current_identity_aliases,
       allow_network_reset=allow_network_reset,
       issue_cstore_auth=issue_cstore_auth, trusted_inputs=not issue_cstore_auth,
+      managed_secret_relocations=managed_secret_relocations,
     )
     for node, pipeline in pipeline_configs.items():
       pipeline = self.deepcopy(pipeline)
       inherit_selections(
         pipeline, prior_pipeline, DEEPLOY_DAUTH_SECRET_PLACEHOLDER,
         identity_aliases=current_identity_aliases,
+        managed_secret_relocations=managed_secret_relocations.get(node),
       )
       redacted, new_secrets = self._extract_and_redact_deeploy_dauth_secrets(pipeline)
       redacted_configs[node] = redacted
@@ -2722,7 +2725,7 @@ class _DeeployMixin:
 
   def _prepare_runner_storage_configs(
     self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None, allow_network_reset=False,
-    inherit_cstore_auth=True, issue_cstore_auth=True, trusted_inputs=False,
+    inherit_cstore_auth=True, issue_cstore_auth=True, trusted_inputs=False, managed_secret_relocations=None,
   ):
     """
     Preserve owner runner settings, validate the effective target and prepare CStore auth.
@@ -2745,6 +2748,8 @@ class _DeeployMixin:
         Allow only settings from a signed create or settings edit to issue missing values.
     trusted_inputs : bool, optional
         The desired configs are copies of previously saved rows for an internal mutation.
+    managed_secret_relocations : dict, optional
+        Receives changed credential paths by node and runner, with the authorized source and whether Edge copied the value.
 
     Returns
     -------
@@ -2807,10 +2812,10 @@ class _DeeployMixin:
       if retained:
         instance[CANONICAL_PER_NODE_CONFIG_KEY] = retained
 
-    def retain_restored_selections(instance, authored, previous):
+    def retain_restored_selections(instance, authored, previous, relocations):
       current, previous_paths = instance.get("SECRET_PATHS"), previous.get("SECRET_PATHS")
-      if not isinstance(current, list) or not isinstance(previous_paths, list) or not previous_paths:
-        return  # Keep omission meaningful and let generic validation handle malformed metadata.
+      if not isinstance(previous_paths, list) or not previous_paths:
+        return  # The generic validator still checks metadata that was absent or malformed.
       authored_overlays = self._runner_storage_overlays(authored)
       scopes = [(None, (), instance, authored)]  # The base ENV has no selector prefix.
       for selector, (raw, overlay) in self._runner_storage_overlays(instance).items():
@@ -2822,8 +2827,9 @@ class _DeeployMixin:
           continue
         authored_env = next((env for name, env in sent.items() if name.upper() == "ENV"), {}) if selector else sent.get("ENV", {})
         for key in CSTORE_AUTH_SECRET_ENV_KEYS:
-          if key not in restored_env or (isinstance(authored_env, dict) and key in authored_env):
-            continue  # Signed values, even placeholders, must follow the ordinary removal validation.
+          if key not in restored_env:
+            continue
+          copied = not isinstance(authored_env, dict) or key not in authored_env
           path = ["ENV", key]
           prior_path = path
           if selector:
@@ -2833,7 +2839,9 @@ class _DeeployMixin:
             kind, target = selector
             section = {"default": ["default"], "index": ["byIndex", str(target)], "node": ["byNode", target]}[kind]
             path = [CANONICAL_PER_NODE_CONFIG_KEY, *section, *path]
-          if prior_path in previous_paths and path not in current:
+          if prior_path is not None and prior_path != path:
+            relocations[tuple(path)] = (tuple(prior_path), copied)  # Index reuse alone does not establish provenance.
+          if copied and isinstance(current, list) and prior_path in previous_paths and path not in current:
             current.append(path)  # Only an automatically restored value inherits an explicit selection.
 
     prepared = {node: copy.deepcopy(pipeline) for node, pipeline in pipeline_configs.items()}
@@ -2894,7 +2902,10 @@ class _DeeployMixin:
             inherit(overlay, previous_overlay, overlay=True)
         if inherit_cstore_auth:
           # Classify the copied values before opt-in can provision or reuse a logical runner's default binding.
-          retain_restored_selections(instance, authored, previous)
+          relocations = {}
+          retain_restored_selections(instance, authored, previous, relocations)
+          if relocations and managed_secret_relocations is not None:
+            managed_secret_relocations.setdefault(node, {})[identity] = relocations
         authored_overlays = self._runner_storage_overlays(authored)
         if allow_network_reset and not saved_input and authored.get("EDGE_NODE_NETWORKING", False) is None:
           instance.pop("EDGE_NODE_NETWORKING")  # Clearing the base leaves Automatic as its fallback.

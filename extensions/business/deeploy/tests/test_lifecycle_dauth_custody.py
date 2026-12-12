@@ -340,6 +340,78 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
           self.assertIs(effective["CSTORE_ENABLED"], False)
           self.assertTrue(actual is None)  # Keep credential material out of failed assertions.
 
+  def assert_reordered_index_preserves_managed_selection(self, *, explicit):
+    self.coordinator.sanitize_name = str
+    initial = pipeline()
+    initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    credentials = {"A": "synthetic-binding-for-A", "B": "synthetic-binding-for-B"}
+    placement = ["A", "B"]
+    path = ["PER_NODE_CONFIG", "byIndex", "0", "ENV"]
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    instance = initial["PLUGINS"][0]["INSTANCES"][0]
+    instance["ENV"]["BASE_ORDINARY"] = "synthetic-base-selection"
+    instance.update(CSTORE_ENABLED=True, PER_NODE_TARGET_NODES=placement, PER_NODE_CONFIG={"byIndex": {
+      "0": {"ENV": {key: credentials["A"], "ORDINARY": "synthetic-selected"}},
+      "1": {"ENV": {key: credentials["B"]}},
+    }}, SECRET_PATHS=[["ENV", "BASE_ORDINARY"], [*path, key], [*path, "ORDINARY"]])
+    auth = {"escrow_owner": "owner"}
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "selected-index-create"}, auth_result=auth,
+      app_id="app", configs=dict.fromkeys(placement, initial), prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    previous = self.active()
+    desired = copy.deepcopy(initial)
+    reordered = ["B", "A"]
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = reordered
+    edited = desired["PLUGINS"][0]["INSTANCES"][0]
+    edited.update(PER_NODE_TARGET_NODES=reordered, PER_NODE_CONFIG={"BY_INDEX": {"00": {"env": {}}, "01": {"env": {}}}})
+    if explicit:
+      edited["SECRET_PATHS"] = []
+      edited["ENV"].pop("BASE_ORDINARY")
+    else:
+      edited.pop("SECRET_PATHS")
+      edited["ENV"]["BASE_ORDINARY"] = dAuth.DAUTH_SECRET_PLACEHOLDER
+
+    def admit(case, config):
+      return self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": case, "expected_revision": 1}, auth_result=auth,
+        app_id="app", configs=dict.fromkeys(reordered, config), prior_pipeline=previous, is_create=False,
+      )
+
+    if explicit:
+      # Refuse authored masks at both the old textual slot and its new physical target.
+      for index, name in (("00", "ORDINARY"), ("00", key), ("01", key)):
+        with self.subTest(index=index, supplied_mask=name):
+          authored = copy.deepcopy(desired)
+          overlay = authored["PLUGINS"][0]["INSTANCES"][0]["PER_NODE_CONFIG"]["BY_INDEX"][index]
+          overlay["env"] = {name: dAuth.DAUTH_SECRET_PLACEHOLDER}
+          with self.assertRaisesRegex(ValueError, "Removing a secret selection requires replacement plaintext"):
+            admit("unselected-caller-mask", authored)
+
+    edited_operation = self.operation(admit("selected-index-swap", desired)["operation_id"])
+    self.finalize(edited_operation)
+    self.assertEqual(edited_operation["outcome"], "succeeded")
+    for node in reordered:
+      saved = self.coordinator.known[node][0]
+      saved_row = saved["PLUGINS"][0]["INSTANCES"][0]
+      expected = [["PER_NODE_CONFIG", "byIndex", "1", "ENV", key]]
+      if not explicit:
+        expected.append(["ENV", "BASE_ORDINARY"])
+      self.assertCountEqual(saved_row["SECRET_PATHS"], expected)
+      self.assertFalse(any(value in str(saved) for value in credentials.values()))
+      bundle = self.dauth._load_revision_runner_secret_bundle("7", saved["DEEPLOY_SPECS"]["secret_revision"], node)
+      runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+      materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, reordered.index(node))
+      self.assertTrue(materialized[0]["INSTANCES"][0]["ENV"][key] == credentials[node])
+
+  def test_reordered_index_selects_only_the_previously_selected_cstore_binding(self):
+    self.assert_reordered_index_preserves_managed_selection(explicit=True)
+
+  def test_reordered_index_inherits_managed_and_ordinary_selections_on_omission(self):
+    self.assert_reordered_index_preserves_managed_selection(explicit=False)
+
   def test_scaled_storage_redistribution_accepts_signed_logical_survivor(self):
     self.coordinator.sanitize_name = str
     unique = iter(range(10))
