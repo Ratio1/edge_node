@@ -351,7 +351,7 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   Merges into the stored entry; a field changed on both sides to different values (or a clear after
   any edit), or on a scores-only patch a control outside the stored assurance level, raises 409
   `assessment_field_conflict` and nothing is written. With header keys (revision-checked) a control
-  outside the level is pruned, as on a legacy save. Evidence never conflicts. Other keys of `patch` are header fields and go
+  outside the merged level is pruned, as on a legacy save, before any conflict or value check. Evidence never conflicts. Other keys of `patch` are header fields and go
   through `apply_patch` unchanged.
 
   Order: (1) each patched value alone (type and range, without the stored entry or the other
@@ -370,19 +370,25 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   rules = pack_rules(pack)
   # The rules that tie one field to another (a rationale required by a status) are checked on the merged entry.
   alone = {**rules, "exclusion_reason_required": False, "justification_required": False}
+  merged_level = row.get("assurance_level")
   if "assurance_level" in patch:
-    normalize_level(patch["assurance_level"], pack)  # an invalid level is a 400 before any conflict
-  # A header key keeps the whole-revision check, so the caller saw the stored level: a control its own level change (or the
-  # level it saw) leaves out is pruned, as on a legacy save. A scores-only patch carries no revision, so the level may have
-  # moved since the caller's view: a control outside it conflicts.
-  level = None if set(patch) - {"scores"} else row.get("assurance_level")
+    merged_level = normalize_level(patch["assurance_level"], pack)  # an invalid level is a 400 before any conflict
+  # A header key keeps the whole-revision check, so the caller saw the stored level: a control outside the merged level
+  # (its own level change, or the level it saw) is pruned, as on a legacy save, so it can neither conflict nor be refused.
+  # A scores-only patch carries no revision, so the level may have moved since the caller's view: a control outside it conflicts.
+  header = bool(set(patch) - {"scores"})
+  level = None if header else row.get("assurance_level")
   in_scope = {c["ref_id"] for c in controls_for_level(pack, level)} if level is not None else None
+  pruned = ({c["ref_id"] for c in pack["controls"]} - {c["ref_id"] for c in controls_for_level(pack, merged_level)}
+            if header and merged_level is not None else set())
   stored_scores = row.get("scores") or {}
   ops, conflicts = {}, []
   for ref_id, op in incoming.items():
     seen = {} if base.get(ref_id) is None else base[ref_id]  # absent or null = the editor saw nothing
     if not isinstance(seen, dict) or not (op is None or isinstance(op, dict)) or not _base_shape_ok(seen):
       raise AssessmentInvalid("invalid_request")
+    if ref_id in pruned:
+      continue  # apply_patch drops its stored entry with the level
     have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
     moved = _moved_since(have, seen)
     if op is None:

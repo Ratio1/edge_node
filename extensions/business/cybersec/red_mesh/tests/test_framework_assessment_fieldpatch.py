@@ -266,6 +266,20 @@ class TestFieldPatchOtherScorers(FieldPatchFixture):
     self.assertEqual(saved["assuranceLevel"], "basic")
     self.assertNotIn(outside, saved["scores"])
 
+  def test_a_confirmed_level_reduction_prunes_a_control_with_a_stale_score_basis(self):
+    provenance = {"kind": "risk_score", "score": 42, "declared_by": "initial"}
+    self.ok(self.save({"assurance_level": "important", "level_provenance": provenance}, 1))
+    basic = {c["ref_id"] for c in controls_for_level(self.pack, "basic")}
+    outside = next(c["ref_id"] for c in controls_for_level(self.pack, "important") if c["ref_id"] not in basic)
+    self.ok(self.fp("default", {outside: {"documentation": 3}}, {outside: {}}, pack=MATURITY))
+    # Another editor changes the same score; the caller holds the newest revision but its score basis is older.
+    revision = self.ok(self.fp("default", {outside: {"documentation": 1}}, {outside: {"documentation": 3}},
+                               pack=MATURITY))["assessmentRevision"]
+    saved = self.ok(self.fp("default", {outside: {"documentation": 2}}, {outside: {"documentation": 3}}, revision=revision,
+                            pack=MATURITY, assurance_level="basic"))
+    self.assertEqual(saved["assuranceLevel"], "basic")
+    self.assertNotIn(outside, saved["scores"])
+
   def test_non_dict_justification_is_refused_not_ignored(self):
     ref = controls_for_level(self.pack, "basic")[0]["ref_id"]
     self.ok(self.save({"assurance_level": "basic", "level_provenance": {"kind": "risk_score", "score": 42, "declared_by": "initial"}}, 1))
