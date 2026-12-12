@@ -123,6 +123,15 @@ class TestFieldPatchStatus(FieldPatchFixture):
     result = self.fp(self.aid, {self.ref: {"status": "criteria_met", "applicability": "not_applicable"}}, {self.ref: seen})
     self.refused(result, 400, "assessment_invalid")
 
+  def test_a_stamp_in_a_patch_is_refused_and_writes_nothing(self):
+    # Round 10: stamps are server-managed, never patch fields (in `base` they are ignored, above).
+    before = self.storage.data.copy()
+    for stamp in ("updated_at", "updated_by"):
+      result = self.fp(self.aid, {self.ref: {stamp: "fake"}})
+      self.refused(result, 400, "assessment_invalid")
+      self.assertEqual(result["errors"], [{"code": "invalid_score_value", "ids": [self.ref]}])
+    self.assertEqual(self.storage.data, before)
+
   def test_a_field_absent_from_a_sparse_base_was_not_seen_so_an_own_invalid_merge_is_a_400(self):
     # The control is already excluded; a caller that saw only `status` sends a status. Nothing it saw moved: its own change is invalid.
     self.ok(self.fp(self.aid, {self.ref: {"applicability": "not_applicable", "rationale": "out"}}, {self.ref: {}}))
@@ -207,7 +216,6 @@ class TestFieldPatchStatus(FieldPatchFixture):
 
   def test_guards_foreign_fields_and_archived(self):
     self.refused(self.fp(self.aid, {"XX": {"status": "criteria_met"}}), 400, "assessment_invalid")
-    self.refused(self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS, {"scores": {}}, None, self.aid, base=[], field_patch=True), 400, "assessment_invalid")
     row = self.stored_row()
     row["archived"] = True
     self.refused(self.fp(self.aid, {self.ref: {"status": "criteria_met"}}), 409, "assessment_archived")

@@ -399,8 +399,8 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
       ops[ref_id] = None
     else:
       add, remove = op.get("evidence_add", []), op.get("evidence_remove", [])
-      if "evidence_refs" in op or not isinstance(add, list) or not isinstance(remove, list):
-        raise AssessmentInvalid("invalid_score_value", [ref_id])
+      if {"evidence_refs", *_STAMP} & set(op) or not isinstance(add, list) or not isinstance(remove, list):
+        raise AssessmentInvalid("invalid_score_value", [ref_id])  # stamps are server-managed, never patched
       changes = {k: v for k, v in op.items() if k not in _EVIDENCE_OPS}
       if "justification" in changes and (not isinstance(changes["justification"], dict)
                                          or set(changes["justification"]) - set(AXES)):
