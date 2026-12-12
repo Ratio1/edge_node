@@ -2066,9 +2066,9 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     self.assertTrue(result["success"])
     self.assertEqual((result["data"]["mode"], result["data"]["ok"], result["data"]["chain_id"]), ("full", True, NAMESPACE))
 
-  def test_verify_reads_keep_the_client_retries_for_a_rate_limited_rpc(self):
-    """A verify only reads, so a 429 from a shared public RPC (the Demo one) is retried by the client, not left as an unproven checkpoint.
-    Only the broadcast path posts once (`retries=False`)."""
+  def test_verify_reads_turn_the_client_retries_off(self):
+    """The client's own retries run outside the call's RPC budget (five attempts, the same timeout each), so a verify turns them off:
+    the bounded retry of `audit_chain_verify` is the only one."""
     seen = []
     real = self.plugin._attestation_web3
 
@@ -2078,7 +2078,7 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     self.plugin._attestation_web3 = spy
     self.plugin.verify_audit_chain(self.admin)
     self.assertTrue(seen)
-    self.assertTrue(all(options.get("retries", True) for options in seen), seen)
+    self.assertTrue(all(options.get("retries") is False for options in seen), seen)
 
   def test_a_rate_limited_read_is_retried_inside_the_budget(self):
     """A shared public RPC answers 429 now and then (`HTTPError`): the read is tried again after a pause, so the checkpoint is proven.
@@ -2090,7 +2090,7 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     def read(tx):
       calls.append(tx)
       if len(calls) == 1:
-        raise rate_limited("429")
+        raise self._http_error(rate_limited, 429)
       return real(tx)
     self.host.w3.eth.get_transaction_receipt = read
     with patch.object(acv, "_sleep") as pause:
@@ -2129,8 +2129,8 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     self.assertNotEqual(result["anchors"], "checked")
     self.assertTrue(all(c["status"] == "not_checked" for c in result["checkpoints"]))
 
-  def test_only_a_429_is_retried_among_client_errors(self):
-    for status in (401, 403, 404):
+  def test_only_a_429_is_retried(self):
+    for status in (401, 403, 404, 500, 503):
       with self.subTest(status=status):
         calls = self._rate_limited_receipt(status)
         with patch.object(acv, "_sleep") as pause:

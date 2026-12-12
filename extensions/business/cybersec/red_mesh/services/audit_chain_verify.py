@@ -54,11 +54,11 @@ _sleep = time.sleep
 RATE_LIMIT_TRIES = 4  # one read, then three more after 1, 2 and 3 s
 
 def _retryable(exc):
-  """A rate limit (429) or a server error, or an `HTTPError` that names no status; never another client error (401, 403, ...)."""
+  """A rate limit (429) only; never another status (401, 403, 5xx) or an `HTTPError` that names none."""
   if type(exc).__name__ != "HTTPError":
     return False
   status = getattr(getattr(exc, "response", None), "status_code", None)
-  return not isinstance(status, int) or status == 429 or status >= 500
+  return status == 429
 
 
 def _patiently(read, check):
@@ -166,7 +166,7 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   if not due:
     return {}, "not_checked", 0  # nothing was read, so nothing was checked
   config = get_attestation_config(owner)
-  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"]}  # reads only: the client retries a 429 of a shared public RPC (the Demo one); `retries=False` is for a broadcast
+  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"], "retries": False}  # the client's own retries run outside the RPC budget; `_patiently` retries a 429 inside it
   started = _monotonic() if started is None else started
 
   check_budget = budget_check(lambda: _monotonic(), started, config["ANCHOR_BUDGET_SECONDS"])
@@ -209,7 +209,7 @@ def read_onchain_extras(owner, chain_id, rows, started=None):
   or `not_checked` (proof off, no usable RPC, the pinned factory does not name the registry or the read failed: never
   taken for "none found"). Same pins and start block as `check_factory`; the budget counts from `started`. Never raises."""
   config = get_attestation_config(owner)
-  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"]}  # reads only: the client retries a 429 of a shared public RPC (the Demo one); `retries=False` is for a broadcast
+  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"], "retries": False}  # the client's own retries run outside the RPC budget; `_patiently` retries a 429 inside it
   started = _monotonic() if started is None else started
   check_budget = budget_check(lambda: _monotonic(), started, config["ANCHOR_BUDGET_SECONDS"])
   try:
