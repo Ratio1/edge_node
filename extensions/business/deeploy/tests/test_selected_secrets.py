@@ -122,6 +122,45 @@ class SelectedSecretTests(unittest.TestCase):
     self.assertEqual(instance(configs["node"])["ENV"]["CUSTOM_VALUE"], "now-public")
     self.assertEqual(instance(bundle["job_secrets"])["ENV"], {"CF_TUNNEL_TOKEN": "mandatory"})
 
+  def test_managed_selections_follow_the_exact_target_or_authorized_replica(self):
+    secret, password = MANAGED_CSTORE_KEYS
+    canonical = pipeline({
+      "CSTORE_ENABLED": True, "ENV": dict.fromkeys(MANAGED_CSTORE_KEYS, HIDDEN),
+      "SECRET_PATHS": [["ENV", key] for key in MANAGED_CSTORE_KEYS],
+    })
+    exact = copy.deepcopy(canonical)
+    instance(exact)["SECRET_PATHS"] = [["ENV", password]]  # The exact node never selected the auth secret.
+    disabled = pipeline({"CSTORE_ENABLED": False})
+    row = {"CSTORE_ENABLED": False, "SECRET_PATHS": [], "ENV": {"APP_VALUE": "updated"}}
+    desired = {
+      "exact": pipeline(row), "disabled": pipeline(row),
+      "alias": pipeline({**row, "INSTANCE_ID": "authorized-replica"}),
+      "unrelated": pipeline({**row, "INSTANCE_ID": "unrelated-runner"}),
+    }
+    per_node = {"exact": exact, "disabled": disabled}
+    aliases = {("CONTAINER_APP_RUNNER", "authorized-replica"): ("CONTAINER_APP_RUNNER", "current-instance")}
+    prepared = self.plugin._prepare_runner_storage_configs(desired, canonical, per_node, aliases)
+    self.assertEqual(instance(prepared["exact"])["SECRET_PATHS"], [["ENV", password]])
+    self.assertEqual(instance(prepared["exact"])["ENV"][secret], HIDDEN)
+    self.assertEqual(instance(prepared["alias"])["SECRET_PATHS"], instance(canonical)["SECRET_PATHS"])
+    self.assertEqual(instance(prepared["disabled"])["ENV"], row["ENV"])
+    self.assertEqual(instance(prepared["unrelated"])["ENV"], row["ENV"])
+    self.assertEqual(instance(prepared["disabled"])["SECRET_PATHS"], [])
+    self.assertEqual(instance(prepared["unrelated"])["SECRET_PATHS"], [])
+    self.assertEqual(self.plugin._prepare_runner_storage_configs(prepared, canonical, per_node, aliases), prepared)
+
+  def test_hkey_and_admin_username_follow_ordinary_selection_removal_rules(self):
+    for key in ("R1EN_CSTORE_AUTH_HKEY", "REDMESH_BOOTSTRAP_ADMIN_USERNAME"):
+      with self.subTest(key=key):
+        prior, fragments = self.plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+          "CSTORE_ENABLED": True, "ENV": {key: "synthetic"}, "SECRET_PATHS": [["ENV", key]],
+        }))
+        with self.assertRaisesRegex(ValueError, "Removing a secret selection requires replacement plaintext"):
+          self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+            7, {"node": pipeline({"CSTORE_ENABLED": True, "SECRET_PATHS": []})}, {"job_secrets": fragments},
+            prior_pipeline=prior,
+          )
+
   def test_dynamic_structure_changes_require_fresh_values(self):
     prior, secrets = self.plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
       "DYNAMIC_ENV": {"URL": [{"type": "static", "value": "first"}, {"type": "host_ip"}, {"type": "static", "value": "last"}]},
@@ -297,6 +336,61 @@ class SelectedSecretRequestTests(unittest.TestCase):
 
   def test_managed_cstore_edit_with_legacy_omitted_selection(self):
     self.assert_managed_cstore_edit(explicit=False)
+
+  def test_managed_and_ordinary_selections_keep_their_own_edit_rules(self):
+    secret, password = MANAGED_CSTORE_KEYS
+    managed = {secret: "synthetic-binding", password: "synthetic-password"}
+    ordinary = "ORDINARY_SECRET"
+    values = {**managed, ordinary: "synthetic-ordinary"}
+    managed_paths = [["ENV", key] for key in managed]
+    ordinary_path = ["ENV", ordinary]
+    # Each case starts with the same author-selected secrets and the dashboard's visible ENV fields.
+    cases = (
+      ("user-only", {ordinary: HIDDEN}, [ordinary_path], [ordinary_path, *managed_paths]),
+      ("partial-managed", {ordinary: HIDDEN, secret: HIDDEN}, [ordinary_path, ["ENV", secret]], [ordinary_path, *managed_paths]),
+      ("already-selected", dict.fromkeys(values, HIDDEN), [ordinary_path, *managed_paths], [ordinary_path, *managed_paths]),
+      ("omitted", {ordinary: HIDDEN}, None, [ordinary_path, *managed_paths]),
+      ("masked-ordinary-removal", {ordinary: HIDDEN}, [], None),
+      ("ordinary-replacement", {ordinary: "ordinary-public"}, [], managed_paths),
+      ("ordinary-deletion", {}, [], managed_paths),
+      ("caller-managed-placeholder", {secret: HIDDEN, ordinary: HIDDEN}, [ordinary_path], None),
+      ("caller-managed-replacement", {secret: "synthetic-replacement"}, [], [["ENV", password]]),
+    )
+    for label, env, selectors, expected in cases:
+      with self.subTest(case=label):
+        plugin, called, request = self.make_fixture()
+        runner = request["plugins"][0]
+        prior, fragments = plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+          **runner, "CSTORE_ENABLED": True, "ENV": values, "SECRET_PATHS": [ordinary_path, *managed_paths],
+        }))
+        plugin._load_dauth_job_secret_bundle = lambda job_id: {"job_secrets": fragments}
+        plugin.get_job_pipeline_from_cstore = lambda *args, **kwargs: copy.deepcopy(prior)
+        runner.update(CSTORE_ENABLED=True, ENV={"PUBLIC": "updated", **env})
+        if selectors is None:
+          request.pop("secret_paths")
+        else:
+          request["secret_paths"] = [["plugins", 0, *path] for path in selectors]
+        request.update(request_id="mixed-secret-edit", expected_revision=0)
+        original = copy.deepcopy(request)
+        response = plugin._process_pipeline_request(request, is_create=False)
+        self.assertEqual(request, original)  # Server-added selections stay off the signed envelope.
+        if expected is None:
+          self.assertEqual(response["error"]["message"], "Removing a secret selection requires replacement plaintext.")
+          self.assertEqual((called["admitted"], called["stage"], called["delete"]), (0, 0, 0))
+          continue
+        self.assertEqual(response["status"], "accepted", response)
+        public = instance(called["admitted_pipeline"])
+        self.assertCountEqual(public["SECRET_PATHS"], expected)  # Also rejects duplicates after partial selection.
+        self.assertEqual({key: public["ENV"][key] for key in managed}, dict.fromkeys(managed, HIDDEN))
+        if ordinary in env:
+          self.assertEqual(public["ENV"][ordinary], env[ordinary])
+        else:
+          self.assertNotIn(ordinary, public["ENV"])
+        actual = instance(called["admitted_secret_bundle"]["job_secrets"])["ENV"]
+        expected_secrets = {key: values[key] for _, key in expected}
+        if label == "caller-managed-replacement":
+          expected_secrets[secret] = env[secret]  # The managed key is also protected by the existing redaction rule.
+        self.assertEqual(actual, expected_secrets)
 
   def test_create_and_update_prepare_selected_values_without_dispatch(self):
     for create in (True, False):
