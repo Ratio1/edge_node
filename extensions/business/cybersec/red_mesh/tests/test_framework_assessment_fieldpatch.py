@@ -56,6 +56,29 @@ class TestFieldPatchStatus(FieldPatchFixture):
     self.ok(self.fp(self.aid, {self.ref: {"evidence_remove": [E1, E3]}}))  # E1 already gone
     self.assertEqual(self.refs(self.aid, self.ref), [E2])
 
+  def test_add_and_remove_of_the_same_ref_leaves_it_absent(self):
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E1]}}))
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E1, E2], "evidence_remove": [E1]}}))
+    self.assertEqual(self.refs(self.aid, self.ref), [E2])
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E3], "evidence_remove": [E3]}}))
+    self.assertEqual(self.refs(self.aid, self.ref), [E2])
+
+  def test_malformed_base_is_refused_not_a_server_error(self):
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E1]}}))
+    for bad in ({self.ref: {"evidence_refs": 1}}, {self.ref: {"evidence_refs": [1, "a"]}}, {self.ref: {"justification": 3}}, {self.ref: 5}):
+      self.refused(self.fp(self.aid, {self.ref: None}, bad), 400, "assessment_invalid")
+      self.refused(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, bad), 400, "assessment_invalid")
+
+  def test_field_patch_is_refused_while_a_submit_is_pending(self):
+    scores = {c["ref_id"]: {"status": "criteria_met"} for c in load_framework_pack(STATUS)["controls"]}
+    saved = self.ok(self.save_status(self.aid, {"scores": scores}, 1))
+    self.documents.fail = True
+    self.refused(self.plugin.submit_framework_assessment(self.admin, self.tenant, STATUS, saved["assessmentRevision"], str(uuid4()), None, self.aid), 503, "unavailable")
+    self.assertIsNotNone(self.stored_row()["pending"])
+    before = self.storage.data.copy()
+    self.refused(self.fp(self.aid, {self.ref: {"rationale": "late"}}), 409, "assessment_submit_pending")
+    self.assertEqual(self.storage.data, before)
+
   def test_invalid_and_over_cap_evidence_is_still_refused(self):
     self.refused(self.fp(self.aid, {self.ref: {"evidence_add": ["nope"]}}), 400, "assessment_invalid")
     self.refused(self.fp(self.aid, {self.ref: {"evidence_add": [f"nis2:a:{i}" for i in range(6)]}}), 400, "assessment_invalid")
@@ -125,6 +148,26 @@ class TestFieldPatchOtherScorers(FieldPatchFixture):
       result = self.fp("default", {ref: {"justification": bad}}, {ref: {}}, pack=MATURITY)
       self.refused(result, 400, "assessment_invalid")
       self.assertEqual(result["errors"], [{"code": "invalid_request"}])
+
+  def test_unknown_justification_axis_is_refused_not_dropped(self):
+    ref = controls_for_level(self.pack, "basic")[0]["ref_id"]
+    self.ok(self.save({"assurance_level": "basic", "level_provenance": {"kind": "risk_score", "score": 42, "declared_by": "initial"}}, 1))
+    before = self.storage.data.copy()
+    result = self.fp("default", {ref: {"justification": {"documntation": "reason"}}}, {ref: {}}, pack=MATURITY)
+    self.refused(result, 400, "assessment_invalid")
+    self.assertEqual(result["errors"], [{"code": "invalid_request"}])
+    self.assertEqual(self.storage.data, before)
+
+  def test_csf_exclusion_is_not_erased_by_a_stale_editor(self):
+    aid = self.make(CSF, "US")
+    ref = load_framework_pack(CSF)["controls"][0]["ref_id"]
+    self.ok(self.fp(aid, {ref: {"included": False, "rationale": "out"}}, {ref: {"included": None, "rationale": None}}, pack=CSF))
+    stale = {ref: {"included": None, "rationale": None}}
+    result = self.fp(aid, {ref: {"included": True}}, stale, pack=CSF)
+    self.assertEqual(result["conflicts"], [{"ref": ref, "fields": ["included"]}])
+    result = self.fp(aid, {ref: None}, stale, pack=CSF)
+    self.assertIn("included", result["conflicts"][0]["fields"])
+    self.assertEqual(self.stored_row()["scores"][ref]["included"], False)
 
   def test_csf_ratings_merge_and_same_rating_conflicts(self):
     aid = self.make(CSF, "US")

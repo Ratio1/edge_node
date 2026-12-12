@@ -33,6 +33,7 @@ from ..references.framework_packs import (
   pack_rules,
 )
 from ..services.framework_scoring import (  # noqa: F401 - moved with the entry hooks; re-exported
+  AXES,
   CAPS,
   JOB_REF,
   AssessmentInvalid,
@@ -267,11 +268,13 @@ _EVIDENCE_OPS = ("evidence_add", "evidence_remove")
 def _canon(field, value):
   """A value with every empty form (and the default `applies`) as None, so an absent field equals its default."""
   if field == "evidence_refs":
-    return tuple(sorted(r.get("ref") if isinstance(r, dict) else r for r in value or ())) or None
+    return tuple(sorted((r.get("ref") if isinstance(r, dict) else r for r in value or ()), key=repr)) or None
   if isinstance(value, dict):
     value = {k: _canon(k, v) for k, v in value.items()}
     return None if all(v is None for v in value.values()) else value
-  empty = value is None or value is False or (field == "applicability" and value == "applies") or value in ("", [])
+  # `False` is empty only for `excluded` (absent = not excluded); CSF `included: false` is an explicit exclusion
+  empty = (value is None or (value is False and field == "excluded")
+           or (field == "applicability" and value == "applies") or value in ("", []))
   return None if empty else value
 
 
@@ -288,7 +291,7 @@ def _same(field, left, right):
 
 
 def _merge_evidence(stored, add, remove, ref_id):
-  keep = [r for r in stored if r["ref"] not in remove]
+  keep = list(stored)
   seen = {r["ref"] for r in keep}
   for item in add:
     key = item.get("ref") if isinstance(item, dict) else item
@@ -297,9 +300,17 @@ def _merge_evidence(stored, add, remove, ref_id):
     if key not in seen:
       seen.add(key)
       keep.append(item)
+  keep = [r for r in keep if (r.get("ref") if isinstance(r, dict) else r) not in remove]  # (stored + add) - remove
   if len(keep) > CAPS["evidence_refs"]:
     raise AssessmentInvalid("evidence_limit", [ref_id])
   return keep
+
+
+def _base_shape_ok(seen):
+  """What the editor saw must have the shapes the stored entry has, so the comparison cannot raise."""
+  refs = seen.get("evidence_refs")
+  return (refs is None or (isinstance(refs, list) and all(isinstance(r, (str, dict)) for r in refs))) \
+      and (seen.get("justification") is None or isinstance(seen["justification"], dict))
 
 
 def apply_field_patch(row, patch, base, pack, *, actor, now):
@@ -315,7 +326,7 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   merged, conflicts = {}, []
   for ref_id, op in incoming.items():
     seen = base.get(ref_id) or {}
-    if not isinstance(seen, dict) or not (op is None or isinstance(op, dict)):
+    if not isinstance(seen, dict) or not (op is None or isinstance(op, dict)) or not _base_shape_ok(seen):
       raise AssessmentInvalid("invalid_request")
     have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
     if op is None:
@@ -326,8 +337,9 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
       if "evidence_refs" in op or not isinstance(add, list) or not isinstance(remove, list):
         raise AssessmentInvalid("invalid_score_value", [ref_id])
       changes = {k: v for k, v in op.items() if k not in _EVIDENCE_OPS}
-      if "justification" in changes and not isinstance(changes["justification"], dict):
-        raise AssessmentInvalid("invalid_request")
+      if "justification" in changes and (not isinstance(changes["justification"], dict)
+                                         or set(changes["justification"]) - set(AXES)):
+        raise AssessmentInvalid("invalid_request")  # an unknown axis would be dropped by the scorer
       have_flat, seen_flat = _flat(have), _flat(seen)
       fields = [f for f, v in _flat(changes).items()
                 if not _same(f, have_flat.get(f), seen_flat.get(f)) and not _same(f, have_flat.get(f), v)]
