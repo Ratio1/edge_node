@@ -136,6 +136,13 @@
       "params": []
     },
     {
+      "code": "assessment_field_conflict",
+      "params": [
+        "conflicts",
+        "current_assessment_revision"
+      ]
+    },
+    {
       "code": "assessment_invalid",
       "params": [
         "errors"
@@ -277,6 +284,10 @@
         "max_seconds",
         "min_seconds"
       ]
+    },
+    {
+      "code": "evidence_limit",
+      "params": []
     },
     {
       "code": "evidence_ref_invalid",

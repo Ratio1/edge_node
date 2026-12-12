@@ -260,6 +260,97 @@ def apply_patch(row, patch, pack, *, actor, now):
   return out
 
 
+_STAMP = ("updated_by", "updated_at")
+_EVIDENCE_OPS = ("evidence_add", "evidence_remove")
+
+
+def _canon(field, value):
+  """A value with every empty form (and the default `applies`) as None, so an absent field equals its default."""
+  if field == "evidence_refs":
+    return tuple(sorted(r.get("ref") if isinstance(r, dict) else r for r in value or ())) or None
+  if isinstance(value, dict):
+    value = {k: _canon(k, v) for k, v in value.items()}
+    return None if all(v is None for v in value.values()) else value
+  empty = value is None or value is False or (field == "applicability" and value == "applies") or value in ("", [])
+  return None if empty else value
+
+
+def _flat(entry):
+  """An entry with `justification` split per axis (`justification.<axis>`), so each axis is its own field."""
+  out = {k: v for k, v in entry.items() if k != "justification" or not isinstance(v, dict)}
+  out.update({f"justification.{axis}": v for axis, v in (entry.get("justification") or {}).items()}
+             if isinstance(entry.get("justification"), dict) else {})
+  return out
+
+
+def _same(field, left, right):
+  return _canon(field, left) == _canon(field, right)
+
+
+def _merge_evidence(stored, add, remove, ref_id):
+  keep = [r for r in stored if r["ref"] not in remove]
+  seen = {r["ref"] for r in keep}
+  for item in add:
+    key = item.get("ref") if isinstance(item, dict) else item
+    if not isinstance(key, str):
+      raise AssessmentInvalid("evidence_ref_invalid", [ref_id])
+    if key not in seen:
+      seen.add(key)
+      keep.append(item)
+  if len(keep) > CAPS["evidence_refs"]:
+    raise AssessmentInvalid("evidence_limit", [ref_id])
+  return keep
+
+
+def apply_field_patch(row, patch, base, pack, *, actor, now):
+  """The row after a field-level scores patch: `scores[ref]` holds only the changed fields plus
+  `evidence_add`/`evidence_remove` (or `null` to clear), `base[ref]` the values the editor saw.
+  Merges into the stored entry; a field changed on both sides to different values (or a clear after
+  any edit) raises 409 `assessment_field_conflict` and nothing is written. Evidence never conflicts.
+  Other keys of `patch` are header fields and go through `apply_patch` unchanged."""
+  incoming = patch.get("scores") if isinstance(patch, dict) else None
+  if not isinstance(incoming, dict) or not isinstance(base, dict):
+    raise AssessmentInvalid("invalid_request")
+  stored_scores = row.get("scores") or {}
+  merged, conflicts = {}, []
+  for ref_id, op in incoming.items():
+    seen = base.get(ref_id) or {}
+    if not isinstance(seen, dict) or not (op is None or isinstance(op, dict)):
+      raise AssessmentInvalid("invalid_request")
+    have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
+    if op is None:
+      fields = [f for f, v in _flat(have).items() if not _same(f, v, _flat(seen).get(f))]
+      merged[ref_id] = None
+    else:
+      add, remove = op.get("evidence_add", []), op.get("evidence_remove", [])
+      if "evidence_refs" in op or not isinstance(add, list) or not isinstance(remove, list):
+        raise AssessmentInvalid("invalid_score_value", [ref_id])
+      changes = {k: v for k, v in op.items() if k not in _EVIDENCE_OPS}
+      if "justification" in changes and not isinstance(changes["justification"], dict):
+        raise AssessmentInvalid("invalid_request")
+      have_flat, seen_flat = _flat(have), _flat(seen)
+      fields = [f for f, v in _flat(changes).items()
+                if not _same(f, have_flat.get(f), seen_flat.get(f)) and not _same(f, have_flat.get(f), v)]
+      merged[ref_id] = {**have, **changes}
+      if "justification" in changes:  # merged per axis: the other editor's axes stay
+        merged[ref_id]["justification"] = {**(have.get("justification") or {}), **(changes["justification"] or {})}
+      if add or remove:
+        merged[ref_id]["evidence_refs"] = _merge_evidence(have.get("evidence_refs") or [], add, remove, ref_id)
+    if fields:
+      conflicts.append({"ref": ref_id, "fields": sorted(fields)})
+  if conflicts:
+    raise _denied(409, "assessment_field_conflict", conflicts=conflicts,
+                  current_assessment_revision=row["assessment_revision"])
+  updated = apply_patch(row, {**patch, "scores": merged}, pack, actor=actor, now=now)
+  # apply_patch prunes scores outside the level; a patched control that vanished must not be a silent success
+  dropped = [{"ref": r, "fields": ["assurance_level"]} for r, e in merged.items()
+             if e is not None and r not in updated["scores"]]
+  if dropped:
+    raise _denied(409, "assessment_field_conflict", conflicts=dropped,
+                  current_assessment_revision=row["assessment_revision"])
+  return updated
+
+
 # -- the stored row ------------------------------------------------------------------------------
 
 
@@ -714,7 +805,10 @@ def authorize_manage(service, actor, tenant_id, pack_id):
   return {"accountId": account.account_id}
 
 
-def save_draft(service, actor, tenant_id, pack_id, patch, expected_assessment_revision, assessment_id=DEFAULT_ID):
+def save_draft(service, actor, tenant_id, pack_id, patch, expected_assessment_revision, assessment_id=DEFAULT_ID,
+               base=None, field_patch=False):
+  """`field_patch`: `patch.scores` holds field-level changes (`apply_field_patch`); a scores-only one
+  skips the whole-revision check, header keys beside it keep it."""
   tenant, account = service._authorized_tenant(actor, tenant_id, MANAGE)
   pack = pack_for(pack_id)
   now = _now_iso()
@@ -722,13 +816,15 @@ def save_draft(service, actor, tenant_id, pack_id, patch, expected_assessment_re
   if row is None:
     row = new_row(tenant_id, pack, actor=account.account_id, now=now)
   _not_archived(row)
-  _expected_revision(row, expected_assessment_revision)
+  if not field_patch or not isinstance(patch, dict) or set(patch) - {"scores"}:
+    _expected_revision(row, expected_assessment_revision)
   if row["state"] != "draft":
     raise _denied(409, "conflict")
   if row.get("pending") is not None:
     raise _denied(409, "assessment_submit_pending", pending=_pending_view(row["pending"], name_resolver(service)))
   try:
-    updated = apply_patch(row, patch, pack, actor=account.account_id, now=now)
+    updated = (apply_field_patch(row, patch, base, pack, actor=account.account_id, now=now) if field_patch
+               else apply_patch(row, patch, pack, actor=account.account_id, now=now))
   except AssessmentInvalid as exc:
     raise _denied(400, "assessment_invalid", errors=[exc.as_error()]) from None
   if "name" in patch:

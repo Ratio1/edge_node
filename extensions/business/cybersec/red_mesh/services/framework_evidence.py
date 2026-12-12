@@ -59,12 +59,13 @@ def job_refs(patch):
   scores = patch.get("scores") if isinstance(patch, dict) else None
   found = []
   for entry in (scores or {}).values() if isinstance(scores, dict) else []:
-    refs = entry.get("evidence_refs") if isinstance(entry, dict) else None
-    for item in refs if isinstance(refs, list) else []:
-      ref = item.get("ref") if isinstance(item, dict) else item
-      match = _JOB_REF.match(ref) if isinstance(ref, str) else None
-      if match:
-        found.append((ref, match.group(1)))
+    for key in ("evidence_refs", "evidence_add"):  # `evidence_add` is the field-level save's list
+      refs = entry.get(key) if isinstance(entry, dict) else None
+      for item in refs if isinstance(refs, list) else []:
+        ref = item.get("ref") if isinstance(item, dict) else item
+        match = _JOB_REF.match(ref) if isinstance(ref, str) else None
+        if match:
+          found.append((ref, match.group(1)))
   return found
 
 

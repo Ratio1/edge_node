@@ -1,0 +1,136 @@
+"""RM-301 phase 6: field-level draft saves. A conflict is the same field changed on both sides to different values."""
+from uuid import uuid4
+
+from extensions.business.cybersec.red_mesh.references.framework_packs import controls_for_level, load_framework_pack
+from .test_framework_assessment import FrameworkAssessmentFixture, PACK as MATURITY
+from .test_framework_csf_lifecycle import PACK as CSF
+from .test_framework_status_lifecycle import PACK as STATUS
+
+E1, E2, E3 = "nis2:a:1", "nis2:a:2", "nis2:a:3"
+
+
+class FieldPatchFixture(FrameworkAssessmentFixture):
+  def make(self, pack=STATUS, country="DE"):
+    made = self.ok(self.plugin.create_framework_assessment(self.admin, self.tenant, pack, str(uuid4()), "FP", None, None, country))
+    return made["assessmentId"]
+
+  def fp(self, aid, scores, base=None, revision=None, pack=STATUS, **header):
+    return self.plugin.save_framework_assessment_draft(self.admin, self.tenant, pack, {**header, "scores": scores},
+                                                       revision, aid, base=base or {}, field_patch=True)
+
+  def save_status(self, aid, body, revision):
+    return self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS, body, revision, aid)
+
+  def refs(self, aid, ref, pack=STATUS):
+    return [e["ref"] for e in self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, pack, assessment_id=aid))["scores"][ref]["evidence_refs"]]
+
+
+class TestFieldPatchStatus(FieldPatchFixture):
+  def setUp(self):
+    super().setUp()
+    self.aid = self.make()
+    self.ref = load_framework_pack(STATUS)["controls"][0]["ref_id"]
+
+  def test_disjoint_fields_merge_even_with_a_stale_base(self):
+    self.ok(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, {self.ref: {"status": None}}))
+    saved = self.ok(self.fp(self.aid, {self.ref: {"rationale": "why"}}, {self.ref: {"rationale": None}}))
+    self.assertEqual((saved["scores"][self.ref]["status"], saved["scores"][self.ref]["rationale"], saved["assessmentRevision"]), ("partly_met", "why", 3))
+
+  def test_same_field_different_value_conflicts_and_writes_nothing(self):
+    self.ok(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, {self.ref: {"status": None}}))
+    before = self.storage.data.copy()
+    result = self.fp(self.aid, {self.ref: {"status": "criteria_met", "rationale": "x"}}, {self.ref: {"status": None, "rationale": None}})
+    self.refused(result, 409, "assessment_field_conflict")
+    self.assertEqual(result["conflicts"], [{"ref": self.ref, "fields": ["status"]}])
+    self.assertEqual(result["current_assessment_revision"], 2)
+    self.assertEqual(self.storage.data, before)
+
+  def test_same_field_same_value_is_not_a_conflict(self):
+    self.ok(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, {self.ref: {"status": None}}))
+    self.ok(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, {self.ref: {"status": None}}))
+
+  def test_evidence_add_and_remove_commute_and_never_conflict(self):
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E1, E2]}}))
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [E2, E3], "evidence_remove": [E1]}}))
+    self.assertEqual(self.refs(self.aid, self.ref), [E2, E3])
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_remove": [E1, E3]}}))  # E1 already gone
+    self.assertEqual(self.refs(self.aid, self.ref), [E2])
+
+  def test_invalid_and_over_cap_evidence_is_still_refused(self):
+    self.refused(self.fp(self.aid, {self.ref: {"evidence_add": ["nope"]}}), 400, "assessment_invalid")
+    self.refused(self.fp(self.aid, {self.ref: {"evidence_add": [f"nis2:a:{i}" for i in range(6)]}}), 400, "assessment_invalid")
+    self.refused(self.fp(self.aid, {self.ref: {"evidence_refs": [E1]}}), 400, "assessment_invalid")
+
+  def test_merged_evidence_over_the_cap_is_a_limit_error_not_an_invalid_ref(self):
+    self.ok(self.fp(self.aid, {self.ref: {"evidence_add": [f"nis2:a:{i}" for i in range(5)]}}))
+    result = self.fp(self.aid, {self.ref: {"evidence_add": ["nis2:a:9"]}})
+    self.refused(result, 400, "assessment_invalid")
+    self.assertEqual(result["errors"], [{"code": "evidence_limit", "ids": [self.ref]}])
+
+  def test_clear_conflicts_with_a_concurrent_edit_only(self):
+    self.ok(self.fp(self.aid, {self.ref: {"status": "partly_met"}}, {self.ref: {"status": None}}))
+    self.refused(self.fp(self.aid, {self.ref: None}, {self.ref: {}}), 409, "assessment_field_conflict")
+    self.assertIn(self.ref, self.stored_row()["scores"])
+    cleared = self.ok(self.fp(self.aid, {self.ref: None}, {self.ref: {"status": "partly_met", "applicability": "applies", "rationale": ""}}))
+    self.assertEqual(cleared["scores"], {})
+
+  def test_legacy_whole_entry_put_and_header_revision_check_are_unchanged(self):
+    saved = self.ok(self.save_status(self.aid, {"scores": {self.ref: {"status": "criteria_met"}}}, 1))
+    self.refused(self.save_status(self.aid, {"scores": {self.ref: {"status": "partly_met"}}}, 1), 409, "assessment_stale")
+    self.refused(self.fp(self.aid, {}, name="Other", revision=1), 409, "assessment_stale")
+    renamed = self.ok(self.fp(self.aid, {}, name="Other", revision=saved["assessmentRevision"]))
+    self.assertEqual(renamed["name"], "Other")
+
+  def test_guards_foreign_fields_and_archived(self):
+    self.refused(self.fp(self.aid, {self.ref: {"documentation": 3}}), 400, "assessment_invalid")
+    self.refused(self.fp(self.aid, {"XX": {"status": "criteria_met"}}), 400, "assessment_invalid")
+    self.refused(self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS, {"scores": {}}, None, self.aid, base=[], field_patch=True), 400, "assessment_invalid")
+    row = self.stored_row()
+    row["archived"] = True
+    self.refused(self.fp(self.aid, {self.ref: {"status": "criteria_met"}}), 409, "assessment_archived")
+
+
+class TestFieldPatchOtherScorers(FieldPatchFixture):
+  def test_maturity_axes_merge_and_same_axis_conflicts(self):
+    ref = controls_for_level(self.pack, "basic")[0]["ref_id"]
+    self.ok(self.save({"assurance_level": "basic", "level_provenance": {"kind": "risk_score", "score": 42, "declared_by": "initial"}}, 1))
+    self.ok(self.fp("default", {ref: {"documentation": 3}}, {ref: {"documentation": None}}, pack=MATURITY))
+    saved = self.ok(self.fp("default", {ref: {"implementation": 2, "justification": {"implementation": "ok"}}}, {ref: {}}, pack=MATURITY))
+    self.assertEqual((saved["scores"][ref]["documentation"], saved["scores"][ref]["implementation"]), (3, 2))
+    self.refused(self.fp("default", {ref: {"documentation": 1}}, {ref: {"documentation": None}}, pack=MATURITY), 409, "assessment_field_conflict")
+
+  def test_ref_out_of_scope_for_the_level_conflicts_instead_of_being_dropped(self):
+    self.ok(self.save({"assurance_level": "basic", "level_provenance": {"kind": "risk_score", "score": 42, "declared_by": "initial"}}, 1))
+    outside = [c["ref_id"] for c in self.pack["controls"] if c["ref_id"] not in {x["ref_id"] for x in controls_for_level(self.pack, "basic")}]
+    before = self.storage.data.copy()
+    result = self.fp("default", {outside[0]: {"documentation": 3}}, {outside[0]: {}}, pack=MATURITY)
+    self.refused(result, 409, "assessment_field_conflict")
+    self.assertEqual(result["conflicts"], [{"ref": outside[0], "fields": ["assurance_level"]}])
+    self.assertEqual(self.storage.data, before)
+
+  def test_justification_axes_merge_and_same_axis_conflicts(self):
+    ref = controls_for_level(self.pack, "basic")[0]["ref_id"]
+    self.ok(self.save({"assurance_level": "basic", "level_provenance": {"kind": "risk_score", "score": 42, "declared_by": "initial"}}, 1))
+    self.ok(self.fp("default", {ref: {"justification": {"documentation": "doc"}}}, {ref: {}}, pack=MATURITY))
+    saved = self.ok(self.fp("default", {ref: {"justification": {"implementation": "impl"}}}, {ref: {"justification": {}}}, pack=MATURITY))
+    self.assertEqual(saved["scores"][ref]["justification"], {"documentation": "doc", "implementation": "impl"})
+    result = self.fp("default", {ref: {"justification": {"documentation": "other"}}}, {ref: {"justification": {}}}, pack=MATURITY)
+    self.refused(result, 409, "assessment_field_conflict")
+    self.assertEqual(result["conflicts"], [{"ref": ref, "fields": ["justification.documentation"]}])
+
+  def test_non_dict_justification_is_refused_not_ignored(self):
+    ref = controls_for_level(self.pack, "basic")[0]["ref_id"]
+    self.ok(self.save({"assurance_level": "basic", "level_provenance": {"kind": "risk_score", "score": 42, "declared_by": "initial"}}, 1))
+    for bad in (None, "text", ["x"]):
+      result = self.fp("default", {ref: {"justification": bad}}, {ref: {}}, pack=MATURITY)
+      self.refused(result, 400, "assessment_invalid")
+      self.assertEqual(result["errors"], [{"code": "invalid_request"}])
+
+  def test_csf_ratings_merge_and_same_rating_conflicts(self):
+    aid = self.make(CSF, "US")
+    ref = load_framework_pack(CSF)["controls"][0]["ref_id"]
+    self.ok(self.fp(aid, {ref: {"current_rating": 2}}, {ref: {"current_rating": None}}, pack=CSF))
+    saved = self.ok(self.fp(aid, {ref: {"target_rating": 4, "evidence_add": [E1]}}, {ref: {"target_rating": None}}, pack=CSF))
+    self.assertEqual((saved["scores"][ref]["current_rating"], saved["scores"][ref]["target_rating"]), (2, 4))
+    result = self.fp(aid, {ref: {"current_rating": 3}}, {ref: {"current_rating": None}}, pack=CSF)
+    self.assertEqual(result["conflicts"], [{"ref": ref, "fields": ["current_rating"]}])
