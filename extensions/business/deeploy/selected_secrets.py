@@ -161,12 +161,13 @@ def inherit_selections(pipeline, prior_pipeline, placeholder, identity_aliases=N
     paths = []
     for path in previous:
       selected_value_paths(prior, path)
-      # Only a verified copy can replace the prior value at the same textual selector.
-      if not relocations.get(tuple(path), (None, False))[1]:
+      relocation = relocations.get(tuple(path))
+      # On omission, classification follows the physical target. Explicit edits still check authored masks at the old slot.
+      if relocation is None or (explicit and not relocation[1]):
         paths.append(path)
-    for path, (source, copied) in relocations.items():
-      # Check authored values at their effective prior path on explicit removal, without selecting them.
-      if list(source) in previous and (explicit or copied):
+    for path, (source, _) in relocations.items():
+      # Use the same removal or inheritance rules at the effective destination of a prior selection.
+      if list(source) in previous:
         paths.append(list(path))
     for path in paths:
       try:

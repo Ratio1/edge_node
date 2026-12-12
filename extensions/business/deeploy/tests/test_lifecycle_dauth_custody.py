@@ -340,7 +340,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
           self.assertIs(effective["CSTORE_ENABLED"], False)
           self.assertTrue(actual is None)  # Keep credential material out of failed assertions.
 
-  def assert_reordered_index_preserves_managed_selection(self, *, explicit):
+  def assert_reordered_index_preserves_managed_selection(self, *, explicit, authored_value=None):
     self.coordinator.sanitize_name = str
     initial = pipeline()
     initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
@@ -373,6 +373,13 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     else:
       edited.pop("SECRET_PATHS")
       edited["ENV"]["BASE_ORDINARY"] = dAuth.DAUTH_SECRET_PLACEHOLDER
+      if authored_value is not None:
+        # A legacy edit can echo the unselected target's mask and echo or replace the selected target's value.
+        index_overlays = edited["PER_NODE_CONFIG"]["BY_INDEX"]
+        index_overlays["00"]["env"][key] = dAuth.DAUTH_SECRET_PLACEHOLDER
+        index_overlays["01"]["env"][key] = authored_value
+        if authored_value != dAuth.DAUTH_SECRET_PLACEHOLDER:
+          credentials["A"] = authored_value
 
     def admit(case, config):
       return self.coordinator._admit_prepared_deployment(
@@ -411,6 +418,14 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
 
   def test_reordered_index_inherits_managed_and_ordinary_selections_on_omission(self):
     self.assert_reordered_index_preserves_managed_selection(explicit=False)
+
+  def test_reordered_index_keeps_omitted_selection_with_an_echoed_managed_mask(self):
+    self.assert_reordered_index_preserves_managed_selection(
+      explicit=False, authored_value=dAuth.DAUTH_SECRET_PLACEHOLDER,
+    )
+
+  def test_reordered_index_keeps_omitted_selection_with_a_managed_replacement(self):
+    self.assert_reordered_index_preserves_managed_selection(explicit=False, authored_value="synthetic-new-binding-for-A")
 
   def test_scaled_storage_redistribution_accepts_signed_logical_survivor(self):
     self.coordinator.sanitize_name = str
