@@ -91,6 +91,29 @@ class TestFieldPatchStatus(FieldPatchFixture):
                      {self.ref: {"status": None}, other: {}})
     self.refused(result, 400, "assessment_invalid")
 
+  def test_a_conflict_is_a_409_even_when_the_merged_entry_would_be_invalid(self):
+    # Both editors start from the unanswered control: one excludes it, the other scores it; the rationale differs.
+    self.ok(self.fp(self.aid, {self.ref: {"applicability": "not_applicable", "rationale": "out"}}, {self.ref: {}}))
+    before = self.storage.data.copy()
+    result = self.fp(self.aid, {self.ref: {"status": "criteria_met", "rationale": "met"}}, {self.ref: {}})
+    self.refused(result, 409, "assessment_field_conflict")
+    self.assertEqual(result["conflicts"], [{"ref": self.ref, "fields": ["rationale"]}])
+    self.assertEqual(self.storage.data, before)
+
+  def test_a_cross_field_clash_with_a_concurrent_change_is_a_409_naming_the_other_change(self):
+    # Same base: editor B excludes the control; editor A, unaware, sends only a status. No field overlaps, but the merge is invalid.
+    self.ok(self.fp(self.aid, {self.ref: {"applicability": "not_applicable", "rationale": "out"}}, {self.ref: {}}))
+    before = self.storage.data.copy()
+    result = self.fp(self.aid, {self.ref: {"status": "criteria_met"}}, {self.ref: {}})
+    self.refused(result, 409, "assessment_field_conflict")
+    self.assertEqual(result["conflicts"], [{"ref": self.ref, "fields": ["applicability", "rationale"]}])
+    self.assertEqual(self.storage.data, before)
+
+  def test_an_invalid_merge_without_a_concurrent_change_stays_a_400(self):
+    self.ok(self.fp(self.aid, {self.ref: {"applicability": "not_applicable", "rationale": "out"}}, {self.ref: {}}))
+    seen = {"status": None, "applicability": "not_applicable", "rationale": "out", "evidence_refs": []}
+    self.refused(self.fp(self.aid, {self.ref: {"status": "criteria_met"}}, {self.ref: seen}), 400, "assessment_invalid")
+
   def test_legacy_save_does_not_read_evidence_add(self):
     result = self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS,
       {"scores": {self.ref: {"evidence_add": ["job:missing:1"]}}}, 1, self.aid)
@@ -171,6 +194,21 @@ class TestFieldPatchOtherScorers(FieldPatchFixture):
     result = self.fp("default", {outside[0]: {"documentation": 3}}, {outside[0]: {}}, pack=MATURITY)
     self.refused(result, 409, "assessment_field_conflict")
     self.assertEqual(result["conflicts"], [{"ref": outside[0], "fields": ["assurance_level"]}])
+    self.assertEqual(self.storage.data, before)
+
+  def test_a_stale_clear_of_a_score_the_level_pruned_conflicts(self):
+    provenance = {"kind": "risk_score", "score": 42, "declared_by": "initial"}
+    self.ok(self.save({"assurance_level": "important", "level_provenance": provenance}, 1))
+    basic = {c["ref_id"] for c in controls_for_level(self.pack, "basic")}
+    outside = next(c["ref_id"] for c in controls_for_level(self.pack, "important") if c["ref_id"] not in basic)
+    seen = self.ok(self.fp("default", {outside: {"documentation": 3}}, {outside: {}}, pack=MATURITY))["scores"][outside]
+    pruned = self.ok(self.save({"assurance_level": "basic"}, 3))
+    self.assertNotIn(outside, pruned["scores"])
+    before = self.storage.data.copy()
+    stale = {k: v for k, v in seen.items() if k not in ("updated_by", "updated_at")}
+    result = self.fp("default", {outside: None}, {outside: stale}, pack=MATURITY)
+    self.refused(result, 409, "assessment_field_conflict")
+    self.assertEqual(result["conflicts"], [{"ref": outside, "fields": ["assurance_level"]}])
     self.assertEqual(self.storage.data, before)
 
   def test_justification_axes_merge_and_same_axis_conflicts(self):
