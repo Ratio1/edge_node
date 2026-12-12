@@ -41,37 +41,106 @@ import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import requests
+
 from ..tenancy import audit_verify
 from ..tenancy.audit import validate_stored_shape
 from ..tenancy.ports import AuditStoreError
 from . import redmesh_registry as registry
 from .audit_checkpoint import audit_message
 from .config import get_attestation_config
-from .engagement_anchor import _BudgetedWeb3, _deep, _final, budget_check, chain_lookup
+from .engagement_anchor import _deep, _final, budget_check, chain_lookup
 
 _monotonic = time.monotonic
 _sleep = time.sleep
 RATE_LIMIT_TRIES = 4  # one read, then three more after 1, 2 and 3 s
 
-def _retryable(exc):
-  """A rate limit (429) only; never another status (401, 403, 5xx) or an `HTTPError` that names none."""
-  if type(exc).__name__ != "HTTPError":
-    return False
-  status = getattr(getattr(exc, "response", None), "status_code", None)
-  return status == 429
+
+class RpcUnavailable(Exception):
+  """The chain could not answer: a non-2xx status (a redirect included), a body that is not a JSON-RPC answer, or a JSON-RPC error."""
 
 
-def _patiently(read, check):
-  """`read()`, tried again after a pause when a shared public RPC (the Demo one) rate-limits it (`requests` raises `HTTPError`). Reads only:
-  nothing posted twice. Every retry counts against the call's RPC budget: `check` (the budget's check) runs before the pause and raises
-  when the budget is spent, and the pause never runs past what is left. Any other error, and the last `HTTPError`, propagates."""
+class TransactionNotFound(Exception):
+  """`eth_getTransactionReceipt` answered null: the chain knows no such transaction (the name `chain_lookup` reads)."""
+
+
+class BlockNotFound(Exception):
+  """`eth_getBlockByNumber` answered null."""
+
+
+def _rpc_post(url, method, params, check, timeout):
+  """THE chain read of the verify and export paths (RM-308): one JSON-RPC POST under the call's single wall-clock deadline.
+  `check` (the budget's check) runs before every attempt and raises when the budget is spent; the request timeout is
+  `min(timeout, seconds left)`. A redirect is never followed: a 3xx is unavailable. Only a 429 is tried again (after 1, 2, 3 s,
+  and never past the time left); every other non-2xx is unavailable at once. Reads only: nothing is posted twice that matters."""
+  body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
   for attempt in range(1, RATE_LIMIT_TRIES + 1):
-    try:
-      return read()
-    except Exception as exc:
-      if not _retryable(exc) or attempt == RATE_LIMIT_TRIES:
-        raise
+    left = check()
+    response = requests.post(url, json=body, timeout=min(timeout, left), allow_redirects=False)
+    if response.status_code == 429 and attempt < RATE_LIMIT_TRIES:
       _sleep(min(attempt, check()))
+      continue
+    if not 200 <= response.status_code < 300:
+      raise RpcUnavailable(f"status {response.status_code}")
+    try:
+      answer = response.json()
+    except ValueError:
+      raise RpcUnavailable("not JSON") from None
+    if not isinstance(answer, dict) or "error" in answer or "result" not in answer:
+      raise RpcUnavailable("no result")
+    return answer["result"]
+
+
+def _number(value):
+  return int(value, 16) if isinstance(value, str) else value
+
+
+class _Eth:
+  """The reads the verifier makes, over `_rpc_post`, answering what `registry` and `engagement_anchor` take from a web3 `eth`:
+  quantities as ints, hashes and data as 0x text (`hex_hash`, `decode_event` and `_log_topics` take text)."""
+
+  def __init__(self, url, check, timeout):
+    self._url, self._check, self._timeout = url, check, timeout
+
+  def _rpc(self, method, *params):
+    return _rpc_post(self._url, method, list(params), self._check, self._timeout)
+
+  @property
+  def chain_id(self):
+    return _number(self._rpc("eth_chainId"))
+
+  @property
+  def block_number(self):
+    return _number(self._rpc("eth_blockNumber"))
+
+  def get_code(self, address):
+    return bytes.fromhex(self._rpc("eth_getCode", address, "latest")[2:])
+
+  def call(self, tx):
+    return bytes.fromhex(self._rpc("eth_call", tx, "latest")[2:])
+
+  def get_logs(self, query):
+    ends = {key: hex(query[key]) if isinstance(query[key], int) else query[key] for key in ("fromBlock", "toBlock")}
+    logs = self._rpc("eth_getLogs", {**query, **ends})
+    return [{**log, "blockNumber": _number(log["blockNumber"])} for log in logs]
+
+  def get_block(self, ident):
+    block = self._rpc("eth_getBlockByNumber", hex(ident) if isinstance(ident, int) else ident, False)
+    if block is None:
+      raise BlockNotFound()
+    return {**block, **{key: _number(block[key]) for key in ("number", "timestamp") if key in block}}
+
+  def get_transaction_receipt(self, tx_hash):
+    receipt = self._rpc("eth_getTransactionReceipt", tx_hash)
+    if receipt is None:
+      raise TransactionNotFound()
+    return {**receipt, "blockNumber": _number(receipt["blockNumber"]), "status": _number(receipt["status"]),
+            "logs": [{**log, "blockNumber": _number(log["blockNumber"])} for log in receipt.get("logs") or []]}
+
+
+def _open(owner, check, timeout):
+  """The verifier's chain client: an object with `.eth`, no web3 provider and no middleware."""
+  return SimpleNamespace(eth=_Eth(owner._attestation_rpc_url(), check, timeout))
 
 
 def _events(receipt, address):
@@ -166,7 +235,7 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   if not due:
     return {}, "not_checked", 0  # nothing was read, so nothing was checked
   config = get_attestation_config(owner)
-  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"], "retries": False}  # the client's own retries run outside the RPC budget; `_patiently` retries a 429 inside it
+  timeout = config["ANCHOR_RPC_TIMEOUT"]
   started = _monotonic() if started is None else started
 
   check_budget = budget_check(lambda: _monotonic(), started, config["ANCHOR_BUDGET_SECONDS"])
@@ -175,11 +244,11 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
     if owner.get_attestation_status(check_registry=False)["state"] != "enabled":
       return {}, "not_checked", len(due)
     expected = owner._attestation_expected_chain_id()
-    w3 = _BudgetedWeb3(owner._attestation_web3(**options), check_budget)
-    ok, _ = _patiently(lambda: registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected), check_budget)
+    w3 = _open(owner, check_budget, timeout)
+    ok, _ = registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected)
     if not ok:
       return {}, "not_checked", len(due)
-    named, why = _patiently(lambda: registry.check_factory(w3, config), check_budget)  # RM-291 phase 6: every row fails when the pinned factory does not name the registry
+    named, why = registry.check_factory(w3, config)  # RM-291 phase 6: every row fails when the pinned factory does not name the registry
     if not named:
       return {row["seq_to"] if key is None else key(row): why for row in due}, "checked", 0
   except Exception as exc:
@@ -193,7 +262,7 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   checks = {}
   for row in reversed(due):  # newest first: the rows beyond the budget are the oldest
     try:
-      checks[key(row) if key else row["seq_to"]] = _patiently(lambda: _check_row(chain, row), check_budget)
+      checks[key(row) if key else row["seq_to"]] = _check_row(chain, row)
     except Exception as exc:
       owner.P(f"[AUDIT-VERIFY] receipt read stopped: {type(exc).__name__}", color='y')
       break
@@ -209,14 +278,14 @@ def read_onchain_extras(owner, chain_id, rows, started=None):
   or `not_checked` (proof off, no usable RPC, the pinned factory does not name the registry or the read failed: never
   taken for "none found"). Same pins and start block as `check_factory`; the budget counts from `started`. Never raises."""
   config = get_attestation_config(owner)
-  options = {"timeout": config["ANCHOR_RPC_TIMEOUT"], "retries": False}  # the client's own retries run outside the RPC budget; `_patiently` retries a 429 inside it
+  timeout = config["ANCHOR_RPC_TIMEOUT"]
   started = _monotonic() if started is None else started
   check_budget = budget_check(lambda: _monotonic(), started, config["ANCHOR_BUDGET_SECONDS"])
   try:
     if owner.get_attestation_status(check_registry=False)["state"] != "enabled":
       return [], "not_checked"
     expected = owner._attestation_expected_chain_id()
-    w3 = _BudgetedWeb3(owner._attestation_web3(**options), check_budget)
+    w3 = _open(owner, check_budget, timeout)
     ok, _ = registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected)
     named, _ = registry.check_factory(w3, config) if ok else (False, "")
     if not named:

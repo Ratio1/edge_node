@@ -162,6 +162,10 @@ class _AttestationMixin:
 
   # --- RM-295: the deployment's RedMesh registry ---------------------------------------------
 
+  def _attestation_rpc_url(self):
+    """The node's EVM network RPC URL (`EE_DAUTH_RPC`)."""
+    return self.bc.get_network_data()["EE_DAUTH_RPC"]
+
   def _attestation_web3(self, timeout=30, retries=True):
     """A Web3 on the node's EVM network RPC (`EE_DAUTH_RPC`); `timeout` is the seconds one RPC call may take.
 

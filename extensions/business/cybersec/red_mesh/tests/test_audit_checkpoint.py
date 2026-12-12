@@ -408,8 +408,19 @@ class AuditChain(Chain):
     self.mined[text] = receipt
 
 
+_real_open = acv._open
+
+
+def use_fake_chain(case):
+  """The fake chain (`owner._attestation_web3`) in place of the verifier's RPC client, under the same budget check."""
+  patcher = patch.object(acv, "_open", lambda owner, check, timeout: ea._BudgetedWeb3(owner._attestation_web3(timeout=timeout), check))
+  patcher.start()
+  case.addCleanup(patcher.stop)
+
+
 class CheckpointCase(unittest.TestCase):
   def setUp(self):
+    use_fake_chain(self)
     self.mem = Memory()
     self.host, self.chain = chain_host(AuditChain())
     for name in ("cfg_instance_id", "ee_addr", "chainstore_hget", "chainstore_hset", "chainstore_hkeys", "chainstore_hgetall"):
@@ -2066,83 +2077,17 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     self.assertTrue(result["success"])
     self.assertEqual((result["data"]["mode"], result["data"]["ok"], result["data"]["chain_id"]), ("full", True, NAMESPACE))
 
-  def test_verify_reads_turn_the_client_retries_off(self):
-    """The client's own retries run outside the call's RPC budget (five attempts, the same timeout each), so a verify turns them off:
-    the bounded retry of `audit_chain_verify` is the only one."""
-    seen = []
-    real = self.plugin._attestation_web3
-
-    def spy(**options):
-      seen.append(options)
-      return real(**options)
-    self.plugin._attestation_web3 = spy
-    self.plugin.verify_audit_chain(self.admin)
-    self.assertTrue(seen)
-    self.assertTrue(all(options.get("retries") is False for options in seen), seen)
-
-  def test_a_rate_limited_read_is_retried_inside_the_budget(self):
-    """A shared public RPC answers 429 now and then (`HTTPError`): the read is tried again after a pause, so the checkpoint is proven.
-    A second kind of error is not retried."""
-    rate_limited = type("HTTPError", (Exception,), {})
-    real = self.host.w3.eth.get_transaction_receipt if hasattr(self.host.w3, "eth") else None
-    calls = []
-
-    def read(tx):
-      calls.append(tx)
-      if len(calls) == 1:
-        raise self._http_error(rate_limited, 429)
-      return real(tx)
-    self.host.w3.eth.get_transaction_receipt = read
-    with patch.object(acv, "_sleep") as pause:
+  def test_the_verify_path_builds_no_web3_and_no_middleware(self):
+    """The verify reads go through `_rpc_post` only (RM-308): a web3 provider or middleware on that path is a failure."""
+    def no_web3(**options):
+      raise AssertionError("web3 was constructed on the verify path")
+    self.plugin._attestation_web3 = no_web3
+    with patch.object(acv, "_open", _real_open), patch.object(acv.requests, "post", side_effect=ConnectionError("down")) as post:
+      self.plugin._attestation_rpc_url = lambda: "http://rpc.invalid"
       result = self.plugin.verify_audit_chain(self.admin)["data"]
-    self.assertGreater(len(calls), 1)
-    self.assertTrue(pause.called)
-    self.assertEqual((result["status"], result["anchors"]), ("ok", "checked"))
+    self.assertTrue(post.called)
+    self.assertEqual((result["anchors"], result["onchain_scan"]), ("not_checked", "not_checked"))
 
-  def _rate_limited_receipt(self, status, clock=None):
-    """Make every receipt read raise an `HTTPError` carrying `status`; `clock` (a list) is advanced by 100 s on each raise."""
-    error = type("HTTPError", (Exception,), {})
-    calls = []
-
-    def read(tx):
-      calls.append(tx)
-      if clock is not None:
-        clock[0] += 100.0
-      raise self._http_error(error, status)
-    self.host.w3.eth.get_transaction_receipt = read
-    return calls
-
-  @staticmethod
-  def _http_error(error, status):
-    exc = error("http")
-    exc.response = SimpleNamespace(status_code=status)
-    return exc
-
-  def test_a_retry_after_the_rpc_budget_is_spent_is_not_made(self):
-    """The pause before a retry counts against the call's RPC budget: a 429 that spends it ends the read, unproven (`not_checked`)."""
-    clock = [1000.0]
-    calls = self._rate_limited_receipt(429, clock)
-    with patch.object(acv, "_sleep") as pause, patch.object(acv, "_monotonic", lambda: clock[0]):
-      result = self.plugin.verify_audit_chain(self.admin)["data"]
-    self.assertEqual(len(calls), 1)
-    self.assertFalse(pause.called)
-    self.assertNotEqual(result["anchors"], "checked")
-    self.assertTrue(all(c["status"] == "not_checked" for c in result["checkpoints"]))
-
-  def test_only_a_429_is_retried(self):
-    for status in (401, 403, 404, 500, 503):
-      with self.subTest(status=status):
-        calls = self._rate_limited_receipt(status)
-        with patch.object(acv, "_sleep") as pause:
-          result = self.plugin.verify_audit_chain(self.admin)["data"]
-        self.assertEqual(len(calls), 1)
-        self.assertFalse(pause.called)
-        self.assertNotEqual(result["anchors"], "checked")
-    calls = self._rate_limited_receipt(429)
-    with patch.object(acv, "_sleep") as pause:
-      self.plugin.verify_audit_chain(self.admin)
-    self.assertEqual(len(calls), acv.RATE_LIMIT_TRIES)
-    self.assertEqual(pause.call_count, acv.RATE_LIMIT_TRIES - 1)
 
   def test_a_tenant_caller_is_not_told_the_node_has_no_chain_access(self):
     self.host.bc.get_evm_network.return_value = "VPN"
@@ -2376,3 +2321,96 @@ class TestInconclusiveResultsAreRetried(CheckpointCase):
     with patch.object(acv, "_monotonic", lambda: next(ticks)):
       result = acv.verify_chain(self.host, self.store, self.audit)
     self.assertEqual((result["anchors"], result["onchain_scan"]), ("not_checked", "not_checked"))
+
+
+class TestRpcPost(unittest.TestCase):
+  """`_rpc_post`: the one budgeted JSON-RPC POST of the verify and export paths."""
+
+  def setUp(self):
+    self.clock = [1000.0]
+    self.slept = []
+    self.requests = []
+    self.script = []
+    for target, value in (("_monotonic", lambda: self.clock[0]), ("_sleep", self._sleep), ("requests", SimpleNamespace(post=self._post))):
+      patcher = patch.object(acv, target, value)
+      patcher.start()
+      self.addCleanup(patcher.stop)
+
+  def _sleep(self, seconds):
+    self.slept.append(seconds)
+    self.clock[0] += seconds
+
+  def _post(self, url, **kwargs):
+    self.requests.append(kwargs)
+    status, took = self.script.pop(0) if self.script else (200, 0.0)
+    self.clock[0] += took
+    return SimpleNamespace(status_code=status, json=lambda: {"jsonrpc": "2.0", "id": 1, "result": "0x1"})
+
+  def read(self, budget=10.0, timeout=5.0):
+    check = ea.budget_check(lambda: self.clock[0], 1000.0, budget)
+    return acv._rpc_post("http://rpc.invalid", "eth_chainId", [], check, timeout)
+
+  def test_a_redirect_is_unavailable_after_one_request_that_does_not_follow_it(self):
+    self.script = [(307, 0.1)]
+    with self.assertRaises(acv.RpcUnavailable):
+      self.read()
+    self.assertEqual(len(self.requests), 1)
+    self.assertIs(self.requests[0]["allow_redirects"], False)
+
+  def test_the_request_timeout_is_the_smaller_of_the_timeout_and_the_time_left(self):
+    self.clock[0] = 1000.0 + 7.5
+    self.assertEqual(self.read(), "0x1")
+    self.assertEqual(self.requests[0]["timeout"], 2.5)
+
+  def test_retries_never_run_past_the_budget(self):
+    self.script = [(429, 2.0)] * 10
+    with self.assertRaises(ea._BudgetSpent):
+      self.read(budget=6.0, timeout=5.0)
+    self.assertLessEqual(self.clock[0] - 1000.0, 6.0)
+    for call in self.requests:
+      self.assertLessEqual(call["timeout"], 5.0)
+
+  def test_a_429_is_retried_and_then_answers(self):
+    self.script = [(429, 0.0), (429, 0.0), (200, 0.0)]
+    self.assertEqual(self.read(), "0x1")
+    self.assertEqual((len(self.requests), self.slept), (3, [1, 2]))
+
+  def test_a_429_is_given_up_after_the_tries(self):
+    self.script = [(429, 0.0)] * 10
+    with self.assertRaises(acv.RpcUnavailable):
+      self.read(budget=100.0)
+    self.assertEqual(len(self.requests), acv.RATE_LIMIT_TRIES)
+
+  def test_any_other_non_2xx_is_unavailable_at_once(self):
+    for status in (401, 403, 404, 500, 503):
+      with self.subTest(status=status):
+        self.requests.clear()
+        self.slept.clear()
+        self.script = [(status, 0.0)]
+        with self.assertRaises(acv.RpcUnavailable):
+          self.read()
+        self.assertEqual((len(self.requests), self.slept), (1, []))
+
+
+class TestRpcReaderShapes(unittest.TestCase):
+  """`_Eth` answers what `registry` and `engagement_anchor` read from a web3 `eth`: quantities as ints, a null receipt as `TransactionNotFound`."""
+
+  def eth(self, result):
+    patcher = patch.object(acv, "_rpc_post", lambda url, method, params, check, timeout: result[method])
+    patcher.start()
+    self.addCleanup(patcher.stop)
+    return acv._Eth("http://rpc.invalid", None, 1)
+
+  def test_quantities_become_ints(self):
+    eth = self.eth({"eth_getTransactionReceipt": {"blockNumber": "0x10", "status": "0x1", "logs": [{"blockNumber": "0x10"}]},
+                    "eth_getBlockByNumber": {"number": "0x10", "hash": "0xab"}, "eth_chainId": "0x14a34"})
+    receipt = eth.get_transaction_receipt("0x01")
+    self.assertEqual((receipt["blockNumber"], receipt["status"], receipt["logs"][0]["blockNumber"]), (16, 1, 16))
+    self.assertEqual((eth.get_block("finalized")["number"], eth.chain_id), (16, 84532))
+
+  def test_a_null_receipt_is_a_transaction_not_found_and_a_null_block_a_block_not_found(self):
+    eth = self.eth({"eth_getTransactionReceipt": None, "eth_getBlockByNumber": None})
+    with self.assertRaises(acv.TransactionNotFound):
+      eth.get_transaction_receipt("0x01")
+    with self.assertRaises(acv.BlockNotFound):
+      eth.get_block(5)

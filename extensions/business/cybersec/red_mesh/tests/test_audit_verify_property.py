@@ -249,7 +249,7 @@ class Service:
         raise TimeoutError("the RPC budget is spent")  # what `_BudgetedWeb3` raises: the reading stops, the rest is unchecked
       self.reads.append(row["seq_to"])
       return CHECK[self.table[row["seq_to"]]]
-    with patch.object(acv, "get_attestation_config", lambda owner: self.config), patch.object(acv, "_check_row", check_row), \
+    with patch.object(acv, "get_attestation_config", lambda owner: self.config), patch.object(acv, "_check_row", check_row), patch.object(acv, "_open", lambda *args: SimpleNamespace(eth=SimpleNamespace())), \
          patch.object(acv, "read_onchain_extras", lambda *args, **kwargs: ([], "checked")), \
          patch.object(acv.registry, "check_registry", lambda *args: (True, "")), patch.object(acv.registry, "check_factory", lambda *args: (True, "")):
       reply = acv.verify_chain(self.owner, self.store, self.audit)
