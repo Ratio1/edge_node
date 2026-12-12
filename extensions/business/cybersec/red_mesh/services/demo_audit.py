@@ -5,7 +5,9 @@ The Navigator's Demo has no tenant on the edge, so a Demo trail is never a slice
 (`lib/demo/edgeBridge.ts`), server to server with the backend token:
 
 - `sample`: the shipped export document `demo_audit/seed_v1.json` (chain id `demo-seed-v1`), read only, whose
-  checkpoints are real Base Sepolia transactions made once by `tools/demo_audit_seed`.
+  first 40 entries are anchored by real Base Sepolia transactions made once by `tools/demo_audit_seed`. After them
+  (RM-311) it holds a mock tail for the three Demo tenants (`tools/demo_audit_seed/mock_tail.py`): on the same chain, in
+  no checkpoint, so each of its entries has anchor None ("Not anchored") and carries no transaction.
 - `session`: the deployment's own Demo chain `demo:<tenancy namespace>`, appended by Demo actions and checkpointed by
   the Live cutter.
 
@@ -43,8 +45,8 @@ SESSION_CHAIN_PREFIX = "demo:"
 SOURCES = ("sample", "session")
 SEED_PATH = SHIPPED_SEED_PATH = Path(__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"  # a test points `SEED_PATH` at its own
 # The shipped sample is immutable: its anchors (transaction hashes, blocks) are listed as the file holds them, so the file
-# is pinned. A reshipped seed (`tools/demo_audit_seed`) updates this digest with it; a file that differs is `sample_invalid`.
-SEED_SHA256 = "cd5b1095864203b6c6cdfb87ac9cf2b73f8aef4b9a617cacd3966b9f9f0ad914"
+# is pinned. A reshipped seed (`tools/demo_audit_seed`, `mock_tail`) updates this digest with it; a file that differs is `sample_invalid`.
+SEED_SHA256 = "af4ec01d4f15fe7ee072a5296df5bb2996c944a00cf6c51f270666f4e433f26f"
 APPENDS_PER_MINUTE = 60
 # The session chain stays whole in CStore (nothing compacts it) and a verify walks it on the plugin loop thread, so a verify has its own
 # budget: past either limit the rest of the chain is `not_checked` and the result is `partial`, never `ok`.

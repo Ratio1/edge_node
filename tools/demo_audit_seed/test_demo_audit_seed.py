@@ -16,7 +16,7 @@ from extensions.business.cybersec.red_mesh.services import audit_export
 from extensions.business.cybersec.red_mesh.services import redmesh_registry as rr
 from extensions.business.cybersec.red_mesh.tenancy.audit import validate_entry
 
-from tools.demo_audit_seed import seed
+from tools.demo_audit_seed import mock_tail, seed
 
 # Public Hardhat account #0: holds nothing anywhere real.
 KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -390,6 +390,15 @@ class TestSend(SeedCase):
     code, _, err = self.run_cli("--send", "--registry", REGISTRY, "--rpc-url", RPC)
     self.assertNotEqual(code, 0)
     self.assertIn("--key-file", err)
+
+
+class TestMockTail(unittest.TestCase):
+  def test_the_shipped_sample_is_what_the_generator_writes_and_the_tail_has_no_checkpoint(self):
+    shipped = json.loads(seed.DEFAULT_OUT.read_text())
+    self.assertEqual(mock_tail.extend(shipped), shipped)  # deterministic: a rerun changes nothing
+    self.assertEqual(max(row["seq_to"] for row in shipped["checkpoints"]), mock_tail.ANCHORED)
+    self.assertGreater(shipped["head_seq"], mock_tail.ANCHORED)
+    self.assertEqual(shipped["seq_to"], shipped["head_seq"])
 
 
 class TestDemoRange(unittest.TestCase):

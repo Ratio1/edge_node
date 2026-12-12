@@ -944,13 +944,2353 @@
       "request_id": "b87ed246-a282-4f00-8b2b-41362044c18d",
       "seq": 40,
       "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "82ea5c6970b00b9ff3fc610d85bf4d7d079571a0f2ce1c32145b73b5ce2a929b",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_depot_perimeter",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794536400000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "bdbcf00428386a7605a2a0f1db7b18476b4b7764820dab140855983aacaed2df",
+      "request_id": "23d5203e-ba6d-4937-ae22-7882f8074c7a",
+      "seq": 41,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "b996674a841a69daad4a2edf6b8bbecc2bc5aa7aae233fade9bc4294deefecca",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.pentester",
+        "kind": "account"
+      },
+      "occurred_at": 1794640680000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "82ea5c6970b00b9ff3fc610d85bf4d7d079571a0f2ce1c32145b73b5ce2a929b",
+      "request_id": "52d6effe-4c4b-47e5-bc3a-2ee4261bcf18",
+      "seq": 42,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_failed",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "83f9acdeb40d26b8abf1b02ce4793f129d73a1ee1b29d21e913521e88a87a723",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.pentester",
+        "kind": "account"
+      },
+      "occurred_at": 1794642660000,
+      "outcome": "refused",
+      "payload_hash": "e0f1187249029ffdcf94ee815429ce36d5217fcc6ddd3b1a95fc416a1c8792a1",
+      "prev_hash": "b996674a841a69daad4a2edf6b8bbecc2bc5aa7aae233fade9bc4294deefecca",
+      "reason": "invalid_credentials",
+      "request_id": "acafc68a-697b-4072-9756-6cc8aa53c437",
+      "seq": 43,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "tenant_settings_updated",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "495f8c3d6823dddc2543e83ec062a42f04339014893d3d3aee6d4d6a721f9fc9",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000012",
+        "kind": "tenant"
+      },
+      "occurred_at": 1794644580000,
+      "outcome": "allowed",
+      "payload_hash": "d4f3f7933ceda2199d83134866bd8568d4faa16c4cb8c180eaf71ca87d454b96",
+      "prev_hash": "83f9acdeb40d26b8abf1b02ce4793f129d73a1ee1b29d21e913521e88a87a723",
+      "request_id": "b78e16cc-28a3-473f-ba31-ed6358f60d52",
+      "seq": 44,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_failed",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "bab3f5bcdd4826c1972b5972627ca2e145fe3c071b1819dfefa472ad4b782fea",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.admin",
+        "kind": "account"
+      },
+      "occurred_at": 1794717300000,
+      "outcome": "refused",
+      "payload_hash": "f32dddf9749a0fafa675b5c0df9916be24c08efd63719364120ec67371faf522",
+      "prev_hash": "495f8c3d6823dddc2543e83ec062a42f04339014893d3d3aee6d4d6a721f9fc9",
+      "reason": "invalid_credentials",
+      "request_id": "059ee2d0-3adf-4aea-9af8-70ccda2ad916",
+      "seq": 45,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "asset_updated",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "8ec450a5ec1220913222aadd988ec89ed94489dac5744d437354dea4411ed1be",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "as_lc_clinic_fw",
+        "kind": "asset"
+      },
+      "occurred_at": 1794731580000,
+      "outcome": "allowed",
+      "payload_hash": "95ce87410ab7faece8253ea8831d11899272fa630d3759b5e3a0b0dc644fbe9a",
+      "prev_hash": "bab3f5bcdd4826c1972b5972627ca2e145fe3c071b1819dfefa472ad4b782fea",
+      "request_id": "c7df2851-834c-41f1-b81a-a941523e27d7",
+      "seq": 46,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "a51b1531aef39081acf820de85be3a3e30f50e2e0404946aa5dea9c2356e6bec",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794810660000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "8ec450a5ec1220913222aadd988ec89ed94489dac5744d437354dea4411ed1be",
+      "request_id": "7023f533-3c2f-46c1-b255-1249f7391eec",
+      "seq": 47,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "6d928d0e1a964931b6f9c2059f0a7c8a4313992f339e6b56b1b0d30c3f0e4c77",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794814260000,
+      "outcome": "allowed",
+      "payload_hash": "879e1d205af5abc28d5afb814d011c5c5a2c384cbbc1d46eb69bd0cf7d0a2af3",
+      "prev_hash": "a51b1531aef39081acf820de85be3a3e30f50e2e0404946aa5dea9c2356e6bec",
+      "request_id": "69c8f848-3d19-4b2b-9385-79efb9c55de9",
+      "seq": 48,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "f5a3be406a756d73534613fbcc7dcb1be5efe8553c11ac7a8186a1cb63b47992",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.admin",
+        "kind": "account"
+      },
+      "occurred_at": 1794815760000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "6d928d0e1a964931b6f9c2059f0a7c8a4313992f339e6b56b1b0d30c3f0e4c77",
+      "request_id": "5dbcbd93-e2ba-491b-b072-1237545d9abf",
+      "seq": 49,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "e62261cb8a7414e308374500c16620ef2e07c12d47f62b22a96f0a7a957186cd",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_retest",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794821760000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "f5a3be406a756d73534613fbcc7dcb1be5efe8553c11ac7a8186a1cb63b47992",
+      "request_id": "96a294f4-31dc-4cd2-bda1-9526f9de1027",
+      "seq": 50,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "engagement_launch_failed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "6793885492cb9ea23edab296379235b03355af5c51c925425105143e30df8d77",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_retest",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794822660000,
+      "outcome": "failed",
+      "payload_hash": "52b9d52738b411875c8fa0233e4e2cabe4579f9609b84bfc58671eae2055df4e",
+      "prev_hash": "e62261cb8a7414e308374500c16620ef2e07c12d47f62b22a96f0a7a957186cd",
+      "reason": "worker_unreachable",
+      "request_id": "a95e6181-054f-49f8-b5af-12b67a6af521",
+      "seq": 51,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "member_added",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "fa8a751d384e284ac78deedd3d3bd46372c4e1304d22fe75693fcd4e5dd62b69",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.contractor",
+        "kind": "account"
+      },
+      "occurred_at": 1794885600000,
+      "outcome": "allowed",
+      "payload_hash": "d151f0dc41820355aa8bafc4773e022523ba3a1db9c9cdcb60b16e15a08a3f0e",
+      "prev_hash": "6793885492cb9ea23edab296379235b03355af5c51c925425105143e30df8d77",
+      "request_id": "37a9d64a-9732-412c-86fd-e7f36ef68deb",
+      "seq": 52,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "5674f2f13db1a5b0a2c06d954d0361686488a8e45e3c39b58bfec9149ef18236",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794893160000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "fa8a751d384e284ac78deedd3d3bd46372c4e1304d22fe75693fcd4e5dd62b69",
+      "request_id": "09e74bc1-8877-4392-8de3-9b76d2ff222f",
+      "seq": 53,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "e17d2424beedd7a72f44a74dc39d3472ea8652f18f6479d9842250fd946cc1a4",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794900360000,
+      "outcome": "allowed",
+      "payload_hash": "b21bdecf1572093616f1c0963dfa7d085112e1c99d7c74c913e9ea0ecc652548",
+      "prev_hash": "5674f2f13db1a5b0a2c06d954d0361686488a8e45e3c39b58bfec9149ef18236",
+      "request_id": "4f1e8172-be42-4e3a-afaa-9104c18c5abf",
+      "seq": 54,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "8903c3ffd45ce8ceb276796a18920ca2ae906c3416be8750ac18d143b9a1b94c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794968940000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "e17d2424beedd7a72f44a74dc39d3472ea8652f18f6479d9842250fd946cc1a4",
+      "request_id": "4ec81101-ba6e-4417-8f7d-79d721e6d9cc",
+      "seq": 55,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "972bb05872ac0da89a57b7cc3b1533985c2bba71606c0fd7d41d71a033f57098",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1794972540000,
+      "outcome": "allowed",
+      "payload_hash": "6839af6b67ec6a486f459f8370a7628a3aa09ca79f3a21905da975d20374a25d",
+      "prev_hash": "8903c3ffd45ce8ceb276796a18920ca2ae906c3416be8750ac18d143b9a1b94c",
+      "request_id": "84375e12-f7fc-4b31-ae5a-3d0ae15a70f1",
+      "seq": 56,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "a45104d35fc4ce1e4a001050f36e4699e210cadd55b43ba801a9959313017a1c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_network",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795056540000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "972bb05872ac0da89a57b7cc3b1533985c2bba71606c0fd7d41d71a033f57098",
+      "request_id": "4596ae0f-e5ff-455f-837b-1a79a4de15bb",
+      "seq": 57,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "d47da989f971bf4c434c4bb6b1cf3fc4fe9ff78854e83fbc200e96a7c8920dd9",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795058400000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "a45104d35fc4ce1e4a001050f36e4699e210cadd55b43ba801a9959313017a1c",
+      "request_id": "ee74455b-09a6-4443-82fd-108a94dacb0e",
+      "seq": 58,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launch_failed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "f6f32b8eb6ecaea5b88c8a5e1cd7047cb451d5eabd1fa643103a8f6bc1fd9199",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795059300000,
+      "outcome": "failed",
+      "payload_hash": "52b9d52738b411875c8fa0233e4e2cabe4579f9609b84bfc58671eae2055df4e",
+      "prev_hash": "d47da989f971bf4c434c4bb6b1cf3fc4fe9ff78854e83fbc200e96a7c8920dd9",
+      "reason": "worker_unreachable",
+      "request_id": "765ba05a-cec8-4a9d-85d7-7c5522211595",
+      "seq": 59,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "5369100d90ab34a281b38e8f6f8eac97b87266d38392c364684eb3aa5b9798c2",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795062000000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "f6f32b8eb6ecaea5b88c8a5e1cd7047cb451d5eabd1fa643103a8f6bc1fd9199",
+      "request_id": "4b3e342d-dd28-4da2-8e84-d5f55dbb6fe5",
+      "seq": 60,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "47333214dc6416b3f82355b1fcaa702dd638b355a6f85a6579f1525b52ce9910",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_network",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795063740000,
+      "outcome": "allowed",
+      "payload_hash": "a5fd2546d7343e87837f82fb8a1e817686850e331012803b00cc477b58dff276",
+      "prev_hash": "5369100d90ab34a281b38e8f6f8eac97b87266d38392c364684eb3aa5b9798c2",
+      "request_id": "eb4cdc37-8d1a-4f3d-9e03-8ec09eb9475a",
+      "seq": 61,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "5d495911d3228c706c9d706eef51ac91a0000b371a6bd4e32b12af22fceccd0b",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795069200000,
+      "outcome": "allowed",
+      "payload_hash": "849a259251061bb082310ebaf1b505cc564b68e3c68b6f0a3d112ee40e006eb7",
+      "prev_hash": "47333214dc6416b3f82355b1fcaa702dd638b355a6f85a6579f1525b52ce9910",
+      "request_id": "e026cb0c-7252-4e9d-87dd-b4f4046c9d41",
+      "seq": 62,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "133e0cb61c6e966c1937aee55e3f2bc3465ad3c69f041e48d503341133c340ab",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.admin",
+        "kind": "account"
+      },
+      "occurred_at": 1795074120000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "5d495911d3228c706c9d706eef51ac91a0000b371a6bd4e32b12af22fceccd0b",
+      "request_id": "747c93b3-729b-4084-b3bc-826a4dad6bf5",
+      "seq": 63,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "report_approved",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "358894c4453d9857f326909a0393caccec68cad0ab42221edcb61e3cfaab83f4",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795145700000,
+      "outcome": "allowed",
+      "payload_hash": "f9b824d6c4520fd53b3df0ec0963edf72f08f7cb95272e819efa8c0134047faa",
+      "prev_hash": "133e0cb61c6e966c1937aee55e3f2bc3465ad3c69f041e48d503341133c340ab",
+      "request_id": "3f57ccd2-391b-48b4-9833-7d0c4a6919dc",
+      "seq": 64,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "report_exported",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "1635767a678c57b4d6de9f8807ae1fa5b46100588289fb129c34cc3fe23d1b78",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795147500000,
+      "outcome": "allowed",
+      "payload_hash": "f3776e08417ec92ab22e2e77255afdae49c28e5ff19346812d39d31cdcd4cf19",
+      "prev_hash": "358894c4453d9857f326909a0393caccec68cad0ab42221edcb61e3cfaab83f4",
+      "request_id": "25fb6b91-7b60-43a2-8462-e7bb4f476e44",
+      "seq": 65,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "audit_exported",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "8f6bd94fc811bd88e0ac27ede489a5e9550ef809b5280d20dcf52a9df60efcc4",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000011",
+        "kind": "tenant"
+      },
+      "occurred_at": 1795252200000,
+      "outcome": "allowed",
+      "payload_hash": "319e33e3ff0321ec166c815e39147049abe23b436936e9e8ee2b866cd0c8ed1b",
+      "prev_hash": "1635767a678c57b4d6de9f8807ae1fa5b46100588289fb129c34cc3fe23d1b78",
+      "request_id": "40beaf80-ee41-4bf8-b660-253d40b4b5f0",
+      "seq": 66,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "56db3a9d9bdfd39a4df6b9e686fa735cf2045bfc326d0e71f3c9576df51e8d60",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_depot_perimeter",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795308900000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "8f6bd94fc811bd88e0ac27ede489a5e9550ef809b5280d20dcf52a9df60efcc4",
+      "request_id": "8eeacc51-c932-40ad-b636-7aeb29a2fb48",
+      "seq": 67,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "d4c5245311ca3fc6c04799a5c610d2aaa7dfcbcba43127481260f0f0249b17ba",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_depot_perimeter",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795323300000,
+      "outcome": "allowed",
+      "payload_hash": "6839af6b67ec6a486f459f8370a7628a3aa09ca79f3a21905da975d20374a25d",
+      "prev_hash": "56db3a9d9bdfd39a4df6b9e686fa735cf2045bfc326d0e71f3c9576df51e8d60",
+      "request_id": "5f8ca23f-afae-43be-9cce-497924d6e17c",
+      "seq": 68,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "446c1fcc3892779092a4a8806bcd11e42e3a6b0c013dcac15a06171ceb9a9fbc",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795328640000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "d4c5245311ca3fc6c04799a5c610d2aaa7dfcbcba43127481260f0f0249b17ba",
+      "request_id": "d8cbd6a9-e226-4ea6-a0b0-47199ab8b721",
+      "seq": 69,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_failed",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "33c4242aabaa71cee3153d0deeddb0b61614364ac2909d3d7f0d71d859e869e7",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "acc_demo_analyst",
+        "kind": "account"
+      },
+      "occurred_at": 1795328940000,
+      "outcome": "refused",
+      "payload_hash": "e0f1187249029ffdcf94ee815429ce36d5217fcc6ddd3b1a95fc416a1c8792a1",
+      "prev_hash": "446c1fcc3892779092a4a8806bcd11e42e3a6b0c013dcac15a06171ceb9a9fbc",
+      "reason": "invalid_credentials",
+      "request_id": "d70ad919-eb84-48e6-858b-415d718908fc",
+      "seq": 70,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "68769b19e0fa06428b44fab988d4732b15bc5a6aa40c3da97f9cced5a3745339",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795335840000,
+      "outcome": "allowed",
+      "payload_hash": "38d5de0d9ee85782d6ac97118672a234ffbe4e9b3ba299153c033d20b6046af8",
+      "prev_hash": "33c4242aabaa71cee3153d0deeddb0b61614364ac2909d3d7f0d71d859e869e7",
+      "request_id": "4577cecd-185b-4f57-87b6-dbbc129283e1",
+      "seq": 71,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "asset_updated",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "12ede48edef2d2e66040742a4e52856926b61868f6eab736c2eb7792687aa05b",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "as_lc_scheduling",
+        "kind": "asset"
+      },
+      "occurred_at": 1795338240000,
+      "outcome": "allowed",
+      "payload_hash": "95ce87410ab7faece8253ea8831d11899272fa630d3759b5e3a0b0dc644fbe9a",
+      "prev_hash": "68769b19e0fa06428b44fab988d4732b15bc5a6aa40c3da97f9cced5a3745339",
+      "request_id": "a9aff3e7-f319-4e3b-9d7c-5bbfcb4ad498",
+      "seq": 72,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "lc.user",
+        "role": "tenant_user",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "37932ce6a26b8df636db50e53fb822c3938c9b16f6f6b81d167e1bd786770d37",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.user",
+        "kind": "account"
+      },
+      "occurred_at": 1795402740000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "12ede48edef2d2e66040742a4e52856926b61868f6eab736c2eb7792687aa05b",
+      "request_id": "5fb9e0a7-5bce-46b7-af9d-1d84b434ae97",
+      "seq": 73,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "de89f6d448d654d990d200f76f657105e3a5161d3094d4e1e1225894b5f30fc4",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_webapp",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795412580000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "37932ce6a26b8df636db50e53fb822c3938c9b16f6f6b81d167e1bd786770d37",
+      "request_id": "549ef9d2-2b89-4236-a071-f7d11abcbb5d",
+      "seq": 74,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "f06a49bc65b56f3b5e1b25c6ef73a7259dfdda47e62301e8b5478a830393186c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_webapp",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795416180000,
+      "outcome": "allowed",
+      "payload_hash": "879e1d205af5abc28d5afb814d011c5c5a2c384cbbc1d46eb69bd0cf7d0a2af3",
+      "prev_hash": "de89f6d448d654d990d200f76f657105e3a5161d3094d4e1e1225894b5f30fc4",
+      "request_id": "7db178f4-0996-47c8-8a28-2f366fa69ab0",
+      "seq": 75,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "audit_exported",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "aeb6dfa769892668ef32efe4a8386d3e54167155ca9861e6627b6e1749216a56",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000011",
+        "kind": "tenant"
+      },
+      "occurred_at": 1795487160000,
+      "outcome": "allowed",
+      "payload_hash": "319e33e3ff0321ec166c815e39147049abe23b436936e9e8ee2b866cd0c8ed1b",
+      "prev_hash": "f06a49bc65b56f3b5e1b25c6ef73a7259dfdda47e62301e8b5478a830393186c",
+      "request_id": "68835545-37a5-4156-aef2-d13af32938f7",
+      "seq": 76,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "report_approved",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "09bd6e4e9c6596618d28d34d94e06dbecfdc80e4fd02f96981fcb34560d39dce",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_depot_perimeter",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795487460000,
+      "outcome": "allowed",
+      "payload_hash": "f9b824d6c4520fd53b3df0ec0963edf72f08f7cb95272e819efa8c0134047faa",
+      "prev_hash": "aeb6dfa769892668ef32efe4a8386d3e54167155ca9861e6627b6e1749216a56",
+      "request_id": "2f199e1e-f898-41a6-bcba-fc087be0d188",
+      "seq": 77,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "report_exported",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "39b4f23fcfbb432709a0a1e8f25c65ee74c3650a7e32ebd45c6d174a6cbc28a2",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_depot_perimeter",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795489260000,
+      "outcome": "allowed",
+      "payload_hash": "f3776e08417ec92ab22e2e77255afdae49c28e5ff19346812d39d31cdcd4cf19",
+      "prev_hash": "09bd6e4e9c6596618d28d34d94e06dbecfdc80e4fd02f96981fcb34560d39dce",
+      "request_id": "26ecd6f3-f379-429d-8708-07079034cc2f",
+      "seq": 78,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "961edb9037a70fa588c3092ff02c9c384680c4fa79eb92e13071c5252392d64f",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_imaging_gw",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795500720000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "39b4f23fcfbb432709a0a1e8f25c65ee74c3650a7e32ebd45c6d174a6cbc28a2",
+      "request_id": "264923d3-9fc5-4b2c-8b90-cf94fdabc591",
+      "seq": 79,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "71251baec30f7e9e67ec71f7253679ba98fb5a28055f311469031e29991fd499",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_imaging_gw",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795511520000,
+      "outcome": "allowed",
+      "payload_hash": "38d5de0d9ee85782d6ac97118672a234ffbe4e9b3ba299153c033d20b6046af8",
+      "prev_hash": "961edb9037a70fa588c3092ff02c9c384680c4fa79eb92e13071c5252392d64f",
+      "request_id": "2285dbf5-1d1d-4201-80c9-354b62643792",
+      "seq": 80,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "273172561ee775b3587a1071b3e5faf13c59bfe1d7769e4b7d874080ffa9b6bb",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.pentester",
+        "kind": "account"
+      },
+      "occurred_at": 1795565400000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "71251baec30f7e9e67ec71f7253679ba98fb5a28055f311469031e29991fd499",
+      "request_id": "e5bfbf83-a443-4f0c-89cf-e102868c69a4",
+      "seq": 81,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "a2dc1d7cfc3b117a3bf875fdf6633bb3c55e71ed82c445a38a488e16bc128d10",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_network",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795578480000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "273172561ee775b3587a1071b3e5faf13c59bfe1d7769e4b7d874080ffa9b6bb",
+      "request_id": "56f00a3c-84c8-44cd-a2c1-cc3d8a9cec91",
+      "seq": 82,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "20d52ff659d0eaf595011e9b01897dc1666e1057d7763e7129fd0594cdc44613",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_network",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795589280000,
+      "outcome": "allowed",
+      "payload_hash": "879e1d205af5abc28d5afb814d011c5c5a2c384cbbc1d46eb69bd0cf7d0a2af3",
+      "prev_hash": "a2dc1d7cfc3b117a3bf875fdf6633bb3c55e71ed82c445a38a488e16bc128d10",
+      "request_id": "2d45b7ae-064e-40c7-974b-7148c444360a",
+      "seq": 83,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "6c42b67643e0521af5a08cd17af766262ce88cd877c5760c5ecc2cc31c5e42dd",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.pentester",
+        "kind": "account"
+      },
+      "occurred_at": 1795597740000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "20d52ff659d0eaf595011e9b01897dc1666e1057d7763e7129fd0594cdc44613",
+      "request_id": "4efb8553-b564-48df-9950-3f8f83bc77dd",
+      "seq": 84,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "5ff2cbde3c5476a08dafa397341a66875b0020187de542df687fd5eb39779383",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795651200000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "6c42b67643e0521af5a08cd17af766262ce88cd877c5760c5ecc2cc31c5e42dd",
+      "request_id": "472aaf24-1df3-41d7-bde7-34ae23524a68",
+      "seq": 85,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "17395138ad959f1bb7f5a2c41cb37ee0ee4cb55f8a7585d218b98ef3e5443f98",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795661040000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "5ff2cbde3c5476a08dafa397341a66875b0020187de542df687fd5eb39779383",
+      "request_id": "0ee64662-ab12-40aa-a9c1-d31aedd9fb46",
+      "seq": 86,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "7facb387fbb9da828a881c314b7292321d7b7fe5d690490ac2c439ae137af37a",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795664640000,
+      "outcome": "allowed",
+      "payload_hash": "ad92036afacc57eb8685ba9984a6ef8cec37b8c2da39a541fc45a2dcc7e7d174",
+      "prev_hash": "17395138ad959f1bb7f5a2c41cb37ee0ee4cb55f8a7585d218b98ef3e5443f98",
+      "request_id": "b3ed4ddd-1749-4c0c-a50c-ff484b3f9425",
+      "seq": 87,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "55eb446ba66b1f7d0fd177eed1a2a39790e0a1505f2c37118202a08aeb27c598",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795665600000,
+      "outcome": "allowed",
+      "payload_hash": "ad92036afacc57eb8685ba9984a6ef8cec37b8c2da39a541fc45a2dcc7e7d174",
+      "prev_hash": "7facb387fbb9da828a881c314b7292321d7b7fe5d690490ac2c439ae137af37a",
+      "request_id": "8602b480-10a9-4948-82af-0f10c9f40f62",
+      "seq": 88,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "member_added",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "7910a269d8efd380d7df8aa22e974c6db5f3166362dd4b9b202abe7ea7b50b54",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.locum",
+        "kind": "account"
+      },
+      "occurred_at": 1795750740000,
+      "outcome": "allowed",
+      "payload_hash": "d151f0dc41820355aa8bafc4773e022523ba3a1db9c9cdcb60b16e15a08a3f0e",
+      "prev_hash": "55eb446ba66b1f7d0fd177eed1a2a39790e0a1505f2c37118202a08aeb27c598",
+      "request_id": "31139906-8c7d-4968-9c04-1984ec75a360",
+      "seq": 89,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "report_approved",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "4d0e81c85a3a8661b9f2b76c39cbe26515279d4ae4eac6d397f6997707082cac",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795755840000,
+      "outcome": "allowed",
+      "payload_hash": "f9b824d6c4520fd53b3df0ec0963edf72f08f7cb95272e819efa8c0134047faa",
+      "prev_hash": "7910a269d8efd380d7df8aa22e974c6db5f3166362dd4b9b202abe7ea7b50b54",
+      "request_id": "9f245045-29c9-4d72-a97a-962005ad2d8a",
+      "seq": 90,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "report_exported",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "ebcdd1704f62b094f333dc96ebb981318847a99d5e2bee03d4f26839ea6457e7",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1795757640000,
+      "outcome": "allowed",
+      "payload_hash": "319e33e3ff0321ec166c815e39147049abe23b436936e9e8ee2b866cd0c8ed1b",
+      "prev_hash": "4d0e81c85a3a8661b9f2b76c39cbe26515279d4ae4eac6d397f6997707082cac",
+      "request_id": "0694f9bd-f2ce-44f0-9e05-ca56d39013a1",
+      "seq": 91,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "evidence_exported",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "05cfefe7547e3dfdcad17d9913b6fa4c8ea9ca06771ae4d61043f9fc33a04d1a",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000012",
+        "kind": "tenant"
+      },
+      "occurred_at": 1795767780000,
+      "outcome": "allowed",
+      "payload_hash": "319e33e3ff0321ec166c815e39147049abe23b436936e9e8ee2b866cd0c8ed1b",
+      "prev_hash": "ebcdd1704f62b094f333dc96ebb981318847a99d5e2bee03d4f26839ea6457e7",
+      "request_id": "10eeb437-7704-4bf3-bb25-6560def89ab4",
+      "seq": 92,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "tenant_settings_updated",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "911e640b61a33f1fe4cc190cd157f732b869b6d0f1b3687e804fd1448ec3f6ab",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000011",
+        "kind": "tenant"
+      },
+      "occurred_at": 1795836000000,
+      "outcome": "allowed",
+      "payload_hash": "7836b3c705447bc700c8dccbf3e29a13872e42f7fecaeb7d4b42c4ab645823c3",
+      "prev_hash": "05cfefe7547e3dfdcad17d9913b6fa4c8ea9ca06771ae4d61043f9fc33a04d1a",
+      "request_id": "1ebe9d7a-9676-4db1-a1bc-307d76e3c482",
+      "seq": 93,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "f17ffb030a23495d349a6bdd6a97951501e54aef36b7f92fc70343f10d05bdd0",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.admin",
+        "kind": "account"
+      },
+      "occurred_at": 1795915260000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "911e640b61a33f1fe4cc190cd157f732b869b6d0f1b3687e804fd1448ec3f6ab",
+      "request_id": "9d056c0f-738d-4696-adae-91023c78f3a9",
+      "seq": 94,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_failed",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "6cd4b45b26ebfb1b33f782ebf7be9c049a7659bcd96ef8d81d1f07b930d403ca",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.pentester",
+        "kind": "account"
+      },
+      "occurred_at": 1795942620000,
+      "outcome": "refused",
+      "payload_hash": "f32dddf9749a0fafa675b5c0df9916be24c08efd63719364120ec67371faf522",
+      "prev_hash": "f17ffb030a23495d349a6bdd6a97951501e54aef36b7f92fc70343f10d05bdd0",
+      "reason": "invalid_credentials",
+      "request_id": "edad7598-6c5e-46a2-8bc4-bbd483a7c1fb",
+      "seq": 95,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "3ac975129a860bf81d066d600353c018c6e793f1e3476720a153ed16c086bc46",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796015400000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "6cd4b45b26ebfb1b33f782ebf7be9c049a7659bcd96ef8d81d1f07b930d403ca",
+      "request_id": "6475cc92-2e87-43d8-80a9-c68e552acc2e",
+      "seq": 96,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "4ce2b4ce6bcba24422c6673e4fe830dd6882a3677c637fd6028e277fdb072f7b",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796025720000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "3ac975129a860bf81d066d600353c018c6e793f1e3476720a153ed16c086bc46",
+      "request_id": "41940ad1-a30b-44f2-aba3-2f57a52431b5",
+      "seq": 97,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "8c8110a79242a1eccdc0f6854fdef7ca1bdeb92395aa75a864401251f216bf84",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_retest",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796028540000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "4ce2b4ce6bcba24422c6673e4fe830dd6882a3677c637fd6028e277fdb072f7b",
+      "request_id": "6918a34d-f65a-4478-ba84-f5d11adb3cec",
+      "seq": 98,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "ea8533c9de578cb8db6b8adf40962f3f72621038654efa229fa04fddf070543d",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796029800000,
+      "outcome": "allowed",
+      "payload_hash": "8343f43dc35f567c879be2ff65be89709c7b643099b5fd0b89170e412a07cd58",
+      "prev_hash": "8c8110a79242a1eccdc0f6854fdef7ca1bdeb92395aa75a864401251f216bf84",
+      "request_id": "162ba644-f00d-428d-8dee-d0fe0d5e505d",
+      "seq": 99,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "14c867d686ee0c450efa55933cb1712692b5313757e6d85c345617b15409e084",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_retest",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796035740000,
+      "outcome": "allowed",
+      "payload_hash": "6839af6b67ec6a486f459f8370a7628a3aa09ca79f3a21905da975d20374a25d",
+      "prev_hash": "ea8533c9de578cb8db6b8adf40962f3f72621038654efa229fa04fddf070543d",
+      "request_id": "c7b8de6c-4ef4-45a7-98bc-d229e18a48d3",
+      "seq": 100,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "c361d07f6f0e1b0add7f938a1bbce59ecc76681bdc9d11694cd6cf5d564ee500",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_scheduling_app",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796040120000,
+      "outcome": "allowed",
+      "payload_hash": "a5fd2546d7343e87837f82fb8a1e817686850e331012803b00cc477b58dff276",
+      "prev_hash": "14c867d686ee0c450efa55933cb1712692b5313757e6d85c345617b15409e084",
+      "request_id": "8983a3c0-821f-4cd1-b994-ae4b3df02806",
+      "seq": 101,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "tenant_settings_updated",
+      "actor": {
+        "account_id": "acc_demo_admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "a5170893fc9fb23e0597762cfd8919f6d4091d12ccc1b60b52efc6c2df401a1f",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-0000000000de",
+        "kind": "tenant"
+      },
+      "occurred_at": 1796086620000,
+      "outcome": "allowed",
+      "payload_hash": "dfb1632a50daebfdbfd1b790f7a4619757e0d6ab1547bfc7f987bf6a9cf3c437",
+      "prev_hash": "c361d07f6f0e1b0add7f938a1bbce59ecc76681bdc9d11694cd6cf5d564ee500",
+      "request_id": "a045f9aa-b830-4dc3-991a-789711bd7366",
+      "seq": 102,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "member_added",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "e4bceaf0f4895628cca3e00c05359d38b8c78e8689d72074729c676c50e971ff",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.contractor",
+        "kind": "account"
+      },
+      "occurred_at": 1796111580000,
+      "outcome": "allowed",
+      "payload_hash": "dacf13b9133191d7cb98eb2b7cd78fc8e95530952b1c67fbb6cff4fa24acb45e",
+      "prev_hash": "a5170893fc9fb23e0597762cfd8919f6d4091d12ccc1b60b52efc6c2df401a1f",
+      "request_id": "d913e06c-2d7e-4045-a359-18df81f976ad",
+      "seq": 103,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "asset_created",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "2025f1d13e02513b5a35fd785fa2a89714d7c804ca536aaa47eec66342729b9c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "as_lc_scheduling",
+        "kind": "asset"
+      },
+      "occurred_at": 1796177700000,
+      "outcome": "allowed",
+      "payload_hash": "95ce87410ab7faece8253ea8831d11899272fa630d3759b5e3a0b0dc644fbe9a",
+      "prev_hash": "e4bceaf0f4895628cca3e00c05359d38b8c78e8689d72074729c676c50e971ff",
+      "request_id": "f6db2ea4-cdb5-4594-b3d4-c2ab74a94f3e",
+      "seq": 104,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "report_approved",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "c7dd53c5c00cd3e233896a408199110ae1b51f981d2885456dfc4f3e482ebe9b",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_depot_perimeter",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796182260000,
+      "outcome": "allowed",
+      "payload_hash": "f9b824d6c4520fd53b3df0ec0963edf72f08f7cb95272e819efa8c0134047faa",
+      "prev_hash": "2025f1d13e02513b5a35fd785fa2a89714d7c804ca536aaa47eec66342729b9c",
+      "request_id": "d98f6b04-45e8-4c7e-ab47-a487e86a58b6",
+      "seq": 105,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "report_exported",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "b6557ccb93fba142330ef6f9277f6b4d9ea6f9ce276ae1129d0075eadabfdd35",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_depot_perimeter",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796184060000,
+      "outcome": "allowed",
+      "payload_hash": "f3776e08417ec92ab22e2e77255afdae49c28e5ff19346812d39d31cdcd4cf19",
+      "prev_hash": "c7dd53c5c00cd3e233896a408199110ae1b51f981d2885456dfc4f3e482ebe9b",
+      "request_id": "5305e449-454a-4ae1-9c7f-12fe2030ac10",
+      "seq": 106,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "331c40c628d338a19b7b65cf62e32c88980f2f7ac45db7e66c1bc8e1a543fc5f",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796203260000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "b6557ccb93fba142330ef6f9277f6b4d9ea6f9ce276ae1129d0075eadabfdd35",
+      "request_id": "b80173ba-04e2-44fd-adc0-4cbec7fee9c8",
+      "seq": 107,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "08ba372027f94679c406b4b028516a45d8d2c8fd65823ac606a076d2772b9d32",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796206860000,
+      "outcome": "allowed",
+      "payload_hash": "1fb582c3ebe675e3f9f72ca08cb6e171b179d9ca801bbec9f9d1619a6fd3ad3e",
+      "prev_hash": "331c40c628d338a19b7b65cf62e32c88980f2f7ac45db7e66c1bc8e1a543fc5f",
+      "request_id": "d3f3311b-aa87-409e-b591-0c55cbc6386d",
+      "seq": 108,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "lc.user",
+        "role": "tenant_user",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "611c633c3f2cf00149876977d2521c250ffc2d07e41803f5a55fb4c5b3635d54",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.user",
+        "kind": "account"
+      },
+      "occurred_at": 1796262480000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "08ba372027f94679c406b4b028516a45d8d2c8fd65823ac606a076d2772b9d32",
+      "request_id": "b4160364-76c9-4bf6-94de-9c2b17b69196",
+      "seq": 109,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "83e6f016482cf1f8febfab07a00ae8bb6a41eb4273399575eb76765ff8cb0fe3",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796274960000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "611c633c3f2cf00149876977d2521c250ffc2d07e41803f5a55fb4c5b3635d54",
+      "request_id": "db24a158-56b8-40c1-b98f-db1bc061bff3",
+      "seq": 110,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_failed",
+      "actor": {
+        "account_id": "acc_demo_viewer",
+        "role": "viewer",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "b403e8b0747372cbb63255d9a8f8b624a3182b617a9e3ad63543ba077f2e7432",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "acc_demo_viewer",
+        "kind": "account"
+      },
+      "occurred_at": 1796278980000,
+      "outcome": "refused",
+      "payload_hash": "e0f1187249029ffdcf94ee815429ce36d5217fcc6ddd3b1a95fc416a1c8792a1",
+      "prev_hash": "83e6f016482cf1f8febfab07a00ae8bb6a41eb4273399575eb76765ff8cb0fe3",
+      "reason": "invalid_credentials",
+      "request_id": "10fb55fb-1b9a-4c91-86bd-9477d97ce763",
+      "seq": 111,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "7f95f6da242376e5274c868f56516db3fd04a7970bc2cceb6d5dc97fec9d9cd8",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796282160000,
+      "outcome": "allowed",
+      "payload_hash": "a15a50d2e1ed003b1a835970b6a224cadac7b9a69db0fda7b4c61df0fe32c046",
+      "prev_hash": "b403e8b0747372cbb63255d9a8f8b624a3182b617a9e3ad63543ba077f2e7432",
+      "request_id": "99a65e6d-c34f-4601-b370-f224a0b7c639",
+      "seq": 112,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "tenant_settings_updated",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "646c8e883e3ebe09331538f7d69d571c18eac1211155f57f5d3858adba0edc28",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000012",
+        "kind": "tenant"
+      },
+      "occurred_at": 1796344080000,
+      "outcome": "allowed",
+      "payload_hash": "7836b3c705447bc700c8dccbf3e29a13872e42f7fecaeb7d4b42c4ab645823c3",
+      "prev_hash": "7f95f6da242376e5274c868f56516db3fd04a7970bc2cceb6d5dc97fec9d9cd8",
+      "request_id": "8979b8e7-4baf-46ba-8308-8b9e2be9d793",
+      "seq": 113,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "member_role_changed",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "80736da8966fa08a64048fac885668c1b8bf8ef75d192a38a1141d8d3bf79fd5",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.user",
+        "kind": "account"
+      },
+      "occurred_at": 1796362500000,
+      "outcome": "allowed",
+      "payload_hash": "d151f0dc41820355aa8bafc4773e022523ba3a1db9c9cdcb60b16e15a08a3f0e",
+      "prev_hash": "646c8e883e3ebe09331538f7d69d571c18eac1211155f57f5d3858adba0edc28",
+      "request_id": "e25314de-0793-4455-95bb-18aca2d6ffd9",
+      "seq": 114,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "2aa4004c62f93e009a2f8bc7fdf4a84304e0739f34f8f245cbc4ee872653bcc1",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796431260000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "80736da8966fa08a64048fac885668c1b8bf8ef75d192a38a1141d8d3bf79fd5",
+      "request_id": "912166d7-9fa8-410a-bcd2-756b9a61c536",
+      "seq": 115,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "8d65eecfd4ef17f36d9da7e2875633bd3d72fc1a963ab494930bc86cd294a16f",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796442060000,
+      "outcome": "allowed",
+      "payload_hash": "6839af6b67ec6a486f459f8370a7628a3aa09ca79f3a21905da975d20374a25d",
+      "prev_hash": "2aa4004c62f93e009a2f8bc7fdf4a84304e0739f34f8f245cbc4ee872653bcc1",
+      "request_id": "786f5749-5eff-412c-bd3f-d217bb2422af",
+      "seq": 116,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "asset_updated",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "368fd4fa443e2e917797a579a86bc6e1875ab088b6f50ca6c3fccd2bc2a6ce6b",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "as_hp_vpn",
+        "kind": "asset"
+      },
+      "occurred_at": 1796443140000,
+      "outcome": "allowed",
+      "payload_hash": "95ce87410ab7faece8253ea8831d11899272fa630d3759b5e3a0b0dc644fbe9a",
+      "prev_hash": "8d65eecfd4ef17f36d9da7e2875633bd3d72fc1a963ab494930bc86cd294a16f",
+      "request_id": "637dfe32-34d1-42af-86b3-5608de708713",
+      "seq": 117,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "asset_updated",
+      "actor": {
+        "account_id": "acc_demo_admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "302276c891ba5ffdd1a54e0e313bbaca4665407bb13fae8487f2a523b1760b1c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "as_demo_edge_gateway",
+        "kind": "asset"
+      },
+      "occurred_at": 1796455500000,
+      "outcome": "allowed",
+      "payload_hash": "95ce87410ab7faece8253ea8831d11899272fa630d3759b5e3a0b0dc644fbe9a",
+      "prev_hash": "368fd4fa443e2e917797a579a86bc6e1875ab088b6f50ca6c3fccd2bc2a6ce6b",
+      "request_id": "dead7f48-5e29-444c-8ab2-ea91f7e245b9",
+      "seq": 118,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "tenant_settings_updated",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "9b9baea7cca64f7babc47e3f8fef0e242d353c71ad43b05cf476680372d5c6e8",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000012",
+        "kind": "tenant"
+      },
+      "occurred_at": 1796530920000,
+      "outcome": "allowed",
+      "payload_hash": "dfb1632a50daebfdbfd1b790f7a4619757e0d6ab1547bfc7f987bf6a9cf3c437",
+      "prev_hash": "302276c891ba5ffdd1a54e0e313bbaca4665407bb13fae8487f2a523b1760b1c",
+      "request_id": "a3fcf145-16bc-43d0-8a89-0f6e2a88662d",
+      "seq": 119,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "acc_demo_viewer",
+        "role": "viewer",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "ae0fd30cf4cca7c2c128529f1dbc1e0468b36b681f3cb4b93b77d08047b8236c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "acc_demo_viewer",
+        "kind": "account"
+      },
+      "occurred_at": 1796531400000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "9b9baea7cca64f7babc47e3f8fef0e242d353c71ad43b05cf476680372d5c6e8",
+      "request_id": "f9a6adc0-b1d5-470b-914c-501ffa65a1ae",
+      "seq": 120,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "c88d155dad8d7043bc9d37ea4dc94303dc699acf561307b2aef73f85216b9af9",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796620620000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "ae0fd30cf4cca7c2c128529f1dbc1e0468b36b681f3cb4b93b77d08047b8236c",
+      "request_id": "510d558a-989e-467a-8f84-616b15636e33",
+      "seq": 121,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "3f24b1a363d57ef1d4f90580cfb40f639d9004a5f67492a692ea0f705752ca62",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_imaging_gw",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796630400000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "c88d155dad8d7043bc9d37ea4dc94303dc699acf561307b2aef73f85216b9af9",
+      "request_id": "424b936b-e2ba-4bd6-ad02-2a26203bf7d9",
+      "seq": 122,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "b281a4a8c8f04070650c9d6bfdf53e192f9e4922b6f85d60719dec9104b0fe75",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_tracking_portal",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796635020000,
+      "outcome": "allowed",
+      "payload_hash": "bdb0b33714c6beee379208709dd9ae3746fe62219dda050d884c23d444c79991",
+      "prev_hash": "3f24b1a363d57ef1d4f90580cfb40f639d9004a5f67492a692ea0f705752ca62",
+      "request_id": "77af7d6e-fd53-470a-b5c3-a9b05aa2a178",
+      "seq": 123,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "f9ef51c4fb73b4f453a813f0a94bbc0eb4201cfa2a8e776c662191c50ed0a472",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_imaging_gw",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796641200000,
+      "outcome": "allowed",
+      "payload_hash": "1fb582c3ebe675e3f9f72ca08cb6e171b179d9ca801bbec9f9d1619a6fd3ad3e",
+      "prev_hash": "b281a4a8c8f04070650c9d6bfdf53e192f9e4922b6f85d60719dec9104b0fe75",
+      "request_id": "151e7cd8-c273-4f51-83a4-abbbd72a5871",
+      "seq": 124,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "member_role_changed",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "d043a77491f8f4d340591b03a6b91a35c4da499abbf89ccb57c66aab3cfbe8a4",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.user",
+        "kind": "account"
+      },
+      "occurred_at": 1796692140000,
+      "outcome": "allowed",
+      "payload_hash": "d151f0dc41820355aa8bafc4773e022523ba3a1db9c9cdcb60b16e15a08a3f0e",
+      "prev_hash": "f9ef51c4fb73b4f453a813f0a94bbc0eb4201cfa2a8e776c662191c50ed0a472",
+      "request_id": "42513478-eb09-4e83-ad80-5962560a8ba9",
+      "seq": 125,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "report_approved",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "a06ea0c8e05f2bed605b42d295c5ddbca66bdafcc570884d504100c2d31a7d20",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796714220000,
+      "outcome": "allowed",
+      "payload_hash": "f9b824d6c4520fd53b3df0ec0963edf72f08f7cb95272e819efa8c0134047faa",
+      "prev_hash": "d043a77491f8f4d340591b03a6b91a35c4da499abbf89ccb57c66aab3cfbe8a4",
+      "request_id": "ee8936c6-12c3-47b3-9aec-cb549d014373",
+      "seq": 126,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "report_exported",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "b1a1d7b0b2f63f9650a885ec6a26aa44574d9537fadbb88859a11e26b616ee7e",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796716020000,
+      "outcome": "allowed",
+      "payload_hash": "f3776e08417ec92ab22e2e77255afdae49c28e5ff19346812d39d31cdcd4cf19",
+      "prev_hash": "a06ea0c8e05f2bed605b42d295c5ddbca66bdafcc570884d504100c2d31a7d20",
+      "request_id": "91e16d0e-f2c1-4e89-9fff-8794694be27c",
+      "seq": 127,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "member_role_changed",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "6ef0eee3be41b49cf5aa306f75466af5c7f063775206873f8092a45373910ca7",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.user",
+        "kind": "account"
+      },
+      "occurred_at": 1796785020000,
+      "outcome": "allowed",
+      "payload_hash": "d151f0dc41820355aa8bafc4773e022523ba3a1db9c9cdcb60b16e15a08a3f0e",
+      "prev_hash": "b1a1d7b0b2f63f9650a885ec6a26aa44574d9537fadbb88859a11e26b616ee7e",
+      "request_id": "3c3c5143-fc7c-42db-a3d2-af75a6929480",
+      "seq": 128,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "lc.user",
+        "role": "tenant_user",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "7214faaffe04ce8123b9605e3901db7cdddbaaf6186277df4778a2b755a2a7b2",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.user",
+        "kind": "account"
+      },
+      "occurred_at": 1796786700000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "6ef0eee3be41b49cf5aa306f75466af5c7f063775206873f8092a45373910ca7",
+      "request_id": "e9877103-89eb-4aa1-8651-0d8f6294368a",
+      "seq": 129,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "6de4547e0bcd305acf247df03135404a9d6711601d181a4880f41b79fe30ffb8",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796808000000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "7214faaffe04ce8123b9605e3901db7cdddbaaf6186277df4778a2b755a2a7b2",
+      "request_id": "cd934773-3d16-48a0-9563-764c5fa66425",
+      "seq": 130,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_01",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "0c5354f8aafcd7826a292e68d179b4cbbf184bb8adad9a4a337dc66d9d676796",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_hp_vpn_review",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796818800000,
+      "outcome": "allowed",
+      "payload_hash": "8343f43dc35f567c879be2ff65be89709c7b643099b5fd0b89170e412a07cd58",
+      "prev_hash": "6de4547e0bcd305acf247df03135404a9d6711601d181a4880f41b79fe30ffb8",
+      "request_id": "47f2fe1f-61a5-4f37-a490-9a85710a0939",
+      "seq": 131,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "f16f4436b09a20fc0ab77e0edbcfa3ef58479f78b405ab13b0e2c0b8da762f4c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_retest",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796863860000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "0c5354f8aafcd7826a292e68d179b4cbbf184bb8adad9a4a337dc66d9d676796",
+      "request_id": "0aed1f05-13da-4e52-bc67-579030a0e990",
+      "seq": 132,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "login_failed",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "8c6e387a6c1e715a35fb1f71feecb9075c450d24bf352facc5d7f9a6a87a9c08",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.pentester",
+        "kind": "account"
+      },
+      "occurred_at": 1796869980000,
+      "outcome": "refused",
+      "payload_hash": "f32dddf9749a0fafa675b5c0df9916be24c08efd63719364120ec67371faf522",
+      "prev_hash": "f16f4436b09a20fc0ab77e0edbcfa3ef58479f78b405ab13b0e2c0b8da762f4c",
+      "reason": "invalid_credentials",
+      "request_id": "0875e9a5-fd60-4933-8fe0-b49115d3edb6",
+      "seq": 133,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "4eb0c670392d0b7a6fa42e65ffa153bc9b38e49f6b5650fd2600e76309e340c2",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_retest",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796874660000,
+      "outcome": "allowed",
+      "payload_hash": "879e1d205af5abc28d5afb814d011c5c5a2c384cbbc1d46eb69bd0cf7d0a2af3",
+      "prev_hash": "8c6e387a6c1e715a35fb1f71feecb9075c450d24bf352facc5d7f9a6a87a9c08",
+      "request_id": "8125a9b5-6100-424f-b472-121413f388a8",
+      "seq": 134,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "6d177956d9ac4e2e800dd2aeabd5c7dd26ff30a99f97e8fb05416a4f4ee741a8",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796949840000,
+      "outcome": "allowed",
+      "payload_hash": "9f9f7d449259a4f290db1adc06b089c9128f947aed4036a8726ba254fd3c3dc3",
+      "prev_hash": "4eb0c670392d0b7a6fa42e65ffa153bc9b38e49f6b5650fd2600e76309e340c2",
+      "request_id": "b5e7e48d-0886-417d-b208-ac14b7f21c50",
+      "seq": 135,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "report_approved",
+      "actor": {
+        "account_id": "acc_demo_admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "2821b0f5fa4fbed419cb91b033a19f5afa061b81af0ecacc9f0e926a0afc8567",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_webapp",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796955300000,
+      "outcome": "allowed",
+      "payload_hash": "f9b824d6c4520fd53b3df0ec0963edf72f08f7cb95272e819efa8c0134047faa",
+      "prev_hash": "6d177956d9ac4e2e800dd2aeabd5c7dd26ff30a99f97e8fb05416a4f4ee741a8",
+      "request_id": "a260e9dd-9a40-4e53-a76a-11e965b0c0dd",
+      "seq": 136,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "report_exported",
+      "actor": {
+        "account_id": "acc_demo_analyst",
+        "role": "analyst",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "8b3509ab34b76b13998b9b529a3d25da0f3c5cdaba1e04006733b2ffab1f3b28",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "eng_demo_webapp",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796957100000,
+      "outcome": "allowed",
+      "payload_hash": "f3776e08417ec92ab22e2e77255afdae49c28e5ff19346812d39d31cdcd4cf19",
+      "prev_hash": "2821b0f5fa4fbed419cb91b033a19f5afa061b81af0ecacc9f0e926a0afc8567",
+      "request_id": "79e90e22-db34-4db7-8678-89e5f7978c00",
+      "seq": 137,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
+    },
+    {
+      "action": "audit_exported",
+      "actor": {
+        "account_id": "hp.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "435e93344dbc6c10d809405197f635ecd23feb9184cc073e4dbc6b3aa822ce37",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "tn_00000000-0000-4000-8000-de0000000011",
+        "kind": "tenant"
+      },
+      "occurred_at": 1796958480000,
+      "outcome": "allowed",
+      "payload_hash": "319e33e3ff0321ec166c815e39147049abe23b436936e9e8ee2b866cd0c8ed1b",
+      "prev_hash": "8b3509ab34b76b13998b9b529a3d25da0f3c5cdaba1e04006733b2ffab1f3b28",
+      "request_id": "2bbf73c2-db37-4aee-89ce-ce56d9c029b2",
+      "seq": 138,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "610f313af97b68e24133383a9667e80efa708cf5df8b16fdbd269229962f86df",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_clinic_edge",
+        "kind": "engagement"
+      },
+      "occurred_at": 1796960640000,
+      "outcome": "allowed",
+      "payload_hash": "b21bdecf1572093616f1c0963dfa7d085112e1c99d7c74c913e9ea0ecc652548",
+      "prev_hash": "435e93344dbc6c10d809405197f635ecd23feb9184cc073e4dbc6b3aa822ce37",
+      "request_id": "b622da8d-762a-4792-aa73-4424ed04dcc2",
+      "seq": 139,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "asset_updated",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "14255ac897bab54e6a988c2403dec6139fedc6769f71ead3784dec4396490572",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "as_hp_tracking",
+        "kind": "asset"
+      },
+      "occurred_at": 1796973900000,
+      "outcome": "allowed",
+      "payload_hash": "95ce87410ab7faece8253ea8831d11899272fa630d3759b5e3a0b0dc644fbe9a",
+      "prev_hash": "610f313af97b68e24133383a9667e80efa708cf5df8b16fdbd269229962f86df",
+      "request_id": "b6253401-7671-4fe4-a8b3-68f8c7388782",
+      "seq": 140,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "hp.analyst",
+        "role": "tenant_user",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "62e81a93a5226674d158b6d964b07d9170d45030592b3b8945b724f89ecfd678",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.analyst",
+        "kind": "account"
+      },
+      "occurred_at": 1797043080000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "14255ac897bab54e6a988c2403dec6139fedc6769f71ead3784dec4396490572",
+      "request_id": "5044d1be-8fd8-41ee-abcc-dd2609c3abc5",
+      "seq": 141,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "hp.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "9233561437893fe3ba053e726cbb272f1b849eabfff088d8b2b692f1dce4c675",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "hp.admin",
+        "kind": "account"
+      },
+      "occurred_at": 1797044700000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "62e81a93a5226674d158b6d964b07d9170d45030592b3b8945b724f89ecfd678",
+      "request_id": "2149b287-b8fb-445e-a991-66d665106411",
+      "seq": 142,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000011"
+    },
+    {
+      "action": "engagement_launched",
+      "actor": {
+        "account_id": "lc.pentester",
+        "role": "tenant_pentester",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "edcd2ac933e196316b8afcd244a1c28f70d054761c8bc1e71a96cc3e85bd0b5c",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_imaging_gw",
+        "kind": "engagement"
+      },
+      "occurred_at": 1797047640000,
+      "outcome": "allowed",
+      "payload_hash": "062aba244f2d46d25303325ab40a99aa519f19346220a919b136ec67e37e0728",
+      "prev_hash": "9233561437893fe3ba053e726cbb272f1b849eabfff088d8b2b692f1dce4c675",
+      "request_id": "f0e58c50-9723-43ca-8e47-48d1056a5808",
+      "seq": 143,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "pass_completed",
+      "actor": {
+        "account_id": "node_demo_scan_02",
+        "role": "node",
+        "source": "system"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "63fbc0139030524c23ed50b22c5d49b4b6575432648589c74da30b8df57e927e",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "en_lc_imaging_gw",
+        "kind": "engagement"
+      },
+      "occurred_at": 1797058440000,
+      "outcome": "allowed",
+      "payload_hash": "9d6558da7a5dc56f43447ec1684f61ec36ab3231a224a4aad5af1a513afb8250",
+      "prev_hash": "edcd2ac933e196316b8afcd244a1c28f70d054761c8bc1e71a96cc3e85bd0b5c",
+      "request_id": "75c47256-3f3f-4049-ad1e-ea605f8c8030",
+      "seq": 144,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "lc.admin",
+        "role": "tenant_admin",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "0c47f61ff2fb3a535701a258ff9d63108877ed6b842268f5a6234459de850804",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "lc.admin",
+        "kind": "account"
+      },
+      "occurred_at": 1797059460000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "63fbc0139030524c23ed50b22c5d49b4b6575432648589c74da30b8df57e927e",
+      "request_id": "42f9747c-0c26-47b6-8006-eb0d076ea4f2",
+      "seq": 145,
+      "tenant_id": "tn_00000000-0000-4000-8000-de0000000012"
+    },
+    {
+      "action": "login_succeeded",
+      "actor": {
+        "account_id": "acc_demo_viewer",
+        "role": "viewer",
+        "source": "console"
+      },
+      "chain_id": "demo-seed-v1",
+      "entry_hash": "36c579489c8db09615d2d69537140df3909d03dff05256cac5608ba8a87e8be8",
+      "node": "demo-seed-node",
+      "object": {
+        "id": "acc_demo_viewer",
+        "kind": "account"
+      },
+      "occurred_at": 1797064320000,
+      "outcome": "allowed",
+      "payload_hash": "e41aac37c3be9a8843edad467bc87fc30158212782053abe6c10fc33d2eaf62d",
+      "prev_hash": "0c47f61ff2fb3a535701a258ff9d63108877ed6b842268f5a6234459de850804",
+      "request_id": "6375a1da-7d2d-4c73-b61e-2e425f681fbd",
+      "seq": 146,
+      "tenant_id": "tn_00000000-0000-4000-8000-0000000000de"
     }
   ],
-  "exported_at": "2026-11-10T18:40:00+00:00",
+  "exported_at": "2026-12-12T08:32:00+00:00",
   "format": "redmesh.audit-export",
-  "head_seq": 40,
+  "head_seq": 146,
   "mode": "full",
   "seq_from": 1,
-  "seq_to": 40,
+  "seq_to": 146,
   "version": 1
 }

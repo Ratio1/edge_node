@@ -283,6 +283,34 @@ class TestShippedSeed(DemoCase):
     self.assertEqual(result["entries"], len(document["entries"]))
 
 
+  def test_the_shipped_mock_tail_fills_every_demo_tenant_and_is_never_anchored(self):
+    """RM-311: 30 to 100 entries per Demo tenant over the last 30 days, automated ones by a node, none past the anchored 40."""
+    from collections import Counter
+    from extensions.business.cybersec.red_mesh.tenancy.audit_checkpoints import entry_anchor
+    shipped = Path(da.__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"
+    with patch.object(da, "SEED_PATH", shipped):
+      document, reason = da.load_sample()
+    self.assertIsNone(reason)
+    per_tenant = Counter(entry["tenant_id"] for entry in document["entries"])
+    self.assertEqual(set(per_tenant), {DEMO_TENANT, "tn_00000000-0000-4000-8000-de0000000011", "tn_00000000-0000-4000-8000-de0000000012"})
+    self.assertTrue(all(30 <= count <= 100 for count in per_tenant.values()), per_tenant)
+    tail = [entry for entry in document["entries"] if entry["seq"] > 40]
+    last = max(entry["occurred_at"] for entry in tail)
+    for tenant in per_tenant:
+      days = {(last - entry["occurred_at"]) // 86_400_000 for entry in tail if entry["tenant_id"] == tenant}
+      self.assertTrue(max(days) >= 20 and min(days) <= 2, (tenant, sorted(days)))
+    self.assertGreaterEqual(len({entry["action"] for entry in tail}), 10)
+    nodes = [entry for entry in tail if entry["actor"]["role"] == "node"]
+    self.assertTrue(nodes and all(entry["actor"]["source"] == "system" for entry in nodes))
+    self.assertTrue(any(entry["actor"]["source"] == "console" for entry in tail))
+    rows = sorted(document["checkpoints"], key=lambda row: row["seq_to"])
+    self.assertEqual(max(row["seq_to"] for row in rows), 40)  # nothing of the tail is in a checkpoint
+    self.assertTrue(all(entry_anchor(entry["seq"], rows) is None for entry in tail))
+    self.assertTrue(all(entry_anchor(entry["seq"], rows) is not None for entry in document["entries"][:40]))
+    result = verify_entries(document["entries"], chain_id=document["chain_id"], mode="full",
+                            checkpoints=document["checkpoints"], head=None)
+    self.assertTrue(result["ok"], result)  # the chain is intact; the tail is just not anchored
+
   def test_a_changed_anchor_in_the_shipped_seed_makes_the_sample_invalid(self):
     shipped = Path(da.__file__).resolve().parent.parent / "demo_audit" / "seed_v1.json"
     document = json.loads(shipped.read_text(encoding="utf-8"))
