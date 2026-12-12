@@ -2749,7 +2749,7 @@ class _DeeployMixin:
     trusted_inputs : bool, optional
         The desired configs are copies of previously saved rows for an internal mutation.
     managed_secret_relocations : dict, optional
-        Receives changed credential paths by node and runner, with the authorized source and whether Edge copied the value.
+        Receives changed credential paths by node and runner, with any authorized source and whether Edge copied the value.
 
     Returns
     -------
@@ -2839,8 +2839,10 @@ class _DeeployMixin:
             kind, target = selector
             section = {"default": ["default"], "index": ["byIndex", str(target)], "node": ["byNode", target]}[kind]
             path = [CANONICAL_PER_NODE_CONFIG_KEY, *section, *path]
-          if prior_path is not None and prior_path != path:
-            relocations[tuple(path)] = (tuple(prior_path), copied)  # Index reuse alone does not establish provenance.
+          if prior_path != path:
+            source = tuple(prior_path) if prior_path is not None else None
+            # A new target can reuse a previously selected index without having an authorized source.
+            relocations[tuple(path)] = (source, source is not None and copied)
           if copied and isinstance(current, list) and prior_path in previous_paths and path not in current:
             current.append(path)  # Only an automatically restored value inherits an explicit selection.
 

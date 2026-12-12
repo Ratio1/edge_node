@@ -162,12 +162,12 @@ def inherit_selections(pipeline, prior_pipeline, placeholder, identity_aliases=N
     for path in previous:
       selected_value_paths(prior, path)
       relocation = relocations.get(tuple(path))
-      # On omission, classification follows the physical target. Explicit edits still check authored masks at the old slot.
+      # On omission, retire selections from reused slots. Explicit edits still check authored masks at the old slot.
       if relocation is None or (explicit and not relocation[1]):
         paths.append(path)
     for path, (source, _) in relocations.items():
       # Use the same removal or inheritance rules at the effective destination of a prior selection.
-      if list(source) in previous:
+      if source is not None and list(source) in previous:
         paths.append(list(path))
     for path in paths:
       try:
