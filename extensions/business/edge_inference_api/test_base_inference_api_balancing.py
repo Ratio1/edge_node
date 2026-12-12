@@ -234,10 +234,6 @@ class _FakeBaseAgentMixin:
     return True
 
 
-class _FakeModelServingProcess:
-  PRIVATE_SERVING_FAILURE_REDACTION = 1
-
-
 class _FakeNumpyScalar:
   def __init__(self, value):
     self._value = value
@@ -254,16 +250,11 @@ def _load_plugin_class():
     "",
   )
   source = source.replace(
-    "from naeural_core.serving.base.base_serving_process import ModelServingProcess\n",
-    "",
-  )
-  source = source.replace(
     "from extensions.business.mixins.base_agent_mixin import _BaseAgentMixin, BASE_AGENT_MIXIN_CONFIG\n",
     "",
   )
   namespace = {
     "BasePlugin": _FakeBasePlugin,
-    "ModelServingProcess": _FakeModelServingProcess,
     "_BaseAgentMixin": _FakeBaseAgentMixin,
     "BASE_AGENT_MIXIN_CONFIG": {},
     "__name__": "loaded_base_inference_api",
@@ -314,6 +305,14 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     )
     plugin.PHISHOPS_REDACTED_EXCEPTIONS = True
     plugin.PHISHOPS_EXACT_RESULT_IDS = True
+    plugin.get_serving_process_given_ai_engine = lambda handle: handle
+    plugin.global_shmem = {
+      "serving_manager": SimpleNamespace(
+        get_server_capability=lambda _handle, capability: (
+          1 if capability == "PRIVATE_SERVING_FAILURE_REDACTION" else None
+        ),
+      ),
+    }
     plugin._serving_ready = lambda: True  # pylint: disable=protected-access
 
     self.assertTrue(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
@@ -335,14 +334,12 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
     self.assertEqual(plugin.health()["phishops_private_draft_profile"], 0)
     plugin.PHISHOPS_REDACTED_EXCEPTIONS = True
-    original_marker = _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION
-    try:
-      _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION = 0
-      self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
-      _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION = 2
-      self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
-    finally:
-      _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION = original_marker
+    plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: None
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: 0
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: 2
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
     plugin.cfg_startup_ai_engine_params = {
       "REDACT_CONTENT_LOGS": False,
       "VERBOSE_MODEL_LOGS": False,
@@ -379,6 +376,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     )
     keyed.PHISHOPS_REDACTED_EXCEPTIONS = True
     keyed.PHISHOPS_EXACT_RESULT_IDS = True
+    keyed._private_serving_failure_redaction_ready = lambda: True  # pylint: disable=protected-access
     self.assertTrue(keyed._private_draft_configuration_ready())  # pylint: disable=protected-access
 
     multiple = self._make_plugin(
@@ -397,6 +395,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     )
     multiple.PHISHOPS_REDACTED_EXCEPTIONS = True
     multiple.PHISHOPS_EXACT_RESULT_IDS = True
+    multiple._private_serving_failure_redaction_ready = lambda: True  # pylint: disable=protected-access
     self.assertFalse(multiple._private_draft_configuration_ready())  # pylint: disable=protected-access
 
   def test_external_requests_reject_reserved_routing_arguments(self):

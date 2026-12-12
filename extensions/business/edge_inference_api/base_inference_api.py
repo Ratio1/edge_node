@@ -101,7 +101,6 @@ Example balanced peer configuration (Node B):
 }
 """
 from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebAppPlugin as BasePlugin
-from naeural_core.serving.base.base_serving_process import ModelServingProcess
 from extensions.business.edge_inference_api.serving_handles import (
   configured_engines,
   serving_handle,
@@ -216,6 +215,22 @@ class BaseInferenceApiPlugin(
       return list(get_processes()) if callable(get_processes) else []
     startup_params = getattr(self, "cfg_startup_ai_engine_params", None)
     return [resolver(serving_handle(ai_engine, engine, startup_params)) for engine in engines]
+
+  def _private_serving_failure_redaction_ready(self):
+    """Require the code-owned privacy capability on every actual worker."""
+    shared = getattr(self, "global_shmem", None)
+    manager = shared.get("serving_manager") if isinstance(shared, dict) else None
+    get_capability = getattr(manager, "get_server_capability", None)
+    if not callable(get_capability):
+      return False
+    try:
+      handles = self._serving_handles()
+      return bool(handles) and all(
+        get_capability(handle, 'PRIVATE_SERVING_FAILURE_REDACTION') == 1
+        for handle in handles
+      )
+    except Exception:
+      return False
 
   @staticmethod
   def balanced_endpoint(func):
@@ -2536,7 +2551,7 @@ class BaseInferenceApiPlugin(
       if not (
         getattr(self, 'PHISHOPS_REDACTED_EXCEPTIONS', False) is True
         and getattr(self, 'PHISHOPS_EXACT_RESULT_IDS', False) is True
-        and getattr(ModelServingProcess, 'PRIVATE_SERVING_FAILURE_REDACTION', 0) == 1
+        and self._private_serving_failure_redaction_ready()
         and engines == ['llama_cpp_gguf']
         and self.cfg_is_loopback_plugin is True and self.cfg_tunnel_engine_enabled is False
         and self.cfg_local_auth_required is True and self.cfg_allow_anonymous_access is False
