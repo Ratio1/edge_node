@@ -534,6 +534,8 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     self.assertEqual(self.compliance_rows(), before)
     self.assertEqual(probe.entries(), [original, failed])
     self.assertEqual(self.ok(self.review())['repaired_return']['request_id'], request)
+    repair = probe.entries()[2]
+    self.assertEqual((repair['action'], repair['actor']['account_id']), ('framework_assessment_review_return', 'creator'))
     repaired = deepcopy(self.compliance_rows())
     self.assertIsNone(self.ok(self.review())['repaired_return'])
     self.refused(self.mutate('return', request=request), 404, 'not_found')

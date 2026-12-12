@@ -1978,6 +1978,28 @@ def test_a_failed_append_never_refuses_the_action_and_logs_one_error_line(owner)
     assert all("\n" not in line for line in lines)
 
 
+def test_a_failure_link_already_recorded_does_not_lose_the_structured_failure():
+  # RM-308: two retries can adopt one pending decision; the second compensation meets the existing link.
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import _AdministrativeAudit
+
+  class Plugin:
+    def _log_audit_event(self, event, details, **kwargs):
+      raise AuditRequestConflict("ref_seq already linked")
+  audit = _AdministrativeAudit(Plugin())
+  audit.decisions[("engagement_revoked", "e1")] = ({"actor": "alice"}, None, 7)
+  failure = {"success": False, "error": "unavailable", "status_code": 503}
+  assert audit.finish(failure) == failure
+
+
+def test_a_missed_entry_without_an_actor_logs_the_system_actor_the_entry_would_carry(owner):
+  plugin, _ = plugin_fixture(owner)
+  lines = []
+  plugin.P = lambda line, **kwargs: lines.append(line)
+  with patch.object(CstoreAuditStore, "append", side_effect=RuntimeError("down")):
+    assert plugin._log_audit_event("continuous_stopped_engagement_ended", {}) is None
+  assert any("actor=system" in line and "action=continuous_stopped_engagement_ended" in line for line in lines)
+
+
 def test_prepare_tenant_replay_lookup_failure_is_not_decided_and_a_good_lookup_still_enforces(owner):
   # RM-308 option B: a lookup that raises is "not decided" (logged); one that succeeds keeps the replay protection.
   plugin, _ = plugin_fixture(owner)

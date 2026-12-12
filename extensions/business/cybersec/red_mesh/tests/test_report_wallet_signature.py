@@ -415,7 +415,8 @@ def test_a_missed_wallet_entry_append_does_not_refuse_the_approval():
       return original(store, body)
 
     with patch.object(CstoreAuditStore, "append", append):
-      _approve(fixture, tenant_id, signed)
+      result = _approve(fixture, tenant_id, signed)
+    assert result["wallet_signature_committed"] is False  # no entry carries the signature
     assert _actions(fixture) == ["review_decision", "report_review_approved"]
     assert _call(fixture, "get_report_review", tenant_id)["review"] is not None
 
