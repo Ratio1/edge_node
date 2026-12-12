@@ -24,9 +24,9 @@ The serving block in `STARTUP_AI_ENGINE_PARAMS` must additionally contain:
 ```
 
 Both settings default to their legacy-compatible values (`false` and `true`) for every other serving
-profile. The private health marker also requires the matching `naeural_core` request-exception
-redaction capability. Missing or partial configuration leaves the marker at `0` and refuses private
-inference before request admission.
+profile. The private health marker also requires `naeural_core>=7.7.367`, which provides the
+request-exception redaction capability and stable live-worker lifecycle. Missing or partial
+configuration leaves the marker at `0` and refuses private inference before request admission.
 
 Roll out the core change first, then an Edge image that contains this change. Rollback uses the prior
 verified image rather than editing runtime source files.
