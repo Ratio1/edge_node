@@ -34,7 +34,7 @@ class _RepairRelayMixin:
     if not self._is_repair_relay_oracle(coordinator):
       return None  # Only a currently registered coordinator can receive the signed wallet envelope.
     if replacing:
-      # The wallet pins the executor. That oracle rechecks the exact parent and its locally offered fallback.
+      # The wallet pins the executor. Only that oracle can validate and admit the current replacement.
       return self._queue_job_repair_request(request, coordinator, method)
     records = self._operation_records(job_id=request["job_id"])
     # A signed operation determines the destination. Retried updates can name a parent already superseded.
@@ -138,10 +138,12 @@ class _RepairRelayMixin:
   def _wait_job_repair_reply(self, relay_id, method, presence=None):
     # Postpone on the FastAPI loop so other HTTP requests and incoming peer messages can advance.
     pending = self._repair_relay_pending.get(relay_id)
-    if presence is not None and pending and "result" in pending:
+    if pending is None:
+      return self._repair_relay_unavailable(method)  # Lost in-flight state supplies no evidence about the other oracle.
+    if presence is not None and "result" in pending:
       del self._repair_relay_pending[relay_id]
       return self._get_response(presence)  # A verified timely reply remains evidence after the solver's deadline.
-    if pending is None or pending["deadline"] <= time.monotonic():
+    if pending["deadline"] <= time.monotonic():
       self._repair_relay_pending.pop(relay_id, None)
       return self._replacement_fallback_preview(presence) if presence is not None else self._repair_relay_unavailable(method)
     if "result" in pending:
@@ -152,13 +154,15 @@ class _RepairRelayMixin:
       kwargs["presence"] = presence
     return self.create_postponed_request(self._wait_job_repair_reply, kwargs)
 
-  def _check_stateless_fallback_presence(self, request, coordinator):
+  def _check_stateless_fallback_presence(self, request, coordinator, probe_id=None):
     """Refresh the previous oracle's reachability before the first fallback admission.
 
     Parameters
     ----------
     request, coordinator
-      Authenticated signed update and the historical oracle originally reviewed.
+      Authenticated signed update and its recomputed preferred oracle.
+    probe_id : str or None
+      The live continuation's probe, eligible for consumption once it finishes.
 
     Returns
     -------
@@ -177,14 +181,19 @@ class _RepairRelayMixin:
     probes = {scope: probe for scope, probe in probes.items() if probe["expires"] > now}
     self._stateless_admission_probes = probes
     probe = probes.get(key)
-    if probe:
+    if probe and probe["id"] == probe_id and (probe.get("answered") or probe["deadline"] <= now):
+      # Consume only the live continuation's completed probe. A distinct retry needs a new check.
+      del probes[key]
+      self._repair_relay_pending.pop(probe_id, None)
       if probe.get("answered"):
         raise StaleReplacementReviewError("The previous coordinator is available. Review replacement again.")
-      if probe["deadline"] <= now:
-        return None  # The exact request has a completed, unanswered local probe.
-    else:
-      if len(probes) >= _RELAY_MAX_PENDING:
+      return None  # The registered original failed to answer this attempt's probe.
+    if not probe or probe["deadline"] <= now:
+      if not probe and len(probes) >= _RELAY_MAX_PENDING:
         return self._repair_relay_unavailable("update")
+      if probe:
+        del probes[key]  # The expired check stays superseded even if starting its replacement fails.
+        self._repair_relay_pending.pop(probe["id"], None)  # This new attempt supersedes the earlier check.
       queued = self._queue_job_repair_request({"coordinator": coordinator}, coordinator, "stateless_admission_presence")
       if not isinstance(queued, PostponedRequest):
         return self._repair_relay_unavailable("update")  # Local queue or transport failure is inconclusive.
@@ -192,16 +201,17 @@ class _RepairRelayMixin:
       pending = self._repair_relay_pending[relay_id]
       pending["admission_probe"] = key
       pending["retain_until"] = pending["deadline"] + 30
-      probes[key] = dict(deadline=pending["deadline"], expires=pending["retain_until"])
+      probe = dict(id=relay_id, deadline=pending["deadline"], expires=pending["retain_until"])
+      probes[key] = probe
     # The original wallet data stays in the existing postponed HTTP request only.
-    return self.create_postponed_request(self._wait_stateless_fallback_presence, dict(request=request, key=key))
+    return self.create_postponed_request(self._wait_stateless_fallback_presence, dict(request=request, key=key, probe_id=probe["id"]))
 
-  def _wait_stateless_fallback_presence(self, request, key):
+  def _wait_stateless_fallback_presence(self, request, key, probe_id):
     # Revalidate the exact original signed envelope once the probe reaches an outcome.
-    probe = self._stateless_admission_probes.get(key)
-    if not probe or probe.get("answered") or probe["deadline"] <= time.monotonic():
-      return self.repair_update_pipeline(request)
-    return self.create_postponed_request(self._wait_stateless_fallback_presence, dict(request=request, key=key))
+    probe = getattr(self, "_stateless_admission_probes", {}).get(key)
+    if not probe or probe["id"] != probe_id or probe.get("answered") or probe["deadline"] <= time.monotonic():
+      return self._process_pipeline_request(request, is_create=False, repair_update=True, stateless_presence=(key[0], probe_id))
+    return self.create_postponed_request(self._wait_stateless_fallback_presence, dict(request=request, key=key, probe_id=probe_id))
 
   def _process_job_repair_relay(self):
     fields = self.const.PAYLOAD_DATA  # Use the actual Core wire keys, including EE_DEST.
@@ -291,7 +301,7 @@ class _RepairRelayMixin:
           and "result" not in pending and isinstance(result, dict)):
         pending["result"] = result  # Preserve the original coordinator's signed API response.
         probe = getattr(self, "_stateless_admission_probes", {}).get(pending.get("admission_probe"))
-        if probe is not None:
+        if probe is not None and probe["id"] == relay_id:
           probe["answered"] = True  # A signed timely reply wins even if the HTTP callback runs later.
       return
     valid_until, request = message.get("valid_until"), message.get("request")

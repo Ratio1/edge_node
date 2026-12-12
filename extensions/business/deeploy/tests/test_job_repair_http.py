@@ -725,6 +725,178 @@ class JobRepairHttpTests(unittest.TestCase):
     self.assertFalse(self.replay.http.called)
     self.assertEqual(self.replay.c.commands, [])
 
+  def _publish_stateless_fixture(self, job_id, coordinator):
+    # Give the reader an actual signed pointer with a saved placement and no active retirement for this job.
+    state = self.replay.state
+    pipeline_cid = self.replay.cid  # Re-signing the primary pointer keeps its exact saved placement and revision.
+    if job_id != 31:
+      pipeline = copy.deepcopy(self.replay.stored)
+      pipeline["DEEPLOY_SPECS"]["job_id"] = job_id
+      pipeline_cid = state.blobs.add_json(pipeline)
+    pointer = dict(job_id=str(job_id), coordinator=coordinator, revision=0, deleted=False,
+                   operation_id=hashlib.sha256(coordinator.encode()).hexdigest()[:16] + f"-{job_id}",
+                   pipeline_cid=pipeline_cid)
+    lifecycle.Engine(coordinator).sign(pointer)
+    state.public["DEEPLOY_DEPLOYED_JOBS", str(job_id)] = pointer
+
+  def _start_stateless_fallback(self):
+    # Reuse the normal update payload, then model a published job whose coordinator is registered but offline.
+    request = self.replacement_request()
+    for key in tuple(self.replay.state.public):
+      if key[0] == OPERATIONS_HKEY:
+        del self.replay.state.public[key]
+    self._publish_stateless_fixture(31, "original")
+    outgoing = self._prepare_presence_relay()
+    self.replay.c.engine.web3_get_oracles = lambda: ["0xoracle", "0xoriginal"]
+    membership = dict(isActive=True, escrowOwner="owner", escrowAddress="escrow", permissions=4)
+    now = self._use_wallet_verification(lambda address: membership)
+    wallet = Account.create()
+    payload = dict(job_id=31, replace_stateless=True, network=self.api.evm_network, nonce=hex(now * 1000 - 1))
+    preview = self._sign_request(wallet, "get job repair preview", payload)
+    return request, outgoing, wallet, preview, now
+
+  def _complete_stateless_preview(self, preview, clock):
+    # Let the original's authenticated presence check finish without a reply.
+    waiting = self.api.get_job_repair_preview(preview)
+    self.assertIsInstance(waiting, PostponedRequest, waiting)
+    clock.return_value += 8.1
+    result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+    self.assertEqual(result["status"], "reviewable", result)
+    self.assertEqual(result["proposal"]["coordinator"], self.api.bc.address)
+    return result["proposal"]
+
+  def _sign_stateless_update(self, wallet, request, proposal, nonce):
+    body = {key: value for key, value in request.items() if not key.startswith("EE_")}
+    body["nonce"] = nonce
+    body["repair"] = dict(body["repair"], proposal=proposal)
+    return self._sign_request(wallet, "repair update pipeline", body)
+
+  def test_stateless_fallback_survives_preview_delay_and_wallet_wait(self):
+    request, outgoing, wallet, preview, now = self._start_stateless_fallback()
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      proposal = self._complete_stateless_preview(preview, clock)
+      clock.return_value += 301  # The editor stays open past the old preview-cache timeout.
+      update = self._sign_stateless_update(wallet, request, proposal, hex((now + 301) * 1000))
+      self.api.time = lambda: now + 602  # The wallet signature also arrives more than five minutes after its own nonce.
+      waiting = self.api.repair_update_pipeline(update)
+      self.assertIsInstance(waiting, PostponedRequest, waiting)
+      self.assertFalse(self.replay.http.called)
+      clock.return_value += 8.1
+      result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+    self.assertEqual(result["status_code"], 202, result)
+    self.assertEqual(outgoing.call_count, 2)
+    self.assertTrue(self.replay.http.called)
+
+  def test_stateless_fallback_survives_unrelated_authorized_reviews(self):
+    request, _, wallet, preview, now = self._start_stateless_fallback()
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      proposal = self._complete_stateless_preview(preview, clock)
+      for job_id in range(32, 160):
+        # A distinct paid job from the same authorized escrow can get a local offer for its departed writer.
+        self._publish_stateless_fixture(job_id, "departed")
+        payload = dict(job_id=job_id, replace_stateless=True, network=self.api.evm_network, nonce=preview["nonce"])
+        unrelated = self._sign_request(wallet, "get job repair preview", payload)
+        self.assertEqual(self.api.get_job_repair_preview(unrelated)["status"], "reviewable")
+      update = self._sign_stateless_update(wallet, request, proposal, hex(now * 1000 - 2))
+      waiting = self.api.repair_update_pipeline(update)
+      self.assertIsInstance(waiting, PostponedRequest, waiting)
+      clock.return_value += 8.1
+      result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+    self.assertEqual(result["status_code"], 202, result)
+
+  def test_stateless_fallback_rechecks_after_restart_before_acceptance(self):
+    request, outgoing, wallet, preview, now = self._start_stateless_fallback()
+    # Start another HTTP handler with the same oracle identity and durable backing, but freshly initialized relay state.
+    restarted = type(self.api).__new__(type(self.api))
+    vars(restarted).update(vars(self.api), _repair_relay_pending={})
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      proposal = self._complete_stateless_preview(preview, clock)
+      update = self._sign_stateless_update(wallet, request, proposal, hex(now * 1000 - 2))
+      lost = self.api.repair_update_pipeline(update)
+      self.assertIsInstance(lost, PostponedRequest, lost)
+      lost_relay_id = outgoing.call_args.kwargs[_RELAY_KEY]["id"]
+      waiting = restarted.repair_update_pipeline(update)
+      self.assertIsInstance(waiting, PostponedRequest, waiting)
+      self.assertNotEqual(outgoing.call_args.kwargs[_RELAY_KEY]["id"], lost_relay_id)
+      self.assertFalse(self.replay.http.called)
+      clock.return_value += 8.1
+      result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+      again = restarted.repair_update_pipeline(update)
+    self.assertEqual(result["status_code"], 202, result)
+    self.assertEqual(again["operation_id"], result["operation_id"])
+    self.assertEqual(outgoing.call_count, 3)  # A durable exact retry does not send another presence query.
+
+  def test_stateless_fallback_requires_current_source_when_probe_completes(self):
+    request, outgoing, wallet, preview, now = self._start_stateless_fallback()
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      proposal = self._complete_stateless_preview(preview, clock)
+      update = self._sign_stateless_update(wallet, request, proposal, hex(now * 1000 - 2))
+      waiting = self.api.repair_update_pipeline(update)
+      self.assertIsInstance(waiting, PostponedRequest, waiting)
+      # The CID and paid placement stay the same while the signed canonical writer changes.
+      self._publish_stateless_fixture(31, "different-original")
+      clock.return_value += 8.1
+      result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+    self.assertEqual(result["error"]["code"], "REPLACEMENT_REVIEW_STALE", result)
+    self.assertEqual(outgoing.call_count, 2)
+    self.assertFalse(self.replay.http.called)
+
+  def test_stateless_fallback_requires_same_source_at_first_save(self):
+    request, _, wallet, preview, now = self._start_stateless_fallback()
+    coordinator = self.replay.c
+    prepare = coordinator._prepare_runner_storage_configs
+
+    def finish_preparing(*args, **kwargs):
+      # Change the authenticated writer after the completed probe was consumed, before the final save.
+      self._publish_stateless_fixture(31, "different-original")
+      return prepare(*args, **kwargs)
+
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      proposal = self._complete_stateless_preview(preview, clock)
+      update = self._sign_stateless_update(wallet, request, proposal, hex(now * 1000 - 2))
+      waiting = self.api.repair_update_pipeline(update)
+      self.assertIsInstance(waiting, PostponedRequest, waiting)
+      clock.return_value += 8.1
+      with patch.object(coordinator, "_prepare_runner_storage_configs", side_effect=finish_preparing):
+        result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+    self.assertEqual(result["error"]["code"], "REPLACEMENT_REVIEW_STALE", result)
+    self.assertFalse(self.replay.http.called)
+    self.assertEqual(coordinator._operation_records(job_id=31), {})
+
+  def test_stateless_fallback_retry_after_prewrite_failure_checks_original_again(self):
+    request, outgoing, wallet, preview, now = self._start_stateless_fallback()
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      proposal = self._complete_stateless_preview(preview, clock)
+      update = self._sign_stateless_update(wallet, request, proposal, hex(now * 1000 - 2))
+      waiting = self.api.repair_update_pipeline(update)
+      self.assertIsInstance(waiting, PostponedRequest, waiting)
+      clock.return_value += 8.1
+      with patch.object(self.api, "_prepare_stateless_replacement", side_effect=RuntimeError("fixture unavailable")):
+        uncertain = waiting.get_solver_method()(**waiting.get_method_kwargs())
+      self.assertEqual(uncertain["status_code"], 503, uncertain)
+      retry = self.api.repair_update_pipeline(update)
+      self.assertIsInstance(retry, PostponedRequest, retry)
+      envelope = outgoing.call_args.kwargs[_RELAY_KEY]
+      reply = {"id": envelope["id"], "method": "reply", "result": {"status": "blocked"}}
+      self.api._handle_job_repair_peer({self.api.const.PAYLOAD_DATA.EE_SENDER: "original", _RELAY_KEY: reply}, authenticated=True)
+      refused = retry.get_solver_method()(**retry.get_method_kwargs())
+    self.assertEqual(refused["error"]["code"], "REPLACEMENT_REVIEW_STALE", refused)
+    self.assertEqual(outgoing.call_count, 3)  # The initial preview, the first submit, and the fresh retry each probe.
+    self.assertFalse(self.replay.http.called)
+
+  def test_stateless_fallback_still_requires_a_fresh_update_nonce(self):
+    request, outgoing, wallet, preview, now = self._start_stateless_fallback()
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      proposal = self._complete_stateless_preview(preview, clock)
+      update = self._sign_stateless_update(wallet, request, proposal, hex(now * 1000 - 2))
+      self.api.time = lambda: now + 12 * 60 * 60 + 1  # The wallet took longer than the shared nonce policy permits.
+      self.assertIn("Nonce is expired", self.api.get_job_repair_preview(preview)["reason"])
+      result = self.api.repair_update_pipeline(update)
+    self.assertEqual(result["status_code"], 400, result)
+    self.assertIn("Nonce is expired", result["error"]["message"])
+    self.assertEqual(outgoing.call_count, 1)
+    self.assertFalse(self.replay.http.called)
+
   def test_stateless_exact_retry_skips_presence_after_acceptance(self):
     """Keep the original accepting oracle and ID on an exact retry.
 
@@ -735,7 +907,7 @@ class JobRepairHttpTests(unittest.TestCase):
     Returns
     -------
     None
-      A remembered fallback review cannot re-trigger first-admission checks.
+      Durable acceptance takes precedence over a new canonical review.
 
     Examples
     --------
@@ -745,9 +917,9 @@ class JobRepairHttpTests(unittest.TestCase):
     accepted = self.api.repair_update_pipeline(copy.deepcopy(request))
     self.assertEqual(accepted["status_code"], 202)
     outgoing = self._prepare_presence_relay()
-    original = dict(request["repair"]["proposal"], coordinator="original")
-    self.api._replacement_fallback_preview(dict(status="reviewable", proposal=original))
+    self.api._stateless_replacement_proposal = Mock(side_effect=RuntimeError("fixture history unavailable"))
     self.assertEqual(self.api.repair_update_pipeline(request)["operation_id"], accepted["operation_id"])
+    self.api._stateless_replacement_proposal.assert_not_called()
     outgoing.assert_not_called()
 
   def test_stateless_replacement_does_not_elect_a_local_fallback(self):

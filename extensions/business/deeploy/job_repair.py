@@ -21,7 +21,6 @@ from .deployment_operations import (
 MUTATION = "same_host_repair_v1"
 # The original coordinator owns its parent. Serialize reservation against that coordinator's relink dispatch.
 HANDOFF_LOCK = threading.RLock()
-STATELESS_PREVIEW_RETRY_SECONDS = 300
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
@@ -597,15 +596,7 @@ class _JobRepairMixin:
     """
     if not self._is_repair_relay_oracle(self.bc.address):
       return self._get_response(dict(status="blocked", reason="No trusted replacement coordinator answered."))
-    original = response["proposal"]
-    proposal = dict(original, coordinator=self.bc.address)
-    reviews = getattr(self, "_stateless_fallback_reviews", {})
-    now = time.monotonic()
-    reviews = {key: value for key, value in reviews.items() if value[1] > now}
-    if len(reviews) >= 128:
-      del reviews[next(iter(reviews))]  # This is short-lived public routing evidence, never wallet or secret data.
-    reviews[json.dumps(proposal, sort_keys=True)] = (original["coordinator"], now + STATELESS_PREVIEW_RETRY_SECONDS)
-    self._stateless_fallback_reviews = reviews
+    proposal = dict(response["proposal"], coordinator=self.bc.address)  # Submission recomputes the original route.
     return self._get_response(dict(response, proposal=proposal))
 
   def _matches_stateless_replacement_review(self, current, reviewed):
@@ -627,17 +618,10 @@ class _JobRepairMixin:
     """
     if not isinstance(reviewed, dict) or reviewed.get("coordinator") != self.bc.address:
       return False
-    if current == reviewed:
-      return True
-    verified_here = self._stateless_fallback_source(reviewed) == current["coordinator"]
-    return (verified_here and self._is_repair_relay_oracle(self.bc.address)
-            and dict(current, coordinator=self.bc.address) == reviewed)
-
-  def _stateless_fallback_source(self, proposal):
-    # Look up only the exact public review that this process offered to the authorized wallet.
-    remembered = getattr(self, "_stateless_fallback_reviews", {})
-    coordinator, expiry = remembered.get(json.dumps(proposal, sort_keys=True), (None, 0))
-    return coordinator if expiry > time.monotonic() else None
+    # Compare every wallet-reviewed field with its canonical value, including JSON value types.
+    expected = dict(current, coordinator=self.bc.address)  # The only permitted substitution is this executor.
+    return (self._is_repair_relay_oracle(self.bc.address)
+            and json.dumps(expected, sort_keys=True) == json.dumps(reviewed, sort_keys=True))
 
   def _stateless_replacement_observations(self, pipeline):
     """Collect current sightings and earlier unresolved workers for review and progress.
@@ -667,17 +651,17 @@ class _JobRepairMixin:
       observed.update(set(latest.get("unconfirmed_previous_nodes", ())) - resolved)
     return sorted(observed)
 
-  def _prepare_stateless_replacement(self, request, owner, configs):
-    """Bind explicit stateless recovery approval to the desired update and current job.
+  def _prepare_stateless_replacement(self, request, configs, proposal, pipeline):
+    """Validate the requested worker configs against the revalidated stateless review.
 
     Parameters
     ----------
     request : dict
       Verified signed update.
-    owner : str
-      Wallet's authorized escrow owner.
     configs : dict
       Complete prepared configs for the explicitly selected paid targets.
+    proposal, pipeline : dict
+      Canonical review and saved pipeline verified after wallet and escrow authorization.
 
     Returns
     -------
@@ -686,20 +670,13 @@ class _JobRepairMixin:
 
     Examples
     --------
-    >>> recovery = plugin._prepare_stateless_replacement(request, owner, configs)  # doctest: +SKIP
+    >>> recovery = plugin._prepare_stateless_replacement(request, configs, proposal, saved_pipeline)  # doctest: +SKIP
     """
     from naeural_core.business.deployment_lifecycle import stateless_worker_identities
 
-    approval = request["repair"]
-    if approval.get("accept_unconfirmed_stop") is not True:
-      raise ValueError("Confirm that a previous copy may still be running.")
-    proposal, pipeline = self._stateless_replacement_proposal(request["job_id"], owner)
-    reviewed = approval.get("proposal")
-    if not self._matches_stateless_replacement_review(proposal, reviewed):
-      raise StaleReplacementReviewError("The reviewed job or its operation changed. Review replacement again.")
     if len(configs) != proposal["paid_nodes"] or not request.get("target_nodes"):
       raise ValueError("Select exactly the number of targets paid for by the job.")
-    # Preview validated every paid slot against this exact published representative.
+    # The canonical review checks every paid slot against this exact published representative.
     expected_ids = stateless_worker_identities(pipeline)
     licenses = {}
     license_ids = set()
@@ -713,7 +690,9 @@ class _JobRepairMixin:
       if config.get("NAME") != proposal["app_id"] or stateless_worker_identities(config) != expected_ids:
         raise ValueError("Replacement must preserve the job and its component instance IDs.")
     observed = self._stateless_replacement_observations(pipeline)
-    return {"proposal": reviewed, "prior": pipeline, "licenses": licenses,
+    # Keep the canonical source only in this admission's context so the pre-save check can detect a route change.
+    return {"proposal": request["repair"]["proposal"], "prior": pipeline, "licenses": licenses,
+            "preferred_coordinator": proposal["coordinator"],
             "stateless_fallback": proposal["coordinator"] != self.bc.address,
             "unconfirmed_previous_nodes": sorted(set(proposal["previous_nodes"]).union(observed))}
 

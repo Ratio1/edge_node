@@ -770,13 +770,25 @@ runtime commands, synchronization, and managed services make a job ineligible.
 Deeploy uses the normal readiness and shutdown behavior of each component. The
 signer attests that the app can run while a previous copy may still be active.
 
-A fresh fallback submission checks the historical coordinator again before
-admission. If that coordinator answers, the wallet receives a stale-review
-response and can review the original route. Once an operation is admitted,
-exact retries return its existing ID and executor. The capability is based on
-the receiver's observations at the time of the checks. A network partition can
-give oracles different views. Custody and the worker journal retain the signed
-placement and revision checks before publication and start.
+A fresh submission recomputes the signed review from current saved state. The
+signed executor must be registered. A fallback to that executor requires a
+fresh presence check of the recomputed original when it remains registered.
+An answer from the original, a changed source during the check, or a changed
+reviewed placement requires another review. The executor checks the same source
+and reviewed fields before saving the first operation record.
+
+A preview remains usable while its signed fields still match, including after
+an oracle restart or other jobs' reviews. Preview and submit each use a fresh
+wallet envelope with the existing 12-hour nonce limit. The dashboard generates
+the submit nonce when it builds the update payload ahead of the signing prompts.
+Time spent editing after preview is separate from the time between generating
+the submit nonce and delivering the signature. A restart during an active check
+requires resending the signed request and starting a fresh check. Once the
+operation record is durably saved, an authenticated exact retry within the
+nonce window returns its existing ID and executor even after a restart. A
+network partition can give oracles different views. Custody and the worker
+journal retain the signed placement and revision checks before publication and
+start.
 
 Admission stages only the replacement revision and reserves any blocked
 retirement. It sends versioned replacement commands without waiting for old

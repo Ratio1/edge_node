@@ -2240,7 +2240,9 @@ class _DeploymentOperationsMixin:
           if refusal:
             return self._replacement_refusal_response(refusal)
           current, _ = self._stateless_replacement_proposal(request["job_id"], owner)
-          if not self._matches_stateless_replacement_review(current, proposal):
+          # A presence check for a different source cannot authorize this replacement, even if the public fields match.
+          if (current["coordinator"] != replacement["preferred_coordinator"]
+              or not self._matches_stateless_replacement_review(current, proposal)):
             raise StaleReplacementReviewError("The previous placement changed during replacement review.")
           if fallback:
             self._save_operation(operation, message="Preparing stateless replacement while its previous coordinator is unavailable.")

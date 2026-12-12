@@ -846,22 +846,34 @@ class DeeployManagerApiPlugin(
     repair_update: bool = False,
     recover_create: bool = False,
     relayed_placement: bool = False,
+    stateless_presence: tuple | None = None,
   ):
-    """
-    Common logic for processing pipeline create/update requests.
+    """Authorize and admit a pipeline create or update request.
+
+    Validate the wallet, job scope and placement before saving an operation.
     
     Parameters
     ----------
     request : dict
-        The request dictionary. Updates must include a valid `job_app_type`;
-        service updates must also include `instance_id` for every plugin.
-    is_create : bool
-        True for create operations, False for update operations
+        Signed payload. Updates require a valid ``job_app_type`` and service
+        updates also require ``instance_id`` for every plugin.
+    is_create : bool, optional
+        Choose create or update admission.
+    repair_update, recover_create : bool, optional
+        Choose the signed domain for an update repair or a paid-create recovery.
+    relayed_placement : bool, optional
+        Continue a placement update relayed by another oracle.
+    stateless_presence : tuple or None
+        Original coordinator and probe ID supplied by this admission's live continuation.
 
     Returns
     -------
-    dict
-        The response dictionary
+    dict or PostponedRequest
+        Admission response or continuation for a peer reply.
+
+    Examples
+    --------
+    >>> response = oracle._process_pipeline_request(request, is_create=False)  # doctest: +SKIP
     """
     managed_action_claim_key = None
     managed_action = None
@@ -954,11 +966,23 @@ class DeeployManagerApiPlugin(
       if existing_operation and not resume_paid:
         return self._accepted_operation_response(existing_operation)
       if replacing:
-        preferred = self._stateless_fallback_source(proposal)
-        if preferred:
-          waiting = self._check_stateless_fallback_presence(request, preferred)
+        owner = auth_result[DEEPLOY_KEYS.ESCROW_OWNER]  # The verified active editor may be an escrow delegate.
+        if request["repair"].get("accept_unconfirmed_stop") is not True:
+          raise ValueError("Confirm that a previous copy may still be running.")
+        refusal = self._refused_replacement_request(request, owner)
+        if refusal:
+          return self._replacement_refusal_response(refusal)
+        current_review, replacement_pipeline = self._stateless_replacement_proposal(job_id, owner)
+        preferred = current_review["coordinator"]  # Derive the original from current trusted history, not the wallet's route.
+        if not self._matches_stateless_replacement_review(current_review, proposal):
+          raise StaleReplacementReviewError("The reviewed job or its operation changed. Review replacement again.")
+        original, probe_id = stateless_presence or (None, None)
+        if original is not None and original != preferred:
+          raise StaleReplacementReviewError("The previous coordinator changed. Review replacement again.")
+        if preferred != self.bc.address:
+          waiting = self._check_stateless_fallback_presence(request, preferred, probe_id)
           if waiting is not None:
-            return waiting  # Existing exact admissions already returned without any liveness check.
+            return waiting  # The live continuation rechecks the wallet and canonical job before custody.
       prior_pipeline = None
       if not is_create and not repair_update and inputs.get(DEEPLOY_KEYS.TARGET_NODES):
         pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
@@ -981,10 +1005,6 @@ class DeeployManagerApiPlugin(
         current = failed_create_proposal(self, owner, job_id, source_id, request.get("target_nodes"))
         if current != proposal:
           raise DeploymentConflictError("The reviewed source, placement or licenses changed. Review recovery again.")
-      if replacing:
-        refusal = self._refused_replacement_request(request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER])
-        if refusal:
-          return self._replacement_refusal_response(refusal)
       # Readiness is always reported by the node lifecycle service.
       inputs[DEEPLOY_KEYS.CHAINSTORE_RESPONSE] = False
       inputs.chainstore_response = False
@@ -1365,7 +1385,7 @@ class DeeployManagerApiPlugin(
         )
       if replacing:
         replacement = self._prepare_stateless_replacement(
-          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], prepared_pipeline_configs,
+          request, prepared_pipeline_configs, current_review, replacement_pipeline,
         )
         return self._admit_prepared_deployment(
           request=request, auth_result=auth_result, app_id=app_id, configs=prepared_pipeline_configs,
