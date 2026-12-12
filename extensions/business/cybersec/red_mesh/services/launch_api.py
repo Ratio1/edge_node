@@ -1452,7 +1452,7 @@ def announce_launch(
       "actor": created_by_id, "change_payload": {
         "target": target, "start_port": start_port, "end_port": end_port,
         "enabled_features": enabled_features, "redact_credentials": redact_credentials,
-        "ics_safe_mode": ics_safe_mode, "target_allowlist": target_allowlist}}, required=True)
+        "ics_safe_mode": ics_safe_mode, "target_allowlist": target_allowlist}}, fail_open=True)
   except Exception:
     return {"success": False, "error": "not_found", "status_code": 404}
   def audit_launch_failure(reason):

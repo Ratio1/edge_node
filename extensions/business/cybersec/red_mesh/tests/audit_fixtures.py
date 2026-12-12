@@ -8,7 +8,7 @@ from .read_endpoint_fixtures import read_endpoint_fixture
 
 
 class AuditOwner(SimpleNamespace):
-  def _log_audit_event(self, event, details, *, required=True, projection=None):
+  def _log_audit_event(self, event, details, *, required=True, projection=None, fail_open=False):
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
     return PentesterApi01Plugin._log_audit_event(self, event, details, required=required, projection=projection)
 

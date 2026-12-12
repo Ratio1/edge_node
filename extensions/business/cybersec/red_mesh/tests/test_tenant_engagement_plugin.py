@@ -33,7 +33,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
     self.events = []
-    def collect(event, details, *, required=True, projection=None):
+    def collect(event, details, *, required=True, projection=None, fail_open=False):
       self.events.append((event, details))
       return {"seq": len(self.events)}
     self.plugin._log_audit_event = collect

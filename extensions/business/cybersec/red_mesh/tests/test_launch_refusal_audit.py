@@ -169,6 +169,16 @@ def test_admitted_launch_logs_only_scan_launched():
     assert events == ["scan_launched"]
 
 
+def test_a_missed_launch_audit_append_never_blocks_the_launch():
+  # RM-308 ruling: the append is fail-open (store outage or head mismatch returns None); the launch proceeds.
+  with launch_fixture() as fixture:
+    fixture.owner_plugin._log_audit_event.return_value = None
+    result = launch(fixture)
+    assert result["job_config"]["engagement_id"] == fixture.engagement_id, result
+    call = fixture.owner_plugin._log_audit_event.call_args_list[0]
+    assert call[0][0] == "scan_launched" and call[1] == {"fail_open": True}
+
+
 def test_a_job_config_that_cannot_be_stored_is_refused_and_audited():
   # RM-291 D2: the R1FS write returns no CID; the launch answers with the error dict and audits the failure
   from unittest.mock import MagicMock, patch

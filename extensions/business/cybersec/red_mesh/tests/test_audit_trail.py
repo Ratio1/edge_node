@@ -337,7 +337,8 @@ def test_job_event_uses_stored_tenant_binding(owner):
   assert CstoreAuditStore(owner, "namespace").list(tenant_id="tenant-x")["entries"][0]["action"] == "scan_completed"
 
 
-def test_required_policy_write_refuses_failed_append_but_best_effort_event_continues(owner):
+def test_admin_change_proceeds_when_append_fails_but_unlisted_required_event_still_raises(owner):
+  # RM-308 ruling: the admin decision append is fail-open (was 404 and no change).
   from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
   plugin, _ = plugin_fixture(owner)
   account = AccountView("alice", True, tenant_memberships=(TenantMembership("super_pentester", "tenant-x"),))
@@ -359,7 +360,7 @@ def test_required_policy_write_refuses_failed_append_but_best_effort_event_conti
   plugin._execution_service = lambda: service
   plugin.chainstore_hset = lambda **_kwargs: False
   result = plugin.update_tenant_allow_pentester({"account_id": "alice"}, "tenant-x", True)
-  assert result == {"success": False, "error": "not_found", "status_code": 404} and not service.changed
+  assert result == {"success": True} and service.changed
   with pytest.raises(AuditStoreError, match="Audit append unavailable"):
     plugin._log_audit_event("unlisted_change", {"actor": "alice"})
   assert plugin._log_audit_event("login_succeeded", {"actor": "alice"}, required=False) is None
@@ -375,7 +376,7 @@ def test_export_read_continues_when_append_fails(owner):
   assert result == {"artifact": "report"}
 
 
-def test_tenant_activation_is_refused_when_decision_cannot_be_recorded(owner):
+def test_tenant_activation_proceeds_when_decision_cannot_be_recorded(owner):
   from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
   plugin, _ = plugin_fixture(owner)
   admin = AccountView("admin", True, tenant_memberships=(TenantMembership("super_tenant_admin", None),))
@@ -393,10 +394,10 @@ def test_tenant_activation_is_refused_when_decision_cannot_be_recorded(owner):
   plugin._execution_service = lambda: service
   plugin.chainstore_hset = lambda **_kwargs: False
   result = plugin.activate_tenant({"account_id": "admin"}, str(uuid4()))
-  assert result == {"success": False, "error": "not_found", "status_code": 404} and not service.activated
+  assert result == {"success": True} and service.activated
 
 
-def test_access_change_is_refused_when_append_fails(owner):
+def test_access_change_proceeds_when_append_fails(owner):
   from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
   plugin, _ = plugin_fixture(owner)
   admin = AccountView("admin", True, tenant_memberships=(TenantMembership("super_tenant_admin", None),))
@@ -408,13 +409,13 @@ def test_access_change_is_refused_when_append_fails(owner):
     def set_compliance_reviewer(self, actor, account_id, enabled, before_change):
       before_change()
       self.changed = True
-      return {"success": True}
+      return {"success": True, "data": {"dropped": [], "profile": {}}}
 
   service = Service()
   plugin._execution_service = lambda: service
   plugin.chainstore_hset = lambda **_kwargs: False
   result = plugin.set_compliance_reviewer({"account_id": "admin"}, "reviewer", True)
-  assert result == {"success": False, "error": "not_found", "status_code": 404} and not service.changed
+  assert result["success"] is True and service.changed
 
 
 @pytest.mark.parametrize("operation", ("tasks:stop", "jobs:purge", "findings:triage"))
@@ -564,16 +565,16 @@ def test_pre_admission_launch_refusal_never_calls_execution(owner):
   assert plugin._audit_store().list()["entries"] == []
 
 
-def test_stop_all_audit_failure_never_calls_stop(owner):
+def test_stop_all_stops_the_job_when_the_audit_append_fails(owner):
+  # RM-308: the stop is the safe action; a missed audit entry never keeps a job running.
   from extensions.business.cybersec.red_mesh.services import finalization
   plugin, Plugin = plugin_fixture(owner)
   with patch.object(Plugin, "_get_job_state_repository") as jobs, \
-       patch.object(finalization, "stop_monitoring", side_effect=AssertionError("stop reached")) as stop:
+       patch.object(finalization, "stop_monitoring", return_value={"success": True}) as stop:
     jobs.return_value.get_job.return_value = {"execution_binding": {"namespace": "namespace", "tenant_id": "fixture"}}
     plugin.chainstore_hset = lambda **_kwargs: False
-    with pytest.raises(AuditStoreError):
-      finalization.stop_for_stop_all(plugin, {"job_id": "fixture"}, {"generation": 2})
-    stop.assert_not_called()
+    assert finalization.stop_for_stop_all(plugin, {"job_id": "fixture"}, {"generation": 2, "stop_all_at": 1}) is True
+    stop.assert_called_once()
   assert plugin._audit_store().list()["entries"] == []
 
 
@@ -983,9 +984,9 @@ def test_wave8_maintenance_decision_precedes_first_metadata_write(owner, operati
         row["hkey"] = "outside"
         assert change()["data"]["outcomes"][0]["outcome"] == "refused"
         row["hkey"] = hkey
-      result = change()
-      assert result["success"] is False
-      assert owner.fields == before
+      assert change()["success"] is True  # RM-308: the decision append is fail-open, the change proceeds
+    owner.fields.clear()
+    owner.fields.update(before)
     def fail_mutation(*, hkey, key, value):
       if hkey == row["hkey"]:
         raise RuntimeError("fixture")
@@ -1080,8 +1081,9 @@ def test_wave8_file_restore_waits_for_digest_and_cid(owner):
     with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("outage")):
       assert restore(sha="0" * 64)["error"] == "hash_mismatch"
       assert restore(cid=ARCHIVE)["error"] == "cid_mismatch"
-      assert restore()["success"] is False
-      assert not pinned
+      assert restore()["success"] is True  # RM-308: the decision append is fail-open
+      assert pinned == [CONFIG]
+    pinned.clear()
     assert restore()["success"] is True
     assert pinned == [CONFIG]
 
@@ -1122,8 +1124,10 @@ def test_wave9_ledger_maintenance_decides_before_recorder(owner):
        patch.object(maintenance, "EngagementLedgerRecorder") as recorder:
     with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("outage")):
       assert call(False)["error"] == "invalid_request"
-      assert call(True)["status_code"] == 404
-    recorder.assert_not_called()
+      recorder.return_value.maintain.return_value = (2, True)
+      assert call(True)["success"] is True  # RM-308: the decision append is fail-open
+      recorder.return_value.maintain.assert_called_once()
+    recorder.reset_mock()
     def observe(*_):
       assert plugin._audit_store().list()["entries"][-1]["action"] == event
       return 2, True
@@ -1506,7 +1510,7 @@ def test_wave13_review_decision_names_actor_and_object_when_the_service_skips_th
   plugin, _ = plugin_fixture(owner)
   def service(operation, actor, **kwargs):
     kwargs["before_change"]()  # the service decides without calling `on_replay`
-    return {"success": True, "data": {}}
+    return {"success": True, "data": {"dropped": [], "profile": {}}}
   with patch.object(plugin, "_framework_assessment_artifact", return_value={"success": True, "data": {"snapshot": {}}}), \
        patch.object(plugin, "_review_repair", return_value=None), \
        patch.object(plugin, "_call_tenant_administration", side_effect=service):
@@ -1957,3 +1961,37 @@ def test_wave15_stop_and_purge_endpoints_with_real_services_leave_one_entry_each
         result = endpoint(plugin, job_id, **caller)
         assert result.get("status") == "success", result
   assert [e["action"] for e in plugin._audit_store().list()["entries"]] == ["scan_stopped", "job_purged"]
+
+
+def test_fail_open_decision_logs_one_error_naming_action_and_actor(owner):
+  # RM-308: a missed append (outage, fork head mismatch) never raises and never leaks the payload.
+  for failure in (RuntimeError("fixture-secret"), AuditStoreError("Audit head mismatch")):
+    plugin, _ = plugin_fixture(owner)
+    lines = []
+    plugin.P = lambda line, **kwargs: lines.append(line)
+    with patch.object(CstoreAuditStore, "append", side_effect=failure):
+      assert plugin._log_audit_event("scan_launched", {"actor": "alice", "change_payload": {"token": "fixture-secret"}},
+                                     fail_open=True) is None
+    missed = [line for line in lines if "Audit entry missed" in line]
+    assert len(missed) == 1 and "action=scan_launched" in missed[0] and "actor=alice" in missed[0]
+    assert type(failure).__name__ in missed[0] and "fixture-secret" not in repr(lines)
+
+
+def test_fail_open_data_maintenance_decision_logs_and_proceeds(owner):
+  from types import SimpleNamespace
+  from extensions.business.cybersec.red_mesh.services import data_maintenance as maintenance
+  plugin, Plugin = plugin_fixture(owner)
+  lines = []
+  plugin.P = lambda line, **kwargs: lines.append(line)
+  plugin._get_artifact_repository = lambda: SimpleNamespace(get_json=lambda *args: None)
+  inventory = SimpleNamespace(ledgers=lambda: {"fixture": ("tenant-x", "eg", "ea")},
+                              _live_tenants=lambda: {"tenant-x"}, namespace=lambda: "namespace")
+  with patch.object(plugin, "_call_tenant_administration", return_value={"success": True, "data": {"accountId": "admin"}}), \
+       patch.object(Plugin, "_execution_service", return_value=SimpleNamespace(store=SimpleNamespace(namespace="namespace"))), \
+       patch.object(maintenance, "Inventory", return_value=inventory), patch.object(maintenance, "EngagementLedgerStore"), \
+       patch.object(maintenance, "EngagementLedgerRecorder") as recorder, \
+       patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("Audit head mismatch")):
+    recorder.return_value.maintain.return_value = (2, True)
+    assert plugin.maintain_redmesh_engagement_ledgers({"account_id": "admin"}, confirm=True)["success"] is True
+  assert any("action=engagement_ledgers_maintained_decision actor=admin" in line for line in lines)
+

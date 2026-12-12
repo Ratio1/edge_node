@@ -134,7 +134,7 @@ class EngagementOwner(FinalizationOwner):
   def time(self):
     return self.now
 
-  def _log_audit_event(self, event, data, *, required=True):
+  def _log_audit_event(self, event, data, *, required=True, fail_open=False):
     self.audit.append((event, data))
     return {"seq": len(self.audit)}
 
@@ -162,6 +162,13 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     maybe_finalize_pass(owner)
     self.assert_stopped_for(owner, "engagement_expired")
     self.assertTrue(owner.job["workers"]["node-a"]["canceled"])
+
+  def test_a_missed_audit_entry_never_keeps_an_ended_engagement_running(self):
+    # RM-308: the stop decision append is fail-open; None is what the writer returns on a miss.
+    owner = EngagementOwner(reason="engagement_expired").running_pass()
+    owner._log_audit_event = lambda event, data, *, required=True, fail_open=False: None
+    maybe_finalize_pass(owner)
+    self.assertEqual(owner.job["job_status"], "STOPPED")
 
   def test_the_next_pass_is_not_started(self):
     owner = EngagementOwner(reason="engagement_revoked")

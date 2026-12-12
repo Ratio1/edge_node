@@ -253,7 +253,7 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
     return False
   decision = owner._log_audit_event("continuous_stopped_engagement_ended", {
     "job_id": job_id, "engagement_id": engagement_id, "reason": reason,
-    "pass_nr": job_specs.get("job_pass", 1), "change_payload": {"reason": reason}}, required=True)
+    "pass_nr": job_specs.get("job_pass", 1), "change_payload": {"reason": reason}}, fail_open=True)
   owner._emit_timeline_event(
     job_specs, "engagement_ended", f"Engagement ended ({reason}): job stopped",
     actor_type="system", meta={"engagement_id": engagement_id, "reason": reason},
@@ -278,7 +278,7 @@ def stop_for_stop_all(owner, job_specs, state, *, ref_seq=None):
   decision = owner._log_audit_event("job_stopped_engagement_stop_all", {
     "job_id": job_id, "engagement_id": binding.get("engagement_id"),
     "generation": state["generation"], "change_payload": {"generation": state["generation"]},
-    **({"ref_seq": ref_seq} if ref_seq is not None else {})}, required=True)
+    **({"ref_seq": ref_seq} if ref_seq is not None else {})}, fail_open=True)
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs,
                            system_meta={"reason": STOP_ALL_REASON, "stop_all_at": state["stop_all_at"]})
   if not isinstance(result, dict) or result.get("error"):
