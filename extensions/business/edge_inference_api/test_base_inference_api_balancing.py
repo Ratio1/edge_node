@@ -1,4 +1,5 @@
 import json
+import hashlib
 import unittest
 
 from collections import deque
@@ -24,8 +25,19 @@ class _FakeBasePlugin:
 
   def __init__(self, **kwargs):
     self.cfg_ai_engine = kwargs.get("AI_ENGINE", "fake-engine")
+    self.cfg_startup_ai_engine_params = kwargs.get("STARTUP_AI_ENGINE_PARAMS", {})
     self.cfg_request_timeout = kwargs.get("REQUEST_TIMEOUT", 600)
     self.cfg_request_ttl_seconds = kwargs.get("REQUEST_TTL_SECONDS", 7200)
+    self.cfg_persistence_enabled = kwargs.get("PERSISTENCE_ENABLED", True)
+    self.cfg_public_request_tracking_enabled = kwargs.get("PUBLIC_REQUEST_TRACKING_ENABLED", True)
+    self.cfg_predefined_auth_token_sha256 = kwargs.get("PREDEFINED_AUTH_TOKEN_SHA256", [])
+    self.cfg_local_auth_required = kwargs.get("LOCAL_AUTH_REQUIRED", False)
+    self.cfg_allow_anonymous_access = kwargs.get("ALLOW_ANONYMOUS_ACCESS", True)
+    self.cfg_auth_token_env = kwargs.get("AUTH_TOKEN_ENV", "INFERENCE_API_TOKEN")
+    self.cfg_predefined_auth_tokens = kwargs.get("PREDEFINED_AUTH_TOKENS", [])
+    self.cfg_debug_logging_enabled = kwargs.get("DEBUG_LOGGING_ENABLED", True)
+    self.cfg_response_format = kwargs.get("RESPONSE_FORMAT", "JSON")
+    self.cfg_rate_limit_per_minute = kwargs.get("RATE_LIMIT_PER_MINUTE", 5)
     self.cfg_log_requests_status_every_seconds = kwargs.get("LOG_REQUESTS_STATUS_EVERY_SECONDS", 5)
     self.cfg_request_balancing_enabled = kwargs.get("REQUEST_BALANCING_ENABLED", True)
     self.cfg_request_balancing_group = kwargs.get("REQUEST_BALANCING_GROUP", "test-group")
@@ -79,6 +91,7 @@ class _FakeBasePlugin:
       compress_text=self._compress_text,
       decompress_text=self._decompress_text,
     )
+    self.os_environ = {}
 
   @staticmethod
   def endpoint(method="get", require_token=False, streaming_type=None, chunk_size=1024 * 1024):  # pylint: disable=unused-argument
@@ -251,9 +264,231 @@ def _load_plugin_class():
 
 
 BaseInferenceApiPlugin = _load_plugin_class()
+INTERNAL_DELEGATION = BaseInferenceApiPlugin._poll_delegated_requests.__globals__["_INTERNAL_DELEGATION"]
 
 
 class BaseInferenceApiBalancingTests(unittest.TestCase):
+  def test_generic_defaults_preserve_legacy_access_persistence_and_tracking(self):
+    plugin = self._make_plugin()
+
+    self.assertTrue(plugin.check_allow_all_requests())
+    self.assertEqual(plugin.authorize_request(None), "anonymous")
+    self.assertTrue(plugin.cfg_persistence_enabled)
+    self.assertTrue(plugin.cfg_public_request_tracking_enabled)
+
+    plugin.cfg_tunnel_engine_enabled = True
+    plugin.cfg_predefined_auth_tokens = ["legacy-token"]
+    self.assertEqual(plugin.authorize_request("Bearer legacy-token"), "legacy-token")
+
+  def test_private_profile_requires_every_fail_closed_control_and_core_marker(self):
+    token = "private-draft-token"
+    plugin = self._make_plugin(
+      AI_ENGINE="llama_cpp_gguf",
+      INSTANCE_ID="phishops-email-drafts",
+      LOCAL_AUTH_REQUIRED=True,
+      ALLOW_ANONYMOUS_ACCESS=False,
+      AUTH_TOKEN_ENV=None,
+      PREDEFINED_AUTH_TOKENS=[],
+      PREDEFINED_AUTH_TOKEN_SHA256=[hashlib.sha256(token.encode("utf-8")).hexdigest()],
+      PUBLIC_REQUEST_TRACKING_ENABLED=False,
+      PERSISTENCE_ENABLED=False,
+      DEBUG_LOGGING_ENABLED=False,
+      REQUEST_BALANCING_ENABLED=False,
+      REQUEST_TIMEOUT=90,
+      REQUEST_TTL_SECONDS=30,
+      RATE_LIMIT_PER_MINUTE=5,
+      RESPONSE_FORMAT="RAW",
+      STARTUP_AI_ENGINE_PARAMS={
+        "REDACT_CONTENT_LOGS": True,
+        "VERBOSE_MODEL_LOGS": False,
+      },
+    )
+    plugin.PHISHOPS_REDACTED_EXCEPTIONS = True
+    plugin.PHISHOPS_EXACT_RESULT_IDS = True
+    plugin.get_serving_process_given_ai_engine = lambda handle: handle
+    plugin.global_shmem = {
+      "serving_manager": SimpleNamespace(
+        get_server_capability=lambda _handle, capability: (
+          1 if capability == "PRIVATE_SERVING_FAILURE_REDACTION" else None
+        ),
+      ),
+    }
+    plugin._serving_ready = lambda: True  # pylint: disable=protected-access
+
+    self.assertTrue(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertEqual(plugin.health(), {
+      "serving_ready": True,
+      "phishops_private_draft_profile": 1,
+    })
+    self.assertEqual(
+      plugin.authorize_request(f"Bearer {token}"),
+      f"token:{hashlib.sha256(token.encode('utf-8')).hexdigest()[:16]}",
+    )
+    with self.assertRaises(PermissionError):
+      plugin.authorize_request("Bearer wrong-token")
+    self.assertEqual(plugin.status(), {"error": "Not found.", "status_code": 404})
+    self.assertEqual(plugin.metrics(), {"error": "Not found.", "status_code": 404})
+    self.assertEqual(plugin.request_status("req-secret"), {"error": "Not found.", "status_code": 404})
+
+    plugin.PHISHOPS_REDACTED_EXCEPTIONS = False
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertEqual(plugin.health()["phishops_private_draft_profile"], 0)
+    plugin.PHISHOPS_REDACTED_EXCEPTIONS = True
+    plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: None
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: 0
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: 2
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    plugin.cfg_startup_ai_engine_params = {
+      "REDACT_CONTENT_LOGS": False,
+      "VERBOSE_MODEL_LOGS": False,
+    }
+    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+
+  def test_private_profile_reads_the_effective_single_engine_serving_block(self):
+    token_hash = hashlib.sha256(b"private-draft-token").hexdigest()
+    common = {
+      "INSTANCE_ID": "phishops-email-drafts",
+      "LOCAL_AUTH_REQUIRED": True,
+      "ALLOW_ANONYMOUS_ACCESS": False,
+      "AUTH_TOKEN_ENV": None,
+      "PREDEFINED_AUTH_TOKENS": [],
+      "PREDEFINED_AUTH_TOKEN_SHA256": [token_hash],
+      "PUBLIC_REQUEST_TRACKING_ENABLED": False,
+      "PERSISTENCE_ENABLED": False,
+      "DEBUG_LOGGING_ENABLED": False,
+      "REQUEST_BALANCING_ENABLED": False,
+      "REQUEST_TIMEOUT": 90,
+      "REQUEST_TTL_SECONDS": 30,
+      "RATE_LIMIT_PER_MINUTE": 5,
+      "RESPONSE_FORMAT": "RAW",
+    }
+    keyed = self._make_plugin(
+      **common,
+      AI_ENGINE="LLAMA_CPP_GGUF",
+      STARTUP_AI_ENGINE_PARAMS={
+        "llama_cpp_gguf": {
+          "REDACT_CONTENT_LOGS": True,
+          "VERBOSE_MODEL_LOGS": False,
+        },
+      },
+    )
+    keyed.PHISHOPS_REDACTED_EXCEPTIONS = True
+    keyed.PHISHOPS_EXACT_RESULT_IDS = True
+    keyed._private_serving_failure_redaction_ready = lambda: True  # pylint: disable=protected-access
+    self.assertTrue(keyed._private_draft_configuration_ready())  # pylint: disable=protected-access
+
+    multiple = self._make_plugin(
+      **common,
+      AI_ENGINE=["llama_cpp_gguf", "llama_cpp_small"],
+      STARTUP_AI_ENGINE_PARAMS={
+        "llama_cpp_gguf": {
+          "REDACT_CONTENT_LOGS": True,
+          "VERBOSE_MODEL_LOGS": False,
+        },
+        "llama_cpp_small": {
+          "REDACT_CONTENT_LOGS": True,
+          "VERBOSE_MODEL_LOGS": False,
+        },
+      },
+    )
+    multiple.PHISHOPS_REDACTED_EXCEPTIONS = True
+    multiple.PHISHOPS_EXACT_RESULT_IDS = True
+    multiple._private_serving_failure_redaction_ready = lambda: True  # pylint: disable=protected-access
+    self.assertFalse(multiple._private_draft_configuration_ready())  # pylint: disable=protected-access
+
+  def test_external_requests_reject_reserved_routing_arguments(self):
+    for instance_id in ("phishops-email-drafts", "ordinary-instance"):
+      plugin = self._make_plugin(INSTANCE_ID=instance_id)
+      for reserved in ("_force_local_execution", "_delegated_execution", "_delegation_context"):
+        with self.subTest(instance_id=instance_id, reserved=reserved):
+          response = plugin._predict_entrypoint(  # pylint: disable=protected-access
+            authorization=None,
+            async_request=False,
+            **{reserved: True},
+          )
+          self.assertEqual(response, {"error": "Reserved request parameters.", "status_code": 400})
+
+  def test_private_async_endpoint_is_hidden_before_request_id_admission(self):
+    plugin = self._make_plugin(INSTANCE_ID="phishops-email-drafts")
+    sentinel = "PRIVATE-REQUEST-ID-SENTINEL"
+
+    response = plugin._predict_entrypoint(  # pylint: disable=protected-access
+      authorization=f"Bearer {sentinel}",
+      async_request=True,
+      request_id=sentinel,
+    )
+
+    self.assertEqual(response, {"error": "Not found.", "status_code": 404})
+    self.assertEqual(plugin._requests, {})  # pylint: disable=protected-access
+    self.assertNotIn(sentinel, repr(plugin.logs))
+
+  def test_persistence_off_never_reads_or_writes_cache(self):
+    plugin = BaseInferenceApiPlugin(PERSISTENCE_ENABLED=False)
+    plugin.cacheapi_load_pickle = lambda: self.fail("persistence read must stay disabled")
+    plugin.cacheapi_save_pickle = lambda *_args, **_kwargs: self.fail("persistence write must stay disabled")
+
+    plugin.on_init()
+    self.assertIsNone(plugin.maybe_save_persistence_data(force=True))
+
+  def test_private_process_never_persists_request_content(self):
+    plugin = self._make_plugin(
+      INSTANCE_ID="phishops-email-drafts",
+      PERSISTENCE_ENABLED=False,
+    )
+    sentinel = "PRIVATE-CONTENT-MUST-NOT-BE-PERSISTED"
+    plugin._requests = {"req-private": {"parameters": {"messages": [sentinel]}}}  # pylint: disable=protected-access
+    plugin.cacheapi_save_pickle = lambda *_args, **_kwargs: self.fail("private content persistence is forbidden")
+    plugin.maybe_refresh_metrics = lambda: None
+    plugin.dataapi_struct_datas = lambda: []
+    plugin.dataapi_struct_datas_inferences = lambda: {}
+    plugin._handle_structured_inference_batch = lambda **_kwargs: None  # pylint: disable=protected-access
+    plugin._publish_capacity_record = lambda: None  # pylint: disable=protected-access
+    plugin._reconcile_requests = lambda: None  # pylint: disable=protected-access
+    plugin._publish_executor_results = lambda: None  # pylint: disable=protected-access
+    plugin._cleanup_balancing_state = lambda: None  # pylint: disable=protected-access
+    plugin.cleanup_expired_requests = lambda: None
+
+    plugin.process()
+
+    self.assertIn(sentinel, repr(plugin._requests))  # pylint: disable=protected-access
+
+  def test_private_failure_log_redacts_error_while_generic_log_is_unchanged(self):
+    sentinel = "PRIVATE_PROMPT_SENTINEL"
+    for instance_id, should_contain_sentinel in (
+      ("phishops-email-drafts", False),
+      ("ordinary-instance", True),
+    ):
+      with self.subTest(instance_id=instance_id):
+        plugin = self._make_plugin(INSTANCE_ID=instance_id)
+        request_data = {
+          "status": plugin.STATUS_PENDING,
+          "error": sentinel,
+        }
+
+        self.assertTrue(plugin.maybe_mark_request_failed("request-a", request_data))
+        self.assertEqual(sentinel in repr(plugin.logs), should_contain_sentinel)
+        self.assertEqual(request_data["finished_at"], plugin.time())
+
+  def test_private_dispatch_log_excludes_payload_while_generic_log_is_unchanged(self):
+    sentinel = "PRIVATE_MESSAGE_SENTINEL"
+    for instance_id, should_contain_sentinel in (
+      ("phishops-email-drafts", False),
+      ("ordinary-instance", True),
+    ):
+      with self.subTest(instance_id=instance_id):
+        plugin = self._make_plugin(INSTANCE_ID=instance_id)
+        plugin.Pd = lambda *args, **kwargs: plugin.logs.append((args, kwargs))
+        request_data = {
+          "parameters": {"messages": [{"content": sentinel}]},
+          "metadata": {},
+        }
+
+        self.assertTrue(plugin._dispatch_local_request("request-a", request_data))  # pylint: disable=protected-access
+        self.assertEqual(sentinel in repr(plugin.logs), should_contain_sentinel)
+        self.assertIn(sentinel, repr(plugin.payloads))
+
   def test_serving_ready_requires_every_configured_model_process(self):
     plugin = self._make_plugin()
     plugin.get_serving_processes = lambda: ["model-a", "model-b"]
@@ -824,7 +1059,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     plugin = self._make_plugin(EE_ADDR="peer-b", INSTANCE_ID="inst-b")
 
     result = plugin._predict_entrypoint(  # pylint: disable=protected-access
-      authorization=None,
+      authorization=INTERNAL_DELEGATION,
       async_request=False,
       _force_local_execution=True,
       _delegated_execution=True,
@@ -938,7 +1173,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
   def test_delegated_executor_replay_does_not_overwrite_existing_request(self):
     plugin = self._make_plugin(EE_ADDR="peer-b", INSTANCE_ID="inst-b")
     first = plugin._predict_entrypoint(  # pylint: disable=protected-access
-      authorization=None,
+      authorization=INTERNAL_DELEGATION,
       async_request=False,
       _force_local_execution=True,
       _delegated_execution=True,
@@ -952,7 +1187,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     first["marker"] = "original"
 
     replay = plugin._predict_entrypoint(  # pylint: disable=protected-access
-      authorization=None,
+      authorization=INTERNAL_DELEGATION,
       async_request=False,
       _force_local_execution=True,
       _delegated_execution=True,

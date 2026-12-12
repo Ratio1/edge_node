@@ -1,5 +1,7 @@
 import ast
+from datetime import datetime, timezone
 import json
+import re
 import sys
 import tempfile
 import types
@@ -111,8 +113,9 @@ class _FakeLlmServing:
     JeevesCt=types.SimpleNamespace(JEEVES_CONTENT="JEEVES_CONTENT"),
   )
 
-  def __init__(self, server_name):
+  def __init__(self, server_name, redact_content_logs=False):
     self.server_name = server_name
+    self.cfg_redact_content_logs = redact_content_logs
     self.messages = []
 
   def P(self, message, *_args, **_kwargs):
@@ -143,6 +146,43 @@ def _load_llm_serving_relevance_gate():
   namespace = {}
   exec(compile(method_source, str(source_path), "exec"), namespace)  # noqa: S102
   return namespace["check_relevant_input"]
+
+
+def _load_llm_serving_method(name, namespace=None):
+  """Compile one BaseLlmServing method without importing the torch dependency chain."""
+  source_path = ROOT / "extensions" / "serving" / "base" / "base_llm_serving.py"
+  source = source_path.read_text(encoding="utf-8")
+  module = ast.parse(source)
+  class_node = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "BaseLlmServing")
+  method = next(node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == name)
+  method_source = ast.get_source_segment(source, method)
+  method_source = "\n".join(line[2:] if line.startswith("  ") else line for line in method_source.splitlines())
+  loaded = dict(namespace or {})
+  exec(compile(method_source, str(source_path), "exec"), loaded)  # noqa: S102
+  return loaded[name]
+
+
+def _load_llm_tokenizer_mixin():
+  """Load the tokenizer mixin without importing the transformers dependency chain."""
+  source_path = ROOT / "extensions" / "serving" / "mixins_llm" / "llm_tokenizer_mixin.py"
+  source = source_path.read_text(encoding="utf-8")
+  source = source.replace(
+    "from extensions.serving.mixins_llm.llm_utils import LlmCT\n",
+    "",
+  )
+  namespace = {
+    "LlmCT": types.SimpleNamespace(
+      ROLE_KEY="role",
+      DATA_KEY="content",
+      REQUEST_ROLE="user",
+      REPLY_ROLE="assistant",
+      SYSTEM_ROLE="system",
+    ),
+    "__file__": str(source_path),
+    "__name__": "loaded_llm_tokenizer_mixin",
+  }
+  exec(compile(source, str(source_path), "exec"), namespace)  # noqa: S102
+  return namespace["LlmTokenizerMixin"]
 
 
 def _load_profile(filename, class_name):
@@ -217,6 +257,8 @@ def _make_llama_cpp_process(**overrides):
     "cfg_repetition_penalty": 1.0,
     "cfg_default_response_format": None,
     "cfg_generation_seed": 123,
+    "cfg_redact_content_logs": False,
+    "cfg_verbose_model_logs": True,
   }
   defaults.update(overrides)
   for key, value in defaults.items():
@@ -312,6 +354,128 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertFalse(check_relevant_input(serving, request({"TARGET_SERVING_NAME": "LLAMA_CPP_CYBERSEC_QWEN_4B"})))
     self.assertTrue(check_relevant_input(serving, request({"MESSAGES": []})))
     self.assertTrue(check_relevant_input(serving, request({"TARGET_SERVING_NAME": ""})))
+
+  def test_private_relevance_gate_does_not_log_request_content(self):
+    check_relevant_input = _load_llm_serving_relevance_gate()
+    serving = _FakeLlmServing(
+      server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A",
+      redact_content_logs=True,
+    )
+    sentinel = "PRIVATE_PROMPT_SENTINEL"
+    request = {
+      "SIGNATURE": "LLM_INFERENCE_API",
+      "JEEVES_CONTENT": {
+        "TARGET_SERVING_NAME": "LLAMA_CPP_GGUF_PRIVATE-MODEL-A",
+        "MESSAGES": [{"role": "user", "content": sentinel}],
+      },
+    }
+
+    self.assertTrue(check_relevant_input(serving, request))
+    self.assertNotIn(sentinel, repr(serving.messages))
+
+    generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
+    self.assertTrue(check_relevant_input(generic, request))
+    self.assertIn(sentinel, repr(generic.messages))
+
+  def test_private_condition_validation_redacts_regex_and_sql_diagnostics(self):
+    check_condition = _load_llm_serving_method("check_condition", {"re": re})
+    regex_sentinel = "PRIVATE_CONDITION_SENTINEL["
+    private = _FakeLlmServing(
+      server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A",
+      redact_content_logs=True,
+    )
+
+    self.assertFalse(check_condition(private, "generated", regex_sentinel))
+    self.assertNotIn(regex_sentinel, repr(private.messages))
+    self.assertIn("Invalid regex condition configured.", repr(private.messages))
+
+    generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
+    self.assertFalse(check_condition(generic, "generated", regex_sentinel))
+    self.assertIn(regex_sentinel, repr(generic.messages))
+
+    sql_sentinel = "PRIVATE_SQL_DIAGNOSTIC_SENTINEL"
+
+    class _Violation:
+      @staticmethod
+      def rule_code():
+        return "PRS"
+
+      def __repr__(self):
+        return sql_sentinel
+
+    class _Linted:
+      tree = object()
+      violations = [_Violation()]
+
+    class _Linter:
+      def __init__(self, **_kwargs):
+        pass
+
+      @staticmethod
+      def parse_string(_text):
+        return _Linted()
+
+    is_valid_sql = _load_llm_serving_method("is_valid_sql", {"Linter": _Linter})
+    private.messages.clear()
+    self.assertFalse(is_valid_sql(private, "SELECT private_value"))
+    self.assertNotIn(sql_sentinel, repr(private.messages))
+    self.assertIn("Generated SQL failed validation.", repr(private.messages))
+
+    generic.messages.clear()
+    self.assertFalse(is_valid_sql(generic, "SELECT private_value"))
+    self.assertIn(sql_sentinel, repr(generic.messages))
+
+  def test_transformer_private_profile_redacts_invalid_input_and_generated_text(self):
+    source_path = ROOT / "extensions" / "serving" / "base" / "base_llm_serving.py"
+    source = source_path.read_text(encoding="utf-8")
+    module = ast.parse(source)
+    class_node = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "BaseLlmServing")
+    preprocess = next(node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "_pre_process")
+    predict = next(node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "_predict")
+    preprocess_source = ast.get_source_segment(source, preprocess)
+    predict_source = ast.get_source_segment(source, predict)
+
+    self.assertIn("if not self.cfg_redact_content_logs:", preprocess_source)
+    self.assertIn("Input: {self.shorten_str(inp)}", preprocess_source)
+    self.assertIn("if self.cfg_redact_content_logs:", predict_source)
+    self.assertIn("Checking generated result", predict_source)
+    self.assertIn("Processed generated result", predict_source)
+    self.assertNotIn("except:\n", ast.get_source_segment(source, next(
+      node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "check_condition"
+    )))
+
+  def test_transformer_private_profile_redacts_tokenizer_messages(self):
+    tokenizer_mixin = _load_llm_tokenizer_mixin()
+    sentinel = "PRIVATE_TOKENIZER_SENTINEL"
+
+    class _Tokenizer(tokenizer_mixin):
+      def __init__(self, redact):
+        self.cfg_redact_content_logs = redact
+        self.cfg_history_limit = None
+        self.cfg_add_generation_prompt = True
+        self.messages = []
+        self.datetime = datetime
+        self.timezone = timezone
+        self.tokenizer = types.SimpleNamespace(
+          apply_chat_template=lambda chat, **_kwargs: repr(chat),
+        )
+
+      def P(self, message, *_args, **_kwargs):
+        self.messages.append(str(message))
+
+      def maybe_exception(self, message, *_args, **_kwargs):
+        self.messages.append(str(message))
+
+    private = _Tokenizer(True)
+    private._get_prompt_from_template([{"role": "user", "content": sentinel}])
+    private.preprocess_messages([{"role": "user", "content": {"value": sentinel}}])
+    self.assertNotIn(sentinel, repr(private.messages))
+    self.assertIn("Processing chat with 1 message(s).", repr(private.messages))
+
+    generic = _Tokenizer(False)
+    generic._get_prompt_from_template([{"role": "user", "content": sentinel}])
+    generic.preprocess_messages([{"role": "user", "content": {"value": sentinel}}])
+    self.assertIn(sentinel, repr(generic.messages))
 
   def test_profiles_are_configuration_only_generic_subclasses(self):
     for filename, class_name in (
@@ -414,6 +578,21 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertEqual(process.safe_load_model_args["model_str_id"], "org/repo/model.gguf")
     self.assertFalse(any("private-test-token" in message for message in process.messages))
 
+  def test_generic_llama_cpp_model_verbosity_is_opt_in_for_private_profile(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      model_path = Path(tmpdir) / "model.gguf"
+      model_path.write_bytes(b"gguf")
+      generic = _make_llama_cpp_process(cfg_model_path=str(model_path))
+      generic._load_model()
+      self.assertTrue(_FakeLlama.calls[-1][1]["verbose"])
+
+      private = _make_llama_cpp_process(
+        cfg_model_path=str(model_path),
+        cfg_verbose_model_logs=False,
+      )
+      private._load_model()
+      self.assertFalse(_FakeLlama.calls[-1][1]["verbose"])
+
   def test_generic_llama_cpp_missing_model_path_error_is_sanitized(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       model_path = Path(tmpdir) / "missing.gguf"
@@ -425,7 +604,7 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertIn("missing.gguf", str(raised.exception))
     self.assertNotIn(tmpdir, str(raised.exception))
 
-  def test_generic_llama_cpp_uses_origin_zero_temperature_fallback_and_omits_seed(self):
+  def test_generic_llama_cpp_forwards_pinned_sampling_parameters(self):
     process = _make_llama_cpp_process()
     process.check_relevant_input = lambda _input: True
     process.maybe_add_context_to_messages = lambda messages, context: messages
@@ -437,13 +616,15 @@ class CyberSecQwenEngineTests(unittest.TestCase):
         "JEEVES_CONTENT": {
           "MESSAGES": [{"role": "user", "content": "Explain"}],
           "TEMPERATURE": 0.0,
+          "TOP_K": 20,
           "SEED": 42,
         },
       }],
     })
 
     self.assertEqual(preprocessed[0][0]["temperature"], 0.7)
-    self.assertNotIn("seed", preprocessed[0][0])
+    self.assertEqual(preprocessed[0][0]["top_k"], 20)
+    self.assertEqual(preprocessed[0][0]["seed"], 42)
     self.assertEqual(preprocessed[2], [{"REQUEST_ID": None}])
 
   def test_generic_llama_cpp_forwards_stop_only_when_configured(self):
@@ -495,8 +676,8 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     with self.assertRaises(ValueError):
       process._get_stop()
 
-  def test_generic_llama_cpp_retries_invalid_output_and_logs_raw_text(self):
-    process = _make_llama_cpp_process()
+  def test_generic_llama_cpp_private_profile_retries_without_logging_raw_text(self):
+    process = _make_llama_cpp_process(cfg_redact_content_logs=True)
     process._tps = []
     process.time = lambda: 1.0
     process.maybe_process_text = lambda text, _method: text
@@ -525,8 +706,32 @@ class CyberSecQwenEngineTests(unittest.TestCase):
 
     self.assertEqual(len(completion_calls), 2)
     self.assertEqual(result["text"], ["second-output"])
-    self.assertTrue(any("first-output" in message for message in process.messages))
-    self.assertTrue(any("second-output" in message for message in process.messages))
+    self.assertFalse(any("first-output" in message for message in process.messages))
+    self.assertFalse(any("second-output" in message for message in process.messages))
+    self.assertTrue(any("Processed generated result 0" in message for message in process.messages))
+
+  def test_generic_llama_cpp_default_preserves_existing_content_diagnostics(self):
+    process = _make_llama_cpp_process()
+    process._tps = []
+    process.time = lambda: 1.0
+    process.maybe_process_text = lambda text, _method: text
+    process.check_condition = lambda _text, _condition: True
+    process.model = types.SimpleNamespace(create_chat_completion=lambda **_kwargs: {
+      "choices": [{"message": {"content": "SENTINEL_GENERIC_OUTPUT"}, "finish_reason": "stop"}],
+      "usage": {"completion_tokens": 1},
+    })
+
+    process._predict([
+      [{"max_tokens": 8}],
+      [[{"role": "user", "content": "fixture"}]],
+      [{"REQUEST_ID": "req-generic"}],
+      [None],
+      [None],
+      [0],
+      1,
+    ])
+
+    self.assertTrue(any("SENTINEL_GENERIC_OUTPUT" in message for message in process.messages))
 
 
 if __name__ == "__main__":
