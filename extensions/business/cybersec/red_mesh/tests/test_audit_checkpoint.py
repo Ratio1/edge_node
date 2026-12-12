@@ -2293,6 +2293,7 @@ class TestMixedBatch(unittest.TestCase):
         pass
     case = Case()
     case.setUp()
+    self.addCleanup(case.doCleanups)  # setUp is called by hand: stop its patches (the administration clock) after this test
     host, chain = chain_host(AuditChain(), ANCHOR_BATCH=1, AUDIT_CHECKPOINT_ENTRIES=10)
     audit = CstoreAuditStore(Memory(), case.store.namespace)
     left_pending = None
