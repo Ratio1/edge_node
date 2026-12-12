@@ -14,7 +14,7 @@ The business-plugin settings are:
 - no asynchronous request endpoint, because its polling surface is intentionally unavailable;
 - bounded request timeout/retention, raw response format and the fixed rate limit.
 
-The serving block in `STARTUP_AI_ENGINE_PARAMS` must additionally contain:
+For audit clarity, the serving block in `STARTUP_AI_ENGINE_PARAMS` should additionally declare:
 
 ```json
 {
@@ -23,7 +23,10 @@ The serving block in `STARTUP_AI_ENGINE_PARAMS` must additionally contain:
 }
 ```
 
-Both settings default to their legacy-compatible values (`false` and `true`) for every other serving
+Edge enforces those two effective values whenever the exact `phishops-email-drafts` instance is
+materialized with only `llama_cpp_gguf`, including after restart or reconfiguration. A malformed
+applicable serving block fails closed. The signed source configuration is not rewritten, and both
+settings retain their legacy-compatible defaults (`false` and `true`) for every other serving
 profile. The private health marker also requires `naeural_core>=7.7.368`, including its exact
 `PRIVATE_SERVING_FAILURE_REDACTION = 1` capability. That capability suppresses private prompt dumps
 and content-bearing prediction errors; the existing request-exception redaction and stable
