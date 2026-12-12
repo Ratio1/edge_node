@@ -39,6 +39,7 @@ from extensions.business.deeploy.selected_secrets import (
   materialized_selections,
   restore_per_node_response_shape,
   same_dynamic_structure,
+  saved_instance_identity,
   selected_leaf_paths,
   selected_value_paths,
 )
@@ -1149,16 +1150,19 @@ class _DeeployMixin:
     """
     redacted_configs = {}
     merged_new_secrets = None
+    managed_secret_relocations = {}  # Only trusted preparation can record the source of a moved credential.
     pipeline_configs = self._prepare_runner_storage_configs(
       pipeline_configs, prior_pipeline, identity_aliases=current_identity_aliases,
       allow_network_reset=allow_network_reset,
       issue_cstore_auth=issue_cstore_auth, trusted_inputs=not issue_cstore_auth,
+      managed_secret_relocations=managed_secret_relocations,
     )
     for node, pipeline in pipeline_configs.items():
       pipeline = self.deepcopy(pipeline)
       inherit_selections(
         pipeline, prior_pipeline, DEEPLOY_DAUTH_SECRET_PLACEHOLDER,
         identity_aliases=current_identity_aliases,
+        managed_secret_relocations=managed_secret_relocations.get(node),
       )
       redacted, new_secrets = self._extract_and_redact_deeploy_dauth_secrets(pipeline)
       redacted_configs[node] = redacted
@@ -2722,7 +2726,7 @@ class _DeeployMixin:
 
   def _prepare_runner_storage_configs(
     self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None, allow_network_reset=False,
-    inherit_cstore_auth=True, issue_cstore_auth=True, trusted_inputs=False,
+    inherit_cstore_auth=True, issue_cstore_auth=True, trusted_inputs=False, managed_secret_relocations=None,
   ):
     """
     Preserve owner runner settings, validate the effective target and prepare CStore auth.
@@ -2745,6 +2749,8 @@ class _DeeployMixin:
         Allow only settings from a signed create or settings edit to issue missing values.
     trusted_inputs : bool, optional
         The desired configs are copies of previously saved rows for an internal mutation.
+    managed_secret_relocations : dict, optional
+        Receives changed credential paths by node and runner, with any authorized source and whether Edge copied the value.
 
     Returns
     -------
@@ -2807,6 +2813,43 @@ class _DeeployMixin:
       if retained:
         instance[CANONICAL_PER_NODE_CONFIG_KEY] = retained
 
+    def retain_restored_selections(instance, authored, previous, relocations):
+      current, previous_paths = instance.get("SECRET_PATHS"), previous.get("SECRET_PATHS", [])
+      authored_overlays = self._runner_storage_overlays(authored)
+      scopes = [(None, (), instance, authored)]  # The base ENV has no selector prefix.
+      for selector, (raw, overlay) in self._runner_storage_overlays(instance).items():
+        scopes.append((selector, raw, overlay, authored_overlays.get(selector, ((), {}))[1]))
+      for selector, raw, settings, sent in scopes:
+        env_key = next((name for name in settings if name.upper() == "ENV"), "ENV") if selector else "ENV"
+        restored_env = settings.get(env_key)
+        if not isinstance(restored_env, dict):
+          continue
+        authored_env = next((env for name, env in sent.items() if name.upper() == "ENV"), {}) if selector else sent.get("ENV", {})
+        for key in CSTORE_AUTH_ENV_KEYS:  # Both optional identifiers can carry an owner selection.
+          if key not in restored_env:
+            continue
+          copied = not isinstance(authored_env, dict) or key not in authored_env
+          path = ["ENV", key]
+          found, _ = self._get_dauth_secret_fragment_value(previous, path)
+          prior_path = path if found else None  # Check the base row before consulting an overlay's authorized source.
+          if selector:
+            # Use the same authorized source selector that custody will use for a relocated placeholder.
+            raw_path = [CANONICAL_PER_NODE_CONFIG_KEY, *raw, env_key, key]
+            prior_path = self._prior_runner_storage_overlay_path(instance, previous, raw_path)
+            kind, target = selector
+            section = {"default": ["default"], "index": ["byIndex", str(target)], "node": ["byNode", target]}[kind]
+            path = [CANONICAL_PER_NODE_CONFIG_KEY, *section, *path]
+          if not copied and restored_env[key] == DEEPLOY_DAUTH_SECRET_PLACEHOLDER and prior_path is None:
+            raise ValueError(f"{key} has no saved value for this target. Supply a value or remove the masked entry.")
+          if not isinstance(previous_paths, list) or not previous_paths:
+            continue  # The selection validator still owns malformed metadata.
+          if prior_path != path:
+            source = tuple(prior_path) if prior_path is not None else None
+            # A new target can reuse a previously selected index without having an authorized source.
+            relocations[tuple(path)] = (source, source is not None and copied)
+          if copied and isinstance(current, list) and prior_path in previous_paths and path not in current:
+            current.append(path)  # Only an automatically restored value inherits an explicit selection.
+
     prepared = {node: copy.deepcopy(pipeline) for node, pipeline in pipeline_configs.items()}
     canonical = list(iter_instances(prior_pipeline))
     logical_sources = {}
@@ -2828,15 +2871,15 @@ class _DeeployMixin:
               logical = logical_sources.get(identity, identity)
               prior_auth.setdefault(logical, {}).setdefault(key, env[key])
 
-    cstore_requests = set()
+    cstore_requests = {}
     for node, pipeline in prepared.items():
       prior = dict(iter_instances((prior_configs or {}).get(node, prior_pipeline)))
       for identity, instance in iter_instances(pipeline):
         signature, instance_id = identity
         if signature not in CONTAINERIZED_APPS_SIGNATURES:
           continue
-        source = (identity_aliases or {}).get(identity, identity)
-        previous = prior.get(identity, prior.get(source, {}))
+        source = saved_instance_identity(identity, prior, identity_aliases)
+        previous = prior.get(source, {})
         label = f"{signature}/{instance_id}"
         saved_input = trusted_inputs or RUNNER_SECURITY_VERSION_KEY in instance
         self._validate_runner_security_fields(
@@ -2863,6 +2906,12 @@ class _DeeployMixin:
               prior_selector = ("index", index)
             _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, prior_selector)
             inherit(overlay, previous_overlay, overlay=True)
+        if inherit_cstore_auth:
+          # Classify the copied values before opt-in can provision or reuse a logical runner's default binding.
+          relocations = {}
+          retain_restored_selections(instance, authored, previous, relocations)
+          if relocations and managed_secret_relocations is not None:
+            managed_secret_relocations.setdefault(node, {})[identity] = relocations
         authored_overlays = self._runner_storage_overlays(authored)
         if allow_network_reset and not saved_input and authored.get("EDGE_NODE_NETWORKING", False) is None:
           instance.pop("EDGE_NODE_NETWORKING")  # Clearing the base leaves Automatic as its fallback.
@@ -2887,7 +2936,12 @@ class _DeeployMixin:
                 settings[key] = sent.get(flag) is True  # False marks a saved flag that wins over a signed lower layer.
           permission = self._overlay_for_node(raw, node, node_index)
           if permission.get(flag, authored.get(flag)) is True:
-            cstore_requests.add((node, identity))
+            if identity in prior and (identity_aliases or {}).get(identity, identity) != identity:
+              # Missing fields on an exact replica are provisioned locally. Its approved alias only applies to a clone.
+              cstore_requests[node, identity] = ((None, identity), {})
+            else:
+              logical = logical_sources.get(source, source)
+              cstore_requests[node, identity] = (logical, prior_auth.get(logical, {}))
       self._prepare_node_runner_semaphore_waits(pipeline, node)
 
     # Validate each target before generating CStore auth or handing the plan to custody.
@@ -2897,7 +2951,6 @@ class _DeeployMixin:
         signature, instance_id = identity
         if (node, identity) not in cstore_requests:
           continue
-        source = (identity_aliases or {}).get(identity, identity)
         targets = self._runner_storage_targets(instance)
         node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
         raw_overlay = instance.get(CANONICAL_PER_NODE_CONFIG_KEY)
@@ -2908,8 +2961,8 @@ class _DeeployMixin:
         if not isinstance(base_env, dict) or not isinstance(overlay_env, dict):
           raise ValueError("A runner with CSTORE_ENABLED must configure ENV as a dictionary.")
         # A newly opted-in replica can reuse the same logical instance's established, authorized binding.
-        logical = logical_sources.get(source, source)
-        values = defaults.setdefault(logical, dict(prior_auth.get(logical, {})))
+        binding, previous_values = cstore_requests[node, identity]
+        values = defaults.setdefault(binding, dict(previous_values))
         hkey, secret, password, username = CSTORE_AUTH_ENV_KEYS
         # Generate only missing effective values. Secrets must satisfy Navigator's minimum lengths.
         if hkey not in base_env and hkey not in overlay_env and hkey not in values:
@@ -5467,44 +5520,54 @@ class _DeeployMixin:
     if not isinstance(new_job_secrets, (dict, list)):
       new_job_secrets = {}
 
+    saved_positions = {}  # Index the authenticated source rows once for identity-aware reconciliation.
+    source = prior_pipeline if isinstance(prior_pipeline, dict) else {}
+    for pi, group in enumerate(source.get("PLUGINS", source.get("plugins", []))):
+      for ii, instance in enumerate(group.get("INSTANCES", group.get("instances", []))):
+        identity = self._dauth_secret_path_identity(source, ["PLUGINS", pi, "INSTANCES", ii])
+        saved_positions.setdefault(identity, []).append((pi, ii, instance))  # Keep ambiguous identities detectable.
     complete = {}
     unresolved = []
     for path in self._iter_deeploy_dauth_placeholder_paths(redacted_pipeline):
       found, value = self._get_dauth_secret_fragment_value(new_job_secrets, path)
       if not found:
+        identity = self._dauth_secret_path_identity(redacted_pipeline, path)
+        saved_identity = saved_instance_identity(identity, saved_positions, current_identity_aliases)
         prior_path = path
-        managed_cstore = (
-          len(path) >= 2 and str(path[-2]).upper() == "ENV" and path[-1] in CSTORE_AUTH_SECRET_ENV_KEYS
-        )
-        if (match_prior_instance or managed_cstore) and len(path) >= 4 and path[0] == "PLUGINS" and path[2] == "INSTANCES":
-          # Move only the positional prefix. Every secret still needs the same owning identity and local path.
-          identity = self._dauth_secret_path_identity(redacted_pipeline, path)
-          identity = (current_identity_aliases or {}).get(identity, identity)
-          source = prior_pipeline or {}
-          matches = [(pi, ii) for pi, group in enumerate(source.get("PLUGINS", source.get("plugins", [])))
-                     for ii, instance in enumerate(group.get("INSTANCES", group.get("instances", [])))
-                     if (str(group.get("SIGNATURE", group.get("signature"))).upper(),
-                         instance.get("INSTANCE_ID", instance.get("instance_id"))) == identity]
-          if len(matches) != 1:
-            unresolved.append("/".join(str(part) for part in path))
-            continue
-          pi, ii = matches[0]
+        if identity and len(path) >= 4 and path[0] == "PLUGINS" and path[2] == "INSTANCES":
+          current_instance = redacted_pipeline["PLUGINS"][path[1]]["INSTANCES"][path[3]]
           relative_path = path[4:]
-          if managed_cstore and identity[0] in CONTAINERIZED_APPS_SIGNATURES:
-            current_instance = redacted_pipeline["PLUGINS"][path[1]]["INSTANCES"][path[3]]
-            prior_group = source.get("PLUGINS", source.get("plugins", []))[pi]
-            prior_instance = prior_group.get("INSTANCES", prior_group.get("instances", []))[ii]
-            relative_path = self._prior_runner_storage_overlay_path(current_instance, prior_instance, relative_path)
-            if relative_path is None:
+          cstore_env = (
+            len(relative_path) >= 2 and str(path[-2]).upper() == "ENV" and path[-1] in CSTORE_AUTH_ENV_KEYS
+          )
+          mandatory_cstore = cstore_env and path[-1] in CSTORE_AUTH_SECRET_ENV_KEYS
+          selected_cstore_identifier = (
+            cstore_env and not mandatory_cstore and identity[0] in CONTAINERIZED_APPS_SIGNATURES
+            and relative_path in current_instance.get("SECRET_PATHS", [])
+          )
+          has_alias = (current_identity_aliases or {}).get(identity, identity) != identity
+          if match_prior_instance or mandatory_cstore or selected_cstore_identifier or has_alias:
+            # Use the same exact or alias row as storage preparation and selection inheritance.
+            matches = saved_positions.get(saved_identity, [])
+            if len(matches) != 1:
               unresolved.append("/".join(str(part) for part in path))
               continue
-          prior_path = ["PLUGINS", pi, "INSTANCES", ii, *relative_path]
+            pi, ii, prior_instance = matches[0]
+            if (mandatory_cstore or selected_cstore_identifier) and identity[0] in CONTAINERIZED_APPS_SIGNATURES:
+              relative_path = self._prior_runner_storage_overlay_path(current_instance, prior_instance, relative_path)
+            # Identifiers that were public cannot supply a selected placeholder from another saved field.
+            if relative_path is None or (
+              selected_cstore_identifier and relative_path not in prior_instance.get("SECRET_PATHS", [])
+            ) or (
+              has_alias and not self._get_dauth_secret_fragment_value(prior_instance, relative_path)[0]
+            ):
+              unresolved.append("/".join(str(part) for part in path))
+              continue
+            prior_path = ["PLUGINS", pi, "INSTANCES", ii, *relative_path]
         found, value = self._get_dauth_secret_fragment_value(prior_job_secrets, prior_path)
-        if found and not self._same_dauth_secret_path_identity(
-          path,
-          redacted_pipeline,
-          prior_pipeline,
-          current_identity_aliases=current_identity_aliases, prior_path=prior_path,
+        if found and (
+          saved_identity is None or saved_identity != self._dauth_secret_path_identity(prior_pipeline, prior_path)
+          or not same_dynamic_structure(path, redacted_pipeline, prior_pipeline, prior_path=prior_path)
         ):
           found = False
       if (
@@ -5570,26 +5633,6 @@ class _DeeployMixin:
       if instance_id in [None, ""]:
         return None
     return signature.upper(), None if instance_id is None else str(instance_id)
-
-  def _same_dauth_secret_path_identity(
-    self,
-    path,
-    pipeline,
-    prior_pipeline,
-    current_identity_aliases=None,
-    prior_path=None,
-  ):
-    current_identity = self._dauth_secret_path_identity(pipeline, path)
-    prior_identity = self._dauth_secret_path_identity(prior_pipeline, prior_path or path)
-    if isinstance(current_identity_aliases, dict):
-      current_identity = current_identity_aliases.get(
-        current_identity,
-        current_identity,
-      )
-    return (
-      current_identity is not None and current_identity == prior_identity
-      and same_dynamic_structure(path, pipeline, prior_pipeline, prior_path=prior_path)
-    )
 
   def _store_deeploy_dauth_job_secrets(self, job_id, job_secrets):
     if not job_secrets:

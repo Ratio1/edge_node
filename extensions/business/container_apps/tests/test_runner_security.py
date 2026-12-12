@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 from extensions.business.container_apps.tests.support import make_lifecycle_runner
 from extensions.business.container_apps import container_app_runner, restricted_network, worker_app_runner
+from extensions.business.container_apps.container_utils import CSTORE_AUTH_ENV_KEYS, CSTORE_ENDPOINT_ENV_KEYS, CSTORE_PEER_ENV_KEYS
 from extensions.business.container_apps.runner_security import (
   DEEPLOY_GENERATED_SEMAPHORE_WAITS, edge_networking_enabled,
   explicit_semaphore_wait_keys, semaphore_network_participants, semaphore_wait_keys,
@@ -57,6 +58,20 @@ class RunnerSecurityTests(unittest.TestCase):
       runner._upstream_config = {"INSTANCE_ID": "runner", **settings}
       self.assertEqual(runner._resolve_runner_network(), (False, []))
       self.assertFalse(runner._runner_permission_enabled("CSTORE_ENABLED"))
+
+  def test_disabled_cstore_keeps_retained_credentials_out_of_the_workload_env(self):
+    credentials = {key: f"synthetic-binding-{index}" for index, key in enumerate(CSTORE_AUTH_ENV_KEYS)}
+    for enabled in (False, True):
+      with self.subTest(cstore_enabled=enabled):
+        # A saved binding can be present at runtime even when the owner disables its service.
+        runner, _, _ = make_lifecycle_runner(cfg_cstore_enabled=enabled, cfg_env={"APP_VALUE": "updated", **credentials})
+        runner._upstream_config = {"RUNNER_SECURITY_V": 1, "CSTORE_ENABLED": enabled, "ENV": runner.cfg_env}
+        runner._setup_env_and_ports()
+        self.assertEqual(runner.env["APP_VALUE"], "updated")
+        managed_names = CSTORE_AUTH_ENV_KEYS + CSTORE_ENDPOINT_ENV_KEYS + CSTORE_PEER_ENV_KEYS
+        self.assertEqual(set(runner.env).intersection(managed_names), set(managed_names) if enabled else set())
+        if enabled:
+          self.assertEqual({key: runner.env[key] for key in credentials}, credentials)
 
   def test_worker_workspace_and_cache_defaults_preserve_explicit_config(self):
     runner, _, _ = make_lifecycle_runner()

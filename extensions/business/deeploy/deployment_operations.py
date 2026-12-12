@@ -1873,13 +1873,16 @@ class _DeploymentOperationsMixin:
       # next call, and it stays a RuntimeError for admission.
       raise DeploymentCustodyError(str(exc)) from exc
 
-  def _prepare_deployment_secret_configs(self, configs, prior_pipeline=None, identity_aliases=None, prior_configs=None):
+  def _prepare_deployment_secret_configs(
+    self, configs, prior_pipeline=None, identity_aliases=None, prior_configs=None, managed_secret_relocations=None,
+  ):
     """Extract only fresh input values; reconciliation remains on dAuth."""
     redacted, fragments = {}, None
     for node, config in configs.items():
       config = copy.deepcopy(config)
       inherit_selections(config, (prior_configs or {}).get(node, prior_pipeline), dAuth.DAUTH_SECRET_PLACEHOLDER,
-                         identity_aliases=identity_aliases)
+                         identity_aliases=identity_aliases,
+                         managed_secret_relocations=(managed_secret_relocations or {}).get(node))
       redacted[node], values = self._extract_and_redact_deeploy_dauth_secrets(config)
       fragments = self._merge_deeploy_dauth_secret_fragments(fragments, values, reject_conflicts=True)
     return redacted, fragments
@@ -2218,14 +2221,16 @@ class _DeploymentOperationsMixin:
       )
     runner_prior = next(iter((recovery_runner_configs or {}).values()), prior_pipeline)
     owner_settings = is_create or mutation in (None, STATELESS_REPLACEMENT) or repair is not None
+    managed_secret_relocations = {}  # Keep authorized source paths off the persisted config and signed request.
     configs = self._prepare_runner_storage_configs(
       configs, runner_prior, recovery_runner_configs or storage_prior_configs, identity_aliases,
       not is_create and (mutation in (None, STATELESS_REPLACEMENT) or repair is not None),
       not recovery_runner_configs,
       issue_cstore_auth=owner_settings, trusted_inputs=not owner_settings,
+      managed_secret_relocations=managed_secret_relocations,
     )
     configs, new_secrets = self._prepare_deployment_secret_configs(
-      configs, prior_pipeline, identity_aliases, storage_prior_configs,
+      configs, prior_pipeline, identity_aliases, storage_prior_configs, managed_secret_relocations,
     )
     for config in configs.values():
       config.get("DEEPLOY_SPECS", {}).pop(LEGACY_STACK_RAM, None)  # Never persist an incoming or worker-reported claim.
