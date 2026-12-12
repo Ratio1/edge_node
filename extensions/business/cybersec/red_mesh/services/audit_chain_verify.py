@@ -415,7 +415,10 @@ def anchors_note(rows, owner=None):
     no_chain = owner is not None and owner._attestation_expected_chain_id() is None
   except Exception:
     no_chain = False
-  return "this node has no chain access (VPN mode): anchored checkpoints cannot be proven here" if no_chain else "anchors not checked"
+  # The ranges listed as unavailable are submitted checkpoints whose receipts cannot be read here, not archived segments; the reply's
+  # `segment_unavailable` reason (the schema's only one for them) is shown as sent, so this note is where the reader learns the cause.
+  return ("this node has no chain access (VPN mode): the listed ranges are anchored checkpoints that cannot be proven here, "
+          "not archived segments, and retrying will not help" if no_chain else "anchors not checked")
 
 
 def _record_gaps(audit, record):
