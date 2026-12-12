@@ -52,6 +52,8 @@ def validate_anchor_state(row, message):
       or not ("tx_hash" not in row or (isinstance(row["tx_hash"], str) and TX_HASH.fullmatch(row["tx_hash"])))
       or not ("nonce" not in row or (type(row["nonce"]) is int and row["nonce"] >= 0))
       or not ("block" not in row or (type(row["block"]) is int and row["block"] >= 0))
+      or not ("final" not in row or type(row["final"]) is bool)  # RM-308: a flag, never text; the sweep writes it True, with the `block_hash` it was final at
+      or not ("block_hash" not in row or (isinstance(row["block_hash"], str) and _HEX32.fullmatch(row["block_hash"])))
       or not ("reason" not in row or (isinstance(row["reason"], str) and len(row["reason"]) <= 200))
       or ("resubmit_requested_by" in row) != ("resubmit_requested_at" in row)):
     raise ValueError(message)

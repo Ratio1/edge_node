@@ -138,12 +138,11 @@ DEFAULT_ATTESTATION_CONFIG = {
   "PRIVATE_KEY": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400.0,
   "RETRIES": 2,
-  # RM-105 phase 2 (engagement anchors). `ANCHOR_CONFIRMATIONS` is the one confirmation threshold: a submitted
-  # anchor is `verified` once its receipt block is at or below the chain's `finalized` block; an RPC with no
-  # finalized tag counts this many blocks on top of the receipt block instead. The sweep runs every
+  # RM-105 phase 2 (engagement anchors). A submitted
+  # anchor is `verified` once its receipt block is at or below the chain's `finalized` block (RM-308: no confirmations-depth
+  # fallback, an RPC without the tag gives no finality). The sweep runs every
   # `ANCHOR_SWEEP_SECONDS`, submits at most `ANCHOR_BATCH` anchor attempts (submits and re-reads) per run, and re-reads a verified anchor
   # every `ANCHOR_REREAD_SECONDS`.
-  "ANCHOR_CONFIRMATIONS": 12,
   "ANCHOR_SWEEP_SECONDS": 60.0,
   "ANCHOR_BATCH": 20,
   "ANCHOR_REREAD_SECONDS": 21600.0,
@@ -648,7 +647,6 @@ def get_attestation_config(owner):
       "PRIVATE_KEY": private_key,
       "MIN_SECONDS_BETWEEN_SUBMITS": min_seconds,
       "RETRIES": retries,
-      "ANCHOR_CONFIRMATIONS": _anchor_setting("ANCHOR_CONFIRMATIONS", int, 1),
       "ANCHOR_SWEEP_SECONDS": _anchor_setting("ANCHOR_SWEEP_SECONDS", float, 1.0),
       "ANCHOR_BATCH": _anchor_setting("ANCHOR_BATCH", int, 1),
       "ANCHOR_REREAD_SECONDS": _anchor_setting("ANCHOR_REREAD_SECONDS", float, 1.0),

@@ -128,7 +128,7 @@ class DemoChainView(_AttestationMixin):
     demo = get_demo_audit_config(self._owner)
     return {
       **{name: live[name] for name in (
-        "MIN_SECONDS_BETWEEN_SUBMITS", "ANCHOR_CONFIRMATIONS", "ANCHOR_SWEEP_SECONDS", "ANCHOR_BATCH",
+        "MIN_SECONDS_BETWEEN_SUBMITS", "ANCHOR_SWEEP_SECONDS", "ANCHOR_BATCH",
         "ANCHOR_REREAD_SECONDS", "ANCHOR_BUDGET_SECONDS", "ANCHOR_DROP_SECONDS", "ANCHOR_RPC_TIMEOUT",
         "AUDIT_CHECKPOINT_ENTRIES", "AUDIT_CHECKPOINT_SECONDS")},
       "ENABLED": True, "PROOF": "enabled" if demo["REGISTRY_STATE"] == "ok" else "disabled",

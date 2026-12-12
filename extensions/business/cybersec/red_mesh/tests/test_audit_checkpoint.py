@@ -1742,7 +1742,7 @@ class TestVerifyChain(CheckpointCase):
     self.assertEqual((result["status"], result["break"], result["checkpoints"][1]["status"]), ("partial", None, "not_checked"))
 
   def test_a_stored_revert_without_finality_is_not_proven_and_one_with_it_is_a_break(self):
-    row = {key: value for key, value in self.row(20).items() if key not in ("schemaVersion", "namespace", "kind", "ids", "verified_at", "block")}
+    row = {key: value for key, value in self.row(20).items() if key not in ("schemaVersion", "namespace", "kind", "ids", "verified_at", "block", "final", "block_hash")}
     failed = {**row, "status": "failed", "reason": "reverted"}
     self.store.put("audit_checkpoint", NAMESPACE, f"{20:012d}", record=failed)  # an old row, or one written without finality
     result = self.verify()

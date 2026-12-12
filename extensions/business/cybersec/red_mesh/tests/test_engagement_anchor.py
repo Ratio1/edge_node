@@ -13,6 +13,7 @@ from eth_abi import encode
 from extensions.business.cybersec.red_mesh.services import engagement_anchor as ea
 from extensions.business.cybersec.red_mesh.services import redmesh_registry as rr
 from extensions.business.cybersec.red_mesh.services.config import get_attestation_config
+from extensions.business.cybersec.red_mesh.tenancy.engagement_anchors import validate_anchor_state
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 
 from .conftest import mock_plugin_modules
@@ -869,45 +870,38 @@ class TestReceiptReadBack(AnchorCase):
     self.sweep(minutes=2)
     self.assertEqual(self.anchor()["status"], "verified")
 
-  def test_without_a_finalized_tag_twelve_blocks_on_top_verify(self):
-    self.chain.finalized = None
-    self.chain.block_number = 61  # receipt at 50: eleven blocks on top
-    self.sweep()
-    self.sweep(minutes=1)
-    self.assertEqual(self.anchor()["status"], "submitted")
-    self.chain.block_number = 62
-    self.sweep(minutes=2)
-    self.assertEqual(self.anchor()["status"], "verified")
-
-  def test_only_an_unsupported_tag_error_code_falls_back_to_the_count(self):
-    self.chain.block_number = 5000  # deep enough for the fallback
+  def test_a_finalized_tag_the_rpc_does_not_know_is_never_terminal(self):
+    # RM-308: no confirmations-depth fallback (Base Sepolia supports the tag); any error reading it leaves the row as it is
+    self.chain.block_number = 5000
     self.sweep()
     before = copy.deepcopy(self.anchor())
-    cases = [RuntimeError("internal error"),
-             ValueError({"code": -32603, "message": "finalized block temporarily unavailable"}),
-             ValueError({"code": -32000, "message": "block tag not supported"}),
-             ValueError("invalid params: the finalized tag is unknown"),  # message text alone is no signal
-             type("BlockNotFound", (Exception,), {})("finalized")]
-    for error in cases:
+    for error in (RuntimeError("internal error"), ValueError({"code": -32602, "message": "x"}), ValueError({"code": -32601, "message": "x"}),
+                  type("BlockNotFound", (Exception,), {})("finalized")):
       self.chain.finalized_error = error
       self.sweep(minutes=1)
       self.unchanged(self.anchor(), before)
-    for code in (-32602, -32601):
-      self.chain.finalized_error = ValueError({"code": code, "message": "x"})
-      self.sweep(minutes=2)
-      self.assertEqual(self.anchor()["status"], "verified", code)
-      self.store.put("engagement_anchor", self.tenant, self.eid, record={
-        **{k: v for k, v in before.items() if k not in ("kind", "ids", "schemaVersion", "namespace")}})
+    self.chain.finalized_error = None
+    self.sweep(minutes=2)
+    self.assertEqual(self.anchor()["status"], "verified")
 
-  def test_the_confirmation_threshold_is_one_setting_defaulting_to_twelve(self):
-    def config(**block):
-      owner = MagicMock()
-      owner.cfg_attestation = block
-      return get_attestation_config(owner)["ANCHOR_CONFIRMATIONS"]
-    self.assertEqual(config(), 12)
-    self.assertEqual(config(ANCHOR_CONFIRMATIONS=3), 3)
-    for bad in (0, -1, "x", None):
-      self.assertEqual(config(ANCHOR_CONFIRMATIONS=bad), 12, bad)
+  def test_every_verified_write_records_the_final_proof(self):
+    self.sweep()
+    self.sweep(minutes=1)
+    first = self.anchor()
+    self.assertEqual((first["status"], first["final"], bool(first["block_hash"])), ("verified", True, True))
+    self.sweep(minutes=60 * 24)  # the slow re-read writes `verified` again
+    again = self.anchor()
+    self.assertEqual((again["status"], again["final"], again["block_hash"]), ("verified", True, first["block_hash"]))
+    self.assertNotEqual(again["checked_at"], first["checked_at"])
+
+  def test_a_stored_final_flag_must_be_a_boolean_with_a_hash_shaped_block_hash(self):
+    self.sweep()
+    self.sweep(minutes=1)
+    row = {k: v for k, v in self.anchor().items() if k not in ("kind", "ids", "schemaVersion", "namespace")}
+    validate_anchor_state(row, "bad")
+    for change in ({"final": "false"}, {"final": 1}, {"block_hash": 5}, {"block_hash": "0xabc"}):
+      with self.assertRaises(ValueError, msg=str(change)):
+        validate_anchor_state({**row, **change}, "bad")
 
   def test_a_verified_anchor_is_reread_slowly_and_a_lost_receipt_changes_nothing(self):
     self.sweep()

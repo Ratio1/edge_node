@@ -348,12 +348,12 @@ class TestEveryProofState(unittest.TestCase):
 class FinalityChain:
   """Just enough chain for `_check_row`: one receipt, the `finalized` height and the canonical hash of every height."""
 
-  def __init__(self, receipt, finalized, canonical):
-    self.receipt, self.finalized, self.canonical = receipt, finalized, canonical
+  def __init__(self, receipt, finalized, canonical, transactions=None):
+    self.receipt, self.finalized, self.canonical, self.transactions = receipt, finalized, canonical, transactions
     self.eth = SimpleNamespace(get_transaction_receipt=lambda tx: self.receipt, get_block=self.get_block, block_number=10**6)
 
   def get_block(self, number):
-    return {"number": self.finalized} if number == "finalized" else {"number": number, "hash": self.canonical(number)}
+    return {"number": self.finalized} if number == "finalized" else {"number": number, "hash": self.canonical(number), **({"transactions": self.transactions} if self.transactions is not None else {})}
 
 
 def finality_check(*, verified, reverted, moved, tag_covers, canonical_matches):
@@ -361,7 +361,7 @@ def finality_check(*, verified, reverted, moved, tag_covers, canonical_matches):
   hash_a, hash_b = b"\xaa" * 32, b"\xbb" * 32
   receipt = {"status": 0 if reverted else 1, "blockNumber": 120, "blockHash": hash_a, "logs": []}
   chain = SimpleNamespace(w3=FinalityChain(receipt, 120 if tag_covers else 119, lambda number: hash_a if canonical_matches else hash_b),
-                          config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800, "ANCHOR_CONFIRMATIONS": 12}, expected_chain_id=1, attestor_role=None)
+                          config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800}, expected_chain_id=1, attestor_role=None)
   row = {"registry": "0x" + "11" * 20, "chain_id_evm": 1, "tx_hash": TX, "status": "verified" if verified else "submitted", "seq_from": 1, "seq_to": 2,
          "root_hash": "00" * 32, "chain_id_hash": "00" * 32, "attester": "0x" + "22" * 20, **({"block": 118 if moved else 120} if verified else {})}
   with patch.object(acv, "audit_message", lambda row: {"chainIdHash": b"", "seqFrom": 1, "seqTo": 2, "rootHash": b""}):
@@ -380,7 +380,6 @@ class TestFinalityModel(unittest.TestCase):
       expected = ("confirmation_lost" if verified else "not_final") if not final else "block_changed" if moved else "reverted" if reverted else "no_event"
       with self.subTest(verified=verified, reverted=reverted, moved=moved, tag=tag_covers, canonical=canonical_matches):
         self.assertEqual(check, expected)
-        self.assertEqual(av.chain_proof(check), MISMATCH if final else UNAVAILABLE)  # a break needs final data
         reply = av.verify_entries(ITEMS[:2], chain_id=NAMESPACE, chain_checks={2: check},
                                   checkpoints=[{"seq_from": 1, "seq_to": 2, "root_hash": ITEMS[1]["entry_hash"], "status": "verified" if verified else "submitted", "tx_hash": TX}])
         self.assertEqual((reply["status"] == "broken", reply["checkpoints"][0]["status"]), (final, "mismatched" if final else "not_checked"))
@@ -388,20 +387,20 @@ class TestFinalityModel(unittest.TestCase):
 
   def test_a_receipt_with_no_block_hash_is_not_final(self):
     receipt = {"status": 0, "blockNumber": 120, "logs": []}
-    chain = SimpleNamespace(w3=FinalityChain(receipt, 1000, lambda number: b"\xaa" * 32), config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800, "ANCHOR_CONFIRMATIONS": 12}, expected_chain_id=1)
+    chain = SimpleNamespace(w3=FinalityChain(receipt, 1000, lambda number: b"\xaa" * 32), config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800}, expected_chain_id=1)
     row = {"registry": "0x" + "11" * 20, "chain_id_evm": 1, "tx_hash": TX, "status": "submitted"}
     self.assertEqual(acv._check_row(chain, row), "not_final")
 
 
-def absent_receipt_check(*, claims_final, tag_covers, canonical_matches, listed=True, with_hash=True):
+def absent_receipt_check(*, claims_final, tag_covers, canonical_matches, transactions=None, with_hash=True, final_flag=True):
   """What `_check_row` answers when the chain says no such transaction, for a row at block 120 that may claim final inclusion."""
   hash_a = "aa" * 32
   chain = SimpleNamespace(w3=FinalityChain(None, 120 if tag_covers else 119,
-                                           lambda number: bytes.fromhex(hash_a if canonical_matches else "bb" * 32)),
-                          config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800, "ANCHOR_CONFIRMATIONS": 12}, expected_chain_id=1, attestor_role=None)
+                                           lambda number: bytes.fromhex(hash_a if canonical_matches else "bb" * 32), transactions),
+                          config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800}, expected_chain_id=1, attestor_role=None)
   chain.w3.eth.get_transaction_receipt = lambda tx: (_ for _ in ()).throw(type("TransactionNotFound", (Exception,), {})(tx))
   row = {"registry": "0x" + "11" * 20, "chain_id_evm": 1, "tx_hash": TX, "status": "verified", "block": 120,
-         **({"final": True, **({"block_hash": hash_a} if with_hash else {})} if claims_final else {})}
+         **({"final": final_flag, **({"block_hash": hash_a} if with_hash else {})} if claims_final else {})}
   return acv._check_row(chain, row)
 
 
@@ -413,3 +412,14 @@ class TestAbsentReceipt(unittest.TestCase):
         check = absent_receipt_check(claims_final=claims_final, with_hash=with_hash, tag_covers=tag_covers, canonical_matches=canonical_matches)
         self.assertEqual(check, expected)
         self.assertEqual(av.chain_proof(check), MISMATCH if expected == "no_receipt" else UNAVAILABLE)
+
+  def test_a_final_flag_that_is_not_the_boolean_true_proves_nothing(self):
+    for flag in ("false", "true", 1, "yes"):
+      self.assertEqual(absent_receipt_check(claims_final=True, tag_covers=True, canonical_matches=False, final_flag=flag), "unavailable", flag)
+    self.assertEqual(absent_receipt_check(claims_final=True, tag_covers=True, canonical_matches=False), "no_receipt")
+
+  def test_on_the_same_canonical_block_the_transaction_list_decides_and_an_unlisted_block_proves_nothing(self):
+    listed, other = [bytes.fromhex(TX[2:])], [b"\xcc" * 32]
+    for transactions, expected in ((listed, "unavailable"), (other, "no_receipt"), ([], "no_receipt"), (None, "unavailable")):  # None: the block came without its list
+      with self.subTest(listed=transactions):
+        self.assertEqual(absent_receipt_check(claims_final=True, tag_covers=True, canonical_matches=True, transactions=transactions), expected)

@@ -77,7 +77,7 @@ def _final_claim_contradicted(chain, row):
   """An absent receipt proves a loss only against a row that itself claims final inclusion (`final` and `block_hash`): the
   finalized tag is past its block and the canonical block there has another hash or does not list the transaction. A row that
   never claimed final, or a block the chain does not yet answer for, proves nothing."""
-  if not (row.get("final") and row.get("block_hash") and row.get("block") is not None):
+  if not (row.get("final") is True and row.get("block_hash") and row.get("block") is not None):
     return False
   block = int(row["block"])
   if not _deep(chain, block):

@@ -30,8 +30,7 @@ Rules the code below keeps:
 - A row is `verified` only after its receipt is read back: chain, registry, attester, event, digest and
   finality all hold. Finality (`_final`, the one model, RM-308): the receipt block is at or below the chain's `finalized` block AND the
   canonical block at that height has the receipt's `blockHash` (a height alone may be an orphaned block); an RPC that
-  answers the `finalized` call with JSON-RPC error -32602 or -32601 needs `ATTESTATION.ANCHOR_CONFIRMATIONS`
-  blocks on top (default 12). Any other error reading the tag leaves the row as it is.
+  cannot answer the `finalized` call (any error, an unsupported tag included) gives no finality: the row stays as it is.
 - A `verified` row is read again every `ANCHOR_REREAD_SECONDS` under the same finality rule; only final data
   moves it to `mismatched` (a final mismatch, revert or moved block). A lost receipt, or a receipt that is not final, leaves it as it is.
 - One sweep makes at most `ANCHOR_BATCH` attempts (reads and sends alike), stops at `ANCHOR_BUDGET_SECONDS`
@@ -80,8 +79,6 @@ ANCHOR_KIND, REVOKE_KIND = ANCHOR_KINDS
 # registry check) says nothing about the transaction and is retried at the next sweep.
 _REJECTIONS = frozenset(item["name"] for item in registry.REGISTRY_ABI if item["type"] == "error") - {"AlreadyAnchored"}
 _monotonic = time.monotonic
-# JSON-RPC "invalid params" and "method not found": the RPC does not know the `finalized` block tag.
-_UNSUPPORTED_TAG_CODES = (-32602, -32601)
 _RECORD_ENVELOPE = ("schemaVersion", "namespace", "kind", "ids")
 
 
@@ -733,20 +730,9 @@ def chain_lookup(read, tx_hash):
     raise
 
 
-def _rpc_code(exc):
-  """The JSON-RPC error code of an RPC failure, read from the error object (never from message text); else None."""
-  for candidate in (getattr(exc, "rpc_response", None), *getattr(exc, "args", ())):
-    error = candidate.get("error", candidate) if isinstance(candidate, dict) else None
-    if isinstance(error, dict) and type(error.get("code")) is int:
-      return error["code"]
-  code = getattr(exc, "code", None)
-  return code if type(code) is int else None
-
-
 def _final(chain, block, block_hash):
-  """THE finality model (RM-308): a block is final when it is at or below the `finalized` block (when the RPC answers that call with
-  an unsupported-tag error code, `ANCHOR_CONFIRMATIONS` blocks deep) AND the canonical block at that height has the hash the receipt
-  or event named. A height alone is not enough: the receipt may sit in an orphaned block. No hash is not final. Any other error
+  """THE finality model (RM-308): a block is final when it is at or below the `finalized` block AND the canonical block at that height has the hash the receipt
+  or event named. A height alone is not enough: the receipt may sit in an orphaned block. No hash is not final. Any error
   propagates and the row stays. Only final data may give a terminal state, positive or broken."""
   if block_hash is None:
     return False
@@ -754,13 +740,10 @@ def _final(chain, block, block_hash):
 
 
 def _deep(chain, block):
-  """Whether `block` is at or below the finalized block (the unsupported-tag fallback is `ANCHOR_CONFIRMATIONS` deep)."""
-  try:
-    return block <= int(chain.w3.eth.get_block("finalized")["number"])
-  except Exception as exc:
-    if _rpc_code(exc) not in _UNSUPPORTED_TAG_CODES:
-      raise
-    return int(chain.w3.eth.block_number) - block >= chain.config["ANCHOR_CONFIRMATIONS"]
+  """Whether `block` is at or below the `finalized` block. There is no confirmations-depth fallback: an RPC that does not know the tag
+  or fails the read has no finality to give, and the error propagates (the sweep leaves the row, verify reads `not_checked`).
+  Base Sepolia, the supported chain, serves the `finalized` tag."""
+  return block <= int(chain.w3.eth.get_block("finalized")["number"])
 
 
 def _found_final(chain, found):
@@ -832,12 +815,12 @@ def _judge(chain, store, kind, row, record):
       return _write(chain, store, kind, ids, record, "mismatched", reason="block_changed", block=block, block_hash=block_hash, final=True)
     if None in checks.values():
       return None  # nothing lost, but the root could not be recomputed: the row is not re-stamped as read
-    return _write(chain, store, kind, ids, record, "verified", block=block)
+    return _write(chain, store, kind, ids, record, "verified", block=block, block_hash=block_hash, final=True)
   if None in checks.values():
     return None  # undecided on this node (an incomplete replica): kept node-local, never stamped on the replicated row
   if not final:
     return False  # a row is verified only once every check held, the root among them
-  return _write(chain, store, kind, ids, record, "verified", block=block, verified_at=chain.instant())
+  return _write(chain, store, kind, ids, record, "verified", block=block, block_hash=block_hash, final=True, verified_at=chain.instant())
 
 
 def _adopt(chain, store, kind, ids, record, found):
