@@ -502,28 +502,20 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     action = 'framework_assessment_review_return'
     before = deepcopy(self.compliance_rows())
     probe.reject = action
-    view = self.ok(self.review())
+    view = self.ok(self.review())  # RM-308: a missed repair decision never skips the repair write
     self.assertEqual(([e['action'] for e in view['history']], view['status']), (['submit', 'return'], 'returned_for_changes'))
-    self.assertIsNone(view['repaired_return'])
-    self.assertEqual(self.compliance_rows(), before)
-    self.refused(self.mutate('return', request=request), 404, 'not_found')
-    self.assertEqual(self.compliance_rows(), before)
-    probe.reject = None
-    at_decision = []
-    probe.observe = lambda event: at_decision.append(deepcopy(self.compliance_rows()))
-    self.assertEqual(self.ok(self.review())['repaired_return']['request_id'], request)
-    self.assertEqual(at_decision, [before])
+    self.assertEqual(view['repaired_return']['request_id'], request)
     self.assertNotEqual(self.compliance_rows(), before)
-    self.refused(self.mutate('return', request=request), 404, 'not_found')
     self.assertIsNone(self.ok(self.review())['repaired_return'])
-    self.assertEqual([(e['action'], e['actor']['account_id']) for e in probe.entries()[2:]], [(action, 'creator')])
+    self.refused(self.mutate('return', request=request), 404, 'not_found')
+    self.assertEqual([e['action'] for e in probe.entries()[2:]], [])
     row = deepcopy(self.stored_row())
     row['submissions'][-1]['review_return']['action'] = 'approve'
     self.write_row(row)
     prior = deepcopy(self.compliance_rows())
     self.refused(self.review(), 503, 'unavailable')
     self.assertEqual(self.compliance_rows(), prior)
-    self.assertEqual(len(probe.entries()), 3)
+    self.assertEqual(len(probe.entries()), 2)
 
   def test_wave10_failed_uuid_refuses_before_and_after_authorized_read_repair(self):
     from copy import deepcopy
@@ -542,17 +534,14 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     self.assertEqual(self.compliance_rows(), before)
     self.assertEqual(probe.entries(), [original, failed])
     probe.reject = original['action']
-    self.assertIsNone(self.ok(self.review())['repaired_return'])
-    self.assertEqual(self.compliance_rows(), before)
-    probe.reject = None
-    self.assertEqual(self.ok(self.review())['repaired_return']['request_id'], request)
+    self.assertEqual(self.ok(self.review())['repaired_return']['request_id'], request)  # RM-308: fail-open repair
     repaired = deepcopy(self.compliance_rows())
     self.assertIsNone(self.ok(self.review())['repaired_return'])
     self.refused(self.mutate('return', request=request), 404, 'not_found')
     self.refused(self.mutate('approve', request=request), 404, 'not_found')
     self.refused(self.mutate('return'), 409, 'review_not_current')
     self.assertEqual(self.compliance_rows(), repaired)
-    self.assertEqual(len(probe.entries()), 3)
+    self.assertEqual(len(probe.entries()), 2)
     self.assertEqual([r['request_id'] for r in probe.entries()].count(request), 1)
 
   def test_wave10_reviewer_spelling_binds_one_principal(self):

@@ -362,8 +362,6 @@ def test_admin_change_proceeds_when_append_fails_but_a_required_event_still_rais
   result = plugin.update_tenant_allow_pentester({"account_id": "alice"}, "tenant-x", True)
   assert result == {"success": True} and service.changed
   assert plugin._log_audit_event("unlisted_change", {"actor": "alice"}) is None
-  with pytest.raises(AuditStoreError, match="Audit append unavailable"):
-    plugin._log_audit_event("audit_exported", {"actor": "alice"}, required=True)
   assert plugin._log_audit_event("login_succeeded", {"actor": "alice"}, required=False) is None
 
 
@@ -1971,11 +1969,13 @@ def test_a_failed_append_never_refuses_the_action_and_logs_one_error_line(owner)
     plugin.P = lambda line, **kwargs: lines.append(line)
     with patch.object(CstoreAuditStore, "append", side_effect=failure):
       assert plugin._log_audit_event("scan_launched", {"actor": "alice", "change_payload": {"token": "fixture-secret"}}) is None
+      assert plugin._log_audit_event("scan_launched", {"actor": "alice\nforged"}) is None
       with pytest.raises(AuditStoreError, match="Audit append unavailable"):
         plugin._log_audit_event("audit_exported", {"actor": "alice"}, required=True)
-    missed = [line for line in lines if "Audit append failed" in line and "action=scan_launched" in line]
+    missed = [line for line in lines if "Audit append failed" in line and "action=scan_launched actor=alice reason" in line]
     assert len(missed) == 1 and "actor=alice" in missed[0] and f"reason={type(failure).__name__}" in missed[0]
     assert "fixture-secret" not in repr(lines)
+    assert all("\n" not in line for line in lines)
 
 
 def test_prepare_tenant_replay_lookup_failure_is_not_decided_and_a_good_lookup_still_enforces(owner):
