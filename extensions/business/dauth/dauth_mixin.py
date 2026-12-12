@@ -21,6 +21,14 @@ import tempfile
 # slow or missing R1FS document no longer holds the single dAuth request thread.
 import threading
 
+from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME
+from .dauth_grants import (
+  DAUTH_TUNNEL_KEY,
+  NODE_CREDENTIAL_KEYS,
+  ORACLE_CREDENTIAL_KEYS,
+  SHARED_CREDENTIAL_KEYS,
+  STOCK_CREDENTIAL_KEYS,
+)
 from .dauth_registry import (
   DAUTH_SECRET_PIPELINE_CID_KEY,
   dauth_registry_write_kwargs,
@@ -32,6 +40,7 @@ from ratio1.bc.base import BaseBlockEngine
 from extensions.business.deeploy.deployment_operations import replacement_license_binding, replacement_paid_slots
 # dAuth reads both deployment-copy formats without multiple downloads.
 from extensions.business.deeploy.r1fs_documents import read_r1fs_document
+from extensions.utils.runtime_dauth import runtime_dauth_credentials
 
 
 DAUTH_JOB_SECRETS_CSTORE_HKEY = "DAUTH_JOB_SECRETS"
@@ -41,6 +50,14 @@ DAUTH_SECRET_REQUEST_MAX_AGE_SECONDS = 120
 DAUTH_SECRET_REVEAL_ACTION = "reveal_job_secrets"
 DAUTH_VIEW_SECRETS_PERMISSION = 1 << 4
 DEEPLOY_WALLET_MESSAGE_PREFIX = "Please sign this message for Deeploy: "
+# A metadata override must not redirect the broker account or change its transport trust settings.
+DAUTH_BROKER_PROFILE_KEYS = frozenset({
+  "EE_MQTT_HOST", "EE_MQTT_HOSTS", "EE_MQTT_HOST_SEED", "EE_MQTT_USER", "EE_MQTT_PORT",
+  "EE_MQTT_CERT", "EE_MQTT_SECURED", "EE_MQTT_SUBTOPIC",
+  # Standalone SDK sessions also read these operator-provisioned aliases.
+  "EE_HOSTNAME", "EE_HOST", "EE_USERNAME", "EE_USER", "EE_PASSWORD", "EE_PASS", "EE_PWD", "EE_PORT",
+  "EE_CERT_PATH", "EE_SECURED", "EE_SUBTOPIC",
+})
 
 
 def version_to_int(version):
@@ -1251,6 +1268,9 @@ class _DauthMixin(object):
 
     Notes
     -----
+    The stock issuer reads eligible credentials from one node-private grant snapshot when it is available.
+    Other settings and the released environment-backed path use the configured environment sources.
+
     The oracle-only secret is read from this node's process memory (``BaseBlockEngine.oracle_secret``),
     not from its environment. A seed deleted it from its environment at start; any other dAuth server
     received it in its own start-up dAuth. A server that holds none sends no field at all, not None.
@@ -1316,7 +1336,8 @@ class _DauthMixin(object):
     dauth_data[dAuthCt.DAUTH_WHITELIST] = full_whitelist
 
     #####  finally prepare the env auth data #####
-    
+
+    environment = self.os_environ  # Use one snapshot for the ordinary grant settings.
     comm_key = self.cfg_comms_host_key
     comms_hosts = self.get_comms_hosts()
     comm_value = comms_hosts[0] if comms_hosts else None
@@ -1331,33 +1352,37 @@ class _DauthMixin(object):
     # first set is the universal (node, sdk, core) keys
     for key in lst_auth_env_keys:
       if key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX) and key not in lst_auth_node_only_keys:
-        dauth_data[key] = self.os_environ.get(key)
+        dauth_data[key] = environment.get(key)
         
     if is_node:
       # then set the node-only keys
       for key in lst_auth_node_only_keys:
         if key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX):
-          dauth_data[key] = self.os_environ.get(key)
+          dauth_data[key] = environment.get(key)
       # end for
     
     # overwrite the predefined keys
     for key in dct_auth_predefined_keys:
       dauth_data[key] = dct_auth_predefined_keys[key]
 
-    # set node tags
+    omit_git_token = False  # A node override can suppress the optional grant without providing credential material.
     if is_node:
       tags = self.fetch_node_tags(node_address_eth=sender_eth_address)
-      if isinstance(tags, dict) and len(tags) > 0:
+      if isinstance(tags, dict):
+        protected = STOCK_CREDENTIAL_KEYS | DAUTH_BROKER_PROFILE_KEYS | {
+          comm_key, self.cfg_comms_hosts_key, self.cfg_comms_host_seed_key,  # Include configured routing aliases.
+        }
         for key, value in tags.items():
-          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX):
+          if key == "EE_GITVER" and (value is None or isinstance(value, str) and not value.strip()):
+            omit_git_token = True  # Preserve explicit per-node withholding after the private read below.
+          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX) and key not in protected:
             dauth_data[key] = value
-    # end if is_node
-    # end set node tags
 
     # set supervisor secrets if this is a protocol oracle; dAuth-only secrets
     # are additionally gated by the dAuth oracle registry.
-    if is_node and requester_node_address in oracles:
-      requester_is_dauth_oracle = False
+    requester_is_protocol_oracle = is_node and requester_node_address in oracles
+    requester_is_dauth_oracle = False
+    if requester_is_protocol_oracle:
       try:
         requester_is_dauth_oracle = self.bc.is_dauth_oracle(node_address_eth=sender_eth_address)
       except Exception as e:
@@ -1372,7 +1397,7 @@ class _DauthMixin(object):
         if isinstance(key, str) and len(key) > 0:
           if key in self.cfg_dauth_oracle_only_supervisor_keys and not requester_is_dauth_oracle:
             continue
-          dauth_data[key] = self.os_environ.get(key)
+          dauth_data[key] = environment.get(key)
         # end if
       # end for
       # The oracle-only secret, from this node's process memory and not from its environment (a seed deleted
@@ -1385,8 +1410,29 @@ class _DauthMixin(object):
     else:
       dauth_data["EE_SUPERVISOR"] = False
     # end set supervisor flag
+
+    # Apply the fixed stock recipient tiers even when an override mentioned a more privileged key.
+    allowed_credential_keys = SHARED_CREDENTIAL_KEYS
+    if is_node:
+      allowed_credential_keys |= NODE_CREDENTIAL_KEYS
+    if requester_is_protocol_oracle:
+      allowed_credential_keys |= ORACLE_CREDENTIAL_KEYS
+    if requester_is_dauth_oracle:
+      allowed_credential_keys |= {DAUTH_TUNNEL_KEY}
+    for key in STOCK_CREDENTIAL_KEYS - allowed_credential_keys:
+      dauth_data.pop(key, None)  # Keep fields outside the recipient's tier off the signed reply.
+
+    # Registry-enabled dAuth managers on the admin pipeline may re-serve node-private credentials.
+    if runtime_dauth_credentials is not None and self._is_admin_dauth_issuer():
+      credentials = runtime_dauth_credentials.get_dauth_credentials(self.global_shmem)
+      if credentials is not None:
+        # Snapshot one grant generation. An absent value must never fall back to a stale local copy or tag.
+        selected_keys = dauth_data.keys() & allowed_credential_keys
+        values = credentials.snapshot(selected_keys)
+        dauth_data.update({key: values.get(key) for key in selected_keys})
+
     git_token = dauth_data.get("EE_GITVER")
-    if not isinstance(git_token, str) or not git_token.strip():
+    if omit_git_token or not isinstance(git_token, str) or not git_token.strip():
       dauth_data.pop("EE_GITVER", None)  # Leave a recipient's local update configuration intact.
     # Stale configuration, predefined keys or node tags must not restore retired reply settings.
     for key in tuple(dauth_data):
@@ -1396,6 +1442,29 @@ class _DauthMixin(object):
     if self.cfg_dauth_log_response:
       self.P(f"DAuth returning comm server {dauth_data.get(comm_key)}, {str_allocation_log}")
     return dauth_data
+
+
+  def _is_admin_dauth_issuer(self):
+    """Check whether this plugin belongs to the node's administration pipeline.
+
+    An administrator can configure an additional manager instance on the same pipeline.
+    The endpoint also checks the node's dAuth registry membership.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      True for a dAuth manager on the administration pipeline.
+
+    Examples
+    --------
+    >>> # An instance of DAUTH_MANAGER in admin_pipeline is eligible.
+    """
+    identity = getattr(self, "unique_identification", None)  # Core supplies the pipeline, signature and instance ID.
+    return identity is not None and identity[:2] == (CONST_ADMIN_PIPELINE_NAME, "DAUTH_MANAGER")  # The instance ID may vary.
 
 
   def fill_extra_info(
