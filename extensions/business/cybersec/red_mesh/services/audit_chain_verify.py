@@ -233,10 +233,15 @@ def factory_check(owner, anchors):
   return "skipped" if anchors == "not_checked" or state == "unpinned" else "checked"
 
 
-def anchors_note(rows):
-  """Why `anchors` is `not_checked`, for a caller to show."""
-  return ("anchors not checked" if any(row["status"] in ("submitted", "verified") and "tx_hash" in row for row in rows)
-          else "no checkpoint has been submitted to the registry yet")
+def anchors_note(rows, owner=None):
+  """Why `anchors` is `not_checked`, for a caller to show. A node on no chain (`EE_VPN_IMPL`: network `VPN`) cannot read a receipt at all."""
+  if not any(row["status"] in ("submitted", "verified") and "tx_hash" in row for row in rows):
+    return "no checkpoint has been submitted to the registry yet"
+  try:
+    no_chain = owner is not None and owner._attestation_expected_chain_id() is None
+  except Exception:
+    no_chain = False
+  return "this node has no chain access (VPN mode): anchored checkpoints cannot be proven here" if no_chain else "anchors not checked"
 
 
 def _record_gaps(audit, record):
@@ -344,4 +349,4 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
           **({"onchain_extra": extra} if mode == "full" and extra else {}),
           "checked_at": datetime.now(timezone.utc).isoformat(),
           **({"head_seq": head_seq} if mode == "full" else {}),
-          **({"anchors_note": anchors_note(rows)} if anchors == "not_checked" else {})}
+          **({"anchors_note": anchors_note(rows, owner)} if anchors == "not_checked" else {})}

@@ -1543,6 +1543,23 @@ class TestVerifyChain(CheckpointCase):
     result = self.verify()
     self.assertEqual((result["anchors"], result["anchored_through"], result["anchors_note"]), ("not_checked", 0, "anchors not checked"))
 
+  def test_stored_rows_without_final_or_block_hash_are_proven_fresh_from_the_chain(self):
+    """Live shape (RM-308 smoke): `verified` rows stored before the finality model carry no `final` and no `block_hash`."""
+    for seq_to in (10, 20, 30):
+      row = {key: value for key, value in self.row(seq_to).items()
+             if key not in ("schemaVersion", "namespace", "kind", "ids", "final", "block_hash")}
+      self.store.put("audit_checkpoint", NAMESPACE, f"{seq_to:012d}", record=row)
+    result = self.verify()
+    self.assertEqual((result["ok"], result["status"], result["anchors"], result["anchored_through"]), (True, "ok", "checked", 30))
+    self.assertEqual([c["status"] for c in result["checkpoints"]], ["verified"] * 3)
+
+  def test_a_node_with_no_chain_access_says_so_instead_of_anchors_not_checked(self):
+    """A VPN-mode node (`EE_VPN_IMPL`, network `VPN`) has no RPC: its anchored rows cannot be proven, and the note says why."""
+    self.host.bc.get_evm_network.return_value = "VPN"
+    result = self.verify()
+    self.assertEqual((result["status"], result["anchors"]), ("partial", "not_checked"))
+    self.assertIn("no chain access", result["anchors_note"])
+
   def test_a_missing_final_slot_is_reported_without_a_read_above_the_top(self):
     reads = []
     real = self.audit.raw_entry
