@@ -389,6 +389,7 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
     seen = {} if base.get(ref_id) is None else base[ref_id]  # absent or null = the editor saw nothing
     if not isinstance(seen, dict) or not (op is None or isinstance(op, dict)) or not _base_shape_ok(seen):
       raise AssessmentInvalid("invalid_request")
+    seen = {k: v for k, v in seen.items() if k not in _STAMP}  # server-managed stamps are not fields: a copied read entry compares as its fields
     have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
     moved = _moved_since(have, seen)
     if op is None:

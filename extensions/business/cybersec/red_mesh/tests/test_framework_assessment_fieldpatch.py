@@ -115,6 +115,14 @@ class TestFieldPatchStatus(FieldPatchFixture):
     seen = {"status": None, "applicability": "not_applicable", "rationale": "out", "evidence_refs": []}
     self.refused(self.fp(self.aid, {self.ref: {"status": "criteria_met"}}, {self.ref: seen}), 400, "assessment_invalid")
 
+  def test_stamps_copied_into_base_are_not_fields_so_an_own_invalid_combination_stays_a_400(self):
+    # Round 9 (R4): the editor copies the whole read entry, stamps included; `updated_at`/`updated_by` never changed, so they never conflict.
+    self.ok(self.fp(self.aid, {self.ref: {"rationale": "seen"}}, {self.ref: {}}))
+    seen = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, STATUS, assessment_id=self.aid))["scores"][self.ref]
+    self.assertIn("updated_at", seen)
+    result = self.fp(self.aid, {self.ref: {"status": "criteria_met", "applicability": "not_applicable"}}, {self.ref: seen})
+    self.refused(result, 400, "assessment_invalid")
+
   def test_a_field_absent_from_a_sparse_base_was_not_seen_so_an_own_invalid_merge_is_a_400(self):
     # The control is already excluded; a caller that saw only `status` sends a status. Nothing it saw moved: its own change is invalid.
     self.ok(self.fp(self.aid, {self.ref: {"applicability": "not_applicable", "rationale": "out"}}, {self.ref: {}}))
