@@ -11,6 +11,9 @@ from extensions.business.deeploy.deeploy_mixin import _DeeployMixin
 from extensions.business.deeploy.selected_secrets import compile_request_selections
 
 
+MANAGED_CSTORE_KEYS = ["R1EN_CSTORE_AUTH_SECRET", "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD"]
+
+
 def pipeline(instance):
   return {"NAME": "app-123", "PLUGINS": [{
     "SIGNATURE": "CONTAINER_APP_RUNNER",
@@ -262,6 +265,38 @@ class SelectedSecretRequestTests(unittest.TestCase):
       "secret_paths": [["plugins", 0, "ENV", "CUSTOM_VALUE"]],
     }
     return plugin, called, request
+
+  def assert_managed_cstore_edit(self, *, explicit):
+    plugin, called, request = self.make_fixture()
+    runner = request["plugins"][0]
+    runner.update(CSTORE_ENABLED=True, ENV={"PUBLIC": "updated"})
+    managed = {key: f"synthetic-original-{index}" for index, key in enumerate(MANAGED_CSTORE_KEYS)}
+    public_binding = {"R1EN_CSTORE_AUTH_HKEY": "synthetic-namespace", "REDMESH_BOOTSTRAP_ADMIN_USERNAME": "synthetic-admin"}
+    selections = [["ENV", key] for key in managed]
+    # The released editor hides the managed ENV fields while retaining CStore opt-in.
+    prior, secrets = plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+      **runner, "ENV": {**managed, **public_binding, "PUBLIC": "previous"}, "SECRET_PATHS": selections,
+    }))
+    plugin._load_dauth_job_secret_bundle = lambda job_id: {"job_secrets": secrets}
+    plugin.get_job_pipeline_from_cstore = lambda *args, **kwargs: copy.deepcopy(prior)
+    if explicit:
+      request["secret_paths"] = []  # withSecretPaths emits an array even without an editable selection.
+    else:
+      request.pop("secret_paths")
+    response = submit_deployment(plugin, request, is_create=False)
+    self.assertEqual(response["status"], "accepted", response)
+    self.assertEqual(called["admitted"], 1)
+    self.assertEqual(instance(called["admitted_pipeline"])["SECRET_PATHS"], selections)
+    self.assertEqual(instance(called["admitted_pipeline"])["ENV"], {
+      "PUBLIC": "updated", **public_binding, **dict.fromkeys(managed, HIDDEN),
+    })
+    self.assertEqual(instance(called["admitted_secret_bundle"]["job_secrets"])["ENV"], managed)
+
+  def test_dashboard_managed_cstore_edit_with_explicit_empty_selection(self):
+    self.assert_managed_cstore_edit(explicit=True)
+
+  def test_managed_cstore_edit_with_legacy_omitted_selection(self):
+    self.assert_managed_cstore_edit(explicit=False)
 
   def test_create_and_update_prepare_selected_values_without_dispatch(self):
     for create in (True, False):

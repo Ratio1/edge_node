@@ -250,6 +250,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       desired["DEEPLOY_SPECS"]["current_target_nodes"] = placement
       instance = desired["PLUGINS"][0]["INSTANCES"][0]
       instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement)
+      # On create the owner selected the old index value; the editor omits the hidden field afterward.
+      instance["SECRET_PATHS"] = [["PER_NODE_CONFIG", "byIndex", "1", "ENV", key]] if not index else []
       if overrides is not None:
         instance["PER_NODE_CONFIG"] = overrides
       accepted = self.coordinator._admit_prepared_deployment(
@@ -271,6 +273,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
         materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, placement.index(node))
         effective = materialized[0]["INSTANCES"][0]
         opted_in = node == "B" and index < 3
+        # A reordered omitted overlay must stay selected under its new address and resolve to its old index value.
+        storage_path = ["byIndex", "1"] if index < 2 else ["byNode", "B"]
+        expected = [["PER_NODE_CONFIG", *storage_path, "ENV", key]] if index < 3 else []
+        self.assertEqual(saved["PLUGINS"][0]["INSTANCES"][0]["SECRET_PATHS"], expected)
         self.assertIs(effective["CSTORE_ENABLED"], opted_in)
         if opted_in:
           self.assertTrue(effective["ENV"].get(key) == owned)

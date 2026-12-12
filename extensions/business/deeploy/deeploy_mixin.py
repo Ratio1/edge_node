@@ -2807,6 +2807,35 @@ class _DeeployMixin:
       if retained:
         instance[CANONICAL_PER_NODE_CONFIG_KEY] = retained
 
+    def retain_restored_selections(instance, authored, previous):
+      current, previous_paths = instance.get("SECRET_PATHS"), previous.get("SECRET_PATHS")
+      if not isinstance(current, list) or not isinstance(previous_paths, list) or not previous_paths:
+        return  # Keep omission meaningful and let generic validation handle malformed metadata.
+      authored_overlays = self._runner_storage_overlays(authored)
+      scopes = [(None, (), instance, authored)]  # The base ENV has no selector prefix.
+      for selector, (raw, overlay) in self._runner_storage_overlays(instance).items():
+        scopes.append((selector, raw, overlay, authored_overlays.get(selector, ((), {}))[1]))
+      for selector, raw, settings, sent in scopes:
+        env_key = next((name for name in settings if name.upper() == "ENV"), "ENV") if selector else "ENV"
+        restored_env = settings.get(env_key)
+        if not isinstance(restored_env, dict):
+          continue
+        authored_env = next((env for name, env in sent.items() if name.upper() == "ENV"), {}) if selector else sent.get("ENV", {})
+        for key in CSTORE_AUTH_SECRET_ENV_KEYS:
+          if key not in restored_env or (isinstance(authored_env, dict) and key in authored_env):
+            continue  # Signed values, even placeholders, must follow the ordinary removal validation.
+          path = ["ENV", key]
+          prior_path = path
+          if selector:
+            # Use the same authorized source selector that custody will use for a relocated placeholder.
+            raw_path = [CANONICAL_PER_NODE_CONFIG_KEY, *raw, env_key, key]
+            prior_path = self._prior_runner_storage_overlay_path(instance, previous, raw_path)
+            kind, target = selector
+            section = {"default": ["default"], "index": ["byIndex", str(target)], "node": ["byNode", target]}[kind]
+            path = [CANONICAL_PER_NODE_CONFIG_KEY, *section, *path]
+          if prior_path in previous_paths and path not in current:
+            current.append(path)  # Only an automatically restored value inherits an explicit selection.
+
     prepared = {node: copy.deepcopy(pipeline) for node, pipeline in pipeline_configs.items()}
     canonical = list(iter_instances(prior_pipeline))
     logical_sources = {}
@@ -2863,6 +2892,9 @@ class _DeeployMixin:
               prior_selector = ("index", index)
             _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, prior_selector)
             inherit(overlay, previous_overlay, overlay=True)
+        if inherit_cstore_auth:
+          # Classify the copied values before opt-in can provision or reuse a logical runner's default binding.
+          retain_restored_selections(instance, authored, previous)
         authored_overlays = self._runner_storage_overlays(authored)
         if allow_network_reset and not saved_input and authored.get("EDGE_NODE_NETWORKING", False) is None:
           instance.pop("EDGE_NODE_NETWORKING")  # Clearing the base leaves Automatic as its fallback.
