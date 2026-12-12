@@ -13,6 +13,7 @@ from eth_account import Account
 
 from extensions.business.cybersec.red_mesh.services import demo_audit as da
 from extensions.business.cybersec.red_mesh.services import engagement_anchor as ea
+from extensions.business.cybersec.red_mesh.services import audit_chain_verify as av
 from extensions.business.cybersec.red_mesh.services.audit_export import EXPORT_CALLS_PER_MINUTE, FORMAT, MAX_EXPORT_ENTRIES, VERSION, check_export, export_chain
 from extensions.business.cybersec.red_mesh.services.config import get_demo_audit_config
 from extensions.business.cybersec.red_mesh.services.redmesh_registry import audit_chain_id_hash
@@ -462,6 +463,37 @@ class TestVerifyUsesTheDemoPins(DemoCase):
     self.assertEqual((data["ok"], data["anchors"], data["chain_id"], data["source"]),
                      (True, "checked", "demo:" + NAMESPACE, "session"))
     self.assertEqual(data["checkpoints"][0]["status"], "verified")
+
+  def test_a_session_chain_past_the_entry_budget_is_partial_never_intact(self):
+    self.append(12)
+    self.sweep()
+    self.sweep()
+    self.assertEqual(da.demo_audit_verify(self.host, source="session")["data"]["status"], "ok")
+    with patch.object(da, "DEMO_VERIFY_MAX_ENTRIES", 5):
+      data = da.demo_audit_verify(self.host, source="session")["data"]
+    self.assertEqual((data["ok"], data["status"], data["break"]), (False, "partial", None))
+    self.assertEqual(data["unwalked_ranges"], [{"seq_from": 6, "seq_to": 12, "reason": "walk_cap"}])
+    self.assertEqual(data["checkpoints"][0]["status"], "not_checked")
+    self.assertEqual(data["anchored_through"], 0)
+
+  def test_a_session_walk_past_the_wall_clock_budget_is_partial_never_intact(self):
+    self.append(12)
+    self.sweep()
+    self.sweep()
+    ticks = iter(range(0, 1000))
+    with patch.object(av, "_monotonic", lambda: next(ticks) * (da.DEMO_VERIFY_SECONDS / 4)):
+      data = da.demo_audit_verify(self.host, source="session")["data"]
+    self.assertEqual((data["ok"], data["status"]), (False, "partial"))
+    self.assertEqual(data["unwalked_ranges"][0]["reason"], "walk_cap")
+    self.assertEqual(data["checkpoints"][0]["status"], "not_checked")
+
+  def test_a_break_inside_the_walked_part_of_a_budgeted_session_walk_is_still_broken(self):
+    self.append(12)
+    key = (self.session.chain_key, f"{2:012d}")
+    self.mem.fields[key] = {**self.mem.fields[key], "action": "member_added"}
+    with patch.object(da, "DEMO_VERIFY_MAX_ENTRIES", 5):
+      data = da.demo_audit_verify(self.host, source="session")["data"]
+    self.assertEqual(data["status"], "broken")
 
   def test_a_replica_gap_in_the_session_chain_is_incomplete_not_broken_and_never_mismatches_the_checkpoint(self):
     self.append(12)

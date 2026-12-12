@@ -46,6 +46,10 @@ SEED_PATH = SHIPPED_SEED_PATH = Path(__file__).resolve().parent.parent / "demo_a
 # is pinned. A reshipped seed (`tools/demo_audit_seed`) updates this digest with it; a file that differs is `sample_invalid`.
 SEED_SHA256 = "cd5b1095864203b6c6cdfb87ac9cf2b73f8aef4b9a617cacd3966b9f9f0ad914"
 APPENDS_PER_MINUTE = 60
+# The session chain stays whole in CStore (nothing compacts it) and a verify walks it on the plugin loop thread, so a verify has its own
+# budget: past either limit the rest of the chain is `not_checked` and the result is `partial`, never `ok`.
+DEMO_VERIFY_MAX_ENTRIES = 10000
+DEMO_VERIFY_SECONDS = 2.0
 # simplicity: one list call reads the newest this many session entries of the tenant (older ones are not listed; the
 # chain keeps them and verify walks them all) and merges them with the sample in memory; revisit when a Demo tenant
 # needs paging back past them (60 appends a minute cap it at 3,600 an hour).
@@ -341,7 +345,7 @@ def demo_audit_verify(owner, *, source=None):
       result = verify_export(view, document)
     else:
       store, audit = _session(owner)
-      result = verify_chain(view, store, audit)
+      result = verify_chain(view, store, audit, walk_budget=(DEMO_VERIFY_MAX_ENTRIES, DEMO_VERIFY_SECONDS))
   except ExportRefused as exc:
     return _error(exc.status_code, exc.error)
   except Exception as exc:

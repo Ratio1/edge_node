@@ -443,19 +443,25 @@ def _record_gaps(audit, record):
   return found
 
 
-def _walk(audit, top, tenant_id, gaps=None, holes=None):
+def _walk(audit, top, tenant_id, gaps=None, holes=None, budget=None, capped=None):
   """`(items, slots)`: the stored entries `1..top` as the verifier takes them, in slot order. The walk STOPS at the first
   empty slot (a replica hole): nothing after it is read, and the verifier reports the first missing slot. A compacted entry
   comes through `raw_entry` from its segment. `gaps` (a dict the walk fills, `_record_gaps`): a compacted segment is read only when the
   walk reaches its first slot, so a hole before it keeps its archive unread; the range of a segment that cannot be read is
   not walked, and the verifier steps over it. In a tenant walk an entry that is not the caller's is projected to
-  `{seq, body_hash, entry_hash, prev_hash}`. `holes` (a list the walk fills): the slot it stopped at."""
+  `{seq, body_hash, entry_hash, prev_hash}`. `holes` (a list the walk fills): the slot it stopped at.
+  `budget` (`(max_entries, seconds)`, the Demo session chain): the walk stops BEFORE reading the slot that would pass either limit and
+  puts that slot in `capped`; the verifier reports the rest as `unwalked_ranges` (`partial`), never as read."""
+  started = _monotonic() if budget is not None else 0  # the clock is read only for a budgeted walk
   pending = [] if gaps is None else sorted((record for record in audit.segments() if record["seq_from"] <= top), key=lambda record: record["seq_from"])
   gaps = {} if gaps is None else gaps
   items, slots = [], []
   seq = 0
   while seq < top:
     seq += 1
+    if budget is not None and (len(items) >= budget[0] or _monotonic() - started >= budget[1]):
+      capped.append(seq)
+      break
     while pending and pending[0]["seq_from"] <= seq:
       gaps.update(_record_gaps(audit, pending.pop(0)))
     if seq in gaps:
@@ -484,12 +490,14 @@ def chain_top(audit, head, rows):
   return head_seq, top
 
 
-def verify_chain(owner, store, audit, *, tenant_id=None):
+def verify_chain(owner, store, audit, *, tenant_id=None, walk_budget=None):
   """Re-walk the stored deployment chain against its checkpoints (`audit_verify.verify_entries`).
 
   Without `tenant_id` this is the full check: every entry is recomputed. With one it is the tenant-export check: the
   tenant's entries are recomputed, every other entry is taken as `(seq, body_hash, entry_hash)`, and the counts are
   those of the tenant's own entries. The registry's record of each submitted checkpoint is read.
+  `walk_budget` is `(max_entries, seconds)` for a chain that stays whole in CStore (the Demo session chain): past either limit the rest of the
+  chain is `not_checked` (`unwalked_ranges`, `partial`), never `ok`. Without it the walk is unbounded (the Live chain compacts into segments).
   A failure of the local store raises (the caller answers 503); an unreachable chain does not.
   """
   # simplicity: the whole chain is still read and hashed per call on the plugin loop thread.
@@ -505,8 +513,9 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
   mode = "full" if tenant_id is None else "tenant"
   holes = []  # the slot the walk stopped at (a replica hole)
   gaps = {}
-  items, slots = _walk(audit, top, tenant_id, gaps, holes)  # the walk first: a receipt past a hole is never read
-  readable = [row for row in rows if not holes or row["seq_to"] < holes[0]]
+  capped = []  # the slot a budgeted walk stopped before
+  items, slots = _walk(audit, top, tenant_id, gaps, holes, walk_budget, capped)  # the walk first: a receipt past a hole is never read
+  readable = [row for row in rows if (not holes or row["seq_to"] < holes[0]) and (not capped or row["seq_to"] < capped[0])]
   # Nothing is cached: every call reads the chain fresh. The RPC budget (receipts, then the event scan) counts from here, after
   # the local walk, so a slow walk cannot starve a healthy RPC; a spent budget leaves the rest unchecked (`partial`), never `ok`.
   rpc_started = _monotonic()
@@ -514,7 +523,8 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
   extra, onchain = read_onchain_extras(owner, audit.namespace, rows, rpc_started)
   result = audit_verify.verify_entries(
     items, chain_id=audit.namespace, mode=mode, checkpoints=rows, chain_checks=checks,
-    head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps)
+    head=head, top=top, invalid=len(invalid), slots=slots, gaps=gaps,
+    **({"walked_to": capped[0] - 1} if capped else {}))
   result["checkpoints"] = [{**item, "anchor_status": row["status"]} for item, row in zip(result["checkpoints"], rows)]
   return {**result, "chain_id": audit.namespace, "anchors": anchors, "unchecked": unchecked, "factory_check": factory_check(owner, anchors),
           # RM-291 phase 8: on-chain checkpoints no local row accounts for are a finding, never a failure of `ok`. A tenant reader
