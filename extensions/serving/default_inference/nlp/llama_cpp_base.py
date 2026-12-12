@@ -50,6 +50,12 @@ _CONFIG = {
   "N_GPU_LAYERS": None,
   "N_THREADS": None,
 
+  # Private inference profiles may suppress prompt and completion values from logs.
+  # The default preserves existing diagnostics for every current serving profile.
+  "REDACT_CONTENT_LOGS": False,
+
+  "VERBOSE_MODEL_LOGS": True,
+
   # Format used by the model when answering requests
   "DEFAULT_RESPONSE_FORMAT": None,
 
@@ -189,7 +195,7 @@ class LlamaCppBaseServingProcess(BaseServingProcess):
       'chat_format': self.get_chat_format(),
       'draft_model': self.get_draft_model(),
       'n_gpu_layers': self.get_n_gpu_layers(),
-      'verbose': True,
+      'verbose': self.cfg_verbose_model_logs,
     }
     n_threads = self.cfg_n_threads
     if isinstance(n_threads, (int, float)) and int(n_threads) > 0:
@@ -302,7 +308,9 @@ class LlamaCppBaseServingProcess(BaseServingProcess):
       for m in messages
     )
     if not valid_messages:
-      msg = f"Each message in `messages` must be a dict with `role` and `content` keys. Invalid messages:\n{messages}"
+      msg = "Each message in `messages` must be a dict with `role` and `content` keys."
+      if not self.cfg_redact_content_logs:
+        msg = f"{msg} Invalid messages:\n{messages}"
       self.maybe_exception(msg)
     # endif valid messages
     if not isinstance(context, list) or len(context) == 0:
@@ -313,7 +321,9 @@ class LlamaCppBaseServingProcess(BaseServingProcess):
       role = message.get(LlmCT.ROLE_KEY, None)
       content = message.get(LlmCT.DATA_KEY, None)
       if role is None or content is None:
-        msg = f"Each message in `messages` must have a `role` and `content`. Invalid message:\n{message}"
+        msg = "Each message in `messages` must have a `role` and `content`."
+        if not self.cfg_redact_content_logs:
+          msg = f"{msg} Invalid message:\n{message}"
         self.maybe_exception(msg)
       # endif role/content check
       if role == LlmCT.SYSTEM_ROLE:
@@ -376,6 +386,8 @@ class LlamaCppBaseServingProcess(BaseServingProcess):
       valid_condition = jeeves_content.get(LlmCT.VALID_CONDITION, None)
       process_method = jeeves_content.get(LlmCT.PROCESS_METHOD, None)
       response_format = jeeves_content.get(LlmCT.RESPONSE_FORMAT, self.get_default_response_format())
+      top_k = jeeves_content.get("TOP_K", None)
+      seed = jeeves_content.get("SEED", None)
       predict_kwargs = {
         'temperature': temperature,
         'top_p': top_p,
@@ -383,12 +395,18 @@ class LlamaCppBaseServingProcess(BaseServingProcess):
         'repeat_penalty': repetition_penalty,
         'response_format': response_format,
       }
+      if top_k is not None:
+        predict_kwargs['top_k'] = top_k
+      if seed is not None:
+        predict_kwargs['seed'] = seed
       stop = self._get_stop()
       if stop:
         predict_kwargs['stop'] = stop
       predict_kwargs = self.process_predict_kwargs(predict_kwargs)
       if not isinstance(messages, list):
-        msg = f"Each input must have a list of messages. Received {type(messages)}: {self.shorten_str(inp)}"
+        msg = f"Each input must have a list of messages. Received {type(messages)}."
+        if not self.cfg_redact_content_logs:
+          msg = f"{msg} Input: {self.shorten_str(inp)}"
         self.maybe_exception(msg)
       # endif messages not list
       processed_messages = self.maybe_add_context_to_messages(
@@ -471,9 +489,21 @@ class LlamaCppBaseServingProcess(BaseServingProcess):
         process_method = results[idx_orig][2]
         current_text = reply_lst[idx_curr]
         full_output = full_output_lst[idx_curr]
-        self.P(f"Checking condition for object {idx_orig}:\nvalid:`{valid_condition}`|process:`{process_method}`|text:\n{current_text}")
+        if self.cfg_redact_content_logs:
+          self.P(
+            f"Checking generated result {idx_orig}: "
+            f"condition_configured={valid_condition is not None}, process_configured={process_method is not None}."
+          )
+        else:
+          self.P(
+            f"Checking condition for object {idx_orig}:\nvalid:`{valid_condition}`|"
+            f"process:`{process_method}`|text:\n{current_text}"
+          )
         current_text = self.maybe_process_text(current_text, process_method)
-        self.P(f"Processed text:\n{current_text}")
+        if self.cfg_redact_content_logs:
+          self.P(f"Processed generated result {idx_orig} (length={len(current_text)}).")
+        else:
+          self.P(f"Processed text:\n{current_text}")
         valid_text = (
             len(current_text) > 0
             and (
