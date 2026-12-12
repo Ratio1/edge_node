@@ -234,6 +234,10 @@ class _FakeBaseAgentMixin:
     return True
 
 
+class _FakeModelServingProcess:
+  PRIVATE_SERVING_FAILURE_REDACTION = 1
+
+
 class _FakeNumpyScalar:
   def __init__(self, value):
     self._value = value
@@ -250,11 +254,16 @@ def _load_plugin_class():
     "",
   )
   source = source.replace(
+    "from naeural_core.serving.base.base_serving_process import ModelServingProcess\n",
+    "",
+  )
+  source = source.replace(
     "from extensions.business.mixins.base_agent_mixin import _BaseAgentMixin, BASE_AGENT_MIXIN_CONFIG\n",
     "",
   )
   namespace = {
     "BasePlugin": _FakeBasePlugin,
+    "ModelServingProcess": _FakeModelServingProcess,
     "_BaseAgentMixin": _FakeBaseAgentMixin,
     "BASE_AGENT_MIXIN_CONFIG": {},
     "__name__": "loaded_base_inference_api",
@@ -326,6 +335,14 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
     self.assertEqual(plugin.health()["phishops_private_draft_profile"], 0)
     plugin.PHISHOPS_REDACTED_EXCEPTIONS = True
+    original_marker = _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION
+    try:
+      _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION = 0
+      self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+      _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION = 2
+      self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    finally:
+      _FakeModelServingProcess.PRIVATE_SERVING_FAILURE_REDACTION = original_marker
     plugin.cfg_startup_ai_engine_params = {
       "REDACT_CONTENT_LOGS": False,
       "VERBOSE_MODEL_LOGS": False,

@@ -101,6 +101,7 @@ Example balanced peer configuration (Node B):
 }
 """
 from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebAppPlugin as BasePlugin
+from naeural_core.serving.base.base_serving_process import ModelServingProcess
 from extensions.business.edge_inference_api.serving_handles import (
   configured_engines,
   serving_handle,
@@ -2535,6 +2536,7 @@ class BaseInferenceApiPlugin(
       if not (
         getattr(self, 'PHISHOPS_REDACTED_EXCEPTIONS', False) is True
         and getattr(self, 'PHISHOPS_EXACT_RESULT_IDS', False) is True
+        and getattr(ModelServingProcess, 'PRIVATE_SERVING_FAILURE_REDACTION', 0) == 1
         and engines == ['llama_cpp_gguf']
         and self.cfg_is_loopback_plugin is True and self.cfg_tunnel_engine_enabled is False
         and self.cfg_local_auth_required is True and self.cfg_allow_anonymous_access is False
