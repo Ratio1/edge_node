@@ -56,6 +56,7 @@ from .engagement_anchor import _deep, _final, budget_check, chain_lookup
 _monotonic = time.monotonic
 _sleep = time.sleep
 RATE_LIMIT_TRIES = 4  # one read, then three more after 1, 2 and 3 s
+MAX_RPC_BODY_BYTES = 1024 * 1024  # a 2xx body past this is unavailable; it is never read further
 
 
 class RpcUnavailable(Exception):
@@ -96,12 +97,16 @@ def _exchange(url, body, timeout, deadline):
   def work():
     try:
       response = requests.post(url, json=body, timeout=timeout, allow_redirects=False, stream=True)
-      box["response"], box["status"] = response, response.status_code
+      box["response"], box["code"] = response, response.status_code
       headers.set()
       if 200 <= response.status_code < 300:
-        chunks = []
+        chunks, size = [], 0
         for chunk in response.iter_content(chunk_size=65536):
           if stop.is_set() or _monotonic() >= deadline:
+            return
+          size += len(chunk)
+          if size > MAX_RPC_BODY_BYTES:
+            box["oversize"] = True
             return
           chunks.append(chunk)
         box["body"] = b"".join(chunks)
@@ -122,12 +127,14 @@ def _exchange(url, body, timeout, deadline):
     raise RpcUnavailable("deadline")
   if "error" in box:
     raise box["error"]
-  status = box["status"]
+  status = box["code"]
   if not 200 <= status < 300:
     _abort(stop, box)
     return status, b""
   if not done.wait(max(0.0, deadline - _monotonic())) or "body" not in box or _monotonic() >= deadline:
     _abort(stop, box)
+    if box.get("oversize"):
+      raise RpcUnavailable("body too large")
     raise RpcUnavailable("deadline")
   return status, box["body"]
 
@@ -137,7 +144,9 @@ def _rpc_post(url, method, params, check, timeout):
   `check` (the budget's check) runs before every attempt and raises when the budget is spent; the request timeout is
   `min(timeout, seconds left)` and the whole exchange, body and decoding included, ends by the deadline (`_exchange`): an answer
   that comes later is unavailable. A redirect is never followed: a 3xx is unavailable. Only a 429 is tried again (after 1, 2, 3 s,
-  and never past the time left); every other non-2xx is unavailable at once. Reads only: nothing is posted twice that matters."""
+  and never past the time left); every other non-2xx is unavailable at once. A 2xx body over `MAX_RPC_BODY_BYTES` is unavailable, read no further.
+  Budget contract: the call ends by its deadline plus at most one request timeout of overshoot (the endpoint is operator-configured
+  infrastructure, so a sub-second slow close or JSON decode past the deadline is accepted). Reads only: nothing is posted twice that matters."""
   body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
   for attempt in range(1, RATE_LIMIT_TRIES + 1):
     left = check()

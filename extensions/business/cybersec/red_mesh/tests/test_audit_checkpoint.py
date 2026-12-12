@@ -2439,6 +2439,7 @@ class TestRpcPostOverARealSocket(unittest.TestCase):
     import http.server
     self.release = threading.Event()
     self.hits = []
+    self.sent = 0
     case = self
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -2452,10 +2453,17 @@ class TestRpcPostOverARealSocket(unittest.TestCase):
         case.hits.append(self.path)
         status = int(self.path[1:4])
         self.send_response(status)
-        self.send_header("Content-Length", "100")
+        self.send_header("Content-Length", str(200 * 1048576 if self.path.endswith("/huge") else 100))
         self.end_headers()
         if self.path.endswith("/drip"):
           self.wfile.write(b"x" * 10)
+        if self.path.endswith("/huge"):
+          try:
+            for _ in range(200):  # 200 MiB announced below; the client must stop reading long before
+              self.wfile.write(b"x" * 1048576)
+              case.sent += 1048576
+          except OSError:
+            pass
         self.wfile.flush()
         case.release.wait(5)  # the rest of the body never comes
     self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -2484,6 +2492,14 @@ class TestRpcPostOverARealSocket(unittest.TestCase):
     with self.assertRaises(acv.RpcUnavailable):
       self.read("/200/drip", 1.2)
     self.assertLess(self.elapsed, 1.8)
+    self.assertEqual(self.workers(), [])
+
+  def test_an_oversized_body_is_unavailable_and_never_fully_read(self):
+    with self.assertRaises(acv.RpcUnavailable):
+      self.read("/200/huge", 5.0)
+    self.assertLess(self.elapsed, 2.0)
+    time.sleep(0.3)
+    self.assertLess(self.sent, 200 * 1048576)
     self.assertEqual(self.workers(), [])
 
   def test_an_error_status_does_not_wait_for_its_body(self):
