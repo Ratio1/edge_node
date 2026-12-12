@@ -888,7 +888,8 @@ class TestReceiptReadBack(AnchorCase):
     self.sweep()
     self.sweep(minutes=1)
     first = self.anchor()
-    self.assertEqual((first["status"], first["final"], bool(first["block_hash"])), ("verified", True, True))
+    self.assertEqual((first["status"], first["final"]), ("verified", True))
+    self.assertEqual(first["block_hash"], self.chain.block_hash(first["block"]).hex())  # the canonical hash of the receipt's block, not any hash
     self.sweep(minutes=60 * 24)  # the slow re-read writes `verified` again
     again = self.anchor()
     self.assertEqual((again["status"], again["final"], again["block_hash"]), ("verified", True, first["block_hash"]))

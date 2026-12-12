@@ -359,6 +359,6 @@ def _verify(owner, export):
              else "verified" if verified else "not_checked")
     result["checkpoints"].insert(0, {"seq_from": ending[0]["seq_from"], "seq_to": anchor["seq"], "status": state,
                                      **({"reason": problem} if problem else {}), "anchor_status": ending[0]["exported_status"]})
-  note = anchors_note(rows, owner) if any("tx_hash" in row for row in rows) else "the export carries no anchor references"
+  note = anchors_note(rows, owner if mode == "full" else None) if any("tx_hash" in row for row in rows) else "the export carries no anchor references"
   return {**result, "chain_id": chain_id, **({"tenant_id": export["tenant_id"]} if mode == "tenant" else {}), "anchors": anchors, "unchecked": unchecked,
           "factory_check": factory_check(owner, anchors), "checked_at": datetime.now(timezone.utc).isoformat(), **({"anchors_note": note} if anchors == "not_checked" else {})}

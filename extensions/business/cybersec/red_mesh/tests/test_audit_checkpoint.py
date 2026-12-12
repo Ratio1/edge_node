@@ -1713,6 +1713,16 @@ class TestVerifyChain(CheckpointCase):
     self.store.put("audit_checkpoint", NAMESPACE, f"{10:012d}", record={**first, "final": True, "block_hash": "cd" * 32})  # a final claim the canonical block contradicts
     self.assertEqual(self.verify()["break"], {"kind": "checkpoint", "seq_to": 10, "reason": "no_receipt"})
 
+  def test_a_canonical_block_without_a_hash_is_unproven_not_a_missing_receipt(self):
+    self.chain.hide_receipts = True
+    first = {key: value for key, value in self.row(10).items() if key not in ("schemaVersion", "namespace", "kind", "ids")}
+    self.store.put("audit_checkpoint", NAMESPACE, f"{10:012d}", record={**first, "final": True, "block_hash": "cd" * 32})
+    real = self.chain.get_block
+    self.chain.get_block = lambda number: {**real(number), "hash": None} if isinstance(number, int) else real(number)
+    result = self.verify()
+    self.assertIsNone(result["break"])
+    self.assertEqual(result["status"], "partial")
+
   def test_a_row_for_another_registry_is_named_before_any_read(self):
     chain = SimpleNamespace(config={"REGISTRY_ADDRESS": "0x" + "33" * 20}, w3=None)
     self.assertEqual(acv._check_row(chain, self.row(10)), "wrong_registry")
@@ -2088,6 +2098,57 @@ class TestVerifyAuditChainEndpoint(PluginCase):
     self.assertGreater(len(calls), 1)
     self.assertTrue(pause.called)
     self.assertEqual((result["status"], result["anchors"]), ("ok", "checked"))
+
+  def _rate_limited_receipt(self, status, clock=None):
+    """Make every receipt read raise an `HTTPError` carrying `status`; `clock` (a list) is advanced by 100 s on each raise."""
+    error = type("HTTPError", (Exception,), {})
+    calls = []
+
+    def read(tx):
+      calls.append(tx)
+      if clock is not None:
+        clock[0] += 100.0
+      raise self._http_error(error, status)
+    self.host.w3.eth.get_transaction_receipt = read
+    return calls
+
+  @staticmethod
+  def _http_error(error, status):
+    exc = error("http")
+    exc.response = SimpleNamespace(status_code=status)
+    return exc
+
+  def test_a_retry_after_the_rpc_budget_is_spent_is_not_made(self):
+    """The pause before a retry counts against the call's RPC budget: a 429 that spends it ends the read, unproven (`not_checked`)."""
+    clock = [1000.0]
+    calls = self._rate_limited_receipt(429, clock)
+    with patch.object(acv, "_sleep") as pause, patch.object(acv, "_monotonic", lambda: clock[0]):
+      result = self.plugin.verify_audit_chain(self.admin)["data"]
+    self.assertEqual(len(calls), 1)
+    self.assertFalse(pause.called)
+    self.assertNotEqual(result["anchors"], "checked")
+    self.assertTrue(all(c["status"] == "not_checked" for c in result["checkpoints"]))
+
+  def test_only_a_429_is_retried_among_client_errors(self):
+    for status in (401, 403, 404):
+      with self.subTest(status=status):
+        calls = self._rate_limited_receipt(status)
+        with patch.object(acv, "_sleep") as pause:
+          result = self.plugin.verify_audit_chain(self.admin)["data"]
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(pause.called)
+        self.assertNotEqual(result["anchors"], "checked")
+    calls = self._rate_limited_receipt(429)
+    with patch.object(acv, "_sleep") as pause:
+      self.plugin.verify_audit_chain(self.admin)
+    self.assertEqual(len(calls), acv.RATE_LIMIT_TRIES)
+    self.assertEqual(pause.call_count, acv.RATE_LIMIT_TRIES - 1)
+
+  def test_a_tenant_caller_is_not_told_the_node_has_no_chain_access(self):
+    self.host.bc.get_evm_network.return_value = "VPN"
+    result = self.plugin.verify_audit_chain(self.alice, tenant_id="tenant-x")["data"]
+    self.assertEqual((result["mode"], result["anchors"], result["anchors_note"]), ("tenant", "not_checked", "anchors not checked"))
+    self.assertIn("no chain access", self.plugin.verify_audit_chain(self.admin)["data"]["anchors_note"])
 
   def test_a_tenant_caller_runs_only_the_tenant_export_check(self):
     result = self.plugin.verify_audit_chain(self.alice, tenant_id="tenant-x")["data"]

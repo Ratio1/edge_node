@@ -53,16 +53,25 @@ _monotonic = time.monotonic
 _sleep = time.sleep
 RATE_LIMIT_TRIES = 4  # one read, then three more after 1, 2 and 3 s
 
-def _patiently(read):
+def _retryable(exc):
+  """A rate limit (429) or a server error, or an `HTTPError` that names no status; never another client error (401, 403, ...)."""
+  if type(exc).__name__ != "HTTPError":
+    return False
+  status = getattr(getattr(exc, "response", None), "status_code", None)
+  return not isinstance(status, int) or status == 429 or status >= 500
+
+
+def _patiently(read, check):
   """`read()`, tried again after a pause when a shared public RPC (the Demo one) rate-limits it (`requests` raises `HTTPError`). Reads only:
-  nothing posted twice. Any other error, and the last `HTTPError`, propagates; the budget check in front of every RPC bounds the whole."""
+  nothing posted twice. Every retry counts against the call's RPC budget: `check` (the budget's check) runs before the pause and raises
+  when the budget is spent, and the pause never runs past what is left. Any other error, and the last `HTTPError`, propagates."""
   for attempt in range(1, RATE_LIMIT_TRIES + 1):
     try:
       return read()
     except Exception as exc:
-      if type(exc).__name__ != "HTTPError" or attempt == RATE_LIMIT_TRIES:
+      if not _retryable(exc) or attempt == RATE_LIMIT_TRIES:
         raise
-      _sleep(attempt)
+      _sleep(min(attempt, check()))
 
 
 def _events(receipt, address):
@@ -97,6 +106,8 @@ def _final_claim_contradicted(chain, row):
   if not _deep(chain, block):
     return False
   canonical = chain.w3.eth.get_block(block)
+  if registry.hex_hash(canonical.get("hash")) is None:
+    return False  # a block the node cannot name yet proves nothing
   listed = canonical.get("transactions")
   return registry.hex_hash(canonical["hash"]) != registry.hex_hash(row["block_hash"]) or (
     listed is not None and registry.hex_hash(row["tx_hash"]) not in {registry.hex_hash(item) for item in listed})
@@ -165,10 +176,10 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
       return {}, "not_checked", len(due)
     expected = owner._attestation_expected_chain_id()
     w3 = _BudgetedWeb3(owner._attestation_web3(**options), check_budget)
-    ok, _ = _patiently(lambda: registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected))
+    ok, _ = _patiently(lambda: registry.check_registry(w3, config["REGISTRY_ADDRESS"], expected), check_budget)
     if not ok:
       return {}, "not_checked", len(due)
-    named, why = _patiently(lambda: registry.check_factory(w3, config))  # RM-291 phase 6: every row fails when the pinned factory does not name the registry
+    named, why = _patiently(lambda: registry.check_factory(w3, config), check_budget)  # RM-291 phase 6: every row fails when the pinned factory does not name the registry
     if not named:
       return {row["seq_to"] if key is None else key(row): why for row in due}, "checked", 0
   except Exception as exc:
@@ -182,7 +193,7 @@ def read_chain_checks(owner, rows, started=None, attestor_role=False, key=None):
   checks = {}
   for row in reversed(due):  # newest first: the rows beyond the budget are the oldest
     try:
-      checks[key(row) if key else row["seq_to"]] = _patiently(lambda: _check_row(chain, row))
+      checks[key(row) if key else row["seq_to"]] = _patiently(lambda: _check_row(chain, row), check_budget)
     except Exception as exc:
       owner.P(f"[AUDIT-VERIFY] receipt read stopped: {type(exc).__name__}", color='y')
       break
@@ -250,7 +261,8 @@ def factory_check(owner, anchors):
 
 
 def anchors_note(rows, owner=None):
-  """Why `anchors` is `not_checked`, for a caller to show. A node on no chain (`EE_VPN_IMPL`: network `VPN`) cannot read a receipt at all."""
+  """Why `anchors` is `not_checked`, for a caller to show. A node on no chain (`EE_VPN_IMPL`: network `VPN`) cannot read a receipt at all;
+  that is node configuration, so only the deployment side gets it: a tenant caller passes `owner=None`."""
   if not any(row["status"] in ("submitted", "verified") and "tx_hash" in row for row in rows):
     return "no checkpoint has been submitted to the registry yet"
   try:
@@ -365,4 +377,4 @@ def verify_chain(owner, store, audit, *, tenant_id=None):
           **({"onchain_extra": extra} if mode == "full" and extra else {}),
           "checked_at": datetime.now(timezone.utc).isoformat(),
           **({"head_seq": head_seq} if mode == "full" else {}),
-          **({"anchors_note": anchors_note(rows, owner)} if anchors == "not_checked" else {})}
+          **({"anchors_note": anchors_note(rows, owner if mode == "full" else None)} if anchors == "not_checked" else {})}
