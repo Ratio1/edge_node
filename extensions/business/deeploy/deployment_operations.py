@@ -1252,7 +1252,8 @@ class _DeploymentOperationsMixin:
             and pointer.get("pipeline_cid") == cid and type(pointer.get("revision")) is int
             and pointer["revision"] > 0 and self._verify_operation_record(pointer, "coordinator"))
 
-  def _with_stateless_fallback_sources(self, records, *, job_id=None, cid=None, app_id=None, owner=None, lineage=None):
+  def _with_stateless_fallback_sources(self, records, *, job_id=None, cid=None, app_id=None, owner=None,
+                                       lineage=None, publication=None):
     """Restore departed history through the current publication and its authenticated predecessors.
 
     Parameters
@@ -1263,6 +1264,8 @@ class _DeploymentOperationsMixin:
       Scope already established by the saved configuration and paid job.
     lineage : list, optional
       Collect each anchored fallback with its exact frozen parent for deletion.
+    publication : dict, optional
+      Exact prior publication from an admitted delete whose authenticated tombstone is already current.
 
     Returns
     -------
@@ -1279,7 +1282,7 @@ class _DeploymentOperationsMixin:
       if current is None:
         return records
       job_id, owner = current["job_id"], current["owner"]
-    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+    pointer = publication if publication is not None else self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
     if not isinstance(pointer, dict):
       if cid is not None and pointer != cid:
         raise DeploymentConflictError("The published job changed during replacement review.")

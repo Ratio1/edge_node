@@ -767,12 +767,13 @@ class JobRepairHttpTests(unittest.TestCase):
   def _publish_stateless_fixture(self, job_id, coordinator):
     # Give the reader an actual signed pointer with a saved placement and no active retirement for this job.
     state = self.replay.state
-    pipeline_cid = self.replay.cid  # Re-signing the primary pointer keeps its exact saved placement and revision.
+    pipeline_cid = self.replay.cid  # Re-signing keeps the exact saved placement and legacy runtime revision zero.
     if job_id != 31:
       pipeline = copy.deepcopy(self.replay.stored)
       pipeline["DEEPLOY_SPECS"]["job_id"] = job_id
       pipeline_cid = state.blobs.add_json(pipeline)
-    pointer = dict(job_id=str(job_id), coordinator=coordinator, revision=0, deleted=False,
+    # CStore requires a positive publication generation, independently of the saved runtime revision.
+    pointer = dict(job_id=str(job_id), coordinator=coordinator, revision=1, deleted=False,
                    operation_id=hashlib.sha256(coordinator.encode()).hexdigest()[:16] + f"-{job_id}",
                    pipeline_cid=pipeline_cid)
     lifecycle.Engine(coordinator).sign(pointer)

@@ -4,11 +4,14 @@ import copy
 import hashlib
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from ratio1.const.base import dAuth
 
 from extensions.business.dauth.deployment_secrets import CURRENT, POINTERS, REVISIONS
-from extensions.business.deeploy.deployment_operations import NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, required_instances
+from extensions.business.deeploy.deployment_operations import (
+  DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, required_instances,
+)
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, Engine, State, connect, pipeline, report
 
 
@@ -452,6 +455,34 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     receipt["instances"][0]["instance_id"] = "worker"
     receipt["sequence"] += 1
     Engine(SAVED).sign(receipt)
-    third._advance_delete_operation(deletion)
-    self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
+
+    def lose_delete_reply(action, operation, **extra):
+      # The real fixture custodian performs the delete, then the coordinator loses the response.
+      reconcile(action, operation, **extra)
+      raise DeploymentCustodyError("fixture lost custody reply")
+
+    reconcile = third._deployment_secret_request
+    with patch.object(third, "_deployment_secret_request", side_effect=lose_delete_reply):
+      with self.assertRaisesRegex(DeploymentCustodyError, "lost custody reply"):
+        third._advance_delete_operation(deletion)
+    tombstone = self.state.public[POINTERS, "7"]
+    self.assertIs(tombstone["deleted"], True)
+    saved_delete = third._operation_records(operation_id=deletion["operation_id"], own_only=True)[deletion["operation_id"]]
+    self.assertEqual(saved_delete["phase"], "retiring_previous")
+    other_tombstone = dict(tombstone, operation_id=deletion["operation_id"] + "-different")
+    third.bc.sign(other_tombstone)  # A signed tombstone for a different operation supplies no authority here.
+    with patch.dict(self.state.public, {(POINTERS, "7"): other_tombstone}):
+      with patch.object(third, "_deployment_secret_request") as custody:
+        third._advance_delete_operation(copy.deepcopy(saved_delete))
+        custody.assert_not_called()
+    with patch.dict(self.state.public):
+      self.state.public.pop((NODE_OPERATIONS_HKEY, SAVED + "|retire"))
+      with patch.object(third, "_deployment_secret_request") as custody:
+        third._advance_delete_operation(copy.deepcopy(saved_delete))
+        custody.assert_not_called()  # Even the matching tombstone cannot replace an exact STOP.
+    commands = list(third.commands)
+    third._advance_delete_operation(saved_delete)  # Restart reconciliation uses the retained exact STOP evidence.
+    self.assertEqual((saved_delete["phase"], saved_delete["outcome"]), ("completed", "succeeded"))
+    self.assertEqual(third.commands, commands)
+    self.assertEqual(self.state.public[POINTERS, "7"], tombstone)
     self.assertTrue(all(self.state.secrets[REVISIONS, grant]["revoked"] for grant in grants))

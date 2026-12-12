@@ -450,13 +450,15 @@ class _DeploymentMutationsMixin:
     self._deployment_operations_event.set()
     return self._accepted_operation_response(operation)
 
-  def _delete_handoff_history(self, job_id, owner):
+  def _delete_handoff_history(self, job_id, owner, *, publication=None):
     """Recover the authentic original retirement of a successful offline replacement.
 
     Parameters
     ----------
     job_id, owner
       Exact escrow job and owner of the current lifecycle.
+    publication : dict, optional
+      The plan's signed predecessor when this exact deletion already published its tombstone.
 
     Returns
     -------
@@ -470,7 +472,7 @@ class _DeploymentMutationsMixin:
     history = {row["operation_id"]: row for row in self._operation_records(job_id=job_id).values()
                if str(row["job_id"]) == str(job_id) and row["owner"].lower() == owner.lower()}
     lineage = []
-    self._with_stateless_fallback_sources(history, job_id=job_id, owner=owner, lineage=lineage)
+    self._with_stateless_fallback_sources(history, job_id=job_id, owner=owner, lineage=lineage, publication=publication)
     adopted = {}
     for row, original in lineage:
       adopted[row["operation_id"]] = row  # Its immutable plan names the workers of its own previous publication.
@@ -507,7 +509,20 @@ class _DeploymentMutationsMixin:
     rows = self._operation_records(job_id=deletion["job_id"], own_only=True)
     adopted = {}
     if deletion.get("stateless_fallback_delete") is True:
-      _, adopted = self._delete_handoff_history(deletion["job_id"], deletion["owner"])
+      current = self.chainstore_hget(DEEPLOY_JOBS_CSTORE_HKEY, str(deletion["job_id"]))
+      prior = plan.get("canonical_record")
+      expected = dict(job_id=str(deletion["job_id"]), deleted=True, pipeline_cid=None,
+                      operation_id=deletion["operation_id"], revision=deletion["target_revision"],
+                      coordinator=deletion["coordinator"])
+      publication = None
+      if (isinstance(current, dict) and current.keys() >= expected.keys()
+          and all(current[key] == value for key, value in expected.items())
+          and current["deleted"] is True and type(current["revision"]) is int
+          and self._verify_operation_record(current, "coordinator")
+          and self._history_pointer(prior, deletion["job_id"], deletion["previous_pipeline_cid"])
+          and deletion["previous_revision"] <= prior["revision"] < deletion["target_revision"]):
+        publication = prior  # A lost custody reply must still check every STOP against the original signed placement.
+      _, adopted = self._delete_handoff_history(deletion["job_id"], deletion["owner"], publication=publication)
     pending = set()
     for node, bindings in sources.items():
       for binding in bindings:
