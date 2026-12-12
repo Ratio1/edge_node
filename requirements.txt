@@ -1,8 +1,8 @@
 kmonitor
 # The SDK provides bounded R1FS reads, compatible document decryption, and the in-memory oracle credential.
 ratio1>=3.5.74
-# Core 7.7.367 keeps live serving workers warm and redacts private inference failures.
-naeural_core>=7.7.367
+# Core 7.7.368 keeps live serving workers warm and redacts private inference failures.
+naeural_core>=7.7.368
 decentra-vision
 python-telegram-bot[rate-limiter]
 protobuf

@@ -24,7 +24,7 @@ The serving block in `STARTUP_AI_ENGINE_PARAMS` must additionally contain:
 ```
 
 Both settings default to their legacy-compatible values (`false` and `true`) for every other serving
-profile. The private health marker also requires `naeural_core>=7.7.367`, including its exact
+profile. The private health marker also requires `naeural_core>=7.7.368`, including its exact
 `PRIVATE_SERVING_FAILURE_REDACTION = 1` capability. That capability suppresses private prompt dumps
 and content-bearing prediction errors; the existing request-exception redaction and stable
 live-worker lifecycle remain required as well. A partial or older Core build, or partial runtime
