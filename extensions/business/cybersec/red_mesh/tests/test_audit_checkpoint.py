@@ -1572,9 +1572,10 @@ class TestVerifyChain(CheckpointCase):
     result = self.verify()
     self.assertEqual((result["status"], result["anchors"]), ("partial", "not_checked"))
     self.assertIn("no chain access", result["anchors_note"])
-    # the ranges it lists are unproven receipts: the text says so, says no archive is involved and that a retry cannot help
-    self.assertIn("not archived segments", result["anchors_note"])
-    self.assertIn("retrying will not help", result["anchors_note"])
+    # a listed range may be an unproven receipt or a real archive gap (both carry `segment_unavailable`): the text claims neither
+    self.assertIn("may be anchored checkpoints that cannot be proven here", result["anchors_note"])
+    self.assertNotIn("not archived segments", result["anchors_note"])
+    self.assertNotIn("retrying will not help", result["anchors_note"])
     self.assertTrue(result["unavailable_segments"])
     self.assertEqual({item["reason"] for item in result["unavailable_segments"]}, {"segment_unavailable"})  # the schema's enum, unchanged
 
