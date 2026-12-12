@@ -221,10 +221,13 @@ class TestAnchorRoot(ExportCase):
     self.assertEqual(result["checkpoints"][0]["status"], "not_checked")
     self.assertNotIn("verified", {row["status"] for row in result["checkpoints"]})
 
-  def test_a_receipt_the_chain_does_not_know_is_still_a_break(self):
-    self.chain.hide_receipts = True  # the chain answered: no such transaction
-    result = self.verify(self.doc(seq_from=11))["data"]
-    self.assertEqual((result["status"], result["break"]), ("broken", {"kind": "checkpoint", "seq_to": 10, "reason": "no_receipt"}))
+  def test_a_receipt_the_chain_does_not_know_is_not_checked_for_an_export_row_even_one_that_claims_final(self):
+    self.chain.hide_receipts = True  # the chain answered: no such transaction; an export row is never a stored final claim
+    document = self.doc(seq_from=11)
+    for row in document["checkpoints"]:
+      row.update(final=True, block_hash="cd" * 32)
+    result = self.verify(document)["data"]
+    self.assertEqual((result["status"], result["break"]), ("partial", None))
 
 
 class TestOneRowPerRange(ExportCase):

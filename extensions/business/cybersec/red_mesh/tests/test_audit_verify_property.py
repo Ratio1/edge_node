@@ -391,3 +391,25 @@ class TestFinalityModel(unittest.TestCase):
     chain = SimpleNamespace(w3=FinalityChain(receipt, 1000, lambda number: b"\xaa" * 32), config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800, "ANCHOR_CONFIRMATIONS": 12}, expected_chain_id=1)
     row = {"registry": "0x" + "11" * 20, "chain_id_evm": 1, "tx_hash": TX, "status": "submitted"}
     self.assertEqual(acv._check_row(chain, row), "not_final")
+
+
+def absent_receipt_check(*, claims_final, tag_covers, canonical_matches, listed=True, with_hash=True):
+  """What `_check_row` answers when the chain says no such transaction, for a row at block 120 that may claim final inclusion."""
+  hash_a = "aa" * 32
+  chain = SimpleNamespace(w3=FinalityChain(None, 120 if tag_covers else 119,
+                                           lambda number: bytes.fromhex(hash_a if canonical_matches else "bb" * 32)),
+                          config={"REGISTRY_ADDRESS": "0x" + "11" * 20, "ANCHOR_DROP_SECONDS": 1800, "ANCHOR_CONFIRMATIONS": 12}, expected_chain_id=1, attestor_role=None)
+  chain.w3.eth.get_transaction_receipt = lambda tx: (_ for _ in ()).throw(type("TransactionNotFound", (Exception,), {})(tx))
+  row = {"registry": "0x" + "11" * 20, "chain_id_evm": 1, "tx_hash": TX, "status": "verified", "block": 120,
+         **({"final": True, **({"block_hash": hash_a} if with_hash else {})} if claims_final else {})}
+  return acv._check_row(chain, row)
+
+
+class TestAbsentReceipt(unittest.TestCase):
+  def test_an_absent_receipt_breaks_only_a_final_claim_the_finalized_chain_contradicts(self):
+    for claims_final, with_hash, tag_covers, canonical_matches in itertools.product((True, False), (True, False), repeat=2):
+      expected = "no_receipt" if claims_final and with_hash and tag_covers and not canonical_matches else "unavailable"
+      with self.subTest(claims_final=claims_final, with_hash=with_hash, tag=tag_covers, canonical=canonical_matches):
+        check = absent_receipt_check(claims_final=claims_final, with_hash=with_hash, tag_covers=tag_covers, canonical_matches=canonical_matches)
+        self.assertEqual(check, expected)
+        self.assertEqual(av.chain_proof(check), MISMATCH if expected == "no_receipt" else UNAVAILABLE)

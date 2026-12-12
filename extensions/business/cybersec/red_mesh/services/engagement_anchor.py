@@ -750,13 +750,17 @@ def _final(chain, block, block_hash):
   propagates and the row stays. Only final data may give a terminal state, positive or broken."""
   if block_hash is None:
     return False
+  return _deep(chain, block) and registry.hex_hash(chain.w3.eth.get_block(block)["hash"]) == block_hash
+
+
+def _deep(chain, block):
+  """Whether `block` is at or below the finalized block (the unsupported-tag fallback is `ANCHOR_CONFIRMATIONS` deep)."""
   try:
-    deep = block <= int(chain.w3.eth.get_block("finalized")["number"])
+    return block <= int(chain.w3.eth.get_block("finalized")["number"])
   except Exception as exc:
     if _rpc_code(exc) not in _UNSUPPORTED_TAG_CODES:
       raise
-    deep = int(chain.w3.eth.block_number) - block >= chain.config["ANCHOR_CONFIRMATIONS"]
-  return deep and registry.hex_hash(chain.w3.eth.get_block(block)["hash"]) == block_hash
+    return int(chain.w3.eth.block_number) - block >= chain.config["ANCHOR_CONFIRMATIONS"]
 
 
 def _found_final(chain, found):

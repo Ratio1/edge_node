@@ -47,7 +47,7 @@ from ..tenancy.ports import AuditStoreError
 from . import redmesh_registry as registry
 from .audit_checkpoint import audit_message
 from .config import get_attestation_config
-from .engagement_anchor import _BudgetedWeb3, _final, budget_check, chain_lookup
+from .engagement_anchor import _BudgetedWeb3, _deep, _final, budget_check, chain_lookup
 
 _monotonic = time.monotonic
 
@@ -73,6 +73,21 @@ def _waiting(chain, row):
   return row["status"] == "submitted" and age.total_seconds() < chain.config["ANCHOR_DROP_SECONDS"]
 
 
+def _final_claim_contradicted(chain, row):
+  """An absent receipt proves a loss only against a row that itself claims final inclusion (`final` and `block_hash`): the
+  finalized tag is past its block and the canonical block there has another hash or does not list the transaction. A row that
+  never claimed final, or a block the chain does not yet answer for, proves nothing."""
+  if not (row.get("final") and row.get("block_hash") and row.get("block") is not None):
+    return False
+  block = int(row["block"])
+  if not _deep(chain, block):
+    return False
+  canonical = chain.w3.eth.get_block(block)
+  listed = canonical.get("transactions")
+  return registry.hex_hash(canonical["hash"]) != registry.hex_hash(row["block_hash"]) or (
+    listed is not None and registry.hex_hash(row["tx_hash"]) not in {registry.hex_hash(item) for item in listed})
+
+
 def _check_row(chain, row):
   """`verified`, `not_final`, `unavailable` (a receipt that cannot yet be told absent) or the name of the first check that
   failed for one submitted checkpoint. The receipt is read through `chain_lookup`; `audit_verify.chain_proof` reads the result."""
@@ -85,7 +100,7 @@ def _check_row(chain, row):
   if proof == audit_verify.UNAVAILABLE:
     return "unavailable"
   if proof == audit_verify.MISMATCH:
-    return "unavailable" if _waiting(chain, row) else "no_receipt"
+    return "no_receipt" if not _waiting(chain, row) and _final_claim_contradicted(chain, row) else "unavailable"
   block = int(receipt["blockNumber"])
   if not _final(chain, block, registry.hex_hash(receipt.get("blockHash"))):  # a reorg may still change a receipt in a block that is not final: nothing is judged against it, a moved one too
     return "confirmation_lost" if row["status"] == "verified" else "not_final"  # the sweep's rule: a verified row lost its finality

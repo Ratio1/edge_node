@@ -1691,6 +1691,9 @@ class TestVerifyChain(CheckpointCase):
     self.assertEqual(self.verify()["break"], {"kind": "checkpoint", "seq_to": 20, "reason": "reverted"})
     self.chain.mined[self.row(20)["tx_hash"]]["status"] = 1
     self.chain.hide_receipts = True
+    self.assertIsNone(self.verify()["break"])  # the row never claimed final inclusion: an absent receipt is not checked
+    first = {key: value for key, value in self.row(10).items() if key not in ("schemaVersion", "namespace", "kind", "ids")}
+    self.store.put("audit_checkpoint", NAMESPACE, f"{10:012d}", record={**first, "final": True, "block_hash": "cd" * 32})  # a final claim the canonical block contradicts
     self.assertEqual(self.verify()["break"], {"kind": "checkpoint", "seq_to": 10, "reason": "no_receipt"})
 
   def test_a_row_for_another_registry_is_named_before_any_read(self):
@@ -1753,14 +1756,16 @@ class TestVerifyChain(CheckpointCase):
   def test_a_missing_receipt_is_a_break_only_after_the_drop_window_of_a_submitted_row(self):
     # Codex gate 3 r2: a transaction sent a moment ago may not be mined yet; that is unproven, not tampering
     self.chain.hide_receipts = True
-    for submitted_at, expected in ((datetime.now(timezone.utc).isoformat(), ("partial", None)),
-                                   ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
-                                    ("broken", {"kind": "checkpoint", "seq_to": 10, "reason": "no_receipt"}))):
-      with self.subTest(submitted_at):
+    for submitted_at, claim, expected in ((datetime.now(timezone.utc).isoformat(), True, ("partial", None)),
+                                          ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(), False, ("partial", None)),
+                                          ((datetime.now(timezone.utc) - timedelta(days=1)).isoformat(), True,
+                                           ("broken", {"kind": "checkpoint", "seq_to": 10, "reason": "no_receipt"}))):
+      with self.subTest(submitted_at, claim=claim):
         for seq_to in (10, 20, 30):
           row = {key: value for key, value in self.row(seq_to).items()
                  if key not in ("schemaVersion", "namespace", "kind", "ids", "verified_at", "block")}
-          self.store.put("audit_checkpoint", NAMESPACE, f"{seq_to:012d}", record={**row, "status": "submitted", "submitted_at": submitted_at})
+          final = {"final": True, "block_hash": "cd" * 32, "block": 50} if claim else {}  # only a row claiming final inclusion is contradicted
+          self.store.put("audit_checkpoint", NAMESPACE, f"{seq_to:012d}", record={**row, "status": "submitted", "submitted_at": submitted_at, **final})
         self.host.__dict__.pop("_audit_chain_check_cache", None)
         result = self.verify()
         self.assertEqual((result["status"], result["break"]), expected)
