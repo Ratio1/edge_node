@@ -317,9 +317,10 @@ def _merge_evidence(stored, add, remove, ref_id):
 
 
 def _moved_since(have, seen):
-  """The scorer fields the store changed since the editor's `base` (evidence aside: it never conflicts)."""
+  """The scorer fields the store changed since the editor's `base` (evidence aside: it never conflicts). A field
+  absent from a non-empty base was not seen and is not counted; an empty base means the editor saw no entry."""
   have_flat, seen_flat = _flat(have), _flat(seen)
-  return sorted(f for f in {*have_flat, *seen_flat}
+  return sorted(f for f in (seen_flat or have_flat)
                 if f != "evidence_refs" and not _same(f, have_flat.get(f), seen_flat.get(f)))
 
 
@@ -346,10 +347,12 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
   nothing is written. Evidence never conflicts. Other keys of `patch` are header fields and go
   through `apply_patch` unchanged.
 
-  Order: (1) each control's patched values alone (types and ranges, without the stored entry), so an
-  invalid value is a 400 even beside a conflict; (2) conflicts and scope, a 409; (3) the merged
-  entries: one the scorer refuses is a 409 naming the fields the store changed since `base` when
-  there are any (a cross-field clash with another editor), else a 400."""
+  Order: (1) each patched value alone (type and range, without the stored entry or the other
+  values), so an invalid value is a 400 even beside a conflict; (2) conflicts and scope, a 409;
+  (3) the merged entries: one the scorer refuses is a 409 naming the fields the store changed since
+  `base` when there are any (a cross-field clash with another editor), else a 400.
+  An empty base means the editor saw no entry; a field absent from a non-empty base was not seen.
+  A clear compares the whole entry, so its non-empty base must name every field the store holds."""
   incoming = patch.get("scores") if isinstance(patch, dict) else None
   if not isinstance(incoming, dict) or not isinstance(base, dict):
     raise AssessmentInvalid("invalid_request")
@@ -370,6 +373,8 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
     have = {k: v for k, v in (stored_scores.get(ref_id) or {}).items() if k not in _STAMP}
     moved = _moved_since(have, seen)
     if op is None:
+      if seen and any(f not in _flat(seen) and _canon(f, v) is not None for f, v in _flat(have).items()):
+        raise AssessmentInvalid("invalid_request")  # a clear needs the whole entry the editor saw, else no edit since it can be ruled out
       fields = [f for f, v in _flat(have).items() if not _same(f, v, _flat(seen).get(f))]
       ops[ref_id] = None
     else:
@@ -380,7 +385,8 @@ def apply_field_patch(row, patch, base, pack, *, actor, now):
       if "justification" in changes and (not isinstance(changes["justification"], dict)
                                          or set(changes["justification"]) - set(AXES)):
         raise AssessmentInvalid("invalid_request")  # an unknown axis would be dropped by the scorer
-      scorer_for(pack).normalise_patch(pack, alone, {ref_id: changes}, actor=actor, now=now)
+      for field, value in changes.items():  # one value at a time: a combination is checked on the merged entry, after conflicts
+        scorer_for(pack).normalise_patch(pack, alone, {ref_id: {field: value}}, actor=actor, now=now)
       _check_evidence_items(add, remove, ref_id)
       have_flat, seen_flat = _flat(have), _flat(seen)
       fields = [f for f, v in _flat(changes).items()

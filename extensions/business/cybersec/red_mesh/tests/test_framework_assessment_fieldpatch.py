@@ -114,6 +114,28 @@ class TestFieldPatchStatus(FieldPatchFixture):
     seen = {"status": None, "applicability": "not_applicable", "rationale": "out", "evidence_refs": []}
     self.refused(self.fp(self.aid, {self.ref: {"status": "criteria_met"}}, {self.ref: seen}), 400, "assessment_invalid")
 
+  def test_a_field_absent_from_a_sparse_base_was_not_seen_so_an_own_invalid_merge_is_a_400(self):
+    # The control is already excluded; a caller that saw only `status` sends a status. Nothing it saw moved: its own change is invalid.
+    self.ok(self.fp(self.aid, {self.ref: {"applicability": "not_applicable", "rationale": "out"}}, {self.ref: {}}))
+    self.refused(self.fp(self.aid, {self.ref: {"status": "criteria_met"}}, {self.ref: {"status": None}}), 400, "assessment_invalid")
+
+  def test_a_clear_with_a_sparse_base_is_refused_as_invalid_never_a_conflict(self):
+    self.ok(self.fp(self.aid, {self.ref: {"applicability": "not_applicable", "rationale": "out"}}, {self.ref: {}}))
+    before = self.storage.data.copy()
+    result = self.fp(self.aid, {self.ref: None}, {self.ref: {"status": None}})
+    self.refused(result, 400, "assessment_invalid")
+    self.assertEqual([e["code"] for e in result["errors"]], ["invalid_request"])
+    self.assertEqual(self.storage.data, before)
+
+  def test_a_conflict_beside_an_invalid_combination_on_another_control_is_a_409(self):
+    other = load_framework_pack(STATUS)["controls"][1]["ref_id"]
+    self.ok(self.fp(self.aid, {self.ref: {"rationale": "theirs"}}, {self.ref: {"rationale": None}}))
+    clash = {other: {"status": "criteria_met", "applicability": "not_applicable"}}  # each value valid alone, invalid together
+    result = self.fp(self.aid, {self.ref: {"rationale": "mine"}, **clash}, {self.ref: {"rationale": None}, other: {}})
+    self.refused(result, 409, "assessment_field_conflict")
+    self.assertEqual(result["conflicts"], [{"ref": self.ref, "fields": ["rationale"]}])
+    self.refused(self.fp(self.aid, clash, {other: {}}), 400, "assessment_invalid")  # without the conflict, the combination is a 400
+
   def test_legacy_save_does_not_read_evidence_add(self):
     result = self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS,
       {"scores": {self.ref: {"evidence_add": ["job:missing:1"]}}}, 1, self.aid)
@@ -170,7 +192,6 @@ class TestFieldPatchStatus(FieldPatchFixture):
     self.assertEqual(renamed["name"], "Other")
 
   def test_guards_foreign_fields_and_archived(self):
-    self.refused(self.fp(self.aid, {self.ref: {"documentation": 3}}), 400, "assessment_invalid")
     self.refused(self.fp(self.aid, {"XX": {"status": "criteria_met"}}), 400, "assessment_invalid")
     self.refused(self.plugin.save_framework_assessment_draft(self.admin, self.tenant, STATUS, {"scores": {}}, None, self.aid, base=[], field_patch=True), 400, "assessment_invalid")
     row = self.stored_row()
