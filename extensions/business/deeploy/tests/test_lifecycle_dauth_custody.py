@@ -427,7 +427,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
   def test_reordered_index_keeps_omitted_selection_with_a_managed_replacement(self):
     self.assert_reordered_index_preserves_managed_selection(explicit=False, authored_value="synthetic-new-binding-for-A")
 
-  def assert_mixed_placement_cstore_selection(self, *, retained, mask=False):
+  def assert_mixed_placement_cstore_selection(self, *, retained, mask=False, selections=None):
     self.coordinator.sanitize_name = str
     initial = pipeline()
     initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
@@ -453,6 +453,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     desired["DEEPLOY_SPECS"]["current_target_nodes"] = reordered
     edited = desired["PLUGINS"][0]["INSTANCES"][0]
     edited.pop("SECRET_PATHS")  # The legacy client leaves selection handling to the coordinator.
+    if selections is not None:
+      edited["SECRET_PATHS"] = selections  # Exercise clients that explicitly select or deselect the incoming mask.
     edited.update(PER_NODE_TARGET_NODES=reordered, PER_NODE_CONFIG={"BY_INDEX": {
       "00": {"env": {}},  # The retained worker can reuse its own binding.
       "01": {"env": {
@@ -469,23 +471,12 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       )
 
     if mask:
-      # dAuth must refuse a new worker's placeholder because it has no authorized predecessor value.
-      errors = []
-      build_bundle = self.dauth._build_complete_dauth_job_secret_bundle
-
-      def observe_custody(*args, **kwargs):
-        try:
-          return build_bundle(*args, **kwargs)
-        except ValueError as exc:
-          errors.append(str(exc))  # The fixture exposes only a generic refusal across the SDK boundary.
-          raise
-
-      with patch.object(self.dauth, "_build_complete_dauth_job_secret_bundle", side_effect=observe_custody):
-        with self.assertRaisesRegex(RuntimeError, "dAuth rejected secret reconciliation"):
-          admit()
-      self.assertEqual(len(errors), 1)
-      self.assertIn("Unresolved dAuth secret placeholder", errors[0])
-      self.assertIn(f"byIndex/1/ENV/{key}", errors[0])
+      # Validation runs before custody can stage a revision or a worker can get a command.
+      custody_requests = self.http.call_count
+      with self.assertRaisesRegex(ValueError, "no saved value for this target") as error:
+        admit()
+      self.assertFalse(any(value in str(error.exception) for value in credentials.values()))
+      self.assertEqual(self.http.call_count, custody_requests)
       self.assertEqual(self.active(), previous)
       self.assertEqual(len(self.coordinator.commands), command_count)
       return
@@ -524,6 +515,100 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
 
   def test_new_target_cannot_echo_a_removed_workers_managed_mask(self):
     self.assert_mixed_placement_cstore_selection(retained="A", mask=True)
+
+  def test_new_target_missing_value_precedes_explicit_selection_validation(self):
+    self.assert_mixed_placement_cstore_selection(retained="A", mask=True, selections=[])
+
+  def test_new_target_missing_value_when_mask_is_selected(self):
+    self.assert_mixed_placement_cstore_selection(retained="A", mask=True, selections=[
+      ["PER_NODE_CONFIG", "byIndex", "1", "ENV", "R1EN_CSTORE_AUTH_SECRET"],
+    ])
+
+  def test_lifecycle_resolves_exact_replica_before_an_authorized_alias(self):
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    initial = pipeline()
+    group = initial["PLUGINS"][0]
+    group["SIGNATURE"] = "WORKER_APP_RUNNER"
+    source = group["INSTANCES"][0]
+    source.update(CSTORE_ENABLED=False, ENV={key: "synthetic-source-binding"})
+    replica = {
+      "INSTANCE_ID": "physical-replica", "CSTORE_ENABLED": False,
+      "ENV": {key: "synthetic-exact-binding", "OPAQUE": "synthetic-exact-ordinary"},
+      "SECRET_PATHS": [["ENV", key], ["ENV", "OPAQUE"]],
+    }
+    group["INSTANCES"].append(replica)
+    auth = {"escrow_owner": "owner"}
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "exact-replica-create"}, auth_result=auth,
+      app_id="app", configs={"A": initial}, prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    previous = self.active()
+    desired = copy.deepcopy(initial)
+    # Reorder positions to make an alias lookup return a different saved value from the exact row.
+    desired["PLUGINS"][0]["INSTANCES"] = [{
+      "INSTANCE_ID": "physical-replica", "CSTORE_ENABLED": False,
+      "ENV": {"OPAQUE": dAuth.DAUTH_SECRET_PLACEHOLDER},
+    }]
+    aliases = {("WORKER_APP_RUNNER", "physical-replica"): ("WORKER_APP_RUNNER", "worker")}
+    admitted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "exact-replica-edit", "expected_revision": 1}, auth_result=auth,
+      app_id="app", configs={"A": desired}, prior_pipeline=previous, is_create=False, identity_aliases=aliases,
+    )
+    operation = self.operation(admitted["operation_id"])
+    self.finalize(operation)
+    saved = self.active()
+    self.assertEqual(saved["PLUGINS"][0]["INSTANCES"][0]["SECRET_PATHS"], replica["SECRET_PATHS"])
+    bundle = self.dauth._load_revision_runner_secret_bundle("7", saved["DEEPLOY_SPECS"]["secret_revision"], "A")
+    runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+    self.assertTrue(runtime["PLUGINS"][0]["INSTANCES"][0]["ENV"] == replica["ENV"])
+
+  def test_lifecycle_keeps_optional_identifier_selection_with_winning_overlay(self):
+    hkey, username = "R1EN_CSTORE_AUTH_HKEY", "REDMESH_BOOTSTRAP_ADMIN_USERNAME"
+    original_user = "synthetic-selected-admin"
+    public_namespace = "synthetic-public-namespace"
+    placement = ["A", "B"]
+    initial = pipeline()
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    group = initial["PLUGINS"][0]
+    group["SIGNATURE"] = "WORKER_APP_RUNNER"
+    group["INSTANCES"][0].update(
+      CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement,
+      PER_NODE_CONFIG={
+        "byIndex": {"1": {"ENV": {hkey: "synthetic-overridden-namespace", username: original_user}}},
+        "byNode": {"B": {"ENV": {hkey: public_namespace}}},
+      },
+      SECRET_PATHS=[["PER_NODE_CONFIG", "byIndex", "1", "ENV", key] for key in (hkey, username)],
+    )
+    auth = {"escrow_owner": "owner"}
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "selected-identifiers-create"}, auth_result=auth,
+      app_id="app", configs=dict.fromkeys(placement, initial), prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    previous = self.active()
+    reordered = ["B", "A"]
+    desired = copy.deepcopy(initial)
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = reordered
+    edited = desired["PLUGINS"][0]["INSTANCES"][0]
+    edited.pop("PER_NODE_CONFIG")
+    edited.update(PER_NODE_TARGET_NODES=reordered, SECRET_PATHS=[])
+    admitted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "selected-identifiers-edit", "expected_revision": 1}, auth_result=auth,
+      app_id="app", configs=dict.fromkeys(reordered, desired), prior_pipeline=previous, is_create=False,
+    )
+    self.finalize(self.operation(admitted["operation_id"]))
+    saved = self.coordinator.known["B"][0]
+    row = saved["PLUGINS"][0]["INSTANCES"][0]
+    self.assertEqual(row["SECRET_PATHS"], [["PER_NODE_CONFIG", "byNode", "B", "ENV", username]])
+    self.assertEqual(row["PER_NODE_CONFIG"]["byNode"]["B"]["ENV"], {
+      hkey: public_namespace, username: dAuth.DAUTH_SECRET_PLACEHOLDER,
+    })
+    bundle = self.dauth._load_revision_runner_secret_bundle("7", saved["DEEPLOY_SPECS"]["secret_revision"], "B")
+    runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+    materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], "B", 0)
+    actual = materialized[0]["INSTANCES"][0]["ENV"]
+    self.assertTrue(actual[hkey] == public_namespace and actual[username] == original_user)
 
   def test_scaled_storage_redistribution_accepts_signed_logical_survivor(self):
     self.coordinator.sanitize_name = str

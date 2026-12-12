@@ -103,6 +103,36 @@ def iter_instances(payload):
       yield (str(plugin.get("SIGNATURE", "")).upper(), str(instance.get("INSTANCE_ID", ""))), instance
 
 
+def saved_instance_identity(identity, saved_instances, identity_aliases):
+  """Resolve the identity of the saved row that can provide inherited settings.
+
+  The alias represents an approved clone's source. An existing row with the
+  current identity owns every inherited setting, even when it lacks a field.
+
+  Parameters
+  ----------
+  identity : tuple
+      Current plugin signature and instance ID.
+  saved_instances : dict
+      Authenticated saved rows or their positions indexed by identity.
+  identity_aliases : dict or None
+      Approved mappings from cloned identities to their sources.
+
+  Returns
+  -------
+  tuple
+      Exact identity when present, otherwise the approved source or current identity.
+
+  Examples
+  --------
+  >>> saved_instance_identity(("RUNNER", "copy"), {}, {("RUNNER", "copy"): ("RUNNER", "source")})
+  ('RUNNER', 'source')
+  """
+  if identity in saved_instances:  # Retained replicas own their saved fields and selection metadata.
+    return identity
+  return (identity_aliases or {}).get(identity, identity)  # Only an approved clone may consult its source.
+
+
 def canonicalize_selected_per_node_config(instance, selectors):
   """Keep accepted overlay aliases from looking like removal of a selected value."""
   if not any(isinstance(path, list) and path[:1] == ["PER_NODE_CONFIG"] for path in selectors):
@@ -148,8 +178,8 @@ def inherit_selections(pipeline, prior_pipeline, placeholder, identity_aliases=N
   prior_instances = dict(iter_instances(prior_pipeline))
   for identity, instance in iter_instances(pipeline):
     relocations = (managed_secret_relocations or {}).get(identity, {})
-    identity = (identity_aliases or {}).get(identity, identity)
-    prior = prior_instances.get(identity, {})
+    source = saved_instance_identity(identity, prior_instances, identity_aliases)
+    prior = prior_instances.get(source, {})
     previous = prior.get("SECRET_PATHS", [])
     if not isinstance(previous, list):
       raise ValueError("Invalid persisted SECRET_PATHS metadata.")
