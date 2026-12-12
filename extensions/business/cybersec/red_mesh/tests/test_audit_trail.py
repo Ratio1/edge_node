@@ -1163,6 +1163,20 @@ def test_wave9_rejected_projection(owner, event):
   assert (entry["action"], entry["outcome"], entry["reason"]) == (event, "refused", event)
 
 
+def test_rejected_job_write_keeps_its_contract_when_the_audit_append_fails(owner):
+  """A rejected write returns None (non-launcher) or the current record (terminal), never raises, even when
+  the job has no execution_binding so the rejection's audit body cannot be built."""
+  from types import SimpleNamespace
+  plugin, Plugin = plugin_fixture(owner)
+  terminal = {"launcher": plugin.ee_addr, "job_status": "FINALIZED", "job_cid": "cid-1"}
+  repo = SimpleNamespace(get_job=lambda job_id: terminal if job_id == "done" else None)
+  with patch.object(Plugin, "_get_job_state_repository", return_value=repo):
+    assert Plugin._write_job_record(plugin, "job-1", {"launcher": "0xai_other", "job_status": "RUNNING"},
+                                    context="worker_reannounce") is None
+    assert Plugin._write_job_record(plugin, "done", {"launcher": plugin.ee_addr, "job_status": "RUNNING"},
+                                    context="worker_reannounce") is terminal
+
+
 @pytest.mark.parametrize("persist", [False, True])
 def test_wave9_rulebook_generation_checks_decision_after_validation(owner, persist):
   from types import SimpleNamespace
