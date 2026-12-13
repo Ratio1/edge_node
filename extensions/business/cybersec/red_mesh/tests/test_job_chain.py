@@ -109,7 +109,7 @@ def test_an_export_with_a_masked_entry_verifies_without_a_mismatch_and_lists_it_
   assert masked["entries"][1]["node_facts_masked"] is True and "10.1.2.3" not in repr(masked)
   check_export(plugin, masked)
   result = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
-  assert result["break"] is None and result["ok"] is True and result["not_recomputed"] == [2]
+  assert result["break"] is None and result["status"] == "partial" and result["ok"] is False and result["not_recomputed"] == [2]  # a skipped entry is never a plain ok
   full = export_chain(plugin, store, audit, tenant_id="tenant-x", mask=False)
   assert "node_facts_masked" not in repr(full) and "not_recomputed" not in audit_verify.verify_entries(full["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
   tampered = [dict(item) for item in masked["entries"]]
@@ -464,3 +464,40 @@ def test_the_job_chain_view_carries_chain_time_once_a_row_has_it_and_the_engagem
   view = job_chain.chain_view(plugin, job)
   assert isinstance(view["start"]["chain_time"], int) and isinstance(view["end"]["chain_time"], int)
   assert "chain_time" not in job_chain.chain_side(plugin, job["chain_entries"]["test_ended"])
+
+
+def test_c4_the_masked_flag_added_to_an_altered_entry_or_to_one_with_no_node_facts_is_recomputed_and_breaks(world):
+  node, plugin = world
+  CstoreAuditStore(node, NAMESPACE).append(body())
+  job_chain.write_started(plugin, specs(plugin))
+  CstoreAuditStore(node, NAMESPACE).append(body())
+  audit = CstoreAuditStore(node, NAMESPACE)
+  store = CstoreTenantAdministrationStore(node, NAMESPACE)
+  masked = export_chain(plugin, store, audit, tenant_id="tenant-x")
+  for index in (0, 2):  # an ordinary entry (no node facts), altered, with the flag added and its hashes kept
+    forged = [dict(item) for item in masked["entries"]]
+    forged[index] = {**forged[index], "node_facts_masked": True, "actor": {**forged[index]["actor"], "account_id": "mallory"}}
+    result = audit_verify.verify_entries(forged, chain_id=NAMESPACE, mode="tenant", top=3)
+    assert result["ok"] is False and result["break"] is not None
+  facts = dict(masked["entries"][1]["node_facts"])
+  launcher = {**facts["launcher"], "ip": "10.9.9.9"}  # a flagged entry that still shows an IP is not masked either
+  forged = [dict(item) for item in masked["entries"]]
+  forged[1] = {**forged[1], "node_facts": {**facts, "launcher": launcher}}
+  result = audit_verify.verify_entries(forged, chain_id=NAMESPACE, mode="tenant", top=3)
+  assert result["ok"] is False and result["break"] is not None
+
+
+def test_i8_a_model_test_launch_the_gate_refuses_writes_the_same_refusal_entry_as_the_network_launch():
+  from unittest.mock import MagicMock, patch
+  from . import test_model_testing as model_fixtures
+  owner = model_fixtures._owner(cfg_model_testing={"ENABLED": True})
+  owner._log_audit_event = MagicMock()
+  with patch.object(audit_chainref, "recording_on", return_value=True), \
+       patch.object(job_chain, "gate_launch", return_value=(job_chain._refusal("timeout"), 9)):
+    refusal = model_fixtures.launch_model_test(owner, **model_fixtures._valid_launch_kwargs(), blockchain_attestation_enabled=True,
+                                               execution_context=model_fixtures._context())
+  assert (refusal["error"], refusal["reason"]) == ("attestation_failed", "timeout")
+  action, details = owner._log_audit_event.call_args.args
+  assert action == "scan_launched_failed" and owner._log_audit_event.call_args.kwargs == {"required": False}
+  assert details["outcome"] == "failed" and details["reason"] == "timeout" and details["entry_facts"] == {"request_seq": 9}
+  assert details["job_id"] and "tenant_id" in details

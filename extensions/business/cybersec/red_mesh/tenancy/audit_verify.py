@@ -235,7 +235,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
       broken = (expected, reason)
       break
     hashes[expected] = prev = entry_hash
-    if isinstance(item, dict) and item.get("node_facts_masked") is True:
+    if isinstance(item, dict) and unmask(item)[1]:
       not_recomputed.append(expected)  # its hash is the stored claim: linked, never recomputed, never credited as proven
     else:
       proven.add(expected)
@@ -326,7 +326,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
                                                           and (stop is None or result["seq_to"] < stop)])
   counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
-  status = derive_status(broken=problems, missing=first_missing is not None, partial=unwalked or unavailable)
+  status = derive_status(broken=problems, missing=first_missing is not None, partial=unwalked or unavailable or not_recomputed)  # a skipped entry is never a plain ok
   cover = lambda low, high, reason: {"reason": reason} if mode == "tenant" else {"seq_from": low, "seq_to": high, "reason": reason}
   return {"schema_version": SCHEMA_VERSION, "ok": status == "ok", "status": status, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
           "break": problems[0][2] if problems else None, "checkpoints": results,

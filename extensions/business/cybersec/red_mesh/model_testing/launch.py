@@ -620,6 +620,13 @@ def launch_model_test(
   if blockchain_attestation_enabled and recording:
     refusal, request_seq = job_chain.gate_launch(owner, job_specs, actor=created_by_id)
     if refusal is not None:
+      try:  # as the network launch: the refusal is on the trail, naming the request it answers (a request that mines later has its outcome)
+        reason = refusal["reason"] if refusal["reason"] != "audit_unavailable" else "attestation_failed"
+        owner._log_audit_event("scan_launched_failed", {
+          "job_id": job_id, "actor": created_by_id, "tenant_id": execution_binding.to_dict()["tenant_id"], "outcome": "failed", "reason": reason,
+          **({"entry_facts": {"request_seq": request_seq}} if request_seq is not None else {})}, required=False)
+      except Exception:
+        pass
       return refusal
   elif blockchain_attestation_enabled:
     submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)

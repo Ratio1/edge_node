@@ -103,10 +103,21 @@ def mask_node_facts(entry):
   return {**entry, "node_facts": masked, "node_facts_masked": True}
 
 
+def _really_masked(entry):
+  """Whether an entry can carry the masked flag: a job entry whose `node_facts` are valid and hold no full IP (what `mask_node_facts` makes)."""
+  facts = entry.get("node_facts")
+  if entry.get("action") not in JOB_ACTIONS or not valid_node_facts(facts):
+    return False
+  return all("ip" not in fact for fact in [facts["launcher"], *facts["workers"]])
+
+
 def unmask(entry):
-  """`(entry without the masked flag, masked)`: what a verifier checks the shape of."""
+  """`(entry without the masked flag, masked)`: what a verifier checks the shape of. The flag is honoured only for an entry whose node facts are
+  really masked; on any other entry it is dropped here and the entry is recomputed like one that never had it (a flag added to an altered
+  entry cannot skip the hash)."""
   if isinstance(entry, dict) and "node_facts_masked" in entry:
-    return {key: value for key, value in entry.items() if key != "node_facts_masked"}, entry["node_facts_masked"] is True
+    rest = {key: value for key, value in entry.items() if key != "node_facts_masked"}
+    return rest, entry["node_facts_masked"] is True and _really_masked(rest)
   return entry, False
 
 
