@@ -55,7 +55,10 @@ class FrameworkAssessmentFixture(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
     self.events = []
-    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
+    def collect(event, details, *, required=False, projection=None):
+      self.events.append((event, details))
+      return {"seq": len(self.events)}
+    self.plugin._log_audit_event = collect
     self.creator = {"account_id": "creator"}
     request = str(uuid4())
     prepared = self.plugin.prepare_tenant(self.creator, request, "Example", "example", "initial",
@@ -213,7 +216,7 @@ class TestFrameworkAssessment(FrameworkAssessmentFixture):
     self.assertEqual([e for e, _ in self.events], ["framework_assessment_refused"] * 3)
     self.assertEqual(self.events[0][1], {"operation": "get", "actor": "pentester", "tenant_id": self.tenant,
                                          "pack_id": PACK, "status_code": 403, "error": "forbidden",
-                                         "assessment_id": "default"})
+                                         "reason": "forbidden", "assessment_id": "default"})
     self.assertEqual(self.events[1][1]["status_code"], 404)
     self.assertEqual(self.events[2][1]["operation"], "artifact")
 
@@ -590,7 +593,10 @@ class TestFrameworkAssessment(FrameworkAssessmentFixture):
       self.refused(self.submit(revision, request), 409, "assessment_submit_superseded")
     self.assertEqual(self.stored_row()["submissions"], [])
     self.assertEqual(self.events[-1][1]["step"], "record")
-    self.assertNotIn("framework_assessment_submitted", [e for e, _ in self.events])
+    self.assertEqual([e for e, _ in self.events[-3:]],
+                     ["framework_assessment_submitted", "framework_assessment_submitted_failed",
+                      "framework_assessment_refused"])
+    self.assertEqual(self.events[-2][1]["ref_seq"], len(self.events) - 2)
 
   def test_record_is_superseded_when_the_tenant_is_being_deleted(self):
     revision = self.complete_basic_draft()
@@ -1028,3 +1034,130 @@ class TestSeveralAssessments(FrameworkAssessmentFixture):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestAssessmentWriteAhead(FrameworkAssessmentFixture):
+  def test_save_hashes_effective_remediation_and_keeps_proposal_data_private(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    revision = self.ok(self.save({"sectoral_requirements": "baseline"},
+                                 self.ok(self.get())["assessmentRevision"]))["assessmentRevision"]
+    baseline = self.stored_row()
+    ordinary = {"item": "total", "action": "private fixture action", "deadline": "2027-01-31"}
+    extended = {**ordinary, "weight": 0.5, "comment": "private optional comment"}
+    different = {**ordinary, "deadline": "2027-02-01"}
+    control = self.pack["controls"][0]["ref_id"]
+    hashes = []
+    for proposed, effective in ((ordinary, ordinary), (extended, ordinary), (different, different)):
+      self.write_row(baseline)
+      probe = AdministrativeAuditProbe(self.plugin)
+      self.plugin._audit_log = []
+      # Different save times stamp the same normalized score differently.
+      proposal = {"remediation": [proposed], "scores": {control: {"documentation": 1}}}
+      now = f"2027-01-01T00:00:0{len(hashes)}+00:00"
+      with patch.object(compliance, "_now_iso", return_value=now), patch.object(self.plugin, "P") as printed:
+        result = self.ok(self.save(proposal, revision))
+      self.assertEqual(result["assessmentRevision"], revision + 1)
+      self.assertEqual(result["remediation"], [effective])
+      self.assertEqual(self.stored_row()["remediation"], [effective])
+      self.assertEqual(self.stored_row()["scores"][control]["updated_at"], now)
+      entry, = probe.entries()
+      self.assertEqual((entry["action"], entry["outcome"], entry["tenant_id"]),
+                       ("framework_assessment_saved", "allowed", self.tenant))
+      self.assertEqual(entry["actor"], {"account_id": "initial", "role": "tenant_admin", "source": "api"})
+      self.assertEqual(entry["object"], {"kind": "assessment", "id": PACK + ":default"})
+      metadata = str((entry, self.plugin._audit_log, printed.call_args_list))
+      for private in (ordinary["action"], extended["comment"], "weight"):
+        self.assertNotIn(private, metadata)
+      hashes.append(entry["payload_hash"])
+    self.assertEqual(hashes[0], hashes[1])
+    self.assertNotEqual(hashes[0], hashes[2])
+
+  def test_draft_save_submission_and_reopen_require_decision(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    self.storage.account("initial", memberships=[{"role": "tenant_user", "tenant_id": self.tenant},
+                                                 {"role": "tenant_admin", "tenant_id": self.tenant}])
+    probe = AdministrativeAuditProbe(self.plugin)
+    state = lambda: (self.compliance_rows(), self.documents.envelopes)
+    probe.check_change(self, lambda: self.save({"sectoral_requirements": "example"}, 1),
+                       "framework_assessment_saved", state, actor="initial", tenant_id=self.tenant,
+                       object_kind="assessment", object_id=PACK + ":default")
+    scores = self.basic_scores()
+    self.ok(self.save({"assurance_level": "basic", "scores": scores, "completion_date": "2026-10-06",
+                       "management_signoff": {"name": "Ana Pop", "role": "Director", "date": "2026-10-06"}}, 2))
+    request, reopen_id = str(uuid4()), str(uuid4())
+    submit = lambda: self.submit(3, request)
+    probe.check_change(self, submit, "framework_assessment_submitted", state, actor="initial", tenant_id=self.tenant,
+                       object_kind="assessment", object_id=PACK + ":default")
+    prior = probe.entries()
+    self.assertTrue(self.ok(submit())["replayed"])
+    self.assertEqual(probe.entries(), prior)
+    probe.check_change(self, lambda: self.reopen(self.stored_row()["assessment_revision"], reopen_id),
+                       "framework_assessment_reopened", state, actor="initial", tenant_id=self.tenant,
+                       object_kind="assessment", object_id=PACK + ":default")
+
+  def test_pending_clear_and_resumed_submission_guard_rows_and_files(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    revision = self.complete_basic_draft()
+    request = str(uuid4())
+    probe = AdministrativeAuditProbe(self.plugin)
+    self.documents.fail = True
+    self.refused(self.submit(revision, request), 503, "unavailable")
+    self.documents.fail = False
+    decision, failure, refusal = probe.entries()
+    self.assertEqual(refusal["action"], "framework_assessment_refused")
+    self.assertEqual((decision["action"], failure["action"], failure["ref_seq"]),
+                     ("framework_assessment_submitted", "framework_assessment_submitted_failed", decision["seq"]))
+    state = lambda: (self.compliance_rows(), self.documents.envelopes)
+    pending = self.stored_row()
+    self.write_row({**pending, "pending": {**pending["pending"], "started_at": 0}})
+    probe.check_change(self, lambda: self.submit(None, None, self.creator, action="clear_pending"),
+                       "framework_assessment_pending_cleared", state, tenant_id=self.tenant)
+    self.write_row(pending)
+    probe.check_change(self, lambda: self.submit(revision, request), "framework_assessment_submitted", state,
+                       actor="initial", tenant_id=self.tenant,
+                       object_kind="assessment", object_id=PACK + ":default")
+
+  def test_submit_replay_with_missing_review_receipt_requires_decision_before_repair(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    revision = self.complete_basic_draft()
+    request = str(uuid4())
+    self.ok(self.submit(revision, request))
+    key = next(key for key, row in self.storage.data.items()
+               if key[0] == COMPLIANCE_HKEY and row.get("kind") == "framework_assessment_review")
+    del self.storage.data[key]
+    probe = AdministrativeAuditProbe(self.plugin)
+    files = list(self.documents.puts)
+    result = probe.check_change(self, lambda: self.submit(revision, request), "framework_assessment_submitted",
+                                self.compliance_rows, actor="initial", tenant_id=self.tenant,
+                       object_kind="assessment", object_id=PACK + ":default")
+    self.assertTrue(result["replayed"])
+    self.assertEqual(self.documents.puts, files)
+    entries = probe.entries()
+    self.assertTrue(self.ok(self.submit(revision, request))["replayed"])
+    self.assertEqual(probe.entries(), entries)
+
+  def test_replay_guards_the_actual_review_write_if_store_changes_between_reads(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_compliance import CstoreComplianceStore
+    revision = self.complete_basic_draft()
+    request = str(uuid4())
+    self.ok(self.submit(revision, request))
+    key = next(key for key, row in self.storage.data.items()
+               if key[0] == COMPLIANCE_HKEY and row.get("kind") == "framework_assessment_review")
+    probe = AdministrativeAuditProbe(self.plugin)
+    probe.reject = "framework_assessment_submitted"
+    get = CstoreComplianceStore.get
+
+    removed = False
+    def disappear(store, kind, *ids):
+      nonlocal removed
+      row = get(store, kind, *ids)
+      if kind == "framework_assessment_review" and not removed:
+        self.storage.data.pop(key, None)
+        removed = True
+      return row
+
+    with patch.object(CstoreComplianceStore, "get", disappear):
+      self.submit(revision, request)
+    self.assertFalse(any(row["action"] == "framework_assessment_submitted" for row in probe.entries()))
+    self.assertNotIn(key, self.storage.data)

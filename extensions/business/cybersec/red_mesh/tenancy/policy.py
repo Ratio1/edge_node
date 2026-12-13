@@ -39,6 +39,9 @@ _ROLE_OPERATIONS = {
     "compliance_assessments:view", "compliance_assessments:manage", "compliance_assessments:review",
     # RM-125. Registers, edits, archives and deletes the tenant's assets (owner, 2026-10-09).
     "assets:manage",
+    # RM-292 phase 4a (contract wallet-signed-report-approval §14.2): which actions ask for a wallet
+    # signature. The Super-Tenant Admin reads and edits a tenant's map and the deployment default.
+    "signing_policy:view", "signing_policy:update", "signing_policy_default:manage",
   }),
   "super_pentester": frozenset({
     "allow_pentester:update", "tasks:launch", "tasks:update",
@@ -48,7 +51,7 @@ _ROLE_OPERATIONS = {
     "engagements:documents",
   }),
   "tenant_admin": frozenset({
-    "node_failure_policy:update",
+    "node_failure_policy:update", "signing_policy:view",
     "tenant_users:manage", "attestation_keys:manage",
     "reports:view", "reports:export", "audit:view",
     "compliance_assessments:view", "compliance_assessments:manage", "compliance_assessments:review",
@@ -199,3 +202,14 @@ def authorize_tenant_operation(
   if operation == "authorization:upload" and tenant.allow_pentester is not True:
     return PolicyDecision(False, 403, "pentesting_disabled")
   return PolicyDecision(True, 200, None)
+
+
+def authorize_platform_operation(actor: AccountView | None, operation: str) -> PolicyDecision:
+  """An operation with no tenant (the deployment's signing-policy default, RM-292 phase 4a): allowed when
+  a full-portfolio platform membership holds it. Pure, like `authorize_tenant_operation`."""
+  if not _valid_actor(actor):
+    return PolicyDecision(False, 404, "not_found")
+  if any(m.tenant_id is None and m.role in _PLATFORM_ROLES and operation in _ROLE_OPERATIONS[m.role]
+         for m in actor.tenant_memberships):
+    return PolicyDecision(True, 200, None)
+  return PolicyDecision(False, 403, "forbidden")

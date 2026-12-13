@@ -1919,7 +1919,7 @@ class TestPhase14Purge(unittest.TestCase):
     # Verify purge was called. The ledger is forwarded so a raise inside the purge cannot report
     # "nothing happened" after the workers were stopped and the SOC was told (RM-026 I1b B9); the
     # snapshot is deliberately not forwarded, because the stop above just rewrote the record.
-    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None)
+    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None, decided=False)
     self.assertEqual(result, purge_result)
 
   def test_stop_and_delete_refuses_a_stored_record_the_normalizer_refuses(self):
@@ -1977,7 +1977,7 @@ class TestPurgeAllJobs(unittest.TestCase):
     # attributes this class stubs and asserts against, with the historical one-argument shape.
     from extensions.business.cybersec.red_mesh.services import control as control_module
     for name in ("purge_job", "stop_and_delete_job"):
-      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id: getattr(plugin, n)(job_id)))(name))
+      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id, decided=False: getattr(plugin, n)(job_id)))(name))
       patcher.start()
       self.addCleanup(patcher.stop)
     plugin.cfg_instance_id = "test-instance"
@@ -2482,8 +2482,9 @@ class TestPurgeAllJobs(unittest.TestCase):
     plugin = self._make_plugin({"job-1": {"job_id": "job-1"}})
 
     with patch.object(Plugin, "_effect_operation",
-                      staticmethod(lambda _self, _actor, _tenant, apply_effect, **_kwargs:
-                                   apply_effect({}, "tenant_bound", EffectLedger()))):
+                      staticmethod(lambda _self, _actor, _tenant, apply_effect, **kwargs:
+                                   kwargs["precheck"]({})
+                                   or apply_effect({}, "tenant_bound", EffectLedger()))):
       result = Plugin.purge_all_redmesh_data(plugin, request_actor={"account_id": "reader"},
                                              tenant_id="tn_7bd2f70d-0000-4000-8000-000000000002")
     self.assertEqual(result["status"], "error")

@@ -163,6 +163,7 @@ class TestMovesAndCrashes(_AmendmentCase):
       "tenant_contract_activated", "engagement_created", "engagement_revoked", "node_draining", "node_released"])
 
   def test_a_crash_after_any_write_is_finished_by_repeating_the_call_and_audited(self):
+    from .audit_fixtures import AdministrativeAuditProbe
     crashes = {
       "after the tenant row": lambda old: ("tenant_node", lambda ids, record: True, False),
       "after the nodes": lambda old: ("engagement", lambda ids, record: True, False),
@@ -177,16 +178,30 @@ class TestMovesAndCrashes(_AmendmentCase):
         second = self.ready_contract(tenant_id, [SHARED_C])
         new_id = "en_" + self.copy(tenant_id, old_id, second)[4:]
         kind, when, delete = crash(old_id)
+        probe = AdministrativeAuditProbe(self.plugin)  # a real chain across both invocations
         with self.crash(kind, when, delete):
           refused(self, self.activate_contract(tenant_id, second), 503, "unavailable")
         if label in ("after the tenant row", "after the nodes"):
           with self.assertRaises(AdministrationDenied) as denied:
             self.service.resolve_execution_admission(self.actor, tenant_id, old_id, "ea_1")
           self.assertEqual(denied.exception.error, "contract_archived")
-        self.events.clear()
         self.assertIs(ok(self, self.activate_contract(tenant_id, second))["replayed"], False)
-        self.assertEqual([event for event, _ in self.events], [
-          "tenant_contract_activated", "engagement_created", "engagement_revoked", "node_released"])
+        # Both invocations' chain entries. A resume that already finds a move's decision in the chain
+        # ("after the copies", "after the release") does not decide it again. multi-tenant-workspaces.md
+        # §Failure rule: a refused write "does not take effect" without a recorded decision, so each decision
+        # precedes its write; the order of independent decisions inside one call is an implementation choice.
+        activated, created, revoked, released = ("tenant_contract_activated", "engagement_created",
+                                                 "engagement_revoked", "node_released")
+        expected = {
+          "after the tenant row": [activated, activated, created, revoked, released],
+          "after the nodes": [activated, created, activated, created, revoked, released],
+          # The copy's draft is still there: its re-run finds `engagement_created` durable and decides it once.
+          # The revoke's write failed (its decision has a linked failure), so only that one is decided again.
+          "after a copy's engagement row": [activated, created, revoked, activated, revoked, released],
+          "after the copies": [activated, created, revoked, released, activated, released],
+          "after the release": [activated, created, revoked, released, activated, released],
+        }[label]
+        self.assertEqual([row["action"] for row in probe.entries() if not row["action"].endswith("_failed")], expected)
         self.assertEqual(self.live_ids(tenant_id), [new_id])
         self.assertEqual(self.node_rows(tenant_id), [("Node-A", "shared", False), ("Node-C", "shared", True)])
         self.assertIsNone(self.stored_contract(tenant_id, second))
@@ -256,6 +271,35 @@ class TestIncompleteActivation(_AmendmentCase):
     with self.crash("tenant_node", lambda ids, record: True):
       refused(self, self.activate_contract(tenant_id, second), 503, "unavailable")
     return tenant_id, old_id, second, copy_id
+
+  def test_unavailable_planned_node_precedes_resumed_activation_decision(self):
+    from extensions.business.cybersec.red_mesh.tenancy import tenant_contracts
+    from .audit_fixtures import AdministrativeAuditProbe
+    from .contract_fixture import contract_terms
+    # Seed the interrupted state directly: the block landed, the draft and its plan remain.
+    tenant_id = ok(self, self.service.prepare_tenant(
+      self.actor, str(uuid4()), "Acme", "acme", "initial", **contract_terms()))["tenantId"]
+    self.repo.put("tenant", tenant_id, record={**self.tenant_row(tenant_id), "active": True})
+    second = self.ready_contract(tenant_id, [SHARED_C])
+    draft = self.stored_contract(tenant_id, second)
+    block = tenant_contracts.block_for(draft, draft["document"], draft["generated"], "creator", draft["updated_at"])
+    self.repo.put("tenant", tenant_id, record={
+      **self.tenant_row(tenant_id), "contract_superseded_by": second, "contracts": {second: block}})
+    tenant = self.tenant_row(tenant_id)
+    for writer_available in (True, False):
+      with self.subTest(writer_available=writer_available):
+        probe = AdministrativeAuditProbe(self.plugin)
+        if not writer_available:
+          probe.reject = "tenant_contract_activated"
+        with patch.object(self.service, "_configured_peers", return_value=set()), patch.object(
+            self.service, "_assign_node", side_effect=AssertionError("unexpected assignment")) as assign:
+          result = self.activate_contract(tenant_id, second)
+        assign.assert_not_called()
+        refused(self, result, 409, "contract_nodes_unavailable")
+        self.assertEqual(result["nodes"], [{"nodeAddress": SHARED_C["node_address"], "error": "ineligible_node"}])
+        self.assertEqual(probe.entries(), [])
+        self.assertEqual(self.tenant_row(tenant_id), tenant)
+        self.assertEqual(self.stored_contract(tenant_id, second), draft)
 
   def test_every_draft_write_and_delete_is_refused_and_the_in_force_file_stays(self):
     tenant_id, _, second, _ = self.incomplete()

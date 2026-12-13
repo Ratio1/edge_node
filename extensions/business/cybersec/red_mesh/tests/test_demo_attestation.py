@@ -36,44 +36,9 @@ def _host(attestation=None, demo=None):
   return MockHost()
 
 
-class TestLiveAttestationUnchanged(unittest.TestCase):
-  """The arguments the live callers hand to `bc.submit_attestation`, pinned before the RM-141 refactor."""
-
-  def test_test_attestation_arguments_are_byte_identical(self):
-    host = _host()
-    host._submit_redmesh_test_attestation(
-      job_id="jobid123",
-      job_specs={"target": "10.1.2.3", "run_mode": "CONTINUOUS_MONITORING"},
-      workers={"0xa": {}, "0xb": {}},
-      vulnerability_score=42,
-      report_cid="QmAggregatedCid",
-    )
-    call = host.bc.submit_attestation.call_args
-    self.assertEqual(call.args, ())
-    self.assertEqual(call.kwargs, {
-      "function_name": "submitRedmeshTestAttestation",
-      "function_args": [1, 2, 42, "0x6a6f626964313233", "0x0a03", "0x516d4167676564436964"],
-      "signature_types": ["bytes32", "uint8", "uint16", "uint8", "bytes8", "bytes2", "bytes10"],
-      "signature_values": [DOMAIN, 1, 2, 42, "0x6a6f626964313233", "0x0a03", "0x516d4167676564436964"],
-      "tx_private_key": "0xlive",
-    })
-
-  def test_job_start_attestation_arguments_are_byte_identical(self):
-    host = _host()
-    host._submit_redmesh_job_start_attestation(
-      job_id="jobid123",
-      job_specs={"target": "10.1.2.3", "run_mode": "SINGLEPASS"},
-      workers={"0xa": {}},
-    )
-    call = host.bc.submit_attestation.call_args
-    self.assertEqual(call.args, ())
-    self.assertEqual(call.kwargs, {
-      "function_name": "submitRedmeshJobStartAttestation",
-      "function_args": [0, 1, "0x6a6f626964313233", "0x" + ("22" * 32), "0x0a03"],
-      "signature_types": ["bytes32", "uint8", "uint16", "bytes8", "bytes32", "bytes2"],
-      "signature_values": [DOMAIN, 0, 1, "0x6a6f626964313233", "0x" + ("22" * 32), "0x0a03"],
-      "tx_private_key": "0xlive",
-    })
+class TestLiveRegistryPreamble(unittest.TestCase):
+  """RM-295 moved the live path to the deployment registry, so the old byte-identical `bc.submit_attestation`
+  arguments are gone (the registry path is tested in test_redmesh_registry). The Demo bridge keeps them."""
 
   def test_live_preamble_still_skips_when_disabled(self):
     host = _host(attestation={"ENABLED": False, "PRIVATE_KEY": "0xlive", "RETRIES": 2},
