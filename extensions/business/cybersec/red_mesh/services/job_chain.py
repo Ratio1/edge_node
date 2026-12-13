@@ -350,14 +350,17 @@ def verify_entries(owner, job_id, job_record, report_bytes=None):
   return results
 
 
-def linkage(results, v1_start, job_id):
-  """Linkage by job id: both sides name the job and the start seq is below the end seq (a V1 start names the job in its stored plaintext)."""
+def linkage(results, v1_start, job_id, pointers=None):
+  """Linkage by job id: both sides name the job and the start seq is below the end seq (a V1 start names the job in its stored plaintext
+  and has no seq). `pointers` is the job's `chain_entries`, where the seqs are."""
   start, end = results.get("job_start"), (results.get("test") or {})
   if start is None:
     named = ((v1_start or {}).get("commitment_plaintext") or {}).get("job_id") == job_id
     return {"ok": bool(named), "by": "job_id"}
+  seqs = [((pointers or {}).get(name) or {}).get("seq") for name in ("test_started", "test_ended")]
+  ordered = not all(type(seq) is int for seq in seqs) or seqs[0] < seqs[1]
   return {"ok": bool(start["ok"] is not False and end.get("ok") is not False and start["checks"].get("names_this_job")
-                     and end["checks"].get("names_this_job")), "by": "job_id"}
+                     and end["checks"].get("names_this_job") and ordered), "by": "job_id"}
 
 
 # --- the engagement's chain (design 13: `engagement_created` and `engagement_revoked` are entries like any other) -----------------

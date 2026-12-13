@@ -755,8 +755,11 @@ class _AttestationMixin:
                and (records[field].get("commitment_plaintext") or records[field].get("commitments"))}
     if v2 and not checked:
       oks = [r["ok"] for r in v2.values()]
-      return {"job_id": job_id, "ok": False if False in oks else (None if None in oks else True), "attestations": v2,
-              "linkage": job_chain.linkage(v2, None, job_id)}
+      linked = job_chain.linkage(v2, None, job_id, job_record.get("chain_entries"))
+      ok = False if False in oks else (None if None in oks else True)
+      if len(v2) == 2 and not linked["ok"]:
+        ok = False  # both sides are there and do not link: never `ok`
+      return {"job_id": job_id, "ok": ok, "attestations": v2, "linkage": linked}
     if not checked:
       return {"job_id": job_id, "ok": None, "attestations": {}}
     # A record without its preimage is classified first: it needs neither a pinned registry nor the chain.
@@ -792,7 +795,7 @@ class _AttestationMixin:
       results.update(v2)
       oks = [r["ok"] for r in results.values()]
       ok = False if False in oks else (None if None in oks else True)
-      report["linkage"] = job_chain.linkage(v2, checked.get("job_start"), job_id)
+      report["linkage"] = job_chain.linkage(v2, checked.get("job_start"), job_id, job_record.get("chain_entries"))
       ok = ok and report["linkage"]["ok"] if ok is not False else False
     elif len(checked) == 2 and not report.get("reason"):
       linkage = registry.verify_linkage(checked["job_start"], checked["test"])

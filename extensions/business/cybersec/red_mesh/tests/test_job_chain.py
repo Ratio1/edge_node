@@ -416,3 +416,21 @@ def test_with_recording_off_the_trail_entries_exist_and_a_v1_record_is_still_jud
              return_value={"ok": True, "checks": {}}):
     report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
   assert report["attestations"]["job_start"] == {"ok": True, "checks": {}} and report["ok"] is not False
+
+
+def test_i7_an_end_below_its_start_in_the_trail_does_not_link_and_the_aggregate_is_never_ok(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}})
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")  # the end entry gets the lower seq
+  job_chain.write_started(plugin, job)
+  pointers = job["chain_entries"]
+  assert pointers["test_ended"]["seq"] < pointers["test_started"]["seq"]
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": None, "redmesh_test_attestation": None}, None)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert {kind: r["ok"] for kind, r in report["attestations"].items()} == {"job_start": True, "test": True}
+  assert report["linkage"]["ok"] is False and report["ok"] is False
