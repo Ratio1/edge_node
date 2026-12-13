@@ -186,6 +186,28 @@ def _row(owner, pointer):
   return chain_service.status(owner, audit_chainref.row_field(audit_chainref.EVENT_TYPE, pointer["entry_hash"]))
 
 
+def chain_side(owner, pointer, template=None, chain_id=None):
+  """`{state, entry_hash, tx_hash?, explorer_tx_url?, chain_id?, reason?}` of one entry, None without a pointer or a chain row (recording
+  off: nothing to show but the entry, which the audit trail holds). `template` and `chain_id` are read when not given."""
+  if not isinstance(pointer, dict):
+    return None
+  row = _row(owner, pointer)
+  if not row:
+    return None
+  if template is None and chain_id is None:
+    try:
+      health = chain_service.health(owner)
+      template, chain_id = health.get("explorer_tx_url"), health.get("chain_id")
+    except Exception:
+      pass
+  entry = {"state": row.get("state"), "entry_hash": pointer.get("entry_hash")}
+  for key, value in (("tx_hash", row.get("tx_hash")), ("explorer_tx_url", template), ("chain_id", chain_id),
+                     ("reason", row.get("reason") if row.get("state") == "failed" else None)):
+    if value:
+      entry[key] = value
+  return entry
+
+
 def chain_view(owner, job_specs):
   """`{start, end}` for a job with `chain_entries`, else None. Each side is None or `{state, entry_hash, tx_hash?, explorer_tx_url? ({tx} template), chain_id?, reason?}`."""
   pointers = job_specs.get("chain_entries") if isinstance(job_specs, dict) else None
@@ -198,18 +220,7 @@ def chain_view(owner, job_specs):
     template = chain_id = None
 
   def side(name):
-    pointer = pointers.get(name)
-    if not isinstance(pointer, dict):
-      return None
-    row = _row(owner, pointer)
-    if not row:
-      return None  # no chain row (recording off): nothing to show but the entry, which the audit trail holds
-    entry = {"state": row.get("state"), "entry_hash": pointer.get("entry_hash")}
-    for key, value in (("tx_hash", row.get("tx_hash")), ("explorer_tx_url", template), ("chain_id", chain_id),
-                       ("reason", row.get("reason") if row.get("state") == "failed" else None)):
-      if value:
-        entry[key] = value
-    return entry
+    return chain_side(owner, pointers.get(name), template, chain_id)
   return {"start": side("test_started"), "end": side("test_ended")}
 
 
@@ -336,3 +347,50 @@ def linkage(results, v1_start, job_id):
     return {"ok": bool(named), "by": "job_id"}
   return {"ok": bool(start["ok"] is not False and end.get("ok") is not False and start["checks"].get("names_this_job")
                      and end["checks"].get("names_this_job")), "by": "job_id"}
+
+
+# --- the engagement's chain (design 13: `engagement_created` and `engagement_revoked` are entries like any other) -----------------
+
+_ENGAGEMENT_ACTIONS = (("engagement_created", "created"), ("engagement_revoked", "revoked"))
+
+
+def _camel(entry):
+  names = {"entry_hash": "entryHash", "tx_hash": "txHash", "explorer_tx_url": "explorerTxUrl", "chain_id": "chainId"}
+  return {names.get(key, key): value for key, value in entry.items()}
+
+
+def engagement_chains(owner, tenant_id, engagement_id=None):
+  """`{engagement id: {created, revoked}}` of a tenant's engagements, read from their audit entries and chain rows (camelCase, as the
+  tenancy reply). One page of the tenant's newest-first-bounded listing per action (500); an engagement older than that, or with no
+  row (recording off), has no side. Never raises."""
+  out = {}
+  try:
+    store = owner._audit_store()
+    for action, side in _ENGAGEMENT_ACTIONS:
+      for entry in store.list(tenant_id=tenant_id, action=action, limit=500)["entries"]:
+        obj = entry.get("object") or {}
+        if obj.get("kind") != "engagement" or (engagement_id is not None and obj.get("id") != engagement_id):
+          continue
+        shown = chain_side(owner, {"seq": entry["seq"], "entry_hash": entry["entry_hash"]})
+        if shown:
+          out.setdefault(obj["id"], {})[side] = _camel(shown)
+  except Exception:
+    return out
+  return out
+
+
+def attach_engagement_chain(owner, tenant_id, result, engagement_id=None):
+  """Add `chain: {created, revoked}` (camelCase, as the tenancy reply) to the engagement(s) of an administration reply. A reply that is
+  not a success, or an error while reading, leaves it as it was."""
+  try:
+    data = result.get("data") if isinstance(result, dict) and result.get("success") else None
+    if not isinstance(data, dict):
+      return result
+    rows = [data["engagement"]] if isinstance(data.get("engagement"), dict) else [r for r in data.get("engagements") or [] if isinstance(r, dict)]
+    chains = engagement_chains(owner, tenant_id, engagement_id) if rows else {}
+    for row in rows:
+      if chains.get(row.get("engagementId")):
+        row["chain"] = chains[row["engagementId"]]
+  except Exception:
+    pass
+  return result

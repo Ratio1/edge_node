@@ -142,6 +142,8 @@ def sweep(owner, store, *, now=None, audit=None):
       for key in [key for key in memory if key[1:] not in seen]:
         del memory[key]
   work = _work(entries, config, now, visits, times)
+  if config["RECORDING"]:  # RM-313 R-1 option C: with chain recording on, nothing new is sent; the sweep only reads what was anchored before
+    work = [item for item in work if item[0] != "submit"]
   summary = {"read": 0, "submitted": 0}
   if not work:
     return summary

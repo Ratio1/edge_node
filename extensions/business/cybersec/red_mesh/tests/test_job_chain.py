@@ -233,3 +233,18 @@ def test_the_refusal_record_of_the_gate_names_its_request_seq_and_no_other_actio
   assert refused["request_seq"] == 4
   with pytest.raises(Exception):
     plugin._log_audit_event("scan_launched", {"job_id": "job-2", "tenant_id": "tenant-x", "actor": "system", "entry_facts": {"request_seq": 4}}, required=True)
+
+
+def test_an_engagement_reply_carries_the_chain_of_its_created_and_revoked_entries_in_camel_case(recording):
+  plugin, chain, svc = recording
+  for action in ("engagement_created", "engagement_revoked"):
+    plugin._log_audit_event(action, {"tenant_id": "tenant-x", "engagement_id": "en_1", "engagement_hash": "e" * 64, "actor": "system"})
+  settle(svc, chain, 2000.0)
+  reply = job_chain.attach_engagement_chain(
+    plugin, "tenant-x", {"success": True, "data": {"engagement": {"engagementId": "en_1"}}}, "en_1")
+  created = reply["data"]["engagement"]["chain"]["created"]
+  assert set(created) == {"state", "entryHash", "txHash", "explorerTxUrl", "chainId"} and created["state"] in ("sent", "recorded")
+  assert created["chainId"] == 84532 and set(reply["data"]["engagement"]["chain"]) == {"created", "revoked"}
+  listed = job_chain.attach_engagement_chain(plugin, "tenant-x", {"success": True, "data": {"engagements": [{"engagementId": "en_2"}]}})
+  assert "chain" not in listed["data"]["engagements"][0]  # an engagement with no entries shows none
+  assert job_chain.attach_engagement_chain(plugin, "tenant-x", {"success": False}) == {"success": False}
