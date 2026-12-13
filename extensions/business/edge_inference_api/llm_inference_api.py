@@ -356,7 +356,9 @@ class LLMInferenceApiPlugin(BasePlugin):
           return f"Message at index {idx} from `messages` must be a dict."
         role = message.get('role', None)
         content = message.get('content', None)
-        if role not in {'system', 'user', 'assistant', 'tool'}:
+        if not isinstance(role, str) or role not in {'system', 'user', 'assistant', 'tool'}:
+          if self.get_instance_id() == 'phishops-email-drafts':
+            return f"Message {idx} has invalid role."
           return f"Message {idx} has invalid role '{role}'."
         if not isinstance(content, str) or not content.strip():
           return f"Message {idx} content must be a non-empty string."
@@ -955,8 +957,8 @@ class LLMInferenceApiPlugin(BasePlugin):
 
       Returns
       -------
-      dict
-        Payload keyed for downstream LLM handling.
+      dict or None
+        Payload for the LLM worker, or None if the private worker is unavailable.
       """
       request_parameters = request_data['parameters']
       jeeves_content = {
@@ -968,11 +970,14 @@ class LLMInferenceApiPlugin(BasePlugin):
         jeeves_content['REPETITION_PENALTY'] = repeat_penalty
       jeeves_content.pop('REPEAT_PENALTY', None)
       jeeves_content.pop('MODEL', None)
-      # Tag the request with the serving that owns the requested model: every
-      # LLM serving sees every 'LLM' request, so without this tag whichever
-      # serving polls first executes it regardless of the model the caller
-      # asked for. Admission already guaranteed the model resolves locally.
-      target_serving = self._resolve_target_serving_name(request_parameters.get('model'))
+      # Every LLM worker sees the request. Always bind private content to the
+      # checked worker, even if the caller omitted the model or supplied a tag.
+      if self.get_instance_id() == 'phishops-email-drafts':
+        target_serving = self._private_serving_target()
+        if not target_serving:
+          return None
+      else:
+        target_serving = self._resolve_target_serving_name(request_parameters.get('model'))
       if target_serving:
         jeeves_content['TARGET_SERVING_NAME'] = target_serving
       jeeves_content[LlmCT.REQUEST_ID] = request_id

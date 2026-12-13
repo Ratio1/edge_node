@@ -280,7 +280,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     plugin.cfg_predefined_auth_tokens = ["legacy-token"]
     self.assertEqual(plugin.authorize_request("Bearer legacy-token"), "legacy-token")
 
-  def test_private_profile_requires_every_fail_closed_control_and_core_marker(self):
+  def _make_private_plugin(self):
     token = "private-draft-token"
     plugin = self._make_plugin(
       AI_ENGINE="llama_cpp_gguf",
@@ -308,13 +308,19 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     plugin.get_serving_process_given_ai_engine = lambda handle: handle
     plugin.global_shmem = {
       "serving_manager": SimpleNamespace(
+        is_covered_by=lambda handle: None,
+        get_server_config=lambda handle, local: dict(plugin.cfg_startup_ai_engine_params) if local else None,
         get_server_capability=lambda _handle, capability: (
           1 if capability == "PRIVATE_SERVING_FAILURE_REDACTION" else None
         ),
       ),
     }
     plugin._serving_ready = lambda: True  # pylint: disable=protected-access
+    return plugin
 
+  def test_private_profile_requires_every_fail_closed_control_and_core_marker(self):
+    plugin = self._make_private_plugin()
+    token = "private-draft-token"
     self.assertTrue(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
     self.assertEqual(plugin.health(), {
       "serving_ready": True,
@@ -346,6 +352,98 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     }
     self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
 
+  def test_private_admission_requires_safe_effective_settings_and_a_resolved_worker(self):
+    plugin = self._make_private_plugin()
+    manager = plugin.global_shmem["serving_manager"]
+    for settings in (None, {}, {"REDACT_CONTENT_LOGS": True},
+                     {"REDACT_CONTENT_LOGS": False, "VERBOSE_MODEL_LOGS": False},
+                     {"REDACT_CONTENT_LOGS": True, "VERBOSE_MODEL_LOGS": True}):
+      with self.subTest(settings=settings):
+        manager.get_server_config = lambda *args, **kwargs: settings
+        self.assertEqual(plugin.health()["phishops_private_draft_profile"], 0)
+        self.assertEqual(plugin.predict(authorization="Bearer private-draft-token")["status_code"], 503)
+    self.assertFalse(plugin._requests)
+    self.assertFalse(plugin.payloads)
+    manager.get_server_config = lambda *args, **kwargs: plugin.cfg_startup_ai_engine_params
+    for handle in (None, "", ("model", None), ("model", " ")):
+      with self.subTest(handle=handle):
+        plugin.get_serving_process_given_ai_engine = lambda _: handle
+        self.assertEqual(plugin.health()["phishops_private_draft_profile"], 0)
+
+  def test_private_dispatch_rechecks_the_exact_worker_after_admission(self):
+    from extensions.business.edge_inference_api.test_llm_inference_api import LLMInferenceApiPlugin
+
+    for swapped, covered_by in ((False, None), (True, None), (False, "PHYSICAL_WORKER")):
+      with self.subTest(swapped=swapped, covered_by=covered_by):
+        plugin = self._make_private_plugin()
+        plugin.cfg_startup_ai_engine_params["MODEL_INSTANCE_ID"] = "worker"
+        build = LLMInferenceApiPlugin.compute_payload_kwargs_from_predict_params
+        plugin.compute_payload_kwargs_from_predict_params = build.__get__(plugin)
+        reads = []
+
+        def config(handle, local=False):
+          reads.append((handle, local))
+          return {} if swapped and len(reads) > 1 else plugin.cfg_startup_ai_engine_params
+
+        manager = plugin.global_shmem["serving_manager"]
+        manager.is_covered_by = lambda handle: covered_by
+        manager.get_server_config = config
+        result = plugin.predict(authorization="Bearer private-draft-token", TARGET_SERVING_NAME="OTHER")
+        self.assertEqual(reads, [(covered_by or ("llama_cpp_gguf", "worker"), True)] * 2)
+        if swapped:
+          self.assertEqual(result["status"], plugin.STATUS_FAILED)
+          self.assertEqual(plugin._metrics["requests_active"], 0)
+          self.assertFalse(plugin.payloads)
+        else:
+          target = plugin.payloads[0]["JEEVES_CONTENT"]["TARGET_SERVING_NAME"]
+          self.assertEqual(target, covered_by or "LLAMA_CPP_GGUF_WORKER")
+
+  def test_private_validation_errors_do_not_echo_submitted_values(self):
+    marker = "PRIVATE_VALIDATION_SENTINEL"
+    for plugin in (self._make_private_plugin(), self._make_plugin()):
+      plugin.check_predict_params = lambda **kwargs: marker
+      response = plugin.predict(authorization="Bearer private-draft-token")
+      self.assertEqual(marker in response["error"], plugin.get_instance_id() == "inst-a")
+      self.assertNotIn(marker, repr(plugin.logs))
+      self.assertFalse(plugin._requests)
+
+    def malformed(**kwargs):
+      raise TypeError(marker)
+
+    plugin = self._make_private_plugin()
+    plugin.check_predict_params = malformed
+    self.assertNotIn(marker, repr(plugin.predict(authorization="Bearer private-draft-token")))
+    self.assertFalse(plugin._requests)
+
+  def test_private_deadline_precedes_first_late_batch_and_bounds_retention(self):
+    from extensions.business.edge_inference_api.test_llm_inference_api import LLMInferenceApiPlugin
+
+    for override, age in ((-1, 91), (99999, 121), ("invalid", 91), (1, 89), (0, 95)):
+      with self.subTest(override=override, age=age):
+        plugin = self._make_private_plugin()
+        plugin.maybe_refresh_metrics = lambda: None
+        result = plugin.predict(authorization="Bearer private-draft-token", timeout=override, TIMEOUT=override)
+        rid = result["method_kwargs"]["request_id"]
+        row = plugin._requests[rid]
+        self.assertEqual(row["timeout"], 90)
+        self.assertFalse({"timeout", "TIMEOUT"} & row["parameters"].keys())
+        plugin.build_completion_response = LLMInferenceApiPlugin.build_completion_response.__get__(plugin)
+        plugin.handle_inferences = lambda **kwargs: LLMInferenceApiPlugin.handle_single_inference(
+          plugin, {"REQUEST_ID": rid, "text": "test"},
+        )
+        plugin.dataapi_struct_datas_inferences = lambda: {} if override == 0 else {"model": [{"REQUEST_ID": rid}]}
+        plugin._now += age
+        plugin.process()
+        self.assertEqual(row["status"], plugin.STATUS_COMPLETED if age < 90 else plugin.STATUS_TIMEOUT)
+        self.assertEqual(plugin._metrics["requests_timeout"], int(age > 90))
+        self.assertEqual(rid in plugin._requests, age < 120)
+        plugin._now += 31
+        plugin.process()
+        self.assertNotIn(rid, plugin._requests)
+        self.assertNotIn(rid, plugin._request_last_log_time)
+    generic = self._make_plugin()
+    self.assertEqual(generic.register_request("test", {}, timeout=17)[1]["timeout"], 17)
+
   def test_private_profile_reads_the_effective_single_engine_serving_block(self):
     token_hash = hashlib.sha256(b"private-draft-token").hexdigest()
     common = {
@@ -376,7 +474,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     )
     keyed.PHISHOPS_REDACTED_EXCEPTIONS = True
     keyed.PHISHOPS_EXACT_RESULT_IDS = True
-    keyed._private_serving_failure_redaction_ready = lambda: True  # pylint: disable=protected-access
+    keyed._private_serving_target = lambda: "LLAMA_CPP_GGUF"  # pylint: disable=protected-access
     self.assertTrue(keyed._private_draft_configuration_ready())  # pylint: disable=protected-access
 
     multiple = self._make_plugin(
@@ -395,7 +493,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     )
     multiple.PHISHOPS_REDACTED_EXCEPTIONS = True
     multiple.PHISHOPS_EXACT_RESULT_IDS = True
-    multiple._private_serving_failure_redaction_ready = lambda: True  # pylint: disable=protected-access
+    multiple._private_serving_target = lambda: "LLAMA_CPP_GGUF"  # pylint: disable=protected-access
     self.assertFalse(multiple._private_draft_configuration_ready())  # pylint: disable=protected-access
 
   def test_external_requests_reject_reserved_routing_arguments(self):
