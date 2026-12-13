@@ -12,7 +12,7 @@ import unittest
 
 from extensions.business.cybersec.red_mesh.tests import audit_v2_differential_build as build
 
-PIN = "9c24038ddda187ee47aaee55dee5b80f58623420ef46e1407b279aea3727a8b0"
+PIN = "1a9c6c86b1d5ff6e774fea68a4d30c03f287ec2bdda71e959483c09e33124ae7"
 with open(build.PATH, "rb") as handle:
   RAW = handle.read()
 CORPUS = json.loads(RAW)
@@ -22,14 +22,31 @@ class TestDifferentialCorpus(unittest.TestCase):
   def test_the_committed_file_is_the_pinned_one(self):
     self.assertEqual(hashlib.sha256(RAW).hexdigest(), PIN)
 
-  def test_it_has_at_least_5000_mutants_and_25_per_operation_and_class_that_exists(self):
-    self.assertGreaterEqual(len(CORPUS["mutants"]), 5000)
+  def test_it_has_at_least_8000_mutants_and_25_per_operation_and_class_that_exists(self):
+    self.assertGreaterEqual(len(CORPUS["mutants"]), 8000)
     counts = collections.Counter((m[0], m[1]) for m in CORPUS["mutants"])
-    self.assertGreaterEqual(min(counts.values()), 25)
-    self.assertEqual({op for op, _ in counts}, set(build.MUTATED))  # every operation is mutated
+    old = {key: n for key, n in counts.items() if key[1] in build.CLASSES}
+    self.assertGreaterEqual(min(old.values()), 25)
+    self.assertEqual({op for op, _ in old}, set(build.MUTATED))  # every operation is mutated
     self.assertEqual(set(CORPUS["classes"]), set(build.CLASSES))
     absent = {tuple(x.split("/")) for x in CORPUS["absent_classes"]}
-    self.assertEqual({(op, k) for op in build.MUTATED for k in build.CLASSES} - set(counts), absent)  # a class is absent only where the object has no such site
+    self.assertEqual({(op, k) for op in build.MUTATED for k in build.CLASSES} - set(old), absent)  # a class is absent only where the object has no such site
+
+  def test_the_g2_classes_have_their_sizes(self):
+    """C-53: compound, resigned, wire_text, plaintext, aux_arg and cap_cross, at their floors."""
+    by_class = collections.Counter(m[1].split("/")[0] for m in CORPUS["mutants"])
+    for name, floor in (("compound", 1000), ("resigned", 1000), ("wire_text", 500), ("plaintext", 300), ("aux_arg", 200), ("cap_cross", 12)):
+      self.assertGreaterEqual(by_class[name], floor, name)
+    self.assertEqual(set(CORPUS["new_classes"]), set(build.NEW_CLASSES))
+    pairs = collections.Counter((m[0], m[1]) for m in CORPUS["mutants"] if m[1] == "compound" or m[1].startswith("resigned/"))
+    self.assertGreaterEqual(min(pairs.values()), 25)
+    readers = collections.Counter(m[0] for m in CORPUS["mutants"] if m[1] == "wire_text")
+    self.assertEqual(set(readers), set(build.WIRE))
+    self.assertGreaterEqual(min(readers.values()), 100)
+    ops_with_aux = {m[0] for m in CORPUS["mutants"] if m[1] == "aux_arg"}
+    self.assertEqual(ops_with_aux, set(build.AUX))
+    # every capped list of C-53 is crossed: a list of its cap and one of its cap plus one, as a recipe or as the splice of a signed object
+    self.assertEqual(len([m for m in CORPUS["mutants"] if m[1] == "cap_cross"]), 2 * len(build.CAP_CROSS))
 
   def test_nothing_is_excluded(self):
     self.assertEqual(CORPUS["exclusions"], {})  # C-49 decided the one case that was left out

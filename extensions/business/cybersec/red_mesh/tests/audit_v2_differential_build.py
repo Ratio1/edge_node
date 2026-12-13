@@ -16,6 +16,11 @@ import os
 import random
 import sys
 
+import copy
+import re
+
+from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
+from extensions.business.cybersec.red_mesh.tenancy import audit_v2_keys as k
 from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import AuditFormatError, canonical, loads_canonical
 from extensions.business.cybersec.red_mesh.tests import audit_v2_vector_ops as ops
 
@@ -30,6 +35,27 @@ MUTATED = {"verify_entry": "stored", "verify_batch": "stored", "verify_anchor": 
            "verify_inclusion_proof": "proof", "verify_write_reply": "value", "verify_verifier_reply": "value", "parse_list_reply": "value", "parse_detail_reply": "value",
            "trail_verdict": "facts"}
 CLASSES = ("type_swap", "number_form", "null_vs_absent", "dup_element", "dup_key", "boundary", "depth")
+# C-53, the classes the g2 review added. Each is a mutant of one accepted vector case, decided by the same two readers:
+#   compound   two splices of two different classes on one argument (the earlier rule of C-51 decides)
+#   resigned   one splice of a class that keeps the text canonical, then the signature (and body_hash, ranges_hash) made valid again, so the mutation
+#              reaches the stages after the signature; stored as one splice of the final bytes, `resigned/<class>`
+#   wire_text  one text-level fault in the bytes of a reply read from received bytes (spacing, escapes, BOM, truncation, token forms, depth, key order)
+#   plaintext  one splice in the plaintext of an enc entry, sealed again under the same key and nonce, so the plaintext reader is reached
+#   aux_arg    one optional argument (key, secret, leaves, batch_sigs, chain_seq, ...) of the operation replaced by a value of another type, or taken away
+#   cap_cross  a capped list made as long as its cap and one longer: a compact recipe (case, path, count), the same in both languages
+NEW_CLASSES = ("compound", "resigned", "wire_text", "plaintext", "aux_arg", "cap_cross")
+RESIGNED_CLASSES = ("type_swap", "null_vs_absent", "dup_element", "boundary")
+WIRE = {"verify_write_reply_bytes": "write_reply", "verify_verifier_reply_bytes": "verifier_reply", "parse_list_reply_bytes": "list_reply", "parse_detail_reply_bytes": "detail_reply"}
+AUX = {"verify_entry": ("audit_secret_hex", "secret_configured", "member_key_hex"), "verify_batch": ("member_key_hex", "leaves"),
+       "verify_anchor": ("member_key_hex", "batch_sigs", "chain_seq", "chain_root"), "verify_drain": ("member_key_hex", "genesis_entry"), "verify_inclusion_proof": ("member_key_hex",)}
+AUX_VALUES = (None, True, False, 0, 1, 7, "", "zz", "00", "ab" * 16, "AB" * 32, "0x" + "00" * 32, [], [1], [[]], {}, {"a": 1}, "abc", "0x", [["0x" + "00" * 32, "0x" + "00" * 65]])
+# (operation, accepted case, path in its arguments, the list as long as the cap and one longer): the cap of 3.15 C (4096; 1024 ranges, epochs, pairs; 2048 heads) or D (200 rows)
+CAP_CROSS = (("verify_anchor", "anchor_three_batches", ("stored", "batches"), (4096, 4097)),
+             ("verify_batch", "batch_batch1", ("leaves",), (4096, 4097)), ("verify_batch", "batch_batch1", ("stored", "ranges"), (1024, 1025)),
+             ("verify_marker", "marker", ("value", "epochs"), (1024, 1025)), ("verify_inventory", "inventory", ("value", "pairs"), (1024, 1025)),
+             ("verify_drain", "drain", ("value", "heads"), (2048, 2049)),
+             ("verify_verifier_reply", "reply_verified", ("value", "anchors", 0, "batches"), (4096, 4097)),
+             ("parse_list_reply", "list_full_page_with_cursor", ("value", "entries"), (200, 201)))
 LITERALS = {"str": b'"x"', "num": b"7", "bool": b"true", "null": b"null", "arr": b"[]", "obj": b"{}"}
 NUMBER_FORMS = (b"0.0", b"1.0", b"1e0", b"01", b"-0", b"1.5", b"2.0", b"1E0", b"1e+0", b"1e-0", b"00", b"001", b"-1", b"+1", b".5", b"1.", b"0e0", b"0x10", b"10e-1", b"1e2",
                 b"4e0", b"1e16", b"1.0e0", b"NaN", b"Infinity", b"0.0000", b"-9007199254740991", b"1234567890123456", b"12345678901234567", b"99999999999999999999")
@@ -160,6 +186,17 @@ def generated_bases(vectors):
   return out
 
 
+def run_outcome(op, args, contexts, context):
+  """The outcome of `op` on `args` as given: an error class, `ok:` and a digest of the canonical result, or a crash."""
+  try:
+    result = ops.run_case({"op": op, "context": context, "args": args}, contexts)
+    return "ok:" + hashlib.sha256(canonical(result)).hexdigest()[:16]
+  except AuditFormatError as error:
+    return error.code
+  except Exception as error:  # noqa: BLE001 - a crash is a finding
+    return "crash:" + type(error).__name__
+
+
 def outcome(op, base_args, key, raw, contexts, context):
   """What the Python reader gives for the mutant bytes: an error class, or `ok:` and a digest of the canonical result."""
   try:
@@ -170,6 +207,283 @@ def outcome(op, base_args, key, raw, contexts, context):
     return error.code
   except Exception as error:  # noqa: BLE001 - a crash is a finding: the corpus records it so the other side can be compared
     return "crash:" + type(error).__name__
+
+
+# ------------------------------------------------------------------------------------------------ the g2 classes (C-53) ---
+
+PER_COMPOUND, PER_RESIGNED, PER_WIRE, PER_PLAINTEXT_BUCKET, PER_AUX = 90, 50, 135, 45, 50
+RESIGNED_OPS = ("verify_entry", "verify_batch", "verify_anchor", "verify_marker", "verify_inventory", "verify_drain")
+SIGNED_TAG = {"verify_marker": "marker", "verify_inventory": "inventory", "verify_drain": "drain"}
+
+
+def splice_diff(old, new):
+  """The one splice (start, end, repl) that turns the bytes `old` into `new`, on character boundaries so `repl` is text."""
+  limit = min(len(old), len(new))
+  start = 0
+  while start < limit and old[start] == new[start]:
+    start += 1
+  end_old, end_new = len(old), len(new)
+  while end_old > start and end_new > start and old[end_old - 1] == new[end_new - 1]:
+    end_old -= 1
+    end_new -= 1
+  while start > 0 and ((old[start] if start < len(old) else 0) & 0xC0 == 0x80 or (new[start] if start < len(new) else 0) & 0xC0 == 0x80):
+    start -= 1
+  while (end_old < len(old) and old[end_old] & 0xC0 == 0x80) or (end_new < len(new) and new[end_new] & 0xC0 == 0x80):
+    end_old += 1
+    end_new += 1
+  repl = new[start:end_new]
+  assert old[:start] + repl + old[end_old:] == new
+  return start, end_old, repl.decode()
+
+
+def private_key_of(keys, address, fallback):
+  return next((item["private_key"] for item in keys.values() if item["address"] == address), fallback)
+
+
+def resign(op, value, base_value, keys):
+  """`value`, a mutated accepted object, with its hashes and signature made valid again: the mutation then reaches the stages after the signature.
+  None when the mutated object cannot be hashed or signed (that mutant is not in the class)."""
+  try:
+    out = copy.deepcopy(value)
+    if op == "verify_entry":
+      signer = private_key_of(keys, out["header"].get("author"), private_key_of(keys, base_value["header"]["author"], None))
+      if type(out.get("body")) is dict:
+        out["body_hash"] = f.body_hash(out["body"]["core"], out["body"]["detail"])
+      out["sig"] = k.sign_digest(signer, f.entry_digest(out["header"], out["body_hash"]))
+    elif op == "verify_batch":
+      signer = private_key_of(keys, out["core"].get("committer"), private_key_of(keys, base_value["core"]["committer"], None))
+      if type(out.get("ranges")) is list:
+        try:
+          out["core"]["ranges_hash"] = f.ranges_hash(out["ranges"])
+        except Exception:  # noqa: BLE001 - ranges that cannot be hashed keep the old hash
+          pass
+      out["sig"] = k.sign_digest(signer, f.batch_digest(out["core"]))
+    elif op == "verify_anchor":
+      out["sig"] = k.sign_digest(keys["committer_c"]["private_key"], f.anchor_digest(out["core"]))
+    else:
+      field = "author" if op == "verify_marker" else "node"
+      signer = private_key_of(keys, out.get(field), private_key_of(keys, base_value[field], None))
+      out["sig"] = k.sign_digest(signer, f._signed_digest(SIGNED_TAG[op] + "/2", {x: y for x, y in out.items() if x != "sig"}))
+    canonical(out)
+    return out
+  except Exception:  # noqa: BLE001
+    return None
+
+
+def overlap(a, b):
+  return not (a[1] <= b[0] and (a[0] < a[1] or a[0] != b[0])) and not (b[1] <= a[0] and (b[0] < b[1] or b[0] != a[0]))
+
+
+def apply_splices(text, splices):
+  for start, end, repl in sorted(splices, reverse=True):
+    text = text[:start] + repl + text[end:]
+  return text
+
+
+def wire_sites(text):
+  """The spans of the strings, the integer tokens and the structural characters of canonical JSON text."""
+  structural, strings, numbers = [], [], []
+  i = 0
+  while i < len(text):
+    c = text[i]
+    if c == 0x22:
+      j = i + 1
+      while text[j] != 0x22:
+        j += 2 if text[j] == 0x5C else 1
+      strings.append((i, j + 1))
+      i = j + 1
+    elif c in b"{}[],:":
+      structural.append(i)
+      i += 1
+    elif c in b"-0123456789":
+      j = i
+      while j < len(text) and text[j] in b"-0123456789":
+        j += 1
+      numbers.append((i, j))
+      i = j
+    else:
+      i += 1
+  return structural, strings, numbers
+
+
+def wire_mutations(text, rng):
+  """Text-level faults of the bytes of a reply: spacing, escapes, a BOM, trailing bytes, truncation, token forms, a depth, a closer first."""
+  structural, strings, numbers = wire_sites(text)
+  out = []
+  for p in structural:
+    out += [(p, p, b" "), (p, p, b"\n"), (p + 1, p + 1, b" "), (p, p, b"\t")]
+  for a, b in strings:
+    if b - a > 2:
+      code = text[a + 1]
+      out += [(a + 1, a + 2, b"\\u%04x" % code), (a + 1, a + 2, b"\\u%04X" % code), (a + 1, a + 1, b"\\ud800"), (a + 1, a + 1, b"\x01"), (a + 1, a + 1, b"\\/"),
+              (b - 1, b - 1, b"\\u00e9"), (b - 1, b - 1, "\u00e9".encode()), (a, a + 1, b"'")]
+  for a, b in numbers:
+    out += [(a, b, form) for form in rng.sample(NUMBER_FORMS, 4)]
+    out += [(a, b, n) for n in (b"[" * rng.randint(40, 66) + b"]" * 0, b"[" * 64 + b"]" * 64, b"[" * 65 + b"]" * 65)]
+  for match in re.finditer(rb"true|false|null", text):
+    out += [(match.start(), match.end(), lit) for lit in (b"tru", b"True", b"nul", b"NULL", b"FALSE")]
+  end = len(text)
+  out += [(0, 0, "\ufeff".encode()), (0, 0, b" "), (0, 0, b"]"), (0, 0, b"]]]"), (end, end, b"\n"), (end, end, b" "), (end, end, b"\x00"), (end, end, b","), (end, end, b"{}"),
+          (0, 0, b"[" * 64), (0, 0, b"[" * 65), (end, end, b"]")]
+  out += [(cut, end, b"") for cut in rng.sample(range(1, end), 12)]
+  return out
+
+
+def key_pool(vectors, op):
+  return [case for case in vectors["cases"] if case["op"] == op and case["expect"] == "ok"]
+
+
+def expand_cap(args, path, count):
+  """`args` with the list at `path` made `count` copies of its first element: the same in both languages."""
+  out = copy.deepcopy(args)
+  parent = out
+  for step in path[:-1]:
+    parent = parent[step]
+  parent[path[-1]] = [copy.deepcopy(parent[path[-1]][0]) for _ in range(count)]
+  return out
+
+
+def build_new_classes(vectors, bases, generated, contexts, rng, names, mutants):
+  """Appends the mutants of the g2 classes of C-53 to `mutants`; `names` is the shared list of base case names."""
+  keys = vectors["test_only"]["keys"]
+  secret = bytes.fromhex(vectors["test_only"]["audit_secret_hex"])
+  by_name = {case["name"]: case for case in vectors["cases"]}
+  index = lambda case: names.index(case["name"]) if case["name"] in names else (names.append(case["name"]), len(names) - 1)[1]
+  cache = {}
+
+  def muts(case, key, text, nodes, klass):
+    if (case["name"], klass) not in cache:
+      cache[(case["name"], klass)] = mutations(text, nodes, klass, rng)
+    return cache[(case["name"], klass)]
+
+  # compound: two splices of two classes on one argument
+  for op in MUTATED:
+    pool = bases.get(op, [])
+    chosen, seen, tries = [], set(), 0
+    while len(chosen) < PER_COMPOUND and tries < PER_COMPOUND * 200:
+      tries += 1
+      case, key, text, nodes = rng.choice(pool)
+      first, second = rng.sample(CLASSES, 2)
+      one, two = muts(case, key, text, nodes, first), muts(case, key, text, nodes, second)
+      if not one or not two:
+        continue
+      a, b = rng.choice(one), rng.choice(two)
+      if overlap(a[:2], b[:2]) or (a[0], a[1]) == (b[0], b[1]):
+        continue
+      splices = sorted([a, b])
+      identity = (case["name"], tuple(splices))
+      if identity in seen:
+        continue
+      seen.add(identity)
+      chosen.append((case, key, text, splices))
+    for case, key, text, splices in chosen:
+      raw = apply_splices(text, splices)
+      mutants.append([op, "compound", index(case), [[s_, e_, r_.decode()] for s_, e_, r_ in splices], 0, "", outcome(op, case["args"], key, raw, contexts, case["context"])])
+
+  # resigned: one canonical-keeping splice, the signature made valid again
+  for op in RESIGNED_OPS:
+    for klass in RESIGNED_CLASSES:
+      pool = []
+      for case, key, text, nodes in bases.get(op, []):
+        pool += [(case, key, text) + m for m in muts(case, key, text, nodes, klass)]
+      rng.shuffle(pool)
+      seen, count = set(), 0
+      for case, key, text, start, end, repl in pool:
+        try:
+          value = loads_canonical(text[:start] + repl + text[end:])
+        except AuditFormatError:
+          continue
+        resigned = resign(op, value, case["args"][key], keys)
+        if resigned is None:
+          continue
+        final = canonical(resigned)
+        if final == text or (case["name"], final) in seen:
+          continue
+        seen.add((case["name"], final))
+        s_, e_, r_ = splice_diff(text, final)
+        mutants.append([op, "resigned/" + klass, index(case), s_, e_, r_, outcome(op, case["args"], key, final, contexts, case["context"])])
+        count += 1
+        if count == PER_RESIGNED:
+          break
+
+  # wire_text: faults of the bytes of a reply read from received bytes
+  for op in WIRE:
+    pool = []
+    for case in key_pool(vectors, op):
+      text = bytes.fromhex(case["args"]["raw_hex"])
+      sub = loads_canonical(text)
+      pool += [(case, text) + m for m in wire_mutations(text, rng) + mutations(text, walk(sub)[1], rng.choice(CLASSES), rng)]
+    rng.shuffle(pool)
+    seen, count = set(), 0
+    for case, text, start, end, repl in pool:
+      if (start, end, repl) in seen:
+        continue
+      seen.add((start, end, repl))
+      raw = text[:start] + repl + text[end:]
+      mutants.append([op, "wire_text", index(case), start, end, repl.decode(), run_outcome(op, {**case["args"], "raw_hex": raw.hex()}, contexts, case["context"])])
+      count += 1
+      if count == PER_WIRE:
+        break
+
+  # plaintext: a splice in the plaintext of an enc entry, sealed again under the same key
+  sealed_cases = [c for c in key_pool(vectors, "verify_entry") if "enc" in c["args"]["stored"] and c["args"].get("audit_secret_hex")]
+  buckets = {klass: [] for klass in CLASSES}
+  buckets["shape"] = []
+  for case in sealed_cases:
+    stored = case["args"]["stored"]
+    digest = f.entry_digest(stored["header"], stored["body_hash"])
+    plain = k.decrypt_body(stored["enc"], secret, contexts[case["context"]]["genesis"], digest)
+    nodes = walk(loads_canonical(plain))[1]
+    for klass in CLASSES:
+      buckets[klass] += [(case, plain) + m for m in mutations(plain, nodes, klass, rng)]
+    end = len(plain)
+    buckets["shape"] += [(case, plain, 0, 0, b"]"), (case, plain, 0, 0, b"]]"), (case, plain, 0, 0, b"["), (case, plain, end, end, b" "), (case, plain, end, end, b"\n"),
+                         (case, plain, 0, end, b"[]"), (case, plain, 0, end, b"{}"), (case, plain, 0, end, b"junk"), (case, plain, 0, end, b"")]
+    buckets["shape"] += [(case, plain, 0, end, b"[" * n + plain + b"]" * n) for n in range(58, 68)]
+    buckets["shape"] += [(case, plain, 0, end, b"]" + b"[" * n + b"]" * n) for n in range(58, 68)] + [(case, plain, 0, end, b"[" * n + b"]" * n) for n in range(58, 68)]
+  for bucket in buckets.values():
+    rng.shuffle(bucket)
+    seen, count = set(), 0
+    for case, plain, start, end, repl in bucket:
+      stored = case["args"]["stored"]
+      mutated = plain[:start] + repl + plain[end:]
+      if mutated == plain or (case["name"], mutated) in seen:
+        continue
+      seen.add((case["name"], mutated))
+      digest = f.entry_digest(stored["header"], stored["body_hash"])
+      sealed = {**stored, "enc": k.encrypt_body(mutated, secret, contexts[case["context"]]["genesis"], digest, "00" * 12)}
+      old, new = canonical(stored), canonical(sealed)
+      s_, e_, r_ = splice_diff(old, new)
+      mutants.append(["verify_entry", "plaintext", index(case), s_, e_, r_, run_outcome("verify_entry", {**case["args"], "stored": sealed}, contexts, case["context"])])
+      count += 1
+      if count == PER_PLAINTEXT_BUCKET:
+        break
+
+  # aux_arg: an optional argument of another type, or taken away
+  for op, arguments in AUX.items():
+    pool = [(case, name, value) for case in key_pool(vectors, op) for name in arguments for value in AUX_VALUES + ("absent",) if case["args"].get(name, "absent") != value]
+    rng.shuffle(pool)
+    for case, name, value in pool[:PER_AUX]:
+      args = {x: y for x, y in case["args"].items() if x != name}
+      if value != "absent":
+        args[name] = copy.deepcopy(value)
+      mutants.append([op, "aux_arg", index(case), name, 0, "" if value == "absent" else json.dumps(value, separators=(",", ":")), run_outcome(op, args, contexts, case["context"])])
+
+  # cap_cross: a capped list at its cap and one longer
+  for op, case_name, path, counts in CAP_CROSS:
+    case = by_name[case_name]
+    for count in counts:
+      args = expand_cap(case["args"], path, count)
+      signed = op in RESIGNED_OPS and path[0] == MUTATED[op]
+      value = resign(op, args[path[0]], case["args"][path[0]], keys) if signed else None
+      if value is None:
+        # a recipe: both languages make the same list from the case, its path and the count (no signature stands over it)
+        mutants.append([op, "cap_cross", index(case), list(path), count, "", run_outcome(op, args, contexts, case["context"])])
+      else:
+        # a signed object is signed again over the longer list, so the cap is what is read next: stored as the splice of the final bytes
+        text, final = canonical(case["args"][path[0]]), canonical(value)
+        s_, e_, r_ = splice_diff(text, final)
+        mutants.append([op, "cap_cross", index(case), s_, e_, r_, outcome(op, case["args"], path[0], final, contexts, case["context"])])
 
 
 def build():
@@ -212,6 +526,7 @@ def build():
           names.append(case["name"])
         raw = text[:start] + repl + text[end:]
         mutants.append([op, klass, names.index(case["name"]), start, end, repl.decode(), outcome(op, case["args"], key, raw, contexts, case["context"])])
+  build_new_classes(vectors, bases, generated, contexts, rng, names, mutants)
   vectors_sha = hashlib.sha256(open(VECTORS, "rb").read()).hexdigest()
   for name, case in generated.items():
     case["outcome"] = outcome(case["op"], case["args"], MUTATED[case["op"]], canonical(case["args"][MUTATED[case["op"]]]), contexts, case["context"])
@@ -219,7 +534,7 @@ def build():
     del case["name"], case["expect"]
   return {"description": "Cross-language differential corpus (design 3.15 C-48): a mutant is the canonical text of argument `mutated[op]` of the accepted vector case `names[case]`, "
                          "with bytes [start, end) replaced by `repl`; the Python reader's outcome is the last element.",
-          "seed": SEED, "vectors_sha256": vectors_sha, "mutated": MUTATED, "classes": list(CLASSES), "names": names, "generated": generated, "absent_classes": sorted(absent), "exclusions": EXCLUSIONS,
+          "seed": SEED, "vectors_sha256": vectors_sha, "mutated": MUTATED, "wire_ops": WIRE, "classes": list(CLASSES), "new_classes": list(NEW_CLASSES), "names": names, "generated": generated, "absent_classes": sorted(absent), "exclusions": EXCLUSIONS,
           "columns": ["op", "class", "case", "start", "end", "repl", "outcome"], "mutants": mutants}
 
 

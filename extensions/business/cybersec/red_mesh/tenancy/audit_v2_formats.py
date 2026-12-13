@@ -16,7 +16,7 @@ from . import audit_merkle
 from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, MAX_DEPTH, DRAIN_STORE_HEADS_MAX, ENCODING, FIELD, HASH, MAX_SEQ12, MERKLE, PAGE_CAP,
                                 PAGE_DIGITS, PAGE_MAX, RANGE, RANGES_BYTES, RANGES_CAP, RANGES_INVALID, RANGES_MAX, RECORD_MAX,
                                 STORED_FORM, TAG_PREFIX, TOO_LARGE, ZERO, ZERO_ADDR, AuditFormatError, canonical,
-                                check, check_ascending, check_bool, check_depth, check_enum, check_list, check_object,
+                                check, check_ascending, check_bool, check_depth, check_enum, check_list, check_object, check_optional,
                                 check_request_id, check_str, check_uint, from_text, genesis_hash_of, loads_canonical,
                                 scan_depth, tagged, to_text, trail_id_of)
 from .audit_v2_keys import (check_member_id, check_signer, decrypt_body, encrypt_body, parse_sig, recover_signer,
@@ -79,6 +79,15 @@ DEPTH_STAGE = 0  # C-45 (d), C-37 (b): the depth of the whole value as handed in
 def _depth_check(value):
   """The step 0 of every reader of a stored object: more than 64 nested objects and arrays is `encoding`, whatever else is wrong."""
   return (DEPTH_STAGE, lambda: check_depth(value))
+
+
+def _arguments(*typed):
+  """C-52 (b): the optional arguments of a verifier, `(value, type, name)` in the order of its signature: a wrong type is `field`, before the
+  object is read; null is absent."""
+  def check_all():
+    for value, kind, name in typed:
+      check_optional(value, kind, name)
+  return (DEPTH_STAGE, check_all)
 
 
 def _need(value, key, where):
@@ -355,6 +364,8 @@ def build_entry(header, core, detail, private_key, *, ctx, audit_secret=None, no
   `entry` or `deployment_genesis` and `audit_secret` is given. The form is chosen and `enc` made before the signer is called, so a
   refusal never signs: an `entry` or genesis of an anchored trail with no audit secret is `stored_form` (C-35 b, C-37 c), a body
   nested too deep is `encoding`, and a record above `RECORD_MAX` is `record_too_large`."""
+  check_optional(audit_secret, bytes, "audit_secret")
+  check_optional(nonce, str, "nonce")
   parse_header(header)
   parse_body(header, core, detail)
   sealed = header["kind"] in ("entry", "deployment_genesis")
@@ -387,7 +398,13 @@ def seal_entry(stored, audit_secret, genesis, nonce):
 
 
 def open_entry(stored, audit_secret, genesis):
-  """The plain body of a stored copy (`body` as is, or `enc` decrypted), checked against the signed `body_hash`."""
+  """The plain body of a stored copy (`body` as is, or `enc` decrypted), checked against the signed `body_hash`. C-52 (a): called directly it
+  measures the whole envelope itself, as its first statement; the `verify_*` readers have measured it already (step 0) and call `_open_entry`."""
+  check_depth(stored)
+  return _open_entry(stored, audit_secret, genesis)
+
+
+def _open_entry(stored, audit_secret, genesis):
   if "body" in stored:
     body = stored["body"]
   else:
@@ -451,7 +468,7 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
 
   def body_rules():
     if "body" in stored or audit_secret is not None:
-      open_entry(stored, audit_secret, ctx.genesis)
+      _open_entry(stored, audit_secret, ctx.genesis)
 
   def keyed_ids():
     """With the member key, every member id a body names (genesis members, `detail.member`) is the id of the node beside it."""
@@ -460,7 +477,7 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
     kind = header().get("kind")
     if kind not in ("entry", "deployment_genesis"):
       return
-    detail = open_entry(stored, audit_secret, ctx.genesis)["detail"]
+    detail = _open_entry(stored, audit_secret, ctx.genesis)["detail"]
     # the body's namespace, chain id and registry already reproduce header.trail (parse_body), which is ctx.trail
     members = [(m["node"], m["member_id"], "genesis.members[]") for m in detail["genesis"]["members"]] if kind == "deployment_genesis" else \
               [(detail["member"]["node"], detail["member"]["member_id"], "detail.member.member_id")] if "member" in detail else []
@@ -468,8 +485,9 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
       if node is not None and claimed is not None:  # no node: nothing to check (member_unresolved); no id: no anchoring, no member key
         check_member_id(member_key, ctx.trail, node, claimed, where)
 
-  return [_depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
-          (FIELD_STAGE, header_rules), (FIELD_STAGE, body_rules), (FIELD_STAGE, keyed_ids)]
+  return [_arguments((audit_secret, bytes, "audit_secret"), (secret_configured, bool, "secret_configured"), (member_key, bytes, "member_key"),
+                     (receipt, bool, "receipt")), _depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature),
+          (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure), (FIELD_STAGE, header_rules), (FIELD_STAGE, body_rules), (FIELD_STAGE, keyed_ids)]
 
 
 def verify_entry(stored, ctx, audit_secret=None, secret_configured=None, member_key=None, receipt=False):
@@ -480,7 +498,7 @@ def verify_entry(stored, ctx, audit_secret=None, secret_configured=None, member_
   _run(entry_checks(stored, ctx, audit_secret, secret_configured, member_key, receipt))
   header = stored["header"]
   digest = _digest_of_stored(stored)
-  body = open_entry(stored, audit_secret, ctx.genesis) if "body" in stored or audit_secret is not None else None
+  body = _open_entry(stored, audit_secret, ctx.genesis) if "body" in stored or audit_secret is not None else None
   return {"entry_hash": entry_hash(digest), "digest": digest, "author": header["author"], "entry_id": header["entry_id"],
           "body_hash": stored["body_hash"], "body": body}
 
@@ -550,6 +568,12 @@ def check_batch_rules(core, ranges, leaves=None):
   if core["tree_size"] != size or not 1 <= size <= BATCH_CAP:
     raise AuditFormatError(RANGES_INVALID, "tree_size is not the sum of the range sizes, or is outside 1..4096")
   if leaves is not None:
+    for index, pair in enumerate(leaves):  # R2 before R3 (C-51 b): every pair is read, in index order, before the count is compared
+      if type(pair) not in (list, tuple) or len(pair) != 2:
+        raise AuditFormatError(FIELD, "leaves[%d] is not [entry_hash, sig]" % index)
+      from_text(pair[0], "hash", "leaf entry_hash")  # the shape of the sig only: whose signature it is, is judged where its object is verified
+      if type(pair[1]) is not str or not re.fullmatch(r"0x[0-9a-f]{130}", pair[1]):
+        raise AuditFormatError(FIELD, "leaves[%d]: a sig is 0x + 130 lowercase hex" % index)
     if len(leaves) != size:
       raise AuditFormatError(RANGES_INVALID, "the resolved leaves are not as many as the ranges name")
     if len({entry for entry, _ in leaves}) != len(leaves):
@@ -620,8 +644,8 @@ def batch_checks(stored, ctx, member_key=None, leaves=None):
     if leaves is not None and to_text(audit_merkle.root([leaf(*pair) for pair in leaves])) != core()["merkle_root"]:
       raise AuditFormatError(MERKLE, "the leaves do not reproduce merkle_root")
 
-  return [_depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
-          (FIELD_STAGE, ranges_bytes), (FIELD_STAGE, rules), (FIELD_STAGE, merkle_root)]
+  return [_arguments((member_key, bytes, "member_key"), (leaves, list, "leaves")), _depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature),
+          (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure), (FIELD_STAGE, ranges_bytes), (FIELD_STAGE, rules), (FIELD_STAGE, merkle_root)]
 
 
 def verify_batch(stored, ctx, member_key=None, leaves=None):
@@ -696,6 +720,12 @@ def parse_anchor(stored):
   check_ascending(hashes, "batches")
 
 
+def _root_judged(stored, batch_sigs):
+  """C-52 (b): the one null-safe expression for whether `batches_root` is judged and what the result reports: `batch_sigs` is supplied, the record lists
+  `batches`, and every listed batch hash is a key of `batch_sigs` (a listed batch whose sig the verifier does not hold is missing bytes, C-7)."""
+  return batch_sigs is not None and "batches" in stored and all(item in batch_sigs for item in stored["batches"])
+
+
 def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None, chain_root=None):
   """The checks of `verify_anchor_record` in C-9 order, as `(stage, check)` pairs. An object with no `batches` key is `{ core, sig }`,
   a record whose batch list is not held (C-35 e): everything that needs the list is not checked, the rest is."""
@@ -726,7 +756,7 @@ def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None,
 
   def batches_root():
     # C-7: a listed batch whose sig the verifier does not hold is missing bytes, never a rejection: the root is not judged
-    if not core_only and batch_sigs is not None and all(item in batch_sigs for item in stored["batches"]) and \
+    if not core_only and _root_judged(stored, batch_sigs) and \
        batches_root_of([(item, batch_sigs[item]) for item in stored["batches"]]) != core()["batches_root"]:
       raise AuditFormatError(MERKLE, "batches does not reproduce batches_root")
 
@@ -738,7 +768,8 @@ def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None,
     if chain_root is not None and anchor_root(anchor_digest(core()), stored["sig"]) != chain_root:
       raise AuditFormatError(HASH, "the record does not hash to the root on chain")
 
-  return [_depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
+  return [_arguments((member_key, bytes, "member_key"), (batch_sigs, dict, "batch_sigs"), (chain_seq, str, "chain_seq"), (chain_root, str, "chain_root")),
+          _depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
           (FIELD_STAGE, batches_root), (FIELD_STAGE, slot), (FIELD_STAGE, chain)]
 
 
@@ -750,7 +781,7 @@ def verify_anchor_record(stored, ctx, member_key=None, batch_sigs=None, chain_se
   _run(anchor_checks(stored, ctx, member_key, batch_sigs, chain_seq, chain_root))
   core = stored["core"]
   digest = anchor_digest(core)
-  complete = batch_sigs is not None and "batches" in stored and all(item in batch_sigs for item in stored["batches"])
+  complete = _root_judged(stored, batch_sigs)
   # C-45 (e): `batches_root` is the signed root only when the listed batches and every batch sig reproduced it, else null; the two keys are the result
   return {"root": anchor_root(digest, stored["sig"]), "batches_root": core["batches_root"] if complete else None, "digest": digest,
           "signer": recover_signer(stored["sig"], digest), "committer_checked": member_key is not None}
@@ -868,7 +899,8 @@ def drain_checks(drain, ctx, member_key=None, genesis_entry=None):
   def bind(value):
     if member_key is not None:
       check_member_id(member_key, ctx.trail, _need(value, "node", "drain"), _need(value, "member_id", "drain"), "member_id")
-  return _flat_checks(drain, "drain", "node", ("member_id", "heads"), ctx, extra, bind)
+  return [_arguments((member_key, bytes, "member_key"), (genesis_entry, str, "genesis_entry"))] + \
+      _flat_checks(drain, "drain", "node", ("member_id", "heads"), ctx, extra, bind)
 
 
 def verify_drain(drain, ctx, member_key=None, genesis_entry=None):
@@ -958,7 +990,7 @@ def proof_checks(proof, ctx, member_key=None):
         _check_path(anchor()["path"], "anchor.path"), from_text(anchor()["core"]["batches_root"])):
       raise AuditFormatError(MERKLE, "the batch is not leaf anchor.leaf_index of the anchor record")
 
-  return [_depth_check(proof), (TRAIL, trail), (SIGNATURE_STAGE, signatures), (FIELD_STAGE, shape), (FIELD_STAGE, entry_in_batch), (FIELD_STAGE, batch_in_record)]
+  return [_arguments((member_key, bytes, "member_key")), _depth_check(proof), (TRAIL, trail), (SIGNATURE_STAGE, signatures), (FIELD_STAGE, shape), (FIELD_STAGE, entry_in_batch), (FIELD_STAGE, batch_in_record)]
 
 
 def verify_inclusion_proof(proof, ctx, member_key=None):

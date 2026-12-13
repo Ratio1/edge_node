@@ -945,6 +945,97 @@ for op_, base_ in _REPLY_BYTES:
 anchor_neg("c49_batches_element_twice_count_before_order", "first batch listed twice in a row (4 listed), core unchanged (batch_count 3), re-signed",
            reanchor(lambda c, b: b.insert(1, b[0])), "field")
 
+# ---------------------------------------------------------------------------------- lane-0 g2 (C-50 to C-53) ---
+
+# C-50 (step 4a d): position 0 is in one stream per trail. Among the streams of one `pre_anchoring` value at most one has head 0 or verified_through 0.
+def _reply_streams(base_, edit_):
+  value_ = copy.deepcopy(_case_named(base_)["args"]["value"])
+  edit_(value_["streams"])
+  return {"value": value_}
+
+
+_stream_of = lambda streams_, epoch_: next(s_ for s_ in streams_ if s_["epoch"] == epoch_)
+for name_, edit_, mut_ in (
+    ("reply_g2_two_streams_show_position_0", lambda st: _stream_of(st, "b1b1b1b1b1b1b1b1").update(head=0, verified_through=0),
+     "worked rejection 10: a second stream (same pre_anchoring) with head 0 and verified_through 0 beside the genesis stream"),
+    ("reply_g2_two_streams_show_position_0_head_only", lambda st: _stream_of(st, "b1b1b1b1b1b1b1b1").update(head=0, verified_through=None),
+     "a second stream (same pre_anchoring) with head 0 and verified_through null beside the genesis stream")):
+  case(name_, "verify_verifier_reply", "anchored", _reply_streams("reply_verified", edit_), "field", base="reply_verified", mutation=mut_)
+  COUPLED[name_] = {3}
+case("reply_g2_pre_anchoring_stream_at_position_0_beside_genesis", "verify_verifier_reply", "anchored",
+     _reply_streams("reply_verified", lambda st: _stream_of(st, "b2b2b2b2b2b2b2b2").update(head=0, verified_through=0)),
+     base="reply_verified", mutation="the pre_anchoring stream b2 at head 0 and verified_through 0 beside the genesis stream (another pre_anchoring value): accepted")
+
+# C-51: the two-fault vectors (a separate named group: each breaks two rules on purpose, the earlier of the two decides). Raw bytes as raw_hex.
+_row1_value = copy.deepcopy(_case_named("reply_verified")["args"]["value"])
+_row1_value["anchors"][0]["time_s"] = 4444444444444444
+_row1_value["anchors"][0]["batches"] = [_row1_value["anchors"][0]["batches"][0]] * 2 if _row1_value["anchors"][0]["batches"] else []
+_row1_text = canonical(_row1_value).decode()
+assert '"time_s":4444444444444444' in _row1_text
+_two_fault = [
+  ("c51_row1_duplicate_batch_then_time_s_2_64", "verify_verifier_reply_bytes", "anchored",
+   {"raw_hex": _row1_text.replace('"time_s":4444444444444444', '"time_s":18446744073709551616', 1).encode().hex()}, "range",
+   "a batch listed twice in one anchor (field) and a time_s of 2^64 (range): the integer token is judged first"),
+  ("c51_row2_depth_65_then_17_digit_token", "loads_canonical", "anchored",
+   {"raw_hex": (b'{"a":' + b"[" * 65 + b"]" * 65 + b',"b":12345678901234567}').hex()}, "encoding",
+   "65 nested arrays (encoding, P1) before a 17-digit token (range, P3)"),
+  ("c51_row5_17_digit_token_then_float_form", "loads_canonical", "anchored", {"raw_hex": b"[12345678901234567,0.0]".hex()}, "encoding",
+   "a 17-digit token (range, deferred) before the form 0.0 (encoding, P2): encoding"),
+]
+for name_, op_, ctx_, args_, expect_, mut_ in _two_fault:
+  case(name_, op_, ctx_, args_, expect_, base="reply_verified" if "reply" in op_ else "canonical_0", mutation=mut_)
+  COUPLED[name_] = {0, 1, 2, 3}
+# row 3: the plaintext of an enc entry: a closer with nothing open, then 64 nested arrays: the depth scan sees 64 (limit 63) -> encoding
+_enc_case("c51_row3_plaintext_closer_then_64_nested_arrays", b"]" + b"[" * 64 + b"]" * 64, "encoding", "a plaintext that starts with a closer and holds 64 nested arrays: encoding, not stored_copy_corrupt")
+# C-51 (a) P1: a closer with nothing open leaves the counter at 0
+case("c51_closers_with_nothing_open_do_not_go_below_0", "loads_canonical", "anchored", {"raw_hex": (b"]]]" + b"[" * 65).hex()}, "encoding",
+     base="canonical_0", mutation="three closers with nothing open, then 65 open brackets")
+# C-52 (a): open_entry measures the whole envelope first, before body_hash, the digest and the decryption
+case("open_entry_depth_65_clear_envelope_with_matching_body_hash", "open_entry", "anchored", {"stored": _clear65, "secret_configured": False}, "encoding",
+     base="entry_r2_depth_64_clear_entry_of_trail0", mutation="detail.node one level deeper, body_hash matching: open_entry measures the envelope first")
+COUPLED["open_entry_depth_65_clear_envelope_with_matching_body_hash"] = {0, 1, 2, 3}
+case("open_entry_clear_entry_of_trail0", "open_entry", "anchored", {"stored": _clear64, "secret_configured": False}, result={"body_hash": _clear64["body_hash"]},
+     base=None, mutation=None)
+
+# C-52 (b): a null optional argument is an absent one; a wrong type is `field`, tested before the object is read
+_three = _case_named("anchor_three_batches")
+case("anchor_three_batches_batch_sigs_null", "verify_anchor", "anchored", {**_three["args"], "batch_sigs": None}, result={"root": _three["result"]["root"], "batches_root": None},
+     base="anchor_three_batches", mutation="batch_sigs null is absent: the root is not judged")
+for name_, base_, edits_ in (
+    ("entry_audit_secret_not_hex", "entry_a_action", {"audit_secret_hex": "zz"}), ("entry_audit_secret_a_number", "entry_a_action", {"audit_secret_hex": 5}),
+    ("entry_member_key_a_list", "entry_a_action", {"member_key_hex": [1]}), ("entry_secret_configured_text", "entry_a_action", {"secret_configured": "yes"}),
+    ("batch_member_key_a_number", "batch_batch1", {"member_key_hex": 7}), ("batch_leaves_text", "batch_batch1", {"leaves": "x"}),
+    ("anchor_batch_sigs_a_list", "anchor_three_batches", {"batch_sigs": []}), ("anchor_chain_seq_a_number", "anchor_three_batches", {"chain_seq": 1}),
+    ("anchor_chain_root_a_number", "anchor_three_batches", {"chain_root": 1}), ("anchor_member_key_text", "anchor_three_batches", {"member_key_hex": "not hex"}),
+    ("drain_genesis_entry_a_number", "drain", {"genesis_entry": 5}), ("drain_member_key_a_list", "drain", {"member_key_hex": []}),
+    ("proof_member_key_a_number", "proof_anchored", {"member_key_hex": 3})):
+  src_ = _case_named(base_)
+  case("aux_wrong_type_" + name_, src_["op"], src_["context"], {**src_["args"], **edits_}, "field", base=base_, mutation="optional argument of the wrong type: " + json.dumps(edits_))
+  COUPLED["aux_wrong_type_" + name_] = {0, 1, 2, 3}
+
+# Found by the differential corpus of C-53 (the `resigned` and `aux_arg` classes). C-9 stage 2: with the member key given, a signed member id of another type is not
+# the member id of the signer: `binding`, never `field`. C-51 (b): the pairs of a `leaves` argument are read, in index order, before their count is compared with
+# tree_size: a pair that is not [entry_hash, sig] is `field`, not `ranges_invalid`.
+_opened_ = copy.deepcopy(_case_named("entry_a_opened")["args"])
+_opened_["stored"]["header"]["author_member_id"] = 7
+_opened_["stored"] = resign_header(_opened_["stored"], "author_a")
+case("c53_entry_author_member_id_a_number_is_binding", "verify_entry", "anchored", _opened_, "binding", base="entry_a_opened",
+     mutation="author_member_id 7 (a number), signed again, member key given: stage 2 is binding")
+_drain_ = copy.deepcopy(_case_named("drain")["args"])
+_drain_["value"] = resign_flat("drain", {**_drain_["value"], "member_id": 7}, "author_b")
+case("c53_drain_member_id_a_number_is_binding", "verify_drain", "anchored", _drain_, "binding", base="drain", mutation="member_id 7 (a number), signed again, member key given")
+_drain2_ = copy.deepcopy(_case_named("drain")["args"])
+_drain2_["value"] = resign_flat("drain", {**_drain2_["value"], "member_id": None}, "author_b")
+case("c53_drain_member_id_null_is_binding", "verify_drain", "anchored", _drain2_, "binding", base="drain", mutation="member_id null, signed again, member key given")
+for name_, leaves_ in (("one_number", [1]), ("one_empty_pair", [[]])):
+  args_ = {**copy.deepcopy(_case_named("batch_batch3")["args"]), "leaves": leaves_}
+  case("c53_batch_leaves_%s_is_field" % name_, "verify_batch", "anchored", args_, "field", base="batch_batch3",
+       mutation="leaves %s: a pair that is not [entry_hash, sig] is read before the count is compared with tree_size" % json.dumps(leaves_))
+  COUPLED["c53_batch_leaves_%s_is_field" % name_] = {3}
+
+# the member id of another type breaks stage 2 (binding) and the field rule of stage 3 on purpose: the first stage is the expected class
+COUPLED.update({"c53_entry_author_member_id_a_number_is_binding": {2, 3}, "c53_drain_member_id_a_number_is_binding": {2, 3}, "c53_drain_member_id_null_is_binding": {2, 3}})
+
 # --------------------------------------------------------------------------------------------------------- the file ---
 
 OPS = {
@@ -973,6 +1064,7 @@ OPS = {
   "verify_verifier_reply_bytes": "args { raw_hex }: the same for the verifier reply",
   "parse_list_reply_bytes": "args { raw_hex, caller_scope }: the same for the list reply",
   "parse_detail_reply_bytes": "args { raw_hex, caller_scope }: the same for the detail reply",
+  "open_entry": "args { stored, audit_secret_hex?, secret_configured? }: the plain body of a stored copy opened directly (C-52 a): it measures the whole envelope first (encoding), before body_hash, the digest and the decryption; result { body_hash } of the body it holds",
   "build_entry_form": "args { header, core, detail, private_key, secret_configured, nonce_hex? }: result { form } is `enc` or `body`; the form is chosen by kind (entry, deployment_genesis: enc), not by the seal; a nonce that is not 24 lowercase hex is field (C-45 b)",
   "build_entry": "args { header, core, detail, private_key, reason_len, secret_configured }: signs the entry whose detail also has reason = 'x' * reason_len. The form is chosen first: a kind entry or deployment_genesis off trail0 with secret_configured false is stored_form and nothing is signed (C-37 c). Then the depth (C-37 b) and unless its stored form (enc when secret_configured, else body) is above 393,216 bytes of canonical JSON, then record_too_large (rule 40c, C-20); result { stored_size } the canonical bytes of that stored form"
 }

@@ -13,7 +13,7 @@ import re
 
 from .audit_v2_encoding import (BATCH_CAP, BINDING, FIELD, MAX_SEQ12, ORDER, RANGE, AuditFormatError, canonical, check, check_bool,
                                 check_depth, check_enum, check_list, check_object, check_request_id, check_str, check_uint,
-                                loads_canonical)
+                                loads_canonical, read_list)
 from .audit_v2_formats import DETAIL_TYPES, KINDS, OUTCOMES, _PROTOCOL_CORE, verify_entry
 
 SCHEMA = 3
@@ -175,21 +175,21 @@ def _batch(item, where):
 
 
 def _anchor(item, where):
+  """One anchor of the reply, fields in the order of the schema (C-51 (b)): `void_reason` follows `status`; `batches` is an array of at most
+  `BATCH_CAP`, then every batch item in index order (R2), then no `batch_hash` twice in the anchor (R4, step 1a (ii))."""
   check_object(item, ("seq", "status", "committer", "sender", "root", "time_s", "batches"), ("void_reason",), where)
   check("u64", item["seq"], where + ".seq")
   status = check_enum(item["status"], ANCHOR_STATUSES, where + ".status")
-  _nullable("member_id", item["committer"], where + ".committer")
-  check("addr", item["sender"], where + ".sender")
-  check("hash", item["root"], where + ".root")
-  check("u64", item["time_s"], where + ".time_s")
   if (status == "void") != ("void_reason" in item):
     raise AuditFormatError(FIELD, where + ".void_reason: present exactly with status void")
   if status == "void":
     check_enum(item["void_reason"], VOID_REASONS, where + ".void_reason")
-  batches = check_list(item["batches"], where + ".batches")
+  _nullable("member_id", item["committer"], where + ".committer")
+  check("addr", item["sender"], where + ".sender")
+  check("hash", item["root"], where + ".root")
+  check("u64", item["time_s"], where + ".time_s")
+  batches = read_list(item["batches"], where + ".batches", _batch, BATCH_CAP)
   batch_list_rule(batches, where + ".batches")
-  for index, batch in enumerate(batches):
-    _batch(batch, f"{where}.batches[{index}]")
 
 
 def _stream(item, where):
@@ -209,20 +209,18 @@ def _conflict(item, where):
   check("epoch", item["epoch"], where + ".epoch")
   check_uint(item["nseq"], where + ".nseq")
   kind = check_enum(item["kind"], CONFLICT_KINDS, where + ".kind")
-  hashes = [check("hash", h, f"{where}.hashes[]") for h in check_list(item["hashes"], where + ".hashes")]
-  if len(hashes) != (1 if kind == "disappeared" else 2):
-    raise AuditFormatError(FIELD, where + ".hashes: one for disappeared, else two")
+  hashes = read_list(item["hashes"], where + ".hashes", lambda h, w: check("hash", h, w))
   _nullable("hash", item["canonical"], where + ".canonical")
+  if len(hashes) != (1 if kind == "disappeared" else 2):  # R3, after every field
+    raise AuditFormatError(FIELD, where + ".hashes: one for disappeared, else two")
 
 
-def _members(members):
-  for index, item in enumerate(check_list(members, "members")):
-    where = f"members[{index}]"
-    check_object(item, ("member_id", "node", "added_seq", "removed_seq"), where=where)
-    check("member_id", item["member_id"], where + ".member_id")
-    _nullable("addr", item["node"], where + ".node")
-    check("u64", item["added_seq"], where + ".added_seq")
-    check("u64", item["removed_seq"], where + ".removed_seq")
+def _member(item, where):
+  check_object(item, ("member_id", "node", "added_seq", "removed_seq"), where=where)
+  check("member_id", item["member_id"], where + ".member_id")
+  _nullable("addr", item["node"], where + ".node")
+  check("u64", item["added_seq"], where + ".added_seq")
+  check("u64", item["removed_seq"], where + ".removed_seq")
 
 
 def _chain_rules(reply, chain, anchors):
@@ -245,13 +243,11 @@ def _resolved(anchor):
 
 
 def batch_list_rule(batches, where="batches"):
-  """Step 1a (C-43). `batches` of one anchor: (i) at most `BATCH_CAP` items, tested on the array before any item is read, so a longer list
-  is `field` whatever it holds; (ii) no `batch_hash` twice in one anchor, so one batch has one result per anchor (the same hash in two
-  anchors is allowed: rejected for `time` at one, it can count at a later one, rule 13). Items that are not objects with a text
-  `batch_hash` are left to the shape check."""
-  if len(batches) > BATCH_CAP:
-    raise AuditFormatError(FIELD, f"{where}: at most {BATCH_CAP} batches in one anchor (C-43 step 1a)")
-  hashes = [b["batch_hash"] for b in batches if type(b) is dict and type(b.get("batch_hash")) is str]
+  """Step 1a (C-43, C-51 (b)). `batches` of one anchor: (i) at most `BATCH_CAP` items, tested on the array before any item is read (`_anchor`,
+  `read_list`), so a longer list is `field` whatever it holds; (ii) this function, called after every item is read: no `batch_hash` twice in
+  one anchor, so one batch has one result per anchor (the same hash in two anchors is allowed: rejected for `time` at one, it can count at a
+  later one, rule 13)."""
+  hashes = [b["batch_hash"] for b in batches]
   if len(set(hashes)) != len(hashes):
     raise AuditFormatError(FIELD, f"{where}: no batch_hash twice in one anchor (C-43 step 1a)")
 
@@ -363,7 +359,9 @@ def stream_prefix_rule(reply, prefix):
   """Step 4a (C-43, C-44). `verified_through` is derived: the last position of the contiguous prefix of positions whose entries count at a
   final anchor. A reply holds no `ranges`, so only the necessary conditions are tested: (a) the sum of `verified_through` (null as 0) is at
   most `counts.verified`; (b) a stream with a `two_entries` fork that has no canonical entry stops below its `nseq`; (c) with
-  `membership_check: complete` a stream with `verified_through` of 1 or more has an author that is a member at an anchor that counts a batch."""
+  `membership_check: complete` a stream with `verified_through` of 1 or more has an author that is a member at an anchor that counts a batch;
+  (d) (C-50) position 0 is in one stream per trail: among the streams of one `pre_anchoring` value at most one has `head` 0 or `verified_through` 0
+  (null is not 0)."""
   streams, chain = reply["streams"], reply["chain"]
   if sum(s["verified_through"] or 0 for s in streams) > reply["counts"]["verified"]:
     raise AuditFormatError(FIELD, "streams: the verified_through of every stream adds up to at most counts.verified (C-43 step 4a a)")
@@ -379,6 +377,12 @@ def stream_prefix_rule(reply, prefix):
       raise AuditFormatError(FIELD, f"streams[{index}].verified_through: below the fork at nseq {fork} that has no canonical entry (C-43 step 4a b)")
     if chain is not None and reply["membership_check"] == "complete" and (through or 0) >= 1 and not counted_for(reply, stream["author"], int(chain["last_seq"])):
       raise AuditFormatError(FIELD, f"streams[{index}].verified_through: the author is a member at an anchor that counts a batch (C-44 step 4a c)")
+  genesis_streams = {}
+  for index, stream in enumerate(streams):
+    if stream["head"] == 0 or stream["verified_through"] == 0:
+      if stream["pre_anchoring"] in genesis_streams:
+        raise AuditFormatError(FIELD, f"streams[{index}]: position 0 is in one stream per trail, streams[{genesis_streams[stream['pre_anchoring']]}] shows it (C-50 step 4a d)")
+      genesis_streams[stream["pre_anchoring"]] = index
 
 
 def duplicate_rule(duplicate_check, claimed):
@@ -427,8 +431,47 @@ def _derive(reply):
   genesis_rule(reply["genesis"], chain)
 
 
+def _blame(item, where):
+  check_object(item, ("node", "reason"), where=where)
+  check("addr", item["node"], where + ".node")
+  check_enum(item["reason"], BLAME_REASONS, where + ".reason")
+
+
+def _duplicate_request(item, where):
+  check_object(item, ("request_id", "authors"), where=where)
+  check_request_id(item["request_id"], "action", where + ".request_id")
+  authors = read_list(item["authors"], where + ".authors", lambda a, w: check("addr", a, w))
+  if len(authors) < 2:  # R3, then R4
+    raise AuditFormatError(FIELD, where + ".authors: a duplicate has at least two signers")
+  if any(not a < b for a, b in zip(authors, authors[1:])):
+    raise AuditFormatError(ORDER, where + ".authors: must be strictly ascending")
+
+
+def _counts(counts, names, where):
+  check_object(counts, names, where=where)
+  for name in names:
+    check_uint(counts[name], f"{where}.{name}")
+
+
+def _unrecognised(item, where):
+  check_object(item, ("author", "entry_id"), where=where)
+  check("addr", item["author"], where + ".author")
+  check("id128", item["entry_id"], where + ".entry_id")
+
+
+def _drain(item, where):
+  check_object(item, ("node", "state", "heads", "covered"), where=where)
+  check("addr", item["node"], where + ".node")
+  check_enum(item["state"], DRAIN_STATES, where + ".state")
+  heads, covered = check_uint(item["heads"], where + ".heads"), check_uint(item["covered"], where + ".covered")
+  if covered > heads:  # R5 of the element
+    raise AuditFormatError(FIELD, where + ".covered: at most heads")
+
+
 def parse_verifier_reply(reply):
-  """Shape, value rules, orders and the cross-field rules of D. Returns `reply`."""
+  """Shape, value rules, orders and the cross-field rules of D, in the one order of C-51: R1 the key set, R2 every field in the order of the
+  schema (a list: its cap, then each element whole), R3 counts, R4 the order of each list in schema order, R5 the cross-field rules and the
+  derivation chain. The first failing rule gives the class. Returns `reply`."""
   check_depth(reply)  # C-45 (d)
   check_object(reply, _REPLY, where="verifier reply")
   _schema(reply["schema"], "verifier reply.schema")
@@ -443,57 +486,28 @@ def parse_verifier_reply(reply):
   check_enum(reply["membership_check"], MEMBERSHIP_CHECKS, "membership_check")
   check_enum(reply["membership_log"], MEMBERSHIP_LOGS, "membership_log")
   _nullable("u64", reply["resolved_through"], "resolved_through")
-  anchors = check_list(reply["anchors"], "anchors")
-  for index, item in enumerate(anchors):
-    _anchor(item, f"anchors[{index}]")
-  _u64_order([a["seq"] for a in anchors], "anchors")
-  streams = check_list(reply["streams"], "streams")
-  for index, item in enumerate(streams):
-    _stream(item, f"streams[{index}]")
-  if any(not a < b for a, b in zip([(s["author"], s["epoch"]) for s in streams], [(s["author"], s["epoch"]) for s in streams][1:])):
-    raise AuditFormatError(ORDER, "streams: must be strictly ascending by (author, epoch)")
-  check_object(reply["counts"], ("verified", "unanchored", "unavailable", "disputed"), where="counts")
-  for name, value in reply["counts"].items():
-    check_uint(value, "counts." + name)
-  for index, item in enumerate(check_list(reply["conflicts"], "conflicts")):
-    _conflict(item, f"conflicts[{index}]")
-  for index, item in enumerate(check_list(reply["blame"], "blame")):
-    check_object(item, ("node", "reason"), where=f"blame[{index}]")
-    check("addr", item["node"], f"blame[{index}].node")
-    check_enum(item["reason"], BLAME_REASONS, f"blame[{index}].reason")
+  anchors = read_list(reply["anchors"], "anchors", _anchor)
+  streams = read_list(reply["streams"], "streams", _stream)
+  _counts(reply["counts"], ("verified", "unanchored", "unavailable", "disputed"), "counts")
+  read_list(reply["conflicts"], "conflicts", _conflict)
+  read_list(reply["blame"], "blame", _blame)
   check_enum(reply["duplicate_check"], DUPLICATE_CHECKS, "duplicate_check")
-  requests = check_list(reply["duplicate_requests"], "duplicate_requests")
-  for index, item in enumerate(requests):
-    where = f"duplicate_requests[{index}]"
-    check_object(item, ("request_id", "authors"), where=where)
-    check_request_id(item["request_id"], "action", where + ".request_id")
-    authors = [check("addr", a, where + ".authors[]") for a in check_list(item["authors"], where + ".authors")]
-    if len(authors) < 2:
-      raise AuditFormatError(FIELD, where + ".authors: a duplicate has at least two signers")
-    if any(not a < b for a, b in zip(authors, authors[1:])):
-      raise AuditFormatError(ORDER, where + ".authors: must be strictly ascending")
-  if any(not a < b for a, b in zip([r["request_id"] for r in requests], [r["request_id"] for r in requests][1:])):
-    raise AuditFormatError(ORDER, "duplicate_requests: must be strictly ascending by request_id")
-  check_object(reply["bodies"], ("read", "key_missing", "corrupt"), where="bodies")
-  for name, value in reply["bodies"].items():
-    check_uint(value, "bodies." + name)
-  for index, item in enumerate(check_list(reply["unrecognised"], "unrecognised")):
-    check_object(item, ("author", "entry_id"), where=f"unrecognised[{index}]")
-    check("addr", item["author"], f"unrecognised[{index}].author")
-    check("id128", item["entry_id"], f"unrecognised[{index}].entry_id")
-  for index, item in enumerate(check_list(reply["drains"], "drains")):
-    where = f"drains[{index}]"
-    check_object(item, ("node", "state", "heads", "covered"), where=where)
-    check("addr", item["node"], where + ".node")
-    check_enum(item["state"], DRAIN_STATES, where + ".state")
-    heads, covered = check_uint(item["heads"], where + ".heads"), check_uint(item["covered"], where + ".covered")
-    if covered > heads:
-      raise AuditFormatError(FIELD, where + ".covered: at most heads")
+  requests = read_list(reply["duplicate_requests"], "duplicate_requests", _duplicate_request)
+  _counts(reply["bodies"], ("read", "key_missing", "corrupt"), "bodies")
+  read_list(reply["unrecognised"], "unrecognised", _unrecognised)
+  read_list(reply["drains"], "drains", _drain)
   if reply["members"] is not None:
-    _members(reply["members"])
-  for note in check_list(reply["notes"], "notes"):
-    check_enum(note, NOTES, "notes[]")
-  # cross-field rules (D: chain, resolved_through, anchors, members, genesis)
+    read_list(reply["members"], "members", _member)
+  read_list(reply["notes"], "notes", lambda note, where: check_enum(note, NOTES, "notes[]"))
+  # R4: the order of each list, in schema order
+  _u64_order([a["seq"] for a in anchors], "anchors")
+  keys = [(s["author"], s["epoch"]) for s in streams]
+  if any(not a < b for a, b in zip(keys, keys[1:])):
+    raise AuditFormatError(ORDER, "streams: must be strictly ascending by (author, epoch)")
+  ids = [r["request_id"] for r in requests]
+  if any(not a < b for a, b in zip(ids, ids[1:])):
+    raise AuditFormatError(ORDER, "duplicate_requests: must be strictly ascending by request_id")
+  # R5: cross-field rules (D: chain, resolved_through, anchors, members, genesis)
   if chain is None:
     if reply["resolved_through"] is not None or anchors or reply["members"] is not None:
       raise AuditFormatError(FIELD, "chain: null leaves resolved_through and members null and anchors empty")
@@ -525,19 +539,8 @@ def verify_verifier_reply(reply, ctx):
 # not carry), that a row is one the caller may read, and the Super-Tenant Admin decision, which is a parameter of the
 # parsers, `caller_scope` (C-38 (d)): "admin" or "reader", given by the trusted side and never read from the reply.
 
-def _row_object(value, where):
-  check_object(value, ("kind", "id"), where=where)
-  return check_str(value["kind"], where + ".kind"), check_str(value["id"], where + ".id")
-
-
-def _row_actor(value, where):
-  check_object(value, ("id", "role", "source"), where=where)
-  if value["id"] is not None:
-    check_str(value["id"], where + ".id")
-  return check_str(value["role"], where + ".role"), check_str(value["source"], where + ".source"), value["id"]
-
-
 def _row_shape(row, where):
+  """R1 and R2 of a row, in the order of `_ROW` (C-51 (b)): `object` and `actor` are nested objects, read whole at their own place."""
   check_object(row, _ROW, where=where)
   check("hash", row["entry_hash"], where + ".entry_hash")
   check("id128", row["entry_id"], where + ".entry_id")
@@ -547,8 +550,16 @@ def _row_shape(row, where):
   check_uint(row["occurred_at"], where + ".occurred_at")
   check_str(row["tenant_id"], where + ".tenant_id")
   check_str(row["action"], where + ".action")
+  check_object(row["object"], ("kind", "id"), where=where + ".object")
+  check_str(row["object"]["kind"], where + ".object.kind")
+  check_str(row["object"]["id"], where + ".object.id")
   check_enum(row["outcome"], OUTCOMES, where + ".outcome")
   check_enum(row["type"], DETAIL_TYPES, where + ".type")
+  check_object(row["actor"], ("id", "role", "source"), where=where + ".actor")
+  if row["actor"]["id"] is not None:
+    check_str(row["actor"]["id"], where + ".actor.id")
+  check_str(row["actor"]["role"], where + ".actor.role")
+  check_str(row["actor"]["source"], where + ".actor.source")
   if row["reason"] is not None:
     check_str(row["reason"], where + ".reason")
   check_bool(row["decision"], where + ".decision")
@@ -644,8 +655,6 @@ def parse_row(row, where, caller_scope):
   """One row of a list reply, or the `entry` of a detail reply, for a caller of `caller_scope`. Returns `row`."""
   _scope(caller_scope)
   _row_shape(row, where)
-  _row_object(row["object"], where + ".object")
-  _row_actor(row["actor"], where + ".actor")
   _row_state(row, where)
   _row_kind(row, where)
   _row_privacy(row, where, caller_scope)
@@ -659,11 +668,7 @@ def parse_list_reply(reply, caller_scope):
   check_depth(reply)  # C-45 (d)
   check_object(reply, _LIST, where="list reply")
   _schema(reply["schema"], "list reply.schema")
-  rows = check_list(reply["entries"], "list reply.entries")
-  if len(rows) > LIST_MAX:
-    raise AuditFormatError(RANGE, f"list reply.entries: at most {LIST_MAX} rows (limit is 1 to {LIST_MAX})")
-  for index, row in enumerate(rows):
-    parse_row(row, f"entries[{index}]", caller_scope)
+  rows = read_list(reply["entries"], "list reply.entries", lambda row, where: parse_row(row, where, caller_scope), LIST_MAX, RANGE)
   cursor = _nullable("hash", reply["next_cursor"], "list reply.next_cursor")
   check_bool(reply["streams_incomplete"], "list reply.streams_incomplete")
   anchoring = check_enum(reply["anchoring"], ANCHORING, "list reply.anchoring")
@@ -740,6 +745,11 @@ def parse_detail_reply(reply, caller_scope):
     check("hash", anchor["root"], "detail reply.anchor.root")
     check("u64", anchor["time_s"], "detail reply.anchor.time_s")
   facts = reply["node_facts"]
+  if caller_scope == "reader":  # `node_facts` sits before `finalized_block` in the schema: read whole at its place (C-51 (b) R2)
+    if facts is not None:
+      raise AuditFormatError(FIELD, "node_facts: null for a caller who is not the Super-Tenant Admin (D)")
+  else:
+    _node_facts(row, facts, "detail reply.node_facts")
   block = _nullable("u64", reply["finalized_block"], "detail reply.finalized_block")
   state = row["state"]
   if (row["kind"] == "deployment_genesis") != (nseq == 0) or (row["kind"] == "stream_opened") != (nseq == 1):
@@ -756,11 +766,6 @@ def parse_detail_reply(reply, caller_scope):
     raise AuditFormatError(FIELD, "anchor.seq: equals entry.anchor_seq (C-35 f)")
   if state == "anchored" and block is None:
     raise AuditFormatError(FIELD, "finalized_block: an anchored entry was judged at a finalized block")
-  if caller_scope == "reader":
-    if facts is not None:
-      raise AuditFormatError(FIELD, "node_facts: null for a caller who is not the Super-Tenant Admin (D)")
-  else:
-    _node_facts(row, facts, "detail reply.node_facts")
   return reply
 
 

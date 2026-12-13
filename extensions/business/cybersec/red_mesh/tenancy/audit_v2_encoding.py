@@ -135,8 +135,10 @@ def check_depth(value, limit=MAX_DEPTH):
 
 
 def scan_depth(raw, limit):
-  """C-45 (d) (i): the open containers of JSON `raw` outside string literals, read left to right, without parsing: more than `limit`
-  at any point is `encoding`, whatever else is wrong with the bytes. Used on the authenticated plaintext of an `enc` entry."""
+  """C-45 (d) (i), C-51 (a) P1: the open containers of JSON `raw` outside string literals, read left to right over the whole text, without
+  parsing: more than `limit` at any point is `encoding`, whatever else is wrong with the bytes. A closing bracket with nothing open leaves
+  the counter at 0 and the scan goes on. Called first by `loads_canonical` (so by every reader of bytes), and by `open_entry` with the
+  plaintext's own limit."""
   depth, in_string, escaped = 0, False, False
   for byte in raw:
     if in_string:
@@ -153,7 +155,15 @@ def scan_depth(raw, limit):
       if depth > limit:
         raise AuditFormatError(ENCODING, f"more than {limit} nested objects and arrays")
     elif byte in (0x7D, 0x5D):
-      depth -= 1
+      depth = max(0, depth - 1)
+
+
+def check_optional(value, kind, where):
+  """C-52 (b): an optional argument of a format-layer function. An explicit null is an absent argument (returns None); a value of another
+  type than `kind` is `field`, decided before the object is read, never an exception of the language."""
+  if value is not None and type(value) is not kind:
+    raise AuditFormatError(FIELD, f"{where}: {kind.__name__} or null is required")
+  return value
 
 
 def check_object(value, required, optional=(), where="object"):
@@ -175,6 +185,18 @@ def check_list(value, where):
   return value
 
 
+def read_list(value, where, read, cap=None, cap_code=FIELD):
+  """C-51 (b) R2, the one way a list field is read: it is an array (`field`), then its cap on the array length before any element is read
+  (`cap_code`), then every element fully validated by `read(item, where_of_item)` in index order. The count equality (R3) and the order and
+  uniqueness rules (R4) of the list are tested by the caller afterwards. Returns the array."""
+  items = check_list(value, where)
+  if cap is not None and len(items) > cap:
+    raise AuditFormatError(cap_code, f"{where}: at most {cap} items")
+  for index, item in enumerate(items):
+    read(item, f"{where}[{index}]")
+  return items
+
+
 def check_ascending(items, where):
   """Strictly ascending (so no duplicates); `items` are strings or tuples already comparable."""
   if any(not a < b for a, b in zip(items, items[1:])):
@@ -182,6 +204,15 @@ def check_ascending(items, where):
 
 
 # --- canonical JSON (RFC 8785 restricted to objects, arrays, strings, uint integers, booleans, null) -----------------
+
+class _RawInt:
+  """An integer token outside 0..2^53 - 1 that `loads_canonical` met: kept as its text so that the syntax of the whole input is judged before
+  the range (C-51 (a) P2 before P3). Never leaves the parser."""
+  __slots__ = ("text",)
+
+  def __init__(self, text):
+    self.text = text
+
 
 def canonical(value):
   """UTF-8 bytes of the JCS form of `value`. Keys are ASCII (so the UTF-16 order is the code point order). A float, a
@@ -206,6 +237,8 @@ def _canonical(value, depth):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
   if value is None or type(value) is bool:
     return json.dumps(value)
+  if type(value) is _RawInt:
+    return value.text
   if type(value) is int:
     if not 0 <= value <= MAX_UINT:
       raise AuditFormatError(RANGE, f"integer {value} is outside 0..2^53 - 1 (larger chain values are u64 strings)")
@@ -217,28 +250,35 @@ def _no_float(text):
   raise AuditFormatError(ENCODING, f"number {text!r} is not an integer")
 
 
-def _parse_int(text):
-  """The parser's integer hook: a token of more than 16 digits is out of range whatever the interpreter's digit limit is, and is
-  never converted (so a hostile 5,000-digit integer is `range` here as in the other language)."""
-  if len(text.lstrip("-")) > 16:
-    raise AuditFormatError(RANGE, "an integer far outside 0..2^53 - 1")
-  return int(text)
-
-
 def loads_canonical(raw):
   """Parse `raw` bytes and accept them only when they are exactly the canonical form of what they hold. That one rule
   refuses whitespace, unsorted keys, a duplicate key (the parser keeps one, so the canonical form is shorter), `-0` and
-  escapes the canonical form would not use; floats and NaN are refused by the parser hooks."""
+  escapes the canonical form would not use; floats and NaN are refused by the parser hooks. C-51 (a): three phases over the whole
+  text, a later one reported only when every earlier one passed: P1 the depth scan (`encoding`), P2 syntax and token form (`encoding`),
+  P3 an integer token outside 0..2^53 - 1 (`range`, judged on the token text and never converted; the first is remembered and reported
+  after P2 has passed the whole text)."""
   if type(raw) is not bytes:
     raise AuditFormatError(ENCODING, "bytes are required")
+  scan_depth(raw, MAX_DEPTH)
+  out_of_range = []
+
+  def parse_int(text):
+    if text != "-0" and (text.startswith("-") or len(text) > 16 or int(text) > MAX_UINT):
+      out_of_range.append(text)
+      return _RawInt(text)
+    return int(text)
+
   try:
-    value = json.loads(raw.decode("utf-8"), parse_float=_no_float, parse_constant=_no_float, parse_int=_parse_int)
+    value = json.loads(raw.decode("utf-8"), parse_float=_no_float, parse_constant=_no_float, parse_int=parse_int)
+    same = canonical(value) == raw
   except AuditFormatError:
     raise
   except (ValueError, RecursionError) as error:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
     raise AuditFormatError(ENCODING, f"not JSON: {error}") from None
-  if canonical(value) != raw:
+  if not same:
     raise AuditFormatError(ENCODING, "not the canonical (RFC 8785) form of its own content")
+  if out_of_range:
+    raise AuditFormatError(RANGE, "an integer outside 0..2^53 - 1")
   return value
 
 

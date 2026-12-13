@@ -1,6 +1,7 @@
 """Runs one case of `fixtures/audit_v2_vectors.json` against the Python implementation: the `ops` table of the file."""
 import json
 import os
+import re
 
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_keys as k
@@ -21,18 +22,30 @@ def context(spec):
   return TrailContext(spec["ns"], spec["evm_chain_id"], spec["registry"])
 
 
+def _bytes(args, name):
+  """An optional hex argument as the bytes the library takes. Null and absent are one (C-52 (b)); a value that is not a text of whole bytes (a
+  number, a list, `x`) is handed on as it is, so the library judges its type (`field`)."""
+  value = args.get(name)
+  return bytes.fromhex(value) if type(value) is str and re.fullmatch(r"([0-9a-f]{2})*", value) else value
+
+
 def _key(args):
-  return bytes.fromhex(args["member_key_hex"]) if "member_key_hex" in args else None
+  return _bytes(args, "member_key_hex")
 
 
 def _pairs(items):
-  return None if items is None else [tuple(item) for item in items]
+  return [tuple(item) if type(item) is list else item for item in items] if type(items) is list else items
 
 
 def _entry(args, ctx):
-  out = f.verify_entry(args["stored"], ctx, bytes.fromhex(args["audit_secret_hex"]) if "audit_secret_hex" in args else None,
-                       args.get("secret_configured"), _key(args))
+  out = f.verify_entry(args["stored"], ctx, _bytes(args, "audit_secret_hex"), args.get("secret_configured"), _key(args))
   return {"entry_hash": out["entry_hash"], "body_hash": out["body_hash"]}
+
+
+def _open_entry(args, ctx):
+  """The body of a stored copy opened directly (C-52 (a)): `{ body_hash }` of what was read."""
+  body = f.open_entry(args["stored"], _bytes(args, "audit_secret_hex"), ctx.genesis)
+  return {"body_hash": f.body_hash(body["core"], body["detail"])}
 
 
 def _batch(args, ctx):
@@ -93,7 +106,8 @@ def _build_entry(args, ctx):
 
 
 def _build_entry_form(args, ctx):
-  sealed = {"audit_secret": bytes(32), "nonce": args.get("nonce_hex", "00" * 12)} if args["secret_configured"] else {}
+  nonce = "00" * 12 if args.get("nonce_hex") is None else args["nonce_hex"]  # null is absent (C-52 (b)); the library judges any other value
+  sealed = {"audit_secret": bytes(32), "nonce": nonce} if args["secret_configured"] else {}
   out = f.build_entry(args["header"], args["core"], args["detail"], args["private_key"], ctx=ctx, **sealed)
   return {"form": "enc" if "enc" in out else "body"}
 
@@ -104,7 +118,7 @@ OPS = {
   "build_marker": _build_marker, "build_inventory": _build_inventory, "build_batch": _build_batch,
   "drain_storable": _drain_storable, "build_entry": _build_entry,
   "loads_canonical": lambda args, ctx: {"canonical_hex": canonical(loads_canonical(bytes.fromhex(args["raw_hex"]))).hex()},
-  "verify_entry": _entry, "verify_batch": _batch, "verify_anchor": _anchor,
+  "verify_entry": _entry, "open_entry": _open_entry, "verify_batch": _batch, "verify_anchor": _anchor,
   "verify_marker": lambda args, ctx: f.verify_marker(args["value"], ctx),
   "verify_inventory": lambda args, ctx: f.verify_inventory(args["value"], ctx),
   "verify_drain": lambda args, ctx: f.verify_drain(args["value"], ctx, _key(args), args.get("genesis_entry")),
@@ -136,8 +150,7 @@ def case_checks(case, contexts):
   args, ctx = case["args"], context(contexts[case["context"]])
   op = case["op"]
   if op == "verify_entry":
-    return f.entry_checks(args["stored"], ctx, bytes.fromhex(args["audit_secret_hex"]) if "audit_secret_hex" in args else None,
-                          args.get("secret_configured"), _key(args))
+    return f.entry_checks(args["stored"], ctx, _bytes(args, "audit_secret_hex"), args.get("secret_configured"), _key(args))
   if op == "verify_batch":
     return f.batch_checks(args["stored"], ctx, _key(args), _pairs(args.get("leaves")))
   if op == "verify_anchor":
