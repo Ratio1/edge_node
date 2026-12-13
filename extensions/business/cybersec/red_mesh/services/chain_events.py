@@ -93,4 +93,5 @@ AUDIT_ENTRY = register(EventType(
   read_back=_audit_read_back, find_event=_audit_find_event,
   author=lambda entry: entry.get("node"),  # `node` is in the entry hash: only the author node sends it
   on_new=lambda refs, entry: refs.ensure_start(entry["seq"]),
-  check=_audit_check))
+  check=_audit_check,
+  ready=lambda row: row.get("confirmed") is True))  # a hash goes out only after the trail check has seen its entry

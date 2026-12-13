@@ -344,8 +344,8 @@ class ChainService:
     if event.author(payload) not in (None, getattr(self.owner, "ee_addr", None)):
       return {"state": "not_author", "ref": ref}  # another node sends it: no row of ours
     refs = self.refs
-    if event.on_new is not None and refs.get(ref) is None:
-      event.on_new(refs, payload)
+    if event.on_new is not None:
+      event.on_new(refs, payload)  # idempotent, and read once per process
     return {"state": refs.ensure_row(event_type, content_hash, fields, self._now())["state"], "ref": ref}
 
   def status(self, ref):

@@ -8,11 +8,17 @@ Rules the code below keeps:
 - Nothing here ever fails an audited action. The hook and the post-append write catch every error and log the exception type.
 - A row is written once. A second write of the same entry (`chain_service.enqueue` after `append`, beside the intent row) changes nothing.
 - A row is written by its author only: another node's entry (a replayed request) gets no row, so no field is shared between nodes.
-- The open list is per node (`chainref_open:<node>`): it names the rows this node still has to settle or re-check.
+- The open list is per node (`chainref_open:<node>`): ONE value, `{row field: {since}}`, rewritten as a whole, so a tick reads and costs by the
+  open rows only, never by history (a removed hash field would stay as a tombstone). Only this node's process writes it, under `_OPEN_LOCK`,
+  and keeps a copy on the owner: a write is one store call, a read after the first one is none.
+- A hash is sent only after the entry is seen in the trail (`confirmed`, by the re-read at least `READBACK_SECONDS` after the row): the intent
+  row may exist before, but an append that lost the slot race (or never completed) leaves a row that is marked `in_trail=false` and is never sent.
+  The whole entry stays in the row until the last trail check because the replaced entry exists nowhere else (the split list is written from it).
 - The trail check compares the stored entry at `seq` with the row's own. A different slot, or an empty slot after the grace, sets
   `in_trail=false` and copies the whole entry to the split list, so every reader finds it. V1 can overwrite an entry silently
   (design 9); this makes it visible, it does not prevent it.
 """
+import threading
 import time
 
 from .config import get_attestation_config
@@ -44,6 +50,9 @@ def recording_on(owner):
     return bool(get_attestation_config(owner)["RECORDING"])
   except Exception:
     return False
+
+
+_OPEN_LOCK = threading.RLock()  # the open list of a node is rewritten as a whole: its writers (the append path, the tick) take turns
 
 
 def row_field(event_type, content_hash):
@@ -81,19 +90,49 @@ class ChainRefs:
   def put(self, field, row):
     self._set(self.rows_key, field, row)
 
+  def _open(self):
+    """This node's open list `{field: {since}}`: the copy on the owner, read from the store once."""
+    cache = self.owner.__dict__.setdefault("_chainref_open", {})
+    if self.open_key not in cache:
+      value = self.owner.chainstore_hget(hkey=self.open_key, key="list")
+      cache[self.open_key] = dict(value) if isinstance(value, dict) else {}
+    return cache[self.open_key]
+
   def open_fields(self):
     """The row fields this node still has to settle or re-check, in no order."""
-    fields = self.owner.chainstore_hkeys(hkey=self.open_key) or []
-    return [field for field in fields if self.owner.chainstore_hget(hkey=self.open_key, key=field) is not None]
+    with _OPEN_LOCK:
+      return list(self._open())
+
+  def _write_open(self, value):
+    self._set(self.open_key, "list", value)
+    self.owner.__dict__.setdefault("_chainref_open", {})[self.open_key] = value
 
   def add_open(self, field, now):
-    self._set(self.open_key, field, {"since": now})
+    with _OPEN_LOCK:
+      current = self._open()
+      if field not in current:
+        self._write_open({**current, field: {"since": now}})
 
   def drop_open(self, field):
-    self._set(self.open_key, field, None)
+    with _OPEN_LOCK:
+      current = self._open()
+      if field in current:
+        self._write_open({key: value for key, value in current.items() if key != field})
 
   def add_split(self, entry):
     self._set(self.split_key, entry["entry_hash"], entry)
+
+  def splits(self, limit=200):
+    """The entries the trail check found replaced, `{entry_hash: entry}` (at most `limit`, newest seq first). Never raises."""
+    found = {}
+    try:
+      for key in self.owner.chainstore_hkeys(hkey=self.split_key) or []:
+        value = self.owner.chainstore_hget(hkey=self.split_key, key=key)
+        if isinstance(value, dict) and isinstance(value.get("seq"), int):
+          found[key] = value
+    except Exception:
+      return {}
+    return dict(sorted(found.items(), key=lambda item: -item[1]["seq"])[:limit])
 
   def put_status(self, node, value):
     self._set(self.status_key, node, value)
@@ -113,36 +152,45 @@ class ChainRefs:
 
   def ensure_start(self, seq):
     """Written once per node while no node has written it. CStore has no compare-and-set: two nodes that start in the same moment
-    both write (each its own field), and `start` takes the lowest."""
+    both write (each its own field), and `start` takes the lowest. Once seen, it is not read again by this process."""
+    if self.owner.__dict__.get("_chainref_started") == self.start_key:
+      return
     if self.start() is None:
       self._set(self.start_key, f"seq:{self.node}", seq)
+    self.owner.__dict__["_chainref_started"] = self.start_key
 
   def apply(self, field, row, updates, done):
-    """Persist the changes of a check or a settle step; a settled row leaves the open list. Returns the new row."""
+    """Persist the changes of a check or a settle step; a settled row leaves the open list. Returns the new row. A change that changes
+    nothing is not written."""
     if updates:
-      row = {**row, **updates}
-      self.put(field, row)
+      changed = {**row, **updates}
+      if changed != row:
+        row = changed
+        self.put(field, row)
     if done:
       self.drop_open(field)
     return row
+
+  def new_row(self, event_type, content_hash, fields, now):
+    return {"event_type": event_type, "content_hash": content_hash, "state": "stored", "tx_hash": None,
+            "first_sent_block": None, "block": None, "chain_time": None, "attempts": 0, "resends": 0, "sent_at": None,
+            "recorded_seen_at": None, "stored_at": now, "node": self.node, **fields}
 
   def ensure_row(self, event_type, content_hash, fields, now):
     """Write the row and its open-list field unless the row exists. Returns the row."""
     field = row_field(event_type, content_hash)
     row = self.get(field)
     if row is None:
-      row = {"event_type": event_type, "content_hash": content_hash, "state": "stored", "tx_hash": None,
-             "first_sent_block": None, "block": None, "chain_time": None, "attempts": 0, "resends": 0, "sent_at": None,
-             "recorded_seen_at": None, "stored_at": now, "node": self.node, **fields}
+      row = self.new_row(event_type, content_hash, fields, now)
       self.add_open(field, now)  # first: an open field with no row is dropped by the sweep, a row with no open field is never settled
       self.put(field, row)
-    elif row.get("state") in ("stored", "sent") and self.owner.chainstore_hget(hkey=self.open_key, key=field) is None:
+    elif row.get("state") in ("stored", "sent") and field not in self.open_fields():
       self.add_open(field, now)
     return row
 
 
 def entry_row_fields(entry):
-  return {"entry": entry, "in_trail": True}
+  return {"entry": entry, "in_trail": True, "confirmed": False}  # `confirmed`: the trail check saw the entry in the trail; only then is the hash sent
 
 
 def _now(owner):
@@ -158,13 +206,30 @@ def write_row(refs, entry):
   return refs.ensure_row(EVENT_TYPE, entry["entry_hash"], entry_row_fields(entry), _now(refs.owner))
 
 
+def hook_errors(owner):
+  """How many intent writes of this process failed (each one is logged by type; the append went on)."""
+  return owner.__dict__.get("_chainref_hook_errors", 0)
+
+
 def attach(store):
   """Install the intent hook on an audit store: the row is written after the entry hash is known and before the slot write, so a
-  crash between the slot write and the end of `append` still leaves the row. A failed write is logged; the append goes on."""
+  crash between the slot write and the end of `append` still leaves the row. The hook runs inside `AUDIT_LOCK`, so it does two store
+  writes and no read (the open list, then the row), and never raises: a failed write is logged and counted, the append goes on. The start
+  mark is written after the append, by the chain service. The row is not sent before the trail check has seen the entry."""
   def hook(entry):
     try:
-      write_row(ChainRefs(store.owner, store.namespace), entry)
+      refs = ChainRefs(store.owner, store.namespace)
+      if entry.get("node") != refs.node:
+        return
+      field = row_field(EVENT_TYPE, entry["entry_hash"])
+      now = _now(store.owner)
+      refs.add_open(field, now)
+      refs.put(field, refs.new_row(EVENT_TYPE, entry["entry_hash"], entry_row_fields(entry), now))
     except Exception as exc:
+      try:
+        store.owner.__dict__["_chainref_hook_errors"] = hook_errors(store.owner) + 1
+      except Exception:
+        pass
       _log(store.owner, "Intent row not written", exc)
 
   store.before_slot_write = hook
@@ -192,23 +257,33 @@ def observed_in_trail(store, row, now):
 def check_row(store, refs, row, now, immediate=False):
   """The trail check of one open row (design 5 step 1). `(updates, done)`: the fields to change in the row and whether the row
   leaves the open list (settled and checked). A split writes the whole entry to the split list first. `immediate` skips the read-back delay
-  (the launch gate has just appended the entry)."""
+  (the launch gate has just appended the entry).
+
+  The slot is read once, at least `READBACK_SECONDS` after the row: the entry is `confirmed` (the hash may go out) or replaced, `in_trail`
+  false (final: the hash is not sent, the whole entry is in the split list). A `recorded` row is read once more `RECHECK_SECONDS` after
+  `recorded`, and then keeps only the seq and hash of its entry. Nothing is read again in between."""
   state = row["state"]
   if state == "recorded":
-    due = row.get("recorded_seen_at") is not None and now - row["recorded_seen_at"] >= RECHECK_SECONDS
+    if row.get("recorded_seen_at") is None or now - row["recorded_seen_at"] < RECHECK_SECONDS:
+      return {}, False
   else:
-    due = immediate or now - row["stored_at"] >= READBACK_SECONDS
-  if not due:
-    return {}, False
+    late = state == "failed" and row.get("reason") == "resends_exhausted" and now - (row.get("failed_at") or now) < LATE_CHECK_WINDOW_SECONDS
+    if row.get("in_trail") is False:
+      return {}, state in ("stored", "failed") and not late  # replaced: final unless a transaction of it may still mine
+    if row.get("confirmed") is True:
+      return {}, state == "failed" and not late
+    if not (immediate or now - row["stored_at"] >= READBACK_SECONDS):
+      return {}, False
   seen = observed_in_trail(store, row, now)
   if seen is None:
     return {}, False
   if seen is False and row.get("in_trail") is not False:
     refs.add_split(row["entry"])
-  # A failed row is final: once it is checked it leaves the list; one that used its resends stays for the late chain reads. A recorded row
-  # is checked once, 1 hour after `recorded`.
+  if state == "recorded":
+    kept = {"entry": {"seq": row["entry"]["seq"], "entry_hash": row["entry"]["entry_hash"]}} if seen else {}
+    return {"in_trail": seen, **kept}, True
   late = state == "failed" and row.get("reason") == "resends_exhausted" and now - (row.get("failed_at") or now) < LATE_CHECK_WINDOW_SECONDS
-  return {"in_trail": seen}, state in ("recorded", "failed") and not late
+  return {"in_trail": seen, "confirmed": seen}, (state in ("failed",) or not seen and state == "stored") and not late
 
 
 def chain_state(row, seq, start, recording):

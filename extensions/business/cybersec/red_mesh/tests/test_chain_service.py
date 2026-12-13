@@ -335,7 +335,8 @@ def test_nonce_too_low_is_retried_at_the_next_tick_with_no_row_change():
   before = dict(state_of(node, entry))
   svc.tick(2000.0)
   after = state_of(node, entry)
-  assert {key: after[key] for key in before if key != "first_sent_block"} == {key: before[key] for key in before if key != "first_sent_block"}
+  moved = ("first_sent_block", "confirmed")  # the broadcast mark, and the trail check that ran first
+  assert {key: after[key] for key in before if key not in moved} == {key: before[key] for key in before if key not in moved}
   assert svc.last_error is None
   svc.tick(2005.0)
   assert state_of(node, entry)["state"] == "sent"
@@ -542,10 +543,12 @@ def test_the_sweep_is_the_plugin_loop_hook_and_an_audit_write_reaches_the_chain_
   plugin._chain_service = chain_service.ChainService(plugin, client=chain)
   entry = plugin._log_audit_event("settings_changed", {"tenant_id": "tenant-x", "actor": "alice"})
   assert chain_service.status(plugin, f"audit_entry:{entry['entry_hash']}")["state"] == "stored"
+  assert chainref.ChainRefs(plugin, NAMESPACE).start() == 1  # the start mark is written after the append, outside the audit lock
+  plugin.time = lambda: 2000.0 + chainref.READBACK_SECONDS  # the hash goes out once the trail check has seen the entry
   assert chain_service.tick_if_due(plugin)["sent"] == 1
   chain.mine()
   chain.finalize()
-  plugin.time = lambda: 2010.0
+  plugin.time = lambda: 2020.0
   assert chain_service.tick_if_due(plugin)["settled"] == 1
   assert chain_service.status(plugin, f"audit_entry:{entry['entry_hash']}")["state"] == "recorded"
   chain_service.close(plugin)

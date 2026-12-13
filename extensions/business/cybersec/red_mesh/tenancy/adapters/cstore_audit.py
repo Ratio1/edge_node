@@ -712,7 +712,10 @@ class CstoreAuditStore:
     if self._entry(seq + 1, segments=False) is not None:
       raise AuditStoreError("Audit slot occupied")
     if self.before_slot_write is not None:
-      self.before_slot_write(value)  # the chain reference's intent row; the hook never raises into the append
+      try:
+        self.before_slot_write(value)  # the chain reference's intent row: a few store writes, nothing is read or waited for here
+      except Exception:
+        pass  # the hook logs and counts its own failures; the chain never fails or holds up an append
     self._put(self.chain_key, f"{seq + 1:012d}", value)
     self._indexes(value)
     self._put(self.chain_key, "head", {"seq": seq + 1, "entry_hash": value["entry_hash"]})

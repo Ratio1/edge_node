@@ -63,7 +63,6 @@ def test_a_normal_append_gives_a_stored_row_with_the_v1_hash():
   assert row["entry"] == entry
   validate_entry(row["entry"], NAMESPACE)  # the hash sent to the chain is the V1 entry_hash and recomputes
   assert refs_of(node).open_fields() == [f"audit_entry:{entry['entry_hash']}"]
-  assert refs_of(node).start() == 1
 
 
 def test_the_audit_writer_writes_rows_only_with_recording_on():
@@ -108,6 +107,7 @@ def test_a_failing_row_write_is_logged_by_type_and_never_fails_the_append():
   assert entry["seq"] == 1 and entry["entry_hash"]
   assert logged and any("ConnectionError" in line for line in logged)
   assert not any("rpc.example" in line or "secret-key" in line for line in logged)
+  assert chainref.hook_errors(plugin) >= 1  # counted
 
 
 def test_a_failed_intent_write_still_lets_the_post_append_write_make_the_row():
@@ -234,3 +234,103 @@ def test_two_nodes_that_start_recording_at_once_give_every_reader_the_lowest_bou
   assert refs_a.start() == refs_b.start() == 6  # the later write does not decide it
   refs_b.ensure_start(9)
   assert refs_b.start() == 6
+
+
+def test_the_intent_hook_does_two_store_writes_and_no_read_inside_the_audit_lock():
+  node = Node("node-a")
+  store = store_of(node)
+  store.append(body())  # the first append loads this node's open list
+  hook, inside, calls = store.before_slot_write, [], []
+
+  def counted(entry):
+    inside.append(True)
+    hook(entry)
+    inside.pop()
+
+  store.before_slot_write = counted
+  for name in ("chainstore_hget", "chainstore_hkeys", "chainstore_hset"):
+    original = getattr(node, name)
+
+    def wrap(*, _original=original, _name=name, **kwargs):
+      if inside:
+        calls.append(_name)
+      return _original(**kwargs)
+
+    setattr(node, name, wrap)
+  store.append(body())
+  assert calls == ["chainstore_hset", "chainstore_hset"]  # the open list, then the row
+
+
+def test_a_settled_row_is_not_read_or_written_again_by_the_trail_check():
+  node = Node("node-a")
+  entry = store_of(node).append(body())
+  tick(node, 1000.0 + chainref.READBACK_SECONDS)
+  row = row_of(node, entry)
+  assert row["confirmed"] is True and row["in_trail"] is True
+  reads, writes = [], []
+  original, write = CstoreAuditStore.raw_entry, node.chainstore_hset
+  CstoreAuditStore.raw_entry = lambda self, *args, **kwargs: reads.append(args) or original(self, *args, **kwargs)
+  node.chainstore_hset = lambda **kwargs: writes.append(kwargs["key"]) or write(**kwargs)
+  try:
+    for index in range(5):
+      tick(node, 1100.0 + index)
+  finally:
+    CstoreAuditStore.raw_entry = original
+  assert reads == [] and writes == [] and row_of(node, entry) == row
+
+
+def test_the_last_trail_check_keeps_only_the_seq_and_hash_of_the_entry():
+  node = Node("node-a")
+  entry = store_of(node).append(body())
+  refs, field = refs_of(node), f"audit_entry:{entry['entry_hash']}"
+  refs.apply(field, row_of(node, entry), {"state": "recorded", "recorded_seen_at": 2000.0}, False)
+  tick(node, 2000.0 + chainref.RECHECK_SECONDS)
+  assert row_of(node, entry)["entry"] == {"seq": 1, "entry_hash": entry["entry_hash"]} and refs.open_fields() == []
+
+
+def test_a_slot_race_loser_is_marked_not_in_the_trail_and_its_hash_is_never_sent():
+  fields = {}
+  a, b = Node("node-a", fields), Node("node-b", fields)
+  store_a, store_b = store_of(a), store_of(b)
+  entries, raced = {}, []
+  write = b.chainstore_hset
+
+  def b_slot_write_runs_a_whole_append(*, hkey, key, value):
+    if key == f"{1:012d}" and not raced:
+      raced.append(True)
+      entries["a"] = store_a.append(body())
+    return write(hkey=hkey, key=key, value=value)
+
+  b.chainstore_hset = b_slot_write_runs_a_whole_append
+  entries["b"] = store_b.append(body())
+  tick(a, a.now + chainref.READBACK_SECONDS)
+  tick(b, b.now + chainref.READBACK_SECONDS)
+  from extensions.business.cybersec.red_mesh.services import chain_events
+  ready = chain_events.AUDIT_ENTRY.ready
+  assert ready(row_of(b, entries["b"])) is True  # the entry in the trail may be sent
+  assert ready(row_of(a, entries["a"])) is False and row_of(a, entries["a"])["in_trail"] is False  # the loser never is
+  assert refs_of(a).open_fields() == []  # and it leaves the open list: the split list keeps its whole entry
+  assert refs_of(a).get_split(entries["a"]["entry_hash"]) == entries["a"]
+
+
+def test_a_tick_costs_by_the_open_rows_and_not_by_history():
+  def store_calls(history):
+    node = Node("node-a")
+    store = store_of(node)
+    refs = refs_of(node)
+    for index in range(history):
+      entry = store.append(body())
+      field = f"audit_entry:{entry['entry_hash']}"
+      refs.apply(field, row_of(node, entry), {"state": "recorded", "recorded_seen_at": 100.0}, False)
+    tick(node, 100.0 + chainref.RECHECK_SECONDS)  # every settled row leaves the open list
+    assert refs.open_fields() == []
+    node.now = 10 ** 6
+    entry = store.append(body())
+    calls = []
+    for name in ("chainstore_hget", "chainstore_hkeys"):
+      original = getattr(node, name)
+      setattr(node, name, lambda *, _o=original, _n=name, **kwargs: calls.append(_n) or _o(**kwargs))
+    tick(node, 10 ** 6 + chainref.READBACK_SECONDS)
+    return len(calls)
+
+  assert store_calls(0) == store_calls(25) > 0
