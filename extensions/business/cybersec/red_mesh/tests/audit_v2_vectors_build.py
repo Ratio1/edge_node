@@ -1,0 +1,655 @@
+"""Builds `fixtures/audit_v2_vectors.json`, the shared vectors of the Audit Trail v2 formats (design 3.15 C, Revision 8).
+
+Run from the repository root with the signature and cipher libraries installed:
+
+    python3 -m extensions.business.cybersec.red_mesh.tests.audit_v2_vectors_build [--check]
+
+`--check` rebuilds in memory and fails when the committed file differs. Every key and secret below is TEST ONLY: it is
+derived from a public label, so anyone can recompute it. Never use one outside a vector or a test.
+"""
+import copy
+import hashlib
+import json
+import os
+import sys
+
+from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
+from extensions.business.cybersec.red_mesh.tenancy import audit_v2_keys as k
+from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import (TrailContext, ZERO, ZERO_ADDR, canonical,
+                                                                              to_text, trail_id_of)
+
+PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "audit_v2_vectors.json")
+LABEL = b"redmesh audit-v2 TEST-ONLY vector "
+REGISTRY = "0x" + "5e" * 20
+OTHER_REGISTRY = "0x" + "5f" * 20
+
+
+def h(label):
+  return hashlib.sha256(LABEL + label.encode()).digest()
+
+
+KEYS = {name: "0x" + h("key " + name).hex() for name in ("author_a", "author_b", "committer_c", "node_d", "outsider")}
+ADDR = {name: k.address_of(key) for name, key in KEYS.items()}
+SECRET = h("audit secret")
+MKEY = k.member_key(SECRET)
+CONTEXTS = {
+  "anchored": TrailContext("vector-ns", "84532", REGISTRY),
+  "unanchored": TrailContext("vector-ns", "0", ZERO_ADDR),
+  "other_registry": TrailContext("vector-ns", "84532", OTHER_REGISTRY),
+  "other_chain": TrailContext("vector-ns", "8453", REGISTRY),
+  "other_namespace": TrailContext("other-ns", "84532", REGISTRY),
+}
+A = CONTEXTS["anchored"]
+CASES = []
+
+
+def mid(name, ctx=A):
+  return k.member_id(MKEY, ctx.trail, ADDR[name])
+
+
+def case(name, op, ctx, args, expect="ok", base=None, mutation=None, result=None):
+  CASES.append({"name": name, "op": op, "context": ctx, "args": args, "expect": expect,
+                **({"base": base, "mutation": mutation} if base else {}), **({"result": result} if result else {})})
+
+
+def hexb(raw):
+  return raw.hex()
+
+
+# ------------------------------------------------------------------------------------------------------------ entries ---
+
+def header(author, epoch, nseq, prev, kind, n, ctx=A, member=True):
+  return {"v": 2, "trail": ctx.trail, "author": ADDR[author], "author_member_id": mid(author, ctx) if member else None,
+          "epoch": epoch, "nseq": nseq, "prev_hash": prev, "entry_id": h("entry id %s" % n).hex()[:32], "kind": kind,
+          "occurred_at": 1_780_000_000_000 + n}
+
+
+def general(n, request_id="req-%04d", detail_type="action", **extra):
+  salt = h("salt %d" % n).hex()
+  core = {"tenant_id": "t-0001", "action": "tenant_updated", "object_kind": "tenant", "outcome": "allowed"}
+  detail = {"type": detail_type, "salt": salt, "actor": {"id": "AB12CD34", "role": "admin", "source": "navigator"},
+            "object_id": "t-0001", "payload_hash": f.payload_hash(salt, {"name": "Acme", "limit": 5}),
+            "request_id": request_id % n if "%" in request_id else request_id, **extra}
+  return core, detail
+
+
+def opened(n, prev_epoch=None, prev_head=0):
+  core = dict(f._PROTOCOL_CORE["stream_opened"])
+  return core, {"type": "event", "salt": h("salt %d" % n).hex(), "prev_epoch": prev_epoch, "prev_head_nseq": prev_head}
+
+
+def genesis_body(n, ctx=A, nodes=("author_a", "author_b", "committer_c", "node_d"), occurred=None):
+  anchored = ctx.registry != ZERO_ADDR
+  core = dict(f._PROTOCOL_CORE["deployment_genesis"])
+  members = [{"member_id": mid(x, ctx) if anchored else None, "node": ADDR[x]} for x in nodes]
+  return core, {"type": "event", "salt": h("salt %d" % n).hex(), "genesis": {
+    "format": 2, "evm_chain_id": ctx.evm_chain_id, "registry": ctx.registry, "contract_version": "2" if anchored else "",
+    "deployment_id": ctx.ns, "tenant_id": "", "owner": "0x" + "0a" * 20 if anchored else ZERO_ADDR, "node_count": len(members),
+    "members": members,
+    "params": {"hash": "sha-256", "merkle": "rfc6962", "batch_cap": 4096, "term_ms": 1800000, "cadence_ms": 10000,
+               "anchor_interval_ms": 300000, "takeover_ticks": 3, "drain_window": 25, "time_slack_ms": 300000, "finality": "finalized"},
+    "versions": {"edge": "2.10.900", "navigator": "1.4.0"}, "created_at": occurred, "created_by": "AbC12345",
+    "audit_kid": k.key_id(SECRET) if anchored else None, "member_kid": k.key_id(MKEY) if anchored else None}}
+
+
+def resign(stored, who):
+  """Recompute `body_hash` and `sig` of a plain stored entry after a mutation: a validly signed bad entry."""
+  out = copy.deepcopy(stored)
+  out["body_hash"] = f.body_hash(out["body"]["core"], out["body"]["detail"])
+  out["sig"] = k.sign_digest(KEYS[who], f.entry_digest(out["header"], out["body_hash"]))
+  return out
+
+
+def resign_header(stored, who):
+  out = copy.deepcopy(stored)
+  out["sig"] = k.sign_digest(KEYS[who], f.entry_digest(out["header"], out["body_hash"]))
+  return out
+
+
+def make(who, epoch, nseq, prev, kind, n, body, ctx=A, member=True):
+  hd = header(who, epoch, nseq, prev, kind, n, ctx, member)
+  if kind == "deployment_genesis":
+    body[1]["genesis"]["created_at"] = hd["occurred_at"]
+  return f.build_entry(hd, body[0], body[1], KEYS[who])
+
+
+def ehash(stored):
+  return f.entry_hash(f.entry_digest(stored["header"], stored["body_hash"]))
+
+
+EA, EB1, EB2, EB3 = "a1a1a1a1a1a1a1a1", "b1b1b1b1b1b1b1b1", "b2b2b2b2b2b2b2b2", "c3c3c3c3c3c3c3c3"
+ENTRIES = {}
+ENTRIES["genesis"] = make("author_a", EA, 0, ZERO, "deployment_genesis", 1, genesis_body(1))
+ENTRIES["a_opened"] = make("author_a", EA, 1, ehash(ENTRIES["genesis"]), "stream_opened", 2, opened(2))
+ENTRIES["a_action"] = make("author_a", EA, 2, ehash(ENTRIES["a_opened"]), "entry", 3, general(3))
+ENTRIES["a_failure"] = make("author_a", EA, 3, ehash(ENTRIES["a_action"]), "entry", 4, (
+  lambda c, d: ({**c, "outcome": "failed"}, {**d, "type": "failure", "request_id": ENTRIES["a_action"]["body"]["detail"]["request_id"],
+                  "ref": {"author": ADDR["author_a"], "entry_id": ENTRIES["a_action"]["header"]["entry_id"]}, "reason": "store_error"}))(*general(4)))
+ENTRIES["a_member_added"] = make("author_a", EA, 4, ehash(ENTRIES["a_failure"]), "entry", 5, (
+  lambda c, d: ({"tenant_id": "", "action": "member_added", "object_kind": "member", "outcome": "allowed"},
+                {**d, "type": "event", "request_id": "", "member": {"member_id": mid("node_d"), "node": ADDR["node_d"], "seq": "1"}}))(*general(5)))
+ENTRIES["b_opened"] = make("author_b", EB1, 1, ZERO, "stream_opened", 6, opened(6))
+ENTRIES["b_action"] = make("author_b", EB1, 2, ehash(ENTRIES["b_opened"]), "entry", 7, general(7))
+ENTRIES["b_opened2"] = make("author_b", EB2, 1, ZERO, "stream_opened", 8, opened(8, EB1, 2))
+# the same entry carried into a second epoch: one entry_id and one body_hash, a new header and so a new entry_hash
+carried_header = {**ENTRIES["b_action"]["header"], "epoch": EB2, "nseq": 2, "prev_hash": ehash(ENTRIES["b_opened2"])}
+ENTRIES["b_carried"] = f.build_entry(carried_header, ENTRIES["b_action"]["body"]["core"], ENTRIES["b_action"]["body"]["detail"], KEYS["author_b"])
+ENTRIES["b_conflict"] = make("author_b", EB2, 3, ehash(ENTRIES["b_carried"]), "conflict_observed", 9, (
+  {"tenant_id": "", "action": "conflict_observed", "object_kind": "stream", "outcome": "allowed"},
+  {"type": "event", "salt": h("salt 9").hex(), "author": ADDR["author_a"], "epoch": EA, "nseq": 2, "observed": "disappeared",
+   "entry_hash_a": ehash(ENTRIES["a_action"]), "entry_hash_b": None}))
+U = CONTEXTS["unanchored"]
+ENTRIES["pre_opened"] = make("author_b", EB3, 1, ZERO, "stream_opened", 10, opened(10), ctx=A, member=False)
+ENTRIES["pre_opened"] = f.build_entry({**ENTRIES["pre_opened"]["header"], "trail": A.trail0}, *[ENTRIES["pre_opened"]["body"][x] for x in ("core", "detail")], KEYS["author_b"])
+ENTRIES["pre_genesis"] = make("author_a", "d4d4d4d4d4d4d4d4", 0, ZERO, "deployment_genesis", 11, genesis_body(11, U), ctx=U, member=False)
+GENESIS_HASH = ehash(ENTRIES["genesis"])
+
+
+def sealed(name, nonce_label):
+  return f.seal_entry(ENTRIES[name], SECRET, A.genesis, h(nonce_label).hex()[:24])
+
+
+def entry_args(stored, **extra):
+  return {"stored": stored, **extra}
+
+
+SEALED_KINDS = {"genesis", "a_action", "a_failure", "a_member_added", "b_action", "b_carried"}
+STORED = {name: (sealed(name, "nonce " + name) if name in SEALED_KINDS else e) for name, e in ENTRIES.items()}
+SEC = {"audit_secret_hex": SECRET.hex(), "secret_configured": True, "member_key_hex": MKEY.hex()}
+
+for name, e in ENTRIES.items():
+  ctx = "unanchored" if name == "pre_genesis" else "anchored"
+  extra = {} if name == "pre_genesis" else dict(SEC)
+  if name == "pre_genesis":
+    extra = {"secret_configured": False}
+  if name == "pre_opened":
+    extra = {"secret_configured": True, "member_key_hex": MKEY.hex()}
+  case("entry_" + name, "verify_entry", ctx, {"stored": STORED[name], **extra}, result={"entry_hash": ehash(e), "body_hash": e["body_hash"]})
+  if name in SEALED_KINDS:
+    case("entry_%s_plain_form_no_secret" % name, "verify_entry", ctx, {"stored": e, "secret_configured": False}, result={"entry_hash": ehash(e)})
+case("entry_encrypted_without_secret_header_only", "verify_entry", "anchored", {"stored": STORED["a_action"]}, result={"entry_hash": ehash(ENTRIES["a_action"])})
+
+
+def bad(name, base, mutation, op, ctx, args, expect):
+  case(name, op, ctx, args, expect, base=base, mutation=mutation)
+
+
+def entry_neg(name, base, mutation, stored, expect, ctx="anchored", **extra):
+  bad(name, "entry_" + base, mutation, "verify_entry", ctx, {"stored": stored, **{**SEC, **extra}}, expect)
+
+
+def mutated(base, fn, plain=True):
+  out = copy.deepcopy(ENTRIES[base] if plain else STORED[base])
+  fn(out)
+  return out
+
+
+b_ = "a_action"
+entry_neg("entry_unknown_header_field", b_, "header.extra added", mutated(b_, lambda o: o["header"].update(extra=1), False), "field")
+entry_neg("entry_missing_header_field", b_, "header.kind removed", mutated(b_, lambda o: o["header"].pop("kind"), False), "field")
+entry_neg("entry_unknown_top_field", b_, "stored.extra added", mutated(b_, lambda o: o.update(extra=1), False), "field")
+entry_neg("entry_nseq_is_text", b_, "header.nseq as a string", mutated(b_, lambda o: o["header"].update(nseq="2"), False), "field")
+entry_neg("entry_nseq_above_12_digits", b_, "header.nseq 1000000000000", mutated(b_, lambda o: o["header"].update(nseq=1_000_000_000_000), False), "range")
+entry_neg("entry_occurred_at_negative", b_, "header.occurred_at -1", mutated(b_, lambda o: o["header"].update(occurred_at=-1), False), "range")
+entry_neg("entry_version_3", b_, "header.v 3", mutated(b_, lambda o: o["header"].update(v=3), False), "field")
+entry_neg("entry_version_as_text", b_, 'header.v "2"', mutated(b_, lambda o: o["header"].update(v="2"), False), "field")
+entry_neg("entry_unknown_kind", b_, 'header.kind "other"', mutated(b_, lambda o: o["header"].update(kind="other"), False), "field")
+entry_neg("entry_uppercase_hash", b_, "header.prev_hash uppercase hex", mutated(b_, lambda o: o["header"].update(prev_hash="0x" + o["header"]["prev_hash"][2:].upper()), False), "field")
+entry_neg("entry_hash_without_0x", b_, "header.prev_hash without 0x", mutated(b_, lambda o: o["header"].update(prev_hash=o["header"]["prev_hash"][2:]), False), "field")
+entry_neg("entry_short_entry_id", b_, "header.entry_id 31 characters", mutated(b_, lambda o: o["header"].update(entry_id=o["header"]["entry_id"][:31]), False), "field")
+entry_neg("entry_non_genesis_at_position_0", "a_opened", "stream_opened at nseq 0", mutated("a_opened", lambda o: o["header"].update(nseq=0, prev_hash=ZERO), False), "field", secret_configured=None)
+entry_neg("entry_position_1_not_stream_opened", b_, "kind entry at nseq 1", mutated(b_, lambda o: o["header"].update(nseq=1), False), "field")
+entry_neg("entry_genesis_at_position_5", "genesis", "genesis kind at nseq 5 with a prev_hash", mutated("genesis", lambda o: o["header"].update(nseq=5, prev_hash=ehash(ENTRIES["a_opened"])), False), "field")
+# signature negatives
+h_ = ENTRIES[b_]["sig"]
+r_, s_, v_ = k.parse_sig(h_)
+entry_neg("entry_high_s", b_, "s replaced by n - s, v flipped", mutated(b_, lambda o: o.update(sig=k.sig_text(r_, k.SECP256K1_N - s_, 55 - v_)), False), "signature")
+entry_neg("entry_v_0", b_, "v byte 00", mutated(b_, lambda o: o.update(sig=h_[:-2] + "00"), False), "signature")
+entry_neg("entry_v_1", b_, "v byte 01", mutated(b_, lambda o: o.update(sig=h_[:-2] + "01"), False), "signature")
+entry_neg("entry_v_eip155", b_, "v byte 0x23 (35)", mutated(b_, lambda o: o.update(sig=h_[:-2] + "23"), False), "signature")
+entry_neg("entry_sig_uppercase", b_, "sig hex uppercase", mutated(b_, lambda o: o.update(sig="0x" + h_[2:].upper()), False), "signature")
+entry_neg("entry_sig_compact_64_bytes", b_, "EIP-2098 64-byte form", mutated(b_, lambda o: o.update(sig=h_[:130]), False), "signature")
+entry_neg("entry_sig_no_prefix", b_, "sig without 0x", mutated(b_, lambda o: o.update(sig=h_[2:]), False), "signature")
+entry_neg("entry_sig_zero_r", b_, "r = 0", mutated(b_, lambda o: o.update(sig="0x" + "00" * 32 + h_[66:]), False), "signature")
+other = f.build_entry(ENTRIES[b_]["header"], ENTRIES[b_]["body"]["core"], ENTRIES[b_]["body"]["detail"], KEYS["outsider"])
+entry_neg("entry_signed_by_another_key", b_, "signed by a key that is not header.author", mutated(b_, lambda o: o.update(sig=other["sig"]), False), "signature")
+entry_neg("entry_header_changed_after_signing", b_, "entry_id changed, sig kept", mutated(b_, lambda o: o["header"].update(entry_id="0" * 32), False), "signature")
+# trail binding
+entry_neg("entry_under_another_registry", b_, "verified against another registry", STORED[b_], "binding", ctx="other_registry")
+entry_neg("entry_under_another_chain_id", b_, "verified against another chain id", STORED[b_], "binding", ctx="other_chain")
+entry_neg("entry_under_another_namespace", b_, "verified against another namespace", STORED[b_], "binding", ctx="other_namespace")
+entry_neg("entry_member_id_changed_after_signing", b_, "author_member_id of another node, sig kept", mutated(b_, lambda o: o["header"].update(author_member_id=mid("node_d")), False), "signature")
+wrong_mid = mutated(b_, lambda o: o["header"].update(author_member_id=mid("node_d")))
+wrong_mid = resign_header(wrong_mid, "author_a")
+entry_neg("entry_wrong_member_id_resigned", b_, "author_member_id of another node, re-signed by the author", f.seal_entry(wrong_mid, SECRET, A.genesis, h("nonce n1").hex()[:24]), "binding")
+no_mid = resign_header(mutated(b_, lambda o: o["header"].update(author_member_id=None)), "author_a")
+entry_neg("entry_null_member_id_on_the_anchored_trail", b_, "author_member_id null while trail is not trail0", f.seal_entry(no_mid, SECRET, A.genesis, h("nonce n2").hex()[:24]), "binding")
+entry_neg("entry_member_id_under_another_key", b_, "verified with another member key", STORED[b_], "binding", member_key_hex=h("other member key").hex())
+# stored form
+both = copy.deepcopy(STORED[b_]); both["body"] = ENTRIES[b_]["body"]
+entry_neg("entry_body_and_enc_both", b_, "both body and enc", both, "stored_form", secret_configured=None)
+entry_neg("entry_body_and_enc_with_other_enc", b_, "a stored entry with a body and the enc of another entry", {**both, "enc": STORED["a_failure"]["enc"]}, "stored_form", secret_configured=None)
+entry_neg("entry_plain_body_with_secret_configured", b_, "kind entry stored as body while an audit secret is configured", ENTRIES[b_], "stored_form")
+entry_neg("entry_genesis_plain_with_secret_configured", "genesis", "genesis stored as body while an audit secret is configured", ENTRIES["genesis"], "stored_form")
+enc_open = {"header": ENTRIES["a_opened"]["header"], "body_hash": ENTRIES["a_opened"]["body_hash"], "sig": ENTRIES["a_opened"]["sig"], "enc": f.seal_entry(ENTRIES["a_action"], SECRET, A.genesis, h("n3").hex()[:24])["enc"]}
+entry_neg("entry_stream_opened_encrypted", "a_opened", "stream_opened stored as enc", enc_open, "stored_form")
+entry_neg("entry_enc_while_no_secret_is_configured", b_, "enc form while no audit secret is configured", STORED[b_], "stored_form", secret_configured=False)
+# body
+tamper = mutated(b_, lambda o: o["body"]["detail"].update(object_id="t-9999"))
+entry_neg("entry_body_changed_after_signing", b_, "body.detail.object_id changed, body_hash and sig kept", tamper, "stored_copy_corrupt", secret_configured=False)
+ct = bytearray(__import__("base64").b64decode(STORED[b_]["enc"]["ct"])); ct[0] ^= 1
+entry_neg("entry_ciphertext_bit_flipped", b_, "one ciphertext bit flipped", mutated(b_, lambda o: o["enc"].update(ct=__import__("base64").b64encode(bytes(ct)).decode()), False), "stored_copy_corrupt")
+entry_neg("entry_wrong_audit_secret", b_, "decrypted with another audit secret", STORED[b_], "stored_copy_corrupt", audit_secret_hex=h("wrong secret").hex())
+entry_neg("entry_ciphertext_moved_to_another_position", b_, "enc of another entry (other digest as associated data)",
+          {**{x: STORED[b_][x] for x in ("header", "body_hash", "sig")}, "enc": STORED["a_failure"]["enc"]}, "stored_copy_corrupt")
+entry_neg("entry_nonce_uppercase", b_, "enc.nonce uppercase", mutated(b_, lambda o: o["enc"].update(nonce=o["enc"]["nonce"].upper()), False), "field")
+entry_neg("entry_ct_not_base64", b_, "enc.ct with a line break", mutated(b_, lambda o: o["enc"].update(ct=o["enc"]["ct"][:8] + "\n" + o["enc"]["ct"][8:]), False), "field")
+
+
+def body_neg(name, base, mutation, fn, expect, who="author_a", **extra):
+  bad_entry = resign(mutated(base, fn), who)
+  entry_neg(name, base, mutation, bad_entry, expect, secret_configured=False, **{k_: v for k_, v in extra.items()})
+
+
+body_neg("entry_unknown_detail_field", b_, "detail.extra added, re-signed", lambda o: o["body"]["detail"].update(extra="x"), "field")
+body_neg("entry_unknown_core_field", b_, "core.extra added, re-signed", lambda o: o["body"]["core"].update(extra="x"), "field")
+body_neg("entry_bad_outcome", b_, 'core.outcome "maybe", re-signed', lambda o: o["body"]["core"].update(outcome="maybe"), "field")
+body_neg("entry_salt_uppercase", b_, "detail.salt uppercase, re-signed", lambda o: o["body"]["detail"].update(salt=o["body"]["detail"]["salt"].upper()), "field")
+body_neg("entry_action_with_empty_request_id", b_, 'request_id "" with type action, re-signed', lambda o: o["body"]["detail"].update(request_id=""), "field")
+body_neg("entry_request_id_with_space", b_, 'request_id "a b", re-signed', lambda o: o["body"]["detail"].update(request_id="a b"), "field")
+body_neg("entry_request_id_129_characters", b_, "request_id of 129 characters, re-signed", lambda o: o["body"]["detail"].update(request_id="a" * 129), "field")
+body_neg("entry_action_with_ref", b_, "type action with a ref, re-signed", lambda o: o["body"]["detail"].update(ref={"author": ADDR["author_a"], "entry_id": "0" * 32}), "field")
+body_neg("entry_failure_without_ref", "a_failure", "ref removed from a failure, re-signed", lambda o: o["body"]["detail"].pop("ref"), "field")
+body_neg("entry_failure_with_outcome_allowed", "a_failure", "failure with outcome allowed, re-signed", lambda o: o["body"]["core"].update(outcome="allowed"), "field")
+body_neg("entry_member_on_another_action", "a_member_added", "detail.member on action tenant_updated, re-signed", lambda o: o["body"]["core"].update(action="tenant_updated"), "field")
+body_neg("entry_member_seq_as_number", "a_member_added", "detail.member.seq as an integer, re-signed", lambda o: o["body"]["detail"]["member"].update(seq=1), "field")
+body_neg("entry_member_seq_above_u64", "a_member_added", "detail.member.seq 2^64 as text, re-signed", lambda o: o["body"]["detail"]["member"].update(seq=str(2 ** 64)), "range")
+body_neg("entry_member_seq_leading_zero", "a_member_added", 'detail.member.seq "01", re-signed', lambda o: o["body"]["detail"]["member"].update(seq="01"), "field")
+body_neg("entry_stream_opened_with_other_core", "a_opened", "core.action changed, re-signed", lambda o: o["body"]["core"].update(action="x"), "field")
+body_neg("entry_conflict_disappeared_with_second_hash", "b_conflict", "entry_hash_b set for disappeared, re-signed", lambda o: o["body"]["detail"].update(entry_hash_b=ZERO), "field", who="author_b")
+body_neg("entry_conflict_two_entries_without_second_hash", "b_conflict", "observed two_entries with entry_hash_b null, re-signed", lambda o: o["body"]["detail"].update(observed="two_entries"), "field", who="author_b")
+# genesis entry
+G = lambda fn: (lambda o: fn(o["body"]["detail"]["genesis"]))
+gen_neg = lambda name, mutation, fn, expect: entry_neg(name, "genesis", mutation, resign(mutated("genesis", G(fn)), "author_a"), expect, secret_configured=False)
+gen_neg("genesis_format_3", "genesis.format 3, re-signed", lambda g: g.update(format=3), "field")
+gen_neg("genesis_unknown_field", "genesis.extra, re-signed", lambda g: g.update(extra=1), "field")
+gen_neg("genesis_node_count_mismatch", "node_count 3 for 4 members, re-signed", lambda g: g.update(node_count=3), "field")
+gen_neg("genesis_other_deployment_id", "deployment_id changed, re-signed", lambda g: g.update(deployment_id="other-ns"), "binding")
+gen_neg("genesis_other_registry", "registry changed, re-signed", lambda g: g.update(registry=OTHER_REGISTRY), "binding")
+gen_neg("genesis_chain_id_as_number", "evm_chain_id 84532 as an integer, re-signed", lambda g: g.update(evm_chain_id=84532), "field")
+gen_neg("genesis_null_member_id_with_anchoring", "members[0].member_id null, re-signed", lambda g: g["members"][0].update(member_id=None), "field")
+gen_neg("genesis_member_id_of_another_node", "members[0].member_id of another node, re-signed", lambda g: g["members"][0].update(member_id=mid("outsider")), "binding")
+gen_neg("genesis_unknown_param", "params.extra, re-signed", lambda g: g["params"].update(extra=1), "field")
+gen_neg("genesis_batch_cap_4097", "params.batch_cap 4097, re-signed", lambda g: g["params"].update(batch_cap=4097), "field")
+gen_neg("genesis_created_by_with_username", 'created_by "alice@example", re-signed', lambda g: g.update(created_by="alice@example"), "field")
+gen_neg("genesis_contract_version_blank", 'contract_version "" with a registry, re-signed', lambda g: g.update(contract_version=""), "field")
+gen_neg("genesis_created_at_differs", "created_at != header.occurred_at, re-signed", lambda g: g.update(created_at=g["created_at"] + 1), "field")
+gen_neg("genesis_member_kid_null", "member_kid null with anchoring, re-signed", lambda g: g.update(member_kid=None), "field")
+gen_neg("genesis_params_hash_sha1", 'params.hash "sha-1", re-signed', lambda g: g["params"].update(hash="sha-1"), "field")
+gen_neg("genesis_params_merkle_other", 'params.merkle "rfc9162", re-signed', lambda g: g["params"].update(merkle="rfc9162"), "field")
+gen_neg("genesis_params_finality_latest", 'params.finality "latest", re-signed', lambda g: g["params"].update(finality="latest"), "field")
+_g = copy.deepcopy(ENTRIES["pre_genesis"]); _g["body"]["detail"]["genesis"]["evm_chain_id"] = "84532"
+_g["header"]["trail"] = trail_id_of(U.genesis, "84532", ZERO_ADDR)
+case("genesis_chain_id_without_registry", "verify_entry", "unanchored", {"stored": resign(_g, "author_a"), "secret_configured": False}, "field",
+     base="entry_pre_genesis", mutation='evm_chain_id "84532" with ZERO_ADDR registry, trail recomputed, re-signed')
+entry_neg("genesis_with_trail0_on_the_anchored_trail", "genesis", "genesis header carries trail0 (the trail0 exception never applies to a genesis entry)",
+          resign_header({**mutated("genesis", lambda o: o["header"].update(trail=A.trail0))}, "author_a"), "binding", secret_configured=False)
+PRE_SEALED = f.seal_entry(ENTRIES["pre_genesis"], SECRET, U.genesis, h("nonce pre").hex()[:24])
+case("entry_pre_genesis_sealed", "verify_entry", "unanchored", {"stored": PRE_SEALED}, result={"entry_hash": ehash(ENTRIES["pre_genesis"])})
+case("entry_sealed_trail0_genesis_under_the_anchored_trail", "verify_entry", "anchored", {"stored": PRE_SEALED}, "binding", base="entry_pre_genesis_sealed",
+     mutation="header-only check of a trail0 genesis against the anchored trail")
+case("entry_pre_genesis_on_the_unanchored_trail_not_under_the_anchored_one", "verify_entry", "anchored", {"stored": ENTRIES["pre_genesis"], "secret_configured": False},
+     "binding", base="entry_pre_genesis", mutation="a trail0 genesis verified against the anchored trail")
+
+# ------------------------------------------------------------------------------------------------------------ batches ---
+
+LEAF = lambda name: (ehash(ENTRIES[name]), ENTRIES[name]["sig"])
+E_BY = lambda who, ep, names: (ADDR[who], ep, names)
+
+
+def rng(who, epoch, names_by_pos):
+  positions = sorted(names_by_pos)
+  return {"author": ADDR[who], "epoch": epoch, "seq_from": positions[0], "seq_to": positions[-1],
+          "head_entry_hash": ehash(ENTRIES[names_by_pos[positions[-1]]])}
+
+
+STREAMS = [(("author_a", EA), {0: "genesis", 1: "a_opened", 2: "a_action", 3: "a_failure", 4: "a_member_added"}),
+           (("author_b", EB1), {1: "b_opened", 2: "b_action"}), (("author_b", EB2), {1: "b_opened2", 2: "b_carried", 3: "b_conflict"})]
+STREAMS.sort(key=lambda s: (ADDR[s[0][0]], s[0][1]))
+RANGES1 = [rng(w, e, names) for (w, e), names in STREAMS]
+LEAVES1 = [LEAF(names[p]) for _, names in STREAMS for p in sorted(names)]
+BATCH1 = f.build_batch(trail=A.trail, committer=ADDR["committer_c"], committer_member_id=mid("committer_c"), epoch="c0c0c0c0c0c0c0c0",
+                       bseq=1, prev_own=ZERO, ranges=RANGES1, leaves=LEAVES1, cut_at=1_780_000_100_000, private_key=KEYS["committer_c"])
+BH = lambda b: f.batch_hash(f.batch_digest(b["core"]))
+RANGES2 = [rng("author_b", EB3, {1: "pre_opened"})]
+BATCH2 = f.build_batch(trail=A.trail, committer=ADDR["committer_c"], committer_member_id=mid("committer_c"), epoch="c0c0c0c0c0c0c0c0",
+                       bseq=2, prev_own=BH(BATCH1), ranges=RANGES2, leaves=[LEAF("pre_opened")], cut_at=1_780_000_200_000, private_key=KEYS["committer_c"])
+RANGES3 = [rng("author_b", EB2, {2: "b_carried", 3: "b_conflict"})]
+BATCH3 = f.build_batch(trail=A.trail, committer=ADDR["node_d"], committer_member_id=mid("node_d"), epoch="d0d0d0d0d0d0d0d0",
+                       bseq=1, prev_own=ZERO, ranges=RANGES3, leaves=[LEAF("b_carried"), LEAF("b_conflict")], cut_at=1_780_000_300_000, private_key=KEYS["node_d"])
+BATCHES = {"batch1": BATCH1, "batch2_single_leaf": BATCH2, "batch3": BATCH3}
+for name, b in BATCHES.items():
+  leaves = {"batch1": LEAVES1, "batch2_single_leaf": [LEAF("pre_opened")], "batch3": [LEAF("b_carried"), LEAF("b_conflict")]}[name]
+  case("batch_" + name, "verify_batch", "anchored", {"stored": b, "member_key_hex": MKEY.hex(), "leaves": leaves},
+       result={"batch_hash": BH(b), "merkle_root": b["core"]["merkle_root"], "tree_size": b["core"]["tree_size"]})
+case("batch_batch1_without_leaves", "verify_batch", "anchored", {"stored": BATCH1}, result={"batch_hash": BH(BATCH1)})
+
+
+def batch_neg(name, mutation, stored, expect, ctx="anchored", **extra):
+  bad("batch_" + name, "batch_batch1", mutation, "verify_batch", ctx, {"stored": stored, "leaves": LEAVES1, **extra}, expect)
+
+
+def rebatch(fn, who="committer_c", ranges=None):
+  core = copy.deepcopy(BATCH1["core"]); rs = copy.deepcopy(ranges if ranges is not None else RANGES1)
+  fn(core, rs)
+  core["ranges_hash"] = f.ranges_hash(rs)
+  return f.sign_batch(core, rs, KEYS[who])
+
+
+batch_neg("unknown_core_field", "core.extra added", {**BATCH1, "core": {**BATCH1["core"], "extra": 1}}, "field")
+batch_neg("tree_size_text", 'core.tree_size "10"', {**BATCH1, "core": {**BATCH1["core"], "tree_size": "10"}}, "field")
+batch_neg("bseq_0", "core.bseq 0", {**BATCH1, "core": {**BATCH1["core"], "bseq": 0}}, "range")
+batch_neg("prev_own_not_zero_at_bseq_1", "core.prev_own set at bseq 1", {**BATCH1, "core": {**BATCH1["core"], "prev_own": BH(BATCH2)}}, "field")
+batch_neg("core_changed_after_signing", "cut_at changed, sig kept", {**BATCH1, "core": {**BATCH1["core"], "cut_at": 1}}, "signature")
+batch_neg("high_s", "s replaced by n - s, v flipped", {**BATCH1, "sig": k.sig_text(*[(lambda r, s, v: (r, k.SECP256K1_N - s, 55 - v))(*k.parse_sig(BATCH1["sig"]))][0])}, "signature")
+batch_neg("signed_by_another_key", "signed by the outsider", f.sign_batch(BATCH1["core"], RANGES1, KEYS["outsider"]), "signature")
+batch_neg("another_registry", "verified against another registry", BATCH1, "binding", ctx="other_registry")
+batch_neg("another_chain_id", "verified against another chain id", BATCH1, "binding", ctx="other_chain")
+batch_neg("committer_member_id_of_another_node", "committer_member_id of node_d, re-signed", rebatch(lambda c, r: c.update(committer_member_id=mid("node_d"))), "binding", member_key_hex=MKEY.hex())
+batch_neg("null_member_id_on_the_anchored_trail", "committer_member_id null, re-signed", rebatch(lambda c, r: c.update(committer_member_id=None)), "binding")
+tampered_ranges = copy.deepcopy(RANGES1); tampered_ranges[0]["seq_to"] -= 1
+batch_neg("ranges_do_not_match_ranges_hash", "ranges altered, core and sig kept", {**BATCH1, "ranges": tampered_ranges}, "ranges_bytes")
+batch_neg("ranges_empty", "ranges []", rebatch(lambda c, r: r.clear()), "ranges_invalid")
+batch_neg("ranges_unsorted", "first two ranges swapped, re-signed", rebatch(lambda c, r: r.reverse()), "ranges_invalid")
+batch_neg("ranges_overlap", "second range of a stream overlaps the first", rebatch(lambda c, r: (r.insert(1, {**r[0], "seq_from": 3, "seq_to": 6}), c.update(tree_size=c["tree_size"] + 4))), "ranges_invalid")
+batch_neg("ranges_touch", "two ranges of one stream touch (1..1, 2..2 instead of 1..2)", rebatch(
+  lambda c, r: (r.insert(1, {**r[0], "seq_from": 2, "seq_to": 2}), r[0].update(seq_to=1))), "ranges_invalid")
+batch_neg("tree_size_one_too_many", "tree_size + 1, re-signed", rebatch(lambda c, r: c.update(tree_size=c["tree_size"] + 1)), "ranges_invalid")
+batch_neg("tree_size_zero", "tree_size 0, re-signed", rebatch(lambda c, r: c.update(tree_size=0)), "ranges_invalid")
+big = [{"author": ADDR["author_a"], "epoch": EA, "seq_from": 1, "seq_to": 4097, "head_entry_hash": ZERO}]
+bad("batch_4097_leaves", "batch_batch1", "one range of 4097 positions, tree_size 4097, re-signed", "verify_batch", "anchored",
+    {"stored": rebatch(lambda c, r: c.update(tree_size=4097), ranges=big)}, "ranges_invalid")
+batch_neg("seq_from_after_seq_to", "a range 3..2, re-signed", rebatch(lambda c, r: r[0].update(seq_from=9, seq_to=2)), "ranges_invalid")
+batch_neg("duplicate_entry_hash_in_leaves", "the first leaf repeated in place of the last, tree_size kept", BATCH1, "ranges_invalid", leaves=LEAVES1[:-1] + [LEAVES1[0]])
+batch_neg("leaves_do_not_reproduce_root", "the last leaf's sig replaced", BATCH1, "merkle", leaves=LEAVES1[:-1] + [(LEAVES1[-1][0], ENTRIES["b_action"]["sig"])])
+batch_neg("leaves_fewer_than_tree_size", "one leaf missing", BATCH1, "ranges_invalid", leaves=LEAVES1[:-1])
+
+# -------------------------------------------------------------------------------------------------------- anchor records ---
+
+PAIRS3 = [(BH(b), b["sig"]) for b in (BATCH1, BATCH2, BATCH3)]
+BATCH_SIGS3 = dict(PAIRS3)
+REC1 = f.build_anchor_record(trail=A.trail, seq="1", committer=mid("committer_c"), batches=PAIRS3, private_key=KEYS["committer_c"])
+REC2 = f.build_anchor_record(trail=A.trail, seq="2", committer=mid("node_d"), batches=[(BH(BATCH3), BATCH3["sig"])], private_key=KEYS["node_d"])
+RECORDS = {"record_three_batches": REC1, "record_single_batch": REC2}
+ROOT = lambda r: f.anchor_root(f.anchor_digest(r["core"]), r["sig"])
+case("anchor_three_batches", "verify_anchor", "anchored", {"stored": REC1, "member_key_hex": MKEY.hex(), "batch_sigs": BATCH_SIGS3, "chain_seq": "1", "chain_root": ROOT(REC1)},
+     result={"root": ROOT(REC1), "batches_root": REC1["core"]["batches_root"]})
+case("anchor_single_batch", "verify_anchor", "anchored", {"stored": REC2, "member_key_hex": MKEY.hex(), "batch_sigs": {BH(BATCH3): BATCH3["sig"]}, "chain_seq": "2", "chain_root": ROOT(REC2)},
+     result={"root": ROOT(REC2), "batches_root": REC2["core"]["batches_root"]})
+
+
+def anchor_neg(name, mutation, stored, expect, ctx="anchored", **extra):
+  args = {"stored": stored, "member_key_hex": MKEY.hex(), "batch_sigs": BATCH_SIGS3, "chain_seq": "1", "chain_root": ROOT(REC1)}
+  bad("anchor_" + name, "anchor_three_batches", mutation, "verify_anchor", ctx, {**args, **extra}, expect)
+
+
+def reanchor(fn, who="committer_c", batches=None):
+  core = copy.deepcopy(REC1["core"]); bs = copy.deepcopy(batches if batches is not None else REC1["batches"])
+  fn(core, bs)
+  return f.sign_anchor(core, bs, KEYS[who])
+
+
+anchor_neg("batches_one_short", "last batch removed from batches, core kept", {**REC1, "batches": REC1["batches"][:-1]}, "field")
+anchor_neg("batch_count_wrong", "batch_count 2, re-signed", reanchor(lambda c, b: c.update(batch_count=2)), "field")
+anchor_neg("batch_count_zero", "batch_count 0, batches [], re-signed", reanchor(lambda c, b: (c.update(batch_count=0), b.clear())), "range")
+anchor_neg("batch_count_4097", "batch_count 4097, re-signed", reanchor(lambda c, b: c.update(batch_count=4097)), "range")
+anchor_neg("batches_unsorted", "first two batches swapped, re-signed", reanchor(lambda c, b: b.reverse()), "order")
+anchor_neg("batches_duplicated", "first batch twice, re-signed", reanchor(lambda c, b: b.__setitem__(1, b[0])), "order")
+anchor_neg("batches_uppercase", "a batch hash in uppercase, re-signed", reanchor(lambda c, b: b.__setitem__(0, "0x" + b[0][2:].upper())), "field")
+anchor_neg("batches_swapped_for_other_batches_same_count", "a listed batch replaced by an unrelated hash, re-signed, root unchanged", reanchor(lambda c, b: b.__setitem__(2, "0x" + "ff" * 32)), "merkle")
+anchor_neg("seq_as_number", "core.seq as an integer", {**REC1, "core": {**REC1["core"], "seq": 1}}, "field")
+anchor_neg("seq_leading_zero", 'core.seq "01"', {**REC1, "core": {**REC1["core"], "seq": "01"}}, "field")
+anchor_neg("seq_above_u64", "core.seq 2^64", {**REC1, "core": {**REC1["core"], "seq": str(2 ** 64)}}, "range")
+anchor_neg("seq_other_than_its_slot", "stored under chain seq 2", REC1, "binding", chain_seq="2")
+anchor_neg("another_registry", "verified against another registry", REC1, "binding", ctx="other_registry")
+anchor_neg("another_chain_id", "verified against another chain id", REC1, "binding", ctx="other_chain")
+anchor_neg("another_namespace", "verified against another namespace", REC1, "binding", ctx="other_namespace")
+anchor_neg("committer_id_is_not_the_signer", "core.committer is node_d's id, signed by committer_c", reanchor(lambda c, b: c.update(committer=mid("node_d"))), "binding")
+anchor_neg("signed_by_another_key", "signed by the outsider", reanchor(lambda c, b: None, who="outsider"), "binding")
+anchor_neg("high_s", "s replaced by n - s, v flipped", {**REC1, "sig": k.sig_text(*(lambda r, s, v: (r, k.SECP256K1_N - s, 55 - v))(*k.parse_sig(REC1["sig"])))}, "signature")
+anchor_neg("root_not_the_one_on_chain", "chain holds another root", REC1, "hash", chain_root=ZERO.replace("00", "11"))
+anchor_neg("unknown_field", "core.cut_at (removed in Revision 8) added", {**REC1, "core": {**REC1["core"], "cut_at": 1}}, "field")
+
+# ------------------------------------------------------------------------------------------ marker, inventory, drain ---
+
+MARKER = f.build_marker(trail=A.trail, author=ADDR["author_a"], epochs=[EA, "a2a2a2a2a2a2a2a2"], private_key=KEYS["author_a"])
+pairs = sorted([[ADDR["author_a"], EA], [ADDR["author_b"], EB1], [ADDR["author_b"], EB2]])
+INVENTORY = f.build_inventory(trail=A.trail, node=ADDR["node_d"], pairs=pairs, private_key=KEYS["node_d"])
+DRAIN = f.build_drain(trail=A.trail, node=ADDR["author_b"], member_id=mid("author_b"), heads=[
+  {"epoch": EB1, "head_nseq": 2, "head_entry_hash": ehash(ENTRIES["b_action"])}, {"epoch": EB2, "head_nseq": 3, "head_entry_hash": ehash(ENTRIES["b_conflict"])}], private_key=KEYS["author_b"])
+DRAIN_GENESIS_ONLY = f.build_drain(trail=A.trail, node=ADDR["author_a"], member_id=mid("author_a"), heads=[
+  {"epoch": EA, "head_nseq": 0, "head_entry_hash": GENESIS_HASH}], private_key=KEYS["author_a"])
+case("marker", "verify_marker", "anchored", {"value": MARKER})
+case("inventory", "verify_inventory", "anchored", {"value": INVENTORY})
+case("drain", "verify_drain", "anchored", {"value": DRAIN, "member_key_hex": MKEY.hex(), "genesis_entry": GENESIS_HASH})
+case("drain_genesis_stream_only", "verify_drain", "anchored", {"value": DRAIN_GENESIS_ONLY, "member_key_hex": MKEY.hex(), "genesis_entry": GENESIS_HASH})
+
+
+def flat_neg(prefix, op, base, mutation, name, value, expect, ctx="anchored", **extra):
+  bad("%s_%s" % (prefix, name), base, mutation, op, ctx, {"value": value, **extra}, expect)
+
+
+def resign_flat(tag, value, who):
+  body = {x: y for x, y in value.items() if x != "sig"}
+  return {**body, "sig": k.sign_digest(KEYS[who], f._signed_digest(tag + "/2", body))}
+
+
+for prefix, op, obj, tag, who in (("marker", "verify_marker", MARKER, "marker", "author_a"), ("inventory", "verify_inventory", INVENTORY, "inventory", "node_d"),
+                                  ("drain", "verify_drain", DRAIN, "drain", "author_b")):
+  extra = {"member_key_hex": MKEY.hex(), "genesis_entry": GENESIS_HASH} if prefix == "drain" else {}
+  flat_neg(prefix, op, prefix, "verified against another registry", "another_registry", obj, "binding", ctx="other_registry", **extra)
+  flat_neg(prefix, op, prefix, "verified against another chain id", "another_chain_id", obj, "binding", ctx="other_chain", **extra)
+  flat_neg(prefix, op, prefix, "signed by the outsider", "signed_by_another_key", resign_flat(tag, obj, "outsider"), "signature", **extra)
+  flat_neg(prefix, op, prefix, "unknown field added", "unknown_field", {**obj, "extra": 1}, "field", **extra)
+  flat_neg(prefix, op, prefix, "v 3", "version_3", {**obj, "v": 3}, "field", **extra)
+  flat_neg(prefix, op, prefix, "content changed, sig kept", "content_changed_after_signing", {**obj, "trail": ZERO.replace("00", "11")}, "binding", **extra)
+  flat_neg(prefix, op, prefix, "s replaced by n - s, v flipped", "high_s", {**obj, "sig": k.sig_text(*(lambda r, s, v: (r, k.SECP256K1_N - s, 55 - v))(*k.parse_sig(obj["sig"])))}, "signature", **extra)
+flat_neg("marker", "verify_marker", "marker", "epochs descending, re-signed", "epochs_unsorted", resign_flat("marker", {**MARKER, "epochs": MARKER["epochs"][::-1]}, "author_a"), "order")
+flat_neg("marker", "verify_marker", "marker", "an epoch twice, re-signed", "epochs_duplicate", resign_flat("marker", {**MARKER, "epochs": [EA, EA]}, "author_a"), "order")
+flat_neg("inventory", "verify_inventory", "inventory", "pairs descending, re-signed", "pairs_unsorted", resign_flat("inventory", {**INVENTORY, "pairs": pairs[::-1]}, "node_d"), "order")
+flat_neg("inventory", "verify_inventory", "inventory", "a pair of three elements, re-signed", "pair_of_three", resign_flat("inventory", {**INVENTORY, "pairs": [pairs[0] + ["x"]]}, "node_d"), "field")
+flat_neg("drain", "verify_drain", "drain", "member_id of another registration, re-signed", "member_id_of_another_node", resign_flat("drain", {**DRAIN, "member_id": mid("node_d")}, "author_b"), "binding", member_key_hex=MKEY.hex(), genesis_entry=GENESIS_HASH)
+flat_neg("drain", "verify_drain", "drain", "head_nseq 0 for a stream that is not the genesis stream, re-signed", "head_zero_without_genesis", resign_flat("drain", {**DRAIN, "heads": [{**DRAIN["heads"][0], "head_nseq": 0}, DRAIN["heads"][1]]}, "author_b"), "range", member_key_hex=MKEY.hex(), genesis_entry=GENESIS_HASH)
+flat_neg("drain", "verify_drain", "drain", "heads descending, re-signed", "heads_unsorted", resign_flat("drain", {**DRAIN, "heads": DRAIN["heads"][::-1]}, "author_b"), "order", member_key_hex=MKEY.hex(), genesis_entry=GENESIS_HASH)
+flat_neg("drain", "verify_drain", "drain", "head_nseq above 12 digits, re-signed", "head_nseq_too_large", resign_flat("drain", {**DRAIN, "heads": [{**DRAIN["heads"][0], "head_nseq": 10 ** 12}, DRAIN["heads"][1]]}, "author_b"), "range", member_key_hex=MKEY.hex(), genesis_entry=GENESIS_HASH)
+
+# -------------------------------------------------------------------------------------------------- inclusion proofs ---
+
+I = 3
+PROOF_PLAIN = f.build_inclusion_proof(f.receipt_of(ENTRIES["a_failure"]), LEAVES1.index(LEAF("a_failure")), [f.leaf(*p) for p in LEAVES1], BATCH1)
+anchor_input = {"core": REC1["core"], "sig": REC1["sig"], "leaf_index": REC1["batches"].index(BH(BATCH1)), "batch_leaves": [f.leaf(*p) for p in sorted(PAIRS3)],
+                "tx_hash": "0x" + "ab" * 32, "block": "1234567", "block_time_s": "1780000400"}
+PROOF_ANCHORED = f.build_inclusion_proof(f.receipt_of(ENTRIES["a_failure"]), LEAVES1.index(LEAF("a_failure")), [f.leaf(*p) for p in LEAVES1], BATCH1, anchor_input)
+PROOF_SINGLE = f.build_inclusion_proof(f.receipt_of(ENTRIES["pre_opened"]), 0, [f.leaf(*LEAF("pre_opened"))], BATCH2)
+case("proof_batch_only", "verify_inclusion_proof", "anchored", {"proof": PROOF_PLAIN, "member_key_hex": MKEY.hex()}, result={"result": "included", "entry_hash": ehash(ENTRIES["a_failure"]), "batch_hash": BH(BATCH1), "seq": None})
+case("proof_anchored", "verify_inclusion_proof", "anchored", {"proof": PROOF_ANCHORED, "member_key_hex": MKEY.hex()}, result={"result": "included", "entry_hash": ehash(ENTRIES["a_failure"]), "batch_hash": BH(BATCH1), "seq": "1", "root": ROOT(REC1)})
+case("proof_single_leaf", "verify_inclusion_proof", "anchored", {"proof": PROOF_SINGLE, "member_key_hex": MKEY.hex()}, result={"result": "included", "entry_hash": ehash(ENTRIES["pre_opened"]), "batch_hash": BH(BATCH2), "seq": None})
+
+
+def proof_neg(name, mutation, proof, expect, base="proof_anchored", ctx="anchored"):
+  bad("proof_" + name, base, mutation, "verify_inclusion_proof", ctx, {"proof": proof, "member_key_hex": MKEY.hex()}, expect)
+
+
+def _cs(batch):
+  return {"core": batch["core"], "sig": batch["sig"]}
+
+
+def mproof(fn, src=PROOF_ANCHORED):
+  out = copy.deepcopy(src); fn(out); return out
+
+
+proof_neg("receipt_replaced_by_another_entry", "receipt of a_action, path and batch of a_failure", mproof(lambda p: p.update(receipt=f.receipt_of(ENTRIES["a_action"]))), "merkle")
+proof_neg("receipt_replaced_by_an_entry_of_another_batch", "receipt of pre_opened", mproof(lambda p: p.update(receipt=f.receipt_of(ENTRIES["pre_opened"]))), "merkle")
+proof_neg("receipt_signed_by_another_key", "receipt.sig by the outsider over the same digest", mproof(lambda p: p["receipt"].update(sig=k.sign_digest(
+  KEYS["outsider"], f.entry_digest(p["receipt"]["header"], p["receipt"]["body_hash"])))), "signature")
+proof_neg("wrong_leaf_index", "leaf_index + 1", mproof(lambda p: p.update(leaf_index=p["leaf_index"] + 1)), "merkle")
+proof_neg("path_one_short", "last path node removed", mproof(lambda p: p["path"].pop()), "merkle")
+proof_neg("path_one_long", "a node appended to the path", mproof(lambda p: p["path"].append(ZERO)), "merkle")
+proof_neg("path_of_13_hashes", "path of 13 hashes", mproof(lambda p: p.update(path=[ZERO] * 13)), "merkle")
+proof_neg("path_of_13_garbage_entries_refused_before_parsing", "13 path entries that are not hashes", mproof(lambda p: p.update(path=["zz"] * 13)), "merkle")
+proof_neg("path_node_bit_flipped", "first path node altered", mproof(lambda p: p["path"].__setitem__(0, "0x" + "00" * 31 + "01")), "merkle")
+proof_neg("path_node_uppercase", "first path node uppercase", mproof(lambda p: p["path"].__setitem__(0, "0x" + p["path"][0][2:].upper())), "field")
+proof_neg("tree_size_one_larger_signed", "batch tree_size + 1, re-signed by the committer", mproof(lambda p: p["batch"].update(
+  _cs(f.sign_batch({**p["batch"]["core"], "tree_size": p["batch"]["core"]["tree_size"] + 1}, [], KEYS["committer_c"])))), "merkle")
+proof_neg("tree_size_changed_unsigned", "batch tree_size + 1, sig kept", mproof(lambda p: p["batch"]["core"].update(tree_size=p["batch"]["core"]["tree_size"] + 1)), "signature")
+proof_neg("tree_size_4097", "batch tree_size 4097, re-signed", mproof(lambda p: p["batch"].update(
+  _cs(f.sign_batch({**p["batch"]["core"], "tree_size": 4097}, [], KEYS["committer_c"])))), "ranges_invalid")
+proof_neg("anchor_for_another_registry", "verified against another registry", PROOF_ANCHORED, "binding", ctx="other_registry")
+proof_neg("anchor_seq_changed_unsigned", "anchor.core.seq changed, sig kept", mproof(lambda p: p["anchor"]["core"].update(seq="2")), "binding")
+proof_neg("anchor_path_one_short", "anchor path emptied", mproof(lambda p: p["anchor"].update(path=[])), "merkle")
+proof_neg("anchor_leaf_of_another_batch", "anchor.leaf_index + 1", mproof(lambda p: p["anchor"].update(leaf_index=p["anchor"]["leaf_index"] + 1)), "merkle")
+proof_neg("anchor_block_as_number", "anchor.block as an integer", mproof(lambda p: p["anchor"].update(block=1234567)), "field")
+proof_neg("unknown_field", "extra top field", mproof(lambda p: p.update(seq="1")), "field")
+
+# --------------------------------------------------------------------------------------------- member ids, signatures ---
+
+MEMBER_IDS = [{"node": name, "address": ADDR[name], "member_id": mid(name)} for name in ("author_a", "author_b", "committer_c", "node_d")]
+for item in MEMBER_IDS[:2]:
+  case("member_id_" + item["node"], "check_member_id", "anchored", {"member_key_hex": MKEY.hex(), "node": item["address"], "member_id": item["member_id"]})
+case("member_id_wrong_member_key", "check_member_id", "anchored", {"member_key_hex": h("wrong key").hex(), "node": ADDR["author_a"], "member_id": mid("author_a")}, "binding", base="member_id_author_a", mutation="another member key")
+case("member_id_other_node", "check_member_id", "anchored", {"member_key_hex": MKEY.hex(), "node": ADDR["author_b"], "member_id": mid("author_a")}, "binding", base="member_id_author_a", mutation="the id of another node")
+case("member_id_under_another_trail", "check_member_id", "other_registry", {"member_key_hex": MKEY.hex(), "node": ADDR["author_a"], "member_id": mid("author_a")}, "binding", base="member_id_author_a", mutation="the same node under another registry has another id")
+case("member_id_uppercase", "check_member_id", "anchored", {"member_key_hex": MKEY.hex(), "node": ADDR["author_a"], "member_id": "0x" + mid("author_a")[2:].upper()}, "binding", base="member_id_author_a", mutation="uppercase hex")
+
+SIG_DIGEST = hashlib.sha256(b"redmesh audit-v2 signature vector").digest()
+SIG = k.sign_digest(KEYS["author_a"], SIG_DIGEST)
+case("signature_valid", "verify_signature", "anchored", {"sig": SIG, "digest_hex": SIG_DIGEST.hex(), "signer": ADDR["author_a"]}, result={"message_hex": k.signing_message(SIG_DIGEST).hex()})
+r0, s0, v0 = k.parse_sig(SIG)
+for name, mut, text in (("high_s", "s = n - s, v flipped", k.sig_text(r0, k.SECP256K1_N - s0, 55 - v0)), ("v_0", "v 00", SIG[:-2] + "00"), ("v_1", "v 01", SIG[:-2] + "01"),
+                        ("v_35", "v 0x23", SIG[:-2] + "23"), ("uppercase", "uppercase hex", "0x" + SIG[2:].upper()), ("compact_64_bytes", "64 bytes", SIG[:130]),
+                        ("no_prefix", "no 0x", SIG[2:]), ("s_zero", "s = 0", SIG[:66] + "00" * 32 + SIG[-2:]), ("r_equals_n", "r = n", "0x" + "%064x" % k.SECP256K1_N + SIG[66:]),
+                        ("s_just_above_half_n", "s = n/2 + 1", k.sig_text(r0, k.HALF_N + 1, v0)), ("trailing_space", "a trailing space", SIG + " ")):
+  case("signature_" + name, "verify_signature", "anchored", {"sig": text, "digest_hex": SIG_DIGEST.hex(), "signer": ADDR["author_a"]}, "signature", base="signature_valid", mutation=mut)
+case("signature_other_signer", "verify_signature", "anchored", {"sig": SIG, "digest_hex": SIG_DIGEST.hex(), "signer": ADDR["author_b"]}, "signature", base="signature_valid", mutation="expected signer is another address")
+case("signature_other_digest", "verify_signature", "anchored", {"sig": SIG, "digest_hex": hashlib.sha256(b"x").hexdigest(), "signer": ADDR["author_a"]}, "signature", base="signature_valid", mutation="another digest")
+case("signature_same_digest_signed_twice_one_signature", "verify_signature", "anchored", {"sig": k.sign_digest(KEYS["author_a"], SIG_DIGEST), "digest_hex": SIG_DIGEST.hex(), "signer": ADDR["author_a"]},
+     result={"message_hex": k.signing_message(SIG_DIGEST).hex()})
+
+# ------------------------------------------------------------------------------------------------ canonical encoding ---
+
+CANON_OK = [{"j": {"b": 2, "a": [True, None, "xé\n\"\\\u007f "], "c": {"z": 0, "y": 9007199254740991}}},
+            {"j": {"k": "\U0001f600 \u0001 \u001f"}}, {"j": []}, {"j": {}}, {"j": "0x" + "ab" * 32}]
+for i, item in enumerate(CANON_OK):
+  case("canonical_%d" % i, "loads_canonical", "anchored", {"raw_hex": canonical(item["j"]).hex()}, result={"canonical_hex": canonical(item["j"]).hex()})
+RAW = lambda text: text.encode("utf-8").hex()
+for name, mut, raw in (("whitespace", "a space after the colon", RAW('{"a": 1}')), ("keys_unsorted", "keys not sorted", RAW('{"b":1,"a":2}')), ("duplicate_key", "a key twice", RAW('{"a":1,"a":2}')),
+                       ("float", "1.5", RAW('{"a":1.5}')), ("float_whole", "1.0", RAW('{"a":1.0}')), ("exponent", "1e3", RAW('{"a":1e3}')), ("negative_zero", "-0", RAW('{"a":-0}')),
+                       ("leading_zero", "01", RAW('{"a":01}')), ("nan", "NaN", RAW('{"a":NaN}')), ("negative_integer", "-1", RAW('{"a":-1}')),
+                       ("integer_2_53", "9007199254740992", RAW('{"a":9007199254740992}')), ("escaped_non_ascii", "\\u00e9 for é", RAW('{"a":"\\u00e9"}')),
+                       ("uppercase_escape", "\\u001F", RAW('{"a":"\\u001F"}')), ("lone_surrogate", "\\ud800", RAW('{"a":"\\ud800"}')), ("bom", "UTF-8 BOM", "efbbbf" + RAW('{"a":1}')),
+                       ("invalid_utf8", "byte 0xff", "7b2261223a22ff227d"), ("trailing_newline", "a newline at the end", RAW('{"a":1}\n')), ("escaped_slash", "\\/", RAW('{"a":"\\/"}')),
+                       ("not_json", "plain text", RAW("hello"))):
+  expect = "range" if name in ("negative_integer", "integer_2_53") else "encoding"
+  case("canonical_" + name, "loads_canonical", "anchored", {"raw_hex": raw}, expect, base="canonical_0", mutation=mut)
+
+# --------------------------------------------------------------------------------------------------------- the file ---
+
+OPS = {
+  "loads_canonical": "args { raw_hex }: parse bytes, require them to be the RFC 8785 form of what they hold",
+  "verify_entry": "args { stored, audit_secret_hex?, secret_configured?, member_key_hex? }: parse, bind to the context, check the signer, then the body",
+  "verify_batch": "args { stored, member_key_hex?, leaves? }: leaves is a list of [entry_hash, sig]",
+  "verify_anchor": "args { stored, member_key_hex?, batch_sigs?, chain_seq?, chain_root? }: batch_sigs maps batch_hash to sig",
+  "verify_marker": "args { value }", "verify_inventory": "args { value }",
+  "verify_drain": "args { value, member_key_hex?, genesis_entry? }",
+  "verify_inclusion_proof": "args { proof, member_key_hex? }",
+  "check_member_id": "args { member_key_hex, node, member_id }: member_id(member_key, context.trail, node) == member_id",
+  "verify_signature": "args { sig, digest_hex, signer }: C.0 checks 1 to 4",
+}
+
+
+def steps():
+  """Every hash of every positive object with its exact preimage bytes: a second implementation checks each step."""
+  out = []
+  for name, stored in ENTRIES.items():
+    header_, core, detail = stored["header"], stored["body"]["core"], stored["body"]["detail"]
+    dh, bh = f.detail_hash(detail), stored["body_hash"]
+    digest = f.entry_digest(header_, bh)
+    out.append({"name": name, "kind": "entry", "author": next(x for x in ADDR if ADDR[x] == header_["author"]),
+                "detail_preimage_hex": canonical(detail).hex(), "detail_hash": dh,
+                "body_preimage_hex": canonical({"core": core, "detail_hash": dh}).hex(), "body_hash": bh,
+                "digest_preimage_hex": canonical({**header_, "body_hash": bh}).hex(), "digest": to_text(digest),
+                "message": to_text(k.signing_message(digest)), "sig": stored["sig"], "entry_hash": ehash(stored),
+                "leaf_hex": f.leaf(ehash(stored), stored["sig"]).hex(), "stored": STORED[name], "stored_form": "enc" if "enc" in STORED[name] else "body"})
+  for name, b in BATCHES.items():
+    d = f.batch_digest(b["core"])
+    out.append({"name": name, "kind": "batch", "committer": next(x for x in ADDR if ADDR[x] == b["core"]["committer"]), "ranges_preimage_hex": canonical(b["ranges"]).hex(),
+                "ranges_hash": f.ranges_hash(b["ranges"]), "digest_preimage_hex": canonical(b["core"]).hex(), "digest": to_text(d),
+                "message": to_text(k.signing_message(d)), "sig": b["sig"], "batch_hash": BH(b), "batch_leaf_hex": f.leaf(BH(b), b["sig"]).hex(), "stored": b})
+  for name, r in RECORDS.items():
+    d = f.anchor_digest(r["core"])
+    out.append({"name": name, "kind": "anchor_record", "committer": next(x for x in ADDR if mid(x) == r["core"]["committer"]), "digest_preimage_hex": canonical(r["core"]).hex(),
+                "digest": to_text(d), "message": to_text(k.signing_message(d)), "sig": r["sig"], "root_preimage_hex": (d + bytes.fromhex(r["sig"][2:])).hex(),
+                "root": ROOT(r), "stored": r})
+  for name, obj, tag, who in (("marker", MARKER, "marker", "author_a"), ("inventory", INVENTORY, "inventory", "node_d"), ("drain", DRAIN, "drain", "author_b"),
+                              ("drain_genesis_stream_only", DRAIN_GENESIS_ONLY, "drain", "author_a")):
+    body = {x: y for x, y in obj.items() if x != "sig"}
+    d = f._signed_digest(tag + "/2", body)
+    out.append({"name": name, "kind": tag, "signer": who, "digest_preimage_hex": canonical(body).hex(), "digest": to_text(d), "message": to_text(k.signing_message(d)),
+                "sig": obj["sig"], "value": obj})
+  return out
+
+
+def build():
+  trails = {name: {"ns": c.ns, "evm_chain_id": c.evm_chain_id, "registry": c.registry, "genesis": c.genesis, "trail": c.trail, "trail0": c.trail0,
+                   "genesis_preimage_hex": c.ns.encode().hex(), "trail_preimage_hex": canonical({"evm_chain_id": c.evm_chain_id, "genesis": c.genesis, "registry": c.registry}).hex()}
+            for name, c in CONTEXTS.items()}
+  return {
+    "description": "Audit Trail v2 format vectors (design 3.15, Revision 8, fields frozen). Language neutral: every object, preimage, hash and signature is "
+                   "given as text or hex; cases[] are runnable in any language by the op named in ops. Written by tests/audit_v2_vectors_build.py from the Python "
+                   "implementation; not yet cross-checked by a second implementation (TypeScript and Solidity consume this file later).",
+    "TEST_ONLY": "Every private key, the audit secret and the member key below are derived from public labels (sha256 of 'redmesh audit-v2 TEST-ONLY vector ' + name). "
+                 "They protect nothing. Never use one outside a vector or a test.",
+    "scheme": {
+      "canonical": "RFC 8785 over objects, arrays, strings, integers 0..2^53-1, booleans, null; ASCII keys; UTF-8",
+      "tags": "ASCII 'redmesh.audit-<name>/2', no terminator; hash(tag || parts)",
+      "signature": "message = keccak256('\\x19Ethereum Signed Message:\\n32' || digest); secp256k1 RFC 6979; sig = r||s||v, v in {27,28}, s <= n/2; lowercase hex with 0x",
+      "leaf": "32 raw hash bytes || 65 raw sig bytes (97 bytes); Merkle = RFC 6962 (audit_merkle_vectors.json)",
+      "member_key": "HKDF-SHA256(ikm = audit secret, salt = empty, info = 'redmesh.audit-member-key/2', 32)",
+      "member_id": "HMAC-SHA256(member_key, 'redmesh.audit-member/2' || trail(32) || address(20))",
+      "kid": "first 8 bytes of SHA-256('redmesh.audit-kid/2' || key bytes), 16 hex; enc.kid takes the audit secret, member_kid the member key",
+      "enc": "AES-256-GCM; key = HKDF-SHA256(audit secret, salt empty, info = 'redmesh.audit-body/2|' || genesis text (66 chars), 32); nonce 12 bytes (24 hex); aad = entry digest (32 bytes); ct = ciphertext || 16-byte tag, base64; plaintext = canonical({core, detail})",
+      "errors": "expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, stored_copy_corrupt, stored_form",
+    },
+    "test_only": {"keys": {name: {"private_key": key, "address": ADDR[name]} for name, key in KEYS.items()}, "audit_secret_hex": SECRET.hex(), "member_key_hex": MKEY.hex(),
+                  "audit_kid": k.key_id(SECRET), "member_kid": k.key_id(MKEY), "genesis_entry": GENESIS_HASH, "owner": "0x" + "0a" * 20},
+    "contexts": trails,
+    "member_ids": MEMBER_IDS,
+    "ops": OPS,
+    "steps": steps(),
+    "cases": CASES,
+  }
+
+
+def dump(data):
+  """One top-level key per block and one list item per line: a vector is a line, a diff reads."""
+  lines = ["{"]
+  keys = list(data)
+  for i, key in enumerate(keys):
+    value, comma = data[key], "," if i < len(keys) - 1 else ""
+    if isinstance(value, list):
+      lines.append(" %s: [" % json.dumps(key))
+      lines.extend("  " + json.dumps(item, separators=(",", ":"), ensure_ascii=False) + ("," if j < len(value) - 1 else "") for j, item in enumerate(value))
+      lines.append(" ]" + comma)
+    else:
+      lines.append(" %s: %s%s" % (json.dumps(key), json.dumps(value, separators=(",", ":"), ensure_ascii=False), comma))
+  lines.append("}")
+  return "\n".join(lines) + "\n"
+
+
+if __name__ == "__main__":
+  text = dump(build())
+  if "--check" in sys.argv:
+    sys.exit(0 if open(PATH).read() == text else "audit_v2_vectors.json is stale: rerun the builder")
+  with open(PATH, "w") as handle:
+    handle.write(text)
+  print("wrote", PATH, len(text.splitlines()), "lines,", len(CASES), "cases")
