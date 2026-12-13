@@ -1186,3 +1186,20 @@ def test_c5_a_confirmed_hash_is_recorded_without_a_link_when_the_proof_search_ru
   chain.calls.clear()
   svc.tick(2140.0)
   assert chain.count("eth_call") == 0  # nothing is scanned again
+
+
+def test_c2_a_tick_between_the_open_field_and_the_row_does_not_orphan_the_row_and_an_old_empty_field_is_dropped():
+  node, chain, svc = make()
+  node.now = 1000.0
+  entry = CstoreAuditStore(node, NAMESPACE).append(body())
+  refs, field = svc.refs, f"audit_entry:{entry['entry_hash']}"
+  refs.add_open(field, 1000.0)  # the append hook has written the open field, the row is not there yet
+  svc.tick(1001.0)  # a tick in between
+  assert refs.open_fields() == [field]  # not dropped inside the grace
+  refs.put(field, refs.new_row("audit_entry", entry["entry_hash"], chainref.entry_row_fields(entry), 1000.0))  # then the crash: no enqueue
+  restarted = chain_service.ChainService(node, client=chain)
+  restarted.tick(1100.0)
+  assert state_of(node, entry)["state"] == "sent" and len(chain.sent) == 1
+  refs.add_open("audit_entry:" + "e" * 64, 1000.0)  # a field whose row never comes
+  restarted.tick(1100.0 + chainref.GRACE_SECONDS)
+  assert "audit_entry:" + "e" * 64 not in refs.open_fields()

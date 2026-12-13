@@ -107,6 +107,12 @@ class ChainRefs:
     self._set(self.open_key, "list", value)
     self.owner.__dict__.setdefault("_chainref_open", {})[self.open_key] = value
 
+  def open_since(self, field):
+    """When the field entered the open list (0.0 when it has no usable time: it counts as old)."""
+    with _OPEN_LOCK:
+      since = (self._open().get(field) or {}).get("since")
+    return float(since) if isinstance(since, (int, float)) else 0.0
+
   def add_open(self, field, now):
     with _OPEN_LOCK:
       current = self._open()
@@ -239,13 +245,16 @@ def attach(store):
 def observed_in_trail(store, row, now):
   """Whether the entry of the row is the stored one at its seq: True, False (another entry, or an empty slot past the grace), or
   None (not decidable now: a read error, or an empty slot inside the grace). A slot a compaction moved to a segment counts as in
-  the trail (compaction keeps `entry_hash`; the segment is not read here)."""
+  the trail only when the entry inside the segment has the row's hash (a segment that cannot be read defers the answer)."""
   entry = row["entry"]
   try:
     stored = store.raw_entry(entry["seq"], segments=False)
     if stored is None:
-      if store.segment_record_of(entry["seq"]) is not None:
-        return True
+      record = store.segment_record_of(entry["seq"])
+      if record is not None:
+        status, archived = store.segment_entries(record)  # the entry inside the segment, not the range metadata: a loser's hash is not "in the trail"
+        found = archived.get(entry["seq"])
+        return found.get("entry_hash") == entry["entry_hash"] if status == "ok" and isinstance(found, dict) else None  # unreadable: decided later
       return False if now - row["stored_at"] >= GRACE_SECONDS else None
   except Exception:
     return None

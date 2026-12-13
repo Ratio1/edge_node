@@ -37,7 +37,7 @@ import requests
 
 from . import chain_events
 from . import redmesh_registry as registry
-from .audit_chainref import LATE_CHECK_SECONDS, ChainRefs
+from .audit_chainref import GRACE_SECONDS, LATE_CHECK_SECONDS, ChainRefs
 from .config import get_attestation_config
 from ..tenancy import tenancy_namespace
 from ..tenancy.ports import AuditStoreError
@@ -584,7 +584,7 @@ class ChainService:
       cfg = get_attestation_config(self.owner)
       self._follow_config(cfg)
       refs = self.refs
-      rows = self._load(refs)
+      rows = self._load(refs, now)
       rows = self._checks(refs, rows, now)
       if self._follow_errors(cfg, now):
         return summary  # a configuration error stands: nothing is read from or sent to the chain
@@ -616,14 +616,16 @@ class ChainService:
     elif self._error is None:
       self._backoff_until, self._backoff_n = 0.0, 0
 
-  def _load(self, refs):
-    """The open rows of this node, oldest first, as `{field: row}`. An open field with no row is dropped."""
+  def _load(self, refs, now):
+    """The open rows of this node, oldest first, as `{field: row}`. An open field with no row is dropped only after `GRACE_SECONDS`: the
+    append path writes the field first and the row a moment later, and a field dropped in between would leave the row, once written,
+    with no open field (a crash before the post-append enqueue would make it unfindable)."""
     rows = {}
     for field in refs.open_fields():
       row = refs.get(field)
       if isinstance(row, dict) and chain_events.get(row.get("event_type")) is not None:
         rows[field] = row
-      elif row is None:
+      elif row is None and now - refs.open_since(field) >= GRACE_SECONDS:
         refs.drop_open(field)
     return dict(sorted(rows.items(), key=lambda item: (item[1].get("stored_at", 0), item[0])))
 

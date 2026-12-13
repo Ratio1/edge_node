@@ -334,3 +334,28 @@ def test_a_tick_costs_by_the_open_rows_and_not_by_history():
     return len(calls)
 
   assert store_calls(0) == store_calls(25) > 0
+
+
+class _SegmentStore:
+  """What `observed_in_trail` asks of a store whose slot was compacted into a segment."""
+
+  def __init__(self, archived, status="ok"):
+    self.archived, self.status = archived, status
+
+  def raw_entry(self, seq, segments=True):
+    return None
+
+  def segment_record_of(self, seq):
+    return {"seq_from": 1, "seq_to": 9}
+
+  def segment_entries(self, record):
+    return self.status, {entry["seq"]: entry for entry in self.archived}
+
+
+def test_i6_a_compacted_slot_confirms_only_the_hash_inside_the_segment_and_defers_when_it_cannot_be_read():
+  winner, loser = {"seq": 5, "entry_hash": "a" * 64}, {"seq": 5, "entry_hash": "b" * 64}
+  row = {"entry": loser, "stored_at": 0.0}
+  assert chainref.observed_in_trail(_SegmentStore([winner]), row, 10.0) is False  # the range covers seq 5, the hash is another one
+  assert chainref.observed_in_trail(_SegmentStore([loser]), row, 10.0) is True
+  assert chainref.observed_in_trail(_SegmentStore([], "unavailable"), row, 10.0) is None
+  assert chainref.observed_in_trail(_SegmentStore([], "mismatch"), row, 10.0) is None
