@@ -196,9 +196,9 @@ def _row(owner, pointer):
   return chain_service.status(owner, audit_chainref.row_field(audit_chainref.EVENT_TYPE, pointer["entry_hash"]))
 
 
-def chain_side(owner, pointer, template=None, chain_id=None):
+def chain_side(owner, pointer, template=None, chain_id=None, with_time=False):
   """`{state, entry_hash, tx_hash?, explorer_tx_url?, chain_id?, reason?}` of one entry, None without a pointer or a chain row (recording
-  off: nothing to show but the entry, which the audit trail holds). `template` and `chain_id` are read when not given."""
+  off: nothing to show but the entry, which the audit trail holds). `template` and `chain_id` are read when not given. `with_time` adds `chain_time` (epoch seconds, as the audit list entry) when the row has it."""
   if not isinstance(pointer, dict):
     return None
   row = _row(owner, pointer)
@@ -212,14 +212,15 @@ def chain_side(owner, pointer, template=None, chain_id=None):
       pass
   entry = {"state": row.get("state"), "entry_hash": pointer.get("entry_hash")}
   for key, value in (("tx_hash", row.get("tx_hash")), ("explorer_tx_url", template), ("chain_id", chain_id),
-                     ("reason", row.get("reason") if row.get("state") == "failed" else None)):
+                     ("reason", row.get("reason") if row.get("state") == "failed" else None),
+                     ("chain_time", row.get("chain_time") if with_time else None)):
     if value:
       entry[key] = value
   return entry
 
 
 def chain_view(owner, job_specs):
-  """`{start, end}` for a job with `chain_entries`, else None. Each side is None or `{state, entry_hash, tx_hash?, explorer_tx_url? ({tx} template), chain_id?, reason?}`."""
+  """`{start, end}` for a job with `chain_entries`, else None. Each side is None or `{state, entry_hash, tx_hash?, explorer_tx_url? ({tx} template), chain_id?, reason?, chain_time?}`."""
   pointers = job_specs.get("chain_entries") if isinstance(job_specs, dict) else None
   if not isinstance(pointers, dict):
     return None
@@ -230,7 +231,7 @@ def chain_view(owner, job_specs):
     template = chain_id = None
 
   def side(name):
-    return chain_side(owner, pointers.get(name), template, chain_id)
+    return chain_side(owner, pointers.get(name), template, chain_id, with_time=True)
   return {"start": side("test_started"), "end": side("test_ended")}
 
 
@@ -267,14 +268,28 @@ def is_v2(owner, job_specs):
   return audit_chainref.recording_on(owner)
 
 
+def failed_sides(owner, job_specs):
+  """The pointers of a V2 job (`test_started`, `test_ended`) whose chain row is `failed`, as `{name: pointer}`. The job reply shows the end
+  as failed from the row, whatever status the stub saved, so the retry decides from the rows too. Never raises."""
+  try:
+    pointers = job_specs.get("chain_entries") if isinstance(job_specs, dict) else None
+    if not isinstance(pointers, dict):
+      return {}
+    return {name: pointers[name] for name in ("test_started", "test_ended")
+            if (_row(owner, pointers.get(name)) or {}).get("state") == "failed"}
+  except Exception:
+    return {}
+
+
 def retry_end(owner, stub, score, report_cid, workers):
-  """The retry of a V2 job's end (launcher, called by `retry_job_attestation`). A `failed` row is queued again; a missing entry is written.
-  Returns `(submitted, reason)`. Idempotent: one entry per job."""
-  pointer = (stub.get("chain_entries") or {}).get("test_ended") if isinstance(stub.get("chain_entries"), dict) else None
-  row = _row(owner, pointer)
-  if row is not None:
-    if row.get("state") == "failed":
-      chain_service.requeue(owner, audit_chainref.row_field(audit_chainref.EVENT_TYPE, pointer["entry_hash"]))
+  """The retry of a V2 job (launcher, called by `retry_job_attestation`). Every `failed` row of the job, start or end, is queued again; a
+  missing end entry is written. Returns `(submitted, reason)`: False when a failed row could not be queued again. Idempotent: one entry per job."""
+  pointers = stub.get("chain_entries") if isinstance(stub.get("chain_entries"), dict) else {}
+  for pointer in failed_sides(owner, stub).values():
+    queued = chain_service.requeue(owner, audit_chainref.row_field(audit_chainref.EVENT_TYPE, pointer["entry_hash"]))
+    if not (isinstance(queued, dict) and queued.get("state") == "stored"):
+      return False, "submit_failed"
+  if _row(owner, pointers.get("test_ended")) is not None:
     return True, None
   entry = write_ended(owner, stub, workers, score, report_cid)
   if entry is None:

@@ -434,3 +434,33 @@ def test_i7_an_end_below_its_start_in_the_trail_does_not_link_and_the_aggregate_
   report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
   assert {kind: r["ok"] for kind, r in report["attestations"].items()} == {"job_start": True, "test": True}
   assert report["linkage"]["ok"] is False and report["ok"] is False
+
+
+def test_c3_the_v2_retry_queues_every_failed_row_of_the_job_start_or_end_and_says_so_when_one_cannot_be_queued(recording, monkeypatch):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  chain.mined_status = 0
+  svc.tick(2000.0)
+  chain.mine()
+  svc.tick(2100.0)
+  assert set(job_chain.failed_sides(plugin, job)) == {"test_started", "test_ended"}
+  chain.mined_status = 1
+  assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (True, None)
+  assert job_chain.failed_sides(plugin, job) == {} and job_chain.chain_view(plugin, job)["start"]["state"] == "stored"
+  monkeypatch.setattr(job_chain.chain_service, "requeue", lambda owner, ref: None)
+  chain.mined_status = 0
+  svc.tick(2200.0)
+  chain.mine()
+  svc.tick(2300.0)
+  assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (False, "submit_failed")
+
+
+def test_the_job_chain_view_carries_chain_time_once_a_row_has_it_and_the_engagement_chain_is_unchanged(recording):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  assert "chain_time" not in job_chain.chain_view(plugin, job)["end"]
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  view = job_chain.chain_view(plugin, job)
+  assert isinstance(view["start"]["chain_time"], int) and isinstance(view["end"]["chain_time"], int)
+  assert "chain_time" not in job_chain.chain_side(plugin, job["chain_entries"]["test_ended"])
