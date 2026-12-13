@@ -4,13 +4,14 @@ from unittest.mock import patch
 import pytest
 
 from extensions.business.cybersec.red_mesh.services import audit_chainref, job_chain
-from extensions.business.cybersec.red_mesh.services.audit_export import check_export, export_chain
+from extensions.business.cybersec.red_mesh.services.audit_export import check_export, export_chain, verify_export
 from extensions.business.cybersec.red_mesh.tenancy import audit_verify
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
 from extensions.business.cybersec.red_mesh.tenancy.audit import mask_node_facts, validate_entry
 from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
 from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+from . import audit_reply_schema
 from .test_audit_chainref import NAMESPACE
 from .test_audit_trail import body, plugin_fixture
 from .test_chain_service import ServiceNode
@@ -110,6 +111,8 @@ def test_an_export_with_a_masked_entry_verifies_without_a_mismatch_and_lists_it_
   check_export(plugin, masked)
   result = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
   assert result["break"] is None and result["status"] == "partial" and result["ok"] is False and result["not_recomputed"] == [2]  # a skipped entry is never a plain ok
+  reply = verify_export(plugin, masked)  # the reply the API gives: the shared schema names not_recomputed and takes a partial without ranges
+  assert reply["status"] == "partial" and reply["not_recomputed"] == [2] and audit_reply_schema.errors(reply) == []
   full = export_chain(plugin, store, audit, tenant_id="tenant-x", mask=False)
   assert "node_facts_masked" not in repr(full) and "not_recomputed" not in audit_verify.verify_entries(full["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
   tampered = [dict(item) for item in masked["entries"]]
