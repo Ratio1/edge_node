@@ -250,6 +250,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       desired["DEEPLOY_SPECS"]["current_target_nodes"] = placement
       instance = desired["PLUGINS"][0]["INSTANCES"][0]
       instance.update(CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement)
+      # On create the owner selected the old index value; the editor omits the hidden field afterward.
+      instance["SECRET_PATHS"] = [["PER_NODE_CONFIG", "byIndex", "1", "ENV", key]] if not index else []
       if overrides is not None:
         instance["PER_NODE_CONFIG"] = overrides
       accepted = self.coordinator._admit_prepared_deployment(
@@ -271,6 +273,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
         materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, placement.index(node))
         effective = materialized[0]["INSTANCES"][0]
         opted_in = node == "B" and index < 3
+        # A reordered omitted overlay must stay selected under its new address and resolve to its old index value.
+        storage_path = ["byIndex", "1"] if index < 2 else ["byNode", "B"]
+        expected = [["PER_NODE_CONFIG", *storage_path, "ENV", key]] if index < 3 else []
+        self.assertEqual(saved["PLUGINS"][0]["INSTANCES"][0]["SECRET_PATHS"], expected)
         self.assertIs(effective["CSTORE_ENABLED"], opted_in)
         if opted_in:
           self.assertTrue(effective["ENV"].get(key) == owned)
@@ -333,6 +339,276 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
         else:
           self.assertIs(effective["CSTORE_ENABLED"], False)
           self.assertTrue(actual is None)  # Keep credential material out of failed assertions.
+
+  def assert_reordered_index_preserves_managed_selection(self, *, explicit, authored_value=None):
+    self.coordinator.sanitize_name = str
+    initial = pipeline()
+    initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    credentials = {"A": "synthetic-binding-for-A", "B": "synthetic-binding-for-B"}
+    placement = ["A", "B"]
+    path = ["PER_NODE_CONFIG", "byIndex", "0", "ENV"]
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    instance = initial["PLUGINS"][0]["INSTANCES"][0]
+    instance["ENV"]["BASE_ORDINARY"] = "synthetic-base-selection"
+    instance.update(CSTORE_ENABLED=True, PER_NODE_TARGET_NODES=placement, PER_NODE_CONFIG={"byIndex": {
+      "0": {"ENV": {key: credentials["A"], "ORDINARY": "synthetic-selected"}},
+      "1": {"ENV": {key: credentials["B"]}},
+    }}, SECRET_PATHS=[["ENV", "BASE_ORDINARY"], [*path, key], [*path, "ORDINARY"]])
+    auth = {"escrow_owner": "owner"}
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "selected-index-create"}, auth_result=auth,
+      app_id="app", configs=dict.fromkeys(placement, initial), prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    previous = self.active()
+    desired = copy.deepcopy(initial)
+    reordered = ["B", "A"]
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = reordered
+    edited = desired["PLUGINS"][0]["INSTANCES"][0]
+    edited.update(PER_NODE_TARGET_NODES=reordered, PER_NODE_CONFIG={"BY_INDEX": {"00": {"env": {}}, "01": {"env": {}}}})
+    if explicit:
+      edited["SECRET_PATHS"] = []
+      edited["ENV"].pop("BASE_ORDINARY")
+    else:
+      edited.pop("SECRET_PATHS")
+      edited["ENV"]["BASE_ORDINARY"] = dAuth.DAUTH_SECRET_PLACEHOLDER
+      if authored_value is not None:
+        # A legacy edit can echo the unselected target's mask and echo or replace the selected target's value.
+        index_overlays = edited["PER_NODE_CONFIG"]["BY_INDEX"]
+        index_overlays["00"]["env"][key] = dAuth.DAUTH_SECRET_PLACEHOLDER
+        index_overlays["01"]["env"][key] = authored_value
+        if authored_value != dAuth.DAUTH_SECRET_PLACEHOLDER:
+          credentials["A"] = authored_value
+
+    def admit(case, config):
+      return self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": case, "expected_revision": 1}, auth_result=auth,
+        app_id="app", configs=dict.fromkeys(reordered, config), prior_pipeline=previous, is_create=False,
+      )
+
+    if explicit:
+      # Refuse authored masks at both the old textual slot and its new physical target.
+      for index, name in (("00", "ORDINARY"), ("00", key), ("01", key)):
+        with self.subTest(index=index, supplied_mask=name):
+          authored = copy.deepcopy(desired)
+          overlay = authored["PLUGINS"][0]["INSTANCES"][0]["PER_NODE_CONFIG"]["BY_INDEX"][index]
+          overlay["env"] = {name: dAuth.DAUTH_SECRET_PLACEHOLDER}
+          with self.assertRaisesRegex(ValueError, "Removing a secret selection requires replacement plaintext"):
+            admit("unselected-caller-mask", authored)
+
+    edited_operation = self.operation(admit("selected-index-swap", desired)["operation_id"])
+    self.finalize(edited_operation)
+    self.assertEqual(edited_operation["outcome"], "succeeded")
+    for node in reordered:
+      saved = self.coordinator.known[node][0]
+      saved_row = saved["PLUGINS"][0]["INSTANCES"][0]
+      expected = [["PER_NODE_CONFIG", "byIndex", "1", "ENV", key]]
+      if not explicit:
+        expected.append(["ENV", "BASE_ORDINARY"])
+      self.assertCountEqual(saved_row["SECRET_PATHS"], expected)
+      self.assertFalse(any(value in str(saved) for value in credentials.values()))
+      bundle = self.dauth._load_revision_runner_secret_bundle("7", saved["DEEPLOY_SPECS"]["secret_revision"], node)
+      runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+      materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, reordered.index(node))
+      self.assertTrue(materialized[0]["INSTANCES"][0]["ENV"][key] == credentials[node])
+
+  def test_reordered_index_selects_only_the_previously_selected_cstore_binding(self):
+    self.assert_reordered_index_preserves_managed_selection(explicit=True)
+
+  def test_reordered_index_inherits_managed_and_ordinary_selections_on_omission(self):
+    self.assert_reordered_index_preserves_managed_selection(explicit=False)
+
+  def test_reordered_index_keeps_omitted_selection_with_an_echoed_managed_mask(self):
+    self.assert_reordered_index_preserves_managed_selection(
+      explicit=False, authored_value=dAuth.DAUTH_SECRET_PLACEHOLDER,
+    )
+
+  def test_reordered_index_keeps_omitted_selection_with_a_managed_replacement(self):
+    self.assert_reordered_index_preserves_managed_selection(explicit=False, authored_value="synthetic-new-binding-for-A")
+
+  def assert_mixed_placement_cstore_selection(self, *, retained, mask=False, selections=None):
+    self.coordinator.sanitize_name = str
+    initial = pipeline()
+    initial["PLUGINS"][0]["SIGNATURE"] = "WORKER_APP_RUNNER"
+    key, hkey = "R1EN_CSTORE_AUTH_SECRET", "R1EN_CSTORE_AUTH_HKEY"
+    credentials = {"A": "synthetic-binding-A", "B": "synthetic-binding-B", "C": "synthetic-new-binding-C"}
+    placement = ["A", "B"]
+    old_slot = ["PER_NODE_CONFIG", "byIndex", "1", "ENV"]
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    instance = initial["PLUGINS"][0]["INSTANCES"][0]
+    instance.update(CSTORE_ENABLED=True, PER_NODE_TARGET_NODES=placement, PER_NODE_CONFIG={"byIndex": {
+      "0": {"ENV": {key: credentials["A"], hkey: "synthetic-namespace-A"}},
+      "1": {"ENV": {key: credentials["B"], hkey: "synthetic-namespace-B", "ORDINARY": "synthetic-original-ordinary"}},
+    }}, SECRET_PATHS=[[*old_slot, key], [*old_slot, "ORDINARY"]])
+    auth = {"escrow_owner": "owner"}
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "mixed-index-create"}, auth_result=auth,
+      app_id="app", configs=dict.fromkeys(placement, initial), prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    previous = self.active()
+    desired = copy.deepcopy(initial)
+    reordered = [retained, "C"]
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = reordered
+    edited = desired["PLUGINS"][0]["INSTANCES"][0]
+    edited.pop("SECRET_PATHS")  # The legacy client leaves selection handling to the coordinator.
+    if selections is not None:
+      edited["SECRET_PATHS"] = selections  # Exercise clients that explicitly select or deselect the incoming mask.
+    edited.update(PER_NODE_TARGET_NODES=reordered, PER_NODE_CONFIG={"BY_INDEX": {
+      "00": {"env": {}},  # The retained worker can reuse its own binding.
+      "01": {"env": {
+        key: dAuth.DAUTH_SECRET_PLACEHOLDER if mask else credentials["C"], hkey: "synthetic-namespace-C",
+        "ORDINARY": "synthetic-replacement-ordinary",
+      }},
+    }})
+    command_count = len(self.coordinator.commands)
+
+    def admit():
+      return self.coordinator._admit_prepared_deployment(
+        request={"job_id": 7, "request_id": "mixed-index-edit", "expected_revision": 1}, auth_result=auth,
+        app_id="app", configs=dict.fromkeys(reordered, desired), prior_pipeline=previous, is_create=False,
+      )
+
+    if mask:
+      # Validation runs before custody can stage a revision or a worker can get a command.
+      custody_requests = self.http.call_count
+      with self.assertRaisesRegex(ValueError, "no saved value for this target") as error:
+        admit()
+      self.assertFalse(any(value in str(error.exception) for value in credentials.values()))
+      self.assertEqual(self.http.call_count, custody_requests)
+      self.assertEqual(self.active(), previous)
+      self.assertEqual(len(self.coordinator.commands), command_count)
+      return
+
+    operation = self.operation(admit()["operation_id"])
+    self.finalize(operation)
+    self.assertEqual(operation["outcome"], "succeeded")
+    published_row = self.active()["PLUGINS"][0]["INSTANCES"][0]
+    new_env = published_row["PER_NODE_CONFIG"]["byIndex"]["1"]["ENV"]
+    self.assertEqual(new_env, {
+      key: dAuth.DAUTH_SECRET_PLACEHOLDER, hkey: "synthetic-namespace-C", "ORDINARY": dAuth.DAUTH_SECRET_PLACEHOLDER,
+    })
+    for node in reordered:
+      saved = self.coordinator.known[node][0]
+      saved_row = saved["PLUGINS"][0]["INSTANCES"][0]
+      expected = [[*old_slot, "ORDINARY"]]  # Ordinary legacy selection keeps its existing path semantics.
+      if retained == "B":
+        expected.append(["PER_NODE_CONFIG", "byIndex", "0", "ENV", key])
+      self.assertCountEqual(saved_row["SECRET_PATHS"], expected)
+      self.assertFalse(any(value in str(saved) for value in credentials.values()))
+      self.assertNotIn("synthetic-replacement-ordinary", str(saved))
+      bundle = self.dauth._load_revision_runner_secret_bundle("7", saved["DEEPLOY_SPECS"]["secret_revision"], node)
+      runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+      materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], node, reordered.index(node))
+      effective = materialized[0]["INSTANCES"][0]["ENV"]
+      self.assertTrue(effective[key] == credentials[node])
+      self.assertEqual(effective[hkey], f"synthetic-namespace-{node}")
+      if node == "C":
+        self.assertEqual(effective["ORDINARY"], "synthetic-replacement-ordinary")
+
+  def test_removed_slot_does_not_duplicate_a_retained_workers_selection(self):
+    self.assert_mixed_placement_cstore_selection(retained="B")
+
+  def test_removed_workers_managed_selection_is_not_inherited_by_the_new_worker(self):
+    self.assert_mixed_placement_cstore_selection(retained="A")
+
+  def test_new_target_cannot_echo_a_removed_workers_managed_mask(self):
+    self.assert_mixed_placement_cstore_selection(retained="A", mask=True)
+
+  def test_new_target_missing_value_precedes_explicit_selection_validation(self):
+    self.assert_mixed_placement_cstore_selection(retained="A", mask=True, selections=[])
+
+  def test_new_target_missing_value_when_mask_is_selected(self):
+    self.assert_mixed_placement_cstore_selection(retained="A", mask=True, selections=[
+      ["PER_NODE_CONFIG", "byIndex", "1", "ENV", "R1EN_CSTORE_AUTH_SECRET"],
+    ])
+
+  def test_lifecycle_resolves_exact_replica_before_an_authorized_alias(self):
+    key = "R1EN_CSTORE_AUTH_SECRET"
+    initial = pipeline()
+    group = initial["PLUGINS"][0]
+    group["SIGNATURE"] = "WORKER_APP_RUNNER"
+    source = group["INSTANCES"][0]
+    source.update(CSTORE_ENABLED=False, ENV={key: "synthetic-source-binding"})
+    replica = {
+      "INSTANCE_ID": "physical-replica", "CSTORE_ENABLED": False,
+      "ENV": {key: "synthetic-exact-binding", "OPAQUE": "synthetic-exact-ordinary"},
+      "SECRET_PATHS": [["ENV", key], ["ENV", "OPAQUE"]],
+    }
+    group["INSTANCES"].append(replica)
+    auth = {"escrow_owner": "owner"}
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "exact-replica-create"}, auth_result=auth,
+      app_id="app", configs={"A": initial}, prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    previous = self.active()
+    desired = copy.deepcopy(initial)
+    # Reorder positions to make an alias lookup return a different saved value from the exact row.
+    desired["PLUGINS"][0]["INSTANCES"] = [{
+      "INSTANCE_ID": "physical-replica", "CSTORE_ENABLED": False,
+      "ENV": {"OPAQUE": dAuth.DAUTH_SECRET_PLACEHOLDER},
+    }]
+    aliases = {("WORKER_APP_RUNNER", "physical-replica"): ("WORKER_APP_RUNNER", "worker")}
+    admitted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "exact-replica-edit", "expected_revision": 1}, auth_result=auth,
+      app_id="app", configs={"A": desired}, prior_pipeline=previous, is_create=False, identity_aliases=aliases,
+    )
+    operation = self.operation(admitted["operation_id"])
+    self.finalize(operation)
+    saved = self.active()
+    self.assertEqual(saved["PLUGINS"][0]["INSTANCES"][0]["SECRET_PATHS"], replica["SECRET_PATHS"])
+    bundle = self.dauth._load_revision_runner_secret_bundle("7", saved["DEEPLOY_SPECS"]["secret_revision"], "A")
+    runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+    self.assertTrue(runtime["PLUGINS"][0]["INSTANCES"][0]["ENV"] == replica["ENV"])
+
+  def test_lifecycle_keeps_optional_identifier_selection_with_winning_overlay(self):
+    hkey, username = "R1EN_CSTORE_AUTH_HKEY", "REDMESH_BOOTSTRAP_ADMIN_USERNAME"
+    original_user = "synthetic-selected-admin"
+    public_namespace = "synthetic-public-namespace"
+    placement = ["A", "B"]
+    initial = pipeline()
+    initial["DEEPLOY_SPECS"]["current_target_nodes"] = placement
+    group = initial["PLUGINS"][0]
+    group["SIGNATURE"] = "WORKER_APP_RUNNER"
+    group["INSTANCES"][0].update(
+      CSTORE_ENABLED=False, PER_NODE_TARGET_NODES=placement,
+      PER_NODE_CONFIG={
+        "byIndex": {"1": {"ENV": {hkey: "synthetic-overridden-namespace", username: original_user}}},
+        "byNode": {"B": {"ENV": {hkey: public_namespace}}},
+      },
+      SECRET_PATHS=[["PER_NODE_CONFIG", "byIndex", "1", "ENV", key] for key in (hkey, username)],
+    )
+    auth = {"escrow_owner": "owner"}
+    created = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "selected-identifiers-create"}, auth_result=auth,
+      app_id="app", configs=dict.fromkeys(placement, initial), prior_pipeline=None, is_create=True,
+    )
+    self.finalize(self.operation(created["operation_id"]))
+    previous = self.active()
+    reordered = ["B", "A"]
+    desired = copy.deepcopy(initial)
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = reordered
+    edited = desired["PLUGINS"][0]["INSTANCES"][0]
+    edited.pop("PER_NODE_CONFIG")
+    edited.update(PER_NODE_TARGET_NODES=reordered, SECRET_PATHS=[])
+    admitted = self.coordinator._admit_prepared_deployment(
+      request={"job_id": 7, "request_id": "selected-identifiers-edit", "expected_revision": 1}, auth_result=auth,
+      app_id="app", configs=dict.fromkeys(reordered, desired), prior_pipeline=previous, is_create=False,
+    )
+    self.finalize(self.operation(admitted["operation_id"]))
+    saved = self.coordinator.known["B"][0]
+    row = saved["PLUGINS"][0]["INSTANCES"][0]
+    self.assertEqual(row["SECRET_PATHS"], [["PER_NODE_CONFIG", "byNode", "B", "ENV", username]])
+    self.assertEqual(row["PER_NODE_CONFIG"]["byNode"]["B"]["ENV"], {
+      hkey: public_namespace, username: dAuth.DAUTH_SECRET_PLACEHOLDER,
+    })
+    bundle = self.dauth._load_revision_runner_secret_bundle("7", saved["DEEPLOY_SPECS"]["secret_revision"], "B")
+    runtime = build_runtime_pipeline_config(saved, secret_plugins=bundle["job_secrets"]["PLUGINS"])
+    materialized = self.coordinator._materialize_plugins_for_node(runtime["PLUGINS"], "B", 0)
+    actual = materialized[0]["INSTANCES"][0]["ENV"]
+    self.assertTrue(actual[hkey] == public_namespace and actual[username] == original_user)
 
   def test_scaled_storage_redistribution_accepts_signed_logical_survivor(self):
     self.coordinator.sanitize_name = str

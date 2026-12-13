@@ -2843,7 +2843,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
       "job_id": job_specs["job_id"],
       "pass_nr": MAX_CONTINUOUS_PASSES,
       "max_continuous_passes": MAX_CONTINUOUS_PASSES,
-    })
+    }, required=False)
     event_types = [c.args[1] for c in plugin._emit_timeline_event.call_args_list]
     self.assertIn("pass_cap_reached", event_types)
     self.assertIn("stopped", event_types)
@@ -3834,6 +3834,92 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
     event_types = [c.args[1] for c in plugin._emit_timeline_event.call_args_list]
     self.assertIn("attestation_failed", event_types)
+
+  def test_a_raising_end_attestation_logs_the_exception_type_only(self):
+    """RM-295: the exception text can carry the report CID, and a CID opens the report on the swarm."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin()
+    job_specs["blockchain_attestation_enabled"] = True
+    job_specs["end_attestation_required"] = True
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": self._sample_node_report(1, 512, [80])})
+    plugin._get_aggregated_report = MagicMock(return_value={
+      "open_ports": [80], "service_info": {}, "web_tests_info": {},
+      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1, "port_protocols": {},
+    })
+    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
+    plugin._get_job_config = MagicMock(return_value={"target": "example.com", "blockchain_attestation_enabled": True})
+    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
+    plugin._submit_redmesh_test_attestation = MagicMock(side_effect=ValueError("the report QmSECRETCID cannot be read"))
+    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
+    plugin._emit_timeline_event = MagicMock()
+    plugin._build_job_archive = MagicMock()
+    plugin._clear_live_progress = MagicMock()
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    logged = " ".join(str(call.args) for call in plugin.P.call_args_list)
+    self.assertIn("ValueError", logged)
+    self.assertNotIn("QmSECRETCID", logged)
+    self.assertEqual(job_specs["attestation_failure_reason"], "submit_failed")
+
+  def test_finalization_with_proof_disabled_marks_the_attestation_disabled_and_fails_nothing(self):
+    """RM-295: a registry that became unusable since the launch disables the proof; nothing is failed or retried."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin()
+    job_specs["blockchain_attestation_enabled"] = True
+    job_specs["end_attestation_required"] = True
+    report_a = self._sample_node_report(1, 512, [80])
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._get_aggregated_report = MagicMock(return_value={
+      "open_ports": [80], "service_info": {}, "web_tests_info": {},
+      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1, "port_protocols": {},
+    })
+    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
+    plugin._get_job_config = MagicMock(return_value={"target": "example.com", "blockchain_attestation_enabled": True})
+    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
+    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
+    plugin.get_attestation_status = MagicMock(return_value={"state": "disabled", "code": "registry_address_missing"})
+    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
+    plugin._emit_timeline_event = MagicMock()
+    plugin._build_job_archive = MagicMock()
+    plugin._clear_live_progress = MagicMock()
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual(job_specs["job_status"], "FINALIZED")
+    plugin._submit_redmesh_test_attestation.assert_not_called()
+    self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]),
+                     ("disabled", "registry_address_missing"))
+    self.assertNotIn("attestation_failed", [c.args[1] for c in plugin._emit_timeline_event.call_args_list])
+
+  def test_finalization_during_an_rpc_error_marks_the_attestation_failed_and_retryable(self):
+    """RM-295: an RPC error is not a definitive reason; the job's start proof may be on chain, so the end
+    proof stays required, the attestation is `failed` with reason `rpc_unavailable`, and a retry can submit it."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin()
+    job_specs["blockchain_attestation_enabled"] = True
+    job_specs["end_attestation_required"] = True
+    report_a = self._sample_node_report(1, 512, [80])
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
+    plugin._get_aggregated_report = MagicMock(return_value={
+      "open_ports": [80], "service_info": {}, "web_tests_info": {},
+      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1, "port_protocols": {},
+    })
+    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
+    plugin._get_job_config = MagicMock(return_value={"target": "example.com", "blockchain_attestation_enabled": True})
+    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
+    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
+    plugin.get_attestation_status = MagicMock(return_value={"state": "disabled", "code": "rpc_unavailable"})
+    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
+    plugin._emit_timeline_event = MagicMock()
+    plugin._build_job_archive = MagicMock()
+    plugin._clear_live_progress = MagicMock()
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual(job_specs["job_status"], "FINALIZED")
+    self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]),
+                     ("failed", "rpc_unavailable"))
 
   def _build_aborted_graybox_plugin(self, *, probes_attempted, job_pass=1, run_mode="SINGLEPASS",
                                     llm_enabled=True):
@@ -5179,7 +5265,7 @@ class TestPhase5Endpoints(unittest.TestCase):
       "current_revision": 5,
       "context": "close_job",
       "write_mode": "launcher_single_writer",
-    })
+    }, required=False)
 
   def test_shared_job_write_rejects_non_launcher(self):
     Plugin = self._get_plugin_class()

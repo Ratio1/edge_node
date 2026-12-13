@@ -98,7 +98,7 @@ def _binding_for(record, tenant_id):
 
 
 @contextmanager
-def read_endpoint_fixture(*, bound=True, archived=True, role="tenant_admin"):
+def read_endpoint_fixture(*, bound=True, archived=True, role="tenant_admin", owner_cls=SimpleNamespace):
   """`role` is the bound reader's single membership; a platform role carries `tenant_id: None`."""
   Plugin = api_fixtures.TestPhase3Archive()._get_plugin_class()
   store = ReadStore()
@@ -141,7 +141,7 @@ def read_endpoint_fixture(*, bound=True, archived=True, role="tenant_admin"):
     if isinstance(value, Exception):
       raise value
     return value
-  owner = SimpleNamespace(cfg_instance_id=store.cfg_instance_id, _stream_id="deployment",
+  owner = owner_cls(cfg_instance_id=store.cfg_instance_id, _stream_id="deployment",
     cfg_chainstore_peers=[],
     chainstore_hget=store.chainstore_hget, chainstore_hgetall=store.chainstore_hgetall,
     chainstore_hkeys=store.chainstore_hkeys, chainstore_hset=store.chainstore_hset,

@@ -17,13 +17,19 @@ def run_bounded_retry(owner, action: str, attempts: int, operation, is_success=N
   """Run a side-effecting operation with bounded retries and observable logs."""
   attempts = max(int(attempts or 1), 1)
   last_result = None
-  last_error = None
+  operation_failed = False
   success_check = is_success or (lambda value: bool(value))
 
   for attempt in range(1, attempts + 1):
     try:
       last_result = operation()
-      if success_check(last_result):
+      succeeded = success_check(last_result)
+    except Exception:
+      operation_failed = True
+      last_result = None
+      _safe_log(owner, f"[RETRY] {action} attempt {attempt}/{attempts} failed: operation_failed", color='y')
+    else:
+      if succeeded:
         if attempt > 1:
           _safe_log(owner, f"[RETRY] {action} succeeded on attempt {attempt}/{attempts}")
           _safe_audit(owner, "retry_recovered", {
@@ -33,10 +39,6 @@ def run_bounded_retry(owner, action: str, attempts: int, operation, is_success=N
           })
         return last_result
       _safe_log(owner, f"[RETRY] {action} attempt {attempt}/{attempts} did not meet success criteria", color='y')
-    except Exception as exc:
-      last_error = exc
-      last_result = None
-      _safe_log(owner, f"[RETRY] {action} attempt {attempt}/{attempts} failed: {exc}", color='y')
 
     if attempt < attempts:
       _safe_audit(owner, "retry_attempt", {
@@ -46,7 +48,7 @@ def run_bounded_retry(owner, action: str, attempts: int, operation, is_success=N
       })
 
   payload = {"action": action, "attempts": attempts}
-  if last_error is not None:
-    payload["error"] = str(last_error)
+  if operation_failed:
+    payload["error"] = "operation_failed"
   _safe_audit(owner, "retry_exhausted", payload)
   return last_result

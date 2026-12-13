@@ -11,6 +11,10 @@ from extensions.business.deeploy.deeploy_mixin import _DeeployMixin
 from extensions.business.deeploy.selected_secrets import compile_request_selections
 
 
+MANAGED_CSTORE_KEYS = ["R1EN_CSTORE_AUTH_SECRET", "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD"]
+OPTIONAL_CSTORE_KEYS = ["R1EN_CSTORE_AUTH_HKEY", "REDMESH_BOOTSTRAP_ADMIN_USERNAME"]
+
+
 def pipeline(instance):
   return {"NAME": "app-123", "PLUGINS": [{
     "SIGNATURE": "CONTAINER_APP_RUNNER",
@@ -118,6 +122,166 @@ class SelectedSecretTests(unittest.TestCase):
     configs, bundle = self.plugin._redact_pipeline_configs_and_build_secret_bundle(7, {"node": current}, {"job_secrets": secrets}, prior_pipeline=prior)
     self.assertEqual(instance(configs["node"])["ENV"]["CUSTOM_VALUE"], "now-public")
     self.assertEqual(instance(bundle["job_secrets"])["ENV"], {"CF_TUNNEL_TOKEN": "mandatory"})
+
+  def test_managed_selections_follow_the_exact_target_or_authorized_replica(self):
+    secret, password = MANAGED_CSTORE_KEYS
+    canonical = pipeline({
+      "CSTORE_ENABLED": True, "ENV": dict.fromkeys(MANAGED_CSTORE_KEYS, HIDDEN),
+      "SECRET_PATHS": [["ENV", key] for key in MANAGED_CSTORE_KEYS],
+    })
+    exact = copy.deepcopy(canonical)
+    instance(exact)["SECRET_PATHS"] = [["ENV", password]]  # The exact node never selected the auth secret.
+    disabled = pipeline({"CSTORE_ENABLED": False})
+    row = {"CSTORE_ENABLED": False, "SECRET_PATHS": [], "ENV": {"APP_VALUE": "updated"}}
+    desired = {
+      "exact": pipeline(row), "disabled": pipeline(row),
+      "alias": pipeline({**row, "INSTANCE_ID": "authorized-replica"}),
+      "unrelated": pipeline({**row, "INSTANCE_ID": "unrelated-runner"}),
+    }
+    per_node = {"exact": exact, "disabled": disabled}
+    aliases = {("CONTAINER_APP_RUNNER", "authorized-replica"): ("CONTAINER_APP_RUNNER", "current-instance")}
+    prepared = self.plugin._prepare_runner_storage_configs(desired, canonical, per_node, aliases)
+    self.assertEqual(instance(prepared["exact"])["SECRET_PATHS"], [["ENV", password]])
+    self.assertEqual(instance(prepared["exact"])["ENV"][secret], HIDDEN)
+    self.assertEqual(instance(prepared["alias"])["SECRET_PATHS"], instance(canonical)["SECRET_PATHS"])
+    self.assertEqual(instance(prepared["disabled"])["ENV"], row["ENV"])
+    self.assertEqual(instance(prepared["unrelated"])["ENV"], row["ENV"])
+    self.assertEqual(instance(prepared["disabled"])["SECRET_PATHS"], [])
+    self.assertEqual(instance(prepared["unrelated"])["SECRET_PATHS"], [])
+    self.assertEqual(self.plugin._prepare_runner_storage_configs(prepared, canonical, per_node, aliases), prepared)
+
+  def test_bundle_uses_exact_row_before_alias_for_all_selected_values(self):
+    managed = MANAGED_CSTORE_KEYS[0]
+    env_path = ["ENV", "OPAQUE"]
+    dynamic_path = ["DYNAMIC_ENV", "DYNAMIC"]
+    saved = pipeline({"CSTORE_ENABLED": False})
+    rows = saved["PLUGINS"][0]["INSTANCES"]
+    for label, saved_id in (("source", "current-instance"), ("replica", "replica")):
+      row = {
+        "INSTANCE_ID": saved_id, "CSTORE_ENABLED": False,
+        "ENV": {managed: f"synthetic-{label}-credential", "OPAQUE": f"synthetic-{label}-env"},
+        "DYNAMIC_ENV": {"DYNAMIC": [{"type": "static", "value": f"synthetic-{label}-dynamic"}]},
+        "SECRET_PATHS": [env_path, dynamic_path],
+      }
+      if label == "replica":
+        row["SECRET_PATHS"].append(["ENV", managed])
+        rows.append(row)
+      else:
+        rows[0] = row
+    aliases = {("CONTAINER_APP_RUNNER", "replica"): ("CONTAINER_APP_RUNNER", "current-instance")}
+    for scope in ("both", "source", "exact"):
+      for explicit in (False, True):
+        with self.subTest(scope=scope, explicit=explicit):
+          expected = rows[0] if scope == "source" else rows[1]
+          previous = copy.deepcopy(saved)
+          if scope != "both":
+            previous["PLUGINS"][0]["INSTANCES"] = [copy.deepcopy(expected)]
+          previous, fragments = self.plugin._extract_and_redact_deeploy_dauth_secrets(previous)
+          desired = pipeline({"INSTANCE_ID": "replica", "CSTORE_ENABLED": False,
+                              "ENV": {"OPAQUE": HIDDEN},
+                              "DYNAMIC_ENV": {"DYNAMIC": [{"type": "static", "value": HIDDEN}]}})
+          if explicit:
+            instance(desired)["SECRET_PATHS"] = [env_path, dynamic_path]
+          original = copy.deepcopy(desired)
+          public, bundle = self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+            7, {"target": desired}, {"job_secrets": fragments}, prior_pipeline=previous,
+            current_identity_aliases=aliases,
+          )
+          self.assertEqual(desired, original)
+          self.assertCountEqual(instance(public["target"])["SECRET_PATHS"], expected["SECRET_PATHS"])
+          resolved = instance(bundle["job_secrets"])
+          self.assertTrue(resolved["ENV"] == expected["ENV"])
+          self.assertTrue(resolved["DYNAMIC_ENV"]["DYNAMIC"][0]["value"] == expected["DYNAMIC_ENV"]["DYNAMIC"][0]["value"])
+
+  def test_exact_row_cannot_inherit_a_path_it_never_owned(self):
+    env_path = ["ENV", "OPAQUE"]
+    prior = pipeline({"CSTORE_ENABLED": False, "ENV": {"OPAQUE": "synthetic-source-value"}, "SECRET_PATHS": [env_path]})
+    prior["PLUGINS"][0]["INSTANCES"].append({"INSTANCE_ID": "replica", "CSTORE_ENABLED": False})
+    prior, fragments = self.plugin._extract_and_redact_deeploy_dauth_secrets(prior)
+    desired = pipeline({"INSTANCE_ID": "replica", "CSTORE_ENABLED": False,
+                        "ENV": {"OPAQUE": HIDDEN}, "SECRET_PATHS": [env_path]})
+    aliases = {("CONTAINER_APP_RUNNER", "replica"): ("CONTAINER_APP_RUNNER", "current-instance")}
+    with self.assertRaisesRegex(ValueError, "Unresolved dAuth secret placeholder"):
+      self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+        7, {"target": desired}, {"job_secrets": fragments}, prior_pipeline=prior, current_identity_aliases=aliases,
+      )
+
+  def test_opt_in_provisions_exact_row_locally_and_reuses_source_for_new_clone(self):
+    key = OPTIONAL_CSTORE_KEYS[0]
+    original = "synthetic-selected-source-namespace"
+    previous = pipeline({"CSTORE_ENABLED": False, "ENV": {key: original}, "SECRET_PATHS": [["ENV", key]]})
+    previous["PLUGINS"][0]["INSTANCES"].append({"INSTANCE_ID": "replica", "CSTORE_ENABLED": False})
+    previous, fragments = self.plugin._extract_and_redact_deeploy_dauth_secrets(previous)
+    desired = pipeline({"INSTANCE_ID": "replica", "CSTORE_ENABLED": True, "SECRET_PATHS": []})
+    aliases = {("CONTAINER_APP_RUNNER", "replica"): ("CONTAINER_APP_RUNNER", "current-instance")}
+    exact, _ = self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+      7, {"target": desired}, {"job_secrets": fragments}, prior_pipeline=previous, current_identity_aliases=aliases,
+    )
+    self.assertTrue(instance(exact["target"])["ENV"][key] not in (original, HIDDEN))
+    self.assertEqual(instance(exact["target"])["SECRET_PATHS"], [])
+
+    previous["PLUGINS"][0]["INSTANCES"].pop()  # A genuinely new clone can reuse the approved source binding.
+    clone, bundle = self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+      7, {"target": desired}, {"job_secrets": fragments}, prior_pipeline=previous, current_identity_aliases=aliases,
+    )
+    self.assertEqual(instance(clone["target"])["ENV"][key], HIDDEN)
+    self.assertEqual(instance(clone["target"])["SECRET_PATHS"], [["ENV", key]])
+    self.assertTrue(instance(bundle["job_secrets"])["ENV"][key] == original)
+
+  def test_hkey_and_admin_username_follow_ordinary_selection_removal_rules(self):
+    for key in OPTIONAL_CSTORE_KEYS:
+      with self.subTest(key=key):
+        prior, fragments = self.plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+          "CSTORE_ENABLED": True, "ENV": {key: "synthetic"}, "SECRET_PATHS": [["ENV", key]],
+        }))
+        with self.assertRaisesRegex(ValueError, "Removing a secret selection requires replacement plaintext"):
+          self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+            7, {"node": pipeline({"CSTORE_ENABLED": True, "ENV": {key: HIDDEN}, "SECRET_PATHS": []})},
+            {"job_secrets": fragments},
+            prior_pipeline=prior,
+          )
+
+  def test_selected_cstore_identifiers_follow_index_migration(self):
+    paths = [["PER_NODE_CONFIG", "byIndex", "1", "ENV", key] for key in OPTIONAL_CSTORE_KEYS]
+    values = {key: f"fixture-identifier-{index}" for index, key in enumerate(OPTIONAL_CSTORE_KEYS)}
+    previous, fragments = self.plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+      "CSTORE_ENABLED": False, "PER_NODE_TARGET_NODES": ["A", "B"],
+      "PER_NODE_CONFIG": {"byIndex": {"1": {"ENV": values}}}, "SECRET_PATHS": paths,
+    }))
+    desired = pipeline({"CSTORE_ENABLED": False, "PER_NODE_TARGET_NODES": ["B", "A"], "SECRET_PATHS": []})
+    redacted, bundle = self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+      7, {"B": desired}, {"job_secrets": fragments}, prior_pipeline=previous,
+    )
+    saved = instance(redacted["B"])
+    self.assertCountEqual(saved["SECRET_PATHS"], [
+      ["PER_NODE_CONFIG", "byNode", "B", "ENV", key] for key in OPTIONAL_CSTORE_KEYS
+    ])
+    self.assertEqual(saved["PER_NODE_CONFIG"]["byNode"]["B"]["ENV"], dict.fromkeys(values, HIDDEN))
+    self.assertTrue(instance(bundle["job_secrets"])["PER_NODE_CONFIG"]["byNode"]["B"]["ENV"] == values)
+
+  def test_replacing_or_deleting_selected_cstore_identifier_overlays(self):
+    key = OPTIONAL_CSTORE_KEYS[1]
+    selection = ["PER_NODE_CONFIG", "byIndex", "1", "ENV", key]
+    previous, fragments = self.plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+      "CSTORE_ENABLED": False, "PER_NODE_TARGET_NODES": ["A", "B"],
+      "PER_NODE_CONFIG": {"byIndex": {"1": {"ENV": {key: "synthetic-previous"}}}}, "SECRET_PATHS": [selection],
+    }))
+    replacements = (
+      ({}, None),
+      ({"byIndex": {"0": {"ENV": {key: "synthetic-replacement"}}}}, "synthetic-replacement"),
+    )
+    for overlays, replacement in replacements:
+      with self.subTest(replaces=replacement is not None):
+        desired = pipeline({
+          "CSTORE_ENABLED": False, "PER_NODE_TARGET_NODES": ["B", "A"],
+          "PER_NODE_CONFIG": overlays, "SECRET_PATHS": [],
+        })
+        public, bundle = self.plugin._redact_pipeline_configs_and_build_secret_bundle(
+          7, {"B": desired}, {"job_secrets": fragments}, prior_pipeline=previous,
+        )
+        self.assertEqual(instance(public["B"])["SECRET_PATHS"], [])
+        self.assertEqual(instance(public["B"])["PER_NODE_CONFIG"]["byIndex"].get("0", {}).get("ENV", {}).get(key), replacement)
+        self.assertEqual(bundle["job_secrets"], {})
 
   def test_dynamic_structure_changes_require_fresh_values(self):
     prior, secrets = self.plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
@@ -262,6 +426,123 @@ class SelectedSecretRequestTests(unittest.TestCase):
       "secret_paths": [["plugins", 0, "ENV", "CUSTOM_VALUE"]],
     }
     return plugin, called, request
+
+  def assert_managed_cstore_edit(self, *, explicit):
+    plugin, called, request = self.make_fixture()
+    runner = request["plugins"][0]
+    runner.update(CSTORE_ENABLED=True, ENV={"PUBLIC": "updated"})
+    managed = {key: f"synthetic-original-{index}" for index, key in enumerate(MANAGED_CSTORE_KEYS)}
+    public_binding = {"R1EN_CSTORE_AUTH_HKEY": "synthetic-namespace", "REDMESH_BOOTSTRAP_ADMIN_USERNAME": "synthetic-admin"}
+    selections = [["ENV", key] for key in managed]
+    # The released editor hides the managed ENV fields while retaining CStore opt-in.
+    prior, secrets = plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+      **runner, "ENV": {**managed, **public_binding, "PUBLIC": "previous"}, "SECRET_PATHS": selections,
+    }))
+    plugin._load_dauth_job_secret_bundle = lambda job_id: {"job_secrets": secrets}
+    plugin.get_job_pipeline_from_cstore = lambda *args, **kwargs: copy.deepcopy(prior)
+    if explicit:
+      request["secret_paths"] = []  # withSecretPaths emits an array even without an editable selection.
+    else:
+      request.pop("secret_paths")
+    response = submit_deployment(plugin, request, is_create=False)
+    self.assertEqual(response["status"], "accepted", response)
+    self.assertEqual(called["admitted"], 1)
+    self.assertEqual(instance(called["admitted_pipeline"])["SECRET_PATHS"], selections)
+    self.assertEqual(instance(called["admitted_pipeline"])["ENV"], {
+      "PUBLIC": "updated", **public_binding, **dict.fromkeys(managed, HIDDEN),
+    })
+    self.assertEqual(instance(called["admitted_secret_bundle"]["job_secrets"])["ENV"], managed)
+
+  def test_dashboard_managed_cstore_edit_with_explicit_empty_selection(self):
+    self.assert_managed_cstore_edit(explicit=True)
+
+  def test_managed_cstore_edit_with_legacy_omitted_selection(self):
+    self.assert_managed_cstore_edit(explicit=False)
+
+  def test_dashboard_omission_preserves_api_selected_cstore_identifiers(self):
+    plugin, called, request = self.make_fixture()
+    runner = request["plugins"][0]
+    values = {key: f"fixture-api-identifier-{index}" for index, key in enumerate(OPTIONAL_CSTORE_KEYS)}
+    selections = [["ENV", key] for key in values]
+    runner.update(CSTORE_ENABLED=True, ENV=values)
+    request["secret_paths"] = [["plugins", 0, *path] for path in selections]
+    response = submit_deployment(plugin, request, is_create=True)
+    self.assertEqual(response["status"], "accepted", response)
+    self.assertEqual(called["admitted"], 1)
+    prior = called["admitted_pipeline"]
+    prior_bundle = called["admitted_secret_bundle"]
+    self.assertEqual(instance(prior)["SECRET_PATHS"], selections)
+    self.assertEqual({key: instance(prior)["ENV"][key] for key in values}, dict.fromkeys(values, HIDDEN))
+    self.assertTrue(all(instance(prior_bundle["job_secrets"])["ENV"][key] == value for key, value in values.items()))
+
+    plugin, called, request = self.make_fixture()
+    plugin._load_dauth_job_secret_bundle = lambda job_id: copy.deepcopy(prior_bundle)
+    plugin.get_job_pipeline_from_cstore = lambda *args, **kwargs: copy.deepcopy(prior)
+    request["plugins"][0].update(CSTORE_ENABLED=True, ENV={"PUBLIC": "updated"})
+    request["secret_paths"] = []  # The shipping editor omits managed values and their selectors together.
+    response = submit_deployment(plugin, request, is_create=False)
+    self.assertEqual(response["status"], "accepted", response)
+    self.assertEqual(called["admitted"], 1)
+    public = instance(called["admitted_pipeline"])
+    self.assertCountEqual(public["SECRET_PATHS"], selections)
+    self.assertFalse(any(value in str(public) for value in values.values()))
+    resolved = instance(called["admitted_secret_bundle"]["job_secrets"])["ENV"]
+    self.assertTrue(all(resolved[key] == value for key, value in values.items()))
+
+  def test_managed_and_ordinary_selections_keep_their_own_edit_rules(self):
+    secret, password = MANAGED_CSTORE_KEYS
+    managed = {secret: "synthetic-binding", password: "synthetic-password"}
+    ordinary = "ORDINARY_SECRET"
+    values = {**managed, ordinary: "synthetic-ordinary"}
+    managed_paths = [["ENV", key] for key in managed]
+    ordinary_path = ["ENV", ordinary]
+    # Each case starts with the same author-selected secrets and the dashboard's visible ENV fields.
+    cases = (
+      ("user-only", {ordinary: HIDDEN}, [ordinary_path], [ordinary_path, *managed_paths]),
+      ("partial-managed", {ordinary: HIDDEN, secret: HIDDEN}, [ordinary_path, ["ENV", secret]], [ordinary_path, *managed_paths]),
+      ("already-selected", dict.fromkeys(values, HIDDEN), [ordinary_path, *managed_paths], [ordinary_path, *managed_paths]),
+      ("omitted", {ordinary: HIDDEN}, None, [ordinary_path, *managed_paths]),
+      ("masked-ordinary-removal", {ordinary: HIDDEN}, [], None),
+      ("ordinary-replacement", {ordinary: "ordinary-public"}, [], managed_paths),
+      ("ordinary-deletion", {}, [], managed_paths),
+      ("caller-managed-placeholder", {secret: HIDDEN, ordinary: HIDDEN}, [ordinary_path], None),
+      ("caller-managed-replacement", {secret: "synthetic-replacement"}, [], [["ENV", password]]),
+    )
+    for label, env, selectors, expected in cases:
+      with self.subTest(case=label):
+        plugin, called, request = self.make_fixture()
+        runner = request["plugins"][0]
+        prior, fragments = plugin._extract_and_redact_deeploy_dauth_secrets(pipeline({
+          **runner, "CSTORE_ENABLED": True, "ENV": values, "SECRET_PATHS": [ordinary_path, *managed_paths],
+        }))
+        plugin._load_dauth_job_secret_bundle = lambda job_id: {"job_secrets": fragments}
+        plugin.get_job_pipeline_from_cstore = lambda *args, **kwargs: copy.deepcopy(prior)
+        runner.update(CSTORE_ENABLED=True, ENV={"PUBLIC": "updated", **env})
+        if selectors is None:
+          request.pop("secret_paths")
+        else:
+          request["secret_paths"] = [["plugins", 0, *path] for path in selectors]
+        request.update(request_id="mixed-secret-edit", expected_revision=0)
+        original = copy.deepcopy(request)
+        response = plugin._process_pipeline_request(request, is_create=False)
+        self.assertEqual(request, original)  # Server-added selections stay off the signed envelope.
+        if expected is None:
+          self.assertEqual(response["error"]["message"], "Removing a secret selection requires replacement plaintext.")
+          self.assertEqual((called["admitted"], called["stage"], called["delete"]), (0, 0, 0))
+          continue
+        self.assertEqual(response["status"], "accepted", response)
+        public = instance(called["admitted_pipeline"])
+        self.assertCountEqual(public["SECRET_PATHS"], expected)  # Also rejects duplicates after partial selection.
+        self.assertEqual({key: public["ENV"][key] for key in managed}, dict.fromkeys(managed, HIDDEN))
+        if ordinary in env:
+          self.assertEqual(public["ENV"][ordinary], env[ordinary])
+        else:
+          self.assertNotIn(ordinary, public["ENV"])
+        actual = instance(called["admitted_secret_bundle"]["job_secrets"])["ENV"]
+        expected_secrets = {key: values[key] for _, key in expected}
+        if label == "caller-managed-replacement":
+          expected_secrets[secret] = env[secret]  # The managed key is also protected by the existing redaction rule.
+        self.assertEqual(actual, expected_secrets)
 
   def test_create_and_update_prepare_selected_values_without_dispatch(self):
     for create in (True, False):

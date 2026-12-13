@@ -121,7 +121,7 @@ def list_packs(service, actor, tenant_id):
 
 
 def create_assessment(service, actor, tenant_id, pack_id, request_id, name, assurance_level=None,
-                      level_provenance=None, country=None):
+                      level_provenance=None, country=None, audit=None):
   """Order: authorization, pack, input shape, replay, cap, name. A replay returns the stored row
   (archived too) before the cap and the name are looked at."""
   from .administration import _request_id
@@ -161,12 +161,13 @@ def create_assessment(service, actor, tenant_id, pack_id, request_id, name, assu
          "assessment_id": assessment_id,
          "name": name, "assurance_level": level, "level_provenance": provenance,
          "create_request_id": request_id, "create_request": inputs}
+  compliance._assessment_decision(audit, "created", account, tenant_id, pack_id, assessment_id, inputs)
   stored = compliance._put(service, row)
   return {**compliance.assessment_view(stored, pack, can_manage=True, names=names, tenant=tenant),
           "replayed": False}
 
 
-def archive_assessment(service, actor, tenant_id, pack_id, assessment_id, archived, expected_assessment_revision):
+def archive_assessment(service, actor, tenant_id, pack_id, assessment_id, archived, expected_assessment_revision, audit=None):
   """Set or clear the archived flag under a revision check. Repeating the current state is a no-op."""
   tenant, account = service._authorized_tenant(actor, tenant_id, compliance.MANAGE)
   pack = compliance.pack_for(pack_id)
@@ -185,5 +186,7 @@ def archive_assessment(service, actor, tenant_id, pack_id, assessment_id, archiv
     name_taken(service, tenant_id, pack_id, row.get("name") or "", exclude_id=assessment_id)
   updated = compliance._stamp({**row, "archived": archived, "assessment_revision": row["assessment_revision"] + 1},
                               account.account_id)
+  compliance._assessment_decision(audit, "archived", account, tenant_id, pack_id, assessment_id,
+                                  {"archived": archived, "expected_revision": expected_assessment_revision}, archived=archived)
   stored = compliance._put(service, updated)
   return {**compliance.assessment_view(stored, pack, can_manage=True, names=names, tenant=tenant), "changed": True}

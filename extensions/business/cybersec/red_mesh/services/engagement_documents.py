@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from .authorization_upload import AuthorizationUploadError, validate_document
 from .tenant_contract import CONTRACT_KIND, ContractRefused
+from ..tenancy.assets import canonical_digest
 from ..tenancy.engagements import EngagementInvalid, normalize_document_labels
 
 ENGAGEMENT_DOCUMENT_KIND = "redmesh_engagement_document"
@@ -30,7 +31,7 @@ def _labels(kind, title, comment):
 
 
 def store_engagement_document(documents, *, filename, content_b64, tenant_id, uploaded_by, kind, title,
-                              comment="", now_fn=None):
+                              comment="", now_fn=None, before_write=None):
   """Validate one engagement document (PDF, PNG or JPEG) and its labels, store it; return its reference."""
   labels = _labels(kind, title, comment)
   try:
@@ -45,6 +46,8 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
     "sha256": document.sha256_hex, "uploaded_at": uploaded_at, "uploaded_by": uploaded_by,
     "content_b64": content_b64 if isinstance(content_b64, str) else "",
   }
+  if before_write is not None:
+    before_write({"sha256": document.sha256_hex, "kind": labels["kind"], "labels_sha256": canonical_digest(labels)})
   ref = documents.put(envelope)
   return {"ref": ref, **labels, **{key: envelope[key] for key in _REF_FIELDS}}
 
