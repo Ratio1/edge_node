@@ -739,10 +739,12 @@ An authorized editor signs a read-only `get_job_repair_preview` request with
 `job_id`, `nonce`, `network`, and `replace_stateless: true`. The receiver
 requires its network in the signed payload before looking up placement. The response binds the
 published CID, app ID and revision, previous addresses, paid slot count, and
-coordinator. A blocked relink keeps its original coordinator. Otherwise the
-registered EVM oracle roster and job ID select the coordinator before resolving
-its internal address. An unavailable mapping blocks review until it is
-available. Current worker sightings are returned separately in
+the oracle that will execute the signed request. The preferred coordinator
+keeps that role while it answers the authenticated presence check. When the
+preferred coordinator is no longer registered or does not answer the bounded
+check, the receiving registered oracle can offer the same placement review
+under its own identity. The presence check uses the encrypted repair relay and
+carries no wallet data. Current worker sightings are returned separately in
 `observed_previous_nodes` and stay outside the signed proposal.
 
 The signed `repair_update_pipeline` request includes the ordinary complete
@@ -768,6 +770,26 @@ runtime commands, synchronization, and managed services make a job ineligible.
 Deeploy uses the normal readiness and shutdown behavior of each component. The
 signer attests that the app can run while a previous copy may still be active.
 
+A fresh submission recomputes the signed review from current saved state. The
+signed executor must be registered. A fallback to that executor requires a
+fresh presence check of the recomputed original when it remains registered.
+An answer from the original, a changed source during the check, or a changed
+reviewed placement requires another review. The executor checks the same source
+and reviewed fields before saving the first operation record.
+
+A preview remains usable while its signed fields still match, including after
+an oracle restart or other jobs' reviews. Preview and submit each use a fresh
+wallet envelope with the existing 12-hour nonce limit. The dashboard generates
+the submit nonce when it builds the update payload ahead of the signing prompts.
+Time spent editing after preview is separate from the time between generating
+the submit nonce and delivering the signature. A restart during an active check
+requires resending the signed request and starting a fresh check. Once the
+operation record is durably saved, an authenticated exact retry within the
+nonce window returns its existing ID and executor even after a restart. A
+network partition can give oracles different views. Custody and the worker
+journal retain the signed placement and revision checks before publication and
+start.
+
 Admission stages only the replacement revision and reserves any blocked
 retirement. It sends versioned replacement commands without waiting for old
 nodes or using historical license relink records. Only successful readiness
@@ -787,6 +809,9 @@ previous placement and every unresolved handoff worker, and the receiving
 coordinator checks that scope again on approval. A late authenticated STOP can
 reduce this set. Each signed replacement keeps the previous published worker
 bindings in its plan before changing the pointer, including on the first move.
+A later fallback also carries the exact signed publication of an earlier
+fallback. This keeps inherited worker bindings resolvable if both earlier
+coordinators are unavailable.
 A heartbeat or elapsed time supplies no shutdown evidence.
 Jobs with persistent volumes and managed services retain their state and require
 their normal recovery procedure. A never-published paid successor retains its
@@ -811,6 +836,25 @@ before enabling updated coordinators. A new coordinator paired only with stock
 custody returns retryable HTTP 503 for new whole-job delete requests, including
 healthy jobs. The owner can reuse the same request ID on a capable custodian.
 Ordinary paid creation remains available during that interval.
+
+An enrolled coordinator can supply signed placement history while it is offline.
+After a coordinator leaves the registry, preview and deletion use its records
+only when the current signed publication identifies the exact operation or an
+authenticated successor preserves its signed predecessor or parent. Standalone
+retained relinks cannot change the approved workers. For a known custody
+reservation with missing corroboration, the request waits for the matching
+shared evidence. If a settings edit names a preceding operation whose row is
+unavailable, deletion asks custody to confirm that the job has no pending fallback
+scope before sending STOP commands. A custodian without that check returns through
+the retryable deletion-scope path.
+
+An alternate oracle needs a dAuth backend that understands the stateless
+fallback preparation phase. Earlier backends reject that phase before staging
+credentials. The existing worker command and dashboard signature format also
+apply to a fallback. An upgraded original that returns and sees a signed
+linked replacement keeps its late receipts as history and leaves execution to
+the replacement. The successor preserves exact previous worker bindings for a
+later whole-job delete.
 
 The coordinator uploads the redacted R1FS metadata before persisting the signed
 publication pointer and sending it to dAuth. A retry uses that exact pointer.

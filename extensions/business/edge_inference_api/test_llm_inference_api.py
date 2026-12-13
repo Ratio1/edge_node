@@ -1,4 +1,5 @@
 import unittest
+from copy import deepcopy
 from inspect import signature
 from pathlib import Path
 
@@ -39,6 +40,10 @@ class _FakeBasePlugin:
   @staticmethod
   def shorten_str(value):
     return str(value)
+
+  @staticmethod
+  def _materialize_per_node_config(instance_config):
+    return deepcopy(instance_config)
 
 
 class _FakeLlmCT:
@@ -84,6 +89,10 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     plugin.cfg_ai_engine = overrides.get("AI_ENGINE", "llama_cpp_small")
     plugin.cfg_served_models = overrides.get("SERVED_MODELS", [])
     plugin.cfg_startup_ai_engine_params = overrides.get("STARTUP_AI_ENGINE_PARAMS", {})
+    plugin.cfg_temperature_min = 0.0
+    plugin.cfg_temperature_max = 1.5
+    plugin.cfg_min_completion_tokens = 16
+    plugin.cfg_max_completion_tokens = 4096
     serving_processes = {"llama_cpp_small": "llama_cpp_llama_1b", "llama_cpp_medium": "llama_cpp_llama_3b"}
 
     def _serving_for(handle):
@@ -94,6 +103,116 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
 
     plugin.get_serving_process_given_ai_engine = _serving_for
     return plugin
+
+  def test_phishops_draft_worker_forces_private_serving_log_policy_on_flat_params(self):
+    plugin = self._make_plugin()
+    source = {
+      "INSTANCE_ID": "phishops-email-drafts",
+      "AI_ENGINE": "llama_cpp_gguf",
+      "STARTUP_AI_ENGINE_PARAMS": {
+        "MODEL_NAME": "private-model",
+        "REDACT_CONTENT_LOGS": False,
+        "VERBOSE_MODEL_LOGS": True,
+      },
+    }
+    original = deepcopy(source)
+
+    effective = plugin._materialize_per_node_config(source)  # pylint: disable=protected-access
+
+    self.assertEqual(source, original)
+    self.assertIsNot(effective, source)
+    self.assertEqual(effective["STARTUP_AI_ENGINE_PARAMS"]["MODEL_NAME"], "private-model")
+    self.assertIs(effective["STARTUP_AI_ENGINE_PARAMS"]["REDACT_CONTENT_LOGS"], True)
+    self.assertIs(effective["STARTUP_AI_ENGINE_PARAMS"]["VERBOSE_MODEL_LOGS"], False)
+
+  def test_phishops_draft_worker_forces_private_serving_log_policy_on_engine_keyed_params(self):
+    plugin = self._make_plugin()
+    source = {
+      "INSTANCE_ID": "phishops-email-drafts",
+      "AI_ENGINE": ["llama_cpp_gguf"],
+      "STARTUP_AI_ENGINE_PARAMS": {
+        "llama_cpp_gguf": {"MODEL_NAME": "private-model"},
+      },
+    }
+
+    effective = plugin._materialize_per_node_config(source)  # pylint: disable=protected-access
+    params = effective["STARTUP_AI_ENGINE_PARAMS"]["llama_cpp_gguf"]
+
+    self.assertNotIn("REDACT_CONTENT_LOGS", source["STARTUP_AI_ENGINE_PARAMS"]["llama_cpp_gguf"])
+    self.assertIs(params["REDACT_CONTENT_LOGS"], True)
+    self.assertIs(params["VERBOSE_MODEL_LOGS"], False)
+
+  def test_phishops_log_policy_does_not_change_other_instances_or_engine_sets(self):
+    plugin = self._make_plugin()
+    candidates = (
+      {
+        "INSTANCE_ID": "another-instance",
+        "AI_ENGINE": "llama_cpp_gguf",
+        "STARTUP_AI_ENGINE_PARAMS": {},
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": "llama_cpp_small",
+        "STARTUP_AI_ENGINE_PARAMS": {},
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": ["llama_cpp_gguf", "llama_cpp_small"],
+        "STARTUP_AI_ENGINE_PARAMS": {
+          "llama_cpp_gguf": {},
+          "llama_cpp_small": {},
+        },
+      },
+    )
+
+    for candidate in candidates:
+      with self.subTest(candidate=candidate):
+        self.assertEqual(
+          plugin._materialize_per_node_config(candidate),  # pylint: disable=protected-access
+          candidate,
+        )
+
+  def test_phishops_log_policy_does_not_repair_malformed_startup_params(self):
+    plugin = self._make_plugin()
+    candidates = (
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": "llama_cpp_gguf",
+        "STARTUP_AI_ENGINE_PARAMS": [],
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": ["llama_cpp_gguf"],
+        "STARTUP_AI_ENGINE_PARAMS": {"llama_cpp_gguf": "invalid"},
+      },
+      {
+        "INSTANCE_ID": "phishops-email-drafts",
+        "AI_ENGINE": ["llama_cpp_gguf"],
+        "STARTUP_AI_ENGINE_PARAMS": {"MODEL_NAME": "flat-is-not-effective-for-list-engines"},
+      },
+    )
+
+    for candidate in candidates:
+      with self.subTest(candidate=candidate):
+        with self.assertRaisesRegex(ValueError, "private-serving log policy"):
+          plugin._materialize_per_node_config(candidate)  # pylint: disable=protected-access
+
+  def test_top_k_and_seed_validation_is_bounded_and_rejects_booleans(self):
+    plugin = self._make_plugin()
+
+    self.assertFalse(plugin.check_generation_params(0.7, 512, top_k=20, seed=42))
+    for top_k in (True, 0, 201, 1.5):
+      with self.subTest(top_k=top_k):
+        self.assertEqual(
+          plugin.check_generation_params(0.7, 512, top_k=top_k),
+          "top_k must be an integer between 1 and 200.",
+        )
+    for seed in (True, -1, 2_147_483_648, 1.5):
+      with self.subTest(seed=seed):
+        self.assertEqual(
+          plugin.check_generation_params(0.7, 512, seed=seed),
+          "seed must be an integer between 0 and 2147483647.",
+        )
 
   def test_model_capability_uses_explicit_aliases_and_effective_ai_config(self):
     plugin = self._make_plugin(
@@ -175,6 +294,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
           "temperature": 0.1,
           "max_tokens": 64,
           "top_p": 0.9,
+          "top_k": 20,
           "repeat_penalty": 1.1,
           "response_format": {"type": "json_object"},
           "seed": 123,
@@ -192,6 +312,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertEqual(payload["JEEVES_CONTENT"]["RESPONSE_FORMAT"], {"type": "json_object"})
     self.assertEqual(payload["JEEVES_CONTENT"]["REPETITION_PENALTY"], 1.1)
     self.assertEqual(payload["JEEVES_CONTENT"]["SEED"], 123)
+    self.assertEqual(payload["JEEVES_CONTENT"]["TOP_K"], 20)
     self.assertEqual(payload["JEEVES_CONTENT"]["FREQUENCY_PENALTY"], 0.2)
     self.assertNotIn("MODEL", payload["JEEVES_CONTENT"])
     self.assertNotIn("REPEAT_PENALTY", payload["JEEVES_CONTENT"])
@@ -354,7 +475,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertTrue(plugin.filter_valid_inference(inference))
     self.assertEqual(inference["REQUEST_ID"], "req-3")
 
-  def test_filter_valid_inference_maps_missing_id_to_single_pending_request(self):
+  def test_generic_filter_maps_missing_id_to_single_pending_request(self):
     plugin = LLMInferenceApiPlugin()
     plugin._requests = {"req-4": {"status": "pending"}}  # pylint: disable=protected-access
     inference = {
@@ -379,7 +500,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertFalse(plugin.filter_valid_inference(inference))
     self.assertNotIn("REQUEST_ID", inference)
 
-  def test_filter_valid_inference_maps_unknown_id_to_single_pending_request(self):
+  def test_generic_filter_maps_unknown_id_to_single_pending_request(self):
     plugin = LLMInferenceApiPlugin()
     plugin._requests = {"req-7": {"status": "pending"}}  # pylint: disable=protected-access
     inference = {
@@ -391,7 +512,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertTrue(plugin.filter_valid_inference(inference))
     self.assertEqual(inference["REQUEST_ID"], "req-7")
 
-  def test_filter_valid_inference_accepts_invalid_text_with_single_pending_request(self):
+  def test_generic_filter_maps_invalid_text_without_id_when_unambiguous(self):
     plugin = LLMInferenceApiPlugin()
     plugin._requests = {"req-8": {"status": "pending"}}  # pylint: disable=protected-access
     inference = {
@@ -401,6 +522,27 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
 
     self.assertTrue(plugin.filter_valid_inference(inference))
     self.assertEqual(inference["REQUEST_ID"], "req-8")
+
+  def test_private_filter_requires_exact_pending_request_id(self):
+    plugin = LLMInferenceApiPlugin()
+    plugin.get_instance_id = lambda: "phishops-email-drafts"
+    plugin._requests = {  # pylint: disable=protected-access
+      "req-pending": {"status": "pending"},
+      "req-finished": {"status": "completed"},
+    }
+
+    rejected = (
+      {"text": "{}", "IS_VALID": True},
+      {"REQUEST_ID": "unknown", "text": "{}", "IS_VALID": True},
+      {"REQUEST_ID": "req-finished", "text": "{}", "IS_VALID": True},
+    )
+    for inference in rejected:
+      with self.subTest(inference=inference):
+        self.assertFalse(plugin.filter_valid_inference(inference))
+
+    inference = {"REQUEST_ID": "req-pending", "text": "{}", "IS_VALID": True}
+    self.assertTrue(plugin.filter_valid_inference(inference))
+    self.assertEqual(inference["REQUEST_ID"], "req-pending")
 
   def test_filter_valid_inference_fails_single_pending_on_invalid_empty_output(self):
     plugin = LLMInferenceApiPlugin()

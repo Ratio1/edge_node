@@ -117,6 +117,45 @@ _CONFIG = {
 
 class LLMInferenceApiPlugin(BasePlugin):
   CONFIG = _CONFIG
+  PHISHOPS_EXACT_RESULT_IDS = True
+
+  def _materialize_per_node_config(self, instance_config):
+    """Apply the private PhishOps draft worker's non-negotiable log policy.
+
+    This changes only the effective per-node copy. The signed, persisted
+    pipeline configuration remains untouched, while every materialization and
+    restart restores the safe serving flags before the serving manager sees
+    them.
+    """
+    materialized = super()._materialize_per_node_config(instance_config)
+    if materialized.get('INSTANCE_ID') != 'phishops-email-drafts':
+      return materialized
+
+    ai_engine = materialized.get('AI_ENGINE')
+    if configured_engines(ai_engine) != ['llama_cpp_gguf']:
+      return materialized
+
+    startup_params = materialized.get('STARTUP_AI_ENGINE_PARAMS')
+    if not isinstance(startup_params, dict):
+      raise ValueError(
+        "phishops-email-drafts requires a STARTUP_AI_ENGINE_PARAMS mapping "
+        "so its private-serving log policy can be enforced."
+      )
+
+    engine_key = 'llama_cpp_gguf'
+    if isinstance(ai_engine, str) and engine_key not in startup_params:
+      effective_params = startup_params
+    else:
+      effective_params = startup_params.get(engine_key)
+      if not isinstance(effective_params, dict):
+        raise ValueError(
+          "phishops-email-drafts requires a llama_cpp_gguf startup-params mapping "
+          "so its private-serving log policy can be enforced."
+        )
+
+    effective_params['REDACT_CONTENT_LOGS'] = True
+    effective_params['VERBOSE_MODEL_LOGS'] = False
+    return materialized
 
   @staticmethod
   def _model_ids_from_params(params):
@@ -448,6 +487,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         max_tokens: int,
         top_p: float = 1.0,
         response_format: Any = None,
+        top_k: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs
     ):
       """
@@ -483,6 +524,14 @@ class LLMInferenceApiPlugin(BasePlugin):
         )
       if not 0 < top_p <= 1:
         return "top_p must be between 0 and 1."
+      if top_k is not None and (
+          isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 200
+      ):
+        return "top_k must be an integer between 1 and 200."
+      if seed is not None and (
+          isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2_147_483_647
+      ):
+        return "seed must be an integer between 0 and 2147483647."
       _, err_msg = self.check_and_normalize_response_format(response_format=response_format)
       return err_msg
 
@@ -525,6 +574,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         metadata: Optional[Dict[str, Any]] = None,
         authorization: Optional[str] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs
     ):
       """
@@ -568,6 +619,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         response_format=response_format,
         metadata=metadata,
         authorization=authorization,
+        top_k=top_k,
+        seed=seed,
         **kwargs
       )
 
@@ -586,6 +639,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         authorization: Optional[str] = None,
         request_id: Optional[str] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs
     ):
       """
@@ -633,6 +688,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         metadata=metadata,
         authorization=authorization,
         request_id=request_id,
+        top_k=top_k,
+        seed=seed,
         **kwargs
       )
 
@@ -648,6 +705,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         metadata: Optional[Dict[str, Any]] = None,
         authorization: Optional[str] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs
     ):
       """
@@ -691,6 +750,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         response_format=response_format,
         metadata=metadata,
         authorization=authorization,
+        top_k=top_k,
+        seed=seed,
         **kwargs
       )
 
@@ -706,6 +767,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         metadata: Optional[Dict[str, Any]] = None,
         authorization: Optional[str] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs
     ):
       """
@@ -749,6 +812,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         response_format=response_format,
         metadata=metadata,
         authorization=authorization,
+        top_k=top_k,
+        seed=seed,
         **kwargs
       )
   """END API ENDPOINTS"""
@@ -764,6 +829,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         repeat_penalty: float = 1.0,
         response_format: Optional[Dict[str, Any]] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs
     ):
       """
@@ -803,6 +870,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         max_tokens=max_tokens,
         top_p=top_p,
         response_format=response_format,
+        top_k=top_k,
+        seed=seed,
         **kwargs
       )
       if err:
@@ -818,6 +887,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         repeat_penalty: float = 1.0,
         response_format: Optional[Dict[str, Any]] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        seed: Optional[int] = None,
         **kwargs
     ):
       """
@@ -859,6 +930,10 @@ class LLMInferenceApiPlugin(BasePlugin):
         'response_format': response_format,
         **kwargs
       }
+      if top_k is not None:
+        parameters['top_k'] = top_k
+      if seed is not None:
+        parameters['seed'] = seed
       if model is not None:
         parameters['model'] = model.strip()
       return parameters
@@ -933,8 +1008,8 @@ class LLMInferenceApiPlugin(BasePlugin):
       Return the only pending request id when attribution is unambiguous.
 
       Some LLM serving backends can produce a valid text result while omitting
-      the request metadata. The API dispatches one local LLM request at a time
-      for this flow, so a single pending request is a safe fallback target.
+      the request metadata. The generic API preserves that compatibility
+      fallback. The PhishOps private instance deliberately does not use it.
       """
       pending_status = getattr(self, "STATUS_PENDING", "pending")
       pending_ids = [
@@ -986,6 +1061,12 @@ class LLMInferenceApiPlugin(BasePlugin):
           return False
         self.P("Accepting text-bearing LLM inference despite IS_VALID=False.")
       request_id = self._extract_request_id_from_inference(inference)
+      instance_id = getattr(self, 'get_instance_id', lambda: None)()
+      if instance_id == 'phishops-email-drafts':
+        if self._requests.get(request_id, {}).get('status') != self.STATUS_PENDING:
+          return False
+        inference[LlmCT.REQUEST_ID] = request_id
+        return True
       if request_id is None:
         request_id = self._get_single_pending_request_id()
         if request_id is None:

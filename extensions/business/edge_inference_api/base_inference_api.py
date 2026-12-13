@@ -101,13 +101,20 @@ Example balanced peer configuration (Node B):
 }
 """
 from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebAppPlugin as BasePlugin
-from extensions.business.edge_inference_api.serving_handles import configured_engines, serving_handle
+from extensions.business.edge_inference_api.serving_handles import (
+  configured_engines,
+  serving_handle,
+  startup_params_for_engine,
+)
 from extensions.business.mixins.base_agent_mixin import _BaseAgentMixin, BASE_AGENT_MIXIN_CONFIG
 
+import hashlib
+import hmac
 from typing import Any, Dict, List, Optional
 
 
 __VER__ = '0.1.0'
+_INTERNAL_DELEGATION = object()
 
 _CONFIG = {
   **BasePlugin.CONFIG,
@@ -125,6 +132,7 @@ _CONFIG = {
   "PROCESS_DELAY": 0,
   "REQUEST_TIMEOUT": 600,  # 10 minutes
   "SAVE_PERIOD": 300,  # 5 minutes
+  "PERSISTENCE_ENABLED": True,
 
   "LOG_REQUESTS_STATUS_EVERY_SECONDS": 5,  # log pending request status every 5 seconds
 
@@ -132,7 +140,10 @@ _CONFIG = {
   "RATE_LIMIT_PER_MINUTE": 5,
   "AUTH_TOKEN_ENV": "INFERENCE_API_TOKEN",
   "PREDEFINED_AUTH_TOKENS": [],  # e.g. ["token1", "token2"]
+  "PREDEFINED_AUTH_TOKEN_SHA256": [],
   "ALLOW_ANONYMOUS_ACCESS": True,
+  "LOCAL_AUTH_REQUIRED": False,
+  "PUBLIC_REQUEST_TRACKING_ENABLED": True,
 
   "METRICS_REFRESH_SECONDS": 5 * 60,  # 5 minutes
   "REQUEST_BALANCING_ENABLED": False,  # enable peer-to-peer request delegation through ChainStore mailboxes
@@ -204,6 +215,22 @@ class BaseInferenceApiPlugin(
       return list(get_processes()) if callable(get_processes) else []
     startup_params = getattr(self, "cfg_startup_ai_engine_params", None)
     return [resolver(serving_handle(ai_engine, engine, startup_params)) for engine in engines]
+
+  def _private_serving_failure_redaction_ready(self):
+    """Require the code-owned privacy capability on every actual worker."""
+    shared = getattr(self, "global_shmem", None)
+    manager = shared.get("serving_manager") if isinstance(shared, dict) else None
+    get_capability = getattr(manager, "get_server_capability", None)
+    if not callable(get_capability):
+      return False
+    try:
+      handles = self._serving_handles()
+      return bool(handles) and all(
+        get_capability(handle, 'PRIVATE_SERVING_FAILURE_REDACTION') == 1
+        for handle in handles
+      )
+    except Exception:
+      return False
 
   @staticmethod
   def balanced_endpoint(func):
@@ -1372,9 +1399,12 @@ class BaseInferenceApiPlugin(
     )
     request_data['dispatched_at'] = self.time()
     request_data['queue_state'] = 'running'
-    self.Pd(
-      f"Dispatching request {request_id} :: {self.json_dumps(payload_kwargs, indent=2)[:500]}"
-    )
+    if self.get_instance_id() == 'phishops-email-drafts':
+      self.Pd(f"Dispatching request {request_id}.")
+    else:
+      self.Pd(
+        f"Dispatching request {request_id} :: {self.json_dumps(payload_kwargs, indent=2)[:500]}"
+      )
     self.add_payload_by_fields(
       **payload_kwargs,
       signature=self.get_signature()
@@ -2025,7 +2055,7 @@ class BaseInferenceApiPlugin(
         continue
       self._seen_delegation_ids[delegation_id] = self._get_seen_delegation_deadline(envelope, now_ts)
       result = handler(
-        authorization=None,
+        authorization=_INTERNAL_DELEGATION,
         _force_local_execution=True,
         _delegated_execution=True,
         _delegation_context={
@@ -2325,6 +2355,8 @@ class BaseInferenceApiPlugin(
       None
         Updates in-memory state if cached data is available.
       """
+      if not self.cfg_persistence_enabled:
+        return
       cached_data = self.cacheapi_load_pickle()
       if cached_data is not None:
         # Useful only for debugging purposes
@@ -2349,6 +2381,8 @@ class BaseInferenceApiPlugin(
       None
         Saves request, error, and metric data when the save interval has elapsed or force is True.
       """
+      if not self.cfg_persistence_enabled:
+        return
       if force or (self.time() - self.last_persistence_save) > self.cfg_save_period:
         data_to_save = {
           '_requests': self._requests,
@@ -2445,7 +2479,12 @@ class BaseInferenceApiPlugin(
       bool
         True if all requests are allowed without authentication.
       """
-      if self.cfg_is_loopback_plugin and not self.cfg_tunnel_engine_enabled:
+      if (
+          self.cfg_is_loopback_plugin
+          and not self.cfg_tunnel_engine_enabled
+          and not self.cfg_local_auth_required
+          and self.cfg_predefined_auth_token_sha256 == []
+      ):
         return True
       return False
 
@@ -2480,6 +2519,57 @@ class BaseInferenceApiPlugin(
       all_tokens = set(env_tokens + predefined_tokens)
       return list(all_tokens)
 
+    def _configured_token_hashes(self) -> List[str]:
+      """Pinned credentials replace all legacy token sources."""
+      pins = self.cfg_predefined_auth_token_sha256
+      if self.cfg_local_auth_required or pins != []:
+        if not isinstance(pins, list) or not pins or any(
+          not isinstance(pin, str) or len(pin) != 64
+          or any(char not in '0123456789abcdef' for char in pin)
+          for pin in pins
+        ):
+          raise PermissionError("Invalid inference authentication configuration.")
+        return pins
+      return [
+        hashlib.sha256(token.encode('utf-8')).hexdigest()
+        for token in self._configured_tokens()
+      ]
+
+    def _private_draft_configuration_ready(self):
+      """Describe the effective privacy controls without exposing credentials."""
+      startup_params = self.cfg_startup_ai_engine_params
+      if not isinstance(startup_params, dict):
+        return False
+      engines = configured_engines(self.cfg_ai_engine)
+      if len(engines) != 1:
+        return False
+      serving_params = startup_params_for_engine(
+        self.cfg_ai_engine,
+        engines[0],
+        startup_params,
+      )
+      if not (
+        getattr(self, 'PHISHOPS_REDACTED_EXCEPTIONS', False) is True
+        and getattr(self, 'PHISHOPS_EXACT_RESULT_IDS', False) is True
+        and self._private_serving_failure_redaction_ready()
+        and engines == ['llama_cpp_gguf']
+        and self.cfg_is_loopback_plugin is True and self.cfg_tunnel_engine_enabled is False
+        and self.cfg_local_auth_required is True and self.cfg_allow_anonymous_access is False
+        and self.cfg_persistence_enabled is False and self.cfg_public_request_tracking_enabled is False
+        and self.cfg_debug_logging_enabled is False and self.cfg_request_balancing_enabled is False
+        and self.cfg_auth_token_env is None and self.cfg_predefined_auth_tokens == []
+        and self.cfg_request_timeout == 90 and self.cfg_request_ttl_seconds == 30
+        and self.cfg_rate_limit_per_minute == 5 and self.cfg_response_format == 'RAW'
+        and isinstance(serving_params, dict)
+        and serving_params.get('REDACT_CONTENT_LOGS') is True
+        and serving_params.get('VERBOSE_MODEL_LOGS') is False
+      ):
+        return False
+      try:
+        return bool(self._configured_token_hashes())
+      except PermissionError:
+        return False
+
     def authorize_request(self, authorization: Optional[str]) -> str:
       """
       Validate the authorization header and return the associated subject.
@@ -2502,11 +2592,14 @@ class BaseInferenceApiPlugin(
       if self.check_allow_all_requests():
         # TODO: should the apps using this API also have identification tokens for usage analytics?
         return "anonymous"
-      tokens = self._configured_tokens()
-      if not tokens:
+      use_pinned_hashes = self.cfg_local_auth_required or self.cfg_predefined_auth_token_sha256 != []
+      configured_credentials = (
+        self._configured_token_hashes() if use_pinned_hashes else self._configured_tokens()
+      )
+      if not configured_credentials:
         if not self.cfg_allow_anonymous_access:
           raise PermissionError(
-            "Authorization required but no tokens were configured. Provide tokens via INFERENCE_API_TOKEN."
+            "Authorization required but no tokens were configured."
           )
         return "anonymous"
       if authorization is None:
@@ -2515,9 +2608,14 @@ class BaseInferenceApiPlugin(
       if token.startswith('Bearer '):
         token = token[7:]
       token = token.strip()
-      if token not in tokens:
+      if not use_pinned_hashes:
+        if token not in configured_credentials:
+          raise PermissionError("Invalid Authorization token.")
+        return token
+      token_hash = hashlib.sha256(token.encode('utf-8')).hexdigest()
+      if not any(hmac.compare_digest(token_hash, configured) for configured in configured_credentials):
         raise PermissionError("Invalid Authorization token.")
-      return token
+      return f"token:{token_hash[:16]}"
 
     def enforce_rate_limit(self, subject: str):
       """
@@ -2616,9 +2714,13 @@ class BaseInferenceApiPlugin(
       error = request_data.get('error', None)
       if error is None:
         return False
-      self.P(f"Request {request_id} failed: {error}")
+      if self.get_instance_id() == 'phishops-email-drafts':
+        self.P(f"Request {request_id} failed.")
+      else:
+        self.P(f"Request {request_id} failed: {error}")
       request_data['status'] = self.STATUS_FAILED
       request_data['updated_at'] = self.time()
+      request_data['finished_at'] = request_data['updated_at']
       request_data['result'] = {
         'error': error,
         'status': self.STATUS_FAILED,
@@ -2661,6 +2763,7 @@ class BaseInferenceApiPlugin(
       self.P(f"Request {request_id} timed out after {timeout} seconds.")
       request_data['status'] = self.STATUS_TIMEOUT
       request_data['updated_at'] = self.time()
+      request_data['finished_at'] = request_data['updated_at']
       request_data['error'] = f"Request timed out after {timeout} seconds."
       request_data['result'] = {
         'error': request_data['error'],
@@ -2843,6 +2946,12 @@ class BaseInferenceApiPlugin(
       dict
         Status information including uptime, last error time, and request metrics.
       """
+      if self.get_instance_id() == 'phishops-email-drafts':
+        ready = self._serving_ready()
+        return {
+          'serving_ready': ready,
+          'phishops_private_draft_profile': 1 if ready and self._private_draft_configuration_ready() else 0,
+        }
       return {
         "status": self.get_status(),
         "pipeline": self.get_stream_id(),
@@ -2866,6 +2975,8 @@ class BaseInferenceApiPlugin(
       dict
         Basic service info plus counts of pending and completed requests.
       """
+      if not self.cfg_public_request_tracking_enabled:
+        return {'error': 'Not found.', 'status_code': 404}
       pending = len([
         rid for rid, data in self._requests.items()
         if data.get('status') == self.STATUS_PENDING
@@ -2897,6 +3008,8 @@ class BaseInferenceApiPlugin(
       dict
         Metric counters and identifiers of currently pending requests.
       """
+      if not self.cfg_public_request_tracking_enabled:
+        return {'error': 'Not found.', 'status_code': 404}
       self.maybe_refresh_metrics()
       return {
         "metrics": self._metrics,
@@ -2927,6 +3040,8 @@ class BaseInferenceApiPlugin(
         If the request is completed, returns the result of the request.
         If the request_id is not found, returns an error message.
       """
+      if not self.cfg_public_request_tracking_enabled:
+        return {'error': 'Not found.', 'status_code': 404}
       serialized = self.serialize_request(request_id=request_id)
       if serialized is None:
         return {
@@ -3085,6 +3200,14 @@ class BaseInferenceApiPlugin(
         Response payload containing request status, errors, or results.
       """
       endpoint_name = 'predict_async' if async_request else 'predict'
+      if self.get_instance_id() == 'phishops-email-drafts' and async_request:
+        return {'error': 'Not found.', 'status_code': 404}
+      if authorization is not _INTERNAL_DELEGATION and any(
+        key in kwargs for key in ('_force_local_execution', '_delegated_execution', '_delegation_context')
+      ):
+        return {'error': 'Reserved request parameters.', 'status_code': 400}
+      if self.get_instance_id() == 'phishops-email-drafts' and not self._private_draft_configuration_ready():
+        return {'error': 'Private inference configuration unavailable.', 'status_code': 503}
       force_local_execution = bool(kwargs.pop('_force_local_execution', False))
       delegated_execution = bool(kwargs.pop('_delegated_execution', False))
       delegation_context = kwargs.pop('_delegation_context', None) or {}
