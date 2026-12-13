@@ -1490,17 +1490,21 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertTrue(job_specs["blockchain_attestation_enabled"])
 
   def test_launch_with_proof_and_a_disabled_registry_but_no_chain_recording_runs_with_the_v1_reason(self):
-    """Recording off is V1: a registry that is not usable disables the proof with its own code, and no chain entry is written."""
+    """Recording off: the chain writes are V1 (a registry that is not usable disables the proof with its own code, nothing is recorded to
+    the record log), and the start entry is still written: it is local audit trail content."""
     plugin = self._build_mock_plugin(job_id="test-job-attestation-off")
     plugin.get_attestation_status = MagicMock(return_value={"state": "disabled", "code": "registry_address_missing"})
-    with patch("extensions.business.cybersec.red_mesh.services.chain_service.record_now") as record_now:
+    entry = {"seq": 4, "entry_hash": "a" * 64}
+    with patch("extensions.business.cybersec.red_mesh.services.chain_service.record_now") as record_now, \
+         patch("extensions.business.cybersec.red_mesh.services.job_chain.write_entry", return_value=entry) as write_entry:
       result = self._launch_network(plugin, blockchain_attestation_enabled=True)
 
     self.assertNotIn("error", result)
-    record_now.assert_not_called()
-    job_specs = self._extract_job_specs(plugin, "test-job-attestation-off")
+    record_now.assert_not_called()  # no gate, no record-log write
+    self.assertEqual([c.args[1] for c in write_entry.call_args_list], ["test_started"])  # and no `test_start_requested`
+    job_specs = [c[1]["value"] for c in plugin.chainstore_hset.call_args_list if c[1].get("key") == "test-job-attestation-off"][-1]
     self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]), ("disabled", "registry_address_missing"))
-    self.assertNotIn("chain_entries", job_specs)
+    self.assertEqual(job_specs["chain_entries"]["test_started"], entry)
 
   def test_launch_webapp_scan_persists_secret_ref_not_inline_passwords(self):
     """Webapp launch stores a separate secret blob and persists only secret_ref in JobConfig."""
@@ -3998,9 +4002,12 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
 
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_ended",
+               return_value={"seq": 9, "entry_hash": "b" * 64}) as write_ended:
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
 
     self.assertEqual(job_specs["job_status"], "FINALIZED")
+    write_ended.assert_called_once()  # the end entry is trail content: written with recording off too, beside the V1 attestation
     plugin._submit_redmesh_test_attestation.assert_called_once()
     pass_report_dict = plugin.r1fs.add_json.call_args_list[1][0][0]
     self.assertEqual(pass_report_dict["redmesh_test_attestation"]["tx_hash"], "0xend")

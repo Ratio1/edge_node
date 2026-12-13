@@ -1595,8 +1595,9 @@ def announce_launch(
     audit_launch_failure("job_write_failed")
     raise
 
-  # RM-313: the launcher's start entry, after the job record exists; never raises. Its pointer goes on the job record. Recording off: none.
-  if recording and job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
+  # RM-313: the launcher's start entry (local audit trail content, written with recording on or off), after the job record exists; never
+  # raises. Its pointer goes on the job record.
+  if job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
     try:
       if callable(write_job_record):
         write_job_record(owner, job_id, job_specs, context="launch_test_chain_entries")

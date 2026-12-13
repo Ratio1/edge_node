@@ -661,7 +661,7 @@ def launch_model_test(
   persisted_specs = _write_job_record(owner, job_id, job_specs)
   _write_initial_progress(owner, job_id, execution_node, created_at)
   # RM-313: the launcher's start entry, after the job record exists; its pointer goes on the record. Never fails the launch.
-  if recording and job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
+  if job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
     try:
       persisted_specs = _write_job_record(owner, job_id, {**persisted_specs, "chain_entries": job_specs["chain_entries"]}) or persisted_specs
     except Exception:

@@ -395,3 +395,24 @@ def test_a_job_with_a_real_v1_start_record_and_a_v2_end_verifies_each_side_by_it
   assert pending["ok"] is None and final["ok"] is True
   assert final["linkage"] == {"ok": True, "by": "job_id"}
   assert final["attestations"]["job_start"] == {"ok": True, "checks": {}} and final["attestations"]["test"]["source"] == "chain_entries"
+
+
+def test_with_recording_off_the_trail_entries_exist_and_a_v1_record_is_still_judged_by_its_v1_proof(world):
+  """Both switch states write the start and end entries. With recording off they have no chain row, so verification uses the V1 records."""
+  node, plugin = world  # recording off
+  plugin.config_data["ATTESTATION"]["REGISTRY_ADDRESS"] = "0x" + "55" * 20
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  start = {"tx_hash": "0xv1start", "commitments": {"executionIdHash": "0x" + "11" * 32}, "commitment_plaintext": {"job_id": "job-1"}}
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}, redmesh_job_start_attestation=start)
+  assert job_chain.write_started(plugin, job) is not None and job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport") is not None
+  assert [e["action"] for e in stored(node)] == ["test_started", "test_ended"] and set(job["chain_entries"]) == {"test_started", "test_ended"}
+  assert job_chain.is_v2(plugin, job) is False  # the chain write of a retry is V1
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": start, "redmesh_test_attestation": None}, None)
+  plugin._attestation_web3 = lambda: object()
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record",
+             return_value={"ok": True, "checks": {}}):
+    report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["attestations"]["job_start"] == {"ok": True, "checks": {}} and report["ok"] is not False

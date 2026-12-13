@@ -1233,8 +1233,9 @@ def maybe_finalize_pass(owner):
         )
       elif required_attestation and terminal_after_pass and not empty_abort:
         job_specs["attestation_status"] = "submitted"
-      if recording and ended is None and terminal_after_pass and not empty_abort and not required_attestation:
-        job_chain.write_ended(owner, job_specs, workers, risk_score, aggregated_report_cid)  # proof not required: the entry is still the record
+      if terminal_after_pass and not empty_abort and (not recording or (ended is None and not required_attestation)):
+        # The end entry is local audit trail content: written with recording on or off (on: already written above when proof was required).
+        job_chain.write_ended(owner, job_specs, workers, risk_score, aggregated_report_cid)
 
       worker_scan_metrics = {}
       for addr, report in node_reports.items():

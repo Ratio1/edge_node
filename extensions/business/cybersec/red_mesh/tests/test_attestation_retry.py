@@ -293,6 +293,7 @@ def test_the_retry_of_a_v2_job_queues_its_end_entry_and_sends_no_v1_attestation(
   """RM-313: a job with `chain_entries` (or any job while chain recording is on) retries through the chain service, never V1."""
   case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
   Plugin, plugin, actor = _plugin(case, stub)
+  api_fixtures._recording(plugin)
   with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end", return_value=(True, None)) as retry_end:
     result = _retry(Plugin, plugin, actor, case)
   assert result == {"success": True, "attestation_status": "submitted"}
@@ -303,5 +304,16 @@ def test_the_retry_of_a_v2_job_queues_its_end_entry_and_sends_no_v1_attestation(
   with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end", return_value=(False, "submit_failed")):
     case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
     Plugin, plugin, actor = _plugin(case, stub)
+    api_fixtures._recording(plugin)
     failed = _retry(Plugin, plugin, actor, case)
   assert (failed["success"], failed["attestation_failure_reason"]) == (False, "submit_failed")
+
+
+def test_the_retry_with_recording_off_is_v1_even_for_a_job_that_has_trail_entries():
+  """The trail entries exist with recording off, but the chain write of a retry follows the switch: V1 when it is off."""
+  case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
+  Plugin, plugin, actor = _plugin(case, stub)
+  with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end") as retry_end:
+    result = _retry(Plugin, plugin, actor, case)
+  assert result == {"success": True, "attestation_status": "submitted", "tx_hash": "0xretry"}
+  retry_end.assert_not_called()

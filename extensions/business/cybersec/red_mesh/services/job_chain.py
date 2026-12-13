@@ -262,8 +262,9 @@ def end_status(owner, job_specs):
 
 
 def is_v2(owner, job_specs):
-  """Whether a job's end goes through the chain service: it has `chain_entries`, or chain recording is on (a V1 start with a V2 end)."""
-  return bool(isinstance(job_specs, dict) and job_specs.get("chain_entries")) or audit_chainref.recording_on(owner)
+  """Whether a job's chain write goes through the chain service: chain recording is on (a V1 start with a V2 end included). The trail entries
+  exist with recording off too, but then the chain write is V1."""
+  return audit_chainref.recording_on(owner)
 
 
 def retry_end(owner, stub, score, report_cid, workers):
