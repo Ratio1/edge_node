@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -46,6 +47,12 @@ class FakeChain:
     self.fees = {}  # nonce -> the fee of the pending transaction (per gas)
     self.poisoned = set()  # tx hashes whose receipt lookup raises (not an outage)
     self.l1_fee = None  # an OP-stack chain: the oracle has code and answers getL1Fee with this
+    self.log_cap = None  # blocks an `eth_getLogs` call may span; a longer range is refused as `log_error` says
+    self.log_error = "413"  # `413` (HTTP status), `rpc` (a JSON-RPC error) or `refuse` (every `eth_getLogs`, whatever the range)
+    self.finalized_script = []  # block numbers the next `finalized` reads answer (a load-balanced provider), then `finalized` again
+    self.stale_reads = 0  # the next reads of `recordedAt` at `finalized` answer 0 (a backend that is behind)
+    self.lock = threading.Lock()  # the sends of two instance threads are taken one at a time
+    self.nonce_barrier = None  # a `threading.Barrier`: the first pending-nonce read of each thread waits for the other
 
   def count(self, method):
     return len([name for name, _ in self.calls if name == method])
@@ -72,6 +79,10 @@ class FakeChain:
     return "0x6080" if address.lower() == CONTRACT.lower() or (self.l1_fee is not None and address.lower() == ORACLE) else "0x"
 
   def rpc_eth_getTransactionCount(self, address, tag):
+    if self.nonce_barrier is not None and tag == "pending":
+      count = hex(self.confirmed + len(self.pending))
+      self.nonce_barrier.wait(timeout=10)  # both senders have read the same nonce before either one broadcasts
+      return count
     return hex(self.confirmed + (len(self.pending) if tag == "pending" else 0))
 
   def rpc_eth_maxPriorityFeePerGas(self):
@@ -84,7 +95,10 @@ class FakeChain:
     if tag == "finalized" and not self.finalized_tag:
       from extensions.business.cybersec.red_mesh.services.chain_service import RpcError
       raise RpcError(-32602, "invalid block tag")
-    block = {"number": hex(self.finalized if tag in ("finalized", "safe") else self.block)}
+    number = self.finalized if tag in ("finalized", "safe") else self.block
+    if tag == "finalized" and self.finalized_script:
+      number = self.finalized_script.pop(0)
+    block = {"number": hex(number)}
     if self.base_fee is not None and tag == "latest":
       block["baseFeePerGas"] = hex(self.base_fee)
     return block
@@ -100,9 +114,16 @@ class FakeChain:
     assert data[:4] == registry.keccak(b"recordedAt(bytes32)")[:4]
     known = self.records.get(data[4:36])
     seen = known is not None and (known[0] <= self.finalized if tag in ("finalized", "safe") else known[0] <= self.block)
+    if tag in ("finalized", "safe") and self.stale_reads:
+      self.stale_reads -= 1
+      seen = False
     return "0x" + encode(["uint64"], [known[1] if seen else 0]).hex()
 
   def rpc_eth_sendRawTransaction(self, raw_hex):
+    with self.lock:
+      return self._send_raw(raw_hex)
+
+  def _send_raw(self, raw_hex):
     if self.send_errors:
       raise self.send_errors.pop(0)
     if self.lose_request:
@@ -141,6 +162,12 @@ class FakeChain:
     return None if tx_hash in self.hidden_receipts else self.receipts.get(tx_hash)
 
   def rpc_eth_getLogs(self, query):
+    from extensions.business.cybersec.red_mesh.services.chain_service import RpcError, RpcUnavailable
+    span = int(query["toBlock"], 16) - int(query["fromBlock"], 16) + 1
+    if self.log_cap is not None and (span > self.log_cap or self.log_error == "refuse"):
+      if self.log_error == "rpc":
+        raise RpcError(-32614, "eth_getLogs is limited to a 200 range")
+      raise RpcUnavailable("status", 413)
     wanted = query["topics"][1].lower()
     return [log for log in self.logs if log["topics"][1].lower() == wanted
             and int(query["fromBlock"], 16) <= int(log["blockNumber"], 16) <= int(query["toBlock"], 16)]
@@ -180,6 +207,13 @@ class ServiceNode(Node):
     return SECRET_URL
 
 
+@pytest.fixture(autouse=True)
+def _fresh_log_range_memory():
+  chain_events._LOG_RANGE.clear()
+  yield
+  chain_events._LOG_RANGE.clear()
+
+
 def make(chain=None, **kwargs):
   node = ServiceNode(**kwargs)
   chain = chain or FakeChain()
@@ -212,12 +246,14 @@ def hashes_of(entries):
   return [bytes.fromhex(entry["entry_hash"]) for entry in entries]
 
 
-def test_45_rows_go_out_as_20_20_5_in_three_ticks_oldest_first():
+def test_rows_go_out_in_chunks_of_the_descriptor_batch_oldest_first_one_transaction_per_tick():
+  batch = chain_events.AUDIT_ENTRY.batch
+  assert batch == chain_events.MAX_BATCH == 64  # F4: the contract maximum, set once in the descriptor
   node, chain, svc = make()
-  entries = add_entries(node, 45)
+  entries = add_entries(node, batch * 2 + 5)
   for index in range(3):
     svc.tick(2000.0 + index)
-  assert [hashes for _, hashes in chain.sent] == [hashes_of(entries[:20]), hashes_of(entries[20:40]), hashes_of(entries[40:])]
+  assert [hashes for _, hashes in chain.sent] == [hashes_of(entries[:batch]), hashes_of(entries[batch:batch * 2]), hashes_of(entries[batch * 2:])]
   assert {state_of(node, entry)["state"] for entry in entries} == {"sent"}
   assert chain.count("eth_sendRawTransaction") == 3
 
@@ -238,20 +274,37 @@ def test_a_row_is_sent_only_after_the_broadcast_and_recorded_only_after_the_fina
   assert row["recorded_seen_at"] == 2010.0
 
 
-def test_a_resent_hash_whose_second_transaction_emitted_no_event_settles_with_the_first_transaction():
+def test_a_mined_transaction_with_a_hidden_receipt_is_not_sent_again_and_settles_through_the_log_search():
   node, chain, svc = make()
   entry = add_entries(node, 1)[0]
   svc.tick(2000.0)
   first = state_of(node, entry)["tx_hash"]
   chain.mine()
-  chain.hidden_receipts.add(first)  # the RPC does not show the first receipt
-  svc.tick(2121.0)  # past the first backoff: sent again
-  assert state_of(node, entry)["resends"] == 1 and state_of(node, entry)["tx_hash"] != first
-  chain.mine()  # the second transaction mines with no event: the contract knows the hash
+  chain.hidden_receipts.add(first)  # the RPC does not show the receipt, but the contract holds the hash at `latest`
+  svc.tick(2121.0)  # past the first backoff: the hash is on chain, so nothing is sent again
+  row = state_of(node, entry)
+  assert row["resends"] == 0 and len(chain.sent) == 1 and row["state"] == "sent" and row["mined_block"] >= chain.block
   chain.finalize()
   svc.tick(2130.0)
   row = state_of(node, entry)
   assert row["state"] == "recorded" and row["tx_hash"] == first and row["block"] == chain.records[bytes.fromhex(entry["entry_hash"])][0]
+
+
+def test_a_dropped_transaction_is_replaced_and_the_row_settles_with_the_transaction_that_holds_the_event():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  chain.drop = True
+  svc.tick(2000.0)
+  first = state_of(node, entry)["tx_hash"]
+  chain.drop, chain.pending = False, {}  # the first transaction is lost from the pool: no receipt, nothing on chain
+  svc.tick(2121.0)
+  row = state_of(node, entry)
+  assert row["resends"] == 1 and row["tx_hash"] != first and len(chain.sent) == 2
+  settle(svc, chain, 2130.0)
+  settle(svc, chain, 2135.0)
+  row = state_of(node, entry)
+  assert row["state"] == "recorded" and row["tx_hash"] == chain.logs[0]["transactionHash"] and row["tx_hash"] != first
+  assert row["block"] == chain.records[bytes.fromhex(entry["entry_hash"])][0]
 
 
 def test_a_timeout_that_lost_the_tx_hash_still_settles_through_the_log_search():
@@ -512,7 +565,7 @@ def test_the_fee_cap_refuses_an_expensive_transaction_and_zero_means_no_cap():
   node, chain, svc = make(attestation={"MAX_TX_COST_WEI": 10 ** 16})  # a cap on a chain with no L1 oracle: the oracle is not called
   entry = add_entries(node, 1)[0]
   svc.tick(2000.0)
-  assert state_of(node, entry)["state"] == "sent" and chain.count("eth_call") == 1  # `sender()` only
+  assert state_of(node, entry)["state"] == "sent" and chain.count("eth_call") == 2  # `sender()`, and the read of `recordedAt` before the send
   node, chain, svc = make(attestation={"MAX_TX_COST_WEI": 0})
   entry = add_entries(node, 1)[0]
   svc.tick(2000.0)
@@ -524,7 +577,7 @@ def test_the_switch_needs_chain_id_contract_and_key_and_ignores_the_v1_proof_sta
   entry = add_entries(node, 1)[0]
   svc.tick(2000.0)
   assert state_of(node, entry)["state"] == "sent"
-  for missing in ({"CHAIN_ID": 0}, {"RECORD_LOG_ADDRESS": ""}, {"PRIVATE_KEY": ""}, {"RECORD_LOG_ADDRESS": "0xnotanaddress"}):
+  for missing in ({"CHAIN_ID": 0}, {"RECORD_LOG_ADDRESS": ""}, {"PRIVATE_KEY": ""}):
     node, chain, svc = make(attestation=missing)
     entry = CstoreAuditStore(node, NAMESPACE).append(body())
     assert svc.enqueue("audit_entry", entry) == {"state": "off", "ref": None}
@@ -614,7 +667,7 @@ def test_rows_waiting_for_finality_cost_one_finalized_read_and_never_starve_the_
   chain.calls.clear()
   svc.tick(2030.0)
   assert state_of(node, extra)["state"] == "sent"  # the send had its turn
-  assert chain.count("eth_getTransactionReceipt") == 0 and chain.count("eth_call") == 0  # nothing re-read per waiting row
+  assert chain.count("eth_getTransactionReceipt") == 0 and chain.count("eth_call") == 1  # nothing re-read per waiting row; the new row's pre-send read
   chain.finalize()
   for index in range(3):  # at most SETTLE_ROWS_PER_TICK rows are confirmed per tick, the rest follow
     chain.calls.clear()
@@ -830,3 +883,247 @@ def test_two_threads_that_ask_for_the_service_at_once_get_one_service(monkeypatc
   for thread in threads:
     thread.join()
   assert len({id(item) for item in found}) == 1
+
+
+# --- the live-check defects (RM-313): provider limits, finality that goes back, known hashes, config, nonce races -----------------
+
+def _run_until_recorded(svcs, chain, nodes_entries, start=3000.0, step=5.0, rounds=60):
+  """Tick every service, mine and finalize, until every entry is recorded or `rounds` ran; returns the number of rounds."""
+  for index in range(rounds):
+    for svc in svcs:
+      svc.tick(start + index * step)
+    chain.mine()
+    chain.finalize()
+    if all(state_of(node, entry)["state"] == "recorded" for node, entries in nodes_entries for entry in entries):
+      return index + 1
+  return rounds
+
+
+@pytest.mark.parametrize("error", ["413", "rpc"])
+def test_f1_a_provider_that_caps_the_log_range_still_lets_every_row_reach_recorded_with_no_log_scan(error):
+  chain = FakeChain()
+  chain.log_cap, chain.log_error = 200, error
+  node, chain, svc = make(chain=chain)
+  entries = add_entries(node, 3)
+  svc.tick(2000.0)
+  chain.block += 12000  # the head runs far past the row's first block
+  settle(svc, chain, 2010.0)
+  settle(svc, chain, 2015.0)
+  rows = [state_of(node, entry) for entry in entries]
+  assert [row["state"] for row in rows] == ["recorded"] * 3 and all(row["tx_hash"] and row["block"] for row in rows)
+  assert chain.count("eth_getLogs") == 0 and svc.last_error is None  # the receipt holds the event: no scan
+
+
+def test_f1_the_log_search_halves_the_range_on_a_range_error_remembers_the_size_and_is_bounded():
+  chain = FakeChain()
+  chain.log_cap = 200
+  node, chain, svc = make(chain=chain)
+  entries = add_entries(node, 2)
+  svc.tick(2000.0)
+  first = [state_of(node, entry)["tx_hash"] for entry in entries]
+  chain.mine()
+  chain.hidden_receipts.update(first)  # only a log search can name the transaction now
+  chain.block += 1000
+  chain.finalize()
+  svc.tick(2121.0)  # past the first wait: the hash is on chain, so the row is bound to the head and not sent again
+  svc.tick(2125.0)
+  rows = [state_of(node, entry) for entry in entries]
+  assert [row["state"] for row in rows] == ["recorded"] * 2 and {row["tx_hash"] for row in rows} == set(first)
+  memory = chain_events._LOG_RANGE[CONTRACT.lower()]
+  assert memory["size"] <= 200 and memory["size"] > 1  # halved from 5000 to the first size the provider accepts, and kept
+  assert chain.count("eth_getLogs") <= 2 * chain_events.EVENT_MAX_CALLS
+
+
+def test_f1_a_provider_that_refuses_logs_entirely_still_lets_rows_reach_recorded_and_is_not_asked_again():
+  chain = FakeChain()
+  chain.log_cap, chain.log_error = 1, "refuse"
+  node, chain, svc = make(chain=chain)
+  entries = add_entries(node, 2)
+  svc.tick(2000.0)
+  chain.mine()
+  chain.hidden_receipts.update(state_of(node, entry)["tx_hash"] for entry in entries)
+  chain.finalize()
+  svc.tick(2121.0)
+  svc.tick(2125.0)
+  rows = [state_of(node, entry) for entry in entries]
+  assert [row["state"] for row in rows] == ["recorded"] * 2 and all(row["tx_hash"] is None and row["chain_time"] for row in rows)  # no link, no guess
+  calls = chain.count("eth_getLogs")
+  assert 0 < calls <= 14 and chain_events._LOG_RANGE[CONTRACT.lower()]["refused_until"] > 0
+  assert svc.last_error is None
+
+
+def test_f2_a_finalized_number_that_goes_back_and_a_backend_that_is_behind_never_clear_the_block_or_send_again():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  chain.mine()
+  chain.finalize()
+  chain.stale_reads = 1  # the `recordedAt` read lands on a backend that is behind
+  svc.tick(2005.0)
+  row = state_of(node, entry)
+  assert row["state"] == "sent" and row["mined_block"] == chain.block  # kept
+  chain.finalized_script = [chain.block - 50]  # the next `finalized` read goes backward
+  svc.tick(2010.0)
+  assert state_of(node, entry)["state"] == "recorded" and len(chain.sent) == 1
+  assert chain.count("eth_sendRawTransaction") == 1
+
+
+def test_f2_the_highest_finalized_block_seen_is_kept_per_instance():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  chain.mine()
+  chain.finalize()
+  chain.stale_reads = 3
+  svc.tick(2004.0)  # the first read sees the real number
+  for index in range(3):
+    chain.finalized_script = [chain.block - 40]  # every read after the first goes backward
+    svc.tick(2005.0 + index)
+    assert state_of(node, entry)["mined_block"] == chain.block
+  assert svc._fin_high["finalized"] == chain.block
+  svc.tick(2020.0)
+  assert state_of(node, entry)["state"] == "recorded" and chain.count("eth_sendRawTransaction") == 1
+
+
+def test_f2_a_normal_wait_for_finality_of_45_minutes_is_not_delayed_not_failed_and_never_sends_again():
+  from extensions.business.cybersec.red_mesh.services.audit_api import chain as audit_chain
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  chain.mine()  # mined at once, final only after 45 minutes
+  for minute in range(1, 46):
+    svc.tick(2000.0 + minute * 60)
+    row = state_of(node, entry)
+    assert row["state"] == "sent" and row["resends"] == 0 and svc.last_error is None
+    assert audit_chain.status_of(node, svc.refs, False)["delayed"] is False
+  assert len(chain.sent) == 1 and chain_service.BACKOFF_SECONDS[0] <= 3 * 120  # the resend wait counts from the broadcast, never from finality
+  chain.finalize()
+  svc.tick(2000.0 + 46 * 60)
+  assert state_of(node, entry)["state"] == "recorded" and len(chain.sent) == 1
+
+
+def test_f3_a_hash_the_contract_holds_is_not_sent_again_and_settles_with_the_chain_time_and_no_transaction_link():
+  node, chain, svc = make()
+  entries = add_entries(node, 3)
+  known = bytes.fromhex(entries[1]["entry_hash"])
+  chain.block = 120
+  chain.records[known] = (110, int(T0 + 110))  # recorded by an earlier row, long since final
+  chain.finalized = 120
+  svc.tick(2000.0)
+  assert chain.sent == [(0, [bytes.fromhex(entries[0]["entry_hash"]), bytes.fromhex(entries[2]["entry_hash"])])]  # the known one is dropped
+  row = state_of(node, entries[1])
+  assert row["state"] == "sent" and row["tx_hash"] is None
+  svc.tick(2005.0)
+  row = state_of(node, entries[1])
+  assert row["state"] == "recorded" and row["chain_time"] == int(T0 + 110) and row["tx_hash"] is None and row["block"] is None
+  assert chain.count("eth_sendRawTransaction") == 1
+
+
+def test_f3_a_chunk_that_is_all_known_sends_nothing_and_the_gate_answers_ok_with_no_transaction():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  chain.records[bytes.fromhex(entry["entry_hash"])] = (90, int(T0 + 90))
+  svc.tick(2000.0)
+  svc.tick(2005.0)
+  assert chain.count("eth_sendRawTransaction") == 0 and state_of(node, entry)["state"] == "recorded"
+  node2, chain2, svc2 = make()
+  node2.now = 3000.0
+  gate_entry = CstoreAuditStore(node2, NAMESPACE).append(body())
+  chain2.records[bytes.fromhex(gate_entry["entry_hash"])] = (90, int(T0 + 90))
+  answer = svc2.record_now("audit_entry", gate_entry, timeout=5)
+  assert answer["ok"] is True and answer["tx_hash"] is None and chain2.count("eth_sendRawTransaction") == 0
+
+
+def test_f4_the_audit_entry_chunk_is_the_contract_maximum_and_one_descriptor_field():
+  assert chain_events.AUDIT_ENTRY.batch == chain_events.AUDIT_BATCH == chain_events.MAX_BATCH == 64
+  node, chain, svc = make()
+  add_entries(node, 70)
+  svc.tick(2000.0)
+  assert len(chain.sent[0][1]) == 64
+
+
+_GOOD_CHECKSUM = to_checksum_address("0x" + "ab" * 20)
+_BAD_CHECKSUM = _GOOD_CHECKSUM.replace("A", "a", 1) if "A" in _GOOD_CHECKSUM else _GOOD_CHECKSUM.replace("a", "A", 1)
+_BAD_CONFIG = [({"FINALITY_TAG": "fast"}, "invalid_finality_tag"), ({"RECORD_LOG_ADDRESS": "0xnotanaddress"}, "invalid_record_log_address"),
+               ({"RECORD_LOG_ADDRESS": _BAD_CHECKSUM}, "invalid_record_log_address"),
+               ({"CHAIN_ID": "abc"}, "invalid_chain_id"), ({"CHAIN_ID": -5}, "invalid_chain_id"), ({"CHAIN_ID": 1.5}, "invalid_chain_id"),
+               ({"RPC_URL": "ftp://x"}, "invalid_rpc_url"), ({"RPC_URL": "not a url"}, "invalid_rpc_url"),
+               ({"MAX_TX_COST_WEI": -1}, "invalid_max_tx_cost"), ({"MAX_TX_COST_WEI": "x"}, "invalid_max_tx_cost"),
+               ({"RECORD_LOG_DEPLOY_BLOCK": -1}, "invalid_deploy_block"), ({"TICK_SECONDS": 0}, "invalid_tick_seconds"),
+               ({"RPC_TIMEOUT_SECONDS": "x"}, "invalid_rpc_timeout"), ({"EXPLORER_TX_URL": "https://explorer.example/tx/"}, "invalid_explorer_url"),
+               ({"EXPLORER_TX_URL": "http://explorer.example/tx/{tx}"}, "invalid_explorer_url")]
+
+
+@pytest.mark.parametrize("bad, code", _BAD_CONFIG)
+def test_f5_a_set_key_that_is_wrong_is_a_named_error_in_health_nothing_is_sent_and_it_clears_without_a_restart(bad, code):
+  node, chain, svc = make(attestation=bad)
+  node.now = 1000.0
+  entry = CstoreAuditStore(node, NAMESPACE).append(body())
+  recording = get_attestation_config(node)["RECORDING"]
+  if recording:  # the others switch recording off (nothing is queued): the error is still named
+    assert svc.enqueue("audit_entry", entry)["state"] == "stored"
+  node.now = 2000.0
+  svc.tick_if_due()
+  assert svc.health()["state"] == code and svc.last_error["code"] == code and chain.calls == [] and chain.sent == []
+  assert svc.record_now("audit_entry", entry, timeout=1).get("ok") is not True
+  node.config_data["ATTESTATION"] = {"CHAIN_ID": 84532, "RECORD_LOG_ADDRESS": CONTRACT, "PRIVATE_KEY": KEY}  # corrected, no restart
+  node.now = 2100.0
+  svc._slot = None
+  svc.tick_if_due()
+  assert svc.health()["state"] == "ok" and svc.last_error is None and svc.health()["configured"] is True
+  if not recording:
+    entry = CstoreAuditStore(node, NAMESPACE).append(body())
+    assert svc.enqueue("audit_entry", entry)["state"] == "stored"
+    node.now, svc._slot = 2200.0, None
+    svc.tick_if_due()
+  assert chain.sent
+
+
+def test_f5_a_lowercase_contract_address_is_accepted_and_normalized_and_an_empty_rpc_url_means_the_node_default():
+  node, chain, svc = make(attestation={"RECORD_LOG_ADDRESS": CONTRACT.lower()})
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  assert get_attestation_config(node)["RECORD_LOG_ADDRESS"] == CONTRACT and svc.health()["contract"] == CONTRACT
+  assert svc.health()["state"] == "ok" and state_of(node, entry)["state"] == "sent"
+  assert get_attestation_config(ServiceNode(attestation={"RPC_URL": "  "}))["CONFIG_ERRORS"] == []
+  assert get_attestation_config(ServiceNode(attestation={"CHAIN_ID": "84532"}))["CHAIN_ID"] == 84532  # a number in text is a number
+
+
+def test_f5_no_endpoint_at_all_is_a_named_error_not_a_failing_call():
+  node = ServiceNode()
+  node._attestation_rpc_url = lambda: ""
+  svc = chain_service.ChainService(node)  # no client: the URL comes from the config or the node
+  add_entries(node, 1)
+  svc.tick(2000.0)
+  assert svc.health()["state"] == "rpc_url_missing"
+
+
+@pytest.mark.parametrize("answer", ["nonce too low", "replacement transaction underpriced", "already known"])
+def test_f6_a_nonce_class_answer_never_leaves_a_row_stuck_or_sends_without_bound(answer):
+  node, chain, svc = make()
+  entries = add_entries(node, 3)
+  chain.send_errors = [chain_service.RpcError(-32000, answer)]
+  rounds = _run_until_recorded([svc], chain, [(node, entries)], rounds=80)
+  assert rounds < 80 and all(state_of(node, entry)["state"] == "recorded" for entry in entries)
+  assert chain.count("eth_sendRawTransaction") <= 3  # the refused one, its retry, and at most one replacement
+  assert max(state_of(node, entry)["resends"] for entry in entries) <= 1
+
+
+def test_f6_two_instances_with_one_key_that_sign_the_same_nonce_in_the_same_instant_all_end_recorded():
+  fields, chain = {}, FakeChain()
+  nodes = [ServiceNode(f"node-{index}", fields) for index in (1, 2)]
+  svcs = [chain_service.ChainService(node, client=chain) for node in nodes]
+  groups = [(node, add_entries(node, 3, start=1000.0 + 10 * index)) for index, node in enumerate(nodes)]
+  chain.nonce_barrier = threading.Barrier(2)
+  threads = [threading.Thread(target=svc.tick, args=(2000.0,)) for svc in svcs]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join(timeout=30)
+  chain.nonce_barrier = None
+  assert len(chain.sent) == 1 and [nonce for nonce, _ in chain.sent] == [0]  # one signed nonce 0 first; the other was refused as underpriced
+  loser = [(node, entries) for node, entries in groups if all(state_of(node, entry)["state"] == "stored" for entry in entries)]
+  assert len(loser) == 1 and all(state_of(loser[0][0], entry)["signed_tx"] is None for entry in loser[0][1])  # refused: nothing kept as sent
+  rounds = _run_until_recorded(svcs, chain, groups, start=2005.0)
+  assert rounds < 60 and all(state_of(node, entry)["state"] == "recorded" for node, entries in groups for entry in entries)
+  assert sorted(nonce for nonce, _ in chain.sent) == [0, 1] and chain.count("eth_sendRawTransaction") == 3  # the refusal, and one transaction per node

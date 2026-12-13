@@ -537,6 +537,46 @@ def _registry_address_state(value):
   return address, "ok"
 
 
+def _record_log_address_state(value):
+  """RM-313: (address, state) of `RECORD_LOG_ADDRESS`: `ok`, `missing` or `invalid`. An all-lowercase (or all-uppercase) address is the
+  same address without its checksum case: it is taken and normalized to EIP-55. A mixed-case address must carry a valid checksum."""
+  if value is not None and not isinstance(value, str):
+    return "", "invalid"
+  address = (value or "").strip()
+  if not address:
+    return "", "missing"
+  from eth_utils import is_address, is_checksum_address, to_checksum_address
+  if is_address(address) and address[:2] == "0x" and (address[2:] == address[2:].lower() or address[2:] == address[2:].upper()):
+    address = to_checksum_address(address)
+  if not is_checksum_address(address):
+    return "", "invalid"
+  return address, "ok"
+
+
+def _whole_number(value, minimum, default):
+  """`(number, ok)` for a setting that is a whole number: unset (None or empty text) is `default` and ok; an int, or text of digits, at or
+  above `minimum` is ok; anything else (a float, a bool, words, a negative number) is `(default, False)`."""
+  if value is None or (isinstance(value, str) and not value.strip()):
+    return default, True
+  if isinstance(value, bool) or not isinstance(value, (int, str)):
+    return default, False
+  try:
+    number = int(value.strip()) if isinstance(value, str) else value
+  except ValueError:
+    return default, False
+  return (number, True) if number >= minimum else (default, False)
+
+
+def _float_at_least(value, minimum):
+  """Whether a setting is a number of at least `minimum` (an unset setting is the default, which is)."""
+  if value is None or isinstance(value, bool):
+    return value is None
+  try:
+    return float(value) >= minimum
+  except (TypeError, ValueError):
+    return False
+
+
 def _factory_pin_state(address, id_hash):
   """RM-291 phase 6: (address, id hash, state) of the factory pin; state is `ok`, `unpinned` or `invalid`."""
   address = address.strip() if isinstance(address, str) else ""
@@ -653,19 +693,32 @@ def get_attestation_config(owner):
 
     from ..tenancy.audit_checkpoints import MAX_CHECKPOINT_RANGE
 
-    chain_id = merged.get("CHAIN_ID", defaults["CHAIN_ID"])
-    if type(chain_id) is not int or chain_id < 1:
+    errors = []  # RM-313: a Thin V2 key that is set and wrong is named here (health shows it, nothing is sent), never silently replaced
+    chain_id, ok = _whole_number(merged.get("CHAIN_ID"), 0, defaults["CHAIN_ID"])
+    if not ok:
       chain_id = 0
-    record_log, record_log_state = _registry_address_state(merged.get("RECORD_LOG_ADDRESS"))
-    record_log_block = merged.get("RECORD_LOG_DEPLOY_BLOCK", defaults["RECORD_LOG_DEPLOY_BLOCK"])
-    if type(record_log_block) is not int or record_log_block < 0:
+      errors.append("invalid_chain_id")
+    record_log, record_log_state = _record_log_address_state(merged.get("RECORD_LOG_ADDRESS"))
+    if record_log_state == "invalid":
+      errors.append("invalid_record_log_address")
+    record_log_block, ok = _whole_number(merged.get("RECORD_LOG_DEPLOY_BLOCK"), 0, defaults["RECORD_LOG_DEPLOY_BLOCK"])
+    if not ok:
       record_log_block = defaults["RECORD_LOG_DEPLOY_BLOCK"]
+      errors.append("invalid_deploy_block")
     finality = str(merged.get("FINALITY_TAG") or defaults["FINALITY_TAG"]).strip().lower()
     if finality not in FINALITY_TAGS:
       finality = defaults["FINALITY_TAG"]
-    max_cost = merged.get("MAX_TX_COST_WEI", defaults["MAX_TX_COST_WEI"])
-    if type(max_cost) is not int or max_cost < 0:
+      errors.append("invalid_finality_tag")
+    max_cost, ok = _whole_number(merged.get("MAX_TX_COST_WEI"), 0, defaults["MAX_TX_COST_WEI"])
+    if not ok:
       max_cost = defaults["MAX_TX_COST_WEI"]
+      errors.append("invalid_max_tx_cost")
+    rpc_url = str(merged.get("RPC_URL") or "").strip()
+    if rpc_url and not re.fullmatch(r"https?://[^\s/]+\S*", rpc_url):
+      errors.append("invalid_rpc_url")
+    explorer = str(merged.get("EXPLORER_TX_URL") or "").strip()
+    if explorer and not (explorer.startswith("https://") and "{tx}" in explorer and not any(ch.isspace() for ch in explorer)):
+      errors.append("invalid_explorer_url")
     recording = bool(chain_id and record_log_state == "ok" and private_key.strip())
     checkpoints = merged.get("AUDIT_CHECKPOINTS", defaults["AUDIT_CHECKPOINTS"])
     checkpoints = checkpoints if isinstance(checkpoints, bool) else not recording
@@ -676,6 +729,13 @@ def get_attestation_config(owner):
       except (TypeError, ValueError):
         return defaults[name]
       return value if value >= minimum and (maximum is None or value <= maximum) else defaults[name]
+
+    rpc_timeout = _anchor_setting("RPC_TIMEOUT_SECONDS", float, 1.0)
+    if not _float_at_least(merged.get("RPC_TIMEOUT_SECONDS"), 1.0):
+      errors.append("invalid_rpc_timeout")
+    tick_seconds = _anchor_setting("TICK_SECONDS", float, 0.1)
+    if not _float_at_least(merged.get("TICK_SECONDS"), 0.1):
+      errors.append("invalid_tick_seconds")
 
     return {
       "ENABLED": enabled,
@@ -700,16 +760,17 @@ def get_attestation_config(owner):
       "AUDIT_CHECKPOINT_ENTRIES": _anchor_setting("AUDIT_CHECKPOINT_ENTRIES", int, 1, MAX_CHECKPOINT_RANGE),
       "AUDIT_CHECKPOINT_SECONDS": _anchor_setting("AUDIT_CHECKPOINT_SECONDS", float, 1.0),
       "CHAIN_ID": chain_id,
-      "RPC_URL": str(merged.get("RPC_URL") or "").strip(),
+      "RPC_URL": rpc_url,
       "RECORD_LOG_ADDRESS": record_log,
       "RECORD_LOG_ADDRESS_STATE": record_log_state,
       "RECORD_LOG_DEPLOY_BLOCK": record_log_block,
       "FINALITY_TAG": finality,
-      "EXPLORER_TX_URL": str(merged.get("EXPLORER_TX_URL") or "").strip(),
+      "EXPLORER_TX_URL": explorer,
       "MAX_TX_COST_WEI": max_cost,
-      "RPC_TIMEOUT_SECONDS": _anchor_setting("RPC_TIMEOUT_SECONDS", float, 1.0),
-      "TICK_SECONDS": _anchor_setting("TICK_SECONDS", float, 0.1),
+      "RPC_TIMEOUT_SECONDS": rpc_timeout,
+      "TICK_SECONDS": tick_seconds,
       "RECORDING": recording,
+      "CONFIG_ERRORS": errors,
       "AUDIT_CHECKPOINTS": checkpoints,
     }
 

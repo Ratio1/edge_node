@@ -126,7 +126,11 @@ class RpcError(Exception):
 
 
 class RpcUnavailable(Exception):
-  """A non-2xx status, or a body that is not a JSON-RPC answer."""
+  """A non-2xx status, or a body that is not a JSON-RPC answer. `status` is the HTTP status when there was one (a number, never a URL)."""
+
+  def __init__(self, message, status=None):
+    super().__init__(message)
+    self.status = status
 
 
 class HttpRpcClient:
@@ -139,7 +143,7 @@ class HttpRpcClient:
     answer = requests.post(self._url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                            timeout=timeout, allow_redirects=False)
     if not 200 <= answer.status_code < 300:
-      raise RpcUnavailable("status") from None
+      raise RpcUnavailable("status", answer.status_code) from None
     try:
       data = answer.json()
     except ValueError:
@@ -276,6 +280,8 @@ class ChainService:
     self._backoff_n = 0
     self._slow = False
     self._cursor = 0  # where the next tick starts in the rotating list of rows to look up
+    self._fin_high = {}  # tag -> the highest block number the tag ever answered: a load-balanced provider's answers are not monotonic
+    self._cfg_err = None  # the config error code this node has noted, until the configuration is corrected
     self._cfg_sig = None  # a digest of what the start-up checks read: a change runs them again
     self._pause = time.sleep  # tests replace these two to run a wait without waiting
     self._mono = time.monotonic
@@ -330,6 +336,33 @@ class ChainService:
     except Exception as exc:
       self._log(f"chain status not written ({type(exc).__name__}).")
 
+  def _config_errors(self, cfg):
+    """The named configuration errors (design 14): a set key that is wrong, or no endpoint at all. While one stands nothing is sent."""
+    errors = list(cfg["CONFIG_ERRORS"])
+    if self._client is None and not cfg["RPC_URL"] and not errors:
+      url = getattr(self.owner, "_attestation_rpc_url", None)
+      try:
+        found = url() if callable(url) else None
+      except Exception:
+        found = None
+      if cfg["RECORDING"] and not found:
+        errors.append("rpc_url_missing")
+    return errors
+
+  def _follow_errors(self, cfg, now):
+    """Note a standing configuration error (health state, node status for the banner), or clear it once the configuration is corrected: the
+    start-up checks then run again at the next tick, with no restart. Returns the error code, or None."""
+    errors = self._config_errors(cfg)
+    if errors:
+      self.state, self._cfg_err = errors[0], errors[0]
+      self._note(errors[0], now)
+      return errors[0]
+    if self._cfg_err:
+      self._cfg_err = None
+      self.passed, self.state, self.next_check, self._backoff_until, self._backoff_n = False, "starting", 0.0, 0.0, 0
+      self._note(None, now)
+    return None
+
   # -- the interface --
 
   def enqueue(self, event_type, payload):
@@ -358,8 +391,9 @@ class ChainService:
   def health(self):
     cfg = get_attestation_config(self.owner)
     configured = cfg["RECORDING"]
+    errors = self._config_errors(cfg)
     return {"configured": configured,
-            "state": self.state if configured else "not_configured",
+            "state": errors[0] if errors else (self.state if configured else "not_configured"),
             "chain_id": cfg["CHAIN_ID"] or None,
             "contract": cfg["RECORD_LOG_ADDRESS"] or None,
             "sender_ok": self.sender_ok, "funds": self.funds,
@@ -372,7 +406,7 @@ class ChainService:
     `("unavailable", None)` (recording off, no answer): never "ok" from a read that did not happen. Never raises."""
     try:
       cfg = get_attestation_config(self.owner)
-      if not cfg["RECORDING"]:
+      if not cfg["RECORDING"] or self._config_errors(cfg):
         return "unavailable", None
       event = chain_events.get(event_type)
       w3 = self._w3(cfg, time.monotonic())
@@ -407,6 +441,8 @@ class ChainService:
       cfg = get_attestation_config(self.owner)
       if not cfg["RECORDING"]:
         return {"ok": False, "reason": "not_configured"}
+      if self._config_errors(cfg):
+        return {"ok": False, "reason": self._config_errors(cfg)[0]}
       queued = self.enqueue(event_type, payload)
       if queued["state"] in ("off", "not_author", "unqueued"):
         return {"ok": False, "reason": "not_configured" if queued["state"] == "off" else queued["state"]}
@@ -457,6 +493,9 @@ class ChainService:
           row = refs.apply(ref, row, updates, done)
         if not event.ready(row):
           return {"ok": False, "reason": "not_in_trail"}
+        if not self._drop_known(w3, cfg, refs, {ref: row}, event, [(ref, row)], now):  # the chain holds the hash already
+          row = refs.get(ref)
+          return {"ok": True, "state": row.get("state"), "tx_hash": row.get("tx_hash")}
         kept = []
         if self._broadcast(w3, cfg, refs, {ref: row}, event, [(ref, row)], now, kept=kept) is not None:
           return {"wait": refs.get(ref)["tx_hash"], "raw": kept[0]}
@@ -502,9 +541,10 @@ class ChainService:
   def tick_if_due(self):
     """One tick per `TICK_SECONDS`, at this node's phase. Returns the tick's summary, or None when it is not due or recording is off."""
     cfg = get_attestation_config(self.owner)
-    if not cfg["RECORDING"]:
-      return None
     now = self._now()
+    if not cfg["RECORDING"]:
+      self._follow_errors(cfg, now)  # a set key that is wrong is named in `health`, though nothing is on
+      return None
     tick = cfg["TICK_SECONDS"]
     phase = (jitter_ms(self.owner.ee_addr) / 1000.0) % tick
     slot = int((now - phase) // tick)
@@ -534,6 +574,7 @@ class ChainService:
     if sig != self._cfg_sig:
       if self._cfg_sig is not None:
         self.passed, self.state, self.next_check, self._backoff_until, self._backoff_n = False, "starting", 0.0, 0.0, 0
+        self._fin_high = {}
       self._cfg_sig = sig
 
   def _tick(self, now, summary):
@@ -544,6 +585,8 @@ class ChainService:
       refs = self.refs
       rows = self._load(refs)
       rows = self._checks(refs, rows, now)
+      if self._follow_errors(cfg, now):
+        return summary  # a configuration error stands: nothing is read from or sent to the chain
       self._error, self._slow = None, False  # the code of this tick's last failure (`_note` keeps it for `health` and the page banner); whether the chain did not answer
       if now < self._backoff_until:
         return summary  # backed off: the last error stays shown, no call goes out
@@ -666,7 +709,10 @@ class ChainService:
   def _finalized(self, w3, tag):
     block = w3.eth.get_block(tag)
     number = block.get("number") if isinstance(block, dict) else None
-    return None if number is None else _number(number)
+    if number is None:
+      return None
+    high = self._fin_high[tag] = max(self._fin_high.get(tag, 0), _number(number))  # never lower than a number already seen
+    return high
 
   def _settle(self, w3, cfg, refs, rows, now, summary, started):
     """Step 2, bounded. One `finalized` block-number read; then at most `SETTLE_ROWS_PER_TICK` rows, rotating from where the last tick
@@ -720,16 +766,36 @@ class ChainService:
         return tx_hash, receipt
     return None, None
 
+  def _proof(self, w3, cfg, event, row, known):
+    """`{tx_hash, block}` of the transaction that holds the event of the row's hash, or None. Where the answer comes from: the receipts
+    of the row's own transactions (the logs of a receipt hold the event; no log scan), and only when none of them shows it, the bounded log
+    search of the descriptor (a provider that cannot answer it gives None, never an error). `known` is `{tx hash: receipt}` already read."""
+    topic, wanted = "0x" + registry.event_topic("Recorded").hex(), "0x" + row["content_hash"]
+    mine = [item for item in (row.get("tx_hash"), *reversed(row.get("hashes") or []), row.get("signed_tx")) if item]
+    for tx_hash in list(dict.fromkeys(mine))[:HASHES_KEPT]:
+      receipt = known.get(tx_hash) or w3.eth.get_transaction_receipt(tx_hash)
+      for log in (receipt or {}).get("logs") or []:
+        topics = [str(item).lower() for item in log.get("topics") or []]
+        if (receipt.get("status") == 1 and str(log.get("address")).lower() == cfg[event.contract].lower() and topics[:2] == [topic, wanted]
+            and not log.get("removed")):
+          return {"tx_hash": tx_hash, "block": _number(receipt.get("blockNumber"))}
+    if row.get("first_sent_block") is None:
+      return None  # nothing of ours was sent for it: no transaction to find
+    try:
+      return event.find_event(w3, cfg[event.contract], row["content_hash"], row["first_sent_block"])
+    except _BudgetSpent:
+      raise
+    except Exception as exc:
+      self._log(f"event search not answered ({type(exc).__name__}).")
+      return None
+
   def _recorded(self, w3, cfg, event, row, chain_time, now, receipt=None):
-    """The fields of a row the contract holds at the finality tag. The event of the FIRST transaction holds the block: a resend of a known
-    hash emits none."""
-    found = event.find_event(w3, cfg[event.contract], row["content_hash"], row.get("first_sent_block") or cfg["RECORD_LOG_DEPLOY_BLOCK"])
-    updates = {"state": "recorded", "chain_time": int(chain_time), "recorded_seen_at": now, "reason": None, "failed_at": None}
-    if found:
-      updates.update(tx_hash=found["tx_hash"], block=found["block"])
-    else:
-      updates["block"] = (receipt or {}).get("blockNumber") or row.get("mined_block")
-    return updates
+    """The fields of a row the contract holds at the finality tag. The transaction link and block are set only for a transaction proven to
+    hold the event (the event of the FIRST transaction: a resend of a known hash emits none); otherwise both are None, never a guess."""
+    known = {row["tx_hash"]: receipt} if receipt is not None and row.get("tx_hash") else {}
+    found = self._proof(w3, cfg, event, row, known)
+    return {"state": "recorded", "chain_time": int(chain_time), "recorded_seen_at": now, "reason": None, "failed_at": None,
+            "tx_hash": found["tx_hash"] if found else None, "block": found["block"] if found else None}
 
   def _settle_row(self, w3, cfg, refs, rows, field, row, now, summary, finalized):
     event = chain_events.get(row["event_type"])
@@ -759,8 +825,12 @@ class ChainService:
     if finalized is None or row["mined_block"] > finalized:
       return
     chain_time = event.read_back(w3, cfg[event.contract], row["content_hash"], tag)
-    if not chain_time:  # the block left the chain before it was final: look at the transaction again
-      rows[field] = refs.apply(field, row, {"mined_block": None}, False)
+    if not chain_time:
+      # `finalized` is not monotonic on a load-balanced provider: this answer may come from a backend that is behind. The row keeps its
+      # block and is read again at the next tick. Only a transaction the node no longer knows, while the contract does not hold the hash
+      # even at `latest`, sends it back to the resend rule.
+      if not event.read_back(w3, cfg[event.contract], row["content_hash"], "latest") and self._receipt(w3, row)[1] is None:
+        rows[field] = refs.apply(field, row, {"mined_block": None}, False)
       return
     rows[field] = self._finish(refs, event, field, row, self._recorded(w3, cfg, event, row, chain_time, now, receipt))
     summary["settled"] += 1
@@ -792,6 +862,27 @@ class ChainService:
       return False
     return True
 
+  def _drop_known(self, w3, cfg, refs, rows, event, chunk, now):
+    """The rows of `chunk` that still need a transaction. A resend row whose transaction has a receipt is left to the settle step (a mined
+    one is marked mined here). A hash the contract already holds at `latest` is not sent again (a no-op transaction costs gas and carries no
+    event): its row becomes `sent`, with `mined_block` set to the current head (an upper bound: the hash is final once that block is), and
+    settles as `recorded` with the chain time and no transaction link. Returns the rows that go out."""
+    kept, head = [], None
+    for field, row in chunk:
+      row = rows[field]
+      if row["state"] == "sent":
+        found, receipt = self._receipt(w3, row)
+        if receipt is not None:
+          if receipt.get("status") == 1:
+            rows[field] = refs.apply(field, row, {"tx_hash": found, "mined_block": receipt.get("blockNumber")}, False)
+          continue
+      if event.read_back(w3, cfg[event.contract], row["content_hash"], "latest"):
+        head = int(w3.eth.block_number) if head is None else head
+        rows[field] = refs.apply(field, row, {"state": "sent", "mined_block": head, "reason": None, "sent_at": row.get("sent_at") or now}, False)
+        continue
+      kept.append((field, row))
+    return kept
+
   def _send(self, w3, cfg, refs, rows, now, summary):
     """Step 3: one transaction for the first type that has anything due. Rows with no receipt past their wait go first, as the replacement
     of their transaction (same nonce, higher fee); else the oldest `stored` rows."""
@@ -806,6 +897,9 @@ class ChainService:
         chunk = [(field, row) for field, row in resend if row.get("tx_hash") == lead][:event.batch]
       else:
         chunk = due[:event.batch]
+      chunk = self._drop_known(w3, cfg, refs, rows, event, chunk, now)
+      if not chunk:
+        continue
       try:
         sent = self._broadcast(w3, cfg, refs, rows, event, chunk, now, replace=bool(resend))
       except registry.RegistryError as exc:

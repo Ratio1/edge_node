@@ -9,6 +9,8 @@ design only. They carry a node-key signature, keep their own state and have thei
 service in Thin V2.
 """
 import re
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -16,8 +18,10 @@ from . import audit_chainref
 from . import redmesh_registry as registry
 
 MAX_BATCH = 64  # `AuditRecordLog.MAX_HASHES`: the contract refuses a longer array
-EVENT_PAGE_BLOCKS = registry.AUDIT_EVENT_PAGE_BLOCKS  # one `eth_getLogs` call spans at most this many blocks
-EVENT_MAX_PAGES = registry.FACTORY_MAX_PAGES  # a search reads at most this many pages: it is bounded
+EVENT_PAGE_BLOCKS = registry.AUDIT_EVENT_PAGE_BLOCKS  # the first `eth_getLogs` range; it shrinks where the provider caps it
+EVENT_MAX_CALLS = 24  # one log search makes at most this many `eth_getLogs` calls (paging and shrinking together): it is bounded
+LOGS_REFUSED_SECONDS = 3600.0  # a provider that refused even a one-block range is not asked for logs again for this long
+AUDIT_BATCH = MAX_BATCH  # hashes of one audit_entry transaction: the contract maximum (about 25.6k gas each, 1.65M for 64: far below a block's gas limit)
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -69,15 +73,49 @@ def _audit_read_back(w3, address, content_hash, tag):
   return registry.recorded_at(w3, address, bytes.fromhex(content_hash), tag) or None
 
 
+_LOG_RANGE = {}  # contract address -> {"size": blocks a call may span (the last size that worked), "refused_until": monotonic time}
+_LOG_RANGE_LOCK = threading.Lock()
+
+
+def _range_error(exc):
+  """Whether a provider answer to `eth_getLogs` means "this range or answer is too big" (or the method is refused): a JSON-RPC error, or
+  HTTP 400, 413 or 422. An outage (timeout, refused connection, 5xx, 429) is not a range problem and is not matched."""
+  from .chain_service import RpcError, RpcUnavailable
+  return isinstance(exc, RpcError) or (isinstance(exc, RpcUnavailable) and getattr(exc, "status", None) in (400, 413, 422))
+
+
 def _audit_find_event(w3, address, content_hash, from_block):
-  """The first `Recorded` log of the hash, paged from `from_block` to the head (public RPCs cap the range)."""
+  """The first `Recorded` log of the hash, from `from_block` to the head, or None. This is the last resort for the transaction link of a
+  row (the receipts come first and cost no log scan). A provider caps the range of `eth_getLogs` at its own size: on a range error the
+  span is halved down to one block and the size that worked is kept per contract; one that refuses even one block is not asked again for
+  `LOGS_REFUSED_SECONDS`, and the answer is None (never an error: the row settles with no link). The search makes at most
+  `EVENT_MAX_CALLS` calls."""
   topics = ["0x" + registry.event_topic("Recorded").hex(), "0x" + content_hash]
-  head, start, pages = int(w3.eth.block_number), int(from_block), 0
-  while start <= head and pages < EVENT_MAX_PAGES:
-    pages += 1
-    end = min(head, start + EVENT_PAGE_BLOCKS - 1)
-    for log in w3.eth.get_logs({"address": address, "fromBlock": start, "toBlock": end, "topics": topics}):
-      if str(log["address"]).lower() == address.lower() and not log.get("removed"):
+  key = address.lower()
+  with _LOG_RANGE_LOCK:
+    memory = _LOG_RANGE.setdefault(key, {"size": EVENT_PAGE_BLOCKS, "refused_until": 0.0})
+    if time.monotonic() < memory["refused_until"]:
+      return None
+    size = memory["size"]
+  head, start, calls = int(w3.eth.block_number), int(from_block), 0
+  while start <= head and calls < EVENT_MAX_CALLS:
+    calls += 1
+    end = min(head, start + size - 1)
+    try:
+      logs = w3.eth.get_logs({"address": address, "fromBlock": start, "toBlock": end, "topics": topics})
+    except Exception as exc:
+      if not _range_error(exc):
+        raise
+      if size == 1:
+        with _LOG_RANGE_LOCK:
+          memory["refused_until"] = time.monotonic() + LOGS_REFUSED_SECONDS
+        return None
+      size = max(1, size // 2)
+      with _LOG_RANGE_LOCK:
+        memory["size"] = size
+      continue
+    for log in logs:
+      if str(log["address"]).lower() == key and not log.get("removed"):
         return {"tx_hash": registry._tx_hash_hex(log["transactionHash"]), "block": int(log["blockNumber"])}
     start = end + 1
   return None
@@ -88,7 +126,7 @@ def _audit_check(env, row, now, immediate=False):
 
 
 AUDIT_ENTRY = register(EventType(
-  name=audit_chainref.EVENT_TYPE, contract="RECORD_LOG_ADDRESS", function="record", batch=20,
+  name=audit_chainref.EVENT_TYPE, contract="RECORD_LOG_ADDRESS", function="record", batch=AUDIT_BATCH,
   build=_audit_build, item=lambda row: bytes.fromhex(row["content_hash"]), batch_args=lambda items: [list(items)],
   read_back=_audit_read_back, find_event=_audit_find_event,
   author=lambda entry: entry.get("node"),  # `node` is in the entry hash: only the author node sends it
