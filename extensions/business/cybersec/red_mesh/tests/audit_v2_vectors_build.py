@@ -940,6 +940,11 @@ for op_, base_ in _REPLY_BYTES:
     case("%s_number_%s" % (bytes_name, form_.replace(".", "_").replace("-", "minus_")), op_, src_["context"], {"raw_hex": mutated_.encode().hex(), **extra_}, expect_,
          base=bytes_name, mutation="the integer token %s read as %s" % (token_.group(), form_))
 
+# C-49: inside the fields stage the count rule comes before the order rule. One listed batch twice breaks both (`batch_count` 3 against 4 listed,
+# and not strictly ascending): the class is `field`. This case breaks two rules on purpose; `anchor_batches_duplicated` keeps the count and is `order`.
+anchor_neg("c49_batches_element_twice_count_before_order", "first batch listed twice in a row (4 listed), core unchanged (batch_count 3), re-signed",
+           reanchor(lambda c, b: b.insert(1, b[0])), "field")
+
 # --------------------------------------------------------------------------------------------------------- the file ---
 
 OPS = {

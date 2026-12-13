@@ -95,20 +95,12 @@ def removal(parent, child):
   return members[i - 1]["member"]["end"], child["member"]["end"]
 
 
-# Named exclusions (C-48: a case the spec does not decide is left out, named and counted). Each is `(operation, class)` and a test of the node's parent.
-# anchor.batches_twice: an element of the `batches` array of an anchor record twice. It breaks two field rules at once, `batches` strictly ascending (`order`)
-# and `batch_count == len(batches)` (`field`); design 3.15 C-9 orders the stages, not the field rules inside one, so the class does not decide which comes first.
-EXCLUSIONS = {"anchor_batches_element_twice": 0}
+# Named exclusions (C-48: a case the spec does not decide is left out, named and counted). None: design 3.15 C-49 orders the field rules of one object
+# (the count rule before the order rule), so a `batches` element twice in an anchor record is decided (`field`) and is in the corpus.
+EXCLUSIONS = {}
 
 
-def excluded(op, klass, node, parent):
-  if op == "verify_anchor" and klass == "dup_element" and parent is not None and parent["kind"] == "arr" and parent["member"] and parent["member"]["key"] == "batches":
-    EXCLUSIONS["anchor_batches_element_twice"] += 1
-    return True
-  return False
-
-
-def mutations(text, nodes, klass, rng, op=None):
+def mutations(text, nodes, klass, rng):
   """Every mutant of `text` of one class that the nodes allow: (start, end, replacement) triples."""
   out = []
   parents = {id(c): n for n in nodes for c in (n.get("members") or []) + (n.get("items") or [])}
@@ -130,8 +122,6 @@ def mutations(text, nodes, klass, rng, op=None):
     elif klass == "dup_element" and node["depth"] > 1:
       piece = text[node["start"]:node["end"]]
       if id(node) in parents and parents[id(node)]["kind"] == "arr":
-        if excluded(op, klass, node, parents[id(node)]):
-          continue
         out.append((node["start"], node["end"], piece + b"," + piece))  # one element of an array twice in a row
       elif kind != "arr":
         out.append((node["start"], node["end"], b"[" + piece + b"," + piece + b"]"))  # a value that is an array of the same element twice
@@ -199,13 +189,12 @@ def build():
       assert text == canonical(case["args"][key]), case["name"]
       if len(text) <= MAX_BASE_BYTES:
         bases.setdefault(case["op"], []).append((case, key, text, nodes))
-  EXCLUSIONS["anchor_batches_element_twice"] = 0
   names, mutants, absent = [], [], {}
   for op in MUTATED:
     for klass in CLASSES:
       pool = []
       for case, key, text, nodes in bases.get(op, []):
-        pool += [(case, key, text) + m for m in mutations(text, nodes, klass, rng, op)]
+        pool += [(case, key, text) + m for m in mutations(text, nodes, klass, rng)]
       if not pool:
         absent[op + "/" + klass] = 0
         continue

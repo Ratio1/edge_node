@@ -12,7 +12,7 @@ import unittest
 
 from extensions.business.cybersec.red_mesh.tests import audit_v2_differential_build as build
 
-PIN = "26786f76a8576ff321272bf45f9e4dbc62a474212d74f88807745fe04d0fc726"
+PIN = "9c24038ddda187ee47aaee55dee5b80f58623420ef46e1407b279aea3727a8b0"
 with open(build.PATH, "rb") as handle:
   RAW = handle.read()
 CORPUS = json.loads(RAW)
@@ -30,6 +30,9 @@ class TestDifferentialCorpus(unittest.TestCase):
     self.assertEqual(set(CORPUS["classes"]), set(build.CLASSES))
     absent = {tuple(x.split("/")) for x in CORPUS["absent_classes"]}
     self.assertEqual({(op, k) for op in build.MUTATED for k in build.CLASSES} - set(counts), absent)  # a class is absent only where the object has no such site
+
+  def test_nothing_is_excluded(self):
+    self.assertEqual(CORPUS["exclusions"], {})  # C-49 decided the one case that was left out
 
   def test_no_reader_crashes_on_a_mutant(self):
     self.assertEqual([m for m in CORPUS["mutants"] if m[6].startswith("crash:")], [])

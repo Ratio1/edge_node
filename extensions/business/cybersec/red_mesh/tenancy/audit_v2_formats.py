@@ -691,9 +691,9 @@ def parse_anchor(stored):
   check_object(stored, ("core", "sig", "batches"), where="anchor record")
   parse_anchor_core(stored["core"])
   hashes = [check("hash", item, "batches[]") for item in check_list(stored["batches"], "batches")]
-  check_ascending(hashes, "batches")
-  if stored["core"]["batch_count"] != len(hashes):
+  if stored["core"]["batch_count"] != len(hashes):  # C-49: the count rule before the order rule
     raise AuditFormatError(FIELD, "core.batch_count: must equal len(batches)")
+  check_ascending(hashes, "batches")
 
 
 def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None, chain_root=None):
