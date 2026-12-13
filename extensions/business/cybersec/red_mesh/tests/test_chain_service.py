@@ -1127,3 +1127,62 @@ def test_f6_two_instances_with_one_key_that_sign_the_same_nonce_in_the_same_inst
   rounds = _run_until_recorded(svcs, chain, groups, start=2005.0)
   assert rounds < 60 and all(state_of(node, entry)["state"] == "recorded" for node, entries in groups for entry in entries)
   assert sorted(nonce for nonce, _ in chain.sent) == [0, 1] and chain.count("eth_sendRawTransaction") == 3  # the refusal, and one transaction per node
+
+
+class _Clock:
+  """A fake monotonic clock: the fake chain moves it by what each RPC call 'takes'."""
+
+  def __init__(self):
+    self.t = 0.0
+
+  def monotonic(self):
+    return self.t
+
+  def sleep(self, seconds):
+    self.t += seconds
+
+  def time(self):
+    return self.t
+
+
+def _slow(monkeypatch, chain, cost):
+  """Every RPC call of `chain` costs `cost(method)` seconds of the fake clock, which `chain_service` reads."""
+  clock = _Clock()
+  monkeypatch.setattr(chain_service, "time", clock)
+  inner = chain.request
+
+  def request(method, params, timeout):
+    clock.t += cost(method)
+    return inner(method, params, timeout)
+  chain.request = request
+  return clock
+
+
+def test_c1_a_full_chunk_on_a_slow_rpc_still_sends_the_checked_prefix_every_tick(monkeypatch):
+  node, chain, svc = make()
+  entries = add_entries(node, 64)
+  _slow(monkeypatch, chain, lambda method: 0.15)  # 64 pre-send reads alone would take 9.6 s of the 10 s tick
+  svc.tick(2000.0)
+  assert len(chain.sent) == 1 and 0 < len(chain.sent[0][1]) < 64  # the prefix that was checked is signed and sent
+  assert chain.sent[0][1] == hashes_of(entries[:len(chain.sent[0][1])])
+  svc.tick(2005.0)
+  assert len(chain.sent) == 2  # and the next tick goes on with the rest: no tick starts the same chunk over
+  assert chain.sent[1][1][0] == bytes.fromhex(entries[len(chain.sent[0][1])]["entry_hash"])
+
+
+def test_c5_a_confirmed_hash_is_recorded_without_a_link_when_the_proof_search_runs_out_of_budget(monkeypatch):
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  first = state_of(node, entry)["tx_hash"]
+  chain.mine()
+  chain.hidden_receipts.add(first)
+  svc.tick(2121.0)  # the contract holds the hash at `latest`: the row keeps the head as its block
+  chain.finalize()
+  _slow(monkeypatch, chain, lambda method: 20.0 if method == "eth_getTransactionReceipt" else 0.0)  # the receipt read spends the tick, the log search is refused
+  svc.tick(2130.0)
+  row = state_of(node, entry)
+  assert row["state"] == "recorded" and row["chain_time"] and row["tx_hash"] is None
+  chain.calls.clear()
+  svc.tick(2140.0)
+  assert chain.count("eth_call") == 0  # nothing is scanned again

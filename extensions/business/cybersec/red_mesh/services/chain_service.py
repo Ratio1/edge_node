@@ -45,6 +45,7 @@ from ..tenancy.ports import AuditStoreError
 MIN_RPC_SECONDS = 1.0  # a call is never started with less budget than this left, and never given a shorter timeout
 TICK_BUDGET_SECONDS = 10.0  # what the RPC calls of one tick may take together
 SETTLE_BUDGET_SECONDS = 4.0  # no new row is looked up after this long: the send keeps the rest
+SEND_RESERVE_SECONDS = 4.0  # what the sign and broadcast of a tick keep: the pre-send checks stop this long before the tick budget ends
 SETTLE_ROWS_PER_TICK = 20  # rows whose receipt or record is read in one tick; the others follow in the next ticks (rotating)
 OUTAGE_BACKOFF_SECONDS = (30.0, 60.0, 120.0, 240.0, 300.0)  # no RPC call after a failed tick for this long, growing to the last value
 REBROADCAST_SECONDS = 15.0  # `record_now` sends its signed transaction again this often while the node does not know it
@@ -595,7 +596,7 @@ class ChainService:
         if not self._startup(w3, cfg, now):
           return summary
         self._settle(w3, cfg, refs, rows, now, summary, started)
-        self._send(w3, cfg, refs, rows, now, summary)
+        self._send(w3, cfg, refs, rows, now, summary, started)
       except _BudgetSpent:
         pass
       except Exception as exc:
@@ -793,7 +794,10 @@ class ChainService:
     """The fields of a row the contract holds at the finality tag. The transaction link and block are set only for a transaction proven to
     hold the event (the event of the FIRST transaction: a resend of a known hash emits none); otherwise both are None, never a guess."""
     known = {row["tx_hash"]: receipt} if receipt is not None and row.get("tx_hash") else {}
-    found = self._proof(w3, cfg, event, row, known)
+    try:
+      found = self._proof(w3, cfg, event, row, known)
+    except _BudgetSpent:
+      found = None  # the hash is confirmed: that is saved now; the link is only a convenience and is not worth another tick of scanning
     return {"state": "recorded", "chain_time": int(chain_time), "recorded_seen_at": now, "reason": None, "failed_at": None,
             "tx_hash": found["tx_hash"] if found else None, "block": found["block"] if found else None}
 
@@ -862,13 +866,16 @@ class ChainService:
       return False
     return True
 
-  def _drop_known(self, w3, cfg, refs, rows, event, chunk, now):
+  def _drop_known(self, w3, cfg, refs, rows, event, chunk, now, until=None):
     """The rows of `chunk` that still need a transaction. A resend row whose transaction has a receipt is left to the settle step (a mined
     one is marked mined here). A hash the contract already holds at `latest` is not sent again (a no-op transaction costs gas and carries no
     event): its row becomes `sent`, with `mined_block` set to the current head (an upper bound: the hash is final once that block is), and
-    settles as `recorded` with the chain time and no transaction link. Returns the rows that go out."""
+    settles as `recorded` with the chain time and no transaction link. Returns the rows that go out. `until` (a monotonic time) ends the
+    checks: the rows checked so far go out, the others wait for the next tick (the first row is always checked, so every tick progresses)."""
     kept, head = [], None
-    for field, row in chunk:
+    for index, (field, row) in enumerate(chunk):
+      if until is not None and index and time.monotonic() >= until:
+        break
       row = rows[field]
       if row["state"] == "sent":
         found, receipt = self._receipt(w3, row)
@@ -883,7 +890,7 @@ class ChainService:
       kept.append((field, row))
     return kept
 
-  def _send(self, w3, cfg, refs, rows, now, summary):
+  def _send(self, w3, cfg, refs, rows, now, summary, started=None):
     """Step 3: one transaction for the first type that has anything due. Rows with no receipt past their wait go first, as the replacement
     of their transaction (same nonce, higher fee); else the oldest `stored` rows."""
     for name, event in chain_events.EVENTS.items():
@@ -897,7 +904,8 @@ class ChainService:
         chunk = [(field, row) for field, row in resend if row.get("tx_hash") == lead][:event.batch]
       else:
         chunk = due[:event.batch]
-      chunk = self._drop_known(w3, cfg, refs, rows, event, chunk, now)
+      until = None if started is None else started + TICK_BUDGET_SECONDS - SEND_RESERVE_SECONDS
+      chunk = self._drop_known(w3, cfg, refs, rows, event, chunk, now, until)
       if not chunk:
         continue
       try:
