@@ -43,6 +43,7 @@ STATUS_REFRESH_SECONDS = 300.0  # an unchanged chain status is written again aft
 BACKOFF_SECONDS = (120.0, 240.0, 480.0, 960.0, 1920.0)  # the wait before resend 1 to 5 of a row with no receipt
 MAX_RESENDS = len(BACKOFF_SECONDS)
 JITTER_MS = 5000
+LOOKUP_WAIT_SECONDS = 30.0  # a broadcast whose answer was lost is looked up, and sent again only when the node still does not know it after this long
 _FUNDS = ("insufficient_funds", "over_cost_cap", "wrong_chain", "l1_fee_unavailable")  # V1 codes `RegistryError` carries
 _RETRY_AT_NEXT_TICK = ("nonce too low", "replacement transaction underpriced", "replacement underpriced", "underpriced")
 _KNOWN = ("already known", "known transaction")
@@ -188,6 +189,9 @@ class _RpcEth:
 
   def send_raw_transaction(self, raw):
     return self._r("eth_sendRawTransaction", "0x" + bytes(raw).hex())
+
+  def get_transaction(self, tx_hash):
+    return self._r("eth_getTransactionByHash", tx_hash)
 
   def get_transaction_receipt(self, tx_hash):
     receipt = self._r("eth_getTransactionReceipt", tx_hash)
@@ -468,7 +472,11 @@ class ChainService:
       address = cfg[event.contract]
       if not (row["state"] == "sent" or (row["state"] == "stored" and row.get("first_sent_block") is not None)):
         continue
-      receipt = w3.eth.get_transaction_receipt(row["tx_hash"]) if row.get("tx_hash") else None
+      looked = row.get("tx_hash") or row.get("signed_tx")  # a `stored` row may hold the hash of a broadcast whose answer was lost
+      receipt = w3.eth.get_transaction_receipt(looked) if looked else None
+      if receipt is None and row["state"] == "stored" and row.get("signed_tx") and w3.eth.get_transaction(row["signed_tx"]):
+        row = rows[field] = refs.apply(field, row, {"state": "sent", "tx_hash": row["signed_tx"], "sent_at": now,
+                                                    "attempts": row.get("attempts", 0) + 1}, False)  # the node holds it: it is sent
       if receipt is not None and receipt.get("status") != 1:
         rows[field] = self._finish(refs, event, field, row, {"state": "failed"})
         self._error = "reverted"
@@ -492,11 +500,19 @@ class ChainService:
 
   # -- send --
 
+  def _forget_signed(self, refs, rows, chunk):
+    for field, _ in chunk:
+      try:
+        rows[field] = refs.apply(field, rows[field], {"signed_tx": None, "signed_at": None}, False)
+      except Exception as exc:
+        self._log(f"signed hash not cleared ({type(exc).__name__}).")
+
   def _due(self, refs, event, field, row, awaiting, now, summary):
     """Whether the row goes into this tick's transaction: `stored`, or `sent` with no receipt past its backoff. A row that used all its
     resends is `failed` here."""
     if row["state"] == "stored":
-      return True
+      # a broadcast whose answer was lost, still unknown to the node: wait before signing again (the settle step looks it up first)
+      return not (row.get("signed_tx") and now - (row.get("signed_at") or 0) < LOOKUP_WAIT_SECONDS)
     if row["state"] != "sent" or field in awaiting:
       return False
     if now - (row.get("sent_at") or 0) < BACKOFF_SECONDS[min(row.get("resends", 0), MAX_RESENDS - 1)]:
@@ -522,18 +538,22 @@ class ChainService:
       raw, tx_hash, _ = registry.sign_registry_call(w3, key, address, event.function, args, chain_id=cfg["CHAIN_ID"],
                                                     max_cost_wei=cfg["MAX_TX_COST_WEI"] or None)
       block = int(w3.eth.block_number)
-      for field, row in chunk:
+      for field, row in chunk:  # the signed hash is kept before the broadcast: a lost answer is looked up, not sent again every tick
+        marks = {"signed_tx": tx_hash, "signed_at": now}
         if row.get("first_sent_block") is None:
-          try:
-            rows[field] = refs.apply(field, row, {"first_sent_block": block}, False)
-          except Exception as exc:
-            self._log(f"first_sent_block not written ({type(exc).__name__}).")
+          marks["first_sent_block"] = block
+        try:
+          rows[field] = refs.apply(field, row, marks, False)
+        except Exception as exc:
+          self._log(f"signed hash not written ({type(exc).__name__}).")
       try:
         answered = w3.eth.send_raw_transaction(raw)
       except _BudgetSpent:
         raise
       except Exception as exc:
         text = _message(exc)
+        if isinstance(exc, RpcError) and not any(item in text for item in _KNOWN):
+          self._forget_signed(refs, rows, chunk)  # the node answered with an error: it did not take the transaction
         if any(item in text for item in _KNOWN):
           answered = tx_hash  # the node already holds this transaction: it is sent
         elif any(item in text for item in _RETRY_AT_NEXT_TICK):

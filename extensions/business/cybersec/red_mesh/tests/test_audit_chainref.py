@@ -220,3 +220,17 @@ def test_the_wording_of_an_entry_with_no_row():
   assert chainref.BADGES[chainref.chain_state(None, 9, 5, False)] == "Not recorded"  # recording off
   assert chainref.BADGES[chainref.chain_state(None, 9, None, True)] == "Not recorded"  # never switched on
   assert chainref.BADGES[chainref.chain_state({"state": "failed"}, 9, 5, True)] == "Not sent: chain problem"
+
+
+def test_two_nodes_that_start_recording_at_once_give_every_reader_the_lowest_boundary():
+  fields = {}
+  a, b = Node("node-a", fields), Node("node-b", fields)
+  refs_a, refs_b = refs_of(a), refs_of(b)
+  a_start, b_start = refs_a.start, refs_b.start
+  refs_a.start = refs_b.start = lambda: None  # both read "not set" before either writes
+  refs_a.ensure_start(6)
+  refs_b.ensure_start(7)
+  refs_a.start, refs_b.start = a_start, b_start
+  assert refs_a.start() == refs_b.start() == 6  # the later write does not decide it
+  refs_b.ensure_start(9)
+  assert refs_b.start() == 6

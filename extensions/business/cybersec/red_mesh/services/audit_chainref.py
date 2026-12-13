@@ -100,16 +100,20 @@ class ChainRefs:
     return self.owner.chainstore_hget(hkey=self.split_key, key=entry_hash)
 
   def start(self):
-    """The first seq written while recording was on, or None."""
-    value = self.owner.chainstore_hget(hkey=self.start_key, key="seq")
-    return value if type(value) is int else None
+    """The first seq written while recording was on, or None. Each node writes its own field and the lowest value wins on read, so two
+    nodes that start recording in the same moment give every reader the same boundary."""
+    seqs = []
+    for field in self.owner.chainstore_hkeys(hkey=self.start_key) or []:
+      value = self.owner.chainstore_hget(hkey=self.start_key, key=field)
+      if type(value) is int:
+        seqs.append(value)
+    return min(seqs) if seqs else None
 
   def ensure_start(self, seq):
-    """Written once, by whichever node records first. simplicity: CStore has no compare-and-set, so two nodes that start recording in the same
-    moment can both write and the later write stays (an entry between the two seqs may read "Not recorded"); revisit when a
-    deployment is switched on while several nodes write."""
+    """Written once per node while no node has written it. CStore has no compare-and-set: two nodes that start in the same moment
+    both write (each its own field), and `start` takes the lowest."""
     if self.start() is None:
-      self._set(self.start_key, "seq", seq)
+      self._set(self.start_key, f"seq:{self.node}", seq)
 
   def apply(self, field, row, updates, done):
     """Persist the changes of a check or a settle step; a settled row leaves the open list. Returns the new row."""

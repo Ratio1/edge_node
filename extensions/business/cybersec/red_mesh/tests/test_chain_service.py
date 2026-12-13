@@ -37,6 +37,7 @@ class FakeChain:
     self.block, self.finalized = 100, 100
     self.send_errors = []  # exceptions the next broadcasts raise, one each, before the transaction is looked at
     self.lose_answer = False  # accept the next transaction, then fail the answer (a timeout that loses the hash)
+    self.lose_request = False  # fail the next broadcast with a timeout and never take the transaction
     self.drop = False  # accept broadcasts but never mine them
     self.mined_status = 1
     self.hidden_receipts = set()
@@ -91,6 +92,9 @@ class FakeChain:
   def rpc_eth_sendRawTransaction(self, raw_hex):
     if self.send_errors:
       raise self.send_errors.pop(0)
+    if self.lose_request:
+      self.lose_request = False
+      raise TimeoutError(SECRET_URL)
     raw = bytes.fromhex(raw_hex[2:])
     fields = rlp.decode(raw)
     nonce, data = int.from_bytes(fields[0], "big"), fields[5]
@@ -107,6 +111,10 @@ class FakeChain:
       self.lose_answer = False
       raise TimeoutError(SECRET_URL)
     return tx_hash
+
+  def rpc_eth_getTransactionByHash(self, tx_hash):
+    known = tx_hash in self.receipts or any(tx_hash == pending for pending, _ in self.pending.values())
+    return {"hash": tx_hash} if known else None
 
   def rpc_eth_getTransactionReceipt(self, tx_hash):
     return None if tx_hash in self.hidden_receipts else self.receipts.get(tx_hash)
@@ -237,6 +245,32 @@ def test_a_timeout_that_lost_the_tx_hash_still_settles_through_the_log_search():
   row = state_of(node, entry)
   assert row["state"] == "recorded" and row["tx_hash"] == chain.logs[0]["transactionHash"]
   assert chain.count("eth_sendRawTransaction") == 1
+
+
+def test_a_broadcast_whose_answer_was_lost_is_looked_up_and_not_sent_again_every_tick():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  chain.lose_answer = True  # the node took the transaction, the answer was lost
+  svc.tick(2000.0)
+  row = state_of(node, entry)
+  assert row["state"] == "stored" and row["signed_tx"].startswith("0x")
+  svc.tick(2005.0)  # the lookup finds it pending: sent with the signed hash, nothing signed again
+  row = state_of(node, entry)
+  assert row["state"] == "sent" and row["tx_hash"] == row["signed_tx"] and chain.count("eth_sendRawTransaction") == 1
+  for index in range(3):
+    svc.tick(2010.0 + index * 5)
+  assert chain.count("eth_sendRawTransaction") == 1
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  chain.lose_request = True  # the node never got it
+  svc.tick(2000.0)
+  svc.tick(2010.0)
+  svc.tick(2020.0)
+  assert chain.count("eth_sendRawTransaction") == 1 and state_of(node, entry)["state"] == "stored"  # waits before sending again
+  svc.tick(2000.0 + chain_service.LOOKUP_WAIT_SECONDS)
+  row = state_of(node, entry)
+  assert chain.count("eth_sendRawTransaction") == 2 and row["state"] == "sent"
+  assert len(chain.sent) == 1  # the first never reached the node: one transaction in all
 
 
 def test_a_rpc_error_keeps_the_rows_and_sets_the_last_error_by_type_only():
