@@ -62,6 +62,7 @@ class CstoreAuditStore:
     self.owner = owner
     self.namespace = namespace
     self.last_append_replayed = False
+    self.before_slot_write = None  # RM-313: a callable `(entry)` run once the hash is known and the slot is free, before the slot write
     self.chain_key = f"{owner.cfg_instance_id}:audit:{namespace}"
     self.request_key = f"{owner.cfg_instance_id}:audit-req:{namespace}"
     self.quarantine_key = f"{owner.cfg_instance_id}:audit-quarantine:{namespace}"
@@ -710,6 +711,8 @@ class CstoreAuditStore:
     value["entry_hash"] = entry_hash({key: item for key, item in value.items() if key != "prev_hash"}, previous)
     if self._entry(seq + 1, segments=False) is not None:
       raise AuditStoreError("Audit slot occupied")
+    if self.before_slot_write is not None:
+      self.before_slot_write(value)  # the chain reference's intent row; the hook never raises into the append
     self._put(self.chain_key, f"{seq + 1:012d}", value)
     self._indexes(value)
     self._put(self.chain_key, "head", {"seq": seq + 1, "entry_hash": value["entry_hash"]})

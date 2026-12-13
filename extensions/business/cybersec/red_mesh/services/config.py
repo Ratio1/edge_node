@@ -157,7 +157,23 @@ DEFAULT_ATTESTATION_CONFIG = {
   # 2026-12-08 (coordinator ruling); the owner may change it.
   "AUDIT_CHECKPOINT_ENTRIES": 100,
   "AUDIT_CHECKPOINT_SECONDS": 86400.0,
+  # RM-313 Thin V2 (the chain service): the audit record log. Recording is on when `CHAIN_ID`, `RECORD_LOG_ADDRESS` and
+  # `PRIVATE_KEY` are all set and valid; it does not read `PROOF` or `REGISTRY_ADDRESS`. No chain id is refused: the chain
+  # is what these keys name, and the one check is `CHAIN_ID` against the id the RPC reports. `RPC_URL` empty means the node's
+  # `EE_DAUTH_RPC`. `FINALITY_TAG` is `finalized` or `safe` (never changed by the service). `EXPLORER_TX_URL` holds `{tx}`.
+  # `MAX_TX_COST_WEI` 0 means no fee cap. `AUDIT_CHECKPOINTS` None means "off once recording is on, else on" (R-1 option B).
+  "CHAIN_ID": 0,
+  "RPC_URL": "",
+  "RECORD_LOG_ADDRESS": "",
+  "RECORD_LOG_DEPLOY_BLOCK": 0,
+  "FINALITY_TAG": "finalized",
+  "EXPLORER_TX_URL": "",
+  "MAX_TX_COST_WEI": 0,
+  "RPC_TIMEOUT_SECONDS": 10.0,
+  "TICK_SECONDS": 5.0,
+  "AUDIT_CHECKPOINTS": None,
 }
+FINALITY_TAGS = ("finalized", "safe")
 
 # The `DEMO` block holds what the edge does on behalf of the Navigator's Demo, one sub-block per
 # capability, so later ones sit beside `ATTESTATION`.
@@ -626,6 +642,23 @@ def get_attestation_config(owner):
 
     from ..tenancy.audit_checkpoints import MAX_CHECKPOINT_RANGE
 
+    chain_id = merged.get("CHAIN_ID", defaults["CHAIN_ID"])
+    if type(chain_id) is not int or chain_id < 1:
+      chain_id = 0
+    record_log, record_log_state = _registry_address_state(merged.get("RECORD_LOG_ADDRESS"))
+    record_log_block = merged.get("RECORD_LOG_DEPLOY_BLOCK", defaults["RECORD_LOG_DEPLOY_BLOCK"])
+    if type(record_log_block) is not int or record_log_block < 0:
+      record_log_block = defaults["RECORD_LOG_DEPLOY_BLOCK"]
+    finality = str(merged.get("FINALITY_TAG") or defaults["FINALITY_TAG"]).strip().lower()
+    if finality not in FINALITY_TAGS:
+      finality = defaults["FINALITY_TAG"]
+    max_cost = merged.get("MAX_TX_COST_WEI", defaults["MAX_TX_COST_WEI"])
+    if type(max_cost) is not int or max_cost < 0:
+      max_cost = defaults["MAX_TX_COST_WEI"]
+    recording = bool(chain_id and record_log_state == "ok" and private_key.strip())
+    checkpoints = merged.get("AUDIT_CHECKPOINTS", defaults["AUDIT_CHECKPOINTS"])
+    checkpoints = checkpoints if isinstance(checkpoints, bool) else not recording
+
     def _anchor_setting(name, kind, minimum, maximum=None):
       try:
         value = kind(merged.get(name, defaults[name]))
@@ -655,6 +688,18 @@ def get_attestation_config(owner):
       "ANCHOR_RPC_TIMEOUT": _anchor_setting("ANCHOR_RPC_TIMEOUT", float, 1.0),
       "AUDIT_CHECKPOINT_ENTRIES": _anchor_setting("AUDIT_CHECKPOINT_ENTRIES", int, 1, MAX_CHECKPOINT_RANGE),
       "AUDIT_CHECKPOINT_SECONDS": _anchor_setting("AUDIT_CHECKPOINT_SECONDS", float, 1.0),
+      "CHAIN_ID": chain_id,
+      "RPC_URL": str(merged.get("RPC_URL") or "").strip(),
+      "RECORD_LOG_ADDRESS": record_log,
+      "RECORD_LOG_ADDRESS_STATE": record_log_state,
+      "RECORD_LOG_DEPLOY_BLOCK": record_log_block,
+      "FINALITY_TAG": finality,
+      "EXPLORER_TX_URL": str(merged.get("EXPLORER_TX_URL") or "").strip(),
+      "MAX_TX_COST_WEI": max_cost,
+      "RPC_TIMEOUT_SECONDS": _anchor_setting("RPC_TIMEOUT_SECONDS", float, 1.0),
+      "TICK_SECONDS": _anchor_setting("TICK_SECONDS", float, 0.1),
+      "RECORDING": recording,
+      "AUDIT_CHECKPOINTS": checkpoints,
     }
 
   return resolve_config_block(

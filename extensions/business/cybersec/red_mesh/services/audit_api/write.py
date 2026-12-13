@@ -6,6 +6,7 @@ A name a test patches on the plugin module is read from it at call time (`host`)
 import json
 import re
 from ...services import action_wallet_signature as action_wallet, report_wallet_signature as report_wallet
+from ...services import audit_chainref
 from ...services.demo_audit import is_demo_tenant_id
 from ...services.resilience import _safe_log
 from ...tenancy import tenancy_namespace
@@ -74,10 +75,15 @@ def log_audit_event(self, event_type, details, *, required=False, projection=Non
       # The one append to the deployment chain: a Demo tenant's trail is the Demo exit's (RM-308), never this chain's.
       raise AuditStoreError("Demo tenant id on the deployment chain")
     store = self._audit_store()
+    recording = audit_chainref.recording_on(self)
+    if recording:
+      audit_chainref.attach(store)  # RM-313: the intent row, written before the slot write
     stored = store.append(body)
     replayed = getattr(store, "last_append_replayed", False)
     if not replayed:  # a replay is refused by its endpoint, which records that refusal instead
       host.PentesterApi01Plugin._log_local_audit_event(self, event_type, details)
+      if recording:
+        audit_chainref.record_after_append(store, stored)  # idempotent; never raises
     return {**stored, "_already_decided": replayed}
   except Exception as exc:
     if isinstance(exc, AuditRequestConflict):
