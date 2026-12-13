@@ -8,8 +8,9 @@ FACTS = {"anchoring": "configured", "chain_read": True, "membership_check": "com
 MAX_U64 = str(2 ** 64 - 1)
 
 
-def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry, contexts, receipt, pre_receipt):
-  """`hh(label)` 32 bytes; `addr[name]`; `member_id(name)`; the anchored context `contexts["anchored"]`. Returns case dicts."""
+def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry, contexts, receipt, pre_receipt, later):
+  """`hh(label)` 32 bytes; `addr[name]`; `member_id(name)`; the anchored context `contexts["anchored"]`. Returns case dicts; the cases of the lane-0 review that are new (not a corrected old one) are appended to `later`, so the
+  older cases keep their positions in the file."""
   out = []
   A, U = contexts["anchored"], contexts["unanchored"]
   x = lambda label: "0x" + hh(label).hex()
@@ -153,14 +154,17 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   accept("reply_partial_two_bodies", reply(
       trail="partial", conflicts=[{"author": addr["author_b"], "epoch": "b1b1b1b1b1b1b1b1", "nseq": 2, "kind": "two_bodies", "hashes": [x("body a"), x("body b")],
                                    "canonical": None}], blame=[{"node": addr["author_b"], "reason": "eid_conflict"}]))
-  accept("reply_partial_genesis_member_mismatch", reply(trail="partial", genesis={"state": "member_mismatch", "entry_hash": x("other genesis")}, membership_log="mismatch"))
+  # C-29 (e), lane-0 review: the genesis entry that was checked is the chain's also when its member list disagrees (it was x("other genesis"))
+  accept("reply_partial_genesis_member_mismatch", reply(trail="partial", genesis={"state": "member_mismatch", "entry_hash": genesis_entry}, membership_log="mismatch"))
   accept("reply_not_anchored", reply(U, trail="partial", anchoring="not_configured", chain=None, genesis={"state": "not_checked", "entry_hash": None},
                                      resolved_through=None, anchors=[], members=None, membership_log="not_checked", notes=["pre_anchoring_entries"]), "unanchored")
+  # C-29 (a), lane-0 review: `anchors` is every number from 1 to last_seq, so last_seq is no longer 2^53 + 1 here (it was); the other u64 stay large
   accept("reply_u64_above_2_53_are_strings", reply(
-      chain=chain_of(last_seq="9007199254740993", finalized_block=MAX_U64, finalized_time_s="18446744073709551614"),
-      resolved_through="9007199254740993", anchors=[anchor("9007199254740993", time_s=MAX_U64)], members=[{**members[0], "added_seq": "9007199254740993",
-                                                                                                           "removed_seq": MAX_U64}, *members[1:]]), "anchored")
-  accept("reply_numeric_order", reply(anchors=[anchor("9"), anchor("10")], chain=chain_of(last_seq="10"), resolved_through="10"))
+      chain=chain_of(finalized_block=MAX_U64, finalized_time_s="18446744073709551614"),
+      anchors=[anchor("1"), anchor("2", time_s=MAX_U64)], members=[{**members[0], "added_seq": "9007199254740993",
+                                                                      "removed_seq": MAX_U64}, *members[1:]]), "anchored")
+  ten = [anchor(str(i)) for i in range(1, 11)]
+  accept("reply_numeric_order", reply(anchors=ten, chain=chain_of(last_seq="10"), resolved_through="10"))
   accept("reply_duplicates_drains_unrecognised", reply(
       duplicate_check="partial", duplicate_requests=[{"request_id": "req-0001", "authors": sorted([addr["author_a"], addr["author_b"]])},
                                                      {"request_id": "req-0002", "authors": sorted([addr["author_a"], addr["author_b"], addr["node_d"]])}],
@@ -213,7 +217,7 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   rbad("reply_anchors_not_ascending", "verified", "anchors 2 then 1", reply(anchors=[anchor("2"), anchor("1")]), "order")
   rbad("reply_anchors_repeat_a_seq", "verified", "anchor 1 twice", reply(anchors=[anchor("1"), anchor("1")]), "order")
   rbad("reply_anchors_text_order_is_not_numeric_order", "numeric_order", 'seq "10" before "9"',
-       reply(anchors=[anchor("10"), anchor("9")], chain=chain_of(last_seq="10"), resolved_through="10"), "order")
+       reply(anchors=sorted(ten, key=lambda a: a["seq"]), chain=chain_of(last_seq="10"), resolved_through="10"), "order")
   rbad("reply_anchor_unknown_status", "verified", 'status "done"', reply(anchors=[anchor("1", status="done"), anchor("2")]), "field")
   rbad("reply_anchor_void_without_reason", "void_not_member_resolved", "void_reason removed",
        reply(anchors=[anchor("1"), anchor("2", status="void", batches=[])]), "field")
@@ -232,7 +236,7 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   rbad("reply_batch_rejected_with_a_bytes_reason", "verified", "rejected with ranges_bytes",
        reply(anchors=[anchor("1", batches=[{"batch_hash": x("batch 1"), "result": "rejected", "reason": "ranges_bytes"}]), anchor("2")]), "field")
   rbad("reply_batch_unavailable_with_a_verdict_reason", "verified", "unavailable with merkle",
-       reply(trail="unavailable", anchors=[anchor("1", status="unavailable", batches=[{"batch_hash": x("batch 1"), "result": "unavailable", "reason": "merkle"}]), anchor("2")]), "field")
+       reply(trail="unavailable", resolved_through="0", anchors=[anchor("1", status="unavailable", batches=[{"batch_hash": x("batch 1"), "result": "unavailable", "reason": "merkle"}]), anchor("2")]), "field")
   rbad("reply_batch_unknown_result", "verified", 'result "late"', reply(anchors=[anchor("1", batches=[{"batch_hash": x("batch 1"), "result": "late"}]), anchor("2")]), "field")
   rbad("reply_stream_head_text", "verified", "head as text", reply(streams=[{**streams[0], "head": "4"}, *streams[1:]]), "field")
   rbad("reply_stream_head_above_2_53", "verified", "head 2^53", reply(streams=[{**streams[0], "head": 2 ** 53}, *streams[1:]]), "range")
@@ -281,4 +285,32 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
        {**copy.deepcopy(next(c for c in out if c["name"] == "reply_membership_not_checked")["args"]["value"]), "trail": "verified"}, "field")
   rbad("reply_trail_verified_but_conflict_settled", "partial_settled_conflict", "verified over a settled conflict",
        {**copy.deepcopy(next(c for c in out if c["name"] == "reply_partial_settled_conflict")["args"]["value"]), "trail": "verified"}, "field")
+
+  # ------------------------------------------------------------------------- lane-0 review: C-29, C-30 (appended) ---
+  def later_case(name, base, mutation, value, expect="field", ctx="anchored"):
+    later.append({"name": name, "op": "verify_verifier_reply", "context": ctx, "args": {"value": value}, "expect": expect,
+                  **({"base": "reply_" + base, "mutation": mutation} if base else {})})
+
+  three = [anchor("1"), anchor("2", status="unavailable", batches=[{"batch_hash": x("batch 2"), "result": "unavailable", "reason": "entries"}]), anchor("3")]
+  later_case("reply_c29_resolved_through_stops_at_the_first_unresolved", None, None,
+             reply(trail="unavailable", chain=chain_of(last_seq="3"), resolved_through="1", anchors=three), "ok")
+  later_case("reply_c29_anchors_with_a_gap", "verified", "anchors [2] with last_seq 2", reply(anchors=[anchor("2")], resolved_through="0"))
+  later_case("reply_c29_anchors_short", "verified", "anchors [1] with last_seq 2", reply(anchors=[anchor("1")], resolved_through="1"))
+  later_case("reply_c29_anchors_beyond_last_seq", "verified", "anchors 1 to 3 with last_seq 2", reply(anchors=[anchor("1"), anchor("2"), anchor("3")], resolved_through="3"))
+  later_case("reply_c29_anchors_start_at_0", "verified", "anchors 0 and 1 with last_seq 2", reply(anchors=[anchor("0"), anchor("1")], resolved_through="2"))
+  later_case("reply_c29_ok_anchor_without_batches", "verified", "anchor 2 ok with no batch", reply(anchors=[anchor("1"), anchor("2", batches=[])]))
+  later_case("reply_c29_resolved_through_over_an_unavailable_anchor", "anchor_unavailable", "resolved_through 2 with anchor 2 unavailable",
+             {**copy.deepcopy(next(c for c in out if c["name"] == "reply_anchor_unavailable")["args"]["value"]), "resolved_through": "2"})
+  later_case("reply_c29_resolved_through_over_a_void_no_record_anchor", "void_no_record_unavailable", "resolved_through 2 with anchor 2 void no_record",
+             {**copy.deepcopy(next(c for c in out if c["name"] == "reply_void_no_record_unavailable")["args"]["value"]), "resolved_through": "2"})
+  later_case("reply_c29_resolved_through_below_the_prefix", "verified", "resolved_through 1 with both anchors resolved", reply(resolved_through="1"))
+  later_case("reply_c29_resolved_through_skips_the_first_unresolved", "verified", "resolved_through 3 with anchor 2 unavailable and 3 ok",
+             reply(trail="unavailable", chain=chain_of(last_seq="3"), resolved_through="3", anchors=three))
+  later_case("reply_c29_chain_read_without_resolved_through", "verified", "resolved_through null with a chain", reply(resolved_through=None))
+  later_case("reply_c29_chain_read_without_members", "verified", "members null with a chain", reply(members=None))
+  later_case("reply_c29_member_mismatch_with_another_genesis_entry", "partial_genesis_member_mismatch", "genesis.entry_hash is not chain.genesis_entry",
+             reply(trail="partial", genesis={"state": "member_mismatch", "entry_hash": x("other genesis")}, membership_log="mismatch"))
+  # C-30 (1): a void not_member anchor is resolved and leaves `trail` alone: a reply that says `unavailable` for it is wrong
+  later_case("reply_c30_void_not_member_is_not_a_gap", "void_not_member_resolved", "trail unavailable over a void not_member anchor",
+             {**copy.deepcopy(next(c for c in out if c["name"] == "reply_void_not_member_resolved")["args"]["value"]), "trail": "unavailable"})
   return out

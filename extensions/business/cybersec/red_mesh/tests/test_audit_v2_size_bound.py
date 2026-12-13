@@ -30,7 +30,19 @@ TRAIL = context(V["contexts"]["anchored"]).trail
 ADDR_A = "0x" + "ab" * 20
 
 # What the file held before the size bound (410 cases, 21 steps): the sha256 of the cases and of the steps, one JSON line each.
-OLD_CASES, OLD_CASES_SHA = 410, "6bb149b932195974635c0063eff65dffcbc1e4e7615f73a3317cc99d0dedf697"
+# The lane-0 review (design C-28 to C-35) made 13 of the 410 wrong; they are named here, with their sha256 as corrected. The other 397 are pinned
+# as they were, and so are the 38 `size_*` cases after them. Every case after those 448 belongs to the review.
+OLD_CASES, SIZE_CASES = 410, 448
+OLD_UNCHANGED_SHA = "c8f3e251f3129f5ede4299faace4755415bf9266c2941105ed12bf3a7bbc9cf9"
+CHANGED_BY_THE_REVIEW = {
+  "entry_genesis_plain_form_no_secret", "entry_a_action_plain_form_no_secret", "entry_a_failure_plain_form_no_secret", "entry_a_member_added_plain_form_no_secret",
+  "entry_b_action_plain_form_no_secret", "entry_b_carried_plain_form_no_secret",  # C-35 b: the plain form of an anchored trail is stored_form
+  "entry_neither_body_nor_enc",                                                   # C-35 g: the schema has two arms, so the schema refuses it
+  "genesis_chain_id_without_registry",                                            # C-35 b: sealed, so that the rule it tests is still the one that fails
+  "reply_partial_genesis_member_mismatch", "reply_u64_above_2_53_are_strings", "reply_numeric_order",
+  "reply_anchors_text_order_is_not_numeric_order", "reply_batch_unavailable_with_a_verdict_reason"}  # C-29
+CHANGED_SHA = "ef63cf933df823b1d58495cfd761e94c8b1e5131f8fad932915fd12c695e1825"
+SIZE_SHA = "49af887850d53ec6682d09b237e8298c08fe70103ff775b7a133dac282efba57"
 OLD_STEPS_SHA = "27d5875c7daa42c1b8c27547b1040671db7948df4af274e7a142dbb23f031cda"
 OLD_ERRORS = ("expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, "
               "stored_copy_corrupt, stored_form")
@@ -55,16 +67,20 @@ def leaves_of(count):
 
 
 class TestOldVectorsKeepTheirBytes(unittest.TestCase):
-  def test_the_410_cases_and_21_steps_that_existed_before_are_byte_identical_and_first(self):
-    self.assertEqual(lines_sha(V["cases"][:OLD_CASES]), OLD_CASES_SHA)
+  def test_the_old_cases_and_21_steps_keep_their_bytes_except_the_13_the_review_changed(self):
+    old = V["cases"][:OLD_CASES]
+    self.assertEqual(lines_sha([c for c in old if c["name"] not in CHANGED_BY_THE_REVIEW]), OLD_UNCHANGED_SHA)
+    self.assertEqual({c["name"] for c in old} & CHANGED_BY_THE_REVIEW, CHANGED_BY_THE_REVIEW)
+    self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_THE_REVIEW]), CHANGED_SHA)
     self.assertEqual(lines_sha(V["steps"]), OLD_STEPS_SHA)
     self.assertTrue(V["scheme"]["errors"].startswith(OLD_ERRORS))
 
-  def test_new_cases_are_all_named_size_and_come_after_the_old_ones(self):
-    new = V["cases"][OLD_CASES:]
-    self.assertTrue(new)
-    self.assertTrue(all(item["name"].startswith("size_") for item in new))
-    self.assertFalse(any(item["name"].startswith("size_") for item in V["cases"][:OLD_CASES]))
+  def test_the_size_cases_come_after_the_old_ones_and_every_later_case_is_the_reviews(self):
+    size = V["cases"][OLD_CASES:SIZE_CASES]
+    self.assertEqual(lines_sha(size), SIZE_SHA)
+    self.assertTrue(all(item["name"].startswith("size_") for item in size))
+    self.assertFalse(any(item["name"].startswith("size_") for item in V["cases"][:OLD_CASES] + V["cases"][SIZE_CASES:]))
+    self.assertTrue(V["cases"][SIZE_CASES:])
 
 
 class TestPageFieldName(unittest.TestCase):
@@ -89,12 +105,6 @@ class TestPageFieldName(unittest.TestCase):
 
 
 class TestPageArithmetic(unittest.TestCase):
-  def test_locate_and_count_split_at_1024(self):
-    self.assertEqual([f.locate(i) for i in (0, 1023, 1024, 2047, 2048)], [(0, 0), (0, 1023), (1, 0), (1, 1023), (2, 0)])
-    self.assertEqual([f.page_count(n) for n in (0, 1, 1024, 1025, 2048, 2049)], [0, 1, 1, 2, 2, 3])
-    self.assertEqual(code_of(f.locate, -1), "range")
-    self.assertEqual(code_of(f.locate, 1024 * 1_000_000), "range")  # page 1,000,000 has no 6-digit name
-
   def test_append_fills_the_last_page_then_starts_one_and_never_changes_a_full_page(self):
     pages = f.append_to_pages([], ["%016x" % i for i in range(1024)])
     self.assertEqual([len(p) for p in pages], [1024])
@@ -111,21 +121,48 @@ class TestPageArithmetic(unittest.TestCase):
 
 
 class TestUnionOfPages(unittest.TestCase):
-  def elements(self, page):
-    if page == "bad":
-      raise AuditFormatError("signature", "not validly signed")
-    return page
+  """C-34: the reader takes the address of the field name; a page counts only as a valid signed marker or inventory of that address."""
+  def setUp(self):
+    self.ctx = context(V["contexts"]["anchored"])
+    self.a, self.b = ADDR("author_a"), ADDR("author_b")
 
-  def test_reads_upward_stops_at_the_first_absent_page_skips_an_invalid_one_and_unites(self):
-    pages = [["a", "b"], "bad", ["b", "c"], None, ["z"]]  # page 3 is absent: page 4 is never read
-    self.assertEqual(f.union_pages(pages, self.elements), ["a", "b", "c"])
+  def marker(self, epochs, who="author_a"):
+    return f.build_marker(trail=TRAIL, author=ADDR(who), epochs=epochs, private_key=KEY(who))
 
-  def test_no_pages_is_the_empty_set_and_an_absent_first_page_hides_the_rest(self):
-    self.assertEqual(f.union_pages([], self.elements), [])
-    self.assertEqual(f.union_pages([None, ["a"]], self.elements), [])
+  def test_reads_on_skips_invalid_and_foreign_pages_and_unites(self):
+    third = self.marker(["0000000000000002", "0000000000000003"])
+    pages = [self.marker(["0000000000000001", "0000000000000002"]), "junk", {**third, "epochs": ["0000000000000009"]},  # junk, then a page whose content changed
+             self.marker(["0000000000000007"], "author_b"), third, None]                                                 # a page of another author; page 4 is good
+    self.assertEqual(f.union_pages(pages, self.ctx, self.a, "marker"), ["0000000000000001", "0000000000000002", "0000000000000003"])
 
-  def test_pairs_are_united_as_tuples_in_ascending_order(self):
-    self.assertEqual(f.union_pages([[[ADDR_A, "02"]], [[ADDR_A, "01"], [ADDR_A, "02"]]], self.elements), [(ADDR_A, "01"), (ADDR_A, "02")])
+  def test_no_pages_is_the_empty_set(self):
+    self.assertEqual(f.union_pages([], self.ctx, self.a, "marker"), [])
+    self.assertEqual(f.union_pages([None, None, None, None], self.ctx, self.a, "marker"), [])
+
+  def test_a_gap_of_one_two_or_three_absent_pages_is_bridged_and_four_end_the_read(self):
+    page = lambda n: self.marker(["%016x" % n])
+    for gap in (1, 2, 3):
+      self.assertEqual(f.union_pages([page(1)] + [None] * gap + [page(2)], self.ctx, self.a, "marker"), ["%016x" % 1, "%016x" % 2], gap)
+    self.assertEqual(f.union_pages([page(1)] + [None] * 4 + [page(2)], self.ctx, self.a, "marker"), ["%016x" % 1])
+    self.assertEqual(f.union_pages([None, None, None, page(1)], self.ctx, self.a, "marker"), ["%016x" % 1])  # an absent first page hides nothing yet
+    self.assertEqual(f.union_pages([None, page(1), None, None, page(2), None, None, None, page(3)], self.ctx, self.a, "marker"), ["%016x" % i for i in (1, 2, 3)])
+
+  def test_a_page_of_another_trail_or_kind_is_skipped(self):
+    other = f.build_marker(trail="0x" + "11" * 32, author=self.a, epochs=["0000000000000005"], private_key=KEY("author_a"))
+    inventory = f.build_inventory(trail=TRAIL, node=self.a, pairs=[[self.b, "0000000000000001"]], private_key=KEY("author_a"))
+    self.assertEqual(f.union_pages([other, inventory, self.marker(["0000000000000001"])], self.ctx, self.a, "marker"), ["0000000000000001"])
+
+  def test_inventory_pairs_are_united_as_tuples_in_ascending_order(self):
+    one = f.build_inventory(trail=TRAIL, node=self.a, pairs=[[self.b, "0000000000000002"]], private_key=KEY("author_a"))
+    two = f.build_inventory(trail=TRAIL, node=self.a, pairs=[[self.b, "0000000000000001"], [self.b, "0000000000000002"]], private_key=KEY("author_a"))
+    self.assertEqual(f.union_pages([one, two], self.ctx, self.a, "inventory"), [(self.b, "0000000000000001"), (self.b, "0000000000000002")])
+
+  def test_a_hostile_page_never_raises_anything_but_a_skip(self):
+    deep = [[]]
+    for _ in range(3000):
+      deep = [deep]
+    huge = {"v": 2, "trail": TRAIL, "author": self.a, "epochs": [], "sig": "0x" + "00" * 65, "x": 10 ** 6000}
+    self.assertEqual(f.union_pages([deep, huge, 7, "x", {}, self.marker(["0000000000000001"])], self.ctx, self.a, "marker"), ["0000000000000001"])
 
 
 class TestCaps(unittest.TestCase):
@@ -139,7 +176,8 @@ class TestCaps(unittest.TestCase):
   def test_readers_check_no_count(self):
     ctx = context(V["contexts"]["anchored"])
     marker = f.build_marker(trail=TRAIL, author=ADDR("author_a"), epochs=["%016x" % i for i in range(1)], private_key=KEY("author_a"))
-    big = f._sign_flat("marker", {k: v for k, v in marker.items() if k != "sig"} | {"epochs": ["%016x" % i for i in range(3000)]}, KEY("author_a"))
+    big = f._sign_flat("marker", {k: v for k, v in marker.items() if k != "sig"} | {"epochs": ["%016x" % i for i in range(3000)]}, KEY("author_a"),
+                       "author", ("epochs",), f._marker_extra)
     f.verify_marker(big, ctx)                                    # a validly signed marker of 3000 epochs counts
     core = {"v": 2, "trail": TRAIL, "committer": ADDR("committer_c"), "committer_member_id": k.member_id(bytes.fromhex(V["test_only"]["member_key_hex"]), TRAIL, ADDR("committer_c")), "epoch": "%016x" % 1, "bseq": 1, "prev_own": f.ZERO,
             "ranges_hash": f.ranges_hash(ranges_of(1025)), "merkle_root": f.ZERO, "tree_size": 1025, "cut_at": 1}

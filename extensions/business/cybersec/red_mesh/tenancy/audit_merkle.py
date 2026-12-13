@@ -9,7 +9,6 @@ import hashlib
 import hmac
 
 HASH_SIZE = 32
-EMPTY_ROOT = hashlib.sha256(b"").digest()
 
 
 class MerkleError(ValueError):
@@ -38,8 +37,6 @@ def _hashes(leaves):
 
 
 def _mth(hashes):
-  if not hashes:
-    return EMPTY_ROOT
   if len(hashes) == 1:
     return hashes[0]
   k = _split(len(hashes))
@@ -57,8 +54,12 @@ def _path(hashes, index):
 
 
 def root(leaves):
-  """MTH(D[n]) as 32 raw bytes. No leaves gives SHA-256 of the empty string."""
-  return _mth(_hashes(leaves))
+  """MTH(D[n]) as 32 raw bytes. An empty tree does not exist in this format (a batch has 1 to 4096 leaves, an anchor record
+  1 to 4096 batches): no leaves is an error, never a root."""
+  hashes = _hashes(leaves)
+  if not hashes:
+    raise MerkleError("a tree has at least one leaf")
+  return _mth(hashes)
 
 
 def inclusion_proof(index, leaves):

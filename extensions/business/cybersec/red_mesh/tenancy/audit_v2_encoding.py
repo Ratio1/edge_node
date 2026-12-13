@@ -30,6 +30,7 @@ RANGES_CAP = "ranges_cap"          # a committer's batch with more than RANGES_M
 TOO_LARGE = "record_too_large"     # a stored form above RECORD_MAX: the writer signs nothing (rule 40c, C-20); never a reader's verdict
 
 MAX_UINT = 2 ** 53 - 1
+MAX_DEPTH = 64                    # nested objects and arrays of a canonical value, the root counting 1: the store's own limit (rule 1 of R1)
 MAX_U64 = 2 ** 64 - 1
 MAX_SEQ12 = 999_999_999_999       # `nseq`, `bseq`: 12 decimal digits in a field name
 BATCH_CAP = 4096
@@ -141,20 +142,23 @@ def check_ascending(items, where):
 
 def canonical(value):
   """UTF-8 bytes of the JCS form of `value`. Keys are ASCII (so the UTF-16 order is the code point order). A float, a
-  negative or too large integer, a non-string key or a lone surrogate is refused, never rounded or replaced."""
+  negative or too large integer, a non-string key, a lone surrogate or more than `MAX_DEPTH` nested containers is refused,
+  never rounded or replaced. The depth is checked before the recursion goes down, so no input reaches the interpreter limit."""
   try:
-    return _canonical(value).encode("utf-8")
+    return _canonical(value, 0).encode("utf-8")
   except UnicodeEncodeError:
     raise AuditFormatError(ENCODING, "a string is not valid Unicode") from None
 
 
-def _canonical(value):
+def _canonical(value, depth):
+  if type(value) in (dict, list, tuple) and depth >= MAX_DEPTH:
+    raise AuditFormatError(ENCODING, f"more than {MAX_DEPTH} nested objects and arrays")
   if type(value) is dict:
     if any(type(key) is not str or not key.isascii() for key in value):
       raise AuditFormatError(ENCODING, "every key is an ASCII string")
-    return "{" + ",".join(_canonical(key) + ":" + _canonical(value[key]) for key in sorted(value)) + "}"
+    return "{" + ",".join(_canonical(key, depth + 1) + ":" + _canonical(value[key], depth + 1) for key in sorted(value)) + "}"
   if type(value) in (list, tuple):
-    return "[" + ",".join(_canonical(item) for item in value) + "]"
+    return "[" + ",".join(_canonical(item, depth + 1) for item in value) + "]"
   if type(value) is str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
   if value is None or type(value) is bool:
@@ -170,6 +174,14 @@ def _no_float(text):
   raise AuditFormatError(ENCODING, f"number {text!r} is not an integer")
 
 
+def _parse_int(text):
+  """The parser's integer hook: a token of more than 16 digits is out of range whatever the interpreter's digit limit is, and is
+  never converted (so a hostile 5,000-digit integer is `range` here as in the other language)."""
+  if len(text.lstrip("-")) > 16:
+    raise AuditFormatError(RANGE, "an integer far outside 0..2^53 - 1")
+  return int(text)
+
+
 def loads_canonical(raw):
   """Parse `raw` bytes and accept them only when they are exactly the canonical form of what they hold. That one rule
   refuses whitespace, unsorted keys, a duplicate key (the parser keeps one, so the canonical form is shorter), `-0` and
@@ -177,8 +189,10 @@ def loads_canonical(raw):
   if type(raw) is not bytes:
     raise AuditFormatError(ENCODING, "bytes are required")
   try:
-    value = json.loads(raw.decode("utf-8"), parse_float=_no_float, parse_constant=_no_float)
-  except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+    value = json.loads(raw.decode("utf-8"), parse_float=_no_float, parse_constant=_no_float, parse_int=_parse_int)
+  except AuditFormatError:
+    raise
+  except (ValueError, RecursionError) as error:  # UnicodeDecodeError and JSONDecodeError are ValueErrors
     raise AuditFormatError(ENCODING, f"not JSON: {error}") from None
   if canonical(value) != raw:
     raise AuditFormatError(ENCODING, "not the canonical (RFC 8785) form of its own content")
@@ -197,8 +211,10 @@ def to_text(raw):
 
 
 def from_text(text, kind="hash", where="value"):
-  """Raw bytes of a checked `hash`, `member_id`, `addr`, ... text."""
-  return bytes.fromhex(check(kind, text, where)[2:])
+  """Raw bytes of a checked `hash`, `member_id`, `addr`, ... text: the `0x` types without their prefix, `salt`, `epoch`, `kid`,
+  `id128` and `nonce` whole."""
+  text = check(kind, text, where)
+  return bytes.fromhex(text[2:] if text.startswith("0x") else text)
 
 
 def trail_id_of(genesis, evm_chain_id, registry):

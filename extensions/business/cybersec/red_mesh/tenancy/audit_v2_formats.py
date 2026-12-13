@@ -13,7 +13,7 @@ signature bytes; a commitment leaf (`leaf`) is the 32 hash bytes followed by the
 import re
 
 from . import audit_merkle
-from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, DRAIN_STORE_HEADS_MAX, FIELD, HASH, MAX_SEQ12, MERKLE, PAGE_CAP,
+from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, DRAIN_STORE_HEADS_MAX, ENCODING, FIELD, HASH, MAX_SEQ12, MERKLE, PAGE_CAP,
                                 PAGE_DIGITS, PAGE_MAX, RANGE, RANGES_BYTES, RANGES_CAP, RANGES_INVALID, RANGES_MAX, RECORD_MAX,
                                 STORED_FORM, TAG_PREFIX, TOO_LARGE, ZERO, ZERO_ADDR, AuditFormatError, canonical,
                                 check, check_ascending, check_bool, check_enum, check_list, check_object,
@@ -32,7 +32,7 @@ _CREATED_BY = re.compile(r"[A-Za-z0-9]{6,8}")
 _HEADER = ("v", "trail", "author", "author_member_id", "epoch", "nseq", "prev_hash", "entry_id", "kind", "occurred_at")
 _CORE = ("tenant_id", "action", "object_kind", "outcome")
 _DETAIL_REQUIRED = ("type", "salt", "actor", "object_id", "payload_hash", "request_id")
-_DETAIL_OPTIONAL = ("reason", "ref", "decision", "node", "member")
+_DETAIL_OPTIONAL = ("reason", "ref", "decision", "node", "member", "actor_signature")
 _PARAM_UINTS = ("term_ms", "cadence_ms", "anchor_interval_ms", "takeover_ticks", "drain_window", "time_slack_ms")
 _GENESIS_FIELDS = ("format", "evm_chain_id", "registry", "contract_version", "deployment_id", "tenant_id", "owner", "node_count",
                    "members", "params", "versions", "created_at", "created_by", "audit_kid", "member_kid")
@@ -42,6 +42,9 @@ _PROTOCOL_CORE = {
   "deployment_genesis": {"tenant_id": "", "action": "deployment_genesis", "object_kind": "deployment", "outcome": "allowed"},
 }
 _MEMBER_ACTIONS = ("member_added", "member_removed")
+
+
+_SIG_PLACEHOLDER = "0x" + "00" * 65  # a `sig` has a fixed width: a record is measured with this one before it is signed
 
 
 def check_record_size(size):
@@ -82,12 +85,16 @@ def _need(value, key, where):
 
 
 def _run(checks):
+  """Run the checks in order. Whatever hostile input does inside one is an `AuditFormatError`, never another exception:
+  a recursion or value error (nesting, an integer above the interpreter's digit limit) is `encoding`, a missing or mistyped member `field`."""
   for _, check_fn in checks:
     try:
       check_fn()
     except AuditFormatError:
       raise
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+    except (RecursionError, ValueError) as error:
+      raise AuditFormatError(ENCODING, f"not a value with a canonical form: {type(error).__name__}") from None
+    except (KeyError, TypeError, IndexError, AttributeError):
       raise AuditFormatError(FIELD, "malformed object") from None
 
 
@@ -99,7 +106,7 @@ def stages_failed(checks):
       check_fn()
     except AuditFormatError as error:
       out.setdefault(stage, error.code)
-    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError):
       pass  # a check that needs what an earlier check refused cannot run: not a second violation
   return out
 
@@ -110,8 +117,6 @@ def payload_hash(salt, payload):
   """`SHA-256("redmesh.audit-payload/2" || salt bytes || canonical(payload))` as text. Compare a retry with the stored
   entry's own salt."""
   return to_text(tagged(TAG_PREFIX + "payload/2", from_text(salt, "salt", "salt"), canonical(payload)))
-
-
 def detail_hash(detail):
   return to_text(tagged(TAG_PREFIX + "detail/2", canonical(detail)))
 
@@ -189,6 +194,11 @@ def _parse_general_body(core, detail, header):
     if type(detail["node"]) is not dict:
       raise AuditFormatError(FIELD, "detail.node: an object is required")
     canonical(detail["node"])  # typed node facts (3.2) are not in 3.15: any canonical object is accepted
+  if "actor_signature" in detail:
+    # R6: a commitment to the separately stored wallet signature record of the acting user; only a user action has one, absent = not wallet-signed
+    check("hash", detail["actor_signature"], "detail.actor_signature")
+    if kind != "action" or header["kind"] != "entry":
+      raise AuditFormatError(FIELD, "detail.actor_signature: only kind entry with detail.type action has one (C-31)")
   if kind == "failure":
     if "ref" not in detail or core["outcome"] != "failed":
       raise AuditFormatError(FIELD, "detail.ref: a failure names its parent, and its outcome is failed")
@@ -339,10 +349,11 @@ def build_entry(header, core, detail, private_key, secret_configured=None):
   form is above `RECORD_MAX`: `secret_configured` says whether it will be stored as `enc` (larger than `body`), as in `stored_form`."""
   parse_header(header)
   parse_body(header, core, detail)
-  digest = entry_digest(header, body_hash(core, detail))
-  stored = {"header": header, "body_hash": body_hash(core, detail), "sig": sign_digest(private_key, digest),
-            "body": {"core": core, "detail": detail}}
-  check_record_size(entry_stored_size(stored, secret_configured))
+  body_hash_text = body_hash(core, detail)
+  digest = entry_digest(header, body_hash_text)
+  stored = {"header": header, "body_hash": body_hash_text, "sig": _SIG_PLACEHOLDER, "body": {"core": core, "detail": detail}}
+  check_record_size(entry_stored_size(stored, secret_configured))  # before the key is used: a refused entry is never signed (rule 40c, depth of the stored form)
+  stored["sig"] = sign_digest(private_key, digest)
   return stored
 
 
@@ -354,13 +365,23 @@ def seal_entry(stored, audit_secret, genesis, nonce):
   """The `enc` form of a plain stored entry: plaintext `canonical({ core, detail })`, associated data the digest."""
   digest = entry_digest(stored["header"], stored["body_hash"])
   enc = encrypt_body(canonical(stored["body"]), audit_secret, genesis, digest, nonce)
-  return {"header": stored["header"], "body_hash": stored["body_hash"], "sig": stored["sig"], "enc": enc}
+  sealed = {"header": stored["header"], "body_hash": stored["body_hash"], "sig": stored["sig"], "enc": enc}
+  check_record_size(len(canonical(sealed)))  # a plain-sized entry can be above the bound once sealed (base64): nothing above it is returned
+  return sealed
 
 
 def open_entry(stored, audit_secret, genesis):
   """The plain body of a stored copy (`body` as is, or `enc` decrypted), checked against the signed `body_hash`."""
-  body = stored["body"] if "body" in stored else loads_canonical(
-    decrypt_body(stored["enc"], audit_secret, genesis, entry_digest(stored["header"], stored["body_hash"])))
+  if "body" in stored:
+    body = stored["body"]
+  else:
+    plaintext = decrypt_body(stored["enc"], audit_secret, genesis, entry_digest(stored["header"], stored["body_hash"]))
+    try:
+      body = loads_canonical(plaintext)
+    except AuditFormatError:
+      raise AuditFormatError(CORRUPT, "the body does not decrypt to canonical bytes") from None
+    if type(body) is not dict or set(body) != {"core", "detail"}:
+      raise AuditFormatError(CORRUPT, "the plaintext is not { core, detail }")
   check_object(body, ("core", "detail"), where="body")
   if body_hash(body["core"], body["detail"]) != stored["body_hash"]:
     raise AuditFormatError(CORRUPT, "the body does not reproduce the signed body_hash")
@@ -373,6 +394,17 @@ def _digest_of_stored(stored):
   if type(header) is not dict:
     raise AuditFormatError(FIELD, "header: an object is required")
   return entry_digest(header, _need(stored, "body_hash", "stored entry"))
+
+
+def _member_binding(obj, ctx, member_key, signer_field, id_field, where):
+  """C-9 step 2, second half, for an entry header (`author`) and a batch core (`committer`): the signed member id is null only on
+  `trail0`; otherwise, with the member key, it is the member id of the signer."""
+  member_id_ = _need(obj, id_field, where)
+  if member_id_ is None:
+    if _need(obj, "trail", where) != ctx.trail0:
+      raise AuditFormatError(BINDING, f"{where}.{id_field}: null only on trail0")
+  elif member_key is not None:
+    check_member_id(member_key, ctx.trail, _need(obj, signer_field, where), member_id_, f"{where}.{id_field}")
 
 
 def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_key=None, receipt=False):
@@ -388,14 +420,13 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
     check_signer(sig, _digest_of_stored(stored), _need(header(), "author", "header"))
 
   def member_binding():
-    member_id_ = _need(header(), "author_member_id", "header")
-    if member_id_ is None and header()["trail"] != ctx.trail0:
-      raise AuditFormatError(BINDING, "header.author_member_id: null only in an entry of trail0")
-    if member_key is not None and member_id_ is not None:
-      check_member_id(member_key, ctx.trail, header()["author"], member_id_, "header.author_member_id")
+    _member_binding(header(), ctx, member_key, "author", "author_member_id", "header")
 
   def structure():
     check_stored_structure(stored, secret_configured, receipt)
+    # C-35 (b): anchoring needs an audit secret, so an entry or genesis of an anchored trail is never stored in the clear
+    if not receipt and "body" in stored and header().get("kind") in ("entry", "deployment_genesis") and header().get("trail") != ctx.trail0:
+      raise AuditFormatError(STORED_FORM, "an entry of an anchored trail is stored as enc")
 
   def header_rules():
     parse_header(header())
@@ -405,14 +436,23 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
     if "body" in stored or audit_secret is not None:
       open_entry(stored, audit_secret, ctx.genesis)
 
-  def genesis_members():
-    if genesis_entry() and member_key is not None and ("body" in stored or audit_secret is not None):
-      # the body's namespace, chain id and registry already reproduce header.trail (parse_body), which is ctx.trail
-      for member in open_entry(stored, audit_secret, ctx.genesis)["detail"]["genesis"]["members"]:
-        check_member_id(member_key, ctx.trail, member["node"], member["member_id"], "genesis.members[]")
+  def keyed_ids():
+    """With the member key, every member id a body names (genesis members, `detail.member`) is the id of the node beside it."""
+    if member_key is None or not ("body" in stored or audit_secret is not None) or type(header()) is not dict:
+      return
+    kind = header().get("kind")
+    if kind not in ("entry", "deployment_genesis"):
+      return
+    detail = open_entry(stored, audit_secret, ctx.genesis)["detail"]
+    # the body's namespace, chain id and registry already reproduce header.trail (parse_body), which is ctx.trail
+    members = [(m["node"], m["member_id"], "genesis.members[]") for m in detail["genesis"]["members"]] if kind == "deployment_genesis" else \
+              [(detail["member"]["node"], detail["member"]["member_id"], "detail.member.member_id")] if "member" in detail else []
+    for node, claimed, where in members:
+      if node is not None and claimed is not None:  # no node: nothing to check (member_unresolved); no id: no anchoring, no member key
+        check_member_id(member_key, ctx.trail, node, claimed, where)
 
   return [(TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
-          (FIELD_STAGE, header_rules), (FIELD_STAGE, body_rules), (FIELD_STAGE, genesis_members)]
+          (FIELD_STAGE, header_rules), (FIELD_STAGE, body_rules), (FIELD_STAGE, keyed_ids)]
 
 
 def verify_entry(stored, ctx, audit_secret=None, secret_configured=None, member_key=None, receipt=False):
@@ -524,9 +564,8 @@ def build_batch(*, trail, committer, committer_member_id, epoch, bseq, prev_own,
   parse_batch_core(core)
   parse_ranges(ranges)
   check_batch_rules(core, ranges, leaves)
-  stored = sign_batch(core, ranges, private_key)
-  check_record_size(len(canonical(stored)))
-  return stored
+  check_record_size(len(canonical({"core": core, "sig": _SIG_PLACEHOLDER, "ranges": ranges})))  # before the key is used
+  return sign_batch(core, ranges, private_key)
 
 
 def batch_checks(stored, ctx, member_key=None, leaves=None):
@@ -540,20 +579,21 @@ def batch_checks(stored, ctx, member_key=None, leaves=None):
     check_signer(_need(stored, "sig", "stored batch"), batch_digest(core()), _need(core(), "committer", "core"))
 
   def member_binding():
-    member_id_ = _need(core(), "committer_member_id", "core")
-    if member_id_ is None and core()["trail"] != ctx.trail0:
-      raise AuditFormatError(BINDING, "core.committer_member_id: null only in a batch of trail0")
-    if member_key is not None and member_id_ is not None:
-      check_member_id(member_key, ctx.trail, core()["committer"], member_id_, "core.committer_member_id")
+    _member_binding(core(), ctx, member_key, "committer", "committer_member_id", "core")
 
   def structure():
     check_object(stored, ("core", "sig", "ranges"), where="stored batch")
     parse_batch_core(core())
-    parse_ranges(stored["ranges"])
 
   def ranges_bytes():
-    if ranges_hash(stored["ranges"]) != core()["ranges_hash"]:
+    # the unsigned copy is hashed before it is read: a copy that is not the signed bytes (whatever it holds) is missing bytes, no blame
+    try:
+      reproduces = ranges_hash(stored["ranges"]) == core()["ranges_hash"]
+    except (AuditFormatError, RecursionError):
+      reproduces = False
+    if not reproduces:
       raise AuditFormatError(RANGES_BYTES, "ranges does not reproduce the signed ranges_hash")
+    parse_ranges(stored["ranges"])
 
   def rules():
     check_batch_rules(core(), stored["ranges"], leaves)
@@ -616,6 +656,8 @@ def sign_anchor(core, batches, private_key):
 def build_anchor_record(*, trail, seq, committer, batches, private_key):
   """`batches` is a list of `(batch_hash, sig)`; the stored array is the hashes in strictly ascending order."""
   pairs = sorted(batches)
+  if not 1 <= len(pairs) <= BATCH_CAP:
+    raise AuditFormatError(RANGE, f"batches: 1 to {BATCH_CAP} per anchor record")  # the Merkle tree of no leaf does not exist
   hashes = [item[0] for item in pairs]
   for item in hashes:
     check("hash", item, "batches[]")
@@ -623,9 +665,8 @@ def build_anchor_record(*, trail, seq, committer, batches, private_key):
   core = {"v": VERSION, "trail": trail, "seq": seq, "committer": committer, "batches_root": batches_root_of(pairs),
           "batch_count": len(pairs)}
   parse_anchor_core(core)
-  stored = sign_anchor(core, hashes, private_key)
-  check_record_size(len(canonical(stored)))
-  return stored
+  check_record_size(len(canonical({"core": core, "sig": _SIG_PLACEHOLDER, "batches": hashes})))  # before the key is used
+  return sign_anchor(core, hashes, private_key)
 
 
 def parse_anchor(stored):
@@ -638,7 +679,9 @@ def parse_anchor(stored):
 
 
 def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None, chain_root=None):
-  """The checks of `verify_anchor_record` in C-9 order, as `(stage, check)` pairs."""
+  """The checks of `verify_anchor_record` in C-9 order, as `(stage, check)` pairs. An object with no `batches` key is `{ core, sig }`,
+  a record whose batch list is not held (C-35 e): everything that needs the list is not checked, the rest is."""
+  core_only = type(stored) is dict and "batches" not in stored
   core = lambda: _need(stored, "core", "anchor record")
 
   def trail():
@@ -655,11 +698,15 @@ def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None,
       check_member_id(member_key, ctx.trail, signer(), _need(core(), "committer", "core"), "core.committer")
 
   def structure():
-    parse_anchor(stored)
+    if core_only:
+      check_object(stored, ("core", "sig"), where="anchor core")
+      parse_anchor_core(stored["core"])
+    else:
+      parse_anchor(stored)
 
   def batches_root():
     # C-7: a listed batch whose sig the verifier does not hold is missing bytes, never a rejection: the root is not judged
-    if batch_sigs is not None and all(item in batch_sigs for item in stored["batches"]) and \
+    if not core_only and batch_sigs is not None and all(item in batch_sigs for item in stored["batches"]) and \
        batches_root_of([(item, batch_sigs[item]) for item in stored["batches"]]) != core()["batches_root"]:
       raise AuditFormatError(MERKLE, "batches does not reproduce batches_root")
 
@@ -683,12 +730,22 @@ def verify_anchor_record(stored, ctx, member_key=None, batch_sigs=None, chain_se
   _run(anchor_checks(stored, ctx, member_key, batch_sigs, chain_seq, chain_root))
   core = stored["core"]
   digest = anchor_digest(core)
-  complete = batch_sigs is not None and all(item in batch_sigs for item in stored["batches"])
+  complete = batch_sigs is not None and "batches" in stored and all(item in batch_sigs for item in stored["batches"])
   return {"root": anchor_root(digest, stored["sig"]), "digest": digest, "signer": recover_signer(stored["sig"], digest),
           "committer_checked": member_key is not None, "batches_root_checked": complete}
 
 
 # ============================================================================== marker, inventory, drain statement ===
+
+def _flat_fields(value, tag, signer_field, shape, check_extra):
+  check_object(value, ("v", "trail", signer_field, *shape, "sig"), where=tag)
+  if type(value["v"]) is not int or value["v"] != VERSION:
+    raise AuditFormatError(FIELD, "v: must be the integer 2")
+  check("hash", value["trail"], "trail")
+  check("addr", value[signer_field], signer_field)
+  if check_extra:
+    check_extra(value)
+
 
 def _flat_checks(value, tag, signer_field, shape, ctx, check_extra=None, bind_extra=None):
   """Marker, inventory and drain statement: trail, then the signature by `signer_field`, then the fields."""
@@ -698,22 +755,15 @@ def _flat_checks(value, tag, signer_field, shape, ctx, check_extra=None, bind_ex
   def signature():
     check_signer(_need(value, "sig", tag), _signed_digest(tag + "/2", _unsigned(value)), _need(value, signer_field, tag))
 
-  def fields():
-    check_object(value, ("v", "trail", signer_field, *shape, "sig"), where=tag)
-    if type(value["v"]) is not int or value["v"] != VERSION:
-      raise AuditFormatError(FIELD, "v: must be the integer 2")
-    check("hash", value["trail"], "trail")
-    check("addr", value[signer_field], signer_field)
-    if check_extra:
-      check_extra(value)
-
   checks = [(TRAIL, trail), (SIGNATURE_STAGE, signature)]
   if bind_extra:
     checks.append((SIGNATURE_STAGE, lambda: bind_extra(value)))
-  return checks + [(FIELD_STAGE, fields)]
+  return checks + [(FIELD_STAGE, lambda: _flat_fields(value, tag, signer_field, shape, check_extra))]
 
 
-def _sign_flat(tag, value, private_key):
+def _sign_flat(tag, value, private_key, signer_field, shape, check_extra=None):
+  """Every field rule the verifier applies is checked first (with a `sig` of the right width): a builder signs nothing its own verifier refuses."""
+  _flat_fields({**value, "sig": _SIG_PLACEHOLDER}, tag, signer_field, shape, check_extra)
   return {**value, "sig": sign_digest(private_key, _signed_digest(tag + "/2", value))}
 
 
@@ -721,17 +771,16 @@ def _marker_extra(value):
   check_ascending([check("epoch", item, "epochs[]") for item in check_list(value["epochs"], "epochs")], "epochs")
 
 
-def _sign_page(tag, value, count, private_key):
-  """A marker or inventory page: at most `PAGE_MAX` elements (rule 40a), and not above `RECORD_MAX` bytes."""
+def _sign_page(tag, value, count, private_key, signer_field, shape, check):
+  """A marker or inventory page: at most `PAGE_MAX` elements (rule 40a), and not above `RECORD_MAX` bytes; nothing is signed before both."""
   if count > PAGE_MAX:
     raise AuditFormatError(PAGE_CAP, f"a {tag} page holds at most {PAGE_MAX} elements")
-  stored = _sign_flat(tag, value, private_key)
-  check_record_size(len(canonical(stored)))
-  return stored
+  check_record_size(len(canonical({**value, "sig": _SIG_PLACEHOLDER})))
+  return _sign_flat(tag, value, private_key, signer_field, shape, check)
 
 
 def build_marker(*, trail, author, epochs, private_key):
-  return _sign_page("marker", {"v": VERSION, "trail": trail, "author": author, "epochs": epochs}, len(epochs), private_key)
+  return _sign_page("marker", {"v": VERSION, "trail": trail, "author": author, "epochs": epochs}, len(epochs), private_key, "author", ("epochs",), _marker_extra)
 
 
 def marker_checks(marker, ctx):
@@ -752,7 +801,7 @@ def _inventory_extra(value):
 
 
 def build_inventory(*, trail, node, pairs, private_key):
-  return _sign_page("inventory", {"v": VERSION, "trail": trail, "node": node, "pairs": pairs}, len(pairs), private_key)
+  return _sign_page("inventory", {"v": VERSION, "trail": trail, "node": node, "pairs": pairs}, len(pairs), private_key, "node", ("pairs",), _inventory_extra)
 
 
 def inventory_checks(inventory, ctx):
@@ -763,8 +812,10 @@ def verify_inventory(inventory, ctx):
   _run(inventory_checks(inventory, ctx))
 
 
-def build_drain(*, trail, node, member_id, heads, private_key):
-  return _sign_flat("drain", {"v": VERSION, "trail": trail, "node": node, "member_id": member_id, "heads": heads}, private_key)
+def build_drain(*, trail, node, member_id, heads, private_key, genesis_entry=None):
+  """`genesis_entry`: the registry's `genesisEntry()`, the one `head_entry_hash` a head at `head_nseq` 0 may have; without it no head is at 0."""
+  return _sign_flat("drain", {"v": VERSION, "trail": trail, "node": node, "member_id": member_id, "heads": heads}, private_key,
+                    "node", ("member_id", "heads"), _drain_extra(genesis_entry))
 
 
 def drain_storable(drain):
@@ -773,8 +824,7 @@ def drain_storable(drain):
   return len(drain["heads"]) <= DRAIN_STORE_HEADS_MAX
 
 
-def drain_checks(drain, ctx, member_key=None, genesis_entry=None):
-  """`genesis_entry` is the registry's `genesisEntry()`: the only `head_entry_hash` a head at `head_nseq` 0 may have."""
+def _drain_extra(genesis_entry):
   def extra(value):
     check("member_id", value["member_id"], "member_id")
     epochs = []
@@ -786,6 +836,13 @@ def drain_checks(drain, ctx, member_key=None, genesis_entry=None):
       if head["head_nseq"] == 0 and head["head_entry_hash"] != genesis_entry:
         raise AuditFormatError(RANGE, "heads[].head_nseq: 0 only for the genesis stream, with head_entry_hash == genesisEntry()")
     check_ascending(epochs, "heads")
+  return extra
+
+
+def drain_checks(drain, ctx, member_key=None, genesis_entry=None):
+  """`genesis_entry` is the registry's `genesisEntry()`: the only `head_entry_hash` a head at `head_nseq` 0 may have. Without one pinned,
+  a head at `head_nseq` 0 is `range` (nothing says which hash the genesis stream has)."""
+  extra = _drain_extra(genesis_entry)
 
   def bind(value):
     if member_key is not None:
@@ -836,13 +893,14 @@ def proof_checks(proof, ctx, member_key=None):
 
   def signatures():
     check_signer(_need(receipt(), "sig", "receipt"), _digest_of_stored(receipt()), _need(receipt_header(), "author", "receipt.header"))
+    _member_binding(receipt_header(), ctx, member_key, "author", "author_member_id", "receipt.header")
     check_signer(_need(batch(), "sig", "batch"), batch_digest(batch_core()), _need(batch_core(), "committer", "batch.core"))
-    if member_key is not None and _need(batch_core(), "committer_member_id", "batch.core") is not None:
-      check_member_id(member_key, ctx.trail, batch_core()["committer"], batch_core()["committer_member_id"], "batch.core.committer_member_id")
-    if member_key is not None and "anchor" in proof:
+    _member_binding(batch_core(), ctx, member_key, "committer", "committer_member_id", "batch.core")
+    if "anchor" in proof:
       core = _need(anchor(), "core", "anchor")
-      signer = recover_signer(_need(anchor(), "sig", "anchor"), anchor_digest(core))
-      check_member_id(member_key, ctx.trail, signer, _need(core, "committer", "anchor.core"), "anchor.core.committer")
+      signer = recover_signer(_need(anchor(), "sig", "anchor"), anchor_digest(core))  # C.0 checks 1 to 4 run with or without the member key
+      if member_key is not None:
+        check_member_id(member_key, ctx.trail, signer, _need(core, "committer", "anchor.core"), "anchor.core.committer")
 
   def shape():
     check_object(proof, ("v", "receipt", "leaf_index", "path", "batch"), ("anchor",), "inclusion proof")
@@ -917,19 +975,6 @@ def parse_page_field(field):
   return match.group(1), int(match.group(2))
 
 
-def locate(index):
-  """`(page, offset)` of the element at `index` (0-based, in writing order) when pages hold `PAGE_MAX` elements."""
-  page, offset = divmod(index, PAGE_MAX)
-  if index < 0 or page >= 10 ** PAGE_DIGITS:
-    raise AuditFormatError(RANGE, "index: outside the pages a field name can hold")
-  return page, offset
-
-
-def page_count(count):
-  """Pages that hold `count` elements."""
-  return -(-count // PAGE_MAX)
-
-
 def append_to_pages(pages, items):
   """Rule 40a, writer: a new element goes to the last page, or to a new page when the last holds `PAGE_MAX`; a full page never
   changes. `pages` is a list of lists (pairs as tuples or two-element lists); an item already held is skipped. Returns new
@@ -947,16 +992,31 @@ def _hashable(item):
   return tuple(item) if type(item) is list else item
 
 
-def union_pages(pages, elements_of):
-  """Rule 40a, reader (rule 8): `pages` is what the store holds at page 0, 1, 2, ... (`None` for an absent field). Read upward from
-  page 0, stop at the first absent page, skip a page for which `elements_of(page)` raises `AuditFormatError` (not validly signed
-  by that node: the caller checks signer and name there), and return the ascending union. The page number carries no meaning."""
-  out = set()
+_PAGE_KINDS = {"marker": ("author", "epochs", verify_marker), "inventory": ("node", "pairs", verify_inventory)}
+ABSENT_PAGES_MAX = 4  # P of C-34: the reader stops after this many absent pages in a row
+
+
+def union_pages(pages, ctx, address, kind):
+  """Rule 40a, reader (rule 8, C-34): `pages` is what the store holds at page 0, 1, 2, ... of the field names of `address` (`None`
+  for an absent field); `kind` is `marker` or `inventory`. Read upward from page 0, stop after `ABSENT_PAGES_MAX` absent pages in a
+  row (one deleted page does not hide the next ones), skip every page that is not a valid signed object of that kind of this trail
+  (`verify_marker` / `verify_inventory`) or is not signed by `address` (its `author` or `node` is another node: the field name is
+  the claim, the signature the proof), and return the ascending union. One junk page never aborts the union. The page number
+  carries no meaning."""
+  signer_field, elements_field, verify = _PAGE_KINDS[check_enum(kind, _PAGE_KINDS, "kind")]
+  check("addr", address, "address")
+  out, absent = set(), 0
   for page in pages:
     if page is None:
-      break
+      absent += 1
+      if absent >= ABSENT_PAGES_MAX:
+        break
+      continue
+    absent = 0
     try:
-      out.update(_hashable(x) for x in elements_of(page))
+      verify(page, ctx)
+      if page[signer_field] == address:
+        out.update(_hashable(x) for x in page[elements_field])
     except AuditFormatError:
       continue
   return sorted(out)

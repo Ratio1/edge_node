@@ -178,6 +178,8 @@ def _anchor(item, where):
       raise AuditFormatError(FIELD, where + ".committer: null exactly while no record is read (void no_record)")
   elif status == "ok" and committer is None:
     raise AuditFormatError(FIELD, where + ".committer: an anchor that is ok has a record")
+  if status == "ok" and not item["batches"]:
+    raise AuditFormatError(FIELD, where + ".batches: an anchor that is ok lists at least one batch (C-29 b)")
   for index, batch in enumerate(check_list(item["batches"], where + ".batches")):
     _batch(batch, f"{where}.batches[{index}]")
 
@@ -216,6 +218,24 @@ def _members(members, not_checked):
     check("u64", item["removed_seq"], where + ".removed_seq")
     if not_checked and node is not None:
       raise AuditFormatError(FIELD, where + ".node: null when membership_check is not_checked")
+
+
+def _chain_rules(reply, chain, anchors):
+  """C-29, with a non-null `chain`: the anchors are every sequence number from 1 to `last_seq`, `resolved_through` is exactly the
+  resolved prefix, it and `members` are read, and the genesis entry of `ok` and of `member_mismatch` is the chain's. Integer arithmetic, never JSON numbers."""
+  last = int(chain["last_seq"])
+  if len(anchors) != last or any(int(a["seq"]) != index + 1 for index, a in enumerate(anchors)):
+    raise AuditFormatError(FIELD, "anchors: one item for every sequence number from 1 to chain.last_seq, ascending and contiguous")
+  if reply["resolved_through"] is None or reply["members"] is None:
+    raise AuditFormatError(FIELD, "resolved_through and members: read whenever the chain is read")
+  prefix = 0
+  while prefix < len(anchors) and anchors[prefix]["status"] != "unavailable" and not (
+      anchors[prefix]["status"] == "void" and anchors[prefix]["void_reason"] == "no_record"):
+    prefix += 1
+  if int(reply["resolved_through"]) != prefix:
+    raise AuditFormatError(FIELD, f"resolved_through: exactly the highest resolved prefix, {prefix} here")
+  if reply["genesis"]["state"] in ("ok", "member_mismatch") and reply["genesis"]["entry_hash"] != chain["genesis_entry"]:
+    raise AuditFormatError(FIELD, "genesis.entry_hash: the genesis entry that was checked hashes to chain.genesis_entry")
 
 
 def parse_verifier_reply(reply):
@@ -289,8 +309,8 @@ def parse_verifier_reply(reply):
       raise AuditFormatError(FIELD, "chain: null leaves resolved_through and members null, anchors empty and genesis not_checked")
   elif anchoring != "configured":
     raise AuditFormatError(FIELD, "chain: read only when anchoring is configured")
-  elif reply["genesis"]["state"] == "ok" and reply["genesis"]["entry_hash"] != chain["genesis_entry"]:
-    raise AuditFormatError(FIELD, "genesis.entry_hash: an ok genesis entry hashes to chain.genesis_entry")
+  else:
+    _chain_rules(reply, chain, anchors)
   if reply["trail"] != trail_verdict(reply_facts(reply)):
     raise AuditFormatError(FIELD, f"trail: {reply['trail']} is not what the facts of this reply give (the table of D)")
   return reply

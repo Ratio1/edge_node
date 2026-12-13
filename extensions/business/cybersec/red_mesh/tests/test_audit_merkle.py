@@ -22,9 +22,10 @@ def verify(case):
 
 
 class TestRoots(unittest.TestCase):
-  def test_the_empty_tree_root_is_sha256_of_the_empty_string(self):
-    self.assertEqual(m.root([]), hashlib.sha256(b"").digest())
-    self.assertEqual(m.root([]).hex(), VECTORS["empty_root"])
+  def test_the_empty_tree_does_not_exist_and_its_public_constant_is_sha256_of_the_empty_string(self):
+    with self.assertRaises(m.MerkleError):
+      m.root([])
+    self.assertEqual(hashlib.sha256(b"").hexdigest(), VECTORS["empty_root"])
 
   def test_public_ct_roots_for_sizes_1_to_8(self):
     for item in VECTORS["roots"]:
@@ -95,14 +96,14 @@ class TestNegatives(unittest.TestCase):
     bad_calls = [
       ("leaf", "00", 2, 8, proof, r), ("leaf", leaf, "2", 8, proof, r), ("size", leaf, 2, 8.0, proof, r),
       ("bool", leaf, True, 8, proof, r), ("neg", leaf, -1, 8, proof, r), ("range", leaf, 8, 8, proof, r),
-      ("size0", leaf, 0, 0, [], m.root([])), ("root", leaf, 2, 8, proof, r.hex()), ("root len", leaf, 2, 8, proof, r[:31]),
+      ("size0", leaf, 0, 0, [], hashlib.sha256(b"").digest()), ("root", leaf, 2, 8, proof, r.hex()), ("root len", leaf, 2, 8, proof, r[:31]),
       ("node type", leaf, 2, 8, [proof[0].hex()] + proof[1:], r), ("node len", leaf, 2, 8, [proof[0][:31]] + proof[1:], r),
       ("proof type", leaf, 2, 8, None, r), ("proof type str", leaf, 2, 8, "abc", r)]
     for name, *args in bad_calls:
       self.assertIs(m.verify_inclusion(*args), False, name)
 
   def test_empty_tree_has_no_inclusion(self):
-    self.assertFalse(m.verify_inclusion(b"", 0, 0, [], m.root([])))
+    self.assertFalse(m.verify_inclusion(b"", 0, 0, [], hashlib.sha256(b"").digest()))
 
   def test_an_internal_node_presented_as_a_leaf_does_not_verify(self):
     # second preimage: the node over leaves 0 and 1 of a 4-leaf tree must not pass as a leaf of the 2-leaf tree

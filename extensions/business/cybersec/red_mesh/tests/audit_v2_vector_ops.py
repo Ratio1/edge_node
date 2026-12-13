@@ -42,7 +42,7 @@ def _batch(args, ctx):
 
 def _anchor(args, ctx):
   out = f.verify_anchor_record(args["stored"], ctx, _key(args), args.get("batch_sigs"), args.get("chain_seq"), args.get("chain_root"))
-  return {"root": out["root"], "batches_root": args["stored"]["core"]["batches_root"]}
+  return {"root": out["root"], "batches_root": args["stored"]["core"]["batches_root"] if "batches" in args["stored"] else None}
 
 
 def _signature(args, ctx):
@@ -104,6 +104,7 @@ OPS = {
   "verify_inclusion_proof": lambda args, ctx: f.verify_inclusion_proof(args["proof"], ctx, _key(args)),
   "check_member_id": lambda args, ctx: k.check_member_id(_key(args), ctx.trail, args["node"], args["member_id"], "member_id"),
   "verify_signature": _signature,
+  "payload_hash": lambda args, ctx: {"payload_hash": f.payload_hash(args["salt"], args["payload"])},
   "verify_write_reply": lambda args, ctx: _no_result(r.verify_write_reply, args["value"], ctx),
   "verify_verifier_reply": lambda args, ctx: _no_result(r.verify_verifier_reply, args["value"], ctx),
   "trail_verdict": lambda args, ctx: {"trail": r.trail_verdict(args["facts"])},

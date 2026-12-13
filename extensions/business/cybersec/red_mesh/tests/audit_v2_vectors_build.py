@@ -15,8 +15,8 @@ import sys
 
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_keys as k
-from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import (TrailContext, ZERO, ZERO_ADDR, canonical,
-                                                                              to_text, trail_id_of)
+from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import (TAG_PREFIX, TrailContext, ZERO, ZERO_ADDR, canonical,
+                                                                              tagged, to_text, trail_id_of)
 
 PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "audit_v2_vectors.json")
 LABEL = b"redmesh audit-v2 TEST-ONLY vector "
@@ -65,11 +65,17 @@ def header(author, epoch, nseq, prev, kind, n, ctx=A, member=True):
           "occurred_at": 1_780_000_000_000 + n}
 
 
+def legacy_payload_hash(salt, payload):
+  """What `payload_hash` returned before the lane-0 review (finding 8): the salt text without its first two characters, so 31 bytes.
+  The 448 older cases keep their bytes (the frozen V4 vectors); `payload_hash` itself has its own vector below, with all 32 bytes."""
+  return to_text(tagged(TAG_PREFIX + "payload/2", bytes.fromhex(salt[2:]), canonical(payload)))
+
+
 def general(n, request_id="req-%04d", detail_type="action", **extra):
   salt = h("salt %d" % n).hex()
   core = {"tenant_id": "t-0001", "action": "tenant_updated", "object_kind": "tenant", "outcome": "allowed"}
   detail = {"type": detail_type, "salt": salt, "actor": {"id": "AB12CD34", "role": "admin", "source": "navigator"},
-            "object_id": "t-0001", "payload_hash": f.payload_hash(salt, {"name": "Acme", "limit": 5}),
+            "object_id": "t-0001", "payload_hash": legacy_payload_hash(salt, {"name": "Acme", "limit": 5}),
             "request_id": request_id % n if "%" in request_id else request_id, **extra}
   return core, detail
 
@@ -167,7 +173,9 @@ for name, e in ENTRIES.items():
     extra = {"secret_configured": True, "member_key_hex": MKEY.hex()}
   case("entry_" + name, "verify_entry", ctx, {"stored": STORED[name], **extra}, result={"entry_hash": ehash(e), "body_hash": e["body_hash"]})
   if name in SEALED_KINDS:
-    case("entry_%s_plain_form_no_secret" % name, "verify_entry", ctx, {"stored": e, "secret_configured": False}, result={"entry_hash": ehash(e), "body_hash": e["body_hash"]})
+    # C-35 (b), lane-0 review: anchoring needs an audit secret, so the plain form of an entry of an anchored trail is no longer accepted
+    case("entry_%s_plain_form_no_secret" % name, "verify_entry", ctx, {"stored": e, "secret_configured": False}, "stored_form",
+         base="entry_" + name, mutation="plain body, no secret, on an anchored trail (C-35 b)")
 case("entry_encrypted_without_secret_header_only", "verify_entry", "anchored", {"stored": STORED["a_action"]},
      result={"entry_hash": ehash(ENTRIES["a_action"]), "body_hash": ENTRIES["a_action"]["body_hash"]})
 
@@ -338,8 +346,9 @@ CW = CONTEXTS["chain_without_registry"]
 _gh = header("author_a", "d5d5d5d5d5d5d5d5", 0, ZERO, "deployment_genesis", 12, CW)
 _gc, _gd = genesis_body(12, CW, occurred=_gh["occurred_at"])
 _g = resign({"header": _gh, "body_hash": ZERO, "sig": ZERO, "body": {"core": _gc, "detail": _gd}}, "author_a")
-case("genesis_chain_id_without_registry", "verify_entry", "chain_without_registry", {"stored": _g, "secret_configured": False}, "field",
-     base="entry_pre_genesis", mutation='evm_chain_id "84532" with a ZERO_ADDR registry, in the context whose trail is that pair, re-signed')
+_gs = f.seal_entry(_g, SECRET, CW.genesis, h("nonce chain without registry").hex()[:24])  # sealed: the plain form of this trail is stored_form (C-35 b)
+case("genesis_chain_id_without_registry", "verify_entry", "chain_without_registry", {"stored": _gs, "audit_secret_hex": SECRET.hex(), "secret_configured": True}, "field",
+     base="entry_pre_genesis", mutation='evm_chain_id "84532" with a ZERO_ADDR registry, in the context whose trail is that pair, re-signed, sealed')
 PRE_SEALED = f.seal_entry(ENTRIES["pre_genesis"], SECRET, U.genesis, h("nonce pre").hex()[:24])
 case("entry_pre_genesis_sealed", "verify_entry", "unanchored", {"stored": PRE_SEALED},
      result={"entry_hash": ehash(ENTRIES["pre_genesis"]), "body_hash": ENTRIES["pre_genesis"]["body_hash"]})
@@ -482,7 +491,7 @@ def root_of_listed(bs):
 anchor_neg("batches_one_short", "last batch removed from batches, batches_root over the two left, batch_count 3 kept, re-signed",
            reanchor(lambda c, b: (b.pop(), c.update(batches_root=root_of_listed(b)))), "field")
 anchor_neg("batch_count_wrong", "batch_count 2, re-signed", reanchor(lambda c, b: c.update(batch_count=2)), "field")
-anchor_neg("batch_count_zero", "batch_count 0, batches [], batches_root of no leaves, re-signed", reanchor(lambda c, b: (b.clear(), c.update(batch_count=0, batches_root=f.batches_root_of([])))), "range")
+anchor_neg("batch_count_zero", "batch_count 0, batches [], batches_root of no leaves, re-signed", reanchor(lambda c, b: (b.clear(), c.update(batch_count=0, batches_root=to_text(hashlib.sha256(b"").digest())))), "range")
 BIG = ["0x%064x" % (i + 1) for i in range(4097)]
 anchor_neg("batch_count_4097", "4097 listed batches, batch_count 4097, batches_root over them (no sigs given), re-signed",
            reanchor(lambda c, b: (b.clear(), b.extend(BIG), c.update(batch_count=4097, batches_root=f.batches_root_of([(x, BATCH1["sig"]) for x in BIG])))), "range", drop=("batch_sigs",))
@@ -512,7 +521,7 @@ INVENTORY = f.build_inventory(trail=A.trail, node=ADDR["node_d"], pairs=pairs, p
 DRAIN = f.build_drain(trail=A.trail, node=ADDR["author_b"], member_id=mid("author_b"), heads=[
   {"epoch": EB1, "head_nseq": 2, "head_entry_hash": ehash(ENTRIES["b_action"])}, {"epoch": EB2, "head_nseq": 3, "head_entry_hash": ehash(ENTRIES["b_conflict"])}], private_key=KEYS["author_b"])
 DRAIN_GENESIS_ONLY = f.build_drain(trail=A.trail, node=ADDR["author_a"], member_id=mid("author_a"), heads=[
-  {"epoch": EA, "head_nseq": 0, "head_entry_hash": GENESIS_HASH}], private_key=KEYS["author_a"])
+  {"epoch": EA, "head_nseq": 0, "head_entry_hash": GENESIS_HASH}], private_key=KEYS["author_a"], genesis_entry=GENESIS_HASH)
 case("marker", "verify_marker", "anchored", {"value": MARKER})
 case("inventory", "verify_inventory", "anchored", {"value": INVENTORY})
 case("drain", "verify_drain", "anchored", {"value": DRAIN, "member_key_hex": MKEY.hex(), "genesis_entry": GENESIS_HASH})
@@ -658,9 +667,10 @@ for name, mut, raw in (("whitespace", "a space after the colon", RAW('{"a": 1}')
 
 from extensions.business.cybersec.red_mesh.tests import audit_v2_reply_vectors as reply_vectors  # noqa: E402
 
+LATER = []  # the cases of the lane-0 review that are new: they come after the 448 older ones, in the order below
 CASES.extend(reply_vectors.reply_cases(
   hh=h, addr=ADDR, member_id=mid, registry=REGISTRY, other_registry=OTHER_REGISTRY, genesis_entry=GENESIS_HASH, contexts=CONTEXTS,
-  receipt=f.receipt_of(ENTRIES["a_action"]), pre_receipt=f.receipt_of(ENTRIES["pre_genesis"])))
+  receipt=f.receipt_of(ENTRIES["a_action"]), pre_receipt=f.receipt_of(ENTRIES["pre_genesis"]), later=LATER))
 
 # ---------------------------------------------------------------------------------------------- size bound (rule 40) ---
 
@@ -668,16 +678,107 @@ from extensions.business.cybersec.red_mesh.tests import audit_v2_size_vectors as
 
 CASES.extend(size_vectors.size_cases(keys=KEYS, addr=ADDR, member_id=mid, leaf_sig=ENTRIES["genesis"]["sig"], entry=ENTRIES["a_action"]))
 
+# ------------------------------------------------------------------------------------ lane-0 review (design C-28 to C-35) ---
+# Every case below is new: it comes after the 448 cases that were frozen before the review, in this order. The older cases that a
+# ruling made wrong are changed in place (listed in the commit message).
+
+CASES.extend(LATER)
+
+# C-28: keys are ASCII, at most 64 nested containers, integer tokens of at most 16 digits
+_nest = lambda n: "[" * n + "]" * n
+case("canonical_depth_64", "loads_canonical", "anchored", {"raw_hex": RAW(_nest(64))}, result={"canonical_hex": RAW(_nest(64))})
+for name, mut, raw, expect in (
+    ("non_ascii_key", "a key with é", RAW('{"é":1}'), "encoding"),
+    ("depth_65", "65 nested arrays", RAW(_nest(65)), "encoding"),
+    ("depth_2000", "2000 nested arrays: refused before any recursion", RAW(_nest(2000)), "encoding"),
+    ("depth_65_in_objects", "64 nested objects around one more array", RAW('{"a":' * 64 + "[]" + "}" * 64), "encoding"),
+    ("integer_17_digits", "an integer token of 17 digits", RAW('{"a":12345678901234567}'), "range"),
+    ("integer_5000_digits", "an integer token of 5000 digits", RAW('{"a":' + "9" * 5000 + "}"), "range")):
+  case("canonical_" + name, "loads_canonical", "anchored", {"raw_hex": raw}, expect, base="canonical_0", mutation=mut)
+
+# C-31: detail.actor_signature, a hash, only with kind entry and type action
+_wallet = to_text(hashlib.sha256(b"65 raw bytes of a wallet signature").digest())
+_with_sig = lambda o: o["body"]["detail"].update(actor_signature=_wallet)
+_with_sig_plain = forged_plain(b_, _with_sig)
+case("entry_a_action_actor_signature", "verify_entry", "anchored", {"stored": forged("actor signature", b_, _with_sig), **SEC},
+     result={"entry_hash": ehash(_with_sig_plain), "body_hash": _with_sig_plain["body_hash"]})
+body_neg("entry_actor_signature_on_a_failure", "a_failure", "detail.actor_signature on type failure, re-signed", _with_sig, "field")
+body_neg("entry_actor_signature_on_an_event", "a_member_added", "detail.actor_signature on type event, re-signed", _with_sig, "field")
+body_neg("entry_actor_signature_on_stream_opened", "a_opened", "detail.actor_signature on a stream_opened entry, re-signed", _with_sig, "field")
+body_neg("entry_actor_signature_null", b_, "detail.actor_signature null, re-signed", lambda o: o["body"]["detail"].update(actor_signature=None), "field")
+body_neg("entry_actor_signature_uppercase", b_, "detail.actor_signature in upper case, re-signed",
+         lambda o: o["body"]["detail"].update(actor_signature="0x" + _wallet[2:].upper()), "field")
+body_neg("entry_actor_signature_without_0x", b_, "detail.actor_signature without 0x (the V1 sha256: prefix is not a V2 hash), re-signed",
+         lambda o: o["body"]["detail"].update(actor_signature=_wallet[2:]), "field")
+
+# C-35 (d): a member id the body names reproduces from the node beside it, with the member key
+body_neg("entry_member_id_of_another_node_in_detail_member", "a_member_added", "detail.member.member_id of author_b beside the node of node_d, re-signed",
+         lambda o: o["body"]["detail"]["member"].update(member_id=mid("author_b")), "binding")
+
+# C-35 (c): `ranges` is hashed before it is read: a copy that is not the signed bytes is missing bytes, whatever its shape
+for name, mut, junk in (("empty_object_in_a_list", "ranges [{}]", [{}]), ("text", 'ranges "junk"', "junk"), ("number", "ranges 7", 7), ("null", "ranges null", None)):
+  batch_neg("ranges_replaced_by_" + name, mut + ", core and sig kept", {**BATCH1, "ranges": junk}, "ranges_bytes", drop=("leaves",))
+
+# C-35 (e): an anchor record whose batch list is not held, `{ core, sig }`
+_core_only = lambda rec: {"core": rec["core"], "sig": rec["sig"]}
+_core_args = lambda rec, **kw: {"stored": _core_only(rec), "member_key_hex": MKEY.hex(), "chain_seq": rec["core"]["seq"], "chain_root": ROOT(rec), **kw}
+case("anchor_core_only", "verify_anchor", "anchored", _core_args(REC1), result={"root": ROOT(REC1), "batches_root": None})
+case("anchor_core_only_another_chain_slot", "verify_anchor", "anchored", _core_args(REC1, chain_seq="2"), "binding", base="anchor_core_only", mutation="the chain slot 2 holds this record")
+case("anchor_core_only_another_root_on_chain", "verify_anchor", "anchored", _core_args(REC1, chain_root=ROOT(REC2)), "hash", base="anchor_core_only", mutation="another root on chain")
+_core_forged = {"core": {**REC1["core"], "batch_count": 3, "seq": "1"}, "sig": REC2["sig"]}
+case("anchor_core_only_signed_by_another_key", "verify_anchor", "anchored", {"stored": _core_forged, "member_key_hex": MKEY.hex()}, "binding",
+     base="anchor_core_only", mutation="the sig of another record: its signer is not the member that core.committer names")
+case("anchor_core_only_another_registry", "verify_anchor", "anchored", {k_: v_ for k_, v_ in _core_args(REC1).items() if k_ != "member_key_hex"}, "binding", base="anchor_core_only", mutation="verified against another registry")
+CASES[-1]["context"] = "other_registry"
+case("anchor_core_only_a_member_that_left", "verify_anchor", "anchored", _core_args(REC1, member_key_hex=h("another member key").hex()), "binding",
+     base="anchor_core_only", mutation="a member key under which the committer is no member: a void anchor")
+
+# R7 (coordinator): a drain head at head_nseq 0 with no pinned genesis entry is range
+case("drain_genesis_stream_without_the_pin", "verify_drain", "anchored", {"value": DRAIN_GENESIS_ONLY, "member_key_hex": MKEY.hex()}, "range",
+     base="drain_genesis_stream_only", mutation="genesis_entry not supplied")
+
+# R3 and C-35 (a): the inclusion proof checks the receipt and the batch as a standalone entry and batch do
+def _receipt_leaf(header_edit_, who="author_a"):
+  entry = resign_header({**ENTRIES["a_failure"], "header": {**ENTRIES["a_failure"]["header"], **header_edit_}}, who)
+  receipt = f.receipt_of(entry)
+  leaf = (ehash(entry), entry["sig"])
+  rng_ = [{"author": ADDR[who], "epoch": EA, "seq_from": 3, "seq_to": 3, "head_entry_hash": leaf[0]}]
+  batch = f.build_batch(trail=A.trail, committer=ADDR["committer_c"], committer_member_id=mid("committer_c"), epoch="c0c0c0c0c0c0c0c0", bseq=1, prev_own=ZERO,
+                        ranges=rng_, leaves=[leaf], cut_at=1_780_000_100_000, private_key=KEYS["committer_c"])
+  return f.build_inclusion_proof(receipt, 0, [f.leaf(*leaf)], batch)
+
+
+proof_neg("receipt_member_id_of_another_node", "receipt.header.author_member_id of node_d, re-signed by author_a, the batch built over it",
+          _receipt_leaf({"author_member_id": mid("node_d")}), "binding", base="proof_batch_only")
+proof_neg("receipt_null_member_id_on_the_anchored_trail", "receipt.header.author_member_id null on the anchored trail, re-signed",
+          _receipt_leaf({"author_member_id": None}), "binding", base="proof_batch_only", drop=("member_key_hex",))
+proof_neg("batch_committer_member_id_of_another_node", "batch.core.committer_member_id of node_d, re-signed",
+          mproof(lambda p: p["batch"].update(_cs(rebatch(lambda c, r: c.update(committer_member_id=mid("node_d"))))), PROOF_PLAIN), "binding", base="proof_batch_only")
+proof_neg("batch_null_committer_member_id_on_the_anchored_trail", "batch.core.committer_member_id null, re-signed",
+          mproof(lambda p: p["batch"].update(_cs(rebatch(lambda c, r: c.update(committer_member_id=None)))), PROOF_PLAIN), "binding", base="proof_batch_only", drop=("member_key_hex",))
+_bad_anchor_sig = lambda p: p["anchor"].update(sig=PROOF_ANCHORED["anchor"]["sig"][:-2] + "00")
+proof_neg("anchor_sig_not_recoverable_without_the_member_key", "anchor.sig with v 00, no member key given", mproof(_bad_anchor_sig), "signature", drop=("member_key_hex",))
+proof_neg("leaf_index_4096", "leaf_index 4096 (a batch has at most 4096 leaves)", mproof(lambda p: p.update(leaf_index=4096), PROOF_PLAIN), "range", base="proof_batch_only")
+proof_neg("anchor_leaf_index_4096", "anchor.leaf_index 4096 (an anchor record lists at most 4096 batches)", mproof(lambda p: p["anchor"].update(leaf_index=4096)), "range")
+
+# finding 8: payload_hash takes all 32 bytes of the salt. The expected value is computed here with hashlib and json, not by the code under test
+for name, salt, payload in (("payload_hash_flat", "ab" * 32, {"name": "Acme", "limit": 5}), ("payload_hash_nested_empty", "00" * 31 + "01", {"a": {"b": [1, 2, {"c": None}]}, "z": ""})):
+  _expected = hashlib.sha256(b"redmesh.audit-payload/2" + bytes.fromhex(salt) + json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+  case(name, "payload_hash", "anchored", {"salt": salt, "payload": payload}, result={"payload_hash": "0x" + _expected})
+case("payload_hash_salt_with_0x", "payload_hash", "anchored", {"salt": "0x" + "ab" * 31, "payload": {}}, "field", base="payload_hash_flat", mutation="the salt written like a hash (0x + 62 hex)")
+case("payload_hash_salt_uppercase", "payload_hash", "anchored", {"salt": "AB" * 32, "payload": {}}, "field", base="payload_hash_flat", mutation="the salt in upper case")
+
 # --------------------------------------------------------------------------------------------------------- the file ---
 
 OPS = {
   "loads_canonical": "args { raw_hex }: parse bytes, require them to be the RFC 8785 form of what they hold",
   "verify_entry": "args { stored, audit_secret_hex?, secret_configured?, member_key_hex? }: parse, bind to the context, check the signer, then the body",
   "verify_batch": "args { stored, member_key_hex?, leaves? }: leaves is a list of [entry_hash, sig]",
-  "verify_anchor": "args { stored, member_key_hex?, batch_sigs?, chain_seq?, chain_root? }: batch_sigs maps batch_hash to sig",
+  "verify_anchor": "args { stored, member_key_hex?, batch_sigs?, chain_seq?, chain_root? }: batch_sigs maps batch_hash to sig; a stored record with no `batches` is { core, sig } (C-35 e) and its result has batches_root null",
   "verify_marker": "args { value }", "verify_inventory": "args { value }",
   "verify_drain": "args { value, member_key_hex?, genesis_entry? }",
   "verify_inclusion_proof": "args { proof, member_key_hex? }",
+  "payload_hash": "args { salt, payload }: SHA-256('redmesh.audit-payload/2' || the 32 salt bytes || canonical(payload)) as a hash; result { payload_hash }",
   "check_member_id": "args { member_key_hex, node, member_id }: member_id(member_key, context.trail, node) == member_id",
   "verify_signature": "args { sig, digest_hex, signer }: C.0 checks 1 to 4",
   "verify_write_reply": "args { value }: the write reply of 3.15 D; its receipt is checked as an entry header against the context",
