@@ -1,0 +1,84 @@
+"""Audit reads: the job audit log, the persistent entry list and the quarantine list (RM-313 WP-34).
+
+Moved from `pentester_api_01.py` without a change of behaviour. The plugin keeps one-line delegating methods.
+A name a test patches on the plugin module is read from it at call time (`host`), so the patch still reaches this code.
+"""
+from ...services import query as read_query
+from ...services.config import get_attestation_config
+from ...services.demo_audit import is_demo_tenant_id
+from ...services.resilience import _safe_log
+from ...tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
+from ...tenancy.administration import AdministrationDenied
+from ...tenancy.audit_checkpoints import entry_anchor
+from ...tenancy.identity import resolve_actor
+from ...tenancy.ports import AuditStoreError, TenantStoreError
+from ._host import host
+
+
+def get_audit_log(self, limit: int = 100, request_actor: dict = None, tenant_id: str = None):
+  """The body of the `get_audit_log` endpoint; the plugin method delegates here."""
+  return host.PentesterApi01Plugin._read_operation(self, request_actor, tenant_id,
+    # `_read_operation` has admitted `audit:view` on this tenant before the projection runs, which
+    # is what lets the read return the tenant's own `launch_refused` rows from the shared log.
+    lambda jobs, mode: read_query.get_job_audit(self, limit, checked_jobs=jobs, snapshot_mode=mode,
+                                                tenant_id=tenant_id.strip() if isinstance(tenant_id, str) else None),
+    list_jobs=True, operation="audit:view")
+
+
+def list_audit_events(self, request_actor: dict = None, tenant_id: str = None,
+                      actor: str = None, action: str = None, from_ms: int = None,
+                      to_ms: int = None, cursor: int = 0, limit: int = 100):
+  """The body of the `list_audit_events` endpoint; the plugin method delegates here."""
+  try:
+    service = host.PentesterApi01Plugin._execution_service(self)
+    account, denial = resolve_actor(request_actor, service.accounts)
+    if denial:
+      return {"success": False, "error": denial["error"], "status_code": denial["status_code"]}
+    admin = host.holds_platform_role(account)
+    if tenant_id is None and not admin:
+      raise AdministrationDenied(404, "not_found")
+    if tenant_id is not None and not admin:
+      service.authorize_tenant_for_account(account, tenant_id, "audit:view")
+    if tenant_id is not None and (not isinstance(tenant_id, str) or not tenant_id.strip() or is_demo_tenant_id(tenant_id)):
+      raise AdministrationDenied(404, "not_found")  # a Demo tenant's trail is the Demo exit's (RM-308), never a Live route's
+    audit = host.PentesterApi01Plugin._audit_store(self)
+    data = audit.list(tenant_id=tenant_id, actor=actor, action=action, from_ms=from_ms, to_ms=to_ms,
+                      cursor=cursor, limit=limit)
+    # RM-291: the checkpoint that covers each entry and its state (`None`: not yet anchored). The checkpoint
+    # range is deployment-wide and holds no foreign content, so a tenant reader gets it for its own entries too.
+    # With on-chain proof disabled no entry shows an anchor, whatever an earlier configuration anchored; when the
+    # checkpoints cannot be listed the page still answers, with the anchor `unknown`.
+    data["proof"] = get_attestation_config(self)["PROOF"]  # "disabled": the console says so instead of "not yet anchored"
+    if data["proof"] == "disabled":
+      anchor_of = lambda seq: None
+    else:
+      try:
+        rows = list(CstoreTenantAdministrationStore(self, audit.namespace).list_audit_checkpoints(audit.namespace)[0].values())
+        anchor_of = lambda seq: entry_anchor(seq, rows)
+      except Exception as exc:
+        _safe_log(self, f"Audit checkpoints could not be listed: {type(exc).__name__}", color="y")
+        anchor_of = lambda seq: "unknown"
+    data["entries"] = [{**entry, "anchor": anchor_of(entry["seq"])} for entry in data["entries"]]
+    return {"success": True, "data": data}
+  except AdministrationDenied as exc:
+    return {"success": False, "error": exc.error, "status_code": exc.status_code}
+  except (TenantStoreError, AuditStoreError) as exc:
+    _safe_log(self, f"Audit list failed: {type(exc).__name__}", color="r")
+    return {"success": False, "error": "unavailable", "status_code": 503}
+  except Exception as exc:
+    _safe_log(self, f"Audit list failed: {type(exc).__name__}", color="r")
+    return {"success": False, "error": "unavailable", "status_code": 503}
+
+
+def list_audit_quarantine(self, request_actor: dict = None):
+  """The body of the `list_audit_quarantine` endpoint; the plugin method delegates here."""
+  try:
+    service = host.PentesterApi01Plugin._execution_service(self)
+    account, denial = resolve_actor(request_actor, service.accounts)
+    if denial:
+      return {"success": False, "error": denial["error"], "status_code": denial["status_code"]}
+    if not host.holds_platform_role(account):
+      return {"success": False, "error": "not_found", "status_code": 404}
+    return {"success": True, "data": {"entries": host.PentesterApi01Plugin._audit_store(self).list_quarantine()}}
+  except (TenantStoreError, AuditStoreError):
+    return {"success": False, "error": "unavailable", "status_code": 503}
