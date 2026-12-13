@@ -689,6 +689,8 @@ _nest = lambda n: "[" * n + "]" * n
 case("canonical_depth_64", "loads_canonical", "anchored", {"raw_hex": RAW(_nest(64))}, result={"canonical_hex": RAW(_nest(64))})
 for name, mut, raw, expect in (
     ("non_ascii_key", "a key with é", RAW('{"é":1}'), "encoding"),
+    ("control_character_key", "a key with the control character U+0001", RAW('{"\\u0001":1}'), "encoding"),
+    ("delete_character_key", "a key with U+007F", RAW('{"\u007f":1}'), "encoding"),
     ("depth_65", "65 nested arrays", RAW(_nest(65)), "encoding"),
     ("depth_2000", "2000 nested arrays: refused before any recursion", RAW(_nest(2000)), "encoding"),
     ("depth_65_in_objects", "64 nested objects around one more array", RAW('{"a":' * 64 + "[]" + "}" * 64), "encoding"),
@@ -710,6 +712,12 @@ body_neg("entry_actor_signature_uppercase", b_, "detail.actor_signature in upper
          lambda o: o["body"]["detail"].update(actor_signature="0x" + _wallet[2:].upper()), "field")
 body_neg("entry_actor_signature_without_0x", b_, "detail.actor_signature without 0x (the V1 sha256: prefix is not a V2 hash), re-signed",
          lambda o: o["body"]["detail"].update(actor_signature=_wallet[2:]), "field")
+
+# C-35 (d): prev_hash is ZERO only at the first position of an epoch, prev_own only at bseq 1
+ent_mut("entry_prev_hash_zero_at_position_2", b_, "header.prev_hash ZERO at nseq 2, re-signed", header_edit(prev_hash=ZERO), "field")
+_zero_prev = {**BATCH2["core"], "prev_own": ZERO}
+bad("batch_prev_own_zero_at_bseq_2", "batch_batch2_single_leaf", "core.prev_own ZERO at bseq 2, re-signed", "verify_batch", "anchored",
+    {"stored": f.sign_batch(_zero_prev, RANGES2, KEYS["committer_c"]), "member_key_hex": MKEY.hex(), "leaves": [LEAF("pre_opened")]}, "field")
 
 # C-35 (d): a member id the body names reproduces from the node beside it, with the member key
 body_neg("entry_member_id_of_another_node_in_detail_member", "a_member_added", "detail.member.member_id of author_b beside the node of node_d, re-signed",

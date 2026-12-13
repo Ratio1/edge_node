@@ -154,8 +154,8 @@ def _canonical(value, depth):
   if type(value) in (dict, list, tuple) and depth >= MAX_DEPTH:
     raise AuditFormatError(ENCODING, f"more than {MAX_DEPTH} nested objects and arrays")
   if type(value) is dict:
-    if any(type(key) is not str or not key.isascii() for key in value):
-      raise AuditFormatError(ENCODING, "every key is an ASCII string")
+    if any(type(key) is not str or not all(" " <= char <= "~" for char in key) for key in value):
+      raise AuditFormatError(ENCODING, "every key is made of printable ASCII characters (0x20 to 0x7e)")
     return "{" + ",".join(_canonical(key, depth + 1) + ":" + _canonical(value[key], depth + 1) for key in sorted(value)) + "}"
   if type(value) in (list, tuple):
     return "[" + ",".join(_canonical(item, depth + 1) for item in value) + "]"
