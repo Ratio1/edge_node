@@ -18,6 +18,7 @@ from uuid import UUID
 
 from ..constants import RUN_MODE_CONTINUOUS_MONITORING
 from ..tenancy.audit import validate_entry
+from .config import get_attestation_config
 from . import audit_chainref, chain_service
 from . import redmesh_registry as registry
 
@@ -55,6 +56,15 @@ def node_facts(owner, job_specs, workers=None):
   nodes = sorted(str(node) for node in (workers or {}))
   return {"source": SOURCE, "launcher": _fact(info, str(job_specs.get("launcher") or owner.ee_addr)),
           "workers": [_fact(info, node) for node in nodes]}
+
+
+def network_label(owner):
+  """The network of a V2 event: the configured chain id (`eip155:<id>`), never the V1 label. Empty when recording is off."""
+  try:
+    chain_id = get_attestation_config(owner)["CHAIN_ID"]
+  except Exception:
+    chain_id = 0
+  return f"eip155:{chain_id}" if chain_id else None
 
 
 def is_launcher(owner, job_specs):

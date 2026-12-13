@@ -120,6 +120,7 @@ def test_an_export_with_a_masked_entry_verifies_without_a_mismatch_and_lists_it_
 # --- WP-8: the launch gate, the chain of a job, verification and retry, against the fake chain ----------------------------------
 
 from extensions.business.cybersec.red_mesh.services import chain_service
+from eth_utils import to_checksum_address
 from .test_chain_service import FakeChain, settle
 
 
@@ -163,6 +164,21 @@ def test_a_tick_during_the_gate_does_not_send_a_second_transaction(recording):
   svc._pause = lambda seconds: (svc.tick(1001.0), chain.mine())  # inside the first resend wait
   assert job_chain.gate_launch(plugin, specs(plugin))[0] is None
   assert len(chain.sent) == 1
+
+
+@pytest.mark.parametrize("setup,reason", (("sender", "sender_mismatch"), ("chain_id", "chain_id_mismatch"), ("no_code", "no_code")))
+def test_the_gate_refuses_with_the_start_up_check_code_and_sends_nothing(recording, setup, reason):
+  """A wrong sender key, a configuration that names another chain, or a missing contract refuses the launch; no transaction goes out."""
+  plugin, chain, svc = recording
+  if setup == "sender":
+    chain.sender = to_checksum_address("0x" + "33" * 20)
+  elif setup == "chain_id":
+    chain.chain_id = 1
+  else:
+    plugin.config_data["ATTESTATION"]["RECORD_LOG_ADDRESS"] = to_checksum_address("0x" + "44" * 20)
+  refusal, request_seq = job_chain.gate_launch(plugin, specs(plugin), timeout=120)
+  assert (refusal["error"], refusal["reason"]) == ("attestation_failed", reason) and isinstance(request_seq, int)
+  assert chain.sent == [] and "https://" not in str(refusal)
 
 
 def test_the_gate_with_no_chain_recording_refuses_nothing_because_the_launch_never_asks(world):
@@ -328,3 +344,30 @@ def test_the_export_reply_carries_each_rows_chain_state_and_masked_flag_beside_a
   assert "chain" not in tenant["data"]["entries"][0] and tenant["data"]["entries"][0]["node_facts_masked"] is True
   full = plugin.export_audit_chain({"account_id": "admin"})
   assert "masked" not in full["chain"]["1"] and full["chain"]["1"]["state"] == "recorded"
+
+
+def test_a_job_with_a_real_v1_start_record_and_a_v2_end_verifies_each_side_by_its_own_way_and_links_by_job_id(recording):
+  """Recording turned on while a job ran: its V1 `jobStarted` stays a V1 record, its end is the `test_ended` entry."""
+  plugin, chain, svc = recording
+  plugin.config_data["ATTESTATION"]["REGISTRY_ADDRESS"] = "0x" + "55" * 20
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  start = {"tx_hash": "0xv1start", "commitments": {"executionIdHash": "0x" + "11" * 32},
+           "commitment_plaintext": {"job_id": "job-1", "execution_salt": "0x" + "22" * 32}}
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}, redmesh_job_start_attestation=start)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  assert set(job["chain_entries"]) == {"test_ended"}  # no V2 start
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": start, "redmesh_test_attestation": None}, None)
+  plugin._attestation_web3 = lambda: object()
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record",
+             return_value={"ok": True, "checks": {}}) as v1_check:
+    pending = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+    settle(svc, chain, 2100.0)
+    settle(svc, chain, 2200.0)
+    final = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert v1_check.call_args.args[1] == "job_start" and v1_check.call_count == 2
+  assert pending["ok"] is None and final["ok"] is True
+  assert final["linkage"] == {"ok": True, "by": "job_id"}
+  assert final["attestations"]["job_start"] == {"ok": True, "checks": {}} and final["attestations"]["test"]["source"] == "chain_entries"

@@ -37,13 +37,13 @@ def bind_attestation(owner, cfg, w3=None):
   return owner
 
 
-# The ways a launch can meet an unusable registry. RM-313: proof needs chain recording, so each one disables it as `not_configured`.
+# The ways a launch can meet an unusable registry, with the status code each one reports.
 UNUSABLE = (
-  ("missing address", {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": ""}, None, "not_configured"),
-  ("invalid address", {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": "0xnope"}, None, "not_configured"),
-  ("proof disabled", {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": REGISTRY, "PROOF": "disabled"}, None, "not_configured"),
+  ("missing address", {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": ""}, None, "registry_address_missing"),
+  ("invalid address", {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": "0xnope"}, None, "registry_address_invalid"),
+  ("proof disabled", {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": REGISTRY, "PROOF": "disabled"}, None, "proof_disabled"),
   ("failed startup check", {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": REGISTRY}, FakeW3(chain_id=1),
-   "not_configured"),
+   "registry_check_failed"),
 )
 
 
@@ -75,6 +75,62 @@ class TestLaunchWithoutAUsableRegistry(unittest.TestCase):
         self.assertFalse(job_specs["blockchain_attestation_enabled"])
         self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]),
                          ("disabled", code))
+
+  def test_a_failed_startup_check_by_an_rpc_error_disables_proof_and_refuses_no_launch(self):
+    """An RPC exception at startup is `disabled` with its reason, like every other unusable registry."""
+    cfg = {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": REGISTRY}
+
+    def down():
+      w3 = FakeW3()
+      w3.eth.get_code = MagicMock(side_effect=ConnectionError("down"))
+      return w3
+
+    case = api_fixtures.TestPhase1ConfigCID()
+    plugin = bind_attestation(case._build_mock_plugin(job_id="job-rpc-down"), cfg, down())
+    result = case._launch_network(plugin, blockchain_attestation_enabled=True)
+    self.assertNotIn("error", result)
+    job_specs = case._extract_job_specs(plugin, "job-rpc-down")
+    self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]),
+                     ("disabled", "rpc_unavailable"))
+    owner = bind_attestation(model_fixtures._owner(cfg_model_testing={"ENABLED": True}), cfg, down())
+    launched = model_fixtures.launch_model_test(
+      owner, **model_fixtures._valid_launch_kwargs(), blockchain_attestation_enabled=True,
+      execution_context=model_fixtures._context())
+    self.assertNotIn("error", launched)
+    self.assertEqual(launched["job_specs"]["attestation_failure_reason"], "rpc_unavailable")
+
+  def test_a_start_conflict_refuses_the_launch_with_the_public_event_on_both_paths(self):
+    """`jobStarted` is anchored with other commitments: the refusal says `anchor_mismatch` and carries the
+    public event, and a log line names it; no plaintext or salt is in either."""
+    evidence = {"function": "jobStarted", "tx_hash": "0x" + "dd" * 32, "event": {"workerSetHash": "0x" + "09" * 32}}
+
+    def conflicted(job_id, job_specs, workers=None):
+      job_specs["redmesh_attestation_conflict"] = evidence
+      return None
+
+    case = api_fixtures.TestPhase1ConfigCID()
+    plugin = case._build_mock_plugin(job_id="job-conflict")
+    plugin._submit_redmesh_job_start_attestation = MagicMock(side_effect=lambda **kw: conflicted(**kw))
+    plugin.get_attestation_status = MagicMock(return_value={"state": "enabled", "code": "ok"})
+    logged = []
+    plugin.P = lambda message, **kwargs: logged.append(message)
+    scan = case._launch_network(plugin, blockchain_attestation_enabled=True)
+
+    owner = model_fixtures._owner(
+      cfg_model_testing={"ENABLED": True}, _submit_redmesh_job_start_attestation=MagicMock(side_effect=conflicted),
+      get_attestation_status=MagicMock(return_value={"state": "enabled", "code": "ok"}))
+    owner.P = lambda message, **kwargs: logged.append(message)
+    model = model_fixtures.launch_model_test(
+      owner, **model_fixtures._valid_launch_kwargs(), blockchain_attestation_enabled=True,
+      execution_context=model_fixtures._context())
+    for label, refusal in (("scan", scan), ("model test", model)):
+      self.assertEqual((refusal["error"], refusal["reason"]), ("attestation_failed", "anchor_mismatch"), label)
+      self.assertEqual(refusal["conflict"], evidence, label)
+      self.assertNotIn("commitment_plaintext", str(refusal), label)
+      # The conflict is the cause: the message never reads "attestation status: ok" beside it.
+      self.assertIn("anchor_mismatch", refusal["detail"], label)
+      self.assertNotIn("attestation status", refusal["detail"], label)
+    self.assertEqual(len([m for m in logged if "anchor_mismatch" in m and evidence["tx_hash"] in m]), 2)
 
 
 class TestNothingOutwardCarriesThePlaintext(unittest.TestCase):
@@ -142,6 +198,23 @@ class TestNothingOutwardCarriesThePlaintext(unittest.TestCase):
         execution_context=model_fixtures._context())
     self.assertNotIn("commitment_plaintext", str(result))
     self.assertNotIn("redmesh_job_start_attestation", result["job_specs"])
+
+  def test_a_scan_launch_response_with_recording_off(self):
+    case = api_fixtures.TestPhase1ConfigCID()
+    plugin = case._build_mock_plugin(job_id="job-resp")
+    plugin._submit_redmesh_job_start_attestation = MagicMock(return_value=RECORD)
+    result = case._launch_network(plugin, blockchain_attestation_enabled=True)
+    self._assert_clean(result)
+    stored = case._extract_job_specs(plugin, "job-resp")["redmesh_job_start_attestation"]
+    self.assertEqual(stored["commitment_plaintext"], PLAINTEXT)  # the stored record keeps what verification needs
+
+  def test_a_model_test_launch_response_with_recording_off(self):
+    owner = model_fixtures._owner(
+      cfg_model_testing={"ENABLED": True}, _submit_redmesh_job_start_attestation=MagicMock(return_value=RECORD))
+    result = model_fixtures.launch_model_test(
+      owner, **model_fixtures._valid_launch_kwargs(), blockchain_attestation_enabled=True,
+      execution_context=model_fixtures._context())
+    self._assert_clean(result)
 
   def test_the_timeline_events_of_the_launch_and_every_finalization_branch(self):
     """The `public_attestation` sites of `_finish_pass` (the four end states), for a job that carries an old V1 end record."""
