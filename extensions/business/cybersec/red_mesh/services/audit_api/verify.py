@@ -10,6 +10,7 @@ from ...services.resilience import _safe_log
 from ...tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from ...tenancy.administration import AdministrationDenied
 from ...tenancy.identity import resolve_actor
+from . import chain as chain_view
 from ._host import host
 
 
@@ -83,7 +84,9 @@ def export_audit_chain(self, request_actor: dict = None, tenant_id: str = None, 
                      next((m.role for m in account.tenant_memberships if m.tenant_id == tenant_id), "unknown")),
       "change_payload": {"mode": document["mode"], "seq_from": document["seq_from"], "seq_to": document["seq_to"],
                          "tenant_id": tenant_id}}, required=True)
-    return {"success": True, "data": document}
+    # RM-313 WP-5: the export rows' chain state, beside the document (the document is what a verifier reads back and stays as it is).
+    # Only entries the caller sees in full: a foreign entry given as hashes carries no state.
+    return {"success": True, "data": document, "chain": chain_view.export_rows(self, audit.namespace, document["entries"])}
   except (AdministrationDenied, ExportRefused) as exc:
     return {"success": False, "error": exc.error, "status_code": exc.status_code}
   except Exception as exc:

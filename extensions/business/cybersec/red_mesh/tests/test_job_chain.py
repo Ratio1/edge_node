@@ -248,3 +248,83 @@ def test_an_engagement_reply_carries_the_chain_of_its_created_and_revoked_entrie
   listed = job_chain.attach_engagement_chain(plugin, "tenant-x", {"success": True, "data": {"engagements": [{"engagementId": "en_2"}]}})
   assert "chain" not in listed["data"]["engagements"][0]  # an engagement with no entries shows none
   assert job_chain.attach_engagement_chain(plugin, "tenant-x", {"success": False}) == {"success": False}
+
+
+# --- WP-5: the audit reads and the chain ------------------------------------------------------------------------------------------
+
+def _listed(plugin, account="admin", tenant=None):
+  return plugin.list_audit_events({"account_id": account}, tenant_id=tenant)["data"]
+
+
+def test_the_list_carries_each_entrys_chain_the_chain_status_and_what_needs_attention_and_a_tenant_sees_delayed_only(recording):
+  plugin, chain, svc = recording
+  job_chain.write_started(plugin, specs(plugin, workers={"node-a": {}}))
+  job_chain.write_entry(plugin, "test_ended", specs(plugin), {"job_pass": 1}, tenant_id="tenant-x")
+  settle(svc, chain, 2000.0)
+  settle(svc, chain, 2100.0)
+  page = _listed(plugin)
+  assert [entry["chain"]["state"] for entry in page["entries"]] == ["recorded", "recorded"]
+  first = page["entries"][0]["chain"]
+  assert set(first) == {"state", "in_trail", "tx_hash", "block", "chain_time", "node"} and first["in_trail"] is True
+  assert page["chain_status"] == {"configured": True, "delayed": False, "chain_id": 84532,
+                                  "explorer_tx_url": "https://explorer.example/tx/{tx}", "chainref_start": 1}
+  assert page["attention"] == []
+  svc._note("insufficient_funds", 1500.0)
+  admin_status = _listed(plugin)["chain_status"]
+  assert admin_status["delayed"] is True and admin_status["detail"] == {"reason": "insufficient_funds", "node": "node-a", "time": 1500000, "funds": "empty"}
+  tenant_status = _listed(plugin, "alice", "tenant-x")["chain_status"]
+  assert tenant_status["delayed"] is True and "detail" not in tenant_status
+  assert plugin.get_audit_chain_status({"account_id": "alice"}, tenant_id="tenant-x")["data"]["chain_status"] == tenant_status
+  assert plugin.get_audit_chain_status({"account_id": "alice"})["status_code"] == 404
+
+
+def test_the_attention_list_names_a_failed_row_a_missing_row_and_an_entry_that_left_the_trail(recording):
+  plugin, chain, svc = recording
+  chain.mined_status = 0
+  job_chain.write_started(plugin, specs(plugin))
+  svc.tick(2000.0)
+  chain.mine()
+  svc.tick(2100.0)
+  recording_config = plugin.config_data
+  plugin.config_data = {"ATTESTATION": {}}  # recording off: the next entry gets no row
+  other = job_chain.write_entry(plugin, "test_ended", specs(plugin, job_id="job-2"), {"job_pass": 1}, tenant_id="tenant-x")
+  plugin.config_data = recording_config
+  gone = CstoreAuditStore(plugin, NAMESPACE).raw_entry(other["seq"])
+  page = _listed(plugin)
+  reasons = {item["seq"]: item["reason"] for item in page["attention"]}
+  assert reasons == {1: "failed", other["seq"]: "no_chain_record"} and gone is not None
+  assert all(set(item) == {"seq", "tenant_id", "reason", "action"} for item in page["attention"])
+
+
+def test_the_entry_detail_checks_the_chain_and_answers_hash_mismatch_unavailable_and_not_found(recording):
+  plugin, chain, svc = recording
+  entry = job_chain.write_started(plugin, specs(plugin, workers={"node-a": {}}))
+  detail = lambda account="admin", tenant=None, seq=entry["seq"]: plugin.get_audit_entry(seq, {"account_id": account}, tenant_id=tenant)
+  assert detail()["data"]["chain_check"] == "not_found" and detail()["data"]["chain"]["state"] == "stored"
+  settle(svc, chain, 2000.0)
+  settle(svc, chain, 2100.0)
+  confirmed = detail()["data"]
+  assert (confirmed["chain_check"], confirmed["entry_hash"], confirmed["chain"]["state"]) == ("confirmed", entry["entry_hash"], "recorded")
+  assert confirmed["node_facts"]["launcher"]["ip"] == "10.1.2.3"
+  tenant_view = detail("alice", "tenant-x")["data"]
+  assert tenant_view["node_facts_masked"] is True and "ip" not in tenant_view["node_facts"]["launcher"] and tenant_view["checked_by"] == "node"
+  chain.down = True
+  assert detail()["data"]["chain_check"] == "unavailable"
+  chain.down = False
+  store = CstoreAuditStore(plugin, NAMESPACE)
+  plugin.chainstore_hset(hkey=store.chain_key, key=f"{entry['seq']:012d}", value={**store.raw_entry(entry["seq"]), "node_count": 9})
+  assert detail()["data"]["chain_check"] == "hash_mismatch"
+  assert detail(seq=99)["status_code"] == 404 and detail(seq=0)["status_code"] == 400 and detail("alice", "tenant-y")["status_code"] == 404
+  assert detail("alice")["status_code"] == 404  # a tenant reader names its tenant
+
+
+def test_the_export_reply_carries_each_rows_chain_state_and_masked_flag_beside_an_unchanged_document(recording):
+  plugin, chain, svc = recording
+  job_chain.write_started(plugin, specs(plugin, workers={"node-a": {}}))
+  settle(svc, chain, 2000.0)
+  settle(svc, chain, 2100.0)
+  tenant = plugin.export_audit_chain({"account_id": "alice"}, tenant_id="tenant-x")
+  assert tenant["chain"] == {"1": {"state": "recorded", "in_trail": True, "tx_hash": tenant["chain"]["1"]["tx_hash"], "masked": True}}
+  assert "chain" not in tenant["data"]["entries"][0] and tenant["data"]["entries"][0]["node_facts_masked"] is True
+  full = plugin.export_audit_chain({"account_id": "admin"})
+  assert "masked" not in full["chain"]["1"] and full["chain"]["1"]["state"] == "recorded"
