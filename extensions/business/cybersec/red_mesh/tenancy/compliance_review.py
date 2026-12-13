@@ -3,13 +3,14 @@
 All entry points run under administration's existing local lock. Assessment receipts repair the
 only cross-row writes (submit and return). The adapter verifies every write by readback.
 """
+from contextlib import nullcontext
 import copy
 import json
 import re
 
 from . import compliance as c
 from .ports import TenantStoreError
-from .policy import TenantPolicyContext, authorize_tenant_operation
+from .policy import TenantPolicyContext, authorize_tenant_operation, resolve_operation_roles
 
 KIND = "framework_assessment_review"
 REVIEW = "compliance_assessments:review"
@@ -81,21 +82,17 @@ def _append(review, entry):
   return updated
 
 
-def reconcile(service, row, sub, repaired=None):
-  """Submission itself is the durable receipt; return receipt lives inside that same submission.
-
-  Never infer actor/time from the retry. Persisted events are compared in full, not merely by id.
-  A return receipt appended here is added to `repaired` (when given), so the caller can audit it.
-  """
+def reconcile(service, row, sub, repaired=None, before_repair=None):
+  """Validate the entire receipt against submission history before any repair write."""
   store, ids = c._store(service), _ids(row, sub)
-  current = store.get(KIND, *ids)
+  stored = store.get(KIND, *ids)
   submitted = event(sub, "submit", sub["actor"], sub["request_id"], time=sub["submitted_at"])
-  if current is None:
-    current = store.put(KIND, *ids, record={"tenant_id": ids[0], "pack_id": ids[1], "assessment_id": ids[2],
-      "submitted_revision": sub["revision"], "fingerprint": sub["fingerprint"],
-      "review_revision": 1, "history": [submitted]})
+  current = stored if stored is not None else {
+    "tenant_id": ids[0], "pack_id": ids[1], "assessment_id": ids[2], "submitted_revision": sub["revision"],
+    "fingerprint": sub["fingerprint"], "review_revision": 1, "history": [submitted]}
   if current["fingerprint"] != sub["fingerprint"] or current["history"][0] != submitted:
     raise TenantStoreError("Review submission binding mismatch")
+  missing = submitted if stored is None else None
   receipt = sub.get("review_return")
   if receipt is not None:
     if not _event_valid(receipt, sub["revision"]) or receipt["action"] != "return":
@@ -104,9 +101,15 @@ def reconcile(service, row, sub, repaired=None):
     if prior is not None and prior != receipt:
       raise TenantStoreError("Review return receipt mismatch")
     if prior is None:
-      current = store.put(KIND, *ids, record=_append(current, receipt))
-      if repaired is not None:
-        repaired.append(copy.deepcopy(receipt))
+      current = _append(current, receipt)
+      missing = receipt
+  if missing is not None:
+    with before_repair(missing) if before_repair else nullcontext(True) as permitted:
+      if not permitted:
+        return current
+      current = store.put(KIND, *ids, record=current)
+    if missing is receipt and repaired is not None:
+      repaired.append(copy.deepcopy(receipt))
   return current
 
 
@@ -127,8 +130,7 @@ def _bound(service, actor, tenant_id, pack_id, revision, snapshot, assessment_id
   context = snapshot.get("historical_context")  # the row keeps its digest; the snapshot document keeps the context
   if (c.context_digest(context) if context is not None else None) != sub.get("context_sha256"):
     raise c._denied(409, "document_integrity")
-  repaired = []
-  return tenant, account, row, sub, reconcile(service, row, sub, repaired), repaired
+  return tenant, account, row, sub
 
 
 def review_status(history, receipt=None):
@@ -184,18 +186,18 @@ def _view(service, tenant, account, row, review, snapshot, replayed=False, repai
     "repaired_return": repaired[0] if repaired else None}
 
 
-def read(service, actor, tenant_id, pack_id, revision, snapshot, assessment_id=c.DEFAULT_ID):
-  tenant, account, row, sub, review, repaired = _bound(service, actor, tenant_id, pack_id, revision, snapshot,
-                                                      assessment_id, c.VIEW)
+def read(service, actor, tenant_id, pack_id, revision, snapshot, assessment_id=c.DEFAULT_ID, before_repair=None):
+  tenant, account, row, sub = _bound(service, actor, tenant_id, pack_id, revision, snapshot, assessment_id, c.VIEW)
+  repaired = []
+  review = reconcile(service, row, sub, repaired, before_repair)
   return _view(service, tenant, account, row, review, snapshot, repaired=repaired)
 
 
 def mutate(service, actor, tenant_id, pack_id, revision, snapshot, action, expected_review_revision, request_id,
-           control_id=None, comment=None, assessment_id=c.DEFAULT_ID):
+           control_id=None, comment=None, assessment_id=c.DEFAULT_ID, before_change=None, before_repair=None, on_replay=None):
   from .administration import _request_id
-  tenant, account, row, sub, review, repaired = _bound(service, actor, tenant_id, pack_id, revision, snapshot,
-                                                      assessment_id, REVIEW)
-  request_id = _request_id(request_id)
+  tenant, account, row, sub = _bound(service, actor, tenant_id, pack_id, revision, snapshot, assessment_id, REVIEW)
+  request_id = _request_id(request_id, require_v4=True)  # reaches the chain as `audit_request_id`
   if action not in ("comment", "approve", "return"):
     raise c._denied(400, "invalid_request")
   if action == "comment":
@@ -209,17 +211,28 @@ def mutate(service, actor, tenant_id, pack_id, revision, snapshot, action, expec
   elif control_id is not None or comment is not None:
     raise c._denied(400, "invalid_request")
   entry = event(sub, action, account.account_id, request_id, control_id=control_id, comment=comment)
+  roles, _ = resolve_operation_roles(account, REVIEW, TenantPolicyContext(
+    tenant["tenant_id"], tenant["active"], tenant["allow_pentester"]))  # the role the authorization above admitted
+  decided = on_replay(entry, "super_tenant_admin" if "super_tenant_admin" in roles else min(roles)) if on_replay else False
+  repaired = []
+  review = reconcile(service, row, sub, repaired, (lambda _: nullcontext(False)) if decided else before_repair)
   prior = next((e for e in review["history"] if e["request_id"] == request_id), None)
   if prior is not None:
     if {k: v for k, v in prior.items() if k != "time"} != {k: v for k, v in entry.items() if k != "time"}:
+      if decided:
+        raise c._denied(404, "not_found")
       raise c._denied(409, "conflict")
     return _view(service, tenant, account, row, review, snapshot, replayed=True, repaired=repaired)
+  if decided:
+    raise c._denied(404, "not_found")
   c._not_archived(row)
   if row["state"] != "submitted" or c.latest_revision(row) != revision:
     raise c._denied(409, "review_not_current")
   if type(expected_review_revision) is not int or expected_review_revision != review["review_revision"]:
     raise c._denied(409, "review_stale", current_review_revision=review["review_revision"])
   updated = _append(review, entry)  # capacity checked before return can change assessment
+  if before_change is not None:
+    before_change()
   if action == "return":
     submissions = [*row["submissions"][:-1], {**sub, "review_return": entry, "reopen_request_id": request_id}]
     row = c._put(service, c._stamp({**row, "state": "draft", "reopened_from": revision,

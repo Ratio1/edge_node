@@ -290,6 +290,7 @@ class TestEngagementDraftRoles(_EngagementDraftCase):
     parent = self.create()["draft_id"]
     engagement_draft_id = self.child(parent)["engagement_draft_id"]
     ok(self, self.upload_pack(engagement_draft_id))
+    self.events.clear()
     calls = {
       "create": lambda actor: self.plugin.create_engagement_draft(actor, parent, str(uuid4()), "X"),
       "update": lambda actor: self.plugin.update_engagement_draft(actor, engagement_draft_id, {"display_name": "Y"}),
@@ -377,18 +378,11 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
     self.assertNotIn("draft_id", stored)
     self.assertNotIn("tenant_id", stored)
     self.assertEqual(self.stored_child(engagement_draft_id)["document"]["document"], slot["document"])
-    # A replacement from another Super-Tenant Admin, from any state; the old file goes after the write.
-    seen = []
-    delete = self.documents.delete
-
-    def observed_delete(ref):
-      seen.append((ref, self.stored_child(engagement_draft_id)["document"]["document"]["ref"]))
-      delete(ref)
-    self.documents.delete = observed_delete
     again = ok(self, self.upload_pack(engagement_draft_id, SCHEDULE_PDF, actor={"account_id": "other-sta"}))
     self.assertEqual((again["document"]["document"]["ref"], again["document"]["document"]["uploaded_by"]),
                      ("doc-2", "other-sta"))
-    self.assertEqual(seen, [("doc-1", "doc-2")])
+    self.assertEqual(self.documents.deleted, [])
+    self.assertEqual(self.documents.envelopes["doc-1"]["sha256"], slot["document"]["sha256"])
     downloaded = ok(self, self.plugin.download_engagement_draft_document(self.actor, engagement_draft_id))
     self.assertEqual(downloaded, {"filename": "pack.pdf", "mime": "application/pdf",
                                   "content_b64": base64.b64encode(SCHEDULE_PDF).decode("ascii"),
@@ -481,11 +475,11 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
     self.assertEqual(draft["document"], {"state": "missing", "document": None, "generated": generated})
     self.assertEqual(self.documents.deleted, ["doc-2"])
     self.assertIn("doc-1", self.documents.envelopes)
-    # `generated` is set by generation alone, from missing here; the previous generated file goes
-    # after the write. Once signed, generation is refused.
+    # Only generation can set this state. Once signed, generation is refused.
     refused(self, self.update_child(engagement_draft_id, {"document": {"state": "generated"}}), 400, "invalid_request")
     again = self.generate_pack(engagement_draft_id, raw=SCHEDULE_PDF)
-    self.assertEqual((again["ref"], self.documents.deleted), ("doc-3", ["doc-2", "doc-1"]))
+    self.assertEqual((again["ref"], self.documents.deleted), ("doc-3", ["doc-2"]))
+    self.assertEqual(self.documents.envelopes["doc-1"]["sha256"], generated["sha256"])
     self.assertEqual(self.stored_child(engagement_draft_id)["document"]["state"], "generated")
     ok(self, self.upload_pack(engagement_draft_id))
     puts = len(self.documents.puts)
@@ -498,6 +492,7 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
     engagement_draft_id = self.child(self.create()["draft_id"])["engagement_draft_id"]
     self.generate_pack(engagement_draft_id)
     ok(self, self.update_child(engagement_draft_id, {"document": {"state": "awaiting_signature"}}))
+    self.events.clear()
     present = []
     delete = self.documents.delete
 
@@ -511,7 +506,7 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
     self.assertEqual(self.documents.deleted, ["doc-1"])
     self.assertIsNone(self.stored_child(engagement_draft_id))
     self.assertEqual(self.events, [("engagement_draft_deleted", {
-      "engagement_draft_id": engagement_draft_id, "actor": "creator", "files_deleted": 1})])
+      "engagement_draft_id": engagement_draft_id, "actor": "creator", "file_count": 1})])
 
   def test_a_draft_without_a_pack_file_is_deleted(self):
     engagement_draft_id = self.child(self.create()["draft_id"])["engagement_draft_id"]
@@ -524,6 +519,7 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
     engagement_draft_id = self.child(self.create()["draft_id"])["engagement_draft_id"]
     self.generate_pack(engagement_draft_id)
     ok(self, self.upload_pack(engagement_draft_id))
+    self.events.clear()
     data = copy.deepcopy(self.store.data)
     refused(self, self.plugin.delete_engagement_draft(self.actor, engagement_draft_id), 409, "draft_has_signed_documents")
     self.assertEqual((self.store.data, self.documents.deleted, self.events), (data, [], []))
@@ -813,8 +809,7 @@ class TestTenantDraftCascade(_EngagementDraftCase):
       self.assertIsNone(self.stored_child(engagement_draft_id))
     self.assertIsNone(self.stored(parent))
     self.assertEqual(self.events[-1], ("tenant_draft_deleted", {
-      "draft_id": parent, "actor": "creator", "files_deleted": 3, "engagement_drafts_deleted": 2,
-      "assets_deleted": 0}))
+      "draft_id": parent, "actor": "creator", "file_count": 3, "child_count": 2}))
 
   def test_a_child_created_meanwhile_is_a_conflict_and_a_failed_child_file_keeps_everything(self):
     parent = self.create()["draft_id"]
@@ -1514,3 +1509,29 @@ class TestEngagementDraftIdsNeverResolve(_EngagementDraftCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestDraftDeletionWriteAhead(_EngagementDraftCase):
+  def test_parent_decision_guards_empty_and_populated_cascade(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    for populated in (False, True):
+      parent = self.create()["draft_id"]
+      if populated:
+        ok(self, self.generate(parent))
+        eid = self.child(parent)["engagement_draft_id"]
+        self.generate_pack(eid)
+        self.asset_in(parent)
+      probe = AdministrativeAuditProbe(self.plugin)
+      probe.check_change(self, lambda: self.plugin.delete_tenant_draft(self.actor, parent), "tenant_draft_deleted",
+                         lambda: (self.store.data, self.documents.envelopes, self.documents.deleted),
+                         object_kind="tenant_draft", object_id=parent)
+
+  def test_engagement_decision_guards_document_and_child_row(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    parent = self.create()["draft_id"]
+    eid = self.child(parent)["engagement_draft_id"]
+    self.generate_pack(eid)
+    probe = AdministrativeAuditProbe(self.plugin)
+    probe.check_change(self, lambda: self.plugin.delete_engagement_draft(self.actor, eid), "engagement_draft_deleted",
+                       lambda: (self.store.data, self.documents.envelopes, self.documents.deleted),
+                       object_kind="engagement_draft", object_id=eid)

@@ -167,6 +167,15 @@ _EFFECT_FIELDS = {
                                    ("tenant_id", str, None)),
   # RM-169 step 4a finding triage (`findings:triage`). `review_at` is whole epoch seconds: the guard
   # checks exact types, so a float is a 400.
+  # RM-115 phase 3: the Navigator audit emitter. The Bearer is a header, so `token` is not a body field;
+  # a null `tenant_id` is sent as an absent key (the guard checks exact types).
+  # One schema: the endpoint's parameters after `token`, and `tenancy/audit_emitter.py` validates the values.
+  "record_audit_event": (("event", str, ""), ("request_id", str, ""), ("tenant_id", str, None),
+                         ("actor", dict, None), ("object_ref", dict, None), ("outcome", str, "allowed"),
+                         ("reason", str, None), ("payload", dict, None),
+                         ("ref_seq", int, 0), ("decision", bool, False),
+                         # RM-292 phase 4b: the signature rides on an access decision (contract §14.4).
+                         ("wallet_signature", dict, None), ("reviewed_intent", dict, None)),
   "update_finding_triage": _JOB_FIELD + (("finding_ids", list, _REQUIRED), ("status", str, _REQUIRED),
                                          ("note", str, ""), ("review_at", int, 0), ("confirm", bool, False),
                                          ("request_actor", dict, None), ("tenant_id", str, None)),
@@ -188,12 +197,18 @@ _READ_PATHS = {"/" + name: fields
 # read -- `Cache-Control: no-store` -- and `get_raw_model_test_evidence` needs it most of all: it
 # returns the decrypted restricted artifact, the raw prompts and model responses of a model test.
 # Header-only: no field validation, no error rebuild, no status rewriting.
-_NO_STORE_PATHS = ("/analyze_job", "/get_raw_model_test_evidence", "/delete_job_engagement")
+_NO_STORE_PATHS = ("/analyze_job", "/get_raw_model_test_evidence", "/delete_job_engagement",
+                   "/get_report_content")
 _LIST_METHODS = ("list_network_jobs", "list_local_jobs")
 # Typed codes that must survive the guard's error rebuild, keyed by path. Without an entry here a
 # status outside {400,401,403,404,405,503} collapses to `unavailable` and the code is destroyed --
 # the failure B6 shipped and had to revert.
 _TYPED_READ_ERRORS = {
+  # RM-115 phase 3: the Navigator tells "entry not appended" from an outage of the endpoint itself.
+  "/record_audit_event": {(503, "audit_append_failed"), (409, "account_changed"),
+                          # RM-292 phase 4b: a typed wallet refusal of a forwarded signature (contract §14.4).
+                          *((400, code) for code in ("wallet_signature_invalid", "wallet_signer_mismatch",
+                                                    "wallet_signature_stale", "wallet_typed_data_mismatch"))},
   "/get_rulebook_assessment_status": {(400, "invalid_profile"), (400, "unsupported_job_type")},
   "/get_rulebook_artifact": {(400, "invalid_profile"), (400, "unsupported_job_type")},
   "/get_rulebook_review": {(400, "invalid_profile"), (400, "unsupported_job_type"),
@@ -279,7 +294,10 @@ def _read_path(path):
   return isinstance(path, str) and path.rstrip("/") in _READ_PATHS
 
 
-def _read_error_response(status, *, code=None, effect_state=None, configuration_error=None):
+_FIELD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
+def _read_error_response(status, *, code=None, effect_state=None, configuration_error=None, field=None):
   from starlette.responses import JSONResponse
   errors = {400: "invalid_request", 401: "unauthorized", 403: "forbidden", 404: "not_found",
             405: "method_not_allowed", 503: "unavailable"}
@@ -304,8 +322,11 @@ def _read_error_response(status, *, code=None, effect_state=None, configuration_
   headers = {"Cache-Control": "no-store"}
   if status == 405:
     headers["Allow"] = "POST"
-  return JSONResponse({"success": False, "error": error, "status_code": status},
-                       status_code=status, headers=headers)
+  body = {"success": False, "error": error, "status_code": status}
+  # RM-292 phase 4b: a typed-data mismatch names the first field that differs (contract §14.4, `detail.field`).
+  if known_typed_error and code == "wallet_typed_data_mismatch" and isinstance(field, str) and _FIELD_NAME.fullmatch(field):
+    body["detail"] = {"field": field}
+  return JSONResponse(body, status_code=status, headers=headers)
 
 
 def _unique_json_object(pairs):
@@ -506,7 +527,8 @@ def install_generated_read_api(app, model_namespace) -> None:
             raw = (detail.get("detail") == code and not any(
               key in detail for key in ("success", "error", "status_code", "result")))
             if error.status_code == status and (typed or raw):
-              return _read_error_response(status, code=code)
+              named = detail.get("detail") if typed else None  # RAW formatting leaves only the code
+              return _read_error_response(status, code=code, field=named.get("field") if isinstance(named, dict) else None)
         if (request.scope.get("path") in ("/get_detection_correlation", "/get_misp_export_status",
             "/get_stix_export_status", "/get_opencti_export_status", "/get_taxii_export_status", "/export_misp_json",
             "/export_stix_json", "/export_siem_events_json")

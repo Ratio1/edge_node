@@ -167,6 +167,7 @@ class ModelTestArchive:
   schema_version: str = MODEL_TEST_ARCHIVE_SCHEMA
   archive_version: int = 1
   redmesh_test_attestation: dict = None
+  start_attestation: dict = None  # RM-295: the jobStarted proof, as a scan archive keeps it
   model_test_raw_evidence: dict = None
   _execution_binding: ExecutionBinding | None = field(init=False, repr=False)
 
@@ -210,6 +211,7 @@ class ModelTestArchive:
       date_created=d.get("date_created", 0),
       date_completed=d.get("date_completed", 0),
       redmesh_test_attestation=d.get("redmesh_test_attestation"),
+      start_attestation=d.get("start_attestation"),
       model_test_raw_evidence=sanitize_raw_evidence_metadata(
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata"),
         request_config=(d.get("job_config") or {}).get("raw_evidence"),
