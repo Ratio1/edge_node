@@ -74,7 +74,8 @@ def export_audit_chain(self, request_actor: dict = None, tenant_id: str = None, 
     if chain_id is not None and chain_id != audit.namespace:
       raise AdministrationDenied(404, "not_found")
     document = export_chain(self, CstoreTenantAdministrationStore(self, audit.namespace), audit,
-                            tenant_id=tenant_id, seq_from=seq_from, seq_to=seq_to)
+                            tenant_id=tenant_id, seq_from=seq_from, seq_to=seq_to,
+                            mask=not host.holds_platform_role(account))
     host.PentesterApi01Plugin._log_audit_event(self, "audit_exported", {
       "actor": account.account_id, "tenant_id": tenant_id, "object_kind": "audit_chain",
       "object_id": f"{document['mode']}:{document['seq_from']}-{document['seq_to']}",

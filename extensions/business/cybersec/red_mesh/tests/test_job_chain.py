@@ -1,0 +1,235 @@
+"""RM-313 Thin V2 WP-4 and WP-8: the job start and end entries, their node facts and masking, and the job's chain."""
+from unittest.mock import patch
+
+import pytest
+
+from extensions.business.cybersec.red_mesh.services import job_chain
+from extensions.business.cybersec.red_mesh.services.audit_export import check_export, export_chain
+from extensions.business.cybersec.red_mesh.tenancy import audit_verify
+from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
+from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+from extensions.business.cybersec.red_mesh.tenancy.audit import mask_node_facts, validate_entry
+from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
+from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+from .test_audit_chainref import NAMESPACE
+from .test_audit_trail import body, plugin_fixture
+from .test_chain_service import ServiceNode
+
+INFO = {"node-a": {"ip": "10.1.2.3"}, "node-b": {"ip": "192.168.7.9"}}
+
+
+def specs(plugin, **extra):
+  return {"job_id": "job-1", "launcher": plugin.ee_addr, "workers": {"node-b": {}, "node-a": {}, "node-c": {}},
+          "execution_binding": {"namespace": NAMESPACE, "tenant_id": "tenant-x"}, "run_mode": "SINGLEPASS", **extra}
+
+
+@pytest.fixture
+def world():
+  node = ServiceNode("node-a")
+  plugin, Plugin = plugin_fixture(node)
+  plugin.config_data = {"ATTESTATION": {}}  # recording off: the entries are written either way
+  plugin._read_node_info = lambda: INFO
+  accounts = {"alice": AccountView("alice", True, tenant_memberships=(TenantMembership("tenant_admin", "tenant-x"),)),
+              "admin": AccountView("admin", True, tenant_memberships=(TenantMembership("super_tenant_admin", None),))}
+
+  class Service:
+    pass
+  service = Service()
+  service.accounts = type("Accounts", (), {"get_account": lambda self, account: accounts.get(account)})()
+  service.authorize_tenant_for_account = lambda account, tenant, operation: None
+  with patch.object(Plugin, "_execution_service", return_value=service):
+    yield node, plugin
+
+
+def stored(node):
+  return CstoreAuditStore(node, NAMESPACE).list()["entries"]
+
+
+def test_the_launcher_writes_one_start_with_sorted_workers_and_full_and_obfuscated_ips_and_others_write_none(world):
+  node, plugin = world
+  entry = job_chain.write_started(plugin, specs(plugin))
+  facts = entry["node_facts"]
+  assert (entry["action"], facts["source"]) == ("test_started", "node_info")
+  assert facts["launcher"] == {"node": "node-a", "ip": "10.1.2.3", "ip_obf": "0x0a03"}
+  assert [(w["node"], w["ip"], w["ip_obf"]) for w in facts["workers"]] == [
+    ("node-a", "10.1.2.3", "0x0a03"), ("node-b", "192.168.7.9", "0xc009"), ("node-c", None, "0x0000")]
+  assert entry["test_mode"] == "singlepass" and entry["node_count"] == 3 and entry["object"] == {"kind": "job", "id": "job-1"}
+  validate_entry({key: value for key, value in entry.items() if key != "_already_decided"}, NAMESPACE)
+  other = specs(plugin, launcher="node-z")
+  assert job_chain.write_started(plugin, other) is None and job_chain.write_ended(plugin, other, {}, 0, None) is None
+  assert len(stored(node)) == 1
+  again = job_chain.write_started(plugin, specs(plugin))  # a second write of the same entry finds the first
+  assert again["entry_hash"] == entry["entry_hash"] and len(stored(node)) == 1
+
+
+def test_start_and_end_name_one_source_and_a_changed_ip_shows_as_two_values(world):
+  node, plugin = world
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}})
+  start = job_chain.write_started(plugin, job)
+  plugin._read_node_info = lambda: {"node-a": {"ip": "10.9.9.9"}}
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  end = job_chain.write_ended(plugin, job, job["workers"], 7.4, "QmReport")
+  assert start["node_facts"]["source"] == end["node_facts"]["source"] == "node_info"
+  assert start["node_facts"]["launcher"]["ip"] == "10.1.2.3" and end["node_facts"]["launcher"]["ip"] == "10.9.9.9"
+  import hashlib
+  assert end["report_sha256"] == hashlib.sha256(b"report-bytes").hexdigest() and end["score"] == 7 and end["job_pass"] == 1
+
+
+def test_node_facts_are_refused_on_another_action_and_old_entries_still_validate_and_hash_the_same(world):
+  node, plugin = world
+  old = CstoreAuditStore(node, NAMESPACE).append(body())
+  validate_entry(old, NAMESPACE)
+  with pytest.raises(AuditStoreError):
+    CstoreAuditStore(node, NAMESPACE).append({**body(), "node_facts": {"source": "node_info", "launcher": {"node": "n", "ip_obf": "0x0000"}, "workers": []}})
+  with pytest.raises(AuditStoreError):
+    CstoreAuditStore(node, NAMESPACE).append({**body(), "action": "test_started", "node_facts": {"source": "other", "launcher": {"node": "n", "ip_obf": "0x0000"}, "workers": []}})
+
+
+def test_the_admin_reply_holds_the_full_ip_and_a_tenant_reader_gets_the_obfuscated_form_with_the_masked_flag(world):
+  node, plugin = world
+  job_chain.write_started(plugin, specs(plugin))
+  admin = plugin.list_audit_events({"account_id": "admin"})["data"]["entries"][0]
+  tenant = plugin.list_audit_events({"account_id": "alice"}, tenant_id="tenant-x")["data"]["entries"][0]
+  assert admin["node_facts"]["launcher"]["ip"] == "10.1.2.3" and "node_facts_masked" not in admin
+  assert tenant["node_facts_masked"] is True
+  assert all("ip" not in fact and fact["ip_obf"] for fact in [tenant["node_facts"]["launcher"], *tenant["node_facts"]["workers"]])
+  assert "10.1.2.3" not in repr(tenant) and "192.168.7.9" not in repr(tenant)
+  assert stored(node)[0]["node_facts"]["launcher"]["ip"] == "10.1.2.3"  # the stored entry and its hash keep the full IP
+
+
+def test_an_export_with_a_masked_entry_verifies_without_a_mismatch_and_lists_it_as_not_recomputed(world):
+  node, plugin = world
+  CstoreAuditStore(node, NAMESPACE).append(body())
+  job_chain.write_started(plugin, specs(plugin))
+  CstoreAuditStore(node, NAMESPACE).append(body())
+  audit = CstoreAuditStore(node, NAMESPACE)
+  store = CstoreTenantAdministrationStore(node, NAMESPACE)
+  masked = export_chain(plugin, store, audit, tenant_id="tenant-x")
+  assert masked["entries"][1]["node_facts_masked"] is True and "10.1.2.3" not in repr(masked)
+  check_export(plugin, masked)
+  result = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
+  assert result["break"] is None and result["ok"] is True and result["not_recomputed"] == [2]
+  full = export_chain(plugin, store, audit, tenant_id="tenant-x", mask=False)
+  assert "node_facts_masked" not in repr(full) and "not_recomputed" not in audit_verify.verify_entries(full["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
+  tampered = [dict(item) for item in masked["entries"]]
+  tampered[1]["entry_hash"] = "ab" * 32  # a changed hash still breaks the link of the entry after it
+  assert audit_verify.verify_entries(tampered, chain_id=NAMESPACE, mode="tenant", top=3)["break"] is not None
+
+
+# --- WP-8: the launch gate, the chain of a job, verification and retry, against the fake chain ----------------------------------
+
+from extensions.business.cybersec.red_mesh.services import chain_service
+from .test_chain_service import FakeChain, settle
+
+
+@pytest.fixture
+def recording(world):
+  node, plugin = world
+  plugin.config_data = node.config_data  # recording on
+  plugin.time = lambda: 1000.0
+  chain = FakeChain()
+  svc = plugin._chain_service = chain_service.ChainService(plugin, client=chain)
+  svc._pause = lambda seconds: chain.mine()  # the chain mines while the gate waits
+  return plugin, chain, svc
+
+
+def test_the_gate_lets_a_launch_go_on_at_a_mined_receipt_before_finality_and_sends_one_transaction(recording):
+  plugin, chain, svc = recording
+  refusal, request_seq = job_chain.gate_launch(plugin, specs(plugin))
+  assert refusal is None and isinstance(request_seq, int)
+  assert len(chain.sent) == 1 and chain.finalized < chain.block  # recorded on chain, not final
+  entry = [e for e in stored(plugin) if e["action"] == "test_start_requested"][0]
+  assert chain.sent[0][1] == [bytes.fromhex(entry["entry_hash"])]
+  assert chain_service.status(plugin, f"audit_entry:{entry['entry_hash']}")["state"] == "sent"
+
+
+@pytest.mark.parametrize("setup,reason", (("revert", "reverted"), ("silent", "timeout")))
+def test_the_gate_refuses_a_launch_whose_start_request_reverts_or_never_mines(recording, setup, reason):
+  plugin, chain, svc = recording
+  if setup == "revert":
+    chain.mined_status = 0
+  else:
+    chain.drop = True
+    clock = iter(range(0, 10 ** 6, 60))
+    svc._mono = lambda: next(clock)
+  refusal, request_seq = job_chain.gate_launch(plugin, specs(plugin), timeout=120)
+  assert (refusal["error"], refusal["reason"]) == ("attestation_failed", reason) and isinstance(request_seq, int)
+  assert "https://" not in str(refusal)
+
+
+def test_a_tick_during_the_gate_does_not_send_a_second_transaction(recording):
+  plugin, chain, svc = recording
+  svc._pause = lambda seconds: (svc.tick(2000.0), chain.mine())
+  assert job_chain.gate_launch(plugin, specs(plugin))[0] is None
+  assert len(chain.sent) == 1
+
+
+def test_the_gate_with_no_chain_recording_refuses_nothing_because_the_launch_never_asks(world):
+  node, plugin = world
+  refusal, _ = job_chain.gate_launch(plugin, specs(plugin))
+  assert refusal["reason"] == "not_configured"  # the launch only calls the gate when recording is on
+
+
+def _two_entries(plugin, job):
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job_chain.write_started(plugin, job)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  return job
+
+
+def test_a_v2_job_verifies_pending_then_ok_at_recorded_and_not_ok_for_a_changed_report_or_another_job(recording):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  verify = lambda job_id="job-1", report=b"report-bytes": job_chain.verify_entries(plugin, job_id, job, report)
+  assert {kind: r["ok"] for kind, r in verify().items()} == {"job_start": None, "test": None}  # stored: pending
+  svc.tick(2000.0)
+  assert {kind: r["ok"] for kind, r in verify().items()} == {"job_start": None, "test": None}  # sent: pending
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  assert {kind: r["ok"] for kind, r in verify().items()} == {"job_start": True, "test": True}
+  assert verify(report=b"changed")["test"]["ok"] is False and verify(report=b"changed")["job_start"]["ok"] is True
+  assert verify(job_id="job-2")["job_start"]["checks"]["names_this_job"] is False
+  assert verify()["job_start"]["chain"]["state"] == "recorded"
+
+
+def test_the_job_chain_view_gives_state_template_chain_id_and_a_failed_rows_reason_and_retry_queues_it_again(recording):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  chain.mined_status = 0
+  svc.tick(2000.0)
+  chain.mine()
+  svc.tick(2100.0)
+  view = job_chain.chain_view(plugin, job)
+  assert view["end"]["state"] == "failed" and view["end"]["reason"] == "reverted" and view["start"]["state"] == "failed"
+  assert view["end"]["explorer_tx_url"] == "https://explorer.example/tx/{tx}" and view["end"]["chain_id"] == 84532
+  assert job_chain.end_status(plugin, job) == "failed"
+  chain.mined_status = 1
+  assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (True, None)
+  assert job_chain.chain_view(plugin, job)["end"]["state"] == "stored"
+  assert len([e for e in stored(plugin) if e["action"] == "test_ended"]) == 1  # one entry per job, however often retried
+
+
+def test_verify_attestation_of_a_v2_job_answers_from_its_entries_and_a_v1_job_is_untouched(recording):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  job["chain_entries"] = {"test_started": job["chain_entries"]["test_started"], "test_ended": job["chain_entries"]["test_ended"]}
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": None, "redmesh_test_attestation": None}, None)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["ok"] is None and set(report["attestations"]) == {"job_start", "test"} and report["linkage"] == {"ok": True, "by": "job_id"}
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  assert PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)["ok"] is True
+  v1 = {key: value for key, value in job.items() if key != "chain_entries"}
+  assert PentesterApi01Plugin.verify_attestation(plugin, "job-1", v1) == {"job_id": "job-1", "ok": None, "attestations": {}}
+
+
+def test_the_refusal_record_of_the_gate_names_its_request_seq_and_no_other_action_may(world):
+  node, plugin = world
+  refused = plugin._log_audit_event("scan_launched_failed", {"job_id": "job-1", "tenant_id": "tenant-x", "actor": "system", "outcome": "failed",
+                                                              "reason": "timeout", "entry_facts": {"request_seq": 4}})
+  assert refused["request_seq"] == 4
+  with pytest.raises(Exception):
+    plugin._log_audit_event("scan_launched", {"job_id": "job-2", "tenant_id": "tenant-x", "actor": "system", "entry_facts": {"request_seq": 4}}, required=True)

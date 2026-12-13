@@ -12,7 +12,7 @@ from ...services.resilience import _safe_log
 from ...tenancy import tenancy_namespace
 from ...tenancy.adapters.cstore_audit import CstoreAuditStore
 from ...tenancy.administration import AdministrationDenied
-from ...tenancy.audit import AUDIT_LOCK, new_body
+from ...tenancy.audit import AUDIT_LOCK, JOB_FIELDS, new_body
 from ...tenancy.audit_emitter import EmitterInvalid, is_access_decision, validate_emitted
 from ...tenancy.identity import IdentityStoreError
 from ...tenancy.ports import AuditRequestConflict, AuditStoreError, TenantStoreError
@@ -169,6 +169,9 @@ def audit_body(self, event_type, details, projection=None):
     body["actor_signature"] = details["actor_signature"]
   if type(details.get("wallet_signed")) is bool:
     body["wallet_signed"] = details["wallet_signed"]
+  facts = details.get("entry_facts")  # RM-313: the job entries' own fields (`services/job_chain.py`); the validator allows them on those actions only
+  if isinstance(facts, dict):
+    body.update({key: value for key, value in facts.items() if key in JOB_FIELDS})
   return body
 
 

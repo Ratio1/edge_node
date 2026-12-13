@@ -6,7 +6,8 @@ from math import isfinite
 from ..constants import JOB_STATUS_RUNNING, RUN_MODE_SINGLEPASS
 from ..models import CStoreJobRunning, WorkerProgress
 from ..repositories import ArtifactRepository, JobStateRepository
-from ..services.config import (attestation_refusal, attestation_status_code, effective_attestation_request,
+from ..services import job_chain
+from ..services.config import (effective_attestation_request,
                                get_model_testing_config)
 from ..services.launch_api import scope_exceeded
 from ..services.redmesh_registry import strip_plaintext
@@ -613,27 +614,12 @@ def launch_model_test(
   if attestation_disabled_code:
     job_specs["attestation_status"] = "disabled"
     job_specs["attestation_failure_reason"] = attestation_disabled_code
+  # RM-313 Thin V2 launch gate, as the network launch: proof required means the start request must be mined first.
+  request_seq = None
   if blockchain_attestation_enabled:
-    submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)
-    try:
-      redmesh_job_start_attestation = (
-        submit_start_attestation(job_id, job_specs, workers)
-        if callable(submit_start_attestation)
-        else None
-      )
-    except Exception as exc:
-      return {
-        "error": "attestation_failed",
-        "detail": f"Blockchain attestation is required but the model-test start attestation failed: {type(exc).__name__} "
-                  f"(attestation status: {attestation_status_code(owner)})",
-      }
-    if not (
-      isinstance(redmesh_job_start_attestation, dict)
-      and redmesh_job_start_attestation.get("tx_hash")
-    ):
-      return attestation_refusal(
-        owner, job_specs, "Blockchain attestation is required but the model-test start attestation failed")
-    job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
+    refusal, request_seq = job_chain.gate_launch(owner, job_specs, actor=created_by_id)
+    if refusal is not None:
+      return refusal
   _emit_timeline(
     owner,
     job_specs,
@@ -652,6 +638,12 @@ def launch_model_test(
   )
   persisted_specs = _write_job_record(owner, job_id, job_specs)
   _write_initial_progress(owner, job_id, execution_node, created_at)
+  # RM-313: the launcher's start entry, after the job record exists; its pointer goes on the record. Never fails the launch.
+  if job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
+    try:
+      persisted_specs = _write_job_record(owner, job_id, {**persisted_specs, "chain_entries": job_specs["chain_entries"]}) or persisted_specs
+    except Exception:
+      pass
   return {
     "job_specs": strip_plaintext(persisted_specs),
     "worker": execution_node,

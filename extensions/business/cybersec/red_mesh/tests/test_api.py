@@ -121,6 +121,12 @@ def _stub_launch_actor(plugin, kind="network", target="192.0.2.10", engagement=_
   plugin._admit_execution = admit
   return plugin
 
+def _recording(plugin):
+  """RM-313: proof needs chain recording; a node without it runs the job with proof disabled."""
+  plugin.cfg_attestation = {"CHAIN_ID": 31337, "RECORD_LOG_ADDRESS": "0x" + "11" * 20, "PRIVATE_KEY": "0x" + "22" * 32}
+  return plugin
+
+
 class TestPhase1ConfigCID(unittest.TestCase):
   """Phase 1: Job Config CID — extract static config from CStore to R1FS."""
 
@@ -1398,32 +1404,47 @@ class TestPhase1ConfigCID(unittest.TestCase):
     job_specs = self._extract_job_specs(plugin, "test-job-attestation-disabled")
     self.assertFalse(job_specs["blockchain_attestation_enabled"])
 
-  def test_launch_requires_start_attestation_when_enabled(self):
-    plugin = self._build_mock_plugin(job_id="test-job-attestation-required")
-    plugin._submit_redmesh_job_start_attestation = MagicMock(return_value=None)
+  def test_launch_requires_start_record_when_enabled(self):
+    """RM-313 launch gate: a start request that is not mined refuses the launch; no job record is written."""
+    plugin = _recording(self._build_mock_plugin(job_id="test-job-attestation-required"))
+    entry = {"seq": 4, "entry_hash": "a" * 64}
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_entry", return_value=entry), \
+         patch("extensions.business.cybersec.red_mesh.services.chain_service.record_now",
+               return_value={"ok": False, "reason": "timeout"}) as record_now:
+      result = self._launch_network(plugin, blockchain_attestation_enabled=True)
 
-    result = self._launch_network(plugin, blockchain_attestation_enabled=True)
-
-    self.assertEqual(result["error"], "attestation_failed")
-    plugin._submit_redmesh_job_start_attestation.assert_called_once()
+    self.assertEqual((result["error"], result["reason"]), ("attestation_failed", "timeout"))
+    record_now.assert_called_once()
     self.assertFalse(plugin.chainstore_hset.called)
+    refused = [c.args for c in plugin._log_audit_event.call_args_list if c.args[0] == "scan_launched_failed"]
+    self.assertTrue(all(args[1].get("entry_facts") == {"request_seq": 4} for args in refused))
 
-  def test_launch_persists_start_attestation_when_enabled(self):
-    plugin = self._build_mock_plugin(job_id="test-job-attestation-start")
-    plugin._submit_redmesh_job_start_attestation = MagicMock(
-      return_value={"tx_hash": "0xstart", "job_id": "test-job-attestation-start"}
-    )
-
-    result = self._launch_network(plugin, blockchain_attestation_enabled=True)
+  def test_launch_persists_start_record_when_enabled(self):
+    plugin = _recording(self._build_mock_plugin(job_id="test-job-attestation-start"))
+    entry = {"seq": 4, "entry_hash": "a" * 64}
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_entry", return_value=entry), \
+         patch("extensions.business.cybersec.red_mesh.services.chain_service.record_now", return_value={"ok": True, "state": "sent"}):
+      result = self._launch_network(plugin, blockchain_attestation_enabled=True)
 
     self.assertNotIn("error", result)
-    job_specs = self._extract_job_specs(plugin, "test-job-attestation-start")
+    job_specs = [c[1]["value"] for c in plugin.chainstore_hset.call_args_list if c[1].get("key") == "test-job-attestation-start"][-1]
     config_dict = plugin.r1fs.add_json.call_args_list[0][0][0]
     self.assertTrue(config_dict["blockchain_attestation_enabled"])
     self.assertTrue(config_dict["start_attestation_required"])
     self.assertTrue(config_dict["end_attestation_required"])
-    self.assertEqual(job_specs["redmesh_job_start_attestation"]["tx_hash"], "0xstart")
+    self.assertNotIn("redmesh_job_start_attestation", job_specs)  # no V1 `jobStarted`
+    self.assertEqual(job_specs["chain_entries"]["test_started"], {"seq": 4, "entry_hash": "a" * 64})
     self.assertTrue(job_specs["blockchain_attestation_enabled"])
+
+  def test_launch_with_proof_but_no_chain_recording_runs_with_proof_disabled(self):
+    plugin = self._build_mock_plugin(job_id="test-job-attestation-off")
+    with patch("extensions.business.cybersec.red_mesh.services.chain_service.record_now") as record_now:
+      result = self._launch_network(plugin, blockchain_attestation_enabled=True)
+
+    self.assertNotIn("error", result)
+    record_now.assert_not_called()
+    job_specs = self._extract_job_specs(plugin, "test-job-attestation-off")
+    self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]), ("disabled", "not_configured"))
 
   def test_launch_webapp_scan_persists_secret_ref_not_inline_passwords(self):
     """Webapp launch stores a separate secret blob and persists only secret_ref in JobConfig."""
@@ -2113,7 +2134,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     # The node's configured allowlist still reaches the worker, which enforces its path scopes.
     self.assertEqual(config_dict["target_allowlist"], ["example.com", "/api/"])
     self.assertEqual((config_dict["scope_id"], config_dict["authorization_ref"]), ("", ""))
-    audit_payload = plugin._log_audit_event.call_args[0][1]
+    audit_payload = plugin._log_audit_event.call_args_list[0][0][1]  # RM-313: `test_started` follows the launch event
     self.assertEqual(audit_payload["engagement_id"], "en_00000000-0000-4000-8000-000000000003")
     self.assertEqual(audit_payload["engagement_hash"], "e" * 64)
     self.assertNotIn("scope_id", audit_payload)
@@ -3784,18 +3805,20 @@ class TestPhase2PassFinalization(unittest.TestCase):
       "blockchain_attestation_enabled": True,
     })
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xend"})
+    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xunexpected"})
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
+    _recording(plugin)
 
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+    with patch(f"extensions.business.cybersec.red_mesh.services.job_chain.write_ended", return_value={"seq": 9, "entry_hash": "b" * 64}) as write_ended:
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
 
     self.assertEqual(job_specs["job_status"], "FINALIZED")
-    plugin._submit_redmesh_test_attestation.assert_called_once()
-    pass_report_dict = plugin.r1fs.add_json.call_args_list[1][0][0]
-    self.assertEqual(pass_report_dict["redmesh_test_attestation"]["tx_hash"], "0xend")
+    write_ended.assert_called_once()
+    plugin._submit_redmesh_test_attestation.assert_not_called()  # RM-313: no V1 `testCompleted`
+    self.assertEqual(job_specs["attestation_status"], "submitted")
     plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
 
   def test_finalization_required_end_attestation_failure_keeps_job_finalized(self):
@@ -3817,13 +3840,14 @@ class TestPhase2PassFinalization(unittest.TestCase):
       "blockchain_attestation_enabled": True,
     })
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
+    _recording(plugin)
 
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_ended", return_value=None):
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
 
     # RM-221: the scan finished; only the attestation is failed, and the results stay.
     self.assertEqual(job_specs["job_status"], "FINALIZED")
@@ -3849,13 +3873,14 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "blockchain_attestation_enabled": True})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(side_effect=ValueError("the report QmSECRETCID cannot be read"))
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
+    _recording(plugin)
 
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_ended", side_effect=ValueError("the report QmSECRETCID cannot be read")):
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
 
     logged = " ".join(str(call.args) for call in plugin.P.call_args_list)
     self.assertIn("ValueError", logged)
@@ -3863,7 +3888,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertEqual(job_specs["attestation_failure_reason"], "submit_failed")
 
   def test_finalization_with_proof_disabled_marks_the_attestation_disabled_and_fails_nothing(self):
-    """RM-295: a registry that became unusable since the launch disables the proof; nothing is failed or retried."""
+    """RM-295/RM-313: a node whose chain recording is not configured disables the proof; nothing is failed or retried."""
     PentesterApi01Plugin = self._get_plugin_class()
     plugin, job_specs = self._build_finalize_plugin()
     job_specs["blockchain_attestation_enabled"] = True
@@ -3878,7 +3903,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "blockchain_attestation_enabled": True})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
     plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
-    plugin.get_attestation_status = MagicMock(return_value={"state": "disabled", "code": "registry_address_missing"})
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -3889,37 +3913,8 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertEqual(job_specs["job_status"], "FINALIZED")
     plugin._submit_redmesh_test_attestation.assert_not_called()
     self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]),
-                     ("disabled", "registry_address_missing"))
+                     ("disabled", "not_configured"))
     self.assertNotIn("attestation_failed", [c.args[1] for c in plugin._emit_timeline_event.call_args_list])
-
-  def test_finalization_during_an_rpc_error_marks_the_attestation_failed_and_retryable(self):
-    """RM-295: an RPC error is not a definitive reason; the job's start proof may be on chain, so the end
-    proof stays required, the attestation is `failed` with reason `rpc_unavailable`, and a retry can submit it."""
-    PentesterApi01Plugin = self._get_plugin_class()
-    plugin, job_specs = self._build_finalize_plugin()
-    job_specs["blockchain_attestation_enabled"] = True
-    job_specs["end_attestation_required"] = True
-    report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
-    plugin._get_aggregated_report = MagicMock(return_value={
-      "open_ports": [80], "service_info": {}, "web_tests_info": {},
-      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1, "port_protocols": {},
-    })
-    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
-    plugin._get_job_config = MagicMock(return_value={"target": "example.com", "blockchain_attestation_enabled": True})
-    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
-    plugin.get_attestation_status = MagicMock(return_value={"state": "disabled", "code": "rpc_unavailable"})
-    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
-    plugin._emit_timeline_event = MagicMock()
-    plugin._build_job_archive = MagicMock()
-    plugin._clear_live_progress = MagicMock()
-
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
-
-    self.assertEqual(job_specs["job_status"], "FINALIZED")
-    self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]),
-                     ("failed", "rpc_unavailable"))
 
   def _build_aborted_graybox_plugin(self, *, probes_attempted, job_pass=1, run_mode="SINGLEPASS",
                                     llm_enabled=True):

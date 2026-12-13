@@ -9,6 +9,7 @@ from ...services.demo_audit import is_demo_tenant_id
 from ...services.resilience import _safe_log
 from ...tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from ...tenancy.administration import AdministrationDenied
+from ...tenancy.audit import mask_node_facts
 from ...tenancy.audit_checkpoints import entry_anchor
 from ...tenancy.identity import resolve_actor
 from ...tenancy.ports import AuditStoreError, TenantStoreError
@@ -58,7 +59,8 @@ def list_audit_events(self, request_actor: dict = None, tenant_id: str = None,
       except Exception as exc:
         _safe_log(self, f"Audit checkpoints could not be listed: {type(exc).__name__}", color="y")
         anchor_of = lambda seq: "unknown"
-    data["entries"] = [{**entry, "anchor": anchor_of(entry["seq"])} for entry in data["entries"]]
+    shown = (lambda entry: entry) if admin else mask_node_facts  # the full node IP is for the platform admin only (RM-313 design 7)
+    data["entries"] = [{**shown(entry), "anchor": anchor_of(entry["seq"])} for entry in data["entries"]]
     return {"success": True, "data": data}
   except AdministrationDenied as exc:
     return {"success": False, "error": exc.error, "status_code": exc.status_code}

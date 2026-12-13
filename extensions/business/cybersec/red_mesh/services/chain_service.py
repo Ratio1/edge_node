@@ -24,6 +24,7 @@ simplicity: every open row of the node is read once per tick and a JSON-RPC answ
 a few hundred open rows or an RPC endpoint returns bodies of megabytes.
 """
 import hashlib
+import threading
 import time
 from types import SimpleNamespace
 
@@ -43,6 +44,7 @@ STATUS_REFRESH_SECONDS = 300.0  # an unchanged chain status is written again aft
 BACKOFF_SECONDS = (120.0, 240.0, 480.0, 960.0, 1920.0)  # the wait before resend 1 to 5 of a row with no receipt
 MAX_RESENDS = len(BACKOFF_SECONDS)
 JITTER_MS = 5000
+POLL_SECONDS = 2.0  # `record_now` asks for the receipt this often
 LOOKUP_WAIT_SECONDS = 30.0  # a broadcast whose answer was lost is looked up, and sent again only when the node still does not know it after this long
 _FUNDS = ("insufficient_funds", "over_cost_cap", "wrong_chain", "l1_fee_unavailable")  # V1 codes `RegistryError` carries
 _RETRY_AT_NEXT_TICK = ("nonce too low", "replacement transaction underpriced", "replacement underpriced", "underpriced")
@@ -250,6 +252,9 @@ class ChainService:
     self._logged = None
     self._slot = None
     self._error = None
+    self._lock = threading.Lock()  # held by whoever signs and sends: the tick, or `record_now`; the nonce is read and used under it
+    self._pause = time.sleep  # tests replace these two to run a wait without waiting
+    self._mono = time.monotonic
 
   # -- small things --
 
@@ -276,12 +281,12 @@ class ChainService:
     except Exception:
       pass
 
-  def _w3(self, cfg, started):
+  def _w3(self, cfg, started, budget=TICK_BUDGET_SECONDS):
     client = self._client
     if client is None:
       url = cfg["RPC_URL"] or self.owner._attestation_rpc_url()
       client = HttpRpcClient(url)
-    return _BudgetedWeb3(RpcW3(client, cfg["RPC_TIMEOUT_SECONDS"]), budget_check(time.monotonic, started, TICK_BUDGET_SECONDS))
+    return _BudgetedWeb3(RpcW3(client, cfg["RPC_TIMEOUT_SECONDS"]), budget_check(time.monotonic, started, budget))
 
   def _note(self, code, now):
     """Keep the node's last chain error (`None` clears it): in memory for `health`, and in CStore for the page banner. Written when the
@@ -323,7 +328,7 @@ class ChainService:
     row = self.refs.get(ref)
     if not isinstance(row, dict):
       return None
-    keys = ("state", "tx_hash", "block", "chain_time", "in_trail", "attempts", "resends", "stored_at", "sent_at", "recorded_seen_at")
+    keys = ("state", "tx_hash", "block", "chain_time", "in_trail", "attempts", "resends", "stored_at", "sent_at", "recorded_seen_at", "reason")
     return {"ref": ref, **{key: row.get(key) for key in keys}}
 
   def health(self):
@@ -337,6 +342,116 @@ class ChainService:
             "last_error": dict(self.last_error) if self.last_error else None,
             "finality_tag": cfg["FINALITY_TAG"],
             "explorer_tx_url": cfg["EXPLORER_TX_URL"] or None}
+
+  def check(self, event_type, content_hash):
+    """The detail chain check of one record: one read at `FINALITY_TAG`. `("confirmed", chain_time)`, `("not_found", None)` or
+    `("unavailable", None)` (recording off, no answer): never "ok" from a read that did not happen. Never raises."""
+    try:
+      cfg = get_attestation_config(self.owner)
+      if not cfg["RECORDING"]:
+        return "unavailable", None
+      event = chain_events.get(event_type)
+      w3 = self._w3(cfg, time.monotonic())
+      found = event.read_back(w3, cfg[event.contract], content_hash, cfg["FINALITY_TAG"])
+      return ("confirmed", int(found)) if found else ("not_found", None)
+    except Exception:
+      return "unavailable", None
+
+  def requeue(self, ref):
+    """A `failed` row goes back to `stored` with its resend count reset (the retry of a job whose record failed). Any other row is left
+    as it is. Returns `{state, ref}`, or None when there is no such row."""
+    refs = self.refs
+    row = refs.get(ref)
+    if not isinstance(row, dict):
+      return None
+    if row.get("state") == "failed":
+      row = refs.apply(ref, row, {"state": "stored", "resends": 0, "attempts": 0, "tx_hash": None, "signed_tx": None, "signed_at": None,
+                                  "first_sent_block": None, "sent_at": None}, False)
+      refs.add_open(ref, self._now())
+    return {"state": row["state"], "ref": ref}
+
+  def record_now(self, event_type, payload, timeout=120):
+    """The one call that waits for the chain (the launch gate, design 17). It works on the row `enqueue` makes, so there is one row, one
+    transaction and one nonce path. A mined receipt with status 1 for a hash the contract holds is `ok` (no finality is awaited: the sweep
+    moves the row to `recorded` later). Up to `RETRIES` attempts of `timeout` seconds: a resend is safe because the contract skips a known
+    hash. Returns `{ok, state, tx_hash, reason}`; never raises. Reasons: `reverted`, `timeout`, `rpc_error`, a start-up check code
+    (`not_configured`, `chain_id_mismatch`, `no_code`, `sender_mismatch`, `insufficient_funds`, `finality_tag_unsupported`) or a fee code."""
+    try:
+      cfg = get_attestation_config(self.owner)
+      if not cfg["RECORDING"]:
+        return {"ok": False, "reason": "not_configured"}
+      queued = self.enqueue(event_type, payload)
+      if queued["state"] in ("off", "not_author", "unqueued"):
+        return {"ok": False, "reason": "not_configured" if queued["state"] == "off" else queued["state"]}
+    except Exception:
+      return {"ok": False, "reason": "unqueued"}
+    try:
+      if not self._lock.acquire(timeout=timeout):
+        return {"ok": False, "reason": "timeout"}
+    except Exception:
+      return {"ok": False, "reason": "timeout"}
+    try:
+      return self._record_locked(cfg, chain_events.get(event_type), queued["ref"], timeout)
+    except _BudgetSpent:
+      return {"ok": False, "reason": "timeout"}
+    except Exception as exc:
+      code = _code_of(exc)
+      self._note(code, self._now())
+      return {"ok": False, "reason": code if code in _FUNDS or code == "reverted" else "rpc_error"}
+    finally:
+      self._lock.release()
+
+  def _record_locked(self, cfg, event, ref, timeout):
+    retries = max(int(cfg["RETRIES"] or 1), 1)
+    started = time.monotonic()
+    w3 = self._w3(cfg, started, budget=timeout * retries + TICK_BUDGET_SECONDS)
+    refs = self.refs
+    if not self.passed:  # a gate does not wait for the 10-minute recheck: it asks now
+      code = self._run_checks(w3, cfg)
+      if code:
+        self.state, self.next_check = code, self._now() + STARTUP_RECHECK_SECONDS
+        self._note(code, self._now())
+        return {"ok": False, "reason": code}
+      self.passed, self.state = True, "ok"
+    last = "timeout"
+    for attempt in range(retries):
+      row = refs.get(ref)
+      if not isinstance(row, dict) or row.get("state") == "failed":
+        return {"ok": False, "reason": "reverted"}
+      if row["state"] == "recorded":
+        return {"ok": True, "state": "recorded", "tx_hash": row.get("tx_hash")}
+      now = self._now()
+      if row["state"] == "stored" or attempt > 0:
+        if row["state"] == "stored" and row.get("signed_tx") and w3.eth.get_transaction(row["signed_tx"]):
+          row = refs.apply(ref, row, {"state": "sent", "tx_hash": row["signed_tx"], "sent_at": now, "attempts": row.get("attempts", 0) + 1}, False)
+        else:
+          if self._broadcast(w3, cfg, refs, {ref: row}, event, [(ref, row)], now) is None:
+            last = "rpc_error"
+            continue  # another node took the nonce: sign again with a fresh one
+          row = refs.get(ref)
+      receipt = self._wait(w3, row["tx_hash"], timeout)
+      if receipt is None:
+        last = "timeout"
+        continue
+      if receipt.get("status") != 1:
+        refs.apply(ref, row, {"state": "failed", "reason": "reverted"}, event.check is None)
+        self._note("reverted", self._now())
+        return {"ok": False, "reason": "reverted", "tx_hash": row["tx_hash"]}
+      if event.read_back(w3, cfg[event.contract], row["content_hash"], "latest"):
+        return {"ok": True, "state": "sent", "tx_hash": row["tx_hash"]}
+      last = "rpc_error"  # a status-1 receipt and no record: nothing was recorded
+    return {"ok": False, "reason": last, **({"tx_hash": refs.get(ref).get("tx_hash")} if last == "timeout" else {})}
+
+  def _wait(self, w3, tx_hash, timeout):
+    """The receipt of `tx_hash`, polled until `timeout` seconds have passed; None when it did not come."""
+    end = self._mono() + timeout
+    while True:
+      receipt = w3.eth.get_transaction_receipt(tx_hash)
+      if receipt is not None:
+        return receipt
+      if self._mono() >= end:
+        return None
+      self._pause(POLL_SECONDS)
 
   def tick_if_due(self):
     """One tick per `TICK_SECONDS`, at this node's phase. Returns the tick's summary, or None when it is not due or recording is off."""
@@ -360,6 +475,14 @@ class ChainService:
   def tick(self, now):
     """The steps of design 5 in order: trail checks (local), the start-up checks, settle, send. Never raises."""
     summary = {"settled": 0, "sent": 0, "failed": 0}
+    if not self._lock.acquire(blocking=False):
+      return summary  # a `record_now` holds the send path: this tick is skipped, never raced
+    try:
+      return self._tick(now, summary)
+    finally:
+      self._lock.release()
+
+  def _tick(self, now, summary):
     started = time.monotonic()
     try:
       cfg = get_attestation_config(self.owner)
@@ -478,7 +601,7 @@ class ChainService:
         row = rows[field] = refs.apply(field, row, {"state": "sent", "tx_hash": row["signed_tx"], "sent_at": now,
                                                     "attempts": row.get("attempts", 0) + 1}, False)  # the node holds it: it is sent
       if receipt is not None and receipt.get("status") != 1:
-        rows[field] = self._finish(refs, event, field, row, {"state": "failed"})
+        rows[field] = self._finish(refs, event, field, row, {"state": "failed", "reason": "reverted"})
         self._error = "reverted"
         summary["failed"] += 1
         continue
@@ -518,60 +641,66 @@ class ChainService:
     if now - (row.get("sent_at") or 0) < BACKOFF_SECONDS[min(row.get("resends", 0), MAX_RESENDS - 1)]:
       return False
     if row.get("resends", 0) >= MAX_RESENDS:
-      self._finish(refs, event, field, row, {"state": "failed"})
+      self._finish(refs, event, field, row, {"state": "failed", "reason": "resends_exhausted"})
       summary["failed"] += 1
       return False
     return True
 
   def _send(self, w3, cfg, refs, rows, awaiting, now, summary):
-    """Step 3: one transaction for the oldest rows of the first type that has any. `sent` is written after the broadcast answered."""
-    from eth_account import Account
+    """Step 3: one transaction for the oldest rows of the first type that has any."""
     for name, event in chain_events.EVENTS.items():
       due = [(field, row) for field, row in rows.items()
              if row["event_type"] == name and self._due(refs, event, field, row, awaiting, now, summary)]
       if not due:
         continue
       chunk = due[:event.batch]
-      address = cfg[event.contract]
-      key = cfg["PRIVATE_KEY"]  # a local: the key is read for this call only
-      args = event.batch_args([event.item(row) for _, row in chunk])
-      raw, tx_hash, _ = registry.sign_registry_call(w3, key, address, event.function, args, chain_id=cfg["CHAIN_ID"],
-                                                    max_cost_wei=cfg["MAX_TX_COST_WEI"] or None)
-      block = int(w3.eth.block_number)
-      for field, row in chunk:  # the signed hash is kept before the broadcast: a lost answer is looked up, not sent again every tick
-        marks = {"signed_tx": tx_hash, "signed_at": now}
-        if row.get("first_sent_block") is None:
-          marks["first_sent_block"] = block
-        try:
-          rows[field] = refs.apply(field, row, marks, False)
-        except Exception as exc:
-          self._log(f"signed hash not written ({type(exc).__name__}).")
-      try:
-        answered = w3.eth.send_raw_transaction(raw)
-      except _BudgetSpent:
-        raise
-      except Exception as exc:
-        text = _message(exc)
-        if isinstance(exc, RpcError) and not any(item in text for item in _KNOWN):
-          self._forget_signed(refs, rows, chunk)  # the node answered with an error: it did not take the transaction
-        if any(item in text for item in _KNOWN):
-          answered = tx_hash  # the node already holds this transaction: it is sent
-        elif any(item in text for item in _RETRY_AT_NEXT_TICK):
-          return  # another node took the nonce: the rows are unchanged and the next tick signs again
-        else:
-          raise
-      sent_hash = registry._tx_hash_hex(answered) if answered else tx_hash
-      for field, row in chunk:
-        row = rows[field]
-        again = row["state"] == "sent"
-        try:
-          rows[field] = refs.apply(field, row, {"state": "sent", "tx_hash": sent_hash, "sent_at": now,
-                                                "attempts": row.get("attempts", 0) + 1,
-                                                "resends": row.get("resends", 0) + (1 if again else 0)}, False)
-        except Exception as exc:
-          self._log(f"row not written ({type(exc).__name__}).")
-      summary["sent"] += len(chunk)
+      if self._broadcast(w3, cfg, refs, rows, event, chunk, now) is not None:
+        summary["sent"] += len(chunk)
       return
+
+  def _broadcast(self, w3, cfg, refs, rows, event, chunk, now):
+    """Sign and broadcast the rows of `chunk` as one transaction; the shared send path of the tick and of `record_now`. `sent` and the
+    transaction hash are written only after the broadcast answered (a hash, or "already known"). Returns that hash, or None when another node
+    took the nonce (the rows are unchanged and the next signing reads a new one). Any other error is raised."""
+    address = cfg[event.contract]
+    key = cfg["PRIVATE_KEY"]  # a local: the key is read for this call only
+    args = event.batch_args([event.item(row) for _, row in chunk])
+    raw, tx_hash, _ = registry.sign_registry_call(w3, key, address, event.function, args, chain_id=cfg["CHAIN_ID"],
+                                                  max_cost_wei=cfg["MAX_TX_COST_WEI"] or None)
+    block = int(w3.eth.block_number)
+    for field, row in chunk:  # the signed hash is kept before the broadcast: a lost answer is looked up, not sent again every tick
+      marks = {"signed_tx": tx_hash, "signed_at": now}
+      if row.get("first_sent_block") is None:
+        marks["first_sent_block"] = block
+      try:
+        rows[field] = refs.apply(field, row, marks, False)
+      except Exception as exc:
+        self._log(f"signed hash not written ({type(exc).__name__}).")
+    try:
+      answered = w3.eth.send_raw_transaction(raw)
+    except _BudgetSpent:
+      raise
+    except Exception as exc:
+      text = _message(exc)
+      if isinstance(exc, RpcError) and not any(item in text for item in _KNOWN):
+        self._forget_signed(refs, rows, chunk)  # the node answered with an error: it did not take the transaction
+      if any(item in text for item in _KNOWN):
+        answered = tx_hash  # the node already holds this transaction: it is sent
+      elif any(item in text for item in _RETRY_AT_NEXT_TICK):
+        return None
+      else:
+        raise
+    sent_hash = registry._tx_hash_hex(answered) if answered else tx_hash
+    for field, row in chunk:
+      row = rows[field]
+      again = row["state"] == "sent"
+      try:
+        rows[field] = refs.apply(field, row, {"state": "sent", "tx_hash": sent_hash, "sent_at": now,
+                                              "attempts": row.get("attempts", 0) + 1,
+                                              "resends": row.get("resends", 0) + (1 if again else 0)}, False)
+      except Exception as exc:
+        self._log(f"row not written ({type(exc).__name__}).")
+    return sent_hash
 
 
 # --- the plugin-facing interface (functions on the owner plugin, like `sweep_if_due`) ----------------------------------------
@@ -608,6 +737,30 @@ def status(owner, ref):
 def health(owner):
   """`{configured, state, chain_id, contract, sender_ok, funds, last_error, finality_tag, explorer_tx_url}`: no key, no endpoint."""
   return service(owner).health()
+
+
+def record_now(owner, event_type, payload, timeout=120):
+  """The blocking write of the launch gate: `{ok, state, tx_hash, reason}`. Never raises."""
+  try:
+    return service(owner).record_now(event_type, payload, timeout)
+  except Exception:
+    return {"ok": False, "reason": "rpc_error"}
+
+
+def check(owner, event_type, content_hash):
+  """`(verdict, chain_time)` of the detail chain check; see `ChainService.check`. Never raises."""
+  try:
+    return service(owner).check(event_type, content_hash)
+  except Exception:
+    return "unavailable", None
+
+
+def requeue(owner, ref):
+  """A `failed` row back to `stored`; `{state, ref}` or None. Never raises."""
+  try:
+    return service(owner).requeue(ref)
+  except Exception:
+    return None
 
 
 def tick_if_due(owner):

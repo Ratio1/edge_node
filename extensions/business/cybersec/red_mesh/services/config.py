@@ -550,26 +550,20 @@ def _factory_pin_state(address, id_hash):
 
 
 def effective_attestation_request(owner, requested, *, finalizing=False):
-  """RM-295: (required, disabled_code) for a launch or a finalization that asks for on-chain proof.
+  """(required, disabled_code) for a launch or a finalization that asks for on-chain proof.
 
-  Without a usable registry (no or invalid address, the shared registry's address, a wrong chain, no
-  code, or `PROOF: disabled`) the job runs normally with proof disabled: `required` is False and
-  `disabled_code` names why. An RPC error is the one exception that depends on when it happens. At
-  launch it disables proof for that launch. At finalization the proof stays required: the submit then
-  submits nothing and the attestation is marked `failed` with reason `rpc_unavailable`, which
-  `retry_job_attestation` accepts once the RPC recovers (the job's start proof may already be on chain).
+  RM-313 Thin V2: the proof is the entry hash of the start and end entries on the record log, so it needs chain recording
+  (`CHAIN_ID`, `RECORD_LOG_ADDRESS` and the sender key). Without it the job runs normally with proof disabled
+  (`not_configured`, shown on the job). A configured chain that then fails a start-up check is not decided here: the launch
+  gate (`job_chain.gate_launch`) refuses with the check's code, because the user asked for proof, and the end is never gated.
   """
   if not requested:
     return False, None
-  get_status = getattr(owner, "get_attestation_status", None)
-  if not callable(get_status):
-    return True, None
-  status = get_status()
-  if status["state"] == "disabled":
-    if finalizing and status["code"] == "rpc_unavailable":
-      return True, None
-    return False, status["code"]
-  return True, None
+  try:
+    recording = bool(get_attestation_config(owner)["RECORDING"])
+  except Exception:
+    recording = False
+  return (True, None) if recording else (False, "not_configured")
 
 
 def attestation_status_code(owner):

@@ -12,6 +12,7 @@ import tempfile
 from urllib.parse import urlparse
 
 from ..constants import RUN_MODE_SINGLEPASS, RUN_MODE_CONTINUOUS_MONITORING
+from ..services import job_chain
 from ..services import redmesh_registry as registry
 from ..services.config import get_attestation_config
 from ..services.resilience import run_bounded_retry
@@ -709,6 +710,14 @@ class _AttestationMixin:
           return records, "archive_unavailable"
     return records, None
 
+  def _v2_report_bytes(self, job_record):
+    """The report bytes of a V2 job's end entry check, or None when they cannot be read (the digest then stays unchecked)."""
+    try:
+      cid = self._resolve_attestation_report_cid(job_record.get("workers") or {}, preferred_cid=None)
+      return self._attestation_report_bytes(cid)
+    except Exception:
+      return None
+
   def verify_attestation(self, job_id: str, job_record: dict = None):
     """Recompute every commitment of a job's stored attestations and compare them with the chain.
 
@@ -731,9 +740,20 @@ class _AttestationMixin:
     if mismatch:
       return {"job_id": job_id, "ok": False, "reason": mismatch, "attestations": {}}
     kinds = (("job_start", "redmesh_job_start_attestation"), ("test", "redmesh_test_attestation"))
+    # RM-313 Thin V2: a side of the job that is an audit entry on the chain service is verified from the entry; a V1 side as before.
+    v2 = {}
+    if isinstance(job_record.get("chain_entries"), dict):
+      try:
+        v2 = job_chain.verify_entries(self, job_id, job_record, self._v2_report_bytes(job_record))
+      except Exception:
+        v2 = {}
     checked = {kind: records[field] for kind, field in kinds
-               if isinstance(records[field], dict)
+               if kind not in v2 and isinstance(records[field], dict)
                and (records[field].get("commitment_plaintext") or records[field].get("commitments"))}
+    if v2 and not checked:
+      oks = [r["ok"] for r in v2.values()]
+      return {"job_id": job_id, "ok": False if False in oks else (None if None in oks else True), "attestations": v2,
+              "linkage": job_chain.linkage(v2, None, job_id)}
     if not checked:
       return {"job_id": job_id, "ok": None, "attestations": {}}
     # A record without its preimage is classified first: it needs neither a pinned registry nor the chain.
@@ -765,7 +785,13 @@ class _AttestationMixin:
     ok = all(r["ok"] for r in results.values())
     if any(r.get("reason") == "preimage_missing" for r in results.values()):
       report["reason"] = "preimage_missing"
-    if len(checked) == 2 and not report.get("reason"):
+    if v2:  # a V1 start with a V2 end (or the reverse): linked by job id, the V1 plaintext names it
+      results.update(v2)
+      oks = [r["ok"] for r in results.values()]
+      ok = False if False in oks else (None if None in oks else True)
+      report["linkage"] = job_chain.linkage(v2, checked.get("job_start"), job_id)
+      ok = ok and report["linkage"]["ok"] if ok is not False else False
+    elif len(checked) == 2 and not report.get("reason"):
       linkage = registry.verify_linkage(checked["job_start"], checked["test"])
       report["linkage"] = linkage
       ok = ok and linkage["ok"]

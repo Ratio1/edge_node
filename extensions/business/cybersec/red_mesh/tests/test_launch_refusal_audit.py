@@ -166,7 +166,7 @@ def test_admitted_launch_logs_only_scan_launched():
     result = launch(fixture)
     assert result["job_config"]["engagement_id"] == fixture.engagement_id
     events = [call[0][0] for call in fixture.owner_plugin._log_audit_event.call_args_list]
-    assert events == ["scan_launched"]
+    assert events == ["scan_launched", "test_started"]  # RM-313: the launcher's start entry follows the launch event
 
 
 def test_a_missed_launch_audit_append_never_blocks_the_launch():

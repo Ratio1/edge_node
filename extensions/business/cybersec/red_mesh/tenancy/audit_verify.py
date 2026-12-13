@@ -14,7 +14,7 @@ Two modes (contract multi-tenant-workspaces.md §Audit anchoring):
 import hashlib
 import re
 
-from .audit import canonical, validate_stored_shape
+from .audit import canonical, unmask, validate_stored_shape
 from .ports import AuditStoreError
 
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -86,6 +86,7 @@ def _step(item, chain_id, prev, expected_seq):
       return item["entry_hash"], "link"
     return item["entry_hash"], (None if link_hash(prev, item["body_hash"]) == item["entry_hash"] else "link")
   try:
+    item, masked = unmask(item)  # RM-313: a reply with the node IPs hidden cannot be recomputed; its shape and link are still judged
     validate_stored_shape(item, chain_id)  # what the store applies on append, body fields included
     if not _is_hash(item["entry_hash"]):
       return None, "malformed"
@@ -93,6 +94,8 @@ def _step(item, chain_id, prev, expected_seq):
       prev = item.get("prev_hash")
     if item.get("prev_hash") != prev:
       return item["entry_hash"], "link"
+    if masked:
+      return item["entry_hash"], None
     return item["entry_hash"], (None if link_hash(prev, body_hash(item)) == item["entry_hash"] else "entry_hash")
   except (AuditStoreError, TypeError, ValueError, AttributeError):
     return None, "malformed"
@@ -194,6 +197,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   slots = list(slots) if slots is not None else range(first, first + len(items))  # the slot each item was read from
   own = {slot for slot, item in zip(slots, items) if isinstance(item, dict) and not _is_redacted(item)}
   hashes = {}
+  not_recomputed = []
   proven = set()  # the slots whose hash this walk recomputed (a segment record's claim is in `hashes`, never here)
   prev = anchor_root["entry_hash"] if anchor_root else None
   expected = anchor_root["seq"] + 1 if anchor_root else 1
@@ -231,7 +235,10 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
       broken = (expected, reason)
       break
     hashes[expected] = prev = entry_hash
-    proven.add(expected)
+    if isinstance(item, dict) and item.get("node_facts_masked") is True:
+      not_recomputed.append(expected)  # its hash is the stored claim: linked, never recomputed, never credited as proven
+    else:
+      proven.add(expected)
     expected += 1
   if broken is None and first_missing is None:
     step_over_gaps()
@@ -328,5 +335,6 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
           # a tenant reader is told that a range was not covered, never where: the slots may be another tenant's
           **({"unavailable_segments": [cover(low, high, "segment_unavailable") for low, high in unavailable]} if unavailable else {}),
           **({"unwalked_ranges": [cover(low, high, "walk_cap") for low, high in unwalked]} if unwalked else {}),
+          **({"not_recomputed": not_recomputed} if not_recomputed else {}),
           "anchored_through": covered, "not_anchored": (above := sum(1 for seq in counted if seq > covered)),
           **({"not_anchored_own": above} if mode == "tenant" else {})}

@@ -40,9 +40,10 @@ from ..graybox.scenario_runtime import (
   build_graybox_worker_assignments,
   summarize_graybox_worker_assignments,
 )
-from .config import attestation_refusal, attestation_status_code, effective_attestation_request, get_graybox_budgets_config
-from .redmesh_registry import public_attestation, strip_plaintext
-from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
+from . import job_chain
+from .config import effective_attestation_request, get_graybox_budgets_config
+from .redmesh_registry import strip_plaintext
+from .event_hooks import emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
 from ..tenancy.engagements import (ROE_ENFORCEMENT_UNAVAILABLE, ROE_STRICT, SAFETY_PROFILES, SCAN_MODES,
                                    effective_credential_attempts, feature_ids_for_kind, ports_outside)
@@ -1455,11 +1456,12 @@ def announce_launch(
         "ics_safe_mode": ics_safe_mode, "target_allowlist": target_allowlist}})
   except Exception:
     return {"success": False, "error": "not_found", "status_code": 404}
-  def audit_launch_failure(reason):
+  def audit_launch_failure(reason, request_seq=None):
     if audit_decision is not None:
       owner._log_audit_event("scan_launched_failed", {"job_id": job_id, "actor": created_by_id,
         "tenant_id": binding.to_dict()["tenant_id"] if binding is not None else None,
-        "outcome": "failed", "reason": reason, "ref_seq": audit_decision["seq"]}, required=False)
+        "outcome": "failed", "reason": reason, "ref_seq": audit_decision["seq"],
+        **({"entry_facts": {"request_seq": request_seq}} if request_seq is not None else {})}, required=False)
 
   persisted_config, job_config_cid = persist_job_config_with_secrets(
     owner,
@@ -1522,55 +1524,14 @@ def announce_launch(
     pass_nr=1,
   )
 
+  # RM-313 Thin V2 launch gate: when proof is required, the launcher writes `test_start_requested` and waits for its hash to be mined. A refusal
+  # leaves no job record, so no worker is dispatched. No V1 `jobStarted` is sent.
+  request_seq = None
   if blockchain_attestation_enabled:
-    try:
-      redmesh_job_start_attestation = owner._submit_redmesh_job_start_attestation(
-        job_id=job_id,
-        job_specs=job_specs,
-        workers=workers,
-      )
-      if not (
-        isinstance(redmesh_job_start_attestation, dict)
-        and redmesh_job_start_attestation.get("tx_hash")
-      ):
-        audit_launch_failure("attestation_failed")
-        return attestation_refusal(owner, job_specs, "Required job-start blockchain attestation was not submitted")
-      job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
-      owner._emit_timeline_event(
-        job_specs, "blockchain_submit",
-        "Job-start attestation submitted",
-        actor_type="system",
-        meta={**public_attestation(redmesh_job_start_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
-      )
-      emit_attestation_status_event(
-        owner,
-        job_specs,
-        state="submitted",
-        network=owner.REDMESH_ATTESTATION_NETWORK,
-        tx_hash=redmesh_job_start_attestation.get("tx_hash"),
-        pass_nr=1,
-      )
-    except Exception as exc:
-      import traceback
-      owner.P(
-        f"[ATTESTATION] Failed to submit required job-start attestation for job {job_id}: {exc}\n"
-        f"  Type: {type(exc).__name__}\n"
-        f"  Args: {exc.args}\n"
-        f"  Traceback:\n{traceback.format_exc()}",
-        color='r'
-      )
-      emit_attestation_status_event(
-        owner,
-        job_specs,
-        state="failed",
-        network=owner.REDMESH_ATTESTATION_NETWORK,
-        pass_nr=1,
-      )
-      audit_launch_failure("attestation_failed")
-      return {
-        "error": "attestation_failed",
-        "detail": f"Required job-start blockchain attestation failed (attestation status: {attestation_status_code(owner)})",
-      }
+    refusal, request_seq = job_chain.gate_launch(owner, job_specs, actor=created_by_id)
+    if refusal is not None:
+      audit_launch_failure(refusal["reason"] if refusal["reason"] != "audit_unavailable" else "attestation_failed", request_seq=request_seq)
+      return refusal
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
   try:
@@ -1581,6 +1542,16 @@ def announce_launch(
   except Exception:
     audit_launch_failure("job_write_failed")
     raise
+
+  # RM-313: the launcher's start entry, after the job record exists; never raises. Its pointer goes on the job record.
+  if job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
+    try:
+      if callable(write_job_record):
+        write_job_record(owner, job_id, job_specs, context="launch_test_chain_entries")
+      else:
+        _job_repo(owner).put_job(job_id, job_specs)
+    except Exception as exc:
+      owner.P(f"[CHAIN] Job start pointer not saved ({type(exc).__name__}).", color='y')
 
   # RM-108 phase 5: admission never yields an unbound launch, so the response never lists the
   # other current jobs a pre-tenancy console once needed to find its own job in.
