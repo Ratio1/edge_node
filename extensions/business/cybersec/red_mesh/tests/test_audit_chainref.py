@@ -124,9 +124,9 @@ def test_a_failed_intent_write_still_lets_the_post_append_write_make_the_row():
   store = store_of(node)
   entry = store.append(body())
   assert entry["seq"] == 1 and row_of(node, entry) is None  # only the intent write failed
-  chainref.record_after_append(store, entry)
+  chainref.write_row(refs_of(node), entry)
   assert row_of(node, entry)["state"] == "stored"
-  chainref.record_after_append(store, entry)  # a second write changes nothing
+  chainref.write_row(refs_of(node), entry)  # a second write changes nothing
   assert len([key for store_key, key in node.fields if store_key.endswith(":chainref:" + NAMESPACE)]) == 1
 
 

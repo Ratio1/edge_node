@@ -6,7 +6,7 @@ outbox row of the chain service (`chain_service.py`): `stored -> sent -> recorde
 
 Rules the code below keeps:
 - Nothing here ever fails an audited action. The hook and the post-append write catch every error and log the exception type.
-- A row is written once. A second write of the same entry (the post-append write after the intent row) changes nothing.
+- A row is written once. A second write of the same entry (`chain_service.enqueue` after `append`, beside the intent row) changes nothing.
 - A row is written by its author only: another node's entry (a replayed request) gets no row, so no field is shared between nodes.
 - The open list is per node (`chainref_open:<node>`): it names the rows this node still has to settle or re-check.
 - The trail check compares the stored entry at `seq` with the row's own. A different slot, or an empty slot after the grace, sets
@@ -93,6 +93,9 @@ class ChainRefs:
   def add_split(self, entry):
     self._set(self.split_key, entry["entry_hash"], entry)
 
+  def put_status(self, node, value):
+    self._set(self.status_key, node, value)
+
   def get_split(self, entry_hash):
     return self.owner.chainstore_hget(hkey=self.split_key, key=entry_hash)
 
@@ -162,15 +165,7 @@ def attach(store):
   return hook
 
 
-def record_after_append(store, entry):
-  """The second write of the row, after `append` returned. Idempotent; never raises."""
-  try:
-    write_row(ChainRefs(store.owner, store.namespace), entry)
-  except Exception as exc:
-    _log(store.owner, "Chain reference not written", exc)
-
-
-def observed_in_trail(store, row):
+def observed_in_trail(store, row, now):
   """Whether the entry of the row is the stored one at its seq: True, False (another entry, or an empty slot past the grace), or
   None (not decidable now: a read error, or an empty slot inside the grace). A slot a compaction moved to a segment counts as in
   the trail (compaction keeps `entry_hash`; the segment is not read here)."""
@@ -180,7 +175,7 @@ def observed_in_trail(store, row):
     if stored is None:
       if store.segment_record_of(entry["seq"]) is not None:
         return True
-      return False if _now(store.owner) - row["stored_at"] >= GRACE_SECONDS else None
+      return False if now - row["stored_at"] >= GRACE_SECONDS else None
   except Exception:
     return None
   if not isinstance(stored, dict):
@@ -198,7 +193,7 @@ def check_row(store, refs, row, now):
     due = now - row["stored_at"] >= READBACK_SECONDS
   if not due:
     return {}, False
-  seen = observed_in_trail(store, row)
+  seen = observed_in_trail(store, row, now)
   if seen is None:
     return {}, False
   if seen is False and row.get("in_trail") is not False:

@@ -9,10 +9,16 @@ and the salt of each commitment stay on the node, in the attestation's metadata
 (`commitment_plaintext`); only hashes go on chain.
 """
 import hmac
+import json
 import re
 from hashlib import sha256
+from pathlib import Path
 
 from .redmesh_registry_abi import CONTRACT_VERSION, REGISTRY_ABI
+
+# RM-313 Thin V2: the audit record log (`record(bytes32[])`, `recordedAt`, `sender`, `Recorded`), the byte-identical copy of
+# the contract repository's ABI (`abi/SOURCE.md`). Its functions and events are looked up beside the registry's.
+RECORD_LOG_ABI = json.loads((Path(__file__).resolve().parent.parent / "abi" / "AuditRecordLog.json").read_text())
 
 # The EVM chain an edge `evm_network` must be on for the registry to be usable. Base Sepolia serves
 # testnet and devnet (RM-141 uses the same mapping); Base is mainnet.
@@ -192,7 +198,7 @@ def node_signature(private_key: str, digest: bytes) -> bytes:
 # --- ABI helpers -------------------------------------------------------------------------------
 
 def _abi_entry(kind, name):
-  for entry in REGISTRY_ABI:
+  for entry in REGISTRY_ABI + RECORD_LOG_ABI:
     if entry["type"] == kind and entry.get("name") == name:
       return entry
   raise KeyError(f"{kind} {name} is not in the vendored registry ABI")
@@ -208,7 +214,7 @@ def encode_call(function_name: str, args) -> bytes:
 
 
 def _error_selectors():
-  return {keccak(_signature(e).encode())[:4]: e for e in REGISTRY_ABI if e["type"] == "error"}
+  return {keccak(_signature(e).encode())[:4]: e for e in REGISTRY_ABI + RECORD_LOG_ABI if e["type"] == "error"}
 
 
 def decode_revert(exc) -> RegistryError | None:
@@ -243,13 +249,16 @@ def _tx_hash_hex(value) -> str:
   return "0x" + bytes(value).hex()
 
 
-def sign_registry_call(w3, private_key: str, registry_address: str, function_name: str, args) -> tuple[bytes, str, int]:
+def sign_registry_call(w3, private_key: str, registry_address: str, function_name: str, args, *, chain_id=None,
+                       max_cost_wei=None, quote=None) -> tuple[bytes, str, int]:
   """Sign one registry transaction from the deployment key without sending it; `(raw bytes, tx hash, nonce)`.
 
   The hash is the keccak of the signed bytes, so a caller can record it before `w3.eth.send_raw_transaction(raw)`
   (RM-105 phase 2: the row is written first, so a lost response never leaves a sent transaction unrecorded).
+  `chain_id` (default: the RPC's) is signed as given; `max_cost_wei` and `quote` are `_prepare`'s.
   """
-  raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, int(w3.eth.chain_id))
+  raw, nonce = _prepare(w3, private_key, registry_address, function_name, args,
+                        int(w3.eth.chain_id) if chain_id is None else int(chain_id), max_cost_wei, quote)
   return raw, "0x" + keccak(bytes(raw)).hex(), nonce
 
 
@@ -261,9 +270,15 @@ L1_FEE_MARGIN_PERCENT = 25  # on the L1 part: the oracle's answer moves with the
 def _l1_fee_wei(w3, raw) -> int:
   """The L1 data fee of one signed raw transaction, from Base's GasPriceOracle `getL1Fee(bytes)`.
 
-  Fails closed: any oracle error is `l1_fee_unavailable`, never a zero fee."""
+  Fails closed: any oracle error is `l1_fee_unavailable`, never a zero fee. A chain whose oracle address holds no code
+  (not an OP-stack chain) has no L1 data fee: zero. A code read that fails is not that answer; the call below decides."""
   from eth_abi import decode, encode
   try:
+    try:
+      if not bytes(w3.eth.get_code(L1_GAS_PRICE_ORACLE)):
+        return 0
+    except Exception:
+      pass
     data = keccak(b"getL1Fee(bytes)")[:4] + encode(["bytes"], [bytes(raw)])
     answer = w3.eth.call({"to": L1_GAS_PRICE_ORACLE, "data": "0x" + data.hex()})
     return int(decode(["uint256"], bytes(answer))[0])
@@ -408,6 +423,21 @@ def _call(w3, registry_address, function_name, args):
   raw = w3.eth.call({"to": registry_address, "data": _hex(encode_call(function_name, args))})
   from eth_abi import decode
   return decode([o["type"] for o in entry["outputs"]], bytes(raw))
+
+
+def recorded_at(w3, record_log_address: str, content_hash: bytes, tag: str = "latest") -> int:
+  """`AuditRecordLog.recordedAt(hash)` read at the block `tag` (`finalized`, `safe`, `latest`): the block time, 0 when unknown."""
+  entry = _abi_entry("function", "recordedAt")
+  from eth_abi import decode
+  raw = w3.eth.call({"to": record_log_address, "data": _hex(encode_call("recordedAt", [content_hash]))}, tag)
+  return int(decode([o["type"] for o in entry["outputs"]], bytes(raw))[0])
+
+
+def record_log_sender(w3, record_log_address: str) -> str:
+  """`AuditRecordLog.sender()`: the one wallet the contract accepts `record` from."""
+  from eth_abi import decode
+  raw = w3.eth.call({"to": record_log_address, "data": _hex(encode_call("sender", []))})
+  return decode(["address"], bytes(raw))[0]
 
 
 def event_topic(event_name: str) -> bytes:

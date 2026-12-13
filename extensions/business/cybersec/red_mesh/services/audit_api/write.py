@@ -6,7 +6,7 @@ A name a test patches on the plugin module is read from it at call time (`host`)
 import json
 import re
 from ...services import action_wallet_signature as action_wallet, report_wallet_signature as report_wallet
-from ...services import audit_chainref
+from ...services import audit_chainref, chain_service
 from ...services.demo_audit import is_demo_tenant_id
 from ...services.resilience import _safe_log
 from ...tenancy import tenancy_namespace
@@ -83,7 +83,7 @@ def log_audit_event(self, event_type, details, *, required=False, projection=Non
     if not replayed:  # a replay is refused by its endpoint, which records that refusal instead
       host.PentesterApi01Plugin._log_local_audit_event(self, event_type, details)
       if recording:
-        audit_chainref.record_after_append(store, stored)  # idempotent; never raises
+        chain_service.enqueue(self, audit_chainref.EVENT_TYPE, stored)  # idempotent; never raises, never waits for the chain
     return {**stored, "_already_decided": replayed}
   except Exception as exc:
     if isinstance(exc, AuditRequestConflict):
