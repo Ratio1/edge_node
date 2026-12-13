@@ -777,6 +777,13 @@ for name, salt, payload in (("payload_hash_flat", "ab" * 32, {"name": "Acme", "l
 case("payload_hash_salt_with_0x", "payload_hash", "anchored", {"salt": "0x" + "ab" * 31, "payload": {}}, "field", base="payload_hash_flat", mutation="the salt written like a hash (0x + 62 hex)")
 case("payload_hash_salt_uppercase", "payload_hash", "anchored", {"salt": "AB" * 32, "payload": {}}, "field", base="payload_hash_flat", mutation="the salt in upper case")
 
+# ------------------------------------------------------------------------------- list reply and detail reply (C-27, C-31 to C-33) ---
+# Every case below is new: it comes after the 505 cases that were frozen before it.
+
+from extensions.business.cybersec.red_mesh.tests import audit_v2_list_vectors as list_vectors  # noqa: E402
+
+CASES.extend(list_vectors.list_detail_cases(hh=h, addr=ADDR, member_id=mid))
+
 # --------------------------------------------------------------------------------------------------------- the file ---
 
 OPS = {
@@ -791,6 +798,8 @@ OPS = {
   "check_member_id": "args { member_key_hex, node, member_id }: member_id(member_key, context.trail, node) == member_id",
   "verify_signature": "args { sig, digest_hex, signer }: C.0 checks 1 to 4",
   "verify_write_reply": "args { value }: the write reply of 3.15 D; its receipt is checked as an entry header against the context",
+  "parse_list_reply": "args { value }: the list reply of 3.15 D (C-27): shape, row rules, state pairings (C-35 f), the caller rule read from author_node (C-32), cursor, no duplicate row; no context is read",
+  "parse_detail_reply": "args { value }: the detail reply of 3.15 D (C-27): its entry as a row, then epoch, nseq, request_id, actor_signature, batch_hash, anchor, node_facts and the pairings with the state; no context is read",
   "verify_verifier_reply": "args { value }: the verifier output schema 3 of 3.15 D (shape, orders, cross-field rules, the trail verdict of its own facts), then ns, genesis_hash, trail_id and chain against the context",
   "trail_verdict": "args { facts: { anchoring, chain_read, membership_check, disputed, last_seq, genesis_state, anchor_gap, settled_conflict } }: the trail table of 3.15 D in its order (C-15); result { trail }",
   "page_field": "args { addr, page }: the store field `<addr>.<page, 6 digits>` of area m or i (C-18); page 0 to 999999; result { field }",

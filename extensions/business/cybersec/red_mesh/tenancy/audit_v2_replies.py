@@ -1,4 +1,5 @@
-"""Audit Trail v2 replies (design 3.15 D, clarifications C-11, C-15): the write reply and the verifier output "schema 3".
+"""Audit Trail v2 replies (design 3.15 D, clarifications C-11, C-15, C-27, C-31 to C-33, C-35 f): the write reply, the verifier output
+"schema 3", and the list reply and detail reply of "List reply and detail reply".
 
 Format layer only: shape, key sets, value rules, the ascending orders and the cross-field rules the tables of D state, and the
 `trail` precedence table. The logic that DERIVES a verdict from a store and a chain (which position is `disputed`, which anchor
@@ -8,9 +9,11 @@ Error classes are those of `audit_v2_encoding`: a wrong JSON type, a missing or 
 a number outside its range is `range`, an array that must ascend is `order`, a value that names another trail, chain or registry
 than the verifying context is `binding`. A reply whose `trail` differs from what its own facts give is `field`.
 """
-from .audit_v2_encoding import (BINDING, FIELD, ORDER, AuditFormatError, check, check_bool, check_enum, check_list, check_object,
-                                check_request_id, check_str, check_uint)
-from .audit_v2_formats import verify_entry
+import re
+
+from .audit_v2_encoding import (BINDING, FIELD, MAX_SEQ12, ORDER, RANGE, AuditFormatError, canonical, check, check_bool, check_enum,
+                                check_list, check_object, check_request_id, check_str, check_uint)
+from .audit_v2_formats import DETAIL_TYPES, KINDS, OUTCOMES, _PROTOCOL_CORE, verify_entry
 
 SCHEMA = 3
 WRITE_STATUSES = ("executed", "already_decided", "pending", "decided_elsewhere", "request_conflict", "audit_unavailable")
@@ -35,6 +38,19 @@ NOTES = ("postdated", "stalled", "stored_copy_corrupt", "legacy_data_present", "
 _REPLY = ("schema", "trail", "trail_id", "genesis_hash", "ns", "anchoring", "chain", "genesis", "membership_check", "membership_log",
           "resolved_through", "anchors", "streams", "counts", "conflicts", "blame", "duplicate_check", "duplicate_requests", "bodies",
           "unrecognised", "drains", "members", "notes")
+ROW_STATES = ("pending", "recorded", "anchored", "unavailable", "disputed")
+PROOFS = ("none", "batch", "anchored")
+LIST_MAX = 200  # `limit` of a list request is 1 to 200 (D "Requests"): a page holds at most that many rows
+_ROW = ("entry_hash", "entry_id", "kind", "author_member_id", "author_node", "occurred_at", "tenant_id", "action", "object", "outcome", "type",
+        "actor", "reason", "decision", "wallet_signed", "ref_entry_id", "state", "committer_member_id", "committer_node", "anchor_seq",
+        "duplicate_request", "proof")
+_LIST = ("schema", "entries", "next_cursor", "streams_incomplete", "anchoring", "finalized_block", "duplicate_check")
+_DETAIL = ("schema", "entry", "epoch", "nseq", "copies", "request_id", "body_hash", "actor_signature", "batch_hash", "anchor", "node_facts",
+           "finalized_block")
+# a node address in a text: `0x` and 40 hex digits (C-32 b: the writer refuses a request_id that contains one), and as a whole token
+# (not the start of a 64-digit member id) for the ids a non-admin caller gets
+_ADDR_IN_TEXT = re.compile(r"0[xX][0-9a-fA-F]{40}")
+_ADDR_TOKEN = re.compile(r"0[xX][0-9a-fA-F]{40}(?![0-9a-fA-F])")
 _CHAIN = ("evm_chain_id", "registry", "owner", "genesis_entry", "last_seq", "finalized_block", "finalized_time_s")
 
 
@@ -326,3 +342,199 @@ def verify_verifier_reply(reply, ctx):
     raise AuditFormatError(BINDING, "chain: the chain id and registry of the verifying context")
   return reply
 
+
+
+# ========================================================================================== list reply and detail reply ===
+# Format layer only (C-27): shape, value rules and the cross-field rules that a reply states by itself. Not checked here, because a
+# reply alone cannot show it: the display order of `entries` (its key holds `t`, `epoch_ord`, `epoch` and `nseq`, which a row does
+# not carry), that a row is one the caller may read, and the Super-Tenant Admin decision. That decision is read from the reply as
+# "`author_node` is not null": the node fills it for the Super-Tenant Admin and for no other caller (D "Caller").
+
+def _row_object(value, where):
+  check_object(value, ("kind", "id"), where=where)
+  return check_str(value["kind"], where + ".kind"), check_str(value["id"], where + ".id")
+
+
+def _row_actor(value, where):
+  check_object(value, ("id", "role", "source"), where=where)
+  if value["id"] is not None:
+    check_str(value["id"], where + ".id")
+  return check_str(value["role"], where + ".role"), check_str(value["source"], where + ".source"), value["id"]
+
+
+def _row_shape(row, where):
+  check_object(row, _ROW, where=where)
+  check("hash", row["entry_hash"], where + ".entry_hash")
+  check("id128", row["entry_id"], where + ".entry_id")
+  check_enum(row["kind"], KINDS, where + ".kind")
+  _nullable("member_id", row["author_member_id"], where + ".author_member_id")
+  _nullable("addr", row["author_node"], where + ".author_node")
+  check_uint(row["occurred_at"], where + ".occurred_at")
+  check_str(row["tenant_id"], where + ".tenant_id")
+  check_str(row["action"], where + ".action")
+  check_enum(row["outcome"], OUTCOMES, where + ".outcome")
+  check_enum(row["type"], DETAIL_TYPES, where + ".type")
+  if row["reason"] is not None:
+    check_str(row["reason"], where + ".reason")
+  check_bool(row["decision"], where + ".decision")
+  check_bool(row["wallet_signed"], where + ".wallet_signed")
+  _nullable("id128", row["ref_entry_id"], where + ".ref_entry_id")
+  check_enum(row["state"], ROW_STATES, where + ".state")
+  _nullable("member_id", row["committer_member_id"], where + ".committer_member_id")
+  _nullable("addr", row["committer_node"], where + ".committer_node")
+  _nullable("u64", row["anchor_seq"], where + ".anchor_seq")
+  check_bool(row["duplicate_request"], where + ".duplicate_request")
+  check_enum(row["proof"], PROOFS, where + ".proof")
+
+
+def _row_state(row, where):
+  """D, C-35 f: the pairings of `state` with the fields it explains, all `field` errors."""
+  state = row["state"]
+  if (state == "anchored") != (row["anchor_seq"] is not None):
+    raise AuditFormatError(FIELD, where + ".anchor_seq: non-null exactly with state anchored")
+  if state in ("pending", "unavailable", "disputed") and (row["committer_member_id"] is not None or row["committer_node"] is not None):
+    raise AuditFormatError(FIELD, f"{where}.committer_member_id and committer_node: null with state {state} (no batch gives the state)")
+  if row["proof"] == "anchored" and state != "anchored":
+    raise AuditFormatError(FIELD, where + ".proof: anchored only with state anchored")
+
+
+def _row_kind(row, where):
+  """The rules `kind`, `type` and `wallet_signed` give (C.1, C-31, C-32 c): a protocol kind has fixed values in its row."""
+  if (row["type"] == "failure") != (row["ref_entry_id"] is not None):
+    raise AuditFormatError(FIELD, where + ".ref_entry_id: non-null exactly with type failure")
+  if row["type"] == "failure" and row["outcome"] != "failed":
+    raise AuditFormatError(FIELD, where + ".outcome: a failure entry has outcome failed")
+  if row["wallet_signed"] and (row["kind"] != "entry" or row["type"] != "action"):
+    raise AuditFormatError(FIELD, where + ".wallet_signed: only kind entry with type action has an actor signature (C-31)")
+  if row["kind"] == "entry":
+    return
+  core = _PROTOCOL_CORE[row["kind"]]
+  fixed = {"tenant_id": core["tenant_id"], "action": core["action"], "outcome": core["outcome"], "type": "event", "reason": None,
+           "decision": False, "ref_entry_id": None}
+  for name, want in fixed.items():
+    if row[name] != want or type(row[name]) is not type(want):
+      raise AuditFormatError(FIELD, f"{where}.{name}: {want!r} for a {row['kind']} row (C-32 c)")
+  if row["object"]["kind"] != core["object_kind"]:
+    raise AuditFormatError(FIELD, f"{where}.object.kind: {core['object_kind']} for a {row['kind']} row")
+  if row["actor"]["role"] != "node" or row["actor"]["source"] != "system":
+    raise AuditFormatError(FIELD, where + ".actor: role node and source system for a protocol row (C-32 c)")
+  if row["actor"]["id"] != row["author_node"]:
+    raise AuditFormatError(FIELD, where + ".actor.id: the author's node address for the Super-Tenant Admin, else null (C-32 c)")
+  if row["kind"] != "deployment_genesis":
+    check("epoch", row["object"]["id"], where + ".object.id")
+
+
+def _row_privacy(row, where):
+  """D "Caller", C-32: a reply to a caller who is not the Super-Tenant Admin (`author_node` null) shows no node address."""
+  admin = row["author_node"] is not None
+  actor_id, role = row["actor"]["id"], row["actor"]["role"]
+  if row["kind"] == "entry" and (actor_id is None) != (role == "node" and not admin):
+    raise AuditFormatError(FIELD, where + ".actor.id: null exactly for a node actor and a caller who is not the Super-Tenant Admin")
+  if row["committer_node"] is not None and not admin:
+    raise AuditFormatError(FIELD, where + ".committer_node: null for a caller who is not the Super-Tenant Admin")
+  if admin:
+    return
+  kind, ident = row["object"]["kind"], row["object"]["id"]
+  texts = [("actor.id", actor_id)]
+  if kind in ("node", "member"):
+    if ident != "":
+      check("member_id", ident, where + ".object.id")
+    if (ident == "") != (row["author_member_id"] is None):
+      raise AuditFormatError(FIELD, where + ".object.id: the member id of the node, and \"\" only for an entry of trail0 (C-32 a)")
+  else:
+    texts.append(("object.id", ident))
+  for name, text in texts:
+    if text is not None and _ADDR_TOKEN.search(text):
+      raise AuditFormatError(FIELD, f"{where}.{name}: a node address in a reply to a caller who is not the Super-Tenant Admin (C-32)")
+
+
+def parse_row(row, where="row"):
+  """One row of a list reply, or the `entry` of a detail reply. Returns `row`."""
+  _row_shape(row, where)
+  _row_object(row["object"], where + ".object")
+  _row_actor(row["actor"], where + ".actor")
+  _row_state(row, where)
+  _row_kind(row, where)
+  _row_privacy(row, where)
+  return row
+
+
+def parse_list_reply(reply):
+  """`{ schema: 3, entries, next_cursor, streams_incomplete, anchoring, finalized_block, duplicate_check }`. Returns `reply`."""
+  check_object(reply, _LIST, where="list reply")
+  _schema(reply["schema"], "list reply.schema")
+  rows = check_list(reply["entries"], "list reply.entries")
+  if len(rows) > LIST_MAX:
+    raise AuditFormatError(RANGE, f"list reply.entries: at most {LIST_MAX} rows (limit is 1 to {LIST_MAX})")
+  for index, row in enumerate(rows):
+    parse_row(row, f"entries[{index}]")
+  cursor = _nullable("hash", reply["next_cursor"], "list reply.next_cursor")
+  check_bool(reply["streams_incomplete"], "list reply.streams_incomplete")
+  anchoring = check_enum(reply["anchoring"], ANCHORING, "list reply.anchoring")
+  block = _nullable("u64", reply["finalized_block"], "list reply.finalized_block")
+  scan = check_enum(reply["duplicate_check"], DUPLICATE_CHECKS, "list reply.duplicate_check")
+  hashes = [row["entry_hash"] for row in rows]
+  if len(set(hashes)) != len(hashes):
+    raise AuditFormatError(ORDER, "entries: no two rows share an entry_hash (the sort key ends in it, C-33)")
+  authors = [(row["entry_id"], row["author_member_id"], row["author_node"]) for row in rows]
+  if len(set(authors)) != len(authors):
+    raise AuditFormatError(FIELD, "entries: one row per entry_id and author")
+  if len({row["author_node"] is None for row in rows}) > 1:
+    raise AuditFormatError(FIELD, "entries: one caller, so author_node is null in every row or in none")
+  if cursor is not None and (not rows or cursor != hashes[-1]):
+    raise AuditFormatError(FIELD, "next_cursor: null, or the entry_hash of the last row")
+  if anchoring == "not_configured" and block is not None:
+    raise AuditFormatError(FIELD, "finalized_block: null when anchoring is not configured")
+  if block is None and any(row["state"] == "anchored" for row in rows):
+    raise AuditFormatError(FIELD, "finalized_block: with null no row is anchored (3.6)")
+  if scan == "not_checked" and any(row["duplicate_request"] for row in rows):
+    raise AuditFormatError(FIELD, "duplicate_request: a scan that did not run found nothing")
+  return reply
+
+
+def parse_detail_reply(reply):
+  """`{ schema: 3, entry, epoch, nseq, copies, request_id, body_hash, actor_signature, batch_hash, anchor, node_facts, finalized_block }`."""
+  check_object(reply, _DETAIL, where="detail reply")
+  _schema(reply["schema"], "detail reply.schema")
+  row = parse_row(reply["entry"], "entry")
+  epoch = check("epoch", reply["epoch"], "detail reply.epoch")
+  nseq = check_uint(reply["nseq"], "detail reply.nseq", 0, MAX_SEQ12)
+  check_uint(reply["copies"], "detail reply.copies", 1)
+  request_id = check_request_id(reply["request_id"], "detail reply.request_id", True)
+  check("hash", reply["body_hash"], "detail reply.body_hash")
+  signature = _nullable("hash", reply["actor_signature"], "detail reply.actor_signature")
+  batch = _nullable("hash", reply["batch_hash"], "detail reply.batch_hash")
+  anchor = reply["anchor"]
+  if anchor is not None:
+    check_object(anchor, ("seq", "root", "time_s"), where="detail reply.anchor")
+    check("u64", anchor["seq"], "detail reply.anchor.seq")
+    check("hash", anchor["root"], "detail reply.anchor.root")
+    check("u64", anchor["time_s"], "detail reply.anchor.time_s")
+  facts = reply["node_facts"]
+  if facts is not None:
+    if type(facts) is not dict:
+      raise AuditFormatError(FIELD, "detail reply.node_facts: an object or null")
+    canonical(facts)
+  block = _nullable("u64", reply["finalized_block"], "detail reply.finalized_block")
+  state = row["state"]
+  if (row["kind"] == "deployment_genesis") != (nseq == 0) or (row["kind"] == "stream_opened") != (nseq == 1):
+    raise AuditFormatError(FIELD, "nseq: 0 only for the genesis entry, 1 only for stream_opened (C.1)")
+  if row["kind"] == "stream_opened" and row["object"]["id"] != epoch:
+    raise AuditFormatError(FIELD, "entry.object.id: the epoch of a stream_opened entry (C-32 c)")
+  if (row["type"] == "event") != (request_id == ""):
+    raise AuditFormatError(FIELD, "request_id: empty exactly with type event")
+  if _ADDR_IN_TEXT.search(request_id):
+    raise AuditFormatError(FIELD, "request_id: never holds a node address (C-32 b)")
+  if (signature is not None) != row["wallet_signed"]:
+    raise AuditFormatError(FIELD, "actor_signature: non-null exactly with entry.wallet_signed (C-31)")
+  if (batch is not None) != (state in ("recorded", "anchored")):
+    raise AuditFormatError(FIELD, "batch_hash: non-null exactly with recorded and anchored (C-35 f)")
+  if (anchor is not None) != (state == "anchored"):
+    raise AuditFormatError(FIELD, "anchor: non-null exactly with state anchored")
+  if anchor is not None and int(anchor["seq"]) != int(row["anchor_seq"]):
+    raise AuditFormatError(FIELD, "anchor.seq: equals entry.anchor_seq (C-35 f)")
+  if state == "anchored" and block is None:
+    raise AuditFormatError(FIELD, "finalized_block: an anchored entry was judged at a finalized block")
+  if facts is not None and row["author_node"] is None:
+    raise AuditFormatError(FIELD, "node_facts: null for a caller who is not the Super-Tenant Admin (D)")
+  return reply

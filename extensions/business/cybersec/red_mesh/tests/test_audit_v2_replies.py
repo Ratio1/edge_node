@@ -13,6 +13,7 @@ pytest.importorskip("eth_account")
 pytest.importorskip("cryptography")
 
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_replies as r  # noqa: E402
+from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import AuditFormatError  # noqa: E402
 from .audit_v2_vector_ops import SCHEMA, SCHEMA_OBJECTS, schema_errors  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +63,30 @@ class TestJsonSchema(unittest.TestCase):
     self.assertTrue(used <= set(SCHEMA["definitions"]))
     for name in ("header", "receipt", "batch", "anchor_record", "marker", "inventory", "drain", "inclusion_proof", "write_reply", "verifier_reply"):
       self.assertIs(SCHEMA["definitions"][name]["additionalProperties"], False, name)
+
+
+class TestListAndDetailReply(unittest.TestCase):
+  """The list and detail replies of D (C-27). The cases themselves run in `test_audit_v2_formats.py`; here the facts a vector file cannot hold."""
+  def accepted(self, name):
+    return next(item["args"]["value"] for item in V["cases"] if item["name"] == name)
+
+  def test_a_page_holds_at_most_200_rows(self):
+    page = self.accepted("list_full_page_with_cursor")
+    rows = [{**page["entries"][0], "entry_hash": "0x%064x" % i, "entry_id": "%032x" % i} for i in range(201)]
+    self.assertEqual(r.parse_list_reply({**page, "entries": rows[:200], "next_cursor": rows[199]["entry_hash"]})["next_cursor"], rows[199]["entry_hash"])
+    with self.assertRaises(AuditFormatError) as caught:
+      r.parse_list_reply({**page, "entries": rows, "next_cursor": rows[200]["entry_hash"]})
+    self.assertEqual(caught.exception.code, "range")
+
+  def test_the_vector_file_has_every_state_and_every_proof_state_as_an_accepted_case(self):
+    lists = [c["args"]["value"] for c in V["cases"] if c["op"] == "parse_list_reply" and c["expect"] == "ok"]
+    details = [c["args"]["value"] for c in V["cases"] if c["op"] == "parse_detail_reply" and c["expect"] == "ok"]
+    self.assertEqual({row["state"] for page in lists for row in page["entries"]}, set(r.ROW_STATES))
+    self.assertEqual({row["proof"] for page in lists for row in page["entries"]}, set(r.PROOFS))
+    self.assertEqual({d["entry"]["proof"] for d in details}, set(r.PROOFS))
+    self.assertTrue(any(page["entries"] == [] for page in lists))
+    self.assertTrue(any(row["duplicate_request"] for page in lists for row in page["entries"]))
+    self.assertTrue(any(row["wallet_signed"] for page in lists for row in page["entries"]))
 
 
 # The `trail` table of D, as data and in the order of the document: (row, applies, result). The first row that applies is the answer.

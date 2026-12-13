@@ -14,7 +14,7 @@ with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SCHEMA_OBJECTS = {"verify_entry": ("stored", "stored_entry"), "verify_batch": ("stored", "batch"), "verify_anchor": ("stored", "anchor_record"),
                   "verify_marker": ("value", "marker"), "verify_inventory": ("value", "inventory"), "verify_drain": ("value", "drain"),
                   "verify_inclusion_proof": ("proof", "inclusion_proof"), "verify_write_reply": ("value", "write_reply"),
-                  "verify_verifier_reply": ("value", "verifier_reply")}
+                  "verify_verifier_reply": ("value", "verifier_reply"), "parse_list_reply": ("value", "list_reply"), "parse_detail_reply": ("value", "detail_reply")}
 
 
 def context(spec):
@@ -107,6 +107,8 @@ OPS = {
   "payload_hash": lambda args, ctx: {"payload_hash": f.payload_hash(args["salt"], args["payload"])},
   "verify_write_reply": lambda args, ctx: _no_result(r.verify_write_reply, args["value"], ctx),
   "verify_verifier_reply": lambda args, ctx: _no_result(r.verify_verifier_reply, args["value"], ctx),
+  "parse_list_reply": lambda args, ctx: _no_result(r.parse_list_reply, args["value"]),
+  "parse_detail_reply": lambda args, ctx: _no_result(r.parse_detail_reply, args["value"]),
   "trail_verdict": lambda args, ctx: {"trail": r.trail_verdict(args["facts"])},
 }
 
