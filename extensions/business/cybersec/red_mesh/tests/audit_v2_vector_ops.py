@@ -24,7 +24,7 @@ def _entry(args, ctx):
 
 def _batch(args, ctx):
   out = f.verify_batch(args["stored"], ctx, _key(args), _pairs(args.get("leaves")))
-  return {"batch_hash": out["batch_hash"], "merkle_root": args["stored"]["core"]["merkle_root"], "tree_size": args["stored"]["core"]["tree_size"]}
+  return {"batch_hash": out["batch_hash"], "merkle_root": out["merkle_root"], "tree_size": out["tree_size"]}
 
 
 def _anchor(args, ctx):
@@ -53,3 +53,26 @@ OPS = {
 def run_case(case, contexts):
   """The result dict (or None) of an accepted case; an `AuditFormatError` for a rejected one."""
   return OPS[case["op"]](case["args"], context(contexts[case["context"]]))
+
+
+def case_checks(case, contexts):
+  """The `(stage, check)` pairs the verifier runs for one case (design C-9), or None for an operation of one rule only.
+  The fixture builder runs them all to prove that a rejection breaks the rules of exactly one stage."""
+  args, ctx = case["args"], context(contexts[case["context"]])
+  op = case["op"]
+  if op == "verify_entry":
+    return f.entry_checks(args["stored"], ctx, bytes.fromhex(args["audit_secret_hex"]) if "audit_secret_hex" in args else None,
+                          args.get("secret_configured"), _key(args))
+  if op == "verify_batch":
+    return f.batch_checks(args["stored"], ctx, _key(args), _pairs(args.get("leaves")))
+  if op == "verify_anchor":
+    return f.anchor_checks(args["stored"], ctx, _key(args), args.get("batch_sigs"), args.get("chain_seq"), args.get("chain_root"))
+  if op == "verify_marker":
+    return f.marker_checks(args["value"], ctx)
+  if op == "verify_inventory":
+    return f.inventory_checks(args["value"], ctx)
+  if op == "verify_drain":
+    return f.drain_checks(args["value"], ctx, _key(args), args.get("genesis_entry"))
+  if op == "verify_inclusion_proof":
+    return f.proof_checks(args["proof"], ctx, _key(args))
+  return None

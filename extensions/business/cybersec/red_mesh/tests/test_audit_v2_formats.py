@@ -4,6 +4,7 @@ carries `base`, the accepted case it was derived from by one mutation, so a nega
 shows up as a base that no longer passes. A TypeScript implementation reads the same file. Needs `eth_account` and
 `cryptography` (the SDK has both)."""
 import base64
+import copy
 import hashlib
 import json
 import os
@@ -60,12 +61,11 @@ class TestVectorFile(unittest.TestCase):
 
 
 class TestAcceptedCases(unittest.TestCase):
-  def test_every_accepted_case_is_accepted_and_gives_its_recorded_result(self):
+  def test_every_accepted_case_is_accepted_and_gives_exactly_its_recorded_result(self):
+    """C-11: the result has the fixed key set of its operation (no key missing, none extra), and a value not established is null."""
     for item in ACCEPTED:
       with self.subTest(item["name"]):
-        result = run_case(item, V["contexts"])
-        for key, value in item.get("result", {}).items():
-          self.assertEqual(result[key], value, key)
+        self.assertEqual(run_case(item, V["contexts"]), item.get("result"))
 
   def test_every_accepted_case_is_deterministic(self):
     for item in ACCEPTED:
@@ -79,6 +79,23 @@ class TestRejectedCases(unittest.TestCase):
         with self.assertRaises(AuditFormatError) as caught:
           run_case(item, V["contexts"])
         self.assertEqual(caught.exception.code, item["expect"], str(caught.exception))
+
+  def test_c9_the_trail_binding_comes_before_the_signature_and_the_signature_before_the_field_rules(self):
+    """One object that breaks several rules reports the first of: trail binding, signature binding, field rules."""
+    def run(item, context=None, sig=None):
+      item = copy.deepcopy(item)
+      item["context"] = context or item["context"]
+      if sig:
+        item["args"]["stored"]["sig"] = sig
+      with self.assertRaises(AuditFormatError) as caught:
+        run_case(item, V["contexts"])
+      return caught.exception.code
+    field = CASES["entry_nseq_is_text"]                                    # a field rule, signed again: valid trail and signature
+    stale = CASES["entry_a_action"]["args"]["stored"]["sig"]               # the signature of the entry before the mutation
+    self.assertEqual(run(field), "field")
+    self.assertEqual(run(field, sig=stale), "signature")                   # field and signature: the signature first
+    self.assertEqual(run(field, context="other_registry"), "binding")      # field and trail: the trail first
+    self.assertEqual(run(field, context="other_registry", sig=stale), "binding")
 
   def test_the_set_covers_every_class_and_every_object(self):
     self.assertEqual({item["expect"] for item in REJECTED}, set(V["scheme"]["errors"].split("is one of ")[1].split(", ")) - {"ok"})

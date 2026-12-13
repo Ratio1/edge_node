@@ -38,6 +38,7 @@ CONTEXTS = {
   "other_registry": TrailContext("vector-ns", "84532", OTHER_REGISTRY),
   "other_chain": TrailContext("vector-ns", "8453", REGISTRY),
   "other_namespace": TrailContext("other-ns", "84532", REGISTRY),
+  "chain_without_registry": TrailContext("vector-ns", "84532", ZERO_ADDR),
 }
 A = CONTEXTS["anchored"]
 CASES = []
@@ -166,16 +167,19 @@ for name, e in ENTRIES.items():
     extra = {"secret_configured": True, "member_key_hex": MKEY.hex()}
   case("entry_" + name, "verify_entry", ctx, {"stored": STORED[name], **extra}, result={"entry_hash": ehash(e), "body_hash": e["body_hash"]})
   if name in SEALED_KINDS:
-    case("entry_%s_plain_form_no_secret" % name, "verify_entry", ctx, {"stored": e, "secret_configured": False}, result={"entry_hash": ehash(e)})
-case("entry_encrypted_without_secret_header_only", "verify_entry", "anchored", {"stored": STORED["a_action"]}, result={"entry_hash": ehash(ENTRIES["a_action"])})
+    case("entry_%s_plain_form_no_secret" % name, "verify_entry", ctx, {"stored": e, "secret_configured": False}, result={"entry_hash": ehash(e), "body_hash": e["body_hash"]})
+case("entry_encrypted_without_secret_header_only", "verify_entry", "anchored", {"stored": STORED["a_action"]},
+     result={"entry_hash": ehash(ENTRIES["a_action"]), "body_hash": ENTRIES["a_action"]["body_hash"]})
 
 
 def bad(name, base, mutation, op, ctx, args, expect):
   case(name, op, ctx, args, expect, base=base, mutation=mutation)
 
 
-def entry_neg(name, base, mutation, stored, expect, ctx="anchored", **extra):
-  bad(name, "entry_" + base, mutation, "verify_entry", ctx, {"stored": stored, **{**SEC, **extra}}, expect)
+def entry_neg(name, base, mutation, stored, expect, ctx="anchored", drop=(), **extra):
+  """A rejected `verify_entry`. `drop` names inputs of the base case left out because they would add a second violation."""
+  args = {"stored": stored, **{**SEC, **extra}}
+  bad(name, "entry_" + base, mutation, "verify_entry", ctx, {key: value for key, value in args.items() if key not in drop}, expect)
 
 
 def mutated(base, fn, plain=True):
@@ -184,23 +188,53 @@ def mutated(base, fn, plain=True):
   return out
 
 
+def author_of(base):
+  return next(x for x in ADDR if ADDR[x] == ENTRIES[base]["header"]["author"])
+
+
+def forged_plain(base, fn, signed=True):
+  """The plain base entry after `fn`. `signed`: signed again by its author, so only the rule the mutation breaks is broken.
+  Not `signed`: the old `sig` and `body_hash` stay."""
+  plain = copy.deepcopy(ENTRIES[base])
+  fn(plain)
+  return resign(plain, author_of(base)) if signed else plain
+
+
+def forged(name, base, fn, signed=True):
+  """`forged_plain` in the stored form of the base case (a sealed form is sealed again under the new digest, so the
+  ciphertext still opens)."""
+  plain = forged_plain(base, fn, signed)
+  return f.seal_entry(plain, SECRET, A.genesis, h("nonce neg " + name).hex()[:24]) if base in SEALED_KINDS else plain
+
+
+def ent_mut(name, base, mutation, fn, expect, signed=True, **extra):
+  entry_neg(name, base, mutation, forged(name, base, fn, signed), expect, **extra)
+
+
+def header_edit(**edits):
+  return lambda o: o["header"].update(edits)
+
+
 b_ = "a_action"
-entry_neg("entry_unknown_header_field", b_, "header.extra added", mutated(b_, lambda o: o["header"].update(extra=1), False), "field")
-entry_neg("entry_missing_header_field", b_, "header.kind removed", mutated(b_, lambda o: o["header"].pop("kind"), False), "field")
+# field rules: the content is signed again, so the signature, the trail and the member id are all valid
+ent_mut("entry_unknown_header_field", b_, "header.extra added, re-signed", header_edit(extra=1), "field")
+ent_mut("entry_missing_header_field", b_, "header.kind removed, re-signed", lambda o: o["header"].pop("kind"), "field")
 entry_neg("entry_unknown_top_field", b_, "stored.extra added", mutated(b_, lambda o: o.update(extra=1), False), "field")
-entry_neg("entry_nseq_is_text", b_, "header.nseq as a string", mutated(b_, lambda o: o["header"].update(nseq="2"), False), "field")
-entry_neg("entry_nseq_above_12_digits", b_, "header.nseq 1000000000000", mutated(b_, lambda o: o["header"].update(nseq=1_000_000_000_000), False), "range")
-entry_neg("entry_occurred_at_negative", b_, "header.occurred_at -1", mutated(b_, lambda o: o["header"].update(occurred_at=-1), False), "range")
-entry_neg("entry_version_3", b_, "header.v 3", mutated(b_, lambda o: o["header"].update(v=3), False), "field")
-entry_neg("entry_version_as_text", b_, 'header.v "2"', mutated(b_, lambda o: o["header"].update(v="2"), False), "field")
-entry_neg("entry_unknown_kind", b_, 'header.kind "other"', mutated(b_, lambda o: o["header"].update(kind="other"), False), "field")
-entry_neg("entry_uppercase_hash", b_, "header.prev_hash uppercase hex", mutated(b_, lambda o: o["header"].update(prev_hash="0x" + o["header"]["prev_hash"][2:].upper()), False), "field")
-entry_neg("entry_hash_without_0x", b_, "header.prev_hash without 0x", mutated(b_, lambda o: o["header"].update(prev_hash=o["header"]["prev_hash"][2:]), False), "field")
-entry_neg("entry_short_entry_id", b_, "header.entry_id 31 characters", mutated(b_, lambda o: o["header"].update(entry_id=o["header"]["entry_id"][:31]), False), "field")
-entry_neg("entry_non_genesis_at_position_0", "a_opened", "stream_opened at nseq 0", mutated("a_opened", lambda o: o["header"].update(nseq=0, prev_hash=ZERO), False), "field", secret_configured=None)
-entry_neg("entry_position_1_not_stream_opened", b_, "kind entry at nseq 1", mutated(b_, lambda o: o["header"].update(nseq=1), False), "field")
-entry_neg("entry_genesis_at_position_5", "genesis", "genesis kind at nseq 5 with a prev_hash", mutated("genesis", lambda o: o["header"].update(nseq=5, prev_hash=ehash(ENTRIES["a_opened"])), False), "field")
-# signature negatives
+ent_mut("entry_nseq_is_text", b_, "header.nseq as a string, re-signed", header_edit(nseq="2"), "field")
+ent_mut("entry_nseq_above_12_digits", b_, "header.nseq 1000000000000, re-signed", header_edit(nseq=1_000_000_000_000), "range")
+# a negative `occurred_at` has no canonical form: no digest and so no valid signature can exist; the digest step reports the range error
+entry_neg("entry_occurred_at_negative", b_, "header.occurred_at -1 (no canonical form, so it cannot be signed)", mutated(b_, lambda o: o["header"].update(occurred_at=-1), False), "range")
+ent_mut("entry_version_3", b_, "header.v 3, re-signed", header_edit(v=3), "field")
+ent_mut("entry_version_as_text", b_, 'header.v "2", re-signed', header_edit(v="2"), "field")
+ent_mut("entry_unknown_kind", b_, 'header.kind "other", re-signed', header_edit(kind="other"), "field")
+ent_mut("entry_uppercase_hash", b_, "header.prev_hash uppercase hex, re-signed", lambda o: o["header"].update(prev_hash="0x" + o["header"]["prev_hash"][2:].upper()), "field")
+ent_mut("entry_hash_without_0x", b_, "header.prev_hash without 0x, re-signed", lambda o: o["header"].update(prev_hash=o["header"]["prev_hash"][2:]), "field")
+ent_mut("entry_short_entry_id", b_, "header.entry_id 31 characters, re-signed", lambda o: o["header"].update(entry_id=o["header"]["entry_id"][:31]), "field")
+ent_mut("entry_non_genesis_at_position_0", "a_opened", "stream_opened at nseq 0 with prev_hash ZERO, re-signed", header_edit(nseq=0, prev_hash=ZERO), "field")
+ent_mut("entry_position_1_not_stream_opened", b_, "kind entry at nseq 1, re-signed", header_edit(nseq=1), "field")
+ent_mut("entry_genesis_at_position_5", "genesis", "genesis kind at nseq 5 with a prev_hash, re-signed", header_edit(nseq=5, prev_hash=ehash(ENTRIES["a_opened"])), "field")
+ent_mut("entry_stream_opened_at_position_2", "a_opened", "stream_opened at nseq 2 (C-5), re-signed", header_edit(nseq=2, prev_hash=ehash(ENTRIES["a_opened"])), "field")
+# signature negatives: the sig bytes change, nothing else
 h_ = ENTRIES[b_]["sig"]
 r_, s_, v_ = k.parse_sig(h_)
 entry_neg("entry_high_s", b_, "s replaced by n - s, v flipped", mutated(b_, lambda o: o.update(sig=k.sig_text(r_, k.SECP256K1_N - s_, 55 - v_)), False), "signature")
@@ -213,17 +247,16 @@ entry_neg("entry_sig_no_prefix", b_, "sig without 0x", mutated(b_, lambda o: o.u
 entry_neg("entry_sig_zero_r", b_, "r = 0", mutated(b_, lambda o: o.update(sig="0x" + "00" * 32 + h_[66:]), False), "signature")
 other = f.build_entry(ENTRIES[b_]["header"], ENTRIES[b_]["body"]["core"], ENTRIES[b_]["body"]["detail"], KEYS["outsider"])
 entry_neg("entry_signed_by_another_key", b_, "signed by a key that is not header.author", mutated(b_, lambda o: o.update(sig=other["sig"]), False), "signature")
-entry_neg("entry_header_changed_after_signing", b_, "entry_id changed, sig kept", mutated(b_, lambda o: o["header"].update(entry_id="0" * 32), False), "signature")
-# trail binding
-entry_neg("entry_under_another_registry", b_, "verified against another registry", STORED[b_], "binding", ctx="other_registry")
-entry_neg("entry_under_another_chain_id", b_, "verified against another chain id", STORED[b_], "binding", ctx="other_chain")
-entry_neg("entry_under_another_namespace", b_, "verified against another namespace", STORED[b_], "binding", ctx="other_namespace")
-entry_neg("entry_member_id_changed_after_signing", b_, "author_member_id of another node, sig kept", mutated(b_, lambda o: o["header"].update(author_member_id=mid("node_d")), False), "signature")
-wrong_mid = mutated(b_, lambda o: o["header"].update(author_member_id=mid("node_d")))
-wrong_mid = resign_header(wrong_mid, "author_a")
-entry_neg("entry_wrong_member_id_resigned", b_, "author_member_id of another node, re-signed by the author", f.seal_entry(wrong_mid, SECRET, A.genesis, h("nonce n1").hex()[:24]), "binding")
-no_mid = resign_header(mutated(b_, lambda o: o["header"].update(author_member_id=None)), "author_a")
-entry_neg("entry_null_member_id_on_the_anchored_trail", b_, "author_member_id null while trail is not trail0", f.seal_entry(no_mid, SECRET, A.genesis, h("nonce n2").hex()[:24]), "binding")
+ent_mut("entry_header_changed_after_signing", b_, "entry_id changed, sig kept (a sealed body is sealed again under the new digest)", header_edit(entry_id="0" * 32), "signature", signed=False)
+ent_mut("entry_member_id_changed_after_signing", b_, "author_member_id of another node, sig kept", header_edit(author_member_id=mid("node_d")), "signature", signed=False)
+# trail binding: only the context changes. The member key and the audit secret are left out, because the member id and the
+# body key depend on the trail and the namespace of the context and would be a second violation
+entry_neg("entry_under_another_registry", b_, "verified against another registry", STORED[b_], "binding", ctx="other_registry", drop=("member_key_hex", "audit_secret_hex"))
+entry_neg("entry_under_another_chain_id", b_, "verified against another chain id", STORED[b_], "binding", ctx="other_chain", drop=("member_key_hex", "audit_secret_hex"))
+entry_neg("entry_under_another_namespace", b_, "verified against another namespace", STORED[b_], "binding", ctx="other_namespace", drop=("member_key_hex", "audit_secret_hex"))
+# member id (part of the signature binding, C-9 step 2): the entry is signed again, so the signature is valid
+ent_mut("entry_wrong_member_id_resigned", b_, "author_member_id of another node, re-signed by the author", header_edit(author_member_id=mid("node_d")), "binding")
+ent_mut("entry_null_member_id_on_the_anchored_trail", b_, "author_member_id null while trail is not trail0, re-signed", header_edit(author_member_id=None), "binding")
 entry_neg("entry_member_id_under_another_key", b_, "verified with another member key", STORED[b_], "binding", member_key_hex=h("other member key").hex())
 # stored form
 both = copy.deepcopy(STORED[b_]); both["body"] = ENTRIES[b_]["body"]
@@ -231,12 +264,10 @@ entry_neg("entry_body_and_enc_both", b_, "both body and enc", both, "stored_form
 entry_neg("entry_body_and_enc_with_other_enc", b_, "a stored entry with a body and the enc of another entry", {**both, "enc": STORED["a_failure"]["enc"]}, "stored_form", secret_configured=None)
 entry_neg("entry_plain_body_with_secret_configured", b_, "kind entry stored as body while an audit secret is configured", ENTRIES[b_], "stored_form")
 entry_neg("entry_genesis_plain_with_secret_configured", "genesis", "genesis stored as body while an audit secret is configured", ENTRIES["genesis"], "stored_form")
-enc_open = {"header": ENTRIES["a_opened"]["header"], "body_hash": ENTRIES["a_opened"]["body_hash"], "sig": ENTRIES["a_opened"]["sig"], "enc": f.seal_entry(ENTRIES["a_action"], SECRET, A.genesis, h("n3").hex()[:24])["enc"]}
-entry_neg("entry_stream_opened_encrypted", "a_opened", "stream_opened stored as enc", enc_open, "stored_form")
+entry_neg("entry_stream_opened_encrypted", "a_opened", "stream_opened stored as enc", f.seal_entry(ENTRIES["a_opened"], SECRET, A.genesis, h("n3").hex()[:24]), "stored_form")
 entry_neg("entry_enc_while_no_secret_is_configured", b_, "enc form while no audit secret is configured", STORED[b_], "stored_form", secret_configured=False)
 # body
-tamper = mutated(b_, lambda o: o["body"]["detail"].update(object_id="t-9999"))
-entry_neg("entry_body_changed_after_signing", b_, "body.detail.object_id changed, body_hash and sig kept", tamper, "stored_copy_corrupt", secret_configured=False)
+ent_mut("entry_body_changed_after_signing", b_, "body.detail.object_id changed, body_hash and sig kept", lambda o: o["body"]["detail"].update(object_id="t-9999"), "stored_copy_corrupt", signed=False)
 ct = bytearray(__import__("base64").b64decode(STORED[b_]["enc"]["ct"])); ct[0] ^= 1
 entry_neg("entry_ciphertext_bit_flipped", b_, "one ciphertext bit flipped", mutated(b_, lambda o: o["enc"].update(ct=__import__("base64").b64encode(bytes(ct)).decode()), False), "stored_copy_corrupt")
 entry_neg("entry_wrong_audit_secret", b_, "decrypted with another audit secret", STORED[b_], "stored_copy_corrupt", audit_secret_hex=h("wrong secret").hex())
@@ -245,14 +276,12 @@ entry_neg("entry_ciphertext_moved_to_another_position", b_, "enc of another entr
 entry_neg("entry_nonce_uppercase", b_, "enc.nonce uppercase", mutated(b_, lambda o: o["enc"].update(nonce=o["enc"]["nonce"].upper()), False), "field")
 entry_neg("entry_ct_not_base64", b_, "enc.ct with a line break", mutated(b_, lambda o: o["enc"].update(ct=o["enc"]["ct"][:8] + "\n" + o["enc"]["ct"][8:]), False), "field")
 
-
-def body_neg(name, base, mutation, fn, expect, who="author_a", **extra):
-  bad_entry = resign(mutated(base, fn), who)
-  entry_neg(name, base, mutation, bad_entry, expect, secret_configured=False, **{k_: v for k_, v in extra.items()})
-
-
+# body rules: signed again
+body_neg = ent_mut
 body_neg("entry_unknown_detail_field", b_, "detail.extra added, re-signed", lambda o: o["body"]["detail"].update(extra="x"), "field")
 body_neg("entry_unknown_core_field", b_, "core.extra added, re-signed", lambda o: o["body"]["core"].update(extra="x"), "field")
+body_neg("entry_unknown_actor_field", b_, "detail.actor.extra added (C-2: only detail.node is free-form), re-signed", lambda o: o["body"]["detail"]["actor"].update(extra="x"), "field")
+body_neg("entry_node_not_an_object", b_, 'detail.node "x" (C-2: an object), re-signed', lambda o: o["body"]["detail"].update(node="x"), "field")
 body_neg("entry_bad_outcome", b_, 'core.outcome "maybe", re-signed', lambda o: o["body"]["core"].update(outcome="maybe"), "field")
 body_neg("entry_salt_uppercase", b_, "detail.salt uppercase, re-signed", lambda o: o["body"]["detail"].update(salt=o["body"]["detail"]["salt"].upper()), "field")
 body_neg("entry_action_with_empty_request_id", b_, 'request_id "" with type action, re-signed', lambda o: o["body"]["detail"].update(request_id=""), "field")
@@ -261,16 +290,26 @@ body_neg("entry_request_id_129_characters", b_, "request_id of 129 characters, r
 body_neg("entry_action_with_ref", b_, "type action with a ref, re-signed", lambda o: o["body"]["detail"].update(ref={"author": ADDR["author_a"], "entry_id": "0" * 32}), "field")
 body_neg("entry_failure_without_ref", "a_failure", "ref removed from a failure, re-signed", lambda o: o["body"]["detail"].pop("ref"), "field")
 body_neg("entry_failure_with_outcome_allowed", "a_failure", "failure with outcome allowed, re-signed", lambda o: o["body"]["core"].update(outcome="allowed"), "field")
-body_neg("entry_member_on_another_action", "a_member_added", "detail.member on action tenant_updated, re-signed", lambda o: o["body"]["core"].update(action="tenant_updated"), "field")
+body_neg("entry_member_on_another_action", "a_member_added", "detail.member on action tenant_updated (C-3), re-signed", lambda o: o["body"]["core"].update(action="tenant_updated"), "field")
+body_neg("entry_member_added_without_member", "a_member_added", "detail.member removed from a member_added entry (C-3), re-signed", lambda o: o["body"]["detail"].pop("member"), "field")
 body_neg("entry_member_seq_as_number", "a_member_added", "detail.member.seq as an integer, re-signed", lambda o: o["body"]["detail"]["member"].update(seq=1), "field")
 body_neg("entry_member_seq_above_u64", "a_member_added", "detail.member.seq 2^64 as text, re-signed", lambda o: o["body"]["detail"]["member"].update(seq=str(2 ** 64)), "range")
 body_neg("entry_member_seq_leading_zero", "a_member_added", 'detail.member.seq "01", re-signed', lambda o: o["body"]["detail"]["member"].update(seq="01"), "field")
 body_neg("entry_stream_opened_with_other_core", "a_opened", "core.action changed, re-signed", lambda o: o["body"]["core"].update(action="x"), "field")
-body_neg("entry_conflict_disappeared_with_second_hash", "b_conflict", "entry_hash_b set for disappeared, re-signed", lambda o: o["body"]["detail"].update(entry_hash_b=ZERO), "field", who="author_b")
-body_neg("entry_conflict_two_entries_without_second_hash", "b_conflict", "observed two_entries with entry_hash_b null, re-signed", lambda o: o["body"]["detail"].update(observed="two_entries"), "field", who="author_b")
+body_neg("entry_conflict_disappeared_with_second_hash", "b_conflict", "entry_hash_b set for disappeared, re-signed", lambda o: o["body"]["detail"].update(entry_hash_b=ZERO), "field")
+body_neg("entry_conflict_two_entries_without_second_hash", "b_conflict", "observed two_entries with entry_hash_b null, re-signed", lambda o: o["body"]["detail"].update(observed="two_entries"), "field")
+# C-2: `detail.node` is free-form, any canonical object is accepted whatever keys it has
+_free = lambda o: o["body"]["detail"].update(node={"zz": [1, {"k": None}], "any": True, "nested": {"a": "b"}})
+_free_plain = forged_plain(b_, _free)
+case("entry_detail_node_free_form", "verify_entry", "anchored", {"stored": forged("entry_detail_node_free_form", b_, _free), **SEC},
+     result={"entry_hash": ehash(_free_plain), "body_hash": _free_plain["body_hash"]})
+# C-4: the format layer checks only the shape of `ref`; `ref.author == header.author` is the request scan's rule
+_other_ref = forged_plain("a_failure", lambda o: o["body"]["detail"]["ref"].update(author=ADDR["author_b"]))
+case("entry_failure_ref_to_another_author", "verify_entry", "anchored", {"stored": forged("entry_failure_ref_to_another_author", "a_failure", lambda o: o["body"]["detail"]["ref"].update(author=ADDR["author_b"])), **SEC},
+     result={"entry_hash": ehash(_other_ref), "body_hash": _other_ref["body_hash"]})
 # genesis entry
 G = lambda fn: (lambda o: fn(o["body"]["detail"]["genesis"]))
-gen_neg = lambda name, mutation, fn, expect: entry_neg(name, "genesis", mutation, resign(mutated("genesis", G(fn)), "author_a"), expect, secret_configured=False)
+gen_neg = lambda name, mutation, fn, expect: ent_mut(name, "genesis", mutation, G(fn), expect)
 gen_neg("genesis_format_3", "genesis.format 3, re-signed", lambda g: g.update(format=3), "field")
 gen_neg("genesis_unknown_field", "genesis.extra, re-signed", lambda g: g.update(extra=1), "field")
 gen_neg("genesis_node_count_mismatch", "node_count 3 for 4 members, re-signed", lambda g: g.update(node_count=3), "field")
@@ -288,14 +327,16 @@ gen_neg("genesis_member_kid_null", "member_kid null with anchoring, re-signed", 
 gen_neg("genesis_params_hash_sha1", 'params.hash "sha-1", re-signed', lambda g: g["params"].update(hash="sha-1"), "field")
 gen_neg("genesis_params_merkle_other", 'params.merkle "rfc9162", re-signed', lambda g: g["params"].update(merkle="rfc9162"), "field")
 gen_neg("genesis_params_finality_latest", 'params.finality "latest", re-signed', lambda g: g["params"].update(finality="latest"), "field")
-_g = copy.deepcopy(ENTRIES["pre_genesis"]); _g["body"]["detail"]["genesis"]["evm_chain_id"] = "84532"
-_g["header"]["trail"] = trail_id_of(U.genesis, "84532", ZERO_ADDR)
-case("genesis_chain_id_without_registry", "verify_entry", "unanchored", {"stored": resign(_g, "author_a"), "secret_configured": False}, "field",
-     base="entry_pre_genesis", mutation='evm_chain_id "84532" with ZERO_ADDR registry, trail recomputed, re-signed')
-entry_neg("genesis_with_trail0_on_the_anchored_trail", "genesis", "genesis header carries trail0 (the trail0 exception never applies to a genesis entry)",
-          resign_header({**mutated("genesis", lambda o: o["header"].update(trail=A.trail0))}, "author_a"), "binding", secret_configured=False)
+# evm_chain_id "84532" with a ZERO_ADDR registry, in the context whose trail is exactly that pair: the trail reproduces and the signature is valid
+CW = CONTEXTS["chain_without_registry"]
+_gh = header("author_a", "d5d5d5d5d5d5d5d5", 0, ZERO, "deployment_genesis", 12, CW)
+_gc, _gd = genesis_body(12, CW, occurred=_gh["occurred_at"])
+_g = resign({"header": _gh, "body_hash": ZERO, "sig": ZERO, "body": {"core": _gc, "detail": _gd}}, "author_a")
+case("genesis_chain_id_without_registry", "verify_entry", "chain_without_registry", {"stored": _g, "secret_configured": False}, "field",
+     base="entry_pre_genesis", mutation='evm_chain_id "84532" with a ZERO_ADDR registry, in the context whose trail is that pair, re-signed')
 PRE_SEALED = f.seal_entry(ENTRIES["pre_genesis"], SECRET, U.genesis, h("nonce pre").hex()[:24])
-case("entry_pre_genesis_sealed", "verify_entry", "unanchored", {"stored": PRE_SEALED}, result={"entry_hash": ehash(ENTRIES["pre_genesis"])})
+case("entry_pre_genesis_sealed", "verify_entry", "unanchored", {"stored": PRE_SEALED},
+     result={"entry_hash": ehash(ENTRIES["pre_genesis"]), "body_hash": ENTRIES["pre_genesis"]["body_hash"]})
 case("entry_sealed_trail0_genesis_under_the_anchored_trail", "verify_entry", "anchored", {"stored": PRE_SEALED}, "binding", base="entry_pre_genesis_sealed",
      mutation="header-only check of a trail0 genesis against the anchored trail")
 case("entry_pre_genesis_on_the_unanchored_trail_not_under_the_anchored_one", "verify_entry", "anchored", {"stored": ENTRIES["pre_genesis"], "secret_configured": False},
@@ -332,47 +373,64 @@ for name, b in BATCHES.items():
   leaves = {"batch1": LEAVES1, "batch2_single_leaf": [LEAF("pre_opened")], "batch3": [LEAF("b_carried"), LEAF("b_conflict")]}[name]
   case("batch_" + name, "verify_batch", "anchored", {"stored": b, "member_key_hex": MKEY.hex(), "leaves": leaves},
        result={"batch_hash": BH(b), "merkle_root": b["core"]["merkle_root"], "tree_size": b["core"]["tree_size"]})
-case("batch_batch1_without_leaves", "verify_batch", "anchored", {"stored": BATCH1}, result={"batch_hash": BH(BATCH1)})
+case("batch_batch1_without_leaves", "verify_batch", "anchored", {"stored": BATCH1},
+     result={"batch_hash": BH(BATCH1), "merkle_root": BATCH1["core"]["merkle_root"], "tree_size": BATCH1["core"]["tree_size"]})
 
 
-def batch_neg(name, mutation, stored, expect, ctx="anchored", **extra):
-  bad("batch_" + name, "batch_batch1", mutation, "verify_batch", ctx, {"stored": stored, "leaves": LEAVES1, **extra}, expect)
+def batch_neg(name, mutation, stored, expect, ctx="anchored", drop=(), **extra):
+  """A rejected `verify_batch`. `drop` names inputs of the base case left out because they would add a second violation."""
+  args = {"stored": stored, "leaves": LEAVES1, **extra}
+  bad("batch_" + name, "batch_batch1", mutation, "verify_batch", ctx, {key: value for key, value in args.items() if key not in drop}, expect)
 
 
 def rebatch(fn, who="committer_c", ranges=None):
+  """BATCH1 after `fn(core, ranges)`, `ranges_hash` recomputed and signed again: only the rule `fn` breaks is broken."""
   core = copy.deepcopy(BATCH1["core"]); rs = copy.deepcopy(ranges if ranges is not None else RANGES1)
   fn(core, rs)
   core["ranges_hash"] = f.ranges_hash(rs)
   return f.sign_batch(core, rs, KEYS[who])
 
 
-batch_neg("unknown_core_field", "core.extra added", {**BATCH1, "core": {**BATCH1["core"], "extra": 1}}, "field")
-batch_neg("tree_size_text", 'core.tree_size "10"', {**BATCH1, "core": {**BATCH1["core"], "tree_size": "10"}}, "field")
-batch_neg("bseq_0", "core.bseq 0", {**BATCH1, "core": {**BATCH1["core"], "bseq": 0}}, "range")
-batch_neg("prev_own_not_zero_at_bseq_1", "core.prev_own set at bseq 1", {**BATCH1, "core": {**BATCH1["core"], "prev_own": BH(BATCH2)}}, "field")
+ROOT_OF = lambda leaves: to_text(f.audit_merkle.root([f.leaf(*pair) for pair in leaves]))
+# core field rules (re-signed)
+batch_neg("unknown_core_field", "core.extra added, re-signed", rebatch(lambda c, r: c.update(extra=1)), "field")
+batch_neg("tree_size_text", 'core.tree_size "10", re-signed', rebatch(lambda c, r: c.update(tree_size="10")), "field")
+batch_neg("bseq_0", "core.bseq 0 with a non-zero prev_own, re-signed", rebatch(lambda c, r: c.update(bseq=0, prev_own=BH(BATCH2))), "range")
+batch_neg("prev_own_not_zero_at_bseq_1", "core.prev_own set at bseq 1, re-signed", rebatch(lambda c, r: c.update(prev_own=BH(BATCH2))), "field")
+# signature binding
 batch_neg("core_changed_after_signing", "cut_at changed, sig kept", {**BATCH1, "core": {**BATCH1["core"], "cut_at": 1}}, "signature")
-batch_neg("high_s", "s replaced by n - s, v flipped", {**BATCH1, "sig": k.sig_text(*[(lambda r, s, v: (r, k.SECP256K1_N - s, 55 - v))(*k.parse_sig(BATCH1["sig"]))][0])}, "signature")
+batch_neg("high_s", "s replaced by n - s, v flipped", {**BATCH1, "sig": k.sig_text(*(lambda r, s, v: (r, k.SECP256K1_N - s, 55 - v))(*k.parse_sig(BATCH1["sig"])))}, "signature")
 batch_neg("signed_by_another_key", "signed by the outsider", f.sign_batch(BATCH1["core"], RANGES1, KEYS["outsider"]), "signature")
 batch_neg("another_registry", "verified against another registry", BATCH1, "binding", ctx="other_registry")
 batch_neg("another_chain_id", "verified against another chain id", BATCH1, "binding", ctx="other_chain")
 batch_neg("committer_member_id_of_another_node", "committer_member_id of node_d, re-signed", rebatch(lambda c, r: c.update(committer_member_id=mid("node_d"))), "binding", member_key_hex=MKEY.hex())
 batch_neg("null_member_id_on_the_anchored_trail", "committer_member_id null, re-signed", rebatch(lambda c, r: c.update(committer_member_id=None)), "binding")
-tampered_ranges = copy.deepcopy(RANGES1); tampered_ranges[0]["seq_to"] -= 1
-batch_neg("ranges_do_not_match_ranges_hash", "ranges altered, core and sig kept", {**BATCH1, "ranges": tampered_ranges}, "ranges_bytes")
-batch_neg("ranges_empty", "ranges []", rebatch(lambda c, r: r.clear()), "ranges_invalid")
-batch_neg("ranges_unsorted", "first two ranges swapped, re-signed", rebatch(lambda c, r: r.reverse()), "ranges_invalid")
-batch_neg("ranges_overlap", "second range of a stream overlaps the first", rebatch(lambda c, r: (r.insert(1, {**r[0], "seq_from": 3, "seq_to": 6}), c.update(tree_size=c["tree_size"] + 4))), "ranges_invalid")
-batch_neg("ranges_touch", "two ranges of one stream touch (1..1, 2..2 instead of 1..2)", rebatch(
-  lambda c, r: (r.insert(1, {**r[0], "seq_from": 2, "seq_to": 2}), r[0].update(seq_to=1))), "ranges_invalid")
-batch_neg("tree_size_one_too_many", "tree_size + 1, re-signed", rebatch(lambda c, r: c.update(tree_size=c["tree_size"] + 1)), "ranges_invalid")
-batch_neg("tree_size_zero", "tree_size 0, re-signed", rebatch(lambda c, r: c.update(tree_size=0)), "ranges_invalid")
+# ranges: the leaves are left out of the rules 1 to 3 negatives, they would only add a second violation
+tampered_ranges = copy.deepcopy(RANGES1); tampered_ranges[0]["head_entry_hash"] = ZERO
+batch_neg("ranges_do_not_match_ranges_hash", "a head_entry_hash altered in ranges, core and sig kept", {**BATCH1, "ranges": tampered_ranges}, "ranges_bytes")
+batch_neg("ranges_empty", "ranges [] and tree_size 0, re-signed", rebatch(lambda c, r: (r.clear(), c.update(tree_size=0))), "ranges_invalid", drop=("leaves",))
+batch_neg("ranges_unsorted", "first two ranges swapped, re-signed", rebatch(lambda c, r: r.reverse()), "ranges_invalid", drop=("leaves",))
+batch_neg("ranges_overlap", "a second range of the first stream overlaps the first, tree_size adjusted, re-signed", rebatch(
+  lambda c, r: (r.insert(1, {**r[0], "seq_from": 3, "seq_to": 6}), c.update(tree_size=c["tree_size"] + 4))), "ranges_invalid", drop=("leaves",))
+batch_neg("ranges_touch", "the first range split in two touching ranges, same size, re-signed", rebatch(
+  lambda c, r: r.__setitem__(0, {**r[0], "seq_to": r[0]["seq_from"]}) or r.insert(1, {**r[0], "seq_from": r[0]["seq_from"] + 1, "seq_to": RANGES1[0]["seq_to"]})), "ranges_invalid", drop=("leaves",))
+batch_neg("tree_size_one_too_many", "tree_size + 1, re-signed", rebatch(lambda c, r: c.update(tree_size=c["tree_size"] + 1)), "ranges_invalid", drop=("leaves",))
+batch_neg("tree_size_zero", "tree_size 0, re-signed", rebatch(lambda c, r: c.update(tree_size=0)), "ranges_invalid", drop=("leaves",))
 big = [{"author": ADDR["author_a"], "epoch": EA, "seq_from": 1, "seq_to": 4097, "head_entry_hash": ZERO}]
 bad("batch_4097_leaves", "batch_batch1", "one range of 4097 positions, tree_size 4097, re-signed", "verify_batch", "anchored",
     {"stored": rebatch(lambda c, r: c.update(tree_size=4097), ranges=big)}, "ranges_invalid")
-batch_neg("seq_from_after_seq_to", "a range 3..2, re-signed", rebatch(lambda c, r: r[0].update(seq_from=9, seq_to=2)), "ranges_invalid")
-batch_neg("duplicate_entry_hash_in_leaves", "the first leaf repeated in place of the last, tree_size kept", BATCH1, "ranges_invalid", leaves=LEAVES1[:-1] + [LEAVES1[0]])
+batch_neg("seq_from_after_seq_to", "the first range empty (seq_from = seq_to + 1), tree_size adjusted, re-signed", rebatch(
+  lambda c, r: c.update(tree_size=c["tree_size"] - (r[0]["seq_to"] - r[0]["seq_from"] + 1)) or r[0].update(seq_from=r[0]["seq_to"] + 1)), "ranges_invalid", drop=("leaves",))
+# leaves: the core is signed over the leaves that are given, so only the leaf rule is broken
+DUP = LEAVES1[:-1] + [LEAVES1[0]]
+batch_neg("duplicate_entry_hash_in_leaves", "the first leaf repeated in place of the last, merkle_root over them, re-signed", rebatch(lambda c, r: c.update(merkle_root=ROOT_OF(DUP))), "ranges_invalid", leaves=DUP)
 batch_neg("leaves_do_not_reproduce_root", "the last leaf's sig replaced", BATCH1, "merkle", leaves=LEAVES1[:-1] + [(LEAVES1[-1][0], ENTRIES["b_action"]["sig"])])
-batch_neg("leaves_fewer_than_tree_size", "one leaf missing", BATCH1, "ranges_invalid", leaves=LEAVES1[:-1])
+batch_neg("leaves_fewer_than_tree_size", "one leaf missing, merkle_root over the rest, re-signed", rebatch(lambda c, r: c.update(merkle_root=ROOT_OF(LEAVES1[:-1]))), "ranges_invalid", leaves=LEAVES1[:-1])
+
+# C-6: the format layer accepts `seq_from` 0 in any range (it cannot know the stream); a reader that knows the stream applies the rule
+_zero_from = rebatch(lambda c, r: (next(x for x in r if x["epoch"] == EB1).update(seq_from=0), c.update(tree_size=c["tree_size"] + 1)))
+case("batch_seq_from_0_in_a_stream_without_genesis", "verify_batch", "anchored", {"stored": _zero_from},
+     result={"batch_hash": BH(_zero_from), "merkle_root": _zero_from["core"]["merkle_root"], "tree_size": _zero_from["core"]["tree_size"]})
 
 # -------------------------------------------------------------------------------------------------------- anchor records ---
 
@@ -386,39 +444,59 @@ case("anchor_three_batches", "verify_anchor", "anchored", {"stored": REC1, "memb
      result={"root": ROOT(REC1), "batches_root": REC1["core"]["batches_root"]})
 case("anchor_single_batch", "verify_anchor", "anchored", {"stored": REC2, "member_key_hex": MKEY.hex(), "batch_sigs": {BH(BATCH3): BATCH3["sig"]}, "chain_seq": "2", "chain_root": ROOT(REC2)},
      result={"root": ROOT(REC2), "batches_root": REC2["core"]["batches_root"]})
+# C-7: a listed batch whose sig the verifier does not hold is missing bytes, never a rejection
+case("anchor_a_batch_sig_not_held", "verify_anchor", "anchored", {"stored": REC1, "member_key_hex": MKEY.hex(), "batch_sigs": {x: y for x, y in BATCH_SIGS3.items() if x != BH(BATCH3)},
+                                                                    "chain_seq": "1", "chain_root": ROOT(REC1)}, result={"root": ROOT(REC1), "batches_root": REC1["core"]["batches_root"]})
 
 
-def anchor_neg(name, mutation, stored, expect, ctx="anchored", **extra):
-  args = {"stored": stored, "member_key_hex": MKEY.hex(), "batch_sigs": BATCH_SIGS3, "chain_seq": "1", "chain_root": ROOT(REC1)}
-  bad("anchor_" + name, "anchor_three_batches", mutation, "verify_anchor", ctx, {**args, **extra}, expect)
+def anchor_neg(name, mutation, stored, expect, ctx="anchored", drop=(), **extra):
+  """A rejected `verify_anchor`. The chain's seq and root are those of the record given (so a re-signed record is not also
+  'not the root on chain'); `drop` names inputs left out because they would add a second violation."""
+  args = {"stored": stored, "member_key_hex": MKEY.hex(), "batch_sigs": BATCH_SIGS3}
+  if type(stored["core"].get("seq")) is str:
+    args["chain_seq"] = stored["core"]["seq"]
+  try:
+    args["chain_root"] = ROOT(stored)
+  except Exception:
+    pass  # a sig that is not even well formed has no root
+  bad("anchor_" + name, "anchor_three_batches", mutation, "verify_anchor", ctx, {key: value for key, value in {**args, **extra}.items() if key not in drop and value is not None}, expect)
 
 
-def reanchor(fn, who="committer_c", batches=None):
-  core = copy.deepcopy(REC1["core"]); bs = copy.deepcopy(batches if batches is not None else REC1["batches"])
+def reanchor(fn, who="committer_c"):
+  """REC1 after `fn(core, batches)`, signed again: only the rule `fn` breaks is broken."""
+  core = copy.deepcopy(REC1["core"]); bs = copy.deepcopy(REC1["batches"])
   fn(core, bs)
   return f.sign_anchor(core, bs, KEYS[who])
 
 
-anchor_neg("batches_one_short", "last batch removed from batches, core kept", {**REC1, "batches": REC1["batches"][:-1]}, "field")
+def root_of_listed(bs):
+  return f.batches_root_of([(x, BATCH_SIGS3[x]) for x in bs])
+
+
+anchor_neg("batches_one_short", "last batch removed from batches, batches_root over the two left, batch_count 3 kept, re-signed",
+           reanchor(lambda c, b: (b.pop(), c.update(batches_root=root_of_listed(b)))), "field")
 anchor_neg("batch_count_wrong", "batch_count 2, re-signed", reanchor(lambda c, b: c.update(batch_count=2)), "field")
-anchor_neg("batch_count_zero", "batch_count 0, batches [], re-signed", reanchor(lambda c, b: (c.update(batch_count=0), b.clear())), "range")
-anchor_neg("batch_count_4097", "batch_count 4097, re-signed", reanchor(lambda c, b: c.update(batch_count=4097)), "range")
-anchor_neg("batches_unsorted", "first two batches swapped, re-signed", reanchor(lambda c, b: b.reverse()), "order")
-anchor_neg("batches_duplicated", "first batch twice, re-signed", reanchor(lambda c, b: b.__setitem__(1, b[0])), "order")
+anchor_neg("batch_count_zero", "batch_count 0, batches [], batches_root of no leaves, re-signed", reanchor(lambda c, b: (b.clear(), c.update(batch_count=0, batches_root=f.batches_root_of([])))), "range")
+BIG = ["0x%064x" % (i + 1) for i in range(4097)]
+anchor_neg("batch_count_4097", "4097 listed batches, batch_count 4097, batches_root over them (no sigs given), re-signed",
+           reanchor(lambda c, b: (b.clear(), b.extend(BIG), c.update(batch_count=4097, batches_root=f.batches_root_of([(x, BATCH1["sig"]) for x in BIG])))), "range", drop=("batch_sigs",))
+anchor_neg("batches_unsorted", "first two batches swapped, batches_root over that order, re-signed", reanchor(lambda c, b: (b.reverse(), c.update(batches_root=root_of_listed(b)))), "order")
+anchor_neg("batches_duplicated", "first batch twice, batches_root over that list, re-signed", reanchor(lambda c, b: (b.__setitem__(1, b[0]), c.update(batches_root=root_of_listed(b)))), "order")
 anchor_neg("batches_uppercase", "a batch hash in uppercase, re-signed", reanchor(lambda c, b: b.__setitem__(0, "0x" + b[0][2:].upper())), "field")
-anchor_neg("batches_swapped_for_other_batches_same_count", "a listed batch replaced by an unrelated hash, re-signed, root unchanged", reanchor(lambda c, b: b.__setitem__(2, "0x" + "ff" * 32)), "merkle")
-anchor_neg("seq_as_number", "core.seq as an integer", {**REC1, "core": {**REC1["core"], "seq": 1}}, "field")
-anchor_neg("seq_leading_zero", 'core.seq "01"', {**REC1, "core": {**REC1["core"], "seq": "01"}}, "field")
-anchor_neg("seq_above_u64", "core.seq 2^64", {**REC1, "core": {**REC1["core"], "seq": str(2 ** 64)}}, "range")
+anchor_neg("batches_swapped_for_other_batches_same_count", "a listed batch replaced by an unrelated hash (its sig given), core and root unchanged", reanchor(lambda c, b: b.__setitem__(2, "0x" + "ff" * 32)), "merkle",
+           batch_sigs={**BATCH_SIGS3, "0x" + "ff" * 32: BATCH1["sig"]})
+anchor_neg("seq_as_number", "core.seq as an integer, re-signed", reanchor(lambda c, b: c.update(seq=1)), "field")
+anchor_neg("seq_leading_zero", 'core.seq "01", re-signed', reanchor(lambda c, b: c.update(seq="01")), "field")
+anchor_neg("seq_above_u64", "core.seq 2^64, re-signed", reanchor(lambda c, b: c.update(seq=str(2 ** 64))), "range")
 anchor_neg("seq_other_than_its_slot", "stored under chain seq 2", REC1, "binding", chain_seq="2")
-anchor_neg("another_registry", "verified against another registry", REC1, "binding", ctx="other_registry")
-anchor_neg("another_chain_id", "verified against another chain id", REC1, "binding", ctx="other_chain")
-anchor_neg("another_namespace", "verified against another namespace", REC1, "binding", ctx="other_namespace")
-anchor_neg("committer_id_is_not_the_signer", "core.committer is node_d's id, signed by committer_c", reanchor(lambda c, b: c.update(committer=mid("node_d"))), "binding")
+anchor_neg("another_registry", "verified against another registry", REC1, "binding", ctx="other_registry", drop=("member_key_hex",))
+anchor_neg("another_chain_id", "verified against another chain id", REC1, "binding", ctx="other_chain", drop=("member_key_hex",))
+anchor_neg("another_namespace", "verified against another namespace", REC1, "binding", ctx="other_namespace", drop=("member_key_hex",))
+anchor_neg("committer_id_is_not_the_signer", "core.committer is node_d's id, signed by committer_c, re-signed", reanchor(lambda c, b: c.update(committer=mid("node_d"))), "binding")
 anchor_neg("signed_by_another_key", "signed by the outsider", reanchor(lambda c, b: None, who="outsider"), "binding")
 anchor_neg("high_s", "s replaced by n - s, v flipped", {**REC1, "sig": k.sig_text(*(lambda r, s, v: (r, k.SECP256K1_N - s, 55 - v))(*k.parse_sig(REC1["sig"])))}, "signature")
 anchor_neg("root_not_the_one_on_chain", "chain holds another root", REC1, "hash", chain_root=ZERO.replace("00", "11"))
-anchor_neg("unknown_field", "core.cut_at (removed in Revision 8) added", {**REC1, "core": {**REC1["core"], "cut_at": 1}}, "field")
+anchor_neg("unknown_field", "core.cut_at (removed in Revision 8) added, re-signed", reanchor(lambda c, b: c.update(cut_at=1)), "field")
 
 # ------------------------------------------------------------------------------------------ marker, inventory, drain ---
 
@@ -435,8 +513,9 @@ case("drain", "verify_drain", "anchored", {"value": DRAIN, "member_key_hex": MKE
 case("drain_genesis_stream_only", "verify_drain", "anchored", {"value": DRAIN_GENESIS_ONLY, "member_key_hex": MKEY.hex(), "genesis_entry": GENESIS_HASH})
 
 
-def flat_neg(prefix, op, base, mutation, name, value, expect, ctx="anchored", **extra):
-  bad("%s_%s" % (prefix, name), base, mutation, op, ctx, {"value": value, **extra}, expect)
+def flat_neg(prefix, op, base, mutation, name, value, expect, ctx="anchored", drop=(), **extra):
+  args = {"value": value, **extra}
+  bad("%s_%s" % (prefix, name), base, mutation, op, ctx, {key: item for key, item in args.items() if key not in drop}, expect)
 
 
 def resign_flat(tag, value, who):
@@ -444,15 +523,20 @@ def resign_flat(tag, value, who):
   return {**body, "sig": k.sign_digest(KEYS[who], f._signed_digest(tag + "/2", body))}
 
 
+# the content that `content_changed_after_signing` changes: a field that no rule but the signature reads
+CHANGED = {"marker": {**MARKER, "epochs": [EA, "a2a2a2a2a2a2a2a3"]},
+           "inventory": {**INVENTORY, "pairs": pairs[:-1] + [[pairs[-1][0], "ffffffffffffffff"]]},
+           "drain": {**DRAIN, "heads": [DRAIN["heads"][0], {**DRAIN["heads"][1], "head_nseq": 4}]}}
 for prefix, op, obj, tag, who in (("marker", "verify_marker", MARKER, "marker", "author_a"), ("inventory", "verify_inventory", INVENTORY, "inventory", "node_d"),
                                   ("drain", "verify_drain", DRAIN, "drain", "author_b")):
   extra = {"member_key_hex": MKEY.hex(), "genesis_entry": GENESIS_HASH} if prefix == "drain" else {}
-  flat_neg(prefix, op, prefix, "verified against another registry", "another_registry", obj, "binding", ctx="other_registry", **extra)
-  flat_neg(prefix, op, prefix, "verified against another chain id", "another_chain_id", obj, "binding", ctx="other_chain", **extra)
+  context_drop = ("member_key_hex",) if prefix == "drain" else ()  # the member id is computed under the context's trail
+  flat_neg(prefix, op, prefix, "verified against another registry", "another_registry", obj, "binding", ctx="other_registry", drop=context_drop, **extra)
+  flat_neg(prefix, op, prefix, "verified against another chain id", "another_chain_id", obj, "binding", ctx="other_chain", drop=context_drop, **extra)
   flat_neg(prefix, op, prefix, "signed by the outsider", "signed_by_another_key", resign_flat(tag, obj, "outsider"), "signature", **extra)
-  flat_neg(prefix, op, prefix, "unknown field added", "unknown_field", {**obj, "extra": 1}, "field", **extra)
-  flat_neg(prefix, op, prefix, "v 3", "version_3", {**obj, "v": 3}, "field", **extra)
-  flat_neg(prefix, op, prefix, "content changed, sig kept", "content_changed_after_signing", {**obj, "trail": ZERO.replace("00", "11")}, "binding", **extra)
+  flat_neg(prefix, op, prefix, "unknown field added, re-signed", "unknown_field", resign_flat(tag, {**obj, "extra": 1}, who), "field", **extra)
+  flat_neg(prefix, op, prefix, "v 3, re-signed", "version_3", resign_flat(tag, {**obj, "v": 3}, who), "field", **extra)
+  flat_neg(prefix, op, prefix, "content changed, sig kept", "content_changed_after_signing", CHANGED[prefix], "signature", **extra)
   flat_neg(prefix, op, prefix, "s replaced by n - s, v flipped", "high_s", {**obj, "sig": k.sig_text(*(lambda r, s, v: (r, k.SECP256K1_N - s, 55 - v))(*k.parse_sig(obj["sig"])))}, "signature", **extra)
 flat_neg("marker", "verify_marker", "marker", "epochs descending, re-signed", "epochs_unsorted", resign_flat("marker", {**MARKER, "epochs": MARKER["epochs"][::-1]}, "author_a"), "order")
 flat_neg("marker", "verify_marker", "marker", "an epoch twice, re-signed", "epochs_duplicate", resign_flat("marker", {**MARKER, "epochs": [EA, EA]}, "author_a"), "order")
@@ -471,13 +555,18 @@ anchor_input = {"core": REC1["core"], "sig": REC1["sig"], "leaf_index": REC1["ba
                 "tx_hash": "0x" + "ab" * 32, "block": "1234567", "block_time_s": "1780000400"}
 PROOF_ANCHORED = f.build_inclusion_proof(f.receipt_of(ENTRIES["a_failure"]), LEAVES1.index(LEAF("a_failure")), [f.leaf(*p) for p in LEAVES1], BATCH1, anchor_input)
 PROOF_SINGLE = f.build_inclusion_proof(f.receipt_of(ENTRIES["pre_opened"]), 0, [f.leaf(*LEAF("pre_opened"))], BATCH2)
-case("proof_batch_only", "verify_inclusion_proof", "anchored", {"proof": PROOF_PLAIN, "member_key_hex": MKEY.hex()}, result={"result": "included", "entry_hash": ehash(ENTRIES["a_failure"]), "batch_hash": BH(BATCH1), "seq": None})
-case("proof_anchored", "verify_inclusion_proof", "anchored", {"proof": PROOF_ANCHORED, "member_key_hex": MKEY.hex()}, result={"result": "included", "entry_hash": ehash(ENTRIES["a_failure"]), "batch_hash": BH(BATCH1), "seq": "1", "root": ROOT(REC1)})
-case("proof_single_leaf", "verify_inclusion_proof", "anchored", {"proof": PROOF_SINGLE, "member_key_hex": MKEY.hex()}, result={"result": "included", "entry_hash": ehash(ENTRIES["pre_opened"]), "batch_hash": BH(BATCH2), "seq": None})
+PROOF_KEYS = ("result", "entry_hash", "batch_hash", "seq", "root")
+case("proof_batch_only", "verify_inclusion_proof", "anchored", {"proof": PROOF_PLAIN, "member_key_hex": MKEY.hex()},
+     result={"result": "included", "entry_hash": ehash(ENTRIES["a_failure"]), "batch_hash": BH(BATCH1), "seq": None, "root": None})
+case("proof_anchored", "verify_inclusion_proof", "anchored", {"proof": PROOF_ANCHORED, "member_key_hex": MKEY.hex()},
+     result={"result": "included", "entry_hash": ehash(ENTRIES["a_failure"]), "batch_hash": BH(BATCH1), "seq": "1", "root": ROOT(REC1)})
+case("proof_single_leaf", "verify_inclusion_proof", "anchored", {"proof": PROOF_SINGLE, "member_key_hex": MKEY.hex()},
+     result={"result": "included", "entry_hash": ehash(ENTRIES["pre_opened"]), "batch_hash": BH(BATCH2), "seq": None, "root": None})
 
 
-def proof_neg(name, mutation, proof, expect, base="proof_anchored", ctx="anchored"):
-  bad("proof_" + name, base, mutation, "verify_inclusion_proof", ctx, {"proof": proof, "member_key_hex": MKEY.hex()}, expect)
+def proof_neg(name, mutation, proof, expect, base="proof_anchored", ctx="anchored", drop=()):
+  args = {"proof": proof, "member_key_hex": MKEY.hex()}
+  bad("proof_" + name, base, mutation, "verify_inclusion_proof", ctx, {key: item for key, item in args.items() if key not in drop}, expect)
 
 
 def _cs(batch):
@@ -488,10 +577,15 @@ def mproof(fn, src=PROOF_ANCHORED):
   out = copy.deepcopy(src); fn(out); return out
 
 
+# a receipt whose sig is by another key, with a batch built over that very leaf, so the Merkle path is right and only the signer is wrong
+_forged = f.receipt_of(ENTRIES["pre_opened"])
+_forged["sig"] = k.sign_digest(KEYS["outsider"], f.entry_digest(_forged["header"], _forged["body_hash"]))
+_forged_batch = f.build_batch(trail=A.trail, committer=ADDR["committer_c"], committer_member_id=mid("committer_c"), epoch="c0c0c0c0c0c0c0c0", bseq=2,
+                              prev_own=BH(BATCH1), ranges=RANGES2, leaves=[(ehash(ENTRIES["pre_opened"]), _forged["sig"])], cut_at=1_780_000_200_000, private_key=KEYS["committer_c"])
 proof_neg("receipt_replaced_by_another_entry", "receipt of a_action, path and batch of a_failure", mproof(lambda p: p.update(receipt=f.receipt_of(ENTRIES["a_action"]))), "merkle")
 proof_neg("receipt_replaced_by_an_entry_of_another_batch", "receipt of pre_opened", mproof(lambda p: p.update(receipt=f.receipt_of(ENTRIES["pre_opened"]))), "merkle")
-proof_neg("receipt_signed_by_another_key", "receipt.sig by the outsider over the same digest", mproof(lambda p: p["receipt"].update(sig=k.sign_digest(
-  KEYS["outsider"], f.entry_digest(p["receipt"]["header"], p["receipt"]["body_hash"])))), "signature")
+proof_neg("receipt_signed_by_another_key", "receipt.sig by the outsider, the batch built over that leaf", f.build_inclusion_proof(_forged, 0, [f.leaf(ehash(ENTRIES["pre_opened"]), _forged["sig"])], _forged_batch),
+          "signature", base="proof_single_leaf")
 proof_neg("wrong_leaf_index", "leaf_index + 1", mproof(lambda p: p.update(leaf_index=p["leaf_index"] + 1)), "merkle")
 proof_neg("path_one_short", "last path node removed", mproof(lambda p: p["path"].pop()), "merkle")
 proof_neg("path_one_long", "a node appended to the path", mproof(lambda p: p["path"].append(ZERO)), "merkle")
@@ -499,12 +593,13 @@ proof_neg("path_of_13_hashes", "path of 13 hashes", mproof(lambda p: p.update(pa
 proof_neg("path_of_13_garbage_entries_refused_before_parsing", "13 path entries that are not hashes", mproof(lambda p: p.update(path=["zz"] * 13)), "merkle")
 proof_neg("path_node_bit_flipped", "first path node altered", mproof(lambda p: p["path"].__setitem__(0, "0x" + "00" * 31 + "01")), "merkle")
 proof_neg("path_node_uppercase", "first path node uppercase", mproof(lambda p: p["path"].__setitem__(0, "0x" + p["path"][0][2:].upper())), "field")
+# a batch that changes is no longer the leaf of the anchor record: these mutate the batch of the proof without an anchor
 proof_neg("tree_size_one_larger_signed", "batch tree_size + 1, re-signed by the committer", mproof(lambda p: p["batch"].update(
-  _cs(f.sign_batch({**p["batch"]["core"], "tree_size": p["batch"]["core"]["tree_size"] + 1}, [], KEYS["committer_c"])))), "merkle")
-proof_neg("tree_size_changed_unsigned", "batch tree_size + 1, sig kept", mproof(lambda p: p["batch"]["core"].update(tree_size=p["batch"]["core"]["tree_size"] + 1)), "signature")
+  _cs(f.sign_batch({**p["batch"]["core"], "tree_size": p["batch"]["core"]["tree_size"] + 1}, [], KEYS["committer_c"]))), PROOF_PLAIN), "merkle", base="proof_batch_only")
+proof_neg("batch_changed_after_signing", "batch cut_at changed, sig kept", mproof(lambda p: p["batch"]["core"].update(cut_at=1), PROOF_PLAIN), "signature", base="proof_batch_only")
 proof_neg("tree_size_4097", "batch tree_size 4097, re-signed", mproof(lambda p: p["batch"].update(
-  _cs(f.sign_batch({**p["batch"]["core"], "tree_size": 4097}, [], KEYS["committer_c"])))), "ranges_invalid")
-proof_neg("anchor_for_another_registry", "verified against another registry", PROOF_ANCHORED, "binding", ctx="other_registry")
+  _cs(f.sign_batch({**p["batch"]["core"], "tree_size": 4097}, [], KEYS["committer_c"]))), PROOF_PLAIN), "ranges_invalid", base="proof_batch_only")
+proof_neg("anchor_for_another_registry", "verified against another registry", PROOF_ANCHORED, "binding", ctx="other_registry", drop=("member_key_hex",))
 proof_neg("anchor_seq_changed_unsigned", "anchor.core.seq changed, sig kept", mproof(lambda p: p["anchor"]["core"].update(seq="2")), "binding")
 proof_neg("anchor_path_one_short", "anchor path emptied", mproof(lambda p: p["anchor"].update(path=[])), "merkle")
 proof_neg("anchor_leaf_of_another_batch", "anchor.leaf_index + 1", mproof(lambda p: p["anchor"].update(leaf_index=p["anchor"]["leaf_index"] + 1)), "merkle")
@@ -599,10 +694,38 @@ def steps():
   return out
 
 
-def build():
-  trails = {name: {"ns": c.ns, "evm_chain_id": c.evm_chain_id, "registry": c.registry, "genesis": c.genesis, "trail": c.trail, "trail0": c.trail0,
+# Rejections that cannot break one stage only: name -> the stages allowed to fail (the first one reports).
+# A negative `occurred_at` has no canonical form, so the digest step (stage 2) and the field rule (stage 3) both report `range`.
+COUPLED = {"entry_occurred_at_negative": {2, 3}}
+
+
+def trail_specs():
+  return {name: {"ns": c.ns, "evm_chain_id": c.evm_chain_id, "registry": c.registry, "genesis": c.genesis, "trail": c.trail, "trail0": c.trail0,
                    "genesis_preimage_hex": c.ns.encode().hex(), "trail_preimage_hex": canonical({"evm_chain_id": c.evm_chain_id, "genesis": c.genesis, "registry": c.registry}).hex()}
-            for name, c in CONTEXTS.items()}
+          for name, c in CONTEXTS.items()}
+
+
+def assert_vectors_are_isolated(trails):
+  """Proves what the file claims. Every accepted case gives exactly its recorded result (a fixed key set per operation, C-11).
+  Every rejection breaks the rules of exactly one stage of C-9 (trail binding, signature binding, field rules), and the
+  error class of that stage is the one expected: a rejection with a second violation, or one that hides it behind the
+  first, fails here, not in a consumer."""
+  from extensions.business.cybersec.red_mesh.tests import audit_v2_vector_ops as ops
+  for item in CASES:
+    if item["expect"] == "ok":
+      assert ops.run_case(item, trails) == item.get("result"), item["name"]
+      continue
+    checks = ops.case_checks(item, trails)
+    if checks is None:
+      continue
+    failed = f.stages_failed(checks)
+    assert failed and set(failed) <= COUPLED.get(item["name"], {min(failed, default=0)}), (item["name"], failed)
+    assert failed[min(failed)] == item["expect"], (item["name"], failed, item["expect"])
+
+
+def build():
+  trails = trail_specs()
+  assert_vectors_are_isolated(trails)
   return {
     "description": "Audit Trail v2 format vectors (design 3.15, Revision 8, fields frozen). Language neutral: every object, preimage, hash and signature is "
                    "given as text or hex; cases[] are runnable in any language by the op named in ops. Written by tests/audit_v2_vectors_build.py from the Python "
@@ -618,6 +741,8 @@ def build():
       "member_id": "HMAC-SHA256(member_key, 'redmesh.audit-member/2' || trail(32) || address(20))",
       "kid": "first 8 bytes of SHA-256('redmesh.audit-kid/2' || key bytes), 16 hex; enc.kid takes the audit secret, member_kid the member key",
       "enc": "AES-256-GCM; key = HKDF-SHA256(audit secret, salt empty, info = 'redmesh.audit-body/2|' || genesis text (66 chars), 32); nonce 12 bytes (24 hex); aad = entry digest (32 bytes); ct = ciphertext || 16-byte tag, base64; plaintext = canonical({core, detail})",
+      "check_order": "C-9: (1) trail binding, (2) signature binding (C.0 checks 1 to 4, then the signed member id when the member key is given), (3) every other rule; the first failing step reports its class. Every rejection breaks exactly one rule: a case that changes signed content is signed again, except the cases about the signature",
+      "results": "C-11: an accepted case's result has the fixed key set of its operation, and a value not established is null. verify_entry { entry_hash, body_hash }; verify_batch { batch_hash, merkle_root, tree_size }; verify_anchor { root, batches_root }; verify_inclusion_proof { result, entry_hash, batch_hash, seq, root } (seq and root null without an anchor); verify_signature { message_hex }; loads_canonical { canonical_hex }; the other operations have no result",
       "errors": "expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, stored_copy_corrupt, stored_form",
     },
     "test_only": {"keys": {name: {"private_key": key, "address": ADDR[name]} for name, key in KEYS.items()}, "audit_secret_hex": SECRET.hex(), "member_key_hex": MKEY.hex(),
