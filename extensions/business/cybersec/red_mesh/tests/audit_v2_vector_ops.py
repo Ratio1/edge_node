@@ -42,7 +42,7 @@ def _batch(args, ctx):
 
 def _anchor(args, ctx):
   out = f.verify_anchor_record(args["stored"], ctx, _key(args), args.get("batch_sigs"), args.get("chain_seq"), args.get("chain_root"))
-  return {"root": out["root"], "batches_root": args["stored"]["core"]["batches_root"] if "batches" in args["stored"] else None}
+  return {"root": out["root"], "batches_root": out["batches_root"]}  # C-45 (e): the runner derives nothing
 
 
 def _signature(args, ctx):
@@ -92,6 +92,12 @@ def _build_entry(args, ctx):
   return {"stored_size": len(canonical(out))}
 
 
+def _build_entry_form(args, ctx):
+  sealed = {"audit_secret": bytes(32), "nonce": args.get("nonce_hex", "00" * 12)} if args["secret_configured"] else {}
+  out = f.build_entry(args["header"], args["core"], args["detail"], args["private_key"], ctx=ctx, **sealed)
+  return {"form": "enc" if "enc" in out else "body"}
+
+
 OPS = {
   "page_field": lambda args, ctx: {"field": f.page_field(args["addr"], args["page"])},
   "parse_page_field": lambda args, ctx: dict(zip(("addr", "page"), f.parse_page_field(args["field"]))),
@@ -110,6 +116,11 @@ OPS = {
   "verify_verifier_reply": lambda args, ctx: _no_result(r.verify_verifier_reply, args["value"], ctx),
   "parse_list_reply": lambda args, ctx: _no_result(r.parse_list_reply, args["value"], args["caller_scope"]),
   "parse_detail_reply": lambda args, ctx: _no_result(r.parse_detail_reply, args["value"], args["caller_scope"]),
+  "verify_write_reply_bytes": lambda args, ctx: _no_result(r.verify_write_reply_bytes, bytes.fromhex(args["raw_hex"]), ctx),
+  "verify_verifier_reply_bytes": lambda args, ctx: _no_result(r.verify_verifier_reply_bytes, bytes.fromhex(args["raw_hex"]), ctx),
+  "parse_list_reply_bytes": lambda args, ctx: _no_result(r.parse_list_reply_bytes, bytes.fromhex(args["raw_hex"]), args["caller_scope"]),
+  "parse_detail_reply_bytes": lambda args, ctx: _no_result(r.parse_detail_reply_bytes, bytes.fromhex(args["raw_hex"]), args["caller_scope"]),
+  "build_entry_form": _build_entry_form,
   "trail_verdict": lambda args, ctx: {"trail": r.trail_verdict(args["facts"])},
 }
 

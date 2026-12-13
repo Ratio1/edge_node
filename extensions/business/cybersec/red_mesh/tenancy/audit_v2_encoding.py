@@ -134,6 +134,28 @@ def check_depth(value, limit=MAX_DEPTH):
       stack.extend((child, depth + 1) for child in (item.values() if type(item) is dict else item))
 
 
+def scan_depth(raw, limit):
+  """C-45 (d) (i): the open containers of JSON `raw` outside string literals, read left to right, without parsing: more than `limit`
+  at any point is `encoding`, whatever else is wrong with the bytes. Used on the authenticated plaintext of an `enc` entry."""
+  depth, in_string, escaped = 0, False, False
+  for byte in raw:
+    if in_string:
+      if escaped:
+        escaped = False
+      elif byte == 0x5C:
+        escaped = True
+      elif byte == 0x22:
+        in_string = False
+    elif byte == 0x22:
+      in_string = True
+    elif byte in (0x7B, 0x5B):
+      depth += 1
+      if depth > limit:
+        raise AuditFormatError(ENCODING, f"more than {limit} nested objects and arrays")
+    elif byte in (0x7D, 0x5D):
+      depth -= 1
+
+
 def check_object(value, required, optional=(), where="object"):
   """An object with exactly the required keys and some of the optional ones: an unknown or missing key is invalid."""
   if type(value) is not dict:

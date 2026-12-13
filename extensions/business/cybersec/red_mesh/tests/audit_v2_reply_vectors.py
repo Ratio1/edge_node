@@ -8,7 +8,7 @@ FACTS = {"anchoring": "configured", "chain_read": True, "membership_check": "com
 MAX_U64 = str(2 ** 64 - 1)
 
 
-def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry, contexts, receipt, pre_receipt, later, round2):
+def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry, contexts, receipt, pre_receipt, later, round2, round3):
   """`hh(label)` 32 bytes; `addr[name]`; `member_id(name)`; the anchored context `contexts["anchored"]`. Returns case dicts; the cases of the lane-0 review that are new (not a corrected old one) are appended to `later`, so the
   older cases keep their positions in the file."""
   out = []
@@ -93,6 +93,10 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
                     {"author": addr["author_b"], "epoch": "b2b2b2b2b2b2b2b2", "head": None, "verified_through": None, "pre_anchoring": True},
                     {"author": addr["committer_c"], "epoch": "c0c0c0c0c0c0c0c0", "head": 0, "verified_through": 0, "pre_anchoring": False}],
                    key=lambda s: (s["author"], s["epoch"]))
+  # C-43, C-44 (lane-0 r3): `verified_through` is derived. With `counts.verified` 0, or no chain, no stream has a prefix; over a fork with no canonical entry
+  # at nseq 2 a stream stops at 1; a stream whose author is no member of the members[] list has none.
+  no_prefix = [{**s_, "verified_through": None} if s_["verified_through"] else s_ for s_ in streams]
+  fork_prefix = [{**s_, "verified_through": 1} if s_["epoch"] == "a1a1a1a1a1a1a1a1" else s_ for s_ in streams]
   anchor = lambda seq, **kw: {"seq": seq, "status": "ok", "committer": member_id("committer_c"), "sender": sender, "root": x("root " + seq),
                               "time_s": "1780000" + seq.rjust(3, "0"), "batches": [{"batch_hash": x("batch " + seq), "result": "counts"}], **kw}
 
@@ -115,22 +119,22 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   accept("reply_verified", reply())
   # C-36 step 4 (a, e): with no chain no anchor was read, so `counts.verified` is 0 (it was 9 here, and in reply_not_anchored)
   accept("reply_chain_unread", reply(trail="not_checked", chain=None, genesis={"state": "not_checked", "entry_hash": None}, resolved_through=None, anchors=[],
-                                    members=None, membership_log="not_checked", counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}))
+                                    members=None, membership_log="not_checked", counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}, streams=no_prefix))
   accept("reply_membership_not_checked", reply(trail="not_checked", membership_check="not_checked", membership_log="not_checked", duplicate_check="not_checked",
                                                members=[{**m, "node": None} for m in members], notes=["audit_secret_missing", "member_key_missing"]))
-  accept("reply_member_unresolved", reply(members=[{**members[0], "node": None}, *members[1:]], notes=["member_unresolved"]))
+  accept("reply_member_unresolved", reply(members=[{**members[0], "node": None}, *members[1:]], notes=["member_unresolved"], streams=no_prefix))  # C-44 step 4a (c): an unresolved author has no prefix
   accept("reply_rejected_disputed", reply(
-      trail="rejected", counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1},
+      trail="rejected", counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}, streams=fork_prefix,
       conflicts=[{"author": addr["author_a"], "epoch": "a1a1a1a1a1a1a1a1", "nseq": 2, "kind": "two_entries", "hashes": [x("two a"), x("two b")], "canonical": None}],
       blame=[{"node": addr["author_a"], "reason": "equivocation"}]))
   accept("reply_c15_empty_chain_genesis_missing", reply(
       trail="unavailable", chain=chain_of(last_seq="0"), genesis={"state": "missing", "entry_hash": None}, resolved_through="0", anchors=[],
-      counts={"verified": 0, "unanchored": 0, "unavailable": 0, "disputed": 0}, members=members))
+      counts={"verified": 0, "unanchored": 0, "unavailable": 0, "disputed": 0}, members=members, streams=no_prefix))
   accept("reply_c15_empty_chain_genesis_not_checked", reply(
       trail="unavailable", chain=chain_of(last_seq="0"), genesis={"state": "not_checked", "entry_hash": None}, resolved_through="0", anchors=[],
-      notes=["audit_secret_missing"], counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}))  # C-36 step 4 (e): no counted batch, verified 0 (it was 9)
+      notes=["audit_secret_missing"], counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}, streams=no_prefix))  # C-36 step 4 (e): no counted batch, verified 0 (it was 9)
   accept("reply_empty_chain_genesis_ok_partial", reply(trail="partial", chain=chain_of(last_seq="0"), resolved_through="0", anchors=[],
-                                                       counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}))  # C-36 step 4 (e): verified 0 (it was 9)
+                                                       counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}, streams=no_prefix))  # C-36 step 4 (e): verified 0 (it was 9)
   accept("reply_anchor_unavailable", reply(
       trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", batches=[
           {"batch_hash": x("batch 2"), "result": "unavailable", "reason": "entries"}, {"batch_hash": x("batch 2b"), "result": "unavailable", "reason": "ranges_bytes"},
@@ -161,12 +165,12 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   accept("reply_partial_genesis_member_mismatch", reply(trail="partial", genesis={"state": "member_mismatch", "entry_hash": genesis_entry}, membership_log="mismatch"))
   accept("reply_not_anchored", reply(U, trail="partial", anchoring="not_configured", chain=None, genesis={"state": "not_checked", "entry_hash": None},
                                      resolved_through=None, anchors=[], members=None, membership_log="not_checked", notes=["pre_anchoring_entries"],
-                                     counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}), "unanchored")  # C-36 step 4 (a)
+                                     counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}, streams=no_prefix), "unanchored")  # C-36 step 4 (a)
   # C-29 (a), lane-0 review: `anchors` is every number from 1 to last_seq, so last_seq is no longer 2^53 + 1 here (it was); the other u64 stay large
   accept("reply_u64_above_2_53_are_strings", reply(
       chain=chain_of(finalized_block=MAX_U64, finalized_time_s="18446744073709551614"),
       anchors=[anchor("1"), anchor("2", time_s=MAX_U64)], members=[{**members[0], "added_seq": "9007199254740993",
-                                                                      "removed_seq": MAX_U64}, *members[1:]]), "anchored")
+                                                                      "removed_seq": MAX_U64}, *members[1:]], streams=no_prefix), "anchored")  # C-44: author_a joins after every anchor, so it has no prefix
   ten = [anchor(str(i)) for i in range(1, 11)]
   accept("reply_numeric_order", reply(anchors=ten, chain=chain_of(last_seq="10"), resolved_through="10"))
   accept("reply_duplicates_drains_unrecognised", reply(
@@ -340,17 +344,17 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   r2("reply_r2_void_not_member_lists_no_batch", None, None, reply(
       anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", committer=outsider, batches=[])], notes=["void_anchor"]), "ok")
   r2("reply_r2_fork_with_every_anchor_resolved_is_disputed", None, None, reply(
-      trail="rejected", conflicts=[fork], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}), "ok")
+      trail="rejected", conflicts=[fork], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}, streams=fork_prefix), "ok")
   r2("reply_r2_two_items_of_one_position_are_one_dispute", None, None, reply(
-      trail="rejected", conflicts=[fork, {**fork, "hashes": [x("fork a"), x("fork c")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}), "ok")
+      trail="rejected", conflicts=[fork, {**fork, "hashes": [x("fork a"), x("fork c")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}, streams=fork_prefix), "ok")
   r2("reply_r2_two_positions_are_two_disputes", None, None, reply(
-      trail="rejected", conflicts=[fork, {**fork, "nseq": 3, "hashes": [x("fork d"), x("fork e")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 2}), "ok")
+      trail="rejected", conflicts=[fork, {**fork, "nseq": 3, "hashes": [x("fork d"), x("fork e")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 2}, streams=fork_prefix), "ok")
   r2("reply_r2_fork_while_an_anchor_is_unresolved_is_unavailable_not_disputed", None, None, reply(
       trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", batches=[unavail("batch 2")])], conflicts=[fork],
-      counts={"verified": 4, "unanchored": 0, "unavailable": 1, "disputed": 0}), "ok")
+      counts={"verified": 4, "unanchored": 0, "unavailable": 1, "disputed": 0}, streams=fork_prefix), "ok")
   r2("reply_r2_fork_without_anchoring_is_disputed", None, None, reply(
       U, trail="rejected", anchoring="not_configured", chain=None, genesis={"state": "not_checked", "entry_hash": None}, resolved_through=None, anchors=[],
-      members=None, membership_log="not_checked", conflicts=[fork], counts={"verified": 0, "unanchored": 3, "unavailable": 0, "disputed": 1}), "ok", "unanchored")
+      members=None, membership_log="not_checked", conflicts=[fork], counts={"verified": 0, "unanchored": 3, "unavailable": 0, "disputed": 1}, streams=no_prefix), "ok", "unanchored")
   r2("reply_r2_duplicate_check_not_checked_and_none_found", None, None, reply(duplicate_check="not_checked", notes=["audit_secret_missing"]), "ok")
   r2("reply_r2_note_page_gap_observed", None, None, reply(notes=["page_gap_observed"]), "ok")
   # step 1: anchor_status_rule
@@ -429,4 +433,35 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
      {**unavailable_first, "trail": "verified"})
   # C-42: the tenth note
   r2("reply_r2_note_other_string", "r2_note_page_gap_observed", 'note "page_gap" (not the tenth value)', reply(notes=["page_gap"]))
+
+  # ------------------------------------------------------------------ lane-0 round 3: steps 1a, 4 (f) and 4a (C-43, C-44) ---
+  # Each rejection is a worked rejection of design 3.15 (5 to 9) or a case of step 1a; it breaks exactly one step. The accepted cases are the corrected twins.
+  late_time = lambda label: {"batch_hash": x(label), "result": "rejected", "reason": "time"}
+  r2("reply_r3_the_same_batch_hash_in_two_anchors", None, None, reply(anchors=[anchor("1", batches=[late_time("shared batch")]), anchor("2", batches=[counted("shared batch")])]), "ok")
+  r2("reply_r3_unsettled_fork_with_no_counted_batch", None, None, reply(
+      trail="rejected", anchors=[anchor("1", batches=[rejected("batch 1")]), anchor("2", batches=[rejected("batch 2")])], conflicts=[fork],
+      counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 1}, streams=no_prefix), "ok")
+  r2("reply_r3_author_removed_before_the_counted_anchor_has_no_prefix", None, None, reply(
+      members=[{**m, "removed_seq": "2"} if m["node"] == addr["author_a"] else m for m in members],
+      anchors=[anchor("1", batches=[late_time("batch 1")]), anchor("2")], streams=[{**s_, "verified_through": None} if s_["epoch"] == "a1a1a1a1a1a1a1a1" else s_ for s_ in streams],
+      counts={"verified": 5, "unanchored": 5, "unavailable": 0, "disputed": 0}), "ok")
+  r2("reply_r3_batch_hash_twice_in_one_anchor", "verified", "anchor 1 lists the hash once with counts and once with rejected",
+     reply(anchors=[anchor("1", batches=[counted("twice"), {"batch_hash": x("twice"), "result": "rejected", "reason": "time"}]), anchor("2")]))
+  r2("reply_r3_4097_batches_in_one_anchor", "verified", "anchor 1 lists 4097 batches (step 1a, before any item is read)",
+     reply(anchors=[anchor("1", batches=[counted("many %d" % i) for i in range(4097)]), anchor("2")]))
+  r2("reply_r3_verified_prefix_with_nothing_counted", "verified", "every batch rejected, counts.verified 0, one stream with verified_through 1 (worked rejection 5)",
+     reply(anchors=[anchor("1", batches=[rejected("batch 1")]), anchor("2", batches=[rejected("batch 2")])], counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0},
+           streams=[{**s_, "verified_through": 1} if s_["epoch"] == "a1a1a1a1a1a1a1a1" else s_ for s_ in streams]))
+  r2("reply_r3_prefix_sum_above_counts_verified", "verified", "streams add up to 4 verified positions and counts.verified is 3 (step 4a a)",
+     reply(counts={"verified": 3, "unanchored": 7, "unavailable": 0, "disputed": 0}))
+  r2("reply_r3_prefix_through_an_unresolved_fork", "r2_fork_with_every_anchor_resolved_is_disputed", "the stream over the fork keeps verified_through 4 (worked rejection 6)",
+     reply(trail="rejected", conflicts=[fork], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}))
+  r2("reply_r3_canonical_with_no_counted_batch", "r3_unsettled_fork_with_no_counted_batch", "canonical set, every batch rejected (worked rejection 8)",
+     reply(trail="partial", anchors=[anchor("1", batches=[rejected("batch 1")]), anchor("2", batches=[rejected("batch 2")])], conflicts=[{**fork, "canonical": x("fork a")}],
+           counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}, streams=no_prefix))
+  r2("reply_r3_prefix_of_an_author_removed_before_the_counted_anchor", "r3_author_removed_before_the_counted_anchor_has_no_prefix", "verified_through 3 for the removed author (worked rejection 9)",
+     reply(members=[{**m, "removed_seq": "2"} if m["node"] == addr["author_a"] else m for m in members],
+           anchors=[anchor("1", batches=[late_time("batch 1")]), anchor("2")], streams=[{**s_, "verified_through": 3} if s_["epoch"] == "a1a1a1a1a1a1a1a1" else s_ for s_ in streams]))
+  round3.extend(round2[-10:])  # the ten cases above come last in the file, after every older case, so no older case changes position
+  del round2[-10:]
   return out

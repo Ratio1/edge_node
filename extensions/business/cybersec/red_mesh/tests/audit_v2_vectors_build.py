@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
@@ -42,6 +43,8 @@ CONTEXTS = {
 }
 A = CONTEXTS["anchored"]
 CASES = []
+COUPLED = {}  # rejections that break the rules of more than one stage on purpose (name to the stages): the first stage is the expected class
+ROUND3 = []  # the cases of lane-0 round 3 (C-43 to C-48) that are made among the older ones: moved to the end of the file, so no older case changes position
 
 
 def mid(name, ctx=A):
@@ -470,7 +473,10 @@ case("anchor_single_batch", "verify_anchor", "anchored", {"stored": REC2, "membe
      result={"root": ROOT(REC2), "batches_root": REC2["core"]["batches_root"]})
 # C-7: a listed batch whose sig the verifier does not hold is missing bytes, never a rejection
 case("anchor_a_batch_sig_not_held", "verify_anchor", "anchored", {"stored": REC1, "member_key_hex": MKEY.hex(), "batch_sigs": {x: y for x, y in BATCH_SIGS3.items() if x != BH(BATCH3)},
-                                                                    "chain_seq": "1", "chain_root": ROOT(REC1)}, result={"root": ROOT(REC1), "batches_root": REC1["core"]["batches_root"]})
+                                                                    "chain_seq": "1", "chain_root": ROOT(REC1)}, result={"root": ROOT(REC1), "batches_root": None})  # C-45 (e), changed case: it was the signed root; a root that was not reproduced is null
+case("anchor_r3_batches_listed_and_no_batch_sigs_given", "verify_anchor", "anchored", {"stored": REC1, "member_key_hex": MKEY.hex(), "chain_seq": "1", "chain_root": ROOT(REC1)},
+     result={"root": ROOT(REC1), "batches_root": None})
+ROUND3.append(CASES.pop())
 
 
 def anchor_neg(name, mutation, stored, expect, ctx="anchored", drop=(), **extra):
@@ -680,7 +686,7 @@ ROUND2 = []  # the verifier-reply cases of lane-0 round 2 (C-36): they come afte
 LATER = []  # the cases of the lane-0 review that are new: they come after the 448 older ones, in the order below
 CASES.extend(reply_vectors.reply_cases(
   hh=h, addr=ADDR, member_id=mid, registry=REGISTRY, other_registry=OTHER_REGISTRY, genesis_entry=GENESIS_HASH, contexts=CONTEXTS,
-  receipt=f.receipt_of(ENTRIES["a_action"]), pre_receipt=f.receipt_of(ENTRIES["pre_genesis"]), later=LATER, round2=ROUND2))
+  receipt=f.receipt_of(ENTRIES["a_action"]), pre_receipt=f.receipt_of(ENTRIES["pre_genesis"]), later=LATER, round2=ROUND2, round3=ROUND3))
 
 # ---------------------------------------------------------------------------------------------- size bound (rule 40) ---
 
@@ -736,7 +742,8 @@ body_neg("entry_member_id_of_another_node_in_detail_member", "a_member_added", "
 # C-35 (c): `ranges` is hashed before it is read: a copy that is not the signed bytes is missing bytes, whatever its shape
 for name, mut, junk in (("empty_object_in_a_list", "ranges [{}]", [{}]), ("text", 'ranges "junk"', "junk"), ("number", "ranges 7", 7), ("null", "ranges null", None),
                          ("float_in_a_list", "ranges [1.5], not canonical", [1.5]), ("list_nested_70_deep", "ranges nested 70 deep, not canonical", __import__("functools").reduce(lambda inner, _: [inner], range(70), None))):
-  batch_neg("ranges_replaced_by_" + name, mut + ", core and sig kept", {**BATCH1, "ranges": junk}, "ranges_bytes", drop=("leaves",))
+  # C-45 (d), changed old case: 70 levels is `encoding` (depth is the first check), no longer `ranges_bytes`; the missing bytes also fail stage 3 (coupled)
+  batch_neg("ranges_replaced_by_" + name, mut + ", core and sig kept", {**BATCH1, "ranges": junk}, "encoding" if "70_deep" in name else "ranges_bytes", drop=("leaves",))
 
 # C-35 (e): an anchor record whose batch list is not held, `{ core, sig }`
 _core_only = lambda rec: {"core": rec["core"], "sig": rec["sig"]}
@@ -833,6 +840,105 @@ case("anchor_r2_core_only_without_chain_root", "verify_anchor", "anchored", {k_:
      base="anchor_core_only", mutation="chain_root omitted")
 # C-37 (f): a stored batch whose ranges are absent is missing bytes
 batch_neg("r2_ranges_absent", "the ranges key removed, core and sig kept", {key: value for key, value in BATCH1.items() if key != "ranges"}, "ranges_bytes")
+# C-45 (a): a null `ranges` is an absent `ranges` and is never hashed: a core that signs the hash of the text `null` is still missing its bytes
+_NULL_HASH = "0x76be6ecd82e4580259a7cb4ff09836503496005e005239e2b99bb82833105d57"  # SHA-256 of the batch ranges tag and "null"
+assert f.ranges_hash(None) == _NULL_HASH
+_null_core = {**BATCH1["core"], "ranges_hash": _NULL_HASH}
+_null_signed = f.sign_batch(_null_core, None, KEYS["committer_c"])
+batch_neg("r3_ranges_null_under_the_hash_of_null", "core.ranges_hash is the hash of null, re-signed; ranges null", _null_signed, "ranges_bytes", drop=("leaves",))
+batch_neg("r3_ranges_absent_under_the_hash_of_null", "core.ranges_hash is the hash of null, re-signed; no ranges key", {k_: v_ for k_, v_ in _null_signed.items() if k_ != "ranges"}, "ranges_bytes", drop=("leaves",))
+ROUND3.extend(CASES[-2:]); del CASES[-2:]
+
+# ------------------------------------------------------------------------------------------ lane-0 round 3 (C-43 to C-48) ---
+CASES.extend(ROUND3)
+
+# C-45 (d): depth is the first check of every reader. A value deeper than 64 anywhere is `encoding`, whatever else is wrong with it (these
+# cases break the depth rule and, as a result of the deep extra key, a later one too: named in COUPLED, the first stage is the one expected).
+def _deep(levels):
+  out = []
+  for _ in range(levels - 1):
+    out = [out]
+  return out
+
+
+def _case_named(name):
+  return next(item for item in CASES if item["name"] == name)
+
+
+def depth_first(name, base, argument, **extra_args):
+  """The accepted case `base` with a 64-deep array under a new key `zz` of its object argument (65 levels with the object): `encoding`."""
+  args = copy.deepcopy(_case_named(base)["args"])
+  args[argument] = {**args[argument], "zz": _deep(64)}
+  args.update(extra_args)
+  item = _case_named(base)
+  case(name, item["op"], item["context"], args, "encoding", base=base, mutation="a key zz with 64 nested arrays: 65 levels from the object")
+  COUPLED[name] = {0, 1, 2, 3}
+
+
+DEPTH_BASES = (("entry_r3_depth_first_enc", "entry_a_action", "stored"), ("entry_r3_depth_first_body", "entry_a_opened", "stored"), ("batch_r3_depth_first", "batch_batch1", "stored"),
+               ("anchor_r3_depth_first", "anchor_three_batches", "stored"), ("marker_r3_depth_first", "marker", "value"), ("inventory_r3_depth_first", "inventory", "value"),
+               ("drain_r3_depth_first", "drain", "value"), ("proof_r3_depth_first", "proof_anchored", "proof"), ("write_reply_r3_depth_first", "write_reply_executed", "value"),
+               ("verifier_reply_r3_depth_first", "reply_verified", "value"), ("list_reply_r3_depth_first", "list_empty", "value"),
+               ("detail_reply_r3_depth_first", "detail_anchored_proof_anchored", "value"))
+for name_, base_, argument_ in DEPTH_BASES:
+  depth_first(name_, base_, argument_)
+
+# C-48 (found by the differential corpus): a Merkle path that is not a list is a value of the wrong JSON type, `field` (C-6); only a list of more than 12 is `merkle`
+for name_, base_, edit_ in (("proof_r3_path_not_a_list", "proof_batch_only", lambda p: p.update(path=True)),
+                            ("proof_r3_path_null", "proof_batch_only", lambda p: p.update(path=None)),
+                            ("proof_r3_anchor_path_not_a_list", "proof_anchored", lambda p: p["anchor"].update(path=7))):
+  proof_ = copy.deepcopy(_case_named(base_)["args"]["proof"])
+  edit_(proof_)
+  case(name_, "verify_inclusion_proof", "anchored", {**{k_: v_ for k_, v_ in _case_named(base_)["args"].items() if k_ != "proof"}, "proof": proof_}, "field",
+       base=base_, mutation="a Merkle path that is not a list")
+
+# C-45 (d): the plaintext of an enc entry. (i) 65 or more open containers outside strings is `encoding`, whatever the bytes are; (ii) any other parse failure,
+# or a top level that is not exactly { core, detail }, is `stored_copy_corrupt`. A string full of brackets is not depth.
+_plain_a = STORED["a_action"]
+_enc_of = lambda plaintext, base_=_plain_a: {**base_, "enc": k.encrypt_body(plaintext, SECRET, A.genesis, f.entry_digest(base_["header"], base_["body_hash"]), "00" * 12)}
+_enc_case = lambda name, plaintext, expect, mutation: case(name, "verify_entry", "anchored", {"stored": _enc_of(plaintext), **SEC}, expect, base="entry_a_action", mutation=mutation)
+_enc_case("entry_r3_plaintext_64_open_containers_that_do_not_parse", b"[" * 64, "encoding", "a plaintext of 64 open brackets, no closing: the depth scan runs first (top level 63 allowed)")
+ENC_PLAIN = canonical(ENTRIES["a_action"]["body"])
+_enc_case("entry_r3_plaintext_70_open_containers_are_encoding_not_corrupt", b"[" * 70 + b"x", "encoding", "70 open brackets then junk: encoding, never stored_copy_corrupt")
+_enc_case("entry_r3_plaintext_junk_is_corrupt", b"[[[x", "stored_copy_corrupt", "a short plaintext that does not parse")
+_enc_case("entry_r3_plaintext_with_a_third_key_is_corrupt", canonical({**ENTRIES["a_action"]["body"], "extra": 1}), "stored_copy_corrupt", "a plaintext { core, detail, extra }")
+_enc_case("entry_r3_plaintext_not_an_object_is_corrupt", b"[]", "stored_copy_corrupt", "a plaintext that is an array")
+_strings = general(12, reason="[" * 200 + '\\"' + "{" * 200 + "\\u005b")
+_str_entry = f.seal_entry(make("author_a", EA, 5, ehash(ENTRIES["a_member_added"]), "entry", 12, _strings), SECRET, A.genesis, h("nonce strings").hex()[:24])
+case("entry_r3_brackets_inside_strings_are_not_depth", "verify_entry", "anchored", {"stored": _str_entry, **SEC}, result={"entry_hash": ehash(_str_entry), "body_hash": _str_entry["body_hash"]})
+# a clear entry deeper than 64 with a wrong signature is `encoding`: depth before any signer recovery
+_bad_sig = {**_clear65, "sig": ENTRIES["a_action"]["sig"]}
+case("entry_r3_depth_65_with_a_wrong_signature_is_encoding", "verify_entry", "anchored", {"stored": _bad_sig, "secret_configured": False}, "encoding",
+     base="entry_r2_depth_64_clear_entry_of_trail0", mutation="detail.node one level deeper, sig of another entry: encoding before the signature")
+COUPLED["entry_r3_depth_65_with_a_wrong_signature_is_encoding"] = {0, 1, 2, 3}
+
+# C-45 (b), (c): the form is chosen by kind, never by the seal; the nonce is exactly 12 bytes (24 lowercase hex), tested before the cipher and the signer
+def _form_args(who, **extra):
+  e = ENTRIES[who]
+  return {"header": e["header"], "core": e["body"]["core"], "detail": e["body"]["detail"], "private_key": KEYS["author_a"], **extra}
+
+
+for who_, secret_, form_ in (("a_action", True, "enc"), ("genesis", True, "enc"), ("a_opened", True, "body"), ("b_conflict", True, "body"), ("a_opened", False, "body"), ("b_conflict", False, "body")):
+  case("build_form_%s_%s" % (who_, "with_secret" if secret_ else "no_secret"), "build_entry_form", "anchored", _form_args(who_, secret_configured=secret_), result={"form": form_})
+for name_, nonce_, mut_ in (("nonce_11_bytes", "00" * 11, "a nonce of 11 bytes"), ("nonce_13_bytes", "00" * 13, "a nonce of 13 bytes"), ("nonce_empty", "", "an empty nonce")):  # a nonce is bytes: its length is the rule shared by both languages (the text form is the Python test's)
+  case("build_form_a_action_" + name_, "build_entry_form", "anchored", _form_args("a_action", secret_configured=True, nonce_hex=nonce_), "field",
+       base="build_form_a_action_with_secret", mutation=mut_)
+
+# C-45 (c): a reply is read from received bytes by one entry point; a number is a canonical uint token, judged on its text
+_REPLY_BYTES = (("verify_write_reply_bytes", "write_reply_executed"), ("verify_verifier_reply_bytes", "reply_verified"), ("parse_list_reply_bytes", "list_empty"),
+                ("parse_detail_reply_bytes", "detail_anchored_proof_anchored"))
+for op_, base_ in _REPLY_BYTES:
+  src_ = _case_named(base_)
+  text_ = canonical(src_["args"]["value"]).decode()
+  token_ = re.search(r'(?<=":)\d+(?=[,}])', text_)
+  assert token_, base_
+  extra_ = {"caller_scope": src_["args"]["caller_scope"]} if "caller_scope" in src_["args"] else {}
+  bytes_name = op_.replace("_reply_bytes", "") + "_reply_bytes"
+  case(bytes_name, op_, src_["context"], {"raw_hex": text_.encode().hex(), **extra_}, result=None)
+  for form_, expect_ in (("0.0", "encoding"), ("1.0", "encoding"), ("1e0", "encoding"), ("1.5", "encoding"), ("-0", "encoding"), ("01", "encoding"), ("12345678901234567", "range")):
+    mutated_ = text_[:token_.start()] + form_ + text_[token_.end():]
+    case("%s_number_%s" % (bytes_name, form_.replace(".", "_").replace("-", "minus_")), op_, src_["context"], {"raw_hex": mutated_.encode().hex(), **extra_}, expect_,
+         base=bytes_name, mutation="the integer token %s read as %s" % (token_.group(), form_))
 
 # --------------------------------------------------------------------------------------------------------- the file ---
 
@@ -858,6 +964,11 @@ OPS = {
   "build_inventory": "args { node, private_key, count }: the same with pairs [ node, %016x ]; result { elements }; above 1024 is page_cap",
   "build_batch": "args { committer, committer_member_id, private_key, leaf_sig, count }: a committer cuts `count` ranges of one leaf each (range i = 1..count: author = committer, epoch %016x of i, seq 1 to 1, head_entry_hash 0x%064x, leaf hash 0x%064x of i) as bseq 1 of the context's trail; result { ranges }; above 1024 is ranges_cap (rule 40b, C-19)",
   "drain_storable": "args { node, private_key, count }: a drain statement of `count` heads is always signed; result { storable } is whether it may be written to area d: at most 2048 heads (C-19)",
+  "verify_write_reply_bytes": "args { raw_hex }: the write reply read from received bytes by the canonical parser (C-45 c), then verify_write_reply",
+  "verify_verifier_reply_bytes": "args { raw_hex }: the same for the verifier reply",
+  "parse_list_reply_bytes": "args { raw_hex, caller_scope }: the same for the list reply",
+  "parse_detail_reply_bytes": "args { raw_hex, caller_scope }: the same for the detail reply",
+  "build_entry_form": "args { header, core, detail, private_key, secret_configured, nonce_hex? }: result { form } is `enc` or `body`; the form is chosen by kind (entry, deployment_genesis: enc), not by the seal; a nonce that is not 24 lowercase hex is field (C-45 b)",
   "build_entry": "args { header, core, detail, private_key, reason_len, secret_configured }: signs the entry whose detail also has reason = 'x' * reason_len. The form is chosen first: a kind entry or deployment_genesis off trail0 with secret_configured false is stored_form and nothing is signed (C-37 c). Then the depth (C-37 b) and unless its stored form (enc when secret_configured, else body) is above 393,216 bytes of canonical JSON, then record_too_large (rule 40c, C-20); result { stored_size } the canonical bytes of that stored form"
 }
 
@@ -896,7 +1007,7 @@ def steps():
 
 # Rejections that cannot break one stage only: name -> the stages allowed to fail (the first one reports).
 # A negative `occurred_at` has no canonical form, so the digest step (stage 2) and the field rule (stage 3) both report `range`.
-COUPLED = {"entry_occurred_at_negative": {2, 3}}
+COUPLED.update({"entry_occurred_at_negative": {2, 3}, "batch_ranges_replaced_by_list_nested_70_deep": {0, 3}})
 
 
 def trail_specs():

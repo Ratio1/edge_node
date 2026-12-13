@@ -42,8 +42,16 @@ CHANGED_BY_ROUND_2 = {
   "reply_c15_empty_chain_genesis_not_checked", "reply_empty_chain_genesis_ok_partial",         # C-36 step 4 (e): no counted batch, verified 0
   "reply_void_not_member_resolved"}                                                            # C-36 step 2: the committer of a not_member anchor is no member
 SIZE_CHANGED_BY_ROUND_2 = {"size_entry_plain_at_record_max", "size_entry_plain_over_record_max"}  # C-37 (c): the clear form exists only on trail0
-OLD_UNCHANGED_SHA = "935b4eee6ef1acc31b2ec0b3d5a93a5d6eead0e6e8f33dda76ac1316475255ae"
-CHANGED_ROUND_2_SHA = "994d67306da4ba73865cd52b47c4aeda402fba5b758416559946eb49a45cc70c"
+# Lane-0 round 3 (design C-43 to C-46) changed 11 of the 410 again: `verified_through` is derived, so a reply over a fork or with nothing verified carries
+# other stream prefixes (10 reply cases); the 11th is an anchor case whose `batches_root` is now null. They are pinned apart, as corrected;
+# the cases of the review and of round 2 that are not among them keep the sha256 of their own round.
+CHANGED_BY_ROUND_3 = {
+  "reply_chain_unread", "reply_member_unresolved", "reply_rejected_disputed", "reply_c15_empty_chain_genesis_missing", "reply_c15_empty_chain_genesis_not_checked",
+  "reply_empty_chain_genesis_ok_partial", "reply_not_anchored", "reply_u64_above_2_53_are_strings", "reply_trail_partial_but_genesis_missing_with_no_anchor",
+  "reply_trail_verified_but_disputed", "anchor_a_batch_sig_not_held"}  # the last: `batches_root` null when a batch sig is not held (C-45 e)
+OLD_UNCHANGED_SHA = "6cddba4c64a110ceb68f5d748823224ec701e20d21125ed63ad085ecd98b4116"  # round 3: 11 more cases moved to their own pin
+CHANGED_ROUND_3_SHA = "ff0e36b17b35b4cf87dc0020d4ada677eb23a0641c6d419e6e60f9ff4f4c1bef"
+CHANGED_ROUND_2_SHA = "54f05515bc69dcf0a61ca62530174223c2f7bdc055028c21591e3ca4f6b61839"
 SIZE_UNCHANGED_SHA = "b23e07b74c17c8c3445482d7e69343766e3bb5b1d18d932b4f73851af3705122"
 SIZE_CHANGED_SHA = "325e9ea15e5944f093168bfbae9900378ec5a18885bc5c77f6ed1d20456409ea"
 CHANGED_BY_THE_REVIEW = {
@@ -53,7 +61,7 @@ CHANGED_BY_THE_REVIEW = {
   "genesis_chain_id_without_registry",                                            # C-35 b: sealed, so that the rule it tests is still the one that fails
   "reply_partial_genesis_member_mismatch", "reply_u64_above_2_53_are_strings", "reply_numeric_order",
   "reply_anchors_text_order_is_not_numeric_order", "reply_batch_unavailable_with_a_verdict_reason"}  # C-29
-CHANGED_SHA = "ef63cf933df823b1d58495cfd761e94c8b1e5131f8fad932915fd12c695e1825"
+CHANGED_SHA = "6f525a0e22358178d62bcee6fad5b27d1c24e08e7ea160adab5b3eda28355295"
 OLD_STEPS_SHA = "27d5875c7daa42c1b8c27547b1040671db7948df4af274e7a142dbb23f031cda"
 OLD_ERRORS = ("expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, "
               "stored_copy_corrupt, stored_form")
@@ -78,12 +86,15 @@ def leaves_of(count):
 
 
 class TestOldVectorsKeepTheirBytes(unittest.TestCase):
-  def test_the_old_cases_and_21_steps_keep_their_bytes_except_the_13_the_review_and_the_7_round_2_changed(self):
+  def test_the_old_cases_and_21_steps_keep_their_bytes_except_the_13_the_review_the_7_round_2_and_the_11_round_3_changed(self):
     old = V["cases"][:OLD_CASES]
-    self.assertEqual(lines_sha([c for c in old if c["name"] not in CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2]), OLD_UNCHANGED_SHA)
-    self.assertEqual({c["name"] for c in old} & (CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2), CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2)
-    self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_ROUND_2]), CHANGED_ROUND_2_SHA)
-    self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_THE_REVIEW]), CHANGED_SHA)
+    review, round2 = CHANGED_BY_THE_REVIEW - CHANGED_BY_ROUND_3, CHANGED_BY_ROUND_2 - CHANGED_BY_ROUND_3
+    every = CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2 | CHANGED_BY_ROUND_3
+    self.assertEqual(lines_sha([c for c in old if c["name"] not in every]), OLD_UNCHANGED_SHA)
+    self.assertEqual({c["name"] for c in old} & every, every)
+    self.assertEqual(lines_sha([c for c in old if c["name"] in round2]), CHANGED_ROUND_2_SHA)
+    self.assertEqual(lines_sha([c for c in old if c["name"] in review]), CHANGED_SHA)
+    self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_ROUND_3]), CHANGED_ROUND_3_SHA)
     self.assertEqual(lines_sha(V["steps"]), OLD_STEPS_SHA)
     self.assertTrue(V["scheme"]["errors"].startswith(OLD_ERRORS))
 

@@ -324,8 +324,8 @@ def list_detail_cases(*, hh, addr, member_id, round2):
   # anchor_seq and committer id (C-37 e)
   r2("list_r2_anchor_seq_zero", L, lst([anchored(1, anchor_seq="0")]), "range", "list_state_anchored", 'anchor_seq "0": the registry starts at 1')
   r2("list_r2_anchored_without_committer_member_id", L, lst([anchored(1, committer_member_id=None)]), "field", "list_state_anchored", "state anchored with committer_member_id null")
-  r2("list_r2_recorded_without_committer_member_id_on_a_configured_trail", L, lst([row(1, False, state="recorded", proof="batch")]), "field",
-     "list_r2_reader_recorded_with_no_anchoring_has_no_committer_id", "anchoring configured with a recorded row whose committer id is null")
+  # C-46 (changed case: it expected `field`): a recorded row with a null committer id is a historical trail0 batch and is valid in both anchoring modes
+  r2("list_r2_recorded_without_committer_member_id_on_a_configured_trail", L, lst([row(1, False, state="recorded", proof="batch")]))
   r2("detail_r2_anchor_seq_zero", D, detail(anchored(3, anchor_seq="0"), batch_hash=x("detail batch"), anchor={"seq": "0", "root": x("detail root"), "time_s": "1780000502"}),
      "range", "detail_anchored_proof_anchored", 'entry.anchor_seq and anchor.seq "0"')
   r2("detail_r2_anchor_seq_zero_in_the_anchor_only", D, detail(anchored(3, anchor_seq="2"), batch_hash=x("detail batch"), anchor={"seq": "0", "root": x("detail root"), "time_s": "1780000502"}),

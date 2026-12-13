@@ -11,8 +11,9 @@ than the verifying context is `binding`. A reply whose `trail` differs from what
 """
 import re
 
-from .audit_v2_encoding import (BINDING, FIELD, MAX_SEQ12, ORDER, RANGE, AuditFormatError, canonical, check, check_bool, check_enum,
-                                check_list, check_object, check_request_id, check_str, check_uint)
+from .audit_v2_encoding import (BATCH_CAP, BINDING, FIELD, MAX_SEQ12, ORDER, RANGE, AuditFormatError, canonical, check, check_bool,
+                                check_depth, check_enum, check_list, check_object, check_request_id, check_str, check_uint,
+                                loads_canonical)
 from .audit_v2_formats import DETAIL_TYPES, KINDS, OUTCOMES, _PROTOCOL_CORE, verify_entry
 
 SCHEMA = 3
@@ -106,6 +107,7 @@ def reply_facts(reply):
 
 def parse_write_reply(reply):
   """`{ schema: 3, status, receipt? }`; `receipt` is present with `executed`, `already_decided` and `pending` and with no other."""
+  check_depth(reply)  # C-45 (d): the depth of the value as handed in is the first check
   check_object(reply, ("schema", "status"), ("receipt",), "write reply")
   _schema(reply["schema"], "write reply.schema")
   status = check_enum(reply["status"], WRITE_STATUSES, "write reply.status")
@@ -184,7 +186,9 @@ def _anchor(item, where):
     raise AuditFormatError(FIELD, where + ".void_reason: present exactly with status void")
   if status == "void":
     check_enum(item["void_reason"], VOID_REASONS, where + ".void_reason")
-  for index, batch in enumerate(check_list(item["batches"], where + ".batches")):
+  batches = check_list(item["batches"], where + ".batches")
+  batch_list_rule(batches, where + ".batches")
+  for index, batch in enumerate(batches):
     _batch(batch, f"{where}.batches[{index}]")
 
 
@@ -240,6 +244,18 @@ def _resolved(anchor):
   return anchor["status"] == "ok" or (anchor["status"] == "void" and anchor["void_reason"] == "not_member")
 
 
+def batch_list_rule(batches, where="batches"):
+  """Step 1a (C-43). `batches` of one anchor: (i) at most `BATCH_CAP` items, tested on the array before any item is read, so a longer list
+  is `field` whatever it holds; (ii) no `batch_hash` twice in one anchor, so one batch has one result per anchor (the same hash in two
+  anchors is allowed: rejected for `time` at one, it can count at a later one, rule 13). Items that are not objects with a text
+  `batch_hash` are left to the shape check."""
+  if len(batches) > BATCH_CAP:
+    raise AuditFormatError(FIELD, f"{where}: at most {BATCH_CAP} batches in one anchor (C-43 step 1a)")
+  hashes = [b["batch_hash"] for b in batches if type(b) is dict and type(b.get("batch_hash")) is str]
+  if len(set(hashes)) != len(hashes):
+    raise AuditFormatError(FIELD, f"{where}: no batch_hash twice in one anchor (C-43 step 1a)")
+
+
 def anchor_status_rule(anchor, where="anchor"):
   """Step 1. The status of an anchor against its batches and its committer. Returns the status."""
   status, committer, results = anchor["status"], anchor["committer"], [b["result"] for b in anchor["batches"]]
@@ -291,6 +307,27 @@ def resolved_prefix(anchors, claimed):
   return prefix
 
 
+def _member_expression(member, n):
+  """The member expression of A on the `added_seq` and `removed_seq` of one `members[]` item, at anchor `n`."""
+  return int(member["added_seq"]) != 0 and int(member["added_seq"]) <= n and (int(member["removed_seq"]) == 0 or n < int(member["removed_seq"]))
+
+
+def author_member(members, node):
+  """C-43: the one item of `members[]` whose `node` is the address `node`; none, or more than one, is no member (None)."""
+  found = [m for m in members or [] if m["node"] == node]
+  return found[0] if len(found) == 1 else None
+
+
+def counted_for(reply, node, last):
+  """C-43: the anchors `n <= last` that list at least one batch with `result: "counts"` and at which the author `node` is a member
+  (with `membership_check: not_checked` no node is known and the membership test is left out). Which position a counted batch covers is
+  not in a reply, so this is a necessary condition only."""
+  member = author_member(reply["members"], node)
+  checked = reply["membership_check"] != "not_checked"
+  return [a["seq"] for a in reply["anchors"] if int(a["seq"]) <= last and any(b["result"] == "counts" for b in a["batches"])
+          and (not checked or (member is not None and _member_expression(member, int(a["seq"]))))]
+
+
 def conflict_counts(reply, prefix):
   """Step 4. `conflicts[]` and `counts` against the resolved prefix `prefix` (None with no chain). Returns U, the number of positions
   with a `two_entries` fork and no canonical entry."""
@@ -316,7 +353,32 @@ def conflict_counts(reply, prefix):
     raise AuditFormatError(FIELD, "counts: disputed 0 while an anchor is unresolved, and unavailable at least the forks (C-36 step 4 d)")
   if counts["verified"] != 0 and not any(b["result"] == "counts" for a in reply["anchors"] for b in a["batches"]):
     raise AuditFormatError(FIELD, "counts.verified: 0 when no batch counts (C-36 step 4 e)")
+  for index, item in enumerate(conflicts):  # step 4 (f), C-43: a canonical entry needs a counted batch in the resolved prefix whose author is a member
+    if item["canonical"] is not None and not counted_for(reply, item["author"], prefix):
+      raise AuditFormatError(FIELD, f"conflicts[{index}].canonical: a batch counts in the resolved prefix and its author is a member (C-43 step 4 f)")
   return forks
+
+
+def stream_prefix_rule(reply, prefix):
+  """Step 4a (C-43, C-44). `verified_through` is derived: the last position of the contiguous prefix of positions whose entries count at a
+  final anchor. A reply holds no `ranges`, so only the necessary conditions are tested: (a) the sum of `verified_through` (null as 0) is at
+  most `counts.verified`; (b) a stream with a `two_entries` fork that has no canonical entry stops below its `nseq`; (c) with
+  `membership_check: complete` a stream with `verified_through` of 1 or more has an author that is a member at an anchor that counts a batch."""
+  streams, chain = reply["streams"], reply["chain"]
+  if sum(s["verified_through"] or 0 for s in streams) > reply["counts"]["verified"]:
+    raise AuditFormatError(FIELD, "streams: the verified_through of every stream adds up to at most counts.verified (C-43 step 4a a)")
+  forks = {}
+  for item in reply["conflicts"]:
+    if item["kind"] == "two_entries" and item["canonical"] is None:
+      key = (item["author"], item["epoch"])
+      forks[key] = min(item["nseq"], forks.get(key, item["nseq"]))
+  for index, stream in enumerate(streams):
+    through = stream["verified_through"]
+    fork = forks.get((stream["author"], stream["epoch"]))
+    if fork is not None and through is not None and through >= fork:
+      raise AuditFormatError(FIELD, f"streams[{index}].verified_through: below the fork at nseq {fork} that has no canonical entry (C-43 step 4a b)")
+    if chain is not None and reply["membership_check"] == "complete" and (through or 0) >= 1 and not counted_for(reply, stream["author"], int(chain["last_seq"])):
+      raise AuditFormatError(FIELD, f"streams[{index}].verified_through: the author is a member at an anchor that counts a batch (C-44 step 4a c)")
 
 
 def duplicate_rule(duplicate_check, claimed):
@@ -359,6 +421,7 @@ def _derive(reply):
       member_for(reply["members"], item, f"anchors[{index}]")
     prefix = resolved_prefix(anchors, reply["resolved_through"])
   conflict_counts(reply, prefix)
+  stream_prefix_rule(reply, prefix)
   duplicate_rule(reply["duplicate_check"], reply["duplicate_requests"])
   membership_rule(reply["membership_check"], reply["members"])
   genesis_rule(reply["genesis"], chain)
@@ -366,6 +429,7 @@ def _derive(reply):
 
 def parse_verifier_reply(reply):
   """Shape, value rules, orders and the cross-field rules of D. Returns `reply`."""
+  check_depth(reply)  # C-45 (d)
   check_object(reply, _REPLY, where="verifier reply")
   _schema(reply["schema"], "verifier reply.schema")
   check_enum(reply["trail"], TRAILS, "trail")
@@ -592,6 +656,7 @@ def parse_list_reply(reply, caller_scope):
   """`{ schema: 3, entries, next_cursor, streams_incomplete, anchoring, finalized_block, duplicate_check }`, read for a caller of
   `caller_scope` (`"admin"` or `"reader"`, C-38 (d)). Returns `reply`. Handed a V1 error envelope instead of `data` it fails as `field`."""
   _scope(caller_scope)
+  check_depth(reply)  # C-45 (d)
   check_object(reply, _LIST, where="list reply")
   _schema(reply["schema"], "list reply.schema")
   rows = check_list(reply["entries"], "list reply.entries")
@@ -621,8 +686,7 @@ def parse_list_reply(reply, caller_scope):
   if block is None and any(row["state"] == "anchored" for row in rows):
     raise AuditFormatError(FIELD, "finalized_block: with null no row is anchored (3.6)")
   duplicate_rule(scan, [row for row in rows if row["duplicate_request"]])
-  if anchoring == "configured" and any(row["state"] == "recorded" and row["committer_member_id"] is None for row in rows):
-    raise AuditFormatError(FIELD, "committer_member_id: a recorded row of a configured trail names the committer (C-37 e)")
+  # C-46: `recorded` with a null committer_member_id is a valid row in both anchoring modes (a trail0 batch, kept as historical state)
   return reply
 
 
@@ -657,6 +721,7 @@ def parse_detail_reply(reply, caller_scope):
   """`{ schema: 3, entry, epoch, nseq, copies, request_id, body_hash, actor_signature, batch_hash, anchor, node_facts, finalized_block }`,
   read for a caller of `caller_scope` (C-38 (d))."""
   _scope(caller_scope)
+  check_depth(reply)  # C-45 (d)
   check_object(reply, _DETAIL, where="detail reply")
   _schema(reply["schema"], "detail reply.schema")
   row = parse_row(reply["entry"], "entry", caller_scope)
@@ -697,3 +762,26 @@ def parse_detail_reply(reply, caller_scope):
   else:
     _node_facts(row, facts, "detail reply.node_facts")
   return reply
+
+
+# ================================================================================ received bytes (C-45 (c), plan LR-2) ===
+# The one entry point of each reply parser for data that was received: bytes, read by the canonical parser, which judges every number on its
+# token text (`0.0`, `1e0`, `-0`, `01` are `encoding`, more than 16 digits `range`) before any conversion. The parsers above take values that came from
+# that parser, or that a builder made; there a number that is not an integer is `field`.
+
+def verify_write_reply_bytes(raw, ctx):
+  return verify_write_reply(loads_canonical(raw), ctx)
+
+
+def verify_verifier_reply_bytes(raw, ctx):
+  return verify_verifier_reply(loads_canonical(raw), ctx)
+
+
+def parse_list_reply_bytes(raw, caller_scope):
+  _scope(caller_scope)
+  return parse_list_reply(loads_canonical(raw), caller_scope)
+
+
+def parse_detail_reply_bytes(raw, caller_scope):
+  _scope(caller_scope)
+  return parse_detail_reply(loads_canonical(raw), caller_scope)

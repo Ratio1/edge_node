@@ -247,3 +247,59 @@ class TestOneRequestIdRule(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestRound3(unittest.TestCase):
+  """Lane-0 round 3 (design C-43 to C-46): the properties the vector file cannot state as one case."""
+  KINDS = (("entry_a_action_plain_form_no_secret", "author_a", "enc"), ("entry_genesis_plain_form_no_secret", "author_a", "enc"),
+           ("entry_a_opened", "author_a", "body"), ("entry_b_conflict", "author_b", "body"))
+
+  def parts(self, name):
+    stored = arg(name)
+    return stored["header"], stored["body"]["core"], stored["body"]["detail"]
+
+  def test_every_kind_built_then_read_gives_the_form_of_its_kind_with_and_without_a_seal(self):
+    """C-45 (b): the stored form is chosen by kind alone; a built entry is read by its verifier with the same secret."""
+    for name, who, form in self.KINDS:
+      header, core, detail = self.parts(name)
+      with self.subTest(name):
+        built = f.build_entry(header, core, detail, KEY(who), ctx=A, audit_secret=bytes(32), nonce="ab" * 12)
+        self.assertEqual("enc" in built, form == "enc")
+        self.assertEqual("body" in built, form == "body")
+        f.verify_entry(built, A, bytes(32))  # the read of a built entry
+        if form == "body":  # no seal given: the same bytes
+          self.assertEqual(built, f.build_entry(header, core, detail, KEY(who), ctx=A))
+        else:
+          self.assertEqual(code_of(f.build_entry, header, core, detail, KEY(who), ctx=A), "stored_form")
+
+  def test_a_nonce_that_is_not_12_bytes_is_field_before_the_cipher_and_the_signer(self):
+    header, core, detail = self.parts("entry_a_action_plain_form_no_secret")
+    for nonce in ("00" * 11, "00" * 13, "AB" * 12, "0x" + "ab" * 11, "", None):
+      with self.subTest(nonce), mock.patch.object(f, "sign_digest", wraps=f.sign_digest) as signer, mock.patch("cryptography.hazmat.primitives.ciphers.aead.AESGCM") as cipher:
+        self.assertEqual(code_of(f.build_entry, header, core, detail, KEY("author_a"), ctx=A, audit_secret=bytes(32), nonce=nonce), "field")
+        self.assertEqual((signer.call_count, cipher.call_count), (0, 0))
+
+  def test_a_batch_whose_core_signs_the_hash_of_null_is_missing_its_bytes_with_ranges_null_or_absent(self):
+    """C-45 (a): null is absent and is never hashed, so a core that signs the hash of the text null is not reproduced."""
+    for name in ("batch_r3_ranges_null_under_the_hash_of_null", "batch_r3_ranges_absent_under_the_hash_of_null"):
+      stored = arg(name)
+      self.assertEqual(code_of(f.verify_batch, stored, A), "ranges_bytes")
+    self.assertEqual(f.ranges_hash(None), arg("batch_r3_ranges_null_under_the_hash_of_null")["core"]["ranges_hash"])
+
+  def test_the_anchor_result_is_exactly_root_and_batches_root_and_the_root_is_null_unless_every_batch_sig_was_given(self):
+    record = arg("anchor_three_batches")
+    sigs = arg("anchor_three_batches", "batch_sigs")
+    full = f.verify_anchor_record(record, A, MEMBER_KEY, sigs)
+    self.assertEqual(full["batches_root"], record["core"]["batches_root"])
+    for given in (None, {}, dict(list(sigs.items())[:-1])):
+      self.assertIsNone(f.verify_anchor_record(record, A, MEMBER_KEY, given)["batches_root"])
+    self.assertFalse({"batches_root_checked"} & set(full))
+
+  def test_depth_over_64_is_encoding_before_any_hash_or_signer_recovery(self):
+    """C-45 (d): the depth of the whole value is the first check; a plaintext of an enc entry is scanned before it is parsed."""
+    with mock.patch.object(f, "recover_signer", wraps=f.recover_signer) as recover:
+      stored = arg("entry_r3_depth_first_enc")
+      self.assertEqual(code_of(f.verify_entry, stored, A, bytes.fromhex(V["test_only"]["audit_secret_hex"])), "encoding")
+      self.assertEqual(recover.call_count, 0)
+    deep = arg("entry_r3_plaintext_70_open_containers_are_encoding_not_corrupt")
+    self.assertEqual(code_of(f.verify_entry, deep, A, bytes.fromhex(V["test_only"]["audit_secret_hex"])), "encoding")

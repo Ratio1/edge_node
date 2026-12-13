@@ -13,12 +13,12 @@ signature bytes; a commitment leaf (`leaf`) is the 32 hash bytes followed by the
 import re
 
 from . import audit_merkle
-from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, DRAIN_STORE_HEADS_MAX, ENCODING, FIELD, HASH, MAX_SEQ12, MERKLE, PAGE_CAP,
+from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, MAX_DEPTH, DRAIN_STORE_HEADS_MAX, ENCODING, FIELD, HASH, MAX_SEQ12, MERKLE, PAGE_CAP,
                                 PAGE_DIGITS, PAGE_MAX, RANGE, RANGES_BYTES, RANGES_CAP, RANGES_INVALID, RANGES_MAX, RECORD_MAX,
                                 STORED_FORM, TAG_PREFIX, TOO_LARGE, ZERO, ZERO_ADDR, AuditFormatError, canonical,
                                 check, check_ascending, check_bool, check_depth, check_enum, check_list, check_object,
                                 check_request_id, check_str, check_uint, from_text, genesis_hash_of, loads_canonical,
-                                tagged, to_text, trail_id_of)
+                                scan_depth, tagged, to_text, trail_id_of)
 from .audit_v2_keys import (check_member_id, check_signer, decrypt_body, encrypt_body, parse_sig, recover_signer,
                             sign_digest)
 
@@ -73,6 +73,12 @@ def _unsigned(value, field="sig"):
 # other rule. A check reads only the raw object, so the fixture builder can also run all of them (`stages_failed`) and
 # prove that a rejection vector breaks the rules of exactly one stage.
 TRAIL, SIGNATURE_STAGE, FIELD_STAGE = 1, 2, 3
+DEPTH_STAGE = 0  # C-45 (d), C-37 (b): the depth of the whole value as handed in is the first check, before any hash or recovery
+
+
+def _depth_check(value):
+  """The step 0 of every reader of a stored object: more than 64 nested objects and arrays is `encoding`, whatever else is wrong."""
+  return (DEPTH_STAGE, lambda: check_depth(value))
 
 
 def _need(value, key, where):
@@ -386,13 +392,13 @@ def open_entry(stored, audit_secret, genesis):
     body = stored["body"]
   else:
     plaintext = decrypt_body(stored["enc"], audit_secret, genesis, entry_digest(stored["header"], stored["body_hash"]))
+    scan_depth(plaintext, MAX_DEPTH - 1)  # C-45 (d) (i): the plaintext sits one level inside the envelope; this error is never rewritten below
     try:
       body = loads_canonical(plaintext)
     except AuditFormatError:
       raise AuditFormatError(CORRUPT, "the body does not decrypt to canonical bytes") from None
     if type(body) is not dict or set(body) != {"core", "detail"}:
       raise AuditFormatError(CORRUPT, "the plaintext is not { core, detail }")
-  check_depth({"body": body})  # the stored envelope counts one level (C-37 (b)); before any hash
   check_object(body, ("core", "detail"), where="body")
   if body_hash(body["core"], body["detail"]) != stored["body_hash"]:
     raise AuditFormatError(CORRUPT, "the body does not reproduce the signed body_hash")
@@ -462,7 +468,7 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
       if node is not None and claimed is not None:  # no node: nothing to check (member_unresolved); no id: no anchoring, no member key
         check_member_id(member_key, ctx.trail, node, claimed, where)
 
-  return [(TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
+  return [_depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
           (FIELD_STAGE, header_rules), (FIELD_STAGE, body_rules), (FIELD_STAGE, keyed_ids)]
 
 
@@ -614,7 +620,7 @@ def batch_checks(stored, ctx, member_key=None, leaves=None):
     if leaves is not None and to_text(audit_merkle.root([leaf(*pair) for pair in leaves])) != core()["merkle_root"]:
       raise AuditFormatError(MERKLE, "the leaves do not reproduce merkle_root")
 
-  return [(TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
+  return [_depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
           (FIELD_STAGE, ranges_bytes), (FIELD_STAGE, rules), (FIELD_STAGE, merkle_root)]
 
 
@@ -732,7 +738,7 @@ def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None,
     if chain_root is not None and anchor_root(anchor_digest(core()), stored["sig"]) != chain_root:
       raise AuditFormatError(HASH, "the record does not hash to the root on chain")
 
-  return [(TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
+  return [_depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature), (SIGNATURE_STAGE, member_binding), (FIELD_STAGE, structure),
           (FIELD_STAGE, batches_root), (FIELD_STAGE, slot), (FIELD_STAGE, chain)]
 
 
@@ -745,8 +751,9 @@ def verify_anchor_record(stored, ctx, member_key=None, batch_sigs=None, chain_se
   core = stored["core"]
   digest = anchor_digest(core)
   complete = batch_sigs is not None and "batches" in stored and all(item in batch_sigs for item in stored["batches"])
-  return {"root": anchor_root(digest, stored["sig"]), "digest": digest, "signer": recover_signer(stored["sig"], digest),
-          "committer_checked": member_key is not None, "batches_root_checked": complete}
+  # C-45 (e): `batches_root` is the signed root only when the listed batches and every batch sig reproduced it, else null; the two keys are the result
+  return {"root": anchor_root(digest, stored["sig"]), "batches_root": core["batches_root"] if complete else None, "digest": digest,
+          "signer": recover_signer(stored["sig"], digest), "committer_checked": member_key is not None}
 
 
 # ============================================================================== marker, inventory, drain statement ===
@@ -769,7 +776,7 @@ def _flat_checks(value, tag, signer_field, shape, ctx, check_extra=None, bind_ex
   def signature():
     check_signer(_need(value, "sig", tag), _signed_digest(tag + "/2", _unsigned(value)), _need(value, signer_field, tag))
 
-  checks = [(TRAIL, trail), (SIGNATURE_STAGE, signature)]
+  checks = [_depth_check(value), (TRAIL, trail), (SIGNATURE_STAGE, signature)]
   if bind_extra:
     checks.append((SIGNATURE_STAGE, lambda: bind_extra(value)))
   return checks + [(FIELD_STAGE, lambda: _flat_fields(value, tag, signer_field, shape, check_extra))]
@@ -884,8 +891,10 @@ def build_inclusion_proof(receipt, leaf_index, entry_leaves, batch, anchor=None)
 
 
 def _check_path(path, where):
-  if type(path) is not list or len(path) > MAX_PATH:  # before any element is parsed
-    raise AuditFormatError(MERKLE, f"{where}: a list of at most {MAX_PATH} hashes")
+  if type(path) is not list:
+    raise AuditFormatError(FIELD, f"{where}: a list of hashes (a wrong JSON type is field, C-6)")  # found by the differential corpus (C-48): it was merkle
+  if len(path) > MAX_PATH:  # before any element is parsed
+    raise AuditFormatError(MERKLE, f"{where}: at most {MAX_PATH} hashes")
   return [from_text(node, "hash", where + "[]") for node in path]
 
 
@@ -949,7 +958,7 @@ def proof_checks(proof, ctx, member_key=None):
         _check_path(anchor()["path"], "anchor.path"), from_text(anchor()["core"]["batches_root"])):
       raise AuditFormatError(MERKLE, "the batch is not leaf anchor.leaf_index of the anchor record")
 
-  return [(TRAIL, trail), (SIGNATURE_STAGE, signatures), (FIELD_STAGE, shape), (FIELD_STAGE, entry_in_batch), (FIELD_STAGE, batch_in_record)]
+  return [_depth_check(proof), (TRAIL, trail), (SIGNATURE_STAGE, signatures), (FIELD_STAGE, shape), (FIELD_STAGE, entry_in_batch), (FIELD_STAGE, batch_in_record)]
 
 
 def verify_inclusion_proof(proof, ctx, member_key=None):
