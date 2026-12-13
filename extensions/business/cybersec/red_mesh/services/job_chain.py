@@ -377,7 +377,7 @@ def engagement_chains(owner, tenant_id, engagement_id=None):
   try:
     store = owner._audit_store()
     for action, side in _ENGAGEMENT_ACTIONS:
-      for entry in store.list(tenant_id=tenant_id, action=action, limit=500)["entries"]:
+      for entry in _entries_of(store, tenant_id, action):
         obj = entry.get("object") or {}
         if obj.get("kind") != "engagement" or (engagement_id is not None and obj.get("id") != engagement_id):
           continue
@@ -387,6 +387,20 @@ def engagement_chains(owner, tenant_id, engagement_id=None):
   except Exception:
     return out
   return out
+
+
+LIST_PAGES = 40  # simplicity: 40 pages of 500 entries of one action per tenant; revisit when a tenant has more engagement entries than that
+
+
+def _entries_of(store, tenant_id, action):
+  """Every entry of the tenant for `action`, oldest first, following `next_cursor` page by page (bounded by `LIST_PAGES`)."""
+  cursor = 0
+  for _ in range(LIST_PAGES):
+    page = store.list(tenant_id=tenant_id, action=action, cursor=cursor, limit=500)
+    yield from page["entries"]
+    cursor = page.get("next_cursor")
+    if not cursor:
+      return
 
 
 def attach_engagement_chain(owner, tenant_id, result, engagement_id=None):

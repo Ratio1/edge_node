@@ -63,7 +63,7 @@ def list_audit_events(self, request_actor: dict = None, tenant_id: str = None,
     shown = (lambda entry: entry) if admin else mask_node_facts  # the full node IP is for the platform admin only (RM-313 design 7)
     entries = [{**shown(entry), "anchor": anchor_of(entry["seq"])} for entry in data["entries"]]
     # RM-313 Thin V2: each entry's chain row, the chain status and what needs attention (the page is already the caller's own entries).
-    data["entries"], data["chain_status"], data["attention"] = chain_view.decorate(self, audit.namespace, entries, admin)
+    data["entries"], data["chain_status"], data["attention"] = chain_view.decorate(self, audit.namespace, entries, admin, tenant_id)
     return {"success": True, "data": data}
   except AdministrationDenied as exc:
     return {"success": False, "error": exc.error, "status_code": exc.status_code}

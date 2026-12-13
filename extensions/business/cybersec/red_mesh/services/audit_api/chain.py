@@ -81,9 +81,21 @@ def attention_of(entries, rows, start, recording):
   return out
 
 
-def decorate(owner, namespace, entries, admin):
+def split_attention(refs, tenant_id, seen):
+  """`not_in_trail` items for the entries the trail check found replaced (the split list): the platform administrator (`tenant_id` None) sees
+  all, a tenant reader only its own tenant's. A replaced entry may be on no page, so the list is read apart from the page. Never raises."""
+  out = []
+  for entry in refs.splits().values():
+    if entry["seq"] in seen or (tenant_id is not None and entry.get("tenant_id") != tenant_id):
+      continue
+    out.append({"seq": entry["seq"], "tenant_id": entry.get("tenant_id"), "reason": "not_in_trail", "action": entry.get("action")})
+  return out
+
+
+def decorate(owner, namespace, entries, admin, tenant_id=None):
   """`(entries with their `chain`, chain_status, attention)` for one page of entries. A node that cannot read the rows answers the page
-  without them (never an error for a banner)."""
+  without them (never an error for a banner). `attention` also names the replaced entries of the split list (those of `tenant_id` for a
+  tenant reader)."""
   refs = _refs(owner, namespace)
   try:
     rows = [row_of(refs, entry) for entry in entries]
@@ -91,7 +103,9 @@ def decorate(owner, namespace, entries, admin):
     return entries, status_of(owner, refs, admin), []
   status = status_of(owner, refs, admin)
   shown = [{**entry, "chain": chain_of(row)} for entry, row in zip(entries, rows)]
-  return shown, status, attention_of(entries, rows, status.get("chainref_start"), status["configured"])
+  attention = attention_of(entries, rows, status.get("chainref_start"), status["configured"])
+  attention += split_attention(refs, None if admin else tenant_id, {item["seq"] for item in attention if item["reason"] == "not_in_trail"})
+  return shown, status, attention
 
 
 def entry_detail(owner, store, seq, tenant_id, admin):

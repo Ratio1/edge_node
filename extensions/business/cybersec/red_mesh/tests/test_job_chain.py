@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from extensions.business.cybersec.red_mesh.services import job_chain
+from extensions.business.cybersec.red_mesh.services import audit_chainref, job_chain
 from extensions.business.cybersec.red_mesh.services.audit_export import check_export, export_chain
 from extensions.business.cybersec.red_mesh.tenancy import audit_verify
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
@@ -272,6 +272,23 @@ def _listed(plugin, account="admin", tenant=None):
   return plugin.list_audit_events({"account_id": account}, tenant_id=tenant)["data"]
 
 
+def test_an_engagement_that_is_not_among_the_first_500_entries_of_its_action_still_gets_its_chain(recording):
+  plugin, chain, svc = recording
+  store = CstoreAuditStore(plugin, NAMESPACE)
+  original, pages = store.list, []
+
+  def small_pages(**kwargs):
+    pages.append(kwargs.get("cursor"))
+    return original(**{**kwargs, "limit": 3})
+
+  for index in range(7):  # older engagements of the tenant, then the one asked for
+    plugin._log_audit_event("engagement_created", {"tenant_id": "tenant-x", "engagement_id": f"en_{index}", "engagement_hash": "e" * 64, "actor": "system"})
+  settle(svc, chain, 2000.0)
+  with patch.object(CstoreAuditStore, "list", lambda self, **kwargs: small_pages(**kwargs)):
+    chains = job_chain.engagement_chains(plugin, "tenant-x")
+  assert set(chains) == {f"en_{index}" for index in range(7)} and len(pages) > 2  # pages were followed to the end
+
+
 def test_the_list_carries_each_entrys_chain_the_chain_status_and_what_needs_attention_and_a_tenant_sees_delayed_only(recording):
   plugin, chain, svc = recording
   job_chain.write_started(plugin, specs(plugin, workers={"node-a": {}}))
@@ -310,6 +327,13 @@ def test_the_attention_list_names_a_failed_row_a_missing_row_and_an_entry_that_l
   reasons = {item["seq"]: item["reason"] for item in page["attention"]}
   assert reasons == {1: "failed", other["seq"]: "no_chain_record"} and gone is not None
   assert all(set(item) == {"seq", "tenant_id", "reason", "action"} for item in page["attention"])
+  # an entry the trail check found replaced is in the split list, on no page: the admin sees it, its tenant sees it, another tenant does not
+  refs = audit_chainref.ChainRefs(plugin, NAMESPACE)
+  for seq, tenant in ((70, "tenant-x"), (71, "tenant-y")):
+    refs.add_split({"seq": seq, "entry_hash": f"{seq:064x}", "tenant_id": tenant, "action": "settings_changed"})
+  replaced = lambda items: {(item["seq"], item["tenant_id"], item["action"]) for item in items if item["reason"] == "not_in_trail"}
+  assert replaced(_listed(plugin)["attention"]) == {(70, "tenant-x", "settings_changed"), (71, "tenant-y", "settings_changed")}
+  assert replaced(_listed(plugin, "alice", "tenant-x")["attention"]) == {(70, "tenant-x", "settings_changed")}
 
 
 def test_the_entry_detail_checks_the_chain_and_answers_hash_mismatch_unavailable_and_not_found(recording):

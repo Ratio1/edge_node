@@ -1459,6 +1459,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertTrue(config_dict["end_attestation_required"])
     self.assertNotIn("redmesh_job_start_attestation", job_specs)  # no V1 `jobStarted`
     self.assertEqual(job_specs["chain_entries"]["test_started"], {"seq": 4, "entry_hash": "a" * 64})
+    plugin._submit_redmesh_job_start_attestation.assert_not_called()  # the V1 sender is unreachable with recording on
     self.assertTrue(job_specs["blockchain_attestation_enabled"])
 
   def test_launch_requires_start_attestation_when_enabled_and_recording_is_off(self):
@@ -3894,8 +3895,11 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._clear_live_progress = MagicMock()
     _recording(plugin)
 
-    with patch(f"extensions.business.cybersec.red_mesh.services.job_chain.write_ended", return_value={"seq": 9, "entry_hash": "b" * 64}) as write_ended:
+    with patch(f"extensions.business.cybersec.red_mesh.services.job_chain.write_ended", return_value={"seq": 9, "entry_hash": "b" * 64}) as write_ended, \
+         patch("extensions.business.cybersec.red_mesh.services.finalization.emit_attestation_status_event") as status_event:
       PentesterApi01Plugin._maybe_finalize_pass(plugin)
+    # The V2 event names the configured chain id, never the V1 label of the plugin.
+    self.assertEqual([c.kwargs["network"] for c in status_event.call_args_list], ["eip155:31337"])
 
     self.assertEqual(job_specs["job_status"], "FINALIZED")
     write_ended.assert_called_once()
