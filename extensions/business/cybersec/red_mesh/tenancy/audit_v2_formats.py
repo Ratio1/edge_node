@@ -13,8 +13,9 @@ signature bytes; a commitment leaf (`leaf`) is the 32 hash bytes followed by the
 import re
 
 from . import audit_merkle
-from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, FIELD, HASH, MAX_SEQ12, MERKLE, RANGE, RANGES_BYTES,
-                                RANGES_INVALID, STORED_FORM, TAG_PREFIX, ZERO, ZERO_ADDR, AuditFormatError, canonical,
+from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, DRAIN_STORE_HEADS_MAX, FIELD, HASH, MAX_SEQ12, MERKLE, PAGE_CAP,
+                                PAGE_DIGITS, PAGE_MAX, RANGE, RANGES_BYTES, RANGES_CAP, RANGES_INVALID, RANGES_MAX, RECORD_MAX,
+                                STORED_FORM, TAG_PREFIX, TOO_LARGE, ZERO, ZERO_ADDR, AuditFormatError, canonical,
                                 check, check_ascending, check_bool, check_enum, check_list, check_object,
                                 check_request_id, check_str, check_uint, from_text, genesis_hash_of, loads_canonical,
                                 tagged, to_text, trail_id_of)
@@ -41,6 +42,13 @@ _PROTOCOL_CORE = {
   "deployment_genesis": {"tenant_id": "", "action": "deployment_genesis", "object_kind": "deployment", "outcome": "allowed"},
 }
 _MEMBER_ACTIONS = ("member_added", "member_removed")
+
+
+def check_record_size(size):
+  """Rule 40c, C-20: a writer signs nothing whose canonical stored form is above `RECORD_MAX` bytes (the store refuses 524,288).
+  A writer-side rule only: no `verify_*` calls it (readers and the format layer do not check the size; the store does)."""
+  if size > RECORD_MAX:
+    raise AuditFormatError(TOO_LARGE, f"the stored form is {size} bytes, above {RECORD_MAX}")
 
 
 def leaf(hash_text, sig):
@@ -315,13 +323,27 @@ def check_stored_structure(stored, secret_configured=None, receipt=False):
       raise AuditFormatError(STORED_FORM, f"a {kind} entry is stored as {stored_form(kind, secret_configured)}")
 
 
-def build_entry(header, core, detail, private_key):
-  """The plain stored form `{ header, body_hash, sig, body }`, signed by the key of `header.author`."""
+def entry_stored_size(stored, secret_configured=None):
+  """Bytes of `canonical(stored form)` of an entry given in its plain form: the plain form, or the `enc` form it is sealed to
+  when `stored_form(kind, secret_configured)` is `enc` (C-20). The sealed size needs no key: the ciphertext is the plaintext
+  `canonical(body)` plus the 16-byte tag, in base64 (`kid` is 16 characters, `nonce` 24)."""
+  if stored_form(stored["header"]["kind"], secret_configured) == "body":
+    return len(canonical(stored))
+  ct = "A" * (4 * -(-(len(canonical(stored["body"])) + 16) // 3))
+  return len(canonical({"header": stored["header"], "body_hash": stored["body_hash"], "sig": stored["sig"],
+                        "enc": {"kid": "0" * 16, "nonce": "0" * 24, "ct": ct}}))
+
+
+def build_entry(header, core, detail, private_key, secret_configured=None):
+  """The plain stored form `{ header, body_hash, sig, body }`, signed by the key of `header.author`. Signs nothing whose stored
+  form is above `RECORD_MAX`: `secret_configured` says whether it will be stored as `enc` (larger than `body`), as in `stored_form`."""
   parse_header(header)
   parse_body(header, core, detail)
   digest = entry_digest(header, body_hash(core, detail))
-  return {"header": header, "body_hash": body_hash(core, detail), "sig": sign_digest(private_key, digest),
-          "body": {"core": core, "detail": detail}}
+  stored = {"header": header, "body_hash": body_hash(core, detail), "sig": sign_digest(private_key, digest),
+            "body": {"core": core, "detail": detail}}
+  check_record_size(entry_stored_size(stored, secret_configured))
+  return stored
 
 
 def receipt_of(stored):
@@ -477,13 +499,24 @@ def check_batch_rules(core, ranges, leaves=None):
       raise AuditFormatError(RANGES_INVALID, "one entry_hash appears twice in the batch")
 
 
+def cut_batch_ranges(ranges, leaves):
+  """Rule 40b, C-19: a committer cuts at most `RANGES_MAX` ranges into one batch and the next batch takes the rest. `leaves` is
+  in the order of `ranges`. Returns `(ranges, leaves, rest_ranges, rest_leaves)`; the first two are what `build_batch` signs."""
+  cut = ranges[:RANGES_MAX]
+  taken = sum(item["seq_to"] - item["seq_from"] + 1 for item in cut)
+  return cut, leaves[:taken], ranges[RANGES_MAX:], leaves[taken:]
+
+
 def sign_batch(core, ranges, private_key):
   """Sign a batch core as given (no rule checks): the fixture builder uses it to make a signed bad batch."""
   return {"core": core, "sig": sign_digest(private_key, batch_digest(core)), "ranges": ranges}
 
 
 def build_batch(*, trail, committer, committer_member_id, epoch, bseq, prev_own, ranges, leaves, cut_at, private_key):
-  """A stored batch over `leaves`, a list of `(entry_hash, sig)` in the order of `ranges`; every rule is checked first."""
+  """A stored batch over `leaves`, a list of `(entry_hash, sig)` in the order of `ranges`; every rule is checked first.
+  More than `RANGES_MAX` ranges are refused (`cut_batch_ranges` cuts them); a reader does not check the count."""
+  if len(ranges) > RANGES_MAX:
+    raise AuditFormatError(RANGES_CAP, f"ranges: at most {RANGES_MAX} in one batch")
   core = {"v": VERSION, "trail": trail, "committer": committer, "committer_member_id": committer_member_id, "epoch": epoch,
           "bseq": bseq, "prev_own": prev_own, "ranges_hash": ranges_hash(ranges),
           "merkle_root": to_text(audit_merkle.root([leaf(*pair) for pair in leaves])) if leaves else ZERO,
@@ -491,7 +524,9 @@ def build_batch(*, trail, committer, committer_member_id, epoch, bseq, prev_own,
   parse_batch_core(core)
   parse_ranges(ranges)
   check_batch_rules(core, ranges, leaves)
-  return sign_batch(core, ranges, private_key)
+  stored = sign_batch(core, ranges, private_key)
+  check_record_size(len(canonical(stored)))
+  return stored
 
 
 def batch_checks(stored, ctx, member_key=None, leaves=None):
@@ -588,7 +623,9 @@ def build_anchor_record(*, trail, seq, committer, batches, private_key):
   core = {"v": VERSION, "trail": trail, "seq": seq, "committer": committer, "batches_root": batches_root_of(pairs),
           "batch_count": len(pairs)}
   parse_anchor_core(core)
-  return sign_anchor(core, hashes, private_key)
+  stored = sign_anchor(core, hashes, private_key)
+  check_record_size(len(canonical(stored)))
+  return stored
 
 
 def parse_anchor(stored):
@@ -684,8 +721,17 @@ def _marker_extra(value):
   check_ascending([check("epoch", item, "epochs[]") for item in check_list(value["epochs"], "epochs")], "epochs")
 
 
+def _sign_page(tag, value, count, private_key):
+  """A marker or inventory page: at most `PAGE_MAX` elements (rule 40a), and not above `RECORD_MAX` bytes."""
+  if count > PAGE_MAX:
+    raise AuditFormatError(PAGE_CAP, f"a {tag} page holds at most {PAGE_MAX} elements")
+  stored = _sign_flat(tag, value, private_key)
+  check_record_size(len(canonical(stored)))
+  return stored
+
+
 def build_marker(*, trail, author, epochs, private_key):
-  return _sign_flat("marker", {"v": VERSION, "trail": trail, "author": author, "epochs": epochs}, private_key)
+  return _sign_page("marker", {"v": VERSION, "trail": trail, "author": author, "epochs": epochs}, len(epochs), private_key)
 
 
 def marker_checks(marker, ctx):
@@ -706,7 +752,7 @@ def _inventory_extra(value):
 
 
 def build_inventory(*, trail, node, pairs, private_key):
-  return _sign_flat("inventory", {"v": VERSION, "trail": trail, "node": node, "pairs": pairs}, private_key)
+  return _sign_page("inventory", {"v": VERSION, "trail": trail, "node": node, "pairs": pairs}, len(pairs), private_key)
 
 
 def inventory_checks(inventory, ctx):
@@ -719,6 +765,12 @@ def verify_inventory(inventory, ctx):
 
 def build_drain(*, trail, node, member_id, heads, private_key):
   return _sign_flat("drain", {"v": VERSION, "trail": trail, "node": node, "member_id": member_id, "heads": heads}, private_key)
+
+
+def drain_storable(drain):
+  """C-19: a drain statement is written to area `d` only with at most `DRAIN_STORE_HEADS_MAX` heads. `build_drain` signs any
+  number (the drain call always returns the statement, and the removal tool pins it); this says whether the store may hold it."""
+  return len(drain["heads"]) <= DRAIN_STORE_HEADS_MAX
 
 
 def drain_checks(drain, ctx, member_key=None, genesis_entry=None):
@@ -840,3 +892,71 @@ def verify_inclusion_proof(proof, ctx, member_key=None):
     result["seq"] = proof["anchor"]["core"]["seq"]
     result["root"] = anchor_root(anchor_digest(proof["anchor"]["core"]), proof["anchor"]["sig"])
   return result
+
+
+# ================================================================================ store field names and pages (3.15 B, C.4) ===
+
+_PAGE_FIELD = re.compile(r"(0x[0-9a-f]{40})\.([0-9]{%d})" % PAGE_DIGITS)
+
+
+def page_field(addr, page):
+  """The store field of page `page` of the marker (area `m`) or inventory (area `i`) of node `addr`: `<addr>.<6 digits>`."""
+  check("addr", addr, "addr")
+  if type(page) is not int:
+    raise AuditFormatError(FIELD, "page: an integer is required")
+  if not 0 <= page < 10 ** PAGE_DIGITS:
+    raise AuditFormatError(RANGE, f"page: 0 to {10 ** PAGE_DIGITS - 1}")
+  return f"{addr}.{page:0{PAGE_DIGITS}d}"
+
+
+def parse_page_field(field):
+  """`(addr, page)` of a store field of area `m` or `i`; anything but `<lowercase 0x addr>.<exactly 6 ASCII digits>` is `field`."""
+  match = _PAGE_FIELD.fullmatch(field) if type(field) is str else None
+  if not match:
+    raise AuditFormatError(FIELD, f"a page field is <addr>.<{PAGE_DIGITS} digits>")
+  return match.group(1), int(match.group(2))
+
+
+def locate(index):
+  """`(page, offset)` of the element at `index` (0-based, in writing order) when pages hold `PAGE_MAX` elements."""
+  page, offset = divmod(index, PAGE_MAX)
+  if index < 0 or page >= 10 ** PAGE_DIGITS:
+    raise AuditFormatError(RANGE, "index: outside the pages a field name can hold")
+  return page, offset
+
+
+def page_count(count):
+  """Pages that hold `count` elements."""
+  return -(-count // PAGE_MAX)
+
+
+def append_to_pages(pages, items):
+  """Rule 40a, writer: a new element goes to the last page, or to a new page when the last holds `PAGE_MAX`; a full page never
+  changes. `pages` is a list of lists (pairs as tuples or two-element lists); an item already held is skipped. Returns new
+  pages, each ascending (the order a signed page needs); the caller republishes the pages that differ from the stored ones."""
+  pages = [[_hashable(x) for x in page] for page in pages]
+  held = {x for page in pages for x in page}
+  for item in sorted({_hashable(x) for x in items} - held):
+    if not pages or len(pages[-1]) >= PAGE_MAX:
+      pages.append([])
+    pages[-1].append(item)
+  return [sorted(page) for page in pages]
+
+
+def _hashable(item):
+  return tuple(item) if type(item) is list else item
+
+
+def union_pages(pages, elements_of):
+  """Rule 40a, reader (rule 8): `pages` is what the store holds at page 0, 1, 2, ... (`None` for an absent field). Read upward from
+  page 0, stop at the first absent page, skip a page for which `elements_of(page)` raises `AuditFormatError` (not validly signed
+  by that node: the caller checks signer and name there), and return the ascending union. The page number carries no meaning."""
+  out = set()
+  for page in pages:
+    if page is None:
+      break
+    try:
+      out.update(_hashable(x) for x in elements_of(page))
+    except AuditFormatError:
+      continue
+  return sorted(out)

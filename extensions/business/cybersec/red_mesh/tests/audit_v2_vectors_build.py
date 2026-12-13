@@ -662,6 +662,12 @@ CASES.extend(reply_vectors.reply_cases(
   hh=h, addr=ADDR, member_id=mid, registry=REGISTRY, other_registry=OTHER_REGISTRY, genesis_entry=GENESIS_HASH, contexts=CONTEXTS,
   receipt=f.receipt_of(ENTRIES["a_action"]), pre_receipt=f.receipt_of(ENTRIES["pre_genesis"])))
 
+# ---------------------------------------------------------------------------------------------- size bound (rule 40) ---
+
+from extensions.business.cybersec.red_mesh.tests import audit_v2_size_vectors as size_vectors  # noqa: E402
+
+CASES.extend(size_vectors.size_cases(keys=KEYS, addr=ADDR, member_id=mid, leaf_sig=ENTRIES["genesis"]["sig"], entry=ENTRIES["a_action"]))
+
 # --------------------------------------------------------------------------------------------------------- the file ---
 
 OPS = {
@@ -677,6 +683,13 @@ OPS = {
   "verify_write_reply": "args { value }: the write reply of 3.15 D; its receipt is checked as an entry header against the context",
   "verify_verifier_reply": "args { value }: the verifier output schema 3 of 3.15 D (shape, orders, cross-field rules, the trail verdict of its own facts), then ns, genesis_hash, trail_id and chain against the context",
   "trail_verdict": "args { facts: { anchoring, chain_read, membership_check, disputed, last_seq, genesis_state, anchor_gap, settled_conflict } }: the trail table of 3.15 D in its order (C-15); result { trail }",
+  "page_field": "args { addr, page }: the store field `<addr>.<page, 6 digits>` of area m or i (C-18); page 0 to 999999; result { field }",
+  "parse_page_field": "args { field }: the strict inverse, `<0x + 40 lowercase hex>.<exactly 6 ASCII digits>`; result { addr, page }",
+  "build_marker": "args { author, private_key, count }: a writer signs a marker of `count` epochs 1, 2, ... as %016x; result { elements }; count above 1024 is page_cap (rule 40a). A reader checks no count",
+  "build_inventory": "args { node, private_key, count }: the same with pairs [ node, %016x ]; result { elements }; above 1024 is page_cap",
+  "build_batch": "args { committer, committer_member_id, private_key, leaf_sig, count }: a committer cuts `count` ranges of one leaf each (range i = 1..count: author = committer, epoch %016x of i, seq 1 to 1, head_entry_hash 0x%064x, leaf hash 0x%064x of i) as bseq 1 of the context's trail; result { ranges }; above 1024 is ranges_cap (rule 40b, C-19)",
+  "drain_storable": "args { node, private_key, count }: a drain statement of `count` heads is always signed; result { storable } is whether it may be written to area d: at most 2048 heads (C-19)",
+  "build_entry": "args { header, core, detail, private_key, reason_len, secret_configured }: signs the entry whose detail also has reason = 'x' * reason_len, unless its stored form (enc when secret_configured, else body) is above 393,216 bytes of canonical JSON, then record_too_large (rule 40c, C-20); result { stored_size } the canonical bytes of that stored form"
 }
 
 
@@ -774,7 +787,7 @@ def build():
       "check_order": "C-9: (1) trail binding, (2) signature binding (C.0 checks 1 to 4, then the signed member id when the member key is given), (3) every other rule; the first failing step reports its class. Every rejection breaks exactly one rule: a case that changes signed content is signed again, except the cases about the signature",
       "results": "C-11: an accepted case's result has the fixed key set of its operation, and a value not established is null. verify_entry { entry_hash, body_hash }; verify_batch { batch_hash, merkle_root, tree_size }; verify_anchor { root, batches_root }; verify_inclusion_proof { result, entry_hash, batch_hash, seq, root } (seq and root null without an anchor); verify_signature { message_hex }; loads_canonical { canonical_hex }; trail_verdict { trail }; the other operations have no result",
       "schema": "schemas/audit_v2.schema.json (draft 7, shape only: key sets, text forms, enums, bounds). Every accepted object satisfies it; a rejected case with schema_rejects true is also refused by it, a rejected case without the flag breaks a rule a schema cannot state (an order, a cross-field rule, a hash, a signature)",
-      "errors": "expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, stored_copy_corrupt, stored_form",
+      "errors": "expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, stored_copy_corrupt, stored_form, page_cap, ranges_cap, record_too_large",
     },
     "test_only": {"keys": {name: {"private_key": key, "address": ADDR[name]} for name, key in KEYS.items()}, "audit_secret_hex": SECRET.hex(), "member_key_hex": MKEY.hex(),
                   "audit_kid": k.key_id(SECRET), "member_kid": k.key_id(MKEY), "genesis_entry": GENESIS_HASH, "owner": "0x" + "0a" * 20},

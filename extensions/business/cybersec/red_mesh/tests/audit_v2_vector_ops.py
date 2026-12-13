@@ -5,7 +5,7 @@ import os
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_keys as k
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_replies as r
-from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import TrailContext, canonical, loads_canonical
+from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import ZERO, TrailContext, canonical, loads_canonical
 from extensions.business.cybersec.red_mesh.tests import audit_reply_schema as schema_check
 
 with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schemas", "audit_v2.schema.json"), encoding="utf-8") as _handle:
@@ -56,7 +56,46 @@ def _no_result(verify, *args):
   verify(*args)
 
 
+def _epochs(count):
+  return ["%016x" % (i + 1) for i in range(count)]
+
+
+def _build_marker(args, ctx):
+  out = f.build_marker(trail=ctx.trail, author=args["author"], epochs=_epochs(args["count"]), private_key=args["private_key"])
+  return {"elements": len(out["epochs"])}
+
+
+def _build_inventory(args, ctx):
+  out = f.build_inventory(trail=ctx.trail, node=args["node"], pairs=[[args["node"], epoch] for epoch in _epochs(args["count"])], private_key=args["private_key"])
+  return {"elements": len(out["pairs"])}
+
+
+def _build_batch(args, ctx):
+  count, author = args["count"], args["committer"]
+  ranges = [{"author": author, "epoch": epoch, "seq_from": 1, "seq_to": 1, "head_entry_hash": "0x%064x" % (i + 1)} for i, epoch in enumerate(_epochs(count))]
+  leaves = [("0x%064x" % (i + 1), args["leaf_sig"]) for i in range(count)]
+  out = f.build_batch(trail=ctx.trail, committer=author, committer_member_id=args["committer_member_id"], epoch="%016x" % 1, bseq=1,
+                      prev_own=ZERO, ranges=ranges, leaves=leaves, cut_at=1, private_key=args["private_key"])
+  return {"ranges": len(out["ranges"])}
+
+
+def _drain_storable(args, ctx):
+  heads = [{"epoch": epoch, "head_nseq": 1, "head_entry_hash": ZERO} for epoch in _epochs(args["count"])]
+  drain = f.build_drain(trail=ctx.trail, node=args["node"], member_id=ZERO, heads=heads, private_key=args["private_key"])
+  return {"storable": f.drain_storable(drain)}
+
+
+def _build_entry(args, ctx):
+  detail = {**args["detail"], "reason": "x" * args["reason_len"]}
+  out = f.build_entry(args["header"], args["core"], detail, args["private_key"], args["secret_configured"])
+  return {"stored_size": f.entry_stored_size(out, args["secret_configured"])}
+
+
 OPS = {
+  "page_field": lambda args, ctx: {"field": f.page_field(args["addr"], args["page"])},
+  "parse_page_field": lambda args, ctx: dict(zip(("addr", "page"), f.parse_page_field(args["field"]))),
+  "build_marker": _build_marker, "build_inventory": _build_inventory, "build_batch": _build_batch,
+  "drain_storable": _drain_storable, "build_entry": _build_entry,
   "loads_canonical": lambda args, ctx: {"canonical_hex": canonical(loads_canonical(bytes.fromhex(args["raw_hex"]))).hex()},
   "verify_entry": _entry, "verify_batch": _batch, "verify_anchor": _anchor,
   "verify_marker": lambda args, ctx: f.verify_marker(args["value"], ctx),
