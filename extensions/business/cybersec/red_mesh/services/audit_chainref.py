@@ -22,6 +22,8 @@ EVENT_TYPE = "audit_entry"
 READBACK_SECONDS = 5.0       # the first trail check: the other writer of a simultaneous pair is done by then
 GRACE_SECONDS = 60.0         # an empty slot is not "replaced" before this long after the row was stored
 RECHECK_SECONDS = 3600.0     # one last trail check this long after `recorded`
+LATE_CHECK_SECONDS = 600.0   # a row that used all its resends is read from the chain this often ...
+LATE_CHECK_WINDOW_SECONDS = 7 * 86400.0  # ... until this long after it failed
 
 # The badge words of design 8 for the states the rows alone decide (the detail chain check adds the others).
 BADGES = {
@@ -187,14 +189,15 @@ def observed_in_trail(store, row, now):
   return stored.get("entry_hash") == entry["entry_hash"]
 
 
-def check_row(store, refs, row, now):
+def check_row(store, refs, row, now, immediate=False):
   """The trail check of one open row (design 5 step 1). `(updates, done)`: the fields to change in the row and whether the row
-  leaves the open list (settled and checked). A split writes the whole entry to the split list first."""
+  leaves the open list (settled and checked). A split writes the whole entry to the split list first. `immediate` skips the read-back delay
+  (the launch gate has just appended the entry)."""
   state = row["state"]
   if state == "recorded":
     due = row.get("recorded_seen_at") is not None and now - row["recorded_seen_at"] >= RECHECK_SECONDS
   else:
-    due = now - row["stored_at"] >= READBACK_SECONDS
+    due = immediate or now - row["stored_at"] >= READBACK_SECONDS
   if not due:
     return {}, False
   seen = observed_in_trail(store, row, now)
@@ -202,8 +205,10 @@ def check_row(store, refs, row, now):
     return {}, False
   if seen is False and row.get("in_trail") is not False:
     refs.add_split(row["entry"])
-  # A failed row is final: once it is checked it leaves the list. A recorded row is checked once, 1 hour after `recorded`.
-  return {"in_trail": seen}, state in ("recorded", "failed")
+  # A failed row is final: once it is checked it leaves the list; one that used its resends stays for the late chain reads. A recorded row
+  # is checked once, 1 hour after `recorded`.
+  late = state == "failed" and row.get("reason") == "resends_exhausted" and now - (row.get("failed_at") or now) < LATE_CHECK_WINDOW_SECONDS
+  return {"in_trail": seen}, state in ("recorded", "failed") and not late
 
 
 def chain_state(row, seq, start, recording):

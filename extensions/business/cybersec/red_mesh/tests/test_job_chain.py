@@ -160,7 +160,7 @@ def test_the_gate_refuses_a_launch_whose_start_request_reverts_or_never_mines(re
 
 def test_a_tick_during_the_gate_does_not_send_a_second_transaction(recording):
   plugin, chain, svc = recording
-  svc._pause = lambda seconds: (svc.tick(2000.0), chain.mine())
+  svc._pause = lambda seconds: (svc.tick(1001.0), chain.mine())  # inside the first resend wait
   assert job_chain.gate_launch(plugin, specs(plugin))[0] is None
   assert len(chain.sent) == 1
 

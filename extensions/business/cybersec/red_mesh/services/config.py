@@ -161,14 +161,17 @@ DEFAULT_ATTESTATION_CONFIG = {
   # `PRIVATE_KEY` are all set and valid; it does not read `PROOF` or `REGISTRY_ADDRESS`. No chain id is refused: the chain
   # is what these keys name, and the one check is `CHAIN_ID` against the id the RPC reports. `RPC_URL` empty means the node's
   # `EE_DAUTH_RPC`. `FINALITY_TAG` is `finalized` or `safe` (never changed by the service). `EXPLORER_TX_URL` holds `{tx}`.
-  # `MAX_TX_COST_WEI` 0 means no fee cap. `AUDIT_CHECKPOINTS` None means "off once recording is on, else on" (R-1 option B).
+  # `MAX_TX_COST_WEI` is the fee cap of one transaction: the worst case (gas limit times the highest fee per gas, plus the L1 data fee where
+  # the chain has one) times 2 must fit. The default 10**16 (0.01 ETH) is far above a normal 64-hash call on Base; set another value for a
+  # chain that costs more, or an explicit 0 to switch the cap off (a deliberate choice: the wallet then pays whatever the fee is).
+  # `AUDIT_CHECKPOINTS` None means "off once recording is on, else on" (R-1 option B).
   "CHAIN_ID": 0,
   "RPC_URL": "",
   "RECORD_LOG_ADDRESS": "",
   "RECORD_LOG_DEPLOY_BLOCK": 0,
   "FINALITY_TAG": "finalized",
   "EXPLORER_TX_URL": "",
-  "MAX_TX_COST_WEI": 0,
+  "MAX_TX_COST_WEI": 10 ** 16,
   "RPC_TIMEOUT_SECONDS": 10.0,
   "TICK_SECONDS": 5.0,
   "AUDIT_CHECKPOINTS": None,

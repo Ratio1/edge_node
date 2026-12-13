@@ -35,7 +35,8 @@ class EventType:
   find_event: Callable  # (w3, address, content_hash, from_block) -> {"tx_hash", "block"} of the first event, or None
   author: Callable = lambda payload: None  # (payload) -> the node that must enqueue it (None: any node)
   on_new: Optional[Callable] = None  # (refs, payload): once for a payload that gets a new row
-  check: Optional[Callable] = None  # (env, row, now) -> (row updates, done): an own check beside the settle step
+  check: Optional[Callable] = None  # (env, row, now, immediate=False) -> (row updates, done): an own check beside the settle step
+  ready: Callable = lambda row: True  # (row) -> whether a `stored` row may be sent now (the audit entry waits for its trail check)
 
 
 EVENTS = {}
@@ -82,8 +83,8 @@ def _audit_find_event(w3, address, content_hash, from_block):
   return None
 
 
-def _audit_check(env, row, now):
-  return audit_chainref.check_row(env.audit_store(), env.refs, row, now)
+def _audit_check(env, row, now, immediate=False):
+  return audit_chainref.check_row(env.audit_store(), env.refs, row, now, immediate)
 
 
 AUDIT_ENTRY = register(EventType(
