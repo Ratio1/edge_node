@@ -6,7 +6,7 @@ from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
 from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import RECORD_MAX
 
 
-def size_cases(*, keys, addr, member_id, leaf_sig, entry):
+def size_cases(*, keys, addr, member_id, leaf_sig, entry, trail0):
   """`keys[name]`, `addr[name]` and `member_id(name)` of the test keys; `leaf_sig` any valid signature; `entry` the plain stored
   entry (`header`, `core`, `detail`) that the entry cases pad with a `detail.reason` of `reason_len` characters."""
   out = []
@@ -46,9 +46,11 @@ def size_cases(*, keys, addr, member_id, leaf_sig, entry):
   case("size_drain_2048_heads_is_storable", "drain_storable", {**drain_args, "count": 2048}, result={"storable": True})
   case("size_drain_2049_heads_is_not_storable", "drain_storable", {**drain_args, "count": 2049}, result={"storable": False})
   # one entry, plain and sealed: the largest padding that fits, and one more
-  padded = lambda n, secret: {"header": entry["header"], "core": entry["body"]["core"], "detail": entry["body"]["detail"], "private_key": keys["author_a"],
+  # the clear form exists only on trail0 (C-35 b, C-37 c): the plain cases pad an entry of trail0, which has no member id
+  clear = {**entry, "header": {**entry["header"], "trail": trail0, "author_member_id": None}}
+  padded = lambda n, secret: {"header": (entry if secret else clear)["header"], "core": entry["body"]["core"], "detail": entry["body"]["detail"], "private_key": keys["author_a"],
                               "reason_len": n, "secret_configured": secret}
-  size = lambda n, secret: f.entry_stored_size({**entry, "body": {**entry["body"], "detail": {**entry["body"]["detail"], "reason": "x" * n}}}, secret)
+  size = lambda n, secret: f.entry_stored_size({**(entry if secret else clear), "body": {**entry["body"], "detail": {**entry["body"]["detail"], "reason": "x" * n}}}, secret)
   for secret in (False, True):
     low, high = 0, RECORD_MAX  # the largest padding that fits (the size grows with the padding)
     while low < high:

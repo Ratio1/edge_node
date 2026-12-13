@@ -87,8 +87,9 @@ def _drain_storable(args, ctx):
 
 def _build_entry(args, ctx):
   detail = {**args["detail"], "reason": "x" * args["reason_len"]}
-  out = f.build_entry(args["header"], args["core"], detail, args["private_key"], args["secret_configured"])
-  return {"stored_size": f.entry_stored_size(out, args["secret_configured"])}
+  sealed = {"audit_secret": bytes(32), "nonce": "00" * 12} if args["secret_configured"] else {}  # the form is the builder's choice (C-37 (c))
+  out = f.build_entry(args["header"], args["core"], detail, args["private_key"], ctx=ctx, **sealed)
+  return {"stored_size": len(canonical(out))}
 
 
 OPS = {
@@ -107,8 +108,8 @@ OPS = {
   "payload_hash": lambda args, ctx: {"payload_hash": f.payload_hash(args["salt"], args["payload"])},
   "verify_write_reply": lambda args, ctx: _no_result(r.verify_write_reply, args["value"], ctx),
   "verify_verifier_reply": lambda args, ctx: _no_result(r.verify_verifier_reply, args["value"], ctx),
-  "parse_list_reply": lambda args, ctx: _no_result(r.parse_list_reply, args["value"]),
-  "parse_detail_reply": lambda args, ctx: _no_result(r.parse_detail_reply, args["value"]),
+  "parse_list_reply": lambda args, ctx: _no_result(r.parse_list_reply, args["value"], args["caller_scope"]),
+  "parse_detail_reply": lambda args, ctx: _no_result(r.parse_detail_reply, args["value"], args["caller_scope"]),
   "trail_verdict": lambda args, ctx: {"trail": r.trail_verdict(args["facts"])},
 }
 

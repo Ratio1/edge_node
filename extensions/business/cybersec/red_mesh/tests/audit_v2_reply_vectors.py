@@ -8,7 +8,7 @@ FACTS = {"anchoring": "configured", "chain_read": True, "membership_check": "com
 MAX_U64 = str(2 ** 64 - 1)
 
 
-def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry, contexts, receipt, pre_receipt, later):
+def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry, contexts, receipt, pre_receipt, later, round2):
   """`hh(label)` 32 bytes; `addr[name]`; `member_id(name)`; the anchored context `contexts["anchored"]`. Returns case dicts; the cases of the lane-0 review that are new (not a corrected old one) are appended to `later`, so the
   older cases keep their positions in the file."""
   out = []
@@ -113,8 +113,9 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
     case(name, "verify_verifier_reply", ctx, {"value": value})
 
   accept("reply_verified", reply())
+  # C-36 step 4 (a, e): with no chain no anchor was read, so `counts.verified` is 0 (it was 9 here, and in reply_not_anchored)
   accept("reply_chain_unread", reply(trail="not_checked", chain=None, genesis={"state": "not_checked", "entry_hash": None}, resolved_through=None, anchors=[],
-                                    members=None, membership_log="not_checked"))
+                                    members=None, membership_log="not_checked", counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}))
   accept("reply_membership_not_checked", reply(trail="not_checked", membership_check="not_checked", membership_log="not_checked", duplicate_check="not_checked",
                                                members=[{**m, "node": None} for m in members], notes=["audit_secret_missing", "member_key_missing"]))
   accept("reply_member_unresolved", reply(members=[{**members[0], "node": None}, *members[1:]], notes=["member_unresolved"]))
@@ -127,8 +128,9 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
       counts={"verified": 0, "unanchored": 0, "unavailable": 0, "disputed": 0}, members=members))
   accept("reply_c15_empty_chain_genesis_not_checked", reply(
       trail="unavailable", chain=chain_of(last_seq="0"), genesis={"state": "not_checked", "entry_hash": None}, resolved_through="0", anchors=[],
-      notes=["audit_secret_missing"]))
-  accept("reply_empty_chain_genesis_ok_partial", reply(trail="partial", chain=chain_of(last_seq="0"), resolved_through="0", anchors=[]))
+      notes=["audit_secret_missing"], counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}))  # C-36 step 4 (e): no counted batch, verified 0 (it was 9)
+  accept("reply_empty_chain_genesis_ok_partial", reply(trail="partial", chain=chain_of(last_seq="0"), resolved_through="0", anchors=[],
+                                                       counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}))  # C-36 step 4 (e): verified 0 (it was 9)
   accept("reply_anchor_unavailable", reply(
       trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", batches=[
           {"batch_hash": x("batch 2"), "result": "unavailable", "reason": "entries"}, {"batch_hash": x("batch 2b"), "result": "unavailable", "reason": "ranges_bytes"},
@@ -141,7 +143,8 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
       blame=[{"node": addr["node_d"], "reason": "merkle"}, {"node": addr["node_d"], "reason": "ranges_invalid"}]))
   accept("reply_anchor_unavailable_no_record", reply(
       trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", committer=None, batches=[])]))
-  accept("reply_void_not_member_resolved", reply(anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", batches=[
+  # C-36 step 2: a void not_member anchor's committer is no member for its seq (it was committer_c, a member since 1)
+  accept("reply_void_not_member_resolved", reply(anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", committer=member_id("outsider"), batches=[
       {"batch_hash": x("batch 2"), "result": "rejected", "reason": "not_member"}])], notes=["void_anchor"]))
   accept("reply_void_no_record_unavailable", reply(
       trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="void", void_reason="no_record", committer=None, batches=[])],
@@ -157,7 +160,8 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   # C-29 (e), lane-0 review: the genesis entry that was checked is the chain's also when its member list disagrees (it was x("other genesis"))
   accept("reply_partial_genesis_member_mismatch", reply(trail="partial", genesis={"state": "member_mismatch", "entry_hash": genesis_entry}, membership_log="mismatch"))
   accept("reply_not_anchored", reply(U, trail="partial", anchoring="not_configured", chain=None, genesis={"state": "not_checked", "entry_hash": None},
-                                     resolved_through=None, anchors=[], members=None, membership_log="not_checked", notes=["pre_anchoring_entries"]), "unanchored")
+                                     resolved_through=None, anchors=[], members=None, membership_log="not_checked", notes=["pre_anchoring_entries"],
+                                     counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}), "unanchored")  # C-36 step 4 (a)
   # C-29 (a), lane-0 review: `anchors` is every number from 1 to last_seq, so last_seq is no longer 2^53 + 1 here (it was); the other u64 stay large
   accept("reply_u64_above_2_53_are_strings", reply(
       chain=chain_of(finalized_block=MAX_U64, finalized_time_s="18446744073709551614"),
@@ -313,4 +317,116 @@ def reply_cases(*, hh, addr, member_id, registry, other_registry, genesis_entry,
   # C-30 (1): a void not_member anchor is resolved and leaves `trail` alone: a reply that says `unavailable` for it is wrong
   later_case("reply_c30_void_not_member_is_not_a_gap", "void_not_member_resolved", "trail unavailable over a void not_member anchor",
              {**copy.deepcopy(next(c for c in out if c["name"] == "reply_void_not_member_resolved")["args"]["value"]), "trail": "unavailable"})
+
+  # --------------------------------------------------------------- lane-0 round 2: the derivation chain of C-36 (appended) ---
+  # Each rejection is a reply that a node could emit and that two facts of its own make contradictory; it breaks exactly one step.
+  def r2(name, base, mutation, value, expect="field", ctx="anchored"):
+    round2.append({"name": name, "op": "verify_verifier_reply", "context": ctx, "args": {"value": value}, "expect": expect,
+                   **({"base": "reply_" + base, "mutation": mutation} if base else {})})
+
+  unavail = lambda label: {"batch_hash": x(label), "result": "unavailable", "reason": "entries"}
+  counted = lambda label: {"batch_hash": x(label), "result": "counts"}
+  rejected = lambda label: {"batch_hash": x(label), "result": "rejected", "reason": "not_member"}
+  outsider = member_id("outsider")
+  fork = {"author": addr["author_a"], "epoch": "a1a1a1a1a1a1a1a1", "nseq": 2, "kind": "two_entries", "hashes": [x("fork a"), x("fork b")], "canonical": None}
+  unavailable_first = reply(trail="unavailable", resolved_through="0", anchors=[anchor("1", status="unavailable", batches=[unavail("batch 1")]), anchor("2")],
+                            counts={"verified": 4, "unanchored": 1, "unavailable": 5, "disputed": 0})
+  # accepted: what the chain allows
+  r2("reply_r2_unavailable_batch_makes_the_anchor_unavailable_and_the_prefix_stops", None, None, unavailable_first, "ok")
+  r2("reply_r2_member_removed_after_its_anchors", None, None, reply(members=[{**members[2], "removed_seq": "3"} if m["member_id"] == members[2]["member_id"] else m for m in members]), "ok")
+  r2("reply_r2_a_removed_member_is_void_at_its_removal", None, None, reply(
+      members=[{**m, "removed_seq": "2"} if m["member_id"] == members[2]["member_id"] else m for m in members],
+      anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", batches=[rejected("batch 2")])], notes=["void_anchor"]), "ok")
+  r2("reply_r2_void_not_member_lists_no_batch", None, None, reply(
+      anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", committer=outsider, batches=[])], notes=["void_anchor"]), "ok")
+  r2("reply_r2_fork_with_every_anchor_resolved_is_disputed", None, None, reply(
+      trail="rejected", conflicts=[fork], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}), "ok")
+  r2("reply_r2_two_items_of_one_position_are_one_dispute", None, None, reply(
+      trail="rejected", conflicts=[fork, {**fork, "hashes": [x("fork a"), x("fork c")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}), "ok")
+  r2("reply_r2_two_positions_are_two_disputes", None, None, reply(
+      trail="rejected", conflicts=[fork, {**fork, "nseq": 3, "hashes": [x("fork d"), x("fork e")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 2}), "ok")
+  r2("reply_r2_fork_while_an_anchor_is_unresolved_is_unavailable_not_disputed", None, None, reply(
+      trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", batches=[unavail("batch 2")])], conflicts=[fork],
+      counts={"verified": 4, "unanchored": 0, "unavailable": 1, "disputed": 0}), "ok")
+  r2("reply_r2_fork_without_anchoring_is_disputed", None, None, reply(
+      U, trail="rejected", anchoring="not_configured", chain=None, genesis={"state": "not_checked", "entry_hash": None}, resolved_through=None, anchors=[],
+      members=None, membership_log="not_checked", conflicts=[fork], counts={"verified": 0, "unanchored": 3, "unavailable": 0, "disputed": 1}), "ok", "unanchored")
+  r2("reply_r2_duplicate_check_not_checked_and_none_found", None, None, reply(duplicate_check="not_checked", notes=["audit_secret_missing"]), "ok")
+  r2("reply_r2_note_page_gap_observed", None, None, reply(notes=["page_gap_observed"]), "ok")
+  # step 1: anchor_status_rule
+  r2("reply_r2_s1_ok_anchor_with_an_unavailable_batch", "verified", "anchor 1 ok and lists a batch unavailable: entries",
+     reply(anchors=[anchor("1", batches=[counted("batch 1"), unavail("batch 1b")]), anchor("2")]))
+  r2("reply_r2_s1_unavailable_anchor_whose_batches_all_count", "anchor_unavailable", "anchor 2 unavailable and lists only a batch that counts",
+     reply(trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", batches=[counted("batch 2")])]))
+  r2("reply_r2_s1_unavailable_anchor_without_a_record_lists_a_batch", "anchor_unavailable_no_record", "anchor 2 unavailable, no committer, one batch",
+     reply(trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", committer=None, batches=[unavail("batch 2")])]))
+  r2("reply_r2_s1_void_not_member_counts_a_batch", "void_not_member_resolved", "anchor 2 void not_member lists a batch that counts",
+     reply(anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", committer=outsider, batches=[counted("batch 2")])], notes=["void_anchor"]))
+  r2("reply_r2_s1_void_not_member_without_a_committer", "void_not_member_resolved", "anchor 2 void not_member with committer null",
+     reply(anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", committer=None, batches=[])], notes=["void_anchor"]))
+  r2("reply_r2_s1_void_no_record_lists_a_batch", "void_no_record_unavailable", "anchor 2 void no_record lists a rejected batch",
+     reply(trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="void", void_reason="no_record", committer=None, batches=[rejected("batch 2")])],
+           notes=["void_anchor"]))
+  # step 2: member_for
+  removed = [{**m, "removed_seq": "2"} if m["member_id"] == members[2]["member_id"] else m for m in members]
+  r2("reply_r2_s2_ok_anchor_of_a_removed_member", "verified", "committer_c has removed_seq 2 and anchor 2 is ok", reply(members=removed))
+  r2("reply_r2_s2_ok_anchor_of_a_member_added_later", "verified", "committer_c has added_seq 2 and anchor 1 is ok",
+     reply(members=[{**m, "added_seq": "2"} if m["member_id"] == members[2]["member_id"] else m for m in members]))
+  r2("reply_r2_s2_ok_anchor_of_a_member_never_added", "verified", "committer_c has added_seq 0 (never added)",
+     reply(members=[{**m, "added_seq": "0"} if m["member_id"] == members[2]["member_id"] else m for m in members]))
+  r2("reply_r2_s2_ok_anchor_of_an_unlisted_committer", "verified", "anchor 2 ok with a committer that is no member", reply(anchors=[anchor("1"), anchor("2", committer=outsider)]))
+  r2("reply_r2_s2_unavailable_anchor_of_a_non_member", "anchor_unavailable", "anchor 2 unavailable with a committer that is no member",
+     reply(trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", committer=outsider, batches=[unavail("batch 2")])],
+           counts={"verified": 5, "unanchored": 0, "unavailable": 4, "disputed": 0}))
+  r2("reply_r2_s2_void_not_member_anchor_of_a_member", "void_not_member_resolved", "anchor 2 void not_member and its committer is a member for 2",
+     reply(anchors=[anchor("1"), anchor("2", status="void", void_reason="not_member", batches=[rejected("batch 2")])], notes=["void_anchor"]))
+  r2("reply_r2_s2_member_listed_twice", "verified", "a member that signs no anchor listed twice (the committer check alone would pass)", reply(members=[members[0], {**members[0], "added_seq": "2"}, *members[1:]]))
+  # step 3: resolved_prefix
+  r2("reply_r2_s3_resolved_through_over_an_unavailable_first_anchor", "r2_unavailable_batch_makes_the_anchor_unavailable_and_the_prefix_stops",
+     "resolved_through 2 with anchor 1 unavailable", {**unavailable_first, "resolved_through": "2"})
+  r2("reply_r2_s3_resolved_through_above_the_chain", "verified", "resolved_through 3 with last_seq 2", reply(resolved_through="3"))
+  # step 4: conflict_counts
+  r2("reply_r2_s4_fork_with_every_anchor_resolved_not_counted_disputed", "r2_fork_with_every_anchor_resolved_is_disputed", "disputed 0 with one fork without a canonical entry",
+     reply(trail="verified", conflicts=[fork], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 0}))
+  r2("reply_r2_s4_two_positions_counted_once", "r2_two_positions_are_two_disputes", "disputed 1 with two forks",
+     reply(trail="rejected", conflicts=[fork, {**fork, "nseq": 3, "hashes": [x("fork d"), x("fork e")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 1}))
+  r2("reply_r2_s4_disputed_while_an_anchor_is_unresolved", "r2_fork_while_an_anchor_is_unresolved_is_unavailable_not_disputed", "disputed 1 with anchor 2 unavailable",
+     reply(trail="rejected", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", batches=[unavail("batch 2")])], conflicts=[fork],
+           counts={"verified": 4, "unanchored": 0, "unavailable": 1, "disputed": 1}))
+  r2("reply_r2_s4_fewer_unavailable_than_forks", "r2_fork_while_an_anchor_is_unresolved_is_unavailable_not_disputed", "counts.unavailable 0 with one fork",
+     reply(trail="unavailable", resolved_through="1", anchors=[anchor("1"), anchor("2", status="unavailable", batches=[unavail("batch 2")])], conflicts=[fork],
+           counts={"verified": 4, "unanchored": 0, "unavailable": 0, "disputed": 0}))
+  r2("reply_r2_s4_fork_without_anchoring_not_counted_disputed", "r2_fork_without_anchoring_is_disputed", "disputed 0 with one fork",
+     reply(U, trail="partial", anchoring="not_configured", chain=None, genesis={"state": "not_checked", "entry_hash": None}, resolved_through=None, anchors=[],
+           members=None, membership_log="not_checked", conflicts=[fork], counts={"verified": 0, "unanchored": 3, "unavailable": 0, "disputed": 0}), "field", "unanchored")
+  r2("reply_r2_s4_canonical_that_is_not_one_of_the_hashes", "partial_settled_conflict", "canonical is a hash of neither entry",
+     reply(trail="partial", conflicts=[{**fork, "canonical": x("neither")}], blame=[{"node": addr["author_a"], "reason": "equivocation"}]))
+  r2("reply_r2_s4_canonical_with_no_resolved_anchor", "r2_unavailable_batch_makes_the_anchor_unavailable_and_the_prefix_stops", "canonical set with resolved_through 0",
+     {**unavailable_first, "conflicts": [{**fork, "canonical": x("fork a")}]})
+  r2("reply_r2_s4_two_canonicals_for_one_position", "r2_two_items_of_one_position_are_one_dispute", "one item of the position has a canonical entry, the other none",
+     reply(trail="partial", conflicts=[{**fork, "canonical": x("fork a")}, {**fork, "hashes": [x("fork a"), x("fork c")]}], counts={"verified": 7, "unanchored": 0, "unavailable": 0, "disputed": 0}))
+  r2("reply_r2_s4_verified_with_no_counted_batch", "verified", "every batch of every anchor is rejected and verified is 9",
+     reply(anchors=[anchor("1", batches=[rejected("batch 1")]), anchor("2", batches=[rejected("batch 2")])]))
+  r2("reply_r2_s4_verified_without_a_chain", "chain_unread", "verified 9 with no chain",
+     reply(trail="not_checked", chain=None, genesis={"state": "not_checked", "entry_hash": None}, resolved_through=None, anchors=[], members=None, membership_log="not_checked"))
+  r2("reply_r2_s4_canonical_without_a_chain", "chain_unread", "a canonical entry with no chain",
+     reply(trail="not_checked", chain=None, genesis={"state": "not_checked", "entry_hash": None}, resolved_through=None, anchors=[], members=None, membership_log="not_checked",
+           counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}, conflicts=[{**fork, "canonical": x("fork a")}]))
+  # step 5: duplicate_rule (and the one request_id rule, C-39)
+  r2("reply_r2_s5_duplicates_listed_with_duplicate_check_not_checked", "r2_duplicate_check_not_checked_and_none_found", "a duplicate request while the scan did not run",
+     reply(duplicate_check="not_checked", notes=["audit_secret_missing"], duplicate_requests=[{"request_id": "req-0001", "authors": two}]))
+  r2("reply_r2_s5_duplicate_request_id_with_an_address_inside", "duplicates_drains_unrecognised", "request_id holds a node address",
+     reply(duplicate_check="partial", duplicate_requests=[{"request_id": "req:" + addr["author_a"] + ":1", "authors": two}]))
+  # step 6: membership_rule
+  r2("reply_r2_s6_member_node_listed_with_membership_not_checked", "membership_not_checked", "one members[].node set while membership_check is not_checked",
+     {**copy.deepcopy(next(c for c in out if c["name"] == "reply_membership_not_checked")["args"]["value"]), "members": [members[0], *[{**m, "node": None} for m in members[1:]]]})
+  # step 7: genesis_rule
+  r2("reply_r2_s7_genesis_checked_with_no_chain", "chain_unread", "genesis.state ok with no chain",
+     reply(trail="not_checked", chain=None, genesis={"state": "ok", "entry_hash": genesis_entry}, resolved_through=None, anchors=[], members=None, membership_log="not_checked",
+           counts={"verified": 0, "unanchored": 1, "unavailable": 0, "disputed": 0}))
+  # step 8: trail_verdict over reply_facts
+  r2("reply_r2_s8_verified_over_an_unavailable_first_anchor", "r2_unavailable_batch_makes_the_anchor_unavailable_and_the_prefix_stops", "trail verified with resolved_through 0 below last_seq 2",
+     {**unavailable_first, "trail": "verified"})
+  # C-42: the tenth note
+  r2("reply_r2_note_other_string", "r2_note_page_gap_observed", 'note "page_gap" (not the tenth value)', reply(notes=["page_gap"]))
   return out

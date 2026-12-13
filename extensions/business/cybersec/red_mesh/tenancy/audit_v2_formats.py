@@ -16,7 +16,7 @@ from . import audit_merkle
 from .audit_v2_encoding import (BATCH_CAP, BINDING, CORRUPT, DRAIN_STORE_HEADS_MAX, ENCODING, FIELD, HASH, MAX_SEQ12, MERKLE, PAGE_CAP,
                                 PAGE_DIGITS, PAGE_MAX, RANGE, RANGES_BYTES, RANGES_CAP, RANGES_INVALID, RANGES_MAX, RECORD_MAX,
                                 STORED_FORM, TAG_PREFIX, TOO_LARGE, ZERO, ZERO_ADDR, AuditFormatError, canonical,
-                                check, check_ascending, check_bool, check_enum, check_list, check_object,
+                                check, check_ascending, check_bool, check_depth, check_enum, check_list, check_object,
                                 check_request_id, check_str, check_uint, from_text, genesis_hash_of, loads_canonical,
                                 tagged, to_text, trail_id_of)
 from .audit_v2_keys import (check_member_id, check_signer, decrypt_body, encrypt_body, parse_sig, recover_signer,
@@ -185,7 +185,7 @@ def _parse_general_body(core, detail, header):
     check_str(detail["actor"][name], "detail.actor." + name)
   check_str(detail["object_id"], "detail.object_id")
   check("hash", detail["payload_hash"], "detail.payload_hash")
-  check_request_id(detail["request_id"], "detail.request_id", allow_empty=kind == "event")
+  check_request_id(detail["request_id"], kind, "detail.request_id")
   if "reason" in detail:
     check_str(detail["reason"], "detail.reason")
   if "decision" in detail:
@@ -344,15 +344,25 @@ def entry_stored_size(stored, secret_configured=None):
                         "enc": {"kid": "0" * 16, "nonce": "0" * 24, "ct": ct}}))
 
 
-def build_entry(header, core, detail, private_key, secret_configured=None):
-  """The plain stored form `{ header, body_hash, sig, body }`, signed by the key of `header.author`. Signs nothing whose stored
-  form is above `RECORD_MAX`: `secret_configured` says whether it will be stored as `enc` (larger than `body`), as in `stored_form`."""
+def build_entry(header, core, detail, private_key, *, ctx, audit_secret=None, nonce=None):
+  """The stored entry, signed by the key of `header.author`: `{ header, body_hash, sig, body }`, or the `enc` form when the kind is
+  `entry` or `deployment_genesis` and `audit_secret` is given. The form is chosen and `enc` made before the signer is called, so a
+  refusal never signs: an `entry` or genesis of an anchored trail with no audit secret is `stored_form` (C-35 b, C-37 c), a body
+  nested too deep is `encoding`, and a record above `RECORD_MAX` is `record_too_large`."""
   parse_header(header)
   parse_body(header, core, detail)
+  sealed = header["kind"] in ("entry", "deployment_genesis")
+  if sealed and audit_secret is None and header["trail"] != ctx.trail0:
+    raise AuditFormatError(STORED_FORM, "an entry of an anchored trail is stored as enc: an audit secret is required")
+  check_depth({"body": {"core": core, "detail": detail}})  # the stored envelope: clear 64 in all, the plaintext of enc 63 (C-37 b)
   body_hash_text = body_hash(core, detail)
   digest = entry_digest(header, body_hash_text)
-  stored = {"header": header, "body_hash": body_hash_text, "sig": _SIG_PLACEHOLDER, "body": {"core": core, "detail": detail}}
-  check_record_size(entry_stored_size(stored, secret_configured))  # before the key is used: a refused entry is never signed (rule 40c, depth of the stored form)
+  stored = {"header": header, "body_hash": body_hash_text, "sig": _SIG_PLACEHOLDER}
+  if sealed and audit_secret is not None:
+    stored["enc"] = encrypt_body(canonical({"core": core, "detail": detail}), audit_secret, ctx.genesis, digest, nonce)
+  else:
+    stored["body"] = {"core": core, "detail": detail}
+  check_record_size(len(canonical(stored)))  # before the key is used: a refused entry is never signed (rule 40c)
   stored["sig"] = sign_digest(private_key, digest)
   return stored
 
@@ -382,6 +392,7 @@ def open_entry(stored, audit_secret, genesis):
       raise AuditFormatError(CORRUPT, "the body does not decrypt to canonical bytes") from None
     if type(body) is not dict or set(body) != {"core", "detail"}:
       raise AuditFormatError(CORRUPT, "the plaintext is not { core, detail }")
+  check_depth({"body": body})  # the stored envelope counts one level (C-37 (b)); before any hash
   check_object(body, ("core", "detail"), where="body")
   if body_hash(body["core"], body["detail"]) != stored["body_hash"]:
     raise AuditFormatError(CORRUPT, "the body does not reproduce the signed body_hash")
@@ -402,7 +413,7 @@ def _member_binding(obj, ctx, member_key, signer_field, id_field, where):
   member_id_ = _need(obj, id_field, where)
   if member_id_ is None:
     if _need(obj, "trail", where) != ctx.trail0:
-      raise AuditFormatError(BINDING, f"{where}.{id_field}: null only on trail0")
+      raise AuditFormatError(FIELD, f"{where}.{id_field}: null only on trail0 (C-37 a: a field rule, tested with or without a key)")
   elif member_key is not None:
     check_member_id(member_key, ctx.trail, _need(obj, signer_field, where), member_id_, f"{where}.{id_field}")
 
@@ -582,13 +593,13 @@ def batch_checks(stored, ctx, member_key=None, leaves=None):
     _member_binding(core(), ctx, member_key, "committer", "committer_member_id", "core")
 
   def structure():
-    check_object(stored, ("core", "sig", "ranges"), where="stored batch")
+    check_object(stored, ("core", "sig"), ("ranges",), "stored batch")  # a `ranges` that is absent is missing bytes, below (C-37 f)
     parse_batch_core(core())
 
   def ranges_bytes():
-    # the unsigned copy is hashed before it is read: a copy that is not the signed bytes (whatever it holds) is missing bytes, no blame
+    # the unsigned copy is hashed before it is read: a copy that is not the signed bytes (whatever it holds, or nothing) is missing bytes, no blame
     try:
-      reproduces = ranges_hash(stored["ranges"]) == core()["ranges_hash"]
+      reproduces = stored.get("ranges") is not None and ranges_hash(stored["ranges"]) == core()["ranges_hash"]
     except (AuditFormatError, RecursionError):
       reproduces = False
     if not reproduces:
@@ -596,7 +607,8 @@ def batch_checks(stored, ctx, member_key=None, leaves=None):
     parse_ranges(stored["ranges"])
 
   def rules():
-    check_batch_rules(core(), stored["ranges"], leaves)
+    if stored.get("ranges") is not None:  # absent ranges are missing bytes, refused above
+      check_batch_rules(core(), stored["ranges"], leaves)
 
   def merkle_root():
     if leaves is not None and to_text(audit_merkle.root([leaf(*pair) for pair in leaves])) != core()["merkle_root"]:
@@ -701,6 +713,8 @@ def anchor_checks(stored, ctx, member_key=None, batch_sigs=None, chain_seq=None,
     if core_only:
       check_object(stored, ("core", "sig"), where="anchor core")
       parse_anchor_core(stored["core"])
+      if chain_seq is None or chain_root is None:
+        raise AuditFormatError(FIELD, "an anchor core with no batch list is judged against chain_seq and chain_root, both (C-37 d)")
     else:
       parse_anchor(stored)
 
@@ -996,21 +1010,24 @@ _PAGE_KINDS = {"marker": ("author", "epochs", verify_marker), "inventory": ("nod
 ABSENT_PAGES_MAX = 4  # P of C-34: the reader stops after this many absent pages in a row
 
 
-def union_pages(pages, ctx, address, kind):
-  """Rule 40a, reader (rule 8, C-34): `pages` is what the store holds at page 0, 1, 2, ... of the field names of `address` (`None`
-  for an absent field); `kind` is `marker` or `inventory`. Read upward from page 0, stop after `ABSENT_PAGES_MAX` absent pages in a
-  row (one deleted page does not hide the next ones), skip every page that is not a valid signed object of that kind of this trail
-  (`verify_marker` / `verify_inventory`) or is not signed by `address` (its `author` or `node` is another node: the field name is
-  the claim, the signature the proof), and return the ascending union. One junk page never aborts the union. The page number
-  carries no meaning."""
+def union_pages(pages, ctx, address, kind, known_bound=0):
+  """Rule 40a, reader (rule 8, C-34, C-40): `pages` is what the store holds at page 0, 1, 2, ... of the field names of `address` (`None`
+  for an absent field); `kind` is `marker` or `inventory`. `known_bound` is one more than the highest page the reader ever read as a
+  valid page (0 when none). Read every page below it, whatever is absent; from the bound upward stop after `ABSENT_PAGES_MAX` absent
+  pages in a row (a gap of 1 to 3 pages hides nothing); a page that is present and not valid does not count as absent and ends a run.
+  Skip every page that is not a valid signed object of that kind of this trail (`verify_marker` / `verify_inventory`) or is not signed by
+  `address` (the field name is the claim, the signature the proof), and return the ascending union. One junk page never aborts the
+  union. The page number carries no meaning."""
   signer_field, elements_field, verify = _PAGE_KINDS[check_enum(kind, _PAGE_KINDS, "kind")]
   check("addr", address, "address")
+  check_uint(known_bound, "known_bound", 0, 10 ** PAGE_DIGITS)
   out, absent = set(), 0
-  for page in pages:
+  for index, page in enumerate(pages):
     if page is None:
-      absent += 1
-      if absent >= ABSENT_PAGES_MAX:
-        break
+      if index >= known_bound:
+        absent += 1
+        if absent >= ABSENT_PAGES_MAX:
+          break
       continue
     absent = 0
     try:

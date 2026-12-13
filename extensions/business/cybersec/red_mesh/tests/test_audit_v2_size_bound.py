@@ -26,14 +26,26 @@ with open(os.path.join(HERE, "fixtures", "audit_v2_vectors.json")) as handle:
   V = json.load(handle)
 KEY = lambda name: V["test_only"]["keys"][name]["private_key"]
 ADDR = lambda name: V["test_only"]["keys"][name]["address"]
-TRAIL = context(V["contexts"]["anchored"]).trail
+CTX = context(V["contexts"]["anchored"])
+TRAIL = CTX.trail
 ADDR_A = "0x" + "ab" * 20
 
 # What the file held before the size bound (410 cases, 21 steps): the sha256 of the cases and of the steps, one JSON line each.
 # The lane-0 review (design C-28 to C-35) made 13 of the 410 wrong; they are named here, with their sha256 as corrected. The other 397 are pinned
 # as they were, and so are the 38 `size_*` cases after them. Every case after those 448 belongs to the review.
 OLD_CASES, SIZE_CASES = 410, 448
-OLD_UNCHANGED_SHA = "c8f3e251f3129f5ede4299faace4755415bf9266c2941105ed12bf3a7bbc9cf9"
+# Lane-0 round 2 (design C-36, C-37) corrected 7 more of the 410 and 2 of the 38 size cases, listed below with their sha256 as corrected;
+# the 390 and the 36 others are pinned as they were, so their bytes are still those of the first file.
+CHANGED_BY_ROUND_2 = {
+  "entry_null_member_id_on_the_anchored_trail", "batch_null_member_id_on_the_anchored_trail",  # C-37 (a): field, not binding
+  "reply_chain_unread", "reply_not_anchored",                                                  # C-36 step 4 (a): no chain, nothing verified
+  "reply_c15_empty_chain_genesis_not_checked", "reply_empty_chain_genesis_ok_partial",         # C-36 step 4 (e): no counted batch, verified 0
+  "reply_void_not_member_resolved"}                                                            # C-36 step 2: the committer of a not_member anchor is no member
+SIZE_CHANGED_BY_ROUND_2 = {"size_entry_plain_at_record_max", "size_entry_plain_over_record_max"}  # C-37 (c): the clear form exists only on trail0
+OLD_UNCHANGED_SHA = "935b4eee6ef1acc31b2ec0b3d5a93a5d6eead0e6e8f33dda76ac1316475255ae"
+CHANGED_ROUND_2_SHA = "994d67306da4ba73865cd52b47c4aeda402fba5b758416559946eb49a45cc70c"
+SIZE_UNCHANGED_SHA = "b23e07b74c17c8c3445482d7e69343766e3bb5b1d18d932b4f73851af3705122"
+SIZE_CHANGED_SHA = "325e9ea15e5944f093168bfbae9900378ec5a18885bc5c77f6ed1d20456409ea"
 CHANGED_BY_THE_REVIEW = {
   "entry_genesis_plain_form_no_secret", "entry_a_action_plain_form_no_secret", "entry_a_failure_plain_form_no_secret", "entry_a_member_added_plain_form_no_secret",
   "entry_b_action_plain_form_no_secret", "entry_b_carried_plain_form_no_secret",  # C-35 b: the plain form of an anchored trail is stored_form
@@ -42,7 +54,6 @@ CHANGED_BY_THE_REVIEW = {
   "reply_partial_genesis_member_mismatch", "reply_u64_above_2_53_are_strings", "reply_numeric_order",
   "reply_anchors_text_order_is_not_numeric_order", "reply_batch_unavailable_with_a_verdict_reason"}  # C-29
 CHANGED_SHA = "ef63cf933df823b1d58495cfd761e94c8b1e5131f8fad932915fd12c695e1825"
-SIZE_SHA = "49af887850d53ec6682d09b237e8298c08fe70103ff775b7a133dac282efba57"
 OLD_STEPS_SHA = "27d5875c7daa42c1b8c27547b1040671db7948df4af274e7a142dbb23f031cda"
 OLD_ERRORS = ("expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, "
               "stored_copy_corrupt, stored_form")
@@ -67,17 +78,19 @@ def leaves_of(count):
 
 
 class TestOldVectorsKeepTheirBytes(unittest.TestCase):
-  def test_the_old_cases_and_21_steps_keep_their_bytes_except_the_13_the_review_changed(self):
+  def test_the_old_cases_and_21_steps_keep_their_bytes_except_the_13_the_review_and_the_7_round_2_changed(self):
     old = V["cases"][:OLD_CASES]
-    self.assertEqual(lines_sha([c for c in old if c["name"] not in CHANGED_BY_THE_REVIEW]), OLD_UNCHANGED_SHA)
-    self.assertEqual({c["name"] for c in old} & CHANGED_BY_THE_REVIEW, CHANGED_BY_THE_REVIEW)
+    self.assertEqual(lines_sha([c for c in old if c["name"] not in CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2]), OLD_UNCHANGED_SHA)
+    self.assertEqual({c["name"] for c in old} & (CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2), CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2)
+    self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_ROUND_2]), CHANGED_ROUND_2_SHA)
     self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_THE_REVIEW]), CHANGED_SHA)
     self.assertEqual(lines_sha(V["steps"]), OLD_STEPS_SHA)
     self.assertTrue(V["scheme"]["errors"].startswith(OLD_ERRORS))
 
   def test_the_size_cases_come_after_the_old_ones_and_every_later_case_is_the_reviews(self):
     size = V["cases"][OLD_CASES:SIZE_CASES]
-    self.assertEqual(lines_sha(size), SIZE_SHA)
+    self.assertEqual(lines_sha([c for c in size if c["name"] not in SIZE_CHANGED_BY_ROUND_2]), SIZE_UNCHANGED_SHA)
+    self.assertEqual(lines_sha([c for c in size if c["name"] in SIZE_CHANGED_BY_ROUND_2]), SIZE_CHANGED_SHA)
     self.assertTrue(all(item["name"].startswith("size_") for item in size))
     self.assertFalse(any(item["name"].startswith("size_") for item in V["cases"][:OLD_CASES] + V["cases"][SIZE_CASES:]))
     self.assertTrue(V["cases"][SIZE_CASES:])
@@ -147,6 +160,29 @@ class TestUnionOfPages(unittest.TestCase):
     self.assertEqual(f.union_pages([None, None, None, page(1)], self.ctx, self.a, "marker"), ["%016x" % 1])  # an absent first page hides nothing yet
     self.assertEqual(f.union_pages([None, page(1), None, None, page(2), None, None, None, page(3)], self.ctx, self.a, "marker"), ["%016x" % i for i in (1, 2, 3)])
 
+  def test_the_known_bound_is_read_through_then_four_absent_pages_end_it(self):
+    """C-34/C-40: every page below the bound is read, absent or not; the run of absent pages counts from the bound."""
+    page = lambda n: self.marker(["%016x" % n])
+    read = lambda pages, bound: f.union_pages(pages, self.ctx, self.a, "marker", bound)
+    self.assertEqual(read([page(1), None, None, None, None, page(2)], 6), ["%016x" % 1, "%016x" % 2])  # a hole of 4 below the bound is crossed
+    self.assertEqual(read([page(1), None, None, None, None, page(2)], 0), ["%016x" % 1])
+    self.assertEqual(read([page(1), None, page(2), None, None, None, None, page(3)], 3), ["%016x" % 1, "%016x" % 2])  # the 4 after the bound stop it
+    self.assertEqual(read([None, None, None, None, page(1)], 5), ["%016x" % 1])
+
+  def test_a_hidden_suffix_after_four_absent_pages_is_not_read(self):
+    page = lambda n: self.marker(["%016x" % n])
+    self.assertEqual(f.union_pages([page(1)] + [None] * 4 + [page(2), page(3)], self.ctx, self.a, "marker", 1), ["%016x" % 1])
+
+  def test_an_invalid_page_resets_the_run_of_absent_pages(self):
+    page = lambda n: self.marker(["%016x" % n])
+    pages = [page(1), None, None, None, "junk", None, None, None, page(2)]
+    self.assertEqual(f.union_pages(pages, self.ctx, self.a, "marker"), ["%016x" % 1, "%016x" % 2])
+
+  def test_the_known_bound_is_a_checked_integer(self):
+    for bad in (-1, "1", None, 10 ** 9):
+      with self.assertRaises(AuditFormatError, msg=repr(bad)):
+        f.union_pages([], self.ctx, self.a, "marker", bad)
+
   def test_a_page_of_another_trail_or_kind_is_skipped(self):
     other = f.build_marker(trail="0x" + "11" * 32, author=self.a, epochs=["0000000000000005"], private_key=KEY("author_a"))
     inventory = f.build_inventory(trail=TRAIL, node=self.a, pairs=[[self.b, "0000000000000001"]], private_key=KEY("author_a"))
@@ -213,39 +249,45 @@ class TestCaps(unittest.TestCase):
 
 
 class TestRecordSize(unittest.TestCase):
-  def entry_parts(self):
+  def entry_parts(self, clear=True):
+    """The entry of an anchored trail; `clear` gives its header on trail0, the only trail with a clear form (C-37 c)."""
     plain = next(c for c in V["cases"] if c["name"] == "entry_a_action_plain_form_no_secret")["args"]["stored"]
-    return plain["header"], plain["body"]["core"], plain["body"]["detail"]
+    header = {**plain["header"], "trail": CTX.trail0, "author_member_id": None} if clear else plain["header"]
+    return header, plain["body"]["core"], plain["body"]["detail"]
 
   def build(self, reason_len, secret=None):
-    header, core, detail = self.entry_parts()
-    return f.build_entry(header, core, {**detail, "reason": "x" * reason_len}, KEY("author_a"), secret)
+    header, core, detail = self.entry_parts(clear=not secret)
+    sealed = {"audit_secret": bytes(32), "nonce": "00" * 12} if secret else {}
+    return f.build_entry(header, core, {**detail, "reason": "x" * reason_len}, KEY("author_a"), ctx=CTX, **sealed)
 
   def fit(self, secret):
     low, high = 0, 400_000
     while low < high:
       mid = (low + high + 1) // 2
-      header, core, detail = self.entry_parts()
+      header, core, detail = self.entry_parts(clear=not secret)
       probe = {"header": header, "body_hash": f.ZERO, "sig": "0x" + "00" * 65, "body": {"core": core, "detail": {**detail, "reason": "x" * mid}}}
       low, high = (mid, high) if f.entry_stored_size(probe, secret) <= f.RECORD_MAX else (low, mid - 1)
     return low
 
   def test_plain_entry_at_393216_signs_and_one_byte_more_is_refused(self):
     n = self.fit(None)
-    self.assertEqual(f.entry_stored_size(self.build(n), None), 393_216)
+    self.assertEqual(len(f.canonical(self.build(n))), 393_216)
     self.assertEqual(code_of(self.build, n + 1), "record_too_large")
 
   def test_sealed_entry_is_measured_in_its_enc_form_not_its_body_form(self):
     n = self.fit(True)
     self.assertLess(n, self.fit(None) * 3 // 4 + 1000)             # base64 makes the stored form a third larger
-    self.assertLessEqual(f.entry_stored_size(self.build(n, True), True), 393_216)
+    self.assertLessEqual(len(f.canonical(self.build(n, True))), 393_216)
     self.assertEqual(code_of(self.build, n + 1, True), "record_too_large")
-    self.build(n + 1)                                              # the same entry is storable as plain: only the stored form counts
+    self.build(n + 1)                                              # the same entry is storable as plain (on trail0): only the stored form counts
 
   def test_a_sealed_measure_equals_the_real_sealed_size(self):
-    stored = self.build(300)
+    header, core, detail = self.entry_parts(clear=False)
+    stored = next(c for c in V["cases"] if c["name"] == "entry_a_action_plain_form_no_secret")["args"]["stored"]
     sealed = f.seal_entry(stored, bytes(32), f.ZERO, "00" * 12)
     self.assertEqual(f.entry_stored_size(stored, True), len(f.canonical(sealed)))
+    built = f.build_entry(header, core, detail, KEY("author_a"), ctx=CTX, audit_secret=bytes(32), nonce="00" * 12)  # the builder seals before it signs
+    self.assertEqual(f.entry_stored_size({**built, "body": stored["body"]}, True), len(f.canonical(built)))
 
   def test_a_stream_event_kind_is_stored_in_clear_whatever_the_secret(self):
     opened = next(s for s in V["steps"] if s["name"] == "a_opened")["stored"]

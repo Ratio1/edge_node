@@ -1,19 +1,24 @@
 """Vector cases of the list reply and the detail reply of design 3.15 D (C-27, C-31 to C-33, C-35 f), written into
 `fixtures/audit_v2_vectors.json` by `audit_v2_vectors_build.py` after every older case. Format layer only: the rows are inputs, never
 derived from a store. Every rejection derives from an accepted case by one mutation and breaks one rule (C-9 spirit). The caller is
-read from the reply: `author_node` null means a caller who is not the Super-Tenant Admin."""
+an argument, `caller_scope` (C-38 d): `"admin"` for the Super-Tenant Admin, `"reader"` for every other caller; a case takes it from the
+first row of the accepted case it derives from (a page with no row is a reader's), and a rejection keeps that scope."""
 import copy
 
 MAX_U64 = str(2 ** 64 - 1)
 EPOCH = "a1a1a1a1a1a1a1a1"
 
 
-def list_detail_cases(*, hh, addr, member_id):
+def list_detail_cases(*, hh, addr, member_id, round2):
   out = []
   x = lambda label: "0x" + hh(label).hex()
 
-  def case(name, op, value, expect="ok", base=None, mutation=None):
-    out.append({"name": name, "op": op, "context": "anchored", "args": {"value": value}, "expect": expect,
+  def scope_of(value):
+    first = value["entry"] if "entry" in value else (value["entries"][0] if value["entries"] else None)
+    return "admin" if first is not None and first["author_node"] is not None else "reader"
+
+  def case(name, op, value, expect="ok", base=None, mutation=None, scope=None):
+    out.append({"name": name, "op": op, "context": "anchored", "args": {"value": value, "caller_scope": scope or scope_of(value)}, "expect": expect,
                 **({"base": base, "mutation": mutation} if base else {})})
 
   def edit(value, change):
@@ -104,7 +109,7 @@ def list_detail_cases(*, hh, addr, member_id):
   case("detail_wallet_signed", D, detail(row(1, wallet_signed=True), actor_signature=x("wallet signature record")))
   case("detail_event_empty_request_id", D, detail(row(1, type="event"), request_id=""))
   case("detail_failure_parent_request_id", D, detail(row(1, type="failure", outcome="failed", ref_entry_id=hh("list id 0").hex()[:32])))
-  case("detail_stream_opened", D, detail(proto(1, "stream_opened"), nseq=1, request_id=""))
+  case("detail_stream_opened", D, detail(proto(1, "stream_opened"), nseq=1, request_id="", node_facts={"prev_epoch": None, "prev_head_nseq": 0}))
   case("detail_conflict_observed_non_admin", D, detail(proto(1, "conflict_observed", False), request_id=""))
   case("detail_genesis", D, detail(proto(1, "deployment_genesis"), nseq=0, request_id=""))
   case("detail_copies_two", D, detail(row(1), copies=2))
@@ -118,7 +123,7 @@ def list_detail_cases(*, hh, addr, member_id):
   not_configured = lst([row(1), recorded(2)], anchoring="not_configured", finalized_block=None, duplicate_check="not_checked")
 
   def bad(name, op, base_name, base_value, mutation, change, expect="field"):
-    case(name, op, edit(base_value, change), expect, base=base_name, mutation=mutation)
+    case(name, op, edit(base_value, change), expect, base=base_name, mutation=mutation, scope=scope_of(base_value))
 
   lbad_ = lambda name, mutation, change, expect="field": bad(name, L, "list_full_page_with_cursor", base_list, mutation, change, expect)
   lbad_("list_schema_2", "schema 2", lambda v: v.update(schema=2))
@@ -283,10 +288,76 @@ def list_detail_cases(*, hh, addr, member_id):
   db("detail_node_facts_non_ascii_key", "node_facts with a key outside ASCII", lambda v: v.update(node_facts={"né": 1}), "encoding")
   db("detail_nseq_0_for_an_entry", "nseq 0 with kind entry", lambda v: v.update(nseq=0))
   db("detail_nseq_1_for_an_entry", "nseq 1 with kind entry", lambda v: v.update(nseq=1))
-  opened_detail = detail(proto(1, "stream_opened"), nseq=1, request_id="")
+  opened_detail = detail(proto(1, "stream_opened"), nseq=1, request_id="", node_facts={"prev_epoch": None, "prev_head_nseq": 0})
   db("detail_stream_opened_at_nseq_2", "nseq 2 with kind stream_opened", lambda v: v.update(nseq=2), base="detail_stream_opened", value=opened_detail)
   db("detail_stream_opened_object_id_other_epoch", "entry.object.id another epoch", lambda v: v["entry"]["object"].update(id="b2b2b2b2b2b2b2b2"),
      base="detail_stream_opened", value=opened_detail)
   genesis_detail = detail(proto(1, "deployment_genesis"), nseq=0, request_id="")
   db("detail_genesis_at_nseq_1", "nseq 1 with kind deployment_genesis", lambda v: v.update(nseq=1), base="detail_genesis", value=genesis_detail)
+
+  # ----------------------------------------------------------------------------- lane-0 round 2: C-37 (e), C-38, C-39 (appended) ---
+  def r2(name, op, value, expect="ok", base=None, mutation=None, scope=None):
+    round2.append({"name": name, "op": op, "context": "anchored", "args": {"value": value, "caller_scope": scope or scope_of(value)}, "expect": expect,
+                   **({"base": base, "mutation": mutation} if base else {})})
+
+  # accepted
+  shared = hh("list id shared").hex()[:32]
+  r2("list_r2_reader_two_trail0_rows_share_an_entry_id", L, lst([
+      row(1, False, author_member_id=None, entry_id=shared), row(2, False, author_member_id=None, entry_id=shared)]))
+  r2("list_r2_reader_recorded_with_no_anchoring_has_no_committer_id", L, lst(
+      [row(1, False, state="recorded", proof="batch")], anchoring="not_configured", finalized_block=None))
+  r2("list_r2_reader_actor_id_that_is_a_member_id_is_not_an_address", L, lst(
+      [row(1, False, actor={"id": member_id("author_a"), "role": "admin", "source": "navigator"})]))
+  r2("detail_r2_admin_conflict_observed_node_facts", D, detail(proto(1, "conflict_observed"), nseq=3, request_id="", node_facts={
+      "author": addr["author_a"], "epoch": EPOCH, "nseq": 2, "observed": "two_entries", "entry_hash_a": x("fork a"), "entry_hash_b": x("fork b")}))
+  r2("detail_r2_admin_conflict_observed_disappeared_node_facts", D, detail(proto(1, "conflict_observed"), nseq=3, request_id="", node_facts={
+      "author": addr["author_a"], "epoch": EPOCH, "nseq": 2, "observed": "disappeared", "entry_hash_a": x("gone"), "entry_hash_b": None}))
+  r2("detail_r2_admin_stream_opened_after_an_epoch", D, detail(proto(1, "stream_opened"), nseq=1, request_id="", node_facts={"prev_epoch": "b2b2b2b2b2b2b2b2", "prev_head_nseq": 7}))
+  # the caller scope (C-38 d)
+  r2("list_r2_admin_scope_with_reader_rows", L, lst([row(1, False), recorded(2, False)]), "field", "list_non_admin_null_node_fields_member_id_object",
+     "the page of a reader read as the Super-Tenant Admin's: author_node null", "admin")
+  r2("list_r2_reader_scope_with_admin_rows", L, lst(page), "field", "list_full_page_with_cursor", "the page of the admin read as a reader's: author_node set", "reader")
+  r2("detail_r2_reader_scope_with_an_admin_entry", D, recorded_detail(), "field", "detail_recorded_proof_batch", "the admin's entry read as a reader's", "reader")
+  r2("detail_r2_admin_scope_with_a_reader_entry", D, anchored_detail(admin=False), "field", "detail_non_admin_null_node_facts", "the reader's entry read as the admin's", "admin")
+  r2("list_r2_admin_recorded_without_committer_node", L, lst([recorded(1, committer_node=None)]), "field", "list_state_recorded", "committer_node null with state recorded, for the admin")
+  r2("list_r2_caller_scope_unknown", L, lst(page), "field", "list_full_page_with_cursor", 'caller_scope "root"', "root")
+  # anchor_seq and committer id (C-37 e)
+  r2("list_r2_anchor_seq_zero", L, lst([anchored(1, anchor_seq="0")]), "range", "list_state_anchored", 'anchor_seq "0": the registry starts at 1')
+  r2("list_r2_anchored_without_committer_member_id", L, lst([anchored(1, committer_member_id=None)]), "field", "list_state_anchored", "state anchored with committer_member_id null")
+  r2("list_r2_recorded_without_committer_member_id_on_a_configured_trail", L, lst([row(1, False, state="recorded", proof="batch")]), "field",
+     "list_r2_reader_recorded_with_no_anchoring_has_no_committer_id", "anchoring configured with a recorded row whose committer id is null")
+  r2("detail_r2_anchor_seq_zero", D, detail(anchored(3, anchor_seq="0"), batch_hash=x("detail batch"), anchor={"seq": "0", "root": x("detail root"), "time_s": "1780000502"}),
+     "range", "detail_anchored_proof_anchored", 'entry.anchor_seq and anchor.seq "0"')
+  r2("detail_r2_anchor_seq_zero_in_the_anchor_only", D, detail(anchored(3, anchor_seq="2"), batch_hash=x("detail batch"), anchor={"seq": "0", "root": x("detail root"), "time_s": "1780000502"}),
+     "range", "detail_anchored_proof_anchored", 'anchor.seq "0" and entry.anchor_seq "2"')
+  # V1 envelopes handed to a parser (C-38 a)
+  for label, envelope in (("edge_v1_error", {"success": False, "error": "not_found", "status_code": 404}),
+                          ("edge_v1_success_wrapper", {"success": True, "status_code": 200, "data": lst(page)}),
+                          ("navigator_error", {"status": "error", "error": "not_found"})):
+    r2("list_r2_envelope_" + label, L, envelope, "field", "list_full_page_with_cursor", "an envelope, not the data of a success", "admin")
+    r2("detail_r2_envelope_" + label, D, envelope, "field", "detail_recorded_proof_batch", "an envelope, not the data of a success", "admin")
+  # node_facts by kind (C-38 b)
+  facts_opened = {"prev_epoch": None, "prev_head_nseq": 0}
+  opened_admin = detail(proto(1, "stream_opened"), nseq=1, request_id="", node_facts=facts_opened)
+  r2("detail_r2_stream_opened_node_facts_missing_a_key", D, edit(opened_admin, lambda v: v["node_facts"].pop("prev_head_nseq")), "field", "detail_stream_opened", "prev_head_nseq removed")
+  r2("detail_r2_stream_opened_node_facts_with_an_extra_key", D, edit(opened_admin, lambda v: v["node_facts"].update(node=addr["author_a"])), "field", "detail_stream_opened", "an extra key")
+  r2("detail_r2_stream_opened_node_facts_null", D, edit(opened_admin, lambda v: v.update(node_facts=None)), "field", "detail_stream_opened", "node_facts null for the admin")
+  conflict_admin = detail(proto(1, "conflict_observed"), nseq=3, request_id="", node_facts={
+      "author": addr["author_a"], "epoch": EPOCH, "nseq": 2, "observed": "two_entries", "entry_hash_a": x("fork a"), "entry_hash_b": x("fork b")})
+  r2("detail_r2_conflict_observed_node_facts_missing_a_key", D, edit(conflict_admin, lambda v: v["node_facts"].pop("entry_hash_b")), "field",
+     "detail_r2_admin_conflict_observed_node_facts", "entry_hash_b removed")
+  r2("detail_r2_conflict_observed_node_facts_of_the_wrong_kind", D, edit(conflict_admin, lambda v: v.update(node_facts=facts_opened)), "field",
+     "detail_r2_admin_conflict_observed_node_facts", "the node_facts of a stream_opened entry")
+  r2("detail_r2_genesis_node_facts_not_null", D, detail(proto(1, "deployment_genesis"), nseq=0, request_id="", node_facts={}), "field", "detail_genesis", "node_facts {} for the genesis entry")
+  # one request_id rule (C-39)
+  r2("detail_r2_request_id_set_for_a_protocol_kind", D, detail(proto(1, "stream_opened"), nseq=1, request_id="req-0001", node_facts=facts_opened), "field",
+     "detail_stream_opened", "request_id set for a stream_opened entry")
+  r2("detail_r2_request_id_holds_a_64_hex_id", D, edit(recorded_detail(), lambda v: v.update(request_id=member_id("author_a"))), "field", "detail_recorded_proof_batch",
+     "request_id is a member id: 0x and 40 hex digits inside it")
+  r2("detail_r2_request_id_with_an_uppercase_address", D, edit(recorded_detail(), lambda v: v.update(request_id="0X" + addr["author_a"][2:].upper())), "field",
+     "detail_recorded_proof_batch", "request_id 0X and 40 hex digits in upper case")
+  r2("priv_r2_reader_actor_id_with_a_prefix_before_an_address", L, lst([row(1, False, actor={"id": "acct-" + addr["author_a"], "role": "admin", "source": "navigator"})]), "field",
+     "list_r2_reader_actor_id_that_is_a_member_id_is_not_an_address", "actor.id acct- then a node address")
+  r2("priv_r2_reader_actor_id_with_an_address_and_a_suffix", L, lst([row(1, False, actor={"id": addr["author_a"] + ":1", "role": "admin", "source": "navigator"})]), "field",
+     "list_r2_reader_actor_id_that_is_a_member_id_is_not_an_address", "actor.id a node address, a colon and 1")
   return out

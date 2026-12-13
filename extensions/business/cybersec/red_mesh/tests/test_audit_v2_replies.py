@@ -73,9 +73,9 @@ class TestListAndDetailReply(unittest.TestCase):
   def test_a_page_holds_at_most_200_rows(self):
     page = self.accepted("list_full_page_with_cursor")
     rows = [{**page["entries"][0], "entry_hash": "0x%064x" % i, "entry_id": "%032x" % i} for i in range(201)]
-    self.assertEqual(r.parse_list_reply({**page, "entries": rows[:200], "next_cursor": rows[199]["entry_hash"]})["next_cursor"], rows[199]["entry_hash"])
+    self.assertEqual(r.parse_list_reply({**page, "entries": rows[:200], "next_cursor": rows[199]["entry_hash"]}, "admin")["next_cursor"], rows[199]["entry_hash"])
     with self.assertRaises(AuditFormatError) as caught:
-      r.parse_list_reply({**page, "entries": rows, "next_cursor": rows[200]["entry_hash"]})
+      r.parse_list_reply({**page, "entries": rows, "next_cursor": rows[200]["entry_hash"]}, "admin")
     self.assertEqual(caught.exception.code, "range")
 
   def test_the_vector_file_has_every_state_and_every_proof_state_as_an_accepted_case(self):

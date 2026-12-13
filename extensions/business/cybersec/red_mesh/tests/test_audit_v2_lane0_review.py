@@ -53,9 +53,7 @@ class TestHostileInputNeverRaisesAnythingElse(unittest.TestCase):
 
   def test_loads_canonical_maps_depth_and_big_integers_to_error_classes(self):
     self.assertEqual(code_of(loads_canonical, b"[" * 100_000), "encoding")
-    self.assertEqual(code_of(loads_canonical, b'{"a":' + b"9" * 5000 + b"}"), "range")
-    self.assertEqual(code_of(loads_canonical, b'{"a":12345678901234567}'), "range")
-    self.assertEqual(loads_canonical(b'{"a":9007199254740991}'), {"a": 9007199254740991})
+    # the 17-digit and the 5,000-digit integer tokens are shared vectors (loads_canonical_*): same bytes to both parsers, `range` (C-37 g)
 
   def test_every_verifier_turns_a_hostile_object_into_a_format_error(self):
     ctx = A
@@ -94,19 +92,40 @@ class TestBuildersCallTheSignerZeroTimesWhenTheyRefuse(unittest.TestCase):
       return signer.call_count
 
   def entry_parts(self):
+    """An entry of trail0, the one trail whose entries have a clear form; the stored form is the builder's choice (C-37 c)."""
     plain = arg("entry_a_action_plain_form_no_secret")
-    return plain["header"], plain["body"]["core"], plain["body"]["detail"]
+    return {**plain["header"], "trail": A.trail0, "author_member_id": None}, plain["body"]["core"], plain["body"]["detail"]
+
+  def nested(self, levels):
+    node = deepest = {}
+    for _ in range(levels - 1):
+      deepest["n"] = {}
+      deepest = deepest["n"]
+    return node
 
   def test_an_entry_too_deep_or_too_large_is_never_signed(self):
     header, core, detail = self.entry_parts()
-    deep = {}
-    node = deep
-    for _ in range(70):
-      node["n"] = {}
-      node = node["n"]
-    self.assertEqual(self.signer_calls("encoding", f.build_entry, header, core, {**detail, "node": deep}, KEY("author_a")), 0)
-    self.assertEqual(self.signer_calls("record_too_large", f.build_entry, header, core, {**detail, "reason": "x" * 400_000}, KEY("author_a")), 0)
-    self.assertEqual(self.signer_calls("field", f.build_entry, header, core, {**detail, "actor_signature": "nope"}, KEY("author_a")), 0)
+    self.assertEqual(self.signer_calls("encoding", f.build_entry, header, core, {**detail, "node": self.nested(70)}, KEY("author_a"), ctx=A), 0)
+    self.assertEqual(self.signer_calls("record_too_large", f.build_entry, header, core, {**detail, "reason": "x" * 400_000}, KEY("author_a"), ctx=A), 0)
+    self.assertEqual(self.signer_calls("field", f.build_entry, header, core, {**detail, "actor_signature": "nope"}, KEY("author_a"), ctx=A), 0)
+
+  def test_the_depth_cap_counts_the_stored_envelope_for_the_clear_form_and_for_the_plaintext_of_enc(self):
+    """C-37 (b): `stored > body > detail > node`: a node 61 deep makes 64 levels, 62 makes 65; the plaintext `{ core, detail }` of enc may be 63 deep, not 64."""
+    header, core, detail = self.entry_parts()
+    secret = dict(audit_secret=bytes(32), nonce="00" * 12)
+    anchored = {**arg("entry_a_action_plain_form_no_secret")["header"]}
+    f.verify_entry(f.build_entry(header, core, {**detail, "node": self.nested(61)}, KEY("author_a"), ctx=A), A)
+    self.assertEqual(self.signer_calls("encoding", f.build_entry, header, core, {**detail, "node": self.nested(62)}, KEY("author_a"), ctx=A), 0)
+    sealed = f.build_entry(anchored, core, {**detail, "node": self.nested(61)}, KEY("author_a"), ctx=A, **secret)
+    f.verify_entry(sealed, A, bytes(32))
+    self.assertEqual(self.signer_calls("encoding", f.build_entry, anchored, core, {**detail, "node": self.nested(62)}, KEY("author_a"), ctx=A, **secret), 0)
+
+  def test_an_anchored_entry_with_no_audit_secret_is_stored_form_and_never_signed(self):
+    """C-37 (c): the clear form of an anchored trail does not exist, so the builder refuses it before the signer is called."""
+    anchored = arg("entry_a_action_plain_form_no_secret")
+    self.assertEqual(self.signer_calls("stored_form", f.build_entry, anchored["header"], anchored["body"]["core"], anchored["body"]["detail"], KEY("author_a"), ctx=A), 0)
+    genesis = arg("entry_genesis_plain_form_no_secret")  # the genesis entry is sealed too (C-35 b)
+    self.assertEqual(self.signer_calls("stored_form", f.build_entry, genesis["header"], genesis["body"]["core"], genesis["body"]["detail"], KEY("author_a"), ctx=A), 0)
 
   def test_a_batch_with_4097_leaves_is_never_signed(self):
     ranges = [{"author": ADDR("author_a"), "epoch": "%016x" % 1, "seq_from": 1, "seq_to": 4097, "head_entry_hash": ZERO}]
@@ -207,9 +226,23 @@ class TestMemberBindingInTheProof(unittest.TestCase):
   def test_proof_applies_the_standalone_member_rules(self):
     for name, expect in (("proof_receipt_member_id_of_another_node", "binding"), ("proof_batch_committer_member_id_of_another_node", "binding")):
       self.assertEqual(code_of(f.verify_inclusion_proof, arg(name, "proof"), A, MEMBER_KEY), expect, name)
-    # without the member key the id cannot be reproduced, but a null id on the anchored trail still is refused
-    self.assertEqual(code_of(f.verify_inclusion_proof, arg("proof_receipt_null_member_id_on_the_anchored_trail", "proof"), A), "binding")
-    self.assertEqual(code_of(f.verify_inclusion_proof, arg("proof_batch_null_committer_member_id_on_the_anchored_trail", "proof"), A), "binding")
+    # without the member key the id cannot be reproduced, but a null id on the anchored trail still is refused: `field`, not `binding` (C-37 a)
+    self.assertEqual(code_of(f.verify_inclusion_proof, arg("proof_receipt_null_member_id_on_the_anchored_trail", "proof"), A), "field")
+    self.assertEqual(code_of(f.verify_inclusion_proof, arg("proof_batch_null_committer_member_id_on_the_anchored_trail", "proof"), A), "field")
+
+
+
+class TestOneRequestIdRule(unittest.TestCase):
+  """C-39: one rule for the builder, the body reader, the projection and `duplicate_requests[]`."""
+  def test_event_is_empty_and_the_others_are_the_charset_and_no_address(self):
+    from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import check_request_id as check
+    self.assertEqual(check("", "event", "r"), "")
+    self.assertEqual(check("req-1.a:b_c", "action", "r"), "req-1.a:b_c")
+    self.assertEqual(check("a" * 128, "failure", "r"), "a" * 128)
+    for value, type_ in (("x", "event"), ("", "action"), ("a" * 129, "action"), ("a b", "failure"), ("0x" + "ab" * 20, "action"),
+                         ("id-0X" + "AB" * 20 + "-z", "action")):
+      self.assertEqual(code_of(check, value, type_, "r"), "field", (value, type_))
+    self.assertEqual(check("0x" + "ab" * 19, "action", "r"), "0x" + "ab" * 19)  # 38 hex digits: not an address
 
 
 if __name__ == "__main__":

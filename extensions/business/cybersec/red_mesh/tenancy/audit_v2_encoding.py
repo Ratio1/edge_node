@@ -57,6 +57,7 @@ _PATTERNS = {
 }
 _U64 = re.compile(r"0|[1-9][0-9]{0,19}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+_ADDR_IN_TEXT = re.compile(r"0[xX][0-9a-fA-F]{40}")  # a node address anywhere in a text, whatever follows it (C-39 (3))
 
 
 def check(kind, value, where):
@@ -106,11 +107,31 @@ def check_bool(value, where):
   return value
 
 
-def check_request_id(value, where, allow_empty):
+def check_request_id(value, type_, where):
+  """The one `request_id` rule (C-39), shared by the builder, the body reader, the projection and `duplicate_requests[]`:
+  `""` exactly for `type` event (the protocol kinds included); `[A-Za-z0-9._:-]{1,128}` for action and failure; and never a node
+  address (`0x` and 40 hex digits) anywhere in the text."""
   check_str(value, where)
-  if not (_REQUEST_ID.fullmatch(value) or (allow_empty and value == "")):
+  if type_ == "event":
+    if value != "":
+      raise AuditFormatError(FIELD, f"{where}: empty for an event")
+  elif not _REQUEST_ID.fullmatch(value):
     raise AuditFormatError(FIELD, f"{where}: 1 to 128 characters of [A-Za-z0-9._:-]")
+  if _ADDR_IN_TEXT.search(value):
+    raise AuditFormatError(FIELD, f"{where}: never holds a node address (C-32 b)")
   return value
+
+
+def check_depth(value, limit=MAX_DEPTH):
+  """C-37 (b): the nesting of `value` is at most `limit` objects and arrays, counted without recursion, so a hostile depth is an
+  `encoding` error before anything is hashed."""
+  stack = [(value, 1)]
+  while stack:
+    item, depth = stack.pop()
+    if type(item) in (dict, list, tuple):
+      if depth > limit:
+        raise AuditFormatError(ENCODING, f"more than {limit} nested objects and arrays")
+      stack.extend((child, depth + 1) for child in (item.values() if type(item) is dict else item))
 
 
 def check_object(value, required, optional=(), where="object"):
