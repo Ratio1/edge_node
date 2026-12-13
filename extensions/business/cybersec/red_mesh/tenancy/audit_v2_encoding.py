@@ -254,16 +254,18 @@ def loads_canonical(raw):
   """Parse `raw` bytes and accept them only when they are exactly the canonical form of what they hold. That one rule
   refuses whitespace, unsorted keys, a duplicate key (the parser keeps one, so the canonical form is shorter), `-0` and
   escapes the canonical form would not use; floats and NaN are refused by the parser hooks. C-51 (a): three phases over the whole
-  text, a later one reported only when every earlier one passed: P1 the depth scan (`encoding`), P2 syntax and token form (`encoding`),
-  P3 an integer token outside 0..2^53 - 1 (`range`, judged on the token text and never converted; the first is remembered and reported
-  after P2 has passed the whole text)."""
+  text, a later one reported only when every earlier one passed: P1 the depth scan (`encoding`), P2 syntax and token form (`encoding`;
+  C-57: a token with a minus sign is P2, whatever its digits), P3 a non-negative integer token of 2^53 or more or of more than 16 digits
+  (`range`, judged on the token text and never converted; the first is remembered and reported after P2 has passed the whole text)."""
   if type(raw) is not bytes:
     raise AuditFormatError(ENCODING, "bytes are required")
   scan_depth(raw, MAX_DEPTH)
   out_of_range = []
 
   def parse_int(text):
-    if text != "-0" and (text.startswith("-") or len(text) > 16 or int(text) > MAX_UINT):
+    if text.startswith("-"):  # C-57: a minus sign, whatever the digits, is a non-canonical form (P2), never a range fault
+      raise AuditFormatError(ENCODING, f"number {text!r} has a minus sign: a wire number is an unsigned token")
+    if len(text) > 16 or int(text) > MAX_UINT:
       out_of_range.append(text)
       return _RawInt(text)
     return int(text)

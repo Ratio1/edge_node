@@ -44,8 +44,14 @@ def _entry(args, ctx):
 
 def _open_entry(args, ctx):
   """The body of a stored copy opened directly (C-52 (a)): `{ body_hash }` of what was read."""
-  body = f.open_entry(args["stored"], _bytes(args, "audit_secret_hex"), ctx.genesis)
+  body = f.open_entry(args["stored"], _bytes(args, "audit_secret_hex"), args["genesis"] if "genesis" in args else ctx.genesis)
   return {"body_hash": f.body_hash(body["core"], body["detail"])}
+
+
+def _union_pages(args, ctx):
+  """C-58: `known_bound` null or absent is the omitted argument. Inventory pairs are lists in the result, as in JSON."""
+  out = f.union_pages(args["pages"], ctx, args["address"], args["kind"], args.get("known_bound"))
+  return {"elements": [list(item) if type(item) is tuple else item for item in out]}
 
 
 def _batch(args, ctx):
@@ -118,7 +124,7 @@ OPS = {
   "build_marker": _build_marker, "build_inventory": _build_inventory, "build_batch": _build_batch,
   "drain_storable": _drain_storable, "build_entry": _build_entry,
   "loads_canonical": lambda args, ctx: {"canonical_hex": canonical(loads_canonical(bytes.fromhex(args["raw_hex"]))).hex()},
-  "verify_entry": _entry, "open_entry": _open_entry, "verify_batch": _batch, "verify_anchor": _anchor,
+  "union_pages": _union_pages, "verify_entry": _entry, "open_entry": _open_entry, "verify_batch": _batch, "verify_anchor": _anchor,
   "verify_marker": lambda args, ctx: f.verify_marker(args["value"], ctx),
   "verify_inventory": lambda args, ctx: f.verify_inventory(args["value"], ctx),
   "verify_drain": lambda args, ctx: f.verify_drain(args["value"], ctx, _key(args), args.get("genesis_entry")),

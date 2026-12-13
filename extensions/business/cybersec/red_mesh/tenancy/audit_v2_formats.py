@@ -398,9 +398,19 @@ def seal_entry(stored, audit_secret, genesis, nonce):
 
 
 def open_entry(stored, audit_secret, genesis):
-  """The plain body of a stored copy (`body` as is, or `enc` decrypted), checked against the signed `body_hash`. C-52 (a): called directly it
-  measures the whole envelope itself, as its first statement; the `verify_*` readers have measured it already (step 0) and call `_open_entry`."""
+  """The plain body of a stored copy (`body` as is, or `enc` decrypted), checked against the signed `body_hash`. Called directly it tests, in this
+  order and before anything is read (C-55): `stored` is an object, `audit_secret` is bytes or null, `genesis` is a hash text or null (else `field`);
+  then C-52 (a): it measures the whole envelope itself (`encoding`). The `verify_*` readers have measured it already (step 0) and call `_open_entry`."""
+  if type(stored) is not dict:
+    raise AuditFormatError(FIELD, "stored: an object is required")
+  check_optional(audit_secret, bytes, "audit_secret")
+  if check_optional(genesis, str, "genesis") is not None:
+    check("hash", genesis, "genesis")
   check_depth(stored)
+  check_object(stored, ("header", "body_hash", "sig"), ("body", "enc"), "stored entry")  # a copy that is not an entry is `field`, not an exception
+  parse_header(stored["header"])
+  check("hash", stored["body_hash"], "body_hash")
+  check_stored_structure(stored)
   return _open_entry(stored, audit_secret, genesis)
 
 
@@ -641,7 +651,8 @@ def batch_checks(stored, ctx, member_key=None, leaves=None):
       check_batch_rules(core(), stored["ranges"], leaves)
 
   def merkle_root():
-    if leaves is not None and to_text(audit_merkle.root([leaf(*pair) for pair in leaves])) != core()["merkle_root"]:
+    # the sig of a leaf is read for its shape only (R2, C-51 b: whose signature it is, is judged where its object is verified): a sig the full check refuses is still leaf bytes here
+    if leaves is not None and to_text(audit_merkle.root([from_text(pair[0]) + bytes.fromhex(pair[1][2:]) for pair in leaves])) != core()["merkle_root"]:
       raise AuditFormatError(MERKLE, "the leaves do not reproduce merkle_root")
 
   return [_arguments((member_key, bytes, "member_key"), (leaves, list, "leaves")), _depth_check(stored), (TRAIL, trail), (SIGNATURE_STAGE, signature),
@@ -958,6 +969,7 @@ def proof_checks(proof, ctx, member_key=None):
         check_member_id(member_key, ctx.trail, signer, _need(core, "committer", "anchor.core"), "anchor.core.committer")
 
   def shape():
+    # C-56 (a): schema order, a path cap tested when its field is reached: v, receipt, leaf_index, path, batch, then anchor: core, sig, leaf_index, path, tx_hash, block, block_time_s
     check_object(proof, ("v", "receipt", "leaf_index", "path", "batch"), ("anchor",), "inclusion proof")
     if type(proof["v"]) is not int or proof["v"] != VERSION:
       raise AuditFormatError(FIELD, "v: must be the integer 2")
@@ -973,11 +985,11 @@ def proof_checks(proof, ctx, member_key=None):
     if "anchor" in proof:
       check_object(anchor(), ("core", "sig", "leaf_index", "path", "tx_hash", "block", "block_time_s"), where="anchor")
       parse_anchor_core(anchor()["core"])
+      check_uint(anchor()["leaf_index"], "anchor.leaf_index", 0, BATCH_CAP - 1)
+      _check_path(anchor()["path"], "anchor.path")
       check("hash", anchor()["tx_hash"], "anchor.tx_hash")
       check("u64", anchor()["block"], "anchor.block")
       check("u64", anchor()["block_time_s"], "anchor.block_time_s")
-      _check_path(anchor()["path"], "anchor.path")
-      check_uint(anchor()["leaf_index"], "anchor.leaf_index", 0, BATCH_CAP - 1)
 
   def entry_in_batch():
     if not audit_merkle.verify_inclusion(leaf(entry_hash(_digest_of_stored(receipt())), receipt()["sig"]), proof["leaf_index"],
@@ -1061,6 +1073,7 @@ def union_pages(pages, ctx, address, kind, known_bound=0):
   union. The page number carries no meaning."""
   signer_field, elements_field, verify = _PAGE_KINDS[check_enum(kind, _PAGE_KINDS, "kind")]
   check("addr", address, "address")
+  known_bound = 0 if known_bound is None else known_bound  # C-58: null is the omitted argument
   check_uint(known_bound, "known_bound", 0, 10 ** PAGE_DIGITS)
   out, absent = set(), 0
   for index, page in enumerate(pages):

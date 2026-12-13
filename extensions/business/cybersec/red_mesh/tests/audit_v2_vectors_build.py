@@ -675,7 +675,8 @@ for name, mut, raw in (("whitespace", "a space after the colon", RAW('{"a": 1}')
                        ("uppercase_escape", "\\u001F", RAW('{"a":"\\u001F"}')), ("lone_surrogate", "\\ud800", RAW('{"a":"\\ud800"}')), ("bom", "UTF-8 BOM", "efbbbf" + RAW('{"a":1}')),
                        ("invalid_utf8", "byte 0xff", "7b2261223a22ff227d"), ("trailing_newline", "a newline at the end", RAW('{"a":1}\n')), ("escaped_slash", "\\/", RAW('{"a":"\\/"}')),
                        ("not_json", "plain text", RAW("hello"))):
-  expect = "range" if name in ("negative_integer", "integer_2_53") else "encoding"
+  # C-57 (lane-0 g2b): a minus sign in a number token is P2 `encoding`; `canonical_negative_integer` moved from `range` to `encoding` by ruling, not by a weaker test
+  expect = "range" if name == "integer_2_53" else "encoding"
   case("canonical_" + name, "loads_canonical", "anchored", {"raw_hex": raw}, expect, base="canonical_0", mutation=mut)
 
 # ------------------------------------------------------------------------------------------------------------ replies ---
@@ -935,7 +936,7 @@ for op_, base_ in _REPLY_BYTES:
   extra_ = {"caller_scope": src_["args"]["caller_scope"]} if "caller_scope" in src_["args"] else {}
   bytes_name = op_.replace("_reply_bytes", "") + "_reply_bytes"
   case(bytes_name, op_, src_["context"], {"raw_hex": text_.encode().hex(), **extra_}, result=None)
-  for form_, expect_ in (("0.0", "encoding"), ("1.0", "encoding"), ("1e0", "encoding"), ("1.5", "encoding"), ("-0", "encoding"), ("01", "encoding"), ("12345678901234567", "range")):
+  for form_, expect_ in (("0.0", "encoding"), ("1.0", "encoding"), ("1e0", "encoding"), ("1.5", "encoding"), ("-0", "encoding"), ("-1", "encoding"), ("01", "encoding"), ("12345678901234567", "range")):  # "-1": C-57
     mutated_ = text_[:token_.start()] + form_ + text_[token_.end():]
     case("%s_number_%s" % (bytes_name, form_.replace(".", "_").replace("-", "minus_")), op_, src_["context"], {"raw_hex": mutated_.encode().hex(), **extra_}, expect_,
          base=bytes_name, mutation="the integer token %s read as %s" % (token_.group(), form_))
@@ -1036,6 +1037,78 @@ for name_, leaves_ in (("one_number", [1]), ("one_empty_pair", [[]])):
 # the member id of another type breaks stage 2 (binding) and the field rule of stage 3 on purpose: the first stage is the expected class
 COUPLED.update({"c53_entry_author_member_id_a_number_is_binding": {2, 3}, "c53_drain_member_id_a_number_is_binding": {2, 3}, "c53_drain_member_id_null_is_binding": {2, 3}})
 
+# ------------------------------------------------------------------------------------------------ lane-0 g2b (C-54 to C-60) ---
+
+# C-54 (finding 1 NOT adopted): `verified_through` is inclusive and position 0 adds nothing to `counts.verified`. Codex's input (counts.verified 4 over the
+# streams a1 at 4 and c0 at 0) is accepted on purpose: the sum 4 is the count. One below it (3) is `field`.
+_g2b_value = lambda verified: {**copy.deepcopy(_case_named("reply_verified")["args"]["value"]),
+                               "counts": {**_case_named("reply_verified")["args"]["value"]["counts"], "verified": verified}}
+case("reply_g2b_prefix_sum_equals_verified_genesis_adds_nothing", "verify_verifier_reply", "anchored", {"value": _g2b_value(4)},
+     base="reply_verified", mutation="counts.verified 4: Codex's g2b finding 1 input, accepted (C-54: position 0 adds nothing to the sum)")
+case("reply_g2b_prefix_sum_one_above_verified", "verify_verifier_reply", "anchored", {"value": _g2b_value(3)}, "field",
+     base="reply_verified", mutation="counts.verified 3 below the prefix sum 4 (C-54)")
+COUPLED["reply_g2b_prefix_sum_one_above_verified"] = {3}
+
+# C-57: the canonical bytes of reply_verified with counts.verified as the token -1: P2 `encoding`, never `range`
+_verified_text = canonical(_case_named("reply_verified")["args"]["value"]).decode()
+assert '"verified":9' in _verified_text
+case("reply_bytes_counts_verified_minus_1", "verify_verifier_reply_bytes", "anchored", {"raw_hex": _verified_text.replace('"verified":9', '"verified":-1', 1).encode().hex()}, "encoding",
+     base="verify_verifier_reply_bytes", mutation="counts.verified written as the token -1 (C-45 c, C-57)")
+case("c57_row6_17_digit_token_then_minus_1", "loads_canonical", "anchored", {"raw_hex": b"[12345678901234567,-1]".hex()}, "encoding",
+     base="canonical_0", mutation="a 17-digit token (range, P3) before the token -1 (encoding, P2): encoding (C-57 row 6)")
+COUPLED["c57_row6_17_digit_token_then_minus_1"] = {0, 1, 2, 3}
+
+# C-55: `open_entry` called directly: argument types in the order of the signature, then the depth of the whole value
+_open_base = "open_entry_clear_entry_of_trail0"
+for name_, stored_, mut_ in (("open_entry_stored_null", None, "stored null"), ("open_entry_stored_array", [], "stored an array"), ("open_entry_stored_string", "x", "stored a string")):
+  case(name_, "open_entry", "anchored", {"stored": stored_, "secret_configured": False}, "field", base=_open_base, mutation=mut_ + " (C-55 1)")
+case("open_entry_clear_secret_boolean", "open_entry", "anchored", {"stored": _clear64, "audit_secret_hex": True, "secret_configured": False}, "field",
+     base=_open_base, mutation="a Boolean audit secret with a clear envelope that needs none (C-55 2)")
+case("open_entry_clear_secret_null", "open_entry", "anchored", {"stored": _clear64, "audit_secret_hex": None, "secret_configured": False}, result={"body_hash": _clear64["body_hash"]},
+     base=_open_base, mutation="a null audit secret is absent (C-52 b, C-55 2)")
+case("open_entry_clear_genesis_number", "open_entry", "anchored", {"stored": _clear64, "genesis": 5, "secret_configured": False}, "field",
+     base=_open_base, mutation="genesis the number 5 (C-55 3)")
+case("open_entry_clear_genesis_not_a_hash", "open_entry", "anchored", {"stored": _clear64, "genesis": "x", "secret_configured": False}, "field",
+     base=_open_base, mutation="genesis a text that is not a hash (C-55 3): the type is right, the form is not")
+case("open_entry_secret_boolean_and_depth_65", "open_entry", "anchored", {"stored": _clear65, "audit_secret_hex": True, "secret_configured": False}, "field",
+     base=_open_base, mutation="a Boolean secret and a clear envelope of depth 65: the argument types come before the depth (C-55 4)")
+case("open_entry_enc_entry_with_secret", "open_entry", "anchored", {"stored": STORED["a_action"], "audit_secret_hex": SECRET.hex()}, result={"body_hash": ENTRIES["a_action"]["body_hash"]})
+case("open_entry_enc_entry_without_secret", "open_entry", "anchored", {"stored": STORED["a_action"]}, "stored_copy_corrupt", base="open_entry_enc_entry_with_secret",
+     mutation="an enc entry and no audit secret: the body cannot be opened (C-55: a needed secret that is absent keeps Python's result, in both languages)")
+
+# C-56 (a): the inclusion proof is read in schema order and a path cap is tested when its field is reached
+proof_neg("g2b_v3_with_path_13", "v 3 and a path of 13 hashes: v is read first", mproof(lambda p: p.update(v=3, path=[ZERO] * 13), PROOF_PLAIN), "field", base="proof_batch_only")
+proof_neg("g2b_path_13_alone", "a path of 13 hashes alone", mproof(lambda p: p.update(path=[ZERO] * 13), PROOF_PLAIN), "merkle", base="proof_batch_only")
+proof_neg("g2b_anchor_leaf_index_range_before_path_13", "anchor.leaf_index 4096 and anchor.path of 13 hashes: leaf_index is read first",
+          mproof(lambda p: p["anchor"].update(leaf_index=4096, path=[ZERO] * 13)), "range")
+# C-56 (b): detail.member is read whole before the tenant pairing
+body_neg("entry_g2b_member_seq_2_64_with_tenant_set", "a_member_added", "core.tenant_id set and detail.member.seq 2^64, re-signed: the value's own range comes before the pairing",
+         lambda o: (o["body"]["core"].update(tenant_id="tenant"), o["body"]["detail"]["member"].update(seq=str(2 ** 64))), "range")
+
+# C-58: known_bound null is absent
+_marker_pages = [MARKER, None, None]
+case("union_pages_marker", "union_pages", "anchored", {"pages": _marker_pages, "address": ADDR["author_a"], "kind": "marker"}, result={"elements": MARKER["epochs"]})
+case("union_pages_known_bound_null_equals_omitted", "union_pages", "anchored", {"pages": _marker_pages, "address": ADDR["author_a"], "kind": "marker", "known_bound": None},
+     result={"elements": MARKER["epochs"]}, base="union_pages_marker", mutation="known_bound null is the omitted argument (C-58)")
+case("union_pages_inventory", "union_pages", "anchored", {"pages": [INVENTORY], "address": ADDR["node_d"], "kind": "inventory"}, result={"elements": INVENTORY["pairs"]})
+for name_, bound_, expect_ in (("negative", -1, "range"), ("text", "1", "field"), ("boolean", True, "field")):
+  case("union_pages_known_bound_" + name_, "union_pages", "anchored", {"pages": _marker_pages, "address": ADDR["author_a"], "kind": "marker", "known_bound": bound_}, expect_,
+       base="union_pages_marker", mutation="known_bound %s" % json.dumps(bound_))
+
+# found by the differential corpus of C-59 (aux_arg, `leaves`): the sig of a leaf is read for its shape only (C-51 b), so a leaf with the zero sig (r = 0, which C.0 check 3 refuses
+# for a real signature) is a leaf whose root does not reproduce `merkle_root`: `merkle`, not `signature`. TypeScript read it so; Python called the strict leaf builder.
+_one_leaf = copy.deepcopy(_case_named("batch_batch2_single_leaf")["args"])
+_one_leaf["leaves"] = [[ZERO, "0x" + "00" * 65]]
+case("batch_g2b_leaf_with_the_zero_sig_is_merkle", "verify_batch", "anchored", _one_leaf, "merkle", base="batch_batch2_single_leaf",
+     mutation="the leaf pair [ZERO hash, zero sig]: the sig is read for its shape only, so the root differs (C-51 b)")
+COUPLED["batch_g2b_leaf_with_the_zero_sig_is_merkle"] = {3}
+
+# C-60 (4): the writing layer of member_added and member_removed also stores detail.node = { address: detail.member.node } (C-2 takes any canonical object)
+_node_address = lambda o: o["body"]["detail"].update(node={"address": o["body"]["detail"]["member"]["node"]})
+case("entry_c60_member_added_detail_node_address", "verify_entry", "anchored", {"stored": forged("c60 node address", "a_member_added", _node_address), **SEC},
+     result={"entry_hash": ehash(forged_plain("a_member_added", _node_address)), "body_hash": forged_plain("a_member_added", _node_address)["body_hash"]},
+     base="entry_a_member_added", mutation="detail.node { address } beside detail.member, re-signed: accepted (C-60 4)")
+
 # --------------------------------------------------------------------------------------------------------- the file ---
 
 OPS = {
@@ -1064,7 +1137,8 @@ OPS = {
   "verify_verifier_reply_bytes": "args { raw_hex }: the same for the verifier reply",
   "parse_list_reply_bytes": "args { raw_hex, caller_scope }: the same for the list reply",
   "parse_detail_reply_bytes": "args { raw_hex, caller_scope }: the same for the detail reply",
-  "open_entry": "args { stored, audit_secret_hex?, secret_configured? }: the plain body of a stored copy opened directly (C-52 a): it measures the whole envelope first (encoding), before body_hash, the digest and the decryption; result { body_hash } of the body it holds",
+  "open_entry": "args { stored, audit_secret_hex?, genesis?, secret_configured? }: the plain body of a stored copy opened directly (C-52 a, C-55): `stored` is an object, the secret is bytes or null, genesis (default: the context's) is a hash text or null (else field, in that order), then it measures the whole envelope (encoding), then body_hash, the digest and the decryption; an enc entry with no secret is stored_copy_corrupt; result { body_hash } of the body it holds",
+  "union_pages": "args { pages, address, kind, known_bound? }: the union of the pages of a marker or inventory field (C-34, C-40); known_bound null is the omitted argument (C-58); result { elements } ascending (inventory pairs as [node, epoch])",
   "build_entry_form": "args { header, core, detail, private_key, secret_configured, nonce_hex? }: result { form } is `enc` or `body`; the form is chosen by kind (entry, deployment_genesis: enc), not by the seal; a nonce that is not 24 lowercase hex is field (C-45 b)",
   "build_entry": "args { header, core, detail, private_key, reason_len, secret_configured }: signs the entry whose detail also has reason = 'x' * reason_len. The form is chosen first: a kind entry or deployment_genesis off trail0 with secret_configured false is stored_form and nothing is signed (C-37 c). Then the depth (C-37 b) and unless its stored form (enc when secret_configured, else body) is above 393,216 bytes of canonical JSON, then record_too_large (rule 40c, C-20); result { stored_size } the canonical bytes of that stored form"
 }

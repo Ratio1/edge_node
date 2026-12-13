@@ -49,7 +49,7 @@ CHANGED_BY_ROUND_3 = {
   "reply_chain_unread", "reply_member_unresolved", "reply_rejected_disputed", "reply_c15_empty_chain_genesis_missing", "reply_c15_empty_chain_genesis_not_checked",
   "reply_empty_chain_genesis_ok_partial", "reply_not_anchored", "reply_u64_above_2_53_are_strings", "reply_trail_partial_but_genesis_missing_with_no_anchor",
   "reply_trail_verified_but_disputed", "anchor_a_batch_sig_not_held"}  # the last: `batches_root` null when a batch sig is not held (C-45 e)
-OLD_UNCHANGED_SHA = "6cddba4c64a110ceb68f5d748823224ec701e20d21125ed63ad085ecd98b4116"  # round 3: 11 more cases moved to their own pin
+OLD_UNCHANGED_SHA = "b13dac55977bbe16e2e34bad46dec9a52d950d5279d8b4ea936e083951523c86"  # g2b: canonical_negative_integer moved to its own pin (C-57); round 3: 11 more cases moved to their own pin
 CHANGED_ROUND_3_SHA = "ff0e36b17b35b4cf87dc0020d4ada677eb23a0641c6d419e6e60f9ff4f4c1bef"
 CHANGED_ROUND_2_SHA = "54f05515bc69dcf0a61ca62530174223c2f7bdc055028c21591e3ca4f6b61839"
 SIZE_UNCHANGED_SHA = "b23e07b74c17c8c3445482d7e69343766e3bb5b1d18d932b4f73851af3705122"
@@ -63,6 +63,9 @@ CHANGED_BY_THE_REVIEW = {
   "reply_anchors_text_order_is_not_numeric_order", "reply_batch_unavailable_with_a_verdict_reason"}  # C-29
 CHANGED_SHA = "6f525a0e22358178d62bcee6fad5b27d1c24e08e7ea160adab5b3eda28355295"
 OLD_STEPS_SHA = "27d5875c7daa42c1b8c27547b1040671db7948df4af274e7a142dbb23f031cda"
+# Lane-0 g2b (C-57): a minus sign in a number token is `encoding`, so `canonical_negative_integer` moved from `range` to `encoding` by ruling. Pinned apart, as corrected.
+CHANGED_BY_G2B = {"canonical_negative_integer"}
+CHANGED_G2B_SHA = "05d0161c86504367c178c96d3d4fba174a7bfb14892b6437648b8b69953a24f0"
 OLD_ERRORS = ("expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, "
               "stored_copy_corrupt, stored_form")
 
@@ -86,15 +89,16 @@ def leaves_of(count):
 
 
 class TestOldVectorsKeepTheirBytes(unittest.TestCase):
-  def test_the_old_cases_and_21_steps_keep_their_bytes_except_the_13_the_review_the_7_round_2_and_the_11_round_3_changed(self):
+  def test_the_old_cases_and_21_steps_keep_their_bytes_except_the_13_the_review_the_7_round_2_the_11_round_3_and_the_1_g2b_changed(self):
     old = V["cases"][:OLD_CASES]
     review, round2 = CHANGED_BY_THE_REVIEW - CHANGED_BY_ROUND_3, CHANGED_BY_ROUND_2 - CHANGED_BY_ROUND_3
-    every = CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2 | CHANGED_BY_ROUND_3
+    every = CHANGED_BY_THE_REVIEW | CHANGED_BY_ROUND_2 | CHANGED_BY_ROUND_3 | CHANGED_BY_G2B
     self.assertEqual(lines_sha([c for c in old if c["name"] not in every]), OLD_UNCHANGED_SHA)
     self.assertEqual({c["name"] for c in old} & every, every)
     self.assertEqual(lines_sha([c for c in old if c["name"] in round2]), CHANGED_ROUND_2_SHA)
     self.assertEqual(lines_sha([c for c in old if c["name"] in review]), CHANGED_SHA)
     self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_ROUND_3]), CHANGED_ROUND_3_SHA)
+    self.assertEqual(lines_sha([c for c in old if c["name"] in CHANGED_BY_G2B]), CHANGED_G2B_SHA)
     self.assertEqual(lines_sha(V["steps"]), OLD_STEPS_SHA)
     self.assertTrue(V["scheme"]["errors"].startswith(OLD_ERRORS))
 
@@ -190,9 +194,16 @@ class TestUnionOfPages(unittest.TestCase):
     self.assertEqual(f.union_pages(pages, self.ctx, self.a, "marker"), ["%016x" % 1, "%016x" % 2])
 
   def test_the_known_bound_is_a_checked_integer(self):
-    for bad in (-1, "1", None, 10 ** 9):
+    # C-58 (2026-12-13, lane-0 g2b): None left this list. A null optional argument is an absent one (C-52 b), so None is the omitted argument, see below.
+    for bad in (-1, "1", 10 ** 9):
       with self.assertRaises(AuditFormatError, msg=repr(bad)):
         f.union_pages([], self.ctx, self.a, "marker", bad)
+
+  def test_union_pages_known_bound_null_equals_omitted(self):
+    """C-58: the result of `known_bound` None is exactly the result of the call without it, with pages and without."""
+    page = lambda n: self.marker(["%016x" % n])
+    for pages in ([], [page(1), None, None, None, None, page(2)], [None, None, None, None, page(1)]):
+      self.assertEqual(f.union_pages(pages, self.ctx, self.a, "marker", None), f.union_pages(pages, self.ctx, self.a, "marker"))
 
   def test_a_page_of_another_trail_or_kind_is_skipped(self):
     other = f.build_marker(trail="0x" + "11" * 32, author=self.a, epochs=["0000000000000005"], private_key=KEY("author_a"))

@@ -10,6 +10,7 @@ decided on the token text) and run the operation of the case on the value. The f
 chars of the sha256 of the canonical result. The TypeScript side must give the same, mutant by mutant. `--check` rebuilds in memory and fails when
 the committed file differs. The generator is seeded and deterministic: the same vectors file gives the same corpus, byte for byte.
 """
+import collections
 import hashlib
 import json
 import os
@@ -45,7 +46,8 @@ CLASSES = ("type_swap", "number_form", "null_vs_absent", "dup_element", "dup_key
 #   cap_cross  a capped list made as long as its cap and one longer: a compact recipe (case, path, count), the same in both languages
 NEW_CLASSES = ("compound", "resigned", "wire_text", "plaintext", "aux_arg", "cap_cross")
 RESIGNED_CLASSES = ("type_swap", "null_vs_absent", "dup_element", "boundary")
-WIRE = {"verify_write_reply_bytes": "write_reply", "verify_verifier_reply_bytes": "verifier_reply", "parse_list_reply_bytes": "list_reply", "parse_detail_reply_bytes": "detail_reply"}
+WIRE = {"verify_write_reply_bytes": "write_reply", "verify_verifier_reply_bytes": "verifier_reply", "parse_list_reply_bytes": "list_reply", "parse_detail_reply_bytes": "detail_reply",
+        "loads_canonical": "canonical"}  # C-59 (1): five readers; the canonical parser reads the same bytes as the four reply readers and the accepted loads_canonical cases
 AUX = {"verify_entry": ("audit_secret_hex", "secret_configured", "member_key_hex"), "verify_batch": ("member_key_hex", "leaves"),
        "verify_anchor": ("member_key_hex", "batch_sigs", "chain_seq", "chain_root"), "verify_drain": ("member_key_hex", "genesis_entry"), "verify_inclusion_proof": ("member_key_hex",)}
 AUX_VALUES = (None, True, False, 0, 1, 7, "", "zz", "00", "ab" * 16, "AB" * 32, "0x" + "00" * 32, [], [1], [[]], {}, {"a": 1}, "abc", "0x", [["0x" + "00" * 32, "0x" + "00" * 65]])
@@ -56,6 +58,19 @@ CAP_CROSS = (("verify_anchor", "anchor_three_batches", ("stored", "batches"), (4
              ("verify_drain", "drain", ("value", "heads"), (2048, 2049)),
              ("verify_verifier_reply", "reply_verified", ("value", "anchors", 0, "batches"), (4096, 4097)),
              ("parse_list_reply", "list_full_page_with_cursor", ("value", "entries"), (200, 201)))
+# C-59 (2): every optional argument of every operation, with the values absent and the six type-swap literals (null among them), on a designated accepted case, so a triple
+# of (operation, argument, value) is made once and counted: a missing one fails the test of both languages. `open_entry` takes `stored` (null and the five other literals: it is
+# required, so never absent) and the secret, each on a clear and on an enc entry (C-55); `union_pages` takes `known_bound` (null must equal the omitted call, C-58).
+AUX_REQUIRED = (("verify_entry", "entry_a_action", ("audit_secret_hex", "secret_configured", "member_key_hex")),
+                ("verify_batch", "batch_batch3", ("member_key_hex", "leaves")),
+                ("verify_anchor", "anchor_three_batches", ("member_key_hex", "batch_sigs", "chain_seq", "chain_root")),
+                ("verify_drain", "drain", ("member_key_hex", "genesis_entry")),
+                ("verify_inclusion_proof", "proof_anchored", ("member_key_hex",)),
+                ("open_entry", "open_entry_clear_entry_of_trail0", ("audit_secret_hex", "stored")),
+                ("open_entry", "open_entry_enc_entry_with_secret", ("audit_secret_hex", "stored")),
+                ("union_pages", "union_pages_marker", ("known_bound",)))
+AUX_TRIPLE_VALUES = ("absent", None, "x", 7, True, [], {})
+REQUIRED_ARGUMENTS = {"stored"}  # an argument the operation cannot run without: never taken away
 LITERALS = {"str": b'"x"', "num": b"7", "bool": b"true", "null": b"null", "arr": b"[]", "obj": b"{}"}
 NUMBER_FORMS = (b"0.0", b"1.0", b"1e0", b"01", b"-0", b"1.5", b"2.0", b"1E0", b"1e+0", b"1e-0", b"00", b"001", b"-1", b"+1", b".5", b"1.", b"0e0", b"0x10", b"10e-1", b"1e2",
                 b"4e0", b"1e16", b"1.0e0", b"NaN", b"Infinity", b"0.0000", b"-9007199254740991", b"1234567890123456", b"12345678901234567", b"99999999999999999999")
@@ -212,6 +227,7 @@ def outcome(op, base_args, key, raw, contexts, context):
 # ------------------------------------------------------------------------------------------------ the g2 classes (C-53) ---
 
 PER_COMPOUND, PER_RESIGNED, PER_WIRE, PER_PLAINTEXT_BUCKET, PER_AUX = 90, 50, 135, 45, 50
+PER_PLAINTEXT_II = 60  # C-59 (3): per mutation class, the plaintext mutated, body_hash made over the new body and the header signed again
 RESIGNED_OPS = ("verify_entry", "verify_batch", "verify_anchor", "verify_marker", "verify_inventory", "verify_drain")
 SIGNED_TAG = {"verify_marker": "marker", "verify_inventory": "inventory", "verify_drain": "drain"}
 
@@ -325,7 +341,7 @@ def wire_mutations(text, rng):
   end = len(text)
   out += [(0, 0, "\ufeff".encode()), (0, 0, b" "), (0, 0, b"]"), (0, 0, b"]]]"), (end, end, b"\n"), (end, end, b" "), (end, end, b"\x00"), (end, end, b","), (end, end, b"{}"),
           (0, 0, b"[" * 64), (0, 0, b"[" * 65), (end, end, b"]")]
-  out += [(cut, end, b"") for cut in rng.sample(range(1, end), 12)]
+  out += [(cut, end, b"") for cut in rng.sample(range(1, end), min(12, end - 1))]
   return out
 
 
@@ -409,7 +425,9 @@ def build_new_classes(vectors, bases, generated, contexts, rng, names, mutants):
   # wire_text: faults of the bytes of a reply read from received bytes
   for op in WIRE:
     pool = []
-    for case in key_pool(vectors, op):
+    # the canonical parser reads the bytes of every reply case too: its bases are its own accepted cases and the bytes of the four reply readers
+    bases_of_op = key_pool(vectors, op) + ([case for other in WIRE if other != op for case in key_pool(vectors, other)] if op == "loads_canonical" else [])
+    for case in bases_of_op:
       text = bytes.fromhex(case["args"]["raw_hex"])
       sub = loads_canonical(text)
       pool += [(case, text) + m for m in wire_mutations(text, rng) + mutations(text, walk(sub)[1], rng.choice(CLASSES), rng)]
@@ -454,10 +472,51 @@ def build_new_classes(vectors, bases, generated, contexts, rng, names, mutants):
       sealed = {**stored, "enc": k.encrypt_body(mutated, secret, contexts[case["context"]]["genesis"], digest, "00" * 12)}
       old, new = canonical(stored), canonical(sealed)
       s_, e_, r_ = splice_diff(old, new)
-      mutants.append(["verify_entry", "plaintext", index(case), s_, e_, r_, run_outcome("verify_entry", {**case["args"], "stored": sealed}, contexts, case["context"])])
+      mutants.append(["verify_entry", "plaintext/i", index(case), s_, e_, r_, run_outcome("verify_entry", {**case["args"], "stored": sealed}, contexts, case["context"])])
       count += 1
       if count == PER_PLAINTEXT_BUCKET:
         break
+
+  # plaintext, form (ii) (C-59 3): the plaintext mutated, `body_hash` made over the new body, the header signed again by its author and the plaintext sealed under the new digest, so
+  # the authenticated decryption, the digest and the signature pass and the body rules of the fields stage are reached. A mutation the canonical encoder refuses stays in form (i).
+  for klass in CLASSES:
+    bucket = [item for item in buckets[klass]]
+    rng.shuffle(bucket)
+    seen, count = set(), 0
+    for case, plain, start, end, repl in bucket:
+      mutated = plain[:start] + repl + plain[end:]
+      try:
+        body = loads_canonical(mutated)
+        if type(body) is not dict or set(body) != {"core", "detail"}:
+          continue
+        body_hash = f.body_hash(body["core"], body["detail"])
+      except Exception:  # noqa: BLE001 - not canonical, or no hash: form (i) holds it
+        continue
+      stored = case["args"]["stored"]
+      signer = private_key_of(keys, stored["header"]["author"], None)
+      new_digest = f.entry_digest(stored["header"], body_hash)
+      sealed = {**stored, "body_hash": body_hash, "sig": k.sign_digest(signer, new_digest),
+                "enc": k.encrypt_body(mutated, secret, contexts[case["context"]]["genesis"], new_digest, "00" * 12)}
+      if (case["name"], mutated) in seen or sealed == stored:
+        continue
+      seen.add((case["name"], mutated))
+      s_, e_, r_ = splice_diff(canonical(stored), canonical(sealed))
+      mutants.append(["verify_entry", "plaintext/ii", index(case), s_, e_, r_, run_outcome("verify_entry", {**case["args"], "stored": sealed}, contexts, case["context"])])
+      count += 1
+      if count == PER_PLAINTEXT_II:
+        break
+
+  # aux_arg, the required triples of C-59 (2): every optional argument of every operation with the values of AUX_TRIPLE_VALUES, once each, on a designated accepted case
+  for op, case_name, arguments in AUX_REQUIRED:
+    case = by_name[case_name]
+    for name in arguments:
+      for value in AUX_TRIPLE_VALUES:
+        if value == "absent" and name in REQUIRED_ARGUMENTS:
+          continue
+        args = {x: y for x, y in case["args"].items() if x != name}
+        if value != "absent":
+          args[name] = copy.deepcopy(value)
+        mutants.append([op, "aux_arg", index(case), name, 0, "" if value == "absent" else json.dumps(value, separators=(",", ":")), run_outcome(op, args, contexts, case["context"])])
 
   # aux_arg: an optional argument of another type, or taken away
   for op, arguments in AUX.items():
@@ -484,6 +543,16 @@ def build_new_classes(vectors, bases, generated, contexts, rng, names, mutants):
         text, final = canonical(case["args"][path[0]]), canonical(value)
         s_, e_, r_ = splice_diff(text, final)
         mutants.append([op, "cap_cross", index(case), s_, e_, r_, outcome(op, case["args"], path[0], final, contexts, case["context"])])
+
+
+def class_table(mutants):
+  """C-59 (4): the fixture's own count of what it holds, so that a class with no mutant is a number in the file and a test can fail on it. Recounted from the mutants by both tests."""
+  count = lambda pick, where=lambda m: True: dict(sorted(collections.Counter(pick(m) for m in mutants if where(m)).items()))
+  return {"by_class": count(lambda m: m[1].split("/")[0]),
+          "by_class_and_operation": count(lambda m: m[1] + "|" + m[0]),
+          "wire_text_by_reader": count(lambda m: m[0], lambda m: m[1] == "wire_text"),
+          "aux_arg_triples": count(lambda m: "%s|%s|%s" % (m[0], m[3], m[5] if m[5] else "absent"), lambda m: m[1] == "aux_arg"),
+          "plaintext_forms": count(lambda m: m[1].split("/")[1], lambda m: m[1].startswith("plaintext/"))}
 
 
 def build():
@@ -534,7 +603,7 @@ def build():
     del case["name"], case["expect"]
   return {"description": "Cross-language differential corpus (design 3.15 C-48): a mutant is the canonical text of argument `mutated[op]` of the accepted vector case `names[case]`, "
                          "with bytes [start, end) replaced by `repl`; the Python reader's outcome is the last element.",
-          "seed": SEED, "vectors_sha256": vectors_sha, "mutated": MUTATED, "wire_ops": WIRE, "classes": list(CLASSES), "new_classes": list(NEW_CLASSES), "names": names, "generated": generated, "absent_classes": sorted(absent), "exclusions": EXCLUSIONS,
+          "seed": SEED, "vectors_sha256": vectors_sha, "mutated": MUTATED, "wire_ops": WIRE, "classes": list(CLASSES), "new_classes": list(NEW_CLASSES), "names": names, "generated": generated, "absent_classes": sorted(absent), "exclusions": EXCLUSIONS, "class_table": class_table(mutants),
           "columns": ["op", "class", "case", "start", "end", "repl", "outcome"], "mutants": mutants}
 
 
