@@ -1,7 +1,20 @@
 """Runs one case of `fixtures/audit_v2_vectors.json` against the Python implementation: the `ops` table of the file."""
+import json
+import os
+
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_formats as f
 from extensions.business.cybersec.red_mesh.tenancy import audit_v2_keys as k
+from extensions.business.cybersec.red_mesh.tenancy import audit_v2_replies as r
 from extensions.business.cybersec.red_mesh.tenancy.audit_v2_encoding import TrailContext, canonical, loads_canonical
+from extensions.business.cybersec.red_mesh.tests import audit_reply_schema as schema_check
+
+with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schemas", "audit_v2.schema.json"), encoding="utf-8") as _handle:
+  SCHEMA = json.load(_handle)
+# the operations that take one schema object: op -> (argument, definition of the schema)
+SCHEMA_OBJECTS = {"verify_entry": ("stored", "stored_entry"), "verify_batch": ("stored", "batch"), "verify_anchor": ("stored", "anchor_record"),
+                  "verify_marker": ("value", "marker"), "verify_inventory": ("value", "inventory"), "verify_drain": ("value", "drain"),
+                  "verify_inclusion_proof": ("proof", "inclusion_proof"), "verify_write_reply": ("value", "write_reply"),
+                  "verify_verifier_reply": ("value", "verifier_reply")}
 
 
 def context(spec):
@@ -38,6 +51,11 @@ def _signature(args, ctx):
   return {"message_hex": k.signing_message(digest).hex()}
 
 
+def _no_result(verify, *args):
+  """C-11: an operation that only accepts or rejects has no result object."""
+  verify(*args)
+
+
 OPS = {
   "loads_canonical": lambda args, ctx: {"canonical_hex": canonical(loads_canonical(bytes.fromhex(args["raw_hex"]))).hex()},
   "verify_entry": _entry, "verify_batch": _batch, "verify_anchor": _anchor,
@@ -47,6 +65,9 @@ OPS = {
   "verify_inclusion_proof": lambda args, ctx: f.verify_inclusion_proof(args["proof"], ctx, _key(args)),
   "check_member_id": lambda args, ctx: k.check_member_id(_key(args), ctx.trail, args["node"], args["member_id"], "member_id"),
   "verify_signature": _signature,
+  "verify_write_reply": lambda args, ctx: _no_result(r.verify_write_reply, args["value"], ctx),
+  "verify_verifier_reply": lambda args, ctx: _no_result(r.verify_verifier_reply, args["value"], ctx),
+  "trail_verdict": lambda args, ctx: {"trail": r.trail_verdict(args["facts"])},
 }
 
 
@@ -76,3 +97,11 @@ def case_checks(case, contexts):
   if op == "verify_inclusion_proof":
     return f.proof_checks(args["proof"], ctx, _key(args))
   return None
+
+
+def schema_errors(case):
+  """The violations of the JSON Schema (`schemas/audit_v2.schema.json`) by the object of a case; None for an operation with no object."""
+  if case["op"] not in SCHEMA_OBJECTS:
+    return None
+  argument, definition = SCHEMA_OBJECTS[case["op"]]
+  return schema_check.errors(case["args"][argument], {"$ref": "#/definitions/" + definition}, SCHEMA)

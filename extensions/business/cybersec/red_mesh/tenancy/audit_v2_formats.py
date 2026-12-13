@@ -292,15 +292,15 @@ def parse_body(header, core, detail):
     _parse_genesis(detail["genesis"], header)
 
 
-def check_stored_structure(stored, secret_configured=None):
-  """Keys of a stored entry or a receipt, `body` xor `enc`, the shape of `enc`, and with `secret_configured` a bool the
-  table "Stored form" of C.1."""
-  if type(stored) is dict and "body" not in stored and "enc" not in stored:
+def check_stored_structure(stored, secret_configured=None, receipt=False):
+  """A receipt is exactly `{ header, body_hash, sig }`. A stored entry adds exactly one of `body` and `enc` (C.1), the shape of
+  `enc`, and with `secret_configured` a bool the table "Stored form" of C.1."""
+  if receipt:
     check_object(stored, ("header", "body_hash", "sig"), where="receipt")
-  else:
-    check_object(stored, ("header", "body_hash", "sig"), ("body", "enc"), "stored entry")
-    if ("body" in stored) == ("enc" in stored):
-      raise AuditFormatError(STORED_FORM, "exactly one of body and enc")
+    return
+  check_object(stored, ("header", "body_hash", "sig"), ("body", "enc"), "stored entry")
+  if ("body" in stored) == ("enc" in stored):
+    raise AuditFormatError(STORED_FORM, "exactly one of body and enc")
   if "body" in stored:
     check_object(stored["body"], ("core", "detail"), where="body")
   if "enc" in stored:
@@ -308,7 +308,7 @@ def check_stored_structure(stored, secret_configured=None):
     check("kid", enc["kid"], "enc.kid")
     check("nonce", enc["nonce"], "enc.nonce")
     check("b64", enc["ct"], "enc.ct")
-  if secret_configured is not None and ("body" in stored or "enc" in stored):
+  if secret_configured is not None:
     form = "body" if "body" in stored else "enc"
     kind = stored["header"]["kind"] if type(stored["header"]) is dict and "kind" in stored["header"] else None
     if kind in KINDS and form != stored_form(kind, secret_configured):
@@ -353,8 +353,8 @@ def _digest_of_stored(stored):
   return entry_digest(header, _need(stored, "body_hash", "stored entry"))
 
 
-def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_key=None):
-  """The checks of `verify_entry` in C-9 order, as `(stage, check)` pairs."""
+def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_key=None, receipt=False):
+  """The checks of `verify_entry` in C-9 order, as `(stage, check)` pairs. `receipt`: the object is a receipt, not a stored entry."""
   header = lambda: _need(stored, "header", "stored entry")
   genesis_entry = lambda: type(header()) is dict and header().get("kind") == "deployment_genesis"
 
@@ -373,7 +373,7 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
       check_member_id(member_key, ctx.trail, header()["author"], member_id_, "header.author_member_id")
 
   def structure():
-    check_stored_structure(stored, secret_configured)
+    check_stored_structure(stored, secret_configured, receipt)
 
   def header_rules():
     parse_header(header())
@@ -393,12 +393,12 @@ def entry_checks(stored, ctx, audit_secret=None, secret_configured=None, member_
           (FIELD_STAGE, header_rules), (FIELD_STAGE, body_rules), (FIELD_STAGE, genesis_members)]
 
 
-def verify_entry(stored, ctx, audit_secret=None, secret_configured=None, member_key=None):
+def verify_entry(stored, ctx, audit_secret=None, secret_configured=None, member_key=None, receipt=False):
   """Full check of one stored entry against its trail, in the order of C-9. Returns `{ entry_hash, digest, author,
   entry_id, body_hash, body }` (`body` is None when it is encrypted and no `audit_secret` was given). A genesis entry
   carries exactly the trail's id; any other entry may also carry `trail0` of the same namespace (written before
   anchoring was configured)."""
-  _run(entry_checks(stored, ctx, audit_secret, secret_configured, member_key))
+  _run(entry_checks(stored, ctx, audit_secret, secret_configured, member_key, receipt))
   header = stored["header"]
   digest = _digest_of_stored(stored)
   body = open_entry(stored, audit_secret, ctx.genesis) if "body" in stored or audit_secret is not None else None
@@ -796,7 +796,7 @@ def proof_checks(proof, ctx, member_key=None):
     check_object(proof, ("v", "receipt", "leaf_index", "path", "batch"), ("anchor",), "inclusion proof")
     if type(proof["v"]) is not int or proof["v"] != VERSION:
       raise AuditFormatError(FIELD, "v: must be the integer 2")
-    check_stored_structure(receipt())
+    check_stored_structure(receipt(), receipt=True)
     parse_header(receipt_header())
     check("hash", receipt()["body_hash"], "receipt.body_hash")
     check_uint(proof["leaf_index"], "leaf_index", 0, BATCH_CAP - 1)

@@ -261,6 +261,7 @@ entry_neg("entry_member_id_under_another_key", b_, "verified with another member
 # stored form
 both = copy.deepcopy(STORED[b_]); both["body"] = ENTRIES[b_]["body"]
 entry_neg("entry_body_and_enc_both", b_, "both body and enc", both, "stored_form", secret_configured=None)
+entry_neg("entry_neither_body_nor_enc", b_, "neither body nor enc: a receipt is not a stored entry", {x: y for x, y in STORED[b_].items() if x != "enc"}, "stored_form", secret_configured=None)
 entry_neg("entry_body_and_enc_with_other_enc", b_, "a stored entry with a body and the enc of another entry", {**both, "enc": STORED["a_failure"]["enc"]}, "stored_form", secret_configured=None)
 entry_neg("entry_plain_body_with_secret_configured", b_, "kind entry stored as body while an audit secret is configured", ENTRIES[b_], "stored_form")
 entry_neg("entry_genesis_plain_with_secret_configured", "genesis", "genesis stored as body while an audit secret is configured", ENTRIES["genesis"], "stored_form")
@@ -292,6 +293,11 @@ body_neg("entry_failure_without_ref", "a_failure", "ref removed from a failure, 
 body_neg("entry_failure_with_outcome_allowed", "a_failure", "failure with outcome allowed, re-signed", lambda o: o["body"]["core"].update(outcome="allowed"), "field")
 body_neg("entry_member_on_another_action", "a_member_added", "detail.member on action tenant_updated (C-3), re-signed", lambda o: o["body"]["core"].update(action="tenant_updated"), "field")
 body_neg("entry_member_added_without_member", "a_member_added", "detail.member removed from a member_added entry (C-3), re-signed", lambda o: o["body"]["detail"].pop("member"), "field")
+body_neg("entry_member_node_not_an_address", "a_member_added", "detail.member.node in upper case, re-signed", lambda o: o["body"]["detail"]["member"].update(node=ADDR["node_d"].upper().replace("0X", "0x")), "field")
+_unknown_node = lambda o: o["body"]["detail"]["member"].update(node=None)  # an id with no known address (member_unresolved): node is null, never absent
+case("entry_a_member_added_node_unknown", "verify_entry", "anchored", {"stored": forged("node unknown", "a_member_added", _unknown_node), **SEC},
+     result={"entry_hash": ehash(forged_plain("a_member_added", _unknown_node)), "body_hash": forged_plain("a_member_added", _unknown_node)["body_hash"]})
+body_neg("entry_member_node_absent", "a_member_added", "detail.member.node removed, re-signed", lambda o: o["body"]["detail"]["member"].pop("node"), "field")
 body_neg("entry_member_seq_as_number", "a_member_added", "detail.member.seq as an integer, re-signed", lambda o: o["body"]["detail"]["member"].update(seq=1), "field")
 body_neg("entry_member_seq_above_u64", "a_member_added", "detail.member.seq 2^64 as text, re-signed", lambda o: o["body"]["detail"]["member"].update(seq=str(2 ** 64)), "range")
 body_neg("entry_member_seq_leading_zero", "a_member_added", 'detail.member.seq "01", re-signed', lambda o: o["body"]["detail"]["member"].update(seq="01"), "field")
@@ -582,6 +588,7 @@ _forged = f.receipt_of(ENTRIES["pre_opened"])
 _forged["sig"] = k.sign_digest(KEYS["outsider"], f.entry_digest(_forged["header"], _forged["body_hash"]))
 _forged_batch = f.build_batch(trail=A.trail, committer=ADDR["committer_c"], committer_member_id=mid("committer_c"), epoch="c0c0c0c0c0c0c0c0", bseq=2,
                               prev_own=BH(BATCH1), ranges=RANGES2, leaves=[(ehash(ENTRIES["pre_opened"]), _forged["sig"])], cut_at=1_780_000_200_000, private_key=KEYS["committer_c"])
+proof_neg("receipt_with_a_body", "receipt carries the entry body", mproof(lambda p: p["receipt"].update(body=ENTRIES["a_failure"]["body"])), "field")
 proof_neg("receipt_replaced_by_another_entry", "receipt of a_action, path and batch of a_failure", mproof(lambda p: p.update(receipt=f.receipt_of(ENTRIES["a_action"]))), "merkle")
 proof_neg("receipt_replaced_by_an_entry_of_another_batch", "receipt of pre_opened", mproof(lambda p: p.update(receipt=f.receipt_of(ENTRIES["pre_opened"]))), "merkle")
 proof_neg("receipt_signed_by_another_key", "receipt.sig by the outsider, the batch built over that leaf", f.build_inclusion_proof(_forged, 0, [f.leaf(ehash(ENTRIES["pre_opened"]), _forged["sig"])], _forged_batch),
@@ -647,6 +654,14 @@ for name, mut, raw in (("whitespace", "a space after the colon", RAW('{"a": 1}')
   expect = "range" if name in ("negative_integer", "integer_2_53") else "encoding"
   case("canonical_" + name, "loads_canonical", "anchored", {"raw_hex": raw}, expect, base="canonical_0", mutation=mut)
 
+# ------------------------------------------------------------------------------------------------------------ replies ---
+
+from extensions.business.cybersec.red_mesh.tests import audit_v2_reply_vectors as reply_vectors  # noqa: E402
+
+CASES.extend(reply_vectors.reply_cases(
+  hh=h, addr=ADDR, member_id=mid, registry=REGISTRY, other_registry=OTHER_REGISTRY, genesis_entry=GENESIS_HASH, contexts=CONTEXTS,
+  receipt=f.receipt_of(ENTRIES["a_action"]), pre_receipt=f.receipt_of(ENTRIES["pre_genesis"])))
+
 # --------------------------------------------------------------------------------------------------------- the file ---
 
 OPS = {
@@ -659,6 +674,9 @@ OPS = {
   "verify_inclusion_proof": "args { proof, member_key_hex? }",
   "check_member_id": "args { member_key_hex, node, member_id }: member_id(member_key, context.trail, node) == member_id",
   "verify_signature": "args { sig, digest_hex, signer }: C.0 checks 1 to 4",
+  "verify_write_reply": "args { value }: the write reply of 3.15 D; its receipt is checked as an entry header against the context",
+  "verify_verifier_reply": "args { value }: the verifier output schema 3 of 3.15 D (shape, orders, cross-field rules, the trail verdict of its own facts), then ns, genesis_hash, trail_id and chain against the context",
+  "trail_verdict": "args { facts: { anchoring, chain_read, membership_check, disputed, last_seq, genesis_state, anchor_gap, settled_conflict } }: the trail table of 3.15 D in its order (C-15); result { trail }",
 }
 
 
@@ -723,9 +741,21 @@ def assert_vectors_are_isolated(trails):
     assert failed[min(failed)] == item["expect"], (item["name"], failed, item["expect"])
 
 
+def flag_schema_rejections():
+  """Every accepted object must satisfy the JSON Schema; a rejected one that the schema also refuses is flagged `schema_rejects`.
+  The rest of the rejections break a rule a schema cannot state (an order, a cross-field rule, a hash, a signature)."""
+  from extensions.business.cybersec.red_mesh.tests import audit_v2_vector_ops as ops
+  for item in CASES:
+    errors = ops.schema_errors(item)
+    assert not (errors and item["expect"] == "ok"), (item["name"], errors[:2])
+    if errors and item["expect"] != "ok":
+      item["schema_rejects"] = True
+
+
 def build():
   trails = trail_specs()
   assert_vectors_are_isolated(trails)
+  flag_schema_rejections()
   return {
     "description": "Audit Trail v2 format vectors (design 3.15, Revision 8, fields frozen). Language neutral: every object, preimage, hash and signature is "
                    "given as text or hex; cases[] are runnable in any language by the op named in ops. Written by tests/audit_v2_vectors_build.py from the Python "
@@ -742,7 +772,8 @@ def build():
       "kid": "first 8 bytes of SHA-256('redmesh.audit-kid/2' || key bytes), 16 hex; enc.kid takes the audit secret, member_kid the member key",
       "enc": "AES-256-GCM; key = HKDF-SHA256(audit secret, salt empty, info = 'redmesh.audit-body/2|' || genesis text (66 chars), 32); nonce 12 bytes (24 hex); aad = entry digest (32 bytes); ct = ciphertext || 16-byte tag, base64; plaintext = canonical({core, detail})",
       "check_order": "C-9: (1) trail binding, (2) signature binding (C.0 checks 1 to 4, then the signed member id when the member key is given), (3) every other rule; the first failing step reports its class. Every rejection breaks exactly one rule: a case that changes signed content is signed again, except the cases about the signature",
-      "results": "C-11: an accepted case's result has the fixed key set of its operation, and a value not established is null. verify_entry { entry_hash, body_hash }; verify_batch { batch_hash, merkle_root, tree_size }; verify_anchor { root, batches_root }; verify_inclusion_proof { result, entry_hash, batch_hash, seq, root } (seq and root null without an anchor); verify_signature { message_hex }; loads_canonical { canonical_hex }; the other operations have no result",
+      "results": "C-11: an accepted case's result has the fixed key set of its operation, and a value not established is null. verify_entry { entry_hash, body_hash }; verify_batch { batch_hash, merkle_root, tree_size }; verify_anchor { root, batches_root }; verify_inclusion_proof { result, entry_hash, batch_hash, seq, root } (seq and root null without an anchor); verify_signature { message_hex }; loads_canonical { canonical_hex }; trail_verdict { trail }; the other operations have no result",
+      "schema": "schemas/audit_v2.schema.json (draft 7, shape only: key sets, text forms, enums, bounds). Every accepted object satisfies it; a rejected case with schema_rejects true is also refused by it, a rejected case without the flag breaks a rule a schema cannot state (an order, a cross-field rule, a hash, a signature)",
       "errors": "expect is one of ok, encoding, field, range, signature, binding, hash, order, ranges_invalid, ranges_bytes, merkle, stored_copy_corrupt, stored_form",
     },
     "test_only": {"keys": {name: {"private_key": key, "address": ADDR[name]} for name, key in KEYS.items()}, "audit_secret_hex": SECRET.hex(), "member_key_hex": MKEY.hex(),
