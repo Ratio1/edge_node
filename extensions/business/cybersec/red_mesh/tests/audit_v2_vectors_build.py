@@ -724,7 +724,8 @@ body_neg("entry_member_id_of_another_node_in_detail_member", "a_member_added", "
          lambda o: o["body"]["detail"]["member"].update(member_id=mid("author_b")), "binding")
 
 # C-35 (c): `ranges` is hashed before it is read: a copy that is not the signed bytes is missing bytes, whatever its shape
-for name, mut, junk in (("empty_object_in_a_list", "ranges [{}]", [{}]), ("text", 'ranges "junk"', "junk"), ("number", "ranges 7", 7), ("null", "ranges null", None)):
+for name, mut, junk in (("empty_object_in_a_list", "ranges [{}]", [{}]), ("text", 'ranges "junk"', "junk"), ("number", "ranges 7", 7), ("null", "ranges null", None),
+                         ("float_in_a_list", "ranges [1.5], not canonical", [1.5]), ("list_nested_70_deep", "ranges nested 70 deep, not canonical", __import__("functools").reduce(lambda inner, _: [inner], range(70), None))):
   batch_neg("ranges_replaced_by_" + name, mut + ", core and sig kept", {**BATCH1, "ranges": junk}, "ranges_bytes", drop=("leaves",))
 
 # C-35 (e): an anchor record whose batch list is not held, `{ core, sig }`
