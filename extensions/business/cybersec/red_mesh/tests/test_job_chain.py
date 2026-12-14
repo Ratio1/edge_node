@@ -364,6 +364,15 @@ def test_the_entry_detail_checks_the_chain_and_answers_hash_mismatch_unavailable
   assert detail("alice")["status_code"] == 404  # a tenant reader names its tenant
 
 
+def test_a_row_that_fails_validation_never_shows_its_body_to_another_tenant(recording):
+  plugin, chain, svc = recording
+  entry = job_chain.write_entry(plugin, "test_ended", specs(plugin), {"job_pass": 1}, tenant_id="tenant-y")  # tenant A = tenant-y
+  store = CstoreAuditStore(plugin, NAMESPACE)
+  plugin.chainstore_hset(hkey=store.chain_key, key=f"{entry['seq']:012d}", value={**store.raw_entry(entry["seq"]), "tenant_id": "tenant-x"})  # A's body and hash under B's id
+  reply = plugin.get_audit_entry(entry["seq"], {"account_id": "alice"}, tenant_id="tenant-x")["data"]
+  assert reply["chain_check"] == "hash_mismatch" and "entry" not in reply and "node_facts" not in reply
+
+
 def test_the_export_reply_carries_each_rows_chain_state_and_masked_flag_beside_an_unchanged_document(recording):
   plugin, chain, svc = recording
   job_chain.write_started(plugin, specs(plugin, workers={"node-a": {}}))
