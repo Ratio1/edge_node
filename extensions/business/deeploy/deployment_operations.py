@@ -44,7 +44,7 @@ from .selected_secrets import inherit_selections
 from .relink_placement import relink_configs, relink_pipeline
 from .r1db_tunnel_rotation import (
   R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
-  r1db_tunnel_access, rotate_r1db_tunnels,
+  R1DB_TUNNEL_FINGERPRINTS, r1db_tunnel_access, rotate_r1db_tunnels, tunnel_token_secret,
 )
 # Share the writer activation and local compatibility reader across Oracle API paths.
 from . import r1fs_documents
@@ -3239,9 +3239,12 @@ class _DeploymentOperationsMixin:
       if operation.get(R1DB_TUNNELS_DISCONNECTED) is not True and os.path.exists(path):
         with open(path, encoding="utf-8") as stream:
           saved = json.load(stream)
-        if saved != proof:
+        fingerprints = saved.pop(R1DB_TUNNEL_FINGERPRINTS, None) if isinstance(saved, dict) else None
+        if (saved != proof or not isinstance(fingerprints, dict) or set(fingerprints) != set(plan[R1DB_TUNNEL_ROTATIONS])
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in fingerprints.values())):
           raise ValueError("The local R1DB disconnect proof could not be verified.")
         operation[R1DB_TUNNELS_DISCONNECTED] = True
+        operation[R1DB_TUNNEL_FINGERPRINTS] = fingerprints
         self._save_operation(operation, message="R1DB tunnel disconnection recovered from local storage.")
       check_replacement_placement(self, operation)  # Reconfirm current payment and exact recipient licenses.
       if self._get_pipeline_from_cstore(operation["job_id"]) != operation["previous_pipeline_cid"]:
@@ -3260,8 +3263,12 @@ class _DeploymentOperationsMixin:
           disconnected=operation.get(R1DB_TUNNELS_DISCONNECTED) is True,
         )
         if operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
-          self._save_cache_file_strict(path, proof, as_json=True)
+          fingerprints = {provider_id: hashlib.sha256(tunnel_token_secret(token, access[0], provider_id)).hexdigest()
+                          for provider_id, token in tokens.items()}
+          # A later reviewed retry can prove a failed rollout's live provider credential without reclaiming its grant.
+          self._save_cache_file_strict(path, dict(proof, **{R1DB_TUNNEL_FINGERPRINTS: fingerprints}), as_json=True)
           operation[R1DB_TUNNELS_DISCONNECTED] = True
+          operation[R1DB_TUNNEL_FINGERPRINTS] = fingerprints
           self._save_operation(operation, message="Moved R1DB tunnel credentials rotated and old connectors disconnected.")
         status = self._deployment_secret_request("status", operation, r1db_tunnel_tokens=tokens)
       if status.get("r1db_rotation_active") is not True or operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
@@ -3645,6 +3652,8 @@ class _DeploymentOperationsMixin:
     evidence = "readiness" if phase == "restoring_previous" else "shutdown"
     # Explain which confirmation the coordinator was missing in the event and the public error.
     message = message or "The operation ended before confirming {} on every required worker.".format(evidence)
+    if operation.get(R1DB_TUNNELS_DISCONNECTED) is True:
+      message += " The previous revision remains published and its moved R1DB tunnel is already fenced."
     # Record failure while distinguishing the unfinished cleanup from the ended execution.
     operation.update(outcome="failed", recovery="blocked", blocked_phase=phase, unconfirmed_nodes=missing,
                      error=dict(code=BLOCKED_OPERATION_ENDED, message=message, retryable=False))
@@ -3812,6 +3821,8 @@ class _DeploymentOperationsMixin:
     >>> plugin._fail_deployment_rollout(operation, "INSTANCE_FAILED", "A required instance failed.")  # doctest: +SKIP
     """
     started = self.time()  # Bind cleanup to the phase deadline in force when the rollout failed.
+    if operation.get(R1DB_TUNNELS_DISCONNECTED) is True:
+      message += " The previous revision remains published and its moved R1DB tunnel is already fenced."
     operation.update(error=dict(code=code, message=message, retryable=False), recovery="in_progress",
                      recovery_started_at=started, recovery_deadline=started + self.cfg_deployment_readiness_timeout)
     self._save_operation(operation, "stopping_failed_rollout", "Cleaning up the failed rollout.")
@@ -4384,6 +4395,11 @@ class _DeploymentOperationsMixin:
     result = {key: copy.deepcopy(operation.get(key)) for key in fields}
     if operation.get("replacement_mode") == FORCE_EDIT_MODE:
       result["replacement_mode"] = FORCE_EDIT_MODE  # Clients can describe the approval without changing historical mutation tags.
+    if operation.get(R1DB_TUNNEL_ROTATION) is True:
+      fenced = operation.get(R1DB_TUNNELS_DISCONNECTED) is True
+      result[R1DB_TUNNELS_DISCONNECTED] = fenced
+      result["r1db_tunnel_recovery_available"] = (fenced and phase == "completed" and operation.get("outcome") == "failed"
+                                                   and not operation.get("abandoned_deploy_revocation_pending"))
     if phase == "completed" and operation.get("credential_rotation_required") is True:
       # Report the first legacy-copy migration only after its custody publication completed.
       result["credential_rotation_required"] = True

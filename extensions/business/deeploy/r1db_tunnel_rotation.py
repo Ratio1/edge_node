@@ -11,6 +11,8 @@ R1DB_TUNNEL_ROTATION = "r1db_tunnel_rotation_v1"
 R1DB_TUNNEL_ROTATION_PHASE = R1DB_TUNNEL_ROTATION + "_"
 R1DB_TUNNEL_ROTATIONS = "r1db_tunnel_rotations"
 R1DB_TUNNELS_DISCONNECTED = "r1db_tunnels_disconnected"
+R1DB_TUNNEL_FINGERPRINTS = "r1db_tunnel_fingerprints"
+R1DB_SCOPED_PIPELINES = "r1db_scoped_pipelines"
 _REGISTRY = "tunnels_manager_secrets"
 _ACCOUNT = re.compile(r"[0-9a-f]{32}")
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
@@ -177,14 +179,14 @@ def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *,
         or meta.get("creator") != "ratio1" or meta.get("type") != "tcp"
         or (move["alias"] != meta.get("alias") and move["alias"] not in aliases)
         or move["hostname"] != meta.get("dns_name")
-        or (move.get("public_endpoint") and move["public_endpoint"] != meta.get("tcp_public_endpoint"))):
+        or (move.get("public_endpoint") and move["public_endpoint"] not in (meta.get("tcp_public_endpoint"), meta.get("dns_name")))):
       raise ValueError("The provider tunnel does not match the saved R1DB slot.")
     expected[provider_id] = base64.b64decode(secrets[provider_id], validate=True)
     if len(expected[provider_id]) != 32:
       raise ValueError("The staged R1DB tunnel secret is invalid.")
     # Prove the saved job actually held this provider credential, or that this exact operation rotated it already.
     current = tunnel_token_secret(provider_call(requests, "get", f"{url}/token", key), account, provider_id)
-    if current != expected[provider_id] and (disconnected or hashlib.sha256(current).hexdigest() != previous[provider_id]):
+    if current != expected[provider_id] and (disconnected or hashlib.sha256(current).hexdigest() not in previous[provider_id]):
       raise ValueError("The provider credential differs from the saved R1DB slot and its staged rotation.")
     urls[provider_id], rows[provider_id] = url, meta
   tokens = {}
