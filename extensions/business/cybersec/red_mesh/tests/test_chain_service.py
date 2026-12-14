@@ -609,7 +609,7 @@ def test_the_sweep_is_the_plugin_loop_hook_and_an_audit_write_reaches_the_chain_
 
 
 def test_the_checkpoint_switch_defaults_off_with_recording_on_and_an_off_switch_cuts_no_checkpoint():
-  assert get_attestation_config(ServiceNode())["AUDIT_CHECKPOINTS"] is False  # recording on: R-1 option B
+  assert get_attestation_config(ServiceNode())["AUDIT_CHECKPOINTS"] is False  # recording on: R-1 option C (owner 2026-12-13)
   assert get_attestation_config(SimpleNamespace())["AUDIT_CHECKPOINTS"] is True  # recording off: V1 as before
   assert get_attestation_config(ServiceNode(attestation={"AUDIT_CHECKPOINTS": True}))["AUDIT_CHECKPOINTS"] is True
   cut = []

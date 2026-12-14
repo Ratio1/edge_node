@@ -119,7 +119,7 @@ def sweep(owner, store, *, now=None, audit=None):
   config = get_attestation_config(owner)
   checkpoints = []
   if audit is not None:
-    if config["AUDIT_CHECKPOINTS"]:  # RM-313: off once the audit record log is on (R-1 option B); rows already cut are still anchored and read
+    if config["AUDIT_CHECKPOINTS"]:  # RM-313: off once the audit record log is on (R-1 option C, owner 2026-12-13); rows already cut are still anchored and read
       try:
         # Local reads and one confirmed write per cut; no network call, so a cut costs time budget, not an attempt.
         cut_due(owner, store, audit, now=now, spent=lambda cut: _monotonic() - started >= config["ANCHOR_BUDGET_SECONDS"])

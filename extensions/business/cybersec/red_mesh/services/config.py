@@ -164,7 +164,7 @@ DEFAULT_ATTESTATION_CONFIG = {
   # `MAX_TX_COST_WEI` is the fee cap of one transaction: the worst case (gas limit times the highest fee per gas, plus the L1 data fee where
   # the chain has one) times 2 must fit. The default 10**16 (0.01 ETH) is far above a normal 64-hash call on Base; set another value for a
   # chain that costs more, or an explicit 0 to switch the cap off (a deliberate choice: the wallet then pays whatever the fee is).
-  # `AUDIT_CHECKPOINTS` None means "off once recording is on, else on" (R-1 option B).
+  # `AUDIT_CHECKPOINTS` None means "off once recording is on, else on" (R-1 option C, owner 2026-12-13: V1 checkpoints stop).
   "CHAIN_ID": 0,
   "RPC_URL": "",
   "RECORD_LOG_ADDRESS": "",
