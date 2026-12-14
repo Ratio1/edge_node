@@ -1,6 +1,6 @@
 """What the audit reads say about the chain (RM-313 Thin V2 WP-5, design 8 and 9).
 
-Per entry: `chain`, null when the entry has no row, else `{state, in_trail, tx_hash?, block?, chain_time?, node?}` (`chain_time` is epoch
+Per entry: `chain`, null when the entry has no row, else `{state, in_trail, tx_hash?, block?, chain_time?, node?, chain_id?}` (`chain_time` is epoch
 seconds). Per page: `chain_status` (`{configured, chain_id?, explorer_tx_url?, chainref_start, delayed, detail?}`; `detail` is for the
 platform administrator only) and `attention` (`[{seq, tenant_id, reason, action?}]`), both over the entries of the page, which the caller
 already filtered by tenant. A tenant reader learns only that the chain is `delayed`, never why or on which node.
@@ -27,7 +27,7 @@ def chain_of(row):
   if row is None:
     return None
   out = {"state": row.get("state"), "in_trail": row.get("in_trail") is not False}
-  for key in ("tx_hash", "block", "chain_time", "node"):
+  for key in ("tx_hash", "block", "chain_time", "node", "chain_id"):
     if row.get(key) is not None:
       out[key] = row[key]
   return out

@@ -389,7 +389,7 @@ class ChainService:
     row = self.refs.get(ref)
     if not isinstance(row, dict):
       return None
-    keys = ("state", "tx_hash", "block", "chain_time", "in_trail", "attempts", "resends", "stored_at", "sent_at", "recorded_seen_at", "reason")
+    keys = ("state", "tx_hash", "chain_id", "block", "chain_time", "in_trail", "attempts", "resends", "stored_at", "sent_at", "recorded_seen_at", "reason")
     return {"ref": ref, **{key: row.get(key) for key in keys}}
 
   def health(self):
@@ -988,7 +988,7 @@ class ChainService:
       kept.append(raw)
     block = int(w3.eth.block_number)
     for field, row in chunk:  # the signed hash is kept before the broadcast: a lost answer is looked up, not sent again every tick
-      marks = {"signed_tx": tx_hash, "signed_at": now, "signed_nonce": nonce, "signed_fee": quote["fee"]}  # `nonce` and `fee` follow the accepted broadcast
+      marks = {"signed_tx": tx_hash, "signed_at": now, "signed_nonce": nonce, "signed_fee": quote["fee"], "chain_id": cfg["CHAIN_ID"]}  # `nonce` and `fee` follow the accepted broadcast
       if row.get("first_sent_block") is None:
         marks["first_sent_block"] = block
       try:

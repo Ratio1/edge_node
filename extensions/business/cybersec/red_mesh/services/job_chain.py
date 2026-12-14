@@ -214,7 +214,9 @@ def chain_side(owner, pointer, template=None, chain_id=None, with_time=False):
     except Exception:
       pass
   entry = {"state": row.get("state"), "entry_hash": pointer.get("entry_hash")}
-  for key, value in (("tx_hash", row.get("tx_hash")), ("explorer_tx_url", template), ("chain_id", chain_id),
+  # The row names the chain it was sent on; the link is the configured one's, so only a row of that chain gets it (a chain change or an old row: no link).
+  row_chain = row.get("chain_id")
+  for key, value in (("tx_hash", row.get("tx_hash")), ("explorer_tx_url", template if row_chain and row_chain == chain_id else None), ("chain_id", row_chain),
                      ("reason", row.get("reason") if row.get("state") == "failed" else None),
                      ("chain_time", row.get("chain_time") if with_time else None)):
     if value:

@@ -301,7 +301,7 @@ def test_the_list_carries_each_entrys_chain_the_chain_status_and_what_needs_atte
   page = _listed(plugin)
   assert [entry["chain"]["state"] for entry in page["entries"]] == ["recorded", "recorded"]
   first = page["entries"][0]["chain"]
-  assert set(first) == {"state", "in_trail", "tx_hash", "block", "chain_time", "node"} and first["in_trail"] is True
+  assert set(first) == {"state", "in_trail", "tx_hash", "block", "chain_time", "node", "chain_id"} and first["chain_id"] == 84532 and first["in_trail"] is True
   assert page["chain_status"] == {"configured": True, "delayed": False, "chain_id": 84532,
                                   "explorer_tx_url": "https://explorer.example/tx/{tx}", "chainref_start": 1}
   assert page["attention"] == []
@@ -607,6 +607,24 @@ def test_c_a_retry_queues_the_saved_end_entry_and_never_appends_a_second_one(rec
   assert job_chain.retry_end(plugin, stub, 3, "QmReport", {}) == (True, None)
   assert plugin._audit_store().head() == head  # no second entry
   assert job_chain.chain_side(plugin, pointer)["state"] == "stored"
+
+
+def test_f5_4_a_row_keeps_the_chain_it_was_sent_on_and_a_changed_chain_gives_no_explorer_link(recording):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  svc.tick(2000.0)
+  view = job_chain.chain_view(plugin, job)
+  assert view["end"]["chain_id"] == 84532 and view["end"]["explorer_tx_url"]  # sent on the configured chain
+  plugin.config_data["ATTESTATION"]["CHAIN_ID"] = 8453  # the owner moves to another chain
+  moved = job_chain.chain_view(plugin, job)["end"]
+  assert moved["chain_id"] == 84532 and moved["tx_hash"] and "explorer_tx_url" not in moved  # the old row keeps its own id, and no link
+  entry = plugin.get_audit_entry(job["chain_entries"]["test_ended"]["seq"], {"account_id": "admin"})["data"]
+  assert entry["chain"]["chain_id"] == 84532
+  refs = svc.refs
+  row = refs.get(f"audit_entry:{job['chain_entries']['test_ended']['entry_hash']}")
+  refs.put(f"audit_entry:{job['chain_entries']['test_ended']['entry_hash']}", {key: value for key, value in row.items() if key != "chain_id"})
+  old = job_chain.chain_view(plugin, job)["end"]
+  assert "chain_id" not in old and "explorer_tx_url" not in old  # a row with no stored chain id gets no link
 
 
 def test_f5_3_with_recording_off_a_valid_v1_start_and_an_audit_only_end_entry_still_verifies_ok(world):
