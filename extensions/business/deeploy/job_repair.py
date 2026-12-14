@@ -24,6 +24,27 @@ HANDOFF_LOCK = threading.RLock()
 COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
+def force_edit_runtime_supported():
+  """Check whether the installed runtime implements the dedicated worker action.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  bool
+    Whether the local Core build supports the Force edit protocol.
+
+  Examples
+  --------
+  >>> force_edit_runtime_supported()  # doctest: +SKIP
+  True
+  """
+  from naeural_core.business import deployment_lifecycle
+  return getattr(deployment_lifecycle, "FORCE_EDIT_START", None) == "start_force_edit_v1"
+
+
 def worker(config):
   """Extract the sole supported Git worker instance.
 
@@ -512,11 +533,8 @@ class _JobRepairMixin:
     >>> review, pipeline = plugin._stateless_replacement_proposal(31, owner)  # doctest: +SKIP
     """
     from naeural_core.business.deployment_lifecycle import stateless_worker_identities
-    if force_edit:
-      # Released Core retains the stateless helper but cannot process Force edit commands.
-      from naeural_core.business import deployment_lifecycle
-      if getattr(deployment_lifecycle, "FORCE_EDIT_START", None) != "start_force_edit_v1":
-        raise ValueError("Force edit requires an updated Deeploy runtime.")
+    if force_edit and not force_edit_runtime_supported():
+      raise ValueError("Force edit requires an updated Deeploy runtime.")
     validation = {"force_edit": True} if force_edit else {}
 
     if type(job_id) is not int or job_id < 1:

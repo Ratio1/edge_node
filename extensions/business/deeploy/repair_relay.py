@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from naeural_core.utils.fastapi_utils import PostponedRequest
 
-from .deployment_operations import StaleReplacementReviewError
+from .deployment_operations import FORCE_EDIT_MODE, StaleReplacementReviewError
+from .job_repair import force_edit_runtime_supported
 
 
 _RELAY_KEY = "DEEPLOY_REPAIR_RELAY_V1"
@@ -91,7 +92,7 @@ class _RepairRelayMixin:
       if pending.get("retain_until", pending["deadline"]) <= now:
         del self._repair_relay_pending[relay_id]
     if len(self._repair_relay_pending) >= _RELAY_MAX_PENDING:
-      return self._repair_relay_unavailable(method)
+      return self._repair_relay_unavailable(method, presence=presence)
     if (method == "status" and sum(item.get("method") == "status" for item in self._repair_relay_pending.values())
         >= _RELAY_MAX_PENDING_STATUS):
       return self._repair_relay_unavailable(method)  # Keep most relay slots available for mutations.
@@ -109,15 +110,18 @@ class _RepairRelayMixin:
       }})
     except Exception:
       self._repair_relay_pending.pop(relay_id, None)  # A send failure may occur after enqueueing.
-      return self._repair_relay_unavailable(method)
+      return self._repair_relay_unavailable(method, presence=presence)
     kwargs = dict(relay_id=relay_id, method=method)
     if presence is not None:
       kwargs["presence"] = presence  # Only public reviewed scope, never a wallet envelope, is retained locally.
     return self.create_postponed_request(self._wait_job_repair_reply, kwargs)
 
-  def _repair_relay_unavailable(self, method):
+  def _repair_relay_unavailable(self, method, *, presence=None):
     if method in ("preview", "paid_preview", "stateless_presence"):
-      return self._get_response({"status": "blocked", "reason": "The repair coordinator did not respond. Try Review repair again."})
+      result = {"status": "blocked", "reason": "The repair coordinator did not respond. Try Review repair again."}
+      if (presence or {}).get("replacement_mode") == FORCE_EDIT_MODE:
+        result["replacement_mode"] = FORCE_EDIT_MODE
+      return self._get_response(result)
     if method in ("placement", "scale"):
       return self._get_response({"status_code": 503, "status": "error", "error": {
         "code": "ADMISSION_UNAVAILABLE", "message": "The job coordinator could not confirm the placement update. Retry with the same request_id.",
@@ -140,9 +144,12 @@ class _RepairRelayMixin:
     # Postpone on the FastAPI loop so other HTTP requests and incoming peer messages can advance.
     pending = self._repair_relay_pending.get(relay_id)
     if pending is None:
-      return self._repair_relay_unavailable(method)  # Lost in-flight state supplies no evidence about the other oracle.
+      return self._repair_relay_unavailable(method, presence=presence)  # Missing local state supplies no peer evidence.
     if presence is not None and "result" in pending:
       del self._repair_relay_pending[relay_id]
+      if presence.get("replacement_mode") == FORCE_EDIT_MODE and pending["result"].get("replacement_mode") != FORCE_EDIT_MODE:
+        return self._get_response({"status": "blocked", "replacement_mode": FORCE_EDIT_MODE,
+                                   "reason": "The current Deeploy coordinator needs an upgrade to support Force edit."})
       return self._get_response(presence)  # A verified timely reply remains evidence after the solver's deadline.
     if pending["deadline"] <= time.monotonic():
       self._repair_relay_pending.pop(relay_id, None)
@@ -310,7 +317,11 @@ class _RepairRelayMixin:
       return
     # Accept only requests naming this receiver. The local public handlers reverify the wallet and job authorization.
     if method == "preview" and request.get("coordinator") == self.bc.address:
-      result = self.get_job_repair_preview(request)
+      if request == {"coordinator": self.bc.address, "replacement_mode": FORCE_EDIT_MODE}:
+        # An authenticated presence probe only attests runtime capability. It never authorizes or previews any job.
+        result = {"replacement_mode": FORCE_EDIT_MODE} if force_edit_runtime_supported() else {"status": "blocked"}
+      else:
+        result = self.get_job_repair_preview(request)
     elif method == "paid_preview" and request.get("coordinator") == self.bc.address:
       result = self.get_failed_create_recovery_preview(request)
     elif method == "paid_recover" and ((request.get("repair") or {}).get("proposal") or {}).get("coordinator") == self.bc.address:

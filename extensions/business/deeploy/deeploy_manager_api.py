@@ -1777,11 +1777,14 @@ class DeeployManagerApiPlugin(
         if preferred == self.bc.address:
           return self._get_response(review)
         if not self._is_repair_relay_oracle(self.bc.address):
+          if force_edit:
+            raise ValueError("Force edit requires a trusted Deeploy coordinator to confirm support.")
           return self._get_response(review)  # This ingress can route the review but cannot become its executor.
         if not self._is_repair_relay_oracle(preferred):
           return self._replacement_fallback_preview(review)  # A departed historical writer cannot accept a new request.
         # A harmless authenticated reply keeps the original route. Only absence permits a new signed route.
-        return self._queue_job_repair_request({"coordinator": preferred}, preferred, "stateless_presence", presence=review)
+        probe = dict(coordinator=preferred, **response_mode)  # No job or wallet data crosses the presence check.
+        return self._queue_job_repair_request(probe, preferred, "stateless_presence", presence=review)
       if coordinator != self.bc.address:
         forwarded = self._forward_job_repair(request, owner, "preview")
         if forwarded is not None:

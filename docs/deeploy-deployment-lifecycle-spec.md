@@ -775,6 +775,10 @@ signer attests that the app can run while a previous copy may still be active.
 For a read-only Force edit review, send `replacement_mode: "force_edit_v1"`
 with the signed preview. A capable response identifies that mode and carries
 `proposal.mode` for an available review. Earlier oracles omit the mode. The
+encrypted presence check also verifies support on a reachable preferred
+coordinator. A reachable coordinator that lacks support returns an upgrade
+requirement. If the preferred coordinator is unavailable, the registered
+receiver can still offer its own review under the normal fallback rules. The
 signed update uses the `force edit pipeline` wallet message and submits
 `repair: {force_edit: true, accept_unconfirmed_stop: true, accept_data_loss: true, proposal}`.
 The wallet names the job, warns that a previous copy may still run, and asks
