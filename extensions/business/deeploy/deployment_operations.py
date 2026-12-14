@@ -78,6 +78,7 @@ class DeploymentAuthenticationError(ValueError):
 
 
 STATELESS_REPLACEMENT = "stateless_replacement_v1"
+FORCE_EDIT_MODE = "force_edit_v1"
 STATELESS_FALLBACK_PREPARATION_PREFIX = "stateless_fallback_v1_"
 FAILED_CREATE_REPLACEMENT = "failed_create_replacement_v1"
 STATELESS_MUTATIONS = (STATELESS_REPLACEMENT, FAILED_CREATE_REPLACEMENT)
@@ -381,13 +382,15 @@ def handoff_retirement(row):
                revision=row["target_revision" if failed else "previous_revision"]))
 
 
-def check_unconfirmed_stateless_worker(row, node, plan):
-  """Check the actual abandoned worker configuration before a stateless move.
+def check_unconfirmed_stateless_worker(row, node, plan, *, force_edit=False):
+  """Check the actual abandoned worker configuration before a reviewed move.
 
   Parameters
   ----------
   row, node, plan
     Signed ordinary placement change, missing worker and the operation’s immutable plan.
+  force_edit : bool, optional
+    Permit local storage under the authenticated Force edit mode.
 
   Returns
   -------
@@ -403,9 +406,37 @@ def check_unconfirmed_stateless_worker(row, node, plan):
   config = ((plan or {}).get(section) or {}).get(node)
   if not config:
     raise RuntimeError("The missing worker's historical placement is unavailable.")
-  if config.get("DEEPLOY_SPECS", {}).get("service_kind"):
+  if not force_edit and config.get("DEEPLOY_SPECS", {}).get("service_kind"):
     raise ValueError("An unconfirmed managed worker cannot use stateless replacement.")
-  stateless_worker_identities(config)  # Ordinary updates can introduce mounts absent from the published pipeline.
+  if force_edit:
+    stateless_worker_identities(config, force_edit=True)  # Still check commands in the historical worker config.
+  else:
+    stateless_worker_identities(config)  # Preserve the released worker helper contract for stateless updates.
+
+
+def force_edit_replica_layout(config):
+  """Describe the saved component slots that a retained worker may keep.
+
+  Parameters
+  ----------
+  config : dict
+    Published or authenticated per-worker configuration with validated IDs.
+
+  Returns
+  -------
+  tuple
+    Stable runner names by slot and complete identities for other components.
+
+  Examples
+  --------
+  >>> force_edit_replica_layout({})
+  ()
+  """
+  return tuple((group["SIGNATURE"], tuple(
+    (instance.get("plugin_name") or instance["INSTANCE_ID"]
+     if group["SIGNATURE"] in CONTAINERIZED_APPS_SIGNATURES else instance["INSTANCE_ID"])
+    for instance in group["INSTANCES"]
+  )) for group in config.get("PLUGINS", []))
 
 
 class DeploymentConflictError(ValueError):
@@ -2201,6 +2232,9 @@ class _DeploymentOperationsMixin:
     if replacement and not is_create:
       # Use the previous pointer for version and custody checks, with no plan to restart the previous placement.
       previous_secret_revision_to_release = prior_pipeline.get("DEEPLOY_SPECS", {}).get("secret_revision")
+      if replacement["proposal"].get("mode") == FORCE_EDIT_MODE:
+        storage_prior_configs = {node: self._materialize_saved_runner_security(config) for node, config in
+                                 self._previous_deployment_configs(prior_pipeline, reports={}).items() if node in configs}
     if not is_create and not replacement:
       previous_nodes = prior_pipeline.get("DEEPLOY_SPECS", {}).get("current_target_nodes", [])
       if not previous_nodes:
@@ -2398,6 +2432,8 @@ class _DeploymentOperationsMixin:
                        reviewed_previous_nodes=proposal["previous_nodes"],
                        unconfirmed_previous_nodes=replacement["unconfirmed_previous_nodes"],
                        replacement_licenses=replacement["licenses"], dispatched_nodes=[])
+      if proposal.get("mode") == FORCE_EDIT_MODE:
+        operation["replacement_mode"] = FORCE_EDIT_MODE  # Authenticate the consent mode with the existing operation identity.
       if proposal["parent"]:
         operation["repair_parent"] = dict(proposal["parent"])
       if fallback:
@@ -2450,7 +2486,9 @@ class _DeploymentOperationsMixin:
           refusal = self._refused_replacement_request(request, owner)
           if refusal:
             return self._replacement_refusal_response(refusal)
-          current, _ = self._stateless_replacement_proposal(request["job_id"], owner)
+          current, _ = self._stateless_replacement_proposal(
+            request["job_id"], owner, **({"force_edit": True} if proposal.get("mode") == FORCE_EDIT_MODE else {}),
+          )
           # A presence check for a different source cannot authorize this replacement, even if the public fields match.
           if (current["coordinator"] != replacement["preferred_coordinator"]
               or not self._matches_stateless_replacement_review(current, proposal)):
@@ -2708,7 +2746,9 @@ class _DeploymentOperationsMixin:
       metadata.update(action="start_repaired_worker_v1", parent_operation_id=operation["repair_parent"]["operation_id"],
                       previous_revision=operation["previous_revision"])
     if action == "start" and operation.get("mutation") in STATELESS_MUTATIONS:
-      metadata["action"] = "start_stateless_replacement_v1"  # Old workers cannot interpret this as an ordinary start.
+      # Released workers cannot interpret a Force edit command as a stateless or ordinary start.
+      metadata["action"] = ("start_force_edit_v1" if operation.get("replacement_mode") == FORCE_EDIT_MODE
+                            else "start_stateless_replacement_v1")
     return metadata
 
   def _query_stateless_abort(self, operation, nodes):
@@ -4251,6 +4291,8 @@ class _DeploymentOperationsMixin:
               "target_revision", "previous_revision", "phase", "outcome", "recovery",
               "coordinator", "created_at", "updated_at", "error")
     result = {key: copy.deepcopy(operation.get(key)) for key in fields}
+    if operation.get("replacement_mode") == FORCE_EDIT_MODE:
+      result["replacement_mode"] = FORCE_EDIT_MODE  # Clients can describe the approval without changing historical mutation tags.
     if phase == "completed" and operation.get("credential_rotation_required") is True:
       # Report the first legacy-copy migration only after its custody publication completed.
       result["credential_rotation_required"] = True

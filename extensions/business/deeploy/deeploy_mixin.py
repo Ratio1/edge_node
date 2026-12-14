@@ -169,6 +169,9 @@ COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS = (
   "CRDB_CLIENT_ROOT_CRT",
   "CRDB_CLIENT_ROOT_KEY",
 )
+COCKROACHDB_SLOT_SECRET_KEYS = ("CF_TUNNEL_TOKEN", *COCKROACHDB_CERT_ENV_KEYS, *COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS)
+COCKROACHDB_SLOT_ENV_KEYS = ("CRDB_NODE_ID", *COCKROACHDB_SLOT_SECRET_KEYS)
+COCKROACHDB_TOPOLOGY_ENV_KEYS = ("CRDB_NODE_COUNT", "CRDB_NUM_REPLICAS", "CRDB_NUM_VOTERS", "CRDB_HOSTNAMES", "CRDB_SECURE")
 COCKROACHDB_REQUIRED_AUTH_ENV_KEYS = (
   "CRDB_DATABASE",
   "CRDB_USER",
@@ -732,14 +735,31 @@ class _DeeployMixin:
 
 
   def _deeploy_wrapper_message(self, request_type, payload, hash_value):
-    """
-    Build the exact v3 Deeploy message signed by the dApp wallet flow.
+    """Build the exact v3 message shown and signed by the dApp wallet.
+
+    Parameters
+    ----------
+    request_type, payload, hash_value
+      Wallet domain, original request body and verified body digest.
+
+    Returns
+    -------
+    str
+      EIP-191 wallet message including the Force edit consequences when applicable.
+
+    Examples
+    --------
+    >>> oracle._deeploy_wrapper_message("force edit pipeline", {"job_id": 31}, digest)  # doctest: +SKIP
     """
     lines = [
       DEEPLOY_WRAPPER_HEADER,
       "",
       f"Request type: {request_type}",
     ]
+    if request_type == "force edit pipeline":
+      # Domain and plain language both distinguish Force edit from legacy repair signatures.
+      lines.append(f"Force edit for job {payload['job_id']}: A previous copy may still be running.")
+      lines.append("Local data may be lost. I am responsible for backup, migration, and recovery.")
 
     plugins = payload.get(DEEPLOY_KEYS.PLUGINS)
     if isinstance(plugins, list):
@@ -861,6 +881,7 @@ class _DeeployMixin:
     service_kind=None,
     cockroachdb_legacy_compat_contexts=None,
     full_target_nodes=None,
+    force_edit=False,
   ):
     """
     Build the exact create payload that will be sent to target nodes.
@@ -877,12 +898,14 @@ class _DeeployMixin:
       expected_service_kind=service_kind,
     )
     secure_config_nodes = full_target_nodes or nodes
-    self._prepare_managed_service_secure_config(
-      service_kind,
-      inputs,
-      secure_config_nodes,
-      cockroachdb_legacy_compat_contexts=cockroachdb_legacy_compat_contexts,
-    )
+    if not force_edit:
+      # Force edit already projected the authenticated slot bundles, including dAuth placeholders.
+      self._prepare_managed_service_secure_config(
+        service_kind,
+        inputs,
+        secure_config_nodes,
+        cockroachdb_legacy_compat_contexts=cockroachdb_legacy_compat_contexts,
+      )
     plugins = self.deeploy_prepare_plugins(inputs, app_id=app_id)
     self._validate_dependency_tree(inputs)
     job_id = inputs.get(DEEPLOY_KEYS.JOB_ID, None)
@@ -2290,7 +2313,7 @@ class _DeeployMixin:
     if require_sender_is_oracle:
       self.__check_is_oracle(inputs)
     else:
-      requires_job_edit = request_type in ("get job repair preview", "repair update pipeline",
+      requires_job_edit = request_type in ("get job repair preview", "repair update pipeline", "force edit pipeline",
                                            "get failed create recovery preview", "recover failed create")
       self.__check_allowed_wallet(inputs, require_job_edit=requires_job_edit)
 
@@ -4546,6 +4569,164 @@ class _DeeployMixin:
       )
     return True
 
+  def _force_edit_cockroachdb_allocation(self, pipeline, targets):
+    """Project a saved CockroachDB allocation onto the signed ordered target slots.
+
+    Parameters
+    ----------
+    pipeline, targets
+      Authenticated published config and the requested replacement worker order.
+
+    Returns
+    -------
+    dict
+      The same cluster allocation with only vacated worker addresses replaced.
+
+    Examples
+    --------
+    >>> allocation = oracle._force_edit_cockroachdb_allocation(prior, new_nodes)  # doctest: +SKIP
+    """
+    specs = pipeline["DEEPLOY_SPECS"]
+    previous = specs.get("current_target_nodes", [])
+    targets = self._require_cockroachdb_min_target_nodes(targets)
+    stored = self._get_cockroachdb_allocation_from_specs(specs)
+    if stored is None:
+      # Early managed service pipelines persisted the allocation at the pipeline level.
+      stored = (pipeline.get("pipeline_params") or {}).get(COCKROACHDB_ALLOCATION_PARAM)
+    if stored is None:
+      stored = pipeline.get(COCKROACHDB_ALLOCATION_PARAM, pipeline.get(COCKROACHDB_ALLOCATION_PARAM.upper()))
+    tunnels = stored.get("internalTunnels") if isinstance(stored, dict) else None
+    if (not isinstance(tunnels, list) or len(tunnels) != len(previous) or stored.get("service") not in (None, "cockroachdb")
+        or stored.get("nodeOrder") != previous or len(set(previous)) != len(previous) or len(targets) != len(previous)):
+      raise ValueError("Force edit requires the saved R1DB allocation and the same number of cluster slots.")
+    indices = set()
+    for tunnel in tunnels:
+      index = tunnel.get("index") if isinstance(tunnel, dict) else None
+      if (type(index) is not int or not 1 <= index <= len(previous) or index in indices
+          or tunnel.get("nodeAddress") != previous[index - 1] or not tunnel.get("originHostname")):
+        raise ValueError("The saved R1DB tunnel allocation does not match its cluster slots.")
+      indices.add(index)
+    if any(old != new and new in previous for old, new in zip(previous, targets)):
+      raise ValueError("Retained R1DB workers must stay in their saved cluster slots.")
+    allocation = self.deepcopy(stored)
+    allocation["nodeOrder"] = list(targets)
+    for tunnel in allocation["internalTunnels"]:
+      tunnel["nodeAddress"] = targets[tunnel["index"] - 1]  # Preserve endpoint, index, and tunnel ownership.
+    return allocation
+
+  def _cockroachdb_slot_env_sources(self, instance, node, index):
+    """Read the authenticated config paths supplying a CockroachDB slot's settings.
+
+    Parameters
+    ----------
+    instance, node, index
+      Saved runner row, original address and zero-based cluster slot.
+
+    Returns
+    -------
+    dict
+      Managed environment names mapped to their saved values and raw paths.
+
+    Examples
+    --------
+    >>> oracle._cockroachdb_slot_env_sources({}, "node", 0)  # doctest: +SKIP
+    {}
+    """
+    overlay_key = next((key for key in PER_NODE_CONFIG_KEYS if key in instance), CANONICAL_PER_NODE_CONFIG_KEY)
+    overlays = self._runner_storage_overlays({CANONICAL_PER_NODE_CONFIG_KEY: instance.get(overlay_key)})
+    sources = {}
+    for prefix, section in [((), instance), *[
+        ((overlay_key, *path), overlay)
+        for selector in (("default", None), ("index", index), ("node", node))
+        for path, overlay in [self._match_runner_storage_overlay(overlays, selector)] if path
+    ]]:
+      env_key = next((key for key in section if key.upper() == "ENV"), "ENV")
+      for key, value in (section.get(env_key) or {}).items():
+        if key in COCKROACHDB_SLOT_ENV_KEYS:
+          sources[key] = (value, [*prefix, env_key, key])  # Last effective overlay wins, like the worker.
+    return sources
+
+  def _prepare_force_edit_service(self, inputs, pipeline, targets):
+    """Preserve managed R1DB topology and credential slots during a Force edit.
+
+    Parameters
+    ----------
+    inputs, pipeline, targets
+      Normalized signed input, published service config and ordered destinations.
+
+    Returns
+    -------
+    None
+      Updates only the normalized request used to prepare the deployment plan.
+
+    Examples
+    --------
+    >>> oracle._prepare_force_edit_service(inputs, prior, new_nodes)  # doctest: +SKIP
+    """
+    if self._get_cockroachdb_regeneration_id(inputs) is not None:
+      raise ValueError("Run R1DB certificate regeneration independently of Force edit.")
+    allocation = self._force_edit_cockroachdb_allocation(pipeline, targets)
+    previous = pipeline["DEEPLOY_SPECS"]["current_target_nodes"]
+    params = self._extract_pipeline_params(inputs)
+    supplied = params.get(COCKROACHDB_ALLOCATION_PARAM)
+    if supplied is not None and (not isinstance(supplied, dict) or supplied.get("nodeOrder") not in (previous, targets)):
+      raise ValueError("The reviewed R1DB node order does not match the selected workers.")
+    params[COCKROACHDB_ALLOCATION_PARAM] = allocation  # Endpoint and tunnel metadata come from the published config.
+    inputs[DEEPLOY_KEYS.PIPELINE_PARAMS] = params
+    saved = {identity[1]: instance for identity, instance in iter_instances(pipeline) if self._is_cockroachdb_plugin_instance(instance)}
+    for plugin in inputs[DEEPLOY_KEYS.PLUGINS]:
+      if not self._is_cockroachdb_plugin_instance(plugin):
+        continue
+      source = saved.get(self._cockroachdb_request_instance_id(plugin))
+      if source is None:
+        raise ValueError("Force edit requires the saved R1DB component identity.")
+      env = plugin.setdefault("ENV", {})
+      allowed_legacy = self._cockroachdb_config_uses_legacy_compat_credentials(source)
+      source_env = source.get("ENV", {})
+      for key in COCKROACHDB_REQUIRED_AUTH_ENV_KEYS:
+        env.setdefault(key, source_env.get(key))  # Keep omitted SQL settings; explicitly signed edits still validate.
+      self._validate_cockroachdb_auth_env(env, allow_legacy_reserved_user=allowed_legacy)
+      if env["CRDB_USER"] != source_env.get("CRDB_USER") and env["CRDB_USER"].strip().lower() in COCKROACHDB_RESERVED_USERS:
+        raise ValueError("Force edit cannot assign a different reserved SQL user.")
+      for key in COCKROACHDB_TOPOLOGY_ENV_KEYS:
+        if key in source_env:
+          env[key] = source_env[key]
+      env["CRDB_SECURE"] = "true"
+      for key in COCKROACHDB_SLOT_ENV_KEYS:
+        env.pop(key, None)  # Node and bootstrap material must exist only in the associated slot overlay.
+      for key in ("VOLUMES", "FILE_VOLUMES", "FIXED_SIZE_VOLUMES"):
+        if key in source:
+          plugin[key] = self.deepcopy(source[key])  # Keep the managed database's on-disk identity.
+        else:
+          plugin.pop(key, None)
+      self._canonicalize_per_node_config_key(plugin)
+      self._validate_cockroachdb_per_node_auth_overlays(plugin)
+      default, by_index, by_node = self._normalize_per_node_config(plugin.get(CANONICAL_PER_NODE_CONFIG_KEY))
+      protected_env = (*COCKROACHDB_SLOT_ENV_KEYS, *COCKROACHDB_TOPOLOGY_ENV_KEYS)
+      for settings in (plugin, default, *by_index.values(), *by_node.values()):
+        if set(settings.get("DYNAMIC_ENV") or {}) & set(protected_env):
+          raise ValueError("Force edit cannot override managed R1DB settings through dynamic environment variables.")
+        if settings is not plugin:
+          overlay_env = settings.get("ENV") or {}
+          for key in protected_env:
+            overlay_env.pop(key, None)  # Keep the existing selector and unrelated settings in their original scopes.
+          if not overlay_env:
+            settings.pop("ENV", None)
+      by_node = {node: settings for node, settings in by_node.items() if settings}
+      for index, node in enumerate(targets):
+        slot = self._cockroachdb_slot_env_sources(source, previous[index], index)
+        required = ("CF_TUNNEL_TOKEN", *COCKROACHDB_CERT_ENV_KEYS)
+        if index == 0:
+          required += COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
+        if any(not isinstance(slot.get(key, (None,))[0], str) or not slot[key][0] for key in required):
+          raise ValueError("The saved R1DB slot has incomplete tunnel or certificate material.")
+        selector = next((address for address in lookup_keys(node) if address in by_node), node)
+        # Core selects one by-node spelling, so consolidate that spelling without moving another worker's settings.
+        overlay_env = by_node.setdefault(node, by_node.pop(selector, {}) or {}).setdefault("ENV", {})
+        overlay_env.update({key: slot[key][0] for key in required})
+        overlay_env["CRDB_NODE_ID"] = str(index + 1)
+      plugin[CANONICAL_PER_NODE_CONFIG_KEY] = {"default": default, "byIndex": {str(i): v for i, v in by_index.items()}, "byNode": by_node}
+
   def _prepare_managed_service_secure_config(
     self,
     service_kind,
@@ -5510,8 +5691,31 @@ class _DeeployMixin:
     prior_pipeline=None,
     current_identity_aliases=None,
     match_prior_instance=False,
+    force_edit=False,
+    cockroach_slots=None,
   ):
-    """Reconstruct the complete current bundle from exact placeholder paths."""
+    """Reconstruct the current secret bundle from exact placeholder paths.
+
+    Parameters
+    ----------
+    job_id, redacted_pipeline, new_job_secrets, prior_bundle, prior_pipeline
+      Job scope, desired masked config, new values, and authenticated previous bundle and config.
+    current_identity_aliases, match_prior_instance
+      Previously verified component mappings or a requirement to use the exact prior row.
+    force_edit : bool, optional
+      Require fresh unrelated credentials for any per-index selector that changes recipients.
+    cockroach_slots : dict, optional
+      Verified target address to previous address and index mapping for the managed credentials alone.
+
+    Returns
+    -------
+    dict
+      The complete protected bundle for this deployment.
+
+    Examples
+    --------
+    >>> custodian._build_complete_dauth_job_secret_bundle(1, config, new_values)  # doctest: +SKIP
+    """
     prior_job_secrets = {}
     if isinstance(prior_bundle, dict):
       candidate = prior_bundle.get("job_secrets")
@@ -5519,6 +5723,9 @@ class _DeeployMixin:
         prior_job_secrets = candidate
     if not isinstance(new_job_secrets, (dict, list)):
       new_job_secrets = {}
+
+    prior_nodes = (prior_pipeline or {}).get("DEEPLOY_SPECS", {}).get("current_target_nodes", [])
+    new_nodes = redacted_pipeline.get("DEEPLOY_SPECS", {}).get("current_target_nodes", [])
 
     saved_positions = {}  # Index the authenticated source rows once for identity-aware reconciliation.
     source = prior_pipeline if isinstance(prior_pipeline, dict) else {}
@@ -5530,7 +5737,29 @@ class _DeeployMixin:
     unresolved = []
     for path in self._iter_deeploy_dauth_placeholder_paths(redacted_pipeline):
       found, value = self._get_dauth_secret_fragment_value(new_job_secrets, path)
+      if (cockroach_slots and len(path) == 9 and path[0] == "PLUGINS" and path[2] == "INSTANCES"
+          and path[4:6] == [CANONICAL_PER_NODE_CONFIG_KEY, "byNode"] and path[6] in cockroach_slots
+          and path[7] == "ENV" and path[8] in COCKROACHDB_SLOT_SECRET_KEYS
+          and self._is_cockroachdb_plugin_instance(redacted_pipeline["PLUGINS"][path[1]]["INSTANCES"][path[3]])):
+        saved = saved_positions.get(self._dauth_secret_path_identity(redacted_pipeline, path), ())
+        found, value = False, None  # The incoming secret fragment cannot reassign credentials between slots.
+        if len(saved) == 1:
+          pi, ii, instance = saved[0]
+          node, index = cockroach_slots[path[6]]
+          slot = self._cockroachdb_slot_env_sources(instance, node, index)
+          if path[-1] in slot and (index == 0 or path[-1] not in COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS):
+            found, value = self._get_dauth_secret_fragment_value(prior_job_secrets, ["PLUGINS", pi, "INSTANCES", ii, *slot[path[-1]][1]])
+        if not found or not value or value == DEEPLOY_DAUTH_SECRET_PLACEHOLDER:
+          unresolved.append("/".join(str(part) for part in path))
+        else:
+          self._set_dauth_secret_fragment_value(complete, path, value)
+        continue  # No generic positional fallback for an unresolved managed slot.
       if not found:
+        if (force_edit and len(path) >= 7 and path[4] in PER_NODE_CONFIG_KEYS and path[5] in ("byIndex", "BY_INDEX")):
+          index = int(path[6])  # Selector validation established a nonnegative slot before preparation.
+          if index >= min(len(prior_nodes), len(new_nodes)) or prior_nodes[index] != new_nodes[index]:
+            unresolved.append("/".join(str(part) for part in path))
+            continue  # Only managed slot credentials can be inherited through a changed selector.
         identity = self._dauth_secret_path_identity(redacted_pipeline, path)
         saved_identity = saved_instance_identity(identity, saved_positions, current_identity_aliases)
         prior_path = path

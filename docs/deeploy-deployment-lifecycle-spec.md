@@ -770,6 +770,33 @@ runtime commands, synchronization, and managed services make a job ineligible.
 Deeploy uses the normal readiness and shutdown behavior of each component. The
 signer attests that the app can run while a previous copy may still be active.
 
+### Force edit for an existing job
+
+For a read-only Force edit review, send `replacement_mode: "force_edit_v1"`
+with the signed preview. A capable response identifies that mode and carries
+`proposal.mode` for an available review. Earlier oracles omit the mode. The
+signed update uses the `force edit pipeline` wallet message and submits
+`repair: {force_edit: true, accept_unconfirmed_stop: true, accept_data_loss: true, proposal}`.
+The wallet names the job, warns that a previous copy may still run, and asks
+the signer to take responsibility for backup, migration and recovery.
+
+The worker receives `start_force_edit_v1`. Local volumes are permitted and a
+retained worker keeps its saved instance IDs. The new worker uses its own
+local volumes. One-time actions and active synchronization remain ineligible.
+An earlier worker rejects the dedicated action. Status keeps the historical
+replacement mutation and reports `replacement_mode: "force_edit_v1"`.
+
+For managed CockroachDB, retained workers keep their ordered cluster slots.
+The coordinator fills a vacated slot using the saved tunnel, volume declaration,
+and protected certificate bundle. dAuth resolves the protected values from
+the authorized cluster slot and validates the recipient's licensed revision.
+The encrypted secret response retains the existing revision-level scope. At
+runtime each node selects its own slot's effective environment. Certificate
+regeneration is a separate operation. Data migration, quorum recovery and
+handling previous writers remain the operator's responsibility.
+
+### Reviewed replacement authorization and recovery
+
 A fresh submission recomputes the signed review from current saved state. The
 signed executor must be registered. A fallback to that executor requires a
 fresh presence check of the recomputed original when it remains registered.

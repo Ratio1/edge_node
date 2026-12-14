@@ -7,8 +7,8 @@ from .dauth_registry import dauth_registry_write_kwargs
 from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
-  fallback_prior_publication, _matches_history_publication,
-  SIGNATURE_KEYS, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
+  fallback_prior_publication, force_edit_replica_layout, _matches_history_publication,
+  SIGNATURE_KEYS, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
 )
 from extensions.business.deeploy.failed_create_recovery import check_failed_source, source_components
 from extensions.business.deeploy.relink_placement import relink_configs, relink_pipeline
@@ -116,10 +116,13 @@ def _stateless_fallback_grant(operation):
   """
   if operation.get("stateless_fallback") is True:
     # Keep mutable phase, counters and worker reports outside the immutable custody binding.
-    return {key: copy.deepcopy(operation.get(key)) for key in (
+    grant = {key: copy.deepcopy(operation.get(key)) for key in (
       "request_id", "request_hash", "plan_cid", "previous_pipeline_cid", "previous_revision",
       "predecessor_pointer_signature", "repair_parent",
     )}
+    if operation.get("replacement_mode") == FORCE_EDIT_MODE:
+      grant["replacement_mode"] = FORCE_EDIT_MODE  # Older custody records keep their exact serialized shape.
+    return grant
   return None
 
 
@@ -200,6 +203,10 @@ class _DauthDeploymentSecretsMixin:
     if "stateless_fallback" in operation and (operation.get("mutation") != STATELESS_REPLACEMENT
                                                 or operation["stateless_fallback"] is not True):
       raise ValueError("Invalid offline stateless custody operation.")
+    if "replacement_mode" in operation and (operation["replacement_mode"] != FORCE_EDIT_MODE
+        or operation.get("mutation") != STATELESS_REPLACEMENT or operation["kind"] != "update"
+        or body.get("node_aliases") or body.get("identity_aliases") or body.get("active_attempt") == "restore"):
+      raise ValueError("Invalid Force edit custody operation.")
     if operation.get("mutation") in ("same_host_repair_v1", *STATELESS_MUTATIONS, RESOURCE_REDISTRIBUTION):
       if not isinstance(operation.get("phase"), str):
         raise ValueError("Invalid repair custody phase.")
@@ -371,6 +378,8 @@ class _DauthDeploymentSecretsMixin:
     """
     from naeural_core.business.deployment_lifecycle import stateless_worker_identities
 
+    force_edit = operation.get("replacement_mode") == FORCE_EDIT_MODE
+    validation = {"force_edit": True} if force_edit else {}
     previous_cid = operation.get("previous_pipeline_cid")
     if (not previous_cid or not operation.get("request_id") or plan["previous_configs"]
         or body.get("node_aliases") or body.get("identity_aliases") or body.get("active_attempt") == "restore"):
@@ -407,10 +416,19 @@ class _DauthDeploymentSecretsMixin:
           or set(frozen) != set(operation.get("handoff_previous_nodes", ()))
           or not set(frozen).issubset(operation.get("reviewed_previous_nodes", ()))):
         raise ValueError("The offline replacement changed the previous worker scope.")
-      components = stateless_worker_identities(prior)
-      for config in (prior, *plan["configs"].values(), *frozen.values()):
-        if config["DEEPLOY_SPECS"].get("service_kind") or stateless_worker_identities(config) != components:
-          raise ValueError("The offline replacement changed the stateless worker identity.")
+      components = stateless_worker_identities(prior, **validation)
+      if force_edit:
+        for config in frozen.values():
+          stateless_worker_identities(config, **validation)  # Check local data eligibility without trusting archived commands.
+          if force_edit_replica_layout(config) != force_edit_replica_layout(prior):
+            raise ValueError("Force edit changed the saved worker layout.")
+        for node, config in plan["configs"].items():
+          if stateless_worker_identities(config, **validation) != stateless_worker_identities(frozen.get(node, prior), **validation):
+            raise ValueError("Force edit changed a worker's component identity.")
+      else:
+        for config in (prior, *plan["configs"].values(), *frozen.values()):
+          if config["DEEPLOY_SPECS"].get("service_kind") or stateless_worker_identities(config) != components:
+            raise ValueError("The offline replacement changed the stateless worker identity.")
       for config in frozen.values():
         _, secrets = self._extract_and_redact_deeploy_dauth_secrets(config)
         if (str(config["DEEPLOY_SPECS"].get("job_id")) != job_id or config.get("NAME") != operation["app_id"]
@@ -459,7 +477,7 @@ class _DauthDeploymentSecretsMixin:
       for node in parent["previous_nodes"]:
         if node not in operation.get("reviewed_previous_nodes", ()):
           raise ValueError("The offline replacement omits a previous retirement worker.")
-        check_unconfirmed_stateless_worker(dict(parent, blocked_phase="retiring_previous"), node, historic)
+        check_unconfirmed_stateless_worker(dict(parent, blocked_phase="retiring_previous"), node, historic, **validation)
     return parent
 
   def _signed_handoff_row(self, row):
@@ -750,7 +768,10 @@ class _DauthDeploymentSecretsMixin:
               cid = row["plan_cid"]
               if cid not in historical_plans:
                 historical_plans[cid] = r1fs_documents.read_r1fs_document(self.r1fs, cid, timeout=10, pin=False)
-              check_unconfirmed_stateless_worker(row, node, historical_plans[cid])
+              check_unconfirmed_stateless_worker(
+                row, node, historical_plans[cid],
+                **({"force_edit": True} if operation.get("replacement_mode") == FORCE_EDIT_MODE else {}),
+              )
             if row["blocked_phase"] != "published_previous" and row["operation_id"] not in established:
               self._require_abandoned_deploy_erasure(job_id, row["operation_id"], revision=_revision_ref(row, "deploy"))
     if action == "prepare" and tracks_placement_handoff(operation):
@@ -1230,6 +1251,16 @@ class _DauthDeploymentSecretsMixin:
       if "pipelines" in prior_bundle:
         prior_bundle["pipelines"] = relink_configs(prior_bundle["pipelines"], node_aliases)
     aliases = {tuple(current): tuple(source) for current, source in body.get("identity_aliases", [])}
+    cockroach_slots = {}
+    force_edit = operation.get("replacement_mode") == FORCE_EDIT_MODE
+    if force_edit and self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS")):
+      targets = operation["nodes"]
+      allocation = self._force_edit_cockroachdb_allocation(prior_pipeline, targets)
+      if any(self._get_cockroachdb_allocation_from_specs(config["DEEPLOY_SPECS"]) != allocation
+             or config["DEEPLOY_SPECS"].get("current_target_nodes") != targets for config in plan["configs"].values()):
+        raise ValueError("Force edit custody requires the authenticated R1DB slot allocation.")
+      previous = prior_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]
+      cockroach_slots = {node: (previous[index], index) for index, node in enumerate(targets)}
     records = []
     for attempt, key, fragments in (
       # Only canonical custody can supply the original worker's secrets for a repair.
@@ -1251,6 +1282,7 @@ class _DauthDeploymentSecretsMixin:
           prior_bundle=prior_bundle, prior_pipeline=source,
           current_identity_aliases=aliases if attempt == "deploy" else None,
           match_prior_instance=operation.get("mutation") == RESOURCE_REDISTRIBUTION,
+          **({"force_edit": True, "cockroach_slots": cockroach_slots} if force_edit and attempt == "deploy" else {}),
         )
         bundle["job_secrets"] = self._merge_deeploy_dauth_secret_fragments(
           bundle["job_secrets"], node_bundle["job_secrets"], reject_conflicts=True,

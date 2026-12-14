@@ -2024,6 +2024,52 @@ class JobRepairHttpTests(unittest.TestCase):
     signature = account.sign_message(encode_defunct(text=message)).signature.to_0x_hex()
     return dict(payload, EE_HASH=digest, EE_ETH_SIGN=signature, EE_ETH_SENDER=account.address)
 
+  def test_force_edit_requires_its_wallet_domain_and_active_editor_permission(self):
+    """Verify role, wallet intent and exact-retry behavior at public admission.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Uses disposable signed requests and the existing verified custody fixture.
+
+    Examples
+    --------
+    >>> self.test_force_edit_requires_its_wallet_domain_and_active_editor_permission()  # doctest: +SKIP
+    """
+    request = self.replacement_request()
+    membership = dict(isActive=True, escrowOwner="owner", escrowAddress="escrow", permissions=4)
+    now = self._use_wallet_verification(lambda address: membership)
+    wallet = Account.create()
+    nonce = hex(now * 1000 - 1)
+    preview = self._sign_request(wallet, "get job repair preview", dict(
+      job_id=31, nonce=nonce, network=self.api.evm_network, replace_stateless=True, replacement_mode="force_edit_v1",
+    ))
+    reviewed = self.api.get_job_repair_preview(preview)
+    self.assertEqual((reviewed["status"], reviewed["proposal"]["mode"]), ("reviewable", "force_edit_v1"), reviewed)
+    payload = {key: value for key, value in request.items() if not key.startswith("EE_")}
+    payload["nonce"] = nonce
+    payload["repair"] = dict(force_edit=True, accept_unconfirmed_stop=True, accept_data_loss=True, proposal=reviewed["proposal"])
+    payload["plugins"][0]["VOLUMES"] = {"./saved": "/data"}
+    update = self._sign_request(wallet, "force edit pipeline", payload)
+    legacy = self._sign_request(wallet, "repair update pipeline", payload)
+    self.assertEqual(self.api.repair_update_pipeline(legacy)["status_code"], 400)
+    membership["permissions"] = 1  # Other escrow privileges do not permit editing a job.
+    blocked = self.api.get_job_repair_preview(preview)
+    self.assertEqual((blocked["status"], blocked["replacement_mode"]), ("blocked", "force_edit_v1"))
+    self.assertIn("permission", self.api.repair_update_pipeline(update)["error"]["message"])
+    self.replay.http.assert_not_called()
+    membership["permissions"] = 4
+    result = self.api.repair_update_pipeline(copy.deepcopy(update))
+    self.assertEqual(result["status_code"], 202, result)
+    admitted = self.replay.c._operation_records()[result["operation_id"]]
+    self.assertEqual(admitted["replacement_mode"], "force_edit_v1")
+    self.assertEqual(self.replay.c._operation_metadata(admitted, "deploy", "start")["action"], "start_force_edit_v1")
+    self.assertEqual(self.api.repair_update_pipeline(update)["operation_id"], result["operation_id"])
+
   def test_delegate_can_preview_and_submit_with_escrow_scoped_retry(self):
     delegate = Account.create()
     request = self.reviewed_update()

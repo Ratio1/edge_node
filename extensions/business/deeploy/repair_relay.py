@@ -28,7 +28,8 @@ class _RepairRelayMixin:
     proposal = request["repair"]["proposal"] if method == "update" else request
     coordinator = proposal.get("coordinator")
     parent_id = (proposal.get("parent") or {}).get("operation_id") if method == "update" else None
-    replacing = method == "update" and request["repair"].get("replace_stateless") is True
+    replacing = method == "update" and (request["repair"].get("force_edit") is True
+                                        or request["repair"].get("replace_stateless") is True)
     if not isinstance(coordinator, str) or (method == "update" and not replacing and not isinstance(parent_id, str)):
       return None
     if not self._is_repair_relay_oracle(coordinator):
