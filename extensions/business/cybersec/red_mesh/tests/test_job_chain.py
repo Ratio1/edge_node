@@ -680,3 +680,18 @@ def test_codex7_a_retry_that_queues_an_audit_only_end_drops_the_mark_so_verify_e
   assert job_chain.retry_end(plugin, stub, 3, "QmReport", {}) == (True, None)
   assert "audit_only" not in stub["chain_entries"]["test_ended"]  # the retry queued its row: no V1-only reading any more
   assert job_chain.chain_side(plugin, stub["chain_entries"]["test_ended"])["state"] == "stored"
+
+
+def test_codex9_a_recorded_side_whose_row_says_it_left_the_trail_never_verifies_ok_from_a_lagging_replica(recording):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  svc.tick(2000.0)
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  verify = lambda: job_chain.verify_entries(plugin, "job-1", job, b"report-bytes")
+  assert {kind: r["ok"] for kind, r in verify().items()} == {"job_start": True, "test": True}
+  refs = audit_chainref.ChainRefs(plugin, NAMESPACE)
+  for name in ("test_started", "test_ended"):  # the sweep found the slot taken by another entry; the old slot still reads the old entry
+    field = audit_chainref.row_field(audit_chainref.EVENT_TYPE, job["chain_entries"][name]["entry_hash"])
+    refs.put(field, {**refs.get(field), "in_trail": False})
+  assert {kind: (r["ok"], r.get("reason")) for kind, r in verify().items()} == {"job_start": (False, "not_in_trail"), "test": (False, "not_in_trail")}

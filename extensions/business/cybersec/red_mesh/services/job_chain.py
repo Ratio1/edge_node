@@ -383,6 +383,8 @@ def verify_entries(owner, job_id, job_record, report_bytes=None):
       result.update(ok=False, reason=broken)
     elif state == "failed":
       result.update(ok=False, reason="chain_failed")
+    elif state == "recorded" and row.get("in_trail") is False:
+      result.update(ok=False, reason="not_in_trail")  # the sweep found the slot taken by another entry: a lagging replica may still show the old one
     elif state == "recorded":
       verdict, chain_time = chain_service.check(owner, audit_chainref.EVENT_TYPE, pointer["entry_hash"])
       checks["chain_record"] = verdict
