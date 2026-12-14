@@ -40,6 +40,7 @@ from ..graybox.scenario_runtime import (
   build_graybox_worker_assignments,
   summarize_graybox_worker_assignments,
 )
+from . import audit_chainref, job_chain
 from .config import attestation_refusal, attestation_status_code, effective_attestation_request, get_graybox_budgets_config
 from .redmesh_registry import public_attestation, strip_plaintext
 from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
@@ -1455,11 +1456,12 @@ def announce_launch(
         "ics_safe_mode": ics_safe_mode, "target_allowlist": target_allowlist}})
   except Exception:
     return {"success": False, "error": "not_found", "status_code": 404}
-  def audit_launch_failure(reason):
+  def audit_launch_failure(reason, request_seq=None):
     if audit_decision is not None:
       owner._log_audit_event("scan_launched_failed", {"job_id": job_id, "actor": created_by_id,
         "tenant_id": binding.to_dict()["tenant_id"] if binding is not None else None,
-        "outcome": "failed", "reason": reason, "ref_seq": audit_decision["seq"]}, required=False)
+        "outcome": "failed", "reason": reason, "ref_seq": audit_decision["seq"],
+        **({"entry_facts": {"request_seq": request_seq}} if request_seq is not None else {})}, required=False)
 
   persisted_config, job_config_cid = persist_job_config_with_secrets(
     owner,
@@ -1512,17 +1514,32 @@ def announce_launch(
     actor=created_by_name,
     actor_type="user"
   )
-  owner._emit_timeline_event(job_specs, "started", "Scan started", actor=owner.ee_id, actor_type="node")
-  emit_lifecycle_event(
-    owner,
-    job_specs,
-    event_type="redmesh.job.started",
-    event_action="started",
-    event_outcome="success",
-    pass_nr=1,
-  )
+  # The start proof comes first: a refused launch announces nothing as started. Recording on (RM-313 Thin V2): the launcher writes
+  # `test_start_requested` and waits for its hash to be mined; no V1 `jobStarted` is sent. Recording off: the V1 start attestation, as before.
+  request_seq = None
+  recording = audit_chainref.recording_on(owner)
+  redmesh_job_start_attestation = None
 
-  if blockchain_attestation_enabled:
+  def announce_started():
+    owner._emit_timeline_event(job_specs, "started", "Scan started", actor=owner.ee_id, actor_type="node")
+    emit_lifecycle_event(
+      owner,
+      job_specs,
+      event_type="redmesh.job.started",
+      event_action="started",
+      event_outcome="success",
+      pass_nr=1,
+    )
+
+  announced = False
+  if blockchain_attestation_enabled and recording:
+    refusal, request_seq = job_chain.gate_launch(owner, job_specs, actor=created_by_id)
+    if refusal is not None:
+      audit_launch_failure(refusal["reason"] if refusal["reason"] != "audit_unavailable" else "attestation_failed", request_seq=request_seq)
+      return refusal
+  elif blockchain_attestation_enabled:
+    announce_started()  # recording off is V1 exactly: the start is announced before the attestation is asked for
+    announced = True
     try:
       redmesh_job_start_attestation = owner._submit_redmesh_job_start_attestation(
         job_id=job_id,
@@ -1536,20 +1553,21 @@ def announce_launch(
         audit_launch_failure("attestation_failed")
         return attestation_refusal(owner, job_specs, "Required job-start blockchain attestation was not submitted")
       job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
-      owner._emit_timeline_event(
-        job_specs, "blockchain_submit",
-        "Job-start attestation submitted",
-        actor_type="system",
-        meta={**public_attestation(redmesh_job_start_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
-      )
-      emit_attestation_status_event(
-        owner,
-        job_specs,
-        state="submitted",
-        network=owner.REDMESH_ATTESTATION_NETWORK,
-        tx_hash=redmesh_job_start_attestation.get("tx_hash"),
-        pass_nr=1,
-      )
+      if redmesh_job_start_attestation:
+        owner._emit_timeline_event(
+          job_specs, "blockchain_submit",
+          "Job-start attestation submitted",
+          actor_type="system",
+          meta={**public_attestation(redmesh_job_start_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
+        )
+        emit_attestation_status_event(
+          owner,
+          job_specs,
+          state="submitted",
+          network=owner.REDMESH_ATTESTATION_NETWORK,
+          tx_hash=redmesh_job_start_attestation.get("tx_hash"),
+          pass_nr=1,
+        )
     except Exception as exc:
       import traceback
       owner.P(
@@ -1572,6 +1590,9 @@ def announce_launch(
         "detail": f"Required job-start blockchain attestation failed (attestation status: {attestation_status_code(owner)})",
       }
 
+  if not announced:
+    announce_started()
+
   write_job_record = getattr(type(owner), "_write_job_record", None)
   try:
     if callable(write_job_record):
@@ -1581,6 +1602,17 @@ def announce_launch(
   except Exception:
     audit_launch_failure("job_write_failed")
     raise
+
+  # RM-313: the launcher's start entry (local audit trail content, written with recording on or off), after the job record exists; never
+  # raises. Its pointer goes on the job record.
+  if job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
+    try:
+      if callable(write_job_record):
+        write_job_record(owner, job_id, job_specs, context="launch_test_chain_entries")
+      else:
+        _job_repo(owner).put_job(job_id, job_specs)
+    except Exception as exc:
+      owner.P(f"[CHAIN] Job start pointer not saved ({type(exc).__name__}).", color='y')
 
   # RM-108 phase 5: admission never yields an unbound launch, so the response never lists the
   # other current jobs a pre-tenancy console once needed to find its own job in.
