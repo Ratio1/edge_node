@@ -1064,9 +1064,8 @@ class LLMInferenceApiPlugin(BasePlugin):
         jeeves_content['REPETITION_PENALTY'] = repeat_penalty
       jeeves_content.pop('REPEAT_PENALTY', None)
       jeeves_content.pop('MODEL', None)
-      # Reserve these wire fields regardless of how caller keys were cased.
+      # Only the instance can set the loopback privacy marker.
       jeeves_content.pop(PRIVATE_INFERENCE, None)
-      jeeves_content.pop('TARGET_SERVING_NAME', None)
       payload = {'JEEVES_CONTENT': jeeves_content}
       # Every LLM worker sees the request. Always bind private content to the
       # checked worker, even if the caller omitted the model or supplied a tag.

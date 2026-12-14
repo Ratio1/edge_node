@@ -5,7 +5,8 @@ Set `PRIVATE_INFERENCE` to the JSON boolean `true` in an `LLM_INFERENCE_API` ins
 inference, except for the exact legacy instance ID `phishops-email-drafts`, which stays private.
 Other values, including `0`, `1`, `null` and strings, cause private inference to refuse requests.
 Only the effective instance configuration, including the selected `PER_NODE_CONFIG` overlay,
-selects the profile. HTTP request parameters cannot change it or choose the physical worker.
+selects the profile. Edge selects the verified worker for private requests. Ordinary requests
+keep their existing model and explicit target routing.
 
 ## Instance configuration
 

@@ -407,15 +407,28 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
       "req", {"parameters": {"target_serving_name": "OTHER"}},
     ))
 
-  def test_request_kwargs_cannot_set_the_private_marker_or_target(self):
-    plugin = self._make_plugin(PRIVATE_INFERENCE=False)
-    payload = plugin.compute_payload_kwargs_from_predict_params("req", {"parameters": {
-      "pRiVaTe_InFeReNcE": True,
-      "target_serving_name": "ATTEMPTED-TARGET",
-    }})
-    self.assertNotIn("PRIVATE_INFERENCE", payload)
-    self.assertNotIn("PRIVATE_INFERENCE", payload["JEEVES_CONTENT"])
-    self.assertNotIn("TARGET_SERVING_NAME", payload["JEEVES_CONTENT"])
+  def test_request_kwargs_preserve_ordinary_routing_and_reserve_private_policy(self):
+    cases = (
+      (False, None, "CALLER-TARGET"),
+      (False, "alias", "LLAMA_CPP_GGUF"),
+      (True, None, "VERIFIED-PRIVATE-WORKER"),
+      (True, "alias", "VERIFIED-PRIVATE-WORKER"),
+    )
+    for private, model, expected_target in cases:
+      with self.subTest(private=private, model=model):
+        plugin = self._make_plugin(AI_ENGINE="llama_cpp_gguf", SERVED_MODELS=["alias"], PRIVATE_INFERENCE=private)
+        plugin._private_inference_target = lambda: "VERIFIED-PRIVATE-WORKER"
+        params = plugin.process_predict_params(
+          messages=[{"role": "user", "content": "synthetic request"}], temperature=0.7, max_tokens=16,
+          model=model, pRiVaTe_InFeReNcE=not private, target_serving_name="CALLER-TARGET",
+        )
+        payload = plugin.compute_payload_kwargs_from_predict_params("req", {"parameters": params})
+        self.assertEqual(payload["JEEVES_CONTENT"]["TARGET_SERVING_NAME"], expected_target)
+        self.assertNotIn("PRIVATE_INFERENCE", payload["JEEVES_CONTENT"])
+        if private:
+          self.assertIs(payload["PRIVATE_INFERENCE"], True)
+        else:
+          self.assertNotIn("PRIVATE_INFERENCE", payload)
 
   def test_private_validation_rejects_malformed_roles_without_echoing_them(self):
     plugin = self._make_plugin()
