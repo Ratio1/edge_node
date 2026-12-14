@@ -283,6 +283,7 @@ class ChainService:
     self._slow = False
     self._fit = {}  # event type -> the batch size to try first (the last halved size); simplicity: never grows back; revisit when fee caps change often
     self._cursor = 0  # where the next tick starts in the rotating list of rows to look up
+    self._missed = {}  # open field -> consecutive ticks its row read as absent (a lone transient miss never drops a marker)
     self._fin_high = {}  # tag -> the highest block number the tag ever answered: a load-balanced provider's answers are not monotonic
     self._cfg_err = None  # the config error code this node has noted, until the configuration is corrected
     self._cfg_sig = None  # a digest of what the start-up checks read: a change runs them again
@@ -629,16 +630,23 @@ class ChainService:
       self._backoff_until, self._backoff_n = 0.0, 0
 
   def _load(self, refs, now):
-    """The open rows of this node, oldest first, as `{field: row}`. An open field with no row is dropped only after `GRACE_SECONDS`: the
+    """The open rows of this node, oldest first, as `{field: row}`. An open field with no row is dropped only after `GRACE_SECONDS` and two ticks in a row that read no row: the
     append path writes the field first and the row a moment later, and a field dropped in between would leave the row, once written,
     with no open field (a crash before the post-append enqueue would make it unfindable)."""
     rows = {}
     for field in refs.open_fields():
       row = refs.get(field)
+      if row is not None:
+        self._missed.pop(field, None)
       if isinstance(row, dict) and chain_events.get(row.get("event_type")) is not None:
         rows[field] = row
       elif row is None and now - refs.open_since(field) >= GRACE_SECONDS:
-        refs.drop_open(field)
+        # simplicity: a missing row and a failed read look alike (CStore answers None for both); two ticks in a row must miss, so a lone
+        # transient miss keeps the marker. Revisit when the store can tell "absent" from "unreadable".
+        self._missed[field] = self._missed.get(field, 0) + 1
+        if self._missed[field] >= 2:
+          self._missed.pop(field, None)
+          refs.drop_open(field)
     return dict(sorted(rows.items(), key=lambda item: (item[1].get("stored_at", 0), item[0])))
 
   def _checks(self, refs, rows, now):

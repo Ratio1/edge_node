@@ -1200,7 +1200,31 @@ def test_c2_a_tick_between_the_open_field_and_the_row_does_not_orphan_the_row_an
   assert state_of(node, entry)["state"] == "sent" and len(chain.sent) == 1
   refs.add_open("audit_entry:" + "e" * 64, 1000.0)  # a field whose row never comes
   restarted.tick(1100.0 + chainref.GRACE_SECONDS)
-  assert "audit_entry:" + "e" * 64 not in refs.open_fields()
+  assert "audit_entry:" + "e" * 64 in refs.open_fields()  # one miss is not enough: it may be a failed read
+  restarted.tick(1110.0 + chainref.GRACE_SECONDS)
+  assert "audit_entry:" + "e" * 64 not in refs.open_fields()  # two misses in a row
+
+
+def test_f5_2_a_mined_row_waiting_for_finality_keeps_its_open_marker_through_one_failed_row_read():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  field = f"audit_entry:{entry['entry_hash']}"
+  svc.tick(1010.0)
+  chain.mine()  # mined, not final
+  real, misses = node.chainstore_hget, [1]
+
+  def flaky(**kwargs):
+    if kwargs.get("key") == field and kwargs.get("hkey") == svc.refs.rows_key and misses:
+      misses.pop()
+      return None  # one transient miss, long after the marker was written
+    return real(**kwargs)
+  node.chainstore_hget = flaky
+  svc.tick(1000.0 + 2 * chainref.GRACE_SECONDS)
+  assert field in svc.refs.open_fields()
+  node.chainstore_hget = real
+  chain.finalize()
+  svc.tick(1000.0 + 3 * chainref.GRACE_SECONDS)
+  assert state_of(node, entry)["state"] == "recorded"
 
 
 def test_d1_a_tick_with_rows_to_send_broadcasts_even_when_every_rpc_call_takes_600_ms(monkeypatch):
