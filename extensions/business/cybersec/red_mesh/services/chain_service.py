@@ -887,17 +887,18 @@ class ChainService:
       return False
     return True
 
-  def _drop_known(self, w3, cfg, refs, rows, event, chunk, now, until=None):
+  def _drop_known(self, w3, cfg, refs, rows, event, chunk, now, until=None, replace=False):
     """The rows of `chunk` that still need a transaction. A resend row whose transaction has a receipt is left to the settle step (a mined
     one is marked mined here). A hash the contract already holds at `latest` is not sent again (a no-op transaction costs gas and carries no
     event): its row becomes `sent`, with `mined_block` set to the current head (an upper bound: the hash is final once that block is), and
     settles as `recorded` with the chain time and no transaction link. Returns the rows that go out. `until` (a monotonic time) ends the
     checks: the first row is always checked, so every tick progresses. When the time is up the `stored` rows not yet checked go out with the
-    others (the contract skips a known hash, so the check is only a saving); a row to send again, already `sent`, waits for the next tick."""
+    others (the contract skips a known hash, so the check is only a saving). With `replace` every unchecked row goes out too: the replacement
+    of a transaction carries at least the hashes of the one it replaces, or the same nonce would displace the unchecked ones."""
     kept, head = [], None
     for index, (field, row) in enumerate(chunk):
       if until is not None and index and time.monotonic() >= until:
-        kept.extend((item, rows[item]) for item, _ in chunk[index:] if rows[item]["state"] == "stored")
+        kept.extend((item, rows[item]) for item, _ in chunk[index:] if replace or rows[item]["state"] == "stored")
         break
       row = rows[field]
       if row["state"] == "sent":
@@ -928,7 +929,7 @@ class ChainService:
       else:
         chunk = due[:event.batch]
       until = None if started is None else started + TICK_BUDGET_SECONDS - SEND_RESERVE_SECONDS
-      chunk = self._drop_known(w3, cfg, refs, rows, event, chunk, now, until)
+      chunk = self._drop_known(w3, cfg, refs, rows, event, chunk, now, until, bool(resend))
       if not chunk:
         continue
       if started is not None:

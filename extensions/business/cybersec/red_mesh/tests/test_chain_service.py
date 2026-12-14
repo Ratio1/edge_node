@@ -1212,7 +1212,7 @@ def test_d1_a_tick_with_rows_to_send_broadcasts_even_when_every_rpc_call_takes_6
   assert state_of(node, entries[0])["state"] == "sent"
 
 
-def test_d1_a_resend_row_not_yet_checked_when_the_budget_ends_is_not_sent_unchecked(monkeypatch):
+def test_d1_a_replacement_when_the_check_budget_ends_still_carries_every_hash_of_the_transaction_it_replaces(monkeypatch):
   node, chain, svc = make()
   entries = add_entries(node, 30)
   svc.tick(2000.0)
@@ -1221,7 +1221,7 @@ def test_d1_a_resend_row_not_yet_checked_when_the_budget_ends_is_not_sent_unchec
   _slow(monkeypatch, chain, lambda method: 0.6)
   svc.tick(2000.0 + chain_service.BACKOFF_SECONDS[0] + 1)
   resent = [hashes for _, hashes in chain.sent[1:]]
-  assert len(resent) == 1 and len(resent[0]) < 30  # the checked prefix is replaced; the rest waits for a later tick
+  assert len(resent) == 1 and resent[0] == hashes_of(entries)  # E5: the same nonce replaces the whole transaction; the unchecked rows go out with the checked ones
 
 
 def test_d2_a_failed_second_write_of_a_retry_does_not_lose_the_row_from_the_open_list():
