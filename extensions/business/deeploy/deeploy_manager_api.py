@@ -53,6 +53,7 @@ _CONFIG = {
   'ASSETS' : 'nothing', # TODO: this should not be required in future
   'REQUEST_TIMEOUT': 600,
   'DEPLOYMENT_READINESS_TIMEOUT': 900,
+  'BASE_CLOUDFLARE_URL': 'https://api.cloudflare.com',  # Same trusted provider endpoint used by Tunnel Manager.
 
   'DEEPLOY_VERBOSE' : 10,
   'LOG_REQUESTS': True,

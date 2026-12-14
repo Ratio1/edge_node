@@ -9,6 +9,7 @@ from naeural_core.utils.fastapi_utils import PostponedRequest
 
 from .deployment_operations import FORCE_EDIT_MODE, StaleReplacementReviewError
 from .job_repair import force_edit_runtime_supported
+from .r1db_tunnel_rotation import R1DB_TUNNEL_ROTATION
 
 
 _RELAY_KEY = "DEEPLOY_REPAIR_RELAY_V1"
@@ -150,6 +151,11 @@ class _RepairRelayMixin:
       if presence.get("replacement_mode") == FORCE_EDIT_MODE and pending["result"].get("replacement_mode") != FORCE_EDIT_MODE:
         return self._get_response({"status": "blocked", "replacement_mode": FORCE_EDIT_MODE,
                                    "reason": "The current Deeploy coordinator needs an upgrade to support Force edit."})
+      if (presence.get("proposal", {}).get(R1DB_TUNNEL_ROTATION) is True
+          and pending["result"].get(R1DB_TUNNEL_ROTATION) is not True):
+        proposal = dict(presence["proposal"])  # Only the reachable executor can advertise its capabilities.
+        proposal.pop(R1DB_TUNNEL_ROTATION)
+        return self._get_response(dict(presence, proposal=proposal))
       return self._get_response(presence)  # A verified timely reply remains evidence after the solver's deadline.
     if pending["deadline"] <= time.monotonic():
       self._repair_relay_pending.pop(relay_id, None)
@@ -319,7 +325,7 @@ class _RepairRelayMixin:
     if method == "preview" and request.get("coordinator") == self.bc.address:
       if request == {"coordinator": self.bc.address, "replacement_mode": FORCE_EDIT_MODE}:
         # An authenticated presence probe only attests runtime capability. It never authorizes or previews any job.
-        result = {"replacement_mode": FORCE_EDIT_MODE} if force_edit_runtime_supported() else {"status": "blocked"}
+        result = {"replacement_mode": FORCE_EDIT_MODE, R1DB_TUNNEL_ROTATION: True} if force_edit_runtime_supported() else {"status": "blocked"}
       else:
         result = self.get_job_repair_preview(request)
     elif method == "paid_preview" and request.get("coordinator") == self.bc.address:
