@@ -4,6 +4,7 @@ from unittest.mock import patch
 import pytest
 
 from extensions.business.cybersec.red_mesh.services import audit_chainref, job_chain
+from extensions.business.cybersec.red_mesh.services.audit_api import chain as chain_view
 from extensions.business.cybersec.red_mesh.services.audit_export import check_export, export_chain, verify_export
 from extensions.business.cybersec.red_mesh.tenancy import audit_verify
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
@@ -364,13 +365,26 @@ def test_the_entry_detail_checks_the_chain_and_answers_hash_mismatch_unavailable
   assert detail("alice")["status_code"] == 404  # a tenant reader names its tenant
 
 
-def test_a_row_that_fails_validation_never_shows_its_body_to_another_tenant(recording):
+@pytest.mark.parametrize("path", ["stored_row_fails_its_own_check", "validation_fails_after_the_read", "chain_check_says_hash_mismatch"])
+def test_a_row_that_fails_validation_shows_another_tenant_nothing_derived_from_it(recording, path):
   plugin, chain, svc = recording
-  entry = job_chain.write_entry(plugin, "test_ended", specs(plugin), {"job_pass": 1}, tenant_id="tenant-y")  # tenant A = tenant-y
+  corrupt = path == "stored_row_fails_its_own_check"
+  entry = job_chain.write_entry(plugin, "test_ended", specs(plugin), {"job_pass": 1}, tenant_id="tenant-y" if corrupt else "tenant-x")  # tenant A = tenant-y
+  settle(svc, chain, 2000.0)
+  settle(svc, chain, 2100.0)  # the row has a transaction, block and node
   store = CstoreAuditStore(plugin, NAMESPACE)
-  plugin.chainstore_hset(hkey=store.chain_key, key=f"{entry['seq']:012d}", value={**store.raw_entry(entry["seq"]), "tenant_id": "tenant-x"})  # A's body and hash under B's id
-  reply = plugin.get_audit_entry(entry["seq"], {"account_id": "alice"}, tenant_id="tenant-x")["data"]
-  assert reply["chain_check"] == "hash_mismatch" and "entry" not in reply and "node_facts" not in reply
+  if corrupt:
+    plugin.chainstore_hset(hkey=store.chain_key, key=f"{entry['seq']:012d}", value={**store.raw_entry(entry["seq"]), "tenant_id": "tenant-x"})  # A's body and hash under B's id
+  ask = lambda: plugin.get_audit_entry(entry["seq"], {"account_id": "alice"}, tenant_id="tenant-x")["data"]
+  if path == "validation_fails_after_the_read":
+    with patch.object(chain_view, "validate_entry", side_effect=ValueError("bad")):
+      reply = ask()
+  elif path == "chain_check_says_hash_mismatch":
+    with patch.object(chain_view.chain_service, "check", return_value=("hash_mismatch", None)):
+      reply = ask()
+  else:
+    reply = ask()
+  assert reply == {"seq": entry["seq"], "chain_check": "hash_mismatch"}
 
 
 def test_the_export_reply_carries_each_rows_chain_state_and_masked_flag_beside_an_unchanged_document(recording):

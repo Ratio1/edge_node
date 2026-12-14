@@ -130,17 +130,18 @@ def entry_detail(owner, store, seq, tenant_id, admin):
       validate_entry(entry, store.namespace)
     except Exception:
       verdict = "hash_mismatch"
-  refs = _refs(owner, store.namespace)
-  try:
-    row = row_of(refs, entry)
-  except Exception:
-    row = None
   if verdict is None:
     verdict, _ = chain_service.check(owner, audit_chainref.EVENT_TYPE, entry["entry_hash"])
+  if verdict == "hash_mismatch" and not admin:
+    # A row that fails validation may carry another tenant's content under this tenant's id: a tenant reader gets nothing derived from it
+    # (no entry, node facts, hash, chain row), only the check result and what it sent itself.
+    return {"seq": seq, "chain_check": verdict}
+  try:
+    row = row_of(_refs(owner, store.namespace), entry)
+  except Exception:
+    row = None
   shown = entry if admin else mask_node_facts(entry)
   detail = {"seq": seq, "entry_hash": entry["entry_hash"], "chain_check": verdict, "chain": chain_of(row)}
-  if verdict == "hash_mismatch" and not admin:
-    return detail  # a row that fails validation may carry another tenant's body under this tenant's id: a tenant reader gets no body
   detail["entry"] = shown
   for key in ("node_facts", "node_facts_masked"):
     if key in shown:
