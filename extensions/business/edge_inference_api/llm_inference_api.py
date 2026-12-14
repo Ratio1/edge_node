@@ -184,21 +184,15 @@ class LLMInferenceApiPlugin(BasePlugin):
     proposed = {key.upper(): value for key, value in upstream_config.items() if key.upper() in selector_keys}
     installed = {key.upper(): value for key, value in self.get_upstream_config().items() if key.upper() in selector_keys}
     # Compare representations to distinguish bools from numbers before Core's equality shortcut.
-    # Recheck rejected edits so a corrected selection can resume the same instance.
-    blocked = getattr(self, '_private_inference_update_blocked', False)
-    if repr(proposed) == repr(installed):
-      if blocked:
-        self._private_inference_update_blocked = False  # The operator restored the installed selection.
-    else:
+    refused = False
+    if repr(proposed) != repr(installed):
       installed_private = (is_legacy_private_instance(self.get_instance_id())
                            or self._private_inference_setting() is not False)
-      bases = [self._instance_config_unmaterialized]
-      if installed.keys() - proposed.keys():
-        # Core keeps prior values on live updates. Also check the full declaration
-        # as it would resolve on restart when a selector source was removed.
-        bases.append(self._default_config)
+      refused = True
       try:
-        for base in bases:
+        # Check both Core's accumulated live merge and the complete declaration on restart.
+        # A previous same-mode edit may already have removed a source that Core still retains.
+        for base in (self._instance_config_unmaterialized, self._default_config):
           if self._environment_variables:
             base = self._merge_prepare_config(default_config=base, delta_config=self._environment_variables)
           candidate = self._merge_prepare_config(default_config=base, delta_config=proposed)
@@ -208,15 +202,17 @@ class LLMInferenceApiPlugin(BasePlugin):
           if type(selection) is not bool or installed_private != proposed_private:
             break
         else:
-          self._private_inference_update_blocked = False  # Same mode can apply updated controls.
-          return super().maybe_update_instance_config(upstream_config, session_id, modified_by_addr, modified_by_id)
+          refused = False  # Both configurations keep the installed mode.
       except ValueError:
         # An invalid overlay cannot establish the new effective privacy policy.
         pass
-      self._private_inference_update_blocked = True
-      if not blocked:
+    if refused != getattr(self, '_private_inference_update_blocked', False):
+      self._private_inference_update_blocked = refused
+      if refused:
         self.P('Live private inference update refused. Use a boolean selector and recreate the instance to change modes.', color='r')
+    if refused and upstream_config.get('INSTANCE_COMMAND') in (None, '', [], {}):
       return
+    # Core consumes a pending command without applying any accompanying configuration changes.
     super().maybe_update_instance_config(upstream_config, session_id, modified_by_addr, modified_by_id)
 
   def _materialize_per_node_config(self, instance_config):

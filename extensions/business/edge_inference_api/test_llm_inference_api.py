@@ -2,6 +2,7 @@ import unittest
 from copy import deepcopy
 from inspect import signature
 from pathlib import Path
+from unittest.mock import patch
 
 from extensions.business.edge_inference_api.test_base_inference_api_balancing import BaseInferenceApiPlugin
 
@@ -204,6 +205,36 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
       with self.subTest(candidate=candidate):
         with self.assertRaisesRegex(ValueError, "private-serving log policy"):
           plugin._materialize_per_node_config(candidate)  # pylint: disable=protected-access
+
+  def test_private_selector_removal_checks_the_complete_declared_mode(self):
+    plugin = self._make_plugin(PRIVATE_INFERENCE=True)
+    installed = {"PER_NODE_CONFIG": {"default": {"PRIVATE_INFERENCE": True}}}
+    plugin.get_upstream_config = lambda: installed
+    plugin._default_config = {"PRIVATE_INFERENCE": False}
+    plugin._environment_variables = None
+    # Core's accumulated live merge still has the redundant root selector from an older declaration.
+    plugin._instance_config_unmaterialized = {**installed, "PRIVATE_INFERENCE": True}
+    proposed = {"PER_NODE_CONFIG": {"default": {}}}
+
+    def merge(_instance, default_config=None, delta_config=None):
+      return deepcopy({**default_config, **delta_config})
+
+    def materialize(_instance, candidate):
+      return {**candidate, **candidate["PER_NODE_CONFIG"]["default"]}
+
+    with (patch.object(_FakeBasePlugin, "_merge_prepare_config", merge, create=True),
+          patch.object(_FakeBasePlugin, "_materialize_per_node_config", materialize),
+          patch.object(_FakeBasePlugin, "maybe_update_instance_config", create=True) as update):
+      plugin.maybe_update_instance_config(proposed)
+      self.assertTrue(plugin._private_inference_update_blocked)
+      update.assert_not_called()
+      # An accompanying command still follows Core's command-only update branch.
+      command = {**proposed, "INSTANCE_COMMAND": "RELOAD"}
+      plugin.maybe_update_instance_config(command)
+      self.assertTrue(plugin._private_inference_update_blocked)
+      update.assert_called_once_with(command, None, None, None)
+      plugin.maybe_update_instance_config(installed)
+      self.assertFalse(plugin._private_inference_update_blocked)
 
   def test_top_k_and_seed_validation_is_bounded_and_rejects_booleans(self):
     plugin = self._make_plugin()
