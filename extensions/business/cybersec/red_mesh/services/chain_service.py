@@ -933,11 +933,16 @@ class ChainService:
         continue
       if started is not None:
         w3 = self._w3(cfg, time.monotonic())  # the signing and the broadcast have a budget of their own: the checks never use it up
-      try:
-        sent = self._broadcast(w3, cfg, refs, rows, event, chunk, now, replace=bool(resend))
-      except registry.RegistryError as exc:
-        self._mark_reason(refs, rows, chunk, _code_of(exc))
-        raise
+      while True:
+        try:
+          sent = self._broadcast(w3, cfg, refs, rows, event, chunk, now, replace=bool(resend))
+        except registry.RegistryError as exc:
+          if _code_of(exc) == "over_cost_cap" and len(chunk) > 1 and not resend:
+            chunk = chunk[:len(chunk) // 2]  # a smaller batch may fit the cap; a replacement keeps the hashes of its transaction
+            continue
+          self._mark_reason(refs, rows, chunk, _code_of(exc))
+          raise
+        break
       if sent is not None:
         summary["sent"] += len(chunk)
       return

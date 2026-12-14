@@ -1270,6 +1270,21 @@ def test_e1_a_retry_during_a_tick_is_not_undone_by_the_tick_dropping_the_open_ma
   assert state_of(node, entry)["state"] == "stored" and field in refs.open_fields()  # the retry's marker stands: the row is sent later
 
 
+def test_e3_a_batch_over_the_cost_cap_is_halved_until_it_fits_and_one_hash_over_the_cap_stays_refused():
+  node, chain, svc = make(attestation={"MAX_TX_COST_WEI": 3 * 10 ** 14})
+  chain.rpc_eth_estimateGas = lambda tx: hex(20000 + 10000 * ((len(tx["data"]) - 2) // 2 - 68) // 32)  # the gas grows with the hashes
+  entries = add_entries(node, 64)
+  svc.tick(2000.0)
+  assert len(chain.sent) == 1 and 0 < len(chain.sent[0][1]) < 64 and chain.sent[0][1] == hashes_of(entries[:len(chain.sent[0][1])])
+  sent = len(chain.sent[0][1])
+  svc.tick(2005.0)  # the rest follows, oldest first
+  assert chain.sent[1][1] == hashes_of(entries[sent:sent + len(chain.sent[1][1])])
+  node, chain, svc = make(attestation={"MAX_TX_COST_WEI": 10 ** 9})
+  add_entries(node, 4)
+  svc.tick(2000.0)
+  assert chain.sent == [] and svc.last_error["code"] == "over_cost_cap"  # not even one hash fits: the existing refusal
+
+
 def test_d5_a_confirmed_hash_is_recorded_without_a_link_when_the_receipt_lookup_raises():
   node, chain, svc = make()
   entry = add_entries(node, 1)[0]
