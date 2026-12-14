@@ -1721,7 +1721,7 @@ class _DeploymentOperationsMixin:
                                 for record in records):
       raise DeploymentConflictError("A previous deployment still has unconfirmed cleanup for this paid job.")
     if kind == "update" and outstanding_handoffs(records) and not stateless_handoff:
-      raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review stateless replacement or delete the entire job.")
+      raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review replacement or delete the entire job.")
     if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent)
            and not foreign_stateless_child(record, records, terminal=True) for record in records):
       raise DeploymentConflictError("A deployment operation or recovery is already active for this job.")
@@ -2494,7 +2494,8 @@ class _DeploymentOperationsMixin:
               or not self._matches_stateless_replacement_review(current, proposal)):
             raise StaleReplacementReviewError("The previous placement changed during replacement review.")
           if fallback:
-            self._save_operation(operation, message="Preparing stateless replacement while its previous coordinator is unavailable.")
+            mode = "Force edit" if operation.get("replacement_mode") == FORCE_EDIT_MODE else "stateless replacement"
+            self._save_operation(operation, message=f"Preparing {mode} while its previous coordinator is unavailable.")
           elif parent:
             existing = self._hold_repair_parent(operation, replacement)
             if existing:
@@ -2502,7 +2503,8 @@ class _DeploymentOperationsMixin:
           else:
             if self._get_pipeline_from_cstore(job_id) != operation["previous_pipeline_cid"]:
               raise StaleReplacementReviewError("The published job changed during replacement review.")
-            self._save_operation(operation, message="Preparing stateless replacement.")
+            mode = "Force edit" if operation.get("replacement_mode") == FORCE_EDIT_MODE else "stateless replacement"
+            self._save_operation(operation, message=f"Preparing {mode}.")
       else:
         self._save_operation(operation, message="Preparing durable deployment data.")
       self._deployment_secret_request(
@@ -2746,6 +2748,8 @@ class _DeploymentOperationsMixin:
       metadata.update(action="start_repaired_worker_v1", parent_operation_id=operation["repair_parent"]["operation_id"],
                       previous_revision=operation["previous_revision"])
     if action == "start" and operation.get("mutation") in STATELESS_MUTATIONS:
+      if "replacement_mode" in operation and operation["replacement_mode"] != FORCE_EDIT_MODE:
+        raise ValueError("Unsupported reviewed replacement mode.")
       # Released workers cannot interpret a Force edit command as a stateless or ordinary start.
       metadata["action"] = ("start_force_edit_v1" if operation.get("replacement_mode") == FORCE_EDIT_MODE
                             else "start_stateless_replacement_v1")

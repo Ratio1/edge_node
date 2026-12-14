@@ -4612,6 +4612,13 @@ class _DeeployMixin:
     allocation["nodeOrder"] = list(targets)
     for tunnel in allocation["internalTunnels"]:
       tunnel["nodeAddress"] = targets[tunnel["index"] - 1]  # Preserve endpoint, index, and tunnel ownership.
+      tunnel.pop("token", None)  # Runtime credentials stay in dAuth, including for historical allocation formats.
+    for key in ("clientTunnel", "dashboardTunnel"):
+      endpoint = allocation.get(key)
+      if endpoint is not None:
+        if not isinstance(endpoint, dict):
+          raise ValueError("The saved R1DB client or dashboard tunnel is malformed.")
+        endpoint.pop("token", None)
     return allocation
 
   def _cockroachdb_slot_env_sources(self, instance, node, index):
@@ -4634,12 +4641,13 @@ class _DeeployMixin:
     """
     overlay_key = next((key for key in PER_NODE_CONFIG_KEYS if key in instance), CANONICAL_PER_NODE_CONFIG_KEY)
     overlays = self._runner_storage_overlays({CANONICAL_PER_NODE_CONFIG_KEY: instance.get(overlay_key)})
+    settings = [((), instance)]  # Base settings precede default, indexed, and address-specific overlays.
+    for selector in (("default", None), ("index", index), ("node", node)):
+      path, overlay = self._match_runner_storage_overlay(overlays, selector)
+      if path:
+        settings.append(((overlay_key, *path), overlay))
     sources = {}
-    for prefix, section in [((), instance), *[
-        ((overlay_key, *path), overlay)
-        for selector in (("default", None), ("index", index), ("node", node))
-        for path, overlay in [self._match_runner_storage_overlay(overlays, selector)] if path
-    ]]:
+    for prefix, section in settings:
       env_key = next((key for key in section if key.upper() == "ENV"), "ENV")
       for key, value in (section.get(env_key) or {}).items():
         if key in COCKROACHDB_SLOT_ENV_KEYS:
@@ -4671,6 +4679,22 @@ class _DeeployMixin:
     supplied = params.get(COCKROACHDB_ALLOCATION_PARAM)
     if supplied is not None and (not isinstance(supplied, dict) or supplied.get("nodeOrder") not in (previous, targets)):
       raise ValueError("The reviewed R1DB node order does not match the selected workers.")
+    if supplied is not None:
+      # Compare cluster identity while allowing redacted tokens and the reviewed slot addresses.
+      tunnel_fields = ("id", "tunnelId", "originHostname", "publicEndpoint", "alias")
+      supplied_tunnels = supplied.get("internalTunnels")
+      if not isinstance(supplied_tunnels, list) or any(
+          not isinstance(tunnel, dict) or type(tunnel.get("index")) is not int or not 1 <= tunnel["index"] <= len(targets)
+          or tunnel.get("nodeAddress") != supplied["nodeOrder"][tunnel["index"] - 1] for tunnel in supplied_tunnels
+      ):
+        raise ValueError("The reviewed R1DB tunnel allocation is invalid.")
+      expected = {tunnel["index"]: tuple(tunnel.get(field) for field in tunnel_fields) for tunnel in allocation["internalTunnels"]}
+      reviewed = {tunnel.get("index"): tuple(tunnel.get(field) for field in tunnel_fields) for tunnel in supplied_tunnels}
+      if (len(supplied_tunnels) != len(expected) or reviewed != expected
+          or any(not isinstance(supplied.get(name) or {}, dict)
+                 or (supplied.get(name) or {}).get("url") != (allocation.get(name) or {}).get("url")
+                 for name in ("clientTunnel", "dashboardTunnel"))):
+        raise ValueError("Force edit must keep the saved R1DB tunnel allocation.")
     params[COCKROACHDB_ALLOCATION_PARAM] = allocation  # Endpoint and tunnel metadata come from the published config.
     inputs[DEEPLOY_KEYS.PIPELINE_PARAMS] = params
     saved = {identity[1]: instance for identity, instance in iter_instances(pipeline) if self._is_cockroachdb_plugin_instance(instance)}
@@ -4722,7 +4746,8 @@ class _DeeployMixin:
           raise ValueError("The saved R1DB slot has incomplete tunnel or certificate material.")
         selector = next((address for address in lookup_keys(node) if address in by_node), node)
         # Core selects one by-node spelling, so consolidate that spelling without moving another worker's settings.
-        overlay_env = by_node.setdefault(node, by_node.pop(selector, {}) or {}).setdefault("ENV", {})
+        by_node[node] = by_node.pop(selector, {})
+        overlay_env = by_node[node].setdefault("ENV", {})
         overlay_env.update({key: slot[key][0] for key in required})
         overlay_env["CRDB_NODE_ID"] = str(index + 1)
       plugin[CANONICAL_PER_NODE_CONFIG_KEY] = {"default": default, "byIndex": {str(i): v for i, v in by_index.items()}, "byNode": by_node}

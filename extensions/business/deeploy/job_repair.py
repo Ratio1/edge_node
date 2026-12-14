@@ -790,7 +790,8 @@ class _JobRepairMixin:
         parent.update(outcome="superseded", recovery="completed", foreign_stateless_child=foreign["operation_id"],
                       blocked_phase="retiring_previous", unconfirmed_nodes=sorted(set(parent["previous_nodes"]) - stopped),
                       late_handoff_stops=sorted(stopped))
-        self._save_operation(parent, "completed", "A signed stateless fallback superseded this retirement.")
+        mode = "Force edit" if foreign.get("replacement_mode") == FORCE_EDIT_MODE else "stateless fallback"
+        self._save_operation(parent, "completed", f"A signed {mode} superseded this retirement.")
       return True  # A visible fallback holds the original side effects without requiring the original's participation.
     pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(parent["job_id"]))
     if (parent["phase"] == "retiring_previous" and isinstance(pointer, dict)
