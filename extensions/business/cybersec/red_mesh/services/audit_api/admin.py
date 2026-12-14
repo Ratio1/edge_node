@@ -3,6 +3,7 @@
 Moved from `pentester_api_01.py` without a change of behaviour. The plugin keeps one-line delegating methods.
 A name a test patches on the plugin module is read from it at call time (`host`), so the patch still reaches this code.
 """
+from ...services import audit_chainref, chain_service
 from ...services.audit_checkpoint import ResubmitRefused, request_resubmit as request_audit_checkpoint_resubmit
 from ...services.audit_compaction import compact_if_due as compact_audit_segments_if_due
 from ...services.resilience import _safe_log
@@ -142,8 +143,13 @@ def repair_audit_chain(self, request_actor: dict = None):
       return {"success": False, "error": denial["error"], "status_code": denial["status_code"]}
     if not host.holds_platform_role(account):
       return {"success": False, "error": "not_found", "status_code": 404}
-    entry = host.PentesterApi01Plugin._audit_store(self).repair({"account_id": account.account_id,
-      "role": "super_tenant_admin", "source": "api"})
+    store = host.PentesterApi01Plugin._audit_store(self)
+    recording = audit_chainref.recording_on(self)
+    if recording:
+      audit_chainref.attach(store)  # the repair entry is a trail entry like any other: its row is written the way `log_audit_event` writes it
+    entry = store.repair({"account_id": account.account_id, "role": "super_tenant_admin", "source": "api"})
+    if recording and isinstance(entry, dict):
+      chain_service.enqueue(self, audit_chainref.EVENT_TYPE, entry)  # idempotent; never raises, never waits for the chain
     return {"success": True, "data": {"entry": entry}}
   except (TenantStoreError, AuditStoreError):
     return {"success": False, "error": "unavailable", "status_code": 503}
