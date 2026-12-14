@@ -187,15 +187,21 @@ def test_the_v1_race_is_found_after_the_readback_and_kept_whole():
   assert chainref.chain_state(row_of(a, entries["a"]), 1, 1, True) == "not_in_trail"
 
 
-def test_an_empty_slot_is_replaced_only_after_the_grace():
+def test_an_empty_slot_is_never_replaced_it_stays_open_and_is_read_again():
+  # Rule changed (Codex run 7): a read that returns nothing is not a read of another entry, so the first check no longer marks the row replaced
+  # after the grace; only a stored entry with another hash does (test_the_v1_race_is_found_after_the_readback_and_kept_whole).
   node = Node("node-a")
   store = store_of(node)
   entry = store.append(body())
-  del node.fields[(store.chain_key, f"{1:012d}")]
-  tick(node, 1000.0 + chainref.READBACK_SECONDS)
-  assert row_of(node, entry)["in_trail"] is True
+  refs, field = refs_of(node), f"audit_entry:{entry['entry_hash']}"
+  slot = (store.chain_key, f"{1:012d}")
+  held = node.fields.pop(slot)  # one transient miss, long after the row was stored (a restart past the grace)
   tick(node, 1000.0 + chainref.GRACE_SECONDS)
-  assert row_of(node, entry)["in_trail"] is False
+  assert row_of(node, entry)["in_trail"] is True and row_of(node, entry)["confirmed"] is False
+  assert refs.get_split(entry["entry_hash"]) is None and refs.open_fields() == [field]  # undecided: the marker stays
+  node.fields[slot] = held
+  tick(node, 1000.0 + chainref.GRACE_SECONDS + 10)
+  assert row_of(node, entry)["confirmed"] is True  # the slot is readable again: the hash may go out
 
 
 def test_the_late_recheck_reads_once_one_hour_after_recorded_and_leaves_the_open_list():
