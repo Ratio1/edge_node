@@ -1047,13 +1047,20 @@ class LLMInferenceApiPlugin(BasePlugin):
 
     def _fail_invalid_empty_inference(self, inference):
       request_id = self._extract_request_id_from_inference(inference)
-      if request_id is None:
+      request_data = self._requests.get(request_id)
+      if request_data is None:
         return False
-      if request_id not in self._requests:
+      error_message = "Local LLM returned an invalid empty response."
+      if self.get_instance_id() != 'phishops-email-drafts':
+        return self._fail_request(request_id=request_id, error_message=error_message)
+      # A result arriving after the private deadline takes the existing timeout path.
+      finished_at = self.time()
+      if self.maybe_mark_request_timeout(request_id, request_data, now_ts=finished_at):
         return False
       return self._fail_request(
         request_id=request_id,
-        error_message="Local LLM returned an invalid empty response.",
+        error_message=error_message,
+        now_ts=finished_at,
       )
 
     def filter_valid_inference(self, inference):
@@ -1147,33 +1154,33 @@ class LLMInferenceApiPlugin(BasePlugin):
         return
 
       resolved_model_name = model_name or request_data.get('parameters', {}).get('model')
-      response_payload = self.build_completion_response(
-        request_id=request_id,
-        model_name=resolved_model_name,
-        inference=inference,
-        request_data=request_data
-      )
-      request_data['result'] = response_payload
-      request_data['status'] = self.STATUS_COMPLETED
-      request_data['finished_at'] = self.time()
-      request_data['updated_at'] = request_data['finished_at']
-      self._metrics['requests_completed'] += 1
-      self._decrement_active_requests()
-
-      text_response = inference.get(LlmCT.TEXT, None)
-      full_output = inference.get(LlmCT.FULL_OUTPUT, None)
-      # TODO: adapt this to match OpenAI-style response structure if flag active
-      self._requests[request_id]['result'] = {
+      # Keep the existing wire payload local until its private deadline is checked.
+      result = {
         'REQUEST_ID': request_id,
         'MODEL_NAME': resolved_model_name,
-        'TEXT_RESPONSE': text_response,
-        LlmCT.FULL_OUTPUT: full_output,
+        'TEXT_RESPONSE': inference.get(LlmCT.TEXT, None),
+        LlmCT.FULL_OUTPUT: inference.get(LlmCT.FULL_OUTPUT, None),
       }
-      self._annotate_result_with_node_roles(
-        result_payload=self._requests[request_id]['result'],
-        request_data=request_data,
-      )
-      self._requests[request_id]['finished'] = True
+      private = self.get_instance_id() == 'phishops-email-drafts'
+      if private:
+        # Response annotation includes JSON conversion, which can run past the deadline.
+        self._annotate_result_with_node_roles(result_payload=result, request_data=request_data)
+      finished_at = self.time()
+      if private and self.maybe_mark_request_timeout(request_id, request_data, now_ts=finished_at):
+        return
+      request_data['finished_at'] = finished_at
+      request_data['updated_at'] = finished_at
+      if private:
+        # Attach timing from the same clock reading that accepted the private result.
+        result.update(self._build_elapsed_fields(request_data=request_data))
+      request_data['result'] = result
+      request_data['status'] = self.STATUS_COMPLETED
+      self._metrics['requests_completed'] += 1
+      self._decrement_active_requests()
+      if not private:
+        # Preserve ordinary elapsed-time annotation after marking the result complete.
+        self._annotate_result_with_node_roles(result_payload=result, request_data=request_data)
+      request_data['finished'] = True
       return
 
     def build_completion_response(

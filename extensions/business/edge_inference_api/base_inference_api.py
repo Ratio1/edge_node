@@ -1427,7 +1427,7 @@ class BaseInferenceApiPlugin(
     )
     return True
 
-  def _fail_request(self, request_id, error_message, status=None):
+  def _fail_request(self, request_id, error_message, status=None, *, now_ts=None):
     """Mark a request as failed or timed out.
 
     Parameters
@@ -1438,18 +1438,26 @@ class BaseInferenceApiPlugin(
         Error text stored on the request.
     status : str or None, optional
         Final status override.
+    now_ts : float or None, optional
+        Transition timestamp already sampled at the caller's deadline check.
 
     Returns
     -------
     bool
         `True` when the request was transitioned, otherwise `False`.
+
+    Examples
+    --------
+    >>> plugin._fail_request("req-1", "Invalid response.", now_ts=1090.0)
+    True
     """
     request_data = self._requests.get(request_id)
     if request_data is None:
       return False
     if self._is_request_terminal(request_data):
       return False
-    now_ts = self.time()
+    if now_ts is None:
+      now_ts = self.time()  # Callers without a prior deadline check use the current time.
     final_status = status or self.STATUS_FAILED
     request_data['status'] = final_status
     request_data['error'] = error_message
@@ -2750,7 +2758,7 @@ class BaseInferenceApiPlugin(
       self._decrement_active_requests()
       return True
 
-    def maybe_mark_request_timeout(self, request_id: str, request_data: Dict[str, Any]):
+    def maybe_mark_request_timeout(self, request_id: str, request_data: Dict[str, Any], *, now_ts=None):
       """
       Mark a pending request as timed out when exceeding the configured timeout.
 
@@ -2760,11 +2768,18 @@ class BaseInferenceApiPlugin(
         Identifier of the tracked request.
       request_data : dict
         Stored request record containing timestamps and timeout settings.
+      now_ts : float or None, optional
+        Timestamp shared with the caller's result transition.
 
       Returns
       -------
       bool
         True when the request transitions to timeout, False otherwise.
+
+      Examples
+      --------
+      >>> plugin.maybe_mark_request_timeout("req-1", pending_request, now_ts=1091.0)
+      True
       """
       if request_data['status'] == self.STATUS_TIMEOUT:
         return True
@@ -2774,11 +2789,13 @@ class BaseInferenceApiPlugin(
       # No timeout configured
       if timeout is None or timeout <= 0:
         return False
-      if (self.time() - request_data['created_at']) <= timeout:
+      checked_at = self.time() if now_ts is None else now_ts
+      if checked_at - request_data['created_at'] <= timeout:
         return False
       self.P(f"Request {request_id} timed out after {timeout} seconds.")
       request_data['status'] = self.STATUS_TIMEOUT
-      request_data['updated_at'] = self.time()
+      # Use the caller's timestamp for both the deadline decision and the transition.
+      request_data['updated_at'] = self.time() if now_ts is None else now_ts
       request_data['finished_at'] = request_data['updated_at']
       if self.get_instance_id() == 'phishops-email-drafts':
         # A delayed processing cycle must not extend the retention window.

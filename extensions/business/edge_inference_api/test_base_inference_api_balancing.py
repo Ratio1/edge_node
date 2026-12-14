@@ -444,6 +444,96 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     generic = self._make_plugin()
     self.assertEqual(generic.register_request("test", {}, timeout=17)[1]["timeout"], 17)
 
+  def test_private_deadline_includes_preparing_the_stored_completion(self):
+    from extensions.business.edge_inference_api.test_llm_inference_api import LLMInferenceApiPlugin
+
+    for private in (True, False):
+      with self.subTest(private=private):
+        plugin = self._make_private_plugin() if private else self._make_plugin(
+          REQUEST_TIMEOUT=90, PERSISTENCE_ENABLED=False, REQUEST_BALANCING_ENABLED=False,
+        )
+        first_id, first = plugin.register_request("test", {})
+        second_id, second = plugin.register_request("test", {})
+        deadline = first["created_at"] + 90
+        # Keep a third request pending to detect an extra active-count decrement.
+        plugin._now += 1
+        plugin.register_request("test", {})
+        plugin.maybe_refresh_metrics = lambda: None
+        plugin.build_completion_response = LLMInferenceApiPlugin.build_completion_response.__get__(plugin)
+        annotate = plugin._annotate_result_with_node_roles
+
+        def annotate_with_delay(result_payload, request_data):
+          # Simulate work on the final wire payload, after the chat response builder.
+          if "TEXT_RESPONSE" in result_payload and "object" not in result_payload:
+            plugin._now += 0.125
+          return annotate(result_payload=result_payload, request_data=request_data)
+
+        def handle(inferences, data):
+          # Drive the LLM handler through the Base API's batch loop.
+          for inference in inferences:
+            LLMInferenceApiPlugin.handle_single_inference(plugin, inference)
+
+        plugin._annotate_result_with_node_roles = annotate_with_delay
+        plugin.handle_inferences = handle
+        plugin.dataapi_struct_datas_inferences = lambda: {"model": [
+          {"REQUEST_ID": first_id, "text": "first"},
+          {"REQUEST_ID": second_id, "text": "second"},
+        ]}
+        plugin._now = deadline - 0.125
+        plugin.process()
+
+        self.assertEqual(first["status"], plugin.STATUS_COMPLETED)
+        self.assertEqual(first["result"]["TEXT_RESPONSE"], "first")
+        self.assertEqual(second["status"], plugin.STATUS_TIMEOUT if private else plugin.STATUS_COMPLETED)
+        second_result = plugin.solve_postponed_request(second_id)
+        if private:
+          self.assertEqual(first["finished_at"], deadline)
+          self.assertEqual(second["finished_at"], deadline)
+          self.assertEqual(second_result["error"], "Request timed out after 90 seconds.")
+          self.assertEqual(second_result["timeout"], 90)
+          self.assertNotIn("TEXT_RESPONSE", second_result)
+          self.assertNotIn("FULL_OUTPUT", second_result)
+        else:
+          self.assertEqual(second_result["TEXT_RESPONSE"], "second")
+
+        # Both repeated deliveries must leave their terminal results and counters intact.
+        plugin.dataapi_struct_datas_inferences = lambda: {"model": [
+          {"REQUEST_ID": first_id, "text": "replacement"},
+          {"REQUEST_ID": second_id, "text": "replacement"},
+        ]}
+        plugin.process()
+        self.assertEqual(plugin.solve_postponed_request(first_id)["TEXT_RESPONSE"], "first")
+        self.assertIs(plugin.solve_postponed_request(second_id), second_result)
+        self.assertEqual(plugin._metrics["requests_completed"], 1 if private else 2)
+        self.assertEqual(plugin._metrics["requests_timeout"], int(private))
+        self.assertEqual(plugin._metrics["requests_failed"], 0)
+        self.assertEqual(plugin._metrics["requests_active"], 1)
+
+  def test_private_deadline_precedes_invalid_empty_result_failure(self):
+    from extensions.business.edge_inference_api.test_llm_inference_api import LLMInferenceApiPlugin
+
+    for private, age in ((True, 90), (True, 90.125), (False, 90.125)):
+      with self.subTest(private=private, age=age):
+        plugin = self._make_private_plugin() if private else self._make_plugin(REQUEST_TIMEOUT=90)
+        request_id, request = plugin.register_request("test", {})
+        plugin._extract_request_id_from_inference = LLMInferenceApiPlugin._extract_request_id_from_inference.__get__(plugin)
+        handle_invalid = LLMInferenceApiPlugin._fail_invalid_empty_inference.__get__(plugin)
+        plugin._now += age
+        # The result can age past the limit after the batch-level timeout sweep.
+        handle_invalid({"REQUEST_ID": request_id, "text": "", "IS_VALID": False})
+        timed_out = private and age > 90
+        self.assertEqual(request["status"], plugin.STATUS_TIMEOUT if timed_out else plugin.STATUS_FAILED)
+        result = plugin.solve_postponed_request(request_id)
+        self.assertEqual(result["error"], (
+          "Request timed out after 90 seconds."
+          if timed_out else "Local LLM returned an invalid empty response."
+        ))
+        handle_invalid({"REQUEST_ID": request_id, "text": "", "IS_VALID": False})
+        self.assertIs(plugin.solve_postponed_request(request_id), result)
+        self.assertEqual(plugin._metrics["requests_timeout"], int(timed_out))
+        self.assertEqual(plugin._metrics["requests_failed"], int(not timed_out))
+        self.assertEqual(plugin._metrics["requests_active"], 0)
+
   def test_private_profile_reads_the_effective_single_engine_serving_block(self):
     token_hash = hashlib.sha256(b"private-draft-token").hexdigest()
     common = {
