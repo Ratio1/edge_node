@@ -290,9 +290,8 @@ def test_a_retry_after_the_rpc_recovers_anchors_the_end_proof_of_a_job_failed_wi
 
 
 def test_the_retry_of_a_v2_job_queues_its_end_entry_and_sends_no_v1_attestation():
-  """RM-313: a V2 job (V2 start pointer, chain recording on) retries through the chain service, never V1."""
-  v2_pointers = {"test_started": {"seq": 6, "entry_hash": "b" * 64}, "test_ended": {"seq": 7, "entry_hash": "c" * 64}}
-  case, stub = _stub(chain_entries=v2_pointers)
+  """RM-313: a job with `chain_entries` (or any job while chain recording is on) retries through the chain service, never V1."""
+  case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
   Plugin, plugin, actor = _plugin(case, stub)
   api_fixtures._recording(plugin)
   with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end", return_value=(True, None)) as retry_end:
@@ -303,7 +302,7 @@ def test_the_retry_of_a_v2_job_queues_its_end_entry_and_sends_no_v1_attestation(
   settle = plugin._write_job_record.call_args_list[-1].args[1]
   assert settle["attestation_status"] == "submitted" and settle["chain_entries"] == stub["chain_entries"] and "redmesh_test_attestation" not in settle
   with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end", return_value=(False, "submit_failed")):
-    case, stub = _stub(chain_entries=v2_pointers)
+    case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
     Plugin, plugin, actor = _plugin(case, stub)
     api_fixtures._recording(plugin)
     failed = _retry(Plugin, plugin, actor, case)
@@ -333,20 +332,3 @@ def test_c3_a_v2_job_saved_submitted_whose_chain_row_failed_can_be_retried_and_o
     assert (result.get("success"), retry_end.called) == (allowed, allowed)
     if not allowed:
       assert result == {"success": False, "error": "attestation_not_failed", "status_code": 409}
-
-
-def test_codex_edge_trim_a_retry_on_the_other_version_than_the_jobs_start_is_refused_before_anything_is_queued():
-  """No V1-to-V2 migration: a V1 start retried with recording on (or a V2 start with it off) is refused, unclaimed, with nothing sent."""
-  for start, recording in (({"seq": 6, "entry_hash": "b" * 64, "audit_only": True}, True), (None, True),
-                           ({"seq": 6, "entry_hash": "b" * 64}, False)):
-    pointers = {"test_ended": {"seq": 7, "entry_hash": "c" * 64, "audit_only": True}, **({"test_started": start} if start else {})}
-    case, stub = _stub(chain_entries=pointers)
-    Plugin, plugin, actor = _plugin(case, stub)
-    if recording:
-      api_fixtures._recording(plugin)
-    with patch("extensions.business.cybersec.red_mesh.services.chain_service.enqueue") as enqueue:
-      result = _retry(Plugin, plugin, actor, case)
-    assert (result["error"], result["attestation_failure_reason"]) == ("execution_denied", "recording_mode_changed")
-    enqueue.assert_not_called()
-    plugin._submit_redmesh_test_attestation.assert_not_called()
-    plugin._write_job_record.assert_not_called()

@@ -789,28 +789,22 @@ class _AttestationMixin:
 
     def audit_only(kind):
       return isinstance(pointers.get(names[kind]), dict) and pointers[names[kind]].get("audit_only") is True
-    # No V1-to-V2 migration: a start and an end written on different versions (recording switched between them) never verify, whatever
-    # the rows say. Decided from the pointers alone, so a lagging row read cannot change the answer.
-    has_end = isinstance(pointers.get("test_ended"), dict)
-    v1_end = audit_only("test") or (not has_end and isinstance(records.get("redmesh_test_attestation"), dict))
-    if (job_chain.started_v2(job_record) and v1_end) or (audit_only("job_start") and has_end and not audit_only("test")):
-      return {"job_id": job_id, "ok": False, "reason": "mixed_versions", "attestations": v2}
     v2 = {kind: result for kind, result in v2.items()
           if not (audit_only(kind) and result["chain"]["state"] is None and isinstance(records.get(dict(kinds)[kind]), dict))}
     if v2 and all(audit_only(kind) and result["chain"]["state"] is None for kind, result in v2.items()):
       v2 = {}  # audit-only pointers on every side (recording off): V1 rules exactly, whatever a failed V1 submit left
-    if v2:  # a V2 job is judged by its entries alone; a V1 record beside them (no V1-to-V2 migration) is not read
+    checked = {kind: records[field] for kind, field in kinds
+               if kind not in v2 and isinstance(records[field], dict)
+               and (records[field].get("commitment_plaintext") or records[field].get("commitments"))}
+    if v2 and not checked:
       oks = [r["ok"] for r in v2.values()]
-      linked = job_chain.linkage(v2, job_record.get("chain_entries"))
+      linked = job_chain.linkage(v2, None, job_id, job_record.get("chain_entries"))
       ok = False if False in oks else (None if None in oks else True)
       if not linked["ok"]:
         ok = False  # the sides do not link (one is missing, or they name other jobs, or the order is wrong): never `ok`
       elif "test" not in v2 and ok:
         ok = None  # the end is still to come: pending, never `ok`
       return {"job_id": job_id, "ok": ok, "attestations": v2, "linkage": linked}
-    checked = {kind: records[field] for kind, field in kinds
-               if isinstance(records[field], dict)
-               and (records[field].get("commitment_plaintext") or records[field].get("commitments"))}
     if not checked:
       return {"job_id": job_id, "ok": None, "attestations": {}}
     # A record without its preimage is classified first: it needs neither a pinned registry nor the chain.
@@ -842,7 +836,13 @@ class _AttestationMixin:
     ok = all(r["ok"] for r in results.values())
     if any(r.get("reason") == "preimage_missing" for r in results.values()):
       report["reason"] = "preimage_missing"
-    if len(checked) == 2 and not report.get("reason"):
+    if v2:  # a V1 start with a V2 end (or the reverse): linked by job id, the V1 plaintext names it
+      results.update(v2)
+      oks = [r["ok"] for r in results.values()]
+      ok = False if False in oks else (None if None in oks else True)
+      report["linkage"] = job_chain.linkage(v2, checked.get("job_start"), job_id, job_record.get("chain_entries"))
+      ok = ok and report["linkage"]["ok"] if ok is not False else False
+    elif len(checked) == 2 and not report.get("reason"):
       linkage = registry.verify_linkage(checked["job_start"], checked["test"])
       report["linkage"] = linkage
       ok = ok and linkage["ok"]

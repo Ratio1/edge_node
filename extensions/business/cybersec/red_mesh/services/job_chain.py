@@ -275,21 +275,9 @@ def end_status(owner, job_specs):
 
 
 def is_v2(owner, job_specs):
-  """Whether a job's chain write goes through the chain service: chain recording is on. The trail entries exist with recording off too,
-  but then the chain write is V1. A job is never moved from V1 to V2: one started with recording off does not verify as V2."""
+  """Whether a job's chain write goes through the chain service: chain recording is on (a V1 start with a V2 end included). The trail entries
+  exist with recording off too, but then the chain write is V1."""
   return audit_chainref.recording_on(owner)
-
-
-def started_v2(job_specs):
-  """Whether the job started on V2: its start entry was written with recording on (a pointer without `audit_only`). No start pointer is V1."""
-  pointers = job_specs.get("chain_entries") if isinstance(job_specs, dict) else None
-  pointer = pointers.get("test_started") if isinstance(pointers, dict) else None
-  return isinstance(pointer, dict) and pointer.get("audit_only") is not True
-
-
-def retry_version_reason(owner, stub):
-  """`recording_mode_changed` when a retry would write the end on another version than the job's start (no V1-to-V2 migration), else None."""
-  return "recording_mode_changed" if started_v2(stub) != is_v2(owner, stub) else None
 
 
 def failed_sides(owner, job_specs):
@@ -321,6 +309,12 @@ def _saved_end(owner, stub):
   return None
 
 
+def _expect_row(pointer):
+  """A pointer whose entry has a chain row expects it: drop `audit_only`, in the job record dict the retry saves (`chain_entries`)."""
+  if isinstance(pointer, dict):
+    pointer.pop("audit_only", None)
+
+
 def retry_end(owner, stub, score, report_cid, workers):
   """The retry of a V2 job (launcher, called by `retry_job_attestation`). Every `failed` row of the job, start or end, is queued again; a
   missing end entry is written. Returns `(submitted, reason)`: False when a failed row could not be queued again. Idempotent: one entry per job."""
@@ -330,6 +324,7 @@ def retry_end(owner, stub, score, report_cid, workers):
     if not (isinstance(queued, dict) and queued.get("state") == "stored"):
       return False, "submit_failed"
   if _row(owner, pointers.get("test_ended")) is not None:
+    _expect_row(pointers.get("test_ended"))
     return True, None
   entry = _saved_end(owner, stub) or write_ended(owner, stub, workers, score, report_cid)  # a saved entry is queued as it is: a rebuilt one would differ
   if entry is None:
@@ -337,6 +332,7 @@ def retry_end(owner, stub, score, report_cid, workers):
   queued = chain_service.enqueue(owner, audit_chainref.EVENT_TYPE, entry)  # idempotent; the writer hook already queued it
   if queued.get("state") == "unqueued":
     return False, "submit_failed"  # no row: nothing would send the hash, and the next retry must not read this as done
+  _expect_row(pointers.get("test_ended"))  # the saved pointer may be `audit_only` (written with recording off): it has its row now
   return True, None
 
 
@@ -412,12 +408,13 @@ def verify_entries(owner, job_id, job_record, report_bytes=None):
   return results
 
 
-def linkage(results, pointers=None):
-  """Linkage by job id: both sides name the job and the start seq is below the end seq. `pointers` is the job's `chain_entries`, where
-  the seqs are. A job with no V2 start does not link."""
+def linkage(results, v1_start, job_id, pointers=None):
+  """Linkage by job id: both sides name the job and the start seq is below the end seq (a V1 start names the job in its stored plaintext
+  and has no seq). `pointers` is the job's `chain_entries`, where the seqs are."""
   start, end = results.get("job_start"), (results.get("test") or {})
   if start is None:
-    return {"ok": False, "by": "job_id"}
+    named = ((v1_start or {}).get("commitment_plaintext") or {}).get("job_id") == job_id
+    return {"ok": bool(named), "by": "job_id"}
   seqs = [((pointers or {}).get(name) or {}).get("seq") for name in ("test_started", "test_ended")]
   ordered = not all(type(seq) is int for seq in seqs) or seqs[0] < seqs[1]
   named = lambda side: (side.get("checks") or {}).get("names_this_job")  # an end not written yet has no checks

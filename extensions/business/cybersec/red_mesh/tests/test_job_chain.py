@@ -149,12 +149,17 @@ def test_the_gate_lets_a_launch_go_on_at_a_mined_receipt_before_finality_and_sen
   assert chain_service.status(plugin, f"audit_entry:{entry['entry_hash']}")["state"] == "sent"
 
 
-def test_the_gate_refuses_a_launch_whose_start_request_reverts(recording):
-  """The gate's own timeout is in `test_chain_service.py` (`record_now`); here the refusal a launch gets."""
+@pytest.mark.parametrize("setup,reason", (("revert", "reverted"), ("silent", "timeout")))
+def test_the_gate_refuses_a_launch_whose_start_request_reverts_or_never_mines(recording, setup, reason):
   plugin, chain, svc = recording
-  chain.mined_status = 0
+  if setup == "revert":
+    chain.mined_status = 0
+  else:
+    chain.drop = True
+    clock = iter(range(0, 10 ** 6, 60))
+    svc._mono = lambda: next(clock)
   refusal, request_seq = job_chain.gate_launch(plugin, specs(plugin), timeout=120)
-  assert (refusal["error"], refusal["reason"]) == ("attestation_failed", "reverted") and isinstance(request_seq, int)
+  assert (refusal["error"], refusal["reason"]) == ("attestation_failed", reason) and isinstance(request_seq, int)
   assert "https://" not in str(refusal)
 
 
@@ -394,6 +399,33 @@ def test_the_export_reply_carries_each_rows_chain_state_and_masked_flag_beside_a
   assert "masked" not in full["chain"]["1"] and full["chain"]["1"]["state"] == "recorded"
 
 
+def test_a_job_with_a_real_v1_start_record_and_a_v2_end_verifies_each_side_by_its_own_way_and_links_by_job_id(recording):
+  """Recording turned on while a job ran: its V1 `jobStarted` stays a V1 record, its end is the `test_ended` entry."""
+  plugin, chain, svc = recording
+  plugin.config_data["ATTESTATION"]["REGISTRY_ADDRESS"] = "0x" + "55" * 20
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  start = {"tx_hash": "0xv1start", "commitments": {"executionIdHash": "0x" + "11" * 32},
+           "commitment_plaintext": {"job_id": "job-1", "execution_salt": "0x" + "22" * 32}}
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}, redmesh_job_start_attestation=start)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  assert set(job["chain_entries"]) == {"test_ended"}  # no V2 start
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": start, "redmesh_test_attestation": None}, None)
+  plugin._attestation_web3 = lambda: object()
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record",
+             return_value={"ok": True, "checks": {}}) as v1_check:
+    pending = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+    settle(svc, chain, 2100.0)
+    settle(svc, chain, 2200.0)
+    final = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert v1_check.call_args.args[1] == "job_start" and v1_check.call_count == 2
+  assert pending["ok"] is None and final["ok"] is True
+  assert final["linkage"] == {"ok": True, "by": "job_id"}
+  assert final["attestations"]["job_start"] == {"ok": True, "checks": {}} and final["attestations"]["test"]["source"] == "chain_entries"
+
+
 def test_with_recording_off_the_trail_entries_exist_and_a_v1_record_is_still_judged_by_its_v1_proof(world):
   """Both switch states write the start and end entries. With recording off they have no chain row, so verification uses the V1 records."""
   node, plugin = world  # recording off
@@ -412,7 +444,7 @@ def test_with_recording_off_the_trail_entries_exist_and_a_v1_record_is_still_jud
   with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record",
              return_value={"ok": True, "checks": {}}):
     report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
-  assert report["ok"] is True and set(report["attestations"]) == {"job_start"}  # the V1 end submit failed: only its audit pointer exists
+  assert report["attestations"]["job_start"] == {"ok": True, "checks": {}} and report["ok"] is not False
 
 
 def test_i7_an_end_below_its_start_in_the_trail_does_not_link_and_the_aggregate_is_never_ok(recording):
@@ -521,6 +553,19 @@ def test_d4_a_retry_whose_end_entry_cannot_be_queued_is_not_a_success(recording)
   job_chain.write_started(plugin, job)
   with patch.object(chain_service, "enqueue", return_value={"state": "unqueued", "ref": None}):
     assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (False, "submit_failed")
+
+
+def test_e2_an_end_entry_that_could_not_be_queued_is_not_returned_as_written_and_the_retry_queues_it(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin)
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job_chain.write_started(plugin, job)
+  with patch.object(audit_chainref.ChainRefs, "put", side_effect=AuditStoreError("write not confirmed")):  # the intent hook and the enqueue both fail
+    assert job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport") is None  # the finalizers then save the job as failed
+  assert job["chain_entries"]["test_ended"] and job_chain.failed_sides(plugin, job) == {}  # the entry is in the trail, with no row to retry
+  assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (True, None)
+  assert job_chain.chain_side(plugin, job["chain_entries"]["test_ended"])["state"] == "stored"
 
 
 def test_e8_a_recorded_end_with_no_start_entry_does_not_verify_ok_because_it_does_not_link(recording):
@@ -661,8 +706,7 @@ def test_c_a_retry_queues_the_saved_end_entry_and_never_appends_a_second_one(rec
   plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
   job_chain.write_started(plugin, job)
   with patch.object(audit_chainref.ChainRefs, "put", side_effect=AuditStoreError("write not confirmed")):
-    assert job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport") is None  # the finalizers then save the job as failed
-  assert job_chain.failed_sides(plugin, job) == {}  # the entry is in the trail, with no row to retry
+    assert job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport") is None
   pointer = dict(job["chain_entries"]["test_ended"])
   stub = {key: value for key, value in job.items() if key != "workers"}  # the archived stub holds no workers: a rebuilt entry would differ
   head = plugin._audit_store().head()
@@ -687,6 +731,61 @@ def test_f5_4_a_row_keeps_the_chain_it_was_sent_on_and_a_changed_chain_gives_no_
   refs.put(f"audit_entry:{job['chain_entries']['test_ended']['entry_hash']}", {key: value for key, value in row.items() if key != "chain_id"})
   old = job_chain.chain_view(plugin, job)["end"]
   assert "chain_id" not in old and "explorer_tx_url" not in old  # a row with no stored chain id gets no link
+
+
+def test_f5_3_with_recording_off_a_valid_v1_start_and_an_audit_only_end_entry_still_verifies_ok(world):
+  node, plugin = world  # recording off
+  plugin.config_data["ATTESTATION"]["REGISTRY_ADDRESS"] = "0x" + "55" * 20
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  start = {"tx_hash": "0xv1start", "commitments": {"executionIdHash": "0x" + "11" * 32}, "commitment_plaintext": {"job_id": "job-1"}}
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}, redmesh_job_start_attestation=start)
+  job_chain.write_started(plugin, job)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")  # the V1 end submit failed: only the audit pointer exists
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": start, "redmesh_test_attestation": None}, None)
+  plugin._attestation_web3 = lambda: object()
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record", return_value={"ok": True, "checks": {}}):
+    report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["ok"] is True and set(report["attestations"]) == {"job_start"}
+
+
+def test_codex6_a_pointer_that_expects_a_row_is_pending_when_the_row_cannot_be_read_never_ok_from_the_v1_start_alone(world):
+  node, plugin = world
+  plugin.config_data["ATTESTATION"]["REGISTRY_ADDRESS"] = "0x" + "55" * 20
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  start = {"tx_hash": "0xv1start", "commitments": {"executionIdHash": "0x" + "11" * 32}, "commitment_plaintext": {"job_id": "job-1"}}
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}, redmesh_job_start_attestation=start)
+  job_chain.write_started(plugin, job)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  assert job["chain_entries"]["test_ended"]["audit_only"] is True  # written with recording off
+  del job["chain_entries"]["test_ended"]["audit_only"]  # a V2 end: its row is expected, and the read of it returns nothing
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": start, "redmesh_test_attestation": None}, None)
+  plugin._attestation_web3 = lambda: object()
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record", return_value={"ok": True, "checks": {}}):
+    report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["ok"] is None and report["attestations"]["test"]["reason"] == "pending"
+
+
+def test_codex7_a_retry_that_queues_an_audit_only_end_drops_the_mark_so_verify_expects_the_row(world):
+  node, plugin = world  # the end is written with recording off: its pointer says `audit_only`
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}})
+  job_chain.write_started(plugin, job)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  assert job["chain_entries"]["test_ended"]["audit_only"] is True
+  stub = {key: value for key, value in job.items() if key != "workers"}
+  plugin.config_data = node.config_data  # recording on later
+  plugin.time = lambda: 1000.0
+  plugin._chain_service = chain_service.ChainService(plugin, client=FakeChain())
+  assert job_chain.retry_end(plugin, stub, 3, "QmReport", {}) == (True, None)
+  assert "audit_only" not in stub["chain_entries"]["test_ended"]  # the retry queued its row: no V1-only reading any more
+  assert job_chain.chain_side(plugin, stub["chain_entries"]["test_ended"])["state"] == "stored"
 
 
 def test_codex9_a_recorded_side_whose_row_says_it_left_the_trail_never_verifies_ok_from_a_lagging_replica(recording):
@@ -715,26 +814,3 @@ def test_codex10_the_job_chain_view_carries_in_trail_as_the_row_has_it_and_omits
   assert "in_trail" not in view["start"] and view["end"]["in_trail"] is True
   refs.put(field("test_ended"), {**refs.get(field("test_ended")), "in_trail": False})
   assert job_chain.chain_view(plugin, job)["end"]["in_trail"] is False
-
-
-@pytest.mark.parametrize("v2_start, v1_start_record", [(True, False), (False, True), (False, False)])
-def test_codex_edge_trim_a_job_whose_start_and_end_are_on_different_versions_never_verifies_ok(recording, v2_start, v1_start_record):
-  """No V1-to-V2 migration: recording switched between the start and the end gives `ok: False`, never True or pending."""
-  plugin, chain, svc = recording
-  on = plugin.config_data
-  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
-  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
-  plugin._v2_report_bytes = lambda record: b"report-bytes"
-  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}})
-  v1 = {"tx_hash": "0xv1", "commitments": {"executionIdHash": "0x" + "11" * 32}, "commitment_plaintext": {"job_id": "job-1"}}
-  plugin.config_data = on if v2_start else {"ATTESTATION": {}}
-  job_chain.write_started(plugin, job)
-  plugin.config_data = {"ATTESTATION": {}} if v2_start else on
-  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
-  plugin.config_data = on
-  settle(svc, chain, 2100.0)
-  settle(svc, chain, 2200.0)
-  records = {"redmesh_job_start_attestation": v1 if v1_start_record else None, "redmesh_test_attestation": v1 if v2_start else None}
-  plugin._attestation_job_records = lambda job_id, record: (records, None)
-  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-  assert PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)["ok"] is False
