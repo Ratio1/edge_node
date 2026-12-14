@@ -280,6 +280,18 @@ def is_v2(owner, job_specs):
   return audit_chainref.recording_on(owner)
 
 
+def started_v2(job_specs):
+  """Whether the job started on V2: its start entry was written with recording on (a pointer without `audit_only`). No start pointer is V1."""
+  pointers = job_specs.get("chain_entries") if isinstance(job_specs, dict) else None
+  pointer = pointers.get("test_started") if isinstance(pointers, dict) else None
+  return isinstance(pointer, dict) and pointer.get("audit_only") is not True
+
+
+def retry_version_reason(owner, stub):
+  """`recording_mode_changed` when a retry would write the end on another version than the job's start (no V1-to-V2 migration), else None."""
+  return "recording_mode_changed" if started_v2(stub) != is_v2(owner, stub) else None
+
+
 def failed_sides(owner, job_specs):
   """The pointers of a V2 job (`test_started`, `test_ended`) whose chain row is `failed`, as `{name: pointer}`. The job reply shows the end
   as failed from the row, whatever status the stub saved, so the retry decides from the rows too. Never raises."""

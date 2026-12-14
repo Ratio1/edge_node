@@ -715,3 +715,26 @@ def test_codex10_the_job_chain_view_carries_in_trail_as_the_row_has_it_and_omits
   assert "in_trail" not in view["start"] and view["end"]["in_trail"] is True
   refs.put(field("test_ended"), {**refs.get(field("test_ended")), "in_trail": False})
   assert job_chain.chain_view(plugin, job)["end"]["in_trail"] is False
+
+
+@pytest.mark.parametrize("v2_start, v1_start_record", [(True, False), (False, True), (False, False)])
+def test_codex_edge_trim_a_job_whose_start_and_end_are_on_different_versions_never_verifies_ok(recording, v2_start, v1_start_record):
+  """No V1-to-V2 migration: recording switched between the start and the end gives `ok: False`, never True or pending."""
+  plugin, chain, svc = recording
+  on = plugin.config_data
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}})
+  v1 = {"tx_hash": "0xv1", "commitments": {"executionIdHash": "0x" + "11" * 32}, "commitment_plaintext": {"job_id": "job-1"}}
+  plugin.config_data = on if v2_start else {"ATTESTATION": {}}
+  job_chain.write_started(plugin, job)
+  plugin.config_data = {"ATTESTATION": {}} if v2_start else on
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  plugin.config_data = on
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  records = {"redmesh_job_start_attestation": v1 if v1_start_record else None, "redmesh_test_attestation": v1 if v2_start else None}
+  plugin._attestation_job_records = lambda job_id, record: (records, None)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  assert PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)["ok"] is False

@@ -789,6 +789,12 @@ class _AttestationMixin:
 
     def audit_only(kind):
       return isinstance(pointers.get(names[kind]), dict) and pointers[names[kind]].get("audit_only") is True
+    # No V1-to-V2 migration: a start and an end written on different versions (recording switched between them) never verify, whatever
+    # the rows say. Decided from the pointers alone, so a lagging row read cannot change the answer.
+    has_end = isinstance(pointers.get("test_ended"), dict)
+    v1_end = audit_only("test") or (not has_end and isinstance(records.get("redmesh_test_attestation"), dict))
+    if (job_chain.started_v2(job_record) and v1_end) or (audit_only("job_start") and has_end and not audit_only("test")):
+      return {"job_id": job_id, "ok": False, "reason": "mixed_versions", "attestations": v2}
     v2 = {kind: result for kind, result in v2.items()
           if not (audit_only(kind) and result["chain"]["state"] is None and isinstance(records.get(dict(kinds)[kind]), dict))}
     if v2 and all(audit_only(kind) and result["chain"]["state"] is None for kind, result in v2.items()):

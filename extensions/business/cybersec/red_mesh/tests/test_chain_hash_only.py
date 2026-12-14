@@ -197,6 +197,14 @@ class TestTheAnchorSweepWithChainRecording(_OnChainAnchors):
     assert get_attestation_config(self.host)["AUDIT_CHECKPOINTS"] is False  # the checkpoint cutter stops by the same switch (`cut_due`)
 
 
+def test_a_launch_that_needs_proof_is_accepted_with_the_anchor_sweep_never_run(run):
+  """No launch check reads the engagement anchor state: the sweep may be off, or broken, and the gate still lets the launch go on."""
+  plugin, chain, svc = run
+  with pytest.MonkeyPatch.context() as patch:
+    patch.setattr("extensions.business.cybersec.red_mesh.services.engagement_anchor.sweep", lambda *a, **k: 1 / 0)
+    assert job_gate_ok(plugin)
+
+
 def test_with_recording_on_no_v1_job_send_is_made_by_a_launch_a_finalization_or_a_retry(run):
   """The runtime side of the static guard: a whole run with recording on never calls the V1 start or end sender."""
   plugin, chain, svc = run
