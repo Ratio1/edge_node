@@ -529,6 +529,19 @@ def test_d4_a_retry_whose_end_entry_cannot_be_queued_is_not_a_success(recording)
     assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (False, "submit_failed")
 
 
+def test_e2_an_end_entry_that_could_not_be_queued_is_not_returned_as_written_and_the_retry_queues_it(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin)
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job_chain.write_started(plugin, job)
+  with patch.object(audit_chainref.ChainRefs, "put", side_effect=AuditStoreError("write not confirmed")):  # the intent hook and the enqueue both fail
+    assert job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport") is None  # the finalizers then save the job as failed
+  assert job["chain_entries"]["test_ended"] and job_chain.failed_sides(plugin, job) == {}  # the entry is in the trail, with no row to retry
+  assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (True, None)
+  assert job_chain.chain_side(plugin, job["chain_entries"]["test_ended"])["state"] == "stored"
+
+
 def test_d8_a_masked_shaped_row_read_from_the_store_is_malformed_for_the_live_verifier_and_fine_in_an_export(world):
   node, plugin = world
   CstoreAuditStore(node, NAMESPACE).append(body())

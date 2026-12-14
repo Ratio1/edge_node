@@ -152,7 +152,8 @@ def end_facts(owner, job_specs, workers, score, report_cid, report_bytes=None):
 
 
 def write_ended(owner, job_specs, workers, score, report_cid, report_bytes=None):
-  """The `test_ended` entry (launcher only), or None: not the launcher, no report to digest, or the append failed. Idempotent by job id."""
+  """The `test_ended` entry (launcher only), or None: not the launcher, no report to digest, the append failed, or recording is on and the entry
+  could not be queued for the chain (the entry stays in the trail; the retry queues it). Idempotent by job id."""
   if not is_launcher(owner, job_specs):
     return None
   try:
@@ -161,6 +162,8 @@ def write_ended(owner, job_specs, workers, score, report_cid, report_bytes=None)
     return None
   entry = write_entry(owner, "test_ended", job_specs, facts)
   note_entry(job_specs, "test_ended", entry)
+  if entry is not None and chain_service.enqueue(owner, audit_chainref.EVENT_TYPE, entry).get("state") == "unqueued":
+    return None  # no row: nothing would send the hash, and a job saved as submitted could not be retried (it has no failed row); the retry writes the row
   return entry
 
 
