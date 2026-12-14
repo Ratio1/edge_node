@@ -307,6 +307,12 @@ def _saved_end(owner, stub):
   return None
 
 
+def _expect_row(pointer):
+  """A pointer whose entry has a chain row expects it: drop `audit_only`, in the job record dict the retry saves (`chain_entries`)."""
+  if isinstance(pointer, dict):
+    pointer.pop("audit_only", None)
+
+
 def retry_end(owner, stub, score, report_cid, workers):
   """The retry of a V2 job (launcher, called by `retry_job_attestation`). Every `failed` row of the job, start or end, is queued again; a
   missing end entry is written. Returns `(submitted, reason)`: False when a failed row could not be queued again. Idempotent: one entry per job."""
@@ -316,6 +322,7 @@ def retry_end(owner, stub, score, report_cid, workers):
     if not (isinstance(queued, dict) and queued.get("state") == "stored"):
       return False, "submit_failed"
   if _row(owner, pointers.get("test_ended")) is not None:
+    _expect_row(pointers.get("test_ended"))
     return True, None
   entry = _saved_end(owner, stub) or write_ended(owner, stub, workers, score, report_cid)  # a saved entry is queued as it is: a rebuilt one would differ
   if entry is None:
@@ -323,6 +330,7 @@ def retry_end(owner, stub, score, report_cid, workers):
   queued = chain_service.enqueue(owner, audit_chainref.EVENT_TYPE, entry)  # idempotent; the writer hook already queued it
   if queued.get("state") == "unqueued":
     return False, "submit_failed"  # no row: nothing would send the hash, and the next retry must not read this as done
+  _expect_row(pointers.get("test_ended"))  # the saved pointer may be `audit_only` (written with recording off): it has its row now
   return True, None
 
 

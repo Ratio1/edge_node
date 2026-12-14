@@ -663,3 +663,20 @@ def test_codex6_a_pointer_that_expects_a_row_is_pending_when_the_row_cannot_be_r
   with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record", return_value={"ok": True, "checks": {}}):
     report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
   assert report["ok"] is None and report["attestations"]["test"]["reason"] == "pending"
+
+
+def test_codex7_a_retry_that_queues_an_audit_only_end_drops_the_mark_so_verify_expects_the_row(world):
+  node, plugin = world  # the end is written with recording off: its pointer says `audit_only`
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}})
+  job_chain.write_started(plugin, job)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  assert job["chain_entries"]["test_ended"]["audit_only"] is True
+  stub = {key: value for key, value in job.items() if key != "workers"}
+  plugin.config_data = node.config_data  # recording on later
+  plugin.time = lambda: 1000.0
+  plugin._chain_service = chain_service.ChainService(plugin, client=FakeChain())
+  assert job_chain.retry_end(plugin, stub, 3, "QmReport", {}) == (True, None)
+  assert "audit_only" not in stub["chain_entries"]["test_ended"]  # the retry queued its row: no V1-only reading any more
+  assert job_chain.chain_side(plugin, stub["chain_entries"]["test_ended"])["state"] == "stored"
