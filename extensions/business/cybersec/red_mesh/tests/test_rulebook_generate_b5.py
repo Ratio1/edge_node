@@ -14,7 +14,8 @@ import pytest
 
 from extensions.business.cybersec.red_mesh.services import rulebook_assessment
 from extensions.business.cybersec.red_mesh.tenancy.effects import EffectState
-from .read_endpoint_fixtures import as_reviewer, as_role, read_endpoint_fixture
+from .read_endpoint_fixtures import as_reviewer, as_role
+from .audit_fixtures import audited_read_endpoint_fixture as read_endpoint_fixture
 from .test_tenant_read_native import (  # noqa: F401  (read_native is a fixture)
   assert_json_response, install, read_native, request, scheduler_comms,
 )

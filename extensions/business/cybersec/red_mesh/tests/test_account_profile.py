@@ -7,6 +7,7 @@ admission here and in `test_tenant_rulebook_scope`.
 """
 import base64
 import copy
+import hashlib
 import json
 import unittest
 from datetime import date
@@ -49,7 +50,7 @@ class _ProfileCase(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
     self.events = []
-    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
+    self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
     self.service = self.plugin._execution_service()
     self.service.clock = lambda: _Clock(TODAY)
     self.plugin._execution_service = lambda: self.service  # one service, so the test clock holds
@@ -87,6 +88,25 @@ class _ProfileCase(unittest.TestCase):
 
   def update(self, actor, account_id, changes):
     return self.plugin.update_account_profile(self.actor(actor), account_id, changes)
+
+  def use_durable_audit(self):
+    del self.plugin._log_audit_event
+    self.plugin.cfg_instance_id = "jobs"
+    self.plugin.ee_addr = "test-node"
+    self.plugin._audit_log = []
+
+  def audit_entries(self):
+    return self.plugin._audit_store().list()["entries"]
+
+  def fail_audit(self, action):
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+    append = CstoreAuditStore.append
+    def selective_failure(store, body):
+      if body["action"] == action:
+        raise AuditStoreError("fixture refusal")
+      return append(store, body)
+    return patch.object(CstoreAuditStore, "append", selective_failure)
 
   def row(self, account):
     return self.store.data.get(KEY(account))
@@ -130,19 +150,35 @@ class TestProfileRecord(_ProfileCase):
     self.assertEqual((own["organization"], own["organization_default"]), ("Freelance", "Example Holdings SRL"))
 
   def test_an_edit_is_attributed_stamped_and_audited_by_key_never_by_value(self):
+    self.use_durable_audit()
     profile = ok(self, self.update("tuser", None, FULL))
     self.assertEqual(profile["updated_by"], "tuser")
     self.assertTrue(profile["updated_at"])
     row = self.row("tuser")
     self.assertEqual((row["kind"], row["ids"]), (account_profile.KIND, ["tuser"]))
-    self.assertEqual(self.events, [("account_profile_updated", {
-      "actor": "tuser", "account_id": "tuser", "changed": ["contact_email", "full_name", "organization", "position"]})])
-    self.assertFalse(any("Rita" in json.dumps(details) for _, details in self.events))
+    decision, = self.plugin._audit_store().list()["entries"]
+    self.assertEqual(decision["action"], "account_profile_updated")
+    self.assertEqual(decision["actor"]["account_id"], "tuser")
+    self.assertEqual(self.plugin._audit_log[-1]["changed"], ["contact_email", "full_name", "organization", "position"])
+    self.assertNotIn("Rita", json.dumps([decision, self.plugin._audit_log]))
     # An unchanged value writes and audits nothing.
-    writes, events = len(self.store.writes), len(self.events)
+    writes, events = len(self.store.writes), len(self.plugin._audit_store().list()["entries"])
     ok(self, self.update("tuser", None, {"full_name": "Rita Reader"}))
     ok(self, self.update("tuser", None, {}))
-    self.assertEqual((len(self.store.writes), len(self.events)), (writes, events))
+    self.assertEqual((len(self.store.writes), len(self.plugin._audit_store().list()["entries"])), (writes, events))
+
+  def test_bad_profile_is_refused_before_audit_and_a_missed_audit_does_not_refuse(self):
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+    self.use_durable_audit()
+    with patch.object(CstoreAuditStore, "append", side_effect=AuditStoreError("fixture failure")) as append:
+      self.assertEqual(self.update("tuser", None, {"unknown": "invalid"})["status_code"], 400)
+      append.assert_not_called()
+      written = self.update("tuser", None, {"full_name": "Fixture User"})
+      self.assertTrue(written["success"], written)  # RM-308: a missed decision never refuses
+      append.assert_called_once()
+    self.assertIsNotNone(self.row("tuser"))
+    self.assertEqual(self.plugin._audit_store().list()["entries"], [])
 
   def test_malformed_changes_are_refused_without_a_write(self):
     cases = {"not a dict": None, "unknown key": {"reviewer": True}, "reviewer flag": {"report_reviewer": True},
@@ -266,8 +302,9 @@ class TestReviewerDesignation(_ProfileCase):
     for target in ("tuser", "tadmin", "spent", "creator"):
       with self.subTest(target=target):
         self.assertTrue(ok(self, self.set("creator", target, True))["report_reviewer"])
-        self.assertEqual(self.events[-1], ("report_reviewer_set", {"actor": "creator", "account_id": target,
-                                                                  "enabled": True}))
+        event, details = self.events[-1]
+        self.assertEqual((event, details["actor"], details["object_id"], details["change_payload"]),
+                         ("report_reviewer_set", "creator", target, {"account_id": target, "enabled": True}))
         self.assertTrue(ok(self, self.get("creator", target))["report_reviewer"])
     # A second STA unticks it, attributed to them.
     self.assertFalse(ok(self, self.set("sta2", "tuser", False))["report_reviewer"])
@@ -395,6 +432,7 @@ class TestCertificates(_ProfileCase):
     return self.plugin.upload_account_certificate(self.actor(actor), account_id, qualification_id, filename, b64(raw))
 
   def test_upload_names_the_file_never_its_reference_and_is_audited(self):
+    self.use_durable_audit()
     profile = ok(self, self.upload())
     certificate = profile["qualifications"][0]["certificate"]
     self.assertEqual(set(certificate), {"document_id", "filename", "sha256", "mime", "size_bytes"})
@@ -403,8 +441,10 @@ class TestCertificates(_ProfileCase):
     envelope = self.documents.envelopes["doc-1"]
     self.assertEqual((envelope["kind"], envelope["account_id"], envelope["qualification_id"]),
                      ("redmesh_account_certificate", "tuser", "q1"))
-    self.assertEqual(self.events[-1][0], "account_certificate_uploaded")
-    self.assertEqual(self.events[-1][1]["document_id"], certificate["document_id"])
+    file_write, attach = self.audit_entries()
+    self.assertEqual([file_write["action"], attach["action"]], ["document_uploaded", "account_certificate_uploaded"])
+    self.assertEqual(attach["actor"]["account_id"], "tuser")
+    self.assertEqual(attach["object"]["id"], certificate["document_id"])
 
   def test_a_second_upload_replaces_and_deletes_the_first(self):
     ok(self, self.upload())
@@ -424,14 +464,57 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.documents.puts, [])
 
   def test_upload_needs_the_edit_right_and_an_existing_qualification_and_leaves_no_orphan_file(self):
+    self.use_durable_audit()
     refused(self, self.upload(actor="tpent", account_id="tuser"), 404, "not_found")
     refused(self, self.upload(qualification_id="q9"), 404, "not_found")
     refused(self, self.upload(account_id="nobody-here"), 404, "not_found")
     self.assertEqual(self.documents.puts, [])
+    self.assertEqual(self.audit_entries(), [])
     self.documents.fail = True
     refused(self, self.upload(), 503, "unavailable")
     self.documents.fail = False
     self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
+    file_write, attach, file_failure, attach_failure = self.audit_entries()
+    self.assertEqual([file_failure["action"], attach_failure["action"]],
+                     ["document_uploaded_failed", "account_certificate_uploaded_failed"])
+    self.assertEqual([file_failure["ref_seq"], attach_failure["ref_seq"]], [file_write["seq"], attach["seq"]])
+
+  def test_invalid_upload_creates_no_decision(self):
+    self.use_durable_audit()
+    refused(self, self.upload(raw=b"invalid"), 400, "bad_mime")
+    self.assertEqual(self.audit_entries(), [])
+    self.assertEqual(self.documents.puts, [])
+
+  def test_missed_certificate_decisions_do_not_refuse_the_change(self):
+    self.use_durable_audit()
+    ok(self, self.upload())
+    for action, operation in (
+        ("document_uploaded", lambda: self.upload(raw=PNG + b"second")),
+        ("account_certificate_uploaded", lambda: self.upload(raw=PNG + b"third")),
+        ("account_certificate_deleted", lambda: self.plugin.delete_account_certificate(
+          self.actor("tuser"), None, self.row("tuser")["qualifications"][0]["certificate"]["document_id"]))):
+      with self.subTest(action=action), self.fail_audit(action):
+        count = len(self.audit_entries())
+        ok(self, operation())  # RM-308: a missed decision never refuses
+        self.assertNotIn(action, [entry["action"] for entry in self.audit_entries()[count:]])
+
+  def test_certificate_decisions_hash_validated_content_and_omit_private_metadata(self):
+    from extensions.business.cybersec.red_mesh.tenancy.audit import canonical
+    self.use_durable_audit()
+    marker = "fixture-private-certificate"
+    payloads = [PNG + marker.encode(), PNG + marker.encode() + b"2"]
+    for raw in payloads:
+      ok(self, self.upload(filename=marker + ".png", raw=raw))
+    entries = self.audit_entries()
+    uploads = [entry for entry in entries if entry["action"] == "account_certificate_uploaded"]
+    self.assertEqual(len(uploads), 2)
+    expected = [hashlib.sha256(canonical({"qualification_id": "q1",
+      "sha256": hashlib.sha256(raw).hexdigest()}).encode()).hexdigest() for raw in payloads]
+    self.assertEqual([row["payload_hash"] for row in uploads], expected)
+    emitted = json.dumps([entries, self.plugin._audit_log])
+    self.assertNotIn(marker, emitted)
+    for raw in payloads:
+      self.assertNotIn(b64(raw), emitted)
 
   def test_the_file_is_downloadable_by_the_holder_their_tenant_admin_and_a_sta_only(self):
     document_id = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
@@ -462,14 +545,19 @@ class TestCertificates(_ProfileCase):
             "document_integrity")
 
   def test_delete_detaches_removes_the_file_and_is_audited(self):
+    self.use_durable_audit()
     document_id = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
     refused(self, self.plugin.delete_account_certificate(self.actor("tpent"), "tuser", document_id), 404, "not_found")
     profile = ok(self, self.plugin.delete_account_certificate(self.actor("tadmin"), "tuser", document_id))
     self.assertIsNone(profile["qualifications"][0]["certificate"])
     self.assertEqual(self.documents.deleted, ["doc-1"])
-    self.assertEqual(self.events[-1], ("account_certificate_deleted",
-                                       {"actor": "tadmin", "account_id": "tuser", "document_id": document_id}))
+    decisions = self.audit_entries()
+    self.assertEqual([row["action"] for row in decisions],
+                     ["document_uploaded", "account_certificate_uploaded", "account_certificate_deleted"])
+    self.assertEqual(decisions[-1]["object"]["id"], document_id)
+    self.assertEqual(decisions[-1]["actor"]["account_id"], "tadmin")
     refused(self, self.plugin.delete_account_certificate(self.actor("tadmin"), "tuser", document_id), 404, "not_found")
+    self.assertEqual(self.audit_entries(), decisions)
 
 
 class TestCreatedAtGuard(_ProfileCase):
@@ -519,34 +607,51 @@ class TestPurge(_ProfileCase):
     self.assertIsNotNone(self.row("tuser"))
     self.assertEqual(self.documents.deleted, [])
 
+  def test_a_missed_purge_decision_does_not_refuse_the_purge(self):
+    self.use_durable_audit()
+    refused(self, self.purge(), 409, "account_not_deleting")
+    self.deleting()
+    with self.fail_audit("account_profile_purged"):
+      ok(self, self.purge())  # RM-308: a missed decision never refuses
+    self.assertEqual(self.audit_entries(), [])
+    self.assertIsNone(self.row("tuser"))
+
   def test_purge_removes_the_row_and_every_certificate_with_a_confirmed_unpin(self):
+    self.use_durable_audit()
     self.deleting()
     data = ok(self, self.purge())
     self.assertEqual(data, {"account_id": "tuser", "purged": True, "files_deleted": 2})
     self.assertEqual(sorted(self.documents.deleted), ["doc-1", "doc-2"])
     self.assertEqual(self.documents.envelopes, {})
     self.assertIsNone(self.row("tuser"))
-    self.assertEqual(self.events[-1], ("account_profile_purged", {"actor": "creator", "account_id": "tuser",
-                                                                  "files_deleted": 2}))
+    decision, = self.audit_entries()
+    self.assertEqual(decision["action"], "account_profile_purged")
+    self.assertEqual(decision["actor"]["account_id"], "creator")
+    self.assertEqual(decision["object"], {"kind": "account", "id": "tuser"})
 
   def test_purge_is_idempotent(self):
+    self.use_durable_audit()
     self.deleting()
     ok(self, self.purge())
-    events = len(self.events)
+    decisions = self.audit_entries()
     again = ok(self, self.purge())
     self.assertEqual(again, {"account_id": "tuser", "purged": True, "files_deleted": 0})
-    self.assertEqual(len(self.events), events)  # nothing left to purge, nothing to audit
+    self.assertEqual(self.audit_entries(), decisions)
     # An account that never had a profile purges cleanly too.
     self.deleting("tpent")
     self.assertEqual(ok(self, self.purge(account_id="tpent"))["files_deleted"], 0)
 
   def test_an_unconfirmed_unpin_keeps_the_row_so_the_purge_can_be_repeated(self):
+    self.use_durable_audit()
     self.deleting()
     self.documents.fail_delete = {"doc-2"}
     result = self.purge()
     refused(self, result, 503, "unavailable")
     self.assertIsNotNone(self.row("tuser"))
-    self.assertEqual(self.events[-1][0], "account_certificate_uploaded")  # no purge audit yet
+    decision, failure = self.audit_entries()
+    self.assertEqual([decision["action"], failure["action"]], ["account_profile_purged", "account_profile_purged_failed"])
+    self.assertEqual(failure["outcome"], "failed")
+    self.assertEqual(failure["ref_seq"], decision["seq"])
     self.documents.fail_delete = set()
     # doc-1 went on the first try; a file already gone is skipped, not a failure.
     self.assertEqual(ok(self, self.purge())["purged"], True)

@@ -792,8 +792,16 @@ start.
 
 Admission stages only the replacement revision and reserves any blocked
 retirement. It sends versioned replacement commands without waiting for old
-nodes or using historical license relink records. Only successful readiness
-publishes the new runtime placement. Dispatch intent is persisted before each
+nodes. After authenticating the canonical prior publication and matching it to
+the frozen plan, the coordinator can give a changed-key target the unchanged
+signed publication pointer and operation as command-only evidence.
+`predecessor.reviewed_target_v1` identifies the exact reviewed receiver and its
+approved license ID and holder. The worker uses its own journal key to select
+the historical slot and checks the current license and escrow owner. A capable
+worker can use the proof even if the historical archive is unavailable.
+For older workers, the same object can include the existing exact direct slot
+or an independently verifiable archive locator when available. Only successful
+readiness publishes the new runtime placement. Dispatch intent is persisted before each
 first start. If the replacement fails before any dispatch intent, only its
 grants are revoked and the original relink can resume. A completed cutover or a
 failed rollout with a recorded dispatch supersedes the relink and revokes its

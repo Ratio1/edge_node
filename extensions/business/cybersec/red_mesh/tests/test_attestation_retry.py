@@ -31,6 +31,7 @@ def _plugin(case, stub, archive=ARCHIVE):
   plugin._write_job_record = MagicMock(side_effect=lambda job_id, value, **kwargs: value)
   plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xretry"})
   plugin._attestation_get_tenant_private_key = MagicMock(return_value="key")
+  plugin.get_attestation_status = MagicMock(return_value={"state": "enabled"})  # RM-295: a usable registry
   plugin._execution_service().execution_basis_end_reason.return_value = None  # engagement and contract valid
   return Plugin, plugin, actor
 
@@ -60,6 +61,31 @@ def test_retry_submits_the_end_attestation_from_the_archive_without_rescanning()
     "tx_hash": "0xretry", "network": plugin.REDMESH_ATTESTATION_NETWORK}
   assert plugin._log_audit_event.call_args.args[1]["outcome"] == "submitted"
   assert not plugin.scan_jobs.mock_calls  # nothing was rescanned or restarted
+
+
+def test_the_retry_hands_the_archives_start_attestation_to_the_end_attestation():
+  """RM-295: the finalized stub holds no start attestation; without the archive's one the end would name a new execution."""
+  case, stub = _stub()
+  start = {"tx_hash": "0xstart", "commitments": {"executionIdHash": "0x" + "11" * 32},
+           "commitment_plaintext": {"execution_salt": "0x" + "22" * 32}}
+  Plugin, plugin, actor = _plugin(case, stub, archive={**ARCHIVE, "start_attestation": start})
+  assert _retry(Plugin, plugin, actor, case)["success"] is True
+  assert plugin._submit_redmesh_test_attestation.call_args.args[1]["redmesh_job_start_attestation"] == start
+
+
+def test_a_conflicting_anchor_settles_failed_with_its_reason_and_keeps_the_event():
+  case, stub = _stub()
+  Plugin, plugin, actor = _plugin(case, stub)
+  conflict = {"function": "testCompleted", "tx_hash": "0xother", "event": {}}
+
+  def conflicted(job_id, specs, *args, **kwargs):
+    specs["redmesh_attestation_conflict"] = conflict
+    return None
+  plugin._submit_redmesh_test_attestation = MagicMock(side_effect=conflicted)
+  result = _retry(Plugin, plugin, actor, case)
+  assert (result["success"], result["attestation_failure_reason"]) == (False, "anchor_mismatch")
+  settle = plugin._write_job_record.call_args_list[-1].args[1]
+  assert settle["redmesh_attestation_conflict"] == conflict
 
 
 def test_a_failed_retry_settles_back_to_failed_with_its_reason():
@@ -188,3 +214,76 @@ def test_the_attestation_and_narrative_reasons_survive_the_models():
   report = PassReport.from_dict({**ARCHIVE["passes"][0], "llm_failed": True,
                                  "llm_failure_reason": "execution_authority_denied"}).to_dict()
   assert report["llm_failure_reason"] == "execution_authority_denied"
+
+
+def _real_submit_rig(reason, key):
+  """The retry endpoint on a failed stub with the real submit against a fake chain. The job's start proof
+  was anchored under KEY; the deployment key is `key` now. Returns (plugin, Plugin, actor, case, host, started)."""
+  from types import MethodType
+  from extensions.business.cybersec.red_mesh.mixins.attestation import _AttestationMixin
+  from . import test_redmesh_registry as chain
+  from .test_attestation_outward import bind_attestation
+
+  host = chain.make_host()
+  started = chain.start(host)
+  case = api_fixtures.TestPhase5Endpoints()
+  stub = {**case._build_finalized_stub("jobid123"), "scan_type": "network", "risk_score": 50, "worker_count": 1,
+          "attestation_status": "failed", "attestation_failure_reason": reason}
+  Plugin = case._get_plugin_class()
+  plugin = case._build_plugin({"jobid123": stub})
+  plugin.r1fs.get_json.return_value = {
+    "archive_version": 1, "job_id": "jobid123", "job_config": {}, "timeline": [], "ui_aggregate": {},
+    "duration": 0, "date_created": 0, "date_completed": 0, "start_attestation": started,
+    "passes": [{"pass_nr": 1, "date_started": 1, "date_completed": 2, "risk_score": 50,
+                "aggregated_report_cid": "QmAggregate", "worker_reports": {}}]}
+  plugin.r1fs.get_file.side_effect = chain.fetch_report
+  actor = case._read_actor(plugin)
+  plugin._write_job_record = MagicMock(side_effect=lambda job_id, value, **kwargs: value)
+  plugin._execution_service().execution_basis_end_reason.return_value = None
+  bind_attestation(plugin, {"PRIVATE_KEY": key, "REGISTRY_ADDRESS": chain.REGISTRY, "RETRIES": 1}, host.w3)
+  plugin._get_job_state_repository = lambda: Plugin._get_job_state_repository(plugin)  # the real repository
+  for name, member in vars(_AttestationMixin).items():
+    if isinstance(member, staticmethod):
+      setattr(plugin, name, member.__func__)
+    elif callable(member) and not name.startswith("__") and name != "_attestation_web3":  # the fake chain stays
+      setattr(plugin, name, MethodType(member, plugin))
+  plugin.eth_address = chain.NODE_ETH
+  plugin.bc.eth_address = chain.NODE_ETH
+  return plugin, Plugin, actor, case, host, started
+
+
+def test_the_endpoint_passes_the_archives_start_to_the_real_submit_and_persists_a_conflict():
+  """No mocked submit: the real `_submit_redmesh_test_attestation` runs against a fake chain. The key is anchored
+  with other commitments under the execution the archive's start proof named. The deployment key was rotated
+  since the start, so a retry that dropped the archive's start proof would derive another execution and not
+  find that event: the conflict below is only reachable when the endpoint hands the start proof through."""
+  from extensions.business.cybersec.red_mesh.services import redmesh_registry as rr
+  from . import test_redmesh_registry as chain
+
+  plugin, Plugin, actor, case, host, started = _real_submit_rig("submit_failed", "0x" + "11" * 32)
+  other = {"executionIdHash": bytes.fromhex(started["commitments"]["executionIdHash"][2:]),
+           "tenantIdHash": rr.tenant_id_hash(case._tenant_id), "reportCommitment": bytes([7]) * 32,
+           "vulnerabilityScoreCommitment": bytes([8]) * 32, "testMode": 0, "nodeCount": 1, "nodeAddressHash": bytes(32)}
+  host.w3.eth.estimate_error = chain.revert_with("AlreadyAnchored", bytes(32))
+  host.w3.eth.anchored_at = 1050
+  host.w3.eth.logs = [chain.event_log("TestCompleted", other, tx_hash=bytes.fromhex("dd" * 32))]
+
+  result = Plugin.retry_job_attestation(plugin, job_id="jobid123", request_actor=actor, tenant_id=case._tenant_id)
+
+  assert (result["success"], result["attestation_failure_reason"]) == (False, "anchor_mismatch")
+  settle = plugin._write_job_record.call_args_list[-1].args[1]
+  assert settle["redmesh_attestation_conflict"]["tx_hash"] == "0x" + "dd" * 32
+  assert settle["attestation_status"] == "failed"
+
+
+def test_a_retry_after_the_rpc_recovers_anchors_the_end_proof_of_a_job_failed_with_rpc_unavailable():
+  """The finalization met an RPC error: its attestation is `failed / rpc_unavailable`, which the endpoint
+  accepts. With the RPC back, the retry submits the end proof for the execution the start proof named."""
+  from . import test_redmesh_registry as chain
+
+  plugin, Plugin, actor, case, host, started = _real_submit_rig("rpc_unavailable", "0x" + "11" * 32)
+  result = Plugin.retry_job_attestation(plugin, job_id="jobid123", request_actor=actor, tenant_id=case._tenant_id)
+
+  assert (result["success"], result["attestation_status"]) == (True, "submitted")
+  name, args = chain.decoded_call(host.w3.eth.estimates[-1])
+  assert (name, "0x" + args[0].hex()) == ("testCompleted", started["commitments"]["executionIdHash"])

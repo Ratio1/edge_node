@@ -162,6 +162,10 @@ class CStoreJobRunning:
   # RM-221: end-attestation outcome of a finished scan: submitted | failed | submitting.
   attestation_status: str = None
   attestation_failure_reason: str = None
+  # RM-295: the on-chain event that blocked the attestation (the key was anchored with other commitments).
+  redmesh_attestation_conflict: dict = None
+  # RM-295: the preimage, salts and commitments of each on-chain call, stored before it is sent and reused by every retry.
+  redmesh_attestation_inputs: dict = None
   job_type: str = None
   model_test_summary: dict = None
   model_test_node_selection: dict = None
@@ -225,6 +229,8 @@ class CStoreJobRunning:
       failure_message=d.get("failure_message", ""),
       attestation_status=d.get("attestation_status"),
       attestation_failure_reason=d.get("attestation_failure_reason"),
+      redmesh_attestation_conflict=d.get("redmesh_attestation_conflict"),
+      redmesh_attestation_inputs=d.get("redmesh_attestation_inputs"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),
       model_test_node_selection=d.get("model_test_node_selection"),
@@ -279,6 +285,10 @@ class CStoreJobFinalized:
   # RM-221: end-attestation outcome of a finished scan: submitted | failed | submitting.
   attestation_status: str = None
   attestation_failure_reason: str = None
+  # RM-295: the on-chain event that blocked the attestation (the key was anchored with other commitments).
+  redmesh_attestation_conflict: dict = None
+  # RM-295: the preimage, salts and commitments of each on-chain call, stored before it is sent and reused by every retry.
+  redmesh_attestation_inputs: dict = None
   redmesh_test_attestation: dict = None  # the end attestation a retry submitted; the archive stays as written
   job_type: str = None
   model_test_summary: dict = None
@@ -337,6 +347,8 @@ class CStoreJobFinalized:
       failure_message=d.get("failure_message", ""),
       attestation_status=d.get("attestation_status"),
       attestation_failure_reason=d.get("attestation_failure_reason"),
+      redmesh_attestation_conflict=d.get("redmesh_attestation_conflict"),
+      redmesh_attestation_inputs=d.get("redmesh_attestation_inputs"),
       redmesh_test_attestation=d.get("redmesh_test_attestation"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),

@@ -12,7 +12,7 @@ from ratio1.const.base import BCct
 from extensions.business.deeploy.deployment_operations import (
   _DeploymentOperationsMixin, OPERATIONS_HKEY, NODE_OPERATIONS_HKEY,
   SECRET_REVISIONS_HKEY, DeploymentConflictError, DeploymentCustodyError, request_digest,
-  report_is_ready, validate_source_pins, pinned_sources,
+  STATELESS_REPLACEMENT, ReplacementPlacementMismatch, report_is_ready, validate_source_pins, pinned_sources,
 )
 from extensions.business.deeploy.tests.support import LifecycleCustodyDouble
 
@@ -69,6 +69,8 @@ class Coordinator(_DeploymentOperationsMixin):
     # The served ages of each completed operation's repair schedule, as _init_deployment_operations creates them.
     self._operations_repaired = {}
     self._operations_sent_at = {}
+    self._reviewed_start_timing = {}
+    self._reviewed_start_clock = lambda: self.time()  # Existing fixtures advance the scheduler clock deterministically.
     self._verified_operation_records = OrderedDict()  # as _init_deployment_operations creates it
     # The lock of the cache, as _init_deployment_operations creates it.
     self._verified_operation_records_lock = threading.Lock()
@@ -1080,6 +1082,122 @@ class DeploymentOperationTests(unittest.TestCase):
     plugin._save_operation(operation)
     with self.assertRaises(ValueError):
       plugin._assert_no_active_deployment(app_id="app")
+
+
+class ReviewedStartTimingTests(unittest.TestCase):
+  def setUp(self):
+    self.plugin = Coordinator()
+    self.clock = self.plugin.now  # Keep wall and monotonic time independently steerable.
+    self.plugin._reviewed_start_clock = lambda: self.clock
+    self.operation = self.plugin.operation("update")
+    self.nodes = [f"worker-{index}" for index in range(10)]
+    self.configs = {node: copy.deepcopy(CONFIG) for node in self.nodes}
+    self.licenses = {node: [index + 1, "holder"] for index, node in enumerate(self.nodes)}
+    self.operation.update(mutation=STATELESS_REPLACEMENT, phase="stateless_v1_waiting_for_readiness",
+                          nodes=self.nodes, instances={node: [("RUNNER", "worker")] for node in self.nodes},
+                          replacement_licenses=copy.deepcopy(self.licenses), dispatched_nodes=[], deadline=1000)
+    self.reads, self.sends = [], []
+    self.delays = (0,)
+    self.plugin.bc.node_address_to_eth_address = lambda node: node
+    self.plugin.bc.get_job_details = self.paid
+    self.plugin.bc.get_node_license_info = self.license
+    self.plugin.netmon = SimpleNamespace(epoch_manager=SimpleNamespace(get_current_epoch=lambda: 1))
+    self.plugin.cmdapi_start_pipeline = lambda config, node_address: self.sends.append((self.clock, node_address))
+
+  def advance(self, seconds):
+    self.clock += seconds
+    self.plugin.now += seconds
+
+  def paid(self, **kwargs):
+    self.reads.append(["paid"])
+    self.advance(self.delays[(len(self.reads) - 1) % len(self.delays)])  # Charge each RPC to the current batch.
+    return dict(numberOfNodesRequested=len(self.nodes), escrowOwner="owner", lastExecutionEpoch=10)
+
+  def license(self, node_address_eth, **kwargs):
+    self.reads[-1].append(node_address_eth)
+    self.advance(self.delays[(len(self.reads) - 1) % len(self.delays)])
+    license_id, owner = self.licenses[node_address_eth]
+    return dict(isValid=True, licenseId=license_id, owner=owner, nodeAddress=node_address_eth)
+
+  def start(self, reports=None):
+    self.plugin._send_operation_commands(self.operation, self.configs, "deploy", "start", reports or {})
+
+  def ready_peers(self):
+    return {node: self.plugin.report(self.operation, node, "ready") for node in self.nodes[1:]}
+
+  def test_small_latency_changes_do_not_make_resends_miss_the_worker_lease(self):
+    self.delays = (0.735, 0.719, 0.735)  # Without a margin, a two-second poll can hit the early-check boundary.
+    self.start()
+    reports = self.ready_peers()
+    while self.clock < 185 and len(self.sends) < 14:
+      self.advance(2)
+      self.start(reports)
+    actual = [sent for sent, node in self.sends if node == self.nodes[0]]
+    self.assertEqual(len(actual), 5)
+    self.assertTrue(all(10 <= later - earlier < 15 for earlier, later in zip(actual, actual[1:])), actual)
+    self.assertEqual(self.reads, [["paid", *self.nodes]] * len(actual))
+    self.assertEqual(len(self.sends), 14)  # Nine ready peers were checked in every batch and never resent.
+
+  def test_fast_early_check_is_discarded_and_ready_peer_drift_stops_dispatch(self):
+    self.delays = (0.7, 0, 0)
+    self.start()
+    reports = self.ready_peers()
+    self.advance(4)
+    self.start(reports)  # The second full check is successful with six seconds left before the send.
+    self.assertEqual(len(self.reads), 2)
+    self.assertEqual(len(self.sends), 10)
+    self.advance(2)
+    self.start(reports)
+    self.assertEqual(len(self.reads), 2)  # Early work cannot repeat on every scheduler tick.
+    self.licenses[self.nodes[-1]][0] += 100
+    self.advance(4)
+    with self.assertRaises(ReplacementPlacementMismatch):
+      self.start(reports)  # Even the last ready peer remains part of a fresh full check.
+    self.assertEqual(self.reads[-1], ["paid", *self.nodes])
+    self.assertEqual(len(self.sends), 10)
+
+  def test_provider_backoff_survives_wall_clock_changes(self):
+    self.start()
+    self.plugin.now -= 70  # A wall-clock correction must not release the monotonic send gate.
+    self.advance(9)
+    failure = Mock(side_effect=TimeoutError("fixture provider"))
+    self.plugin.bc.get_job_details = failure
+    self.start()
+    failure.assert_not_called()
+    self.advance(1)
+    with self.assertRaises(TimeoutError):
+      self.start()
+    self.plugin.now += 130
+    for _ in range(4):
+      self.advance(2)
+      self.start()
+    failure.assert_called_once()
+    self.assertEqual(len(self.sends), 10)
+    self.plugin.bc.get_job_details = self.paid
+    self.advance(2)
+    self.start()  # One full validation arbitrates recovery after the cooldown.
+    self.assertEqual(len(self.sends), 20)
+    self.assertEqual(self.reads, [["paid", *self.nodes]] * 2)
+
+  def test_deadline_and_shutdown_prevent_start_after_placement_check(self):
+    for expired in (False, True):
+      with self.subTest(expired=expired):
+        self.setUp()
+        paid = self.paid
+
+        def finish_after_guard(**kwargs):
+          if expired:
+            self.plugin.now = self.operation["deadline"]
+          else:
+            self.plugin._deployment_operations_stop.set()
+          return paid(**kwargs)
+
+        self.plugin.bc.get_job_details = finish_after_guard
+        self.start()
+        self.assertEqual(self.reads, [["paid", *self.nodes]])
+        self.assertEqual((self.sends, self.operation["dispatched_nodes"]), ([], []))
+        self.start()
+        self.assertEqual(len(self.reads), 1)  # A stopped or expired next pass never repeats the check.
 
 
 class RuntimeCompletionTests(unittest.TestCase):

@@ -760,11 +760,24 @@ class _EngagementPlugin(unittest.TestCase):
     self.storage.grant("initial2", other)
     self.assertTrue(self.plugin.activate_tenant(self.actor, request)["success"])
     asset = register_asset(self.plugin, self.actor, other, {"kind": "network", "address": "192.0.2.10"})
-    created = self.plugin.create_engagement(self.actor, other, request_id or str(uuid4()), "Other",
+    created = self.plugin.create_engagement(self.actor, other, str(uuid4()), "Other",
                                             "2026-10-01T00:00:00Z", "2027-10-01T00:00:00Z",
                                             {"client_name": "Other"}, [pick(asset)], [])
     self.assertTrue(created["success"], created)
-    return other, created["data"]["engagementId"]
+    if request_id is None:
+      return other, created["data"]["engagementId"]
+    # RM-115: a request ID is deployment-wide, so a second tenant cannot reuse it through the public create
+    # ("a reused `request_id` with any of those different is refused"). The public API cannot reach this state
+    # (two tenants holding one engagement id); the ledger-key test needs it, so the row is seeded here from
+    # tenant B's own engagement, with no document or other reference taken from tenant A.
+    store = self.plugin._execution_service().store
+    from extensions.business.cybersec.red_mesh.tenancy.engagements import engagement_hash, engagement_id_for
+    same = engagement_id_for(request_id)
+    row = store.get("engagement", other, created["data"]["engagementId"])
+    copy = {**{k: v for k, v in row.items() if k not in ("schemaVersion", "namespace", "kind", "ids")},
+            "tenant_id": other, "engagement_id": same, "request_id": request_id}
+    store.put("engagement", other, same, record={**copy, "engagement_hash": engagement_hash(copy)})
+    return other, same
 
   def record(self, changes, **kwargs):
     """Entry and fold, as the hook writes them."""
