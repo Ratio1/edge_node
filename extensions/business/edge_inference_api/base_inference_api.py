@@ -104,6 +104,7 @@ from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebApp
 from extensions.business.edge_inference_api.serving_handles import (
   configured_engines,
   serving_handle,
+  serving_name,
   startup_params_for_engine,
 )
 from extensions.business.mixins.base_agent_mixin import _BaseAgentMixin, BASE_AGENT_MIXIN_CONFIG
@@ -216,21 +217,34 @@ class BaseInferenceApiPlugin(
     startup_params = getattr(self, "cfg_startup_ai_engine_params", None)
     return [resolver(serving_handle(ai_engine, engine, startup_params)) for engine in engines]
 
-  def _private_serving_failure_redaction_ready(self):
-    """Require the code-owned privacy capability on every actual worker."""
-    shared = getattr(self, "global_shmem", None)
-    manager = shared.get("serving_manager") if isinstance(shared, dict) else None
-    get_capability = getattr(manager, "get_server_capability", None)
-    if not callable(get_capability):
-      return False
+  def _private_serving_target(self):
+    """Return the resolved name only if the active worker protects private content."""
     try:
-      handles = self._serving_handles()
-      return bool(handles) and all(
-        get_capability(handle, 'PRIVATE_SERVING_FAILURE_REDACTION') == 1
-        for handle in handles
-      )
+      if configured_engines(self.cfg_ai_engine) != ['llama_cpp_gguf']:
+        return None
+      if not callable(getattr(self, 'get_serving_process_given_ai_engine', None)):
+        return None
+      handle, = self._serving_handles()
+      parts = handle if isinstance(handle, (list, tuple)) else (handle,)
+      if not parts or not all(isinstance(part, str) and part.strip() for part in parts):
+        return None
+      manager = self.global_shmem["serving_manager"]
+      # The base engine can be an alias. Check and address its physical owner.
+      owner = manager.is_covered_by(handle)
+      if owner is not None:
+        if not isinstance(owner, str) or not owner.strip():
+          return None
+        handle = owner
+      if manager.get_server_capability(handle, 'PRIVATE_SERVING_FAILURE_REDACTION') != 1:
+        return None
+      # A reused worker can have different settings from the requested startup block.
+      config = manager.get_server_config(handle, local=True)
+      if (isinstance(config, dict) and config.get('REDACT_CONTENT_LOGS') is True
+          and config.get('VERBOSE_MODEL_LOGS') is False):
+        return serving_name(handle)
     except Exception:
-      return False
+      return None
+    return None
 
   @staticmethod
   def balanced_endpoint(func):
@@ -1391,12 +1405,14 @@ class BaseInferenceApiPlugin(
     Returns
     -------
     bool
-        Always `True` after payload submission.
+        True when dispatched or terminally refused.
     """
     payload_kwargs = self.compute_payload_kwargs_from_predict_params(
       request_id=request_id,
       request_data=request_data,
     )
+    if payload_kwargs is None:
+      return self._fail_request(request_id, 'Private inference configuration unavailable.')
     request_data['dispatched_at'] = self.time()
     request_data['queue_state'] = 'running'
     if self.get_instance_id() == 'phishops-email-drafts':
@@ -1411,7 +1427,7 @@ class BaseInferenceApiPlugin(
     )
     return True
 
-  def _fail_request(self, request_id, error_message, status=None):
+  def _fail_request(self, request_id, error_message, status=None, *, now_ts=None):
     """Mark a request as failed or timed out.
 
     Parameters
@@ -1422,18 +1438,26 @@ class BaseInferenceApiPlugin(
         Error text stored on the request.
     status : str or None, optional
         Final status override.
+    now_ts : float or None, optional
+        Transition timestamp already sampled at the caller's deadline check.
 
     Returns
     -------
     bool
         `True` when the request was transitioned, otherwise `False`.
+
+    Examples
+    --------
+    >>> plugin._fail_request("req-1", "Invalid response.", now_ts=1090.0)
+    True
     """
     request_data = self._requests.get(request_id)
     if request_data is None:
       return False
     if self._is_request_terminal(request_data):
       return False
-    now_ts = self.time()
+    if now_ts is None:
+      now_ts = self.time()  # Callers without a prior deadline check use the current time.
     final_status = status or self.STATUS_FAILED
     request_data['status'] = final_status
     request_data['error'] = error_message
@@ -2417,6 +2441,7 @@ class BaseInferenceApiPlugin(
           expired_ids.append(request_id)
       for request_id in expired_ids:
         self._requests.pop(request_id, None)
+        self._request_last_log_time.pop(request_id, None)
       if expired_ids:
         self.Pd(f"Evicted {len(expired_ids)} completed requests due to TTL policy.")
       return
@@ -2551,8 +2576,7 @@ class BaseInferenceApiPlugin(
       if not (
         getattr(self, 'PHISHOPS_REDACTED_EXCEPTIONS', False) is True
         and getattr(self, 'PHISHOPS_EXACT_RESULT_IDS', False) is True
-        and self._private_serving_failure_redaction_ready()
-        and engines == ['llama_cpp_gguf']
+        and self._private_serving_target()
         and self.cfg_is_loopback_plugin is True and self.cfg_tunnel_engine_enabled is False
         and self.cfg_local_auth_required is True and self.cfg_allow_anonymous_access is False
         and self.cfg_persistence_enabled is False and self.cfg_public_request_tracking_enabled is False
@@ -2734,7 +2758,7 @@ class BaseInferenceApiPlugin(
       self._decrement_active_requests()
       return True
 
-    def maybe_mark_request_timeout(self, request_id: str, request_data: Dict[str, Any]):
+    def maybe_mark_request_timeout(self, request_id: str, request_data: Dict[str, Any], *, now_ts=None):
       """
       Mark a pending request as timed out when exceeding the configured timeout.
 
@@ -2744,11 +2768,18 @@ class BaseInferenceApiPlugin(
         Identifier of the tracked request.
       request_data : dict
         Stored request record containing timestamps and timeout settings.
+      now_ts : float or None, optional
+        Timestamp shared with the caller's result transition.
 
       Returns
       -------
       bool
         True when the request transitions to timeout, False otherwise.
+
+      Examples
+      --------
+      >>> plugin.maybe_mark_request_timeout("req-1", pending_request, now_ts=1091.0)
+      True
       """
       if request_data['status'] == self.STATUS_TIMEOUT:
         return True
@@ -2758,12 +2789,17 @@ class BaseInferenceApiPlugin(
       # No timeout configured
       if timeout is None or timeout <= 0:
         return False
-      if (self.time() - request_data['created_at']) <= timeout:
+      checked_at = self.time() if now_ts is None else now_ts
+      if checked_at - request_data['created_at'] <= timeout:
         return False
       self.P(f"Request {request_id} timed out after {timeout} seconds.")
       request_data['status'] = self.STATUS_TIMEOUT
-      request_data['updated_at'] = self.time()
+      # Use the caller's timestamp for both the deadline decision and the transition.
+      request_data['updated_at'] = self.time() if now_ts is None else now_ts
       request_data['finished_at'] = request_data['updated_at']
+      if self.get_instance_id() == 'phishops-email-drafts':
+        # A delayed processing cycle must not extend the retention window.
+        request_data['finished_at'] = request_data['created_at'] + timeout
       request_data['error'] = f"Request timed out after {timeout} seconds."
       request_data['result'] = {
         'error': request_data['error'],
@@ -2884,6 +2920,9 @@ class BaseInferenceApiPlugin(
       request_id = request_id or self.uuid()
       if request_id in self._requests:
         raise ValueError(f"Request ID {request_id} already exists.")
+      if self.get_instance_id() == 'phishops-email-drafts':
+        timeout = self.cfg_request_timeout
+        parameters = {k: v for k, v in parameters.items() if k.lower() != 'timeout'}
       start_time = self.time()
       request_data = {
         "request_id": request_id,
@@ -3200,13 +3239,14 @@ class BaseInferenceApiPlugin(
         Response payload containing request status, errors, or results.
       """
       endpoint_name = 'predict_async' if async_request else 'predict'
-      if self.get_instance_id() == 'phishops-email-drafts' and async_request:
+      private = self.get_instance_id() == 'phishops-email-drafts'
+      if private and async_request:
         return {'error': 'Not found.', 'status_code': 404}
       if authorization is not _INTERNAL_DELEGATION and any(
         key in kwargs for key in ('_force_local_execution', '_delegated_execution', '_delegation_context')
       ):
         return {'error': 'Reserved request parameters.', 'status_code': 400}
-      if self.get_instance_id() == 'phishops-email-drafts' and not self._private_draft_configuration_ready():
+      if private and not self._private_draft_configuration_ready():
         return {'error': 'Private inference configuration unavailable.', 'status_code': 503}
       force_local_execution = bool(kwargs.pop('_force_local_execution', False))
       delegated_execution = bool(kwargs.pop('_delegated_execution', False))
@@ -3250,10 +3290,15 @@ class BaseInferenceApiPlugin(
         kwargs.pop('request_id', None)
         kwargs.pop('REQUEST_ID', None)
 
-      err = self.check_predict_params(**kwargs)
-      if err is not None:
-        return {'error': err}
-      parameters = self.process_predict_params(**kwargs)
+      try:
+        err = self.check_predict_params(**kwargs)
+        if err is not None:
+          return {'error': 'Invalid private inference parameters.' if private else err}
+        parameters = self.process_predict_params(**kwargs)
+      except (TypeError, ValueError):
+        if private:
+          return {'error': 'Invalid private inference parameters.'}
+        raise
       metadata = {}
       if 'metadata' in parameters:
         metadata = parameters.pop('metadata') or {}
@@ -3376,11 +3421,16 @@ class BaseInferenceApiPlugin(
       self._last_balancing_mailbox_poll = now_ts
     data = self.dataapi_struct_datas()
     inferences_by_model = self.dataapi_struct_datas_inferences()
+    # Expire private requests before a late result can complete them.
+    private = self.get_instance_id() == 'phishops-email-drafts'
+    if private:
+      self._reconcile_requests()
     self._handle_structured_inference_batch(
       inferences_by_model=inferences_by_model,
       data=data,
     )
-    self._reconcile_requests()
+    if not private:
+      self._reconcile_requests()
     self._publish_executor_results()
     self._cleanup_balancing_state()
     self.cleanup_expired_requests()
