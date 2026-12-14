@@ -424,9 +424,9 @@ class ChainService:
     if not isinstance(row, dict):
       return None
     if row.get("state") == "failed":
+      refs.add_open(ref, self._now())  # first: a row written `stored` with no open field would never be sent, nor requeued again
       row = refs.apply(ref, row, {"state": "stored", "resends": 0, "attempts": 0, "tx_hash": None, "signed_tx": None, "signed_at": None,
                                   "first_sent_block": None, "sent_at": None}, False)
-      refs.add_open(ref, self._now())
     return {"state": row["state"], "ref": ref}
 
   def record_now(self, event_type, payload, timeout=120):
@@ -487,7 +487,8 @@ class ChainService:
         if row["state"] == "sent" and row.get("tx_hash"):
           return {"wait": row["tx_hash"], "raw": None}
         if row.get("signed_tx") and w3.eth.get_transaction(row["signed_tx"]):  # a broadcast whose answer was lost, held by the node
-          row = refs.apply(ref, row, {"state": "sent", "tx_hash": row["signed_tx"], "sent_at": now, "attempts": row.get("attempts", 0) + 1}, False)
+          row = refs.apply(ref, row, {"state": "sent", "tx_hash": row["signed_tx"], "sent_at": now, "attempts": row.get("attempts", 0) + 1,
+                                      **self._held(row)}, False)
           return {"wait": row["tx_hash"], "raw": None}
         if event.check is not None:  # the entry was just appended: its slot is read now, not after the grace of the tick
           updates, done = event.check(self, row, now, True)
@@ -535,9 +536,11 @@ class ChainService:
         refs.apply(ref, row, {"state": "failed", "reason": "reverted"}, event.check is None)
       self._note("reverted", self._now())
       return {"ok": False, "reason": "reverted", "tx_hash": tx_hash}
-    if event.read_back(w3, cfg[event.contract], refs.get(ref)["content_hash"], "latest"):
+    if self._mono() > deadline:  # a receipt that came after the deadline does not admit the launch (the tick records the hash later)
+      return {"ok": False, "reason": "timeout", "tx_hash": tx_hash}
+    if event.read_back(w3, cfg[event.contract], refs.get(ref)["content_hash"], "latest") and self._mono() <= deadline:
       return {"ok": True, "state": "sent", "tx_hash": tx_hash}
-    return {"ok": False, "reason": "rpc_error"}  # a status-1 receipt and no record: nothing was recorded
+    return {"ok": False, "reason": "timeout" if self._mono() > deadline else "rpc_error"}  # a status-1 receipt and no record: nothing was recorded
 
   def tick_if_due(self):
     """One tick per `TICK_SECONDS`, at this node's phase. Returns the tick's summary, or None when it is not due or recording is off."""
@@ -800,6 +803,9 @@ class ChainService:
       found = self._proof(w3, cfg, event, row, known)
     except _BudgetSpent:
       found = None  # the hash is confirmed: that is saved now; the link is only a convenience and is not worth another tick of scanning
+    except Exception as exc:
+      self._log(f"proof not read ({type(exc).__name__}).")
+      found = None  # the same: a receipt the provider cannot serve does not keep a confirmed hash at `sent`
     return {"state": "recorded", "chain_time": int(chain_time), "recorded_seen_at": now, "reason": None, "failed_at": None,
             "tx_hash": found["tx_hash"] if found else None, "block": found["block"] if found else None}
 
@@ -817,7 +823,7 @@ class ChainService:
       tx_hash, receipt = self._receipt(w3, row)
       if receipt is None and row["state"] == "stored" and row.get("signed_tx") and w3.eth.get_transaction(row["signed_tx"]):
         rows[field] = refs.apply(field, row, {"state": "sent", "tx_hash": row["signed_tx"], "sent_at": now,
-                                              "attempts": row.get("attempts", 0) + 1}, False)  # the node holds it: it is sent
+                                              "attempts": row.get("attempts", 0) + 1, **self._held(row)}, False)  # the node holds it: it is sent
         return
       if receipt is None:
         return
@@ -843,10 +849,15 @@ class ChainService:
 
   # -- send --
 
+  @staticmethod
+  def _held(row):
+    """The nonce and fee of a signed transaction the node turned out to hold: they become the row's own (a broadcast whose answer was lost)."""
+    return {"nonce": row["signed_nonce"], "fee": row["signed_fee"]} if row.get("signed_nonce") is not None else {}
+
   def _forget_signed(self, refs, rows, chunk):
     for field, _ in chunk:
       try:
-        rows[field] = refs.apply(field, rows[field], {"signed_tx": None, "signed_at": None}, False)
+        rows[field] = refs.apply(field, rows[field], {"signed_tx": None, "signed_at": None, "signed_nonce": None, "signed_fee": None}, False)
       except Exception as exc:
         self._log(f"signed hash not cleared ({type(exc).__name__}).")
 
@@ -873,10 +884,12 @@ class ChainService:
     one is marked mined here). A hash the contract already holds at `latest` is not sent again (a no-op transaction costs gas and carries no
     event): its row becomes `sent`, with `mined_block` set to the current head (an upper bound: the hash is final once that block is), and
     settles as `recorded` with the chain time and no transaction link. Returns the rows that go out. `until` (a monotonic time) ends the
-    checks: the rows checked so far go out, the others wait for the next tick (the first row is always checked, so every tick progresses)."""
+    checks: the first row is always checked, so every tick progresses. When the time is up the `stored` rows not yet checked go out with the
+    others (the contract skips a known hash, so the check is only a saving); a row to send again, already `sent`, waits for the next tick."""
     kept, head = [], None
     for index, (field, row) in enumerate(chunk):
       if until is not None and index and time.monotonic() >= until:
+        kept.extend((item, rows[item]) for item, _ in chunk[index:] if rows[item]["state"] == "stored")
         break
       row = rows[field]
       if row["state"] == "sent":
@@ -910,6 +923,8 @@ class ChainService:
       chunk = self._drop_known(w3, cfg, refs, rows, event, chunk, now, until)
       if not chunk:
         continue
+      if started is not None:
+        w3 = self._w3(cfg, time.monotonic())  # the signing and the broadcast have a budget of their own: the checks never use it up
       try:
         sent = self._broadcast(w3, cfg, refs, rows, event, chunk, now, replace=bool(resend))
       except registry.RegistryError as exc:
@@ -949,7 +964,7 @@ class ChainService:
       kept.append(raw)
     block = int(w3.eth.block_number)
     for field, row in chunk:  # the signed hash is kept before the broadcast: a lost answer is looked up, not sent again every tick
-      marks = {"signed_tx": tx_hash, "signed_at": now, "nonce": nonce, "fee": quote["fee"]}
+      marks = {"signed_tx": tx_hash, "signed_at": now, "signed_nonce": nonce, "signed_fee": quote["fee"]}  # `nonce` and `fee` follow the accepted broadcast
       if row.get("first_sent_block") is None:
         marks["first_sent_block"] = block
       try:
@@ -977,7 +992,7 @@ class ChainService:
       hashes = [item for item in (row.get("hashes") or []) if item != sent_hash] + [sent_hash]
       try:
         rows[field] = refs.apply(field, row, {"state": "sent", "tx_hash": sent_hash, "sent_at": now, "reason": None,
-                                              "hashes": hashes[-HASHES_KEPT:], "attempts": row.get("attempts", 0) + 1,
+                                              "nonce": nonce, "fee": quote["fee"], "hashes": hashes[-HASHES_KEPT:], "attempts": row.get("attempts", 0) + 1,
                                               "resends": row.get("resends", 0) + (1 if again else 0)}, False)
       except Exception as exc:
         self._log(f"row not written ({type(exc).__name__}).")

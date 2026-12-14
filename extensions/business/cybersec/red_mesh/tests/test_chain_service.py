@@ -1158,16 +1158,14 @@ def _slow(monkeypatch, chain, cost):
   return clock
 
 
-def test_c1_a_full_chunk_on_a_slow_rpc_still_sends_the_checked_prefix_every_tick(monkeypatch):
+def test_c1_a_full_chunk_on_a_slow_rpc_still_sends_every_tick_and_the_next_tick_goes_on_with_the_rest(monkeypatch):
   node, chain, svc = make()
-  entries = add_entries(node, 64)
-  _slow(monkeypatch, chain, lambda method: 0.15)  # 64 pre-send reads alone would take 9.6 s of the 10 s tick
+  entries = add_entries(node, 70)
+  _slow(monkeypatch, chain, lambda method: 0.15)  # 64 pre-send reads alone would take 9.6 s of the 10 s tick: the unchecked rows go out as they are
   svc.tick(2000.0)
-  assert len(chain.sent) == 1 and 0 < len(chain.sent[0][1]) < 64  # the prefix that was checked is signed and sent
-  assert chain.sent[0][1] == hashes_of(entries[:len(chain.sent[0][1])])
+  assert len(chain.sent) == 1 and chain.sent[0][1] == hashes_of(entries[:64])
   svc.tick(2005.0)
-  assert len(chain.sent) == 2  # and the next tick goes on with the rest: no tick starts the same chunk over
-  assert chain.sent[1][1][0] == bytes.fromhex(entries[len(chain.sent[0][1])]["entry_hash"])
+  assert len(chain.sent) == 2 and chain.sent[1][1] == hashes_of(entries[64:])  # no tick starts the same chunk over
 
 
 def test_c5_a_confirmed_hash_is_recorded_without_a_link_when_the_proof_search_runs_out_of_budget(monkeypatch):
@@ -1203,3 +1201,92 @@ def test_c2_a_tick_between_the_open_field_and_the_row_does_not_orphan_the_row_an
   refs.add_open("audit_entry:" + "e" * 64, 1000.0)  # a field whose row never comes
   restarted.tick(1100.0 + chainref.GRACE_SECONDS)
   assert "audit_entry:" + "e" * 64 not in refs.open_fields()
+
+
+def test_d1_a_tick_with_rows_to_send_broadcasts_even_when_every_rpc_call_takes_600_ms(monkeypatch):
+  node, chain, svc = make()
+  entries = add_entries(node, 64)
+  _slow(monkeypatch, chain, lambda method: 0.6)  # the pre-send reads alone would spend the 10 s tick
+  svc.tick(2000.0)
+  assert len(chain.sent) == 1 and chain.sent[0][1][0] == bytes.fromhex(entries[0]["entry_hash"])
+  assert state_of(node, entries[0])["state"] == "sent"
+
+
+def test_d1_a_resend_row_not_yet_checked_when_the_budget_ends_is_not_sent_unchecked(monkeypatch):
+  node, chain, svc = make()
+  entries = add_entries(node, 30)
+  svc.tick(2000.0)
+  assert len(chain.sent) == 1
+  chain.drop = True  # nothing mines; the rows have no receipt: they are due again after the first backoff
+  _slow(monkeypatch, chain, lambda method: 0.6)
+  svc.tick(2000.0 + chain_service.BACKOFF_SECONDS[0] + 1)
+  resent = [hashes for _, hashes in chain.sent[1:]]
+  assert len(resent) == 1 and len(resent[0]) < 30  # the checked prefix is replaced; the rest waits for a later tick
+
+
+def test_d2_a_failed_second_write_of_a_retry_does_not_lose_the_row_from_the_open_list():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  refs, field = svc.refs, f"audit_entry:{entry['entry_hash']}"
+  row = refs.get(field)
+  refs.apply(field, row, {"state": "failed", "reason": "reverted"}, True)  # a failed row has left the open list
+  assert field not in refs.open_fields()
+  real = chainref.ChainRefs.apply
+
+  def crash_on_stored(self, f, r, updates, done):
+    if updates and updates.get("state") == "stored":
+      raise chainref.AuditStoreError("write not confirmed")  # the process dies between the two writes
+    return real(self, f, r, updates, done)
+  chainref.ChainRefs.apply = crash_on_stored
+  try:
+    with pytest.raises(chainref.AuditStoreError):
+      svc.requeue(field)
+  finally:
+    chainref.ChainRefs.apply = real
+  assert field in svc.refs.open_fields()  # the marker was written first: the sweep still finds the row
+  assert svc.requeue(field)["state"] == "stored"
+
+
+def test_d5_a_confirmed_hash_is_recorded_without_a_link_when_the_receipt_lookup_raises():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  first = state_of(node, entry)["tx_hash"]
+  chain.mine()
+  svc.tick(2005.0)  # the receipt is read: the row keeps its block
+  chain.finalize()
+  chain.poisoned.add(first)  # from now on the optional receipt lookup raises, whatever the contract says
+  svc.tick(2010.0)
+  row = state_of(node, entry)
+  assert row["state"] == "recorded" and row["chain_time"] and row["tx_hash"] is None
+
+
+def test_d6_a_rejected_resend_leaves_the_nonce_and_fee_of_the_row_as_the_last_accepted_broadcast_set_them():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  before = state_of(node, entry)
+  assert before["nonce"] == 0
+  chain.drop = True
+  chain.pending.clear()  # another node's transaction took nonce 0 and was mined: ours is gone and the next nonce is 1
+  chain.confirmed = 1
+  chain.send_errors = [chain_service.RpcError(-32000, "replacement transaction underpriced")]  # and another node takes 1 first
+  svc.tick(2000.0 + chain_service.BACKOFF_SECONDS[0] + 1)
+  after = state_of(node, entry)
+  assert chain.count("eth_sendRawTransaction") == 2 and after["nonce"] == before["nonce"] and after["fee"] == before["fee"]
+
+
+def test_d7_a_receipt_that_arrives_after_the_launch_deadline_does_not_admit_the_launch():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  clock = [0.0]
+  svc._mono = lambda: clock[0]
+
+  def pause(seconds):
+    clock[0] += 15.0  # the wait overruns the 10 s deadline, and the transaction is mined meanwhile
+    chain.mine()
+
+  svc._pause = pause
+  result = svc.record_now("audit_entry", entry, timeout=10)
+  assert result["ok"] is False and result["reason"] == "timeout"
+  assert state_of(node, entry)["state"] in ("sent", "stored")  # the background tick records the hash later
