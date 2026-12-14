@@ -11,7 +11,9 @@ import ipaddress
 import tempfile
 from urllib.parse import urlparse
 
+from ..model_testing.constants import MODEL_TEST_JOB_TYPE
 from ..constants import RUN_MODE_SINGLEPASS, RUN_MODE_CONTINUOUS_MONITORING
+from ..services import job_chain
 from ..services import redmesh_registry as registry
 from ..services.config import get_attestation_config
 from ..services.resilience import run_bounded_retry
@@ -35,6 +37,16 @@ class _AttestationMixin:
     if len(report_cids) == 1:
       return report_cids[0]
     return None
+
+  @staticmethod
+  def _archive_report_cid(archive: dict, model_test: bool, job_pass=None):
+    """The report CID an archive's end entry hashed: a model test's `ui_aggregate.worker_result_cid`, a scan's pass aggregate (the pass
+    numbered `job_pass`, else the last pass). None when the archive lacks it. The one rule retry and the verifier share."""
+    if model_test:
+      return (archive.get("ui_aggregate") or {}).get("worker_result_cid")
+    passes = [p for p in archive.get("passes") or [] if isinstance(p, dict)]
+    chosen = passes[-1] if job_pass is None and passes else next((p for p in passes if p.get("pass_nr") == job_pass), {})
+    return chosen.get("aggregated_report_cid")
 
   def _attestation_get_tenant_private_key(self):
     private_key = get_attestation_config(self)["PRIVATE_KEY"]
@@ -709,6 +721,38 @@ class _AttestationMixin:
           return records, "archive_unavailable"
     return records, None
 
+  def _v2_aggregate_cid(self, job_record):
+    """The report CID the end entry hashed (a scan's aggregate of its pass, a model test's worker report), read from the job's archive; None when the job has no archive or end entry
+    (the workers' report is then the only one). Raises LookupError when the readable archive lacks it (checked and wrong), any other error when
+    the archive or entry cannot be read now or its kind is unknown (pending)."""
+    pointer = (job_record.get("chain_entries") or {}).get("test_ended")
+    if not (job_record.get("job_cid") and isinstance(pointer, dict) and type(pointer.get("seq")) is int):
+      return None
+    entry = self._audit_store().raw_entry(pointer["seq"])
+    archive = self._get_artifact_repository().get_json(job_record["job_cid"])
+    if not (isinstance(entry, dict) and isinstance(archive, dict)):
+      raise RuntimeError("the end entry or the archive cannot be read")
+    model_test = job_record.get("job_type") == MODEL_TEST_JOB_TYPE or archive.get("job_type") == MODEL_TEST_JOB_TYPE
+    if not model_test and not isinstance(archive.get("passes"), list):
+      raise RuntimeError("the archive is neither a scan nor a model-test archive")  # kind unknown: pending, never checked
+    cid = self._archive_report_cid(archive, model_test, entry.get("job_pass"))
+    if isinstance(cid, str) and cid.strip():
+      return cid
+    raise LookupError("the archive holds no report for the end entry")
+
+  def _v2_report_bytes(self, job_record):
+    """The report bytes of a V2 job's end entry check, or None when they cannot be read now (the check is then pending, never passed). The
+    archived aggregate of the entry's pass is the report the entry committed to; the workers' own report CID is the fallback of a job with no archive."""
+    try:
+      try:
+        preferred = self._v2_aggregate_cid(job_record)
+      except LookupError:
+        return b"no aggregate report of the end entry's pass"  # a readable archive that lacks it: no report can match, so the digest check fails (an empty report is refused)
+      cid = self._resolve_attestation_report_cid(job_record.get("workers") or {}, preferred_cid=preferred)
+      return self._attestation_report_bytes(cid)
+    except Exception:
+      return None
+
   def verify_attestation(self, job_id: str, job_record: dict = None):
     """Recompute every commitment of a job's stored attestations and compare them with the chain.
 
@@ -731,9 +775,36 @@ class _AttestationMixin:
     if mismatch:
       return {"job_id": job_id, "ok": False, "reason": mismatch, "attestations": {}}
     kinds = (("job_start", "redmesh_job_start_attestation"), ("test", "redmesh_test_attestation"))
+    # RM-313 Thin V2: a side of the job that is an audit entry on the chain service is verified from the entry; a V1 side as before.
+    v2 = {}
+    if isinstance(job_record.get("chain_entries"), dict):
+      try:
+        v2 = job_chain.verify_entries(self, job_id, job_record, self._v2_report_bytes(job_record))
+      except Exception:
+        v2 = {}
+    # A side whose entry was written with recording off (pointer `audit_only`) has no chain row: it is judged by its V1 record, if any. A
+    # pointer without the mark expects a row: one that cannot be read now is pending, never a reason to fall back to V1.
+    pointers = job_record.get("chain_entries") if isinstance(job_record.get("chain_entries"), dict) else {}
+    names = {"job_start": "test_started", "test": "test_ended"}
+
+    def audit_only(kind):
+      return isinstance(pointers.get(names[kind]), dict) and pointers[names[kind]].get("audit_only") is True
+    v2 = {kind: result for kind, result in v2.items()
+          if not (audit_only(kind) and result["chain"]["state"] is None and isinstance(records.get(dict(kinds)[kind]), dict))}
+    if v2 and all(audit_only(kind) and result["chain"]["state"] is None for kind, result in v2.items()):
+      v2 = {}  # audit-only pointers on every side (recording off): V1 rules exactly, whatever a failed V1 submit left
     checked = {kind: records[field] for kind, field in kinds
-               if isinstance(records[field], dict)
+               if kind not in v2 and isinstance(records[field], dict)
                and (records[field].get("commitment_plaintext") or records[field].get("commitments"))}
+    if v2 and not checked:
+      oks = [r["ok"] for r in v2.values()]
+      linked = job_chain.linkage(v2, None, job_id, job_record.get("chain_entries"))
+      ok = False if False in oks else (None if None in oks else True)
+      if not linked["ok"]:
+        ok = False  # the sides do not link (one is missing, or they name other jobs, or the order is wrong): never `ok`
+      elif "test" not in v2 and ok:
+        ok = None  # the end is still to come: pending, never `ok`
+      return {"job_id": job_id, "ok": ok, "attestations": v2, "linkage": linked}
     if not checked:
       return {"job_id": job_id, "ok": None, "attestations": {}}
     # A record without its preimage is classified first: it needs neither a pinned registry nor the chain.
@@ -765,7 +836,13 @@ class _AttestationMixin:
     ok = all(r["ok"] for r in results.values())
     if any(r.get("reason") == "preimage_missing" for r in results.values()):
       report["reason"] = "preimage_missing"
-    if len(checked) == 2 and not report.get("reason"):
+    if v2:  # a V1 start with a V2 end (or the reverse): linked by job id, the V1 plaintext names it
+      results.update(v2)
+      oks = [r["ok"] for r in results.values()]
+      ok = False if False in oks else (None if None in oks else True)
+      report["linkage"] = job_chain.linkage(v2, checked.get("job_start"), job_id, job_record.get("chain_entries"))
+      ok = ok and report["linkage"]["ok"] if ok is not False else False
+    elif len(checked) == 2 and not report.get("reason"):
       linkage = registry.verify_linkage(checked["job_start"], checked["test"])
       report["linkage"] = linkage
       ok = ok and linkage["ok"]
