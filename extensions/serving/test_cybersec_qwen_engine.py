@@ -377,6 +377,25 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertTrue(check_relevant_input(generic, request))
     self.assertIn(sentinel, repr(generic.messages))
 
+    # Loopback adds the origin instance. The worker may have restarted under the same name.
+    private = dict(request, INSTANCE_ID="phishops-email-drafts")
+    serving.cfg_verbose_model_logs = False
+    self.assertTrue(check_relevant_input(serving, private))
+    self.assertFalse(check_relevant_input(serving, dict(private, JEEVES_CONTENT={"MESSAGES": [sentinel]})))
+    self.assertNotIn(sentinel, repr(serving.messages))
+    for redact, verbose in ((False, False), (True, True)):
+      receiver = _FakeLlmServing(server_name=serving.server_name, redact_content_logs=redact)
+      receiver.cfg_verbose_model_logs = verbose
+      self.assertFalse(check_relevant_input(receiver, private))
+      self.assertNotIn(sentinel, repr(receiver.messages))
+
+    for name in ("OTHER", "LLAMA_CPP_GGUF_PRIVATE-MODEL-A "):
+      with self.subTest(unrelated_worker=name):
+        other = _FakeLlmServing(server_name=name)
+        self.assertFalse(check_relevant_input(other, request))
+        self.assertNotIn(sentinel, repr(other.messages))
+        self.assertNotIn(request["JEEVES_CONTENT"]["TARGET_SERVING_NAME"], repr(other.messages))
+
   def test_private_condition_validation_redacts_regex_and_sql_diagnostics(self):
     check_condition = _load_llm_serving_method("check_condition", {"re": re})
     regex_sentinel = "PRIVATE_CONDITION_SENTINEL["

@@ -448,6 +448,11 @@ class BaseLlmServing(
       self.P(f"[DEBUG]Skipping irrelevant signature: {normalized_signature}. Relevant signatures: {self.get_relevant_signatures()}", color='y')
       return False
 
+    # A worker can restart under the same name while a loopback request is queued.
+    private = input_dict.get('INSTANCE_ID') == 'phishops-email-drafts'
+    if private and (self.cfg_redact_content_logs is not True
+                    or getattr(self, 'cfg_verbose_model_logs', None) is not False):
+      return False
     jeeves_content = input_dict.get(self.ct.JeevesCt.JEEVES_CONTENT, {})
     if not jeeves_content:
       if self.cfg_redact_content_logs:
@@ -455,19 +460,20 @@ class BaseLlmServing(
       else:
         self.P(f"[DEBUG]No jeeves content found in input: {self.shorten_str(input_dict)}", color='y')
       return False
+    # Match the serving manager's exact uppercase name before logging content.
+    # Whitespace can be part of a worker's instance ID.
+    target_serving = jeeves_content.get('TARGET_SERVING_NAME')
+    if isinstance(target_serving, str) and target_serving.strip():
+      own_name = str(getattr(self, 'server_name', '') or '').upper()
+      if target_serving.upper() != own_name:
+        self.P("[DEBUG]Skipping request for another serving.", color='y')
+        return False
+    elif private:
+      return False
     if self.cfg_redact_content_logs:
       self.P("[DEBUG]Extracted jeeves content for relevance check.", color='g')
     else:
       self.P(f"[DEBUG]Extracted jeeves content for relevance check: {self.shorten_str(jeeves_content)}", color='g')
-    # Every LLM serving on the node sees every 'LLM' request. A request tagged
-    # with a serving name is relevant only to that serving; untagged requests
-    # keep the legacy any-serving behavior.
-    target_serving = jeeves_content.get('TARGET_SERVING_NAME')
-    if isinstance(target_serving, str) and target_serving.strip():
-      own_name = str(getattr(self, 'server_name', '') or '').strip().upper()
-      if target_serving.strip().upper() != own_name:
-        self.P(f"[DEBUG]Skipping request targeted at serving '{target_serving}' (this serving is '{own_name}')", color='y')
-        return False
     return self.check_supported_request_type(message_data=jeeves_content)
 
   def process_predict_kwargs(self, predict_kwargs: dict):

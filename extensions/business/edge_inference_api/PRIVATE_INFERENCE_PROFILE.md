@@ -14,6 +14,11 @@ The business-plugin settings are:
 - no asynchronous request endpoint, because its polling surface is intentionally unavailable;
 - bounded request timeout/retention, raw response format and the fixed rate limit.
 
+The 90-second deadline applies when Edge stores the terminal inference result, including response
+preparation time. A result ready at exactly 90 seconds is eligible. A later result produces the
+standard timeout response. Edge retains an accepted result for the outstanding synchronous request
+under the profile's existing retention policy.
+
 For audit clarity, the serving block in `STARTUP_AI_ENGINE_PARAMS` should additionally declare:
 
 ```json
