@@ -1364,3 +1364,17 @@ def test_c_a_halving_cut_short_by_the_send_budget_is_not_started_again_from_the_
   first = list(tried)
   svc.tick(2005.0)
   assert first[:2] == [64, 32] and tried[len(first)] <= 32  # the next tick starts at the last refused size, not at 64
+
+
+def test_i_a_failing_l1_fee_read_counts_as_zero_and_the_send_goes_on():
+  node, chain, svc = make(chain=FakeChain(balance=10 ** 15))
+  chain.l1_fee = 1  # unrelated bytecode at the oracle address: it has code, the getL1Fee call fails
+
+  def broken(tx, tag):
+    if tx["to"].lower() == ORACLE:
+      raise chain_service.RpcError(-32000, "execution reverted")
+    return FakeChain.rpc_eth_call(chain, tx, tag)
+  chain.rpc_eth_call = broken
+  add_entries(node, 1)
+  svc.tick(2000.0)
+  assert len(chain.sent) == 1 and svc.last_error is None

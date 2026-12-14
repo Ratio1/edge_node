@@ -268,11 +268,11 @@ CAP_HEADROOM = 2  # a send needs this multiple of its quoted worst case left in 
 L1_FEE_MARGIN_PERCENT = 25  # on the L1 part: the oracle's answer moves with the L1 base fee until the block
 
 
-def _l1_fee_wei(w3, raw) -> int:
+def _l1_fee_wei(w3, raw, quote=None) -> int:
   """The L1 data fee of one signed raw transaction, from Base's GasPriceOracle `getL1Fee(bytes)`.
 
-  Fails closed: any oracle error is `l1_fee_unavailable`, never a zero fee. A chain whose oracle address holds no code
-  (not an OP-stack chain) has no L1 data fee: zero. A code read that fails is not that answer; the call below decides."""
+  A chain with no oracle (no code at the address, or code that does not answer) has no L1 data fee we can read: zero, and the send goes
+  on with the L2 cost check only. A failed read is noted in `quote["l1_fee_error"]` by exception type only."""
   from eth_abi import decode, encode
   try:
     try:
@@ -284,7 +284,9 @@ def _l1_fee_wei(w3, raw) -> int:
     answer = w3.eth.call({"to": L1_GAS_PRICE_ORACLE, "data": "0x" + data.hex()})
     return int(decode(["uint256"], bytes(answer))[0])
   except Exception as exc:
-    raise RegistryError("l1_fee_unavailable", f"the L1 data fee could not be read: {type(exc).__name__}") from None
+    if quote is not None:
+      quote["l1_fee_error"] = type(exc).__name__
+    return 0
 
 
 FEE_BUMP_PERCENT = 25  # a replacement of a pending transaction pays this much more (nodes ask for 10 percent)
@@ -362,7 +364,7 @@ def _prepare(w3, private_key, registry_address, function_name, args, chain_id, m
   if quote is not None:
     quote.update(gas=tx["gas"], fee=fee, nonce=nonce)
   if max_cost_wei is not None or l1:
-    l1_fee = _l1_fee_wei(w3, raw)
+    l1_fee = _l1_fee_wei(w3, raw, quote)
     l1_quoted = l1_fee + l1_fee * L1_FEE_MARGIN_PERCENT // 100
     if quote is not None:
       quote["l1_fee"] = l1_quoted
