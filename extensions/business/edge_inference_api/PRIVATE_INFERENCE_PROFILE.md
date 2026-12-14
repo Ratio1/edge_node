@@ -1,42 +1,91 @@
 # Private inference profile
 
-`LLM_INFERENCE_API` can expose a fail-closed private drafting profile without changing ordinary
-inference instances. The profile is active only for instance `phishops-email-drafts` and reports
-`phishops_private_draft_profile: 1` only when every required control is effective.
+Set `PRIVATE_INFERENCE` to the JSON boolean `true` in an `LLM_INFERENCE_API` instance on a
+`Loopback` pipeline. Any instance name can opt in. An absent value or `false` selects ordinary
+inference, except for the exact legacy instance ID `phishops-email-drafts`, which stays private.
+Other values, including `0`, `1`, `null` and strings, cause private inference to refuse requests.
+Only the effective instance configuration, including the selected `PER_NODE_CONFIG` overlay,
+selects the profile. HTTP request parameters cannot change it or choose the physical worker.
 
-The business-plugin settings are:
+## Instance configuration
 
-- loopback mode with tunnelling disabled;
-- exactly one `llama_cpp_gguf` engine, whose hardened log controls cover this profile;
-- anonymous access disabled and local authentication required;
-- only lowercase SHA-256 token pins in `PREDEFINED_AUTH_TOKEN_SHA256`;
-- no legacy token source, persistence, public request tracking, debug logging or request balancing;
-- no asynchronous request endpoint, because its polling surface is intentionally unavailable;
-- bounded request timeout/retention, raw response format and the fixed rate limit.
-
-The 90-second deadline applies when Edge stores the terminal inference result, including response
-preparation time. A result ready at exactly 90 seconds is eligible. A later result produces the
-standard timeout response. Edge retains an accepted result for the outstanding synchronous request
-under the profile's existing retention policy.
-
-For audit clarity, the serving block in `STARTUP_AI_ENGINE_PARAMS` should additionally declare:
+Replace the model path and token hash before creating the instance. Provide a locally available
+GGUF and the 64-character lowercase SHA-256 digest of a strong bearer token. Keep the bearer token
+with the client. The profile uses only `PREDEFINED_AUTH_TOKEN_SHA256` for authentication.
 
 ```json
 {
-  "REDACT_CONTENT_LOGS": true,
-  "VERBOSE_MODEL_LOGS": false
+  "INSTANCE_ID": "local-private-drafting",
+  "PRIVATE_INFERENCE": true,
+  "AI_ENGINE": "llama_cpp_gguf",
+  "STARTUP_AI_ENGINE_PARAMS": {
+    "MODEL_PATH": "/models/local-model.gguf",
+    "MODEL_INSTANCE_ID": "private-drafting-worker",
+    "REDACT_CONTENT_LOGS": true,
+    "VERBOSE_MODEL_LOGS": false
+  },
+  "IS_LOOPBACK_PLUGIN": true,
+  "TUNNEL_ENGINE_ENABLED": false,
+  "LOCAL_AUTH_REQUIRED": true,
+  "ALLOW_ANONYMOUS_ACCESS": false,
+  "PREDEFINED_AUTH_TOKEN_SHA256": ["<lowercase-sha256-token-digest>"],
+  "AUTH_TOKEN_ENV": null,
+  "PREDEFINED_AUTH_TOKENS": [],
+  "PERSISTENCE_ENABLED": false,
+  "PUBLIC_REQUEST_TRACKING_ENABLED": false,
+  "DEBUG_LOGGING_ENABLED": false,
+  "REQUEST_BALANCING_ENABLED": false,
+  "REQUEST_TIMEOUT": 90,
+  "REQUEST_TTL_SECONDS": 30,
+  "RATE_LIMIT_PER_MINUTE": 5,
+  "RESPONSE_FORMAT": "RAW"
 }
 ```
 
-Edge enforces those two effective values whenever the exact `phishops-email-drafts` instance is
-materialized with only `llama_cpp_gguf`, including after restart or reconfiguration. A malformed
-applicable serving block fails closed. The signed source configuration is not rewritten, and both
-settings retain their legacy-compatible defaults (`false` and `true`) for every other serving
-profile. The private health marker also requires `naeural_core>=7.7.368`, including its exact
-`PRIVATE_SERVING_FAILURE_REDACTION = 1` capability. That capability suppresses private prompt dumps
-and content-bearing prediction errors; the existing request-exception redaction and stable
-live-worker lifecycle remain required as well. A partial or older Core build, or partial runtime
-configuration, leaves the marker at `0` and refuses private inference before request admission.
+The single engine may also use `AI_ENGINE: ["llama_cpp_gguf"]`, with the startup mapping under
+`STARTUP_AI_ENGINE_PARAMS.llama_cpp_gguf`. The string form accepts either the flat example or the
+keyed mapping. Edge enforces both worker log settings on the effective startup copy and preserves
+the signed source configuration. The active worker must also report both safe settings and the
+`PRIVATE_SERVING_FAILURE_REDACTION = 1` capability. A replacement worker checks the private marker,
+its own settings and the exact physical target before using queued content.
 
-Roll out the core change first, then an Edge image that contains this change. Rollback uses the prior
-verified image rather than editing runtime source files.
+## HTTP behavior
+
+- `GET /health` has two profile fields, `serving_ready` and the numeric
+  `private_inference_profile`. They equal `true` and `1` when the generic profile and worker
+  are ready. A worker can be ready while the profile marker is `0`. The FastAPI wrapper also
+  adds standard node metadata to the HTTP response. Send private requests only when both checks
+  pass.
+- `POST /predict` accepts synchronous RAW requests with the configured bearer token. Incomplete
+  policy, malformed opt-in, unsupported Core or an unsuitable worker causes HTTP 503 at admission.
+  The private rate limit is five requests per minute per token. Post-admission worker loss can
+  fail an outstanding request.
+- The asynchronous routes and public request tracking return HTTP 404. Request and result data
+  stay in memory. Private responses require the exact tracked request ID. The 90-second deadline
+  includes preparing the stored result. An exact boundary result is eligible and any later result
+  times out. Terminal records are retained for 30 seconds, with a timed-out record aged from the
+  original deadline.
+- The legacy instance keeps its two profile fields, `serving_ready` and the numeric
+  `phishops_private_draft_profile` marker, including with an absent or `false` selector. Ordinary
+  instances keep their established health and prediction behavior.
+
+## Upgrade and rollback
+
+Upgrade Core before Edge. Generic private inference requires Core's
+`PRIVATE_INFERENCE_REDACTED_EXCEPTIONS = True` capability so incoming and postponed endpoint errors
+omit content-bearing diagnostics and return a fixed error. Updated Core still supports the legacy
+profile on older Edge. Updated Edge with older Core can serve the legacy profile when its existing
+capabilities and controls are present. It refuses generic private inference before dispatch.
+
+Recreate the instance to change between ordinary and private inference. A live mode change or
+malformed selector leaves prediction unavailable until the installed selection is restored or the
+instance is recreated. Same-mode changes reapply the effective settings and require a ready profile
+before admission. The replacement begins without the prior instance's pending requests or retained
+private results. Ordinary inference ignores private completions that arrive from a prior instance's
+queue. Existing synchronous callers should finish before recreation if they need their results.
+
+Stop traffic to generic private instances and remove those instances before rolling back Edge to a
+version that ignores `PRIVATE_INFERENCE`. To roll back Core, stop generic private traffic before
+using a Core build without generic exception redaction. Preserve the legacy instance's name and
+privacy settings during the transition. Remove the legacy adapter only after its deployed instance
+configuration and health-check client have migrated to the generic contract.

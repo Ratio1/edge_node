@@ -93,6 +93,13 @@ from extensions.business.edge_inference_api.serving_handles import (
   startup_params_for_engine,
 )
 from extensions.serving.mixins_llm.llm_utils import LlmCT
+from extensions.utils.private_inference import (
+  PRIVATE_INFERENCE,
+  is_legacy_private_instance,
+  private_serving_params,
+)
+
+from copy import deepcopy
 
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -101,6 +108,7 @@ _CONFIG = {
   **BasePlugin.CONFIG,
   "AI_ENGINE": "llama_cpp_small",
   "SERVED_MODELS": [],
+  PRIVATE_INFERENCE: False,  # Instance-wide opt-in, independent of request parameters.
 
   "API_TITLE": "LLM Inference API",
 
@@ -117,42 +125,132 @@ _CONFIG = {
 
 class LLMInferenceApiPlugin(BasePlugin):
   CONFIG = _CONFIG
-  PHISHOPS_EXACT_RESULT_IDS = True
+  PRIVATE_INFERENCE_EXACT_RESULT_IDS = True
+
+  def _merge_prepare_config(self, default_config=None, delta_config=None, **kwargs):
+    """Preserve selector types through Core's equality-based configuration merge.
+
+    Parameters
+    ----------
+    default_config : dict or None
+      Base configuration.
+    delta_config : dict or None
+      Overrides, defaulting to Core's upstream configuration.
+    **kwargs
+      Core configuration merge options.
+
+    Returns
+    -------
+    dict
+      Merged configuration with the exact privacy selector types.
+
+    Examples
+    --------
+    >>> plugin._merge_prepare_config({'PRIVATE_INFERENCE': False}, {'PRIVATE_INFERENCE': 0})
+    {'PRIVATE_INFERENCE': 0}
+    """
+    merged = super()._merge_prepare_config(default_config=default_config, delta_config=delta_config, **kwargs)
+    source = self.get_upstream_config() if delta_config is None else delta_config
+    for key, value in (source or {}).items():
+      key = key.upper() if kwargs.get('uppercase_keys', True) else key
+      if key in (PRIVATE_INFERENCE, 'PER_NODE_CONFIG'):
+        merged[key] = deepcopy(value)  # Core can otherwise treat False and 0 as the same value.
+    return merged
+
+  def maybe_update_instance_config(self, upstream_config, session_id=None, modified_by_addr=None, modified_by_id=None):
+    """Keep the installed profile when a live edit would change privacy modes.
+
+    Parameters
+    ----------
+    upstream_config : dict
+      Proposed instance configuration from the business manager.
+    session_id : str or None
+      Identifier of the update request.
+    modified_by_addr : str or None
+      Address requesting the update.
+    modified_by_id : str or None
+      Identifier requesting the update.
+
+    Returns
+    -------
+    None
+      Validates affected privacy selections before Core applies the update.
+
+    Examples
+    --------
+    >>> plugin.maybe_update_instance_config({**plugin.get_upstream_config(), 'PRIVATE_INFERENCE': True})
+    """
+    selector_keys = {PRIVATE_INFERENCE, 'PER_NODE_CONFIG', 'PER_NODE_TARGET_NODES', 'CHAINSTORE_PEERS', 'INSTANCE_ID'}
+    proposed = {key.upper(): value for key, value in upstream_config.items() if key.upper() in selector_keys}
+    installed = {key.upper(): value for key, value in self.get_upstream_config().items() if key.upper() in selector_keys}
+    # Compare representations to distinguish bools from numbers before Core's equality shortcut.
+    # Recheck rejected edits so a corrected selection can resume the same instance.
+    blocked = getattr(self, '_private_inference_update_blocked', False)
+    if repr(proposed) == repr(installed):
+      if blocked:
+        self._private_inference_update_blocked = False  # The operator restored the installed selection.
+    else:
+      installed_private = (is_legacy_private_instance(self.get_instance_id())
+                           or self._private_inference_setting() is not False)
+      bases = [self._instance_config_unmaterialized]
+      if installed.keys() - proposed.keys():
+        # Core keeps prior values on live updates. Also check the full declaration
+        # as it would resolve on restart when a selector source was removed.
+        bases.append(self._default_config)
+      try:
+        for base in bases:
+          if self._environment_variables:
+            base = self._merge_prepare_config(default_config=base, delta_config=self._environment_variables)
+          candidate = self._merge_prepare_config(default_config=base, delta_config=proposed)
+          effective = super()._materialize_per_node_config(candidate)
+          selection = effective.get(PRIVATE_INFERENCE, False)
+          proposed_private = is_legacy_private_instance(effective.get('INSTANCE_ID')) or selection is True
+          if type(selection) is not bool or installed_private != proposed_private:
+            break
+        else:
+          self._private_inference_update_blocked = False  # Same mode can apply updated controls.
+          return super().maybe_update_instance_config(upstream_config, session_id, modified_by_addr, modified_by_id)
+      except ValueError:
+        # An invalid overlay cannot establish the new effective privacy policy.
+        pass
+      self._private_inference_update_blocked = True
+      if not blocked:
+        self.P('Live private inference update refused. Use a boolean selector and recreate the instance to change modes.', color='r')
+      return
+    super().maybe_update_instance_config(upstream_config, session_id, modified_by_addr, modified_by_id)
 
   def _materialize_per_node_config(self, instance_config):
-    """Apply the private PhishOps draft worker's non-negotiable log policy.
+    """Apply required worker log settings to the effective private configuration.
 
-    This changes only the effective per-node copy. The signed, persisted
-    pipeline configuration remains untouched, while every materialization and
-    restart restores the safe serving flags before the serving manager sees
-    them.
+    Parameters
+    ----------
+    instance_config : dict
+      Merged configuration with the local node's overlay still to be applied.
+
+    Returns
+    -------
+    dict
+      Effective configuration with safe startup flags applied on a copy.
+
+    Examples
+    --------
+    >>> config = plugin._materialize_per_node_config({'PRIVATE_INFERENCE': True, 'AI_ENGINE': 'llama_cpp_gguf',
+    ...                                               'STARTUP_AI_ENGINE_PARAMS': {}})
+    >>> config['STARTUP_AI_ENGINE_PARAMS']['REDACT_CONTENT_LOGS']
+    True
     """
     materialized = super()._materialize_per_node_config(instance_config)
-    if materialized.get('INSTANCE_ID') != 'phishops-email-drafts':
-      return materialized
+    if (materialized.get(PRIVATE_INFERENCE, False) is False
+        and not is_legacy_private_instance(materialized.get('INSTANCE_ID'))):
+      return materialized  # Leave ordinary startup flags untouched.
 
     ai_engine = materialized.get('AI_ENGINE')
+    # An incompatible engine configuration cannot admit private requests.
     if configured_engines(ai_engine) != ['llama_cpp_gguf']:
       return materialized
-
-    startup_params = materialized.get('STARTUP_AI_ENGINE_PARAMS')
-    if not isinstance(startup_params, dict):
-      raise ValueError(
-        "phishops-email-drafts requires a STARTUP_AI_ENGINE_PARAMS mapping "
-        "so its private-serving log policy can be enforced."
-      )
-
-    engine_key = 'llama_cpp_gguf'
-    if isinstance(ai_engine, str) and engine_key not in startup_params:
-      effective_params = startup_params
-    else:
-      effective_params = startup_params.get(engine_key)
-      if not isinstance(effective_params, dict):
-        raise ValueError(
-          "phishops-email-drafts requires a llama_cpp_gguf startup-params mapping "
-          "so its private-serving log policy can be enforced."
-        )
-
+    effective_params = private_serving_params(ai_engine, materialized.get('STARTUP_AI_ENGINE_PARAMS'))
+    if effective_params is None:
+      raise ValueError('The private-serving log policy requires a valid llama_cpp_gguf startup-params mapping.')
     effective_params['REDACT_CONTENT_LOGS'] = True
     effective_params['VERBOSE_MODEL_LOGS'] = False
     return materialized
@@ -357,7 +455,7 @@ class LLMInferenceApiPlugin(BasePlugin):
         role = message.get('role', None)
         content = message.get('content', None)
         if not isinstance(role, str) or role not in {'system', 'user', 'assistant', 'tool'}:
-          if self.get_instance_id() == 'phishops-email-drafts':
+          if self._is_private_inference():
             return f"Message {idx} has invalid role."
           return f"Message {idx} has invalid role '{role}'."
         if not isinstance(content, str) or not content.strip():
@@ -970,21 +1068,24 @@ class LLMInferenceApiPlugin(BasePlugin):
         jeeves_content['REPETITION_PENALTY'] = repeat_penalty
       jeeves_content.pop('REPEAT_PENALTY', None)
       jeeves_content.pop('MODEL', None)
+      # Reserve these wire fields regardless of how caller keys were cased.
+      jeeves_content.pop(PRIVATE_INFERENCE, None)
+      jeeves_content.pop('TARGET_SERVING_NAME', None)
+      payload = {'JEEVES_CONTENT': jeeves_content}
       # Every LLM worker sees the request. Always bind private content to the
       # checked worker, even if the caller omitted the model or supplied a tag.
-      if self.get_instance_id() == 'phishops-email-drafts':
-        target_serving = self._private_serving_target()
+      if self._is_private_inference():
+        target_serving = self._private_inference_target()
         if not target_serving:
           return None
+        payload[PRIVATE_INFERENCE] = True  # Preserve the policy across queues and worker replacement.
       else:
         target_serving = self._resolve_target_serving_name(request_parameters.get('model'))
       if target_serving:
         jeeves_content['TARGET_SERVING_NAME'] = target_serving
       jeeves_content[LlmCT.REQUEST_ID] = request_id
       jeeves_content[LlmCT.REQUEST_TYPE] = 'LLM'
-      return {
-        'JEEVES_CONTENT': jeeves_content
-      }
+      return payload
   """END PREDICT ENDPOINT HANDLING"""
 
   """INFERENCE HANDLING"""
@@ -1014,7 +1115,7 @@ class LLMInferenceApiPlugin(BasePlugin):
 
       Some LLM serving backends can produce a valid text result while omitting
       the request metadata. The generic API preserves that compatibility
-      fallback. The PhishOps private instance deliberately does not use it.
+      fallback. Private instances require an exact tracked ID.
       """
       pending_status = getattr(self, "STATUS_PENDING", "pending")
       pending_ids = [
@@ -1051,7 +1152,7 @@ class LLMInferenceApiPlugin(BasePlugin):
       if request_data is None:
         return False
       error_message = "Local LLM returned an invalid empty response."
-      if self.get_instance_id() != 'phishops-email-drafts':
+      if not self._is_private_inference():
         return self._fail_request(request_id=request_id, error_message=error_message)
       # A result arriving after the private deadline takes the existing timeout path.
       finished_at = self.time()
@@ -1066,6 +1167,10 @@ class LLMInferenceApiPlugin(BasePlugin):
     def filter_valid_inference(self, inference):
       if not isinstance(inference, dict):
         return False
+      private = self._is_private_inference()
+      # A private result must never use ordinary attribution, even after instance replacement.
+      if not private and inference.get(PRIVATE_INFERENCE, False) is not False:
+        return False
       if not inference.get("IS_VALID", True):
         if not self._has_text_result(inference=inference):
           self.P("Rejected invalid LLM inference without text output.")
@@ -1073,8 +1178,7 @@ class LLMInferenceApiPlugin(BasePlugin):
           return False
         self.P("Accepting text-bearing LLM inference despite IS_VALID=False.")
       request_id = self._extract_request_id_from_inference(inference)
-      instance_id = getattr(self, 'get_instance_id', lambda: None)()
-      if instance_id == 'phishops-email-drafts':
+      if private:
         if self._requests.get(request_id, {}).get('status') != self.STATUS_PENDING:
           return False
         inference[LlmCT.REQUEST_ID] = request_id
@@ -1161,7 +1265,7 @@ class LLMInferenceApiPlugin(BasePlugin):
         'TEXT_RESPONSE': inference.get(LlmCT.TEXT, None),
         LlmCT.FULL_OUTPUT: inference.get(LlmCT.FULL_OUTPUT, None),
       }
-      private = self.get_instance_id() == 'phishops-email-drafts'
+      private = self._is_private_inference()
       if private:
         # Response annotation includes JSON conversion, which can run past the deadline.
         self._annotate_result_with_node_roles(result_payload=result, request_data=request_data)

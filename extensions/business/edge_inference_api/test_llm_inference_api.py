@@ -3,6 +3,8 @@ from copy import deepcopy
 from inspect import signature
 from pathlib import Path
 
+from extensions.business.edge_inference_api.test_base_inference_api_balancing import BaseInferenceApiPlugin
+
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -14,6 +16,8 @@ class _FakeBasePlugin:
   }
   STATUS_PENDING = "pending"
   STATUS_COMPLETED = "completed"
+  _is_private_inference = BaseInferenceApiPlugin._is_private_inference
+  _private_inference_setting = BaseInferenceApiPlugin._private_inference_setting
 
   @staticmethod
   def endpoint(method="get", require_token=False, streaming_type=None, chunk_size=1024 * 1024):  # pylint: disable=unused-argument
@@ -90,6 +94,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
   def _make_plugin(**overrides):
     plugin = LLMInferenceApiPlugin()
     plugin.cfg_ai_engine = overrides.get("AI_ENGINE", "llama_cpp_small")
+    plugin.cfg_private_inference = overrides.get("PRIVATE_INFERENCE", False)
     plugin.cfg_served_models = overrides.get("SERVED_MODELS", [])
     plugin.cfg_startup_ai_engine_params = overrides.get("STARTUP_AI_ENGINE_PARAMS", {})
     plugin.cfg_temperature_min = 0.0
@@ -354,19 +359,32 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
   def test_private_requests_only_target_the_checked_worker(self):
     plugin = self._make_plugin(AI_ENGINE="llama_cpp_gguf", SERVED_MODELS=["alias"])
     plugin.get_instance_id = lambda: "phishops-email-drafts"
-    plugin._private_serving_target = lambda: "LLAMA_CPP_GGUF_WORKER-A"
-    for params in ({}, {"target_serving_name": "OTHER"}, {"model": "alias", "TARGET_SERVING_NAME": "OTHER"}):
+    plugin._private_inference_target = lambda: "LLAMA_CPP_GGUF_WORKER-A"
+    for params in ({}, {"target_serving_name": "OTHER", "private_inference": False},
+                   {"model": "alias", "TARGET_SERVING_NAME": "OTHER"}):
       with self.subTest(params=params):
         record = {"parameters": params}
         self.assertTrue(plugin._can_execute_request(record))
         payload = plugin.compute_payload_kwargs_from_predict_params("req", record)
         self.assertEqual(payload["JEEVES_CONTENT"]["TARGET_SERVING_NAME"], "LLAMA_CPP_GGUF_WORKER-A")
+      self.assertIs(payload["PRIVATE_INFERENCE"], True)
+      self.assertNotIn("PRIVATE_INFERENCE", payload["JEEVES_CONTENT"])
 
     self.assertFalse(plugin._can_execute_request({"parameters": {"model": "unknown"}}))
-    plugin._private_serving_target = lambda: None
+    plugin._private_inference_target = lambda: None
     self.assertIsNone(plugin.compute_payload_kwargs_from_predict_params(
       "req", {"parameters": {"target_serving_name": "OTHER"}},
     ))
+
+  def test_request_kwargs_cannot_set_the_private_marker_or_target(self):
+    plugin = self._make_plugin(PRIVATE_INFERENCE=False)
+    payload = plugin.compute_payload_kwargs_from_predict_params("req", {"parameters": {
+      "pRiVaTe_InFeReNcE": True,
+      "target_serving_name": "ATTEMPTED-TARGET",
+    }})
+    self.assertNotIn("PRIVATE_INFERENCE", payload)
+    self.assertNotIn("PRIVATE_INFERENCE", payload["JEEVES_CONTENT"])
+    self.assertNotIn("TARGET_SERVING_NAME", payload["JEEVES_CONTENT"])
 
   def test_private_validation_rejects_malformed_roles_without_echoing_them(self):
     plugin = self._make_plugin()
@@ -541,6 +559,17 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
 
     self.assertTrue(plugin.filter_valid_inference(inference))
     self.assertEqual(inference["REQUEST_ID"], "req-7")
+
+  def test_private_result_cannot_match_an_ordinary_request_after_replacement(self):
+    plugin = self._make_plugin(PRIVATE_INFERENCE=False)
+    plugin._requests = {"ordinary-pending": {"status": "pending"}}
+    marked = {"text": "synthetic private result", "PRIVATE_INFERENCE": True}
+    for result in (marked, {**marked, "REQUEST_ID": "stale-private-id"},
+                   {**marked, "REQUEST_ID": "ordinary-pending"}):
+      self.assertFalse(plugin.filter_valid_inference(result))
+    ordinary = {"REQUEST_ID": "unknown-ordinary-id", "text": "ordinary result"}
+    self.assertTrue(plugin.filter_valid_inference(ordinary))
+    self.assertEqual(ordinary["REQUEST_ID"], "ordinary-pending")
 
   def test_generic_filter_maps_invalid_text_without_id_when_unambiguous(self):
     plugin = LLMInferenceApiPlugin()

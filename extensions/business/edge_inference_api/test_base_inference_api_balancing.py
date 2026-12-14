@@ -25,6 +25,7 @@ class _FakeBasePlugin:
 
   def __init__(self, **kwargs):
     self.cfg_ai_engine = kwargs.get("AI_ENGINE", "fake-engine")
+    self.cfg_private_inference = kwargs.get("PRIVATE_INFERENCE", False)
     self.cfg_startup_ai_engine_params = kwargs.get("STARTUP_AI_ENGINE_PARAMS", {})
     self.cfg_request_timeout = kwargs.get("REQUEST_TIMEOUT", 600)
     self.cfg_request_ttl_seconds = kwargs.get("REQUEST_TTL_SECONDS", 7200)
@@ -280,11 +281,12 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     plugin.cfg_predefined_auth_tokens = ["legacy-token"]
     self.assertEqual(plugin.authorize_request("Bearer legacy-token"), "legacy-token")
 
-  def _make_private_plugin(self):
+  def _make_private_plugin(self, instance_id="phishops-email-drafts", private_inference=False):
     token = "private-draft-token"
     plugin = self._make_plugin(
       AI_ENGINE="llama_cpp_gguf",
-      INSTANCE_ID="phishops-email-drafts",
+      INSTANCE_ID=instance_id,
+      PRIVATE_INFERENCE=private_inference,
       LOCAL_AUTH_REQUIRED=True,
       ALLOW_ANONYMOUS_ACCESS=False,
       AUTH_TOKEN_ENV=None,
@@ -304,7 +306,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
       },
     )
     plugin.PHISHOPS_REDACTED_EXCEPTIONS = True
-    plugin.PHISHOPS_EXACT_RESULT_IDS = True
+    plugin.PRIVATE_INFERENCE_EXACT_RESULT_IDS = True
     plugin.get_serving_process_given_ai_engine = lambda handle: handle
     plugin.global_shmem = {
       "serving_manager": SimpleNamespace(
@@ -321,7 +323,7 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
   def test_private_profile_requires_every_fail_closed_control_and_core_marker(self):
     plugin = self._make_private_plugin()
     token = "private-draft-token"
-    self.assertTrue(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertTrue(plugin._private_inference_target())  # pylint: disable=protected-access
     self.assertEqual(plugin.health(), {
       "serving_ready": True,
       "phishops_private_draft_profile": 1,
@@ -337,20 +339,61 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
     self.assertEqual(plugin.request_status("req-secret"), {"error": "Not found.", "status_code": 404})
 
     plugin.PHISHOPS_REDACTED_EXCEPTIONS = False
-    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertFalse(plugin._private_inference_target())  # pylint: disable=protected-access
     self.assertEqual(plugin.health()["phishops_private_draft_profile"], 0)
     plugin.PHISHOPS_REDACTED_EXCEPTIONS = True
     plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: None
-    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertFalse(plugin._private_inference_target())  # pylint: disable=protected-access
     plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: 0
-    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertFalse(plugin._private_inference_target())  # pylint: disable=protected-access
     plugin.global_shmem["serving_manager"].get_server_capability = lambda *_args: 2
-    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertFalse(plugin._private_inference_target())  # pylint: disable=protected-access
     plugin.cfg_startup_ai_engine_params = {
       "REDACT_CONTENT_LOGS": False,
       "VERBOSE_MODEL_LOGS": False,
     }
-    self.assertFalse(plugin._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertFalse(plugin._private_inference_target())  # pylint: disable=protected-access
+
+  def test_generic_private_health_and_admission_require_strict_opt_in_and_new_core(self):
+    for selection in (False, True, 0, 1, None, "true", {"enabled": True}):
+      with self.subTest(selection=selection):
+        plugin = self._make_private_plugin("local-model-api", selection)
+        private = selection is not False
+        self.assertIs(plugin._is_private_inference(), private)
+        if not private:
+          self.assertEqual(plugin.health()["instance_id"], "local-model-api")
+          self.assertNotIn("private_inference_profile", plugin.health())
+          continue
+        for capability in (False, 1, True):
+          plugin.PRIVATE_INFERENCE_REDACTED_EXCEPTIONS = capability
+          ready = capability is True and selection is True
+          health = plugin.health()
+          self.assertEqual(health, {"serving_ready": True, "private_inference_profile": int(ready)})
+          self.assertIs(type(health["private_inference_profile"]), int)
+          if not ready:
+            response = plugin.predict(authorization="Bearer private-draft-token")
+            self.assertEqual(response["status_code"], 503)
+            self.assertFalse(plugin._requests)
+            self.assertFalse(plugin.payloads)
+
+  def test_private_data_controls_survive_an_unsafe_configuration_edit(self):
+    plugin = self._make_private_plugin("local-model-api", True)
+    plugin.PRIVATE_INFERENCE_REDACTED_EXCEPTIONS = True
+    plugin.cfg_persistence_enabled = True
+    plugin.cfg_public_request_tracking_enabled = True
+    plugin.cfg_request_balancing_enabled = True
+    plugin.cfg_request_ttl_seconds = 600
+    plugin.cacheapi_save_pickle = lambda *_args, **_kwargs: self.fail("private history must not be persisted")
+    plugin._requests["retained"] = {"finished_at": plugin.time() - 31, "result": "synthetic-private-content"}
+
+    self.assertFalse(plugin._is_balancing_enabled())
+    self.assertEqual(plugin.predict()["status_code"], 503)
+    self.assertEqual(plugin.status()["status_code"], 404)
+    self.assertEqual(plugin.metrics()["status_code"], 404)
+    self.assertEqual(plugin.request_status("retained")["status_code"], 404)
+    plugin.maybe_save_persistence_data(force=True)
+    plugin.cleanup_expired_requests()
+    self.assertFalse(plugin._requests)
 
   def test_private_admission_requires_safe_effective_settings_and_a_resolved_worker(self):
     plugin = self._make_private_plugin()
@@ -563,9 +606,9 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
       },
     )
     keyed.PHISHOPS_REDACTED_EXCEPTIONS = True
-    keyed.PHISHOPS_EXACT_RESULT_IDS = True
+    keyed.PRIVATE_INFERENCE_EXACT_RESULT_IDS = True
     keyed._private_serving_target = lambda: "LLAMA_CPP_GGUF"  # pylint: disable=protected-access
-    self.assertTrue(keyed._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertTrue(keyed._private_inference_target())  # pylint: disable=protected-access
 
     multiple = self._make_plugin(
       **common,
@@ -582,9 +625,9 @@ class BaseInferenceApiBalancingTests(unittest.TestCase):
       },
     )
     multiple.PHISHOPS_REDACTED_EXCEPTIONS = True
-    multiple.PHISHOPS_EXACT_RESULT_IDS = True
+    multiple.PRIVATE_INFERENCE_EXACT_RESULT_IDS = True
     multiple._private_serving_target = lambda: "LLAMA_CPP_GGUF"  # pylint: disable=protected-access
-    self.assertFalse(multiple._private_draft_configuration_ready())  # pylint: disable=protected-access
+    self.assertFalse(multiple._private_inference_target())  # pylint: disable=protected-access
 
   def test_external_requests_reject_reserved_routing_arguments(self):
     for instance_id in ("phishops-email-drafts", "ordinary-instance"):
