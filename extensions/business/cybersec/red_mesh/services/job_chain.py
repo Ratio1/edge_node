@@ -127,17 +127,22 @@ def write_started(owner, job_specs, *, request_seq=None, actor="system"):
   if request_seq is not None:
     facts["request_seq"] = request_seq
   entry = write_entry(owner, "test_started", job_specs, facts, actor=actor)
-  note_entry(job_specs, "test_started", entry)
+  note_entry(owner, job_specs, "test_started", entry)
   return entry
 
 
-def note_entry(job_specs, name, entry):
-  """The pointer `chain_entries[name] = {seq, entry_hash}` on the job record (the chain state is read from the row)."""
+def note_entry(owner, job_specs, name, entry):
+  """The pointer `chain_entries[name] = {seq, entry_hash}` on the job record (the chain state is read from the row). With recording off the
+  pointer says `audit_only: True`: no row is expected for it, so a verifier may judge that side by its V1 record; a pointer without the
+  mark expects a row, and a row that cannot be read is pending, never absent."""
   if isinstance(entry, dict) and isinstance(entry.get("seq"), int) and isinstance(entry.get("entry_hash"), str):
     job_specs.setdefault("chain_entries", {})
     if not isinstance(job_specs["chain_entries"], dict):
       job_specs["chain_entries"] = {}
-    job_specs["chain_entries"][name] = {"seq": entry["seq"], "entry_hash": entry["entry_hash"]}
+    pointer = {"seq": entry["seq"], "entry_hash": entry["entry_hash"]}
+    if not audit_chainref.recording_on(owner):
+      pointer["audit_only"] = True
+    job_specs["chain_entries"][name] = pointer
 
 
 def end_facts(owner, job_specs, workers, score, report_cid, report_bytes=None):
@@ -161,7 +166,7 @@ def write_ended(owner, job_specs, workers, score, report_cid, report_bytes=None)
   except Exception:  # no report to digest, or an owner without the report readers; the end entry is never worth a failed job
     return None
   entry = write_entry(owner, "test_ended", job_specs, facts)
-  note_entry(job_specs, "test_ended", entry)
+  note_entry(owner, job_specs, "test_ended", entry)
   if entry is not None and chain_service.enqueue(owner, audit_chainref.EVENT_TYPE, entry).get("state") == "unqueued":
     return None  # no row: nothing would send the hash, and a job saved as submitted could not be retried (it has no failed row); the retry writes the row
   return entry

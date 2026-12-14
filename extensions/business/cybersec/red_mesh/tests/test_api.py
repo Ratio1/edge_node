@@ -1516,7 +1516,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertEqual([c.args[1] for c in write_entry.call_args_list], ["test_started"])  # and no `test_start_requested`
     job_specs = [c[1]["value"] for c in plugin.chainstore_hset.call_args_list if c[1].get("key") == "test-job-attestation-off"][-1]
     self.assertEqual((job_specs["attestation_status"], job_specs["attestation_failure_reason"]), ("disabled", "registry_address_missing"))
-    self.assertEqual(job_specs["chain_entries"]["test_started"], entry)
+    self.assertEqual(job_specs["chain_entries"]["test_started"], {**entry, "audit_only": True})  # recording off: no row is expected
 
   def test_launch_webapp_scan_persists_secret_ref_not_inline_passwords(self):
     """Webapp launch stores a separate secret blob and persists only secret_ref in JobConfig."""

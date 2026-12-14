@@ -767,11 +767,17 @@ class _AttestationMixin:
         v2 = job_chain.verify_entries(self, job_id, job_record, self._v2_report_bytes(job_record))
       except Exception:
         v2 = {}
-    # A trail entry with no chain row (written with recording off) is not a chain record: that side is judged by its V1 record, if any.
+    # A side whose entry was written with recording off (pointer `audit_only`) has no chain row: it is judged by its V1 record, if any. A
+    # pointer without the mark expects a row: one that cannot be read now is pending, never a reason to fall back to V1.
+    pointers = job_record.get("chain_entries") if isinstance(job_record.get("chain_entries"), dict) else {}
+    names = {"job_start": "test_started", "test": "test_ended"}
+
+    def audit_only(kind):
+      return isinstance(pointers.get(names[kind]), dict) and pointers[names[kind]].get("audit_only") is True
     v2 = {kind: result for kind, result in v2.items()
-          if result["chain"]["state"] is not None or not isinstance(records.get(dict(kinds)[kind]), dict)}
-    if not any(result["chain"]["state"] is not None for result in v2.values()):
-      v2 = {}  # audit-only pointers on both sides (recording off): V1 rules exactly, whatever a failed V1 submit left
+          if not (audit_only(kind) and result["chain"]["state"] is None and isinstance(records.get(dict(kinds)[kind]), dict))}
+    if v2 and all(audit_only(kind) and result["chain"]["state"] is None for kind, result in v2.items()):
+      v2 = {}  # audit-only pointers on every side (recording off): V1 rules exactly, whatever a failed V1 submit left
     checked = {kind: records[field] for kind, field in kinds
                if kind not in v2 and isinstance(records[field], dict)
                and (records[field].get("commitment_plaintext") or records[field].get("commitments"))}

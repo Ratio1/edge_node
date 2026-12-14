@@ -643,3 +643,23 @@ def test_f5_3_with_recording_off_a_valid_v1_start_and_an_audit_only_end_entry_st
   with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record", return_value={"ok": True, "checks": {}}):
     report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
   assert report["ok"] is True and set(report["attestations"]) == {"job_start"}
+
+
+def test_codex6_a_pointer_that_expects_a_row_is_pending_when_the_row_cannot_be_read_never_ok_from_the_v1_start_alone(world):
+  node, plugin = world
+  plugin.config_data["ATTESTATION"]["REGISTRY_ADDRESS"] = "0x" + "55" * 20
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  start = {"tx_hash": "0xv1start", "commitments": {"executionIdHash": "0x" + "11" * 32}, "commitment_plaintext": {"job_id": "job-1"}}
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}, redmesh_job_start_attestation=start)
+  job_chain.write_started(plugin, job)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")
+  assert job["chain_entries"]["test_ended"]["audit_only"] is True  # written with recording off
+  del job["chain_entries"]["test_ended"]["audit_only"]  # a V2 end: its row is expected, and the read of it returns nothing
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": start, "redmesh_test_attestation": None}, None)
+  plugin._attestation_web3 = lambda: object()
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record", return_value={"ok": True, "checks": {}}):
+    report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["ok"] is None and report["attestations"]["test"]["reason"] == "pending"
