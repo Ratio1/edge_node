@@ -284,6 +284,22 @@ def failed_sides(owner, job_specs):
     return {}
 
 
+def _saved_end(owner, stub):
+  """The end entry the job record points to (`chain_entries.test_ended`) when the trail still holds it unchanged for this job, else None."""
+  pointer = (stub.get("chain_entries") or {}).get("test_ended") if isinstance(stub.get("chain_entries"), dict) else None
+  if not (isinstance(pointer, dict) and isinstance(pointer.get("seq"), int)):
+    return None
+  try:
+    entry = owner._audit_store().raw_entry(pointer["seq"])
+    validate_entry(entry, getattr(owner._audit_store(), "namespace", None))
+  except Exception:
+    return None
+  if entry.get("entry_hash") == pointer.get("entry_hash") and entry.get("action") == "test_ended" \
+      and entry.get("object") == {"kind": "job", "id": stub.get("job_id")}:
+    return entry
+  return None
+
+
 def retry_end(owner, stub, score, report_cid, workers):
   """The retry of a V2 job (launcher, called by `retry_job_attestation`). Every `failed` row of the job, start or end, is queued again; a
   missing end entry is written. Returns `(submitted, reason)`: False when a failed row could not be queued again. Idempotent: one entry per job."""
@@ -294,7 +310,7 @@ def retry_end(owner, stub, score, report_cid, workers):
       return False, "submit_failed"
   if _row(owner, pointers.get("test_ended")) is not None:
     return True, None
-  entry = write_ended(owner, stub, workers, score, report_cid)
+  entry = _saved_end(owner, stub) or write_ended(owner, stub, workers, score, report_cid)  # a saved entry is queued as it is: a rebuilt one would differ
   if entry is None:
     return False, "submit_failed"
   queued = chain_service.enqueue(owner, audit_chainref.EVENT_TYPE, entry)  # idempotent; the writer hook already queued it

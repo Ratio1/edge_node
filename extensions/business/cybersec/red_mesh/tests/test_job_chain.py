@@ -591,3 +591,19 @@ def test_d8_a_masked_shaped_row_read_from_the_store_is_malformed_for_the_live_ve
   assert live["ok"] is False and live["break"] is not None and "not_recomputed" not in live
   exported = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3, allow_masked=True)
   assert exported["break"] is None and exported["not_recomputed"] == [2]
+
+
+def test_c_a_retry_queues_the_saved_end_entry_and_never_appends_a_second_one(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin)
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job_chain.write_started(plugin, job)
+  with patch.object(audit_chainref.ChainRefs, "put", side_effect=AuditStoreError("write not confirmed")):
+    assert job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport") is None
+  pointer = dict(job["chain_entries"]["test_ended"])
+  stub = {key: value for key, value in job.items() if key != "workers"}  # the archived stub holds no workers: a rebuilt entry would differ
+  head = plugin._audit_store().head()
+  assert job_chain.retry_end(plugin, stub, 3, "QmReport", {}) == (True, None)
+  assert plugin._audit_store().head() == head  # no second entry
+  assert job_chain.chain_side(plugin, pointer)["state"] == "stored"
