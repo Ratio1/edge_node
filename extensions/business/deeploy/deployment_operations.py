@@ -19,7 +19,10 @@ from weakref import WeakValueDictionary
 # The call path of an error that stops an operation is logged (function names only).
 import traceback
 import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from time import monotonic
 # The verified-fingerprint cache keeps insertion order, so its oldest entry can be dropped first.
 from collections import OrderedDict
 
@@ -61,6 +64,9 @@ REPAIR_AGES = (600, 1200, 2400) + tuple(range(4800, 86400, 3600))
 # (a blocked one) keeps the same snapshot for as long as it waits, and every oracle received and answered that
 # snapshot about 115 times an hour.
 OPEN_REPAIR_SECONDS = 600
+COMMAND_RESEND_SECONDS = 10
+REVIEWED_START_MAX_LOOKAHEAD = 8  # Leave room for placement reads between sends at the normal cadence.
+REVIEWED_START_LOOKAHEAD_MARGIN = 0.25  # Small RPC latency changes should not make a check finish just before the send.
 # Extra phase deadlines an ordinary blocked operation may spend waiting for signed evidence.
 BLOCKED_RECOVERY_GRACE_PERIODS = 24
 STOP_GRACE_SECONDS = 3600
@@ -416,6 +422,30 @@ class ReplacementPlacementError(ValueError):
 
 class ReplacementPlacementMismatch(ReplacementPlacementError):
   """A successful chain read showed that the reviewed placement cannot proceed."""
+
+
+@dataclass
+class _ReviewedStartTiming:
+  """Keep only the scheduling measurements for one reviewed rollout.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  _ReviewedStartTiming
+    Empty in-process timing state for the coordinator's serial dispatcher.
+
+  Examples
+  --------
+  >>> _ReviewedStartTiming().placement_seconds
+  0
+  """
+
+  placement_seconds: float = 0  # Length of the last complete check, with no authorization retained.
+  retry_after: float = float("-inf")  # Monotonic pause after a provider failure.
+  checks_at_due: int = 0  # Temporarily suppress lookahead after an early check would have to wait.
 
 
 class ReplacementPublicationRefused(ValueError):
@@ -960,6 +990,8 @@ class _DeploymentOperationsMixin:
     per operation out of the "preparing" phase with a failed dAuth custody
     call since its last pass without an error, how long the worker waits
     before calling dAuth again (see `_reconcile_coordinator_operations`).
+    `_reviewed_start_timing` keeps the placement duration and retry schedule
+    for each pending reviewed rollout and is pruned with that phase.
     They are created here, next to
     their sibling fields, so that a plugin missing one fails at once instead
     of creating it on first use. Finally starts the daemon thread that runs
@@ -1004,6 +1036,7 @@ class _DeploymentOperationsMixin:
     # Last command time per "operation id|attempt|action|node": the 10 s resend throttle lives in process
     # memory, so a command retry no longer writes a new signed snapshot that every oracle re-stores.
     self._operations_sent_at = {}
+    self._reviewed_start_timing = {}  # Discarded after the rollout leaves the normal readiness phase.
     self._stateless_relink_lookup = StatelessRelinkLookup()  # Keep archive RPCs off the operation worker.
     # Keep the last 10,000 verified fingerprints in insertion order; hits do not refresh their position.
     self._verified_operation_records = OrderedDict()
@@ -2795,6 +2828,56 @@ class _DeploymentOperationsMixin:
           overrides.append((resources, mib + "m"))
     return overrides
 
+  _reviewed_start_clock = staticmethod(monotonic)  # Relative send spacing survives wall-clock corrections.
+
+  def _revalidate_reviewed_starts(self, operation, pending):
+    """Run a fresh placement check in time for the next eligible start.
+
+    The measured duration schedules the read. An early result can only be used
+    in this pass if at least one recipient has reached its send time.
+
+    Parameters
+    ----------
+    operation : dict
+      Current reviewed rollout snapshot on the serialized coordinator path.
+    pending : list
+      Receivers still missing signed readiness on this pass.
+
+    Returns
+    -------
+    _ReviewedStartTiming or None
+      Send timing after a complete check for this batch, or None to defer.
+
+    Examples
+    --------
+    >>> plugin._revalidate_reviewed_starts(operation, ["worker"])  # doctest: +SKIP
+    """
+    if not pending or self._deployment_operations_stop.is_set() or self.time() >= operation["deadline"]:
+      return None  # Ready, canceled and expired rollouts make no placement reads here.
+    timing = self._reviewed_start_timing.setdefault(operation["operation_id"], _ReviewedStartTiming())
+    prefix = f'{operation["operation_id"]}|deploy|start|'
+    due = min(self._operations_sent_at.get(prefix + node, float("-inf")) + COMMAND_RESEND_SECONDS for node in pending)
+    started = self._reviewed_start_clock()
+    lead = 0 if timing.checks_at_due else min(
+      REVIEWED_START_MAX_LOOKAHEAD, max(0, timing.placement_seconds - REVIEWED_START_LOOKAHEAD_MARGIN),
+    )
+    if started < max(due - lead, timing.retry_after):
+      return None  # Only the next planned batch can read the entire placement.
+    try:
+      check_replacement_placement(self, operation)
+    except ReplacementPlacementError:
+      raise  # A confirmed placement failure still goes through the rollout's ordinary cleanup.
+    except Exception:
+      timing.retry_after = self._reviewed_start_clock() + COMMAND_RESEND_SECONDS
+      raise  # Keep the scheduler's normal error reporting and let unrelated operations proceed.
+    checked = self._reviewed_start_clock()
+    timing.placement_seconds = checked - started  # Update the estimate even when an early result cannot be used.
+    if checked < due:
+      # Use two due-time batches to break a repeating fast-early, slow-due pattern.
+      timing.checks_at_due = 2
+      return None
+    return timing
+
   def _send_operation_commands(self, operation, configs, attempt, action, reports, *, stop_request=None):
     """Retry scoped commands while recording intent before transport dispatch.
 
@@ -2853,9 +2936,12 @@ class _DeploymentOperationsMixin:
     -----
     The throttle key is "operation id|attempt|action|node", so it is unique
     across operations in the shared map. A negative age (a clock step
-    backwards) counts as expired, so the command is sent rather than held
-    back. Entries are lost on restart, so pending commands are sent once
-    more; nodes de-duplicate by operation id and attempt.
+    backwards) counts as expired when using the wall clock. Entries are lost
+    on restart, so pending commands are sent once more and nodes de-duplicate
+    by operation id and attempt.
+    Reviewed deploy starts time full placement reads inside the resend window.
+    They measure the per-target interval with a monotonic clock and use each
+    successful check only in the pass that performed it.
 
     Examples
     --------
@@ -2868,11 +2954,22 @@ class _DeploymentOperationsMixin:
     """
     check_placement = action == "start" and operation.get("mutation") == "same_host_repair_v1"
     check_replacement = action == "start" and operation.get("mutation") in STATELESS_MUTATIONS
-    check_predecessor = check_replacement and attempt == "deploy" and operation.get("mutation") == STATELESS_REPLACEMENT
+    reviewed_start = check_replacement and attempt == "deploy" and operation.get("mutation") == STATELESS_REPLACEMENT
+    check_predecessor = reviewed_start
     predecessor = None  # Resolve the original publication once for this dispatch batch.
     repair_restore = check_placement and attempt == "restore"
     # Normal delivery remains responsive. Repeated commands for a blocked phase use the replica repair cadence.
-    interval = OPEN_REPAIR_SECONDS if operation.get("recovery") == "blocked" else 10
+    interval = OPEN_REPAIR_SECONDS if operation.get("recovery") == "blocked" else COMMAND_RESEND_SECONDS
+    send_clock = self._reviewed_start_clock if reviewed_start else self.time
+    reviewed_scheduled = reviewed_start and interval == COMMAND_RESEND_SECONDS
+    reviewed_timing = None
+    if reviewed_scheduled:
+      # Read the full paid placement even when the current snapshot has only one pending receiver.
+      pending = [node for node, config in configs.items() if not report_is_ready(reports.get(node, {}), config)]
+      reviewed_timing = self._revalidate_reviewed_starts(operation, pending)
+      if reviewed_timing is None:
+        return
+      check_replacement = False  # The synchronous check above authorizes only this call.
     for node, config in configs.items():
       report = reports.get(node, {})
       if action == "stop" and attempt == "deploy" and failed_deploy_stopped(operation, node, report):
@@ -2890,8 +2987,11 @@ class _DeploymentOperationsMixin:
       # Missing send history permits the first attempt even immediately after a coordinator starts.
       if stop_request is not None:
         key = stop_request + "|" + key  # A new owner-authorized delete can send an immediate exact STOP.
-      if key in sent_at and 0 <= self.time() - sent_at[key] < interval:
-        continue
+      if key in sent_at:
+        now = send_clock()
+        too_soon = now < sent_at[key] + interval if reviewed_start else 0 <= now - sent_at[key] < interval
+        if too_soon:
+          continue  # A later recipient can still be within its own interval after another target becomes due.
       if check_placement:
         # One fresh read covers this batch, including starts retried after a coordinator restart.
         self._recheck_repair_placement(operation)
@@ -2948,6 +3048,10 @@ class _DeploymentOperationsMixin:
           operation["predecessor_pointer_signature"] = pointer["EE_SIGN"]  # Pin on first dispatch for a resumed admission.
           if binding:
             payload["DEEPLOY_OPERATION"]["predecessor"] = binding  # Relay only unchanged signed metadata for this worker.
+            if "relink" in binding and ct.PAYLOAD_DATA.TIME not in payload:
+              # Older workers include the inner command time in the asynchronous locator digest.
+              admitted_at = datetime.fromtimestamp(operation["created_at"], timezone.utc)
+              payload[ct.PAYLOAD_DATA.TIME] = admitted_at.strftime("%Y-%m-%d %H:%M:%S.%f")
       if attempt == "retire" and node in operation.get("handoff_retirements", {}):
         binding = operation["handoff_retirements"][node]
         payload["DEEPLOY_OPERATION"].update(revision=binding["revision"], expected_previous_operation_id=binding["expected_operation_id"])
@@ -2965,8 +3069,13 @@ class _DeploymentOperationsMixin:
         # A queued mutation can safely release its staged restore grant only before its first STOP intent.
         operation["retirement_dispatched_nodes"] = sorted(set(operation["retirement_dispatched_nodes"]) | {node})
       self._save_operation(operation)
-      sent_at[key] = self.time()
+      if reviewed_scheduled and (self._deployment_operations_stop.is_set() or self.time() >= operation["deadline"]):
+        return  # Replicating intent can take time. Cleanup may fence the intent, but transport has not seen it.
+      sent_at[key] = send_clock()  # Reviewed starts use a monotonic timestamp at the actual transport boundary.
       self.cmdapi_start_pipeline(config=payload, node_address=node)
+      if reviewed_timing is not None and reviewed_timing.checks_at_due:
+        reviewed_timing.checks_at_due -= 1  # Consume one due-only batch after actual dispatch, even with multiple targets.
+        reviewed_timing = None
 
   def _advance_serialized_operation(self, operation):
     """Advance a signed snapshot, fencing superseded retirement at the owning coordinator."""
@@ -3819,6 +3928,13 @@ class _DeploymentOperationsMixin:
       if finished.is_set():
         self._deployment_preparations.pop(operation_id)
     own = [copy.deepcopy(operation) for operation in self._operation_records(own_only=True).values()]
+    self._reviewed_start_timing = {
+      operation["operation_id"]: self._reviewed_start_timing[operation["operation_id"]]
+      for operation in own
+      if (operation["operation_id"] in self._reviewed_start_timing
+          and deployment_operation_phase(operation) == "waiting_for_readiness"
+          and operation.get("recovery") != "blocked")
+    }  # A vanished or advanced rollout retains no scheduling state.
     # A single clock drives passive receipt checks, independent of command and custody retries.
     last = self._last_ended_create_cleanup_check
     now = self.time()

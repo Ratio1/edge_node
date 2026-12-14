@@ -66,6 +66,7 @@ class HistoricalEvidenceTests(unittest.TestCase):
     self.assertEqual(node, 'A')
     self.assertEqual(config['DEEPLOY_OPERATION']['predecessor'],
                      {'pointer': self.pointer, 'operation': self.prior, 'node_addr': 'A'})
+    self.assertNotIn('TIME', config)  # Ordinary cmdapi stamping still applies to direct commands.
     self.assertEqual(self.operation['dispatched_nodes'], ['A'])
 
   def test_signed_operation_fork_or_wrong_frozen_components_suppresses_evidence(self):
@@ -97,21 +98,68 @@ class HistoricalEvidenceTests(unittest.TestCase):
     self.assertNotIn('plan_cid', proof['pointer'])  # Relaying a new field would invalidate the historical signature.
 
   def test_later_start_can_attach_discovered_relink(self):
+    """Keep the reviewed proof stable as old-worker compatibility appears.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Resends carry identical reviewed evidence and a stable old-worker time.
+
+    Examples
+    --------
+    >>> case.test_later_start_can_attach_discovered_relink()  # doctest: +SKIP
+    """
     self.operation.update(nodes=['B'], instances={'B': [('RUNNER', 'worker')]}, replacement_licenses={'B': [7, OWNER.lower()]})
     self.plugin.bc.get_network_data = lambda _network: {}
+
     def locate(_network, _slots, _targets, _published, result, *, deadline):
       result['B'] = {'node_addr': 'A', 'relink': {'tx_hash': TX, 'publication_block': 6}}
 
+    reviewed = dict(pointer=self.pointer, operation=self.prior,
+                    reviewed_target_v1=dict(node_addr='B', license_id=7, license_owner=OWNER.lower()))
     with (patch('extensions.business.deeploy.deployment_operations.check_replacement_placement'),
           patch.object(evidence, '_discover_relinks', side_effect=locate)):
       self.plugin._send_operation_commands(self.operation, {'B': _config(2)}, 'deploy', 'start', {})
-      self.assertNotIn('predecessor', self.plugin.commands[0][1]['DEEPLOY_OPERATION'])
+      first = self.plugin.commands[0][1]
+      self.assertEqual(first['DEEPLOY_OPERATION']['predecessor'], reviewed)  # No guessed slot in the initial proof.
+      self.assertNotIn('TIME', first)
       self.plugin._stateless_relink_lookup._inflight[1].result(timeout=2)
-      self.plugin.now += 10
+      for _ in range(2):
+        self.plugin.now += 10
+        self.plugin._send_operation_commands(self.operation, {'B': _config(2)}, 'deploy', 'start', {})
+    second, third = [command for _, command in self.plugin.commands[1:]]
+    self.assertEqual(second['DEEPLOY_OPERATION']['predecessor'],
+                     dict(reviewed, node_addr='A', relink=dict(tx_hash=TX, publication_block=6)))
+    self.assertEqual(second['TIME'], third['TIME'])  # An old Core must consume the same locator scope on retry.
+
+  def test_reviewed_evidence_survives_synchronous_archive_failure(self):
+    """Relay reviewed history even if the optional archive cannot be initialized.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The authorized destination receives the signed pointer and operation.
+
+    Examples
+    --------
+    >>> case.test_reviewed_evidence_survives_synchronous_archive_failure()  # doctest: +SKIP
+    """
+    self.operation.update(nodes=['B'], instances={'B': [('RUNNER', 'worker')]}, replacement_licenses={'B': [7, OWNER.lower()]})
+    self.plugin.bc.get_network_data = lambda _network: {}  # Only the optional lookup may fail.
+    with (patch('extensions.business.deeploy.deployment_operations.check_replacement_placement'),
+          patch.object(evidence.StatelessRelinkLookup, '_locations', side_effect=PermissionError)):
       self.plugin._send_operation_commands(self.operation, {'B': _config(2)}, 'deploy', 'start', {})
-    proof = self.plugin.commands[1][1]['DEEPLOY_OPERATION']['predecessor']
-    self.assertEqual(proof, {'pointer': self.pointer, 'operation': self.prior, 'node_addr': 'A',
-                             'relink': {'tx_hash': TX, 'publication_block': 6}})
+    proof = self.plugin.commands[0][1]['DEEPLOY_OPERATION']['predecessor']
+    self.assertEqual(proof, dict(pointer=self.pointer, operation=self.prior,
+                                 reviewed_target_v1=dict(node_addr='B', license_id=7, license_owner=OWNER.lower())))
 
   def test_archive_recovery_in_same_process_after_three_failures(self):
     self.operation.update(nodes=['B'], instances={'B': [('RUNNER', 'worker')]}, replacement_licenses={'B': [7, OWNER.lower()]},
