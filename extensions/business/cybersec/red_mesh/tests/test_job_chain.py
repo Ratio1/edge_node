@@ -695,3 +695,16 @@ def test_codex9_a_recorded_side_whose_row_says_it_left_the_trail_never_verifies_
     field = audit_chainref.row_field(audit_chainref.EVENT_TYPE, job["chain_entries"][name]["entry_hash"])
     refs.put(field, {**refs.get(field), "in_trail": False})
   assert {kind: (r["ok"], r.get("reason")) for kind, r in verify().items()} == {"job_start": (False, "not_in_trail"), "test": (False, "not_in_trail")}
+
+
+def test_codex10_the_job_chain_view_carries_in_trail_as_the_row_has_it_and_omits_it_when_the_row_has_none(recording):
+  plugin, chain, svc = recording
+  job = _two_entries(plugin, specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}))
+  refs = audit_chainref.ChainRefs(plugin, NAMESPACE)
+  field = lambda name: audit_chainref.row_field(audit_chainref.EVENT_TYPE, job["chain_entries"][name]["entry_hash"])
+  refs.put(field("test_started"), {key: value for key, value in refs.get(field("test_started")).items() if key != "in_trail"})
+  refs.put(field("test_ended"), {**refs.get(field("test_ended")), "in_trail": True})
+  view = job_chain.chain_view(plugin, job)
+  assert "in_trail" not in view["start"] and view["end"]["in_trail"] is True
+  refs.put(field("test_ended"), {**refs.get(field("test_ended")), "in_trail": False})
+  assert job_chain.chain_view(plugin, job)["end"]["in_trail"] is False

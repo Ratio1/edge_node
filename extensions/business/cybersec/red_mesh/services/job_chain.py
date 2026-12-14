@@ -226,11 +226,13 @@ def chain_side(owner, pointer, template=None, chain_id=None, with_time=False):
                      ("chain_time", row.get("chain_time") if with_time else None)):
     if value:
       entry[key] = value
+  if with_time and isinstance(row.get("in_trail"), bool):
+    entry["in_trail"] = row["in_trail"]  # a split displaced a recorded side: the job reply must not look like valid proof
   return entry
 
 
 def chain_view(owner, job_specs):
-  """`{start, end}` for a job with `chain_entries`, else None. Each side is None or `{state, entry_hash, tx_hash?, explorer_tx_url? ({tx} template), chain_id?, reason?, chain_time?}`."""
+  """`{start, end}` for a job with `chain_entries`, else None. Each side is None or `{state, entry_hash, tx_hash?, explorer_tx_url? ({tx} template), chain_id?, reason?, chain_time?, in_trail?}`."""
   pointers = job_specs.get("chain_entries") if isinstance(job_specs, dict) else None
   if not isinstance(pointers, dict):
     return None
