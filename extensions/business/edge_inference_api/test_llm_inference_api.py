@@ -28,6 +28,9 @@ class _FakeBasePlugin:
   def Pd(self, *args, **kwargs):  # pylint: disable=unused-argument
     return None
 
+  def get_instance_id(self):
+    return "ordinary-instance"
+
   def P(self, *args, **kwargs):  # pylint: disable=unused-argument
     return None
 
@@ -347,6 +350,33 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
           request_data={"parameters": {"messages": [], "model": requested}},
         )
         self.assertEqual(payload["JEEVES_CONTENT"]["TARGET_SERVING_NAME"], "LLAMA_CPP_LLAMA_3B_WORKER-A")
+
+  def test_private_requests_only_target_the_checked_worker(self):
+    plugin = self._make_plugin(AI_ENGINE="llama_cpp_gguf", SERVED_MODELS=["alias"])
+    plugin.get_instance_id = lambda: "phishops-email-drafts"
+    plugin._private_serving_target = lambda: "LLAMA_CPP_GGUF_WORKER-A"
+    for params in ({}, {"target_serving_name": "OTHER"}, {"model": "alias", "TARGET_SERVING_NAME": "OTHER"}):
+      with self.subTest(params=params):
+        record = {"parameters": params}
+        self.assertTrue(plugin._can_execute_request(record))
+        payload = plugin.compute_payload_kwargs_from_predict_params("req", record)
+        self.assertEqual(payload["JEEVES_CONTENT"]["TARGET_SERVING_NAME"], "LLAMA_CPP_GGUF_WORKER-A")
+
+    self.assertFalse(plugin._can_execute_request({"parameters": {"model": "unknown"}}))
+    plugin._private_serving_target = lambda: None
+    self.assertIsNone(plugin.compute_payload_kwargs_from_predict_params(
+      "req", {"parameters": {"target_serving_name": "OTHER"}},
+    ))
+
+  def test_private_validation_rejects_malformed_roles_without_echoing_them(self):
+    plugin = self._make_plugin()
+    plugin.get_instance_id = lambda: "phishops-email-drafts"
+    marker = "PRIVATE_ROLE_SENTINEL"
+    for role in (marker, [marker], {"value": marker}):
+      with self.subTest(role=role):
+        error = plugin.check_predict_params([{"role": role, "content": "test"}], 0.2, 32)
+        self.assertIn("invalid role", error)
+        self.assertNotIn(marker, error)
 
   def test_model_matching_is_exact_on_local_and_peer_paths(self):
     plugin = self._make_plugin(AI_ENGINE="llama_cpp_medium", SERVED_MODELS=["model-b"])
