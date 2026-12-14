@@ -710,10 +710,30 @@ class _AttestationMixin:
           return records, "archive_unavailable"
     return records, None
 
+  def _v2_aggregate_cid(self, job_record):
+    """The aggregated report CID of the pass the end entry names, read from the job's archive; None when it cannot be told (no archive,
+    no end entry, an unreadable archive). The end entry commits to the aggregate report, not to a worker's report."""
+    pointer = (job_record.get("chain_entries") or {}).get("test_ended")
+    if not (job_record.get("job_cid") and isinstance(pointer, dict) and type(pointer.get("seq")) is int):
+      return None
+    entry = self._audit_store().raw_entry(pointer["seq"])
+    archive = self._get_artifact_repository().get_json(job_record["job_cid"])
+    if not (isinstance(entry, dict) and isinstance(archive, dict)):
+      return None
+    for pass_report in archive.get("passes") or []:
+      if isinstance(pass_report, dict) and pass_report.get("pass_nr") == entry.get("job_pass") and pass_report.get("aggregated_report_cid"):
+        return pass_report["aggregated_report_cid"]
+    return None
+
   def _v2_report_bytes(self, job_record):
-    """The report bytes of a V2 job's end entry check, or None when they cannot be read (the digest then stays unchecked)."""
+    """The report bytes of a V2 job's end entry check, or None when they cannot be read (the digest then stays unchecked). The archived
+    aggregate of the entry's pass is the report the entry committed to; the workers' own report CID is the fallback of a job with no archive."""
     try:
-      cid = self._resolve_attestation_report_cid(job_record.get("workers") or {}, preferred_cid=None)
+      try:
+        preferred = self._v2_aggregate_cid(job_record)
+      except Exception:
+        preferred = None
+      cid = self._resolve_attestation_report_cid(job_record.get("workers") or {}, preferred_cid=preferred)
       return self._attestation_report_bytes(cid)
     except Exception:
       return None
