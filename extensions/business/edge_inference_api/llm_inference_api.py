@@ -95,7 +95,6 @@ from extensions.business.edge_inference_api.serving_handles import (
 from extensions.serving.mixins_llm.llm_utils import LlmCT
 from extensions.utils.private_inference import (
   PRIVATE_INFERENCE,
-  is_legacy_private_instance,
   private_serving_params,
 )
 
@@ -180,14 +179,13 @@ class LLMInferenceApiPlugin(BasePlugin):
     --------
     >>> plugin.maybe_update_instance_config({**plugin.get_upstream_config(), 'PRIVATE_INFERENCE': True})
     """
-    selector_keys = {PRIVATE_INFERENCE, 'PER_NODE_CONFIG', 'PER_NODE_TARGET_NODES', 'CHAINSTORE_PEERS', 'INSTANCE_ID'}
+    selector_keys = {PRIVATE_INFERENCE, 'PER_NODE_CONFIG', 'PER_NODE_TARGET_NODES', 'CHAINSTORE_PEERS'}
     proposed = {key.upper(): value for key, value in upstream_config.items() if key.upper() in selector_keys}
     installed = {key.upper(): value for key, value in self.get_upstream_config().items() if key.upper() in selector_keys}
     # Compare representations to distinguish bools from numbers before Core's equality shortcut.
     refused = False
     if repr(proposed) != repr(installed):
-      installed_private = (is_legacy_private_instance(self.get_instance_id())
-                           or self._private_inference_setting() is not False)
+      installed_private = self._private_inference_setting() is not False
       refused = True
       try:
         # Check both Core's accumulated live merge and the complete declaration on restart.
@@ -198,8 +196,7 @@ class LLMInferenceApiPlugin(BasePlugin):
           candidate = self._merge_prepare_config(default_config=base, delta_config=proposed)
           effective = super()._materialize_per_node_config(candidate)
           selection = effective.get(PRIVATE_INFERENCE, False)
-          proposed_private = is_legacy_private_instance(effective.get('INSTANCE_ID')) or selection is True
-          if type(selection) is not bool or installed_private != proposed_private:
+          if type(selection) is not bool or installed_private != selection:
             break
         else:
           refused = False  # Both configurations keep the installed mode.
@@ -236,8 +233,7 @@ class LLMInferenceApiPlugin(BasePlugin):
     True
     """
     materialized = super()._materialize_per_node_config(instance_config)
-    if (materialized.get(PRIVATE_INFERENCE, False) is False
-        and not is_legacy_private_instance(materialized.get('INSTANCE_ID'))):
+    if materialized.get(PRIVATE_INFERENCE, False) is False:
       return materialized  # Leave ordinary startup flags untouched.
 
     ai_engine = materialized.get('AI_ENGINE')

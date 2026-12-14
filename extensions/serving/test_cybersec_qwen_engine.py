@@ -359,6 +359,7 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     sentinel = "PRIVATE_PROMPT_SENTINEL"
     request = {
       "SIGNATURE": "LLM_INFERENCE_API",
+      "INSTANCE_ID": "local-model-api",
       "JEEVES_CONTENT": {
         "TARGET_SERVING_NAME": "LLAMA_CPP_GGUF_PRIVATE-MODEL-A",
         "MESSAGES": [{"role": "user", "content": sentinel}],
@@ -368,24 +369,24 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertTrue(check_relevant_input(serving, request))
     self.assertNotIn(sentinel, repr(serving.messages))
 
-    generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
-    self.assertTrue(check_relevant_input(generic, request))
-    self.assertIn(sentinel, repr(generic.messages))
+    for ordinary in (request, dict(request, PRIVATE_INFERENCE=False)):
+      generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
+      self.assertTrue(check_relevant_input(generic, ordinary))
+      self.assertIn(sentinel, repr(generic.messages))
 
     # The marker survives in the request even if the worker has restarted under the same name.
-    for private in (dict(request, INSTANCE_ID="phishops-email-drafts"),
-                    dict(request, INSTANCE_ID="arbitrary-model-api", PRIVATE_INFERENCE=True)):
-      serving.cfg_verbose_model_logs = False
-      self.assertTrue(check_relevant_input(serving, private))
-      for target in (None, "", "OTHER", [serving.server_name]):
-        content = {"MESSAGES": [sentinel], "TARGET_SERVING_NAME": target}
-        self.assertFalse(check_relevant_input(serving, dict(private, JEEVES_CONTENT=content)))
-      self.assertNotIn(sentinel, repr(serving.messages))
-      for redact, verbose in ((False, False), (True, True)):
-        receiver = _FakeLlmServing(server_name=serving.server_name, redact_content_logs=redact)
-        receiver.cfg_verbose_model_logs = verbose
-        self.assertFalse(check_relevant_input(receiver, private))
-        self.assertNotIn(sentinel, repr(receiver.messages))
+    private = dict(request, PRIVATE_INFERENCE=True)
+    serving.cfg_verbose_model_logs = False
+    self.assertTrue(check_relevant_input(serving, private))
+    for target in (None, "", "OTHER", [serving.server_name]):
+      content = {"MESSAGES": [sentinel], "TARGET_SERVING_NAME": target}
+      self.assertFalse(check_relevant_input(serving, dict(private, JEEVES_CONTENT=content)))
+    self.assertNotIn(sentinel, repr(serving.messages))
+    for redact, verbose in ((False, False), (True, True)):
+      receiver = _FakeLlmServing(server_name=serving.server_name, redact_content_logs=redact)
+      receiver.cfg_verbose_model_logs = verbose
+      self.assertFalse(check_relevant_input(receiver, private))
+      self.assertNotIn(sentinel, repr(receiver.messages))
     for marker in (0, 1, None, "true"):
       self.assertFalse(check_relevant_input(serving, dict(request, PRIVATE_INFERENCE=marker)))
 
@@ -654,14 +655,14 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     process.process_predict_kwargs = lambda kwargs: kwargs
 
     data = [
-      {"INSTANCE_ID": "ordinary", "JEEVES_CONTENT": {"REQUEST_ID": "ordinary-id"}},
-      {"INSTANCE_ID": "new-private", "PRIVATE_INFERENCE": True, "JEEVES_CONTENT": {"REQUEST_ID": "private-id"}},
-      {"INSTANCE_ID": "phishops-email-drafts", "JEEVES_CONTENT": {"REQUEST_ID": "legacy-id"}},
+      {"INSTANCE_ID": "local-model-api", "JEEVES_CONTENT": {"REQUEST_ID": "ordinary-id"}},
+      {"INSTANCE_ID": "local-model-api", "PRIVATE_INFERENCE": True, "JEEVES_CONTENT": {"REQUEST_ID": "private-id"}},
+      {"INSTANCE_ID": "local-model-api", "PRIVATE_INFERENCE": False, "JEEVES_CONTENT": {"REQUEST_ID": "disabled-id"}},
     ]
     self.assertEqual(process._pre_process({"DATA": data})[2], [
       {"REQUEST_ID": "ordinary-id"},
       {"REQUEST_ID": "private-id", "PRIVATE_INFERENCE": True},
-      {"REQUEST_ID": "legacy-id", "PRIVATE_INFERENCE": True},
+      {"REQUEST_ID": "disabled-id"},
     ])
 
   def test_generic_llama_cpp_forwards_stop_only_when_configured(self):

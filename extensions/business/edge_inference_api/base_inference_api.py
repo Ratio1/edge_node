@@ -107,12 +107,7 @@ from extensions.business.edge_inference_api.serving_handles import (
   serving_name,
 )
 from extensions.business.mixins.base_agent_mixin import _BaseAgentMixin, BASE_AGENT_MIXIN_CONFIG
-from extensions.utils.private_inference import (
-  is_legacy_private_instance,
-  private_exception_redaction_supported,
-  private_health_key,
-  private_serving_params,
-)
+from extensions.utils.private_inference import private_serving_params
 
 import hashlib
 import hmac
@@ -206,9 +201,7 @@ class BaseInferenceApiPlugin(
     >>> plugin._is_private_inference()
     True
     """
-    instance_id = getattr(self, 'get_instance_id', lambda: None)()
-    return (is_legacy_private_instance(instance_id)
-            or self._private_inference_setting() is not False
+    return (self._private_inference_setting() is not False
             or getattr(self, '_private_inference_update_blocked', False))
 
   def _private_inference_setting(self):
@@ -2651,12 +2644,12 @@ class BaseInferenceApiPlugin(
       >>> plugin._private_inference_target()
       'LLAMA_CPP_GGUF_PRIVATE'
       """
-      if (type(self._private_inference_setting()) is not bool
+      if (self._private_inference_setting() is not True
           or getattr(self, '_private_inference_update_blocked', False)):
         return None
       serving_params = private_serving_params(self.cfg_ai_engine, self.cfg_startup_ai_engine_params)
       if not (
-        private_exception_redaction_supported(self)
+        getattr(self, 'PRIVATE_INFERENCE_REDACTED_EXCEPTIONS', False) is True
         and self.PRIVATE_INFERENCE_EXACT_RESULT_IDS is True
         and self.cfg_is_loopback_plugin is True and self.cfg_tunnel_engine_enabled is False
         and self.cfg_local_auth_required is True and self.cfg_allow_anonymous_access is False
@@ -2680,7 +2673,7 @@ class BaseInferenceApiPlugin(
 
     def authorize_request(self, authorization: Optional[str]) -> str:
       """
-      Validate the authorization header and return the associated subject.
+      Validate the request's bearer token and return the associated subject.
 
       Parameters
       ----------
@@ -3074,7 +3067,7 @@ class BaseInferenceApiPlugin(
         ready = self._serving_ready()
         return {
           'serving_ready': ready,
-          private_health_key(self.get_instance_id()): int(bool(ready and self._private_inference_target())),
+          'private_inference_profile': int(bool(ready and self._private_inference_target())),
         }
       return {
         "status": self.get_status(),

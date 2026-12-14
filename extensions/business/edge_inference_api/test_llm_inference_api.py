@@ -113,10 +113,11 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     plugin.get_serving_process_given_ai_engine = _serving_for
     return plugin
 
-  def test_phishops_draft_worker_forces_private_serving_log_policy_on_flat_params(self):
+  def test_private_worker_forces_private_serving_log_policy_on_flat_params(self):
     plugin = self._make_plugin()
     source = {
-      "INSTANCE_ID": "phishops-email-drafts",
+      "INSTANCE_ID": "local-model-api",
+      "PRIVATE_INFERENCE": True,
       "AI_ENGINE": "llama_cpp_gguf",
       "STARTUP_AI_ENGINE_PARAMS": {
         "MODEL_NAME": "private-model",
@@ -134,10 +135,11 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertIs(effective["STARTUP_AI_ENGINE_PARAMS"]["REDACT_CONTENT_LOGS"], True)
     self.assertIs(effective["STARTUP_AI_ENGINE_PARAMS"]["VERBOSE_MODEL_LOGS"], False)
 
-  def test_phishops_draft_worker_forces_private_serving_log_policy_on_engine_keyed_params(self):
+  def test_private_worker_forces_private_serving_log_policy_on_engine_keyed_params(self):
     plugin = self._make_plugin()
     source = {
-      "INSTANCE_ID": "phishops-email-drafts",
+      "INSTANCE_ID": "local-model-api",
+      "PRIVATE_INFERENCE": True,
       "AI_ENGINE": ["llama_cpp_gguf"],
       "STARTUP_AI_ENGINE_PARAMS": {
         "llama_cpp_gguf": {"MODEL_NAME": "private-model"},
@@ -151,21 +153,29 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertIs(params["REDACT_CONTENT_LOGS"], True)
     self.assertIs(params["VERBOSE_MODEL_LOGS"], False)
 
-  def test_phishops_log_policy_does_not_change_other_instances_or_engine_sets(self):
+  def test_private_log_policy_does_not_change_other_instances_or_engine_sets(self):
     plugin = self._make_plugin()
     candidates = (
       {
-        "INSTANCE_ID": "another-instance",
+        "INSTANCE_ID": "local-model-api",
         "AI_ENGINE": "llama_cpp_gguf",
         "STARTUP_AI_ENGINE_PARAMS": {},
       },
       {
-        "INSTANCE_ID": "phishops-email-drafts",
+        "INSTANCE_ID": "local-model-api",
+        "PRIVATE_INFERENCE": False,
+        "AI_ENGINE": "llama_cpp_gguf",
+        "STARTUP_AI_ENGINE_PARAMS": {},
+      },
+      {
+        "INSTANCE_ID": "local-model-api",
+        "PRIVATE_INFERENCE": True,
         "AI_ENGINE": "llama_cpp_small",
         "STARTUP_AI_ENGINE_PARAMS": {},
       },
       {
-        "INSTANCE_ID": "phishops-email-drafts",
+        "INSTANCE_ID": "local-model-api",
+        "PRIVATE_INFERENCE": True,
         "AI_ENGINE": ["llama_cpp_gguf", "llama_cpp_small"],
         "STARTUP_AI_ENGINE_PARAMS": {
           "llama_cpp_gguf": {},
@@ -181,21 +191,24 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
           candidate,
         )
 
-  def test_phishops_log_policy_does_not_repair_malformed_startup_params(self):
+  def test_private_log_policy_does_not_repair_malformed_startup_params(self):
     plugin = self._make_plugin()
     candidates = (
       {
-        "INSTANCE_ID": "phishops-email-drafts",
+        "INSTANCE_ID": "local-model-api",
+        "PRIVATE_INFERENCE": True,
         "AI_ENGINE": "llama_cpp_gguf",
         "STARTUP_AI_ENGINE_PARAMS": [],
       },
       {
-        "INSTANCE_ID": "phishops-email-drafts",
+        "INSTANCE_ID": "local-model-api",
+        "PRIVATE_INFERENCE": True,
         "AI_ENGINE": ["llama_cpp_gguf"],
         "STARTUP_AI_ENGINE_PARAMS": {"llama_cpp_gguf": "invalid"},
       },
       {
-        "INSTANCE_ID": "phishops-email-drafts",
+        "INSTANCE_ID": "local-model-api",
+        "PRIVATE_INFERENCE": True,
         "AI_ENGINE": ["llama_cpp_gguf"],
         "STARTUP_AI_ENGINE_PARAMS": {"MODEL_NAME": "flat-is-not-effective-for-list-engines"},
       },
@@ -388,8 +401,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
         self.assertEqual(payload["JEEVES_CONTENT"]["TARGET_SERVING_NAME"], "LLAMA_CPP_LLAMA_3B_WORKER-A")
 
   def test_private_requests_only_target_the_checked_worker(self):
-    plugin = self._make_plugin(AI_ENGINE="llama_cpp_gguf", SERVED_MODELS=["alias"])
-    plugin.get_instance_id = lambda: "phishops-email-drafts"
+    plugin = self._make_plugin(AI_ENGINE="llama_cpp_gguf", SERVED_MODELS=["alias"], PRIVATE_INFERENCE=True)
     plugin._private_inference_target = lambda: "LLAMA_CPP_GGUF_WORKER-A"
     for params in ({}, {"target_serving_name": "OTHER", "private_inference": False},
                    {"model": "alias", "TARGET_SERVING_NAME": "OTHER"}):
@@ -431,8 +443,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
           self.assertNotIn("PRIVATE_INFERENCE", payload)
 
   def test_private_validation_rejects_malformed_roles_without_echoing_them(self):
-    plugin = self._make_plugin()
-    plugin.get_instance_id = lambda: "phishops-email-drafts"
+    plugin = self._make_plugin(PRIVATE_INFERENCE=True)
     marker = "PRIVATE_ROLE_SENTINEL"
     for role in (marker, [marker], {"value": marker}):
       with self.subTest(role=role):
@@ -627,8 +638,7 @@ class LLMInferenceApiPluginTests(unittest.TestCase):
     self.assertEqual(inference["REQUEST_ID"], "req-8")
 
   def test_private_filter_requires_exact_pending_request_id(self):
-    plugin = LLMInferenceApiPlugin()
-    plugin.get_instance_id = lambda: "phishops-email-drafts"
+    plugin = self._make_plugin(PRIVATE_INFERENCE=True)
     plugin._requests = {  # pylint: disable=protected-access
       "req-pending": {"status": "pending"},
       "req-finished": {"status": "completed"},
