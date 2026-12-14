@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 # The call path of an error that stops an operation is logged (function names only).
 import traceback
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 # The verified-fingerprint cache keeps insertion order, so its oldest entry can be dropped first.
 from collections import OrderedDict
@@ -2948,6 +2949,10 @@ class _DeploymentOperationsMixin:
           operation["predecessor_pointer_signature"] = pointer["EE_SIGN"]  # Pin on first dispatch for a resumed admission.
           if binding:
             payload["DEEPLOY_OPERATION"]["predecessor"] = binding  # Relay only unchanged signed metadata for this worker.
+            if "relink" in binding and ct.PAYLOAD_DATA.TIME not in payload:
+              # Older workers include the inner command time in the asynchronous locator digest.
+              admitted_at = datetime.fromtimestamp(operation["created_at"], timezone.utc)
+              payload[ct.PAYLOAD_DATA.TIME] = admitted_at.strftime("%Y-%m-%d %H:%M:%S.%f")
       if attempt == "retire" and node in operation.get("handoff_retirements", {}):
         binding = operation["handoff_retirements"][node]
         payload["DEEPLOY_OPERATION"].update(revision=binding["revision"], expected_previous_operation_id=binding["expected_operation_id"])
