@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from hashlib import sha256
 from types import MethodType, SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from eth_abi import decode, encode
 from eth_account import Account
@@ -1164,45 +1164,6 @@ class TestVerifyClassifiesWhatIsMissingBeforeTouchingTheChain(unittest.TestCase)
     self.assertEqual((report["ok"], report["reason"]), (False, "archive_unavailable"))
 
 
-class TestModelTestArchiveKeepsTheProofs(unittest.TestCase):
-  def test_a_finalized_model_test_job_verifies_with_both_proofs_and_keeps_the_conflict_evidence(self):
-    from .conftest import mock_plugin_modules
-    mock_plugin_modules()
-    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-    from .test_model_testing import _bind_job_store, binding_payload
-    host, started, ended = TestVerifyingAJobWhereverItsRecordsAre()._finished()
-    conflict = {"function": "jobStarted", "tx_hash": "0x" + "dd" * 32, "event": {}}
-    binding = binding_payload()
-    plugin = MagicMock()
-    plugin.ee_addr, plugin.ee_id = "launcher-node", "Launcher"
-    plugin.REDMESH_ATTESTATION_NETWORK = "base-sepolia"
-    plugin.time.return_value = 200.0
-    plugin.r1fs.add_json.return_value = "QmArchiveCID"
-    plugin.r1fs.get_json.side_effect = [
-      {"job_type": "model_test", "blockchain_attestation_enabled": True, "execution_binding": binding},
-      {"job_id": "jobid123"}]
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=ended)
-    plugin._execution_operation_allowed = MagicMock(return_value=True)
-    job_specs = {
-      "job_id": "jobid123", "job_status": "RUNNING", "job_type": "model_test", "scan_type": "model_test",
-      "run_mode": "SINGLEPASS", "target": "Unit Provider / unit-model", "task_name": "CBRN smoke",
-      "launcher": "launcher-node", "launcher_alias": "Launcher", "date_created": 100.0, "job_config_cid": "QmConfigCID",
-      "workers": {"launcher-node": {"finished": True}}, "timeline": [], "blockchain_attestation_enabled": True,
-      "execution_binding": binding, "redmesh_job_start_attestation": started, "redmesh_attestation_conflict": conflict}
-    _bind_job_store(plugin, job_specs)
-    self.assertTrue(PentesterApi01Plugin._finalize_model_test_job(
-      plugin, "jobid123", job_specs,
-      {"status": "finished", "model_test_results": {"overall_status": "passed", "cases": []},
-       "model_test_summary": {"overall_status": "passed"}}, "QmWorkerResult"))
-    archive = plugin.r1fs.add_json.call_args.args[0]
-    self.assertEqual(archive["start_attestation"], started)
-    self.assertEqual(plugin._write_job_record.call_args.args[1]["redmesh_attestation_conflict"], conflict)
-    host.artifacts["QmArchiveCID"] = archive
-    host.job_records["jobid123"] = {"job_id": "jobid123", "job_cid": "QmArchiveCID"}
-    report = host.verify_attestation("jobid123")
-    self.assertEqual((report["ok"], set(report["attestations"])), (True, {"job_start", "test"}))
-
-
 class TestModelTestFinalizationLogsTypeOnly(unittest.TestCase):
   def test_a_raising_end_attestation_does_not_log_the_report_cid(self):
     from .conftest import mock_plugin_modules
@@ -1218,7 +1179,7 @@ class TestModelTestFinalizationLogsTypeOnly(unittest.TestCase):
     plugin.r1fs.get_json.side_effect = [
       {"job_type": "model_test", "blockchain_attestation_enabled": True, "execution_binding": binding},
       {"job_id": "jobid123"}]
-    plugin._submit_redmesh_test_attestation = MagicMock(side_effect=ValueError("the report QmSECRETCID cannot be read"))
+    plugin.cfg_attestation = {"CHAIN_ID": 31337, "RECORD_LOG_ADDRESS": "0x" + "11" * 20, "PRIVATE_KEY": KEY}
     plugin._execution_operation_allowed = MagicMock(return_value=True)
     job_specs = {
       "job_id": "jobid123", "job_status": "RUNNING", "job_type": "model_test", "scan_type": "model_test",
@@ -1227,47 +1188,12 @@ class TestModelTestFinalizationLogsTypeOnly(unittest.TestCase):
       "workers": {"launcher-node": {"finished": True}}, "timeline": [], "blockchain_attestation_enabled": True,
       "execution_binding": binding}
     _bind_job_store(plugin, job_specs)
-    PentesterApi01Plugin._finalize_model_test_job(
-      plugin, "jobid123", job_specs,
-      {"status": "finished", "model_test_results": {"overall_status": "passed", "cases": []},
-       "model_test_summary": {"overall_status": "passed"}}, "QmWorkerResult")
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_ended",
+               side_effect=ValueError("the report QmSECRETCID cannot be read")):
+      PentesterApi01Plugin._finalize_model_test_job(
+        plugin, "jobid123", job_specs,
+        {"status": "finished", "model_test_results": {"overall_status": "passed", "cases": []},
+         "model_test_summary": {"overall_status": "passed"}}, "QmWorkerResult")
     logged = " ".join(str(call.args) for call in plugin.P.call_args_list)
     self.assertIn("ValueError", logged)
     self.assertNotIn("QmSECRETCID", logged)
-
-
-class TestAnRpcErrorAtFinalizationIsRetryableNotPermanent(unittest.TestCase):
-  def test_a_model_test_job_finalized_while_the_rpc_is_down_has_a_failed_attestation(self):
-    from .conftest import mock_plugin_modules
-    mock_plugin_modules()
-    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-    from .test_attestation_outward import bind_attestation
-    from .test_model_testing import _bind_job_store, binding_payload
-    down = FakeW3()
-    down.eth.get_code = MagicMock(side_effect=ConnectionError("down"))
-    binding = binding_payload()
-    plugin = MagicMock()
-    plugin.ee_addr, plugin.ee_id = "launcher-node", "Launcher"
-    plugin.time.return_value = 200.0
-    plugin.r1fs.add_json.return_value = "QmArchiveCID"
-    plugin.r1fs.get_json.side_effect = [
-      {"job_type": "model_test", "blockchain_attestation_enabled": True, "execution_binding": binding},
-      {"job_id": "jobid123"}]
-    plugin._execution_operation_allowed = MagicMock(return_value=True)
-    bind_attestation(plugin, {"PRIVATE_KEY": KEY, "REGISTRY_ADDRESS": REGISTRY, "RETRIES": 1}, down)
-    plugin._submit_redmesh_test_attestation = MethodType(_AttestationMixin._submit_redmesh_test_attestation, plugin)
-    job_specs = {
-      "job_id": "jobid123", "job_status": "RUNNING", "job_type": "model_test", "scan_type": "model_test",
-      "run_mode": "SINGLEPASS", "target": "Unit Provider / unit-model", "task_name": "CBRN smoke",
-      "launcher": "launcher-node", "launcher_alias": "Launcher", "date_created": 100.0, "job_config_cid": "QmConfigCID",
-      "workers": {"launcher-node": {"finished": True}}, "timeline": [], "blockchain_attestation_enabled": True,
-      "execution_binding": binding}
-    _bind_job_store(plugin, job_specs)
-    PentesterApi01Plugin._finalize_model_test_job(
-      plugin, "jobid123", job_specs,
-      {"status": "finished", "model_test_results": {"overall_status": "passed", "cases": []},
-       "model_test_summary": {"overall_status": "passed"}}, "QmWorkerResult")
-    written = plugin._write_job_record.call_args.args[1]
-    self.assertEqual((written["attestation_status"], written["attestation_failure_reason"]),
-                     ("failed", "rpc_unavailable"))
-    self.assertEqual(written["job_status"], "FINALIZED")

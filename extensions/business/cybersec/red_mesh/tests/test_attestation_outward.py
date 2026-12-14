@@ -177,6 +177,29 @@ class TestNothingOutwardCarriesThePlaintext(unittest.TestCase):
     self._assert_clean(result)
 
   def test_a_scan_launch_response(self):
+    """RM-313: the launch sends no V1 start record; the response carries none of its plaintext either."""
+    case = api_fixtures.TestPhase1ConfigCID()
+    plugin = api_fixtures._recording(case._build_mock_plugin(job_id="job-resp"))
+    entry = {"seq": 4, "entry_hash": "a" * 64}
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_entry", return_value=entry), \
+         patch("extensions.business.cybersec.red_mesh.services.chain_service.record_now", return_value={"ok": True, "state": "sent"}):
+      result = case._launch_network(plugin, blockchain_attestation_enabled=True)
+    self.assertNotIn("commitment_plaintext", str(result))
+    self.assertNotIn(SALT, str(result))
+    self.assertNotIn("redmesh_job_start_attestation", case._extract_job_specs(plugin, "job-resp"))
+
+  def test_a_model_test_launch_response(self):
+    owner = model_fixtures._owner(cfg_model_testing={"ENABLED": True}, cfg_attestation=model_fixtures.RECORDING)
+    entry = {"seq": 4, "entry_hash": "a" * 64}
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain.write_entry", return_value=entry), \
+         patch("extensions.business.cybersec.red_mesh.services.chain_service.record_now", return_value={"ok": True, "state": "sent"}):
+      result = model_fixtures.launch_model_test(
+        owner, **model_fixtures._valid_launch_kwargs(), blockchain_attestation_enabled=True,
+        execution_context=model_fixtures._context())
+    self.assertNotIn("commitment_plaintext", str(result))
+    self.assertNotIn("redmesh_job_start_attestation", result["job_specs"])
+
+  def test_a_scan_launch_response_with_recording_off(self):
     case = api_fixtures.TestPhase1ConfigCID()
     plugin = case._build_mock_plugin(job_id="job-resp")
     plugin._submit_redmesh_job_start_attestation = MagicMock(return_value=RECORD)
@@ -185,7 +208,7 @@ class TestNothingOutwardCarriesThePlaintext(unittest.TestCase):
     stored = case._extract_job_specs(plugin, "job-resp")["redmesh_job_start_attestation"]
     self.assertEqual(stored["commitment_plaintext"], PLAINTEXT)  # the stored record keeps what verification needs
 
-  def test_a_model_test_launch_response(self):
+  def test_a_model_test_launch_response_with_recording_off(self):
     owner = model_fixtures._owner(
       cfg_model_testing={"ENABLED": True}, _submit_redmesh_job_start_attestation=MagicMock(return_value=RECORD))
     result = model_fixtures.launch_model_test(
@@ -194,16 +217,7 @@ class TestNothingOutwardCarriesThePlaintext(unittest.TestCase):
     self._assert_clean(result)
 
   def test_the_timeline_events_of_the_launch_and_every_finalization_branch(self):
-    """The six `public_attestation` sites: launch, and the four end states of `_finish_pass`."""
-    case = api_fixtures.TestPhase1ConfigCID()
-    plugin = case._build_mock_plugin(job_id="job-timeline")
-    plugin._submit_redmesh_job_start_attestation = MagicMock(return_value=RECORD)
-    case._launch_network(plugin, blockchain_attestation_enabled=True)
-    metas = [call.kwargs.get("meta") for call in plugin._emit_timeline_event.call_args_list]
-    submitted = [meta for meta in metas if meta and meta.get("tx_hash") == "0xabc"]
-    self.assertEqual(len(submitted), 1)
-    self.assertNotIn("commitment_plaintext", submitted[0])
-
+    """The `public_attestation` sites of `_finish_pass` (the four end states), for a job that carries an old V1 end record."""
     for label, run_mode, stop_scheduled, job_pass in (
         ("single pass", "SINGLEPASS", False, 1), ("soft stop", "CONTINUOUS_MONITORING", True, 2),
         ("pass cap", "CONTINUOUS_MONITORING", False, finalization.MAX_CONTINUOUS_PASSES),
