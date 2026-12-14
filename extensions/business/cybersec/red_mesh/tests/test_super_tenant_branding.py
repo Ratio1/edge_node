@@ -12,7 +12,7 @@ from .test_tenant_drafts import TENANCY_HKEY, ok, refused
 
 BRANDING_KEY = (TENANCY_HKEY, '["super_tenant_branding","deployment","deployment"]')
 NAME_OFF = {"title": False, "header": False}
-EMPTY = {"theme": "dark", "logo": None, "display_name": "", "name_in": NAME_OFF}
+EMPTY = {"theme": "dark", "logo": None, "display_name": "", "name_in": NAME_OFF, "report_footer": ""}
 
 
 def png(width=300, height=80, size=2048):
@@ -53,6 +53,8 @@ class _BrandingCase(unittest.TestCase):
     self.events = []
     self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
     self.actor = {"account_id": "creator"}
+    # RM-314: branding is locked by default; these tests run on a deployment that unlocked it.
+    self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}
     # A tenant member: an active account without a platform role.
     self.member = {"account_id": "initial"}
 
@@ -246,6 +248,45 @@ class TestBrandingLogo(_BrandingCase):
                                     uploaded_by="creator")["mime"], "application/pdf")
 
 
+class TestBrandingReportFooter(_BrandingCase):
+  def test_the_footer_is_written_stripped_and_read_and_a_bad_one_is_refused(self):
+    self.assertEqual(ok(self, self.update({"report_footer": "  Acme Cyber, Confidential  "}))["report_footer"],
+                     "Acme Cyber, Confidential")
+    self.assertEqual(ok(self, self.get(self.member))["report_footer"], "Acme Cyber, Confidential")
+    self.assertEqual(len(ok(self, self.update({"report_footer": "x" * 120}))["report_footer"]), 120)
+    writes = len(self.store.writes)
+    for label, value in {"too long": "x" * 121, "newline": "a\nb", "carriage return": "a\rb", "line separator": "a\u2028b",
+                         "type": 3, "none": None}.items():
+      with self.subTest(label):
+        refused(self, self.update({"report_footer": value}), 400, "invalid_request")
+    self.assertEqual(len(self.store.writes), writes)
+    self.assertEqual(ok(self, self.update({"report_footer": "   "}))["report_footer"], "")
+
+  def test_a_locked_deployment_answers_no_logo_and_an_empty_footer_even_when_both_are_stored(self):
+    raw = png()
+    data = ok(self, self.update({"logo": upload(raw), "report_footer": "Acme", "theme": "navy"}))
+    self.assertEqual((data["logo"] is None, data["report_footer"]), (False, "Acme"))
+    self.plugin.cfg_super_tenant_permissions = {"edit_branding": False}
+    expected = {**EMPTY, "theme": "navy"}
+    self.assertEqual(ok(self, self.get(self.member)), expected)
+    self.assertEqual(ok(self, self.plugin.get_public_branding()), expected)
+    refused(self, self.update({"report_footer": "Other"}), 403, "branding_locked")
+    # Locked, neither download serves the stored file; the cleanup's own read still sees the reference.
+    refused(self, self.download(), 404, "not_found")
+    refused(self, self.plugin.download_public_branding_logo(), 404, "not_found")
+    self.assertEqual(self.plugin._execution_service().public_super_tenant_branding_logo()["data"]["sha256"],
+                     hashlib.sha256(raw).hexdigest())
+    self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}
+    self.assertEqual(ok(self, self.get(self.member))["report_footer"], "Acme")
+    self.assertEqual(base64.b64decode(ok(self, self.download())["content_b64"]), raw)
+    self.assertEqual(base64.b64decode(ok(self, self.plugin.download_public_branding_logo())["content_b64"]), raw)
+
+  def test_the_default_deployment_is_locked(self):
+    del self.plugin.cfg_super_tenant_permissions
+    refused(self, self.update({"report_footer": "Acme"}), 403, "branding_locked")
+    self.assertEqual(self.store.writes, [])
+
+
 class TestBrandingGates(_BrandingCase):
   def test_only_a_full_portfolio_super_tenant_admin_writes_and_no_file_is_stored_first(self):
     actors = {"tenant member": self.member, "super pentester": {"account_id": "pentester"},
@@ -268,8 +309,8 @@ class TestBrandingGates(_BrandingCase):
     self.assertEqual(ok(self, self.get(self.member))["theme"], "umber")
     profile = ok(self, self.plugin.get_super_tenant_profile(self.actor))
     self.assertEqual(profile["permissions"], {"edit_company_details": True, "edit_branding": False})
-    # The company-details lock leaves branding open.
-    self.plugin.cfg_super_tenant_permissions = {"edit_company_details": False}
+    # The company-details lock leaves branding as its own flag says.
+    self.plugin.cfg_super_tenant_permissions = {"edit_company_details": False, "edit_branding": True}
     self.assertEqual(ok(self, self.update({"theme": "navy"}))["theme"], "navy")
 
   def test_no_namespace_means_unavailable_before_any_storage_access(self):
@@ -320,7 +361,7 @@ class TestBrandingStoredRow(unittest.TestCase):
             "size_bytes": 10, "uploaded_at": "2026-10-13T00:00:00Z", "uploaded_by": "creator"}
     good = {"theme": "navy", "logo": logo, "updated_by": "creator", "updated_at": "2026-10-13T00:00:00Z"}
     self.assertIs(validate_super_tenant_branding(good, ["deployment"]), good)
-    named = {**good, "display_name": "Acme", "name_in": {"title": True, "header": False}}
+    named = {**good, "display_name": "Acme", "name_in": {"title": True, "header": False}, "report_footer": "Acme, Confidential"}
     self.assertIs(validate_super_tenant_branding(named, ["deployment"]), named)
     bad = {"id": ({}, ["other"]), "theme": ({"theme": "pink"}, None), "mime": ({"logo": {**logo, "mime": "image/svg+xml"}}, None),
            "size": ({"logo": {**logo, "size_bytes": 2 * 1024 * 1024 + 1}}, None), "logo keys": ({"logo": {"ref": "doc-1"}}, None),
@@ -329,6 +370,8 @@ class TestBrandingStoredRow(unittest.TestCase):
            "name unstripped": ({"display_name": " Acme"}, None), "name control": ({"display_name": "a\nb"}, None),
            "name bidi": ({"display_name": "a\u202eb"}, None), "name not nfc": ({"display_name": "Cafe\u0301"}, None),
            "name marks only": ({"display_name": "\u0301"}, None), "name surrogate": ({"display_name": "a\ud800"}, None),
+           "footer long": ({"report_footer": "x" * 121}, None), "footer newline": ({"report_footer": "a\nb"}, None),
+           "footer type": ({"report_footer": 3}, None), "footer unstripped": ({"report_footer": " a"}, None),
            "name_in keys": ({"name_in": {"title": True}}, None), "name_in type": ({"name_in": {"title": 1, "header": 0}}, None)}
     for label, (change, ids) in bad.items():
       with self.subTest(label), self.assertRaises(ValueError):
