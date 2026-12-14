@@ -46,6 +46,7 @@ class Admission(_DeploymentOperationsMixin, _DeeployMixin):
     self._deployment_preparations = {}
     self._operations_confirmed = {}
     self._operations_sent_at = {}
+    self._reviewed_start_timing = {}  # Match runtime initialization for recovery passes.
     self._verified_operation_records = OrderedDict()  # as _init_deployment_operations creates it
     self._verified_operation_records_lock = threading.Lock()
     self._custody_retry = {}  # as _init_deployment_operations creates it

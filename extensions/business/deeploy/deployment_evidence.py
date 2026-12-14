@@ -293,7 +293,10 @@ class StatelessRelinkLookup:
     self._inflight = None  # At most one archive reader per coordinator, with no pending queue.
 
   def binding(self, plugin, operation, predecessor, node, config):
-    """Attach an exact direct slot or use the latest discovered relink locator.
+    """Relay reviewed historical evidence for the exact authorized receiver.
+
+    An older worker can also use its original direct slot or an independently
+    verifiable archive locator when available.
 
     Parameters
     ----------
@@ -319,20 +322,26 @@ class StatelessRelinkLookup:
       if predecessor["targets"].get(current) != node:
         return None  # The exact receiver must appear in the signed new roster.
       wire = {key: predecessor[key] for key in ("pointer", "operation")}
-      if current in slots:
-        wire["node_addr"] = slots[current]  # A direct worker requires no archive RPCs.
-      else:
-        scope = (operation["operation_id"], wire["pointer"]["EE_SIGN"], wire["operation"]["EE_SIGN"])
-        locators = self._locations(plugin, operation, predecessor, scope)
-        if node not in locators:
-          return None
-        wire.update(locators[node])
       components = _scoped_components(config, operation, operation["target_revision"])
-      if components == {tuple(pair) for pair in wire["operation"]["instances"][wire["node_addr"]]}:
-        return wire  # Never include either of the protected plans on the wire.
+      historical_components = wire["operation"]["instances"]
+      if current in slots:
+        original = slots[current]  # A direct worker requires no archive RPCs.
+        if components == {tuple(pair) for pair in historical_components[original]}:
+          return dict(wire, node_addr=original)
+        return None
+      # Use only the revalidated current placement. The local journal identifies the historical slot.
+      license_id, license_owner = operation["replacement_licenses"][node]
+      wire["reviewed_target_v1"] = dict(node_addr=node, license_id=license_id, license_owner=license_owner)
     except (AssertionError, AttributeError, KeyError, RuntimeError, TypeError, ValueError):
       return None  # Leave existing properly bound workers on their normal start path.
-    return None
+    try:
+      scope = (operation["operation_id"], wire["pointer"]["EE_SIGN"], wire["operation"]["EE_SIGN"])
+      locator = self._locations(plugin, operation, predecessor, scope).get(node)
+      if locator and components == {tuple(pair) for pair in historical_components[locator["node_addr"]]}:
+        wire.update(node_addr=locator["node_addr"], relink=locator["relink"])  # Compatibility fields for older workers.
+    except (AssertionError, AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+      pass  # Archive lookup cannot gate the reviewed evidence even if it fails before starting.
+    return wire  # Neither protected plan is part of the command proof.
 
   def _locations(self, plugin, operation, predecessor, scope):
     """Read completed lookup results and schedule one retry when eligible.
