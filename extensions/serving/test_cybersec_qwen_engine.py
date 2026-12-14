@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from extensions.serving.ai_engines.stable import AI_ENGINES
+from extensions.utils.private_inference import PRIVATE_INFERENCE, is_private_inference_input
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -136,16 +137,10 @@ class _FakeLlmServing:
 
 def _load_llm_serving_relevance_gate():
   """Compile only `BaseLlmServing.check_relevant_input`, avoiding the torch import chain."""
-  source_path = ROOT / "extensions" / "serving" / "base" / "base_llm_serving.py"
-  source = source_path.read_text(encoding="utf-8")
-  module = ast.parse(source)
-  class_node = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "BaseLlmServing")
-  method = next(node for node in class_node.body if isinstance(node, ast.FunctionDef) and node.name == "check_relevant_input")
-  method_source = ast.get_source_segment(source, method)
-  method_source = "\n".join(line[2:] if line.startswith("  ") else line for line in method_source.splitlines())
-  namespace = {}
-  exec(compile(method_source, str(source_path), "exec"), namespace)  # noqa: S102
-  return namespace["check_relevant_input"]
+  return _load_llm_serving_method("check_relevant_input", {
+    "PRIVATE_INFERENCE": PRIVATE_INFERENCE,
+    "is_private_inference_input": is_private_inference_input,
+  })
 
 
 def _load_llm_serving_method(name, namespace=None):
@@ -364,6 +359,7 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     sentinel = "PRIVATE_PROMPT_SENTINEL"
     request = {
       "SIGNATURE": "LLM_INFERENCE_API",
+      "INSTANCE_ID": "local-model-api",
       "JEEVES_CONTENT": {
         "TARGET_SERVING_NAME": "LLAMA_CPP_GGUF_PRIVATE-MODEL-A",
         "MESSAGES": [{"role": "user", "content": sentinel}],
@@ -373,21 +369,26 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertTrue(check_relevant_input(serving, request))
     self.assertNotIn(sentinel, repr(serving.messages))
 
-    generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
-    self.assertTrue(check_relevant_input(generic, request))
-    self.assertIn(sentinel, repr(generic.messages))
+    for ordinary in (request, dict(request, PRIVATE_INFERENCE=False)):
+      generic = _FakeLlmServing(server_name="LLAMA_CPP_GGUF_PRIVATE-MODEL-A")
+      self.assertTrue(check_relevant_input(generic, ordinary))
+      self.assertIn(sentinel, repr(generic.messages))
 
-    # Loopback adds the origin instance. The worker may have restarted under the same name.
-    private = dict(request, INSTANCE_ID="phishops-email-drafts")
+    # The marker survives in the request even if the worker has restarted under the same name.
+    private = dict(request, PRIVATE_INFERENCE=True)
     serving.cfg_verbose_model_logs = False
     self.assertTrue(check_relevant_input(serving, private))
-    self.assertFalse(check_relevant_input(serving, dict(private, JEEVES_CONTENT={"MESSAGES": [sentinel]})))
+    for target in (None, "", "OTHER", [serving.server_name]):
+      content = {"MESSAGES": [sentinel], "TARGET_SERVING_NAME": target}
+      self.assertFalse(check_relevant_input(serving, dict(private, JEEVES_CONTENT=content)))
     self.assertNotIn(sentinel, repr(serving.messages))
     for redact, verbose in ((False, False), (True, True)):
       receiver = _FakeLlmServing(server_name=serving.server_name, redact_content_logs=redact)
       receiver.cfg_verbose_model_logs = verbose
       self.assertFalse(check_relevant_input(receiver, private))
       self.assertNotIn(sentinel, repr(receiver.messages))
+    for marker in (0, 1, None, "true"):
+      self.assertFalse(check_relevant_input(serving, dict(request, PRIVATE_INFERENCE=marker)))
 
     for name in ("OTHER", "LLAMA_CPP_GGUF_PRIVATE-MODEL-A "):
       with self.subTest(unrelated_worker=name):
@@ -645,6 +646,24 @@ class CyberSecQwenEngineTests(unittest.TestCase):
     self.assertEqual(preprocessed[0][0]["top_k"], 20)
     self.assertEqual(preprocessed[0][0]["seed"], 42)
     self.assertEqual(preprocessed[2], [{"REQUEST_ID": None}])
+
+  def test_llama_cpp_carries_the_private_marker_only_on_private_batch_rows(self):
+    process = _make_llama_cpp_process()
+    process.check_relevant_input = lambda _input: True
+    process.maybe_add_context_to_messages = lambda messages, context: messages
+    process.get_default_response_format = lambda: None
+    process.process_predict_kwargs = lambda kwargs: kwargs
+
+    data = [
+      {"INSTANCE_ID": "local-model-api", "JEEVES_CONTENT": {"REQUEST_ID": "ordinary-id"}},
+      {"INSTANCE_ID": "local-model-api", "PRIVATE_INFERENCE": True, "JEEVES_CONTENT": {"REQUEST_ID": "private-id"}},
+      {"INSTANCE_ID": "local-model-api", "PRIVATE_INFERENCE": False, "JEEVES_CONTENT": {"REQUEST_ID": "disabled-id"}},
+    ]
+    self.assertEqual(process._pre_process({"DATA": data})[2], [
+      {"REQUEST_ID": "ordinary-id"},
+      {"REQUEST_ID": "private-id", "PRIVATE_INFERENCE": True},
+      {"REQUEST_ID": "disabled-id"},
+    ])
 
   def test_generic_llama_cpp_forwards_stop_only_when_configured(self):
     for stop, expected in ((None, False), (["<|im_end|>"], True)):

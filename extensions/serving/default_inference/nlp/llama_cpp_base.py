@@ -6,6 +6,7 @@ import os
 from extensions.serving.base.base_llm_serving import BaseLlmServing as BaseServingProcess
 from llama_cpp import Llama, llama_cpp as llama_cpp_lib
 from extensions.serving.mixins_llm.llm_utils import LlmCT
+from extensions.utils.private_inference import PRIVATE_INFERENCE, is_private_inference_input
 
 __VER__ = "0.1.0"
 
@@ -415,9 +416,11 @@ class LlamaCppBaseServingProcess(BaseServingProcess):
       )
       messages_lst.append(processed_messages)
       predict_kwargs_lst.append(predict_kwargs)
-      additional_lst.append({
-        LlmCT.REQUEST_ID: request_id,
-      })
+      additional = {LlmCT.REQUEST_ID: request_id}
+      if is_private_inference_input(inp):
+        # A queued completion can reach an ordinary instance recreated on the same pipeline.
+        additional[PRIVATE_INFERENCE] = True
+      additional_lst.append(additional)
       valid_conditions.append(valid_condition)
       process_methods.append(process_method)
     # endfor lst_inputs
