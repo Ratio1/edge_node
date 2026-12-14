@@ -736,6 +736,7 @@ class _JobRepairMixin:
           raise ValueError("Force edit cannot match the retained worker's saved component IDs.")
       configs.update(retained)
     rotations = {}
+    rotation_account = None
     if validation and self._plugins_have_cockroachdb_instance(pipeline.get("PLUGINS")):
       previous = pipeline["DEEPLOY_SPECS"]["current_target_nodes"]
       if list(configs) != previous:
@@ -743,11 +744,12 @@ class _JobRepairMixin:
         rotations = moved_r1db_tunnels(allocation, previous)
         if request["repair"]["proposal"].get(R1DB_TUNNEL_ROTATION) is not True:
           raise ValueError("Review this R1DB worker move with a Deeploy coordinator that supports tunnel rotation.")
-        r1db_tunnel_access(self, pipeline["OWNER"])  # Require the saved owner's settings before reserving work.
+        rotation_account, _ = r1db_tunnel_access(self, pipeline["OWNER"])  # Check the owner's settings before reserving work.
     observed = self._stateless_replacement_observations(pipeline)
     # Keep the canonical source only in this admission's context so the pre-save check can detect a route change.
     return {"proposal": request["repair"]["proposal"], "prior": pipeline, "licenses": licenses,
             R1DB_TUNNEL_ROTATIONS: rotations,
+            "r1db_tunnel_account": rotation_account,
             "preferred_coordinator": proposal["coordinator"],
             "stateless_fallback": proposal["coordinator"] != self.bc.address,
             "unconfirmed_previous_nodes": sorted(set(proposal["previous_nodes"]).union(observed))}

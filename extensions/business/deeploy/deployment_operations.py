@@ -2534,7 +2534,8 @@ class _DeploymentOperationsMixin:
         identity_aliases=[[list(current), list(source)] for current, source in (identity_aliases or {}).items()],
         node_aliases=[[old, new] for old, new in (node_aliases or {}).items()],
         # This is the one admitted preparation request. Exact retries read its protected stage.
-        **({"r1db_tunnel_secrets": {provider_id: base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        **({"r1db_tunnel_account": replacement["r1db_tunnel_account"],
+            "r1db_tunnel_secrets": {provider_id: base64.b64encode(secrets.token_bytes(32)).decode("ascii")
                                    for provider_id in rotations}} if rotations else {}),
       )
       if self.time() >= operation["preparation_deadline"]:

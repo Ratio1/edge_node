@@ -2,7 +2,12 @@
 
 import copy
 import unittest
+from types import SimpleNamespace
 
+from naeural_core.config.runtime_secret_resolution import build_runtime_pipeline_config
+from extensions.business.dauth.dauth_mixin import DauthRefused
+from extensions.business.deeploy.r1db_tunnel_rotation import R1DB_SCOPED_PIPELINES
+from extensions.business.deeploy.tests.lifecycle_custody_support import Custodian, State
 from extensions.business.deeploy.deeploy_mixin import (
   COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS,
   COCKROACHDB_CERT_ENV_KEYS,
@@ -124,3 +129,58 @@ class ForceEditCockroachDBTests(unittest.TestCase):
     self.assertTrue(self.api._validate_cockroachdb_target_change(self.old, self.old, self.inputs()))
     with self.assertRaisesRegex(ValueError, "node replacement or reordering"):
       self.api._validate_cockroachdb_target_change(self.old, self.targets, self.inputs())
+
+  def test_scoped_tokens_preserve_worker_hydration(self):
+    """Verify other slots' connector values are hidden without changing custody.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Checks each worker's hydrated slots and the canonical secret tree.
+
+    Examples
+    --------
+    >>> self.test_scoped_tokens_preserve_worker_hydration()  # doctest: +SKIP
+    """
+    state = State()
+    custodian = Custodian(state)
+    custodian.engine.web3_get_job_details = lambda job_id: dict(escrowOwner="owner", numberOfNodesRequested=3, lastExecutionEpoch=2)
+    custodian.netmon.epoch_manager = SimpleNamespace(get_current_epoch=lambda: 1)
+    licenses = {node: [index, "license-owner"] for index, node in enumerate(self.old, 1)}
+    custodian.bc.get_node_license_info = lambda node_address_eth, **kw: dict(
+      isValid=True, nodeAddress=node_address_eth, licenseId=licenses[node_address_eth[2:]][0], owner="license-owner",
+    )
+    saved = copy.deepcopy(self.fragments)
+    configs = {node: self.prior for node in self.old}
+    reference = "fixture:deploy"
+    pending = reference + ":r1db_rotation_stage"
+    state.secrets["DAUTH_JOB_SECRET_REVISIONS", "1|" + pending] = dict(
+      job_id="1", revision=pending, job_secrets=saved, r1db_rotation_pipelines=configs,
+    )
+    with self.assertRaisesRegex(ValueError, "no authorized pipeline plan"):
+      custodian._load_revision_runner_secret_bundle("1", pending, self.old[0])
+    with self.assertRaisesRegex(RuntimeError, "No dAuth secret bundle"):
+      custodian._load_revision_runner_secret_bundle("1", reference, self.old[0])
+    record = dict(job_id="1", revision=reference, job_secrets=saved, replacement_licenses=licenses, replacement_owner="owner",
+                  **{R1DB_SCOPED_PIPELINES: configs})
+    state.secrets["DAUTH_JOB_SECRET_REVISIONS", "1|" + reference] = record
+    for own_node in self.old:
+      scoped = custodian._load_revision_runner_secret_bundle("1", reference, own_node)["job_secrets"]
+      hydrated = build_runtime_pipeline_config(self.prior, scoped["PLUGINS"])
+      instance = hydrated["PLUGINS"][0]["INSTANCES"][0]
+      slots = instance["PER_NODE_CONFIG"]["byNode"]
+      for index, other in enumerate(self.old, 1):
+        expected = f"synthetic-{index}-CF_TUNNEL_TOKEN" if other == own_node else ""
+        self.assertEqual(slots[other]["ENV"]["CF_TUNNEL_TOKEN"], expected)
+        self.assertEqual(slots[other]["ENV"]["CRDB_NODE_KEY"], f"synthetic-{index}-CRDB_NODE_KEY")
+    with self.assertRaises(DauthRefused):
+      custodian._load_revision_runner_secret_bundle("1", reference, "displaced")
+    licenses[self.old[1]] = [99, "license-owner"]
+    record["replacement_licenses"] = {**licenses, self.old[1]: [2, "license-owner"]}  # The license changed after prepare.
+    with self.assertRaisesRegex(ValueError, "reviewed replacement license"):
+      custodian._load_revision_runner_secret_bundle("1", reference, self.old[1])
+    self.assertEqual(record["job_secrets"], self.fragments)  # Reads project from the same unmodified stored tree.

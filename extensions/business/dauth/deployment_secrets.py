@@ -17,7 +17,7 @@ from extensions.business.deeploy.relink_placement import relink_configs, relink_
 from extensions.business.deeploy import r1fs_documents
 from extensions.business.deeploy.r1db_tunnel_rotation import (
   R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
-  R1DB_TUNNEL_FINGERPRINTS, R1DB_SCOPED_PIPELINES, moved_r1db_tunnels, r1db_tunnel_access, tunnel_token_secret,
+  R1DB_TUNNEL_FINGERPRINTS, R1DB_SCOPED_PIPELINES, moved_r1db_tunnels, tunnel_token_secret,
 )
 from extensions.utils.per_node_config import CANONICAL_PER_NODE_CONFIG_KEY
 
@@ -1243,7 +1243,9 @@ class _DauthDeploymentSecretsMixin:
     secrets = body.get("r1db_tunnel_secrets")
     if not isinstance(secrets, dict) or set(secrets) != set(rotations) or self.time() >= operation["preparation_deadline"]:
       raise ValueError("The R1DB tunnel credential staging request is invalid or expired.")
-    account, _ = r1db_tunnel_access(self, operation["owner"])
+    account = body.get("r1db_tunnel_account")  # The protected saved token independently proves the account on every slot.
+    if not isinstance(account, str) or not re.fullmatch(r"[0-9a-f]{32}", account):
+      raise ValueError("The staged R1DB account is invalid.")
     check_replacement_placement(self, operation)
     previous = {}
     failed_fences = self._failed_r1db_tunnel_fences(operation, rotations)
@@ -1432,6 +1434,8 @@ class _DauthDeploymentSecretsMixin:
       prior_bundle = dict(prior_bundle, pipelines=prior_bundle["replacement_pipelines"])
     r1db_scoped = isinstance(prior_bundle, dict) and R1DB_SCOPED_PIPELINES in prior_bundle
     if r1db_scoped:
+      if is_repair:
+        raise ValueError("An R1DB slot allocation requires Force edit instead of a Git worker repair.")
       prior_bundle = dict(prior_bundle, pipelines=prior_bundle[R1DB_SCOPED_PIPELINES])
     if is_repair:
       # A legacy CID may combine plaintext connector fields and separately custodied environment values.
@@ -1460,6 +1464,8 @@ class _DauthDeploymentSecretsMixin:
     rotations = {}
     force_edit = operation.get("replacement_mode") == FORCE_EDIT_MODE
     if force_edit and self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS")):
+      if str(prior_pipeline.get("OWNER", "")).lower() != operation["owner"].lower():
+        raise ValueError("The stored R1DB job belongs to a different owner.")
       targets = operation["nodes"]
       allocation = self._force_edit_cockroachdb_allocation(prior_pipeline, targets)
       if any(self._get_cockroachdb_allocation_from_specs(config["DEEPLOY_SPECS"]) != allocation

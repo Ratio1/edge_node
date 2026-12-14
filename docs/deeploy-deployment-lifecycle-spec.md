@@ -791,13 +791,50 @@ An earlier worker rejects the dedicated action. Status keeps the historical
 replacement mutation and reports `replacement_mode: "force_edit_v1"`.
 
 For managed CockroachDB, retained workers keep their ordered cluster slots.
-The coordinator fills a vacated slot using the saved tunnel, volume declaration,
-and protected certificate bundle. dAuth resolves the protected values from
-the authorized cluster slot and validates the recipient's licensed revision.
-The encrypted secret response retains the existing revision-level scope. At
-runtime each node selects its own slot's effective environment. Certificate
-regeneration is a separate operation. Data migration, quorum recovery and
-handling previous writers remain the operator's responsibility.
+The saved internal tunnel ID, DNS, volume declaration and protected certificate
+bundle follow a vacated slot to its selected worker. For a slot move, the signed
+proposal must include `r1db_tunnel_rotation_v1: true` from the reviewed executor.
+A Force edit with the same ordered placement uses its existing credentials.
+Certificate regeneration is a separate operation. Data migration, quorum
+recovery and handling previous writers remain the operator's responsibility.
+
+Before a move, save the escrow owner's Cloudflare credentials in Tunnels for
+the account that owns the existing internal tunnel. They need permission to
+read the tunnel and its token, update the tunnel secret and metadata, and
+disconnect its connectors. The coordinator uses the existing oracle-only
+Tunnel Manager record. The wallet request, published job and worker runtime
+never carry that management credential. [Cloudflare tunnel token permissions](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/)
+
+The coordinator reserves the signed move and dAuth confirms the protected stage
+before provider changes begin. The coordinator reads and verifies the owner
+account, provider ID, DNS and current credential for every moved slot. It sets
+one operation-specific secret for each moved tunnel, records the provider-issued
+token in its metadata and disconnects every connector. It confirms the returned
+token and persists disconnection proof before dAuth can release the new grant.
+Only then can the coordinator start the selected workers. The usual authenticated
+readiness reports still gate publication. Retained internal tunnels and the
+client and dashboard tunnels use their existing provider settings.
+
+The same coordinator resumes an interrupted provider request with the same
+staged secret. An ambiguous rotation or disconnect leaves the operation
+retryable with `R1DB_TUNNEL_ROTATION_PENDING` and may temporarily make the moved
+address unavailable. The durable disconnect proof prevents a delayed retry from
+disconnecting a newly started worker. Avoid concurrent manual token changes on
+the same tunnel while the Force edit is active.
+
+The protected stage is unavailable through worker secret reads. After activation,
+dAuth checks the exact recipient and license and supplies only that recipient's
+managed connector token. Compatible later revisions carry the same restriction.
+Upgrade all serving custodians and coordinators before offering the operation
+and keep that support in the serving pool while scoped grants remain active.
+
+The progress field `r1db_tunnels_disconnected` means the moved slot's old
+connectors were fenced. If readiness fails afterward, the previous revision
+remains published, but its moved tunnel credential stays revoked. When failed
+custody cleanup is confirmed, `r1db_tunnel_recovery_available` allows a fresh
+review and signature for eligible workers. The fresh attempt can verify the
+preceding cutover of the same slot and rotates again. The previous token is
+never restored to the provider.
 
 ### Reviewed replacement authorization and recovery
 
