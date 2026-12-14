@@ -6,6 +6,7 @@ from math import isfinite
 from ..constants import JOB_STATUS_RUNNING, RUN_MODE_SINGLEPASS
 from ..models import CStoreJobRunning, WorkerProgress
 from ..repositories import ArtifactRepository, JobStateRepository
+from ..services import audit_chainref, job_chain
 from ..services.config import (attestation_refusal, attestation_status_code, effective_attestation_request,
                                get_model_testing_config)
 from ..services.launch_api import scope_exceeded
@@ -613,7 +614,21 @@ def launch_model_test(
   if attestation_disabled_code:
     job_specs["attestation_status"] = "disabled"
     job_specs["attestation_failure_reason"] = attestation_disabled_code
-  if blockchain_attestation_enabled:
+  # Recording on (RM-313 Thin V2): the start request must be mined first, as the network launch. Recording off: the V1 start attestation.
+  request_seq = None
+  recording = audit_chainref.recording_on(owner)
+  if blockchain_attestation_enabled and recording:
+    refusal, request_seq = job_chain.gate_launch(owner, job_specs, actor=created_by_id)
+    if refusal is not None:
+      try:  # as the network launch: the refusal is on the trail, naming the request it answers (a request that mines later has its outcome)
+        reason = refusal["reason"] if refusal["reason"] != "audit_unavailable" else "attestation_failed"
+        owner._log_audit_event("scan_launched_failed", {
+          "job_id": job_id, "actor": created_by_id, "tenant_id": execution_binding.to_dict()["tenant_id"], "outcome": "failed", "reason": reason,
+          **({"entry_facts": {"request_seq": request_seq}} if request_seq is not None else {})}, required=False)
+      except Exception:
+        pass
+      return refusal
+  elif blockchain_attestation_enabled:
     submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)
     try:
       redmesh_job_start_attestation = (
@@ -652,6 +667,12 @@ def launch_model_test(
   )
   persisted_specs = _write_job_record(owner, job_id, job_specs)
   _write_initial_progress(owner, job_id, execution_node, created_at)
+  # RM-313: the launcher's start entry, after the job record exists; its pointer goes on the record. Never fails the launch.
+  if job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
+    try:
+      persisted_specs = _write_job_record(owner, job_id, {**persisted_specs, "chain_entries": job_specs["chain_entries"]}) or persisted_specs
+    except Exception:
+      pass
   return {
     "job_specs": strip_plaintext(persisted_specs),
     "worker": execution_node,

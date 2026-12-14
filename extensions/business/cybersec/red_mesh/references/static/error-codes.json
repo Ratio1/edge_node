@@ -183,7 +183,9 @@
     },
     {
       "code": "attestation_failed",
-      "params": []
+      "params": [
+        "reason"
+      ]
     },
     {
       "code": "attestation_not_failed",

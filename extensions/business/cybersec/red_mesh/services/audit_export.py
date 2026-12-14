@@ -44,7 +44,7 @@ import json
 from datetime import datetime, timezone
 
 from ..tenancy import audit_verify
-from ..tenancy.audit import validate_entry, validate_stored_shape
+from ..tenancy.audit import mask_node_facts, unmask, validate_entry, validate_stored_shape
 from ..tenancy.audit_checkpoints import MAX_CHECKPOINT_RANGE
 from ..tenancy.engagement_anchors import TX_HASH, _ADDRESS, _HEX32
 from ..tenancy.ports import AuditStoreError
@@ -118,8 +118,9 @@ def _checkpoint_view(row):
   return {name: row[name] for name, valid in _FIELD_TYPES.items() if name in row and valid(row[name])}
 
 
-def export_chain(owner, store, audit, *, tenant_id=None, seq_from=None, seq_to=None):
-  """The export document of `seq_from..seq_to`. A failing store read raises."""
+def export_chain(owner, store, audit, *, tenant_id=None, seq_from=None, seq_to=None, mask=True):
+  """The export document of `seq_from..seq_to`. A failing store read raises. `mask` (RM-313): hide the full node IPs of job entries
+  (only the Super-Tenant Admin's export passes False); a masked entry is marked and is not recomputed by the verifier."""
   audit.read_budget = get_attestation_config(owner)["ANCHOR_BUDGET_SECONDS"]  # the segment reads share the request budget
   raw = audit.raw_head()  # the one read of the head pointer: its check, the range and `head_seq` all use it
   try:
@@ -194,7 +195,7 @@ def export_chain(owner, store, audit, *, tenant_id=None, seq_from=None, seq_to=N
       if entry.get("tenant_id") != tenant_id:
         entry = project_foreign(audit, entry, seq, link=False)
     before = entry["entry_hash"] if isinstance(entry.get("entry_hash"), str) else _UNJUDGED
-    entries.append(entry)
+    entries.append(mask_node_facts(entry) if mask else entry)
   document = {"format": FORMAT, "version": VERSION, "mode": "full" if tenant_id is None else "tenant",
               "chain_id": audit.namespace, "chain_id_hash": registry.audit_chain_id_hash(audit.namespace).hex(),
               **({"tenant_id": tenant_id} if tenant_id is not None else {}),
@@ -258,7 +259,7 @@ def check_export(owner, export):
       if "body_hash" in entry:
         continue
       try:
-        validate_stored_shape(entry, chain_id)
+        validate_stored_shape(unmask(entry)[0], chain_id)
       except (AuditStoreError, TypeError, ValueError, AttributeError):
         raise invalid from None
       if entry.get("tenant_id") != export["tenant_id"]:
@@ -352,7 +353,7 @@ def _verify(owner, export):
       verified = proof == audit_verify.MATCH and problem is None
   result = audit_verify.verify_entries(
     export["entries"], chain_id=chain_id, mode=mode, checkpoints=rest, chain_checks=checks, anchor_root=anchor,
-    anchor_verified=verified, top=export["seq_to"], anchor_problem=problem, anchor_unproven=unproven)
+    anchor_verified=verified, top=export["seq_to"], anchor_problem=problem, anchor_unproven=unproven, allow_masked=True)
   result["checkpoints"] = [{**item, "anchor_status": row["exported_status"]} for item, row in zip(result["checkpoints"], rest)]
   if ending:
     state = ("local_only" if problem == "anchor_root_unverified" else "mismatched" if problem
