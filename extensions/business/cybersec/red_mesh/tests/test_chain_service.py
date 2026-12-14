@@ -1402,3 +1402,21 @@ def test_i_a_failing_l1_fee_read_counts_as_zero_and_the_send_goes_on():
   add_entries(node, 1)
   svc.tick(2000.0)
   assert len(chain.sent) == 1 and svc.last_error is None
+
+
+def test_codex6_a_sent_row_of_another_chain_is_left_alone_after_a_chain_switch():
+  """The row's `chain_id` names the chain of its transaction hash: after the configured chain changes, the row is neither sent again nor
+  stamped with the new chain id (which would pair the old hash with the new chain)."""
+  node, chain, svc = make(chain=FakeChain(chain_id=84532), attestation={"CHAIN_ID": 84532})
+  entry = add_entries(node, 1)[0]
+  svc.tick(2000.0)
+  before = state_of(node, entry)
+  assert before["state"] == "sent" and before["chain_id"] == 84532
+  node.config_data["ATTESTATION"]["CHAIN_ID"] = 8453
+  chain.chain_id = 8453
+  chain.send_errors = [chain_service.RpcError(-32000, "nonce too low")]  # the resend path that kept the old hash
+  sends = chain.count("eth_sendRawTransaction")
+  svc.tick(2000.0 + 100000)
+  after = state_of(node, entry)
+  assert chain.count("eth_sendRawTransaction") == sends
+  assert (after["chain_id"], after["tx_hash"], after["signed_tx"]) == (84532, before["tx_hash"], before["signed_tx"])

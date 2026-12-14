@@ -880,7 +880,11 @@ class ChainService:
 
   def _due(self, refs, event, field, row, now, summary):
     """Whether the row goes into this tick's transaction: `stored` and ready, or `sent` with no receipt past its backoff. A row that used
-    all its resends is `failed` here (and read again late)."""
+    all its resends is `failed` here (and read again late). A row whose hash was signed on another chain than the configured one is left as it is:
+    its `chain_id` belongs to that hash and is never overwritten without a new one."""
+    if (row.get("chain_id") and row["chain_id"] != get_attestation_config(self.owner)["CHAIN_ID"]
+            and (row.get("tx_hash") or row.get("signed_tx"))):
+      return False
     if row["state"] == "stored":
       if not event.ready(row):
         return False
