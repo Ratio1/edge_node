@@ -818,9 +818,11 @@ client and dashboard tunnels use their existing provider settings.
 The same coordinator resumes an interrupted provider request with the same
 staged secret. An ambiguous rotation or disconnect leaves the operation
 retryable with `R1DB_TUNNEL_ROTATION_PENDING` and may temporarily make the moved
-address unavailable. The durable disconnect proof prevents a delayed retry from
-disconnecting a newly started worker. Avoid concurrent manual token changes on
-the same tunnel while the Force edit is active.
+address unavailable. Provider requests run in a single background attempt on
+the coordinator so unrelated jobs can advance in the meantime. The durable
+disconnect proof prevents a delayed retry from disconnecting a newly started
+worker. Avoid concurrent manual token changes on the same tunnel while the
+Force edit is active.
 
 The protected stage is unavailable through worker secret reads. After activation,
 dAuth checks the exact recipient and license and supplies only that recipient's
@@ -834,7 +836,8 @@ remains published, but its moved tunnel credential stays revoked. When failed
 custody cleanup is confirmed, `r1db_tunnel_recovery_available` allows a fresh
 review and signature for eligible workers. The fresh attempt can verify the
 preceding cutover of the same slot and rotates again. The previous token is
-never restored to the provider.
+never restored to the provider. The API names any fenced slots omitted by a
+fresh Force edit or ordinary update before accepting the change.
 
 ### Reviewed replacement authorization and recovery
 

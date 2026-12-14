@@ -171,6 +171,9 @@ class DeeployManagerApiPlugin(
     self._deployment_operations_stop.set()
     self._deployment_operations_event.set()
     self._deployment_operations_thread.join()
+    attempt = getattr(self, "_r1db_provider_attempt", None)
+    if attempt is not None:
+      attempt[2].join()  # A replacement plugin cannot start while a previous provider request still has authority.
     super(DeeployManagerApiPlugin, self).on_close()
 
   def _claim_managed_update_action(self, owner, app_id, action):

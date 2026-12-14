@@ -4569,6 +4569,30 @@ class _DeeployMixin:
       )
     return True
 
+  def _saved_r1db_allocation(self, pipeline):
+    """Find the persisted R1DB allocation in current and early job layouts.
+
+    Parameters
+    ----------
+    pipeline : dict
+      Authenticated published job configuration.
+
+    Returns
+    -------
+    dict or None
+      The saved managed-service allocation.
+
+    Examples
+    --------
+    >>> oracle._saved_r1db_allocation({})  # doctest: +SKIP
+    """
+    stored = self._get_cockroachdb_allocation_from_specs(pipeline.get("DEEPLOY_SPECS") or {})
+    if stored is None:
+      stored = (pipeline.get("pipeline_params") or {}).get(COCKROACHDB_ALLOCATION_PARAM)
+    if stored is None:
+      stored = pipeline.get(COCKROACHDB_ALLOCATION_PARAM, pipeline.get(COCKROACHDB_ALLOCATION_PARAM.upper()))
+    return stored if isinstance(stored, dict) else None
+
   def _force_edit_cockroachdb_allocation(self, pipeline, targets):
     """Project a saved CockroachDB allocation onto the signed ordered target slots.
 
@@ -4589,12 +4613,7 @@ class _DeeployMixin:
     specs = pipeline["DEEPLOY_SPECS"]
     previous = specs.get("current_target_nodes", [])
     targets = self._require_cockroachdb_min_target_nodes(targets)
-    stored = self._get_cockroachdb_allocation_from_specs(specs)
-    if stored is None:
-      # Early managed service pipelines persisted the allocation at the pipeline level.
-      stored = (pipeline.get("pipeline_params") or {}).get(COCKROACHDB_ALLOCATION_PARAM)
-    if stored is None:
-      stored = pipeline.get(COCKROACHDB_ALLOCATION_PARAM, pipeline.get(COCKROACHDB_ALLOCATION_PARAM.upper()))
+    stored = self._saved_r1db_allocation(pipeline)
     tunnels = stored.get("internalTunnels") if isinstance(stored, dict) else None
     if (not isinstance(tunnels, list) or len(tunnels) != len(previous) or stored.get("service") not in (None, "cockroachdb")
         or stored.get("nodeOrder") != previous or len(set(previous)) != len(previous) or len(targets) != len(previous)):

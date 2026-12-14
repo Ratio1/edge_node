@@ -3,12 +3,14 @@
 import base64
 import copy
 import hashlib
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from extensions.business.deeploy.r1db_tunnel_rotation import (
   R1DB_TUNNEL_FINGERPRINTS, R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
-  rotate_r1db_tunnels,
+  require_r1db_fence_coverage, rotate_r1db_tunnels,
 )
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, State
 from extensions.business.deeploy.tests.test_same_host_repair_custody import connector
@@ -131,10 +133,53 @@ class R1DBTunnelRotationTests(unittest.TestCase):
     moves[SLOT]["node"] = "C"
     with self.assertRaisesRegex(RuntimeError, "not been verifiably revoked and erased"):
       custodian._failed_r1db_tunnel_fences(new, moves)
+    with self.assertRaisesRegex(ValueError, r"fenced R1DB cluster slot\(s\) 1"):
+      custodian._failed_r1db_tunnel_fences(new, moves, {})  # Ordinary and same-slot edits cannot cover this fence.
+    with self.assertRaisesRegex(ValueError, r"fenced R1DB cluster slot\(s\) 1"):
+      require_r1db_fence_coverage({SLOT: (earlier, digest)}, {PEER: {}}, moves)
     marker = dict(job_id="7", revision=revision)
     state.secrets["DAUTH_JOB_SECRET_REVISIONS", "7|" + revision + "|revoked"] = marker
     state.secrets["DAUTH_JOB_SECRET_REVISIONS", "7|" + revision] = dict(marker, revoked=True)
     self.assertEqual(custodian._failed_r1db_tunnel_fences(new, moves), {SLOT: digest})
+    self.assertEqual(custodian._failed_r1db_tunnel_fences(new, moves, moves), {SLOT: digest})
     self.assertEqual(custodian._failed_r1db_tunnel_fences(dict(new, previous_pipeline_cid="other"), moves), {})
     earlier[R1DB_TUNNEL_FINGERPRINTS] = {SLOT: "0" * 64}  # An edited receipt no longer verifies.
     self.assertEqual(custodian._failed_r1db_tunnel_fences(new, moves), {})
+
+  def test_inflight_provider_yields_to_another_deployment(self):
+    state = State()
+    coordinator = Coordinator(state)
+    coordinator.requests = self.provider
+    coordinator.cfg_base_cloudflare_url = "https://provider.invalid"
+    rotating = dict(operation_id="move", phase="accepted", updated_at=state.now)
+    ordinary = dict(operation_id="ordinary", phase="accepted", updated_at=state.now)
+    coordinator._operation_records = lambda **kwargs: {"move": rotating, "ordinary": ordinary}
+    started, release = threading.Event(), threading.Event()
+    advanced = []
+
+    def held_provider(*args, **kwargs):
+      started.set()
+      if not release.wait(5):
+        raise TimeoutError("synthetic provider release did not arrive")
+      return {SLOT: connector("b", ACCOUNT, SLOT)}
+
+    def advance(operation):
+      if operation["operation_id"] == "move":
+        self.assertFalse(coordinator._finish_r1db_tunnel_rotation(operation, {}))
+      else:
+        advanced.append(operation["operation_id"])
+
+    coordinator._advance_deployment_operation = advance
+    with patch("extensions.business.deeploy.deployment_operations.rotate_r1db_tunnels", side_effect=held_provider) as handler:
+      coordinator._start_r1db_provider_attempt(rotating, {R1DB_TUNNEL_ROTATIONS: self.moves}, (ACCOUNT, "fixture"), {})
+      _, future, thread = coordinator._r1db_provider_attempt
+      try:
+        self.assertTrue(started.wait(2))
+        coordinator._reconcile_coordinator_operations()
+        self.assertEqual(advanced, ["ordinary"])
+        self.assertFalse(future.done())
+        self.assertEqual(handler.call_count, 1)  # No second provider attempt runs while the first is held.
+      finally:
+        release.set()
+        thread.join(2)
+      self.assertEqual(future.result(timeout=2), (ACCOUNT, {SLOT: connector("b", ACCOUNT, SLOT)}))

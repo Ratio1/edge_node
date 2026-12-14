@@ -27,6 +27,7 @@ from decimal import Decimal, InvalidOperation
 from time import monotonic
 # The verified-fingerprint cache keeps insertion order, so its oldest entry can be dropped first.
 from collections import OrderedDict
+from concurrent.futures import Future
 
 from naeural_core import constants as ct
 from .container_allocations import LEGACY_STACK_RAM, preserve_legacy_stack_ram, redistribution_requirements, volume_capacity_rows
@@ -45,6 +46,7 @@ from .relink_placement import relink_configs, relink_pipeline
 from .r1db_tunnel_rotation import (
   R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
   R1DB_TUNNEL_FINGERPRINTS, r1db_tunnel_access, rotate_r1db_tunnels, tunnel_token_secret,
+  failed_r1db_tunnel_fences, require_r1db_fence_coverage, saved_r1db_tunnel_slots,
 )
 # Share the writer activation and local compatibility reader across Oracle API paths.
 from . import r1fs_documents
@@ -1077,6 +1079,7 @@ class _DeploymentOperationsMixin:
     self._operations_sent_at = {}
     self._reviewed_start_timing = {}  # Discarded after the rollout leaves the normal readiness phase.
     self._stateless_relink_lookup = StatelessRelinkLookup()  # Keep archive RPCs off the operation worker.
+    self._r1db_provider_attempt = None  # The operation worker owns one background provider request sequence.
     # Keep the last 10,000 verified fingerprints in insertion order; hits do not refresh their position.
     self._verified_operation_records = OrderedDict()
     # The worker thread and the plugin thread both look up and insert: one lock for the cache.
@@ -2225,6 +2228,17 @@ class _DeploymentOperationsMixin:
       prior_pipeline = repair["prior"]  # Canonical content plus only the reviewed permutations.
       node_aliases = repair["aliases"]
     stored_pipeline = prior_pipeline
+    rotations = (replacement or {}).get(R1DB_TUNNEL_ROTATIONS) or {}
+    if stored_pipeline and self._plugins_have_cockroachdb_instance(stored_pipeline.get("PLUGINS")):
+      slots = saved_r1db_tunnel_slots(self._saved_r1db_allocation(stored_pipeline))
+      if slots:
+        scope = dict(job_id=job_id, app_id=app_id, owner=owner, network=self.evm_network,
+                     previous_pipeline_cid=self._get_pipeline_from_cstore(job_id), previous_revision=previous_revision,
+                     previous_secret_revision=stored_pipeline["DEEPLOY_SPECS"].get("secret_revision"))
+        rows = self._operation_records(job_id=job_id).values()  # Registry and signatures already checked for this source.
+        fences = failed_r1db_tunnel_fences(rows, scope, slots, self._load_operation_plan, lambda row: True)
+        require_r1db_fence_coverage(fences, rotations, slots)
+    rotation_account = r1db_tunnel_access(self, owner)[0] if rotations else None  # Check the owner's settings before reserving work.
     prior_pipeline = relink_pipeline(prior_pipeline, node_aliases or {})
     fallback = bool(replacement and replacement.get("stateless_fallback"))
     historical_parent = None
@@ -2347,7 +2361,6 @@ class _DeploymentOperationsMixin:
       for node, config in placement.items():
         self._worker_memory_overrides(config, node)  # Check both starts before an existing workload can be retired.
     plan = dict(configs=configs, previous_configs=previous_configs)
-    rotations = (replacement or {}).get(R1DB_TUNNEL_ROTATIONS) or {}
     if rotations:
       plan[R1DB_TUNNEL_ROTATIONS] = rotations  # Persist public credential selectors, never the secret material.
     if fallback:
@@ -2534,7 +2547,7 @@ class _DeploymentOperationsMixin:
         identity_aliases=[[list(current), list(source)] for current, source in (identity_aliases or {}).items()],
         node_aliases=[[old, new] for old, new in (node_aliases or {}).items()],
         # This is the one admitted preparation request. Exact retries read its protected stage.
-        **({"r1db_tunnel_account": replacement["r1db_tunnel_account"],
+        **({"r1db_tunnel_account": rotation_account,
             "r1db_tunnel_secrets": {provider_id: base64.b64encode(secrets.token_bytes(32)).decode("ascii")
                                    for provider_id in rotations}} if rotations else {}),
       )
@@ -3215,6 +3228,42 @@ class _DeploymentOperationsMixin:
     except (KeyError, ValueError, TypeError, OverflowError, InvalidOperation, OSError, RuntimeError):
       return None, False  # Unknown telemetry leaves the bounded recovery deadline running.
 
+  def _start_r1db_provider_attempt(self, operation, plan, access, staged):
+    """Run the single admitted provider cutover off the operations worker.
+
+    Parameters
+    ----------
+    operation, plan, access, staged
+      Accepted operation, public move plan, management settings and verified protected stage.
+
+    Returns
+    -------
+    None
+      Registers a future for the operation worker to consume after provider I/O.
+
+    Examples
+    --------
+    >>> coordinator._start_r1db_provider_attempt(operation, plan, settings, stage)  # doctest: +SKIP
+    """
+    future = Future()
+    disconnected = operation.get(R1DB_TUNNELS_DISCONNECTED) is True
+
+    def cutover():
+      try:
+        tokens = rotate_r1db_tunnels(
+          self.requests, self.cfg_base_cloudflare_url, access, plan[R1DB_TUNNEL_ROTATIONS], staged.get("secrets"), staged.get("previous"),
+          disconnected=disconnected, stopping=self._deployment_operations_stop.is_set,
+        )
+        future.set_result((access[0], tokens))  # This thread never writes an operation snapshot or activates custody.
+      except Exception as exc:
+        future.set_exception(exc)
+      finally:
+        self._deployment_operations_event.set()
+
+    thread = threading.Thread(target=cutover, name="deeploy-r1db-provider", daemon=True)
+    thread.start()
+    self._r1db_provider_attempt = (operation["operation_id"], future, thread)
+
   def _finish_r1db_tunnel_rotation(self, operation, plan):
     """Advance the admitted R1DB move through provider cutover and custody.
 
@@ -3225,13 +3274,18 @@ class _DeploymentOperationsMixin:
 
     Returns
     -------
-    None
-      The confirmed grant can now be used by the target workers.
+    bool
+      Whether the confirmed grant can now be used by the target workers.
 
     Examples
     --------
     >>> coordinator._finish_r1db_tunnel_rotation(operation, plan)  # doctest: +SKIP
     """
+    attempt = getattr(self, "_r1db_provider_attempt", None)
+    if attempt is not None:
+      if attempt[0] != operation["operation_id"] or not attempt[1].done():
+        return False  # Other deployments keep advancing while this provider attempt is in flight.
+      self._r1db_provider_attempt = None
     proof = {key: operation[key] for key in ("operation_id", "plan_cid", "coordinator")}
     file_id = hashlib.sha256(operation["operation_id"].encode()).hexdigest()
     path = os.path.join(self.log.get_data_folder(), f"deeploy-r1db-disconnected-{file_id}.json")
@@ -3250,21 +3304,22 @@ class _DeploymentOperationsMixin:
       check_replacement_placement(self, operation)  # Reconfirm current payment and exact recipient licenses.
       if self._get_pipeline_from_cstore(operation["job_id"]) != operation["previous_pipeline_cid"]:
         raise ValueError("The current R1DB deployment changed before tunnel cutover.")
-      status = self._deployment_secret_request("status", operation)
-      if status.get("r1db_rotation_active") is not True:
-        encrypted = status.get("encrypted_r1db_rotation")
-        staged = json.loads(self.bc.decrypt_str(str_b64data=encrypted, str_sender=status["EE_SENDER"]))
-        if not isinstance(staged, dict) or staged.get("plan_cid") != operation["plan_cid"]:
-          raise ValueError("The staged R1DB provider credentials do not match the admitted plan.")
-        access = r1db_tunnel_access(self, operation["owner"])  # Reread settings so the operator can repair access.
-        if access[0] != staged.get("account"):
-          raise ValueError("The current Cloudflare account differs from the admitted R1DB account.")
-        tokens = rotate_r1db_tunnels(
-          self.requests, self.cfg_base_cloudflare_url, access, plan[R1DB_TUNNEL_ROTATIONS], staged.get("secrets"), staged.get("previous"),
-          disconnected=operation.get(R1DB_TUNNELS_DISCONNECTED) is True,
-        )
+      if attempt is None:
+        status = self._deployment_secret_request("status", operation)
+        if status.get("r1db_rotation_active") is not True:
+          encrypted = status.get("encrypted_r1db_rotation")
+          staged = json.loads(self.bc.decrypt_str(str_b64data=encrypted, str_sender=status["EE_SENDER"]))
+          if not isinstance(staged, dict) or staged.get("plan_cid") != operation["plan_cid"]:
+            raise ValueError("The staged R1DB provider credentials do not match the admitted plan.")
+          access = r1db_tunnel_access(self, operation["owner"])  # Reread settings so the operator can repair access.
+          if access[0] != staged.get("account"):
+            raise ValueError("The current Cloudflare account differs from the admitted R1DB account.")
+          self._start_r1db_provider_attempt(operation, plan, access, staged)
+          return False
+      else:
+        account, tokens = attempt[1].result()
         if operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
-          fingerprints = {provider_id: hashlib.sha256(tunnel_token_secret(token, access[0], provider_id)).hexdigest()
+          fingerprints = {provider_id: hashlib.sha256(tunnel_token_secret(token, account, provider_id)).hexdigest()
                           for provider_id, token in tokens.items()}
           # A later reviewed retry can prove a failed rollout's live provider credential without reclaiming its grant.
           self._save_cache_file_strict(path, dict(proof, **{R1DB_TUNNEL_FINGERPRINTS: fingerprints}), as_json=True)
@@ -3282,6 +3337,7 @@ class _DeploymentOperationsMixin:
       raise DeploymentCustodyError(message) from None  # Use the existing paced retry for unavailable custody.
     operation["error"] = None  # Readiness gets a fresh deadline once the provider and custody gates are both clear.
     operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout
+    return True
 
   def _advance_deployment_operation(self, operation):
     """Advance the eligible operation by one coordinator pass.
@@ -3349,8 +3405,8 @@ class _DeploymentOperationsMixin:
     phase = deployment_operation_phase(operation)
     resume_replacement = False
     if phase == "accepted":
-      if operation.get(R1DB_TUNNEL_ROTATION) is True:
-        self._finish_r1db_tunnel_rotation(operation, plan)  # No worker command can bypass the provider fence.
+      if operation.get(R1DB_TUNNEL_ROTATION) is True and not self._finish_r1db_tunnel_rotation(operation, plan):
+        return  # No worker command can bypass the provider fence.
       next_phase = "retiring_previous" if operation["kind"] == "update" and not replacing else "waiting_for_readiness"
       message = "Starting replacement targets without previous stop confirmation." if replacing else "Preparing target nodes."
       if next_phase == "retiring_previous":
@@ -4071,6 +4127,10 @@ class _DeploymentOperationsMixin:
       if finished.is_set():
         self._deployment_preparations.pop(operation_id)
     own = [copy.deepcopy(operation) for operation in self._operation_records(own_only=True).values()]
+    attempt = getattr(self, "_r1db_provider_attempt", None)
+    if attempt and attempt[1].done() and not any(op["operation_id"] == attempt[0]
+                                                and deployment_operation_phase(op) == "accepted" for op in own):
+      self._r1db_provider_attempt = None  # A removed or superseded operation no longer holds the provider queue.
     self._reviewed_start_timing = {
       operation["operation_id"]: self._reviewed_start_timing[operation["operation_id"]]
       for operation in own

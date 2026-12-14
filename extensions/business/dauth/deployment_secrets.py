@@ -18,6 +18,7 @@ from extensions.business.deeploy import r1fs_documents
 from extensions.business.deeploy.r1db_tunnel_rotation import (
   R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
   R1DB_TUNNEL_FINGERPRINTS, R1DB_SCOPED_PIPELINES, moved_r1db_tunnels, tunnel_token_secret,
+  failed_r1db_tunnel_fences, require_r1db_fence_coverage, saved_r1db_tunnel_slots,
 )
 from extensions.utils.per_node_config import CANONICAL_PER_NODE_CONFIG_KEY
 
@@ -1178,13 +1179,13 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("The incoming R1DB slot has no exact tunnel credential in custody.")
     return paths
 
-  def _failed_r1db_tunnel_fences(self, operation, rotations):
+  def _failed_r1db_tunnel_fences(self, operation, slots, rotations=None):
     """Recover the last verified cutover for a failed rollout of the same publication.
 
     Parameters
     ----------
-    operation, rotations : dict
-      New authenticated operation and its exact moved tunnel allocation.
+    operation, slots, rotations : dict
+      Authenticated operation scope, saved tunnel identities and proposed moves.
 
     Returns
     -------
@@ -1193,43 +1194,29 @@ class _DauthDeploymentSecretsMixin:
 
     Examples
     --------
-    >>> digests = dauth._failed_r1db_tunnel_fences(operation, rotations)  # doctest: +SKIP
+    >>> digests = dauth._failed_r1db_tunnel_fences(operation, saved_slots, rotations)  # doctest: +SKIP
     """
-    scope = ("job_id", "app_id", "network", "owner", "previous_pipeline_cid", "previous_revision", "previous_secret_revision")
     records = (self.chainstore_hgetall(hkey="DEEPLOY_OPERATIONS") or {}).values()
-    candidates = [row for row in records if isinstance(row, dict) and row.get("phase") == "completed"
-                  and row.get("outcome") == "failed" and row.get("replacement_mode") == FORCE_EDIT_MODE
-                  and row.get(R1DB_TUNNEL_ROTATION) is True and row.get(R1DB_TUNNELS_DISCONNECTED) is True
-                  and isinstance(row.get(R1DB_TUNNEL_FINGERPRINTS), dict)
-                  and rotations.keys() & row[R1DB_TUNNEL_FINGERPRINTS].keys()
-                  and type(row.get("target_revision")) is int and row["target_revision"] < operation["target_revision"]
-                  and all(row.get(field) == operation.get(field) for field in scope)]
-    digests = {}
-    for row in sorted(candidates, key=lambda value: value["target_revision"], reverse=True):
-      relevant = rotations.keys() & row[R1DB_TUNNEL_FINGERPRINTS].keys() - digests.keys()
-      if not relevant or not self._signed_handoff_row(row):
-        continue  # Ignore unrelated and unverified snapshots before reading any plan or grant.
-      if (row["coordinator"] != operation["coordinator"]
-          and not self._is_protocol_oracle_eth(self.bc.node_address_to_eth_address(row["coordinator"]))):
-        continue
-      previous_plan = r1fs_documents.read_r1fs_document(self.r1fs, row["plan_cid"], timeout=10, pin=False)
-      if not isinstance(previous_plan, dict):
-        raise RuntimeError("The preceding R1DB cutover plan is unavailable.")
-      for provider_id in relevant:
-        prior = (previous_plan.get(R1DB_TUNNEL_ROTATIONS) or {}).get(provider_id)
-        if (isinstance(prior, dict) and all(prior.get(key) == value for key, value in rotations[provider_id].items() if key != "node")
-            and re.fullmatch(r"[0-9a-f]{64}", str(row[R1DB_TUNNEL_FINGERPRINTS][provider_id]))):
-          self._require_abandoned_deploy_erasure(str(operation["job_id"]), row["operation_id"])
-          digests[provider_id] = row[R1DB_TUNNEL_FINGERPRINTS][provider_id]
-    return digests
+    fences = failed_r1db_tunnel_fences(
+      records, operation, slots,
+      lambda row: r1fs_documents.read_r1fs_document(self.r1fs, row["plan_cid"], timeout=10, pin=False),
+      lambda row: self._signed_handoff_row(row) and (
+        row["coordinator"] == operation["coordinator"] or self._is_protocol_oracle_eth(self.bc.node_address_to_eth_address(row["coordinator"]))
+      ),
+    )
+    if rotations is not None:
+      require_r1db_fence_coverage(fences, rotations, slots)
+    for row, _ in fences.values():
+      self._require_abandoned_deploy_erasure(str(operation["job_id"]), row["operation_id"])
+    return {provider_id: digest for provider_id, (_, digest) in fences.items()}
 
-  def _stage_r1db_tunnel_grant(self, operation, rotations, record, body):
+  def _stage_r1db_tunnel_grant(self, operation, rotations, record, body, failed_fences):
     """Keep the prepared credential bundle private until the provider fence is recorded.
 
     Parameters
     ----------
-    operation, rotations, record, body : dict
-      Signed operation, verified move map, complete prior credentials and preparation request.
+    operation, rotations, record, body, failed_fences : dict
+      Signed operation, verified moves, prior credentials, preparation request and authenticated earlier cutovers.
 
     Returns
     -------
@@ -1238,7 +1225,7 @@ class _DauthDeploymentSecretsMixin:
 
     Examples
     --------
-    >>> dauth._stage_r1db_tunnel_grant(operation, rotations, record, body)  # doctest: +SKIP
+    >>> dauth._stage_r1db_tunnel_grant(operation, rotations, record, body, fences)  # doctest: +SKIP
     """
     secrets = body.get("r1db_tunnel_secrets")
     if not isinstance(secrets, dict) or set(secrets) != set(rotations) or self.time() >= operation["preparation_deadline"]:
@@ -1248,7 +1235,6 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("The staged R1DB account is invalid.")
     check_replacement_placement(self, operation)
     previous = {}
-    failed_fences = self._failed_r1db_tunnel_fences(operation, rotations)
     for provider_id, move in rotations.items():
       fresh = base64.b64decode(secrets[provider_id], validate=True)
       if len(fresh) != 32:
@@ -1462,8 +1448,12 @@ class _DauthDeploymentSecretsMixin:
     aliases = {tuple(current): tuple(source) for current, source in body.get("identity_aliases", [])}
     cockroach_slots = {}
     rotations = {}
+    saved_slots = {}
     force_edit = operation.get("replacement_mode") == FORCE_EDIT_MODE
-    if force_edit and self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS")):
+    managed_r1db = isinstance(prior_pipeline, dict) and self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS"))
+    if managed_r1db:
+      saved_slots = saved_r1db_tunnel_slots(self._saved_r1db_allocation(prior_pipeline))
+    if force_edit and managed_r1db:
       if str(prior_pipeline.get("OWNER", "")).lower() != operation["owner"].lower():
         raise ValueError("The stored R1DB job belongs to a different owner.")
       targets = operation["nodes"]
@@ -1478,6 +1468,7 @@ class _DauthDeploymentSecretsMixin:
     if (bool(rotations) != (operation.get(R1DB_TUNNEL_ROTATION) is True)
         or rotations != plan.get(R1DB_TUNNEL_ROTATIONS, {})):
       raise ValueError("The R1DB move is missing the exact tunnel rotation plan.")
+    failed_fences = self._failed_r1db_tunnel_fences(operation, saved_slots, rotations) if saved_slots else {}
     records = []
     for attempt, key, fragments in (
       # Only canonical custody can supply the original worker's secrets for a repair.
@@ -1519,7 +1510,7 @@ class _DauthDeploymentSecretsMixin:
         if operation.get("stateless_fallback") is True:
           record["stateless_fallback_grant"] = _stateless_fallback_grant(operation)  # Bind the accepted edit on replay.
       if rotations:
-        self._stage_r1db_tunnel_grant(operation, rotations, record, body)
+        self._stage_r1db_tunnel_grant(operation, rotations, record, body, failed_fences)
       elif r1db_scoped:
         placements = "replacement_pipelines" if replacing else "pipelines"
         record[R1DB_SCOPED_PIPELINES] = record.pop(placements)  # Preserve isolation across later edits and rollback grants.

@@ -30,7 +30,7 @@ from ratio1.const.base import BCctbase, dAuth
 # The SDK engine class holds this process's oracle-only secret in memory; dAuth hands it to oracles.
 from ratio1.bc.base import BaseBlockEngine
 from extensions.business.deeploy.deployment_operations import replacement_license_binding, replacement_paid_slots
-from extensions.business.deeploy.r1db_tunnel_rotation import R1DB_SCOPED_PIPELINES
+from extensions.business.deeploy.r1db_tunnel_rotation import R1DB_SCOPED_PIPELINES, saved_r1db_tunnel_slots
 from extensions.utils.per_node_config import PER_NODE_CONFIG_KEYS
 # dAuth reads both deployment-copy formats without multiple downloads.
 from extensions.business.deeploy.r1fs_documents import read_r1fs_document
@@ -868,6 +868,13 @@ class _DauthMixin(object):
       raise ValueError("Persisted pipeline changed or is unavailable.")
     if prior_pipeline.get("DEEPLOY_SPECS", {}).get("secret_revision"):
       raise ValueError("Versioned jobs require lifecycle secret reconciliation.")
+    if self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS")):
+      slots = saved_r1db_tunnel_slots(self._saved_r1db_allocation(prior_pipeline))
+      if slots:
+        scope = dict(job_id=job_id, app_id=prior_pipeline.get("NAME"), owner=prior_pipeline.get("OWNER"),
+                     network=self.evm_network, previous_pipeline_cid=pipeline_cid, coordinator=requester,
+                     previous_revision=prior_pipeline.get("DEEPLOY_SPECS", {}).get("revision", 0))
+        self._failed_r1db_tunnel_fences(scope, slots, {})  # A legacy writer cannot republish an already-fenced slot.
     configs = body.get("pipeline_configs")
     if not isinstance(configs, dict) or not configs:
       raise ValueError("Target pipeline configs are required.")

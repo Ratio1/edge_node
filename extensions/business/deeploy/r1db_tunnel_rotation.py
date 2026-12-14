@@ -18,6 +18,98 @@ _ACCOUNT = re.compile(r"[0-9a-f]{32}")
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 
 
+def saved_r1db_tunnel_slots(allocation):
+  """Project stable provider identities from a stored R1DB allocation.
+
+  Parameters
+  ----------
+  allocation : dict or None
+    Authenticated saved slot allocation, including older allocation formats.
+
+  Returns
+  -------
+  dict
+    Public tunnel identities keyed by provider ID.
+
+  Examples
+  --------
+  >>> saved_r1db_tunnel_slots(None)
+  {}
+  """
+  tunnels = (allocation or {}).get("internalTunnels") or ()
+  return {row.get("tunnelId") or row.get("id"): dict(index=row["index"], alias=row.get("alias"),
+          hostname=row.get("originHostname"), public_endpoint=row.get("publicEndpoint"))
+          for row in tunnels if isinstance(row, dict) and type(row.get("index")) is int
+          and isinstance(row.get("tunnelId") or row.get("id"), str)}
+
+
+def failed_r1db_tunnel_fences(records, scope, slots, read_plan, authenticate):
+  """Find the newest verified failed cutover for each slot of the current publication.
+
+  Parameters
+  ----------
+  records, scope, slots, read_plan, authenticate
+    Operation snapshots, current publication identity, saved slot identities and history accessors.
+
+  Returns
+  -------
+  dict
+    Affected provider IDs mapped to signed operation and credential digest.
+
+  Examples
+  --------
+  >>> failed_r1db_tunnel_fences([], {}, {}, None, None)
+  {}
+  """
+  identity = ("app_id", "network", "previous_pipeline_cid", "previous_revision", "previous_secret_revision")
+  candidates = [row for row in records if isinstance(row, dict) and row.get("phase") == "completed"
+                and row.get("outcome") == "failed" and row.get("replacement_mode") == "force_edit_v1"
+                and row.get(R1DB_TUNNEL_ROTATION) is True and row.get(R1DB_TUNNELS_DISCONNECTED) is True
+                and isinstance(row.get(R1DB_TUNNEL_FINGERPRINTS), dict)
+                and slots.keys() & row[R1DB_TUNNEL_FINGERPRINTS].keys()
+                and type(row.get("target_revision")) is int and str(row.get("job_id")) == str(scope["job_id"])
+                and str(row.get("owner", "")).lower() == str(scope.get("owner", "")).lower()
+                and all(row.get(field) == scope.get(field) for field in identity)]
+  fences = {}
+  for row in sorted(candidates, key=lambda value: value["target_revision"], reverse=True):
+    relevant = slots.keys() & (row[R1DB_TUNNEL_FINGERPRINTS].keys() - fences.keys())
+    if not relevant or not authenticate(row):
+      continue
+    plan = read_plan(row)  # Only authenticated rows can cause a private plan lookup.
+    if not isinstance(plan, dict):
+      raise RuntimeError("The preceding R1DB cutover plan is unavailable.")
+    for provider_id in relevant:
+      prior = (plan.get(R1DB_TUNNEL_ROTATIONS) or {}).get(provider_id)
+      digest = row[R1DB_TUNNEL_FINGERPRINTS][provider_id]
+      if (isinstance(prior, dict) and all(prior.get(key) == value for key, value in slots[provider_id].items() if key != "node")
+          and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+        fences[provider_id] = (row, digest)
+  return fences
+
+
+def require_r1db_fence_coverage(fences, rotations, slots):
+  """Require a fresh Force edit to replace every already-fenced slot.
+
+  Parameters
+  ----------
+  fences, rotations, slots : dict
+    Verified failed cutovers, proposed moves and current cluster slot identities.
+
+  Returns
+  -------
+  None
+    Raises if the proposed operation would leave a known slot unavailable.
+
+  Examples
+  --------
+  >>> require_r1db_fence_coverage({}, {}, {})
+  """
+  missing = sorted(slots[provider_id]["index"] for provider_id in fences.keys() - rotations.keys())
+  if missing:
+    listed = ", ".join(map(str, missing))
+    raise ValueError(f"Review a Force edit that replaces the fenced R1DB cluster slot(s) {listed} before updating this job.")
+
+
 def moved_r1db_tunnels(allocation, previous):
   """Select the saved internal tunnels whose ordered worker slots change.
 
@@ -36,6 +128,7 @@ def moved_r1db_tunnels(allocation, previous):
   >>> moved_r1db_tunnels({'nodeOrder': ['a'], 'internalTunnels': []}, ['a'])
   {}
   """
+  saved = saved_r1db_tunnel_slots(allocation)
   changed = {}
   used_ids = []
   for tunnel in allocation["internalTunnels"]:
@@ -51,8 +144,7 @@ def moved_r1db_tunnels(allocation, previous):
         or not alias or len(alias) > 256  # Older aliases can embed the dashboard's draft ID, which is not the paid job ID.
         or not isinstance(tunnel["originHostname"], str)):
       raise ValueError("The saved R1DB slot has no verified internal tunnel identity for this job.")
-    changed[provider_id] = dict(index=index, node=node, alias=alias, hostname=tunnel["originHostname"],
-                                public_endpoint=tunnel.get("publicEndpoint"))
+    changed[provider_id] = dict(saved[provider_id], node=node)
   for provider_id in changed:
     if used_ids.count(provider_id) != 1 or any(
         provider_id in (item.get("tunnelId"), item.get("id"))
@@ -145,7 +237,7 @@ def provider_call(requests, method, url, key, payload=None):
   raise RuntimeError("Cloudflare could not confirm the R1DB tunnel operation.")
 
 
-def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *, disconnected=False):
+def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *, disconnected=False, stopping=None):
   """Preflight the whole allocation, revoke old connectors, and read new tokens.
 
   Parameters
@@ -154,6 +246,8 @@ def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *,
     HTTP client, provider URL, owner account/key, verified moves, staged secrets and saved credential digests.
   disconnected : bool, optional
     A durable completion proof permits only read-only token recovery.
+  stopping : callable, optional
+    Check whether the owning coordinator is stopping before each provider request.
 
   Returns
   -------
@@ -168,9 +262,16 @@ def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *,
   if not isinstance(secrets, dict) or set(secrets) != set(moves) or not isinstance(previous, dict) or set(previous) != set(moves):
     raise ValueError("R1DB rotation does not have the complete staged slot credentials.")
   urls, rows, expected = {}, {}, {}
+
+  def request(method, url, payload=None):
+    # Graceful shutdown leaves no provider attempt running behind a new coordinator instance.
+    if stopping and stopping():
+      raise RuntimeError("The R1DB tunnel coordinator is stopping.")
+    return provider_call(requests, method, url, key, payload)
+
   for provider_id, move in moves.items():
     url = f"{base_url.rstrip('/')}/client/v4/accounts/{account}/cfd_tunnel/{provider_id}"
-    row = provider_call(requests, "get", url, key)
+    row = request("get", url)
     meta = row.get("metadata") if isinstance(row, dict) else None
     aliases = [item.get("name") for item in (meta.get("aliases") or []) if isinstance(item, dict)] if isinstance(meta, dict) else []
     if (not isinstance(meta, dict) or row.get("id") != provider_id or row.get("deleted_at") is not None
@@ -185,20 +286,20 @@ def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *,
     if len(expected[provider_id]) != 32:
       raise ValueError("The staged R1DB tunnel secret is invalid.")
     # Prove the saved job actually held this provider credential, or that this exact operation rotated it already.
-    current = tunnel_token_secret(provider_call(requests, "get", f"{url}/token", key), account, provider_id)
+    current = tunnel_token_secret(request("get", f"{url}/token"), account, provider_id)
     if current != expected[provider_id] and (disconnected or hashlib.sha256(current).hexdigest() not in previous[provider_id]):
       raise ValueError("The provider credential differs from the saved R1DB slot and its staged rotation.")
     urls[provider_id], rows[provider_id] = url, meta
   tokens = {}
   for provider_id, url in urls.items():
     if not disconnected:
-      provider_call(requests, "patch", url, key, {"tunnel_secret": secrets[provider_id]})  # Retry the same secret.
-      token = provider_call(requests, "get", f"{url}/token", key)
+      request("patch", url, {"tunnel_secret": secrets[provider_id]})  # Retry the same secret.
+      token = request("get", f"{url}/token")
       if tunnel_token_secret(token, account, provider_id) != expected[provider_id]:
         raise RuntimeError("Cloudflare did not return the staged R1DB credential.")
-      provider_call(requests, "patch", url, key, {"metadata": dict(rows[provider_id], tunnel_token=token)})
-      provider_call(requests, "delete", f"{url}/connections", key)  # Drop all old connectors before releasing any token.
-    token = provider_call(requests, "get", f"{url}/token", key)
+      request("patch", url, {"metadata": dict(rows[provider_id], tunnel_token=token)})
+      request("delete", f"{url}/connections")  # Drop all old connectors before releasing any token.
+    token = request("get", f"{url}/token")
     if tunnel_token_secret(token, account, provider_id) != expected[provider_id]:
       raise RuntimeError("The confirmed R1DB tunnel credential changed at the provider.")
     tokens[provider_id] = token
