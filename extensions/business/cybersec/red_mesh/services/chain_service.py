@@ -54,6 +54,7 @@ STATUS_REFRESH_SECONDS = 300.0  # an unchanged chain status is written again aft
 BACKOFF_SECONDS = (120.0, 240.0, 480.0, 960.0, 1920.0)  # the wait before resend 1 to 5 of a row with no receipt
 MAX_RESENDS = len(BACKOFF_SECONDS)
 JITTER_MS = 5000
+REQUEUE_WAIT_SECONDS = 30.0  # a retry waits this long for a tick that holds the service; then it answers "not queued" and the next retry tries again
 POLL_SECONDS = 2.0  # `record_now` asks for the receipt this often
 LOOKUP_WAIT_SECONDS = 30.0  # a broadcast whose answer was lost is looked up, and sent again only when the node still does not know it after this long
 _FUNDS = ("insufficient_funds", "over_cost_cap", "wrong_chain", "l1_fee_unavailable")  # V1 codes `RegistryError` carries
@@ -418,16 +419,23 @@ class ChainService:
 
   def requeue(self, ref):
     """A `failed` row goes back to `stored` with its resend count reset (the retry of a job whose record failed). Any other row is left
-    as it is. Returns `{state, ref}`, or None when there is no such row."""
-    refs = self.refs
-    row = refs.get(ref)
-    if not isinstance(row, dict):
+    as it is. Returns `{state, ref}`, or None when there is no such row, or when a tick or a gate send holds the service for longer than
+    `REQUEUE_WAIT_SECONDS`. It runs under the service lock: a tick that read the row as failed would otherwise drop the open marker the retry
+    wrote (CStore has no compare-and-set), and the row would never be sent."""
+    if not self._lock.acquire(timeout=REQUEUE_WAIT_SECONDS):
       return None
-    if row.get("state") == "failed":
-      refs.add_open(ref, self._now())  # first: a row written `stored` with no open field would never be sent, nor requeued again
-      row = refs.apply(ref, row, {"state": "stored", "resends": 0, "attempts": 0, "tx_hash": None, "signed_tx": None, "signed_at": None,
-                                  "first_sent_block": None, "sent_at": None}, False)
-    return {"state": row["state"], "ref": ref}
+    try:
+      refs = self.refs
+      row = refs.get(ref)
+      if not isinstance(row, dict):
+        return None
+      if row.get("state") == "failed":
+        refs.add_open(ref, self._now())  # first: a row written `stored` with no open field would never be sent, nor requeued again
+        row = refs.apply(ref, row, {"state": "stored", "resends": 0, "attempts": 0, "tx_hash": None, "signed_tx": None, "signed_at": None,
+                                    "first_sent_block": None, "sent_at": None}, False)
+      return {"state": row["state"], "ref": ref}
+    finally:
+      self._lock.release()
 
   def record_now(self, event_type, payload, timeout=120):
     """The one call that waits for the chain (the launch gate, design 17). It works on the row `enqueue` makes, so there is one row, one

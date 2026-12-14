@@ -1247,6 +1247,29 @@ def test_d2_a_failed_second_write_of_a_retry_does_not_lose_the_row_from_the_open
   assert svc.requeue(field)["state"] == "stored"
 
 
+def test_e1_a_retry_during_a_tick_is_not_undone_by_the_tick_dropping_the_open_marker(monkeypatch):
+  import dataclasses
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  refs, field = svc.refs, f"audit_entry:{entry['entry_hash']}"
+  refs.apply(field, refs.get(field), {"state": "failed", "reason": "reverted", "confirmed": True}, False)  # failed, still listed: the tick will drop it
+  original, results = chain_events.EVENTS["audit_entry"], []
+  threads = []
+
+  def check(env, row, now, immediate=False):
+    out = original.check(env, row, now, immediate)  # the tick has read the failed row and decided it is final
+    worker = threading.Thread(target=lambda: results.append(svc.requeue(field)))
+    worker.start()  # the retry arrives while the tick works from that snapshot
+    worker.join(0.3)
+    threads.append(worker)
+    return out
+  monkeypatch.setitem(chain_events.EVENTS, "audit_entry", dataclasses.replace(original, check=check))
+  svc.tick(2000.0)
+  threads[0].join(10)
+  assert results and results[0]["state"] == "stored"
+  assert state_of(node, entry)["state"] == "stored" and field in refs.open_fields()  # the retry's marker stands: the row is sent later
+
+
 def test_d5_a_confirmed_hash_is_recorded_without_a_link_when_the_receipt_lookup_raises():
   node, chain, svc = make()
   entry = add_entries(node, 1)[0]
