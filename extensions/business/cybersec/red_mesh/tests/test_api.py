@@ -1456,6 +1456,20 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertEqual([c.kwargs["event_type"] for c in lifecycle.call_args_list], ["redmesh.job.started"])
     self.assertFalse(plugin.chainstore_hset.called)
 
+  def test_recording_off_a_raise_after_the_v1_attestation_refuses_the_launch_as_v1_did(self):
+    """V1 placement: the `blockchain_submit` event and the `submitted` status event sit inside the attestation `try`, so a raise from
+    them gives the `attestation_failed` reply and the failure audit, not an exception out of the launch."""
+    plugin = self._build_mock_plugin(job_id="test-job-refused")
+    plugin._submit_redmesh_job_start_attestation = MagicMock(return_value={"tx_hash": "0xstart", "job_id": "test-job-refused"})
+    def emit(owner, job_specs, state, **kwargs):
+      if state == "submitted":
+        raise RuntimeError("emit boom")  # the `failed` event the handler then emits must go through
+    with patch("extensions.business.cybersec.red_mesh.services.launch_api.emit_attestation_status_event", side_effect=emit):
+      result = self._launch_network(plugin, blockchain_attestation_enabled=True)
+    self.assertEqual(result["error"], "attestation_failed")
+    self.assertIn("scan_launched_failed", [c.args[0] for c in plugin._log_audit_event.call_args_list])
+    self.assertFalse(plugin.chainstore_hset.called)
+
   def test_launch_persists_start_record_when_enabled(self):
     plugin = _recording(self._build_mock_plugin(job_id="test-job-attestation-start"))
     entry = {"seq": 4, "entry_hash": "a" * 64}

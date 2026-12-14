@@ -1553,6 +1553,21 @@ def announce_launch(
         audit_launch_failure("attestation_failed")
         return attestation_refusal(owner, job_specs, "Required job-start blockchain attestation was not submitted")
       job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
+      if redmesh_job_start_attestation:
+        owner._emit_timeline_event(
+          job_specs, "blockchain_submit",
+          "Job-start attestation submitted",
+          actor_type="system",
+          meta={**public_attestation(redmesh_job_start_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
+        )
+        emit_attestation_status_event(
+          owner,
+          job_specs,
+          state="submitted",
+          network=owner.REDMESH_ATTESTATION_NETWORK,
+          tx_hash=redmesh_job_start_attestation.get("tx_hash"),
+          pass_nr=1,
+        )
     except Exception as exc:
       import traceback
       owner.P(
@@ -1577,21 +1592,6 @@ def announce_launch(
 
   if not announced:
     announce_started()
-  if redmesh_job_start_attestation:
-    owner._emit_timeline_event(
-      job_specs, "blockchain_submit",
-      "Job-start attestation submitted",
-      actor_type="system",
-      meta={**public_attestation(redmesh_job_start_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
-    )
-    emit_attestation_status_event(
-      owner,
-      job_specs,
-      state="submitted",
-      network=owner.REDMESH_ATTESTATION_NETWORK,
-      tx_hash=redmesh_job_start_attestation.get("tx_hash"),
-      pass_nr=1,
-    )
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
   try:
