@@ -759,6 +759,8 @@ class _AttestationMixin:
       ok = False if False in oks else (None if None in oks else True)
       if len(v2) == 2 and not linked["ok"]:
         ok = False  # both sides are there and do not link: never `ok`
+      elif "test" not in v2 and ok:
+        ok = None  # the end is still to come: pending, never `ok`
       return {"job_id": job_id, "ok": ok, "attestations": v2, "linkage": linked}
     if not checked:
       return {"job_id": job_id, "ok": None, "attestations": {}}

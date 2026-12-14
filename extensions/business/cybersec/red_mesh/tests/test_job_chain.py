@@ -109,15 +109,15 @@ def test_an_export_with_a_masked_entry_verifies_without_a_mismatch_and_lists_it_
   masked = export_chain(plugin, store, audit, tenant_id="tenant-x")
   assert masked["entries"][1]["node_facts_masked"] is True and "10.1.2.3" not in repr(masked)
   check_export(plugin, masked)
-  result = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
+  result = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3, allow_masked=True)
   assert result["break"] is None and result["status"] == "partial" and result["ok"] is False and result["not_recomputed"] == [2]  # a skipped entry is never a plain ok
   reply = verify_export(plugin, masked)  # the reply the API gives: the shared schema names not_recomputed and takes a partial without ranges
   assert reply["status"] == "partial" and reply["not_recomputed"] == [2] and audit_reply_schema.errors(reply) == []
   full = export_chain(plugin, store, audit, tenant_id="tenant-x", mask=False)
-  assert "node_facts_masked" not in repr(full) and "not_recomputed" not in audit_verify.verify_entries(full["entries"], chain_id=NAMESPACE, mode="tenant", top=3)
+  assert "node_facts_masked" not in repr(full) and "not_recomputed" not in audit_verify.verify_entries(full["entries"], chain_id=NAMESPACE, mode="tenant", top=3, allow_masked=True)
   tampered = [dict(item) for item in masked["entries"]]
   tampered[1]["entry_hash"] = "ab" * 32  # a changed hash still breaks the link of the entry after it
-  assert audit_verify.verify_entries(tampered, chain_id=NAMESPACE, mode="tenant", top=3)["break"] is not None
+  assert audit_verify.verify_entries(tampered, chain_id=NAMESPACE, mode="tenant", top=3, allow_masked=True)["break"] is not None
 
 
 # --- WP-8: the launch gate, the chain of a job, verification and retry, against the fake chain ----------------------------------
@@ -480,13 +480,13 @@ def test_c4_the_masked_flag_added_to_an_altered_entry_or_to_one_with_no_node_fac
   for index in (0, 2):  # an ordinary entry (no node facts), altered, with the flag added and its hashes kept
     forged = [dict(item) for item in masked["entries"]]
     forged[index] = {**forged[index], "node_facts_masked": True, "actor": {**forged[index]["actor"], "account_id": "mallory"}}
-    result = audit_verify.verify_entries(forged, chain_id=NAMESPACE, mode="tenant", top=3)
+    result = audit_verify.verify_entries(forged, chain_id=NAMESPACE, mode="tenant", top=3, allow_masked=True)
     assert result["ok"] is False and result["break"] is not None
   facts = dict(masked["entries"][1]["node_facts"])
   launcher = {**facts["launcher"], "ip": "10.9.9.9"}  # a flagged entry that still shows an IP is not masked either
   forged = [dict(item) for item in masked["entries"]]
   forged[1] = {**forged[1], "node_facts": {**facts, "launcher": launcher}}
-  result = audit_verify.verify_entries(forged, chain_id=NAMESPACE, mode="tenant", top=3)
+  result = audit_verify.verify_entries(forged, chain_id=NAMESPACE, mode="tenant", top=3, allow_masked=True)
   assert result["ok"] is False and result["break"] is not None
 
 
@@ -504,3 +504,39 @@ def test_i8_a_model_test_launch_the_gate_refuses_writes_the_same_refusal_entry_a
   assert action == "scan_launched_failed" and owner._log_audit_event.call_args.kwargs == {"required": False}
   assert details["outcome"] == "failed" and details["reason"] == "timeout" and details["entry_facts"] == {"request_seq": 9}
   assert details["job_id"] and "tenant_id" in details
+
+
+def test_d3_verifying_an_active_job_with_a_start_and_no_end_answers_pending_and_does_not_raise(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin)
+  job_chain.write_started(plugin, job)
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": None, "redmesh_test_attestation": None}, None)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)  # the start is recorded
+  report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert set(report["attestations"]) == {"job_start"} and report["attestations"]["job_start"]["ok"] is True
+  assert report["ok"] is None  # the end is still to come: never ok
+
+
+def test_d4_a_retry_whose_end_entry_cannot_be_queued_is_not_a_success(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin)
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  job_chain.write_started(plugin, job)
+  with patch.object(chain_service, "enqueue", return_value={"state": "unqueued", "ref": None}):
+    assert job_chain.retry_end(plugin, job, 3, "QmReport", job["workers"]) == (False, "submit_failed")
+
+
+def test_d8_a_masked_shaped_row_read_from_the_store_is_malformed_for_the_live_verifier_and_fine_in_an_export(world):
+  node, plugin = world
+  CstoreAuditStore(node, NAMESPACE).append(body())
+  job_chain.write_started(plugin, specs(plugin))
+  CstoreAuditStore(node, NAMESPACE).append(body())
+  audit = CstoreAuditStore(node, NAMESPACE)
+  masked = export_chain(plugin, CstoreTenantAdministrationStore(node, NAMESPACE), audit, tenant_id="tenant-x")
+  live = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3)  # what the stored chain verifier calls
+  assert live["ok"] is False and live["break"] is not None and "not_recomputed" not in live
+  exported = audit_verify.verify_entries(masked["entries"], chain_id=NAMESPACE, mode="tenant", top=3, allow_masked=True)
+  assert exported["break"] is None and exported["not_recomputed"] == [2]

@@ -353,7 +353,7 @@ def _verify(owner, export):
       verified = proof == audit_verify.MATCH and problem is None
   result = audit_verify.verify_entries(
     export["entries"], chain_id=chain_id, mode=mode, checkpoints=rest, chain_checks=checks, anchor_root=anchor,
-    anchor_verified=verified, top=export["seq_to"], anchor_problem=problem, anchor_unproven=unproven)
+    anchor_verified=verified, top=export["seq_to"], anchor_problem=problem, anchor_unproven=unproven, allow_masked=True)
   result["checkpoints"] = [{**item, "anchor_status": row["exported_status"]} for item, row in zip(result["checkpoints"], rest)]
   if ending:
     state = ("local_only" if problem == "anchor_root_unverified" else "mismatched" if problem

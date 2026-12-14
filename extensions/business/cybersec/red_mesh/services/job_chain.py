@@ -294,7 +294,9 @@ def retry_end(owner, stub, score, report_cid, workers):
   entry = write_ended(owner, stub, workers, score, report_cid)
   if entry is None:
     return False, "submit_failed"
-  chain_service.enqueue(owner, audit_chainref.EVENT_TYPE, entry)  # idempotent; the writer hook already queued it
+  queued = chain_service.enqueue(owner, audit_chainref.EVENT_TYPE, entry)  # idempotent; the writer hook already queued it
+  if queued.get("state") == "unqueued":
+    return False, "submit_failed"  # no row: nothing would send the hash, and the next retry must not read this as done
   return True, None
 
 
@@ -374,8 +376,8 @@ def linkage(results, v1_start, job_id, pointers=None):
     return {"ok": bool(named), "by": "job_id"}
   seqs = [((pointers or {}).get(name) or {}).get("seq") for name in ("test_started", "test_ended")]
   ordered = not all(type(seq) is int for seq in seqs) or seqs[0] < seqs[1]
-  return {"ok": bool(start["ok"] is not False and end.get("ok") is not False and start["checks"].get("names_this_job")
-                     and end["checks"].get("names_this_job") and ordered), "by": "job_id"}
+  named = lambda side: (side.get("checks") or {}).get("names_this_job")  # an end not written yet has no checks
+  return {"ok": bool(start["ok"] is not False and end.get("ok") is not False and named(start) and (not end or named(end)) and ordered), "by": "job_id"}
 
 
 # --- the engagement's chain (design 13: `engagement_created` and `engagement_revoked` are entries like any other) -----------------

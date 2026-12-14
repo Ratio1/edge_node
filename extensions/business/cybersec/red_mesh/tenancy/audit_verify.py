@@ -71,7 +71,7 @@ def _is_redacted(item):
   return isinstance(item, dict) and item.keys() in (_REDACTED, _REDACTED | {"prev_hash"})
 
 
-def _step(item, chain_id, prev, expected_seq):
+def _step(item, chain_id, prev, expected_seq, allow_masked=False):
   """`(entry_hash, break_reason)` for one item over the running `prev`; the reason is None when the item holds."""
   if not isinstance(item, dict) or type(item.get("seq")) is not int:
     return None, "malformed"
@@ -86,7 +86,8 @@ def _step(item, chain_id, prev, expected_seq):
       return item["entry_hash"], "link"
     return item["entry_hash"], (None if link_hash(prev, item["body_hash"]) == item["entry_hash"] else "link")
   try:
-    item, masked = unmask(item)  # RM-313: a reply with the node IPs hidden cannot be recomputed; its shape and link are still judged
+    # RM-313: an export with the node IPs hidden cannot be recomputed; its shape and link are still judged. A stored row is never masked.
+    item, masked = unmask(item) if allow_masked else (item, False)
     validate_stored_shape(item, chain_id)  # what the store applies on append, body fields included
     if not _is_hash(item["entry_hash"]):
       return None, "malformed"
@@ -145,7 +146,7 @@ def _unproven_stored(row):
 
 def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
                    anchor_verified=False, head=_UNSET, top=0, invalid=0, slots=None, gaps=None, walked_to=None,
-                   anchor_problem=None, anchor_unproven=False):
+                   anchor_problem=None, anchor_unproven=False, allow_masked=False):
   """Verify `items` (in `seq` order) and each checkpoint against them.
 
   `checkpoints`: dicts in `seq_to` order with `seq_from`, `seq_to`, `root_hash` (hex) and, when stored, `status` and
@@ -167,6 +168,9 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   `walked_to`: the last slot the caller's walk read (default `top`); the slots after it up to `top` are `unwalked_ranges`
   (the walk cap). `anchor_problem`: the reason an export's anchor root does not hold; it is the lowest break. `anchor_unproven`: the
   anchor root's receipt could not be read (no chain answer): an unavailable segment at the anchor, so `partial`, never a break or ok.
+  `allow_masked`: the items are an uploaded export, where a reader without the right to see node IPs may have had them hidden
+  (`node_facts_masked`); such an entry is linked, not recomputed, and listed in `not_recomputed`. A walk of the stored chain never sets it:
+  a masked-shaped stored row is `malformed`.
 
   The walk goes in slot order and STOPS at the first slot the local replica lacks (a CStore replication gap): that is
   `replica_incomplete`, with `first_missing_seq` in `full` mode (the verified prefix is the slots before it); nothing
@@ -230,12 +234,12 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
     if mode == "full" and _is_redacted(item):
       broken = (expected, "malformed")
       break
-    entry_hash, reason = _step(item, chain_id, prev, expected)
+    entry_hash, reason = _step(item, chain_id, prev, expected, allow_masked)
     if reason is not None:
       broken = (expected, reason)
       break
     hashes[expected] = prev = entry_hash
-    if isinstance(item, dict) and unmask(item)[1]:
+    if allow_masked and isinstance(item, dict) and unmask(item)[1]:
       not_recomputed.append(expected)  # its hash is the stored claim: linked, never recomputed, never credited as proven
     else:
       proven.add(expected)
