@@ -1,6 +1,6 @@
 # AuditRecordLog ABI (Audit Trail Thin V2, RM-313 WP-1)
 
-Byte-identical copy of `abi/AuditRecordLog.json` of the contract repository (`redmesh-attestation-sc`), commit `bbd8974`. The
+Byte-identical copy of `abi/AuditRecordLog.json` of the contract repository (`Ratio1/redmesh-attestation-sc`), commit `7d0c287` on `main`. The
 service reads it at run time (`services/redmesh_registry.py`, `RECORD_LOG_ABI`). Do not edit here; a changed ABI is a new copy
 with a new commit and a new pin in `tests/test_chain_service.py`.
 
