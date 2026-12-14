@@ -80,6 +80,7 @@ from sqlfluff.core import Linter # TODO: move sql linter to a child serving proc
 from extensions.serving.mixins_llm import LlmTokenizerMixin, LlmModelMixin
 from extensions.serving.mixins_llm.llm_utils import LlmCT
 from extensions.utils.jeeves.jeeves_utils import _JeevesUtilsMixin
+from extensions.utils.private_inference import PRIVATE_INFERENCE, is_private_inference_input
 
 from naeural_core.serving.base import ModelServingProcess as BaseServingProcess
 
@@ -449,11 +450,16 @@ class BaseLlmServing(
       return False
 
     # A worker can restart under the same name while a loopback request is queued.
-    private = input_dict.get('INSTANCE_ID') == 'phishops-email-drafts'
+    marker = input_dict.get(PRIVATE_INFERENCE, False)
+    if type(marker) is not bool:
+      return False
+    private = is_private_inference_input(input_dict)
     if private and (self.cfg_redact_content_logs is not True
                     or getattr(self, 'cfg_verbose_model_logs', None) is not False):
       return False
     jeeves_content = input_dict.get(self.ct.JeevesCt.JEEVES_CONTENT, {})
+    if private and (not isinstance(jeeves_content, dict) or not jeeves_content):
+      return False
     if not jeeves_content:
       if self.cfg_redact_content_logs:
         self.P("[DEBUG]No jeeves content found in input.", color='y')
