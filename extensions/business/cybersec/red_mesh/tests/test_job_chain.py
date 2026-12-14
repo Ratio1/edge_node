@@ -649,6 +649,43 @@ def test_report_check_passes_only_when_report_bytes_were_loaded_and_compared(rec
   assert report["attestations"]["test"]["report_bytes_checked"] is (expected is False)  # a missing pass compares placeholder bytes: always wrong
 
 
+def _real_archive(kind, worker_result_cid="QmW1"):
+  """An archive built by the real archive classes, as the finalizers build it, plus the CID its end entry hashes."""
+  from extensions.business.cybersec.red_mesh.model_testing.artifacts import ModelTestArchive
+  from extensions.business.cybersec.red_mesh.models import JobArchive
+  common = {"job_id": "job-1", "job_config": {}, "timeline": [], "duration": 0, "date_created": 0, "date_completed": 0}
+  if kind == "model_test":
+    ui = {"scan_type": "model_test", "risk_score": 0, "finding_count": 0, **({"worker_result_cid": worker_result_cid} if worker_result_cid else {})}
+    return ModelTestArchive(job_type="model_test", model_test_results={}, model_test_summary={}, model_test_node_selection={}, ui_aggregate=ui,
+                            **common).to_dict(), worker_result_cid
+  passes = [{"pass_nr": 1, "date_started": 1, "date_completed": 2, "risk_score": 1, "aggregated_report_cid": "QmAgg", "worker_reports": {}, "findings": []}]
+  return JobArchive.from_dict({**common, "archive_version": 1, "ui_aggregate": {}, "passes": passes}).to_dict(), "QmAgg"
+
+
+@pytest.mark.parametrize("kind, workers, cid_missing, expected", [
+  ("model_test", {"node-a": {"report_cid": "QmW1"}}, False, True),
+  ("model_test", {"node-a": {"report_cid": "QmW1"}, "node-b": {"report_cid": "QmW2"}}, False, True),
+  ("scan", {"node-a": {"report_cid": "QmW1"}}, False, True),
+  ("scan", {"node-a": {"report_cid": "QmW1"}, "node-b": {"report_cid": "QmW2"}}, False, True),
+  ("model_test", {"node-a": {"report_cid": "QmW1"}, "node-b": {"report_cid": "QmW2"}}, True, False)])  # no worker report CID in the archive
+def test_a_finalized_job_built_with_the_real_archive_classes_verifies_per_kind(recording, kind, workers, cid_missing, expected):
+  plugin, chain, svc = recording
+  archive, hashed = _real_archive(kind, None if cid_missing else "QmW1")
+  job = specs(plugin, workers=workers, job_cid="QmArchive", job_type="model_test" if kind == "model_test" else "network")
+  files = {"QmAgg": b"aggregate", "QmW1": b"w1", "QmW2": b"w2"}
+  plugin._attestation_report_bytes = lambda cid, data=None: files[cid]
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": None, "redmesh_test_attestation": None}, None)
+  plugin._get_artifact_repository = lambda: type("Repo", (), {"get_json": lambda self, cid: archive})()
+  job_chain.write_started(plugin, job)
+  assert job_chain.write_ended(plugin, job, job["workers"], 0, hashed or "QmW1") is not None
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["attestations"]["test"]["ok"] is expected
+  assert report["attestations"]["test"]["report_bytes_checked"] is True
+
+
 def test_d8_a_masked_shaped_row_read_from_the_store_is_malformed_for_the_live_verifier_and_fine_in_an_export(world):
   node, plugin = world
   CstoreAuditStore(node, NAMESPACE).append(body())

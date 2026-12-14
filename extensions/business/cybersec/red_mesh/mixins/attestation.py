@@ -11,6 +11,7 @@ import ipaddress
 import tempfile
 from urllib.parse import urlparse
 
+from ..model_testing.constants import MODEL_TEST_JOB_TYPE
 from ..constants import RUN_MODE_SINGLEPASS, RUN_MODE_CONTINUOUS_MONITORING
 from ..services import job_chain
 from ..services import redmesh_registry as registry
@@ -36,6 +37,16 @@ class _AttestationMixin:
     if len(report_cids) == 1:
       return report_cids[0]
     return None
+
+  @staticmethod
+  def _archive_report_cid(archive: dict, model_test: bool, job_pass=None):
+    """The report CID an archive's end entry hashed: a model test's `ui_aggregate.worker_result_cid`, a scan's pass aggregate (the pass
+    numbered `job_pass`, else the last pass). None when the archive lacks it. The one rule retry and the verifier share."""
+    if model_test:
+      return (archive.get("ui_aggregate") or {}).get("worker_result_cid")
+    passes = [p for p in archive.get("passes") or [] if isinstance(p, dict)]
+    chosen = passes[-1] if job_pass is None and passes else next((p for p in passes if p.get("pass_nr") == job_pass), {})
+    return chosen.get("aggregated_report_cid")
 
   def _attestation_get_tenant_private_key(self):
     private_key = get_attestation_config(self)["PRIVATE_KEY"]
@@ -711,9 +722,9 @@ class _AttestationMixin:
     return records, None
 
   def _v2_aggregate_cid(self, job_record):
-    """The aggregated report CID of the pass the end entry names, read from the job's archive; None when the job has no archive or end entry
-    (the workers' report is then the only one). Raises LookupError when the readable archive lacks the pass or its aggregate CID (checked and
-    wrong), any other error when the archive or entry cannot be read now. The end entry commits to the aggregate report, not to a worker's."""
+    """The report CID the end entry hashed (a scan's aggregate of its pass, a model test's worker report), read from the job's archive; None when the job has no archive or end entry
+    (the workers' report is then the only one). Raises LookupError when the readable archive lacks it (checked and wrong), any other error when
+    the archive or entry cannot be read now or its kind is unknown (pending)."""
     pointer = (job_record.get("chain_entries") or {}).get("test_ended")
     if not (job_record.get("job_cid") and isinstance(pointer, dict) and type(pointer.get("seq")) is int):
       return None
@@ -721,11 +732,13 @@ class _AttestationMixin:
     archive = self._get_artifact_repository().get_json(job_record["job_cid"])
     if not (isinstance(entry, dict) and isinstance(archive, dict)):
       raise RuntimeError("the end entry or the archive cannot be read")
-    matching = next((p for p in archive.get("passes") or [] if isinstance(p, dict) and p.get("pass_nr") == entry.get("job_pass")), None)
-    cid = (matching or {}).get("aggregated_report_cid")
+    model_test = job_record.get("job_type") == MODEL_TEST_JOB_TYPE or archive.get("job_type") == MODEL_TEST_JOB_TYPE
+    if not model_test and not isinstance(archive.get("passes"), list):
+      raise RuntimeError("the archive is neither a scan nor a model-test archive")  # kind unknown: pending, never checked
+    cid = self._archive_report_cid(archive, model_test, entry.get("job_pass"))
     if isinstance(cid, str) and cid.strip():
       return cid
-    raise LookupError("the archive holds no aggregate report for the pass the end entry names")
+    raise LookupError("the archive holds no report for the end entry")
 
   def _v2_report_bytes(self, job_record):
     """The report bytes of a V2 job's end entry check, or None when they cannot be read now (the check is then pending, never passed). The
