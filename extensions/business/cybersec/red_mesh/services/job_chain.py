@@ -367,7 +367,8 @@ def _entry_checks(owner, job_id, name, pointer, record, report_bytes):
 def verify_entries(owner, job_id, job_record, report_bytes=None):
   """`{kind: {ok, checks, chain, reason?}}` for the V2 sides of a job (`chain_entries`). `ok` is True only at `recorded` with the chain read
   at the finality tag matching the row; None (`pending`) while the row is `stored` or `sent`, or the chain cannot be read; False for an
-  entry that changed, a report that changed, an entry naming another job, a failed row or a hash the chain does not hold."""
+  entry that changed, a report that changed, an entry naming another job, a failed row or a hash the chain does not hold. A test side is never
+  True without `report_bytes`: they were loaded and their digest compared (`report_unchecked`, `ok` None, otherwise)."""
   pointers = job_record.get("chain_entries") if isinstance(job_record, dict) else None
   results = {}
   for kind, name in _KINDS:
@@ -398,6 +399,8 @@ def verify_entries(owner, job_id, job_record, report_bytes=None):
         result.update(reason="chain_unavailable")
     else:
       result.update(reason="pending")
+    if kind == "test" and report_bytes is None and result["ok"] is True:
+      result.update(ok=None, reason="report_unchecked")  # the end entry is on the chain, but its report was not compared: not a pass
     result["chain"] = {"state": state}
     if kind == "test":
       result["report_bytes_checked"] = report_bytes is not None

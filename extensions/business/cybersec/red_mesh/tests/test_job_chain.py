@@ -620,6 +620,35 @@ def test_a_readable_archive_without_the_end_entrys_pass_does_not_verify_ok(recor
   assert report["ok"] is False and report["attestations"]["test"]["checks"]["report_matches"] is False
 
 
+@pytest.mark.parametrize("case, expected", [
+  ("pass_without_aggregate_cid", False), ("aggregate_cid_not_a_string", False),  # readable archive that lacks the data: checked and wrong
+  ("archive_read_error", None), ("report_unreadable", None), ("no_archive_many_workers", None)])  # cannot read now: pending
+def test_report_check_passes_only_when_report_bytes_were_loaded_and_compared(recording, case, expected):
+  plugin, chain, svc = recording
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmW1"}, "node-b": {"report_cid": "QmW2"}}, job_cid=None if case == "no_archive_many_workers" else "QmArchive")
+  written = []
+  def read(cid, data=None):
+    if cid == "QmAgg" and case == "report_unreadable" and written:  # readable while the end entry is written, gone at verify
+      raise ValueError("cannot be read")
+    return {"QmAgg": b"aggregate", "QmW1": b"w1", "QmW2": b"w2"}[cid]
+  plugin._attestation_report_bytes = read
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": None, "redmesh_test_attestation": None}, None)
+  def get_json(self, cid):
+    if case == "archive_read_error":
+      raise OSError("R1FS down")
+    return {"job_id": "job-1", "passes": [{"pass_nr": 1, **({} if case == "pass_without_aggregate_cid" else {"aggregated_report_cid": 5 if case == "aggregate_cid_not_a_string" else "QmAgg"})}]}
+  plugin._get_artifact_repository = lambda: type("Repo", (), {"get_json": get_json})()
+  job_chain.write_started(plugin, job)
+  assert job_chain.write_ended(plugin, job, job["workers"], 3, "QmAgg") is not None
+  written.append(True)
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["attestations"]["test"]["ok"] is expected and report["ok"] is not True
+  assert report["attestations"]["test"]["report_bytes_checked"] is (expected is False)  # a missing pass compares placeholder bytes: always wrong
+
+
 def test_d8_a_masked_shaped_row_read_from_the_store_is_malformed_for_the_live_verifier_and_fine_in_an_export(world):
   node, plugin = world
   CstoreAuditStore(node, NAMESPACE).append(body())

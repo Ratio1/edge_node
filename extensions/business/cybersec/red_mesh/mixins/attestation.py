@@ -711,32 +711,30 @@ class _AttestationMixin:
     return records, None
 
   def _v2_aggregate_cid(self, job_record):
-    """The aggregated report CID of the pass the end entry names, read from the job's archive; None when it cannot be told (no archive,
-    no end entry, an unreadable archive). The end entry commits to the aggregate report, not to a worker's report."""
+    """The aggregated report CID of the pass the end entry names, read from the job's archive; None when the job has no archive or end entry
+    (the workers' report is then the only one). Raises LookupError when the readable archive lacks the pass or its aggregate CID (checked and
+    wrong), any other error when the archive or entry cannot be read now. The end entry commits to the aggregate report, not to a worker's."""
     pointer = (job_record.get("chain_entries") or {}).get("test_ended")
     if not (job_record.get("job_cid") and isinstance(pointer, dict) and type(pointer.get("seq")) is int):
       return None
     entry = self._audit_store().raw_entry(pointer["seq"])
     archive = self._get_artifact_repository().get_json(job_record["job_cid"])
     if not (isinstance(entry, dict) and isinstance(archive, dict)):
-      return None
-    for pass_report in archive.get("passes") or []:
-      if isinstance(pass_report, dict) and pass_report.get("pass_nr") == entry.get("job_pass") and pass_report.get("aggregated_report_cid"):
-        return pass_report["aggregated_report_cid"]
-    if not any(isinstance(p, dict) and p.get("pass_nr") == entry.get("job_pass") for p in archive.get("passes") or []):
-      raise LookupError("the archive holds no pass the end entry names")
-    return None
+      raise RuntimeError("the end entry or the archive cannot be read")
+    matching = next((p for p in archive.get("passes") or [] if isinstance(p, dict) and p.get("pass_nr") == entry.get("job_pass")), None)
+    cid = (matching or {}).get("aggregated_report_cid")
+    if isinstance(cid, str) and cid.strip():
+      return cid
+    raise LookupError("the archive holds no aggregate report for the pass the end entry names")
 
   def _v2_report_bytes(self, job_record):
-    """The report bytes of a V2 job's end entry check, or None when they cannot be read (the digest then stays unchecked). The archived
-    aggregate of the entry's pass is the report the entry committed to; the workers' own report CID is the fallback of a job with no archive."""
+    """The report bytes of a V2 job's end entry check, or None when they cannot be read now (the check is then pending, never passed). The
+    archived aggregate of the entry's pass is the report the entry committed to; the workers' own report CID is the fallback of a job with no archive."""
     try:
       try:
         preferred = self._v2_aggregate_cid(job_record)
       except LookupError:
-        return b"no pass of the end entry"  # a readable archive without the entry's pass: no report can match it, so the digest check fails (an empty report is refused)
-      except Exception:
-        preferred = None
+        return b"no aggregate report of the end entry's pass"  # a readable archive that lacks it: no report can match, so the digest check fails (an empty report is refused)
       cid = self._resolve_attestation_report_cid(job_record.get("workers") or {}, preferred_cid=preferred)
       return self._attestation_report_bytes(cid)
     except Exception:
