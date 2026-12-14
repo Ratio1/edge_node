@@ -422,3 +422,20 @@ class TestTenantAssetLinks(_AssetCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestAssetWriteAhead(_AssetCase):
+  def test_registry_decides_before_create_update_archive_unarchive_delete(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    tenant = self.tenant()
+    request = str(uuid4())
+    asset_id = "ta_" + request
+    probe = AdministrativeAuditProbe(self.plugin)
+    for event, operation in (
+        ("created", lambda: self.register(tenant, request_id=request)),
+        ("updated", lambda: self.plugin.update_tenant_asset(self.actor, asset_id, {"notes": "changed"})),
+        ("archived", lambda: self.plugin.archive_tenant_asset(self.actor, asset_id, True)),
+        ("unarchived", lambda: self.plugin.archive_tenant_asset(self.actor, asset_id, False)),
+        ("deleted", lambda: self.plugin.delete_tenant_asset(self.actor, asset_id))):
+      probe.check_change(self, operation, "tenant_asset_" + event, self.asset_rows, tenant_id=tenant,
+                         object_kind="asset", object_id=asset_id)

@@ -75,7 +75,7 @@ class _DraftCase(unittest.TestCase):
       setattr(self.plugin, name, getattr(self.store, name))
     self.plugin._document_store = lambda: self.documents
     self.events = []
-    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
+    self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
     self.repo = CstoreTenantAdministrationStore(self.store, "deployment")
     self.actor = {"account_id": "creator"}
     # RM-127: activation assigns the contract's nodes, which must be configured peers.
@@ -224,6 +224,7 @@ class TestDraftRoles(_DraftCase):
   def test_every_operation_refuses_anyone_but_a_full_portfolio_super_tenant_admin(self):
     draft = self.create()
     ok(self, self.upload(draft["draft_id"]))
+    self.events.clear()
     draft_id = draft["draft_id"]
     calls = {
       "create": lambda actor: self.plugin.create_tenant_draft(actor, str(uuid4()), "X", ["nis2"]),
@@ -273,6 +274,11 @@ class TestDraftValidation(_DraftCase):
     writes, puts = len(self.store.writes), len(self.documents.puts)
     refused(self, call(), status_code, error)
     self.assertEqual((len(self.store.writes), len(self.documents.puts)), (writes, puts))
+
+  def test_create_accepts_a_canonical_non_v4_request_id(self):
+    # Only an id that names an audit decision must be v4; a draft id is not audited.
+    from uuid import uuid1
+    ok(self, self.plugin.create_tenant_draft(self.actor, str(uuid1()), "Acme", ["nis2"]))
 
   def test_create_refuses_malformed_input(self):
     for request_id in ("", "not-a-uuid", str(uuid4()).upper(), None, 7):
@@ -449,23 +455,17 @@ class TestDraftDocuments(_DraftCase):
     self.assertEqual(other["items"]["data_handling"]["document"]["uploaded_by"], "other-sta")
     self.assertEqual(self.documents.puts[1]["document_kind"], "data_handling")
 
-  def test_an_upload_from_any_state_replaces_and_deletes_the_previous_file_after_the_write(self):
+  def test_an_upload_from_any_state_replaces_the_slot_and_retains_the_previous_file(self):
     draft_id = self.create()["draft_id"]
     ok(self, self.update(draft_id, {"items": {"contract": {"state": "awaiting_signature",
                                                            "effective_from": "2026-11-01"}}}))
     first = ok(self, self.upload(draft_id))["items"]["contract"]["document"]["ref"]
-    seen = []
-    delete = self.documents.delete
-
-    def observed_delete(ref):
-      seen.append((ref, self.stored(draft_id)["items"]["contract"]["document"]["ref"]))
-      delete(ref)
-    self.documents.delete = observed_delete
     item = ok(self, self.upload(draft_id, raw=b"%PDF-1.7\n%second copy\n%%EOF\n"))["items"]["contract"]
     self.assertEqual(item["document"]["ref"], "doc-2")
     self.assertEqual((item["state"], item["effective_from"]), ("signed", "2026-11-01"))
-    self.assertEqual(seen, [(first, "doc-2")])
-    self.assertNotIn(first, self.documents.envelopes)
+    self.assertEqual(self.documents.deleted, [])
+    self.assertEqual(self.documents.envelopes[first]["sha256"], hashlib.sha256(CONTRACT_PDF).hexdigest())
+    self.assertEqual(self.stored(draft_id)["items"]["contract"]["document"], item["document"])
 
   def test_the_generated_bytes_may_be_uploaded_as_the_signed_copy(self):
     # RM-128: the generated file may be signed and re-uploaded unchanged; the slot binds it.
@@ -531,6 +531,7 @@ class TestDraftDocuments(_DraftCase):
     # RM-112: a draft with a signed document is kept, so the file here is the unsigned pack.
     draft_id = self.create()["draft_id"]
     ok(self, self.generate(draft_id))
+    self.events.clear()
     present = []
     delete = self.documents.delete
 
@@ -546,16 +547,17 @@ class TestDraftDocuments(_DraftCase):
     self.assertIsNone(self.stored(draft_id))
     refused(self, self.plugin.get_tenant_draft(self.actor, draft_id), 404, "not_found")
     self.assertEqual(self.events, [("tenant_draft_deleted", {"draft_id": draft_id, "actor": "creator",
-                                                             "files_deleted": 1, "engagement_drafts_deleted": 0,
-                                                             "assets_deleted": 0})])
+                                                             "file_count": 1, "child_count": 0})])
 
   def test_a_failed_file_delete_keeps_the_record_for_a_retry(self):
     draft_id = self.create()["draft_id"]
     ok(self, self.generate(draft_id))
+    self.events.clear()
     self.documents.fail_delete = {"doc-1"}
     refused(self, self.plugin.delete_tenant_draft(self.actor, draft_id), 503, "unavailable")
     self.assertIsNotNone(self.stored(draft_id))
-    self.assertEqual(self.events, [])
+    self.assertEqual([event for event, _ in self.events], ["tenant_draft_deleted", "tenant_draft_deleted_failed"])
+    self.assertEqual(self.events[-1][1]["ref_seq"], 1)
     self.documents.fail_delete = set()
     self.assertEqual(ok(self, self.plugin.delete_tenant_draft(self.actor, draft_id))["files_deleted"], 1)
 
@@ -637,31 +639,22 @@ class TestDraftLockAndMissingFiles(_DraftCase):
     self.assertEqual(self.documents.deleted, [])
     self.assertIsNone(self.stored(draft_id))
 
-  def test_a_failed_delete_of_an_unreferenced_file_is_logged_with_its_slot_and_ref(self):
+  def test_replacement_and_refused_attachment_retain_files_for_reconciliation(self):
     draft_id = self.create()["draft_id"]
     ok(self, self.upload(draft_id))
-    logged = []
-    self.plugin.P = lambda message, **kwargs: logged.append((message, kwargs.get("color")))
-    self.documents.fail_delete = {"doc-1"}
     item = ok(self, self.upload(draft_id, raw=b"%PDF-1.7\n%second copy\n%%EOF\n"))["items"]["contract"]
     self.assertEqual(item["document"]["ref"], "doc-2")
-    self.assertEqual(len(logged), 1)
-    message, color = logged[0]
-    self.assertEqual(color, "r")
-    for part in (draft_id, "contract", "doc-1"):
-      self.assertIn(part, message)
-    # The rollback of an upload whose write is refused logs the same way.
-    logged.clear()
+    self.assertEqual(self.documents.deleted, [])
+    self.assertEqual(self.documents.envelopes["doc-1"]["sha256"], hashlib.sha256(CONTRACT_PDF).hexdigest())
     self.set_activation(draft_id)
-    self.documents.fail_delete = {"doc-3"}
     attach = self.plugin._call_tenant_administration
     self.plugin._call_tenant_administration = lambda operation, actor, **kwargs: (
       {"success": True, "status_code": 200, "data": {"accountId": "creator"}}
       if operation == "authorize_tenant_draft_upload" else attach(operation, actor, **kwargs))
     refused(self, self.upload(draft_id, "data_handling", SCHEDULE_PDF), 409, "draft_locked")
-    self.assertEqual(len(logged), 1)
-    for part in (draft_id, "data_handling", "doc-3"):
-      self.assertIn(part, logged[0][0])
+    self.assertEqual(self.documents.deleted, [])
+    self.assertEqual(self.documents.envelopes["doc-3"]["sha256"], hashlib.sha256(SCHEDULE_PDF).hexdigest())
+    self.assertIsNone(self.stored(draft_id)["items"]["data_handling"]["document"])
 
 
 class TestGeneratedDocuments(_DraftCase):
@@ -697,25 +690,18 @@ class TestGeneratedDocuments(_DraftCase):
     self.assertIn("item:contract", draft["completeness"]["missing"])
     self.assertEqual(ok(self, self.plugin.list_tenant_drafts(self.actor))[0]["items_done"], 0)
     refused(self, self.plugin.download_tenant_draft_document(self.actor, draft_id, "contract"), 404, "not_found")
-    self.assertEqual(self.events, [])
+    self.assertEqual([event for event, _ in self.events], ["document_uploaded"])
 
-  def test_generation_transitions_and_replaces_the_previous_generated_file_after_the_write(self):
+  def test_generation_transitions_and_retains_the_previous_generated_file(self):
     draft_id = self.create()["draft_id"]
     ok(self, self.update(draft_id, {"items": {"contract": {"state": "awaiting_signature"}}}))
     self.assertEqual(ok(self, self.generate(draft_id))["items"]["contract"]["state"], "generated")
-    seen = []
-    delete = self.documents.delete
-
-    def observed_delete(ref):
-      seen.append((ref, self.stored(draft_id)["items"]["contract"]["generated"]["ref"]))
-      delete(ref)
-    self.documents.delete = observed_delete
     snapshot = snapshot_of(PLAN, v=2)
     second = ok(self, self.generate(draft_id, raw=SCHEDULE_PDF, snapshot=snapshot))["items"]["contract"]
     self.assertEqual((second["state"], second["generated"]["ref"]), ("generated", "doc-2"))
     self.assertEqual(second["generated"]["snapshot_sha256"], hashlib.sha256(snapshot.encode("utf-8")).hexdigest())
-    self.assertEqual(seen, [("doc-1", "doc-2")])
-    self.assertNotIn("doc-1", self.documents.envelopes)
+    self.assertEqual(self.stored(draft_id)["items"]["contract"]["generated"], second["generated"])
+    self.assertEqual(self.documents.envelopes["doc-1"]["sha256"], hashlib.sha256(GENERATED_PDF).hexdigest())
     # An update may set the item missing or awaiting_signature, both keep the block; `generated` is
     # never set by an update.
     draft = ok(self, self.update(draft_id, {"items": {"contract": {"state": "missing"}}}))
@@ -733,7 +719,7 @@ class TestGeneratedDocuments(_DraftCase):
     refused(self, self.generate(draft_id), 409, "already_signed")
     self.assertEqual((len(self.store.writes), len(self.documents.puts)), (writes, puts))
     self.assertEqual(self.stored(draft_id), row)
-    self.assertEqual(self.documents.deleted, ["doc-1"])
+    self.assertEqual(self.documents.deleted, [])
     # The stored shape is checked: a `generated` item without its block is not readable.
     row["items"]["contract"].update(state="generated", document=None, generated=None)
     with self.assertRaises(TenantStoreError):
@@ -777,8 +763,8 @@ class TestGeneratedDocuments(_DraftCase):
     self.documents.fail = True
     refused(self, self.generate(draft_id), 503, "unavailable")
 
-  def test_a_refused_attach_discards_the_stored_file(self):
-    # The marker set between the authorization and the locked write: the file goes, the row is kept.
+  def test_a_refused_attach_retains_the_stored_file(self):
+    # A marker set between authorization and the locked write prevents the attachment.
     draft_id = self.create()["draft_id"]
     self.set_activation(draft_id)
     attach = self.plugin._call_tenant_administration
@@ -786,7 +772,8 @@ class TestGeneratedDocuments(_DraftCase):
       {"success": True, "status_code": 200, "data": {"accountId": "creator"}}
       if operation == "authorize_generated_document" else attach(operation, actor, **kwargs))
     refused(self, self.generate(draft_id), 409, "draft_locked")
-    self.assertEqual((len(self.documents.puts), self.documents.deleted), (1, ["doc-1"]))
+    self.assertEqual((len(self.documents.puts), self.documents.deleted), (1, []))
+    self.assertEqual(self.documents.envelopes["doc-1"]["sha256"], hashlib.sha256(GENERATED_PDF).hexdigest())
     self.assertIsNone(self.stored(draft_id)["items"]["contract"]["generated"])
 
 
@@ -1020,6 +1007,7 @@ class TestDraftRelease(_ActivationCase):
   def test_release_removes_the_pending_tenant_keeps_the_files_and_frees_them(self):
     draft_id, request_id = self.ready(), str(uuid4())
     prepared = ok(self, self.activate(draft_id, request_id))
+    self.events.clear()
     self.store.grant("acme.admin", prepared["tenantId"])
     result = ok(self, self.plugin.release_tenant_draft_activation({"account_id": "other-sta"}, draft_id))
     released = result["released"]
@@ -1035,7 +1023,7 @@ class TestDraftRelease(_ActivationCase):
     self.assertEqual(row["last_release"], released)
     self.assertTrue(all(item["state"] == "signed" for item in row["items"].values()))
     self.assertEqual(self.events, [("tenant_draft_activation_released",
-                                    {"draft_id": draft_id, "actor": "other-sta", "rows_deleted": 3})])
+                                    {"draft_id": draft_id, "actor": "other-sta", "request_id": request_id})])
     # A retry answers the release again, without a second event.
     self.assertEqual(ok(self, self.plugin.release_tenant_draft_activation(self.actor, draft_id))["released"], released)
     self.assertEqual(len(self.events), 1)
@@ -1076,7 +1064,7 @@ class TestDraftRelease(_ActivationCase):
     self.assertIsNone(row["activation"])
     self.assertTrue(all(item["state"] == "missing" and item["document"] is None for item in row["items"].values()))
     self.assertEqual(self.events[-1], ("tenant_draft_activation_released",
-                                       {"draft_id": draft_id, "actor": "creator", "rows_deleted": 0}))
+                                       {"draft_id": draft_id, "actor": "creator", "request_id": released["request_id"]}))
     self.assertEqual(ok(self, self.plugin.delete_tenant_draft(self.actor, draft_id))["files_deleted"], 0)
 
   def test_release_after_the_tenant_was_deleted_removes_no_row_and_empties_the_items(self):
@@ -1125,6 +1113,7 @@ class TestDraftRelease(_ActivationCase):
   def test_a_release_resumed_after_its_receipt_went_keeps_the_ids_and_the_files(self):
     draft_id, request_id = self.ready(), str(uuid4())
     prepared = ok(self, self.activate(draft_id, request_id))
+    self.events.clear()
     # Stop after the receipt delete, before the marker is cleared.
     service_store = self.plugin._execution_service().store
     real_put = type(service_store).put
@@ -1140,13 +1129,13 @@ class TestDraftRelease(_ActivationCase):
     self.assertEqual(released["tenant_id"], prepared["tenantId"])
     self.assertIsNone(self.stored(draft_id)["activation"])
     self.assertTrue(all(item["state"] == "signed" for item in self.stored(draft_id)["items"].values()))
-    # The crashed call emitted nothing; the call that clears the marker emits the one event, with
-    # only its own deletes counted.
-    self.assertEqual(self.events, [("tenant_draft_activation_released",
-                                    {"draft_id": draft_id, "actor": "creator", "rows_deleted": 0})])
-    # A further call answers the release again and emits nothing.
+    self.assertEqual([event for event, _ in self.events],
+                     ["tenant_draft_activation_released", "tenant_draft_activation_released_failed",
+                      "tenant_draft_activation_released"])
+    self.assertEqual(self.events[1][1]["ref_seq"], 1)
+    self.assertEqual(self.events[-1][1], {"draft_id": draft_id, "actor": "creator", "request_id": request_id})
     self.assertEqual(ok(self, self.plugin.release_tenant_draft_activation(self.actor, draft_id))["released"], released)
-    self.assertEqual(len(self.events), 1)
+    self.assertEqual(len(self.events), 3)
 
   def test_tenant_delete_lists_every_tenant_document(self):
     for combined, count in ((False, 3), (True, 1)):
@@ -1392,3 +1381,28 @@ class TestDraftStoreKind(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestReleaseWriteAhead(_ActivationCase):
+  def test_normal_release_and_resume_guard_first_change_and_replay(self):
+    from .audit_fixtures import AdministrativeAuditProbe
+    draft_id, request = self.ready(), str(uuid4())
+    ok(self, self.activate(draft_id, request))
+    probe = AdministrativeAuditProbe(self.plugin)
+    release = lambda: self.plugin.release_tenant_draft_activation({"account_id": "other-sta"}, draft_id)
+    state = lambda: (self.store.data, self.documents.envelopes)
+    original = CstoreTenantAdministrationStore.put
+
+    def stop_before_clear(store, kind, *ids, record):
+      if kind == "tenant_draft" and record["activation"] is None:
+        raise TenantStoreError("interrupted")
+      return original(store, kind, *ids, record=record)
+    with patch.object(CstoreTenantAdministrationStore, "put", stop_before_clear):
+      refused(self, release(), 503, "unavailable")
+    decision, failure = probe.entries()
+    self.assertEqual((failure["action"], failure["ref_seq"]), ("tenant_draft_activation_released_failed", decision["seq"]))
+    probe.check_change(self, release, "tenant_draft_activation_released", state, actor="other-sta",
+                       object_kind="tenant_draft", object_id=draft_id)
+    before = probe.entries()
+    ok(self, release())
+    self.assertEqual(probe.entries(), before)

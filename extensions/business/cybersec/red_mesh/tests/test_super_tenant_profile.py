@@ -37,7 +37,7 @@ class _ProfileCase(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
     self.events = []
-    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
+    self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
     self.actor = {"account_id": "creator"}
 
   def get(self, actor=None):
@@ -61,6 +61,10 @@ class TestProfileRecord(_ProfileCase):
     self.assertEqual(self.events, [])
 
   def test_a_partial_update_writes_the_row_with_its_attribution_and_is_audited_by_key(self):
+    del self.plugin._log_audit_event
+    self.plugin.cfg_instance_id = "jobs"
+    self.plugin.ee_addr = "test-node"
+    self.plugin._audit_log = []
     profile = ok(self, self.update({"legal_name": " RedMesh Security SRL ", "contact_email": PROVIDER["contact_email"]}))
     self.assertEqual(profile, {**EMPTY, "legal_name": PROVIDER["legal_name"], "contact_email": PROVIDER["contact_email"],
                                "updated_by": "creator", "updated_at": profile["updated_at"]})
@@ -68,19 +72,24 @@ class TestProfileRecord(_ProfileCase):
     row = self.store.data[PROFILE_KEY]
     self.assertEqual((row["kind"], row["ids"], row["namespace"]), ("super_tenant_profile", ["deployment"], "deployment"))
     # The keys that changed, never their values.
-    self.assertEqual(self.events, [("super_tenant_profile_updated",
-                                    {"actor": "creator", "changed": ["contact_email", "legal_name"]})])
+    decision, = self.plugin._audit_store().list()["entries"]
+    self.assertEqual(decision["action"], "super_tenant_profile_updated")
+    self.assertEqual(decision["actor"]["account_id"], "creator")
+    self.assertEqual(self.plugin._audit_log[-1]["changed"], ["contact_email", "legal_name"])
+    self.assertNotIn(PROVIDER["legal_name"], json.dumps([decision, self.plugin._audit_log]))
     self.assertEqual(ok(self, self.get()), profile)
     # The other fields are kept; another Super-Tenant Admin's update is attributed to them.
     again = ok(self, self.update({"signer_name": PROVIDER["signer_name"]}, actor={"account_id": "other-sta"}))
     self.assertEqual((again["legal_name"], again["signer_name"], again["updated_by"]),
                      (PROVIDER["legal_name"], PROVIDER["signer_name"], "other-sta"))
-    self.assertEqual(self.events[-1], ("super_tenant_profile_updated", {"actor": "other-sta", "changed": ["signer_name"]}))
+    second = self.plugin._audit_store().list()["entries"][-1]
+    self.assertEqual((second["action"], second["actor"]["account_id"]), ("super_tenant_profile_updated", "other-sta"))
+    self.assertEqual(self.plugin._audit_log[-1]["changed"], ["signer_name"])
     # Unchanged values write nothing and audit nothing.
-    writes, events = len(self.store.writes), len(self.events)
+    writes, events = len(self.store.writes), len(self.plugin._audit_store().list()["entries"])
     self.assertEqual(ok(self, self.update({"signer_name": PROVIDER["signer_name"]})), again)
     self.assertEqual(ok(self, self.update({})), again)
-    self.assertEqual((len(self.store.writes), len(self.events)), (writes, events))
+    self.assertEqual((len(self.store.writes), len(self.plugin._audit_store().list()["entries"])), (writes, events))
     # Emptiness is allowed; the full block round-trips.
     cleared = ok(self, self.update({"legal_name": ""}))
     self.assertEqual((cleared["legal_name"], cleared["updated_by"]), ("", "creator"))

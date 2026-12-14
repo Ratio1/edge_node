@@ -17,9 +17,9 @@ class TestRegressionScenarios(unittest.TestCase):
 
   def test_archive_retry_after_partial_failure(self):
     """Bounded retry recovers a transient archive verification failure."""
-    host = MagicMock()
-    host.P = MagicMock()
-    host._log_audit_event = MagicMock()
+    from .audit_fixtures import AuditOwner, install_audit_store
+    host = AuditOwner(_stream_id="namespace", cfg_instance_id="jobs", ee_addr="test-node")
+    install_audit_store(host, self._get_plugin_class())
     attempts = {"count": 0}
 
     def _operation():
@@ -38,7 +38,53 @@ class TestRegressionScenarios(unittest.TestCase):
 
     self.assertEqual(result["job_id"], "job-1")
     self.assertEqual(attempts["count"], 2)
-    host._log_audit_event.assert_any_call("retry_attempt", {"action": "archive_verify", "attempt": 1, "attempts": 3})
+    entries = host._audit_store().list()["entries"]
+    self.assertEqual([entry["action"] for entry in entries], ["retry_attempt", "retry_recovered"])
+
+  def test_unrecorded_retry_decision_never_stops_the_second_attempt(self):
+    # RM-308: a missed audit entry never aborts a bounded retry.
+    from .audit_fixtures import AuditOwner, install_audit_store
+    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+    host = AuditOwner(_stream_id="namespace", cfg_instance_id="jobs", ee_addr="test-node")
+    install_audit_store(host, self._get_plugin_class())
+    attempts = MagicMock(return_value=None)
+    host._audit_store = MagicMock(side_effect=AuditStoreError("fixture failure"))
+    self.assertIsNone(run_bounded_retry(host, "archive_verify", 2, attempts))
+    self.assertEqual(attempts.call_count, 2)
+
+
+  def test_failed_recovery_append_does_not_repeat_a_successful_callback(self):
+    from .audit_fixtures import AuditOwner, install_audit_store
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
+    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditStoreError
+    from unittest.mock import patch
+    host = AuditOwner(_stream_id="namespace", cfg_instance_id="jobs", ee_addr="test-node")
+    install_audit_store(host, self._get_plugin_class())
+    callback = MagicMock(side_effect=[False, True, True])
+    append = CstoreAuditStore.append
+    def fail_recovery(store, body):
+      if body["action"] == "retry_recovered":
+        raise AuditStoreError("fixture refusal")
+      return append(store, body)
+
+    with patch.object(CstoreAuditStore, "append", fail_recovery):
+      self.assertIs(run_bounded_retry(host, "fixture", 3, callback), True)  # RM-308: fail-open
+    self.assertEqual(callback.call_count, 2)
+    self.assertEqual([e["action"] for e in host._audit_store().list()["entries"]], ["retry_attempt"])
+
+  def test_callback_failure_text_stays_out_of_process_memory_and_durable_sinks(self):
+    from .audit_fixtures import AuditOwner, install_audit_store
+    marker = "fixture-only-private-error"
+    host = AuditOwner(_stream_id="namespace", cfg_instance_id="jobs", ee_addr="test-node",
+                      P=MagicMock(), _audit_log=[])
+    install_audit_store(host, self._get_plugin_class())
+    callback = MagicMock(side_effect=RuntimeError(marker))
+    self.assertIsNone(run_bounded_retry(host, "fixture", 1, callback))
+    entries = host._audit_store().list()["entries"]
+    self.assertEqual([entry["action"] for entry in entries], ["retry_exhausted"])
+    self.assertNotIn(marker, repr([host.P.call_args_list, host._audit_log, entries]))
+    self.assertEqual(host._audit_log[0]["error"], "operation_failed")
+
 
   def test_stale_write_conflict_detection_regression(self):
     """Revision mismatch still produces a stale-write audit event."""

@@ -80,6 +80,7 @@ from sqlfluff.core import Linter # TODO: move sql linter to a child serving proc
 from extensions.serving.mixins_llm import LlmTokenizerMixin, LlmModelMixin
 from extensions.serving.mixins_llm.llm_utils import LlmCT
 from extensions.utils.jeeves.jeeves_utils import _JeevesUtilsMixin
+from extensions.utils.private_inference import PRIVATE_INFERENCE, is_private_inference_input
 
 from naeural_core.serving.base import ModelServingProcess as BaseServingProcess
 
@@ -127,6 +128,9 @@ _CONFIG = {
   "DEFAULT_NUM_BEAMS" : 1,
   "SKIP_ERRORS"           : True,
   "RELEVANT_SIGNATURES": None,
+  # Private inference profiles may suppress prompt and completion values from logs.
+  # The default preserves existing diagnostics for current serving profiles.
+  "REDACT_CONTENT_LOGS": False,
   "GENERATION_SEED": 42,  # Seed for generation, can be set to None for random seed
   "DETERMINISTIC_MODE": False,  # If True, will use deterministic algorithms in PyTorch
 
@@ -445,20 +449,37 @@ class BaseLlmServing(
       self.P(f"[DEBUG]Skipping irrelevant signature: {normalized_signature}. Relevant signatures: {self.get_relevant_signatures()}", color='y')
       return False
 
-    jeeves_content = input_dict.get(self.ct.JeevesCt.JEEVES_CONTENT, {})
-    if not jeeves_content:
-      self.P(f"[DEBUG]No jeeves content found in input: {self.shorten_str(input_dict)}", color='y')
+    # A worker can restart under the same name while a loopback request is queued.
+    marker = input_dict.get(PRIVATE_INFERENCE, False)
+    if type(marker) is not bool:
       return False
-    self.P(f"[DEBUG]Extracted jeeves content for relevance check: {self.shorten_str(jeeves_content)}", color='g')
-    # Every LLM serving on the node sees every 'LLM' request. A request tagged
-    # with a serving name is relevant only to that serving; untagged requests
-    # keep the legacy any-serving behavior.
+    private = is_private_inference_input(input_dict)
+    if private and (self.cfg_redact_content_logs is not True
+                    or getattr(self, 'cfg_verbose_model_logs', None) is not False):
+      return False
+    jeeves_content = input_dict.get(self.ct.JeevesCt.JEEVES_CONTENT, {})
+    if private and (not isinstance(jeeves_content, dict) or not jeeves_content):
+      return False
+    if not jeeves_content:
+      if self.cfg_redact_content_logs:
+        self.P("[DEBUG]No jeeves content found in input.", color='y')
+      else:
+        self.P(f"[DEBUG]No jeeves content found in input: {self.shorten_str(input_dict)}", color='y')
+      return False
+    # Match the serving manager's exact uppercase name before logging content.
+    # Whitespace can be part of a worker's instance ID.
     target_serving = jeeves_content.get('TARGET_SERVING_NAME')
     if isinstance(target_serving, str) and target_serving.strip():
-      own_name = str(getattr(self, 'server_name', '') or '').strip().upper()
-      if target_serving.strip().upper() != own_name:
-        self.P(f"[DEBUG]Skipping request targeted at serving '{target_serving}' (this serving is '{own_name}')", color='y')
+      own_name = str(getattr(self, 'server_name', '') or '').upper()
+      if target_serving.upper() != own_name:
+        self.P("[DEBUG]Skipping request for another serving.", color='y')
         return False
+    elif private:
+      return False
+    if self.cfg_redact_content_logs:
+      self.P("[DEBUG]Extracted jeeves content for relevance check.", color='g')
+    else:
+      self.P(f"[DEBUG]Extracted jeeves content for relevance check: {self.shorten_str(jeeves_content)}", color='g')
     return self.check_supported_request_type(message_data=jeeves_content)
 
   def process_predict_kwargs(self, predict_kwargs: dict):
@@ -581,7 +602,9 @@ class BaseLlmServing(
       predict_kwargs = self.process_predict_kwargs(predict_kwargs)
 
       if not isinstance(messages, list):
-        msg = f"Each input must have a list of messages. Received {type(messages)}: {self.shorten_str(inp)}"
+        msg = f"Each input must have a list of messages. Received {type(messages)}."
+        if not self.cfg_redact_content_logs:
+          msg = f"{msg} Input: {self.shorten_str(inp)}"
         self.maybe_exception(msg)
       # endif messages not list
 
@@ -705,8 +728,11 @@ class BaseLlmServing(
     fatal = {"PRS", "TMP"}
     has_fatal = any(getattr(v, "rule_code", lambda: None)() in fatal for v in linted.violations)
     if has_fatal:
-      # self.P(f"Invalid SQL: {text}", color='r')
-      self.P(f"Violations: {linted.violations}", color='r')
+      if self.cfg_redact_content_logs:
+        self.P("Generated SQL failed validation.", color='r')
+      else:
+        # self.P(f"Invalid SQL: {text}", color='r')
+        self.P(f"Violations: {linted.violations}", color='r')
     else:
       self.P(f"Valid SQL", color='g')
 
@@ -735,8 +761,11 @@ class BaseLlmServing(
     try:
       regex = re.compile(valid_condition, re.I | re.X | re.M)
       return bool(regex.fullmatch(text))
-    except:
-      self.P(f"Invalid regex condition: {valid_condition}", color='r')
+    except Exception:
+      if self.cfg_redact_content_logs:
+        self.P("Invalid regex condition configured.", color='r')
+      else:
+        self.P(f"Invalid regex condition: {valid_condition}", color='r')
     return False
 
   def extract_sql(self, text: str):
@@ -904,9 +933,19 @@ class BaseLlmServing(
         valid_condition = results[idx_orig][1]
         process_method = results[idx_orig][2]
         current_text = text_lst[idx_curr]
-        self.P(f"Checking condition for object {idx_orig}:\nvalid:`{valid_condition}`|process:`{process_method}`|text:\n{current_text}")
+        if self.cfg_redact_content_logs:
+          self.P(
+            f"Checking generated result {idx_orig}: "
+            f"condition_configured={valid_condition is not None}, "
+            f"process_configured={process_method is not None}."
+          )
+        else:
+          self.P(f"Checking condition for object {idx_orig}:\nvalid:`{valid_condition}`|process:`{process_method}`|text:\n{current_text}")
         current_text = self.maybe_process_text(current_text, process_method)
-        self.P(f"Processed text:\n{current_text}")
+        if self.cfg_redact_content_logs:
+          self.P(f"Processed generated result {idx_orig} (length={len(current_text)}).")
+        else:
+          self.P(f"Processed text:\n{current_text}")
         if ((len(current_text) > 0 and (valid_condition is None or self.check_condition(current_text, valid_condition)))
             or tries >= max_tries):
           # If the condition is satisfied, we can decode the text.
@@ -972,7 +1011,10 @@ class BaseLlmServing(
       self.processed_requests.add(additional[LlmCT.REQUEST_ID])
 
     if len(text_lst) > 0:
-      self.P(f"Found batch text prediction for {len(text_lst)} texts:\n{self.shorten_str(text_lst)}")
+      if self.cfg_redact_content_logs:
+        self.P(f"Found batch text prediction for {len(text_lst)} texts.")
+      else:
+        self.P(f"Found batch text prediction for {len(text_lst)} texts:\n{self.shorten_str(text_lst)}")
     for i, decoded in enumerate(text_lst):
       dct_result = {
         "IS_VALID": True,

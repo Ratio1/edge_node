@@ -176,6 +176,7 @@ class Node:
     # The served ages of each completed operation's repair schedule, as _init_deployment_operations creates them.
     self._operations_repaired = {}
     self._operations_sent_at = {}
+    self._reviewed_start_timing = {}  # This fixture advances operations without running startup.
     self._verified_operation_records = OrderedDict()  # as _init_deployment_operations creates it
     self._verified_operation_records_lock = threading.Lock()
     # The operations worker's custody waits, as _init_deployment_operations creates them; without it a pass of
@@ -200,6 +201,8 @@ class Node:
 
   def time(self):
     return self.state.now
+
+  _reviewed_start_clock = time  # Advance reviewed retries with the fixture clock.
 
   def storage(self, namespace):
     if namespace in ('DAUTH_JOB_SECRET_REVISIONS', 'DAUTH_JOB_SECRETS'):

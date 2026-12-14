@@ -37,46 +37,46 @@ def contract_result(operation):
     return {"success": False, "status": "error", "status_code": 503, "error": "unavailable"}
 
 
-def store_contract(documents, *, filename, content_b64, uploaded_by, now_fn=None):
+def store_contract(documents, *, filename, content_b64, uploaded_by, now_fn=None, before_write=None):
   """Validate one contract (PDF only) and store it; return its document reference."""
-  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal=None,
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, before_write=before_write, refusal=None,
                 envelope_fields={"schema_version": "1.0"})
 
 
 def store_draft_document(documents, *, draft_id, document_kind, filename, content_b64, uploaded_by,
-                         now_fn=None):
+                         now_fn=None, before_write=None):
   """RM-109. One signed tenant-draft document, checked as a contract; return its document reference.
 
   The envelope is the contract's at `schema_version` 1.1, naming the draft and the slot; the
   reference keeps the contract's key set (the slot it sits in names its kind). Any failed check is
   `contract_invalid` for the contract slot and `document_invalid` for the other two.
   """
-  return _store(documents, filename, content_b64, uploaded_by, now_fn,
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, before_write=before_write,
                 refusal="contract_invalid" if document_kind == "contract" else "document_invalid",
                 envelope_fields={"schema_version": "1.1", "document_kind": document_kind, "draft_id": draft_id})
 
 
-def store_engagement_pack(documents, *, engagement_draft_id, filename, content_b64, uploaded_by, now_fn=None):
+def store_engagement_pack(documents, *, engagement_draft_id, filename, content_b64, uploaded_by, now_fn=None, before_write=None):
   """RM-109 phase 4. The signed engagement pack of an engagement draft, checked as a contract. The
   envelope is the 1.1 draft envelope naming the engagement draft and the `engagement_pack` slot; no
   tenant draft or tenant is named, since none may exist yet. Any failed check is `document_invalid`."""
-  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="document_invalid",
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, before_write=before_write, refusal="document_invalid",
                 envelope_fields={"schema_version": "1.1", "document_kind": "engagement_pack",
                                  "engagement_draft_id": engagement_draft_id})
 
 
 def store_tenant_contract_document(documents, *, tenant_id, contract_id, filename, content_b64, uploaded_by,
-                                   now_fn=None):
+                                   now_fn=None, before_write=None):
   """RM-133. The signed copy of a further contract of an active tenant (a contract draft), checked
   as a contract. The envelope is the 1.1 draft envelope naming the tenant and the contract id in the
   `contract` slot (no `draft_id`): no other resolver accepts it. Any failed check is `contract_invalid`."""
-  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="contract_invalid",
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, before_write=before_write, refusal="contract_invalid",
                 envelope_fields={"schema_version": "1.1", "document_kind": "contract", "tenant_id": tenant_id,
                                  "contract_id": contract_id})
 
 
 def store_generated_document(documents, *, draft_id, engagement_draft_id, document_kind, filename, content_b64,
-                             snapshot, uploaded_by, now_fn=None, tenant_id=None, contract_id=None):
+                             snapshot, uploaded_by, now_fn=None, tenant_id=None, contract_id=None, before_write=None):
   """RM-110. The unsigned pack the Navigator rendered, checked as a contract, stored with the
   baseline it was rendered from in ONE envelope: the 1.1 draft envelope naming the draft (a tenant
   draft's `draft_id` or an engagement draft's `engagement_draft_id`) and the slot, `role: generated`,
@@ -86,7 +86,7 @@ def store_generated_document(documents, *, draft_id, engagement_draft_id, docume
   # RM-133: the third id form, a contract draft of an active tenant.
   binding = ({"draft_id": draft_id} if draft_id else {"engagement_draft_id": engagement_draft_id} if engagement_draft_id
              else {"tenant_id": tenant_id, "contract_id": contract_id})
-  document = _store(documents, filename, content_b64, uploaded_by, now_fn,
+  document = _store(documents, filename, content_b64, uploaded_by, now_fn, before_write=before_write,
                     refusal="contract_invalid" if document_kind == "contract" else "document_invalid",
                     envelope_fields={"schema_version": "1.1", "document_kind": document_kind, **binding,
                                      "role": "generated", "snapshot": snapshot})
@@ -98,6 +98,13 @@ def store_branding_logo(documents, *, filename, content_b64, uploaded_by, now_fn
   of this store's kind naming the `branding_logo` slot and nothing else, so no contract or draft
   resolver accepts it (and a contract resolver refuses its mime anyway). Every refusal is
   `logo_invalid`; nothing is written before every check passed."""
+  validate_branding_logo(filename, content_b64)
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="logo_invalid",
+                envelope_fields={"schema_version": "1.1", "document_kind": "branding_logo"}, accepted=LOGO_FORMATS)
+
+
+def validate_branding_logo(filename, content_b64):
+  """Check logo bytes before the write-ahead decision or document-store write."""
   # Refused before decoding when the text alone is over the cap (base64 is 4 chars per 3 bytes).
   if not isinstance(content_b64, str) or len(content_b64) > (LOGO_MAX_BYTES + 2) // 3 * 4:
     raise ContractRefused(400, "logo_invalid")
@@ -109,8 +116,6 @@ def store_branding_logo(documents, *, filename, content_b64, uploaded_by, now_fn
   if (document.size_bytes > LOGO_MAX_BYTES or size is None
       or not (0 < size[0] <= LOGO_MAX_WIDTH and 0 < size[1] <= LOGO_MAX_HEIGHT)):
     raise ContractRefused(400, "logo_invalid")
-  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="logo_invalid",
-                envelope_fields={"schema_version": "1.1", "document_kind": "branding_logo"}, accepted=LOGO_FORMATS)
 
 
 def store_account_certificate(documents, *, account_id, qualification_id, filename, content_b64, uploaded_by,
@@ -168,7 +173,7 @@ def image_size(raw, mime):
 
 
 def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, envelope_fields,
-           accepted=CONTRACT_FORMATS, kind=CONTRACT_KIND, max_bytes=None):
+           accepted=CONTRACT_FORMATS, kind=CONTRACT_KIND, max_bytes=None, before_write=None):
   try:
     document = validate_document(filename, content_b64, accepted=accepted)
   except AuthorizationUploadError as exc:
@@ -182,6 +187,11 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
     "uploaded_at": uploaded_at, "uploaded_by": uploaded_by,
     "content_b64": content_b64 if isinstance(content_b64, str) else "",
   }
+  if before_write is not None:
+    change = {"sha256": document.sha256_hex, "kind": envelope_fields.get("document_kind", "contract")}
+    if "snapshot" in envelope_fields:
+      change["snapshot_sha256"] = hashlib.sha256(envelope_fields["snapshot"].encode("utf-8")).hexdigest()
+    before_write(change)
   ref = documents.put(envelope)
   return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}
 
