@@ -1421,9 +1421,9 @@ class TestPhase1ConfigCID(unittest.TestCase):
 
   def test_a_refused_launch_announces_nothing_as_started_on_either_path(self):
     """C1: the start proof comes first. A launch the gate refuses (a start-up check code or a revert), or the V1 start attestation refuses,
-    writes no `started` timeline event, emits no `redmesh.job.started` and leaves no job record."""
+    writes no `started` timeline event, emits no `redmesh.job.started` and leaves no job record. (Recording off is V1: see the next test.)"""
     entry = {"seq": 4, "entry_hash": "a" * 64}
-    cases = [("sender_mismatch", True), ("chain_id_mismatch", True), ("reverted", True), (None, False)]
+    cases = [("sender_mismatch", True), ("chain_id_mismatch", True), ("reverted", True)]
     for reason, recording in cases:
       plugin = self._build_mock_plugin(job_id="test-job-refused")
       if recording:
@@ -1443,6 +1443,18 @@ class TestPhase1ConfigCID(unittest.TestCase):
       self.assertNotIn("started", announced, label)
       lifecycle.assert_not_called()
       self.assertFalse(plugin.chainstore_hset.called, label)
+
+  def test_recording_off_a_failed_v1_start_attestation_still_announces_started_as_v1_did(self):
+    """Codex 6: recording off is V1 exactly. V1 announced the start before it asked for the attestation, so a failed attestation refuses
+    the launch (no job record) but `started` was already emitted."""
+    plugin = self._build_mock_plugin(job_id="test-job-refused")
+    plugin._submit_redmesh_job_start_attestation = MagicMock(return_value=None)
+    with patch("extensions.business.cybersec.red_mesh.services.launch_api.emit_lifecycle_event") as lifecycle:
+      result = self._launch_network(plugin, blockchain_attestation_enabled=True)
+    self.assertEqual(result["error"], "attestation_failed")
+    self.assertIn("started", [c.args[1] for c in plugin._emit_timeline_event.call_args_list])
+    self.assertEqual([c.kwargs["event_type"] for c in lifecycle.call_args_list], ["redmesh.job.started"])
+    self.assertFalse(plugin.chainstore_hset.called)
 
   def test_launch_persists_start_record_when_enabled(self):
     plugin = _recording(self._build_mock_plugin(job_id="test-job-attestation-start"))

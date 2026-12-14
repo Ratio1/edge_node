@@ -1519,12 +1519,27 @@ def announce_launch(
   request_seq = None
   recording = audit_chainref.recording_on(owner)
   redmesh_job_start_attestation = None
+
+  def announce_started():
+    owner._emit_timeline_event(job_specs, "started", "Scan started", actor=owner.ee_id, actor_type="node")
+    emit_lifecycle_event(
+      owner,
+      job_specs,
+      event_type="redmesh.job.started",
+      event_action="started",
+      event_outcome="success",
+      pass_nr=1,
+    )
+
+  announced = False
   if blockchain_attestation_enabled and recording:
     refusal, request_seq = job_chain.gate_launch(owner, job_specs, actor=created_by_id)
     if refusal is not None:
       audit_launch_failure(refusal["reason"] if refusal["reason"] != "audit_unavailable" else "attestation_failed", request_seq=request_seq)
       return refusal
   elif blockchain_attestation_enabled:
+    announce_started()  # recording off is V1 exactly: the start is announced before the attestation is asked for
+    announced = True
     try:
       redmesh_job_start_attestation = owner._submit_redmesh_job_start_attestation(
         job_id=job_id,
@@ -1560,15 +1575,8 @@ def announce_launch(
         "detail": f"Required job-start blockchain attestation failed (attestation status: {attestation_status_code(owner)})",
       }
 
-  owner._emit_timeline_event(job_specs, "started", "Scan started", actor=owner.ee_id, actor_type="node")
-  emit_lifecycle_event(
-    owner,
-    job_specs,
-    event_type="redmesh.job.started",
-    event_action="started",
-    event_outcome="success",
-    pass_nr=1,
-  )
+  if not announced:
+    announce_started()
   if redmesh_job_start_attestation:
     owner._emit_timeline_event(
       job_specs, "blockchain_submit",
