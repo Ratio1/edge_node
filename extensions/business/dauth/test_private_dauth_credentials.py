@@ -187,8 +187,14 @@ class PrivateDauthIssuerTests(unittest.TestCase):
         self.assertEqual(reply["EE_SENDER"], server.address)
         return reply
 
+      # The holder expects an authenticated password to arrive with its own broker identity.
+      broker = {"EE_MQTT_HOST": issuer.os_environ["EE_MQTT_HOST_SEED"], "EE_MQTT_USER": "fixture-mqtt-user",
+                "EE_MQTT_PORT": 8883, "EE_SECURED": True}
+      issuer.os_environ.update(broker)
       holder = core_api.RuntimeDauthCredentials()
-      holder.accept({**self.values, "EE_SUPERVISOR": True})
+      initial = holder.accept({**broker, **self.values, "EE_SUPERVISOR": True})
+      self.assertIsNotNone(initial)
+      self.assertTrue(holder.get("EE_MQTT") == self.values["EE_MQTT"])
       issuer.global_shmem[core_api.DAUTH_CREDENTIALS_KEY] = holder
       with patch.object(dauth_mixin, "runtime_dauth_credentials", core_api):
         issuer._dauth_server_enabled = True  # Supply the result of the registry refresh without network access.
@@ -216,7 +222,9 @@ class PrivateDauthIssuerTests(unittest.TestCase):
         issuer.os_environ.update(self.values)
         issuer.fetch_node_tags = lambda **kwargs: self.values
         rotated_password = secrets.token_hex(24)
-        holder.accept({"EE_MQTT": rotated_password, "EE_SUPERVISOR": False})
+        rotated = holder.accept({**broker, "EE_MQTT": rotated_password, "EE_SUPERVISOR": False})
+        self.assertIsNotNone(rotated)  # Exercise a valid credential replacement and role downgrade together.
+        self.assertTrue(holder.get("EE_MQTT") == rotated_password)
         auth = signed_reply()[dAuth.DAUTH_SUBKEY]
         self.assertNotIn("EE_GITVER", auth)
         self.assertTrue(auth["EE_MQTT"] == holder.get("EE_MQTT"))
