@@ -77,7 +77,8 @@ def attention_of(entries, rows, start, recording):
     else:
       reason = "failed" if row.get("state") == "failed" else None
     if reason:
-      out.append({"seq": entry["seq"], "tenant_id": entry.get("tenant_id"), "reason": reason, "action": entry.get("action")})
+      out.append({"seq": entry["seq"], "tenant_id": entry.get("tenant_id"), "reason": reason, "action": entry.get("action"),
+                  "entry_hash": entry.get("entry_hash")})
   return out
 
 
@@ -86,9 +87,10 @@ def split_attention(refs, tenant_id, seen):
   all, a tenant reader only its own tenant's. A replaced entry may be on no page, so the list is read apart from the page. Never raises."""
   out = []
   for entry in refs.splits().values():
-    if entry["seq"] in seen or (tenant_id is not None and entry.get("tenant_id") != tenant_id):
-      continue
-    out.append({"seq": entry["seq"], "tenant_id": entry.get("tenant_id"), "reason": "not_in_trail", "action": entry.get("action")})
+    if entry["entry_hash"] in seen or (tenant_id is not None and entry.get("tenant_id") != tenant_id):
+      continue  # two replaced entries of one seq are two items: the hash tells them apart
+    out.append({"seq": entry["seq"], "tenant_id": entry.get("tenant_id"), "reason": "not_in_trail", "action": entry.get("action"),
+                "entry_hash": entry["entry_hash"]})
   return out
 
 
@@ -104,7 +106,7 @@ def decorate(owner, namespace, entries, admin, tenant_id=None):
   status = status_of(owner, refs, admin)
   shown = [{**entry, "chain": chain_of(row)} for entry, row in zip(entries, rows)]
   attention = attention_of(entries, rows, status.get("chainref_start"), status["configured"])
-  attention += split_attention(refs, None if admin else tenant_id, {item["seq"] for item in attention if item["reason"] == "not_in_trail"})
+  attention += split_attention(refs, None if admin else tenant_id, {item["entry_hash"] for item in attention if item["reason"] == "not_in_trail"})
   return shown, status, attention
 
 

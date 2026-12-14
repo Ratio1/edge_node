@@ -329,7 +329,7 @@ def test_the_attention_list_names_a_failed_row_a_missing_row_and_an_entry_that_l
   page = _listed(plugin)
   reasons = {item["seq"]: item["reason"] for item in page["attention"]}
   assert reasons == {1: "failed", other["seq"]: "no_chain_record"} and gone is not None
-  assert all(set(item) == {"seq", "tenant_id", "reason", "action"} for item in page["attention"])
+  assert all(set(item) == {"seq", "tenant_id", "reason", "action", "entry_hash"} for item in page["attention"])  # E9: the hash names the entry
   # an entry the trail check found replaced is in the split list, on no page: the admin sees it, its tenant sees it, another tenant does not
   refs = audit_chainref.ChainRefs(plugin, NAMESPACE)
   for seq, tenant in ((70, "tenant-x"), (71, "tenant-y")):
@@ -337,6 +337,9 @@ def test_the_attention_list_names_a_failed_row_a_missing_row_and_an_entry_that_l
   replaced = lambda items: {(item["seq"], item["tenant_id"], item["action"]) for item in items if item["reason"] == "not_in_trail"}
   assert replaced(_listed(plugin)["attention"]) == {(70, "tenant-x", "settings_changed"), (71, "tenant-y", "settings_changed")}
   assert replaced(_listed(plugin, "alice", "tenant-x")["attention"]) == {(70, "tenant-x", "settings_changed")}
+  refs.add_split({"seq": 70, "entry_hash": "ab" * 32, "tenant_id": "tenant-x", "action": "settings_changed"})  # a second loser of the same seq, tenant and action
+  twins = [item for item in _listed(plugin)["attention"] if item["reason"] == "not_in_trail" and item["seq"] == 70]
+  assert sorted(item["entry_hash"] for item in twins) == sorted([f"{70:064x}", "ab" * 32])  # two items, told apart by their hash
 
 
 def test_the_entry_detail_checks_the_chain_and_answers_hash_mismatch_unavailable_and_not_found(recording):
