@@ -359,3 +359,34 @@ def test_i6_a_compacted_slot_confirms_only_the_hash_inside_the_segment_and_defer
   assert chainref.observed_in_trail(_SegmentStore([loser]), row, 10.0) is True
   assert chainref.observed_in_trail(_SegmentStore([], "unavailable"), row, 10.0) is None
   assert chainref.observed_in_trail(_SegmentStore([], "mismatch"), row, 10.0) is None
+
+
+def test_c_a_missed_open_list_read_is_not_cached_and_does_not_strand_older_rows():
+  a = Node("node-a")
+  old = store_of(a).append(body())
+  old_field = chainref.row_field("audit_entry", old["entry_hash"])
+  b = Node("node-a", fields=a.fields)  # the same node after a restart: empty process memory, the durable list is in the store
+  real, misses = b.chainstore_hget, []
+
+  def hget(hkey, key):
+    if hkey.endswith(":chainref_open:" + NAMESPACE + ":node-a") and len(misses) < 2:
+      misses.append(1)
+      return None  # the replica is behind for the first reads
+    return real(hkey=hkey, key=key)
+  b.chainstore_hget = hget
+  assert refs_of(b).open_fields() == []  # the tick read missed
+  new = store_of(b).append(body())
+  assert set(refs_of(Node("node-a", fields=a.fields)).open_fields()) == {old_field, chainref.row_field("audit_entry", new["entry_hash"])}
+
+
+def test_c_a_failed_open_list_read_refuses_the_write_instead_of_overwriting():
+  a = Node("node-a")
+  old = store_of(a).append(body())
+  b = Node("node-a", fields=a.fields)
+
+  def hget(hkey, key):
+    raise RuntimeError("store down")
+  b.chainstore_hget = hget
+  with pytest.raises(RuntimeError):
+    refs_of(b).add_open("audit_entry:" + "f" * 64, 1.0)
+  assert list(refs_of(Node("node-a", fields=a.fields)).open_fields()) == [chainref.row_field("audit_entry", old["entry_hash"])]

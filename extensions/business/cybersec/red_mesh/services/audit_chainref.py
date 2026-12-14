@@ -95,7 +95,13 @@ class ChainRefs:
     cache = self.owner.__dict__.setdefault("_chainref_open", {})
     if self.open_key not in cache:
       value = self.owner.chainstore_hget(hkey=self.open_key, key="list")
-      cache[self.open_key] = dict(value) if isinstance(value, dict) else {}
+      if not isinstance(value, dict):
+        # A miss (never written, or a replica that is behind) is not cached: the next call reads again, and a read error raises. One more
+        # read here so that a write never starts from a single miss. simplicity: a list missed twice in a row still reads as empty.
+        value = self.owner.chainstore_hget(hkey=self.open_key, key="list")
+        if not isinstance(value, dict):
+          return {}
+      cache[self.open_key] = dict(value)
     return cache[self.open_key]
 
   def open_fields(self):
