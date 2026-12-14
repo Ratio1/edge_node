@@ -542,6 +542,22 @@ def test_e2_an_end_entry_that_could_not_be_queued_is_not_returned_as_written_and
   assert job_chain.chain_side(plugin, job["chain_entries"]["test_ended"])["state"] == "stored"
 
 
+def test_e8_a_recorded_end_with_no_start_entry_does_not_verify_ok_because_it_does_not_link(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin)
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": None, "redmesh_test_attestation": None}, None)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")  # the start append failed: no start entry
+  job["workers"] = {"node-a": {"report_cid": "QmReport"}}
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert set(report["attestations"]) == {"test"} and report["linkage"]["ok"] is False
+  assert report["ok"] is False
+
+
 def test_d8_a_masked_shaped_row_read_from_the_store_is_malformed_for_the_live_verifier_and_fine_in_an_export(world):
   node, plugin = world
   CstoreAuditStore(node, NAMESPACE).append(body())
