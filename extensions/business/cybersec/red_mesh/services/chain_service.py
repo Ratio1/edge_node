@@ -281,6 +281,7 @@ class ChainService:
     self._backoff_until = 0.0  # no RPC call before this time (after an outage or a fee refusal)
     self._backoff_n = 0
     self._slow = False
+    self._fit = {}  # event type -> the batch size to try first (the last halved size); simplicity: never grows back; revisit when fee caps change often
     self._cursor = 0  # where the next tick starts in the rotating list of rows to look up
     self._fin_high = {}  # tag -> the highest block number the tag ever answered: a load-balanced provider's answers are not monotonic
     self._cfg_err = None  # the config error code this node has noted, until the configuration is corrected
@@ -927,7 +928,7 @@ class ChainService:
         lead = resend[0][1].get("tx_hash")  # the rows of one transaction go out again together
         chunk = [(field, row) for field, row in resend if row.get("tx_hash") == lead][:event.batch]
       else:
-        chunk = due[:event.batch]
+        chunk = due[:min(event.batch, self._fit.get(name, event.batch))]  # not above the size the cap last refused
       until = None if started is None else started + TICK_BUDGET_SECONDS - SEND_RESERVE_SECONDS
       chunk = self._drop_known(w3, cfg, refs, rows, event, chunk, now, until, bool(resend))
       if not chunk:
@@ -940,6 +941,7 @@ class ChainService:
         except registry.RegistryError as exc:
           if _code_of(exc) == "over_cost_cap" and len(chunk) > 1 and not resend:
             chunk = chunk[:len(chunk) // 2]  # a smaller batch may fit the cap; a replacement keeps the hashes of its transaction
+            self._fit[event.name] = len(chunk)  # kept in memory: a tick cut short by the send budget goes on from here, not from the full batch
             continue
           self._mark_reason(refs, rows, chunk, _code_of(exc))
           raise

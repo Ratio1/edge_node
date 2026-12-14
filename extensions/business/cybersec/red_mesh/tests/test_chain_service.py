@@ -1345,3 +1345,22 @@ def test_d7_a_receipt_that_arrives_after_the_launch_deadline_does_not_admit_the_
   result = svc.record_now("audit_entry", entry, timeout=10)
   assert result["ok"] is False and result["reason"] == "timeout"
   assert state_of(node, entry)["state"] in ("sent", "stored")  # the background tick records the hash later
+
+
+def test_c_a_halving_cut_short_by_the_send_budget_is_not_started_again_from_the_full_batch():
+  node, chain, svc = make()
+  add_entries(node, 64)
+  tried, real = [], svc._broadcast
+
+  def broadcast(w3, cfg, refs, rows, event, chunk, now, **kwargs):
+    tried.append(len(chunk))
+    if len(chunk) > 1:
+      if len(tried) == 2:
+        raise chain_service._BudgetSpent()  # the slow RPC used the budget after the first halving
+      raise registry.RegistryError("over_cost_cap", "x")
+    return real(w3, cfg, refs, rows, event, chunk, now, **kwargs)
+  svc._broadcast = broadcast
+  svc.tick(2000.0)
+  first = list(tried)
+  svc.tick(2005.0)
+  assert first[:2] == [64, 32] and tried[len(first)] <= 32  # the next tick starts at the last refused size, not at 64
