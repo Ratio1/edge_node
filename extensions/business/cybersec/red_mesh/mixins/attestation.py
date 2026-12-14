@@ -723,6 +723,8 @@ class _AttestationMixin:
     for pass_report in archive.get("passes") or []:
       if isinstance(pass_report, dict) and pass_report.get("pass_nr") == entry.get("job_pass") and pass_report.get("aggregated_report_cid"):
         return pass_report["aggregated_report_cid"]
+    if not any(isinstance(p, dict) and p.get("pass_nr") == entry.get("job_pass") for p in archive.get("passes") or []):
+      raise LookupError("the archive holds no pass the end entry names")
     return None
 
   def _v2_report_bytes(self, job_record):
@@ -731,6 +733,8 @@ class _AttestationMixin:
     try:
       try:
         preferred = self._v2_aggregate_cid(job_record)
+      except LookupError:
+        return b"no pass of the end entry"  # a readable archive without the entry's pass: no report can match it, so the digest check fails (an empty report is refused)
       except Exception:
         preferred = None
       cid = self._resolve_attestation_report_cid(job_record.get("workers") or {}, preferred_cid=preferred)

@@ -589,6 +589,23 @@ def test_e7_a_multi_worker_job_is_checked_against_the_archived_aggregate_of_the_
   assert report["attestations"]["test"]["checks"]["report_matches"] is matches and report["ok"] is ok
 
 
+def test_a_readable_archive_without_the_end_entrys_pass_does_not_verify_ok(recording):
+  plugin, chain, svc = recording
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmW1"}, "node-b": {"report_cid": "QmW2"}}, job_cid="QmArchive")
+  files = {"QmAgg": b"aggregate", "QmW1": b"w1", "QmW2": b"w2"}
+  plugin._attestation_report_bytes = lambda cid, data=None: files[cid]
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": None, "redmesh_test_attestation": None}, None)
+  plugin._get_artifact_repository = lambda: type("Repo", (), {"get_json": lambda self, cid: {"job_id": "job-1", "passes": [
+    {"pass_nr": 2, "aggregated_report_cid": "QmAgg"}]}})()  # the entry names pass 1; the archive holds only pass 2
+  job_chain.write_started(plugin, job)
+  assert job_chain.write_ended(plugin, job, job["workers"], 3, "QmAgg") is not None
+  settle(svc, chain, 2100.0)
+  settle(svc, chain, 2200.0)
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["ok"] is False and report["attestations"]["test"]["checks"]["report_matches"] is False
+
+
 def test_d8_a_masked_shaped_row_read_from_the_store_is_malformed_for_the_live_verifier_and_fine_in_an_export(world):
   node, plugin = world
   CstoreAuditStore(node, NAMESPACE).append(body())
