@@ -462,7 +462,7 @@ class ChainService:
       w3 = self._w3(cfg, time.monotonic(), budget=timeout + TICK_BUDGET_SECONDS)
       sent = self._gate_send(w3, cfg, event, ref, deadline)
       if "wait" not in sent:
-        return sent
+        return {"ok": False, "reason": "timeout"} if sent.get("ok") and self._mono() > deadline else sent  # a gate answer that came late admits nothing
       return self._gate_wait(w3, cfg, event, ref, sent["wait"], sent["raw"], deadline)
     except _BudgetSpent:
       return {"ok": False, "reason": "timeout"}

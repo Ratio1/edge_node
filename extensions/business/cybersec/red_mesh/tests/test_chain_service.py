@@ -1285,6 +1285,23 @@ def test_e3_a_batch_over_the_cost_cap_is_halved_until_it_fits_and_one_hash_over_
   assert chain.sent == [] and svc.last_error["code"] == "over_cost_cap"  # not even one hash fits: the existing refusal
 
 
+def test_e6_an_existing_hash_lookup_that_returns_after_the_launch_deadline_does_not_admit_the_launch():
+  node, chain, svc = make()
+  entry = add_entries(node, 1)[0]
+  chain.records[bytes.fromhex(entry["entry_hash"])] = (90, int(T0 + 90))  # the chain holds the hash already: the gate sends nothing
+  clock = [0.0]
+  svc._mono = lambda: clock[0]
+  inner = chain.request
+
+  def request(method, params, timeout):
+    if method == "eth_call":
+      clock[0] += 15.0  # the lookup answers after the 10 s deadline
+    return inner(method, params, timeout)
+  chain.request = request
+  result = svc.record_now("audit_entry", entry, timeout=10)
+  assert result["ok"] is False and result["reason"] == "timeout" and chain.sent == []
+
+
 def test_d5_a_confirmed_hash_is_recorded_without_a_link_when_the_receipt_lookup_raises():
   node, chain, svc = make()
   entry = add_entries(node, 1)[0]
