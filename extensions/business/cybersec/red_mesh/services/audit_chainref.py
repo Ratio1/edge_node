@@ -248,10 +248,12 @@ def attach(store):
   return hook
 
 
-def observed_in_trail(store, row, now):
+def observed_in_trail(store, row, now, rechecking=False):
   """Whether the entry of the row is the stored one at its seq: True, False (another entry, or an empty slot past the grace), or
   None (not decidable now: a read error, or an empty slot inside the grace). A slot a compaction moved to a segment counts as in
-  the trail only when the entry inside the segment has the row's hash (a segment that cannot be read defers the answer)."""
+  the trail only when the entry inside the segment has the row's hash (a segment that cannot be read defers the answer). `rechecking` (the late
+  read of a recorded row, seen in the trail before): an empty slot is not decidable, never "replaced" (a read that returned nothing is not
+  a read of another entry; only a stored entry with another hash replaces)."""
   entry = row["entry"]
   try:
     stored = store.raw_entry(entry["seq"], segments=False)
@@ -261,7 +263,7 @@ def observed_in_trail(store, row, now):
         status, archived = store.segment_entries(record)  # the entry inside the segment, not the range metadata: a loser's hash is not "in the trail"
         found = archived.get(entry["seq"])
         return found.get("entry_hash") == entry["entry_hash"] if status == "ok" and isinstance(found, dict) else None  # unreadable: decided later
-      return False if now - row["stored_at"] >= GRACE_SECONDS else None
+      return False if now - row["stored_at"] >= GRACE_SECONDS and not rechecking else None
   except Exception:
     return None
   if not isinstance(stored, dict):
@@ -289,7 +291,7 @@ def check_row(store, refs, row, now, immediate=False):
       return {}, state == "failed" and not late
     if not (immediate or now - row["stored_at"] >= READBACK_SECONDS):
       return {}, False
-  seen = observed_in_trail(store, row, now)
+  seen = observed_in_trail(store, row, now, rechecking=state == "recorded")
   if seen is None:
     return {}, False
   if seen is False and row.get("in_trail") is not False:

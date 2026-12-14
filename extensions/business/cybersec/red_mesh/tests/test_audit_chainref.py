@@ -214,6 +214,22 @@ def test_the_late_recheck_reads_once_one_hour_after_recorded_and_leaves_the_open
   assert refs.open_fields() == []
 
 
+def test_codex6_an_empty_read_on_the_late_recheck_of_a_recorded_row_is_not_checked_never_replaced():
+  node = Node("node-a")
+  store = store_of(node)
+  entry = store.append(body())
+  refs, field = refs_of(node), f"audit_entry:{entry['entry_hash']}"
+  refs.apply(field, row_of(node, entry), {"state": "recorded", "recorded_seen_at": 2000.0}, False)
+  slot = (store.chain_key, f"{1:012d}")
+  held = node.fields.pop(slot)  # one transient miss: the slot reads as empty
+  tick(node, 2000.0 + chainref.RECHECK_SECONDS)
+  assert row_of(node, entry)["in_trail"] is not False and refs.get_split(entry["entry_hash"]) is None
+  assert refs.open_fields() == [field]  # not decided: read again on the next tick
+  node.fields[slot] = held
+  tick(node, 2000.0 + chainref.RECHECK_SECONDS + 10)
+  assert row_of(node, entry)["in_trail"] is True and refs.open_fields() == []
+
+
 def test_the_wording_of_an_entry_with_no_row():
   assert chainref.BADGES[chainref.chain_state(None, 5, 5, True)] == "No chain record found"
   assert chainref.BADGES[chainref.chain_state(None, 4, 5, True)] == "Not recorded"  # below the start mark
