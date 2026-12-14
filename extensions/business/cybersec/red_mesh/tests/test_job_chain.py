@@ -607,3 +607,21 @@ def test_c_a_retry_queues_the_saved_end_entry_and_never_appends_a_second_one(rec
   assert job_chain.retry_end(plugin, stub, 3, "QmReport", {}) == (True, None)
   assert plugin._audit_store().head() == head  # no second entry
   assert job_chain.chain_side(plugin, pointer)["state"] == "stored"
+
+
+def test_f5_3_with_recording_off_a_valid_v1_start_and_an_audit_only_end_entry_still_verifies_ok(world):
+  node, plugin = world  # recording off
+  plugin.config_data["ATTESTATION"]["REGISTRY_ADDRESS"] = "0x" + "55" * 20
+  plugin._resolve_attestation_report_cid = lambda workers, preferred_cid=None: preferred_cid
+  plugin._attestation_report_bytes = lambda cid, data=None: b"report-bytes"
+  start = {"tx_hash": "0xv1start", "commitments": {"executionIdHash": "0x" + "11" * 32}, "commitment_plaintext": {"job_id": "job-1"}}
+  job = specs(plugin, workers={"node-a": {"report_cid": "QmReport"}}, redmesh_job_start_attestation=start)
+  job_chain.write_started(plugin, job)
+  job_chain.write_ended(plugin, job, job["workers"], 3, "QmReport")  # the V1 end submit failed: only the audit pointer exists
+  plugin._attestation_job_records = lambda job_id, record: ({"redmesh_job_start_attestation": start, "redmesh_test_attestation": None}, None)
+  plugin._attestation_web3 = lambda: object()
+  plugin._v2_report_bytes = lambda record: b"report-bytes"
+  from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+  with patch("extensions.business.cybersec.red_mesh.services.redmesh_registry.verify_attestation_record", return_value={"ok": True, "checks": {}}):
+    report = PentesterApi01Plugin.verify_attestation(plugin, "job-1", job)
+  assert report["ok"] is True and set(report["attestations"]) == {"job_start"}

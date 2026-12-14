@@ -770,6 +770,8 @@ class _AttestationMixin:
     # A trail entry with no chain row (written with recording off) is not a chain record: that side is judged by its V1 record, if any.
     v2 = {kind: result for kind, result in v2.items()
           if result["chain"]["state"] is not None or not isinstance(records.get(dict(kinds)[kind]), dict)}
+    if not any(result["chain"]["state"] is not None for result in v2.values()):
+      v2 = {}  # audit-only pointers on both sides (recording off): V1 rules exactly, whatever a failed V1 submit left
     checked = {kind: records[field] for kind, field in kinds
                if kind not in v2 and isinstance(records[field], dict)
                and (records[field].get("commitment_plaintext") or records[field].get("commitments"))}
