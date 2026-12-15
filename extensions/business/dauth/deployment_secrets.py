@@ -9,6 +9,7 @@ from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
   fallback_prior_publication, force_edit_replica_layout, _matches_history_publication, permits_current_placement_edit,
+  CURRENT_PLACEMENT_EDIT_PHASE,
   SIGNATURE_KEYS, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
 )
 from extensions.business.deeploy.failed_create_recovery import check_failed_source, source_components
@@ -213,9 +214,13 @@ class _DauthDeploymentSecretsMixin:
     if "stateless_fallback" in operation and (operation.get("mutation") != STATELESS_REPLACEMENT
                                                 or operation["stateless_fallback"] is not True):
       raise ValueError("Invalid offline stateless custody operation.")
-    if "current_placement_edit" in operation and (operation["current_placement_edit"] is not True
-                                                   or operation["kind"] != "update" or operation.get("mutation") is not None):
-      raise ValueError("Invalid published placement edit.")
+    if "current_placement_edit" in operation:
+      phase = operation.get("phase")
+      if (operation["current_placement_edit"] is not True or operation["kind"] != "update"
+          or operation.get("mutation") is not None or not isinstance(phase, str)
+          or (phase != "completed" and not phase.startswith(CURRENT_PLACEMENT_EDIT_PHASE))):
+        raise ValueError("Invalid published placement edit.")
+      operation = dict(operation, phase=deployment_operation_phase(operation))  # Keep verification on the original wire snapshot.
     if "replacement_mode" in operation and (operation["replacement_mode"] != FORCE_EDIT_MODE
         or operation.get("mutation") != STATELESS_REPLACEMENT or operation["kind"] != "update"
         or body.get("node_aliases") or body.get("identity_aliases") or body.get("active_attempt") == "restore"):
@@ -786,15 +791,16 @@ class _DauthDeploymentSecretsMixin:
                  and row["operation_id"] not in settled for row in latest.values())
           or not permits_current_placement_edit(self, operation, plan, prior, pending, records)):
         raise ValueError("The edit no longer matches the authenticated current placement and its historical workers.")
-      canonical = r1fs_documents.read_r1fs_document(self.r1fs, prior["pipeline_cid"], timeout=10, pin=False)
-      if not isinstance(canonical, dict):
-        raise RuntimeError("The previous published configuration is unavailable.")
-      specs = canonical.get("DEEPLOY_SPECS") or {}
-      if (canonical.get("NAME") != operation["app_id"] or str(canonical.get("OWNER", "")).lower() != operation["owner"].lower()
-          or str(specs.get("job_id")) != job_id or specs.get("current_target_nodes") != operation["nodes"]
-          or specs.get("revision") != operation["previous_revision"]
-          or specs.get("secret_revision") != operation["previous_secret_revision"]):
-        raise ValueError("The previous published configuration does not match the placement edit.")
+      if not published_retry:
+        canonical = r1fs_documents.read_r1fs_document(self.r1fs, prior["pipeline_cid"], timeout=10, pin=False)
+        if not isinstance(canonical, dict):
+          raise RuntimeError("The previous published configuration is unavailable.")
+        specs = canonical.get("DEEPLOY_SPECS") or {}
+        if (canonical.get("NAME") != operation["app_id"] or str(canonical.get("OWNER", "")).lower() != operation["owner"].lower()
+            or str(specs.get("job_id")) != job_id or specs.get("current_target_nodes") != operation["nodes"]
+            or specs.get("revision") != operation["previous_revision"]
+            or specs.get("secret_revision") != operation["previous_secret_revision"]):
+          raise ValueError("The previous published configuration does not match the placement edit.")
     elif pending:
       historical_plans = {}  # One verified source plan can cover more than one missing worker.
       for node, rows in pending.items():

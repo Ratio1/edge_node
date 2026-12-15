@@ -81,6 +81,7 @@ REVIEWED_START_LOOKAHEAD_MARGIN = 0.25  # Small RPC latency changes should not m
 BLOCKED_RECOVERY_GRACE_PERIODS = 24
 STOP_GRACE_SECONDS = 3600
 BLOCKED_OPERATION_ENDED = "BLOCKED_OPERATION_ENDED"
+CURRENT_PLACEMENT_EDIT_PHASE = "current_placement_edit_v1_"
 # Check for worker receipts that reach an ended paid create after its terminal failure.
 ENDED_CREATE_CLEANUP_CHECK_SECONDS = 60
 class DeploymentAuthenticationError(ValueError):
@@ -149,6 +150,8 @@ def deployment_operation_phase(operation):
   'accepted'
   """
   phase = operation["phase"]
+  if operation.get("current_placement_edit") is True:
+    phase = phase.removeprefix(CURRENT_PLACEMENT_EDIT_PHASE)  # Keep older coordinators away from the narrower retirement gate.
   if operation.get(R1DB_TUNNEL_ROTATION) is True:
     rotation_prefix = R1DB_TUNNEL_GUARDED_PHASE if phase.startswith(R1DB_TUNNEL_GUARDED_PHASE) else R1DB_TUNNEL_ROTATION_PHASE
     phase = phase.removeprefix(rotation_prefix)  # Only a coordinator that recognizes the wire phase can advance it.
@@ -1628,6 +1631,8 @@ class _DeploymentOperationsMixin:
     1
     """
     prefix = _OPERATION_PHASE_PREFIXES.get(operation.get("mutation"))
+    if operation.get("current_placement_edit") is True:
+      prefix = CURRENT_PLACEMENT_EDIT_PHASE  # The exact STOP barrier must also survive a coordinator downgrade.
     if operation.get("stateless_fallback") is True and phase in ("preparing", "cleaning_up_preparation"):
       prefix = STATELESS_FALLBACK_PREPARATION_PREFIX  # Keep the existing worker-visible dispatch and STOP phases.
     if prefix and phase not in (None, "completed"):
@@ -2611,6 +2616,7 @@ class _DeploymentOperationsMixin:
       operation["handoff_previous_nodes"] = sorted(plan["handoff_previous"])  # Covers only immutable published paths.
     if placement_pointer is not None:
       operation["current_placement_edit"] = True  # Require exact retirement evidence and independent custody confirmation.
+      operation["phase"] = CURRENT_PLACEMENT_EDIT_PHASE + operation["phase"]
     if node_aliases and stored_pipeline:
       # Preserve the physical source before relinking the restore/retire plan to its confirmed address.
       operation["published_previous_nodes"] = list(stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"])
