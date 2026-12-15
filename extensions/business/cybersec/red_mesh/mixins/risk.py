@@ -6,6 +6,7 @@ Pure computation — takes aggregated scan reports and produces risk scores
 """
 
 import re
+import time
 from decimal import ROUND_HALF_UP, Decimal
 
 from ..models.finding_schema import (
@@ -584,7 +585,8 @@ class _RiskScoringMixin:
     # The stamped copies only score; the returned list stays unstamped, because it is persisted in R1FS and a
     # triage record there would outlive its removal (readers stamp the live map on read).
     all_stamped = apply_triage(flat_findings, triage)
-    open_findings = drop_closed(all_stamped, triage)  # the one closure read; `scored` below filters by identity
+    now = time.time()  # one clock for the score and the view: a review_at between two reads must not split them
+    open_findings = drop_closed(all_stamped, triage, now=now)  # the one closure read; `scored` below filters by identity
     if drop_indices:
       all_stamped = [f for i, f in enumerate(all_stamped) if i not in drop_indices]
       flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
@@ -592,7 +594,7 @@ class _RiskScoringMixin:
     # RM-169, generated CVE findings only (`static` has no view): findings folded into a rollup or a possible row
     # leave the counts, and so do closed ones. Possible findings add 0.
     stamped = all_stamped
-    cve_view = build_cve_view(stamped, (aggregated_report.get("cves_not_applicable") or {}).values(), triage)
+    cve_view = build_cve_view(stamped, (aggregated_report.get("cves_not_applicable") or {}).values(), triage, now=now)
     scored = stamped
     if cve_view:
       listed_ids = view_members(cve_view)[0]

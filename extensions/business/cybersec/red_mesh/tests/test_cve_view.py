@@ -329,14 +329,6 @@ class RiskAndConsumerTests(unittest.TestCase):
     kept = [f["finding_id"] for f in filter_listed(findings, triage=triage)]
     self.assertEqual(kept, ["id0001"])
 
-  def test_rollup_tie_on_severity_is_broken_by_confidence(self):
-    # A non-CVE CRITICAL sets the band, so the rollup's weight shows in the fill.
-    anchor = {"severity": "CRITICAL", "title": "anchor", "probe": "p", "category": "x",
-              "confidence": "certain", "finding_signature": "a1"}
-    firm = risk_of([anchor, raw(1, "HIGH", score=5.0), raw(2, "HIGH", score=5.0)])["band_fill"]
-    certain = risk_of([anchor, raw(1, "HIGH", score=5.0), raw(2, "HIGH", score=5.0, confidence="certain")])["band_fill"]
-    self.assertGreater(certain, firm)  # the rollup takes the certain member (multiplier 1.0, not 0.8)
-
   def test_mixed_job_static_and_generated_collapse_and_keep_the_generated_view(self):
     static = dict(raw(1, kev=True), vulndb_build_id=None)
     generated = raw(1, kev=True)

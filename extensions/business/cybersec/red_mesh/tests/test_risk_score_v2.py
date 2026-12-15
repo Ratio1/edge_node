@@ -10,6 +10,7 @@ import pathlib
 import random
 import time
 import unittest
+import unittest.mock
 
 from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, score_risk
 from extensions.business.cybersec.red_mesh.models.shared import RiskBreakdown
@@ -152,6 +153,16 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     report = {"target": "t", "port_protocols": {"80": "http"},
               "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
     return _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]["score"]
+
+  def test_score_and_view_read_one_clock_when_review_at_falls_between(self):
+    clock = iter([99, 101])  # a second read would see the acceptance reopened
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": [raw(1, "HIGH", confidence="certain")]}}}}
+    triage = {"id0001": {"status": "accepted_risk", "review_at": 100}}
+    with unittest.mock.patch("time.time", side_effect=lambda: next(clock, 101)):
+      risk = _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]
+    counts = risk["breakdown"]["cve_view_counts"]
+    self.assertEqual((risk["score"], counts["closed"], counts["listed"]), (0, 1, 0))  # both see it accepted
 
   def test_one_cve_on_two_endpoints_is_one_issue_that_scores_through_its_open_copy(self):
     findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"},
