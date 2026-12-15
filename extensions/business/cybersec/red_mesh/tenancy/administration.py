@@ -2765,9 +2765,9 @@ class TenantAdministrationService:
 
   @_endpoint
   def save_framework_assessment_draft(self, actor, tenant_id, pack_id, patch, expected_assessment_revision,
-                                      assessment_id="default", audit=None):
+                                      assessment_id="default", base=None, field_patch=False, audit=None):
     return compliance.save_draft(self, actor, tenant_id, pack_id, patch, expected_assessment_revision,
-                                 assessment_id=assessment_id, audit=audit)
+                                 assessment_id=assessment_id, base=base, field_patch=field_patch, audit=audit)
 
   @_endpoint
   def prepare_framework_assessment_submit(self, actor, tenant_id, pack_id, expected_assessment_revision, request_id,
@@ -3120,19 +3120,21 @@ class TenantAdministrationService:
   @_endpoint
   def get_super_tenant_branding(self, actor):
     self._actor(actor)
-    return super_tenant_branding.branding_dto(self._branding_row())
+    return super_tenant_branding.branding_dto(self._branding_row(), editable=self._super_tenant_permissions()["edit_branding"])
 
   # The sign-in page shows the deployment's branding before anyone signs in, so these two take no
   # actor. They answer only what the actor-bound reads answer: the DTO, and the logo's reference for
   # the plugin's download.
   @_endpoint
   def public_super_tenant_branding(self):
-    return super_tenant_branding.branding_dto(self._branding_row())
+    return super_tenant_branding.branding_dto(self._branding_row(), editable=self._super_tenant_permissions()["edit_branding"])
 
   @_endpoint
-  def public_super_tenant_branding_logo(self):
+  def public_super_tenant_branding_logo(self, served=False):
+    """`served` is the download: with `edit_branding` off no logo is served. The plugin's own
+    cleanup reads the row's reference with `served` false."""
     logo = self._branding_row()["logo"]
-    if logo is None:
+    if logo is None or (served and not self._super_tenant_permissions()["edit_branding"]):
       raise AdministrationDenied(404, "not_found")
     return logo
 
@@ -3153,7 +3155,7 @@ class TenantAdministrationService:
 
   @_endpoint
   def update_super_tenant_branding(self, actor, changes, audit=None):
-    """`changes` = `{theme?, logo?, display_name?, name_in?}`, `logo` the plugin's stored reference or None. Answers the DTO,
+    """`changes` = `{theme?, logo?, display_name?, name_in?, report_footer?}`, `logo` the plugin's stored reference or None. Answers the DTO,
     the keys whose value changed and the reference the write dropped (the plugin deletes its file);
     nothing changed, nothing written."""
     account = self._branding_writer(actor)
@@ -3172,7 +3174,7 @@ class TenantAdministrationService:
       row = self.store.get("super_tenant_branding", super_tenant_branding.RECORD_ID)
       if "logo" in changed and previous["logo"] is not None:
         replaced = previous["logo"]["ref"]
-    return {"branding": super_tenant_branding.branding_dto(row), "changed": changed, "replaced": replaced,
+    return {"branding": super_tenant_branding.branding_dto(row, editable=True), "changed": changed, "replaced": replaced,
             "accountId": account.account_id}
 
   @_endpoint
@@ -3180,7 +3182,7 @@ class TenantAdministrationService:
     """The stored logo's reference, for the plugin's download; 404 without a logo."""
     self._actor(actor)
     logo = self._branding_row()["logo"]
-    if logo is None:
+    if logo is None or not self._super_tenant_permissions()["edit_branding"]:
       raise AdministrationDenied(404, "not_found")
     return logo
 

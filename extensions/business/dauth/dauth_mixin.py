@@ -38,6 +38,8 @@ from ratio1.const.base import BCctbase, dAuth
 # The SDK engine class holds this process's oracle-only secret in memory; dAuth hands it to oracles.
 from ratio1.bc.base import BaseBlockEngine
 from extensions.business.deeploy.deployment_operations import replacement_license_binding, replacement_paid_slots
+from extensions.business.deeploy.r1db_tunnel_rotation import R1DB_SCOPED_PIPELINES, saved_r1db_tunnel_slots
+from extensions.utils.per_node_config import PER_NODE_CONFIG_KEYS
 # dAuth reads both deployment-copy formats without multiple downloads.
 from extensions.business.deeploy.r1fs_documents import read_r1fs_document
 from extensions.utils.runtime_dauth import runtime_dauth_credentials
@@ -883,6 +885,13 @@ class _DauthMixin(object):
       raise ValueError("Persisted pipeline changed or is unavailable.")
     if prior_pipeline.get("DEEPLOY_SPECS", {}).get("secret_revision"):
       raise ValueError("Versioned jobs require lifecycle secret reconciliation.")
+    if self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS")):
+      slots = saved_r1db_tunnel_slots(self._saved_r1db_allocation(prior_pipeline))
+      if slots:
+        scope = dict(job_id=job_id, app_id=prior_pipeline.get("NAME"), owner=prior_pipeline.get("OWNER"),
+                     network=self.evm_network, previous_pipeline_cid=pipeline_cid, coordinator=requester,
+                     previous_revision=prior_pipeline.get("DEEPLOY_SPECS", {}).get("revision", 0))
+        self._failed_r1db_tunnel_fences(scope, slots, {})  # A legacy writer cannot republish an already-fenced slot.
     configs = body.get("pipeline_configs")
     if not isinstance(configs, dict) or not configs:
       raise ValueError("Target pipeline configs are required.")
@@ -1087,9 +1096,14 @@ class _DauthMixin(object):
     repair = ":repair_v1:" in revision
     placements = "repair_pipelines" if repair else "pipelines"
     paid_create = "failed_create_pipelines" in secret_bundle
-    replacing = paid_create or "replacement_pipelines" in secret_bundle
+    r1db_scoped = R1DB_SCOPED_PIPELINES in secret_bundle
+    replacing = paid_create or "replacement_pipelines" in secret_bundle or (
+      r1db_scoped and "replacement_licenses" in secret_bundle
+    )
     if replacing:
       placements = "failed_create_pipelines" if paid_create else "replacement_pipelines"
+    if r1db_scoped:
+      placements = R1DB_SCOPED_PIPELINES  # An older custodian cannot treat this grant as a whole-job bundle.
     if paid_create:
       source_id = secret_bundle.get("failed_create_source")
       if not isinstance(source_id, str) or not source_id:
@@ -1137,8 +1151,46 @@ class _DauthMixin(object):
             or pointer.get("revision") != specs.get("revision")
             or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
           raise ValueError("The reviewed replacement no longer has its paid placement.")
-    return {key: value for key, value in secret_bundle.items()
-            if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner", "failed_create_source")}
+    result = {key: value for key, value in secret_bundle.items()
+              if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner",
+                             "failed_create_source", "r1db_rotation_plan_cid")}
+    if r1db_scoped:
+      result["job_secrets"] = self._r1db_recipient_secrets(pipelines[recipient], recipient, result["job_secrets"])
+    return result
+
+  def _r1db_recipient_secrets(self, config, recipient, secrets):
+    """Keep another managed R1DB slot's connector out of this worker's response.
+
+    Parameters
+    ----------
+    config, recipient, secrets
+      The recipient's authenticated canonical config, exact address and custodied secret tree.
+
+    Returns
+    -------
+    dict
+      A detached response with all placeholder paths intact for runtime hydration.
+
+    Examples
+    --------
+    >>> scoped = dauth._r1db_recipient_secrets(config, worker, bundle)  # doctest: +SKIP
+    """
+    scoped = self.deepcopy(secrets)  # Keep the canonical stored bundle intact for edits and other recipients.
+    nodes = config["DEEPLOY_SPECS"]["current_target_nodes"]
+    for path in self._iter_deeploy_dauth_placeholder_paths(config):
+      if (len(path) != 9 or path[0] != "PLUGINS" or path[2] != "INSTANCES" or path[4] not in PER_NODE_CONFIG_KEYS
+          or path[-2:] != ["ENV", "CF_TUNNEL_TOKEN"]
+          or not self._is_cockroachdb_plugin_instance(config["PLUGINS"][path[1]]["INSTANCES"][path[3]])):
+        continue
+      if path[5] in ("byNode", "BY_NODE"):
+        peer = self._normalize_node_address_for_compare(path[6])
+      elif path[5] in ("byIndex", "BY_INDEX") and str(path[6]).isdigit() and int(path[6]) < len(nodes):
+        peer = self._normalize_node_address_for_compare(nodes[int(path[6])])
+      else:
+        continue  # Scoped R1DB connectors use a worker or slot overlay.
+      if peer != self._normalize_node_address_for_compare(recipient):
+        self._set_dauth_secret_fragment_value(scoped, path, "")  # Core resolves the full shape before applying this worker's overlay.
+    return scoped
 
   def process_dauth_reveal_secret_request(self, body):
     requester, requester_eth = self._verify_signed_dauth_body(body, endpoint="reveal_job_secrets")
