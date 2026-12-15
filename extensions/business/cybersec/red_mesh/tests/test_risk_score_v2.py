@@ -657,6 +657,41 @@ class TestScoringIndependentOfCallerState(unittest.TestCase):
                     "service_info": {"80": {"_service_info_http": {"findings": rows}}}}
           _RiskScoringMixin()._compute_risk_and_findings(report, triage)
 
+  def test_a_tentative_kev_duplicate_that_survives_a_remediated_copy_never_raises(self):
+    firm = raw(1, "HIGH")
+    tentative = dict(raw(2, "HIGH", confidence="tentative", kev=True), confidence_reason=["banner_unverified"])
+    tentative["title"] = firm["title"]  # one CVE issue: the closed firm copy yields to the open tentative one
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": [firm, tentative]}}}}
+    risk, _ = _RiskScoringMixin()._compute_risk_and_findings(report, {"id0001": {"status": "remediated"}})
+    self.assertEqual(risk["score"], 0)
+
+  def test_random_malformed_rows_and_triage_records_never_raise(self):
+    """Duplicates of one CVE, every confidence, KEV or not, odd triage statuses, odd types in every field read."""
+    odd = ([], {}, {"a": 1}, ["x"], [["y"]], [{"version": "3.1", "vector": 1, "score": "x"}], 7, 1.5, "s", "", None, True)
+    fields = ("cve", "cvss", "cvss_score", "epss_score", "kev", "confidence", "confidence_reason", "tags", "product",
+              "version", "description", "evidence", "cvss_version", "cvss_source", "finding_id", "severity", "title",
+              "finding_signature", "affected_assets", "cvss_data_freshness", "url", "vulndb_build_id")
+    for seed in range(1500):
+      rnd = random.Random(seed)
+      rows = []
+      for _ in range(rnd.randint(1, 4)):
+        row = raw(rnd.randint(1, 2), rnd.choice(("CRITICAL", "HIGH", "MEDIUM", "LOW")), kev=rnd.random() < .5,
+                  confidence=rnd.choice(("firm", "tentative", "certain")),
+                  reason=rnd.choice(("nvd_range", "banner_unverified", "platform_dependent", "eol_unassessed")))
+        row["finding_id"] = "id%04d" % rnd.randint(1, 4)
+        row["finding_signature"] = "s%d" % rnd.randint(1, 5)
+        for _ in range(rnd.choice((0, 0, 1, 1, 2, 3))):
+          row[rnd.choice(fields)] = rnd.choice(odd)
+        rows.append(row)
+      triage = {"id%04d" % i: {"status": rnd.choice(("open", "remediated", "false_positive", "accepted_risk", None, "x", [])),
+                               rnd.choice(("review_at", "confirmed", "confirmed_by")): rnd.choice(odd)}
+                for i in range(1, 5) if rnd.random() < .6}
+      report = {"target": "t", "port_protocols": {"80": "http"},
+                "service_info": {"80": {"_service_info_http": {"findings": rows}}}}
+      with self.subTest(seed=seed):
+        _RiskScoringMixin()._compute_risk_and_findings(report, triage)
+
   def test_scoring_ignores_a_caller_decimal_context_that_traps_inexact(self):
     import decimal
     expected = score([f("x", "HIGH", "firm"), f("y", "HIGH", "firm")])
