@@ -173,11 +173,12 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report)[0]["score"], 60)
 
   def test_mixed_type_nested_dict_keys_do_not_abort_the_walk(self):
-    findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "finding_id": "id1",
-                 "details": {200: "ok", "other": "unknown"}}]
+    findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm",
+                 "details": {200: n, "other": "unknown"}} for n in "ab"]  # one issue, two members: the duplicate sort runs
     report = {"target": "t", "port_protocols": {"80": "http"},
               "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
-    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report)[0]["score"], 60)
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+    self.assertEqual((risk["score"], len(flat)), (60, 1))
 
   def test_one_cve_on_two_endpoints_is_one_issue_that_scores_through_its_open_copy(self):
     findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"},
