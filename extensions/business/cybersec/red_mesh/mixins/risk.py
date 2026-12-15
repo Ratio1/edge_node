@@ -5,6 +5,7 @@ Pure computation — takes aggregated scan reports and produces risk scores
 (0-100) with breakdowns and flat findings lists. No CStore or R1FS access.
 """
 
+import json
 import re
 import time
 from decimal import ROUND_HALF_UP, Decimal
@@ -63,6 +64,11 @@ def _round2(value):
   Nine decimals first absorb float error: 148.395 sums to 148.39499999999998.
   """
   return float(Decimal(repr(round(float(value), 9))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _closable_id(finding_id):
+  """The id check `services/triage.py` applies: a row failing it can score but never be closed."""
+  return isinstance(finding_id, str) and bool(finding_id.strip()) and "\x1f" not in finding_id
 
 
 def _issue_key(finding, index):
@@ -359,9 +365,10 @@ class _RiskScoringMixin:
       # a required field produced exactly the silent pass-through the contract
       # exists to end.
       #
-      # Reported, not raised, and never a reason to drop the finding: a probe
-      # bug is evidence about the probe, and losing the finding to surface it
-      # would be a worse trade than the one being fixed.
+      # Reported, not raised, and never a reason to drop the finding for a
+      # schema fault: a probe bug is evidence about the probe, and losing the
+      # finding to surface it would be a worse trade than the one being fixed.
+      # The one drop is an id triage rejects (RM-317), counted and logged below.
       for error in _validate_flat_finding(item):
         schema_violations.append(f"{probe_name}: {error}")
       # Validation runs on the normalised item, so a field this walk repairs can
@@ -469,18 +476,19 @@ class _RiskScoringMixin:
               normalize_flat_finding(flat, port, protocol, probe_name, "graybox")
             )
 
-    # Two dedup passes. First, content signatures: identical records collapse.
-    # Second, the CVE-title pass: records naming one CVE whose *content*
-    # differs — reworded across scans, or observed at different confidence —
-    # which content-keying cannot merge. It is NOT subsumed by identity: for a
-    # locationless finding the identity key folds in the title, so two records
-    # of one CVE under different titles still carry different identities.
+    # RM-317: a row whose id triage would reject (str, non-blank, no "\x1f") could score but never be closed.
+    # Drop it here, log the count once, and keep `flat_views` aligned.
+    valid = [i for i, f in enumerate(flat_findings) if _closable_id(f.get("finding_id"))]
+    if len(valid) < len(flat_findings) and callable(getattr(self, "P", None)):
+      self.P(f"dropped {len(flat_findings) - len(valid)} finding(s) with an id triage rejects", color="y")
+    flat_views = {n: flat_views[i] for n, i in enumerate(valid) if i in flat_views}
+    flat_findings = [flat_findings[i] for i in valid]
+
     CONFIDENCE_RANK = {"certain": 3, "firm": 2, "tentative": 1}
     SEVERITY_RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
-    # RM-317: the list ranks a confirmed finding first, so a tentative duplicate never evicts one. The rank reads
-    # the triaged copy (a triage-confirmed tentative is certain), so a firm copy never evicts one the analyst
-    # confirmed, and an open copy outranks a closed one, so a closed copy never evicts the open copy that scores.
-    # Only the kept copies score and persist: every copy that scores is one the analyst can close.
+    # RM-317: the rank reads the triaged copy (a triage-confirmed tentative is certain), so a firm copy never evicts
+    # one the analyst confirmed, and an open copy outranks a closed one, so a closed copy never evicts the open copy
+    # that scores. Only the kept copies score and persist: every copy that scores is one the analyst can close.
     triaged = apply_triage(flat_findings, triage)
     now = time.time()  # one clock for the rank, the score and the view: a review_at between two reads must not split them
     open_ids = {id(f) for f in drop_closed(triaged, triage, now=now)}
@@ -510,79 +518,27 @@ class _RiskScoringMixin:
       signature = str(f.get("finding_signature") or "")
       return id(f) in open_ids, _severity_confidence(f)[1] in _CONFIRMED, severity, confidence, freshness, signature
 
-    drop_indices = set()
-    signature_best = {}
+    # One key per finding, so no finding bridges two groups and the result never depends on input order (owner,
+    # D-11): the CVE id in the title (same port, endpoint and view; catches reworded records of one CVE), else the
+    # content signature (same port and view). A signature shared by two CVEs is two issues. Signatures key on
+    # content, not `finding_id`: a probe looping one title over N distinct findings must not collapse (RM-061 will
+    # give blackbox findings a location). Coverage results never share a key with a finding. One copy per key
+    # stays: the best `finding_rank`, ties by smallest `(finding_id, signature)`; a finding with no key stays.
+    groups = {}
     for idx, f in enumerate(flat_findings):
-      # Deduplicate on **content**, not on identity — deliberately, and not yet
-      # the other way round.
-      #
-      # Keying this on identity (`finding_id`) reads as the obvious
-      # improvement, and it silently deleted findings. No blackbox probe sets a
-      # location, so every blackbox finding lands on the identity model's
-      # last-resort branch, whose only discriminator is the lowercased title —
-      # and a probe that emits N findings in a loop under one constant title
-      # collapses to a single record. Measured on the real SRI loop in
-      # `worker/web/hardening.py`: five unsafe CDN scripts, five distinct
-      # content signatures, one survivor.
-      #
-      # RM-061 owns giving blackbox findings a url and parameter. Once identity
-      # can actually distinguish them, this should move to `finding_id` and the
-      # CVE-title pass below retires with it — but not before, because losing a
-      # finding is worse than keeping a reworded duplicate.
-      signature = f.get("finding_signature")
-      if not signature:
-        continue
-      key = (signature, f.get("port", 0), flat_views.get(idx, ""))
-      if key in signature_best:
-        prev_idx = signature_best[key]
-        if finding_rank(triaged[idx]) > finding_rank(triaged[prev_idx]):
-          drop_indices.add(prev_idx)
-          signature_best[key] = idx
-        else:
-          drop_indices.add(idx)
+      coverage, port, view = _is_coverage_result(f), f.get("port", 0), flat_views.get(idx, "")
+      match = None if coverage else _CVE_IN_TITLE.search(f.get("title", ""))
+      if match:
+        key = ("cve", match.group(0).upper(), port, _canonical_asset_string(f.get("affected_assets")), view)
       else:
-        signature_best[key] = idx
-
-    cve_best = {}  # (cve_id, port, canonical asset) -> index of best finding
-    for idx, f in enumerate(flat_findings):
-      if idx in drop_indices:
-        continue
-      # Coverage results are not findings and must not be deduplicated against
-      # them. This loop was the one place in the function that ignored that
-      # distinction, and it ranks on confidence alone — unlike `finding_rank`
-      # above, which ranks severity first. So a `not_vulnerable` INFO record
-      # naming a CVE and a CRITICAL vulnerability naming the same CVE collapsed
-      # into a single survivor, deleting one of them from the archive, the
-      # counts and every export. Measured: one survivor and `coverage_counts` of
-      # zero, contradicting this module's own "the entry is still archived".
-      if _is_coverage_result(f):
-        continue
-      title = f.get("title", "")
-      m = _CVE_IN_TITLE.search(title)
-      if not m:
-        continue
-      cve_id = m.group(0).upper()  # one matcher and case with `_issue_key`
-      port = f.get("port", 0)
-      # The endpoint is part of the key. `(cve_id, port)` alone collapsed two
-      # findings for one CVE at two *endpoints* into one survivor chosen by
-      # arrival order. A locationless asset canonicalises to "", so the
-      # fallback's purpose — merging reworded records of one locationless CVE —
-      # is unchanged.
-      # RM-165: one CVE seen on two vhosts of one port (BEAST per SNI name, lab step 9) is two findings.
-      key = (cve_id, port, _canonical_asset_string(f.get("affected_assets")), flat_views.get(idx, ""))
-      # `finding_rank` — confirmed first (RM-317), then severity, then confidence —
-      # the same ordering the signature loop above uses. A confirmed LOW banner
-      # observation now evicts a tentative CRITICAL naming the same CVE: the
-      # report keeps what the score counts.
-      if key in cve_best:
-        prev_idx = cve_best[key]
-        if finding_rank(triaged[idx]) > finding_rank(triaged[prev_idx]):
-          drop_indices.add(prev_idx)
-          cve_best[key] = idx
-        else:
-          drop_indices.add(idx)
-      else:
-        cve_best[key] = idx
+        key = ("sig", f["finding_signature"], coverage, port, view) if f.get("finding_signature") else ("own", idx)
+      groups.setdefault(key, []).append(idx)
+    # The last two parts settle a full tie on id, signature and rank by content, never by arrival.
+    member_key = lambda i: (flat_findings[i]["finding_id"], flat_findings[i].get("finding_signature") or "",
+                            str(flat_findings[i].get("title")), str(flat_findings[i].get("url")),
+                            json.dumps(flat_findings[i], sort_keys=True, default=str))
+    kept = {max(sorted(members, key=member_key), key=lambda i: finding_rank(triaged[i])) for members in groups.values()}
+    drop_indices = set(range(len(flat_findings))) - kept
 
     # RM-317: score inputs are the persisted copies: cut the evicted ones, then closed findings out, then `score_risk`
     # takes one issue per `_issue_key` at its highest open confirmed severity (D-09: the rollup cap is display-only).
