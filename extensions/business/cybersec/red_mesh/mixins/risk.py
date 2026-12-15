@@ -477,8 +477,13 @@ class _RiskScoringMixin:
     # of one CVE under different titles still carry different identities.
     CONFIDENCE_RANK = {"certain": 3, "firm": 2, "tentative": 1}
     SEVERITY_RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
-    # RM-317: the list ranks a confirmed finding first, so a tentative duplicate never evicts one.
-    # The score does not read this list's choice (see `open_findings` below).
+    # RM-317: the list ranks a confirmed finding first, so a tentative duplicate never evicts one. The rank reads
+    # the triaged copy (a triage-confirmed tentative is certain), so a firm copy never evicts one the analyst
+    # confirmed, and an open copy outranks a closed one, so a closed copy never evicts the open copy that scores.
+    # Only the kept copies score and persist: every copy that scores is one the analyst can close.
+    triaged = apply_triage(flat_findings, triage)
+    now = time.time()  # one clock for the rank, the score and the view: a review_at between two reads must not split them
+    open_ids = {id(f) for f in drop_closed(triaged, triage, now=now)}
 
     def finding_rank(f):
       severity = SEVERITY_RANK.get(str(f.get("severity", "INFO")).upper(), 0)
@@ -503,7 +508,7 @@ class _RiskScoringMixin:
       if not (len(year) == 4 and year.isascii() and year.isdigit()):
         freshness = ""
       signature = str(f.get("finding_signature") or "")
-      return _severity_confidence(f)[1] in _CONFIRMED, severity, confidence, freshness, signature
+      return id(f) in open_ids, _severity_confidence(f)[1] in _CONFIRMED, severity, confidence, freshness, signature
 
     drop_indices = set()
     signature_best = {}
@@ -530,7 +535,7 @@ class _RiskScoringMixin:
       key = (signature, f.get("port", 0), flat_views.get(idx, ""))
       if key in signature_best:
         prev_idx = signature_best[key]
-        if finding_rank(f) > finding_rank(flat_findings[prev_idx]):
+        if finding_rank(triaged[idx]) > finding_rank(triaged[prev_idx]):
           drop_indices.add(prev_idx)
           signature_best[key] = idx
         else:
@@ -571,7 +576,7 @@ class _RiskScoringMixin:
       # report keeps what the score counts.
       if key in cve_best:
         prev_idx = cve_best[key]
-        if finding_rank(f) > finding_rank(flat_findings[prev_idx]):
+        if finding_rank(triaged[idx]) > finding_rank(triaged[prev_idx]):
           drop_indices.add(prev_idx)
           cve_best[key] = idx
         else:
@@ -579,17 +584,13 @@ class _RiskScoringMixin:
       else:
         cve_best[key] = idx
 
-    # RM-317: the score reads every copy, evicted or not, so it never depends on which duplicate the persisted
-    # list kept: triage first (a confirmed tentative is certain), then closed findings out, then `score_risk` takes
-    # one issue per `_issue_key` at its highest open confirmed severity (D-09: the rollup cap is display-only).
+    # RM-317: score inputs are the persisted copies: cut the evicted ones, then closed findings out, then `score_risk`
+    # takes one issue per `_issue_key` at its highest open confirmed severity (D-09: the rollup cap is display-only).
     # The stamped copies only score; the returned list stays unstamped, because it is persisted in R1FS and a
     # triage record there would outlive its removal (readers stamp the live map on read).
-    all_stamped = apply_triage(flat_findings, triage)
-    now = time.time()  # one clock for the score and the view: a review_at between two reads must not split them
-    open_findings = drop_closed(all_stamped, triage, now=now)  # the one closure read; `scored` below filters by identity
-    if drop_indices:
-      all_stamped = [f for i, f in enumerate(all_stamped) if i not in drop_indices]
-      flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
+    all_stamped = [f for i, f in enumerate(triaged) if i not in drop_indices]
+    flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
+    open_findings = [f for f in all_stamped if id(f) in open_ids]
 
     # RM-169, generated CVE findings only (`static` has no view): findings folded into a rollup or a possible row
     # leave the counts, and so do closed ones. Possible findings add 0.
@@ -607,7 +608,6 @@ class _RiskScoringMixin:
       ]
       scored = [f for f in stamped
                 if not is_view_finding(f) or f["finding_id"] in listed_ids] + rollup_tops
-    open_ids = {id(f) for f in open_findings}
     score, breakdown = score_risk([f for f in scored if id(f) in open_ids], confirmed_findings=open_findings)
 
     # `finding_id = dedup_key`, unconditionally — collisions are reported, not

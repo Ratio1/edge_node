@@ -12,6 +12,7 @@ import time
 import unittest
 import unittest.mock
 
+from extensions.business.cybersec.red_mesh.mixins import risk as risk_module
 from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, score_risk
 from extensions.business.cybersec.red_mesh.models.shared import RiskBreakdown
 from extensions.business.cybersec.red_mesh.tests.test_cve_view import raw
@@ -250,30 +251,37 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     self.assertEqual(self._walk_score(confirmed), 40)
     self.assertEqual(self._walk_score(confirmed + [duplicate], closed), 40)
 
-  def test_closing_a_finding_leaves_its_open_evicted_duplicate_scored(self):
-    """One issue scores while any open confirmed copy does (leaf rule 10), kept by the list dedup or not."""
+  def test_an_evicted_duplicate_never_scores_so_every_scoring_copy_is_closable(self):
+    """Only persisted copies score (leaf rule 10): the evicted open duplicate adds nothing, and a closure never raises."""
     findings = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", confidence="certain", score=5.0),
                 dict(raw(2, "MEDIUM", confidence="firm", score=5.0),
                      finding_id="id9002", finding_signature="s9002", vulndb_build_id=None)]
-    # The rollup's MEDIUM member counts since RM-317 F5 (every open confirmed issue scores): 62, not 60.
-    self.assertEqual(self._walk_score(findings), 62)
-    self.assertEqual(self._walk_score(findings, {"id0002": {"status": "remediated", "actor": "a"}}), 61)
+    report = lambda fs: {"target": "t", "port_protocols": {"80": "http"},
+                         "service_info": {"80": {"_service_info_http": {"findings": [dict(x) for x in fs]}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report(findings))
+    self.assertEqual(sorted(x["finding_id"] for x in flat), ["id0001", "id0002"])
+    self.assertEqual(risk["score"], self._walk_score(findings[:2]))
+    # The closed id0002 no longer outranks its open twin; the twin scores and is itself in the persisted list.
+    closed_risk, closed_flat = _RiskScoringMixin()._compute_risk_and_findings(
+      report(findings), {"id0002": {"status": "remediated", "actor": "a"}})
+    self.assertEqual(sorted(x["finding_id"] for x in closed_flat), ["id0001", "id9002"])
+    self.assertLessEqual(closed_risk["score"], risk["score"])
 
-  def test_triage_never_changes_which_duplicate_is_kept(self):
-    """Dedup ranks the scanner's own confidence, so the kept list is fixed for the scan; only the score reads triage."""
+  def test_triage_confirmation_decides_which_duplicate_is_kept_and_closure_never_raises_the_score(self):
+    """Dedup ranks the triaged copy: a confirmed tentative outranks a firm duplicate, an open copy a closed one."""
     findings = [raw(1, "HIGH", confidence="tentative", score=5.0), raw(2, "HIGH", score=5.0),
                 dict(raw(1, "MEDIUM", confidence="firm", score=5.0),
                      finding_id="id9001", finding_signature="s9001", vulndb_build_id=None)]
-    for state in ({"status": "open", "confirmed": True, "confirmed_by": "a"},
-                  {"status": "remediated", "confirmed": True, "confirmed_by": "a"},
-                  {"status": "false_positive", "actor": "a"}, {"status": "open", "actor": "a"}):
+    cases = (({"status": "open", "confirmed": True, "confirmed_by": "a"}, 63, ["id0001", "id0002"]),
+             ({"status": "remediated", "confirmed": True, "confirmed_by": "a"}, 61, ["id0002", "id9001"]),
+             ({"status": "false_positive", "actor": "a"}, 61, ["id0002", "id9001"]),
+             ({"status": "open", "actor": "a"}, 61, ["id0002", "id9001"]))
+    for state, expected, kept in cases:
       with self.subTest(state=state):
         report = {"target": "t", "port_protocols": {"80": "http"},
                   "service_info": {"80": {"_service_info_http": {"findings": [dict(x) for x in findings]}}}}
         risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report, {"id0001": state})
-        # An open triage confirmation makes the evicted tentative HIGH certain, a second HIGH issue.
-        expected = 63 if state.get("confirmed") and state["status"] == "open" else 61
-        self.assertEqual((risk["score"], sorted(x["finding_id"] for x in flat)), (expected, ["id0002", "id9001"]))
+        self.assertEqual((risk["score"], sorted(x["finding_id"] for x in flat)), (expected, kept))
 
   def test_dedup_matches_the_cve_id_case_insensitively_like_the_issue_key(self):
     findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm"},
@@ -305,7 +313,15 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
         order.shuffle(v)
     report = {"target": "t", "port_protocols": {"80": "http", "443": "https"},
               "service_info": {k: {"_service_info_http": {"findings": v}} for k, v in views.items() if v}}
-    return _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]["score"]
+    seen = []
+    real = risk_module.score_risk
+    with unittest.mock.patch.object(risk_module, "score_risk", lambda scored, **kw: (seen.append((scored, kw)), real(scored, **kw))[1]):
+      risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report, triage)
+    # Every copy that scores is in the persisted list, so the analyst can close it.
+    persisted = {x["finding_id"] for x in flat}
+    for scored, kw in seen:
+      self.assertLessEqual({x["finding_id"] for x in scored + kw["confirmed_findings"]}, persisted, (specs, triage))
+    return risk["score"]
 
   def test_the_score_is_a_set_function_that_closing_or_removing_never_raises(self):
     """Seeded property: any input order gives one score; closing or removing one finding never raises it.
