@@ -172,6 +172,13 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
               "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
     self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report)[0]["score"], 60)
 
+  def test_mixed_type_nested_dict_keys_do_not_abort_the_walk(self):
+    findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "finding_id": "id1",
+                 "details": {200: "ok", "other": "unknown"}}]
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
+    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report)[0]["score"], 60)
+
   def test_one_cve_on_two_endpoints_is_one_issue_that_scores_through_its_open_copy(self):
     findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"},
                 {"title": "CVE-2024-1234 rce", "severity": "MEDIUM", "confidence": "firm", "url": "http://t/b"}]

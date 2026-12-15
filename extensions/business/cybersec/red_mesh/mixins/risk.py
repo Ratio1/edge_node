@@ -538,10 +538,15 @@ class _RiskScoringMixin:
     groups = {}
     for idx, key in enumerate(issue_keys):
       groups.setdefault(key, []).append(idx)
+    # Dict keys are stringified before `sort_keys`: a finding copied from a worker report may nest `{200: .., "x": ..}`,
+    # and sorting mixed-type keys raises. One-member groups skip the ordering, so they never pay for it.
+    stable = lambda v: ({str(k): stable(x) for k, x in v.items()} if isinstance(v, dict)
+                        else [stable(x) for x in v] if isinstance(v, (list, tuple)) else v)
     member_key = lambda i: (flat_findings[i]["finding_id"], str(flat_findings[i].get("finding_signature") or ""),
                             str(flat_findings[i].get("title")), str(flat_findings[i].get("url")),
-                            json.dumps(flat_findings[i], sort_keys=True, default=str))
-    kept = {max(sorted(members, key=member_key), key=lambda i: finding_rank(triaged[i])) for members in groups.values()}
+                            json.dumps(stable(flat_findings[i]), sort_keys=True, default=str))
+    ordered = lambda members: sorted(members, key=member_key) if len(members) > 1 else members
+    kept = {max(ordered(members), key=lambda i: finding_rank(triaged[i])) for members in groups.values()}
     drop_indices = set(range(len(flat_findings))) - kept
 
     # RM-317: score inputs are the persisted copies: cut the evicted ones, then closed findings out, then `score_risk`
