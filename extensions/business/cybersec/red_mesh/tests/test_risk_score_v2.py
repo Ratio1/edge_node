@@ -628,5 +628,23 @@ class TestReplayMatchesWorkbook(unittest.TestCase):
         self.assertEqual(score(case["findings"]), case["expected_score"])
 
 
+class TestScoringIndependentOfCallerState(unittest.TestCase):
+
+  def test_a_triage_record_with_a_list_status_never_closes_or_raises(self):
+    findings = [f("a", "HIGH", "firm", title="CVE-2023-1111 x"), f("b", "LOW", "firm", title="CVE-2023-1111 x")]
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report, {"b": {"status": []}})
+    self.assertEqual(len(flat), 1)
+    self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 1)
+
+  def test_scoring_ignores_a_caller_decimal_context_that_traps_inexact(self):
+    import decimal
+    expected = score([f("x", "HIGH", "firm"), f("y", "HIGH", "firm")])
+    with decimal.localcontext() as ctx:
+      ctx.traps[decimal.Inexact] = True
+      self.assertEqual(score([f("x", "HIGH", "firm"), f("y", "HIGH", "firm")]), expected)
+
+
 if __name__ == "__main__":
   unittest.main()

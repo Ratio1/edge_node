@@ -8,7 +8,7 @@ Pure computation — takes aggregated scan reports and produces risk scores
 import json
 import re
 import time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
 from ..models.finding_schema import (
   COVERAGE_STATUSES,
@@ -63,7 +63,8 @@ def _round2(value):
 
   Nine decimals first absorb float error: 148.395 sums to 148.39499999999998.
   """
-  return float(Decimal(repr(round(float(value), 9))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+  with localcontext(Context()):  # the caller's traps (Inexact) must not abort the rounding
+    return float(Decimal(repr(round(float(value), 9))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _closable_id(finding_id):
@@ -503,6 +504,10 @@ class _RiskScoringMixin:
     # RM-317: the rank reads the triaged copy (a triage-confirmed tentative is certain), so a firm copy never evicts
     # one the analyst confirmed, and an open copy outranks a closed one, so a closed copy never evicts the open copy
     # that scores. Only the kept copies score and persist: every copy that scores is one the analyst can close.
+    # A stored record whose status is unhashable (`{"status": []}`) can never close a finding and crashed the
+    # `in CLOSED_STATUSES` test: drop it before the walk reads it.
+    triage = {k: v for k, v in triage.items()
+              if isinstance(v.get("status") if isinstance(v, dict) else v, (str, type(None)))} if isinstance(triage, dict) else triage
     triaged = apply_triage(flat_findings, triage)
     now = time.time()  # one clock for the rank, the score and the view: a review_at between two reads must not split them
     open_ids = {id(f) for f in drop_closed(triaged, triage, now=now)}
