@@ -498,6 +498,19 @@ class _RiskScoringMixin:
       self.P(f"dropped {len(flat_findings) - len(valid)} finding(s) with an id triage rejects", color="y")
     flat_views = {n: flat_views[i] for n, i in enumerate(valid) if i in flat_views}
     flat_findings = [flat_findings[i] for i in valid]
+    # RM-317: `cve_view` reads these fields by index, iteration and `len` on rows copied from other nodes' reports and
+    # an older archive. A malformed type must not raise inside the walk: coerce it here, once, at the boundary.
+    # `finding_id`, `port` and `confidence_reason` are already str by this point; the triage record's fields are
+    # compared, never indexed.
+    for f in flat_findings:
+      if "cve" in f and not isinstance(f["cve"], (list, tuple)):
+        f["cve"] = [str(f["cve"])] if f["cve"] else []
+      elif isinstance(f.get("cve"), (list, tuple)):
+        f["cve"] = [str(c) for c in f["cve"]]
+      if "cvss" in f:
+        f["cvss"] = [e for e in f["cvss"] if isinstance(e, dict)] if isinstance(f["cvss"], (list, tuple)) else []
+      if "tags" in f:
+        f["tags"] = [str(t) for t in f["tags"]] if isinstance(f["tags"], (list, tuple)) else []
 
     CONFIDENCE_RANK = {"certain": 3, "firm": 2, "tentative": 1}
     SEVERITY_RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}

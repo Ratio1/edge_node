@@ -638,6 +638,25 @@ class TestScoringIndependentOfCallerState(unittest.TestCase):
     self.assertEqual(len(flat), 1)
     self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 1)
 
+  def test_a_malformed_field_on_a_cve_row_or_triage_record_never_raises(self):
+    """Every field `cve_view` reads from a row or a triage record, with each odd type: none raises."""
+    odd = ([], {}, {"a": 1}, ["x"], 7, "s", None, True)
+    row_fields = ("cve", "cvss", "cvss_score", "epss_score", "kev", "confidence_reason", "tags", "product", "version",
+                  "description", "evidence", "cvss_version", "cvss_source", "finding_id")
+    record_fields = ("status", "review_at", "confirmed", "confirmed_by")
+    for field in row_fields + record_fields:
+      for value in odd:
+        with self.subTest(field=field, value=value):
+          rows = [raw(1, "HIGH", score=5.0), raw(2, "LOW", score=5.0)]
+          triage = {"id0001": {"status": "remediated", "actor": "a"}, "id0002": {"status": "open"}}
+          if field in row_fields:
+            rows[1][field] = value
+          else:
+            triage["id0002"][field] = value
+          report = {"target": "t", "port_protocols": {"80": "http"},
+                    "service_info": {"80": {"_service_info_http": {"findings": rows}}}}
+          _RiskScoringMixin()._compute_risk_and_findings(report, triage)
+
   def test_scoring_ignores_a_caller_decimal_context_that_traps_inexact(self):
     import decimal
     expected = score([f("x", "HIGH", "firm"), f("y", "HIGH", "firm")])
