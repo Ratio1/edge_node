@@ -114,7 +114,8 @@ def verdict_summary(computed):
 
 
 def pack_view_extras(pack, text):
-  return {"status_values": list(STATUS_VALUES), "applicability_values": list(APPLICABILITY_VALUES), "assessment_label": manifest_pack(pack["pack_id"]).get("assessment_label") or DEFAULT_LABEL}
+  label = manifest_pack(pack["pack_id"]).get("assessment_label")
+  return {"status_values": list(STATUS_VALUES), "applicability_values": list(APPLICABILITY_VALUES), "assessment_label": label or DEFAULT_LABEL}
 
 
 def capabilities():
