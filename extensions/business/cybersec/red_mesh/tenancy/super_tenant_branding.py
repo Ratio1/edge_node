@@ -65,11 +65,11 @@ def _footer_refused(value):
 
 
 def _report_footer_ok(value):
-  """One line of at most 120 characters, stripped as `_strip_footer`, in NFC, with no control (tab apart),
-  invisible or line-break character."""
+  """One line of at most 120 characters, stripped as `_strip_footer`, in NFC, with no control (an interior
+  tab included: the PDF expands it past the width check), invisible or line-break character."""
   return (isinstance(value, str) and value == _strip_footer(value) and value == unicodedata.normalize("NFC", value)
           and len(value) <= REPORT_FOOTER_MAX
-          and not any(char != "\t" and unicodedata.category(char) in _REFUSED_CATEGORIES for char in value))
+          and not any(unicodedata.category(char) in _REFUSED_CATEGORIES for char in value))
 
 
 def _name_in_ok(value):
