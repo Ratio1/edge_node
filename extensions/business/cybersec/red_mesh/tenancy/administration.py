@@ -2765,9 +2765,9 @@ class TenantAdministrationService:
 
   @_endpoint
   def save_framework_assessment_draft(self, actor, tenant_id, pack_id, patch, expected_assessment_revision,
-                                      assessment_id="default", audit=None):
+                                      assessment_id="default", base=None, field_patch=False, audit=None):
     return compliance.save_draft(self, actor, tenant_id, pack_id, patch, expected_assessment_revision,
-                                 assessment_id=assessment_id, audit=audit)
+                                 assessment_id=assessment_id, base=base, field_patch=field_patch, audit=audit)
 
   @_endpoint
   def prepare_framework_assessment_submit(self, actor, tenant_id, pack_id, expected_assessment_revision, request_id,
