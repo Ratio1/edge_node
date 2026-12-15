@@ -74,7 +74,7 @@ call.
 | `GRAYBOX_BUDGETS` | 10 / 100 / 1 | Web app probe budgets |
 | `SCAN_TARGET_ALLOWLIST` | `[]` | Extra allowed targets |
 | `REDMESH_DEMO_ONLY` | `false` | Demo-only deployment: every real launch is refused |
-| `SUPER_TENANT_PERMISSIONS` | all `true` | What the super-tenant may edit about itself |
+| `SUPER_TENANT_PERMISSIONS` | all `true`, except `edit_branding` (`false`) | What the super-tenant may edit about itself. With `edit_branding` off, branding edits return `403 branding_locked` and reports use the default logo and footer; set it to `true` per deployment to allow white-label branding |
 
 ### Attestation (live jobs)
 

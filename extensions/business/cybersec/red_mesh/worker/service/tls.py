@@ -1,9 +1,11 @@
 import random
 import re as _re
+import ipaddress
 import socket
 import struct
 import ssl
 from dataclasses import replace
+from urllib.parse import urlparse
 
 import requests
 
@@ -59,9 +61,10 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     raw = {"protocol": None, "cipher": None, "cert_subject": None, "cert_issuer": None}
 
     # Pass 1: Unverified — always get protocol/cipher
-    proto, cipher, cert_der = self._tls_unverified_connect(target, port)
+    failure = {}
+    proto, cipher, cert_der = self._tls_unverified_connect(target, port, failure=failure)
     if proto is None:
-      return probe_error(target, port, "TLS", Exception("unverified connect failed"))
+      return self._tls_handshake_failure(target, port, failure)
 
     raw["protocol"], raw["cipher"] = proto, cipher
     # RM-265: a completed handshake on a web TLS port is the HTTPS counterpart of the host-level redirect rule.
@@ -127,11 +130,28 @@ class _ServiceTlsMixin(_ServiceProbeBase):
 
     return probe_result(raw_data=raw, findings=findings)
 
-  def _tls_unverified_connect(self, target, port, dial_host=None):
+  @staticmethod
+  def _tls_failure_of(exc):
+    """RM-266: a handshake error as {"kind": reset | alert | timeout | other, "detail"}."""
+    detail = f"{type(exc).__name__}: {exc}"[:200]
+    if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in str(exc).lower():
+      kind = "timeout"
+    elif isinstance(exc, (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError)):
+      kind = "reset"
+    elif isinstance(exc, ssl.SSLError) and "ALERT" in str(exc).upper():
+      kind = "alert"
+    else:
+      kind = "other"
+    return {"kind": kind, "detail": detail}
+
+  def _tls_unverified_connect(self, target, port, dial_host=None, failure=None):
     """Unverified TLS connect to get protocol, cipher, and DER cert.
 
     `dial_host` pins the connection to one address while `target` stays the SNI name.
+    RM-266: a dict passed as `failure` receives the failure kind and detail when no handshake completes; a
+    failure before the handshake (no route, refused, no resolution) is always "other".
     """
+    handshake = False
     try:
       ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
       ctx.check_hostname = False
@@ -140,6 +160,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
       ctx.minimum_version = ssl.TLSVersion.TLSv1
       with dial_within_budget(dial_host or target, port, self._target_timeout(3)) as sock:
+        handshake = True
         with ctx.wrap_socket(sock, server_hostname=target) as ssock:
           proto = ssock.version()
           cipher_info = ssock.cipher()
@@ -148,7 +169,70 @@ class _ServiceTlsMixin(_ServiceProbeBase):
           return proto, cipher_name, cert_der
     except Exception as e:
       self.P(f"TLS unverified connect failed on {target}:{port}: {e}", color='y')
+      if failure is not None:
+        failure.update(self._tls_failure_of(e) if handshake else {"kind": "other", "detail": f"{type(e).__name__}: {e}"[:200]})
       return None, None, None
+
+  def _tls_https_redirect_to(self, target, port):
+    """RM-266: (http_port, origin) of a probed HTTP port whose first answer redirected to https on `port` at the
+    scanned target or one of its authorized vhosts or the worker's scanned address. Origin is the stored `scheme://host:port` only."""
+    web_root = ((getattr(self, "state", None) or {}).get("scan_metadata") or {}).get("web_root") or {}
+    hosts = {str(h).lower() for h in [target, getattr(self, "target", None), *(getattr(self, "target_vhosts", None) or [])] if h}
+    for http_port, facts in web_root.items():
+      try:
+        parsed = urlparse((facts or {}).get("location") or "")
+        if parsed.scheme == "https" and parsed.hostname in hosts and (parsed.port or 443) == port:
+          return http_port, facts["location"]
+      except ValueError:
+        continue
+    return None
+
+  def _tls_handshake_failure(self, target, port, failure):
+    """RM-266: pass 1 completed no handshake. A port that is HTTPS by evidence (it answers on 443/8443 or as https,
+    or an HTTP port of this worker redirects to it) and fails with a reset, an alert or a timeout gets one INFO
+    finding; anything else, including any failure before the handshake, stays a probe error.
+
+    Owner of the finding: when an IP target has vhosts (RM-165), the vhost TLS pass owns it, because it already
+    sends the vhost as SNI and reports that name in full; the IP probe emits nothing then. Without vhosts the IP
+    probe emits, tentative, with no SNI. One attempt, no retry. Confidence is `firm` only when a real hostname was
+    the SNI and the failure is a reset or timeout on a port with https evidence (protocol or redirect): an alert may
+    be a client-certificate (mTLS) demand, and an unfingerprinted 443/8443 may be anything.
+    """
+    kind = failure.get("kind")
+    redirect = self._tls_https_redirect_to(target, port)
+    protocol = ((getattr(self, "state", None) or {}).get("port_protocols") or {}).get(port)
+    if kind not in ("reset", "alert", "timeout") or not (redirect or protocol == "https" or port in (443, 8443)):
+      return None
+    try:
+      ipaddress.ip_address(target)
+      if getattr(self, "target_vhosts", None):
+        return None
+      sni = None
+    except ValueError:
+      sni = target
+    firm = bool(sni) and kind in ("reset", "timeout") and bool(redirect or protocol == "https")
+    evidence = f"failure: {kind} ({failure['detail']}); SNI hostname: {sni or 'none'}"
+    if redirect:
+      evidence += f"; HTTP port {redirect[0]} redirects to {redirect[1][:200]}"
+    return probe_result(
+      raw_data={"tls_failure": {"kind": kind, "detail": failure["detail"], "sni_hostname": sni}},
+      findings=[Finding(
+        severity=Severity.INFO,
+        title="HTTPS port does not complete a TLS handshake",
+        description=(
+          f"Port {port} looks like HTTPS but no TLS handshake completed: {kind}. "
+          + ("The hostname was sent as SNI. " if sni else
+             "No hostname was available, so no SNI was sent: a server that needs SNI fails the same way. ")
+          + "A server that requires a client certificate (mTLS) also refuses this probe. "
+          "If not, visitors cannot use the site over HTTPS."
+        ),
+        evidence=evidence,
+        remediation="Fix the TLS binding or certificate on this port, or close it and stop redirecting to it.",
+        owasp_id="A05:2021",
+        cwe_id="CWE-16",  # configuration, not the probe's default weakness classes
+        confidence="firm" if firm else "tentative",
+      )],
+    )
 
   def _tls_check_protocol(self, proto, cipher):
     """Flag obsolete TLS/SSL protocols and weak ciphers."""
