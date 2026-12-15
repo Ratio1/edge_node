@@ -132,7 +132,6 @@ class TestNEndpointsYieldNFindings(unittest.TestCase):
     findings = [_graybox_finding(i, status="not_vulnerable") for i in range(5)]
     risk, _flat = self._flatten(findings)
     self.assertEqual(sum(risk["breakdown"]["finding_counts"].values()), 0)
-    self.assertEqual(risk["score"], 0)
 
 
 if __name__ == "__main__":

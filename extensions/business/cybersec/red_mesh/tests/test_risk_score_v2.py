@@ -372,6 +372,8 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     second = self._canon_walk([b, a, c])
     ids = lambda flat: sorted(x["finding_id"] for x in flat)
     self.assertEqual((first[0]["score"], ids(first[1])), (second[0]["score"], ids(second[1])))
+    for risk, _flat, _scored in (first, second):  # A and C are one CVE issue, B its own: no finding bridges the two
+      self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 2)
     for victim in ids(first[1]):
       closed = self._canon_walk([a, b, c], {victim: {"status": "remediated", "actor": "a"}})[0]["score"]
       self.assertLessEqual(closed, first[0]["score"], victim)
@@ -392,19 +394,41 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     flat = self._canon_walk([{"finding_id": "", "title": "weak e", "severity": "HIGH", "confidence": "certain"}])[1]
     self.assertTrue(all(x["finding_id"].strip() for x in flat) and len(flat) == 1)
 
+  def _two_signature_groups(self):
+    """Two HIGH signature groups (no CVE); `idA` is the certain copy of both, firm siblings behind it."""
+    row = lambda fid, sig, conf: {"finding_id": fid, "finding_signature": sig, "title": f"weak {sig}",
+                                  "severity": "HIGH", "confidence": conf, "url": f"http://t/{sig}"}
+    return [row("idA", "s1", "certain"), row("idB", "s1", "firm"), row("idC", "s1", "firm"),
+            row("idA", "s2", "certain"), row("idD", "s2", "firm"), row("idE", "s2", "firm")]
+
+  def test_one_id_on_two_signatures_is_two_issues_and_closing_it_never_raises_the_score(self):
+    """RM-317 C1: scoring must not regroup the kept copies by `finding_id`."""
+    rows = self._two_signature_groups()
+    risk = self._canon_walk(rows)[0]
+    self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 2)
+    closed = self._canon_walk(rows, {"idA": {"status": "remediated", "actor": "a"}})[0]["score"]
+    self.assertLessEqual(closed, risk["score"])
+
+  def test_removing_one_row_of_an_id_on_two_signatures_never_raises_the_score(self):
+    rows = self._two_signature_groups()
+    base = self._canon_walk(rows)[0]["score"]
+    for i in (0, 3):
+      self.assertLessEqual(self._canon_walk(rows[:i] + rows[i + 1:])[0]["score"], base, i)
+
   def test_the_wide_property_order_free_set_function_over_independent_ids_signatures_and_cves(self):
     """Seeded: finding_id, signature and CVE drawn independently (signatures shared across CVEs, blank ids);
     score and persisted list are one under shuffled input and view order; no closure, false positive or removal
     raises the score; every scoring copy is persisted and closable."""
     rng = random.Random(8317)
-    ids = ("id1", "id2", "id3", "id4", "id5", " ", "a\x1fb", "")
+    ids = ("id1", "id2", "id3", "id4", " ", "a\x1fb", "")  # few ids: one id lands on several signatures and CVEs
     closers = ({"status": "remediated", "actor": "a"}, {"status": "false_positive", "actor": "a"})
-    for _ in range(80):
+    for _ in range(300):
       findings = []
-      for n in range(rng.randint(2, 9)):
-        x = {"finding_id": rng.choice(ids), "finding_signature": rng.choice(("s1", "s2", "s3", "s4")),
-             "title": f"CVE-2024-{rng.randint(1, 3)} x" if rng.random() < 0.6 else f"weak {n}",
-             "severity": rng.choice(SEVERITIES), "confidence": rng.choice(("certain", "firm", "tentative")),
+      for n in range(rng.randint(2, 12)):
+        # Many signatures without a CVE (several ids per signature) and few CVEs (several ids per CVE).
+        x = {"finding_id": rng.choice(ids), "finding_signature": rng.choice(("s1", "s2", "s3", "s4", "s5", "s6")),
+             "title": f"CVE-2024-{rng.randint(1, 2)} x" if rng.random() < 0.35 else f"weak {n}",
+             "severity": rng.choice(("HIGH", "HIGH", "MEDIUM", "LOW")), "confidence": rng.choice(("certain", "firm", "firm", "tentative")),
              "url": f"http://t/{rng.randint(1, 3)}", "_view": rng.choice(("80", "80/b.example"))}
         if not x["finding_id"]:
           x.pop("finding_id")
@@ -487,8 +511,8 @@ class TestRepeatedInstancesCountOnce(unittest.TestCase):
     risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
     self.assertEqual(len(flat), 3)
     self.assertEqual(risk["breakdown"]["finding_counts"]["HIGH"], 3)
-    self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 1)
-    self.assertEqual(risk["score"], score([f("x", "HIGH")]))
+    self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 3)  # D-11: three signatures are three issues, not one by shared id
+    self.assertEqual(risk["score"], score([f("x", "HIGH"), f("y", "HIGH"), f("z", "HIGH")]))
 
 
 class TestFixesNeverRaiseTheScore(unittest.TestCase):

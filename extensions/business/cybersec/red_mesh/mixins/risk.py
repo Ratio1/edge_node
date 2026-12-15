@@ -71,18 +71,32 @@ def _closable_id(finding_id):
   return isinstance(finding_id, str) and bool(finding_id.strip()) and "\x1f" not in finding_id
 
 
-def _issue_key(finding, index):
-  """One weakness: a CVE id in the title on one port, else the finding's `finding_id`.
+def _issue_key(finding, index=0, view=""):
+  """The dedup key of the list (D-11): the CVE id in the title (same port, endpoint and view), else the content
+  signature (same port and view). The score groups by `_score_key` of it, never by anything else.
+  A finding without a signature, which only a caller outside the walk produces, is its own issue by
+  `finding_id`, else by `index`.
 
-  The RM-316 workbook (`candidates.issue_key`) keys the same way. RM-244 will widen it.
+  Signatures key on content, not `finding_id`: a probe looping one title over N distinct findings must not
+  collapse (RM-061 will give blackbox findings a location). Coverage results never share a key with a finding.
   """
-  match = _CVE_IN_TITLE.search(str(finding.get("title") or ""))
+  coverage, port = _is_coverage_result(finding), finding.get("port", 0)
+  match = None if coverage else _CVE_IN_TITLE.search(str(finding.get("title") or ""))
   if match:
-    return ("cve", match.group(0).upper(), finding.get("port"))
-  finding_id = finding.get("finding_id")
-  # The walk stamps every finding with an id; one without is its own issue
-  # rather than merged with every other id-less finding.
-  return ("id", finding_id) if finding_id else ("index", index)
+    return ("cve", match.group(0).upper(), port, _canonical_asset_string(finding.get("affected_assets")), view)
+  if finding.get("finding_signature"):
+    return ("sig", finding["finding_signature"], coverage, port, view)
+  return ("id", finding["finding_id"]) if finding.get("finding_id") else ("index", index)
+
+
+def _score_key(issue_key):
+  """The score's issue key: a pure function of the dedup key (`_issue_key`) that drops the endpoint and the view,
+  so every dedup group nests in one issue and removing or closing a kept copy never splits an issue (D-11)."""
+  if issue_key[0] == "cve":
+    return issue_key[:3]
+  if issue_key[0] == "sig":
+    return (issue_key[0], issue_key[1], issue_key[3])
+  return issue_key
 
 
 def _severity_confidence(finding):
@@ -95,13 +109,13 @@ def _severity_confidence(finding):
   return severity, (str(confidence).strip().lower() if confidence else "tentative")
 
 
-def score_risk(scored_findings, confirmed_findings=None):
+def score_risk(scored_findings, confirmed_findings=None, keys=None):
   """Risk score version 2 over the findings the walk scores; returns `(score, breakdown)`.
 
   Pure: no report, no host state. Coverage results are counted, not scored.
   Tentative findings are dropped before grouping, so they never set, fill or
   lower an issue. Confirmed findings (firm or certain, LOW or above) collapse
-  into issues (`_issue_key`), each taking its highest severity, then its
+  into issues (`_score_key` of `_issue_key`, or of `keys`: the walk's dedup key per `id(finding)`), each taking its highest severity, then its
   highest confidence. The worst confirmed severity sets the band; the other
   issue weights, sorted high to low, fill it by top-decay:
   `S = sum(w_i * RISK_DECAY^i)`, `score = round(base + (top - base) * S / (S + half))`.
@@ -129,7 +143,7 @@ def score_risk(scored_findings, confirmed_findings=None):
     severity, confidence = _severity_confidence(f)
     if _is_coverage_result(f) or confidence not in _CONFIRMED or severity not in _SEVERITY_RANK:
       continue
-    key = _issue_key(f, index)
+    key = _score_key((keys or {}).get(id(f)) or _issue_key(f, index))
     candidate = (_SEVERITY_RANK[severity], _CONFIDENCE_RANK[confidence], severity, confidence)
     if key not in issues or candidate > issues[key]:
       issues[key] = candidate
@@ -518,22 +532,12 @@ class _RiskScoringMixin:
       signature = str(f.get("finding_signature") or "")
       return id(f) in open_ids, _severity_confidence(f)[1] in _CONFIRMED, severity, confidence, freshness, signature
 
-    # One key per finding, so no finding bridges two groups and the result never depends on input order (owner,
-    # D-11): the CVE id in the title (same port, endpoint and view; catches reworded records of one CVE), else the
-    # content signature (same port and view). A signature shared by two CVEs is two issues. Signatures key on
-    # content, not `finding_id`: a probe looping one title over N distinct findings must not collapse (RM-061 will
-    # give blackbox findings a location). Coverage results never share a key with a finding. One copy per key
-    # stays: the best `finding_rank`, ties by smallest `(finding_id, signature)`; a finding with no key stays.
+    # One `_issue_key` per finding, so no finding bridges two groups and the result never depends on input order
+    # (owner, D-11). One copy per key stays: the best `finding_rank`, ties by smallest `(finding_id, signature)`.
+    issue_keys = [_issue_key(f, idx, flat_views.get(idx, "")) for idx, f in enumerate(flat_findings)]
     groups = {}
-    for idx, f in enumerate(flat_findings):
-      coverage, port, view = _is_coverage_result(f), f.get("port", 0), flat_views.get(idx, "")
-      match = None if coverage else _CVE_IN_TITLE.search(f.get("title", ""))
-      if match:
-        key = ("cve", match.group(0).upper(), port, _canonical_asset_string(f.get("affected_assets")), view)
-      else:
-        key = ("sig", f["finding_signature"], coverage, port, view) if f.get("finding_signature") else ("own", idx)
+    for idx, key in enumerate(issue_keys):
       groups.setdefault(key, []).append(idx)
-    # The last two parts settle a full tie on id, signature and rank by content, never by arrival.
     member_key = lambda i: (flat_findings[i]["finding_id"], flat_findings[i].get("finding_signature") or "",
                             str(flat_findings[i].get("title")), str(flat_findings[i].get("url")),
                             json.dumps(flat_findings[i], sort_keys=True, default=str))
@@ -564,7 +568,8 @@ class _RiskScoringMixin:
       ]
       scored = [f for f in stamped
                 if not is_view_finding(f) or f["finding_id"] in listed_ids] + rollup_tops
-    score, breakdown = score_risk([f for f in scored if id(f) in open_ids], confirmed_findings=open_findings)
+    score, breakdown = score_risk([f for f in scored if id(f) in open_ids], confirmed_findings=open_findings,
+                                  keys={id(t): key for t, key in zip(triaged, issue_keys)})
 
     # `finding_id = dedup_key`, unconditionally — collisions are reported, not
     # hidden (plan decision 3). The two-port collision (E2) is closed: the port
