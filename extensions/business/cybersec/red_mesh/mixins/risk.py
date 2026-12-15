@@ -83,7 +83,7 @@ def _severity_confidence(finding):
   # passes straight through a .get default, and `None.upper()` killed the
   # whole risk computation over one malformed finding.
   severity = str(finding.get("severity") or "INFO").upper()
-  # As the walk: an absent confidence is firm, an explicit None or "" is tentative.
+  # An absent confidence is firm; an explicit None or "" is tentative (an unstated confidence never scores).
   confidence = finding.get("confidence", "firm")
   return severity, (str(confidence).strip().lower() if confidence else "tentative")
 
@@ -102,6 +102,8 @@ def score_risk(scored_findings, confirmed_findings=None):
   and `coverage_counts`; the walk adds its diagnostics. `confirmed_findings`,
   when given, supplies the issues instead of `scored_findings` (the walk's
   CVE view over its confirmed survivors only); counts stay on `scored_findings`.
+  Every open confirmed issue scores, rollup members included (D-09); the
+  rollup cap affects display only.
   """
   finding_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
   coverage_counts = {status: 0 for status in COVERAGE_STATUSES}
@@ -579,7 +581,19 @@ class _RiskScoringMixin:
 
     if drop_indices:
       flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
-    stamped = apply_triage(flat_findings, triage)
+    # One scoring representative per issue (`_issue_key`: CVE id + port) among static findings, picked by
+    # `finding_rank` before triage, so closing it closes the issue. The others stay in the persisted list.
+    issue_best = {}
+    candidates = []
+    for idx, f in enumerate(flat_findings):
+      key = _issue_key(f, idx)
+      if key[0] != "cve" or _is_coverage_result(f) or is_view_finding(f):
+        continue
+      candidates.append((idx, key))
+      if key not in issue_best or finding_rank(f) > finding_rank(flat_findings[issue_best[key]]):
+        issue_best[key] = idx
+    not_representative = {idx for idx, key in candidates if issue_best[key] != idx}
+    stamped = [s for i, s in enumerate(apply_triage(flat_findings, triage)) if i not in not_representative]
 
     # The one scoring walk, over what actually survives.
     #
@@ -590,8 +604,8 @@ class _RiskScoringMixin:
     # string) and 1.0 here (normalised). Scoring once, after dedup, removes the
     # drift class rather than keeping the copies in step. `score_risk` is that walk.
     # RM-169, generated CVE findings only (`static` has no view): findings folded into a rollup or a possible row
-    # leave the walk, and so do closed ones (the triage map). A rollup scores once, as its highest-severity member (that member's confidence); possible
-    # findings add 0. `score_risk` drops every tentative finding (RM-317).
+    # leave the walk, and so do closed ones (the triage map). Every open confirmed issue scores (D-09), rollup members
+    # included; the rollup cap is display-only. Possible findings add 0. `score_risk` drops every tentative finding (RM-317).
     # The host triage map: a closed finding leaves the walk; a confirmed possible one is certain from here on.
     # The stamped copies only score; the returned list stays unstamped, because it is persisted in R1FS and a
     # triage record there would outlive its removal (readers stamp the live map on read).
@@ -615,13 +629,13 @@ class _RiskScoringMixin:
                   if not is_view_finding(f) or f["finding_id"] in listed_ids] + rollup_tops
       return drop_closed(scored, triage), cve_view  # every closed finding, CVE or not, leaves the walk
 
-    # Counts follow the report's survivors. Issues come from the same survivors, filtered
-    # (confirmed, LOW or above, open) before the CVE view, so a tentative never sets a rollup.
+    # Counts follow the report's survivors. Issues are every open confirmed survivor (LOW or above), not the
+    # CVE view's listed-plus-rollup-top subset: the listing cap must not decide the score (RM-317 F5).
     scored, cve_view = view_scored(stamped)
     confirmed = drop_closed([f for f in stamped if not _is_coverage_result(f)
                              and _severity_confidence(f)[1] in _CONFIRMED
                              and _severity_confidence(f)[0] in _SEVERITY_RANK], triage)
-    score, breakdown = score_risk(scored, confirmed_findings=view_scored(confirmed)[0])
+    score, breakdown = score_risk(scored, confirmed_findings=confirmed)
 
     # `finding_id = dedup_key`, unconditionally — collisions are reported, not
     # hidden (plan decision 3). The two-port collision (E2) is closed: the port

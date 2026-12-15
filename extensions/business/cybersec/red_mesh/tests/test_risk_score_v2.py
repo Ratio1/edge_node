@@ -154,12 +154,58 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
               "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
     return _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]["score"]
 
-  def test_a_tentative_duplicate_inside_a_cve_rollup_changes_nothing(self):
-    rollup = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", score=5.0)]  # generated, one service rollup
-    duplicate = dict(raw(2, "CRITICAL", confidence="tentative", score=5.0),
-                     finding_id="id9002", finding_signature="s9002")
-    self.assertEqual(self._walk_score(rollup), 60)
-    self.assertEqual(self._walk_score(rollup + [duplicate]), 60)
+  def test_one_cve_on_two_endpoints_is_one_scoring_issue_closed_through_the_kept_one(self):
+    findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"},
+                {"title": "CVE-2024-1234 rce", "severity": "MEDIUM", "confidence": "firm", "url": "http://t/b"}]
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+    self.assertEqual((risk["score"], len(flat)), (60, 2))  # both endpoints stay reported
+    kept = next(x for x in flat if x["severity"] == "HIGH")
+    closed = {kept["finding_id"]: {"status": "remediated", "actor": "a"}}
+    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 0)
+
+  def test_a_single_closure_never_raises_a_walk_score_over_cve_findings(self):
+    rng = random.Random(317)
+    for _ in range(60):
+      findings = [{"title": f"CVE-2024-{rng.randint(1, 3)} x", "severity": rng.choice(SEVERITIES),
+                   "confidence": rng.choice(("firm", "tentative", "certain")), "url": f"http://t/{rng.randint(1, 3)}"}
+                  for _ in range(rng.randint(1, 6))]
+      report = {"target": "t", "port_protocols": {"80": "http"},
+                "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
+      risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+      for x in flat:
+        closed = {x["finding_id"]: {"status": "remediated", "actor": "a"}}
+        after = _RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"]
+        self.assertLessEqual(after, risk["score"], findings)
+
+  def _closure_scores(self, findings, victim, vhost_findings=()):
+    """`(before, after)` walk scores when `victim` is closed. `vhost_findings` sit on a second vhost of
+    port 80. The walk restamps `finding_id`, so the id is read off the first pass."""
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": findings}},
+                               "80/b.example": {"_service_info_http": {"findings": list(vhost_findings)}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+    match = next(x for x in flat if x["description"] == victim["description"])
+    closed = {match["finding_id"]: {"status": "remediated", "actor": "a"}}
+    return risk["score"], _RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"]
+
+  def test_closing_a_rollup_top_sharing_an_issue_with_a_listed_copy_never_raises_the_score(self):
+    # RM-317 F5(a): the same CVE on two vhosts; the rollup top shares the listed copy's issue key.
+    listed = raw(1, "HIGH", kev=True, product="apache")
+    twin = dict(raw(2, "HIGH", product="nginx", score=7.0), title="CVE-2030-0001: t (nginx 1.5)")
+    medium = raw(3, "MEDIUM", product="nginx", score=5.0)
+    before, after = self._closure_scores([listed], twin, vhost_findings=[twin, medium])
+    self.assertLessEqual(after, before)
+
+  def test_closing_a_listed_finding_never_promotes_an_overflow_one_over_the_score(self):
+    # RM-317 F5(b): a listed KEV MEDIUM closes, a CRITICAL from past the listing cap is promoted.
+    kev = raw(1, "MEDIUM", kev=True, score=5.0)
+    low = [raw(n, "LOW", kev=True, score=8.0) for n in range(2, 11)]
+    overflow = [raw(11, "CRITICAL", score=9.9), raw(12, "HIGH", score=9.8)]
+    findings = [kev] + low + overflow
+    before, after = self._closure_scores(findings, kev)
+    self.assertLessEqual(after, before)
 
   def test_closing_a_tentative_duplicate_keeps_the_confirmed_finding_scored(self):
     confirmed = [raw(3, "MEDIUM")]
@@ -173,7 +219,8 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     findings = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", confidence="certain", score=5.0),
                 dict(raw(2, "MEDIUM", confidence="firm", score=5.0),
                      finding_id="id9002", finding_signature="s9002", vulndb_build_id=None)]
-    self.assertEqual(self._walk_score(findings), 60)
+    # The rollup's MEDIUM member counts since RM-317 F5 (every open confirmed issue scores): 62, not 60.
+    self.assertEqual(self._walk_score(findings), 62)
     self.assertEqual(self._walk_score(findings, {"id0002": {"status": "remediated", "actor": "a"}}), 60)
 
   def test_triage_never_changes_which_duplicate_is_kept(self):

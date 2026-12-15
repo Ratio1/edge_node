@@ -292,12 +292,13 @@ class RiskAndConsumerTests(unittest.TestCase):
     self.assertEqual(mixed["issue_counts"], plain["issue_counts"])
     self.assertEqual(mixed["finding_counts"]["HIGH"], 1)
 
-  def test_a_rollup_scores_once_at_its_highest_member_severity(self):
+  def test_every_rollup_member_scores_as_its_own_issue(self):
+    # RM-317 F5 supersedes D-04: the listing cap decides what is shown, not what is scored.
     one = risk_of([raw(1, "CRITICAL", score=5.0)])
     many = risk_of([raw(1, "CRITICAL", score=5.0), raw(2, "LOW", score=5.0), raw(3, "MEDIUM", score=5.0)])
-    self.assertEqual(many["issue_counts"], one["issue_counts"])
-    self.assertEqual(many["band_fill"], one["band_fill"])
-    self.assertEqual(many["finding_counts"], one["finding_counts"])
+    self.assertEqual(many["issue_counts"], {**one["issue_counts"], "MEDIUM": 1, "LOW": 1})
+    self.assertGreater(many["band_fill"], one["band_fill"])
+    self.assertEqual(many["finding_counts"], one["finding_counts"])  # counts follow the report's rollup top
     listed = risk_of([raw(1, "CRITICAL", score=5.0), raw(2, "LOW")])  # one listed, one rollup
     self.assertEqual(listed["finding_counts"]["LOW"], 1)
     self.assertEqual(listed["cve_view_counts"]["listed"], 1)
