@@ -256,10 +256,22 @@ class TestBrandingReportFooter(_BrandingCase):
     self.assertEqual(len(ok(self, self.update({"report_footer": "x" * 120}))["report_footer"]), 120)
     writes = len(self.store.writes)
     for label, value in {"too long": "x" * 121, "newline": "a\nb", "carriage return": "a\rb", "line separator": "a\u2028b",
+                         "trailing newline": "Acme\n", "leading newline": "\nAcme", "newline alone": "\n",
+                         "trailing line separator": "Acme\u2028", "line separator alone": "\u2028",
+                         "paragraph separator alone": "\u2029", "leading FS": "\x1cAcme", "trailing RS": "Acme\x1e",
+                         "next line": "a\x85b", "vertical tab": "Acme\x0b", "form feed": "\x0cAcme", "trailing carriage return": "Acme\r",
                          "type": 3, "none": None}.items():
       with self.subTest(label):
         refused(self, self.update({"report_footer": value}), 400, "invalid_request")
     self.assertEqual(len(self.store.writes), writes)
+    self.assertEqual(ok(self, self.update({"report_footer": "  Acme\t "}))["report_footer"], "Acme")
+    for raw in (" Acme\u3000", "\t Acme \t", "\u00a0Acme\u00a0"):
+      self.assertEqual(ok(self, self.update({"report_footer": raw}))["report_footer"], "Acme")
+    self.assertEqual(ok(self, self.update({"report_footer": "\u3000"}))["report_footer"], "")
+    self.assertEqual(ok(self, self.update({"report_footer": ""}))["report_footer"], "")
+    ok(self, self.update({"report_footer": "Acme"}))
+    refused(self, self.update({"report_footer": "\n"}), 400, "invalid_request")
+    self.assertEqual(ok(self, self.get())["report_footer"], "Acme")
     self.assertEqual(ok(self, self.update({"report_footer": "   "}))["report_footer"], "")
 
   def test_a_locked_deployment_answers_no_logo_and_an_empty_footer_even_when_both_are_stored(self):

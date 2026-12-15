@@ -45,11 +45,31 @@ def _display_name_ok(value):
           and (not value or any(unicodedata.category(char)[0] not in "ZM" for char in value)))
 
 
+def _footer_edge(char):
+  return char == "\t" or unicodedata.category(char) == "Zs"
+
+
+def _strip_footer(value):
+  """Strip only U+0009 and Unicode Zs (space, NBSP, U+3000) from both ends; never `str.strip()`."""
+  start, end = 0, len(value)
+  while start < end and _footer_edge(value[start]):
+    start += 1
+  while end > start and _footer_edge(value[end - 1]):
+    end -= 1
+  return value[start:end]
+
+
+def _footer_refused(value):
+  """A control character other than tab, or a line or paragraph separator, anywhere in the raw text."""
+  return any((unicodedata.category(char) == "Cc" and char != "\t") or char in "\u2028\u2029" for char in value)
+
+
 def _report_footer_ok(value):
-  """One line of at most 120 characters, stripped, in NFC, with no control, invisible or line-break character."""
-  return (isinstance(value, str) and value == value.strip() and value == unicodedata.normalize("NFC", value)
+  """One line of at most 120 characters, stripped as `_strip_footer`, in NFC, with no control (tab apart),
+  invisible or line-break character."""
+  return (isinstance(value, str) and value == _strip_footer(value) and value == unicodedata.normalize("NFC", value)
           and len(value) <= REPORT_FOOTER_MAX
-          and not any(unicodedata.category(char) in _REFUSED_CATEGORIES for char in value))
+          and not any(char != "\t" and unicodedata.category(char) in _REFUSED_CATEGORIES for char in value))
 
 
 def _name_in_ok(value):
@@ -76,7 +96,10 @@ def apply_changes(row, changes):
   if "display_name" in changes and not _display_name_ok(changes["display_name"]):
     raise DraftInvalid()
   if isinstance(changes.get("report_footer"), str):
-    changes["report_footer"] = unicodedata.normalize("NFC", changes["report_footer"].strip())
+    # The refusal runs on the raw text: a trailing break must not be stripped into a valid footer.
+    if _footer_refused(changes["report_footer"]):
+      raise DraftInvalid()
+    changes["report_footer"] = unicodedata.normalize("NFC", _strip_footer(changes["report_footer"]))
   if "report_footer" in changes and not _report_footer_ok(changes["report_footer"]):
     raise DraftInvalid()
   if "name_in" in changes and not _name_in_ok(changes["name_in"]):
