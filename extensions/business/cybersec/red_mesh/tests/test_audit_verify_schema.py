@@ -35,6 +35,7 @@ class TestSchema(unittest.TestCase):
             reply(ok=False, status="partial", unavailable_segments=segment),
             reply(ok=False, status="partial", unwalked_ranges=[{"seq_from": 9, "seq_to": 20, "reason": "walk_cap"}]),
             reply(ok=False, status="replica_incomplete", unavailable_segments=segment, first_missing_seq=4),
+            reply(ok=False, status="partial", not_recomputed=[2, 5]),
             reply(mode="tenant", not_anchored_own=1)]
     for document in good:
       self.assertEqual(schema.errors(document), [], document)
@@ -54,6 +55,9 @@ class TestSchema(unittest.TestCase):
            "tenant with a deployment seq": reply(mode="tenant", not_anchored_own=1, ok=False, status="replica_incomplete",
                                                  first_missing_seq=1),
            "tenant range with a seq": reply(mode="tenant", not_anchored_own=1, ok=False, status="partial", unavailable_segments=segment),
+           "ok status with a skipped entry": reply(not_recomputed=[2]),
+           "partial with an empty not_recomputed": reply(ok=False, status="partial", not_recomputed=[]),
+           "not_recomputed with a seq 0": reply(ok=False, status="partial", not_recomputed=[0]),
            "an unknown field": reply(extra=1)}
     for name, document in bad.items():
       self.assertNotEqual(schema.errors(document), [], name)

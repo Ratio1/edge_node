@@ -122,6 +122,8 @@ _READ_FIELDS = {
 # What they do NOT get is the install-time generated-model pinning, which iterates `_READ_FIELDS`
 # only. Converting them to generated routes is separate work.
 _EFFECT_FIELDS = {
+  "get_audit_entry": (("seq", int, _REQUIRED),) + _REQUESTER_FIELDS,
+  "get_audit_chain_status": _REQUESTER_FIELDS,
   "dry_run_opencti_export": _JOB_FIELD + (("pass_nr", int, None),) + _REQUESTER_FIELDS,
   "dry_run_taxii_export": _JOB_FIELD + (("pass_nr", int, None),) + _REQUESTER_FIELDS,
   "export_stix_bundle": _JOB_FIELD + (("pass_nr", int, None), ("persist", bool, True))
