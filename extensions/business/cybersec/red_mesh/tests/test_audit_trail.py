@@ -714,6 +714,24 @@ def test_repair_and_quarantine_endpoints_require_full_portfolio_admin(owner):
   assert store._entry(2)["action"] == "audit_chain_repaired"
 
 
+def test_e4_a_repair_entry_is_queued_for_the_chain_like_any_other_entry(owner):
+  from extensions.business.cybersec.red_mesh.services import audit_chainref, chain_service
+  from extensions.business.cybersec.red_mesh.tenancy.identity import AccountView, TenantMembership
+  plugin, Plugin = plugin_fixture(owner)
+  _store, _first, _orphan = _unlinked(owner)
+  admin = AccountView("admin", True, tenant_memberships=(TenantMembership("super_tenant_admin", None),))
+
+  class Service:
+    accounts = type("Accounts", (), {"get_account": lambda self, account: admin})()
+  hooked, queued = [], []
+  with patch.object(Plugin, "_execution_service", return_value=Service()), \
+       patch.object(audit_chainref, "recording_on", return_value=True), \
+       patch.object(audit_chainref, "attach", side_effect=hooked.append), \
+       patch.object(chain_service, "enqueue", side_effect=lambda owner, kind, entry: queued.append((kind, entry["action"]))):
+    assert plugin.repair_audit_chain({"account_id": "admin"})["success"]
+  assert len(hooked) == 1 and queued == [("audit_entry", "audit_chain_repaired")]  # the intent hook is set before the repair; the entry is queued after it
+
+
 def test_administrative_projection_keeps_change_parameters_out_of_memory(owner):
   plugin, _ = plugin_fixture(owner)
   lines = []

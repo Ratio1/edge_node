@@ -30,6 +30,7 @@ from ..tenancy.execution import binding_from_record
 from ..tenancy.engagements import ROE_STRICT
 from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
+from . import audit_chainref, job_chain
 from .config import effective_attestation_request, get_attestation_config
 from .redmesh_registry import public_attestation
 from .control import stop_monitoring
@@ -1157,7 +1158,22 @@ def maybe_finalize_pass(owner):
       if should_submit_attestation:
         attestation_failure_reason = _check_execution(
           owner, job_specs, operation="attestation", pass_nr=job_pass)
-      if should_submit_attestation and attestation_failure_reason is None:
+      # Recording on (RM-313 Thin V2): the end of the test is the launcher's `test_ended` entry; only its hash reaches the chain (the chain
+      # service sends it in the background); no V1 `testCompleted` is signed. Recording off: the V1 `testCompleted` attestation, as before.
+      # A failure never fails the job.
+      recording = audit_chainref.recording_on(owner)
+      ended = None
+      if should_submit_attestation and attestation_failure_reason is None and recording:
+        try:
+          ended = job_chain.write_ended(owner, job_specs, workers, risk_score, aggregated_report_cid)
+          if ended is not None:
+            job_specs["last_attestation_at"] = now_ts
+            emit_attestation_status_event(
+              owner, job_specs, state="submitted", network=job_chain.network_label(owner), pass_nr=job_pass)
+        except Exception as exc:
+          # The type only: the message can carry the report CID, and a CID opens the report on the swarm.
+          owner.P(f"[ATTESTATION] Failed to write the test end entry for job {job_id}: {type(exc).__name__}", color='r')
+      elif should_submit_attestation and attestation_failure_reason is None:
         try:
           attestation_node_ips = [
             r.get("node_ip") for r in node_reports.values()
@@ -1200,19 +1216,15 @@ def maybe_finalize_pass(owner):
             network=owner.REDMESH_ATTESTATION_NETWORK,
             pass_nr=job_pass,
           )
-      if required_attestation and terminal_after_pass and not empty_abort and not (
-        isinstance(redmesh_test_attestation, dict) and redmesh_test_attestation.get("tx_hash")
-      ):
+        ended = redmesh_test_attestation if isinstance(redmesh_test_attestation, dict) and redmesh_test_attestation.get("tx_hash") else None
+      if required_attestation and terminal_after_pass and not empty_abort and ended is None:
         emit_attestation_status_event(
-          owner,
-          job_specs,
-          state="failed",
-          network=owner.REDMESH_ATTESTATION_NETWORK,
-          pass_nr=job_pass,
-        )
+          owner, job_specs, state="failed", network=job_chain.network_label(owner) if recording else owner.REDMESH_ATTESTATION_NETWORK,
+          pass_nr=job_pass)
         # RM-221: the scan finished, so the job keeps its normal terminal status and its results;
         # only the attestation is marked failed (retry_job_attestation can submit it later).
-        attestation_failure_reason = attestation_failure_reason or attestation_unsubmitted_reason(owner, job_specs)
+        attestation_failure_reason = attestation_failure_reason or (
+          "submit_failed" if recording else attestation_unsubmitted_reason(owner, job_specs))
         job_specs["attestation_status"] = "failed"
         job_specs["attestation_failure_reason"] = attestation_failure_reason
         owner._emit_timeline_event(
@@ -1221,6 +1233,9 @@ def maybe_finalize_pass(owner):
         )
       elif required_attestation and terminal_after_pass and not empty_abort:
         job_specs["attestation_status"] = "submitted"
+      if terminal_after_pass and not empty_abort and (not recording or (ended is None and not required_attestation)):
+        # The end entry is local audit trail content: written with recording on or off (on: already written above when proof was required).
+        job_chain.write_ended(owner, job_specs, workers, risk_score, aggregated_report_cid)
 
       worker_scan_metrics = {}
       for addr, report in node_reports.items():

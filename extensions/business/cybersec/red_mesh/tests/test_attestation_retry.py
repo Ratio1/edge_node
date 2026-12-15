@@ -287,3 +287,48 @@ def test_a_retry_after_the_rpc_recovers_anchors_the_end_proof_of_a_job_failed_wi
   assert (result["success"], result["attestation_status"]) == (True, "submitted")
   name, args = chain.decoded_call(host.w3.eth.estimates[-1])
   assert (name, "0x" + args[0].hex()) == ("testCompleted", started["commitments"]["executionIdHash"])
+
+
+def test_the_retry_of_a_v2_job_queues_its_end_entry_and_sends_no_v1_attestation():
+  """RM-313: a job with `chain_entries` (or any job while chain recording is on) retries through the chain service, never V1."""
+  case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
+  Plugin, plugin, actor = _plugin(case, stub)
+  api_fixtures._recording(plugin)
+  with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end", return_value=(True, None)) as retry_end:
+    result = _retry(Plugin, plugin, actor, case)
+  assert result == {"success": True, "attestation_status": "submitted"}
+  retry_end.assert_called_once()
+  plugin._submit_redmesh_test_attestation.assert_not_called()
+  settle = plugin._write_job_record.call_args_list[-1].args[1]
+  assert settle["attestation_status"] == "submitted" and settle["chain_entries"] == stub["chain_entries"] and "redmesh_test_attestation" not in settle
+  with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end", return_value=(False, "submit_failed")):
+    case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
+    Plugin, plugin, actor = _plugin(case, stub)
+    api_fixtures._recording(plugin)
+    failed = _retry(Plugin, plugin, actor, case)
+  assert (failed["success"], failed["attestation_failure_reason"]) == (False, "submit_failed")
+
+
+def test_the_retry_with_recording_off_is_v1_even_for_a_job_that_has_trail_entries():
+  """The trail entries exist with recording off, but the chain write of a retry follows the switch: V1 when it is off."""
+  case, stub = _stub(chain_entries={"test_ended": {"seq": 7, "entry_hash": "c" * 64}})
+  Plugin, plugin, actor = _plugin(case, stub)
+  with patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end") as retry_end:
+    result = _retry(Plugin, plugin, actor, case)
+  assert result == {"success": True, "attestation_status": "submitted", "tx_hash": "0xretry"}
+  retry_end.assert_not_called()
+
+
+def test_c3_a_v2_job_saved_submitted_whose_chain_row_failed_can_be_retried_and_one_with_no_failed_row_cannot():
+  """A chain revert comes after the finalize wrote `submitted`: the job reply shows `failed` from the row, and the retry follows the row."""
+  pointers = {"test_started": {"seq": 6, "entry_hash": "b" * 64}, "test_ended": {"seq": 7, "entry_hash": "c" * 64}}
+  for state, allowed in (("failed", True), ("recorded", False)):
+    case, stub = _stub(attestation_status="submitted", chain_entries=pointers)
+    Plugin, plugin, actor = _plugin(case, stub)
+    api_fixtures._recording(plugin)
+    with patch("extensions.business.cybersec.red_mesh.services.job_chain._row", return_value={"state": state}), \
+         patch("extensions.business.cybersec.red_mesh.services.job_chain.retry_end", return_value=(True, None)) as retry_end:
+      result = _retry(Plugin, plugin, actor, case)
+    assert (result.get("success"), retry_end.called) == (allowed, allowed)
+    if not allowed:
+      assert result == {"success": False, "error": "attestation_not_failed", "status_code": 409}
