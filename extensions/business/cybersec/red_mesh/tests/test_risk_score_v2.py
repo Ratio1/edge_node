@@ -506,6 +506,18 @@ class TestRepeatedInstancesCountOnce(unittest.TestCase):
     self.assertEqual(score(repeated), score(one))
     self.assertEqual(score_risk(repeated)[1]["issue_counts"], {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 1, "LOW": 0})
 
+  def test_a_single_cve_field_is_the_issue_id_when_the_title_omits_it(self):
+    def scored(title2):
+      rows = [{"finding_id": f"f{i}", "cve": ["CVE-2030-0001"], "port": 80, "confidence": "firm", "severity": "HIGH",
+               "title": t, "finding_signature": f"s{i}", "probe": "p", "category": "x", "evidence": f"e{i}",
+               "description": f"d{i}"} for i, t in ((1, "CVE-2030-0001: t (apache 1.5)"), (2, title2))]
+      report = {"target": "t", "port_protocols": {"80": "http"},
+                "service_info": {"80": {"_service_info_http": {"findings": rows}}}}
+      return _RiskScoringMixin()._compute_risk_and_findings(report, {})[0]
+    both, one = scored("CVE-2030-0001: t (apache 1.5)"), scored("t (apache 1.5)")
+    self.assertEqual((one["score"], one["breakdown"]["issue_counts"]), (both["score"], both["breakdown"]["issue_counts"]))
+    self.assertEqual(one["breakdown"]["issue_counts"]["HIGH"], 1)
+
   def test_one_cve_on_two_ports_is_two_issues(self):
     two = score_risk([f("v1", "HIGH", port=443, title="CVE-2023-1111"),
                       f("v2", "HIGH", port=8443, title="CVE-2023-1111")])[1]
