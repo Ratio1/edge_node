@@ -476,9 +476,8 @@ class _RiskScoringMixin:
     # of one CVE under different titles still carry different identities.
     CONFIDENCE_RANK = {"certain": 3, "firm": 2, "tentative": 1}
     SEVERITY_RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
-    # RM-317: one dedup feeds both the persisted list and the score. It ranks a
-    # confirmed finding first, so a tentative duplicate never evicts one, and it
-    # ignores triage: the kept representative is fixed for the scan.
+    # RM-317: the list ranks a confirmed finding first, so a tentative duplicate never evicts one.
+    # The score does not read this list's choice (see `open_findings` below).
 
     def finding_rank(f):
       severity = SEVERITY_RANK.get(str(f.get("severity", "INFO")).upper(), 0)
@@ -579,67 +578,35 @@ class _RiskScoringMixin:
       else:
         cve_best[key] = idx
 
-    if drop_indices:
-      flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
-    # One scoring representative per issue (`_issue_key`: CVE id + port), picked by `finding_rank` on the
-    # triage-stamped copies (a confirmed tentative counts as certain), so closing it closes the issue.
-    # The others stay in the persisted list; generated ones stay in `stamped` for the CVE view and leave the score only.
-    triaged = apply_triage(flat_findings, triage)
-    issue_best = {}
-    candidates = []
-    for idx, f in enumerate(triaged):
-      key = _issue_key(f, idx)
-      if key[0] != "cve" or _is_coverage_result(f):
-        continue
-      candidates.append((idx, key))
-      if key not in issue_best or finding_rank(f) > finding_rank(triaged[issue_best[key]]):
-        issue_best[key] = idx
-    not_representative = {idx for idx, key in candidates if issue_best[key] != idx}
-    stamped = [s for i, s in enumerate(triaged) if i not in not_representative or is_view_finding(s)]
-    view_extra = {id(s) for i, s in enumerate(triaged) if i in not_representative and is_view_finding(s)}
-
-    # The one scoring walk, over what actually survives.
-    #
-    # Three copies of this loop used to coexist — two producing walks scoring as
-    # they went, plus this recount gated on `if drop_indices:` — and their drift
-    # caused real defects twice: coverage was rescored after dedup, and a
-    # whitespace-padded confidence scored 0.5 in the producing walks (raw
-    # string) and 1.0 here (normalised). Scoring once, after dedup, removes the
-    # drift class rather than keeping the copies in step. `score_risk` is that walk.
-    # RM-169, generated CVE findings only (`static` has no view): findings folded into a rollup or a possible row
-    # leave the walk, and so do closed ones (the triage map). Every open confirmed issue scores (D-09), rollup members
-    # included; the rollup cap is display-only. Possible findings add 0. `score_risk` drops every tentative finding (RM-317).
-    # The host triage map: a closed finding leaves the walk; a confirmed possible one is certain from here on.
+    # RM-317: the score reads every copy, evicted or not, so it never depends on which duplicate the persisted
+    # list kept: triage first (a confirmed tentative is certain), then closed findings out, then `score_risk` takes
+    # one issue per `_issue_key` at its highest open confirmed severity (D-09: the rollup cap is display-only).
     # The stamped copies only score; the returned list stays unstamped, because it is persisted in R1FS and a
     # triage record there would outlive its removal (readers stamp the live map on read).
-    not_applicable = (aggregated_report.get("cves_not_applicable") or {}).values()
+    all_stamped = apply_triage(flat_findings, triage)
+    open_findings = drop_closed(all_stamped, triage)  # the one closure read; `scored` below filters by identity
+    if drop_indices:
+      all_stamped = [f for i, f in enumerate(all_stamped) if i not in drop_indices]
+      flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
 
-    def view_scored(stamped):
-      """`stamped` through the CVE view: listed view findings, one top member per rollup, then closed ones out."""
-      cve_view = build_cve_view(stamped, not_applicable, triage)
-      scored = stamped
-      if cve_view:
-        listed_ids = view_members(cve_view)[0]
-        by_id = {f["finding_id"]: f for f in stamped if is_view_finding(f) and f.get("finding_id")}
-        rollup_tops = [
-          max((by_id[i] for i in service["rollup"]["member_finding_ids"]),
-              key=lambda m: (SEVERITY_RANK.get(str(m.get("severity")).upper(), 0),
-                             CONFIDENCE_RANK.get(str(m.get("confidence")).lower(), 0)))
-          for service in cve_view["services"] if service["rollup"]
-        ]
-        # A view finding scores only when listed; a closed one leaves with the folded ones.
-        scored = [f for f in stamped
-                  if not is_view_finding(f) or f["finding_id"] in listed_ids] + rollup_tops
-      return drop_closed(scored, triage), cve_view  # every closed finding, CVE or not, leaves the walk
-
-    # Counts follow the report's survivors. Issues are every open confirmed survivor (LOW or above), not the
-    # CVE view's listed-plus-rollup-top subset: the listing cap must not decide the score (RM-317 F5).
-    scored, cve_view = view_scored(stamped)
-    scored = [f for f in scored if id(f) not in view_extra]
-    confirmed = drop_closed([f for f in stamped if id(f) not in view_extra and not _is_coverage_result(f)
-                             and _severity_confidence(f)[1] in _CONFIRMED
-                             and _severity_confidence(f)[0] in _SEVERITY_RANK], triage)
-    score, breakdown = score_risk(scored, confirmed_findings=confirmed)
+    # RM-169, generated CVE findings only (`static` has no view): findings folded into a rollup or a possible row
+    # leave the counts, and so do closed ones. Possible findings add 0.
+    stamped = all_stamped
+    cve_view = build_cve_view(stamped, (aggregated_report.get("cves_not_applicable") or {}).values(), triage)
+    scored = stamped
+    if cve_view:
+      listed_ids = view_members(cve_view)[0]
+      by_id = {f["finding_id"]: f for f in stamped if is_view_finding(f) and f.get("finding_id")}
+      rollup_tops = [
+        max((by_id[i] for i in service["rollup"]["member_finding_ids"]),
+            key=lambda m: (SEVERITY_RANK.get(str(m.get("severity")).upper(), 0),
+                           CONFIDENCE_RANK.get(str(m.get("confidence")).lower(), 0)))
+        for service in cve_view["services"] if service["rollup"]
+      ]
+      scored = [f for f in stamped
+                if not is_view_finding(f) or f["finding_id"] in listed_ids] + rollup_tops
+    open_ids = {id(f) for f in open_findings}
+    score, breakdown = score_risk([f for f in scored if id(f) in open_ids], confirmed_findings=open_findings)
 
     # `finding_id = dedup_key`, unconditionally — collisions are reported, not
     # hidden (plan decision 3). The two-port collision (E2) is closed: the port

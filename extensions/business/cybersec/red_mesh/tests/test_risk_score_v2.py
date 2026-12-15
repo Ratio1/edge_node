@@ -8,10 +8,9 @@ LOW 20-40); the other confirmed issues fill it, sorted high to low, the i-th cou
 import json
 import pathlib
 import random
+import time
 import unittest
-from unittest import mock
 
-from extensions.business.cybersec.red_mesh.mixins import risk as risk_module
 from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, score_risk
 from extensions.business.cybersec.red_mesh.models.shared import RiskBreakdown
 from extensions.business.cybersec.red_mesh.tests.test_cve_view import raw
@@ -154,7 +153,7 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
               "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
     return _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]["score"]
 
-  def test_one_cve_on_two_endpoints_is_one_scoring_issue_closed_through_the_kept_one(self):
+  def test_one_cve_on_two_endpoints_is_one_issue_that_scores_through_its_open_copy(self):
     findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"},
                 {"title": "CVE-2024-1234 rce", "severity": "MEDIUM", "confidence": "firm", "url": "http://t/b"}]
     report = {"target": "t", "port_protocols": {"80": "http"},
@@ -163,7 +162,7 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     self.assertEqual((risk["score"], len(flat)), (60, 2))  # both endpoints stay reported
     kept = next(x for x in flat if x["severity"] == "HIGH")
     closed = {kept["finding_id"]: {"status": "remediated", "actor": "a"}}
-    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 0)
+    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 40)  # the open MEDIUM copy
 
   def test_a_triage_confirmed_tentative_issue_member_stays_scored_when_the_firm_one_is_gone(self):
     firm = {"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"}
@@ -180,7 +179,7 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     without = _RiskScoringMixin()._compute_risk_and_findings(report([dict(tent)]), confirmed)[0]["score"]
     self.assertEqual((with_firm, without), (80, 80))  # remediation alone never raises the score
 
-  def test_one_generated_cve_on_two_vhosts_is_one_scoring_issue_closed_through_the_kept_one(self):
+  def test_one_generated_cve_on_two_vhosts_is_one_issue_that_scores_through_its_open_copy(self):
     high, medium = raw(1, "HIGH"), dict(raw(1, "MEDIUM", product="nginx", score=5.0), finding_id="id9001", finding_signature="s9001")
     report = {"target": "t", "port_protocols": {"80": "http"},
               "service_info": {"80": {"_service_info_http": {"findings": [high]}},
@@ -189,7 +188,7 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     self.assertEqual((risk["score"], len(flat)), (60, 2))  # both copies stay reported
     kept = next(x for x in flat if x["severity"] == "HIGH")
     closed = {kept["finding_id"]: {"status": "remediated", "actor": "a"}}
-    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 0)
+    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 40)  # the open MEDIUM copy
 
   def test_a_single_closure_never_raises_a_walk_score_over_cve_findings(self):
     rng = random.Random(317)
@@ -240,17 +239,17 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     self.assertEqual(self._walk_score(confirmed), 40)
     self.assertEqual(self._walk_score(confirmed + [duplicate], closed), 40)
 
-  def test_closing_a_finding_does_not_promote_its_evicted_duplicate(self):
-    """findings-3: closing the kept MEDIUM must not score the static duplicate it evicted."""
+  def test_closing_a_finding_leaves_its_open_evicted_duplicate_scored(self):
+    """One issue scores while any open confirmed copy does (leaf rule 10), kept by the list dedup or not."""
     findings = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", confidence="certain", score=5.0),
                 dict(raw(2, "MEDIUM", confidence="firm", score=5.0),
                      finding_id="id9002", finding_signature="s9002", vulndb_build_id=None)]
     # The rollup's MEDIUM member counts since RM-317 F5 (every open confirmed issue scores): 62, not 60.
     self.assertEqual(self._walk_score(findings), 62)
-    self.assertEqual(self._walk_score(findings, {"id0002": {"status": "remediated", "actor": "a"}}), 60)
+    self.assertEqual(self._walk_score(findings, {"id0002": {"status": "remediated", "actor": "a"}}), 61)
 
   def test_triage_never_changes_which_duplicate_is_kept(self):
-    """Dedup ranks the scanner's own confidence, so the kept representative is fixed for the scan."""
+    """Dedup ranks the scanner's own confidence, so the kept list is fixed for the scan; only the score reads triage."""
     findings = [raw(1, "HIGH", confidence="tentative", score=5.0), raw(2, "HIGH", score=5.0),
                 dict(raw(1, "MEDIUM", confidence="firm", score=5.0),
                      finding_id="id9001", finding_signature="s9001", vulndb_build_id=None)]
@@ -261,7 +260,9 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
         report = {"target": "t", "port_protocols": {"80": "http"},
                   "service_info": {"80": {"_service_info_http": {"findings": [dict(x) for x in findings]}}}}
         risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report, {"id0001": state})
-        self.assertEqual((risk["score"], sorted(x["finding_id"] for x in flat)), (61, ["id0002", "id9001"]))
+        # An open triage confirmation makes the evicted tentative HIGH certain, a second HIGH issue.
+        expected = 63 if state.get("confirmed") and state["status"] == "open" else 61
+        self.assertEqual((risk["score"], sorted(x["finding_id"] for x in flat)), (expected, ["id0002", "id9001"]))
 
   def test_dedup_matches_the_cve_id_case_insensitively_like_the_issue_key(self):
     findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm"},
@@ -273,20 +274,74 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     closed = {flat[0]["finding_id"]: {"status": "remediated", "actor": "a"}}
     self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 0)
 
-  def test_every_scored_finding_is_in_the_persisted_list(self):
-    rollup = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", confidence="certain", score=5.0)]
-    static = dict(raw(2, "MEDIUM", confidence="firm", score=5.0),
-                  finding_id="id9002", finding_signature="s9002", vulndb_build_id=None)
-    tentative = dict(raw(2, "CRITICAL", confidence="tentative", score=5.0),
-                     finding_id="id9003", finding_signature="s9003")
-    for triage in (None, {"id0002": {"status": "remediated", "actor": "a"}}):
-      with self.subTest(triage=triage), mock.patch.object(risk_module, "score_risk", wraps=score_risk) as spy:
-        report = {"target": "t", "port_protocols": {"80": "http"},
-                  "service_info": {"80": {"_service_info_http": {"findings": rollup + [static, tentative]}}}}
-        _risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report, triage)
-        scored_ids = {x["finding_id"] for x in spy.call_args.kwargs["confirmed_findings"]}
-        self.assertTrue(scored_ids)
-        self.assertLessEqual(scored_ids, {x["finding_id"] for x in flat})
+  def _set_score(self, specs, triage, order=None):
+    """Walk score of a finding set; a spec is `(n, kind, severity, confidence, cve, vhost, url)`."""
+    views = {"80": [], "80/b.example": [], "443": [], "443/b.example": []}
+    for n, kind, severity, confidence, cve, vhost, url in specs:
+      x = dict(raw(n, severity), title=f"CVE-2031-{cve:04d} t" if cve else f"weak {n}", url=f"http://t/{url}",
+               port=int(vhost.split("/")[0]))
+      if not cve:
+        x.pop("cve")
+      if kind == "static":
+        x["vulndb_build_id"] = None
+      if confidence is None:
+        x.pop("confidence")
+      else:
+        x["confidence"] = confidence
+      views[vhost].append(x)
+    if order is not None:
+      for v in views.values():
+        order.shuffle(v)
+    report = {"target": "t", "port_protocols": {"80": "http", "443": "https"},
+              "service_info": {k: {"_service_info_http": {"findings": v}} for k, v in views.items() if v}}
+    return _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]["score"]
+
+  def test_the_score_is_a_set_function_that_closing_or_removing_never_raises(self):
+    """Seeded property: any input order gives one score; closing or removing one finding never raises it.
+
+    Up to 20 findings over two ports and four views, INFO included, repeated `n` (shared `finding_id` and
+    signature), string-form and dict triage, accepted_risk before and after its `review_at`."""
+    rng = random.Random(4317)
+    states = (None, {"confirmed": True, "confirmed_by": "a"}, {"status": "remediated", "actor": "a"},
+              {"status": "false_positive", "actor": "a"}, {"status": "accepted_risk", "actor": "a"},
+              {"status": "accepted_risk", "actor": "a", "review_at": time.time() + 1e6},
+              {"status": "accepted_risk", "actor": "a", "review_at": 1}, "remediated", "false_positive", "open")
+    closers = states[2:6] + states[7:9]  # the states that read closed now; a lapsed review_at and "open" do not
+    for _ in range(60):
+      specs = [(rng.randint(1, 12), rng.choice(("static", "generated")), rng.choice(SEVERITIES + ("INFO",)),
+                rng.choice(("certain", "firm", "tentative", None)), rng.choice((0, 1, 2, 3)),
+                rng.choice(("80", "80/b.example", "443", "443/b.example")), rng.randint(1, 2))
+               for _n in range(rng.randint(2, 20))]
+      triage = {f"id{n:04d}": state for n in {n for n, *_ in specs} if (state := rng.choice(states))}
+      base = self._set_score(specs, triage)
+      for _shuffle in range(2):
+        self.assertEqual(self._set_score(specs, triage, random.Random(rng.random())), base, (specs, triage))
+      for spec in rng.sample(specs, min(4, len(specs))):
+        fid = f"id{spec[0]:04d}"
+        for state in rng.sample(closers, 3):
+          self.assertLessEqual(self._set_score(specs, {**triage, fid: state}), base, (specs, triage, fid, state))
+        self.assertLessEqual(self._set_score([x for x in specs if x is not spec], triage), base, (specs, triage, fid))
+
+  def test_removing_a_firm_high_never_raises_over_a_triage_confirmed_tentative_critical(self):
+    high = {"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm"}
+    crit = {"title": "CVE-2024-1234 rce", "severity": "CRITICAL", "confidence": "tentative"}
+    walk = lambda fs, triage=None: _RiskScoringMixin()._compute_risk_and_findings(
+      {"target": "t", "port_protocols": {"80": "http"},
+       "service_info": {"80": {"_service_info_http": {"findings": [dict(x) for x in fs]}}}}, triage)
+    victim = walk([crit])[1][0]["finding_id"]  # the id does not depend on the sibling
+    confirmed = {victim: {"confirmed": True, "confirmed_by": "a"}}
+    self.assertEqual((walk([high, crit], confirmed)[0]["score"], walk([crit], confirmed)[0]["score"]), (80, 80))
+
+  def test_an_issue_scores_through_its_open_copy_whatever_closed_the_other(self):
+    crit = raw(1, "CRITICAL", confidence="certain")
+    high = dict(raw(1, "HIGH", confidence="firm"), finding_id="id9001", finding_signature="s9001")
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": [crit]}},
+                               "80/b.example": {"_service_info_http": {"findings": [high]}}}}
+    walk = lambda triage=None: _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]["score"]
+    self.assertEqual(walk(), 80)
+    for status in ("remediated", "false_positive"):
+      self.assertEqual(walk({"id0001": {"status": status, "actor": "a"}}), 60, status)
 
   def test_tentative_only_scores_zero(self):
     self.assertEqual(score([f("t", "CRITICAL", "tentative")]), 0)
