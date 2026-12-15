@@ -972,7 +972,8 @@ class DeeployManagerApiPlugin(
         )
       else:
         existing_operation = self._find_request_operation(
-          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "create" if is_create else "update")
+          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "create" if is_create else "update",
+          **({"check_current_placement": True} if not is_create else {}))
       resume_paid = (recover_create and existing_operation and existing_operation.get("mutation") == FAILED_CREATE_REPLACEMENT
                      and deployment_operation_phase(existing_operation) == "preparing")
       if existing_operation and not resume_paid:

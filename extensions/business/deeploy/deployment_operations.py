@@ -364,6 +364,103 @@ def outstanding_handoffs(records):
   return pending
 
 
+def only_published_replacement_stops(pending):
+  """Recognize previous placements knowingly left by completed replacements.
+
+  Parameters
+  ----------
+  pending : dict
+    Output from ``outstanding_handoffs`` for the authenticated job.
+
+  Returns
+  -------
+  bool
+    Whether every unresolved worker came from a successful reviewed replacement.
+
+  Examples
+  --------
+  >>> only_published_replacement_stops({})
+  True
+  """
+  return all(row.get("blocked_phase") == "published_previous" and row.get("mutation") == STATELESS_REPLACEMENT
+             and row.get("kind") == "update" and row.get("phase") == "completed" and row.get("outcome") == "succeeded"
+             for sources in pending.values() for row in sources)
+
+
+def permits_current_placement_edit(plugin, operation, plan, pointer, pending, records):
+  """Verify same-placement retirement and the lineage of historical stops.
+
+  Parameters
+  ----------
+  plugin, operation, plan, pointer, pending, records
+    Oracle, scoped operation and plan, signed prior publication, unresolved workers and candidate history.
+
+  Returns
+  -------
+  bool
+    Whether the edit can retire only the exact current revision and preserve earlier obligations.
+
+  Examples
+  --------
+  >>> permits_current_placement_edit(None, {}, {}, {}, {}, [])
+  False
+  """
+  nodes = operation.get("nodes")
+  reference = operation.get("previous_secret_revision")
+  if (operation.get("kind") != "update" or operation.get("mutation") is not None
+      or not nodes or nodes != operation.get("previous_nodes")
+      or {node.removeprefix(BCct.ADDR_PREFIX) for node in nodes} & {node.removeprefix(BCct.ADDR_PREFIX) for node in pending}
+      or not only_published_replacement_stops(pending)
+      or not isinstance(pointer, dict) or pointer.get("pipeline_cid") != operation.get("previous_pipeline_cid")
+      or pointer.get("operation_id") != operation.get("previous_operation_id")
+      or not isinstance(reference, str) or reference.split(":", 1)[0] != pointer.get("operation_id")
+      or any(config.get("DEEPLOY_SPECS", {}).get("current_target_nodes") != nodes
+             for key in ("configs", "previous_configs") for config in plan[key].values())
+      or not plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
+    return False
+  expected = {row["operation_id"] for rows in pending.values() for row in rows}
+  scope = ("app_id", "network")
+  by_id = {}
+  for row in records:
+    if (isinstance(row, dict) and isinstance(row.get("operation_id"), str)
+        and str(row.get("job_id")) == str(operation["job_id"])
+        and str(row.get("owner", "")).lower() == operation["owner"].lower()
+        and all(row.get(key) == operation.get(key) for key in scope)):
+      by_id.setdefault(row["operation_id"], []).append(row)
+
+  source, revision = pointer["operation_id"], operation.get("previous_revision")
+  later_generation = None
+  while isinstance(source, str) and type(revision) is int and revision > 0:
+    signed = [row for row in by_id.get(source, ()) if _historical_operation_identity(row)
+              and type(row.get("sequence")) is int
+              and plugin.bc.verify(row, return_full_info=True, log_hash_sign_fails=False).valid]
+    row = max(signed, key=lambda value: value["sequence"], default={})
+    generation = row.get("target_revision")
+    restored = reference.endswith(":restore")
+    restored_ok = row.get("outcome") == "failed" and row.get("recovery") == "completed" and row.get("kind") == "update"
+    if (type(generation) is not int or (later_generation is not None and generation >= later_generation)
+        or row.get("previous_revision" if restored else "target_revision") != revision
+        or row.get("phase") != "completed" or not (restored_ok if restored else row.get("outcome") == "succeeded")
+        or any(other != row and other["sequence"] == row["sequence"] for other in signed)):
+      return False
+    if source == pointer["operation_id"]:
+      instance_map = row.get("previous_instances" if restored else "instances", {})
+      if (not _matches_history_publication(row, pointer) or row.get("previous_nodes" if restored else "nodes") != nodes
+          or set(plan["previous_configs"]) != set(nodes)
+          or any({tuple(item) for item in instance_map.get(node, ())} != set(required_instances(config))
+                 for node, config in plan["previous_configs"].items())):
+        return False  # Every current worker must stop the exact instances from the published operation.
+    expected.discard(source)
+    if not expected:
+      return True  # All outstanding bindings are authenticated ancestors of the current publication.
+    reference, previous = row.get("previous_secret_revision"), row.get("previous_revision")
+    if not isinstance(reference, str) or type(previous) is not int or previous >= generation:
+      return False
+    later_generation = generation
+    source, revision = reference.split(":", 1)[0], previous
+  return False
+
+
 def handoff_retirement(row):
   """Identify the exact worker revision a later whole-job stop must retire.
 
@@ -1676,7 +1773,8 @@ class _DeploymentOperationsMixin:
            for record in self._operation_records().values()):
       raise DeploymentConflictError("Deployment or recovery is active; wait before changing this job.")
 
-  def _find_request_operation(self, request, owner, kind, repair_parent=None, *, stateless_handoff=False):
+  def _find_request_operation(self, request, owner, kind, repair_parent=None, *, stateless_handoff=False,
+                              check_current_placement=False):
     """Find an identical request or check whether another operation blocks it.
 
     Check the verified operation records for this owner and job before
@@ -1692,6 +1790,8 @@ class _DeploymentOperationsMixin:
       Kind of deployment operation being admitted.
     repair_parent : str or None, optional
       Active parent operation that may coexist with its own repair request.
+    check_current_placement : bool, optional
+      Defer acknowledged replacement history to the ordinary edit's exact placement check.
 
     Returns
     -------
@@ -1738,8 +1838,10 @@ class _DeploymentOperationsMixin:
                                 and record["phase"] == "completed" and record.get("recovery") == "blocked"
                                 for record in records):
       raise DeploymentConflictError("A previous deployment still has unconfirmed cleanup for this paid job.")
-    if kind == "update" and outstanding_handoffs(records) and not stateless_handoff:
-      raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review replacement or delete the entire job.")
+    if kind == "update" and not stateless_handoff:
+      pending = outstanding_handoffs(records)
+      if pending and not (check_current_placement and only_published_replacement_stops(pending)):
+        raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review replacement or delete the entire job.")
     if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent)
            and not foreign_stateless_child(record, records, terminal=True) for record in records):
       raise DeploymentConflictError("A deployment operation or recovery is already active for this job.")
@@ -1947,6 +2049,9 @@ class _DeploymentOperationsMixin:
       if (operation.get("require_handoff_scope") and action in ("prepare", "status")
           and deployment_operation_phase(operation) == "preparing" and result.get("handoff_scope_confirmed") is not True):
         raise DeploymentCustodyError("The custodian could not confirm the job's handoff scope.")
+      if (operation.get("current_placement_edit") is True and action in ("prepare", "status")
+          and deployment_operation_phase(operation) == "preparing" and result.get("current_placement_edit_confirmed") is not True):
+        raise DeploymentCustodyError("The custodian could not confirm the published placement edit.")
       if (operation.get(R1DB_TUNNEL_ROTATION) is True and action in ("prepare", "status")
           and deployment_operation_phase(operation) in ("preparing", "accepted")
           and result.get(R1DB_TUNNEL_ROTATION) is not True):
@@ -2417,6 +2522,23 @@ class _DeploymentOperationsMixin:
         raise StaleReplacementReviewError("The failed deployment changed during admission.")
       # A missing read must leave even R1FS unchanged. Keep remote I/O outside the shared handoff lock.
       confirmed_source_signature = require_source_erasure(self, source)
+    placement_pointer = None
+    if not is_create and not replacement and not repair:
+      history = [row for row in self._operation_records(job_id=job_id).values()
+                 if row.get("owner", "").lower() == owner.lower()]
+      pending = outstanding_handoffs(history)
+      if pending:
+        pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+        scope = dict(kind="update", mutation=mutation, job_id=job_id, owner=owner, app_id=app_id, network=self.evm_network,
+                     nodes=list(configs), previous_nodes=list(previous_configs), previous_revision=previous_revision,
+                     previous_operation_id=previous_operation_id, previous_secret_revision=previous_secret_revision_to_release,
+                     previous_pipeline_cid=self._get_pipeline_from_cstore(job_id))
+        if (list(configs) != stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]
+            or not permits_current_placement_edit(self, scope, plan, pointer, pending, history)):
+          raise DeploymentConflictError("Unconfirmed previous workers require an edit that keeps the exact current placement. "
+                                        "Review replacement or delete the entire job to change that placement.")
+        placement_pointer = pointer  # Custody can recheck the same signed publication even after a lost commit reply.
+        plan["current_placement_pointer"] = pointer
     # Execution plans use the same gated writer as the canonical job copy.
     plan_cid = r1fs_documents.write_r1fs_document(self.r1fs, plan, "deployment-plan.json")
     if not plan_cid:
@@ -2487,6 +2609,8 @@ class _DeploymentOperationsMixin:
         operation["phase"] = R1DB_TUNNEL_GUARDED_PHASE + operation["phase"]
     if plan.get("handoff_previous"):
       operation["handoff_previous_nodes"] = sorted(plan["handoff_previous"])  # Covers only immutable published paths.
+    if placement_pointer is not None:
+      operation["current_placement_edit"] = True  # Require exact retirement evidence and independent custody confirmation.
     if node_aliases and stored_pipeline:
       # Preserve the physical source before relinking the restore/retire plan to its confirmed address.
       operation["published_previous_nodes"] = list(stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"])
@@ -2544,6 +2668,15 @@ class _DeploymentOperationsMixin:
               raise StaleReplacementReviewError("The published job changed during replacement review.")
             mode = "Force edit" if operation.get("replacement_mode") == FORCE_EDIT_MODE else "stateless replacement"
             self._save_operation(operation, message=f"Preparing {mode}.")
+      elif placement_pointer is not None:
+        from .job_repair import HANDOFF_LOCK
+        with HANDOFF_LOCK:
+          existing = self._find_request_operation(request, owner, "update", check_current_placement=True)
+          if existing:
+            return self._accepted_operation_response(existing)
+          if self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id)) != placement_pointer:
+            raise DeploymentConflictError("The published job changed; refresh before updating.")
+          self._save_operation(operation, message="Preparing an edit of the currently published placement.")
       else:
         self._save_operation(operation, message="Preparing durable deployment data.")
       self._deployment_secret_request(
@@ -2773,7 +2906,8 @@ class _DeploymentOperationsMixin:
     reports = {node: report for node, report in reports.items() if node not in forks
                and ("stop_disposition" not in report or (attempt == "deploy" and node not in admitted
                                                          and failed_deploy_stopped(operation, node, report)))}
-    if attempt == "retire" and operation.get("mutation") in ("node_relink", "same_host_repair_v1", RESOURCE_REDISTRIBUTION):
+    if attempt == "retire" and (operation.get("current_placement_edit") is True
+                               or operation.get("mutation") in ("node_relink", "same_host_repair_v1", RESOURCE_REDISTRIBUTION)):
       # Filter after selecting the newest signature so an older stop cannot hide later contradictory evidence.
       reports = {node: report for node, report in reports.items() if report.get("status") != "stopped"
                  or report_confirms_retirement(report, operation["previous_instances"].get(node))}
@@ -3503,17 +3637,27 @@ class _DeploymentOperationsMixin:
       missing = [node for node in plan["previous_configs"] if retired.get(node, {}).get("status") != "stopped"]
       if operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
         # A pre-upgrade coordinator may already have queued another ordinary edit while B's stop was unknown.
-        earlier = (row for row in self._operation_records(job_id=operation["job_id"]).values()
+        earlier = [row for row in self._operation_records(job_id=operation["job_id"]).values()
                    if row.get("owner", "").lower() == operation["owner"].lower()
-                   and row["operation_id"] != operation["operation_id"])
+                   and row["operation_id"] != operation["operation_id"]]
         unresolved = outstanding_handoffs(earlier)
-        if unresolved:
+        current_placement_edit = operation.get("current_placement_edit") is True
+        if current_placement_edit:
+          pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
+          safe_scope = (pointer == plan.get("current_placement_pointer")
+                        and not any(row["phase"] != "completed" and not foreign_stateless_child(row, earlier, terminal=True)
+                                    for row in earlier)
+                        and permits_current_placement_edit(self, operation, plan, pointer, unresolved, earlier))
+        else:
+          safe_scope = not unresolved
+        if not safe_scope:
           # A legacy in-flight operation may already have sent any planned STOP.
           attempted = set(operation.get("retirement_dispatched_nodes", plan["previous_configs"])) | set(retired)
           if "retirement_dispatched_nodes" in operation:
             operation["retirement_dispatched_nodes"] = sorted(attempted)
           operation["blocked_before_rollout"] = True  # No target revision has been started in the retirement phase.
-          message = "A previous placement still has unconfirmed workers: " + ", ".join(sorted(unresolved))
+          message = ("The authenticated current placement changed before retirement." if current_placement_edit
+                     else "A previous placement still has unconfirmed workers: " + ", ".join(sorted(unresolved)))
           self._end_blocked_operation(operation, attempted.intersection(missing), message=message)
           return  # Neither a fresh start nor automatic restoration is authorized by the queued ordinary request.
       if not missing:
