@@ -815,14 +815,27 @@ Only then can the coordinator start the selected workers. The usual authenticate
 readiness reports still gate publication. Retained internal tunnels and the
 client and dashboard tunnels use their existing provider settings.
 
-The same coordinator resumes an interrupted provider request with the same
-staged secret. An ambiguous rotation or disconnect leaves the operation
-retryable with `R1DB_TUNNEL_ROTATION_PENDING` and may temporarily make the moved
-address unavailable. Provider requests run in a single background attempt on
-the coordinator so unrelated jobs can advance in the meantime. The durable
-disconnect proof prevents a delayed retry from disconnecting a newly started
-worker. Avoid concurrent manual token changes on the same tunnel while the
-Force edit is active.
+A new Force edit gets one deployment-readiness interval after acceptance to
+complete its read-only checks. A definite refusal fails with
+`R1DB_TUNNEL_PREFLIGHT_FAILED`. An unresolved check fails with
+`R1DB_TUNNEL_PREFLIGHT_TIMED_OUT` when that interval ends. A late read reply
+cannot start cutover.
+The published revision stays in place. After dAuth cleans up the unused stage,
+the owner can submit a fresh signed edit or delete.
+
+Before writing, the coordinator records a durable intent for all moved slots.
+An ambiguous change or disconnect keeps the same operation and staged secrets
+retryable with `R1DB_TUNNEL_ROTATION_PENDING`, including after restart and after
+the preflight deadline. Affected addresses can be temporarily unavailable.
+Restore owner access to the saved tunnels so the original Force edit can
+finish. Older accepted operations without write-intent tracking also retain
+the reservation because they may have written to the provider. Provider
+requests run in a single background attempt so unrelated jobs can advance.
+The guarded wire phase requires a coordinator and custodian that support this
+handoff. Earlier releases cannot advance or activate a guarded operation.
+The durable disconnect proof prevents a retry from disconnecting a newly
+started worker. Avoid concurrent manual token changes on a tunnel during
+Force edit.
 
 The protected stage is unavailable through worker secret reads. After activation,
 dAuth checks the exact recipient and license and supplies only that recipient's

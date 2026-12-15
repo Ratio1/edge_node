@@ -9,13 +9,23 @@ import re
 
 R1DB_TUNNEL_ROTATION = "r1db_tunnel_rotation_v1"
 R1DB_TUNNEL_ROTATION_PHASE = R1DB_TUNNEL_ROTATION + "_"
+R1DB_TUNNEL_GUARDED_PHASE = "r1db_tunnel_guarded_v1_"
 R1DB_TUNNEL_ROTATIONS = "r1db_tunnel_rotations"
 R1DB_TUNNELS_DISCONNECTED = "r1db_tunnels_disconnected"
 R1DB_TUNNEL_FINGERPRINTS = "r1db_tunnel_fingerprints"
+R1DB_TUNNEL_WRITE_INTENT = "r1db_tunnel_write_intent"
 R1DB_SCOPED_PIPELINES = "r1db_scoped_pipelines"
 _REGISTRY = "tunnels_manager_secrets"
 _ACCOUNT = re.compile(r"[0-9a-f]{32}")
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
+
+
+class R1DBTunnelPreflightError(ValueError):
+  """A definite, credential-free refusal of the R1DB provider prerequisites."""
+
+
+class R1DBTunnelStageObserved(RuntimeError):
+  """A read found the operation's staged secret already active at the provider."""
 
 
 def saved_r1db_tunnel_slots(allocation):
@@ -177,7 +187,7 @@ def r1db_tunnel_access(plugin, owner):
   key = settings.get("cloudflare_api_key") if isinstance(settings, dict) else None
   if (not isinstance(account, str) or not _ACCOUNT.fullmatch(account)
       or not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,256}", key)):
-    raise ValueError("Save the job owner's Cloudflare tunnel management credentials in Tunnels before moving an R1DB slot.")
+    raise R1DBTunnelPreflightError("Save the job owner's Cloudflare tunnel management credentials in Tunnels before moving an R1DB slot.")
   return account, key
 
 
@@ -229,15 +239,27 @@ def provider_call(requests, method, url, key, payload=None):
   try:
     response = getattr(requests, method)(url, headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
                                          json=payload, timeout=(3, 8), allow_redirects=False)
+    status = response.status_code
+  except Exception:
+    raise RuntimeError("Cloudflare could not confirm the R1DB tunnel operation.") from None
+  if method == "get" and status in (400, 401, 403, 404, 410):
+    # A refused read is conclusive before cutover. The caller still accounts for earlier writes.
+    if status in (401, 403):
+      raise R1DBTunnelPreflightError("Cloudflare denied access to the saved R1DB tunnel. Check the job owner's Cloudflare credentials and permissions in Tunnels.")
+    if status in (404, 410):
+      raise R1DBTunnelPreflightError("Cloudflare could not find the saved R1DB tunnel in the owner's account. Check the saved tunnel in Tunnels.")
+    raise R1DBTunnelPreflightError("Cloudflare refused the saved R1DB tunnel lookup. Check the job owner's account and tunnel in Tunnels.")
+  try:
     result = response.json()  # HTTP and envelope success are both required, even when DELETE has no result.
-    if 200 <= response.status_code < 300 and isinstance(result, dict) and result.get("success") is True:
+    if 200 <= status < 300 and isinstance(result, dict) and result.get("success") is True:
       return result.get("result")
   except Exception:
     pass  # Lower-level errors could contain credential-bearing bodies or headers.
   raise RuntimeError("Cloudflare could not confirm the R1DB tunnel operation.")
 
 
-def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *, disconnected=False, stopping=None):
+def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *, disconnected=False, stopping=None,
+                        preflight_only=False, preflight=None):
   """Preflight the whole allocation, revoke old connectors, and read new tokens.
 
   Parameters
@@ -248,11 +270,15 @@ def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *,
     A durable completion proof permits only read-only token recovery.
   stopping : callable, optional
     Check whether the owning coordinator is stopping before each provider request.
+  preflight_only : bool, optional
+    Validate every moved slot and return the checked provider state for the first cutover.
+  preflight : tuple, optional
+    Checked provider state from the immediately preceding read-only attempt.
 
   Returns
   -------
-  dict
-    Provider-issued replacement tokens, keyed by their verified tunnel IDs.
+  dict or tuple
+    Replacement tokens keyed by verified tunnel ID, or checked state for a read-only preflight.
 
   Examples
   --------
@@ -260,8 +286,7 @@ def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *,
   """
   account, key = access
   if not isinstance(secrets, dict) or set(secrets) != set(moves) or not isinstance(previous, dict) or set(previous) != set(moves):
-    raise ValueError("R1DB rotation does not have the complete staged slot credentials.")
-  urls, rows, expected = {}, {}, {}
+    raise R1DBTunnelPreflightError("R1DB rotation does not have the complete staged slot credentials.")
 
   def request(method, url, payload=None):
     # Graceful shutdown leaves no provider attempt running behind a new coordinator instance.
@@ -269,27 +294,57 @@ def rotate_r1db_tunnels(requests, base_url, access, moves, secrets, previous, *,
       raise RuntimeError("The R1DB tunnel coordinator is stopping.")
     return provider_call(requests, method, url, key, payload)
 
-  for provider_id, move in moves.items():
-    url = f"{base_url.rstrip('/')}/client/v4/accounts/{account}/cfd_tunnel/{provider_id}"
-    row = request("get", url)
-    meta = row.get("metadata") if isinstance(row, dict) else None
-    aliases = [item.get("name") for item in (meta.get("aliases") or []) if isinstance(item, dict)] if isinstance(meta, dict) else []
-    if (not isinstance(meta, dict) or row.get("id") != provider_id or row.get("deleted_at") is not None
-        or row.get("config_src") != "local" or not isinstance(row.get("name"), str)
-        or not row["name"].startswith(("r1db-internal-", "cockroachdb-internal-"))
-        or meta.get("creator") != "ratio1" or meta.get("type") != "tcp"
-        or (move["alias"] != meta.get("alias") and move["alias"] not in aliases)
-        or move["hostname"] != meta.get("dns_name")
-        or (move.get("public_endpoint") and move["public_endpoint"] not in (meta.get("tcp_public_endpoint"), meta.get("dns_name")))):
-      raise ValueError("The provider tunnel does not match the saved R1DB slot.")
-    expected[provider_id] = base64.b64decode(secrets[provider_id], validate=True)
-    if len(expected[provider_id]) != 32:
-      raise ValueError("The staged R1DB tunnel secret is invalid.")
-    # Prove the saved job actually held this provider credential, or that this exact operation rotated it already.
-    current = tunnel_token_secret(request("get", f"{url}/token"), account, provider_id)
-    if current != expected[provider_id] and (disconnected or hashlib.sha256(current).hexdigest() not in previous[provider_id]):
-      raise ValueError("The provider credential differs from the saved R1DB slot and its staged rotation.")
-    urls[provider_id], rows[provider_id] = url, meta
+  if preflight is None:
+    urls, rows, expected = {}, {}, {}
+
+    def check_slot(provider_id, move):
+      url = f"{base_url.rstrip('/')}/client/v4/accounts/{account}/cfd_tunnel/{provider_id}"
+      row = request("get", url)
+      meta = row.get("metadata") if isinstance(row, dict) else None
+      aliases = [item.get("name") for item in (meta.get("aliases") or []) if isinstance(item, dict)] if isinstance(meta, dict) else []
+      if (not isinstance(meta, dict) or row.get("id") != provider_id or row.get("deleted_at") is not None
+          or row.get("config_src") != "local" or not isinstance(row.get("name"), str)
+          or not row["name"].startswith(("r1db-internal-", "cockroachdb-internal-"))
+          or meta.get("creator") != "ratio1" or meta.get("type") != "tcp"
+          or (move["alias"] != meta.get("alias") and move["alias"] not in aliases)
+          or move["hostname"] != meta.get("dns_name")
+          or (move.get("public_endpoint") and move["public_endpoint"] not in (meta.get("tcp_public_endpoint"), meta.get("dns_name")))):
+        raise R1DBTunnelPreflightError("The provider tunnel does not match the saved R1DB slot.")
+      try:
+        expected[provider_id] = base64.b64decode(secrets[provider_id], validate=True)
+        if len(expected[provider_id]) != 32:
+          raise ValueError("Invalid staged credential length.")
+      except (TypeError, ValueError):
+        raise R1DBTunnelPreflightError("The staged R1DB tunnel credential is invalid.") from None
+      token = request("get", f"{url}/token")
+      try:
+        current = tunnel_token_secret(token, account, provider_id)
+      except ValueError:
+        raise R1DBTunnelPreflightError("Cloudflare returned a credential for a different R1DB tunnel.") from None
+      if preflight_only and current == expected[provider_id]:
+        raise R1DBTunnelStageObserved("The staged R1DB credential is already active at Cloudflare.")
+      # Prove the saved job held this credential, or that this exact operation rotated it already.
+      if current != expected[provider_id] and (disconnected or hashlib.sha256(current).hexdigest() not in previous[provider_id]):
+        raise R1DBTunnelPreflightError("The provider credential differs from the saved R1DB slot and its staged rotation.")
+      urls[provider_id], rows[provider_id] = url, meta
+
+    failure = None
+    for provider_id, move in moves.items():
+      try:
+        check_slot(provider_id, move)
+      except R1DBTunnelStageObserved:
+        raise  # Evidence of any earlier write takes precedence over a refused read on another slot.
+      except Exception as exc:
+        if not preflight_only:
+          raise
+        if failure is None or isinstance(exc, R1DBTunnelPreflightError):
+          failure = exc
+    if failure is not None:
+      raise failure
+    if preflight_only:
+      return urls, rows, expected  # The coordinator persists the write intent before consuming this state.
+  else:
+    urls, rows, expected = preflight
   tokens = {}
   for provider_id, url in urls.items():
     if not disconnected:

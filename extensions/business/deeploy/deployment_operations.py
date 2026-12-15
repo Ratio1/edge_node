@@ -45,7 +45,9 @@ from .selected_secrets import inherit_selections
 from .relink_placement import relink_configs, relink_pipeline
 from .r1db_tunnel_rotation import (
   R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
-  R1DB_TUNNEL_FINGERPRINTS, r1db_tunnel_access, rotate_r1db_tunnels, tunnel_token_secret,
+  R1DB_TUNNEL_FINGERPRINTS, R1DB_TUNNEL_GUARDED_PHASE, R1DB_TUNNEL_WRITE_INTENT,
+  R1DBTunnelPreflightError, R1DBTunnelStageObserved,
+  r1db_tunnel_access, rotate_r1db_tunnels, tunnel_token_secret,
   failed_r1db_tunnel_fences, require_r1db_fence_coverage, saved_r1db_tunnel_slots,
 )
 # Share the writer activation and local compatibility reader across Oracle API paths.
@@ -148,7 +150,8 @@ def deployment_operation_phase(operation):
   """
   phase = operation["phase"]
   if operation.get(R1DB_TUNNEL_ROTATION) is True:
-    phase = phase.removeprefix(R1DB_TUNNEL_ROTATION_PHASE)  # Only an upgraded coordinator can advance this gate.
+    rotation_prefix = R1DB_TUNNEL_GUARDED_PHASE if phase.startswith(R1DB_TUNNEL_GUARDED_PHASE) else R1DB_TUNNEL_ROTATION_PHASE
+    phase = phase.removeprefix(rotation_prefix)  # Only a coordinator that recognizes the wire phase can advance it.
   if operation.get("stateless_fallback") is True and phase.startswith(STATELESS_FALLBACK_PREPARATION_PREFIX):
     return phase.removeprefix(STATELESS_FALLBACK_PREPARATION_PREFIX)  # Older custody cannot stage this operation.
   return phase.removeprefix(_OPERATION_PHASE_PREFIXES.get(operation.get("mutation"), ""))
@@ -1534,7 +1537,8 @@ class _DeploymentOperationsMixin:
       phase = prefix + phase.removeprefix(prefix)  # Older coordinators cannot dispatch this phase.
     if operation.get(R1DB_TUNNEL_ROTATION) is True and phase is not None and deployment_operation_phase(
         dict(operation, phase=phase)) in ("preparing", "accepted", "cleaning_up_preparation"):
-      phase = R1DB_TUNNEL_ROTATION_PHASE + phase  # Protect preparation and start from an older custodian or coordinator.
+      rotation_prefix = R1DB_TUNNEL_GUARDED_PHASE if R1DB_TUNNEL_WRITE_INTENT in operation else R1DB_TUNNEL_ROTATION_PHASE
+      phase = rotation_prefix + phase  # A previous coordinator cannot mutate a guarded operation after downgrade.
     if operation["coordinator"] != self.bc.address:
       raise ValueError("Only the accepting oracle can advance this operation.")
     # Same phase, no new event, same content as the stored snapshot: nothing durable changed.
@@ -2479,7 +2483,8 @@ class _DeploymentOperationsMixin:
         operation["predecessor_pointer_signature"] = predecessor["pointer"]["EE_SIGN"]
       if rotations:
         operation[R1DB_TUNNEL_ROTATION] = True
-        operation["phase"] = R1DB_TUNNEL_ROTATION_PHASE + operation["phase"]
+        operation[R1DB_TUNNEL_WRITE_INTENT] = False  # Older accepted snapshots have no proof of being pre-write.
+        operation["phase"] = R1DB_TUNNEL_GUARDED_PHASE + operation["phase"]
     if plan.get("handoff_previous"):
       operation["handoff_previous_nodes"] = sorted(plan["handoff_previous"])  # Covers only immutable published paths.
     if node_aliases and stored_pipeline:
@@ -2554,6 +2559,8 @@ class _DeploymentOperationsMixin:
       if self.time() >= operation["preparation_deadline"]:
         self._expire_deployment_preparation(operation)
       else:
+        if rotations:
+          operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout  # Start the preflight window at acceptance.
         self._save_operation(operation, "accepted", "Deployment accepted.")
     except DauthSecretRecordTooLarge as exc:
       # The preparation ends now: dAuth accepts the cleanup of an operation only past its preparation deadline
@@ -3228,13 +3235,17 @@ class _DeploymentOperationsMixin:
     except (KeyError, ValueError, TypeError, OverflowError, InvalidOperation, OSError, RuntimeError):
       return None, False  # Unknown telemetry leaves the bounded recovery deadline running.
 
-  def _start_r1db_provider_attempt(self, operation, plan, access, staged):
+  def _start_r1db_provider_attempt(self, operation, plan, access, staged, *, preflight_only=False, preflight=None):
     """Run the single admitted provider cutover off the operations worker.
 
     Parameters
     ----------
     operation, plan, access, staged
       Accepted operation, public move plan, management settings and verified protected stage.
+    preflight_only : bool, optional
+      Read provider state for all moved slots without writing.
+    preflight : tuple, optional
+      Checked provider state consumed immediately after saving the first write intent.
 
     Returns
     -------
@@ -3250,11 +3261,13 @@ class _DeploymentOperationsMixin:
 
     def cutover():
       try:
-        tokens = rotate_r1db_tunnels(
+        result = rotate_r1db_tunnels(
           self.requests, self.cfg_base_cloudflare_url, access, plan[R1DB_TUNNEL_ROTATIONS], staged.get("secrets"), staged.get("previous"),
           disconnected=disconnected, stopping=self._deployment_operations_stop.is_set,
+          preflight_only=preflight_only, preflight=preflight,
         )
-        future.set_result((access[0], tokens))  # This thread never writes an operation snapshot or activates custody.
+        # Carry the exact preflight inputs to the following cutover without persisting private provider data.
+        future.set_result((access[0], (access, staged, result) if preflight_only else result))
       except Exception as exc:
         future.set_exception(exc)
       finally:
@@ -3262,34 +3275,68 @@ class _DeploymentOperationsMixin:
 
     thread = threading.Thread(target=cutover, name="deeploy-r1db-provider", daemon=True)
     thread.start()
-    self._r1db_provider_attempt = (operation["operation_id"], future, thread)
+    self._r1db_provider_attempt = (operation["operation_id"], future, thread, preflight_only)
 
-  def _finish_r1db_tunnel_rotation(self, operation, plan):
+  def _finish_r1db_tunnel_rotation(self, operation, plan=None):
     """Advance the admitted R1DB move through provider cutover and custody.
 
     Parameters
     ----------
-    operation, plan : dict
-      The accepted coordinator-owned operation and its immutable slot plan.
+    operation : dict
+      The accepted coordinator-owned operation.
+    plan : dict or None, optional
+      The immutable slot plan if already loaded.
 
     Returns
     -------
-    bool
-      Whether the confirmed grant can now be used by the target workers.
+    dict or None
+      The immutable plan once the grant is confirmed, otherwise a pending or failed attempt.
 
     Examples
     --------
     >>> coordinator._finish_r1db_tunnel_rotation(operation, plan)  # doctest: +SKIP
     """
     attempt = getattr(self, "_r1db_provider_attempt", None)
-    if attempt is not None:
-      if attempt[0] != operation["operation_id"] or not attempt[1].done():
-        return False  # Other deployments keep advancing while this provider attempt is in flight.
-      self._r1db_provider_attempt = None
+    queued = attempt is not None and attempt[0] != operation["operation_id"]
+    own_attempt = attempt is not None and not queued
+    in_flight = own_attempt and not attempt[1].done()
+    if in_flight and not attempt[3]:
+      return  # Keep the reservation while this future can still write.
     proof = {key: operation[key] for key in ("operation_id", "plan_cid", "coordinator")}
     file_id = hashlib.sha256(operation["operation_id"].encode()).hexdigest()
-    path = os.path.join(self.log.get_data_folder(), f"deeploy-r1db-disconnected-{file_id}.json")
+    folder = self.log.get_data_folder()
+    path = os.path.join(folder, f"deeploy-r1db-disconnected-{file_id}.json")
+    intent_path = os.path.join(folder, f"deeploy-r1db-intent-{file_id}.json")
+    unwritten = False  # Unknown history, unreadable proof or earlier writes can never expire as a preflight.
     try:
+      if operation.get(R1DB_TUNNEL_WRITE_INTENT) is False and operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
+        try:
+          with open(intent_path, encoding="utf-8") as stream:
+            intent = json.load(stream)
+        except FileNotFoundError:
+          unwritten = not os.path.exists(path)  # Keep any existing disconnect proof even after replica rollback.
+        else:
+          if intent != proof:
+            raise ValueError("The local R1DB write intent could not be verified.")
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True
+          self._save_operation(operation, message="R1DB tunnel write intent recovered from local storage.")
+      if own_attempt and not in_flight:
+        if unwritten and isinstance(attempt[1].exception(), R1DBTunnelStageObserved):
+          # Keep the completed observation until it is durable, even if persistence fails on this pass.
+          self._save_cache_file_strict(intent_path, proof, as_json=True)
+          unwritten = False
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True
+          self._save_operation(operation, message="A staged R1DB tunnel credential was already active at the provider.")
+          attempt = None  # The next provider attempt will recheck the complete allocation.
+        self._r1db_provider_attempt = None
+      if unwritten and self.time() >= operation["deadline"]:
+        self._fail_r1db_tunnel_preflight(operation, "R1DB_TUNNEL_PREFLIGHT_TIMED_OUT",
+                                         "The R1DB tunnel checks did not finish in time.")
+        return
+      if queued or in_flight:
+        return  # A running read cannot authorize a provider write after this operation expires.
+      if plan is None:
+        plan = self._load_operation_plan(operation)
       # This disk proof precedes custody activation and survives a restart before the next CStore flush.
       if operation.get(R1DB_TUNNELS_DISCONNECTED) is not True and os.path.exists(path):
         with open(path, encoding="utf-8") as stream:
@@ -3298,12 +3345,14 @@ class _DeploymentOperationsMixin:
         if (saved != proof or not isinstance(fingerprints, dict) or set(fingerprints) != set(plan[R1DB_TUNNEL_ROTATIONS])
             or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in fingerprints.values())):
           raise ValueError("The local R1DB disconnect proof could not be verified.")
+        if operation.get(R1DB_TUNNEL_WRITE_INTENT) is False:
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True  # A disconnect proof also establishes prior writes.
         operation[R1DB_TUNNELS_DISCONNECTED] = True
         operation[R1DB_TUNNEL_FINGERPRINTS] = fingerprints
         self._save_operation(operation, message="R1DB tunnel disconnection recovered from local storage.")
       check_replacement_placement(self, operation)  # Reconfirm current payment and exact recipient licenses.
       if self._get_pipeline_from_cstore(operation["job_id"]) != operation["previous_pipeline_cid"]:
-        raise ValueError("The current R1DB deployment changed before tunnel cutover.")
+        raise R1DBTunnelPreflightError("The current R1DB deployment changed before tunnel cutover.")
       if attempt is None:
         status = self._deployment_secret_request("status", operation)
         if status.get("r1db_rotation_active") is not True:
@@ -3313,11 +3362,30 @@ class _DeploymentOperationsMixin:
             raise ValueError("The staged R1DB provider credentials do not match the admitted plan.")
           access = r1db_tunnel_access(self, operation["owner"])  # Reread settings so the operator can repair access.
           if access[0] != staged.get("account"):
-            raise ValueError("The current Cloudflare account differs from the admitted R1DB account.")
-          self._start_r1db_provider_attempt(operation, plan, access, staged)
-          return False
+            raise R1DBTunnelPreflightError("The current Cloudflare account differs from the admitted R1DB account. Check the job owner's account in Tunnels.")
+          self._start_r1db_provider_attempt(operation, plan, access, staged, preflight_only=unwritten)
+          return
       else:
-        account, tokens = attempt[1].result()
+        account, result = attempt[1].result()
+        if unwritten:
+          access, staged, preflight = result
+          current_access = r1db_tunnel_access(self, operation["owner"])
+          if current_access[0] != account:
+            raise R1DBTunnelPreflightError("The current Cloudflare account differs from the admitted R1DB account. Check the job owner's account in Tunnels.")
+          if current_access != access:
+            raise RuntimeError("Cloudflare credentials changed during R1DB tunnel checks.")
+          if self.time() >= operation["deadline"]:
+            self._fail_r1db_tunnel_preflight(operation, "R1DB_TUNNEL_PREFLIGHT_TIMED_OUT",
+                                             "The R1DB tunnel checks did not finish in time.")
+            return
+          # A single durable intent covers all approved slots, including partial or ambiguous provider writes.
+          self._save_cache_file_strict(intent_path, proof, as_json=True)
+          unwritten = False
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True
+          self._save_operation(operation, message="R1DB tunnel cutover authorized after provider checks.")
+          self._start_r1db_provider_attempt(operation, plan, access, staged, preflight=preflight)
+          return
+        tokens = result
         if operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
           fingerprints = {provider_id: hashlib.sha256(tunnel_token_secret(token, account, provider_id)).hexdigest()
                           for provider_id, token in tokens.items()}
@@ -3329,15 +3397,20 @@ class _DeploymentOperationsMixin:
         status = self._deployment_secret_request("status", operation, r1db_tunnel_tokens=tokens)
       if status.get("r1db_rotation_active") is not True or operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
         raise ValueError("The custodian could not confirm the fenced R1DB grant.")
-    except Exception:
-      message = ("Waiting for R1DB tunnel rotation and disconnection. The moved slot can be temporarily unavailable. "
-                 "Check the job owner's Cloudflare tunnel management credentials in Tunnels.")
+    except Exception as exc:
+      if unwritten and isinstance(exc, R1DBTunnelPreflightError):
+        self._fail_r1db_tunnel_preflight(operation, "R1DB_TUNNEL_PREFLIGHT_FAILED", str(exc))
+        return
+      message = ("Waiting for Cloudflare to confirm the saved R1DB tunnel checks. Check the job owner's credentials in Tunnels."
+                 if unwritten else "Waiting for R1DB tunnel rotation and disconnection. Moved slots can be temporarily unavailable. "
+                 "Check the job owner's Cloudflare credentials and restore access to the saved tunnels in Tunnels. "
+                 "The same Force edit will resume when the provider can confirm the cutover.")
       operation["error"] = dict(code="R1DB_TUNNEL_ROTATION_PENDING", message=message, retryable=True)
       self._save_operation(operation, message=message)  # Preserve public progress across retries without provider data.
       raise DeploymentCustodyError(message) from None  # Use the existing paced retry for unavailable custody.
     operation["error"] = None  # Readiness gets a fresh deadline once the provider and custody gates are both clear.
     operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout
-    return True
+    return plan
 
   def _advance_deployment_operation(self, operation):
     """Advance the eligible operation by one coordinator pass.
@@ -3393,20 +3466,25 @@ class _DeploymentOperationsMixin:
       self._expire_deployment_preparation(operation)
     self._replicate_operation(operation)
     if deployment_operation_phase(operation) == "cleaning_up_preparation":
+      if operation.get(R1DB_TUNNEL_WRITE_INTENT) is False and self.time() < operation["preparation_deadline"]:
+        return  # Honor the original prepare cutoff before revoking the unused R1DB stage.
       self._deployment_secret_request("revoke", operation, active_attempt=None)
       operation["recovery"] = "completed"
       self._save_operation(operation, "completed", "Incomplete deployment preparation cleaned up.")
       return
     if deployment_operation_phase(operation) == "preparing":
       return self._finish_deployment_preparation(operation)
-    plan = self._load_operation_plan(operation)
+    phase = deployment_operation_phase(operation)
+    if phase == "accepted" and operation.get(R1DB_TUNNEL_ROTATION) is True:
+      plan = self._finish_r1db_tunnel_rotation(operation)
+      if plan is None:
+        return  # No worker command can bypass the provider fence.
+    else:
+      plan = self._load_operation_plan(operation)
     configs = plan["configs"]
     reports = self._node_operation_reports(operation, "deploy")
-    phase = deployment_operation_phase(operation)
     resume_replacement = False
     if phase == "accepted":
-      if operation.get(R1DB_TUNNEL_ROTATION) is True and not self._finish_r1db_tunnel_rotation(operation, plan):
-        return  # No worker command can bypass the provider fence.
       next_phase = "retiring_previous" if operation["kind"] == "update" and not replacing else "waiting_for_readiness"
       message = "Starting replacement targets without previous stop confirmation." if replacing else "Preparing target nodes."
       if next_phase == "retiring_previous":
@@ -3910,11 +3988,12 @@ class _DeploymentOperationsMixin:
     self._save_operation(operation, "restoring_previous", message)
 
   def _expire_deployment_preparation(self, operation,
-                                     message="Deployment preparation did not complete; the running revision is unchanged."):
+                                     message="Deployment preparation did not complete; the running revision is unchanged.",
+                                     *, code="ADMISSION_PREPARATION_FAILED"):
     """Record deadline failure before waiting for plan or secret cleanup.
 
-    Marks the operation failed with the error ``ADMISSION_PREPARATION_FAILED`` (not retryable) and saves it in
-    the "cleaning_up_preparation" phase, in which the worker asks dAuth to revoke whatever was staged.
+    Saves the operation in the "cleaning_up_preparation" phase, in which the worker asks dAuth to revoke
+    whatever was staged.
 
     Parameters
     ----------
@@ -3923,6 +4002,8 @@ class _DeploymentOperationsMixin:
     message : str, optional
       The error's text. The default says that the preparation did not complete; admission passes the SDK's text
       of a secret record refused for its size.
+    code : str, optional
+      The non-retryable operation error code.
 
     Returns
     -------
@@ -3940,13 +4021,35 @@ class _DeploymentOperationsMixin:
     ('cleaning_up_preparation', 'ADMISSION_PREPARATION_FAILED')
     """
     operation.update(outcome="failed", recovery="in_progress", error=dict(
-      code="ADMISSION_PREPARATION_FAILED",
+      code=code,
       # The caller's text: a size refusal gets the SDK's text in place of "did not complete".
       message=message,
       retryable=False,
     ))
     self._save_operation(operation, "cleaning_up_preparation",
                          "Deployment preparation expired; secret cleanup is pending.")
+
+  def _fail_r1db_tunnel_preflight(self, operation, code, message):
+    """Clean up the unused stage of a failed R1DB provider preflight.
+
+    Parameters
+    ----------
+    operation : dict
+      Accepted operation with proof that no provider mutation was authorized.
+    code, message : str
+      Public classification and sanitized failure text.
+
+    Returns
+    -------
+    None
+      Persists a failed outcome and schedules custody cleanup.
+
+    Examples
+    --------
+    >>> coordinator._fail_r1db_tunnel_preflight(operation, code, message)  # doctest: +SKIP
+    """
+    self._expire_deployment_preparation(operation, f"{message} The published revision is unchanged. "
+                                        "After cleanup, review and sign a fresh Force edit to try again.", code=code)
 
   def _finish_deployment_preparation(self, operation):
     """Recover complete preparation only while its deadline still permits it."""
@@ -4153,7 +4256,9 @@ class _DeploymentOperationsMixin:
         continue
       # (failures in a row, time of the last one, seconds to wait) after a failed dAuth custody call, else None.
       pause = self._custody_retry.get(operation["operation_id"])
-      if pause and 0 <= self.time() - pause[1] < pause[2]:
+      preflight_due = (operation.get(R1DB_TUNNEL_WRITE_INTENT) is False
+                       and deployment_operation_phase(operation) == "accepted" and self.time() >= operation["deadline"])
+      if pause and not preflight_due and 0 <= self.time() - pause[1] < pause[2]:
         # Do not call the same dAuth server again yet; only this operation waits, the pass goes on with the
         # next one. A clock step backwards ends the wait, as for the other throttles in this file.
         continue

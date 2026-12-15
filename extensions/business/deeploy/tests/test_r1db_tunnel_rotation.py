@@ -3,14 +3,18 @@
 import base64
 import copy
 import hashlib
+import json
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from extensions.business.deeploy.deployment_operations import DeploymentCustodyError
 from extensions.business.deeploy.r1db_tunnel_rotation import (
   R1DB_TUNNEL_FINGERPRINTS, R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
-  require_r1db_fence_coverage, rotate_r1db_tunnels,
+  R1DB_TUNNEL_WRITE_INTENT, R1DBTunnelStageObserved, require_r1db_fence_coverage, rotate_r1db_tunnels,
 )
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, State
 from extensions.business.deeploy.tests.test_same_host_repair_custody import connector
@@ -114,6 +118,98 @@ class R1DBTunnelRotationTests(unittest.TestCase):
       self.rotate()
     self.assertFalse(self.provider.writes)
 
+  def test_observed_staged_token_takes_precedence_over_a_refused_slot_read(self):
+    self.moves[PEER] = dict(index=2, node="C", alias="draft-42-n2", hostname="slot-2.invalid")
+    self.secrets[PEER] = base64.b64encode(b"y" * 32).decode()
+    self.previous[PEER] = [hashlib.sha256(b"x" * 32).hexdigest()]
+    self.provider.secrets[PEER] = "y"  # An earlier writer already applied this exact staged credential.
+    provider_get = self.provider.get
+
+    def missing_first_slot(url, **kwargs):
+      if url.endswith(SLOT):
+        return SimpleNamespace(status_code=404, json=lambda: dict(success=False))
+      return provider_get(url, **kwargs)
+
+    self.provider.get = missing_first_slot
+    with self.assertRaises(R1DBTunnelStageObserved):
+      rotate_r1db_tunnels(self.provider, "https://provider.invalid", (ACCOUNT, "fixture"), self.moves,
+                          self.secrets, self.previous, preflight_only=True)
+    self.assertFalse(self.provider.writes)
+
+  def test_expired_inflight_read_cannot_authorize_provider_writes(self):
+    state = State()
+    coordinator = Coordinator(state)
+    operation = dict(operation_id="move", plan_cid="plan", coordinator="oracle", owner="owner", job_id="7",
+                     previous_pipeline_cid="prior", phase="accepted", deadline=state.now + 1,
+                     **{R1DB_TUNNEL_ROTATION: True, R1DB_TUNNEL_WRITE_INTENT: False})
+    plan = {R1DB_TUNNEL_ROTATIONS: self.moves}
+    entered, release = threading.Event(), threading.Event()
+    provider_get = self.provider.get
+
+    def held_read(*args, **kwargs):
+      entered.set()  # Hold the first provider read beyond the accepted operation's deadline.
+      if not release.wait(5):
+        raise TimeoutError("synthetic provider release did not arrive")
+      return provider_get(*args, **kwargs)
+
+    self.provider.get = held_read
+    stage = dict(plan_cid="plan", account=ACCOUNT, secrets=self.secrets, previous=self.previous)
+    coordinator.requests = self.provider
+    coordinator.cfg_base_cloudflare_url = "https://provider.invalid"
+    coordinator._get_pipeline_from_cstore = lambda job_id: "prior"
+    coordinator._deployment_secret_request = lambda *_: dict(encrypted_r1db_rotation=json.dumps(stage), EE_SENDER="dauth")
+    coordinator.bc.decrypt_str = lambda str_b64data, **_: str_b64data
+    with (tempfile.TemporaryDirectory() as folder,
+          patch("extensions.business.deeploy.deployment_operations.check_replacement_placement"),
+          patch("extensions.business.deeploy.deployment_operations.r1db_tunnel_access", return_value=(ACCOUNT, "fixture"))):
+      coordinator.log = SimpleNamespace(get_data_folder=lambda: folder)
+      self.assertIsNone(coordinator._finish_r1db_tunnel_rotation(operation, plan))
+      _, future, thread, read_only = coordinator._r1db_provider_attempt
+      try:
+        self.assertTrue(entered.wait(2))
+        self.assertTrue(read_only)
+        state.now += 2
+        self.assertIsNone(coordinator._finish_r1db_tunnel_rotation(operation, plan))
+        self.assertTrue(operation["phase"].endswith("cleaning_up_preparation"))
+        self.assertFalse(future.done())  # Cleanup is safe while a read-only future is still blocked.
+      finally:
+        release.set()
+        thread.join(2)
+      self.assertTrue(future.done())
+      self.assertEqual(operation["error"]["code"], "R1DB_TUNNEL_PREFLIGHT_TIMED_OUT")
+      self.assertFalse(self.provider.writes)
+      self.assertEqual(list(Path(folder).iterdir()), [])
+
+  def test_local_write_intent_survives_stale_replica_and_permanent_provider_refusal(self):
+    state = State()
+    coordinator = Coordinator(state)
+    operation = dict(operation_id="move", plan_cid="plan", coordinator="oracle", owner="owner", job_id="7",
+                     previous_pipeline_cid="prior", phase="accepted", deadline=state.now - 1,
+                     **{R1DB_TUNNEL_ROTATION: True, R1DB_TUNNEL_WRITE_INTENT: False})
+    proof = {key: operation[key] for key in ("operation_id", "plan_cid", "coordinator")}
+    file_id = hashlib.sha256(operation["operation_id"].encode()).hexdigest()
+    staged = dict(plan_cid="plan", account=ACCOUNT, secrets=self.secrets, previous=self.previous)
+    coordinator._get_pipeline_from_cstore = lambda job_id: "prior"
+    coordinator._deployment_secret_request = lambda *_: dict(encrypted_r1db_rotation=json.dumps(staged), EE_SENDER="dauth")
+    coordinator.bc.decrypt_str = lambda str_b64data, **_: str_b64data
+    with (tempfile.TemporaryDirectory() as folder,
+          patch("extensions.business.deeploy.deployment_operations.check_replacement_placement"),
+          patch("extensions.business.deeploy.deployment_operations.r1db_tunnel_access", return_value=("c" * 32, "fixture"))):
+      coordinator.log = SimpleNamespace(get_data_folder=lambda: folder)
+      plan = {R1DB_TUNNEL_ROTATIONS: self.moves}
+      # Another new request with no intent reaches terminal preparation cleanup for the same refusal.
+      fresh = dict(operation, operation_id="fresh", deadline=state.now + 1)
+      self.assertIsNone(coordinator._finish_r1db_tunnel_rotation(fresh, plan))
+      self.assertEqual(fresh["error"]["code"], "R1DB_TUNNEL_PREFLIGHT_FAILED")
+      self.assertFalse(fresh["error"]["retryable"])
+      Path(folder, f"deeploy-r1db-intent-{file_id}.json").write_text(json.dumps(proof), encoding="utf-8")
+      with self.assertRaises(DeploymentCustodyError):
+        coordinator._finish_r1db_tunnel_rotation(operation, plan)
+      self.assertTrue(operation[R1DB_TUNNEL_WRITE_INTENT])
+      self.assertEqual(operation["phase"], "accepted")
+      self.assertEqual(operation["error"]["code"], "R1DB_TUNNEL_ROTATION_PENDING")
+      self.assertFalse(self.provider.writes)
+
   def test_fresh_recovery_requires_an_authenticated_failed_cutover_and_erased_grant(self):
     state = State()
     coordinator, custodian = Coordinator(state), Custodian(state)
@@ -172,7 +268,7 @@ class R1DBTunnelRotationTests(unittest.TestCase):
     coordinator._advance_deployment_operation = advance
     with patch("extensions.business.deeploy.deployment_operations.rotate_r1db_tunnels", side_effect=held_provider) as handler:
       coordinator._start_r1db_provider_attempt(rotating, {R1DB_TUNNEL_ROTATIONS: self.moves}, (ACCOUNT, "fixture"), {})
-      _, future, thread = coordinator._r1db_provider_attempt
+      _, future, thread, _ = coordinator._r1db_provider_attempt
       try:
         self.assertTrue(started.wait(2))
         coordinator._reconcile_coordinator_operations()

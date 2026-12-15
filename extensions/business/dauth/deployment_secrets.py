@@ -17,6 +17,7 @@ from extensions.business.deeploy.relink_placement import relink_configs, relink_
 from extensions.business.deeploy import r1fs_documents
 from extensions.business.deeploy.r1db_tunnel_rotation import (
   R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
+  R1DB_TUNNEL_GUARDED_PHASE, R1DB_TUNNEL_WRITE_INTENT,
   R1DB_TUNNEL_FINGERPRINTS, R1DB_SCOPED_PIPELINES, moved_r1db_tunnels, tunnel_token_secret,
   failed_r1db_tunnel_fences, require_r1db_fence_coverage, saved_r1db_tunnel_slots,
 )
@@ -220,13 +221,19 @@ class _DauthDeploymentSecretsMixin:
       if not isinstance(operation.get("phase"), str):
         raise ValueError("Invalid repair custody phase.")
       wire_phase = operation["phase"]
-      rotation_wire = wire_phase.startswith(R1DB_TUNNEL_ROTATION_PHASE)
+      guarded_rotation = wire_phase.startswith(R1DB_TUNNEL_GUARDED_PHASE)
+      rotation_prefix = R1DB_TUNNEL_GUARDED_PHASE if guarded_rotation else R1DB_TUNNEL_ROTATION_PHASE
+      rotation_wire = wire_phase.startswith(rotation_prefix)
       if R1DB_TUNNEL_ROTATION in operation and (operation[R1DB_TUNNEL_ROTATION] is not True
           or operation.get("replacement_mode") != FORCE_EDIT_MODE
           or rotation_wire != (deployment_operation_phase(operation) in ("preparing", "accepted", "cleaning_up_preparation"))):
         raise ValueError("Invalid R1DB tunnel rotation custody operation.")
+      if guarded_rotation and (operation.get(R1DB_TUNNEL_ROTATION) is not True
+                               or type(operation.get(R1DB_TUNNEL_WRITE_INTENT)) is not bool
+                               or (body.get("r1db_tunnel_tokens") is not None and operation[R1DB_TUNNEL_WRITE_INTENT] is not True)):
+        raise ValueError("Invalid guarded R1DB tunnel rotation custody operation.")
       if rotation_wire:
-        wire_phase = wire_phase.removeprefix(R1DB_TUNNEL_ROTATION_PHASE)  # Keep existing authenticated fallback checks.
+        wire_phase = wire_phase.removeprefix(rotation_prefix)  # Keep existing authenticated fallback checks.
       if "stateless_fallback" in operation:
         # Older custodians will reject this distinct wire phase before staging a grant.
         fallback_wire = wire_phase.startswith(STATELESS_FALLBACK_PHASE)
