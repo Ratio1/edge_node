@@ -75,6 +75,7 @@ class TestDataMaintenance(unittest.TestCase):
     self.plugin = object.__new__(self.Plugin)
     self.plugin._stream_id = "deployment"
     self.plugin.cfg_instance_id = JOBS
+    self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}  # RM-314: locked by default
     self.plugin.P = lambda *args, **kwargs: None
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))

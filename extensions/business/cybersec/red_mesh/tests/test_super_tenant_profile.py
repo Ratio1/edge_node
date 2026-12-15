@@ -11,8 +11,8 @@ PROFILE_KEY = (TENANCY_HKEY, '["super_tenant_profile","deployment","deployment"]
 FIELDS = ("legal_name", "registration_id", "vat_id", "address", "signer_name", "signer_role", "contact_email",
           "contact_phone")
 EMPTY = {**{key: "" for key in FIELDS}, "updated_by": None, "updated_at": None}
-# RM-134 adds `edit_branding`; every key open by default.
-OPEN = {"edit_company_details": True, "edit_branding": True}
+# RM-134 adds `edit_branding`; RM-314 locks it by default, company details stay open.
+OPEN = {"edit_company_details": True, "edit_branding": False}
 PROVIDER = {"legal_name": "RedMesh Security SRL", "registration_id": "RO98765432", "vat_id": "RO98765432",
             "address": "Bd. Exemplu 10, Bucuresti", "signer_name": "Maria Ionescu", "signer_role": "CEO",
             "contact_email": "legal@redmesh.example", "contact_phone": "+40 700 100 100"}
@@ -143,7 +143,7 @@ class TestProfilePermissions(_ProfileCase):
     self.assertEqual((self.store.data, self.events), (before, events))
     data = ok(self, self.plugin.get_super_tenant_profile(self.actor))
     self.assertEqual((data["profile"]["legal_name"], data["permissions"]),
-                     ("X", {"edit_company_details": False, "edit_branding": True}))
+                     ("X", {"edit_company_details": False, "edit_branding": False}))
     # The PUT answer stays the bare profile on the wire; the GET carries the envelope.
     self.plugin.cfg_super_tenant_permissions = {"edit_company_details": True}
     self.assertEqual(set(ok(self, self.update({"legal_name": "Z"}))), set(EMPTY))
