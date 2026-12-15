@@ -5,7 +5,8 @@ Pure computation — takes aggregated scan reports and produces risk scores
 (0-100) with breakdowns and flat findings lists. No CStore or R1FS access.
 """
 
-import math
+import re
+from decimal import ROUND_HALF_UP, Decimal
 
 from ..models.finding_schema import (
   COVERAGE_STATUSES,
@@ -26,10 +27,10 @@ from ..cve_view import apply_triage, build_cve_view, drop_closed, is_view_findin
 from ..constants import (
   RISK_SEVERITY_WEIGHTS,
   RISK_CONFIDENCE_MULTIPLIERS,
-  RISK_RAW_TOTAL_CEILING,
-  RISK_CRED_PENALTY_PER,
-  RISK_CRED_PENALTY_CAP,
-  RISK_CRED_SCORE_FLOOR,
+  RISK_SCORING_VERSION,
+  RISK_DECAY,
+  RISK_FILL_HALF_POINT,
+  RISK_BANDS,
 )
 
 
@@ -49,38 +50,120 @@ def _probe_display_name(probe_id):
   return getattr(metadata, "display_name", "") or ""
 
 
-def normalize_risk_score(raw_total):
+_CONFIRMED = ("certain", "firm")
+_SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
+_CONFIDENCE_RANK = {"firm": 1, "certain": 2}
+_CVE_IN_TITLE = re.compile(r"CVE-\d{4}-\d+", re.IGNORECASE)
+
+
+def _round2(value):
+  """Two decimals, half up: the stored breakdown prints `S = 50.555` as 50.56, not float's 50.55.
+
+  Nine decimals first absorb float error: 148.395 sums to 148.39499999999998.
   """
-  Map a raw risk total onto 0-100 without saturating.
+  return float(Decimal(repr(round(float(value), 9))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
-  The previous logistic curve (`100 * (2/(1+e^-0.02x) - 1)`) reached 100 once
-  `raw_total` passed roughly 300 — about eight CRITICAL findings — and
-  `raw_total` grows linearly with finding count, so any substantial scan pinned
-  at the ceiling. Measured on three real archived runs: a 46-finding blackbox
-  run (raw 609), the client job (raw 1123) and a 600-finding run (raw 9007) all
-  scored exactly 100. A remediation cycle could remove hundreds of findings
-  without moving the number, which is the one thing a risk score has to do.
 
-  Log compression keeps the curve monotonic across orders of magnitude and
-  anchors the low end close to where it was — a single CRITICAL finding scores
-  37 here against 38 before — while separating the cases that used to collide:
-  those same three runs now score 65, 71 and 92.
+def _issue_key(finding, index):
+  """One weakness: a CVE id in the title on one port, else the finding's `finding_id`.
 
-  This is a customer-visible change in the mid range: four CRITICAL findings
-  previously scored 92 and now score 51. That is the cost of a curve that can
-  still rise afterwards, and it is deliberate.
+  The RM-316 workbook (`candidates.issue_key`) keys the same way. RM-244 will widen it.
   """
-  try:
-    raw_total = float(raw_total)
-  except (TypeError, ValueError):
-    return 0
-  # NaN survives float() and compares False against every bound, so it would
-  # reach int(round(...)) and raise. Infinity is clamped by the min() below,
-  # but NaN has no meaningful score.
-  if not math.isfinite(raw_total) or raw_total <= 0:
-    return 0
-  ratio = math.log10(1.0 + raw_total) / math.log10(1.0 + RISK_RAW_TOTAL_CEILING)
-  return max(0, min(100, int(round(100.0 * ratio))))
+  match = _CVE_IN_TITLE.search(str(finding.get("title") or ""))
+  if match:
+    return ("cve", match.group(0).upper(), finding.get("port"))
+  finding_id = finding.get("finding_id")
+  # The walk stamps every finding with an id; one without is its own issue
+  # rather than merged with every other id-less finding.
+  return ("id", finding_id) if finding_id else ("index", index)
+
+
+def _severity_confidence(finding):
+  # `str(... or ...)` rather than `.get(key, default)`: an explicit None
+  # passes straight through a .get default, and `None.upper()` killed the
+  # whole risk computation over one malformed finding.
+  severity = str(finding.get("severity") or "INFO").upper()
+  # As the walk: an absent confidence is firm, an explicit None or "" is tentative.
+  confidence = finding.get("confidence", "firm")
+  return severity, (str(confidence).strip().lower() if confidence else "tentative")
+
+
+def score_risk(scored_findings, confirmed_findings=None):
+  """Risk score version 2 over the findings the walk scores; returns `(score, breakdown)`.
+
+  Pure: no report, no host state. Coverage results are counted, not scored.
+  Tentative findings are dropped before grouping, so they never set, fill or
+  lower an issue. Confirmed findings (firm or certain, LOW or above) collapse
+  into issues (`_issue_key`), each taking its highest severity, then its
+  highest confidence. The worst confirmed severity sets the band; the other
+  issue weights, sorted high to low, fill it by top-decay:
+  `S = sum(w_i * RISK_DECAY^i)`, `score = round(base + (top - base) * S / (S + half))`.
+  The breakdown carries the version 2 scoring fields plus `finding_counts`
+  and `coverage_counts`; the walk adds its diagnostics. `confirmed_findings`,
+  when given, supplies the issues instead of `scored_findings` (the walk's
+  CVE view over its confirmed survivors only); counts stay on `scored_findings`.
+  """
+  finding_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+  coverage_counts = {status: 0 for status in COVERAGE_STATUSES}
+  tentative_findings = 0
+  issues = {}  # issue key -> (severity rank, confidence rank, severity, confidence)
+  for f in scored_findings:
+    if _is_coverage_result(f):
+      status = str(f.get("status") or "").lower()
+      coverage_counts[status] = coverage_counts.get(status, 0) + 1
+      continue
+    severity, confidence = _severity_confidence(f)
+    if severity in finding_counts:
+      finding_counts[severity] += 1
+    tentative_findings += confidence == "tentative"
+  for index, f in enumerate(scored_findings if confirmed_findings is None else confirmed_findings):
+    severity, confidence = _severity_confidence(f)
+    if _is_coverage_result(f) or confidence not in _CONFIRMED or severity not in _SEVERITY_RANK:
+      continue
+    key = _issue_key(f, index)
+    candidate = (_SEVERITY_RANK[severity], _CONFIDENCE_RANK[confidence], severity, confidence)
+    if key not in issues or candidate > issues[key]:
+      issues[key] = candidate
+
+  issue_counts = {severity: 0 for severity in _SEVERITY_RANK}
+  for _rank, _conf_rank, severity, _confidence in issues.values():
+    issue_counts[severity] += 1
+  weights = sorted(
+    (RISK_SEVERITY_WEIGHTS[sev] * RISK_CONFIDENCE_MULTIPLIERS[conf]
+     for _rank, _conf_rank, sev, conf in issues.values()),
+    reverse=True,
+  )
+  worst = max(issues.values())[2] if issues else None
+  base, top = RISK_BANDS[worst] if worst else (0, 0)
+  band_fill = sum(w * RISK_DECAY ** i for i, w in enumerate(weights[1:]))
+  fill_score = (top - base) * band_fill / (band_fill + RISK_FILL_HALF_POINT)
+  score = int(round(base + fill_score)) if worst else 0
+
+  breakdown = {
+    "scoring_version": RISK_SCORING_VERSION,
+    "issue_counts": issue_counts,
+    "tentative_findings": tentative_findings,
+    "worst_severity": worst,
+    "band_base": base,
+    "band_top": top,
+    "band_fill": _round2(band_fill),
+    "fill_score": _round2(fill_score),
+    # The constants this score was computed with, so the report prints the
+    # method with numbers rather than prose that can drift from the code.
+    "constants": {
+      "severity_weights": dict(RISK_SEVERITY_WEIGHTS),
+      "confidence_multipliers": dict(RISK_CONFIDENCE_MULTIPLIERS),
+      "decay": RISK_DECAY,
+      "fill_half_point": RISK_FILL_HALF_POINT,
+      "bands": {severity: list(band) for severity, band in RISK_BANDS.items()},
+    },
+    "finding_counts": finding_counts,
+    # Coverage stated alongside the findings rather than folded into them:
+    # "we ran 40 scenarios and 1 was vulnerable" and "we found 40 findings"
+    # are different claims, and only the first is true.
+    "coverage_counts": coverage_counts,
+  }
+  return score, breakdown
 
 
 class _RiskScoringMixin:
@@ -383,27 +466,17 @@ class _RiskScoringMixin:
               normalize_flat_finding(flat, port, protocol, probe_name, "graybox")
             )
 
-    # B. Open ports — diminishing returns
-    open_ports = aggregated_report.get("open_ports", [])
-    nr_ports = len(open_ports) if isinstance(open_ports, list) else 0
-    open_ports_score = 15.0 * (1.0 - math.exp(-nr_ports / 8.0))
-
-    # C. Attack surface breadth
-    nr_protocols = len(set(port_protocols.values())) if isinstance(port_protocols, dict) else 0
-    breadth_score = 10.0 * (1.0 - math.exp(-nr_protocols / 4.0))
-
-    # D (default-credentials penalty) is computed after the scoring walk below —
-    # it reads `cred_count`, which only exists once findings are counted.
-
     # Two dedup passes. First, content signatures: identical records collapse.
     # Second, the CVE-title pass: records naming one CVE whose *content*
     # differs — reworded across scans, or observed at different confidence —
     # which content-keying cannot merge. It is NOT subsumed by identity: for a
     # locationless finding the identity key folds in the title, so two records
     # of one CVE under different titles still carry different identities.
-    import re as _re_dedup
     CONFIDENCE_RANK = {"certain": 3, "firm": 2, "tentative": 1}
     SEVERITY_RANK = {"CRITICAL": 5, "HIGH": 4, "MEDIUM": 3, "LOW": 2, "INFO": 1}
+    # RM-317: one dedup feeds both the persisted list and the score. It ranks a
+    # confirmed finding first, so a tentative duplicate never evicts one, and it
+    # ignores triage: the kept representative is fixed for the scan.
 
     def finding_rank(f):
       severity = SEVERITY_RANK.get(str(f.get("severity", "INFO")).upper(), 0)
@@ -428,7 +501,7 @@ class _RiskScoringMixin:
       if not (len(year) == 4 and year.isascii() and year.isdigit()):
         freshness = ""
       signature = str(f.get("finding_signature") or "")
-      return severity, confidence, freshness, signature
+      return _severity_confidence(f)[1] in _CONFIRMED, severity, confidence, freshness, signature
 
     drop_indices = set()
     signature_best = {}
@@ -478,10 +551,10 @@ class _RiskScoringMixin:
       if _is_coverage_result(f):
         continue
       title = f.get("title", "")
-      m = _re_dedup.search(r"CVE-\d{4}-\d+", title)
+      m = _CVE_IN_TITLE.search(title)
       if not m:
         continue
-      cve_id = m.group(0)
+      cve_id = m.group(0).upper()  # one matcher and case with `_issue_key`
       port = f.get("port", 0)
       # The endpoint is part of the key. `(cve_id, port)` alone collapsed two
       # findings for one CVE at two *endpoints* into one survivor chosen by
@@ -490,11 +563,10 @@ class _RiskScoringMixin:
       # is unchanged.
       # RM-165: one CVE seen on two vhosts of one port (BEAST per SNI name, lab step 9) is two findings.
       key = (cve_id, port, _canonical_asset_string(f.get("affected_assets")), flat_views.get(idx, ""))
-      # `finding_rank` — severity first, then confidence — the same ordering the
-      # signature loop above uses. Ranking on confidence alone let a LOW banner
-      # observation marked `certain` evict a CRITICAL RCE marked `tentative`,
-      # both naming CVE-2024-1234, so the report carried one LOW where the scan
-      # had found a critical remote code execution.
+      # `finding_rank` — confirmed first (RM-317), then severity, then confidence —
+      # the same ordering the signature loop above uses. A confirmed LOW banner
+      # observation now evicts a tentative CRITICAL naming the same CVE: the
+      # report keeps what the score counts.
       if key in cve_best:
         prev_idx = cve_best[key]
         if finding_rank(f) > finding_rank(flat_findings[prev_idx]):
@@ -507,6 +579,7 @@ class _RiskScoringMixin:
 
     if drop_indices:
       flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
+    stamped = apply_triage(flat_findings, triage)
 
     # The one scoring walk, over what actually survives.
     #
@@ -515,53 +588,40 @@ class _RiskScoringMixin:
     # caused real defects twice: coverage was rescored after dedup, and a
     # whitespace-padded confidence scored 0.5 in the producing walks (raw
     # string) and 1.0 here (normalised). Scoring once, after dedup, removes the
-    # drift class rather than keeping the copies in step.
-    findings_score = 0.0
-    finding_counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
-    coverage_counts = {status: 0 for status in COVERAGE_STATUSES}
-    cred_count = 0
+    # drift class rather than keeping the copies in step. `score_risk` is that walk.
     # RM-169, generated CVE findings only (`static` has no view): findings folded into a rollup or a possible row
     # leave the walk, and so do closed ones (the triage map). A rollup scores once, as its highest-severity member (that member's confidence); possible
-    # findings add 0. Non-CVE tentative findings keep the 0.5 multiplier.
+    # findings add 0. `score_risk` drops every tentative finding (RM-317).
     # The host triage map: a closed finding leaves the walk; a confirmed possible one is certain from here on.
     # The stamped copies only score; the returned list stays unstamped, because it is persisted in R1FS and a
     # triage record there would outlive its removal (readers stamp the live map on read).
-    stamped = apply_triage(flat_findings, triage)
-    cve_view = build_cve_view(stamped, (aggregated_report.get("cves_not_applicable") or {}).values(), triage)
-    scored = stamped
-    if cve_view:
-      listed_ids = view_members(cve_view)[0]
-      by_id = {f["finding_id"]: f for f in stamped if is_view_finding(f) and f.get("finding_id")}
-      rollup_tops = [
-        max((by_id[i] for i in service["rollup"]["member_finding_ids"]),
-            key=lambda m: (SEVERITY_RANK.get(str(m.get("severity")).upper(), 0),
-                           CONFIDENCE_RANK.get(str(m.get("confidence")).lower(), 0)))
-        for service in cve_view["services"] if service["rollup"]
-      ]
-      # A view finding scores only when listed; a closed one leaves with the folded ones.
-      scored = [f for f in stamped
-                if not is_view_finding(f) or f["finding_id"] in listed_ids] + rollup_tops
-    scored = drop_closed(scored, triage)  # every closed finding, CVE or not, leaves the walk
-    for f in scored:
-      if _is_coverage_result(f):
-        status = str(f.get("status") or "").lower()
-        coverage_counts[status] = coverage_counts.get(status, 0) + 1
-        continue
-      # `str(... or ...)` rather than `.get(key, default)`: an explicit None
-      # passes straight through a .get default, and `None.upper()` killed the
-      # whole risk computation over one malformed finding.
-      severity = str(f.get("severity") or "INFO").upper()
-      confidence = str(f.get("confidence") or "firm").lower()
-      weight = RISK_SEVERITY_WEIGHTS.get(severity, 0)
-      multiplier = RISK_CONFIDENCE_MULTIPLIERS.get(confidence, 0.5)
-      findings_score += weight * multiplier
-      if severity in finding_counts:
-        finding_counts[severity] += 1
-      title = f.get("title", "")
-      if isinstance(title, str) and "default credential accepted" in title.lower():
-        cred_count += 1
-    # D. Default credentials penalty
-    credentials_penalty = min(cred_count * RISK_CRED_PENALTY_PER, RISK_CRED_PENALTY_CAP)
+    not_applicable = (aggregated_report.get("cves_not_applicable") or {}).values()
+
+    def view_scored(stamped):
+      """`stamped` through the CVE view: listed view findings, one top member per rollup, then closed ones out."""
+      cve_view = build_cve_view(stamped, not_applicable, triage)
+      scored = stamped
+      if cve_view:
+        listed_ids = view_members(cve_view)[0]
+        by_id = {f["finding_id"]: f for f in stamped if is_view_finding(f) and f.get("finding_id")}
+        rollup_tops = [
+          max((by_id[i] for i in service["rollup"]["member_finding_ids"]),
+              key=lambda m: (SEVERITY_RANK.get(str(m.get("severity")).upper(), 0),
+                             CONFIDENCE_RANK.get(str(m.get("confidence")).lower(), 0)))
+          for service in cve_view["services"] if service["rollup"]
+        ]
+        # A view finding scores only when listed; a closed one leaves with the folded ones.
+        scored = [f for f in stamped
+                  if not is_view_finding(f) or f["finding_id"] in listed_ids] + rollup_tops
+      return drop_closed(scored, triage), cve_view  # every closed finding, CVE or not, leaves the walk
+
+    # Counts follow the report's survivors. Issues come from the same survivors, filtered
+    # (confirmed, LOW or above, open) before the CVE view, so a tentative never sets a rollup.
+    scored, cve_view = view_scored(stamped)
+    confirmed = drop_closed([f for f in stamped if not _is_coverage_result(f)
+                             and _severity_confidence(f)[1] in _CONFIRMED
+                             and _severity_confidence(f)[0] in _SEVERITY_RANK], triage)
+    score, breakdown = score_risk(scored, confirmed_findings=view_scored(confirmed)[0])
 
     # `finding_id = dedup_key`, unconditionally — collisions are reported, not
     # hidden (plan decision 3). The two-port collision (E2) is closed: the port
@@ -594,36 +654,10 @@ class _RiskScoringMixin:
         color="y",
       )
 
-    raw_total = findings_score + open_ports_score + breadth_score + credentials_penalty
-    score = normalize_risk_score(raw_total)
-    credential_floor_applied = cred_count > 0 and score < RISK_CRED_SCORE_FLOOR
-    if credential_floor_applied:
-      score = RISK_CRED_SCORE_FLOOR
-
     risk_result = {
       "score": score,
       "breakdown": {
-        "findings_score": round(findings_score, 1),
-        "open_ports_score": round(open_ports_score, 1),
-        "breadth_score": round(breadth_score, 1),
-        "credentials_penalty": credentials_penalty,
-        "raw_total": round(raw_total, 1),
-        "credential_floor_applied": credential_floor_applied,
-        # The constants this score was computed with, so the report prints the
-        # method with numbers rather than prose that can drift from the code.
-        "constants": {
-          "severity_weights": dict(RISK_SEVERITY_WEIGHTS),
-          "confidence_multipliers": dict(RISK_CONFIDENCE_MULTIPLIERS),
-          "raw_total_ceiling": RISK_RAW_TOTAL_CEILING,
-          "credential_penalty_per": RISK_CRED_PENALTY_PER,
-          "credential_penalty_cap": RISK_CRED_PENALTY_CAP,
-          "credential_score_floor": RISK_CRED_SCORE_FLOOR,
-        },
-        "finding_counts": finding_counts,
-        # Coverage stated alongside the findings rather than folded into them:
-        # "we ran 40 scenarios and 1 was vulnerable" and "we found 40 findings"
-        # are different claims, and only the first is true.
-        "coverage_counts": coverage_counts,
+        **breakdown,
         # Findings sharing an id — a probe emitting findings identity cannot
         # distinguish. Reported rather than hidden behind a synthetic suffix.
         "identity_collisions": identity_collisions,

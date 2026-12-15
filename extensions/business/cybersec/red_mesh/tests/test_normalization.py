@@ -79,8 +79,8 @@ class TestGrayboxNormalization(unittest.TestCase):
     f = flat_findings[0]
     self.assertEqual(f["severity"], "INFO")
     self.assertEqual(f["confidence"], "firm")
-    # Score should be minimal (only open_ports and breadth contribute)
-    self.assertLess(risk["breakdown"]["findings_score"], 0.1)
+    # Coverage only: nothing confirmed, so the score is 0
+    self.assertEqual(risk["score"], 0)
 
   def test_vulnerable_certain_confidence(self):
     """status=vulnerable → confidence=certain."""
@@ -723,69 +723,10 @@ class TestRiskScoreGraybox(unittest.TestCase):
     report = _make_graybox_report([finding.to_dict()])
     host = _make_mixin()
     result, _flat = host._compute_risk_and_findings(report)
-    # Should have non-zero findings_score
-    self.assertGreater(result["breakdown"]["findings_score"], 0)
+    # The graybox HIGH is a confirmed issue and sets the band
+    self.assertEqual(result["breakdown"]["issue_counts"]["HIGH"], 1)
+    self.assertGreater(result["score"], 0)
     self.assertGreater(result["breakdown"]["finding_counts"]["HIGH"], 0)
-
-
-class TestRiskScoreDynamicRange(unittest.TestCase):
-  """
-  The logistic curve pinned at 100 once raw_total passed ~300 — about eight
-  CRITICAL findings — while raw_total grows linearly with finding count. Three
-  real archived runs spanning 46 to 600 findings all scored exactly 100, so a
-  remediation cycle could remove hundreds of findings without moving the number.
-  """
-
-  # (label, raw_total) from the archived runs named in the task.
-  ARCHIVED = (
-    ("R1 blackbox, 46 findings", 609.1),
-    ("client job 6cc55610", 1123.5),
-    ("phase-a-v3, 600 findings", 9006.9),
-  )
-
-  def test_real_runs_that_all_scored_100_are_now_distinguishable(self):
-    from extensions.business.cybersec.red_mesh.mixins.risk import normalize_risk_score
-    scores = [normalize_risk_score(raw) for _label, raw in self.ARCHIVED]
-    self.assertEqual(
-      len(set(scores)), len(scores),
-      f"archived runs still collide: {list(zip([l for l, _ in self.ARCHIVED], scores))}",
-    )
-    for score in scores:
-      self.assertLess(score, 100, "a real run still pins at the ceiling")
-
-  def test_the_score_keeps_rising_past_eight_critical_findings(self):
-    from extensions.business.cybersec.red_mesh.mixins.risk import normalize_risk_score
-    # One CRITICAL/certain finding contributes 40 to raw_total.
-    eight = normalize_risk_score(8 * 40)
-    twenty = normalize_risk_score(20 * 40)
-    hundred = normalize_risk_score(100 * 40)
-    self.assertLess(eight, twenty)
-    self.assertLess(twenty, hundred)
-
-  def test_the_score_is_monotonic_and_bounded(self):
-    from extensions.business.cybersec.red_mesh.mixins.risk import normalize_risk_score
-    previous = -1
-    for raw in (0, 1, 10, 40, 100, 320, 1000, 5000, 20000, 100000):
-      score = normalize_risk_score(raw)
-      self.assertGreaterEqual(score, previous)
-      self.assertGreaterEqual(score, 0)
-      self.assertLessEqual(score, 100)
-      previous = score
-
-  def test_a_single_critical_finding_stays_where_it_was(self):
-    # The low end is anchored so small scans stay comparable with historical
-    # reports: one CRITICAL finding scored 38 under the logistic curve.
-    from extensions.business.cybersec.red_mesh.mixins.risk import normalize_risk_score
-    self.assertAlmostEqual(normalize_risk_score(40), 38, delta=3)
-
-  def test_a_malformed_raw_total_scores_zero_rather_than_raising(self):
-    from extensions.business.cybersec.red_mesh.mixins.risk import normalize_risk_score
-    for bad in (None, "", "abc", float("nan"), float("inf"), float("-inf"), -1):
-      with self.subTest(raw=bad):
-        # `isinstance(..., int)` alone passes for any constant; the contract is
-        # that unusable input scores zero rather than inventing a risk level.
-        self.assertEqual(normalize_risk_score(bad), 0)
-
 
 
 class TestGrayboxCredentialRedactionIsNarrow(unittest.TestCase):
@@ -1025,65 +966,6 @@ class TestGrayboxLocationRedactionAtTheReportLayer(unittest.TestCase):
     self.assertEqual(out["affected_assets"][0]["url"], "https://app.test/api/records/99")
     self.assertEqual(out["affected_assets"][0]["parameter"], "id")
 
-
-
-class TestAnAcceptedCredentialFloorsTheScore(unittest.TestCase):
-  """An accepted default credential is direct access. Log-compressed against a
-  20000 ceiling it moved 0f1a2559's score by one point (59 -> 60, HIGH), which
-  read as "barely matters". Owner decision 2026-09-23: floor at 80 (CRITICAL).
-  """
-
-  def _risk(self, findings):
-    report = {
-      "target": "app.test", "port_protocols": {"22": "ssh"},
-      "service_info": {"22": {"_service_info_ssh": {"findings": findings}}},
-    }
-    risk, _flat = _make_mixin()._compute_risk_and_findings(report)
-    return risk
-
-  _CRED = {
-    "title": "SSH default credential accepted: root:<redacted>",
-    "severity": "CRITICAL", "confidence": "certain",
-  }
-
-  def test_one_accepted_credential_scores_critical(self):
-    risk = self._risk([dict(self._CRED)])
-    # 40 (finding) + 15 (penalty) + 2.2 (port, breadth) = 57.2, which alone
-    # normalises to 41.
-    self.assertEqual(risk["breakdown"]["raw_total"], 57.2)
-    self.assertEqual(risk["score"], 80)
-    self.assertTrue(risk["breakdown"]["credential_floor_applied"])
-
-  def test_without_a_credential_the_score_is_unchanged(self):
-    risk = self._risk([{
-      "title": "Outdated OpenSSH", "severity": "CRITICAL", "confidence": "certain",
-    }])
-    # raw 42.2: 100 * log10(43.2) / log10(20001) = 38.0.
-    self.assertEqual(risk["breakdown"]["raw_total"], 42.2)
-    self.assertEqual(risk["score"], 38)
-    self.assertFalse(risk["breakdown"]["credential_floor_applied"])
-
-  def test_the_breakdown_states_the_constants_it_scored_with(self):
-    constants = self._risk([dict(self._CRED)])["breakdown"]["constants"]
-    self.assertEqual(
-      constants["severity_weights"],
-      {"CRITICAL": 40, "HIGH": 25, "MEDIUM": 10, "LOW": 2, "INFO": 0},
-    )
-    self.assertEqual(
-      constants["confidence_multipliers"],
-      {"certain": 1.0, "firm": 0.8, "tentative": 0.5},
-    )
-    self.assertEqual(constants["raw_total_ceiling"], 20000.0)
-    self.assertEqual(constants["credential_penalty_per"], 15)
-    self.assertEqual(constants["credential_penalty_cap"], 30)
-    self.assertEqual(constants["credential_score_floor"], 80)
-
-  def test_the_archived_breakdown_keeps_the_new_fields(self):
-    from extensions.business.cybersec.red_mesh.models.shared import RiskBreakdown
-    breakdown = self._risk([dict(self._CRED)])["breakdown"]
-    restored = RiskBreakdown.from_dict(breakdown).to_dict()
-    self.assertTrue(restored["credential_floor_applied"])
-    self.assertEqual(restored["constants"]["credential_score_floor"], 80)
 
 
 if __name__ == '__main__':

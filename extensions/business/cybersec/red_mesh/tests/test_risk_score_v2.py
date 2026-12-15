@@ -1,0 +1,356 @@
+"""RM-317: risk score version 2, tier bands with top-decay fill.
+
+The worst confirmed issue sets the band (CRITICAL 80-100, HIGH 60-80, MEDIUM 40-60,
+LOW 20-40); the other confirmed issues fill it, sorted high to low, the i-th counted
+0.95^i, fill = S / (S + 100). Tentative findings are dropped before grouping.
+"""
+
+import json
+import pathlib
+import random
+import unittest
+from unittest import mock
+
+from extensions.business.cybersec.red_mesh.mixins import risk as risk_module
+from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, score_risk
+from extensions.business.cybersec.red_mesh.models.shared import RiskBreakdown
+from extensions.business.cybersec.red_mesh.tests.test_cve_view import raw
+
+FIXTURES = pathlib.Path(__file__).parent / "fixtures"
+EXAMPLE = json.loads((FIXTURES / "risk_breakdown_v2_example.json").read_text())
+RETIRED = {
+  "findings_score", "open_ports_score", "breadth_score", "credentials_penalty",
+  "raw_total", "credential_floor_applied",
+}
+SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+# The console tier table (Navigator): tier = worst confirmed severity.
+TIER_LABEL = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "ELEVATED", "LOW": "MODERATE"}
+
+
+def tier(score):
+  if score >= 80:
+    return "CRITICAL"
+  if score >= 60:
+    return "HIGH"
+  if score >= 40:
+    return "ELEVATED"
+  if score >= 20:
+    return "MODERATE"
+  return "LOW"
+
+
+def f(fid, severity, confidence="certain", port=80, title=None):
+  return {"finding_id": fid, "severity": severity, "confidence": confidence,
+          "port": port, "title": title or f"finding {fid}"}
+
+
+def score(findings):
+  return score_risk(findings)[0]
+
+
+class TestInterfaceExample(unittest.TestCase):
+
+  def test_the_example_findings_give_the_example_breakdown(self):
+    findings = [
+      f("c1", "CRITICAL"), f("h1", "HIGH"), f("h2", "HIGH"), f("l1", "LOW"),
+      f("i1", "INFO", "tentative"), f("i2", "INFO", "tentative"), f("i3", "INFO", "tentative"),
+      f("i4", "INFO", "firm"),
+    ] + [dict(f(f"nv{i}", "INFO"), status="not_vulnerable") for i in range(9)] + [
+      dict(f("inc", "HIGH"), status="inconclusive"),
+    ]
+    result, breakdown = score_risk(findings)
+    self.assertEqual(result, 87)
+    for key, value in breakdown.items():
+      self.assertEqual(value, EXAMPLE[key], key)
+    self.assertEqual(set(breakdown), {
+      "scoring_version", "issue_counts", "tentative_findings", "worst_severity", "band_base",
+      "band_top", "band_fill", "fill_score", "constants", "finding_counts", "coverage_counts",
+    })
+
+
+class TestTierIsWorstConfirmedSeverity(unittest.TestCase):
+
+  def test_each_worst_severity_lands_in_its_tier_alone_and_with_many_issues(self):
+    for severity in SEVERITIES:
+      with self.subTest(severity=severity):
+        alone = score([f("a", severity)])
+        crowded = score([f(f"x{i}", s) for s in SEVERITIES[SEVERITIES.index(severity):]
+                         for i in range(200)])
+        self.assertEqual(tier(alone), TIER_LABEL[severity])
+        self.assertEqual(tier(crowded), TIER_LABEL[severity])
+        self.assertEqual(score_risk([f("a", severity)])[1]["worst_severity"], severity)
+
+  def test_a_firm_critical_still_sets_the_critical_tier(self):
+    self.assertEqual(tier(score([f("a", "CRITICAL", "firm"), f("b", "HIGH")])), "CRITICAL")
+
+  def test_info_alone_scores_zero(self):
+    self.assertEqual(score([f("a", "INFO")]), 0)
+
+  def test_a_missing_severity_counts_as_info_and_scores_zero(self):
+    result, breakdown = score_risk([dict(f("a", "HIGH"), severity=None)])
+    self.assertEqual((result, breakdown["finding_counts"]["INFO"]), (0, 1))
+
+  def test_an_unknown_confidence_adds_no_issue_and_no_tentative_count(self):
+    result, breakdown = score_risk([f("a", "HIGH", "high")])
+    self.assertEqual((result, breakdown["tentative_findings"]), (0, 0))
+    self.assertEqual(sum(breakdown["issue_counts"].values()), 0)
+
+  def test_a_none_confidence_is_tentative_as_in_the_walk(self):
+    """The walk normalises an explicit None to tentative; an absent key is firm."""
+    for result, breakdown in (score_risk([f("a", "MEDIUM", None)]),
+                              _RiskScoringMixin()._compute_risk_and_findings({
+                                "target": "t", "port_protocols": {"80": "http"},
+                                "service_info": {"80": {"_p": {"findings": [
+                                  {"title": "t", "severity": "MEDIUM", "confidence": None}]}}}})[0].values()):
+      self.assertEqual((result, breakdown["tentative_findings"]), (0, 1))
+    absent = {k: v for k, v in f("a", "MEDIUM").items() if k != "confidence"}
+    self.assertEqual(score([absent]), 40)
+
+  def test_band_fill_rounds_the_exact_half_up(self):
+    # Exact S = 40 * (1 + .95 + .9025 + .857375) = 148.395; the float sum is 148.39499999999998.
+    self.assertEqual(score_risk([f(f"c{i}", "CRITICAL") for i in range(5)])[1]["band_fill"], 148.4)
+
+
+class TestTentativeNeverChangesTheScore(unittest.TestCase):
+
+  BASE = [f("c1", "CRITICAL", "firm"), f("h1", "HIGH"), f("m1", "MEDIUM", "firm"), f("l1", "LOW")]
+
+  def test_a_new_tentative_finding_changes_nothing(self):
+    for severity in SEVERITIES:
+      with self.subTest(severity=severity):
+        before = score_risk(self.BASE)
+        after = score_risk(self.BASE + [f("t", severity, "tentative")])
+        self.assertEqual(after[0], before[0])
+        self.assertEqual(after[1]["issue_counts"], before[1]["issue_counts"])
+        self.assertEqual(after[1]["tentative_findings"], 1)
+
+  def test_a_tentative_member_of_a_confirmed_issue_changes_nothing(self):
+    """Higher severity inside the issue (same finding_id), and the same CVE on one port."""
+    cve = [f("v1", "MEDIUM", "firm", port=22, title="CVE-2024-0001 in sshd")]
+    for extra in (f("m1", "CRITICAL", "tentative"),
+                  f("v2", "CRITICAL", "tentative", port=22, title="cve-2024-0001 again")):
+      with self.subTest(extra=extra["finding_id"]):
+        self.assertEqual(score(self.BASE + cve + [extra]), score(self.BASE + cve))
+
+  def test_a_tentative_cve_does_not_evict_a_confirmed_one_from_the_score(self):
+    """Walk-level CVE dedup ranks a confirmed finding first, so the report keeps the
+    confirmed HIGH and the score counts it."""
+    def walk(findings):
+      report = {"target": "t", "port_protocols": {"443": "https"},
+                "service_info": {"443": {"_service_info_https": {"findings": findings}}}}
+      return _RiskScoringMixin()._compute_risk_and_findings(report)
+    firm = {"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm"}
+    tentative = {"title": "CVE-2024-1234 rce", "severity": "CRITICAL", "confidence": "tentative"}
+    alone, _ = walk([dict(firm)])
+    both, flat = walk([dict(firm), dict(tentative)])
+    self.assertEqual(alone["score"], 60)
+    self.assertEqual(both["score"], 60)
+    self.assertEqual([x["severity"] for x in flat], ["HIGH"])  # the persisted survivor is the confirmed one
+    self.assertEqual(both["breakdown"]["issue_counts"]["HIGH"], 1)
+    self.assertEqual(both["breakdown"]["tentative_findings"], 0)  # counts follow the report
+
+  def _walk_score(self, findings, triage=None):
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
+    return _RiskScoringMixin()._compute_risk_and_findings(report, triage)[0]["score"]
+
+  def test_a_tentative_duplicate_inside_a_cve_rollup_changes_nothing(self):
+    rollup = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", score=5.0)]  # generated, one service rollup
+    duplicate = dict(raw(2, "CRITICAL", confidence="tentative", score=5.0),
+                     finding_id="id9002", finding_signature="s9002")
+    self.assertEqual(self._walk_score(rollup), 60)
+    self.assertEqual(self._walk_score(rollup + [duplicate]), 60)
+
+  def test_closing_a_tentative_duplicate_keeps_the_confirmed_finding_scored(self):
+    confirmed = [raw(3, "MEDIUM")]
+    duplicate = dict(raw(3, "CRITICAL", confidence="tentative"), finding_id="id9003", finding_signature="s9003")
+    closed = {"id9003": {"status": "false_positive", "actor": "a"}}
+    self.assertEqual(self._walk_score(confirmed), 40)
+    self.assertEqual(self._walk_score(confirmed + [duplicate], closed), 40)
+
+  def test_closing_a_finding_does_not_promote_its_evicted_duplicate(self):
+    """findings-3: closing the kept MEDIUM must not score the static duplicate it evicted."""
+    findings = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", confidence="certain", score=5.0),
+                dict(raw(2, "MEDIUM", confidence="firm", score=5.0),
+                     finding_id="id9002", finding_signature="s9002", vulndb_build_id=None)]
+    self.assertEqual(self._walk_score(findings), 60)
+    self.assertEqual(self._walk_score(findings, {"id0002": {"status": "remediated", "actor": "a"}}), 60)
+
+  def test_triage_never_changes_which_duplicate_is_kept(self):
+    """Dedup ranks the scanner's own confidence, so the kept representative is fixed for the scan."""
+    findings = [raw(1, "HIGH", confidence="tentative", score=5.0), raw(2, "HIGH", score=5.0),
+                dict(raw(1, "MEDIUM", confidence="firm", score=5.0),
+                     finding_id="id9001", finding_signature="s9001", vulndb_build_id=None)]
+    for state in ({"status": "open", "confirmed": True, "confirmed_by": "a"},
+                  {"status": "remediated", "confirmed": True, "confirmed_by": "a"},
+                  {"status": "false_positive", "actor": "a"}, {"status": "open", "actor": "a"}):
+      with self.subTest(state=state):
+        report = {"target": "t", "port_protocols": {"80": "http"},
+                  "service_info": {"80": {"_service_info_http": {"findings": [dict(x) for x in findings]}}}}
+        risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report, {"id0001": state})
+        self.assertEqual((risk["score"], sorted(x["finding_id"] for x in flat)), (61, ["id0002", "id9001"]))
+
+  def test_dedup_matches_the_cve_id_case_insensitively_like_the_issue_key(self):
+    findings = [{"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm"},
+                {"title": "cve-2024-1234 rce", "severity": "MEDIUM", "confidence": "firm"}]
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": findings}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+    self.assertEqual((risk["score"], [x["severity"] for x in flat]), (60, ["HIGH"]))
+    closed = {flat[0]["finding_id"]: {"status": "remediated", "actor": "a"}}
+    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 0)
+
+  def test_every_scored_finding_is_in_the_persisted_list(self):
+    rollup = [raw(1, "HIGH", score=5.0), raw(2, "MEDIUM", confidence="certain", score=5.0)]
+    static = dict(raw(2, "MEDIUM", confidence="firm", score=5.0),
+                  finding_id="id9002", finding_signature="s9002", vulndb_build_id=None)
+    tentative = dict(raw(2, "CRITICAL", confidence="tentative", score=5.0),
+                     finding_id="id9003", finding_signature="s9003")
+    for triage in (None, {"id0002": {"status": "remediated", "actor": "a"}}):
+      with self.subTest(triage=triage), mock.patch.object(risk_module, "score_risk", wraps=score_risk) as spy:
+        report = {"target": "t", "port_protocols": {"80": "http"},
+                  "service_info": {"80": {"_service_info_http": {"findings": rollup + [static, tentative]}}}}
+        _risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report, triage)
+        scored_ids = {x["finding_id"] for x in spy.call_args.kwargs["confirmed_findings"]}
+        self.assertTrue(scored_ids)
+        self.assertLessEqual(scored_ids, {x["finding_id"] for x in flat})
+
+  def test_tentative_only_scores_zero(self):
+    self.assertEqual(score([f("t", "CRITICAL", "tentative")]), 0)
+
+
+class TestRepeatedInstancesCountOnce(unittest.TestCase):
+
+  def test_one_finding_id_or_one_cve_per_port_is_one_issue(self):
+    one = [f("h1", "HIGH"), f("v1", "MEDIUM", port=443, title="CVE-2023-1111 x")]
+    repeated = one + [f("h1", "HIGH")] * 4 + [
+      f("v2", "MEDIUM", port=443, title="cve-2023-1111 reworded"),
+      f("v3", "LOW", port=443, title="CVE-2023-1111 banner"),
+    ]
+    self.assertEqual(score(repeated), score(one))
+    self.assertEqual(score_risk(repeated)[1]["issue_counts"], {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 1, "LOW": 0})
+
+  def test_one_cve_on_two_ports_is_two_issues(self):
+    two = score_risk([f("v1", "HIGH", port=443, title="CVE-2023-1111"),
+                      f("v2", "HIGH", port=8443, title="CVE-2023-1111")])[1]
+    self.assertEqual(two["issue_counts"]["HIGH"], 2)
+
+  def test_an_issue_takes_its_highest_severity_then_confidence(self):
+    # A CRITICAL anchor sets the band, so the HIGH issue's weight lands in the fill.
+    mixed = [f("c", "CRITICAL"), f("a", "MEDIUM", "certain"), f("a", "HIGH", "firm"), f("a", "HIGH", "certain")]
+    self.assertEqual(score_risk(mixed)[1]["band_fill"], 25.0)  # certain HIGH, not firm (20)
+
+  def test_repeated_instances_stay_in_the_report(self):
+    finding = {"title": "Unsafe CDN script", "severity": "HIGH", "confidence": "certain",
+               "finding_id": "sri0000000000001"}
+    report = {"target": "app.test", "open_ports": [443], "port_protocols": {"443": "https"},
+              "service_info": {"443": {"_web_sri": {"findings": [
+                dict(finding, finding_signature=f"sig{i}", evidence=f"script {i}") for i in range(3)
+              ]}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+    self.assertEqual(len(flat), 3)
+    self.assertEqual(risk["breakdown"]["finding_counts"]["HIGH"], 3)
+    self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 1)
+    self.assertEqual(risk["score"], score([f("x", "HIGH")]))
+
+
+class TestFixesNeverRaiseTheScore(unittest.TestCase):
+
+  def test_removing_any_finding_never_raises_the_score(self):
+    rng = random.Random(317)
+    for _ in range(300):
+      findings = [
+        f(f"id{rng.randrange(12)}", rng.choice(SEVERITIES + ("INFO",)),
+          rng.choice(("certain", "firm", "tentative")), port=rng.choice((22, 80)),
+          title=rng.choice(("plain", "CVE-2020-0001", "CVE-2020-0002")))
+        for _ in range(rng.randrange(1, 15))
+      ]
+      before = score(findings)
+      for i in range(len(findings)):
+        self.assertLessEqual(score(findings[:i] + findings[i + 1:]), before, findings)
+
+  def test_fixing_the_last_worst_issue_drops_a_tier(self):
+    rest = [f(f"h{i}", "HIGH") for i in range(30)] + [f(f"m{i}", "MEDIUM") for i in range(30)]
+    with_critical = score(rest + [f("c", "CRITICAL", "firm")])
+    self.assertEqual(tier(with_critical), "CRITICAL")
+    self.assertEqual(tier(score(rest)), "HIGH")
+    self.assertEqual(tier(score([f(f"m{i}", "MEDIUM") for i in range(30)])), "ELEVATED")
+
+
+class TestEmptyPasses(unittest.TestCase):
+
+  EMPTY = {
+    "scoring_version": 2,
+    "issue_counts": {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0},
+    "tentative_findings": 0,
+    "worst_severity": None,
+    "band_base": 0,
+    "band_top": 0,
+    "band_fill": 0.0,
+    "fill_score": 0.0,
+  }
+
+  def test_empty_and_coverage_only_give_zero_and_the_empty_breakdown(self):
+    coverage = [dict(f("a", "HIGH"), status="not_vulnerable"), dict(f("b", "HIGH"), status="inconclusive")]
+    for findings in ([], coverage):
+      with self.subTest(n=len(findings)):
+        result, breakdown = score_risk(findings)
+        self.assertEqual(result, 0)
+        self.assertEqual({k: breakdown[k] for k in self.EMPTY}, self.EMPTY)
+
+  def test_an_empty_walk_stores_the_v2_breakdown(self):
+    risk, _flat = _RiskScoringMixin()._compute_risk_and_findings({})
+    self.assertEqual(risk["score"], 0)
+    self.assertEqual({k: risk["breakdown"][k] for k in self.EMPTY}, self.EMPTY)
+    # null survives the contract, so Navigator can tell "nothing confirmed" from a v1 archive.
+    self.assertIsNone(RiskBreakdown.from_dict(risk["breakdown"]).to_dict()["worst_severity"])
+
+
+class TestBreakdownContract(unittest.TestCase):
+
+  def test_the_interface_example_round_trips_unchanged(self):
+    self.assertEqual(RiskBreakdown.from_dict(EXAMPLE).to_dict(), EXAMPLE)
+
+  def test_a_version_1_breakdown_round_trips_unchanged(self):
+    v1 = {
+      "findings_score": 57.2, "open_ports_score": 3.5, "breadth_score": 2.2,
+      "credentials_penalty": 15, "raw_total": 77.9, "credential_floor_applied": True,
+      "constants": {"severity_weights": {"CRITICAL": 40}, "raw_total_ceiling": 20000.0,
+                    "credential_score_floor": 80},
+      "finding_counts": {"CRITICAL": 1, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0},
+      "coverage_counts": {"not_vulnerable": 0, "inconclusive": 0},
+      "identity_collisions": {"count": 0, "probes": []},
+      "reference_data_enabled": False,
+      "schema_violations": {"count": 0, "errors": []},
+    }
+    self.assertEqual(RiskBreakdown.from_dict(v1).to_dict(), v1)
+
+  def test_a_version_2_walk_carries_no_retired_field(self):
+    report = {"target": "t", "open_ports": [22, 80], "port_protocols": {"22": "ssh", "80": "http"},
+              "service_info": {"22": {"_service_info_ssh": {"findings": [
+                {"title": "Default credential accepted: root", "severity": "CRITICAL", "confidence": "certain"},
+              ]}}}}
+    risk, _flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+    breakdown = risk["breakdown"]
+    self.assertEqual(breakdown["scoring_version"], 2)
+    self.assertFalse(RETIRED & set(breakdown))
+    self.assertFalse(RETIRED & set(RiskBreakdown.from_dict(breakdown).to_dict()))
+    self.assertEqual(set(breakdown), set(EXAMPLE) - {"possible_cves", "cve_view_counts"})
+    # A confirmed default credential is CRITICAL on its own; no floor, no penalty.
+    self.assertEqual(risk["score"], 80)
+
+
+class TestReplayMatchesWorkbook(unittest.TestCase):
+  """Findings cut from RM-316 corpus targets (redacted); expected = workbook bands_decay(r=0.95, k=100)."""
+
+  def test_score_equals_the_workbook_shape(self):
+    replay = json.loads((FIXTURES / "risk_score_replay.json").read_text())
+    self.assertEqual({p["name"] for p in replay["passes"]},
+                     {"network-critical", "network-high", "webapp-medium", "webapp-low"})
+    for case in replay["passes"]:
+      with self.subTest(case=case["name"]):
+        self.assertEqual(score(case["findings"]), case["expected_score"])
+
+
+if __name__ == "__main__":
+  unittest.main()
