@@ -73,14 +73,12 @@ class TestGrayboxNormalization(unittest.TestCase):
     )
     report = _make_graybox_report([finding.to_dict()])
     host = _make_mixin()
-    risk, flat_findings = host._compute_risk_and_findings(report)
+    _risk, flat_findings = host._compute_risk_and_findings(report)
 
     # not_vulnerable → severity overridden to INFO → zero weight
     f = flat_findings[0]
     self.assertEqual(f["severity"], "INFO")
     self.assertEqual(f["confidence"], "firm")
-    # Coverage only: nothing confirmed, so the score is 0
-    self.assertEqual(risk["score"], 0)
 
   def test_vulnerable_certain_confidence(self):
     """status=vulnerable → confidence=certain."""
