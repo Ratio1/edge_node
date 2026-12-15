@@ -4048,7 +4048,7 @@ class _DeploymentOperationsMixin:
     --------
     >>> coordinator._fail_r1db_tunnel_preflight(operation, code, message)  # doctest: +SKIP
     """
-    self._expire_deployment_preparation(operation, f"{message} The published revision is unchanged. "
+    self._expire_deployment_preparation(operation, f"{message} This Force edit stopped before changing Cloudflare. "
                                         "After cleanup, review and sign a fresh Force edit to try again.", code=code)
 
   def _finish_deployment_preparation(self, operation):

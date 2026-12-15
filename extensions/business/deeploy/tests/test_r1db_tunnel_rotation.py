@@ -210,6 +210,32 @@ class R1DBTunnelRotationTests(unittest.TestCase):
       self.assertEqual(operation["error"]["code"], "R1DB_TUNNEL_ROTATION_PENDING")
       self.assertFalse(self.provider.writes)
 
+  def test_disconnect_proof_recovers_write_intent_without_the_intent_file(self):
+    state = State()
+    coordinator = Coordinator(state)
+    operation = dict(operation_id="move", plan_cid="plan", coordinator="oracle", owner="owner", job_id="7",
+                     previous_pipeline_cid="prior", phase="accepted", deadline=state.now - 1,
+                     **{R1DB_TUNNEL_ROTATION: True, R1DB_TUNNEL_WRITE_INTENT: False})
+    proof = {key: operation[key] for key in ("operation_id", "plan_cid", "coordinator")}
+    proof[R1DB_TUNNEL_FINGERPRINTS] = {SLOT: hashlib.sha256(b"b" * 32).hexdigest()}
+    file_id = hashlib.sha256(operation["operation_id"].encode()).hexdigest()
+    coordinator._get_pipeline_from_cstore = lambda job_id: "prior"
+
+    def active_grant(action, snapshot):
+      self.assertEqual(action, "status")
+      self.assertTrue(snapshot[R1DB_TUNNEL_WRITE_INTENT])  # Guarded dAuth requires this even after restart.
+      self.assertTrue(snapshot[R1DB_TUNNELS_DISCONNECTED])
+      return dict(r1db_rotation_active=True)
+
+    coordinator._deployment_secret_request = active_grant
+    with (tempfile.TemporaryDirectory() as folder,
+          patch("extensions.business.deeploy.deployment_operations.check_replacement_placement")):
+      coordinator.log = SimpleNamespace(get_data_folder=lambda: folder)
+      Path(folder, f"deeploy-r1db-disconnected-{file_id}.json").write_text(json.dumps(proof), encoding="utf-8")
+      plan = {R1DB_TUNNEL_ROTATIONS: self.moves}
+      self.assertEqual(coordinator._finish_r1db_tunnel_rotation(operation, plan), plan)
+    self.assertFalse(self.provider.writes)
+
   def test_fresh_recovery_requires_an_authenticated_failed_cutover_and_erased_grant(self):
     state = State()
     coordinator, custodian = Coordinator(state), Custodian(state)
