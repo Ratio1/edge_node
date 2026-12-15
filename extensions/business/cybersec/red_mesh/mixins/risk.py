@@ -538,7 +538,7 @@ class _RiskScoringMixin:
     groups = {}
     for idx, key in enumerate(issue_keys):
       groups.setdefault(key, []).append(idx)
-    member_key = lambda i: (flat_findings[i]["finding_id"], flat_findings[i].get("finding_signature") or "",
+    member_key = lambda i: (flat_findings[i]["finding_id"], str(flat_findings[i].get("finding_signature") or ""),
                             str(flat_findings[i].get("title")), str(flat_findings[i].get("url")),
                             json.dumps(flat_findings[i], sort_keys=True, default=str))
     kept = {max(sorted(members, key=member_key), key=lambda i: finding_rank(triaged[i])) for members in groups.values()}
