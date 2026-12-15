@@ -48,10 +48,38 @@ from extensions.business.deeploy.deeploy_const import (
 )
 from extensions.business.deeploy.deeploy_manager_api import DeeployManagerApiPlugin
 from extensions.business.deeploy.deeploy_mixin import DEEPLOY_DAUTH_SECRET_PLACEHOLDER
+from extensions.business.deeploy.deployment_operations import STATELESS_REPLACEMENT
 from extensions.business.deeploy.tests.support import make_deeploy_plugin, make_inputs, make_plugin_entry
 
 
 class DeeployUpdateRequestPreparationTests(unittest.TestCase):
+
+  def test_implicit_targets_use_verified_publication_order_with_a_live_former_worker(self):
+    plugin, _ = self._make_process_update_plugin([])
+    nodes = ["worker-b", "worker-a"]  # The signed order differs from what discovery returns.
+    app_id = "cockroachdb_422ce92"
+    pointer = {"pipeline_cid": "signed-cid"}
+    pipeline = {"NAME": app_id, "OWNER": "0xOwner",
+                "DEEPLOY_SPECS": {"job_id": 11, "current_target_nodes": nodes}}
+    prior = dict(operation_id="prior", target_revision=2, kind="update", phase="completed", outcome="succeeded",
+                 mutation=STATELESS_REPLACEMENT, owner="0xOwner", nodes=nodes, handoff_previous_nodes=["former"])
+    plugin._operation_records = lambda **kwargs: {"prior": prior}
+    plugin.chainstore_hget = lambda *args: pointer
+    plugin._history_pointer = lambda candidate, job, cid: (candidate, job, cid) == (pointer, 11, "signed-cid")
+    fetched = []
+    plugin.get_pipeline_from_r1fs = lambda cid, **kwargs: fetched.append(cid) or copy.deepcopy(pipeline)
+    saved = plugin._implicit_current_placement("0xOwner", app_id, 11)
+    self.assertEqual(fetched, ["signed-cid"])
+    del plugin._gather_running_pipeline_context  # Exercise real discovery scoping and ordering.
+    online = ["former", "worker-a", "worker-b"]
+    plugin._discover_plugin_instances = lambda target_nodes, **_: [
+      {DEEPLOY_PLUGIN_DATA.NODE: worker} for worker in online if worker in target_nodes
+    ]
+    plugin._prepare_updated_deeploy_specs = lambda **_: {"current_target_nodes": online}
+    context = plugin._gather_running_pipeline_context("0xOwner", app_id, 11,
+                                                      published_targets=saved["DEEPLOY_SPECS"]["current_target_nodes"])
+    self.assertEqual(context["nodes"], nodes)
+    self.assertEqual(context["discovered_nodes"], ["worker-a", "worker-b"])
 
   def _make_process_update_plugin(self, discovered_instances, nodes=None, deeploy_specs=None):
     plugin = DeeployManagerApiPlugin.__new__(DeeployManagerApiPlugin)
