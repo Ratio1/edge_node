@@ -12,6 +12,7 @@ from .deeploy_job_mixin import _DeeployJobMixin
 from .deployment_operations import (
   FAILED_CREATE_REPLACEMENT, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, deployment_operation_phase,
   _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, DeploymentCustodyError, StaleReplacementReviewError,
+  only_published_replacement_stops, outstanding_handoffs,
 )
 
 from .deployment_mutations import _DeploymentMutationsMixin, DeleteScopeUnavailable
@@ -444,6 +445,42 @@ class DeeployManagerApiPlugin(
       "deeploy_specs": deeploy_specs,
       "from_persisted_pipeline": True,
     }
+
+  def _implicit_current_placement(self, owner, app_id, job_id):
+    """Resolve omitted update targets after a successful reviewed placement change.
+
+    Parameters
+    ----------
+    owner, app_id, job_id
+      Authenticated request scope.
+
+    Returns
+    -------
+    dict or None
+      Verified published configuration when previous reviewed workers are still unresolved.
+
+    Examples
+    --------
+    >>> oracle._implicit_current_placement(owner, 'app', 31)  # doctest: +SKIP
+    """
+    pending = outstanding_handoffs(row for row in self._operation_records(job_id=job_id).values()
+                                  if row.get("owner", "").lower() == owner.lower())
+    if not pending or not only_published_replacement_stops(pending):
+      return None  # The ordinary discovery path still applies outside acknowledged replacement history.
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+    if not isinstance(pointer, dict) or not self._history_pointer(pointer, job_id, pointer.get("pipeline_cid")):
+      raise DeploymentConflictError("The published placement could not be verified. Refresh before updating.")
+    pipeline = self.get_pipeline_from_r1fs(pointer["pipeline_cid"], timeout=30, pin=False, raise_on_error=False, show_logs=False)
+    specs = pipeline.get("DEEPLOY_SPECS") if isinstance(pipeline, dict) else None
+    specs = specs if isinstance(specs, dict) else {}
+    targets = specs.get("current_target_nodes")
+    if (not isinstance(pipeline, dict) or pipeline.get("NAME") != app_id
+        or str(pipeline.get("OWNER", "")).lower() != owner.lower() or str(specs.get("job_id")) != str(job_id)
+        or not isinstance(targets, list) or not targets
+        or any(not isinstance(node, str) or not node for node in targets) or len(targets) != len(set(targets))
+        or self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id)) != pointer):
+      raise DeploymentConflictError("The published placement could not be verified. Refresh before updating.")
+    return pipeline
 
   def __handle_error(self, exc, request, extra_error_code=DEEPLOY_ERRORS.GENERIC):
     """
@@ -1124,6 +1161,11 @@ class DeeployManagerApiPlugin(
         )
       else:
         # Discover the live deployment so we can validate node affinity and reuse existing specs.
+        implicit_pipeline = None
+        if not repair_update and not inputs.get(DEEPLOY_KEYS.TARGET_NODES):
+          implicit_pipeline = self._implicit_current_placement(auth_result[DEEPLOY_KEYS.ESCROW_OWNER], app_id, job_id)
+          if implicit_pipeline is not None:
+            prior_pipeline = implicit_pipeline  # Preserve the signed publication alongside its exact ordered workers.
         try:
           pipeline_context = (self._gather_persisted_pipeline_update_context(
             owner=auth_result[DEEPLOY_KEYS.ESCROW_OWNER], app_id=app_id, job_id=job_id,
@@ -1132,6 +1174,8 @@ class DeeployManagerApiPlugin(
             owner=auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
             app_id=app_id,
             job_id=job_id,
+            **({"published_targets": implicit_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]}
+               if implicit_pipeline is not None else {}),
           ))
         except ValueError as exc:
           if replacing or DEEPLOY_ERRORS.NODES3 not in str(exc):
@@ -1144,8 +1188,12 @@ class DeeployManagerApiPlugin(
           )
           update_context_from_persisted_pipeline = True
         discovered_plugin_instances = pipeline_context["discovered_instances"]
-        current_nodes = pipeline_context["nodes"]
-        deeploy_specs_for_update = pipeline_context["deeploy_specs"]
+        if implicit_pipeline is not None:
+          deeploy_specs_for_update = self.deepcopy(implicit_pipeline["DEEPLOY_SPECS"])
+          current_nodes = deeploy_specs_for_update["current_target_nodes"]
+        else:
+          current_nodes = pipeline_context["nodes"]
+          deeploy_specs_for_update = pipeline_context["deeploy_specs"]
         service_kind = self._resolve_deeploy_service_kind(
           inputs=inputs,
           deeploy_specs=deeploy_specs_for_update,

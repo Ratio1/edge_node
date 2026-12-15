@@ -2085,11 +2085,18 @@ class _DeeployMixin:
       "response_keys": response_keys,
     }
 
-  def _gather_running_pipeline_context(self, owner, app_id=None, job_id=None):
+  def _gather_running_pipeline_context(self, owner, app_id=None, job_id=None, *, published_targets=None):
     """
     Collect information about currently running pipeline instances for a job/app.
 
     Ensures follow-up operations keep parity with the active deployment state.
+
+    Parameters
+    ----------
+    owner, app_id, job_id
+      Job scope for live instance discovery.
+    published_targets : list of str or None, optional
+      Exact signed placement used when an ordinary edit omits its targets after a reviewed handoff.
 
     Returns
     -------
@@ -2099,8 +2106,15 @@ class _DeeployMixin:
         'nodes': list[str],
         'deeploy_specs': dict | None,
       }
+
+    Examples
+    --------
+    >>> oracle._gather_running_pipeline_context(owner, 'app', 31)  # doctest: +SKIP
     """
-    discovered_instances = self._discover_plugin_instances(app_id=app_id, job_id=job_id, owner=owner)
+    discovered_instances = self._discover_plugin_instances(
+      app_id=app_id, job_id=job_id, owner=owner,
+      **({"target_nodes": published_targets} if published_targets is not None else {}),
+    )
     nodes = []
     for instance in discovered_instances:
       node_addr = instance.get(DEEPLOY_PLUGIN_DATA.NODE)
@@ -2119,7 +2133,8 @@ class _DeeployMixin:
       discovered_plugin_instances=discovered_instances,
     )
     configured_nodes = (deeploy_specs or {}).get(DEEPLOY_KEYS.CURRENT_TARGET_NODES) or []
-    durable_nodes = self._ordered_nodes_for_per_node_config(configured_nodes + nodes)
+    durable_nodes = (list(published_targets) if published_targets is not None
+                     else self._ordered_nodes_for_per_node_config(configured_nodes + nodes))
 
     return {
       "discovered_instances": discovered_instances,
