@@ -581,19 +581,22 @@ class _RiskScoringMixin:
 
     if drop_indices:
       flat_findings = [f for i, f in enumerate(flat_findings) if i not in drop_indices]
-    # One scoring representative per issue (`_issue_key`: CVE id + port) among static findings, picked by
-    # `finding_rank` before triage, so closing it closes the issue. The others stay in the persisted list.
+    # One scoring representative per issue (`_issue_key`: CVE id + port), picked by `finding_rank` on the
+    # triage-stamped copies (a confirmed tentative counts as certain), so closing it closes the issue.
+    # The others stay in the persisted list; generated ones stay in `stamped` for the CVE view and leave the score only.
+    triaged = apply_triage(flat_findings, triage)
     issue_best = {}
     candidates = []
-    for idx, f in enumerate(flat_findings):
+    for idx, f in enumerate(triaged):
       key = _issue_key(f, idx)
-      if key[0] != "cve" or _is_coverage_result(f) or is_view_finding(f):
+      if key[0] != "cve" or _is_coverage_result(f):
         continue
       candidates.append((idx, key))
-      if key not in issue_best or finding_rank(f) > finding_rank(flat_findings[issue_best[key]]):
+      if key not in issue_best or finding_rank(f) > finding_rank(triaged[issue_best[key]]):
         issue_best[key] = idx
     not_representative = {idx for idx, key in candidates if issue_best[key] != idx}
-    stamped = [s for i, s in enumerate(apply_triage(flat_findings, triage)) if i not in not_representative]
+    stamped = [s for i, s in enumerate(triaged) if i not in not_representative or is_view_finding(s)]
+    view_extra = {id(s) for i, s in enumerate(triaged) if i in not_representative and is_view_finding(s)}
 
     # The one scoring walk, over what actually survives.
     #
@@ -632,7 +635,8 @@ class _RiskScoringMixin:
     # Counts follow the report's survivors. Issues are every open confirmed survivor (LOW or above), not the
     # CVE view's listed-plus-rollup-top subset: the listing cap must not decide the score (RM-317 F5).
     scored, cve_view = view_scored(stamped)
-    confirmed = drop_closed([f for f in stamped if not _is_coverage_result(f)
+    scored = [f for f in scored if id(f) not in view_extra]
+    confirmed = drop_closed([f for f in stamped if id(f) not in view_extra and not _is_coverage_result(f)
                              and _severity_confidence(f)[1] in _CONFIRMED
                              and _severity_confidence(f)[0] in _SEVERITY_RANK], triage)
     score, breakdown = score_risk(scored, confirmed_findings=confirmed)

@@ -165,6 +165,32 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     closed = {kept["finding_id"]: {"status": "remediated", "actor": "a"}}
     self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 0)
 
+  def test_a_triage_confirmed_tentative_issue_member_stays_scored_when_the_firm_one_is_gone(self):
+    firm = {"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"}
+    tent = {"title": "CVE-2024-1234 rce", "severity": "CRITICAL", "confidence": "tentative", "url": "http://t/b"}
+    report = lambda fs: {"target": "t", "port_protocols": {"80": "http"},
+                         "service_info": {"80": {"_service_info_http": {"findings": fs}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report([dict(firm), dict(tent)]))
+    self.assertEqual(risk["score"], 60)
+    victim = next(x for x in flat if x["severity"] == "CRITICAL")
+    confirmed = {victim["finding_id"]: {"confirmed": True, "confirmed_by": "a"}}
+    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report([dict(tent)]))[1][0]["finding_id"],
+                     victim["finding_id"])  # the id does not depend on the firm sibling
+    with_firm = _RiskScoringMixin()._compute_risk_and_findings(report([dict(firm), dict(tent)]), confirmed)[0]["score"]
+    without = _RiskScoringMixin()._compute_risk_and_findings(report([dict(tent)]), confirmed)[0]["score"]
+    self.assertEqual((with_firm, without), (80, 80))  # remediation alone never raises the score
+
+  def test_one_generated_cve_on_two_vhosts_is_one_scoring_issue_closed_through_the_kept_one(self):
+    high, medium = raw(1, "HIGH"), dict(raw(1, "MEDIUM", product="nginx", score=5.0), finding_id="id9001", finding_signature="s9001")
+    report = {"target": "t", "port_protocols": {"80": "http"},
+              "service_info": {"80": {"_service_info_http": {"findings": [high]}},
+                               "80/b.example": {"_service_info_http": {"findings": [medium]}}}}
+    risk, flat = _RiskScoringMixin()._compute_risk_and_findings(report)
+    self.assertEqual((risk["score"], len(flat)), (60, 2))  # both copies stay reported
+    kept = next(x for x in flat if x["severity"] == "HIGH")
+    closed = {kept["finding_id"]: {"status": "remediated", "actor": "a"}}
+    self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 0)
+
   def test_a_single_closure_never_raises_a_walk_score_over_cve_findings(self):
     rng = random.Random(317)
     for _ in range(60):
