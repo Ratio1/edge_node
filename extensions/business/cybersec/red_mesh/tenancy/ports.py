@@ -10,26 +10,6 @@ class DocumentStoreError(TenantStoreError):
   """A document backend failure. A TenantStoreError, so administration endpoints answer 503."""
 
 
-class AuditStoreError(TenantStoreError):
-  """Audit append or read could not be verified."""
-
-
-class AuditRequestConflict(AuditStoreError):
-  """A decided request id replayed with other content: concealed by callers, unlike an outage."""
-
-
-class AuditStore(Protocol):
-  """Deployment audit chain. Entries have no update or delete operation."""
-
-  def append(self, entry: dict) -> dict:
-    ...
-
-  def list(self, *, tenant_id: str | None = None, actor: str | None = None,
-           action: str | None = None, from_ms: int | None = None, to_ms: int | None = None,
-           cursor: int = 0, limit: int = 100) -> dict:
-    ...
-
-
 class DocumentStore(Protocol):
   """RM-095. Where tenant documents (contracts, later engagement documents) live.
 

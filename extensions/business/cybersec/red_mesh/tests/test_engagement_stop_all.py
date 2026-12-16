@@ -88,21 +88,15 @@ class TestEngagementStopAllService(unittest.TestCase):
     serve_stop_all(node, data)
     return [details for event, details in node.audit if event == "engagement_stop_all"]
 
-  def test_stop_decision_precedes_row_write_and_replay_adds_no_entry(self):
+  def test_every_serving_call_is_audited_with_its_request_id_and_replay(self):
+    # The audit log is per node and in memory: a retry is a visible duplicate, never a lost event.
     request_id = str(uuid4())
-    decisions = []
-    def before_change(observed=None):
-      decisions.append((request_id, self.row().get("stop_all_generation", 0)))
-    first = self.service.stop_engagement_jobs(self.actor, self.tenant, self.id, request_id,
-                                              "Client called stop", before_change=before_change)["data"]
+    first = self.serve(self.stop(request_id)["data"])
     writes = len(self.owner.writes)
-    retry = self.service.stop_engagement_jobs(self.actor, self.tenant, self.id, request_id,
-                                              "Client called stop", before_change=before_change)["data"]
-    # The replay also calls the hook (the plugin compares the durable decision there and writes nothing).
-    self.assertEqual(decisions, [(request_id, 0), (request_id, 1)])
-    self.assertEqual((first["replayed"], retry["replayed"]), (False, True))
-    self.assertEqual(len(self.owner.writes), writes)
-    self.assertEqual(self.serve(first), [])  # serving adds no post-write decision
+    retry = self.serve(self.stop(request_id)["data"])
+    self.assertEqual([(audit["request_id"], audit["replayed"]) for audit in first + retry],
+                     [(request_id, False), (request_id, True)])
+    self.assertEqual(len(self.owner.writes), writes)  # serving writes no row
 
   def test_a_failed_write_or_read_back_answers_unconfirmed_with_the_marker_it_wrote(self):
     # I-290: the serving node still stops its own jobs on this answer, then answers 503 for a retry.
@@ -353,9 +347,8 @@ class NodeOwner:
   def _normalize_job_record(self, key, value):
     return key, value
 
-  def _log_audit_event(self, event, data, *, required=False):
+  def _log_audit_event(self, event, data):
     self.audit.append((event, data))
-    return {"seq": len(self.audit)}
 
 
 class TestNodeHalt(unittest.TestCase):
@@ -462,10 +455,12 @@ class TestServingNode(unittest.TestCase):
                               "jobs": [{"jobId": "job-1", "launcher": "node-a", "jobStatus": "RUNNING"},
                                        {"jobId": "job-2", "launcher": "node-b", "jobStatus": "RUNNING"}]})
     self.assertEqual(owner.job["job_status"], "STOPPED")
-    self.assertEqual([event for event, _ in owner.audit], ["job_stopped_engagement_stop_all"])
-    self.assertEqual(owner.audit[0][1]["job_id"], "job-1")
-    serve_stop_all(owner, dict(data, confirmed=False))
-    self.assertEqual(len(owner.audit), 1)
+    self.assertIn(("engagement_stop_all", {"tenant_id": binding["tenant_id"], "engagement_id": binding["engagement_id"],
+                                           "reason": "Client called stop", "actor": "creator", "job_count": 2,
+                                           "request_id": data["requestId"], "replayed": False, "confirmed": True}),
+                  owner.audit)
+    serve_stop_all(owner, dict(data, confirmed=False))   # I-290: an unconfirmed write is audited as such
+    self.assertFalse(owner.audit[-1][1]["confirmed"])
 
   def stop_all_data(self, owner, **changes):
     binding = owner.job["execution_binding"]
@@ -473,7 +468,7 @@ class TestServingNode(unittest.TestCase):
             "stopAllGeneration": 1, "stopAllReason": "Client called stop", "actor": "creator", "replayed": False,
             "requestId": str(uuid4()), **changes}
 
-  def test_a_serving_retry_adds_no_second_decision(self):
+  def test_a_first_call_whose_serving_failed_after_the_write_has_its_retry_audited(self):
     owner = self.owner()
     data = self.stop_all_data(owner)
     with patch("extensions.business.cybersec.red_mesh.services.engagement_stop.engagement_jobs",
@@ -481,7 +476,8 @@ class TestServingNode(unittest.TestCase):
       with self.assertRaises(RuntimeError):
         serve_stop_all(owner, data)
     serve_stop_all(owner, {**data, "replayed": True})
-    self.assertEqual([event for event, _ in owner.audit], ["job_stopped_engagement_stop_all"])
+    self.assertEqual([(details["request_id"], details["replayed"]) for event, details in owner.audit
+                      if event == "engagement_stop_all"], [(data["requestId"], True)])
 
 
 class TestStopAllEndpoint(unittest.TestCase):
@@ -513,8 +509,7 @@ class TestStopAllEndpoint(unittest.TestCase):
           "tenantId": self.tenant, "engagementId": engagement["engagementId"], "stopAllAt": "2026-10-15T00:00:00+00:00",
           "stopAllGeneration": 1, "stopAllReason": "r", "requestId": "x", "actor": "a", "replayed": False,
           "confirmed": False}}), \
-         patch("extensions.business.cybersec.red_mesh.pentester_api_01.serve_stop_all",
-               side_effect=lambda owner, data, **kwargs: served.append(data) or {}), \
+         patch("extensions.business.cybersec.red_mesh.pentester_api_01.serve_stop_all", side_effect=lambda owner, data: served.append(data) or {}), \
          patch.object(self.plugin, "P"):
       answer = self.call_json("stop_engagement_jobs", actor={"account_id": "platform-pentester"}, tenant_id=self.tenant,
                               engagement_id=engagement["engagementId"], request_id=str(uuid4()), reason="r")

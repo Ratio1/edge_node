@@ -36,7 +36,7 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     self.assertEqual(self.ok(self.get())['assessmentRevision'], before)
     self.assertEqual([e['action'] for e in view['history']], ['submit', 'comment'])
 
-  def test_review_decisions_are_audited_once_and_typed_refusals_are_not(self):
+  def test_review_decisions_and_refusals_are_audited_once(self):
     # RM-180 merge review: a return reopens the assessment, so review decisions reach the audit log.
     self.submitted()
     self.refused(self.mutate('approve', actor=self.viewer), 403, 'forbidden')
@@ -47,18 +47,11 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     self.ok(self.mutate('return', expected=2))
     review = [(event, details) for event, details in self.events
               if event.startswith('framework_assessment_review_') or details.get('operation') == 'review']
-    self.assertEqual([event for event, _ in review],
-                     ['framework_assessment_review_comment', 'framework_assessment_review_return'])
-    self.assertEqual([details['change_payload']['expected_review_revision'] for _, details in review], [1, 2])
-    self.assertTrue(all(details['tenant_id'] == self.tenant and details['change_payload']['revision'] == 1
-                        for _, details in review))
-
-  def test_wave19_a_non_v4_request_id_is_a_400_before_any_audit(self):
-    from uuid import uuid1
-    self.submitted()
-    self.events.clear()
-    self.refused(self.mutate('approve', request=str(uuid1())), 400, 'invalid_request')
-    self.assertEqual(self.events, [])
+    self.assertEqual([event for event, _ in review], ['framework_assessment_refused',
+      'framework_assessment_review_comment', 'framework_assessment_review_return'])
+    self.assertEqual((review[0][1]['status_code'], review[0][1]['action'], review[0][1]['revision']), (403, 'approve', 1))
+    self.assertEqual([details['review_revision'] for _, details in review[1:]], [2, 3])
+    self.assertTrue(all(details['tenant_id'] == self.tenant and details['revision'] == 1 for _, details in review[1:]))
 
   def test_denied_roles_designation_defaults_and_self_approval(self):
     self.submitted()
@@ -294,7 +287,7 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
           self.assertEqual([e['action'] for e in view['history']], ['submit', 'return'])
 
   def test_return_repaired_after_a_failed_review_write_is_audited_once(self):
-    # Legacy collector fixture: receipt landed, with no durable UUID or linked failure.
+    # RM-180 merge review: the assessment write of a return landed, the review write did not.
     self.submitted()
     request = str(uuid4())
     self.storage.fail_write = len(self.storage.writes) + 2
@@ -487,135 +480,3 @@ class TestFrameworkReview(FrameworkAssessmentFixture):
     self.refused(self.plugin.set_compliance_reviewer({'account_id': 'sp-user'}, 'initial', True), 403, 'forbidden')
     self.ok(self.plugin.set_compliance_reviewer(self.creator, 'sp-user', True))
     self.refused(self.mutate('approve', actor={'account_id': 'sp-user'}), 403, 'forbidden')
-
-  def test_wave9_repair_decides_before_write_and_keeps_read_available(self):
-    from copy import deepcopy
-    from .audit_fixtures import AdministrativeAuditProbe
-    self.submitted()
-    probe = AdministrativeAuditProbe(self.plugin)
-    request = str(uuid4())
-    self.storage.fail_write = len(self.storage.writes) + 2
-    self.refused(self.mutate('return', request=request), 503, 'unavailable')
-    self.storage.fail_write = None
-    original, failed = probe.entries()
-    self.assertEqual(failed["ref_seq"], original["seq"])
-    action = 'framework_assessment_review_return'
-    before = deepcopy(self.compliance_rows())
-    probe.reject = action
-    view = self.ok(self.review())  # RM-308: a missed repair decision never skips the repair write
-    self.assertEqual(([e['action'] for e in view['history']], view['status']), (['submit', 'return'], 'returned_for_changes'))
-    self.assertEqual(view['repaired_return']['request_id'], request)
-    self.assertNotEqual(self.compliance_rows(), before)
-    self.assertIsNone(self.ok(self.review())['repaired_return'])
-    self.refused(self.mutate('return', request=request), 404, 'not_found')
-    self.assertEqual([e['action'] for e in probe.entries()[2:]], [])
-    row = deepcopy(self.stored_row())
-    row['submissions'][-1]['review_return']['action'] = 'approve'
-    self.write_row(row)
-    prior = deepcopy(self.compliance_rows())
-    self.refused(self.review(), 503, 'unavailable')
-    self.assertEqual(self.compliance_rows(), prior)
-    self.assertEqual(len(probe.entries()), 2)
-
-  def test_wave10_failed_uuid_refuses_before_and_after_authorized_read_repair(self):
-    from copy import deepcopy
-    from .audit_fixtures import AdministrativeAuditProbe
-    self.submitted()
-    probe = AdministrativeAuditProbe(self.plugin)
-    request = str(uuid4())
-    self.storage.fail_write = len(self.storage.writes) + 2
-    self.refused(self.mutate('return', request=request), 503, 'unavailable')
-    self.storage.fail_write = None
-    original, failed = probe.entries()
-    self.assertEqual((original['request_id'], failed['ref_seq']), (request, original['seq']))
-    self.assertEqual([r['actor']['account_id'] for r in (original, failed)], ['creator', 'creator'])
-    before = deepcopy(self.compliance_rows())
-    self.refused(self.mutate('return', request=request), 404, 'not_found')
-    self.assertEqual(self.compliance_rows(), before)
-    self.assertEqual(probe.entries(), [original, failed])
-    self.assertEqual(self.ok(self.review())['repaired_return']['request_id'], request)
-    repair = probe.entries()[2]
-    self.assertEqual((repair['action'], repair['actor']['account_id']), ('framework_assessment_review_return', 'creator'))
-    repaired = deepcopy(self.compliance_rows())
-    self.assertIsNone(self.ok(self.review())['repaired_return'])
-    self.refused(self.mutate('return', request=request), 404, 'not_found')
-    self.refused(self.mutate('approve', request=request), 404, 'not_found')
-    self.refused(self.mutate('return'), 409, 'review_not_current')
-    self.assertEqual(self.compliance_rows(), repaired)
-    self.assertEqual(len(probe.entries()), 3)
-    self.assertEqual([r['request_id'] for r in probe.entries()].count(request), 1)
-
-  def test_wave10_reviewer_spelling_binds_one_principal(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    for spelling in ('creator', 'Creator', ' Creator '):
-      with self.subTest(spelling=spelling):
-        self.setUp()
-        self.submitted()
-        probe = AdministrativeAuditProbe(self.plugin)
-        request = str(uuid4())
-        view = self.ok(self.mutate('approve', request=request, actor={'account_id': spelling}))
-        self.assertEqual(view['history'][-1]['actor'], 'creator')
-        self.assertTrue(self.ok(self.mutate('approve', request=request, actor={'account_id': ' CREATOR '}))['replayed'])
-        self.refused(self.mutate('approve', request=request, actor=self.viewer), 403, 'forbidden')
-        self.assertEqual([row['actor']['account_id'] for row in probe.entries()], ['creator'])
-        self.storage.fail_write = len(self.storage.writes) + 1
-        self.refused(self.mutate('return', expected=2, actor={'account_id': spelling}), 503, 'unavailable')
-        self.assertEqual([row['actor']['account_id'] for row in probe.entries()], ['creator'] * 3)
-        self.assertEqual(probe.entries()[-1]['ref_seq'], probe.entries()[-2]['seq'])
-
-  def test_wave11_refused_review_delivery_leaves_bounded_local_record_only(self):
-    from collections import deque
-    from contextlib import nullcontext
-    from copy import deepcopy
-    from unittest.mock import patch
-    from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
-    from extensions.business.cybersec.red_mesh.tenancy.ports import AuditRequestConflict
-    from .audit_fixtures import AdministrativeAuditProbe
-    self.submitted()
-    probe = AdministrativeAuditProbe(self.plugin)
-    request = str(uuid4())
-    self.ok(self.mutate('comment', request=request, control=next(iter(self.basic_scores())), comment='first'))
-    writes, chain, rows = len(self.storage.writes), deepcopy(probe.entries()), deepcopy(self.compliance_rows())
-    injected = patch.object(CstoreAuditStore, 'lookup_decision', side_effect=AuditRequestConflict('synthetic conflict'))
-    for comment, context in (('changed', nullcontext()), ('first', injected)):
-      self.plugin._audit_log = deque(maxlen=1000)
-      with context:
-        self.refused(self.mutate('comment', request=request, control=next(iter(self.basic_scores())), comment=comment), 404, 'not_found')
-      refused, = self.plugin._audit_log
-      self.assertEqual((refused['event'], refused['audit_request_id'], refused['actor'], refused['outcome']),
-                       ('framework_assessment_review_comment_refused', request, 'creator', 'refused'))
-      self.assertTrue(refused['reason'])
-    self.assertEqual((len(self.storage.writes), probe.entries(), self.compliance_rows()), (writes, chain, rows))
-
-  def test_wave15_review_role_survives_a_membership_change_after_admission(self):
-    from unittest.mock import patch
-    from extensions.business.cybersec.red_mesh.tenancy.administration import TenantAdministrationService
-    from extensions.business.cybersec.red_mesh.tenancy.compliance_review import REVIEW
-    from .audit_fixtures import AdministrativeAuditProbe
-    self.submitted()
-    self.ok(self.plugin.set_compliance_reviewer(self.creator, 'initial', True))
-    probe = AdministrativeAuditProbe(self.plugin)
-    control = next(iter(self.basic_scores()))
-    admitted = TenantAdministrationService._authorized_tenant
-    def admit_then_demote(service, *args, **kwargs):
-      result = admitted(service, *args, **kwargs)
-      if args[-1] == REVIEW:  # the review's own admission; any later read of the account sees tenant_user
-        self.storage.account('initial', memberships=[{'role': 'tenant_user', 'tenant_id': self.tenant}])
-      return result
-    with patch.object(TenantAdministrationService, '_authorized_tenant', admit_then_demote):
-      self.ok(self.mutate('comment', actor=self.admin, request=str(uuid4()), control=control, comment='demoted'))
-    self.assertEqual(probe.entries()[-1]['actor']['role'], 'tenant_admin')
-
-  def test_wave11_review_audit_records_the_authorizing_role(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    self.submitted()
-    self.ok(self.plugin.set_compliance_reviewer(self.creator, 'initial', True))
-    probe = AdministrativeAuditProbe(self.plugin)
-    for expected, (actor, role) in enumerate(((self.creator, 'super_tenant_admin'), (self.admin, 'tenant_admin')), 1):
-      request = str(uuid4())
-      control = next(iter(self.basic_scores()))
-      self.ok(self.mutate('comment', expected=expected, actor=actor, request=request, control=control, comment=role))
-      self.assertTrue(self.ok(self.mutate('comment', expected=expected, actor=actor, request=request, control=control,
-                                          comment=role))['replayed'])
-      self.assertEqual(probe.entries()[-1]['actor']['role'], role)
-    self.assertEqual(len(probe.entries()), 2)

@@ -382,42 +382,17 @@ def _commit_triage(owner, repo, key, state, ledger, announce, write_state=True, 
     ledger.checkpoint()
   unfinished = _unfinished_writes(owner)
   state_payload = state.to_dict()
-  decision = None
-  if write_state and hasattr(owner, "_log_audit_event"):
-    decision = owner._log_audit_event("finding_triage_updated", {
-      "job_id": state.job_id, "tenant_id": state.tenant_id,
-      "finding_id": state.finding_id, "actor": state.actor,
-      "change_payload": {"status": state.status, "note": state.note,
-                         "review_at": state.review_at, "confirmed": state.confirmed,
-                         "confirmed_by": state.confirmed_by},
-    })
   if write_state:
     unfinished[key] = {"state": state_payload, "state_confirmed": False, "audit_confirmed": False}
-    try:
-      state_payload = repo.put_host_triage(state)
-      if not isinstance(state_payload, dict) or state_payload.get("success") is False or state_payload.get("error"):
-        raise ValueError("Triage state write refused")
-    except Exception:
-      if isinstance(decision, dict) and type(decision.get("seq")) is int and decision["seq"] > 0:
-        owner._log_audit_event("finding_triage_updated_failed", {"job_id": state.job_id,
-          "tenant_id": state.tenant_id, "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
-      raise
+    state_payload = repo.put_host_triage(state)
     if ledger is not None:
       ledger.record(EffectState.PERSISTED)
   if write_audit:
     unfinished[key] = {"state": state_payload, "state_confirmed": True, "audit_confirmed": False}
-    try:
-      audit_payload = repo.append_host_triage_audit(FindingTriageAuditEntry(
-        job_id=state_payload["job_id"], finding_id=state_payload["finding_id"], status=state_payload["status"],
-        note=state_payload.get("note", ""), actor=state_payload.get("actor", ""), timestamp=state_payload["updated_at"],
-        tenant_id=state_payload["tenant_id"], host=state_payload["host"]), entry_id=state_payload["audit_entry_id"])
-      if not isinstance(audit_payload, dict) or audit_payload.get("success") is False or audit_payload.get("error"):
-        raise ValueError("Triage audit write refused")
-    except Exception:
-      if isinstance(decision, dict) and type(decision.get("seq")) is int and decision["seq"] > 0:
-        owner._log_audit_event("finding_triage_updated_failed", {"job_id": state.job_id,
-          "tenant_id": state.tenant_id, "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
-      raise
+    audit_payload = repo.append_host_triage_audit(FindingTriageAuditEntry(
+      job_id=state_payload["job_id"], finding_id=state_payload["finding_id"], status=state_payload["status"],
+      note=state_payload.get("note", ""), actor=state_payload.get("actor", ""), timestamp=state_payload["updated_at"],
+      tenant_id=state_payload["tenant_id"], host=state_payload["host"]), entry_id=state_payload["audit_entry_id"])
     if ledger is not None:
       ledger.record(EffectState.PERSISTED)
   unfinished[key] = {"state": state_payload, "state_confirmed": True, "audit_confirmed": True, "audit": audit_payload}
@@ -435,6 +410,10 @@ def _soc_delivery_failed(result):
 
 def _announce_triage(owner, record, archived, state_payload):
   """The node audit log line and the finding event of a written change; the event goes to this request's job."""
+  if hasattr(owner, "_log_audit_event"):
+    owner._log_audit_event("finding_triage_updated", {
+      "job_id": state_payload["job_id"], "finding_id": state_payload["finding_id"], "status": state_payload["status"],
+      "actor": state_payload.get("actor", "")})
   finding_event = dict(archived)
   finding_event["triage_state"] = state_payload["status"]
   finding_event["triage_entry_id"] = state_payload.get("audit_entry_id")  # the event's dedupe key, per change

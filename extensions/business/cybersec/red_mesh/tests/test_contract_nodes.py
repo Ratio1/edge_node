@@ -73,7 +73,7 @@ class TestNodesBeforeTheContract(_ContractNodesCase):
     self.assertEqual(len(self.documents.puts), puts)
     self.assertIsNone(self.stored(draft_id)["items"]["contract"]["generated"])
 
-  def test_a_plan_changed_between_authorize_and_attach_is_refused_and_the_unproven_file_is_retained(self):
+  def test_a_plan_changed_between_authorize_and_attach_is_refused_and_the_file_discarded(self):
     draft_id = self.create()["draft_id"]
     ok(self, self.plan(draft_id, PLAN))
     call = self.plugin._call_tenant_administration
@@ -84,9 +84,7 @@ class TestNodesBeforeTheContract(_ContractNodesCase):
       return call(operation, actor, **kwargs)
     self.plugin._call_tenant_administration = replan_before_attach
     refused(self, self.generate_for(draft_id), 409, "draft_changed")
-    # onboarding-drafts.md, "Draft attachment cleanup (RM-115)": generated draft documents retain "a newly
-    # stored file after an unsuccessful or unconfirmed attachment" whose exclusive ownership is unproven.
-    self.assertEqual((len(self.documents.puts), self.documents.deleted), (1, []))
+    self.assertEqual((len(self.documents.puts), self.documents.deleted), (1, ["doc-1"]))
     self.assertIsNone(self.stored(draft_id)["items"]["contract"]["generated"])
 
   def test_an_engagement_pack_is_generated_without_nodes(self):
