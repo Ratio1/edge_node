@@ -273,28 +273,32 @@ def risk_of(findings, extra=None):
 
 
 class RiskAndConsumerTests(unittest.TestCase):
-  def test_tentative_cve_adds_zero_under_generated_but_half_under_static(self):
+  def test_a_tentative_cve_is_possible_under_generated_counted_under_static_and_never_scored(self):
     tentative = dict(raw(1, "CRITICAL", confidence="tentative", reason="banner_only"))
     generated = risk_of([tentative])
-    self.assertEqual((generated["findings_score"], generated["finding_counts"]["CRITICAL"], generated["possible_cves"]), (0.0, 0, 1))
+    self.assertEqual((generated["finding_counts"]["CRITICAL"], generated["possible_cves"]), (0, 1))
+    self.assertIsNone(generated["worst_severity"])
     static = risk_of([dict(tentative, vulndb_build_id=None)])
-    self.assertGreater(static["findings_score"], 0)
-    self.assertEqual(static["finding_counts"]["CRITICAL"], 1)
+    self.assertEqual((static["finding_counts"]["CRITICAL"], static["tentative_findings"]), (1, 1))
+    self.assertIsNone(static["worst_severity"])  # RM-317: tentative never scores
     self.assertNotIn("possible_cves", static)
 
-  def test_non_cve_tentative_keeps_its_multiplier(self):
+  def test_a_non_cve_tentative_is_counted_not_scored(self):
     probe = {"severity": "HIGH", "title": "weak thing", "probe": "p", "category": "x", "confidence": "tentative",
              "finding_signature": "z1"}
-    plain = risk_of([probe])["findings_score"]
+    plain = risk_of([probe])
     mixed = risk_of([probe, dict(raw(1, confidence="tentative"))])
-    self.assertEqual(mixed["findings_score"], plain)
+    self.assertEqual((plain["tentative_findings"], plain["worst_severity"]), (1, None))
+    self.assertEqual(mixed["issue_counts"], plain["issue_counts"])
     self.assertEqual(mixed["finding_counts"]["HIGH"], 1)
 
-  def test_a_rollup_scores_once_at_its_highest_member_severity(self):
+  def test_every_rollup_member_scores_as_its_own_issue(self):
+    # RM-317 F5 supersedes D-04: the listing cap decides what is shown, not what is scored.
     one = risk_of([raw(1, "CRITICAL", score=5.0)])
     many = risk_of([raw(1, "CRITICAL", score=5.0), raw(2, "LOW", score=5.0), raw(3, "MEDIUM", score=5.0)])
-    self.assertEqual(many["findings_score"], one["findings_score"])
-    self.assertEqual(many["finding_counts"], one["finding_counts"])
+    self.assertEqual(many["issue_counts"], {**one["issue_counts"], "MEDIUM": 1, "LOW": 1})
+    self.assertGreater(many["band_fill"], one["band_fill"])
+    self.assertEqual(many["finding_counts"], one["finding_counts"])  # counts follow the report's rollup top
     listed = risk_of([raw(1, "CRITICAL", score=5.0), raw(2, "LOW")])  # one listed, one rollup
     self.assertEqual(listed["finding_counts"]["LOW"], 1)
     self.assertEqual(listed["cve_view_counts"]["listed"], 1)
@@ -321,14 +325,9 @@ class RiskAndConsumerTests(unittest.TestCase):
     self.assertEqual((base["finding_counts"]["HIGH"], base["finding_counts"]["MEDIUM"]), (1, 1))
     self.assertEqual((closed["finding_counts"]["HIGH"], closed["finding_counts"]["MEDIUM"]), (0, 1))
     self.assertEqual(closed["cve_view_counts"]["closed"], 2)
-    self.assertLess(closed["findings_score"], base["findings_score"])
+    self.assertLess(closed["band_fill"], base["band_fill"])
     kept = [f["finding_id"] for f in filter_listed(findings, triage=triage)]
     self.assertEqual(kept, ["id0001"])
-
-  def test_rollup_tie_on_severity_is_broken_by_confidence(self):
-    firm = risk_of([raw(1, "HIGH", score=5.0), raw(2, "HIGH", score=5.0)])["findings_score"]
-    certain = risk_of([raw(1, "HIGH", score=5.0), raw(2, "HIGH", score=5.0, confidence="certain")])["findings_score"]
-    self.assertGreater(certain, firm)  # the rollup takes the certain member (multiplier 1.0, not 0.8)
 
   def test_mixed_job_static_and_generated_collapse_and_keep_the_generated_view(self):
     static = dict(raw(1, kev=True), vulndb_build_id=None)
