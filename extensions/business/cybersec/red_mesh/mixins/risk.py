@@ -84,7 +84,9 @@ def _issue_key(finding, index=0, view=""):
   coverage, port = _is_coverage_result(finding), finding.get("port", 0)
   match = None if coverage else _CVE_IN_TITLE.search(str(finding.get("title") or ""))
   cves = finding.get("cve")
-  cve = match.group(0).upper() if match else str(cves[0]).upper() if not coverage and isinstance(cves, list) and len(cves) == 1 else None
+  cve = match.group(0).upper() if match else None
+  if not cve and not coverage and isinstance(cves, list) and len(cves) == 1 and _CVE_IN_TITLE.fullmatch(str(cves[0]).strip()):
+    cve = str(cves[0]).strip().upper()  # a placeholder ("N/A", "") is no id: it falls to the signature
   if cve:
     return ("cve", cve, port, _canonical_asset_string(finding.get("affected_assets")), view)
   if finding.get("finding_signature"):

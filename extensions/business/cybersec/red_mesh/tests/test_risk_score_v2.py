@@ -13,7 +13,7 @@ import unittest
 import unittest.mock
 
 from extensions.business.cybersec.red_mesh.mixins import risk as risk_module
-from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, score_risk
+from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, _issue_key, score_risk
 from extensions.business.cybersec.red_mesh.models.shared import RiskBreakdown
 from extensions.business.cybersec.red_mesh.tests.test_cve_view import raw
 
@@ -190,6 +190,15 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     kept = next(x for x in flat if x["severity"] == "HIGH")
     closed = {kept["finding_id"]: {"status": "remediated", "actor": "a"}}
     self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 40)  # the open MEDIUM copy
+
+  def test_a_non_cve_placeholder_in_cve_never_merges_unrelated_findings(self):
+    for placeholder in ("N/A", "", "  ", "CVE-2024-1234 extra", "none"):
+      with self.subTest(placeholder=placeholder):
+        a = dict(f("a", "HIGH", "firm"), cve=[placeholder], finding_signature="sig-a")
+        b = dict(f("b", "HIGH", "firm"), cve=[placeholder], finding_signature="sig-b")
+        self.assertNotEqual(_issue_key(a), _issue_key(b))
+    real = dict(f("a", "HIGH", "firm"), cve=["cve-2024-1234"], finding_signature="sig-a")
+    self.assertEqual(_issue_key(real)[:3], ("cve", "CVE-2024-1234", 80))
 
   def test_a_triage_confirmed_tentative_issue_member_stays_scored_when_the_firm_one_is_gone(self):
     firm = {"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"}
