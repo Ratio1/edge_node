@@ -29,6 +29,7 @@ from time import monotonic
 from extensions.business.mixins.node_tags_mixin import _NodeTagsMixin
 from naeural_core.business.default.web_app.supervisor_fast_api_web_app import SupervisorFastApiWebApp as BasePlugin
 from extensions.business.mixins.request_tracking_mixin import _RequestTrackingMixin
+from extensions.business.dauth.dauth_grants import MQTT_JWT_SIGNING_KEY, MQTT_JWT_TTL
 from extensions.business.dauth.dauth_mixin import (
   DAUTH_JOB_SECRETS_CSTORE_HKEY,
   DAUTH_JOB_SECRET_REVISIONS_CSTORE_HKEY,
@@ -130,6 +131,8 @@ _CONFIG = {
     "EE_CLOUDFLARE_TOKEN_LIVENESS_API",
     
     "EE_MQTT_HOST_SEED", # this generates dynamically the EE_MQTT_HOST
+    MQTT_JWT_SIGNING_KEY,  # The dAuth-only subset below also applies.
+    MQTT_JWT_TTL,  # This is an ordinary setting that partner issuers read at startup.
 
     "EE_REVOKED_NODE_ADDRESSES",
   ],
@@ -137,6 +140,7 @@ _CONFIG = {
   # subset of SUPERVISOR_KEYS sent only to oracles listed in the dAuth registry
   "DAUTH_ORACLE_ONLY_SUPERVISOR_KEYS": [
     "EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER",
+    MQTT_JWT_SIGNING_KEY,  # The signing key is never a general supervisor grant.
   ],
 
   'VALIDATION_RULES': {
@@ -210,6 +214,7 @@ class DauthManagerPlugin(
   def on_init(self):
     self._load_dauth_revoked_nodes()
     self._check_dauth_server_enabled_on_start()
+    self._init_dauth_mqtt_jwt()  # Capture the issuer settings before the HTTP server starts.
     if self._is_dauth_server_enabled():
       self._require_dauth_revoked_nodes()
       self._start_dauth_revoked_recorder()
