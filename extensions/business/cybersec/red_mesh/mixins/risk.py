@@ -74,8 +74,8 @@ def _closable_id(finding_id):
 
 
 def _issue_key(finding, index=0, view=""):
-  """The dedup key of the list (D-11): the CVE id in the title, else the row's `cve` when it holds exactly one id
-  (same port, endpoint and view), else the content signature (same port and view). The score groups by `_score_key` of it, never by anything else.
+  """The dedup key of the list (D-11): the CVE id in the title (same port, endpoint and view), else the content
+  signature (same port and view). The score groups by `_score_key` of it, never by anything else.
   A finding without a signature, which only a caller outside the walk produces, is its own issue by
   `finding_id`, else by `index`.
 
@@ -84,14 +84,8 @@ def _issue_key(finding, index=0, view=""):
   """
   coverage, port = _is_coverage_result(finding), finding.get("port", 0)
   match = None if coverage else _CVE_IN_TITLE.search(str(finding.get("title") or ""))
-  cves = finding.get("cve")
-  cve = match.group(0).upper() if match else None
-  if not cve and not coverage and isinstance(cves, list):
-    # Distinct valid ids only: a repeat ([X, X], [X, "x"]) is one id, and a placeholder ("N/A", "") is none (it falls to the signature).
-    ids = {str(c).strip().upper() for c in cves if _CVE_IN_TITLE.fullmatch(str(c).strip())}
-    cve = ids.pop() if len(ids) == 1 else None
-  if cve:
-    return ("cve", cve, port, _canonical_asset_string(finding.get("affected_assets")), view)
+  if match:
+    return ("cve", match.group(0).upper(), port, _canonical_asset_string(finding.get("affected_assets")), view)
   if finding.get("finding_signature"):
     return ("sig", finding["finding_signature"], coverage, port, view)
   return ("id", finding["finding_id"]) if finding.get("finding_id") else ("index", index)

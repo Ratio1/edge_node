@@ -13,7 +13,7 @@ import unittest
 import unittest.mock
 
 from extensions.business.cybersec.red_mesh.mixins import risk as risk_module
-from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, _issue_key, score_risk
+from extensions.business.cybersec.red_mesh.mixins.risk import _RiskScoringMixin, score_risk
 from extensions.business.cybersec.red_mesh.models.shared import RiskBreakdown
 from extensions.business.cybersec.red_mesh.tests.test_cve_view import raw
 
@@ -191,24 +191,13 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     closed = {kept["finding_id"]: {"status": "remediated", "actor": "a"}}
     self.assertEqual(_RiskScoringMixin()._compute_risk_and_findings(report, closed)[0]["score"], 40)  # the open MEDIUM copy
 
-  def test_a_non_cve_placeholder_in_cve_never_merges_unrelated_findings(self):
-    for placeholder in ("N/A", "", "  ", "CVE-2024-1234 extra", "none"):
-      with self.subTest(placeholder=placeholder):
-        a = dict(f("a", "HIGH", "firm"), cve=[placeholder], finding_signature="sig-a")
-        b = dict(f("b", "HIGH", "firm"), cve=[placeholder], finding_signature="sig-b")
-        self.assertNotEqual(_issue_key(a), _issue_key(b))
-    real = dict(f("a", "HIGH", "firm"), cve=["cve-2024-1234"], finding_signature="sig-a")
-    self.assertEqual(_issue_key(real)[:3], ("cve", "CVE-2024-1234", 80))
-
-  def test_a_repeated_or_recased_cve_id_in_cve_is_one_id_and_keeps_the_issue_whole(self):
-    base = dict(f("a", "HIGH", "firm"), cve=["CVE-2024-1234"], finding_signature="sig-a")
-    for cves in (["CVE-2024-1234"] * 2, ["CVE-2024-1234", "cve-2024-1234"], ["CVE-2024-1234", "N/A"]):
-      with self.subTest(cves=cves):
-        dup = dict(f("b", "HIGH", "firm"), cve=cves, finding_signature="sig-b")
-        self.assertEqual(_issue_key(dup)[:3], _issue_key(base)[:3])
-        self.assertEqual(score([base, dup]), score([base]))
-    two = dict(f("c", "HIGH", "firm"), cve=["CVE-2024-1234", "CVE-2024-9999"], finding_signature="sig-c")
-    self.assertEqual(_issue_key(two)[0], "sig")  # two distinct ids stay on the signature
+  def test_shrinking_a_copys_cve_list_never_splits_one_issue(self):
+    # Partial remediation of a CVE list must not switch a copy's key: the cve field is not part of the issue key.
+    def copy(fid, cves):
+      return dict(f(fid, "HIGH", "firm"), cve=cves, finding_signature="sig-a")
+    before = score([copy("a", ["CVE-2024-1", "CVE-2024-2"]), copy("b", ["CVE-2024-1", "CVE-2024-2"])])
+    after = score([copy("a", ["CVE-2024-1"]), copy("b", ["CVE-2024-1", "CVE-2024-2"])])
+    self.assertEqual((before, after), (60, 60))
 
   def test_a_triage_confirmed_tentative_issue_member_stays_scored_when_the_firm_one_is_gone(self):
     firm = {"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"}
@@ -524,18 +513,6 @@ class TestRepeatedInstancesCountOnce(unittest.TestCase):
     ]
     self.assertEqual(score(repeated), score(one))
     self.assertEqual(score_risk(repeated)[1]["issue_counts"], {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 1, "LOW": 0})
-
-  def test_a_single_cve_field_is_the_issue_id_when_the_title_omits_it(self):
-    def scored(title2):
-      rows = [{"finding_id": f"f{i}", "cve": ["CVE-2030-0001"], "port": 80, "confidence": "firm", "severity": "HIGH",
-               "title": t, "finding_signature": f"s{i}", "probe": "p", "category": "x", "evidence": f"e{i}",
-               "description": f"d{i}"} for i, t in ((1, "CVE-2030-0001: t (apache 1.5)"), (2, title2))]
-      report = {"target": "t", "port_protocols": {"80": "http"},
-                "service_info": {"80": {"_service_info_http": {"findings": rows}}}}
-      return _RiskScoringMixin()._compute_risk_and_findings(report, {})[0]
-    both, one = scored("CVE-2030-0001: t (apache 1.5)"), scored("t (apache 1.5)")
-    self.assertEqual((one["score"], one["breakdown"]["issue_counts"]), (both["score"], both["breakdown"]["issue_counts"]))
-    self.assertEqual(one["breakdown"]["issue_counts"]["HIGH"], 1)
 
   def test_one_cve_on_two_ports_is_two_issues(self):
     two = score_risk([f("v1", "HIGH", port=443, title="CVE-2023-1111"),
