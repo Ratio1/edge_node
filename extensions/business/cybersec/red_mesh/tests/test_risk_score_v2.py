@@ -200,6 +200,16 @@ class TestTentativeNeverChangesTheScore(unittest.TestCase):
     real = dict(f("a", "HIGH", "firm"), cve=["cve-2024-1234"], finding_signature="sig-a")
     self.assertEqual(_issue_key(real)[:3], ("cve", "CVE-2024-1234", 80))
 
+  def test_a_repeated_or_recased_cve_id_in_cve_is_one_id_and_keeps_the_issue_whole(self):
+    base = dict(f("a", "HIGH", "firm"), cve=["CVE-2024-1234"], finding_signature="sig-a")
+    for cves in (["CVE-2024-1234"] * 2, ["CVE-2024-1234", "cve-2024-1234"], ["CVE-2024-1234", "N/A"]):
+      with self.subTest(cves=cves):
+        dup = dict(f("b", "HIGH", "firm"), cve=cves, finding_signature="sig-b")
+        self.assertEqual(_issue_key(dup)[:3], _issue_key(base)[:3])
+        self.assertEqual(score([base, dup]), score([base]))
+    two = dict(f("c", "HIGH", "firm"), cve=["CVE-2024-1234", "CVE-2024-9999"], finding_signature="sig-c")
+    self.assertEqual(_issue_key(two)[0], "sig")  # two distinct ids stay on the signature
+
   def test_a_triage_confirmed_tentative_issue_member_stays_scored_when_the_firm_one_is_gone(self):
     firm = {"title": "CVE-2024-1234 rce", "severity": "HIGH", "confidence": "firm", "url": "http://t/a"}
     tent = {"title": "CVE-2024-1234 rce", "severity": "CRITICAL", "confidence": "tentative", "url": "http://t/b"}
@@ -719,6 +729,13 @@ class TestScoringIndependentOfCallerState(unittest.TestCase):
     with decimal.localcontext() as ctx:
       ctx.traps[decimal.Inexact] = True
       self.assertEqual(score([f("x", "HIGH", "firm"), f("y", "HIGH", "firm")]), expected)
+
+  def test_scoring_ignores_a_process_default_decimal_context_that_traps_inexact(self):
+    import decimal
+    expected = score([f("x", "HIGH", "firm"), f("y", "HIGH", "firm")])
+    self.addCleanup(decimal.DefaultContext.traps.__setitem__, decimal.Inexact, decimal.DefaultContext.traps[decimal.Inexact])
+    decimal.DefaultContext.traps[decimal.Inexact] = True
+    self.assertEqual(score([f("x", "HIGH", "firm"), f("y", "HIGH", "firm")]), expected)
 
 
 if __name__ == "__main__":

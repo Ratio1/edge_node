@@ -63,7 +63,8 @@ def _round2(value):
 
   Nine decimals first absorb float error: 148.395 sums to 148.39499999999998.
   """
-  with localcontext(Context()):  # the caller's traps (Inexact) must not abort the rounding
+  # Fully explicit: `Context()` copies `DefaultContext`, which a host may have set to trap Inexact.
+  with localcontext(Context(prec=28, rounding=ROUND_HALF_UP, Emin=-999999, Emax=999999, capitals=1, clamp=0, traps=[], flags=[])):
     return float(Decimal(repr(round(float(value), 9))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
@@ -85,8 +86,10 @@ def _issue_key(finding, index=0, view=""):
   match = None if coverage else _CVE_IN_TITLE.search(str(finding.get("title") or ""))
   cves = finding.get("cve")
   cve = match.group(0).upper() if match else None
-  if not cve and not coverage and isinstance(cves, list) and len(cves) == 1 and _CVE_IN_TITLE.fullmatch(str(cves[0]).strip()):
-    cve = str(cves[0]).strip().upper()  # a placeholder ("N/A", "") is no id: it falls to the signature
+  if not cve and not coverage and isinstance(cves, list):
+    # Distinct valid ids only: a repeat ([X, X], [X, "x"]) is one id, and a placeholder ("N/A", "") is none (it falls to the signature).
+    ids = {str(c).strip().upper() for c in cves if _CVE_IN_TITLE.fullmatch(str(c).strip())}
+    cve = ids.pop() if len(ids) == 1 else None
   if cve:
     return ("cve", cve, port, _canonical_asset_string(finding.get("affected_assets")), view)
   if finding.get("finding_signature"):
