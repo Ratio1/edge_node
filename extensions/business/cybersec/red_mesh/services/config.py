@@ -157,26 +157,7 @@ DEFAULT_ATTESTATION_CONFIG = {
   # 2026-12-08 (coordinator ruling); the owner may change it.
   "AUDIT_CHECKPOINT_ENTRIES": 100,
   "AUDIT_CHECKPOINT_SECONDS": 86400.0,
-  # RM-313 Thin V2 (the chain service): the audit record log. Recording is on when `CHAIN_ID`, `RECORD_LOG_ADDRESS` and
-  # `PRIVATE_KEY` are all set and valid; it does not read `PROOF` or `REGISTRY_ADDRESS`. No chain id is refused: the chain
-  # is what these keys name, and the one check is `CHAIN_ID` against the id the RPC reports. `RPC_URL` empty means the node's
-  # `EE_DAUTH_RPC`. `FINALITY_TAG` is `finalized` or `safe` (never changed by the service). `EXPLORER_TX_URL` holds `{tx}`.
-  # `MAX_TX_COST_WEI` is the fee cap of one transaction: the worst case (gas limit times the highest fee per gas, plus the L1 data fee where
-  # the chain has one) times 2 must fit. The default 10**16 (0.01 ETH) is far above a normal 64-hash call on Base; set another value for a
-  # chain that costs more, or an explicit 0 to switch the cap off (a deliberate choice: the wallet then pays whatever the fee is).
-  # `AUDIT_CHECKPOINTS` None means "off once recording is on, else on" (R-1 option C, owner 2026-12-13: V1 checkpoints stop).
-  "CHAIN_ID": 0,
-  "RPC_URL": "",
-  "RECORD_LOG_ADDRESS": "",
-  "RECORD_LOG_DEPLOY_BLOCK": 0,
-  "FINALITY_TAG": "finalized",
-  "EXPLORER_TX_URL": "",
-  "MAX_TX_COST_WEI": 10 ** 16,
-  "RPC_TIMEOUT_SECONDS": 10.0,
-  "TICK_SECONDS": 5.0,
-  "AUDIT_CHECKPOINTS": None,
 }
-FINALITY_TAGS = ("finalized", "safe")
 
 # The `DEMO` block holds what the edge does on behalf of the Navigator's Demo, one sub-block per
 # capability, so later ones sit beside `ATTESTATION`.
@@ -537,46 +518,6 @@ def _registry_address_state(value):
   return address, "ok"
 
 
-def _record_log_address_state(value):
-  """RM-313: (address, state) of `RECORD_LOG_ADDRESS`: `ok`, `missing` or `invalid`. An all-lowercase (or all-uppercase) address is the
-  same address without its checksum case: it is taken and normalized to EIP-55. A mixed-case address must carry a valid checksum."""
-  if value is not None and not isinstance(value, str):
-    return "", "invalid"
-  address = (value or "").strip()
-  if not address:
-    return "", "missing"
-  from eth_utils import is_address, is_checksum_address, to_checksum_address
-  if is_address(address) and address[:2] == "0x" and (address[2:] == address[2:].lower() or address[2:] == address[2:].upper()):
-    address = to_checksum_address(address)
-  if not is_checksum_address(address):
-    return "", "invalid"
-  return address, "ok"
-
-
-def _whole_number(value, minimum, default):
-  """`(number, ok)` for a setting that is a whole number: unset (None or empty text) is `default` and ok; an int, or text of digits, at or
-  above `minimum` is ok; anything else (a float, a bool, words, a negative number) is `(default, False)`."""
-  if value is None or (isinstance(value, str) and not value.strip()):
-    return default, True
-  if isinstance(value, bool) or not isinstance(value, (int, str)):
-    return default, False
-  try:
-    number = int(value.strip()) if isinstance(value, str) else value
-  except ValueError:
-    return default, False
-  return (number, True) if number >= minimum else (default, False)
-
-
-def _float_at_least(value, minimum):
-  """Whether a setting is a number of at least `minimum` (an unset setting is the default, which is)."""
-  if value is None or isinstance(value, bool):
-    return value is None
-  try:
-    return float(value) >= minimum
-  except (TypeError, ValueError):
-    return False
-
-
 def _factory_pin_state(address, id_hash):
   """RM-291 phase 6: (address, id hash, state) of the factory pin; state is `ok`, `unpinned` or `invalid`."""
   address = address.strip() if isinstance(address, str) else ""
@@ -593,25 +534,17 @@ def _factory_pin_state(address, id_hash):
 
 
 def effective_attestation_request(owner, requested, *, finalizing=False):
-  """(required, disabled_code) for a launch or a finalization that asks for on-chain proof.
+  """RM-295: (required, disabled_code) for a launch or a finalization that asks for on-chain proof.
 
-  Recording on (RM-313 Thin V2: `CHAIN_ID`, `RECORD_LOG_ADDRESS` and the sender key): the proof is the entry hash of the start and
-  end entries on the record log. A configured chain that then fails a start-up check is not decided here: the launch gate
-  (`job_chain.gate_launch`) refuses with the check's code, because the user asked for proof, and the end is never gated.
-
-  Recording off: V1 (RM-295). Without a usable registry (no or invalid address, the shared registry's address, a wrong chain, no
-  code, or `PROOF: disabled`) the job runs normally with proof disabled: `required` is False and `disabled_code` names why. An RPC
-  error is the one exception that depends on when it happens. At launch it disables proof for that launch. At finalization the
-  proof stays required: the submit then submits nothing and the attestation is marked `failed` with reason `rpc_unavailable`, which
+  Without a usable registry (no or invalid address, the shared registry's address, a wrong chain, no
+  code, or `PROOF: disabled`) the job runs normally with proof disabled: `required` is False and
+  `disabled_code` names why. An RPC error is the one exception that depends on when it happens. At
+  launch it disables proof for that launch. At finalization the proof stays required: the submit then
+  submits nothing and the attestation is marked `failed` with reason `rpc_unavailable`, which
   `retry_job_attestation` accepts once the RPC recovers (the job's start proof may already be on chain).
   """
   if not requested:
     return False, None
-  try:
-    if get_attestation_config(owner)["RECORDING"]:
-      return True, None
-  except Exception:
-    pass
   get_status = getattr(owner, "get_attestation_status", None)
   if not callable(get_status):
     return True, None
@@ -693,49 +626,12 @@ def get_attestation_config(owner):
 
     from ..tenancy.audit_checkpoints import MAX_CHECKPOINT_RANGE
 
-    errors = []  # RM-313: a Thin V2 key that is set and wrong is named here (health shows it, nothing is sent), never silently replaced
-    chain_id, ok = _whole_number(merged.get("CHAIN_ID"), 0, defaults["CHAIN_ID"])
-    if not ok:
-      chain_id = 0
-      errors.append("invalid_chain_id")
-    record_log, record_log_state = _record_log_address_state(merged.get("RECORD_LOG_ADDRESS"))
-    if record_log_state == "invalid":
-      errors.append("invalid_record_log_address")
-    record_log_block, ok = _whole_number(merged.get("RECORD_LOG_DEPLOY_BLOCK"), 0, defaults["RECORD_LOG_DEPLOY_BLOCK"])
-    if not ok:
-      record_log_block = defaults["RECORD_LOG_DEPLOY_BLOCK"]
-      errors.append("invalid_deploy_block")
-    finality = str(merged.get("FINALITY_TAG") or defaults["FINALITY_TAG"]).strip().lower()
-    if finality not in FINALITY_TAGS:
-      finality = defaults["FINALITY_TAG"]
-      errors.append("invalid_finality_tag")
-    max_cost, ok = _whole_number(merged.get("MAX_TX_COST_WEI"), 0, defaults["MAX_TX_COST_WEI"])
-    if not ok:
-      max_cost = defaults["MAX_TX_COST_WEI"]
-      errors.append("invalid_max_tx_cost")
-    rpc_url = str(merged.get("RPC_URL") or "").strip()
-    if rpc_url and not re.fullmatch(r"https?://[^\s/]+\S*", rpc_url):
-      errors.append("invalid_rpc_url")
-    explorer = str(merged.get("EXPLORER_TX_URL") or "").strip()
-    if explorer and not (explorer.startswith("https://") and "{tx}" in explorer and not any(ch.isspace() for ch in explorer)):
-      errors.append("invalid_explorer_url")
-    recording = bool(chain_id and record_log_state == "ok" and private_key.strip())
-    checkpoints = merged.get("AUDIT_CHECKPOINTS", defaults["AUDIT_CHECKPOINTS"])
-    checkpoints = checkpoints if isinstance(checkpoints, bool) else not recording
-
     def _anchor_setting(name, kind, minimum, maximum=None):
       try:
         value = kind(merged.get(name, defaults[name]))
       except (TypeError, ValueError):
         return defaults[name]
       return value if value >= minimum and (maximum is None or value <= maximum) else defaults[name]
-
-    rpc_timeout = _anchor_setting("RPC_TIMEOUT_SECONDS", float, 1.0)
-    if not _float_at_least(merged.get("RPC_TIMEOUT_SECONDS"), 1.0):
-      errors.append("invalid_rpc_timeout")
-    tick_seconds = _anchor_setting("TICK_SECONDS", float, 0.1)
-    if not _float_at_least(merged.get("TICK_SECONDS"), 0.1):
-      errors.append("invalid_tick_seconds")
 
     return {
       "ENABLED": enabled,
@@ -759,19 +655,6 @@ def get_attestation_config(owner):
       "ANCHOR_RPC_TIMEOUT": _anchor_setting("ANCHOR_RPC_TIMEOUT", float, 1.0),
       "AUDIT_CHECKPOINT_ENTRIES": _anchor_setting("AUDIT_CHECKPOINT_ENTRIES", int, 1, MAX_CHECKPOINT_RANGE),
       "AUDIT_CHECKPOINT_SECONDS": _anchor_setting("AUDIT_CHECKPOINT_SECONDS", float, 1.0),
-      "CHAIN_ID": chain_id,
-      "RPC_URL": rpc_url,
-      "RECORD_LOG_ADDRESS": record_log,
-      "RECORD_LOG_ADDRESS_STATE": record_log_state,
-      "RECORD_LOG_DEPLOY_BLOCK": record_log_block,
-      "FINALITY_TAG": finality,
-      "EXPLORER_TX_URL": explorer,
-      "MAX_TX_COST_WEI": max_cost,
-      "RPC_TIMEOUT_SECONDS": rpc_timeout,
-      "TICK_SECONDS": tick_seconds,
-      "RECORDING": recording,
-      "CONFIG_ERRORS": errors,
-      "AUDIT_CHECKPOINTS": checkpoints,
     }
 
   return resolve_config_block(

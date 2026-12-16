@@ -9,16 +9,10 @@ and the salt of each commitment stay on the node, in the attestation's metadata
 (`commitment_plaintext`); only hashes go on chain.
 """
 import hmac
-import json
 import re
 from hashlib import sha256
-from pathlib import Path
 
 from .redmesh_registry_abi import CONTRACT_VERSION, REGISTRY_ABI
-
-# RM-313 Thin V2: the audit record log (`record(bytes32[])`, `recordedAt`, `sender`, `Recorded`), the byte-identical copy of
-# the contract repository's ABI (`abi/SOURCE.md`). Its functions and events are looked up beside the registry's.
-RECORD_LOG_ABI = json.loads((Path(__file__).resolve().parent.parent / "abi" / "AuditRecordLog.json").read_text())
 
 # The EVM chain an edge `evm_network` must be on for the registry to be usable. Base Sepolia serves
 # testnet and devnet (RM-141 uses the same mapping); Base is mainnet.
@@ -198,7 +192,7 @@ def node_signature(private_key: str, digest: bytes) -> bytes:
 # --- ABI helpers -------------------------------------------------------------------------------
 
 def _abi_entry(kind, name):
-  for entry in REGISTRY_ABI + RECORD_LOG_ABI:
+  for entry in REGISTRY_ABI:
     if entry["type"] == kind and entry.get("name") == name:
       return entry
   raise KeyError(f"{kind} {name} is not in the vendored registry ABI")
@@ -214,7 +208,7 @@ def encode_call(function_name: str, args) -> bytes:
 
 
 def _error_selectors():
-  return {keccak(_signature(e).encode())[:4]: e for e in REGISTRY_ABI + RECORD_LOG_ABI if e["type"] == "error"}
+  return {keccak(_signature(e).encode())[:4]: e for e in REGISTRY_ABI if e["type"] == "error"}
 
 
 def decode_revert(exc) -> RegistryError | None:
@@ -249,17 +243,13 @@ def _tx_hash_hex(value) -> str:
   return "0x" + bytes(value).hex()
 
 
-def sign_registry_call(w3, private_key: str, registry_address: str, function_name: str, args, *, chain_id=None,
-                       max_cost_wei=None, quote=None, **plan) -> tuple[bytes, str, int]:
+def sign_registry_call(w3, private_key: str, registry_address: str, function_name: str, args) -> tuple[bytes, str, int]:
   """Sign one registry transaction from the deployment key without sending it; `(raw bytes, tx hash, nonce)`.
 
   The hash is the keccak of the signed bytes, so a caller can record it before `w3.eth.send_raw_transaction(raw)`
   (RM-105 phase 2: the row is written first, so a lost response never leaves a sent transaction unrecorded).
-  `chain_id` (default: the RPC's) is signed as given; `max_cost_wei`, `quote` and `plan` (`nonce`, `fees`, `floor`,
-  `l1`: the chain service's) are `_prepare`'s.
   """
-  raw, nonce = _prepare(w3, private_key, registry_address, function_name, args,
-                        int(w3.eth.chain_id) if chain_id is None else int(chain_id), max_cost_wei, quote, **plan)
+  raw, nonce = _prepare(w3, private_key, registry_address, function_name, args, int(w3.eth.chain_id))
   return raw, "0x" + keccak(bytes(raw)).hex(), nonce
 
 
@@ -268,58 +258,20 @@ CAP_HEADROOM = 2  # a send needs this multiple of its quoted worst case left in 
 L1_FEE_MARGIN_PERCENT = 25  # on the L1 part: the oracle's answer moves with the L1 base fee until the block
 
 
-def _l1_fee_wei(w3, raw, quote=None) -> int:
+def _l1_fee_wei(w3, raw) -> int:
   """The L1 data fee of one signed raw transaction, from Base's GasPriceOracle `getL1Fee(bytes)`.
 
-  A chain with no oracle (no code at the address, or code that does not answer) has no L1 data fee we can read: zero, and the send goes
-  on with the L2 cost check only. A failed read is noted in `quote["l1_fee_error"]` by exception type only."""
+  Fails closed: any oracle error is `l1_fee_unavailable`, never a zero fee."""
   from eth_abi import decode, encode
   try:
-    try:
-      if not bytes(w3.eth.get_code(L1_GAS_PRICE_ORACLE)):
-        return 0
-    except Exception:
-      pass
     data = keccak(b"getL1Fee(bytes)")[:4] + encode(["bytes"], [bytes(raw)])
     answer = w3.eth.call({"to": L1_GAS_PRICE_ORACLE, "data": "0x" + data.hex()})
     return int(decode(["uint256"], bytes(answer))[0])
   except Exception as exc:
-    if quote is not None:
-      quote["l1_fee_error"] = type(exc).__name__
-    return 0
+    raise RegistryError("l1_fee_unavailable", f"the L1 data fee could not be read: {type(exc).__name__}") from None
 
 
-FEE_BUMP_PERCENT = 25  # a replacement of a pending transaction pays this much more (nodes ask for 10 percent)
-
-
-def _bumped(value, floor):
-  """`value`, or `floor` plus `FEE_BUMP_PERCENT` when that is more: a replacement must outbid the transaction it replaces."""
-  return max(int(value), -(-int(floor) * (100 + FEE_BUMP_PERCENT) // 100)) if floor else int(value)
-
-
-def fee_plan(w3, floor=None):
-  """The fee fields to sign: EIP-1559 (`max_fee`, `tip`) when the latest block has a base fee, else legacy (`gas_price`). `floor` is the
-  fees of the transaction being replaced (same fields): each field is raised to `FEE_BUMP_PERCENT` above it."""
-  floor = floor or {}
-  base = None
-  try:
-    block = w3.eth.get_block("latest")
-    base = block.get("baseFeePerGas") if isinstance(block, dict) else None
-    base = int(base, 16) if isinstance(base, str) else base
-  except Exception:
-    base = None
-  if base is None:
-    return {"gas_price": _bumped(w3.eth.gas_price, floor.get("gas_price"))}
-  try:
-    tip = int(w3.eth.max_priority_fee)
-  except Exception:
-    tip = max(int(w3.eth.gas_price) - int(base), 0)
-  tip = _bumped(tip, floor.get("tip"))
-  return {"max_fee": max(_bumped(2 * int(base) + tip, floor.get("max_fee")), tip), "tip": tip}
-
-
-def _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei=None, quote=None, *, nonce=None,
-             fees=False, floor=None, l1=False):
+def _prepare(w3, private_key, registry_address, function_name, args, chain_id, max_cost_wei=None, quote=None):
   """The signed raw transaction and its nonce.
 
   Pending nonce; a gas estimate that reverts raises the decoded `RegistryError` (an `AlreadyAnchored` among
@@ -329,14 +281,10 @@ def _prepare(w3, private_key, registry_address, function_name, args, chain_id, m
   margin, times `CAP_HEADROOM`, must fit `max_cost_wei`; the L1 fee can rise between quote and inclusion, so the
   cap cannot be exact, but an overshoot needs the L1 fee to more than double within one block. A `quote` dict, when
   given, receives `l1_fee` (with margin) for the caller's own accounting.
-
-  The chain service's options (V1 callers leave them off): `nonce` signs at that nonce (a replacement); `fees` signs
-  with EIP-1559 fields where the chain has a base fee (`fee_plan`), `floor` being the fees to outbid; `l1` reads the L1 data fee
-  whether or not a cap is set and counts it in the funds check. A `quote` dict then also receives `gas` and `fee`.
   """
   from eth_account import Account
   account = Account.from_key(private_key)
-  nonce = int(w3.eth.get_transaction_count(account.address, "pending")) if nonce is None else int(nonce)
+  nonce = int(w3.eth.get_transaction_count(account.address, "pending"))
   tx = {"from": account.address, "to": registry_address, "data": _hex(encode_call(function_name, args)), "value": 0,
         "chainId": chain_id, "nonce": nonce}
   try:
@@ -346,32 +294,22 @@ def _prepare(w3, private_key, registry_address, function_name, args, chain_id, m
     if decoded is not None:
       raise decoded from exc
     raise
-  fee = fee_plan(w3, floor) if fees else {"gas_price": int(w3.eth.gas_price)}
-  gas_price = fee.get("max_fee", fee.get("gas_price"))  # the worst-case price per gas
-  tx["gas"] = gas + gas // 5
-  if "max_fee" in fee:
-    tx["maxFeePerGas"], tx["maxPriorityFeePerGas"], tx["type"] = fee["max_fee"], fee["tip"], 2
-  else:
-    tx["gasPrice"] = gas_price
+  gas_price = int(w3.eth.gas_price)
+  tx["gas"], tx["gasPrice"] = gas + gas // 5, gas_price
   if max_cost_wei is not None and tx["gas"] * gas_price > max_cost_wei:
     raise RegistryError("over_cost_cap", "the transaction's worst-case cost is over the allowed cost")
-  balance = int(w3.eth.get_balance(account.address))
-  if balance < tx["gas"] * gas_price:
+  if int(w3.eth.get_balance(account.address)) < tx["gas"] * gas_price:
     raise RegistryError("insufficient_funds", "the transaction key cannot pay for the gas")
   tx.pop("from")
   signed = Account.sign_transaction(tx, private_key)
   raw = getattr(signed, "raw_transaction", None) or signed.rawTransaction
-  if quote is not None:
-    quote.update(gas=tx["gas"], fee=fee, nonce=nonce)
-  if max_cost_wei is not None or l1:
-    l1_fee = _l1_fee_wei(w3, raw, quote)
+  if max_cost_wei is not None:
+    l1_fee = _l1_fee_wei(w3, raw)
     l1_quoted = l1_fee + l1_fee * L1_FEE_MARGIN_PERCENT // 100
     if quote is not None:
       quote["l1_fee"] = l1_quoted
-    if max_cost_wei is not None and CAP_HEADROOM * (tx["gas"] * gas_price + l1_quoted) > max_cost_wei:
+    if CAP_HEADROOM * (tx["gas"] * gas_price + l1_quoted) > max_cost_wei:
       raise RegistryError("over_cost_cap", "the transaction's worst-case cost is over the allowed cost")
-    if l1 and balance < tx["gas"] * gas_price + l1_quoted:
-      raise RegistryError("insufficient_funds", "the transaction key cannot pay for the gas and the L1 data fee")
   return raw, nonce
 
 
@@ -470,21 +408,6 @@ def _call(w3, registry_address, function_name, args):
   raw = w3.eth.call({"to": registry_address, "data": _hex(encode_call(function_name, args))})
   from eth_abi import decode
   return decode([o["type"] for o in entry["outputs"]], bytes(raw))
-
-
-def recorded_at(w3, record_log_address: str, content_hash: bytes, tag: str = "latest") -> int:
-  """`AuditRecordLog.recordedAt(hash)` read at the block `tag` (`finalized`, `safe`, `latest`): the block time, 0 when unknown."""
-  entry = _abi_entry("function", "recordedAt")
-  from eth_abi import decode
-  raw = w3.eth.call({"to": record_log_address, "data": _hex(encode_call("recordedAt", [content_hash]))}, tag)
-  return int(decode([o["type"] for o in entry["outputs"]], bytes(raw))[0])
-
-
-def record_log_sender(w3, record_log_address: str) -> str:
-  """`AuditRecordLog.sender()`: the one wallet the contract accepts `record` from."""
-  from eth_abi import decode
-  raw = w3.eth.call({"to": record_log_address, "data": _hex(encode_call("sender", []))})
-  return decode(["address"], bytes(raw))[0]
 
 
 def event_topic(event_name: str) -> bytes:

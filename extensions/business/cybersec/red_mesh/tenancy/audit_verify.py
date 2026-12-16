@@ -14,7 +14,7 @@ Two modes (contract multi-tenant-workspaces.md §Audit anchoring):
 import hashlib
 import re
 
-from .audit import canonical, unmask, validate_stored_shape
+from .audit import canonical, validate_stored_shape
 from .ports import AuditStoreError
 
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -71,7 +71,7 @@ def _is_redacted(item):
   return isinstance(item, dict) and item.keys() in (_REDACTED, _REDACTED | {"prev_hash"})
 
 
-def _step(item, chain_id, prev, expected_seq, allow_masked=False):
+def _step(item, chain_id, prev, expected_seq):
   """`(entry_hash, break_reason)` for one item over the running `prev`; the reason is None when the item holds."""
   if not isinstance(item, dict) or type(item.get("seq")) is not int:
     return None, "malformed"
@@ -86,8 +86,6 @@ def _step(item, chain_id, prev, expected_seq, allow_masked=False):
       return item["entry_hash"], "link"
     return item["entry_hash"], (None if link_hash(prev, item["body_hash"]) == item["entry_hash"] else "link")
   try:
-    # RM-313: an export with the node IPs hidden cannot be recomputed; its shape and link are still judged. A stored row is never masked.
-    item, masked = unmask(item) if allow_masked else (item, False)
     validate_stored_shape(item, chain_id)  # what the store applies on append, body fields included
     if not _is_hash(item["entry_hash"]):
       return None, "malformed"
@@ -95,8 +93,6 @@ def _step(item, chain_id, prev, expected_seq, allow_masked=False):
       prev = item.get("prev_hash")
     if item.get("prev_hash") != prev:
       return item["entry_hash"], "link"
-    if masked:
-      return item["entry_hash"], None
     return item["entry_hash"], (None if link_hash(prev, body_hash(item)) == item["entry_hash"] else "entry_hash")
   except (AuditStoreError, TypeError, ValueError, AttributeError):
     return None, "malformed"
@@ -146,7 +142,7 @@ def _unproven_stored(row):
 
 def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks=None, anchor_root=None,
                    anchor_verified=False, head=_UNSET, top=0, invalid=0, slots=None, gaps=None, walked_to=None,
-                   anchor_problem=None, anchor_unproven=False, allow_masked=False):
+                   anchor_problem=None, anchor_unproven=False):
   """Verify `items` (in `seq` order) and each checkpoint against them.
 
   `checkpoints`: dicts in `seq_to` order with `seq_from`, `seq_to`, `root_hash` (hex) and, when stored, `status` and
@@ -168,9 +164,6 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   `walked_to`: the last slot the caller's walk read (default `top`); the slots after it up to `top` are `unwalked_ranges`
   (the walk cap). `anchor_problem`: the reason an export's anchor root does not hold; it is the lowest break. `anchor_unproven`: the
   anchor root's receipt could not be read (no chain answer): an unavailable segment at the anchor, so `partial`, never a break or ok.
-  `allow_masked`: the items are an uploaded export, where a reader without the right to see node IPs may have had them hidden
-  (`node_facts_masked`); such an entry is linked, not recomputed, and listed in `not_recomputed`. A walk of the stored chain never sets it:
-  a masked-shaped stored row is `malformed`.
 
   The walk goes in slot order and STOPS at the first slot the local replica lacks (a CStore replication gap): that is
   `replica_incomplete`, with `first_missing_seq` in `full` mode (the verified prefix is the slots before it); nothing
@@ -201,7 +194,6 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   slots = list(slots) if slots is not None else range(first, first + len(items))  # the slot each item was read from
   own = {slot for slot, item in zip(slots, items) if isinstance(item, dict) and not _is_redacted(item)}
   hashes = {}
-  not_recomputed = []
   proven = set()  # the slots whose hash this walk recomputed (a segment record's claim is in `hashes`, never here)
   prev = anchor_root["entry_hash"] if anchor_root else None
   expected = anchor_root["seq"] + 1 if anchor_root else 1
@@ -234,15 +226,12 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
     if mode == "full" and _is_redacted(item):
       broken = (expected, "malformed")
       break
-    entry_hash, reason = _step(item, chain_id, prev, expected, allow_masked)
+    entry_hash, reason = _step(item, chain_id, prev, expected)
     if reason is not None:
       broken = (expected, reason)
       break
     hashes[expected] = prev = entry_hash
-    if allow_masked and isinstance(item, dict) and unmask(item)[1]:
-      not_recomputed.append(expected)  # its hash is the stored claim: linked, never recomputed, never credited as proven
-    else:
-      proven.add(expected)
+    proven.add(expected)
     expected += 1
   if broken is None and first_missing is None:
     step_over_gaps()
@@ -330,7 +319,7 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
   covered = max([start - 1 if anchor_verified else 0] + [result["seq_to"] for result in results if result["status"] == "verified"
                                                           and (stop is None or result["seq_to"] < stop)])
   counted = [seq for seq in range(start, last + 1) if mode == "full" or seq in own]
-  status = derive_status(broken=problems, missing=first_missing is not None, partial=unwalked or unavailable or not_recomputed)  # a skipped entry is never a plain ok
+  status = derive_status(broken=problems, missing=first_missing is not None, partial=unwalked or unavailable)
   cover = lambda low, high, reason: {"reason": reason} if mode == "tenant" else {"seq_from": low, "seq_to": high, "reason": reason}
   return {"schema_version": SCHEMA_VERSION, "ok": status == "ok", "status": status, "mode": mode, "entries": len(counted), "invalid_checkpoints": invalid,
           "break": problems[0][2] if problems else None, "checkpoints": results,
@@ -339,6 +328,5 @@ def verify_entries(items, *, chain_id, mode="full", checkpoints=(), chain_checks
           # a tenant reader is told that a range was not covered, never where: the slots may be another tenant's
           **({"unavailable_segments": [cover(low, high, "segment_unavailable") for low, high in unavailable]} if unavailable else {}),
           **({"unwalked_ranges": [cover(low, high, "walk_cap") for low, high in unwalked]} if unwalked else {}),
-          **({"not_recomputed": not_recomputed} if not_recomputed else {}),
           "anchored_through": covered, "not_anchored": (above := sum(1 for seq in counted if seq > covered)),
           **({"not_anchored_own": above} if mode == "tenant" else {})}

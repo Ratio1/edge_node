@@ -1,9 +1,8 @@
 """The audit verify reply schema (`schemas/audit_verify_reply.schema.json`) and a small validator for the subset of JSON
 Schema it uses: `jsonschema` is not in the edge image. Keywords: type, enum, const, required, properties,
-additionalProperties (false), items, minimum, maximum, minLength, pattern, minItems, maxItems, oneOf, anyOf, allOf, if/then, not, $ref."""
+additionalProperties (false), items, minimum, minLength, minItems, maxItems, oneOf, anyOf, allOf, if/then, not, $ref."""
 import json
 import os
-import re
 
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "schemas", "audit_verify_reply.schema.json")
 with open(SCHEMA_PATH, encoding="utf-8") as handle:
@@ -37,12 +36,8 @@ def errors(value, schema=None, root=None, path="$"):
     found.append(f"{path}: {value!r} not in {schema['enum']}")
   if isinstance(value, int) and not isinstance(value, bool) and value < schema.get("minimum", value):
     found.append(f"{path}: below {schema['minimum']}")
-  if isinstance(value, int) and not isinstance(value, bool) and value > schema.get("maximum", value):
-    found.append(f"{path}: above {schema['maximum']}")
   if isinstance(value, str) and len(value) < schema.get("minLength", 0):
     found.append(f"{path}: shorter than {schema['minLength']}")
-  if isinstance(value, str) and "pattern" in schema and not re.search(schema["pattern"], value):
-    found.append(f"{path}: does not match {schema['pattern']}")
   if isinstance(value, list):
     if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", len(value)):
       found.append(f"{path}: {len(value)} items out of bounds")

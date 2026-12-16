@@ -71,7 +71,6 @@ from ..tenancy.ports import AuditStoreError, TenantStoreError
 from ..tenancy.engagement_anchors import ANCHOR_FUNCTIONS, ANCHOR_KINDS, RESUBMITTABLE_STATES
 from . import redmesh_registry as registry
 from .audit_checkpoint import RECENT_CHECKPOINTS, audit_message, cut_due
-from .chain_service import MIN_RPC_SECONDS, _BudgetedEth, _BudgetedWeb3, _BudgetSpent, budget_check  # RM-313: the budgeted client lives in the chain service
 from .config import get_attestation_config
 from .resilience import run_bounded_retry
 
@@ -81,6 +80,61 @@ ANCHOR_KIND, REVOKE_KIND = ANCHOR_KINDS
 _REJECTIONS = frozenset(item["name"] for item in registry.REGISTRY_ABI if item["type"] == "error") - {"AlreadyAnchored"}
 _monotonic = time.monotonic
 _RECORD_ENVELOPE = ("schemaVersion", "namespace", "kind", "ids")
+
+
+class _BudgetSpent(Exception):
+  """The sweep's time budget ran out; raised before the next RPC of a row."""
+  propagate = True  # a block-time read must not take it for a block the RPC does not serve
+
+
+MIN_RPC_SECONDS = 1.0  # a call is never started with less budget than this left, and never given a shorter timeout
+
+
+def budget_check(clock, started, budget):
+  """A check for `_BudgetedWeb3`: the seconds left of `budget` since `started`, or `_BudgetSpent` when fewer than
+  `MIN_RPC_SECONDS` are left."""
+  def check():
+    left = budget - (clock() - started)
+    if left < MIN_RPC_SECONDS:
+      raise _BudgetSpent()
+    return left
+  return check
+
+
+class _BudgetedWeb3:
+  """A web3 whose `eth` calls and reads check the time budget first and run with a timeout that fits what is left:
+  `min(the provider's timeout, seconds left)`, so a call that starts close to the deadline cannot run past it by
+  more than the floor."""
+
+  def __init__(self, w3, check):
+    self._w3 = w3
+    self.eth = _BudgetedEth(w3.eth, check, getattr(getattr(w3, "provider", None), "_request_kwargs", None))
+
+  def __getattr__(self, name):
+    return getattr(self._w3, name)
+
+
+class _BudgetedEth:
+  def __init__(self, eth, check, request_kwargs=None):
+    self._eth, self._check = eth, check
+    self._kwargs = request_kwargs if isinstance(request_kwargs, dict) and "timeout" in request_kwargs else None
+    self._base = self._kwargs["timeout"] if self._kwargs else None
+
+  def _fit(self):
+    left = self._check()
+    if self._kwargs is not None and isinstance(self._base, (int, float)):
+      self._kwargs["timeout"] = max(MIN_RPC_SECONDS, min(self._base, left))
+
+  def __getattr__(self, name):
+    self._fit()
+    value = getattr(self._eth, name)
+    if not callable(value):
+      return value
+
+    def checked(*args, **kwargs):
+      self._fit()
+      return value(*args, **kwargs)
+    return checked
 
 
 class _EventPending(Exception):
@@ -119,12 +173,11 @@ def sweep(owner, store, *, now=None, audit=None):
   config = get_attestation_config(owner)
   checkpoints = []
   if audit is not None:
-    if config["AUDIT_CHECKPOINTS"]:  # RM-313: off once the audit record log is on (R-1 option C, owner 2026-12-13); rows already cut are still anchored and read
-      try:
-        # Local reads and one confirmed write per cut; no network call, so a cut costs time budget, not an attempt.
-        cut_due(owner, store, audit, now=now, spent=lambda cut: _monotonic() - started >= config["ANCHOR_BUDGET_SECONDS"])
-      except Exception as exc:  # a cut that fails (an unreadable head, say) never keeps the cut rows from the sweep
-        owner.P(f"[ANCHOR] Audit checkpoint cut failed ({type(exc).__name__}); retried at the next sweep.", color='y')
+    try:
+      # Local reads and one confirmed write per cut; no network call, so a cut costs time budget, not an attempt.
+      cut_due(owner, store, audit, now=now, spent=lambda cut: _monotonic() - started >= config["ANCHOR_BUDGET_SECONDS"])
+    except Exception as exc:  # a cut that fails (an unreadable head, say) never keeps the cut rows from the sweep
+      owner.P(f"[ANCHOR] Audit checkpoint cut failed ({type(exc).__name__}); retried at the next sweep.", color='y')
     try:
       checkpoints = list(store.list_audit_checkpoints(audit.namespace, recent=RECENT_CHECKPOINTS)[0].values())
     except Exception as exc:
@@ -142,8 +195,6 @@ def sweep(owner, store, *, now=None, audit=None):
       for key in [key for key in memory if key[1:] not in seen]:
         del memory[key]
   work = _work(entries, config, now, visits, times)
-  if config["RECORDING"]:  # RM-313 R-1 option C: with chain recording on, nothing new is sent; the sweep only reads what was anchored before
-    work = [item for item in work if item[0] != "submit"]
   summary = {"read": 0, "submitted": 0}
   if not work:
     return summary

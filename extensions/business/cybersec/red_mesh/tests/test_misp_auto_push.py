@@ -9,7 +9,7 @@ import asyncio
 import json
 from concurrent.futures import Future
 from copy import deepcopy
-from unittest.mock import DEFAULT, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -390,8 +390,7 @@ class TestFinalizationLoop:
         job_specs.update(value)
       else:
         setattr(plugin, name, value)
-    with patch.object(finalization, "enqueue_misp_auto_push") as enqueue, \
-         patch.object(finalization.job_chain, "write_ended", return_value=None if "blockchain_attestation_enabled" in setup.get("job", {}) else DEFAULT):
+    with patch.object(finalization, "enqueue_misp_auto_push") as enqueue:
       Plugin._maybe_finalize_pass(plugin)
     return plugin, job_specs, enqueue
 
@@ -411,11 +410,8 @@ class TestFinalizationLoop:
     ("CONTINUOUS_MONITORING", 2, "SCHEDULED_FOR_STOP"),
   ))
   def test_attestation_failure_is_not_pushed(self, run_mode, job_pass, job_status):
-    # RM-313: proof needs chain recording; the end entry is not written, so the attestation is failed.
     plugin, job_specs, enqueue = self._finalize(
-      run_mode, job_pass, job_status, job={"blockchain_attestation_enabled": True, "end_attestation_required": True},
-      cfg_attestation=api_fixtures._recording(MagicMock()).cfg_attestation)
-    assert job_specs["attestation_status"] == "failed"
+      run_mode, job_pass, job_status, job={"blockchain_attestation_enabled": True})
     enqueue.assert_not_called()
 
   def test_an_aborted_first_pass_is_not_pushed(self):

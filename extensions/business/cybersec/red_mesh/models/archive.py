@@ -545,7 +545,6 @@ class JobArchive:
   date_completed: float
   archive_version: int = JOB_ARCHIVE_VERSION
   start_attestation: dict = None
-  chain_entries: dict = None  # RM-313: pointers to the job's start and end audit entries; the reply adds their live `chain`
   failure_class: str = ""
   failure_message: str = ""
   attestation_status: str = None    # RM-221: submitted | failed | submitting; absent without an end attestation
@@ -586,7 +585,6 @@ class JobArchive:
       date_created=d.get("date_created", 0),
       date_completed=d.get("date_completed", 0),
       start_attestation=d.get("start_attestation"),
-      chain_entries=d.get("chain_entries"),
       failure_class=d.get("failure_class", ""),
       failure_message=d.get("failure_message", ""),
       attestation_status=d.get("attestation_status"),

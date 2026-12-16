@@ -166,8 +166,6 @@ class CStoreJobRunning:
   redmesh_attestation_conflict: dict = None
   # RM-295: the preimage, salts and commitments of each on-chain call, stored before it is sent and reused by every retry.
   redmesh_attestation_inputs: dict = None
-  # RM-313 Thin V2: `{test_started|test_ended: {seq, entry_hash}}`, the pointers to the job's start and end entries; the chain state is in the row.
-  chain_entries: dict = None
   job_type: str = None
   model_test_summary: dict = None
   model_test_node_selection: dict = None
@@ -233,7 +231,6 @@ class CStoreJobRunning:
       attestation_failure_reason=d.get("attestation_failure_reason"),
       redmesh_attestation_conflict=d.get("redmesh_attestation_conflict"),
       redmesh_attestation_inputs=d.get("redmesh_attestation_inputs"),
-      chain_entries=d.get("chain_entries"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),
       model_test_node_selection=d.get("model_test_node_selection"),
@@ -292,8 +289,6 @@ class CStoreJobFinalized:
   redmesh_attestation_conflict: dict = None
   # RM-295: the preimage, salts and commitments of each on-chain call, stored before it is sent and reused by every retry.
   redmesh_attestation_inputs: dict = None
-  # RM-313 Thin V2: `{test_started|test_ended: {seq, entry_hash}}`, the pointers to the job's start and end entries; the chain state is in the row.
-  chain_entries: dict = None
   redmesh_test_attestation: dict = None  # the end attestation a retry submitted; the archive stays as written
   job_type: str = None
   model_test_summary: dict = None
@@ -354,7 +349,6 @@ class CStoreJobFinalized:
       attestation_failure_reason=d.get("attestation_failure_reason"),
       redmesh_attestation_conflict=d.get("redmesh_attestation_conflict"),
       redmesh_attestation_inputs=d.get("redmesh_attestation_inputs"),
-      chain_entries=d.get("chain_entries"),
       redmesh_test_attestation=d.get("redmesh_test_attestation"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),
