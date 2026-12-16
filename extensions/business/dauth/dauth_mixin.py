@@ -21,6 +21,14 @@ import tempfile
 # slow or missing R1FS document no longer holds the single dAuth request thread.
 import threading
 
+from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME
+from .dauth_grants import (
+  DAUTH_TUNNEL_KEY,
+  NODE_CREDENTIAL_KEYS,
+  ORACLE_CREDENTIAL_KEYS,
+  SHARED_CREDENTIAL_KEYS,
+  STOCK_CREDENTIAL_KEYS,
+)
 from .dauth_registry import (
   DAUTH_SECRET_PIPELINE_CID_KEY,
   dauth_registry_write_kwargs,
@@ -30,8 +38,11 @@ from ratio1.const.base import BCctbase, dAuth
 # The SDK engine class holds this process's oracle-only secret in memory; dAuth hands it to oracles.
 from ratio1.bc.base import BaseBlockEngine
 from extensions.business.deeploy.deployment_operations import replacement_license_binding, replacement_paid_slots
+from extensions.business.deeploy.r1db_tunnel_rotation import R1DB_SCOPED_PIPELINES, saved_r1db_tunnel_slots
+from extensions.utils.per_node_config import PER_NODE_CONFIG_KEYS
 # dAuth reads both deployment-copy formats without multiple downloads.
 from extensions.business.deeploy.r1fs_documents import read_r1fs_document
+from extensions.utils.runtime_dauth import runtime_dauth_credentials
 
 
 DAUTH_JOB_SECRETS_CSTORE_HKEY = "DAUTH_JOB_SECRETS"
@@ -41,6 +52,14 @@ DAUTH_SECRET_REQUEST_MAX_AGE_SECONDS = 120
 DAUTH_SECRET_REVEAL_ACTION = "reveal_job_secrets"
 DAUTH_VIEW_SECRETS_PERMISSION = 1 << 4
 DEEPLOY_WALLET_MESSAGE_PREFIX = "Please sign this message for Deeploy: "
+# A metadata override must not redirect the broker account or change its transport trust settings.
+DAUTH_BROKER_PROFILE_KEYS = frozenset({
+  "EE_MQTT_HOST", "EE_MQTT_HOSTS", "EE_MQTT_HOST_SEED", "EE_MQTT_USER", "EE_MQTT_PORT",
+  "EE_MQTT_CERT", "EE_MQTT_SECURED", "EE_MQTT_SUBTOPIC",
+  # Standalone SDK sessions also read these operator-provisioned aliases.
+  "EE_HOSTNAME", "EE_HOST", "EE_USERNAME", "EE_USER", "EE_PASSWORD", "EE_PASS", "EE_PWD", "EE_PORT",
+  "EE_CERT_PATH", "EE_SECURED", "EE_SUBTOPIC",
+})
 
 
 def version_to_int(version):
@@ -866,6 +885,13 @@ class _DauthMixin(object):
       raise ValueError("Persisted pipeline changed or is unavailable.")
     if prior_pipeline.get("DEEPLOY_SPECS", {}).get("secret_revision"):
       raise ValueError("Versioned jobs require lifecycle secret reconciliation.")
+    if self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS")):
+      slots = saved_r1db_tunnel_slots(self._saved_r1db_allocation(prior_pipeline))
+      if slots:
+        scope = dict(job_id=job_id, app_id=prior_pipeline.get("NAME"), owner=prior_pipeline.get("OWNER"),
+                     network=self.evm_network, previous_pipeline_cid=pipeline_cid, coordinator=requester,
+                     previous_revision=prior_pipeline.get("DEEPLOY_SPECS", {}).get("revision", 0))
+        self._failed_r1db_tunnel_fences(scope, slots, {})  # A legacy writer cannot republish an already-fenced slot.
     configs = body.get("pipeline_configs")
     if not isinstance(configs, dict) or not configs:
       raise ValueError("Target pipeline configs are required.")
@@ -1070,9 +1096,14 @@ class _DauthMixin(object):
     repair = ":repair_v1:" in revision
     placements = "repair_pipelines" if repair else "pipelines"
     paid_create = "failed_create_pipelines" in secret_bundle
-    replacing = paid_create or "replacement_pipelines" in secret_bundle
+    r1db_scoped = R1DB_SCOPED_PIPELINES in secret_bundle
+    replacing = paid_create or "replacement_pipelines" in secret_bundle or (
+      r1db_scoped and "replacement_licenses" in secret_bundle
+    )
     if replacing:
       placements = "failed_create_pipelines" if paid_create else "replacement_pipelines"
+    if r1db_scoped:
+      placements = R1DB_SCOPED_PIPELINES  # An older custodian cannot treat this grant as a whole-job bundle.
     if paid_create:
       source_id = secret_bundle.get("failed_create_source")
       if not isinstance(source_id, str) or not source_id:
@@ -1120,8 +1151,46 @@ class _DauthMixin(object):
             or pointer.get("revision") != specs.get("revision")
             or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
           raise ValueError("The reviewed replacement no longer has its paid placement.")
-    return {key: value for key, value in secret_bundle.items()
-            if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner", "failed_create_source")}
+    result = {key: value for key, value in secret_bundle.items()
+              if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner",
+                             "failed_create_source", "r1db_rotation_plan_cid")}
+    if r1db_scoped:
+      result["job_secrets"] = self._r1db_recipient_secrets(pipelines[recipient], recipient, result["job_secrets"])
+    return result
+
+  def _r1db_recipient_secrets(self, config, recipient, secrets):
+    """Keep another managed R1DB slot's connector out of this worker's response.
+
+    Parameters
+    ----------
+    config, recipient, secrets
+      The recipient's authenticated canonical config, exact address and custodied secret tree.
+
+    Returns
+    -------
+    dict
+      A detached response with all placeholder paths intact for runtime hydration.
+
+    Examples
+    --------
+    >>> scoped = dauth._r1db_recipient_secrets(config, worker, bundle)  # doctest: +SKIP
+    """
+    scoped = self.deepcopy(secrets)  # Keep the canonical stored bundle intact for edits and other recipients.
+    nodes = config["DEEPLOY_SPECS"]["current_target_nodes"]
+    for path in self._iter_deeploy_dauth_placeholder_paths(config):
+      if (len(path) != 9 or path[0] != "PLUGINS" or path[2] != "INSTANCES" or path[4] not in PER_NODE_CONFIG_KEYS
+          or path[-2:] != ["ENV", "CF_TUNNEL_TOKEN"]
+          or not self._is_cockroachdb_plugin_instance(config["PLUGINS"][path[1]]["INSTANCES"][path[3]])):
+        continue
+      if path[5] in ("byNode", "BY_NODE"):
+        peer = self._normalize_node_address_for_compare(path[6])
+      elif path[5] in ("byIndex", "BY_INDEX") and str(path[6]).isdigit() and int(path[6]) < len(nodes):
+        peer = self._normalize_node_address_for_compare(nodes[int(path[6])])
+      else:
+        continue  # Scoped R1DB connectors use a worker or slot overlay.
+      if peer != self._normalize_node_address_for_compare(recipient):
+        self._set_dauth_secret_fragment_value(scoped, path, "")  # Core resolves the full shape before applying this worker's overlay.
+    return scoped
 
   def process_dauth_reveal_secret_request(self, body):
     requester, requester_eth = self._verify_signed_dauth_body(body, endpoint="reveal_job_secrets")
@@ -1251,6 +1320,9 @@ class _DauthMixin(object):
 
     Notes
     -----
+    The stock issuer reads eligible credentials from one node-private grant snapshot when it is available.
+    Other settings and the released environment-backed path use the configured environment sources.
+
     The oracle-only secret is read from this node's process memory (``BaseBlockEngine.oracle_secret``),
     not from its environment. A seed deleted it from its environment at start; any other dAuth server
     received it in its own start-up dAuth. A server that holds none sends no field at all, not None.
@@ -1316,7 +1388,8 @@ class _DauthMixin(object):
     dauth_data[dAuthCt.DAUTH_WHITELIST] = full_whitelist
 
     #####  finally prepare the env auth data #####
-    
+
+    environment = self.os_environ  # Use one snapshot for the ordinary grant settings.
     comm_key = self.cfg_comms_host_key
     comms_hosts = self.get_comms_hosts()
     comm_value = comms_hosts[0] if comms_hosts else None
@@ -1331,33 +1404,37 @@ class _DauthMixin(object):
     # first set is the universal (node, sdk, core) keys
     for key in lst_auth_env_keys:
       if key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX) and key not in lst_auth_node_only_keys:
-        dauth_data[key] = self.os_environ.get(key)
+        dauth_data[key] = environment.get(key)
         
     if is_node:
       # then set the node-only keys
       for key in lst_auth_node_only_keys:
         if key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX):
-          dauth_data[key] = self.os_environ.get(key)
+          dauth_data[key] = environment.get(key)
       # end for
     
     # overwrite the predefined keys
     for key in dct_auth_predefined_keys:
       dauth_data[key] = dct_auth_predefined_keys[key]
 
-    # set node tags
+    omit_git_token = False  # A node override can suppress the optional grant without providing credential material.
     if is_node:
       tags = self.fetch_node_tags(node_address_eth=sender_eth_address)
-      if isinstance(tags, dict) and len(tags) > 0:
+      if isinstance(tags, dict):
+        protected = STOCK_CREDENTIAL_KEYS | DAUTH_BROKER_PROFILE_KEYS | {
+          comm_key, self.cfg_comms_hosts_key, self.cfg_comms_host_seed_key,  # Include configured routing aliases.
+        }
         for key, value in tags.items():
-          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX):
+          if key == "EE_GITVER" and (value is None or isinstance(value, str) and not value.strip()):
+            omit_git_token = True  # Preserve explicit per-node withholding after the private read below.
+          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX) and key not in protected:
             dauth_data[key] = value
-    # end if is_node
-    # end set node tags
 
     # set supervisor secrets if this is a protocol oracle; dAuth-only secrets
     # are additionally gated by the dAuth oracle registry.
-    if is_node and requester_node_address in oracles:
-      requester_is_dauth_oracle = False
+    requester_is_protocol_oracle = is_node and requester_node_address in oracles
+    requester_is_dauth_oracle = False
+    if requester_is_protocol_oracle:
       try:
         requester_is_dauth_oracle = self.bc.is_dauth_oracle(node_address_eth=sender_eth_address)
       except Exception as e:
@@ -1372,7 +1449,7 @@ class _DauthMixin(object):
         if isinstance(key, str) and len(key) > 0:
           if key in self.cfg_dauth_oracle_only_supervisor_keys and not requester_is_dauth_oracle:
             continue
-          dauth_data[key] = self.os_environ.get(key)
+          dauth_data[key] = environment.get(key)
         # end if
       # end for
       # The oracle-only secret, from this node's process memory and not from its environment (a seed deleted
@@ -1385,8 +1462,29 @@ class _DauthMixin(object):
     else:
       dauth_data["EE_SUPERVISOR"] = False
     # end set supervisor flag
+
+    # Apply the fixed stock recipient tiers even when an override mentioned a more privileged key.
+    allowed_credential_keys = SHARED_CREDENTIAL_KEYS
+    if is_node:
+      allowed_credential_keys |= NODE_CREDENTIAL_KEYS
+    if requester_is_protocol_oracle:
+      allowed_credential_keys |= ORACLE_CREDENTIAL_KEYS
+    if requester_is_dauth_oracle:
+      allowed_credential_keys |= {DAUTH_TUNNEL_KEY}
+    for key in STOCK_CREDENTIAL_KEYS - allowed_credential_keys:
+      dauth_data.pop(key, None)  # Keep fields outside the recipient's tier off the signed reply.
+
+    # Registry-enabled dAuth managers on the admin pipeline may re-serve node-private credentials.
+    if runtime_dauth_credentials is not None and self._is_admin_dauth_issuer():
+      credentials = runtime_dauth_credentials.get_dauth_credentials(self.global_shmem)
+      if credentials is not None:
+        # Snapshot one grant generation. An absent value must never fall back to a stale local copy or tag.
+        selected_keys = dauth_data.keys() & allowed_credential_keys
+        values = credentials.snapshot(selected_keys)
+        dauth_data.update({key: values.get(key) for key in selected_keys})
+
     git_token = dauth_data.get("EE_GITVER")
-    if not isinstance(git_token, str) or not git_token.strip():
+    if omit_git_token or not isinstance(git_token, str) or not git_token.strip():
       dauth_data.pop("EE_GITVER", None)  # Leave a recipient's local update configuration intact.
     # Stale configuration, predefined keys or node tags must not restore retired reply settings.
     for key in tuple(dauth_data):
@@ -1396,6 +1494,29 @@ class _DauthMixin(object):
     if self.cfg_dauth_log_response:
       self.P(f"DAuth returning comm server {dauth_data.get(comm_key)}, {str_allocation_log}")
     return dauth_data
+
+
+  def _is_admin_dauth_issuer(self):
+    """Check whether this plugin belongs to the node's administration pipeline.
+
+    An administrator can configure an additional manager instance on the same pipeline.
+    The endpoint also checks the node's dAuth registry membership.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      True for a dAuth manager on the administration pipeline.
+
+    Examples
+    --------
+    >>> # An instance of DAUTH_MANAGER in admin_pipeline is eligible.
+    """
+    identity = getattr(self, "unique_identification", None)  # Core supplies the pipeline, signature and instance ID.
+    return identity is not None and identity[:2] == (CONST_ADMIN_PIPELINE_NAME, "DAUTH_MANAGER")  # The instance ID may vary.
 
 
   def fill_extra_info(

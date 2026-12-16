@@ -7,6 +7,7 @@ other oracles only aggregate replicated observations for polling.
 """
 # The repair schedule of a completed operation is looked up by age in a sorted tuple.
 import bisect
+import base64
 # A size refusal stays the error admission raises when the save that ends its operation is not confirmed.
 import contextlib
 import copy
@@ -14,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import threading
 from weakref import WeakValueDictionary
 # The call path of an error that stops an operation is logged (function names only).
@@ -25,6 +27,7 @@ from decimal import Decimal, InvalidOperation
 from time import monotonic
 # The verified-fingerprint cache keeps insertion order, so its oldest entry can be dropped first.
 from collections import OrderedDict
+from concurrent.futures import Future
 
 from naeural_core import constants as ct
 from .container_allocations import LEGACY_STACK_RAM, preserve_legacy_stack_ram, redistribution_requirements, volume_capacity_rows
@@ -40,6 +43,13 @@ from extensions.utils.memory_formatter import docker_memory_limits
 from extensions.utils.per_node_config import iter_overlays, normalize_config, PER_NODE_CONFIG_KEYS
 from .selected_secrets import inherit_selections
 from .relink_placement import relink_configs, relink_pipeline
+from .r1db_tunnel_rotation import (
+  R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATION_PHASE, R1DB_TUNNEL_ROTATIONS, R1DB_TUNNELS_DISCONNECTED,
+  R1DB_TUNNEL_FINGERPRINTS, R1DB_TUNNEL_GUARDED_PHASE, R1DB_TUNNEL_WRITE_INTENT,
+  R1DBTunnelPreflightError, R1DBTunnelStageObserved,
+  r1db_tunnel_access, rotate_r1db_tunnels, tunnel_token_secret,
+  failed_r1db_tunnel_fences, require_r1db_fence_coverage, saved_r1db_tunnel_slots,
+)
 # Share the writer activation and local compatibility reader across Oracle API paths.
 from . import r1fs_documents
 from .deployment_evidence import canonical_predecessor, relayable_snapshot, terminal_abort_history, StatelessRelinkLookup
@@ -71,6 +81,7 @@ REVIEWED_START_LOOKAHEAD_MARGIN = 0.25  # Small RPC latency changes should not m
 BLOCKED_RECOVERY_GRACE_PERIODS = 24
 STOP_GRACE_SECONDS = 3600
 BLOCKED_OPERATION_ENDED = "BLOCKED_OPERATION_ENDED"
+CURRENT_PLACEMENT_EDIT_PHASE = "current_placement_edit_v1_"
 # Check for worker receipts that reach an ended paid create after its terminal failure.
 ENDED_CREATE_CLEANUP_CHECK_SECONDS = 60
 class DeploymentAuthenticationError(ValueError):
@@ -78,6 +89,7 @@ class DeploymentAuthenticationError(ValueError):
 
 
 STATELESS_REPLACEMENT = "stateless_replacement_v1"
+FORCE_EDIT_MODE = "force_edit_v1"
 STATELESS_FALLBACK_PREPARATION_PREFIX = "stateless_fallback_v1_"
 FAILED_CREATE_REPLACEMENT = "failed_create_replacement_v1"
 STATELESS_MUTATIONS = (STATELESS_REPLACEMENT, FAILED_CREATE_REPLACEMENT)
@@ -138,6 +150,11 @@ def deployment_operation_phase(operation):
   'accepted'
   """
   phase = operation["phase"]
+  if operation.get("current_placement_edit") is True:
+    phase = phase.removeprefix(CURRENT_PLACEMENT_EDIT_PHASE)  # Keep older coordinators away from the narrower retirement gate.
+  if operation.get(R1DB_TUNNEL_ROTATION) is True:
+    rotation_prefix = R1DB_TUNNEL_GUARDED_PHASE if phase.startswith(R1DB_TUNNEL_GUARDED_PHASE) else R1DB_TUNNEL_ROTATION_PHASE
+    phase = phase.removeprefix(rotation_prefix)  # Only a coordinator that recognizes the wire phase can advance it.
   if operation.get("stateless_fallback") is True and phase.startswith(STATELESS_FALLBACK_PREPARATION_PREFIX):
     return phase.removeprefix(STATELESS_FALLBACK_PREPARATION_PREFIX)  # Older custody cannot stage this operation.
   return phase.removeprefix(_OPERATION_PHASE_PREFIXES.get(operation.get("mutation"), ""))
@@ -350,6 +367,103 @@ def outstanding_handoffs(records):
   return pending
 
 
+def only_published_replacement_stops(pending):
+  """Recognize previous placements knowingly left by completed replacements.
+
+  Parameters
+  ----------
+  pending : dict
+    Output from ``outstanding_handoffs`` for the authenticated job.
+
+  Returns
+  -------
+  bool
+    Whether every unresolved worker came from a successful reviewed replacement.
+
+  Examples
+  --------
+  >>> only_published_replacement_stops({})
+  True
+  """
+  return all(row.get("blocked_phase") == "published_previous" and row.get("mutation") == STATELESS_REPLACEMENT
+             and row.get("kind") == "update" and row.get("phase") == "completed" and row.get("outcome") == "succeeded"
+             for sources in pending.values() for row in sources)
+
+
+def permits_current_placement_edit(plugin, operation, plan, pointer, pending, records):
+  """Verify same-placement retirement and the lineage of historical stops.
+
+  Parameters
+  ----------
+  plugin, operation, plan, pointer, pending, records
+    Oracle, scoped operation and plan, signed prior publication, unresolved workers and candidate history.
+
+  Returns
+  -------
+  bool
+    Whether the edit can retire only the exact current revision and preserve earlier obligations.
+
+  Examples
+  --------
+  >>> permits_current_placement_edit(None, {}, {}, {}, {}, [])
+  False
+  """
+  nodes = operation.get("nodes")
+  reference = operation.get("previous_secret_revision")
+  if (operation.get("kind") != "update" or operation.get("mutation") is not None
+      or not nodes or nodes != operation.get("previous_nodes")
+      or {node.removeprefix(BCct.ADDR_PREFIX) for node in nodes} & {node.removeprefix(BCct.ADDR_PREFIX) for node in pending}
+      or not only_published_replacement_stops(pending)
+      or not isinstance(pointer, dict) or pointer.get("pipeline_cid") != operation.get("previous_pipeline_cid")
+      or pointer.get("operation_id") != operation.get("previous_operation_id")
+      or not isinstance(reference, str) or reference.split(":", 1)[0] != pointer.get("operation_id")
+      or any(config.get("DEEPLOY_SPECS", {}).get("current_target_nodes") != nodes
+             for key in ("configs", "previous_configs") for config in plan[key].values())
+      or not plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
+    return False
+  expected = {row["operation_id"] for rows in pending.values() for row in rows}
+  scope = ("app_id", "network")
+  by_id = {}
+  for row in records:
+    if (isinstance(row, dict) and isinstance(row.get("operation_id"), str)
+        and str(row.get("job_id")) == str(operation["job_id"])
+        and str(row.get("owner", "")).lower() == operation["owner"].lower()
+        and all(row.get(key) == operation.get(key) for key in scope)):
+      by_id.setdefault(row["operation_id"], []).append(row)
+
+  source, revision = pointer["operation_id"], operation.get("previous_revision")
+  later_generation = None
+  while isinstance(source, str) and type(revision) is int and revision > 0:
+    signed = [row for row in by_id.get(source, ()) if _historical_operation_identity(row)
+              and type(row.get("sequence")) is int
+              and plugin.bc.verify(row, return_full_info=True, log_hash_sign_fails=False).valid]
+    row = max(signed, key=lambda value: value["sequence"], default={})
+    generation = row.get("target_revision")
+    restored = reference.endswith(":restore")
+    restored_ok = row.get("outcome") == "failed" and row.get("recovery") == "completed" and row.get("kind") == "update"
+    if (type(generation) is not int or (later_generation is not None and generation >= later_generation)
+        or row.get("previous_revision" if restored else "target_revision") != revision
+        or row.get("phase") != "completed" or not (restored_ok if restored else row.get("outcome") == "succeeded")
+        or any(other != row and other["sequence"] == row["sequence"] for other in signed)):
+      return False
+    if source == pointer["operation_id"]:
+      instance_map = row.get("previous_instances" if restored else "instances", {})
+      if (not _matches_history_publication(row, pointer) or row.get("previous_nodes" if restored else "nodes") != nodes
+          or set(plan["previous_configs"]) != set(nodes)
+          or any({tuple(item) for item in instance_map.get(node, ())} != set(required_instances(config))
+                 for node, config in plan["previous_configs"].items())):
+        return False  # Every current worker must stop the exact instances from the published operation.
+    expected.discard(source)
+    if not expected:
+      return True  # All outstanding bindings are authenticated ancestors of the current publication.
+    reference, previous = row.get("previous_secret_revision"), row.get("previous_revision")
+    if not isinstance(reference, str) or type(previous) is not int or previous >= generation:
+      return False
+    later_generation = generation
+    source, revision = reference.split(":", 1)[0], previous
+  return False
+
+
 def handoff_retirement(row):
   """Identify the exact worker revision a later whole-job stop must retire.
 
@@ -381,13 +495,15 @@ def handoff_retirement(row):
                revision=row["target_revision" if failed else "previous_revision"]))
 
 
-def check_unconfirmed_stateless_worker(row, node, plan):
-  """Check the actual abandoned worker configuration before a stateless move.
+def check_unconfirmed_stateless_worker(row, node, plan, *, force_edit=False):
+  """Check the actual abandoned worker configuration before a reviewed move.
 
   Parameters
   ----------
   row, node, plan
     Signed ordinary placement change, missing worker and the operation’s immutable plan.
+  force_edit : bool, optional
+    Permit local storage under the authenticated Force edit mode.
 
   Returns
   -------
@@ -403,9 +519,37 @@ def check_unconfirmed_stateless_worker(row, node, plan):
   config = ((plan or {}).get(section) or {}).get(node)
   if not config:
     raise RuntimeError("The missing worker's historical placement is unavailable.")
-  if config.get("DEEPLOY_SPECS", {}).get("service_kind"):
+  if not force_edit and config.get("DEEPLOY_SPECS", {}).get("service_kind"):
     raise ValueError("An unconfirmed managed worker cannot use stateless replacement.")
-  stateless_worker_identities(config)  # Ordinary updates can introduce mounts absent from the published pipeline.
+  if force_edit:
+    stateless_worker_identities(config, force_edit=True)  # Still check commands in the historical worker config.
+  else:
+    stateless_worker_identities(config)  # Preserve the released worker helper contract for stateless updates.
+
+
+def force_edit_replica_layout(config):
+  """Describe the saved component slots that a retained worker may keep.
+
+  Parameters
+  ----------
+  config : dict
+    Published or authenticated per-worker configuration with validated IDs.
+
+  Returns
+  -------
+  tuple
+    Stable runner names by slot and complete identities for other components.
+
+  Examples
+  --------
+  >>> force_edit_replica_layout({})
+  ()
+  """
+  return tuple((group["SIGNATURE"], tuple(
+    (instance.get("plugin_name") or instance["INSTANCE_ID"]
+     if group["SIGNATURE"] in CONTAINERIZED_APPS_SIGNATURES else instance["INSTANCE_ID"])
+    for instance in group["INSTANCES"]
+  )) for group in config.get("PLUGINS", []))
 
 
 class DeploymentConflictError(ValueError):
@@ -1038,6 +1182,7 @@ class _DeploymentOperationsMixin:
     self._operations_sent_at = {}
     self._reviewed_start_timing = {}  # Discarded after the rollout leaves the normal readiness phase.
     self._stateless_relink_lookup = StatelessRelinkLookup()  # Keep archive RPCs off the operation worker.
+    self._r1db_provider_attempt = None  # The operation worker owns one background provider request sequence.
     # Keep the last 10,000 verified fingerprints in insertion order; hits do not refresh their position.
     self._verified_operation_records = OrderedDict()
     # The worker thread and the plugin thread both look up and insert: one lock for the cache.
@@ -1486,10 +1631,16 @@ class _DeploymentOperationsMixin:
     1
     """
     prefix = _OPERATION_PHASE_PREFIXES.get(operation.get("mutation"))
+    if operation.get("current_placement_edit") is True:
+      prefix = CURRENT_PLACEMENT_EDIT_PHASE  # The exact STOP barrier must also survive a coordinator downgrade.
     if operation.get("stateless_fallback") is True and phase in ("preparing", "cleaning_up_preparation"):
       prefix = STATELESS_FALLBACK_PREPARATION_PREFIX  # Keep the existing worker-visible dispatch and STOP phases.
     if prefix and phase not in (None, "completed"):
       phase = prefix + phase.removeprefix(prefix)  # Older coordinators cannot dispatch this phase.
+    if operation.get(R1DB_TUNNEL_ROTATION) is True and phase is not None and deployment_operation_phase(
+        dict(operation, phase=phase)) in ("preparing", "accepted", "cleaning_up_preparation"):
+      rotation_prefix = R1DB_TUNNEL_GUARDED_PHASE if R1DB_TUNNEL_WRITE_INTENT in operation else R1DB_TUNNEL_ROTATION_PHASE
+      phase = rotation_prefix + phase  # A previous coordinator cannot mutate a guarded operation after downgrade.
     if operation["coordinator"] != self.bc.address:
       raise ValueError("Only the accepting oracle can advance this operation.")
     # Same phase, no new event, same content as the stored snapshot: nothing durable changed.
@@ -1627,7 +1778,8 @@ class _DeploymentOperationsMixin:
            for record in self._operation_records().values()):
       raise DeploymentConflictError("Deployment or recovery is active; wait before changing this job.")
 
-  def _find_request_operation(self, request, owner, kind, repair_parent=None, *, stateless_handoff=False):
+  def _find_request_operation(self, request, owner, kind, repair_parent=None, *, stateless_handoff=False,
+                              check_current_placement=False):
     """Find an identical request or check whether another operation blocks it.
 
     Check the verified operation records for this owner and job before
@@ -1643,6 +1795,8 @@ class _DeploymentOperationsMixin:
       Kind of deployment operation being admitted.
     repair_parent : str or None, optional
       Active parent operation that may coexist with its own repair request.
+    check_current_placement : bool, optional
+      Defer acknowledged replacement history to the ordinary edit's exact placement check.
 
     Returns
     -------
@@ -1689,8 +1843,10 @@ class _DeploymentOperationsMixin:
                                 and record["phase"] == "completed" and record.get("recovery") == "blocked"
                                 for record in records):
       raise DeploymentConflictError("A previous deployment still has unconfirmed cleanup for this paid job.")
-    if kind == "update" and outstanding_handoffs(records) and not stateless_handoff:
-      raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review stateless replacement or delete the entire job.")
+    if kind == "update" and not stateless_handoff:
+      pending = outstanding_handoffs(records)
+      if pending and not (check_current_placement and only_published_replacement_stops(pending)):
+        raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review replacement or delete the entire job.")
     if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent)
            and not foreign_stateless_child(record, records, terminal=True) for record in records):
       raise DeploymentConflictError("A deployment operation or recovery is already active for this job.")
@@ -1898,6 +2054,13 @@ class _DeploymentOperationsMixin:
       if (operation.get("require_handoff_scope") and action in ("prepare", "status")
           and deployment_operation_phase(operation) == "preparing" and result.get("handoff_scope_confirmed") is not True):
         raise DeploymentCustodyError("The custodian could not confirm the job's handoff scope.")
+      if (operation.get("current_placement_edit") is True and action in ("prepare", "status")
+          and deployment_operation_phase(operation) == "preparing" and result.get("current_placement_edit_confirmed") is not True):
+        raise DeploymentCustodyError("The custodian could not confirm the published placement edit.")
+      if (operation.get(R1DB_TUNNEL_ROTATION) is True and action in ("prepare", "status")
+          and deployment_operation_phase(operation) in ("preparing", "accepted")
+          and result.get(R1DB_TUNNEL_ROTATION) is not True):
+        raise DeploymentCustodyError("The custodian did not confirm R1DB tunnel rotation support.")
       return result
     except RuntimeError as exc:
       # The SDK raises RuntimeError when the request could not be signed, when the call failed or timed out
@@ -2179,6 +2342,17 @@ class _DeploymentOperationsMixin:
       prior_pipeline = repair["prior"]  # Canonical content plus only the reviewed permutations.
       node_aliases = repair["aliases"]
     stored_pipeline = prior_pipeline
+    rotations = (replacement or {}).get(R1DB_TUNNEL_ROTATIONS) or {}
+    if stored_pipeline and self._plugins_have_cockroachdb_instance(stored_pipeline.get("PLUGINS")):
+      slots = saved_r1db_tunnel_slots(self._saved_r1db_allocation(stored_pipeline))
+      if slots:
+        scope = dict(job_id=job_id, app_id=app_id, owner=owner, network=self.evm_network,
+                     previous_pipeline_cid=self._get_pipeline_from_cstore(job_id), previous_revision=previous_revision,
+                     previous_secret_revision=stored_pipeline["DEEPLOY_SPECS"].get("secret_revision"))
+        rows = self._operation_records(job_id=job_id).values()  # Registry and signatures already checked for this source.
+        fences = failed_r1db_tunnel_fences(rows, scope, slots, self._load_operation_plan, lambda row: True)
+        require_r1db_fence_coverage(fences, rotations, slots)
+    rotation_account = r1db_tunnel_access(self, owner)[0] if rotations else None  # Check the owner's settings before reserving work.
     prior_pipeline = relink_pipeline(prior_pipeline, node_aliases or {})
     fallback = bool(replacement and replacement.get("stateless_fallback"))
     historical_parent = None
@@ -2201,6 +2375,9 @@ class _DeploymentOperationsMixin:
     if replacement and not is_create:
       # Use the previous pointer for version and custody checks, with no plan to restart the previous placement.
       previous_secret_revision_to_release = prior_pipeline.get("DEEPLOY_SPECS", {}).get("secret_revision")
+      if replacement["proposal"].get("mode") == FORCE_EDIT_MODE:
+        storage_prior_configs = {node: self._materialize_saved_runner_security(config) for node, config in
+                                 self._previous_deployment_configs(prior_pipeline, reports={}).items() if node in configs}
     if not is_create and not replacement:
       previous_nodes = prior_pipeline.get("DEEPLOY_SPECS", {}).get("current_target_nodes", [])
       if not previous_nodes:
@@ -2298,6 +2475,8 @@ class _DeploymentOperationsMixin:
       for node, config in placement.items():
         self._worker_memory_overrides(config, node)  # Check both starts before an existing workload can be retired.
     plan = dict(configs=configs, previous_configs=previous_configs)
+    if rotations:
+      plan[R1DB_TUNNEL_ROTATIONS] = rotations  # Persist public credential selectors, never the secret material.
     if fallback:
       pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
       unchanged = self._history_pointer(pointer, job_id, cid) if isinstance(pointer, dict) else pointer == cid
@@ -2348,6 +2527,23 @@ class _DeploymentOperationsMixin:
         raise StaleReplacementReviewError("The failed deployment changed during admission.")
       # A missing read must leave even R1FS unchanged. Keep remote I/O outside the shared handoff lock.
       confirmed_source_signature = require_source_erasure(self, source)
+    placement_pointer = None
+    if not is_create and not replacement and not repair:
+      history = [row for row in self._operation_records(job_id=job_id).values()
+                 if row.get("owner", "").lower() == owner.lower()]
+      pending = outstanding_handoffs(history)
+      if pending:
+        pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+        scope = dict(kind="update", mutation=mutation, job_id=job_id, owner=owner, app_id=app_id, network=self.evm_network,
+                     nodes=list(configs), previous_nodes=list(previous_configs), previous_revision=previous_revision,
+                     previous_operation_id=previous_operation_id, previous_secret_revision=previous_secret_revision_to_release,
+                     previous_pipeline_cid=self._get_pipeline_from_cstore(job_id))
+        if (list(configs) != stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]
+            or not permits_current_placement_edit(self, scope, plan, pointer, pending, history)):
+          raise DeploymentConflictError("Unconfirmed previous workers require an edit that keeps the exact current placement. "
+                                        "Review replacement or delete the entire job to change that placement.")
+        placement_pointer = pointer  # Custody can recheck the same signed publication even after a lost commit reply.
+        plan["current_placement_pointer"] = pointer
     # Execution plans use the same gated writer as the canonical job copy.
     plan_cid = r1fs_documents.write_r1fs_document(self.r1fs, plan, "deployment-plan.json")
     if not plan_cid:
@@ -2398,6 +2594,8 @@ class _DeploymentOperationsMixin:
                        reviewed_previous_nodes=proposal["previous_nodes"],
                        unconfirmed_previous_nodes=replacement["unconfirmed_previous_nodes"],
                        replacement_licenses=replacement["licenses"], dispatched_nodes=[])
+      if proposal.get("mode") == FORCE_EDIT_MODE:
+        operation["replacement_mode"] = FORCE_EDIT_MODE  # Authenticate the consent mode with the existing operation identity.
       if proposal["parent"]:
         operation["repair_parent"] = dict(proposal["parent"])
       if fallback:
@@ -2410,8 +2608,15 @@ class _DeploymentOperationsMixin:
       if predecessor:
         # Pin the authority observed at admission. A review's repair parent can name another attempt.
         operation["predecessor_pointer_signature"] = predecessor["pointer"]["EE_SIGN"]
+      if rotations:
+        operation[R1DB_TUNNEL_ROTATION] = True
+        operation[R1DB_TUNNEL_WRITE_INTENT] = False  # Older accepted snapshots have no proof of being pre-write.
+        operation["phase"] = R1DB_TUNNEL_GUARDED_PHASE + operation["phase"]
     if plan.get("handoff_previous"):
       operation["handoff_previous_nodes"] = sorted(plan["handoff_previous"])  # Covers only immutable published paths.
+    if placement_pointer is not None:
+      operation["current_placement_edit"] = True  # Require exact retirement evidence and independent custody confirmation.
+      operation["phase"] = CURRENT_PLACEMENT_EDIT_PHASE + operation["phase"]
     if node_aliases and stored_pipeline:
       # Preserve the physical source before relinking the restore/retire plan to its confirmed address.
       operation["published_previous_nodes"] = list(stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"])
@@ -2450,13 +2655,16 @@ class _DeploymentOperationsMixin:
           refusal = self._refused_replacement_request(request, owner)
           if refusal:
             return self._replacement_refusal_response(refusal)
-          current, _ = self._stateless_replacement_proposal(request["job_id"], owner)
+          current, _ = self._stateless_replacement_proposal(
+            request["job_id"], owner, **({"force_edit": True} if proposal.get("mode") == FORCE_EDIT_MODE else {}),
+          )
           # A presence check for a different source cannot authorize this replacement, even if the public fields match.
           if (current["coordinator"] != replacement["preferred_coordinator"]
               or not self._matches_stateless_replacement_review(current, proposal)):
             raise StaleReplacementReviewError("The previous placement changed during replacement review.")
           if fallback:
-            self._save_operation(operation, message="Preparing stateless replacement while its previous coordinator is unavailable.")
+            mode = "Force edit" if operation.get("replacement_mode") == FORCE_EDIT_MODE else "stateless replacement"
+            self._save_operation(operation, message=f"Preparing {mode} while its previous coordinator is unavailable.")
           elif parent:
             existing = self._hold_repair_parent(operation, replacement)
             if existing:
@@ -2464,7 +2672,17 @@ class _DeploymentOperationsMixin:
           else:
             if self._get_pipeline_from_cstore(job_id) != operation["previous_pipeline_cid"]:
               raise StaleReplacementReviewError("The published job changed during replacement review.")
-            self._save_operation(operation, message="Preparing stateless replacement.")
+            mode = "Force edit" if operation.get("replacement_mode") == FORCE_EDIT_MODE else "stateless replacement"
+            self._save_operation(operation, message=f"Preparing {mode}.")
+      elif placement_pointer is not None:
+        from .job_repair import HANDOFF_LOCK
+        with HANDOFF_LOCK:
+          existing = self._find_request_operation(request, owner, "update", check_current_placement=True)
+          if existing:
+            return self._accepted_operation_response(existing)
+          if self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id)) != placement_pointer:
+            raise DeploymentConflictError("The published job changed; refresh before updating.")
+          self._save_operation(operation, message="Preparing an edit of the currently published placement.")
       else:
         self._save_operation(operation, message="Preparing durable deployment data.")
       self._deployment_secret_request(
@@ -2472,10 +2690,16 @@ class _DeploymentOperationsMixin:
         previous_new_secrets=previous_new_secrets if previous_configs else None,
         identity_aliases=[[list(current), list(source)] for current, source in (identity_aliases or {}).items()],
         node_aliases=[[old, new] for old, new in (node_aliases or {}).items()],
+        # This is the one admitted preparation request. Exact retries read its protected stage.
+        **({"r1db_tunnel_account": rotation_account,
+            "r1db_tunnel_secrets": {provider_id: base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+                                   for provider_id in rotations}} if rotations else {}),
       )
       if self.time() >= operation["preparation_deadline"]:
         self._expire_deployment_preparation(operation)
       else:
+        if rotations:
+          operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout  # Start the preflight window at acceptance.
         self._save_operation(operation, "accepted", "Deployment accepted.")
     except DauthSecretRecordTooLarge as exc:
       # The preparation ends now: dAuth accepts the cleanup of an operation only past its preparation deadline
@@ -2688,7 +2912,8 @@ class _DeploymentOperationsMixin:
     reports = {node: report for node, report in reports.items() if node not in forks
                and ("stop_disposition" not in report or (attempt == "deploy" and node not in admitted
                                                          and failed_deploy_stopped(operation, node, report)))}
-    if attempt == "retire" and operation.get("mutation") in ("node_relink", "same_host_repair_v1", RESOURCE_REDISTRIBUTION):
+    if attempt == "retire" and (operation.get("current_placement_edit") is True
+                               or operation.get("mutation") in ("node_relink", "same_host_repair_v1", RESOURCE_REDISTRIBUTION)):
       # Filter after selecting the newest signature so an older stop cannot hide later contradictory evidence.
       reports = {node: report for node, report in reports.items() if report.get("status") != "stopped"
                  or report_confirms_retirement(report, operation["previous_instances"].get(node))}
@@ -2708,7 +2933,11 @@ class _DeploymentOperationsMixin:
       metadata.update(action="start_repaired_worker_v1", parent_operation_id=operation["repair_parent"]["operation_id"],
                       previous_revision=operation["previous_revision"])
     if action == "start" and operation.get("mutation") in STATELESS_MUTATIONS:
-      metadata["action"] = "start_stateless_replacement_v1"  # Old workers cannot interpret this as an ordinary start.
+      if "replacement_mode" in operation and operation["replacement_mode"] != FORCE_EDIT_MODE:
+        raise ValueError("Unsupported reviewed replacement mode.")
+      # Released workers cannot interpret a Force edit command as a stateless or ordinary start.
+      metadata["action"] = ("start_force_edit_v1" if operation.get("replacement_mode") == FORCE_EDIT_MODE
+                            else "start_stateless_replacement_v1")
     return metadata
 
   def _query_stateless_abort(self, operation, nodes):
@@ -3146,6 +3375,183 @@ class _DeploymentOperationsMixin:
     except (KeyError, ValueError, TypeError, OverflowError, InvalidOperation, OSError, RuntimeError):
       return None, False  # Unknown telemetry leaves the bounded recovery deadline running.
 
+  def _start_r1db_provider_attempt(self, operation, plan, access, staged, *, preflight_only=False, preflight=None):
+    """Run the single admitted provider cutover off the operations worker.
+
+    Parameters
+    ----------
+    operation, plan, access, staged
+      Accepted operation, public move plan, management settings and verified protected stage.
+    preflight_only : bool, optional
+      Read provider state for all moved slots without writing.
+    preflight : tuple, optional
+      Checked provider state consumed immediately after saving the first write intent.
+
+    Returns
+    -------
+    None
+      Registers a future for the operation worker to consume after provider I/O.
+
+    Examples
+    --------
+    >>> coordinator._start_r1db_provider_attempt(operation, plan, settings, stage)  # doctest: +SKIP
+    """
+    future = Future()
+    disconnected = operation.get(R1DB_TUNNELS_DISCONNECTED) is True
+
+    def cutover():
+      try:
+        result = rotate_r1db_tunnels(
+          self.requests, self.cfg_base_cloudflare_url, access, plan[R1DB_TUNNEL_ROTATIONS], staged.get("secrets"), staged.get("previous"),
+          disconnected=disconnected, stopping=self._deployment_operations_stop.is_set,
+          preflight_only=preflight_only, preflight=preflight,
+        )
+        # Carry the exact preflight inputs to the following cutover without persisting private provider data.
+        future.set_result((access[0], (access, staged, result) if preflight_only else result))
+      except Exception as exc:
+        future.set_exception(exc)
+      finally:
+        self._deployment_operations_event.set()
+
+    thread = threading.Thread(target=cutover, name="deeploy-r1db-provider", daemon=True)
+    thread.start()
+    self._r1db_provider_attempt = (operation["operation_id"], future, thread, preflight_only)
+
+  def _finish_r1db_tunnel_rotation(self, operation, plan=None):
+    """Advance the admitted R1DB move through provider cutover and custody.
+
+    Parameters
+    ----------
+    operation : dict
+      The accepted coordinator-owned operation.
+    plan : dict or None, optional
+      The immutable slot plan if already loaded.
+
+    Returns
+    -------
+    dict or None
+      The immutable plan once the grant is confirmed, otherwise a pending or failed attempt.
+
+    Examples
+    --------
+    >>> coordinator._finish_r1db_tunnel_rotation(operation, plan)  # doctest: +SKIP
+    """
+    attempt = getattr(self, "_r1db_provider_attempt", None)
+    queued = attempt is not None and attempt[0] != operation["operation_id"]
+    own_attempt = attempt is not None and not queued
+    in_flight = own_attempt and not attempt[1].done()
+    if in_flight and not attempt[3]:
+      return  # Keep the reservation while this future can still write.
+    proof = {key: operation[key] for key in ("operation_id", "plan_cid", "coordinator")}
+    file_id = hashlib.sha256(operation["operation_id"].encode()).hexdigest()
+    folder = self.log.get_data_folder()
+    path = os.path.join(folder, f"deeploy-r1db-disconnected-{file_id}.json")
+    intent_path = os.path.join(folder, f"deeploy-r1db-intent-{file_id}.json")
+    unwritten = False  # Unknown history, unreadable proof or earlier writes can never expire as a preflight.
+    try:
+      if operation.get(R1DB_TUNNEL_WRITE_INTENT) is False and operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
+        try:
+          with open(intent_path, encoding="utf-8") as stream:
+            intent = json.load(stream)
+        except FileNotFoundError:
+          unwritten = not os.path.exists(path)  # Keep any existing disconnect proof even after replica rollback.
+        else:
+          if intent != proof:
+            raise ValueError("The local R1DB write intent could not be verified.")
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True
+          self._save_operation(operation, message="R1DB tunnel write intent recovered from local storage.")
+      if own_attempt and not in_flight:
+        if unwritten and isinstance(attempt[1].exception(), R1DBTunnelStageObserved):
+          # Keep the completed observation until it is durable, even if persistence fails on this pass.
+          self._save_cache_file_strict(intent_path, proof, as_json=True)
+          unwritten = False
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True
+          self._save_operation(operation, message="A staged R1DB tunnel credential was already active at the provider.")
+          attempt = None  # The next provider attempt will recheck the complete allocation.
+        self._r1db_provider_attempt = None
+      if unwritten and self.time() >= operation["deadline"]:
+        self._fail_r1db_tunnel_preflight(operation, "R1DB_TUNNEL_PREFLIGHT_TIMED_OUT",
+                                         "The R1DB tunnel checks did not finish in time.")
+        return
+      if queued or in_flight:
+        return  # A running read cannot authorize a provider write after this operation expires.
+      if plan is None:
+        plan = self._load_operation_plan(operation)
+      # This disk proof precedes custody activation and survives a restart before the next CStore flush.
+      if operation.get(R1DB_TUNNELS_DISCONNECTED) is not True and os.path.exists(path):
+        with open(path, encoding="utf-8") as stream:
+          saved = json.load(stream)
+        fingerprints = saved.pop(R1DB_TUNNEL_FINGERPRINTS, None) if isinstance(saved, dict) else None
+        if (saved != proof or not isinstance(fingerprints, dict) or set(fingerprints) != set(plan[R1DB_TUNNEL_ROTATIONS])
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in fingerprints.values())):
+          raise ValueError("The local R1DB disconnect proof could not be verified.")
+        if operation.get(R1DB_TUNNEL_WRITE_INTENT) is False:
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True  # A disconnect proof also establishes prior writes.
+        operation[R1DB_TUNNELS_DISCONNECTED] = True
+        operation[R1DB_TUNNEL_FINGERPRINTS] = fingerprints
+        self._save_operation(operation, message="R1DB tunnel disconnection recovered from local storage.")
+      check_replacement_placement(self, operation)  # Reconfirm current payment and exact recipient licenses.
+      if self._get_pipeline_from_cstore(operation["job_id"]) != operation["previous_pipeline_cid"]:
+        raise R1DBTunnelPreflightError("The current R1DB deployment changed before tunnel cutover.")
+      if attempt is None:
+        status = self._deployment_secret_request("status", operation)
+        if status.get("r1db_rotation_active") is not True:
+          encrypted = status.get("encrypted_r1db_rotation")
+          staged = json.loads(self.bc.decrypt_str(str_b64data=encrypted, str_sender=status["EE_SENDER"]))
+          if not isinstance(staged, dict) or staged.get("plan_cid") != operation["plan_cid"]:
+            raise ValueError("The staged R1DB provider credentials do not match the admitted plan.")
+          access = r1db_tunnel_access(self, operation["owner"])  # Reread settings so the operator can repair access.
+          if access[0] != staged.get("account"):
+            raise R1DBTunnelPreflightError("The current Cloudflare account differs from the admitted R1DB account. Check the job owner's account in Tunnels.")
+          self._start_r1db_provider_attempt(operation, plan, access, staged, preflight_only=unwritten)
+          return
+      else:
+        account, result = attempt[1].result()
+        if unwritten:
+          access, staged, preflight = result
+          current_access = r1db_tunnel_access(self, operation["owner"])
+          if current_access[0] != account:
+            raise R1DBTunnelPreflightError("The current Cloudflare account differs from the admitted R1DB account. Check the job owner's account in Tunnels.")
+          if current_access != access:
+            raise RuntimeError("Cloudflare credentials changed during R1DB tunnel checks.")
+          if self.time() >= operation["deadline"]:
+            self._fail_r1db_tunnel_preflight(operation, "R1DB_TUNNEL_PREFLIGHT_TIMED_OUT",
+                                             "The R1DB tunnel checks did not finish in time.")
+            return
+          # A single durable intent covers all approved slots, including partial or ambiguous provider writes.
+          self._save_cache_file_strict(intent_path, proof, as_json=True)
+          unwritten = False
+          operation[R1DB_TUNNEL_WRITE_INTENT] = True
+          self._save_operation(operation, message="R1DB tunnel cutover authorized after provider checks.")
+          self._start_r1db_provider_attempt(operation, plan, access, staged, preflight=preflight)
+          return
+        tokens = result
+        if operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
+          fingerprints = {provider_id: hashlib.sha256(tunnel_token_secret(token, account, provider_id)).hexdigest()
+                          for provider_id, token in tokens.items()}
+          # A later reviewed retry can prove a failed rollout's live provider credential without reclaiming its grant.
+          self._save_cache_file_strict(path, dict(proof, **{R1DB_TUNNEL_FINGERPRINTS: fingerprints}), as_json=True)
+          operation[R1DB_TUNNELS_DISCONNECTED] = True
+          operation[R1DB_TUNNEL_FINGERPRINTS] = fingerprints
+          self._save_operation(operation, message="Moved R1DB tunnel credentials rotated and old connectors disconnected.")
+        status = self._deployment_secret_request("status", operation, r1db_tunnel_tokens=tokens)
+      if status.get("r1db_rotation_active") is not True or operation.get(R1DB_TUNNELS_DISCONNECTED) is not True:
+        raise ValueError("The custodian could not confirm the fenced R1DB grant.")
+    except Exception as exc:
+      if unwritten and isinstance(exc, R1DBTunnelPreflightError):
+        self._fail_r1db_tunnel_preflight(operation, "R1DB_TUNNEL_PREFLIGHT_FAILED", str(exc))
+        return
+      message = ("Waiting for Cloudflare to confirm the saved R1DB tunnel checks. Check the job owner's credentials in Tunnels."
+                 if unwritten else "Waiting for R1DB tunnel rotation and disconnection. Moved slots can be temporarily unavailable. "
+                 "Check the job owner's Cloudflare credentials and restore access to the saved tunnels in Tunnels. "
+                 "The same Force edit will resume when the provider can confirm the cutover.")
+      operation["error"] = dict(code="R1DB_TUNNEL_ROTATION_PENDING", message=message, retryable=True)
+      self._save_operation(operation, message=message)  # Preserve public progress across retries without provider data.
+      raise DeploymentCustodyError(message) from None  # Use the existing paced retry for unavailable custody.
+    operation["error"] = None  # Readiness gets a fresh deadline once the provider and custody gates are both clear.
+    operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout
+    return plan
+
   def _advance_deployment_operation(self, operation):
     """Advance the eligible operation by one coordinator pass.
 
@@ -3200,16 +3606,23 @@ class _DeploymentOperationsMixin:
       self._expire_deployment_preparation(operation)
     self._replicate_operation(operation)
     if deployment_operation_phase(operation) == "cleaning_up_preparation":
+      if operation.get(R1DB_TUNNEL_WRITE_INTENT) is False and self.time() < operation["preparation_deadline"]:
+        return  # Honor the original prepare cutoff before revoking the unused R1DB stage.
       self._deployment_secret_request("revoke", operation, active_attempt=None)
       operation["recovery"] = "completed"
       self._save_operation(operation, "completed", "Incomplete deployment preparation cleaned up.")
       return
     if deployment_operation_phase(operation) == "preparing":
       return self._finish_deployment_preparation(operation)
-    plan = self._load_operation_plan(operation)
+    phase = deployment_operation_phase(operation)
+    if phase == "accepted" and operation.get(R1DB_TUNNEL_ROTATION) is True:
+      plan = self._finish_r1db_tunnel_rotation(operation)
+      if plan is None:
+        return  # No worker command can bypass the provider fence.
+    else:
+      plan = self._load_operation_plan(operation)
     configs = plan["configs"]
     reports = self._node_operation_reports(operation, "deploy")
-    phase = deployment_operation_phase(operation)
     resume_replacement = False
     if phase == "accepted":
       next_phase = "retiring_previous" if operation["kind"] == "update" and not replacing else "waiting_for_readiness"
@@ -3230,17 +3643,27 @@ class _DeploymentOperationsMixin:
       missing = [node for node in plan["previous_configs"] if retired.get(node, {}).get("status") != "stopped"]
       if operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
         # A pre-upgrade coordinator may already have queued another ordinary edit while B's stop was unknown.
-        earlier = (row for row in self._operation_records(job_id=operation["job_id"]).values()
+        earlier = [row for row in self._operation_records(job_id=operation["job_id"]).values()
                    if row.get("owner", "").lower() == operation["owner"].lower()
-                   and row["operation_id"] != operation["operation_id"])
+                   and row["operation_id"] != operation["operation_id"]]
         unresolved = outstanding_handoffs(earlier)
-        if unresolved:
+        current_placement_edit = operation.get("current_placement_edit") is True
+        if current_placement_edit:
+          pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
+          safe_scope = (pointer == plan.get("current_placement_pointer")
+                        and not any(row["phase"] != "completed" and not foreign_stateless_child(row, earlier, terminal=True)
+                                    for row in earlier)
+                        and permits_current_placement_edit(self, operation, plan, pointer, unresolved, earlier))
+        else:
+          safe_scope = not unresolved
+        if not safe_scope:
           # A legacy in-flight operation may already have sent any planned STOP.
           attempted = set(operation.get("retirement_dispatched_nodes", plan["previous_configs"])) | set(retired)
           if "retirement_dispatched_nodes" in operation:
             operation["retirement_dispatched_nodes"] = sorted(attempted)
           operation["blocked_before_rollout"] = True  # No target revision has been started in the retirement phase.
-          message = "A previous placement still has unconfirmed workers: " + ", ".join(sorted(unresolved))
+          message = ("The authenticated current placement changed before retirement." if current_placement_edit
+                     else "A previous placement still has unconfirmed workers: " + ", ".join(sorted(unresolved)))
           self._end_blocked_operation(operation, attempted.intersection(missing), message=message)
           return  # Neither a fresh start nor automatic restoration is authorized by the queued ordinary request.
       if not missing:
@@ -3514,6 +3937,8 @@ class _DeploymentOperationsMixin:
     evidence = "readiness" if phase == "restoring_previous" else "shutdown"
     # Explain which confirmation the coordinator was missing in the event and the public error.
     message = message or "The operation ended before confirming {} on every required worker.".format(evidence)
+    if operation.get(R1DB_TUNNELS_DISCONNECTED) is True:
+      message += " The previous revision remains published and its moved R1DB tunnel is already fenced."
     # Record failure while distinguishing the unfinished cleanup from the ended execution.
     operation.update(outcome="failed", recovery="blocked", blocked_phase=phase, unconfirmed_nodes=missing,
                      error=dict(code=BLOCKED_OPERATION_ENDED, message=message, retryable=False))
@@ -3681,6 +4106,8 @@ class _DeploymentOperationsMixin:
     >>> plugin._fail_deployment_rollout(operation, "INSTANCE_FAILED", "A required instance failed.")  # doctest: +SKIP
     """
     started = self.time()  # Bind cleanup to the phase deadline in force when the rollout failed.
+    if operation.get(R1DB_TUNNELS_DISCONNECTED) is True:
+      message += " The previous revision remains published and its moved R1DB tunnel is already fenced."
     operation.update(error=dict(code=code, message=message, retryable=False), recovery="in_progress",
                      recovery_started_at=started, recovery_deadline=started + self.cfg_deployment_readiness_timeout)
     self._save_operation(operation, "stopping_failed_rollout", "Cleaning up the failed rollout.")
@@ -3711,11 +4138,12 @@ class _DeploymentOperationsMixin:
     self._save_operation(operation, "restoring_previous", message)
 
   def _expire_deployment_preparation(self, operation,
-                                     message="Deployment preparation did not complete; the running revision is unchanged."):
+                                     message="Deployment preparation did not complete; the running revision is unchanged.",
+                                     *, code="ADMISSION_PREPARATION_FAILED"):
     """Record deadline failure before waiting for plan or secret cleanup.
 
-    Marks the operation failed with the error ``ADMISSION_PREPARATION_FAILED`` (not retryable) and saves it in
-    the "cleaning_up_preparation" phase, in which the worker asks dAuth to revoke whatever was staged.
+    Saves the operation in the "cleaning_up_preparation" phase, in which the worker asks dAuth to revoke
+    whatever was staged.
 
     Parameters
     ----------
@@ -3724,6 +4152,8 @@ class _DeploymentOperationsMixin:
     message : str, optional
       The error's text. The default says that the preparation did not complete; admission passes the SDK's text
       of a secret record refused for its size.
+    code : str, optional
+      The non-retryable operation error code.
 
     Returns
     -------
@@ -3741,13 +4171,35 @@ class _DeploymentOperationsMixin:
     ('cleaning_up_preparation', 'ADMISSION_PREPARATION_FAILED')
     """
     operation.update(outcome="failed", recovery="in_progress", error=dict(
-      code="ADMISSION_PREPARATION_FAILED",
+      code=code,
       # The caller's text: a size refusal gets the SDK's text in place of "did not complete".
       message=message,
       retryable=False,
     ))
     self._save_operation(operation, "cleaning_up_preparation",
                          "Deployment preparation expired; secret cleanup is pending.")
+
+  def _fail_r1db_tunnel_preflight(self, operation, code, message):
+    """Clean up the unused stage of a failed R1DB provider preflight.
+
+    Parameters
+    ----------
+    operation : dict
+      Accepted operation with proof that no provider mutation was authorized.
+    code, message : str
+      Public classification and sanitized failure text.
+
+    Returns
+    -------
+    None
+      Persists a failed outcome and schedules custody cleanup.
+
+    Examples
+    --------
+    >>> coordinator._fail_r1db_tunnel_preflight(operation, code, message)  # doctest: +SKIP
+    """
+    self._expire_deployment_preparation(operation, f"{message} This Force edit stopped before changing Cloudflare. "
+                                        "After cleanup, review and sign a fresh Force edit to try again.", code=code)
 
   def _finish_deployment_preparation(self, operation):
     """Recover complete preparation only while its deadline still permits it."""
@@ -3928,6 +4380,10 @@ class _DeploymentOperationsMixin:
       if finished.is_set():
         self._deployment_preparations.pop(operation_id)
     own = [copy.deepcopy(operation) for operation in self._operation_records(own_only=True).values()]
+    attempt = getattr(self, "_r1db_provider_attempt", None)
+    if attempt and attempt[1].done() and not any(op["operation_id"] == attempt[0]
+                                                and deployment_operation_phase(op) == "accepted" for op in own):
+      self._r1db_provider_attempt = None  # A removed or superseded operation no longer holds the provider queue.
     self._reviewed_start_timing = {
       operation["operation_id"]: self._reviewed_start_timing[operation["operation_id"]]
       for operation in own
@@ -3950,7 +4406,9 @@ class _DeploymentOperationsMixin:
         continue
       # (failures in a row, time of the last one, seconds to wait) after a failed dAuth custody call, else None.
       pause = self._custody_retry.get(operation["operation_id"])
-      if pause and 0 <= self.time() - pause[1] < pause[2]:
+      preflight_due = (operation.get(R1DB_TUNNEL_WRITE_INTENT) is False
+                       and deployment_operation_phase(operation) == "accepted" and self.time() >= operation["deadline"])
+      if pause and not preflight_due and 0 <= self.time() - pause[1] < pause[2]:
         # Do not call the same dAuth server again yet; only this operation waits, the pass goes on with the
         # next one. A clock step backwards ends the wait, as for the other throttles in this file.
         continue
@@ -4251,6 +4709,13 @@ class _DeploymentOperationsMixin:
               "target_revision", "previous_revision", "phase", "outcome", "recovery",
               "coordinator", "created_at", "updated_at", "error")
     result = {key: copy.deepcopy(operation.get(key)) for key in fields}
+    if operation.get("replacement_mode") == FORCE_EDIT_MODE:
+      result["replacement_mode"] = FORCE_EDIT_MODE  # Clients can describe the approval without changing historical mutation tags.
+    if operation.get(R1DB_TUNNEL_ROTATION) is True:
+      fenced = operation.get(R1DB_TUNNELS_DISCONNECTED) is True
+      result[R1DB_TUNNELS_DISCONNECTED] = fenced
+      result["r1db_tunnel_recovery_available"] = (fenced and phase == "completed" and operation.get("outcome") == "failed"
+                                                   and not operation.get("abandoned_deploy_revocation_pending"))
     if phase == "completed" and operation.get("credential_rotation_required") is True:
       # Report the first legacy-copy migration only after its custody publication completed.
       result["credential_rotation_required"] = True
