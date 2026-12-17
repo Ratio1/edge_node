@@ -35,7 +35,7 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.effects import EffectState
 from ..tenancy.job_artifacts import checked_job_snapshot, validate_snapshot_mode, TenantJobArtifacts
 from ..tenancy.administration import AdministrationDenied
-from ..tenancy.ports import AuditStoreError, TenantStoreError
+from ..tenancy.ports import TenantStoreError
 from .event_redaction import stable_hmac_pseudonym, strip_sensitive_fields
 # RM-120 phase 5: finding classification moved to the shared evidence engine; the names stay
 # importable from here for the callers and tests that reach them through this module.
@@ -817,7 +817,7 @@ def build_rulebook_assessment(
 
 
 def generate_rulebook_assessment(owner, job_id, profile_id=DEFAULT_RULEBOOK_PROFILE_ID, pass_nr=None,
-                                 persist=True, force=True, *, checked_job=_UNSET, ledger=None, on_validated=None):
+                                 persist=True, force=True, *, checked_job=_UNSET, ledger=None):
   result = build_rulebook_assessment(
     owner,
     job_id,
@@ -826,12 +826,9 @@ def generate_rulebook_assessment(owner, job_id, profile_id=DEFAULT_RULEBOOK_PROF
     include_review=not persist,
     checked_job=checked_job,
   )
-  record_failure = True
-  if on_validated is not None:
-    record_failure = on_validated(result, persist, force, bool(persist and _profile(profile_id))) is not False
   if result.get("status") != "ok":
     profile = _profile(profile_id)
-    if profile and persist and record_failure:
+    if profile and persist:
       _write_assessment_meta(
         owner,
         job_id,
@@ -1553,16 +1550,6 @@ def _sanitize_review_patch(owner, answers, actor, note):
   return sanitized_answers, actor, note, now
 
 
-def _review_change_payload(state):
-  payload = state.to_dict()
-  payload.pop("updated_at", None)
-  payload["answers"] = {
-    question_id: {key: value for key, value in answer.items() if key != "updated_at"}
-    for question_id, answer in payload.get("answers", {}).items()
-  }
-  return payload
-
-
 def _put_review_with_audit(
   owner,
   repo,
@@ -1574,7 +1561,6 @@ def _put_review_with_audit(
   changed_question_ids,
   event_type,
   ledger=None,
-  before_draft=None,
 ):
   previous_answers = (previous.to_dict().get("answers") if previous else {}) or {}
   current_answers = (state.to_dict().get("answers") if state else {}) or {}
@@ -1582,25 +1568,7 @@ def _put_review_with_audit(
     # Revalidate immediately before the review state changes, then record it: this put and the
     # audit append below are not atomic, so a failure between them must never report "no trace".
     ledger.checkpoint()
-  change = _review_change_payload(state)
-  if before_draft is not None:
-    before_draft({"transition": "save", "profile_id": profile["profile_id"],
-                  "review_revision": state.review_revision - 1, "draft": change})
-  decision = None
-  if hasattr(owner, "_log_audit_event"):
-    decision = owner._log_audit_event(event_type, {
-      "job_id": job_id, "profile_id": profile["profile_id"],
-      "actor": state.reviewer, "review_state": state.review_state, "review_revision": state.review_revision,
-      "changed_question_ids": list(changed_question_ids or []),
-      "change_payload": change,
-    })
-  try:
-    review_payload = repo.put_rulebook_review(state)
-  except Exception:
-    if isinstance(decision, dict) and type(decision.get("seq")) is int and decision["seq"] > 0:
-      owner._log_audit_event(event_type + "_failed", {"job_id": job_id, "actor": state.reviewer,
-        "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
-    raise
+  review_payload = repo.put_rulebook_review(state)
   if ledger is not None:
     ledger.record(EffectState.PERSISTED)
   audit_payload = repo.append_rulebook_review_audit(RulebookReviewAuditEntry(
@@ -1616,6 +1584,14 @@ def _put_review_with_audit(
     timestamp=state.updated_at,
     review_revision=state.review_revision,
   ))
+  if hasattr(owner, "_log_audit_event"):
+    owner._log_audit_event(event_type, {
+      "job_id": job_id,
+      "profile_id": profile["profile_id"],
+      "review_state": state.review_state,
+      "review_revision": state.review_revision,
+      "changed_question_ids": list(changed_question_ids or []),
+    })
   return review_payload, audit_payload
 
 
@@ -1629,7 +1605,6 @@ def save_rulebook_review_draft(
   checked_job=_UNSET,
   ledger=None,
   expected_review_revision=None,
-  before_draft=None,
 ):
   profile = _profile(profile_id)
   if not profile:
@@ -1720,11 +1695,8 @@ def save_rulebook_review_draft(
         state=state,
         changed_question_ids=changed,
         event_type="rulebook_review_draft_saved",
-        before_draft=before_draft,
         ledger=ledger,
       )
-    except (AdministrationDenied, AuditStoreError):
-      raise
     except Exception:
       return _submission_error(
         "review_draft_save_failed",
@@ -2028,16 +2000,14 @@ def submit_rulebook_review(
     assessment = built["assessment"]
     fingerprint = built["fingerprint"]
 
-    if pending and pending.get("fingerprint") != fingerprint:
-      return _submission_error(
-        "submission_idempotency_conflict",
-        job_id,
-        profile["profile_id"],
-        "The pending submission no longer matches the canonical review snapshot.",
-      )
-    if ledger is not None:
-      ledger.checkpoint()
     if pending:
+      if pending.get("fingerprint") != fingerprint:
+        return _submission_error(
+          "submission_idempotency_conflict",
+          job_id,
+          profile["profile_id"],
+          "The pending submission no longer matches the canonical review snapshot.",
+        )
       pending = {
         **pending,
         "attempt_count": int(pending.get("attempt_count", 1) or 1) + 1,
@@ -2410,20 +2380,7 @@ def _update_rulebook_review_locked(
     # for the control to land in one helper and be missed in the other -- and the first attempt
     # missed it at both.
     ledger.checkpoint()
-  decision = None
-  if hasattr(owner, "_log_audit_event"):
-    decision = owner._log_audit_event("rulebook_review_updated", {
-      "job_id": job_id, "profile_id": profile["profile_id"],
-      "actor": state.reviewer, "review_state": review_state, "review_revision": state.review_revision,
-      "changed_question_ids": changed, "change_payload": _review_change_payload(state),
-    })
-  try:
-    review_payload = repo.put_rulebook_review(state)
-  except Exception:
-    if isinstance(decision, dict) and type(decision.get("seq")) is int and decision["seq"] > 0:
-      owner._log_audit_event("rulebook_review_updated_failed", {"job_id": job_id, "actor": state.reviewer,
-        "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
-    raise
+  review_payload = repo.put_rulebook_review(state)
   if ledger is not None:
     ledger.record(EffectState.PERSISTED)
   audit_payload = repo.append_rulebook_review_audit(RulebookReviewAuditEntry(
@@ -2439,6 +2396,14 @@ def _update_rulebook_review_locked(
     timestamp=now,
     review_revision=state.review_revision,
   ))
+  if hasattr(owner, "_log_audit_event"):
+    owner._log_audit_event("rulebook_review_updated", {
+      "job_id": job_id,
+      "profile_id": profile["profile_id"],
+      "review_state": review_state,
+      "review_revision": state.review_revision,
+      "changed_question_ids": changed,
+    })
   return {
     "status": "ok",
     "job_id": job_id,

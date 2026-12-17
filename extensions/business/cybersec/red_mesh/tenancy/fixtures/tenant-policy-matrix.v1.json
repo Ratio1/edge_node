@@ -47,9 +47,6 @@
       "reports:export",
       "reports:review",
       "reports:view",
-      "signing_policy:update",
-      "signing_policy:view",
-      "signing_policy_default:manage",
       "tasks:launch",
       "tasks:stop",
       "tasks:update",
@@ -68,7 +65,6 @@
       "reports:export",
       "reports:review",
       "reports:view",
-      "signing_policy:view",
       "tenant_users:manage"
     ],
     "tenant_pentester": [

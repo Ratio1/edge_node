@@ -52,7 +52,7 @@ def _delete_job_record(owner, job_id):
   _job_repo(owner).delete_job(job_id)
 
 
-def _foreign_launcher_error(owner, job_id, job_specs, action, actor=None):
+def _foreign_launcher_error(owner, job_id, job_specs, action):
   launcher = job_specs.get("launcher") if isinstance(job_specs, dict) else None
   if not launcher or launcher == getattr(owner, "ee_addr", None):
     return None
@@ -60,7 +60,6 @@ def _foreign_launcher_error(owner, job_id, job_specs, action, actor=None):
   owner._log_audit_event(f"job_{action}_owner_rejected", {
     "job_id": job_id,
     "writer": getattr(owner, "ee_addr", None),
-    **({"actor": actor} if actor else {}),
   })
   return {
     "error": "job_launcher_mismatch",
@@ -71,32 +70,6 @@ def _foreign_launcher_error(owner, job_id, job_specs, action, actor=None):
   }
 
 
-def stop_refusal(owner, job_id, job, actor=None):
-  """The refusal `stop_and_delete_job` would give an admitted snapshot, normalized as the service does; else
-  None. No job effect; a foreign launcher is still logged and audited (under `actor`)."""
-  if not isinstance(job, dict):
-    return None
-  _, job = owner._normalize_job_record(job_id, job)
-  if job is None:
-    return {"error": "job_not_found", "detail": "Job not found", "job_id": job_id}
-  return _foreign_launcher_error(owner, job_id, job, "stop_and_delete", actor)
-
-
-def purge_refusal(owner, job_id, job, actor=None):
-  """The refusal `purge_job` would give an admitted snapshot; else None. No job effect; a foreign launcher is
-  still logged and audited (under `actor`)."""
-  if not isinstance(job, dict):
-    return None
-  owner_error = _foreign_launcher_error(owner, job_id, job, "purge", actor)
-  if owner_error:
-    return owner_error
-  workers = job.get("workers", {})
-  if job.get("job_status", "") not in (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED):
-    if workers and any(not w.get("finished") for w in workers.values()):
-      return {"status": "error", "error_code": "job_running", "detail": "Cannot purge a running job. Stop it first."}
-  return None
-
-
 def _delete_checkpoints(owner, job_id):
   """RM-201: drop every local worker checkpoint of a stopped job; a failure is logged, never raised."""
   try:
@@ -105,14 +78,13 @@ def _delete_checkpoints(owner, job_id):
     owner.P(f"Could not delete checkpoints of job {job_id}: {exc}", color='y')
 
 
-def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None, decided=False):
+def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
   """
   Stop a running job, mark it stopped, then delegate to purge_job
   for full R1FS + CStore cleanup.
 
   `checked_job` is the admitted snapshot (RM-026 I1b B9); an internal caller supplies none and
-  keeps the legacy read. `decided`: the endpoint already wrote this operation's decision, so no
-  second entry follows the effect.
+  keeps the legacy read.
   """
   raw_job_specs = checked_job if checked_job is not None else _job_repo(owner).get_job(job_id)
   job_specs = None
@@ -177,35 +149,32 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     if ledger is not None:
       ledger.record(EffectState.DELIVERED)
   else:
-    if not decided:
-      owner._log_audit_event("scan_stopped", {"job_id": job_id})
+    owner._log_audit_event("scan_stopped", {"job_id": job_id})
     return {"status": "success", "job_id": job_id, "cids_deleted": 0, "cids_total": 0}
 
-  if not decided:
-    owner._log_audit_event("scan_stopped", {"job_id": job_id})
+  owner._log_audit_event("scan_stopped", {"job_id": job_id})
   # Keep internal control flow on the module implementation, below the public API boundary.
   # The snapshot is deliberately NOT forwarded: the record was just rewritten by the stop above, so
   # the admitted copy is stale here and the purge must read the current one. The ledger is
   # forwarded, because what it records survives that re-read.
-  return purge_job(owner, job_id, ledger=ledger, decided=decided)
+  return purge_job(owner, job_id, ledger=ledger)
 
 
-def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None, decided=False):
+def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
   """Serialize purge with every supported rulebook review mutation for the job.
 
   `checked_job` is the admitted snapshot (RM-026 I1b B9). `ledger` marks the point past which the
-  deletion is irreversible, so a later failure cannot be reported as "nothing happened". `decided`: as in
-  `stop_and_delete_job`.
+  deletion is irreversible, so a later failure cannot be reported as "nothing happened".
   """
   from .rulebook_assessment import _submission_lock, list_rulebook_profiles
 
   with ExitStack() as stack:
     for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
       stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
-    return _purge_job_locked(owner, job_id, checked_job=checked_job, ledger=ledger, decided=decided)
+    return _purge_job_locked(owner, job_id, checked_job=checked_job, ledger=ledger)
 
 
-def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None, decided=False):
+def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
   """
   Purge a job: delete all R1FS artifacts, clean up live progress keys,
   then tombstone the CStore entry.
@@ -220,10 +189,15 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None, deci
     _, job_specs = owner._normalize_job_record(job_id, raw)
     if job_specs is None:
       return {"status": "error", "error_code": "job_not_found", "job_id": job_id, "detail": f"Job {job_id} not found."}
-  refusal = purge_refusal(owner, job_id, job_specs)
-  if refusal:
-    return refusal
+  owner_error = _foreign_launcher_error(owner, job_id, job_specs, "purge")
+  if owner_error:
+    return owner_error
+
+  job_status = job_specs.get("job_status", "")
   workers = job_specs.get("workers", {})
+  if job_status not in (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED):
+    if workers and any(not w.get("finished") for w in workers.values()):
+      return {"status": "error", "error_code": "job_running", "detail": "Cannot purge a running job. Stop it first."}
 
   cids = set()
   evidence_cids = set()
@@ -446,11 +420,7 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None, deci
   owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=None)
 
   owner.P(f"Purged job {job_id}: {deleted}/{len(cids)} CIDs deleted.")
-  binding = job_specs.get("execution_binding") or {}
-  if not decided:
-    owner._log_audit_event("job_purged", {"job_id": job_id,
-      "tenant_id": binding.get("tenant_id") if isinstance(binding, dict) else None,
-      "cids_deleted": deleted, "cids_total": len(cids)})
+  owner._log_audit_event("job_purged", {"job_id": job_id, "cids_deleted": deleted, "cids_total": len(cids)})
 
   result = {"status": "success", "job_id": job_id, "cids_deleted": deleted, "cids_total": len(cids)}
   if unreadable_reports:
@@ -679,7 +649,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
   return cids_deleted, cids_failed
 
 
-def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None, tenant_id=None, decided=False):
+def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None, tenant_id=None):
   """
   Purge every RedMesh job on this edge node: stop running jobs, delete all
   R1FS artifacts, tombstone CStore records, and sweep orphan rows in the
@@ -756,9 +726,9 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
     use_direct_purge = raw_status in terminal_statuses
     try:
       if use_direct_purge:
-        result = purge_job(owner, job_id, decided=decided)
+        result = purge_job(owner, job_id)
       else:
-        result = stop_and_delete_job(owner, job_id, decided=decided)
+        result = stop_and_delete_job(owner, job_id)
     except Exception as exc:
       owner.P(f"[PURGE_ALL] stop_and_delete_job({job_id}) raised: {exc}; falling back to force-purge.", color='y')
       errors.append({"job_id": job_id, "error": "purge_item_failed", "detail": type(exc).__name__})
@@ -1086,16 +1056,15 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
 
   status = "success" if jobs_failed == 0 and cids_failed == 0 and not host_triage_failed else "partial"
 
-  if not decided:
-    owner._log_audit_event("all_data_purged", {
-      "jobs_total": jobs_total,
-      "jobs_succeeded": jobs_succeeded,
-      "jobs_failed": jobs_failed,
-      "jobs_force_purged": jobs_force_purged,
-      "cids_deleted": cids_deleted,
-      "cids_failed": cids_failed,
-      "integration_status_rows_deleted": integration_status_rows_deleted,
-    })
+  owner._log_audit_event("all_data_purged", {
+    "jobs_total": jobs_total,
+    "jobs_succeeded": jobs_succeeded,
+    "jobs_failed": jobs_failed,
+    "jobs_force_purged": jobs_force_purged,
+    "cids_deleted": cids_deleted,
+    "cids_failed": cids_failed,
+    "integration_status_rows_deleted": integration_status_rows_deleted,
+  })
   owner.P(
     f"[PURGE_ALL] {jobs_succeeded}/{jobs_total} jobs purged "
     f"({jobs_force_purged} force-wiped), {cids_deleted} CIDs deleted, {cids_failed} CIDs failed, "
@@ -1117,8 +1086,7 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
   }
 
 
-def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None,
-                    system_meta=None, before_change=None):
+def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None, system_meta=None):
   """
   Stop a job (any run mode with HARD stop, continuous-only for SOFT stop).
 
@@ -1152,15 +1120,13 @@ def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=
       "job_id": job_id,
       "job_status": job_specs.get("job_status"),
     }
-  if stop_type != "HARD" and not is_continuous:
-    return {"error": "soft_stop_unsupported", "detail": "SOFT stop is only supported for CONTINUOUS_MONITORING jobs", "job_id": job_id}
-
-  if before_change is not None:
-    before_change()
   # Contract 4 before anything irreversible. An earlier revision checkpointed after the workers
   # were already cancelled and the SOC notified, which is too late to be a control.
   if ledger is not None:
     ledger.checkpoint()
+
+  if stop_type != "HARD" and not is_continuous:
+    return {"error": "soft_stop_unsupported", "detail": "SOFT stop is only supported for CONTINUOUS_MONITORING jobs", "job_id": job_id}
 
   passes_completed = job_specs.get("job_pass", 1)
 

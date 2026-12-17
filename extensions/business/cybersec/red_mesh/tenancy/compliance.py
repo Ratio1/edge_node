@@ -19,7 +19,6 @@ import json
 import re
 import unicodedata
 from datetime import datetime, timezone
-from contextlib import contextmanager
 
 from ..references.framework_packs import (
   FrameworkPackError,
@@ -906,36 +905,8 @@ def authorize_manage(service, actor, tenant_id, pack_id):
   return {"accountId": account.account_id}
 
 
-def _assessment_decision(audit, event, account, tenant_id, pack_id, assessment_id, payload, **details):
-  if audit:
-    audit.before("framework_assessment_" + event, account, "assessment", f"{pack_id}:{assessment_id}",
-                 {"tenant_id": tenant_id, "pack_id": pack_id, "assessment_id": assessment_id, **details},
-                 tenant_id=tenant_id, payload={"pack_id": pack_id, **payload})
-
-
-def _saved_changes(row, updated):
-  # apply_patch has already normalized input, merged scores and pruned controls outside the level.
-  changes = {key: updated.get(key) for key in row.keys() | updated.keys()
-             if key != "scores" and row.get(key) != updated.get(key)}
-  if row["scores"] != updated["scores"]:
-    def values(entry):
-      if entry is None:
-        return None
-      return {key: value for key, value in entry.items() if key not in ("updated_by", "updated_at")}
-
-    scores = {}
-    for ref in row["scores"].keys() | updated["scores"].keys():
-      previous = values(row["scores"].get(ref))
-      current = values(updated["scores"].get(ref))
-      if previous != current:
-        scores[ref] = current
-    if scores:
-      changes["scores"] = scores
-  return changes
-
-
-def save_draft(service, actor, tenant_id, pack_id, patch, expected_assessment_revision, assessment_id=DEFAULT_ID,
-               audit=None, base=None, field_patch=False):
+def save_draft(service, actor, tenant_id, pack_id, patch, expected_assessment_revision,
+               assessment_id=DEFAULT_ID, base=None, field_patch=False):
   """`field_patch`: `patch.scores` holds field-level changes (`apply_field_patch`); a scores-only one
   skips the whole-revision check, header keys beside it keep it."""
   tenant, account = service._authorized_tenant(actor, tenant_id, MANAGE)
@@ -959,29 +930,13 @@ def save_draft(service, actor, tenant_id, pack_id, patch, expected_assessment_re
   if "name" in patch:
     from .compliance_catalogue import name_taken
     name_taken(service, tenant_id, pack_id, updated["name"], exclude_id=assessment_id)
-  next_revision = row["assessment_revision"] + 1
-  if audit:
-    _assessment_decision(audit, "saved", account, tenant_id, pack_id, assessment_id,
-                         {"patch": _saved_changes(row, updated), "expected_revision": expected_assessment_revision},
-                         assessment_revision=next_revision)
-  updated = _stamp({**updated, "assessment_revision": next_revision}, account.account_id)
+  updated = _stamp({**updated, "assessment_revision": row["assessment_revision"] + 1}, account.account_id)
   stored = _put(service, updated)
   return assessment_view(stored, pack, can_manage=True, names=name_resolver(service), tenant=tenant)
 
 
-def _reconcile_submit_replay(service, row, sub, before_write):
-  """A healthy receipt is read-only. Decide only if reconciliation actually needs to store a repair."""
-  from .compliance_review import reconcile
-  @contextmanager
-  def decide(_receipt):
-    before_write()
-    yield True
-
-  return reconcile(service, row, sub, before_repair=decide if before_write else None)
-
-
 def prepare_submit(service, actor, tenant_id, pack_id, expected_assessment_revision, request_id,
-                   assessment_id=DEFAULT_ID, audit=None):
+                   assessment_id=DEFAULT_ID):
   """Step 1 of a submit: replay check first, then compare-and-set, validation and the pending mark.
 
   Returns `outcome` `replayed` (with the recorded revision), `resume` or `prepared` (both with the
@@ -997,17 +952,12 @@ def prepare_submit(service, actor, tenant_id, pack_id, expected_assessment_revis
     raise _denied(404, "assessment_not_found")
   _not_archived(row)
   digest = intent_digest(row)
-
-  def decide(revision, verdict):
-    _assessment_decision(audit, "submitted", account, tenant_id, pack_id, assessment_id,
-                         {"request_id": request_id, "revision": revision, "fingerprint": digest},
-                         revision=revision, passed=verdict["passed"])
-
   for sub in row["submissions"]:
     if sub["request_id"] == request_id:
       if (sub["revision"] == latest_revision(row) and row["state"] == "submitted"
           and sub["fingerprint"] == digest and sub["actor"] == account.account_id):
-        _reconcile_submit_replay(service, row, sub, (lambda: decide(sub["revision"], sub["verdict"])) if audit else None)
+        from .compliance_review import reconcile
+        reconcile(service, row, sub)
         return {"outcome": "replayed", "revision": sub["revision"], "verdict": sub["verdict"]}
       raise _denied(409, "conflict")
   pending = row.get("pending")
@@ -1018,8 +968,6 @@ def prepare_submit(service, actor, tenant_id, pack_id, expected_assessment_revis
     if "claimant_digest" in pending and pending["claimant_digest"] != claimant_digest(tenant):
       raise _denied(409, "conflict")
     computed = pending["computed"] if "computed" in pending else scorer_for(pack).compute(pack, row["assurance_level"], row["scores"], context=_compute_context(row))
-    verdict = pending.get("verdict") or scorer_for(pack).verdict_summary(computed)
-    decide(pending["revision"], verdict)
     return {"outcome": "resume", "revision": pending["revision"],
             "assessment_revision": row["assessment_revision"],
             "envelope": build_snapshot(row, tenant, computed, pending)}
@@ -1044,7 +992,6 @@ def prepare_submit(service, actor, tenant_id, pack_id, expected_assessment_revis
              "computed": computed, "verdict": scorer_for(pack).verdict_summary(computed)}
   updated = _stamp({**row, "pending": pending, "assessment_revision": row["assessment_revision"] + 1},
                    account.account_id)
-  decide(pending["revision"], pending["verdict"])
   stored = _put(service, updated)
   return {"outcome": "prepared", "revision": pending["revision"],
           "assessment_revision": stored["assessment_revision"],
@@ -1103,7 +1050,7 @@ def record_submit(service, actor, tenant_id, pack_id, request_id, ref, expected_
           "assessmentRevision": stored["assessment_revision"], "actor": account.account_id}
 
 
-def clear_pending(service, actor, tenant_id, pack_id, assessment_id=DEFAULT_ID, audit=None):
+def clear_pending(service, actor, tenant_id, pack_id, assessment_id=DEFAULT_ID):
   """Any manager may remove a pending marker older than PENDING_TTL_SECONDS."""
   _, account = service._authorized_tenant(actor, tenant_id, MANAGE)
   pack_for(pack_id)
@@ -1116,15 +1063,12 @@ def clear_pending(service, actor, tenant_id, pack_id, assessment_id=DEFAULT_ID, 
   age = _epoch() - pending["started_at"]
   if age < PENDING_TTL_SECONDS:
     raise _denied(409, "assessment_submit_pending", pending=_pending_view(pending, name_resolver(service)))
-  _assessment_decision(audit, "pending_cleared", account, tenant_id, pack_id, assessment_id,
-                       {"request_id": pending["request_id"]}, cleared_request_id=pending["request_id"],
-                       cleared_actor=pending["actor"])
   stored = _put(service, _stamp({**row, "pending": None}, account.account_id))
   return {"cleared": True, "clearedRequestId": pending["request_id"], "clearedActor": pending["actor"],
           "assessmentRevision": stored["assessment_revision"], "actor": account.account_id}
 
 
-def reopen(service, actor, tenant_id, pack_id, expected_assessment_revision, request_id, assessment_id=DEFAULT_ID, audit=None):
+def reopen(service, actor, tenant_id, pack_id, expected_assessment_revision, request_id, assessment_id=DEFAULT_ID):
   """Only the latest submitted revision reopens: a state flip with `reopened_from`, sign-off and
   completion date cleared; `reopen_request_id` on the submission answers a replay."""
   from .administration import _request_id
@@ -1146,9 +1090,6 @@ def reopen(service, actor, tenant_id, pack_id, expected_assessment_revision, req
                     "management_signoff": None, "completion_date": "",
                     "assessment_revision": row["assessment_revision"] + 1, "submissions": submissions},
                    account.account_id)
-  _assessment_decision(audit, "reopened", account, tenant_id, pack_id, assessment_id,
-                       {"request_id": request_id, "expected_revision": expected_assessment_revision},
-                       reopened_from=last["revision"])
   stored = _put(service, updated)
   return {**assessment_view(stored, pack, can_manage=True, names=name_resolver(service), tenant=tenant), "replayed": False}
 

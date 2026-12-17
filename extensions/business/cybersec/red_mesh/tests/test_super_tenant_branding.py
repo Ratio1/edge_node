@@ -51,7 +51,7 @@ class _BrandingCase(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
     self.events = []
-    self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
+    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
     self.actor = {"account_id": "creator"}
     # RM-314: branding is locked by default; these tests run on a deployment that unlocked it.
     self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}
@@ -162,9 +162,7 @@ class TestBrandingLogo(_BrandingCase):
     envelope = self.documents.puts[0]
     self.assertEqual((envelope["kind"], envelope["document_kind"]), ("redmesh_tenant_contract", "branding_logo"))
     self.assertNotIn("draft_id", envelope)
-    self.assertEqual([event for event, _ in self.events],
-                     ["document_uploaded", "super_tenant_branding_updated"])
-    self.assertEqual(self.events[-1][1], {"actor": "creator", "changed": ["logo", "theme"]})
+    self.assertEqual(self.events, [("super_tenant_branding_updated", {"actor": "creator", "changed": ["logo", "theme"]})])
     # The member's read names the logo by hash only, never its reference or filename.
     self.assertEqual(ok(self, self.get(self.member)), data)
     got = ok(self, self.download(self.member))
@@ -209,12 +207,12 @@ class TestBrandingLogo(_BrandingCase):
     ok(self, self.update({"logo": None}))
     self.assertEqual((self.documents.deleted, len(self.events)), (["doc-1", "doc-2"], events))
 
-  def test_invalid_settings_with_a_valid_logo_leave_no_new_file_or_decision(self):
+  def test_a_bind_refused_after_the_store_deletes_the_new_file(self):
     ok(self, self.update({"logo": upload(png())}))
     before = copy.deepcopy(self.store.data)
-    before_events = list(self.events)
+    # The theme is checked under the lock, after the file was stored.
     refused(self, self.update({"logo": upload(png(size=4096)), "theme": "pink"}), 400, "invalid_request")
-    self.assertEqual((len(self.documents.puts), self.documents.deleted, self.events), (1, [], before_events))
+    self.assertEqual(self.documents.deleted, ["doc-2"])
     self.assertEqual(self.store.data, before)
 
   def test_a_failed_delete_is_logged_and_the_write_stands(self):
@@ -393,50 +391,3 @@ class TestBrandingStoredRow(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
-
-
-class TestBrandingWriteAhead(_BrandingCase):
-  def test_settings_and_logo_add_replace_remove(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    probe = AdministrativeAuditProbe(self.plugin)
-    state = lambda: (self.store.data.get(BRANDING_KEY), self.documents.envelopes,
-                     len(self.documents.puts), list(self.documents.deleted))
-    for changes in ({"theme": "navy", "display_name": "Example", "name_in": NAME_OFF},
-                    {"logo": upload(png())}, {"logo": upload(png(size=4096))}, {"logo": None}):
-      probe.check_change(self, lambda: self.update(changes), "super_tenant_branding_updated", state,
-                         object_kind="branding", object_id="deployment")
-      if changes.get("logo"):
-        entries = probe.entries()
-        self.assertEqual([row["action"] for row in entries[-2:]], [
-          "document_uploaded", "super_tenant_branding_updated"])
-
-  def test_unconfirmed_bind_never_discards_the_referenced_logo(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    probe = AdministrativeAuditProbe(self.plugin)
-    self.store.fail_write = len(self.store.writes) + 1
-    self.store.fail_after_write = True
-    refused(self, self.update({"logo": upload(png())}), 503, "unavailable")
-    ref = self.store.data[BRANDING_KEY]["logo"]["ref"]
-    self.assertIn(ref, self.documents.envelopes)
-    self.assertEqual(self.documents.deleted, [])
-    decisions = probe.entries()
-    self.assertEqual([(row["action"], row.get("ref_seq")) for row in decisions], [
-      ("document_uploaded", None), ("super_tenant_branding_updated", None),
-      ("super_tenant_branding_updated_failed", decisions[1]["seq"])])
-
-  def test_permission_lost_before_bind_removes_only_the_new_logo(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    ok(self, self.update({"logo": upload(png())}))
-    old = copy.deepcopy(self.store.data[BRANDING_KEY])
-    probe = AdministrativeAuditProbe(self.plugin)
-    put = self.documents.put
-    def lose_permission(envelope):
-      ref = put(envelope)
-      self.store.account("creator", memberships=[])
-      return ref
-    self.documents.put = lose_permission
-    refused(self, self.update({"logo": upload(png(size=4096))}), 403, "forbidden")
-    self.assertEqual(self.store.data[BRANDING_KEY], old)
-    self.assertEqual(set(self.documents.envelopes), {old["logo"]["ref"]})
-    self.assertEqual([row["action"] for row in probe.entries()], [
-      "document_uploaded", "super_tenant_branding_updated", "super_tenant_branding_updated_failed"])

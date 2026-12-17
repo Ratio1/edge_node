@@ -668,7 +668,7 @@ class TestAdministrationPluginBoundary(unittest.TestCase):
     store = FakeAdministrationStore()
     plugin = object.__new__(self.Plugin)
     plugin._stream_id = "deployment"
-    for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
+    for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(plugin, name, getattr(store, name))
     # The core's FastAPI template copies these real signature fields into a Pydantic model.
     fields = {param.name: (param.annotation, param.default) for param in
@@ -734,17 +734,7 @@ class TestAdministrationPluginBoundary(unittest.TestCase):
     self.assertEqual(plugin.authorize_tenant_membership(actor, tenant_id, "initial", "tenant_admin")["data"]["accountId"], "initial")
     state = plugin.authorize_account_state_change(actor, "initial", "deactivated", tenant_id)
     self.assertEqual((state["status_code"], state["error"]), (409, "last_tenant_admin"))
-    tenancy_hkeys = [hkey for hkey, _ in store.writes if ":audit" not in hkey]
-    audit_hkeys = [hkey for hkey, _ in store.writes if ":audit" in hkey]
-    self.assertTrue(all(json.loads(hkey)[3] == "deployment" for hkey in tenancy_hkeys))
-    self.assertTrue(audit_hkeys)
-    from extensions.business.cybersec.red_mesh.tenancy.audit import validate_entry
-    audit = plugin._audit_store()
-    entries = audit.list()["entries"]
-    self.assertTrue(entries)
-    for entry in entries:
-      self.assertEqual(validate_entry(entry, "deployment"), entry)
-      self.assertEqual(audit._get(audit.request_key, entry["request_id"]), entry["seq"])
+    self.assertTrue(all(json.loads(hkey)[3] == "deployment" for hkey, _ in store.writes))
 
 
 class TestTenantRootAdministrator(TestTenantAdministration):
