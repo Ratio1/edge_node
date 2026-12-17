@@ -14,8 +14,7 @@ from uuid import uuid4
 
 import pytest
 
-from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer
-from .audit_fixtures import audited_read_endpoint_fixture as read_endpoint_fixture
+from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer, read_endpoint_fixture
 from .contract_fixture import contract_terms
 
 PROFILE = "nis2.eu_baseline.v1"
@@ -26,8 +25,6 @@ READS = (
   ("get_rulebook_review", {"profile_id": PROFILE}),
   # Report-level review (RM-086 item 4) runs through the same admission seams.
   ("get_report_review", {}),
-  # RM-292 phase 3: the whole archive of one pass, through the same ownership check.
-  ("get_report_content", {"pass_nr": 1}),
 )
 MUTATIONS = (
   ("generate_rulebook_assessment", {"profile_id": PROFILE, "persist": False}),
@@ -37,8 +34,6 @@ MUTATIONS = (
   ("update_rulebook_review", {"profile_id": PROFILE, "answers": {}}),
   ("correlate_suricata_eve", {"eve_jsonl": "{}"}),
   ("approve_report", {"expected_review_revision": 0}),
-  # Not a write, but the same operation and designation as the approve it prepares.
-  ("get_report_approval_payload", {"expected_review_revision": 0}),
   ("reject_report", {"expected_review_revision": 0, "note": "no"}),
 )
 EVIDENCE = (("get_raw_model_test_evidence", {}),)

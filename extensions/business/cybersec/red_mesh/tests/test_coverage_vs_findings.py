@@ -76,7 +76,8 @@ class TestCountsMeanFindings(unittest.TestCase):
     only_coverage = _Host()._compute_risk_and_findings(
       _graybox_report(["not_vulnerable", "inconclusive"])
     )[0]
-    self.assertEqual(only_coverage["breakdown"]["findings_score"], 0.0)
+    self.assertEqual(only_coverage["score"], 0)
+    self.assertIsNone(only_coverage["breakdown"]["worst_severity"])
 
   def test_a_scan_that_found_nothing_scores_below_one_that_found_something(self):
     nothing = _Host()._compute_risk_and_findings(
@@ -137,7 +138,8 @@ class TestDedupDoesNotResurrectCoverage(unittest.TestCase):
       self._report([self._vulnerable(), dict(self._vulnerable()), self._inconclusive()])
     )[0]["breakdown"]
     self.assertEqual(with_dup["finding_counts"], without["finding_counts"])
-    self.assertEqual(with_dup["findings_score"], without["findings_score"])
+    self.assertEqual(with_dup["issue_counts"], without["issue_counts"])
+    self.assertEqual(with_dup["band_fill"], without["band_fill"])
     self.assertEqual(with_dup["coverage_counts"], without["coverage_counts"])
 
 
@@ -611,15 +613,16 @@ class TestCveDedupKeepsTheWorstFinding(unittest.TestCase):
 
   `finding_rank`, fifteen lines above it, ranks severity first and confidence
   second. The CVE-title loop compares only `CONFIDENCE_RANK`, so a LOW banner
-  observation marked `certain` evicted a CRITICAL RCE marked `tentative` — both
-  naming CVE-2024-1234. The report then carried one LOW where the scan had
-  found a critical remote code execution.
+  observation marked `certain` evicted a CRITICAL RCE — both naming
+  CVE-2024-1234. The report then carried one LOW where the scan had found a
+  critical remote code execution. RM-317: a confirmed finding ranks above a
+  tentative one, so the CRITICAL here is `firm`.
   """
 
   def _survivors(self):
     findings = [
       {"title": "CVE-2024-1234: RCE in component", "severity": "CRITICAL",
-       "confidence": "tentative", "description": "exploitable"},
+       "confidence": "firm", "description": "exploitable"},
       {"title": "CVE-2024-1234 banner observed", "severity": "LOW",
        "confidence": "certain", "description": "version string only"},
     ]
@@ -679,7 +682,10 @@ class TestScoringIsOneWalk(unittest.TestCase):
     risk, _flat = self._blackbox(
       {"title": "t", "severity": "HIGH", "confidence": " certain "},
     )
-    self.assertEqual(risk["breakdown"]["findings_score"], 25.0)
+    # Scored as certain (a confirmed HIGH issue), not as an unknown value
+    # normalised to tentative and dropped.
+    self.assertEqual(risk["breakdown"]["issue_counts"]["HIGH"], 1)
+    self.assertEqual(risk["breakdown"]["tentative_findings"], 0)
 
   def test_a_blackbox_empty_asset_list_gets_the_scanned_host_and_port(self):
     """Every blackbox `Finding` serialises `affected_assets: []` (asdict of an

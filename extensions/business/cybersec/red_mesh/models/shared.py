@@ -42,11 +42,22 @@ class TimelineEvent:
 
 @dataclass(frozen=True)
 class RiskBreakdown:
-  findings_score: float = 0
-  open_ports_score: float = 0
-  breadth_score: float = 0
-  credentials_penalty: float = 0
-  raw_total: float = 0
+  # RM-317, scoring version 2 (tier bands with top-decay fill). An archive
+  # without `scoring_version` is version 1 and keeps the retired fields below.
+  scoring_version: int = None
+  issue_counts: dict = None         # confirmed issues: { "CRITICAL": 1, "HIGH": 2, "MEDIUM": 0, "LOW": 1 }
+  tentative_findings: int = None    # scored findings dropped as tentative
+  worst_severity: str = None        # null in a version 2 pass with nothing confirmed
+  band_base: int = None
+  band_top: int = None
+  band_fill: float = None           # S, the decayed weight of every issue but the top one
+  fill_score: float = None          # (top - base) * S / (S + fill_half_point), before rounding
+  # Version 1 only: retired by RM-317, kept so old archives round-trip.
+  findings_score: float = None
+  open_ports_score: float = None
+  breadth_score: float = None
+  credentials_penalty: float = None
+  raw_total: float = None
   finding_counts: dict = None       # { "CRITICAL": 2, "HIGH": 5, ... }
   # Scan-quality diagnostics the risk walk emits alongside the score. Declared
   # here so the contract stops lying about the archived shape: the whitelist
@@ -57,32 +68,21 @@ class RiskBreakdown:
   schema_violations: dict = None    # { "count": 0, "errors": [...] }
   identity_collisions: dict = None  # { "count": 0, "probes": [...] }
   reference_data_enabled: bool = None  # NVD/KEV/EPSS consulted for this pass
-  credential_floor_applied: bool = None  # an accepted credential lifted the score
-  constants: dict = None            # weights, multipliers, ceiling, penalty, floor
+  credential_floor_applied: bool = None  # version 1 only: an accepted credential lifted the score
+  constants: dict = None            # the scoring constants of this pass's version
   possible_cves: int = None         # RM-169, generated CVE view: findings left out of the score as "possible"
   cve_view_counts: dict = None      # RM-169: { raw, listed, rolled_up, possible, folded, closed, dropped }
 
   def to_dict(self) -> dict:
-    return _strip_none(asdict(self))
+    d = _strip_none(asdict(self))
+    if self.scoring_version is not None:
+      # Version 2 states "nothing confirmed" as null rather than dropping the key.
+      d["worst_severity"] = self.worst_severity
+    return d
 
   @classmethod
   def from_dict(cls, d: dict) -> RiskBreakdown:
-    return cls(
-      findings_score=d.get("findings_score", 0),
-      open_ports_score=d.get("open_ports_score", 0),
-      breadth_score=d.get("breadth_score", 0),
-      credentials_penalty=d.get("credentials_penalty", 0),
-      raw_total=d.get("raw_total", 0),
-      finding_counts=d.get("finding_counts"),
-      coverage_counts=d.get("coverage_counts"),
-      schema_violations=d.get("schema_violations"),
-      identity_collisions=d.get("identity_collisions"),
-      reference_data_enabled=d.get("reference_data_enabled"),
-      credential_floor_applied=d.get("credential_floor_applied"),
-      constants=d.get("constants"),
-      possible_cves=d.get("possible_cves"),
-      cve_view_counts=d.get("cve_view_counts"),
-    )
+    return cls(**{name: d.get(name) for name in cls.__dataclass_fields__})
 
 
 @dataclass(frozen=True)

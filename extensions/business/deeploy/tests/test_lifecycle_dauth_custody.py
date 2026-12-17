@@ -13,6 +13,10 @@ from ratio1.ipfs.r1fs import R1FSEngine
 from naeural_core.config.runtime_secret_resolution import build_runtime_pipeline_config
 # The error type of a secret record the chain store refused for its size.
 from extensions.business.dauth.deployment_secrets import DeploymentSecretRecordTooLarge
+from extensions.business.deeploy.deployment_operations import (
+  BLOCKED_OPERATION_ENDED, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, STATELESS_REPLACEMENT,
+  deployment_operation_phase, outstanding_handoffs,
+)
 from extensions.business.deeploy.tests.lifecycle_custody_support import (
   Coordinator, Custodian, Engine, State, pipeline, connect, report,
 )
@@ -2053,6 +2057,57 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(self.state.public['DEEPLOY_DEPLOYED_JOBS', '7'], pointer)
     self.assertEqual(self.state.blobs.uploads, uploads)
     self.assertEqual(self.token(self.state.secrets['DAUTH_JOB_SECRETS', '7']), 'fresh-token')
+
+  def test_current_placement_edit_keeps_legacy_stop_and_retries_after_old_cid_removal(self):
+    self.admit()
+    parent = self.operation()
+    self.finalize(parent)
+    prior = self.state.public['DEEPLOY_DEPLOYED_JOBS', '7']
+    # A saved legacy replacement has a normal published grant and a separate former-worker obligation.
+    parent.update(kind='update', mutation=STATELESS_REPLACEMENT, previous_revision=0,
+                  handoff_previous_nodes=['former'], unconfirmed_previous_nodes=['former'])
+    self.coordinator._save_operation(parent)
+    failed = dict(parent, operation_id=parent['operation_id'] + '-failed', target_revision=2,
+                  outcome='failed', recovery='blocked', blocked_phase='stopping_failed_rollout',
+                  unconfirmed_nodes=['unresolved'], error={'code': BLOCKED_OPERATION_ENDED})
+    self.coordinator.bc.sign(failed)
+    failure_key = (OPERATIONS_HKEY, failed['operation_id'])
+    self.state.public[failure_key] = failed
+    with self.assertRaisesRegex(ValueError, 'unconfirmed previous workers|Unconfirmed previous workers'):
+      self.move(['A'], 'unrelated-failure')
+    self.state.public.pop(failure_key)
+    with self.assertRaisesRegex(ValueError, 'exact current placement'):
+      self.move(['former'], 'changed-placement')
+
+    edit = self.move(['A'], 'ordinary-edit')
+    self.assertTrue(edit['current_placement_edit'])
+    self.coordinator._advance_deployment_operation(edit)
+    report(self.state, edit, 'retire', 'stopped')
+    stop = self.state.public[NODE_OPERATIONS_HKEY, 'A|retire']
+    stop['instances'] = []  # A signed aggregate stop cannot establish that the current instances stopped.
+    Engine('A').sign(stop)
+    self.coordinator._advance_deployment_operation(edit)
+    self.assertEqual(deployment_operation_phase(edit), 'retiring_previous')
+    self.state.now += 1
+    report(self.state, edit, 'retire', 'stopped')
+    self.coordinator._advance_deployment_operation(edit)
+    report(self.state, edit, 'deploy', 'ready')
+    self.coordinator._advance_deployment_operation(edit)
+    self.state.fail_write = lambda namespace, key: 'before' if key.endswith('|revoked') else None
+    with self.assertRaises(RuntimeError):
+      self.coordinator._advance_deployment_operation(edit)
+    pointer = self.state.public['DEEPLOY_DEPLOYED_JOBS', '7']
+    self.assertEqual(pointer['operation_id'], edit['operation_id'])
+    self.assertIsNone(self.state.blobs.get_json(prior['pipeline_cid']))
+    self.state.fail_write = None
+    self.coordinator = Coordinator(self.state)
+    edit = self.operation(edit['operation_id'])
+    self.coordinator._advance_deployment_operation(edit)
+    self.assertEqual(edit['outcome'], 'succeeded')
+    self.assertEqual(pointer, self.state.public['DEEPLOY_DEPLOYED_JOBS', '7'])
+    pending = outstanding_handoffs(self.coordinator._operation_records(job_id=7).values())
+    self.assertEqual({node: [row['operation_id'] for row in rows] for node, rows in pending.items()},
+                     {'former': [parent['operation_id']]})
 
   def test_missing_or_changed_published_content_cannot_publish_or_revoke(self):
     self.admit()

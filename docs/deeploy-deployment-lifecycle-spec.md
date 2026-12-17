@@ -289,7 +289,7 @@ The first worker pass through retirement saves its deadline after preparation, c
 
 The coordinator checks the per-job deletion plan with a compatible custodian before dispatch. A signed publication names the coordinator to contact when ingress lacks the job's history. A legacy CID-only job proceeds with its recorded placement when there are no known handoff attempts. Signed handoffs and their custody reservations extend the same checks to that job. A surviving reservation defers dependent operations until custody has the corresponding terminal signed history, including when the new pointer has already published.
 
-An ordinary wallet update with a different target set is a placement change even when its signed operation has no mutation name. If cleanup loses B, a later stateless proposal includes B and the published workers. Custody checks the same saved history. A new review cannot accept an unconfirmed worker whose attempted configuration introduced persistent storage. An ordinary update of a job already known to have unresolved workers requires their disposition or a fresh signed stateless review. The delete sends an exact deploy or restore stop against each abandoned attempt before completing whole-job retirement.
+An ordinary wallet update with a different target set is a placement change even when its signed operation has no mutation name. If cleanup loses B, a later stateless proposal includes B and the published workers. Custody checks the same saved history. A new review cannot accept an unconfirmed worker whose attempted configuration introduced persistent storage. When the only outstanding workers belong to previous placements acknowledged by successful reviewed replacements, an ordinary signed edit can retain the exact ordered current placement. If the owner omits target addresses, Deeploy uses the saved order and checks any requested worker count against it. The coordinator and dAuth verify the current publication and its history, and every current worker must confirm the stop of its previous revision before rollout. The edit carries the earlier obligations forward. An unresolved failed operation still requires its existing recovery. Whole-job deletion sends the exact stop commands for the current placement and every unresolved historical worker before completing retirement.
 
 An accepted ordinary update checks newly available handoff history before retiring the published workers. If the history shows a missing worker, the queued update fails without starting a rollout. An update that sent no retirement commands releases its unused deploy and restore grants while preserving the published credentials.
 
@@ -769,6 +769,90 @@ The path supports ordinary native plugins and app runners. Local mounts,
 runtime commands, synchronization, and managed services make a job ineligible.
 Deeploy uses the normal readiness and shutdown behavior of each component. The
 signer attests that the app can run while a previous copy may still be active.
+
+### Force edit for an existing job
+
+For a read-only Force edit review, send `replacement_mode: "force_edit_v1"`
+with the signed preview. A capable response identifies that mode and carries
+`proposal.mode` for an available review. Earlier oracles omit the mode. The
+encrypted presence check also verifies support on a reachable preferred
+coordinator. A reachable coordinator that lacks support returns an upgrade
+requirement. If the preferred coordinator is unavailable, the registered
+receiver can still offer its own review under the normal fallback rules. The
+signed update uses the `force edit pipeline` wallet message and submits
+`repair: {force_edit: true, accept_unconfirmed_stop: true, accept_data_loss: true, proposal}`.
+The wallet names the job, warns that a previous copy may still run, and asks
+the signer to take responsibility for backup, migration and recovery.
+
+The worker receives `start_force_edit_v1`. Local volumes are permitted and a
+retained worker keeps its saved instance IDs. The new worker uses its own
+local volumes. One-time actions and active synchronization remain ineligible.
+An earlier worker rejects the dedicated action. Status keeps the historical
+replacement mutation and reports `replacement_mode: "force_edit_v1"`.
+
+For managed CockroachDB, retained workers keep their ordered cluster slots.
+The saved internal tunnel ID, DNS, volume declaration and protected certificate
+bundle follow a vacated slot to its selected worker. For a slot move, the signed
+proposal must include `r1db_tunnel_rotation_v1: true` from the reviewed executor.
+A Force edit with the same ordered placement uses its existing credentials.
+Certificate regeneration is a separate operation. Data migration, quorum
+recovery and handling previous writers remain the operator's responsibility.
+
+Before a move, save the escrow owner's Cloudflare credentials in Tunnels for
+the account that owns the existing internal tunnel. They need permission to
+read the tunnel and its token, update the tunnel secret and metadata, and
+disconnect its connectors. The coordinator uses the existing oracle-only
+Tunnel Manager record. The wallet request, published job and worker runtime
+never carry that management credential. [Cloudflare tunnel token permissions](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/)
+
+The coordinator reserves the signed move and dAuth confirms the protected stage
+before provider changes begin. The coordinator reads and verifies the owner
+account, provider ID, DNS and current credential for every moved slot. It sets
+one operation-specific secret for each moved tunnel, records the provider-issued
+token in its metadata and disconnects every connector. It confirms the returned
+token and persists disconnection proof before dAuth can release the new grant.
+Only then can the coordinator start the selected workers. The usual authenticated
+readiness reports still gate publication. Retained internal tunnels and the
+client and dashboard tunnels use their existing provider settings.
+
+A new Force edit gets one deployment-readiness interval after acceptance to
+complete its read-only checks. A definite refusal fails with
+`R1DB_TUNNEL_PREFLIGHT_FAILED`. An unresolved check fails with
+`R1DB_TUNNEL_PREFLIGHT_TIMED_OUT` when that interval ends. A late read reply
+cannot start cutover.
+The published revision stays in place. After dAuth cleans up the unused stage,
+the owner can submit a fresh signed edit or delete.
+
+Before writing, the coordinator records a durable intent for all moved slots.
+An ambiguous change or disconnect keeps the same operation and staged secrets
+retryable with `R1DB_TUNNEL_ROTATION_PENDING`, including after restart and after
+the preflight deadline. Affected addresses can be temporarily unavailable.
+Restore owner access to the saved tunnels so the original Force edit can
+finish. Older accepted operations without write-intent tracking also retain
+the reservation because they may have written to the provider. Provider
+requests run in a single background attempt so unrelated jobs can advance.
+The guarded wire phase requires a coordinator and custodian that support this
+handoff. Earlier releases cannot advance or activate a guarded operation.
+The durable disconnect proof prevents a retry from disconnecting a newly
+started worker. Avoid concurrent manual token changes on a tunnel during
+Force edit.
+
+The protected stage is unavailable through worker secret reads. After activation,
+dAuth checks the exact recipient and license and supplies only that recipient's
+managed connector token. Compatible later revisions carry the same restriction.
+Upgrade all serving custodians and coordinators before offering the operation
+and keep that support in the serving pool while scoped grants remain active.
+
+The progress field `r1db_tunnels_disconnected` means the moved slot's old
+connectors were fenced. If readiness fails afterward, the previous revision
+remains published, but its moved tunnel credential stays revoked. When failed
+custody cleanup is confirmed, `r1db_tunnel_recovery_available` allows a fresh
+review and signature for eligible workers. The fresh attempt can verify the
+preceding cutover of the same slot and rotates again. The previous token is
+never restored to the provider. The API names any fenced slots omitted by a
+fresh Force edit or ordinary update before accepting the change.
+
+### Reviewed replacement authorization and recovery
 
 A fresh submission recomputes the signed review from current saved state. The
 signed executor must be registered. A fallback to that executor requires a

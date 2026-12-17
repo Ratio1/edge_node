@@ -75,6 +75,7 @@ import socket
 import subprocess
 from posixpath import normpath
 from naeural_core.utils.process_credentials import child_environment, launch_with_tunnel_token, redact_command
+from extensions.utils.runtime_dauth import dauth_redaction_values
 from enum import Enum
 from dataclasses import dataclass
 from typing import Optional
@@ -2114,14 +2115,15 @@ class ContainerAppRunnerPlugin(
       return None
 
     # Cover credentials in both managed and explicitly supplied tunnel commands.
-    safe_command = redact_command(command, os.environ, extra_values=(token,))
+    protected_values = (token, *dauth_redaction_values(getattr(self, "global_shmem", None)))
+    safe_command = redact_command(command, os.environ, extra_values=protected_values)
 
     try:
       self.P(f"Running tunnel command: {' '.join(safe_command)}")
       # A managed connector receives its scoped credential only through the pipe below.
       popen_kwargs = dict(
         args=command,
-        env=child_environment(os.environ, extra_values=(token,)),
+        env=child_environment(os.environ, extra_values=protected_values),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
@@ -2713,12 +2715,14 @@ class ContainerAppRunnerPlugin(
     try:
       host_port = self._get_host_port_for_container_port(container_port)
       self.P(f"Starting Cloudflare tunnel for container port {container_port} (host port {host_port})...")
-      self.Pd(f"  Command: {' '.join(redact_command(command, os.environ, extra_values=(token,)))}")
+      # Use the same private literal filter as the main container tunnel.
+      protected_values = (token, *dauth_redaction_values(getattr(self, "global_shmem", None)))
+      self.Pd(f"  Command: {' '.join(redact_command(command, os.environ, extra_values=protected_values))}")
 
       # Preserve argument boundaries and pass the scoped credential through stdin.
       popen_kwargs = dict(
         args=command,
-        env=child_environment(os.environ, extra_values=(token,)),
+        env=child_environment(os.environ, extra_values=protected_values),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
