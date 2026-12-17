@@ -6,11 +6,8 @@ from math import isfinite
 from ..constants import JOB_STATUS_RUNNING, RUN_MODE_SINGLEPASS
 from ..models import CStoreJobRunning, WorkerProgress
 from ..repositories import ArtifactRepository, JobStateRepository
-from ..services import audit_chainref, job_chain
-from ..services.config import (attestation_refusal, attestation_status_code, effective_attestation_request,
-                               get_model_testing_config)
+from ..services.config import get_model_testing_config
 from ..services.launch_api import scope_exceeded
-from ..services.redmesh_registry import strip_plaintext
 from ..services.soc_export_policy import required_soc_launch_error
 from ..tenancy.effective_targets import resolve_model_launch_provider, validate_model_provider
 from .artifacts import MODEL_TEST_JOB_CONFIG_SCHEMA
@@ -421,9 +418,6 @@ def launch_model_test(
     }
   if authorized is not True:
     return _validation_error("authorized must be true")
-  # RM-295: without a usable registry the launch runs with on-chain proof disabled instead of refused.
-  blockchain_attestation_enabled, attestation_disabled_code = effective_attestation_request(
-    owner, blockchain_attestation_enabled)
   task_name, err = _bounded_text(task_name, "task_name")
   if err:
     return err
@@ -611,24 +605,7 @@ def launch_model_test(
     engagement_stop_generation=(engagement or {}).get("stop_all_generation"),
     execution_binding=execution_binding,
   ).to_dict()
-  if attestation_disabled_code:
-    job_specs["attestation_status"] = "disabled"
-    job_specs["attestation_failure_reason"] = attestation_disabled_code
-  # Recording on (RM-313 Thin V2): the start request must be mined first, as the network launch. Recording off: the V1 start attestation.
-  request_seq = None
-  recording = audit_chainref.recording_on(owner)
-  if blockchain_attestation_enabled and recording:
-    refusal, request_seq = job_chain.gate_launch(owner, job_specs, actor=created_by_id)
-    if refusal is not None:
-      try:  # as the network launch: the refusal is on the trail, naming the request it answers (a request that mines later has its outcome)
-        reason = refusal["reason"] if refusal["reason"] != "audit_unavailable" else "attestation_failed"
-        owner._log_audit_event("scan_launched_failed", {
-          "job_id": job_id, "actor": created_by_id, "tenant_id": execution_binding.to_dict()["tenant_id"], "outcome": "failed", "reason": reason,
-          **({"entry_facts": {"request_seq": request_seq}} if request_seq is not None else {})}, required=False)
-      except Exception:
-        pass
-      return refusal
-  elif blockchain_attestation_enabled:
+  if blockchain_attestation_enabled:
     submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)
     try:
       redmesh_job_start_attestation = (
@@ -639,15 +616,16 @@ def launch_model_test(
     except Exception as exc:
       return {
         "error": "attestation_failed",
-        "detail": f"Blockchain attestation is required but the model-test start attestation failed: {type(exc).__name__} "
-                  f"(attestation status: {attestation_status_code(owner)})",
+        "detail": f"Blockchain attestation is required but the model-test start attestation failed: {exc}",
       }
     if not (
       isinstance(redmesh_job_start_attestation, dict)
       and redmesh_job_start_attestation.get("tx_hash")
     ):
-      return attestation_refusal(
-        owner, job_specs, "Blockchain attestation is required but the model-test start attestation failed")
+      return {
+        "error": "attestation_failed",
+        "detail": "Blockchain attestation is required but the model-test start attestation failed.",
+      }
     job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
   _emit_timeline(
     owner,
@@ -667,14 +645,8 @@ def launch_model_test(
   )
   persisted_specs = _write_job_record(owner, job_id, job_specs)
   _write_initial_progress(owner, job_id, execution_node, created_at)
-  # RM-313: the launcher's start entry, after the job record exists; its pointer goes on the record. Never fails the launch.
-  if job_chain.write_started(owner, job_specs, request_seq=request_seq, actor=created_by_id) is not None:
-    try:
-      persisted_specs = _write_job_record(owner, job_id, {**persisted_specs, "chain_entries": job_specs["chain_entries"]}) or persisted_specs
-    except Exception:
-      pass
   return {
-    "job_specs": strip_plaintext(persisted_specs),
+    "job_specs": persisted_specs,
     "worker": execution_node,
     "job_type": MODEL_TEST_JOB_TYPE,
     "job_config": sanitize_model_test_job_config_for_archive(sanitized_config),

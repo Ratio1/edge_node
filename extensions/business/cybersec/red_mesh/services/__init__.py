@@ -102,17 +102,13 @@ from .event_hooks import (
 )
 from .report_review import (
   approve_report,
-  get_report_approval_payload,
-  get_report_content,
   get_report_review,
   reject_report,
 )
 from .control import (
   purge_all_jobs,
   purge_job,
-  purge_refusal,
   stop_and_delete_job,
-  stop_refusal,
   stop_monitoring,
 )
 from .finalization import maybe_finalize_pass
@@ -286,8 +282,6 @@ __all__ = [
   "list_rulebook_profiles",
   "reopen_rulebook_review",
   "approve_report",
-  "get_report_approval_payload",
-  "get_report_content",
   "get_report_review",
   "reject_report",
   "save_rulebook_review_draft",
@@ -298,7 +292,6 @@ __all__ = [
   "persist_job_config_with_secrets",
   "purge_all_jobs",
   "purge_job",
-  "purge_refusal",
   "R1fsSecretStore",
   "resolve_job_config_secrets",
   "collect_secret_refs_from_job_config",
@@ -312,7 +305,6 @@ __all__ = [
   "correlate_suricata_eve",
   "set_job_status",
   "stop_and_delete_job",
-  "stop_refusal",
   "stop_monitoring",
   "test_event_export",
   "get_job_archive_with_triage",

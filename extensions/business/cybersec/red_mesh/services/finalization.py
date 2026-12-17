@@ -30,9 +30,7 @@ from ..tenancy.execution import binding_from_record
 from ..tenancy.engagements import ROE_STRICT
 from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
-from . import audit_chainref, job_chain
-from .config import effective_attestation_request, get_attestation_config
-from .redmesh_registry import public_attestation
+from .config import get_attestation_config
 from .control import stop_monitoring
 from .engagement_stop import STOP_ALL_REASON, engagement_stop_state, halt_reason, overdue_nodes
 from .engagement_ledger import port_ranges
@@ -158,19 +156,11 @@ def _check_execution(owner, job_specs, *, operation, pass_nr, config=None):
   return reason
 
 
-def attestation_unsubmitted_reason(owner, job_specs=None):
+def attestation_unsubmitted_reason(owner):
   """Why a submit that returned nothing (not raised) submitted nothing: its own early returns."""
-  if isinstance(job_specs, dict) and job_specs.get("redmesh_attestation_conflict"):
-    return "anchor_mismatch"  # the key is on chain with other commitments; the event is kept on the job
-  attempt_code = getattr(owner, "_attestation_failure_code", None)  # set by the submit that just failed
-  if isinstance(attempt_code, str):
-    return attempt_code
   try:
     if not get_attestation_config(owner)["ENABLED"]:
       return "attestation_disabled"
-    status = owner.get_attestation_status()  # RM-295: no usable registry; an RPC error is retryable
-    if status["state"] != "enabled":
-      return "rpc_unavailable" if status["code"] == "rpc_unavailable" else "attestation_disabled"
     if owner._attestation_get_tenant_private_key() is None:
       return "no_tenant_key"
   except Exception:
@@ -252,41 +242,33 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
     return False
   if reason is None:
     return False
-  decision = owner._log_audit_event("continuous_stopped_engagement_ended", {
-    "job_id": job_id, "engagement_id": engagement_id, "reason": reason,
-    "pass_nr": job_specs.get("job_pass", 1), "change_payload": {"reason": reason}})
   owner._emit_timeline_event(
     job_specs, "engagement_ended", f"Engagement ended ({reason}): job stopped",
     actor_type="system", meta={"engagement_id": engagement_id, "reason": reason},
   )
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs)
   if not isinstance(result, dict) or result.get("error"):
-    if isinstance(decision, dict) and type(decision.get("seq")) is int:
-      owner._log_audit_event("continuous_stopped_engagement_ended_failed", {
-        "job_id": job_id, "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
     return False
   checks.pop(job_id, None)
   (getattr(owner, "_pass_holds", None) or {}).pop(job_id, None)
+  owner._log_audit_event("continuous_stopped_engagement_ended", {
+    "job_id": job_id, "engagement_id": engagement_id, "reason": reason, "pass_nr": job_specs.get("job_pass", 1),
+  })
   owner.P(f"[CONTINUOUS] Job {job_id} stopped: its engagement ended ({reason})", color='y')
   return True
 
 
-def stop_for_stop_all(owner, job_specs, state, *, ref_seq=None):
+def stop_for_stop_all(owner, job_specs, state):
   """RM-165 stop-all, launcher side: hard-stop the job as an operator's HARD stop does, with the `stopped`
   event's reason `engagement_stop_all`. True when it was stopped."""
   job_id = job_specs.get("job_id")
-  binding = job_specs.get("execution_binding") or {}
-  decision = owner._log_audit_event("job_stopped_engagement_stop_all", {
-    "job_id": job_id, "engagement_id": binding.get("engagement_id"),
-    "generation": state["generation"], "change_payload": {"generation": state["generation"]},
-    **({"ref_seq": ref_seq} if ref_seq is not None else {})})
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs,
                            system_meta={"reason": STOP_ALL_REASON, "stop_all_at": state["stop_all_at"]})
   if not isinstance(result, dict) or result.get("error"):
-    if isinstance(decision, dict) and type(decision.get("seq")) is int:
-      owner._log_audit_event("job_stopped_engagement_stop_all_failed", {
-        "job_id": job_id, "outcome": "failed", "ref_seq": decision["seq"]}, required=False)
     return False
+  binding = job_specs.get("execution_binding") or {}
+  owner._log_audit_event("job_stopped_engagement_stop_all", {
+    "job_id": job_id, "engagement_id": binding.get("engagement_id"), "generation": state["generation"]})
   owner.P(f"[STOP-ALL] Job {job_id} stopped: its engagement was stopped", color='y')
   return True
 
@@ -734,7 +716,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
         job_specs, "blockchain_submit",
         "Job-finished attestation submitted",
         actor_type="system",
-        meta={**public_attestation(redmesh_test_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
+        meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
       )
     owner.P(f"[SINGLEPASS] Job {job_id} complete. Status set to FINALIZED.")
     owner._emit_timeline_event(job_specs, "finalized", "Job finalized")
@@ -766,7 +748,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
         job_specs, "blockchain_submit",
         f"Test attestation submitted (pass {job_pass})",
         actor_type="system",
-        meta={**public_attestation(redmesh_test_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
+        meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
       )
     owner.P(f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. Status set to STOPPED (soft stop was scheduled)")
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped")
@@ -803,13 +785,13 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
       "job_id": job_id,
       "pass_nr": job_pass,
       "max_continuous_passes": MAX_CONTINUOUS_PASSES,
-    }, required=False)
+    })
     if redmesh_test_attestation is not None:
       owner._emit_timeline_event(
         job_specs, "blockchain_submit",
         f"Test attestation submitted (pass {job_pass})",
         actor_type="system",
-        meta={**public_attestation(redmesh_test_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
+        meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
       )
     owner.P(
       f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. "
@@ -829,7 +811,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
       job_specs, "blockchain_submit",
       f"Test attestation submitted (pass {job_pass})",
       actor_type="system",
-      meta={**public_attestation(redmesh_test_attestation), "network": owner.REDMESH_ATTESTATION_NETWORK}
+      meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
     )
   set_job_status(job_specs, JOB_STATUS_RUNNING)
   interval = job_config.get("monitor_interval", owner.cfg_monitor_interval)
@@ -1126,11 +1108,7 @@ def maybe_finalize_pass(owner):
           continue
 
       redmesh_test_attestation = None
-      required_attestation, attestation_disabled_code = effective_attestation_request(
-        owner, _attestation_required(job_specs, job_config), finalizing=True)
-      if attestation_disabled_code:  # RM-295: a registry that became unusable disables the proof, it fails nothing
-        job_specs["attestation_status"] = "disabled"
-        job_specs["attestation_failure_reason"] = attestation_disabled_code
+      required_attestation = _attestation_required(job_specs, job_config)
       stop_scheduled = _stop_scheduled(job_specs, job_status)
       terminal_after_pass = (
         run_mode == RUN_MODE_SINGLEPASS
@@ -1158,22 +1136,7 @@ def maybe_finalize_pass(owner):
       if should_submit_attestation:
         attestation_failure_reason = _check_execution(
           owner, job_specs, operation="attestation", pass_nr=job_pass)
-      # Recording on (RM-313 Thin V2): the end of the test is the launcher's `test_ended` entry; only its hash reaches the chain (the chain
-      # service sends it in the background); no V1 `testCompleted` is signed. Recording off: the V1 `testCompleted` attestation, as before.
-      # A failure never fails the job.
-      recording = audit_chainref.recording_on(owner)
-      ended = None
-      if should_submit_attestation and attestation_failure_reason is None and recording:
-        try:
-          ended = job_chain.write_ended(owner, job_specs, workers, risk_score, aggregated_report_cid)
-          if ended is not None:
-            job_specs["last_attestation_at"] = now_ts
-            emit_attestation_status_event(
-              owner, job_specs, state="submitted", network=job_chain.network_label(owner), pass_nr=job_pass)
-        except Exception as exc:
-          # The type only: the message can carry the report CID, and a CID opens the report on the swarm.
-          owner.P(f"[ATTESTATION] Failed to write the test end entry for job {job_id}: {type(exc).__name__}", color='r')
-      elif should_submit_attestation and attestation_failure_reason is None:
+      if should_submit_attestation and attestation_failure_reason is None:
         try:
           attestation_node_ips = [
             r.get("node_ip") for r in node_reports.values()
@@ -1207,8 +1170,14 @@ def maybe_finalize_pass(owner):
             )
         except Exception as exc:
           attestation_failure_reason = "submit_failed"
-          # The type only: the message can carry the report CID, and a CID opens the report on the swarm.
-          owner.P(f"[ATTESTATION] Failed to submit test attestation for job {job_id}: {type(exc).__name__}", color='r')
+          import traceback
+          owner.P(
+            f"[ATTESTATION] Failed to submit test attestation for job {job_id}: {exc}\n"
+            f"  Type: {type(exc).__name__}\n"
+            f"  Args: {exc.args}\n"
+            f"  Traceback:\n{traceback.format_exc()}",
+            color='r'
+          )
           emit_attestation_status_event(
             owner,
             job_specs,
@@ -1216,15 +1185,19 @@ def maybe_finalize_pass(owner):
             network=owner.REDMESH_ATTESTATION_NETWORK,
             pass_nr=job_pass,
           )
-        ended = redmesh_test_attestation if isinstance(redmesh_test_attestation, dict) and redmesh_test_attestation.get("tx_hash") else None
-      if required_attestation and terminal_after_pass and not empty_abort and ended is None:
+      if required_attestation and terminal_after_pass and not empty_abort and not (
+        isinstance(redmesh_test_attestation, dict) and redmesh_test_attestation.get("tx_hash")
+      ):
         emit_attestation_status_event(
-          owner, job_specs, state="failed", network=job_chain.network_label(owner) if recording else owner.REDMESH_ATTESTATION_NETWORK,
-          pass_nr=job_pass)
+          owner,
+          job_specs,
+          state="failed",
+          network=owner.REDMESH_ATTESTATION_NETWORK,
+          pass_nr=job_pass,
+        )
         # RM-221: the scan finished, so the job keeps its normal terminal status and its results;
         # only the attestation is marked failed (retry_job_attestation can submit it later).
-        attestation_failure_reason = attestation_failure_reason or (
-          "submit_failed" if recording else attestation_unsubmitted_reason(owner, job_specs))
+        attestation_failure_reason = attestation_failure_reason or attestation_unsubmitted_reason(owner)
         job_specs["attestation_status"] = "failed"
         job_specs["attestation_failure_reason"] = attestation_failure_reason
         owner._emit_timeline_event(
@@ -1233,9 +1206,6 @@ def maybe_finalize_pass(owner):
         )
       elif required_attestation and terminal_after_pass and not empty_abort:
         job_specs["attestation_status"] = "submitted"
-      if terminal_after_pass and not empty_abort and (not recording or (ended is None and not required_attestation)):
-        # The end entry is local audit trail content: written with recording on or off (on: already written above when proof was required).
-        job_chain.write_ended(owner, job_specs, workers, risk_score, aggregated_report_cid)
 
       worker_scan_metrics = {}
       for addr, report in node_reports.items():

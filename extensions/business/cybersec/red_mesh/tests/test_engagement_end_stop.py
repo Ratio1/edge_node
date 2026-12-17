@@ -134,9 +134,8 @@ class EngagementOwner(FinalizationOwner):
   def time(self):
     return self.now
 
-  def _log_audit_event(self, event, data, *, required=False):
+  def _log_audit_event(self, event, data):
     self.audit.append((event, data))
-    return {"seq": len(self.audit)}
 
   def _engagement_end_reason(self, job_specs):
     binding = job_specs.get("execution_binding")
@@ -153,8 +152,7 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     self.assertEqual(owner.job["job_status"], "STOPPED")
     self.assertIn("engagement_ended", [event["type"] for event in owner.job["timeline"]])
     self.assertIn(("continuous_stopped_engagement_ended",
-                   {"job_id": "job-1", "engagement_id": ENGAGEMENT_ID, "reason": reason,
-                    "pass_nr": owner.job["job_pass"], "change_payload": {"reason": reason}}),
+                   {"job_id": "job-1", "engagement_id": ENGAGEMENT_ID, "reason": reason, "pass_nr": owner.job["job_pass"]}),
                   owner.audit)
 
   def test_a_running_pass_is_hard_stopped(self):
@@ -162,17 +160,6 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     maybe_finalize_pass(owner)
     self.assert_stopped_for(owner, "engagement_expired")
     self.assertTrue(owner.job["workers"]["node-a"]["canceled"])
-
-  def test_a_missed_audit_entry_never_keeps_an_ended_engagement_running(self):
-    # RM-308: the stop decision append is fail-open; None is what the writer returns on a miss.
-    owner = EngagementOwner(reason="engagement_expired").running_pass()
-    def miss(event, data, *, required=False):
-      if required:
-        raise AssertionError("the stop decision must not be required")
-      return None
-    owner._log_audit_event = miss
-    maybe_finalize_pass(owner)
-    self.assertEqual(owner.job["job_status"], "STOPPED")
 
   def test_the_next_pass_is_not_started(self):
     owner = EngagementOwner(reason="engagement_revoked")
@@ -241,7 +228,7 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     self.assertEqual(owner.job["job_pass"], 1)
     self.assertIn(("continuous_stopped_engagement_ended",
                    {"job_id": "job-1", "engagement_id": binding["engagement_id"], "reason": "engagement_revoked",
-                    "pass_nr": 1, "change_payload": {"reason": "engagement_revoked"}}), owner.audit)
+                    "pass_nr": 1}), owner.audit)
 
   def test_the_engagement_check_never_reads_the_config(self):
     owner = EngagementOwner().running_pass()
