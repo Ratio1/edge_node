@@ -2634,11 +2634,12 @@ class _DeeployMixin:
       if not isinstance(row, dict):
         continue
       raw = next((row[key] for key in PER_NODE_CONFIG_KEYS if key in row), None)
-      for settings in (row, *iter_per_node_overlays(raw)):
-        if any(key.upper() in protected_keys for key in settings):
-          raise ValueError(f"plugins[{index}]: Runner security provenance is assigned by the Deeploy coordinator.")
       signature = row.get(DEEPLOY_KEYS.PLUGIN_SIGNATURE)
       if str(signature).upper() in CONTAINERIZED_APPS_SIGNATURES:
+        # These keys carry policy only on standard runners. Native plugins may have their own fields.
+        for settings in (row, *iter_per_node_overlays(raw)):
+          if any(key.upper() in protected_keys for key in settings):
+            raise ValueError(f"plugins[{index}]: Runner security provenance is assigned by the Deeploy coordinator.")
         self._validate_runner_security_fields(row, f"plugins[{index}]", allow_network_reset=allow_network_reset)
         layers = (row, *(settings for _, settings in self._runner_storage_overlays(row).values()))
         for settings in layers:
