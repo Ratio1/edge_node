@@ -2,7 +2,8 @@ import json
 import tempfile
 import unittest
 from base64 import urlsafe_b64decode
-from types import MethodType
+from datetime import datetime, timedelta, timezone
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 from cryptography.hazmat.primitives import hashes
@@ -16,12 +17,14 @@ from constants import ADMIN_PIPELINE
 from extensions.business.dauth import dauth_mixin, test_dauth_registry_gating
 from extensions.business.dauth.dauth_manager import DauthManagerPlugin
 from extensions.business.dauth.test_dauth_oracle_secret import _engine
-from extensions.business.dauth.test_dauth_revoked_nodes import ALLOWED, _auth_body, _harness
+from extensions.business.dauth.test_dauth_revoked_nodes import ALLOWED, REVOKED, _auth_body, _harness
 
 
 KEY = "EE_MQTT_JWT_KEY"
 TTL = "EE_MQTT_JWT_TTL_MINUTES"
 CAPABILITY = "sender_mqtt_jwt_key"
+RENEWAL = "mqtt_renewal"
+MQTT_PAIR = {"EE_MQTT_USER", "EE_MQTT"}
 P256_ORDER = int("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16)
 
 
@@ -215,3 +218,94 @@ class MqttJwtIssuerTests(unittest.TestCase):
         self.issuer._init_dauth_mqtt_jwt()
         self.assertTrue(any(f"{expected} minutes" in line for line in self.messages))
         self._verify_token(self._reply(), ALLOWED, expected)
+
+  def test_renewal_skips_preparing_full_grants_for_every_eligible_role(self):
+    # Even a licensed oracle requesting startup secrets receives only a broker login.
+    self.issuer.os_environ.update({KEY: self.key_hex, TTL: "5"})
+    self.issuer._init_dauth_mqtt_jwt()
+    full_grant = Mock(side_effect=AssertionError("renewal must skip startup grant creation"))
+    self.issuer.fill_dauth_data = full_grant
+    self.issuer.fetch_node_tags = full_grant
+    self.issuer.bc.get_oracles = full_grant
+    self.issuer.bc.encrypt_str = full_grant
+    for role, sdk_only, protocol, registered in (
+      ("SDK", True, False, False), ("node", False, False, False),
+      ("protocol oracle", False, True, False), ("dAuth oracle", False, True, True),
+    ):
+      with self.subTest(role=role):
+        self.issuer.bc.protocol_oracles = [ALLOWED] if protocol else []
+        self.issuer.bc.dauth_oracle = registered
+        versions = {"sender_app_ver": None, "sender_core_ver": None} if sdk_only else {}
+        reply = self._reply(**versions, **{RENEWAL: True, CAPABILITY: True, "sender_memory_secrets": True})
+        self.assertEqual(set(reply), MQTT_PAIR)
+        self._verify_token(reply, ALLOWED, 5)
+    full_grant.assert_not_called()
+
+  def test_renewal_flag_is_covered_by_request_signature_and_reply_is_signed(self):
+    # Keep both the production request verifier and response signer in the fixture.
+    with tempfile.TemporaryDirectory() as folder:
+      server, _ = _engine(folder, "renewal-issuer")
+      client, _ = _engine(folder, "renewal-client")
+      issuer = self.issuer
+      issuer.bc.verify, issuer.bc.sign = server.verify, server.sign
+      issuer.bc.node_eth[client.address] = client.eth_address
+      issuer.node_id, issuer.time_alive = "issuer", 1
+      issuer.datetime, issuer.timezone, issuer.timedelta = datetime, timezone, timedelta
+      issuer.netmon = SimpleNamespace(epoch_manager=SimpleNamespace(get_current_epoch=lambda: 1))
+      issuer._dauth_server_enabled = True
+      for method in ("get_auth_data", "_is_dauth_server_enabled", "_DauthManagerPlugin__get_response",
+                     "_DauthManagerPlugin__sign", "_DauthManagerPlugin__get_current_epoch"):
+        setattr(issuer, method, MethodType(getattr(DauthManagerPlugin, method), issuer))
+      issuer.os_environ[KEY] = self.key_hex
+      issuer._init_dauth_mqtt_jwt()
+
+      request = _auth_body(ALLOWED, **{RENEWAL: True})
+      client.sign(request, use_digest=True)
+      reply = issuer.get_auth_data(request)
+      self.assertTrue(client.verify(reply, log_hash_sign_fails=False).valid)
+      self.assertEqual(reply["EE_SENDER"], server.address)
+      self.assertEqual(set(reply[dAuth.DAUTH_SUBKEY]), MQTT_PAIR)
+      self._verify_token(reply[dAuth.DAUTH_SUBKEY], client.address, 60)
+
+      # Removing the restriction from an already signed request must never select startup.
+      request.pop(RENEWAL)
+      reply = issuer.get_auth_data(request)
+      self.assertTrue(client.verify(reply, log_hash_sign_fails=False).valid)
+      self.assertIn("Invalid request signature", reply[dAuth.DAUTH_SUBKEY]["error"])
+      self.assertTrue(MQTT_PAIR.isdisjoint(reply[dAuth.DAUTH_SUBKEY]))
+
+  def test_renewal_requires_normal_admission(self):
+    # A configured signing key cannot bypass a refused license or a revoked requester.
+    self.issuer.os_environ[KEY] = self.key_hex
+    self.issuer._init_dauth_mqtt_jwt()
+    self.issuer._is_dauth_requester_licensed = Mock(return_value=False)
+    denied = self._reply(**{RENEWAL: True})
+    self.assertIn("not allowed", denied["error"])
+    self.assertTrue(MQTT_PAIR.isdisjoint(denied))
+    revoked = self.issuer.process_dauth_request(_auth_body(REVOKED, **{RENEWAL: True}))[dAuth.DAUTH_SUBKEY]
+    self.assertEqual(revoked[dAuth.DAUTH_REVOKED], REVOKED)
+    self.assertTrue(MQTT_PAIR.isdisjoint(revoked))
+    old = self._reply(sender_app_ver="2.10.1", **{RENEWAL: True})
+    self.assertIn("Version check failed", old["error"])
+    self.assertTrue(MQTT_PAIR.isdisjoint(old))
+
+  def test_renewal_refuses_unavailable_signer_and_preserves_static_startup(self):
+    # Static credentials remain available for startup, while renewal can only produce a JWT.
+    self.issuer._init_dauth_mqtt_jwt()
+    for fields in ({}, {RENEWAL: False}, {RENEWAL: 1}, {RENEWAL: "true"}):
+      with self.subTest(fields=fields):
+        startup = self._reply(**fields)
+        self.assertEqual(startup["EE_MQTT_USER"], "fixture-seed")
+        self.assertEqual(startup["EE_MQTT"], "fixture-seed-password")
+        self.assertIn("EE_MQTT_HOST", startup)
+    denied = self._reply(**{RENEWAL: True})
+    self.assertEqual(set(denied), {"error"})
+    self.assertIn("unavailable", denied["error"])
+
+    # A broken JWT setting must never fall back to a configured static password.
+    self.issuer.os_environ[KEY] = "fixture-invalid-key"
+    self.issuer._init_dauth_mqtt_jwt()
+    denied = self._reply(**{RENEWAL: True})
+    self.assertEqual(set(denied), {"error"})
+    self.assertIn("unavailable", denied["error"])
+    self.assertNotIn("fixture-invalid-key", denied["error"])

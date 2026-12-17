@@ -65,6 +65,7 @@ _P256_ORDER = int("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632
 _MQTT_JWT_DEFAULT_TTL = 60
 _MQTT_JWT_HEADER = urlsafe_b64encode(b'{"alg":"ES256","typ":"JWT"}').rstrip(b"=")
 _MQTT_JWT_KEY_CAPABILITY = getattr(dAuth, "DAUTH_SENDER_MQTT_JWT_KEY", "sender_mqtt_jwt_key")
+_MQTT_RENEWAL = getattr(dAuth, "DAUTH_MQTT_RENEWAL", "mqtt_renewal")  # Older SDKs lack this wire constant.
 # A metadata override must not redirect the broker account or change its transport trust settings.
 DAUTH_BROKER_PROFILE_KEYS = frozenset({
   "EE_MQTT_HOST", "EE_MQTT_HOSTS", "EE_MQTT_HOST_SEED", "EE_MQTT_USER", "EE_MQTT_PORT",
@@ -1340,6 +1341,39 @@ class _DauthMixin(object):
     self.P(f"dAuth MQTT JWT: {status}, TTL {self._mqtt_jwt_ttl_minutes} minutes.")
 
 
+  def _issue_dauth_mqtt_login(self, requester_node_address, private_key):
+    """Issue a broker login for a verified dAuth requester.
+
+    Startups and renewals use the same case-sensitive username, expiry and signing key.
+
+    Parameters
+    ----------
+    requester_node_address : str
+      Verified requester address from a signed and admitted request.
+    private_key : EllipticCurvePrivateKey
+      Issuer's snapshotted P-256 signing key.
+
+    Returns
+    -------
+    dict
+      The broker username and its ES256 JWT password.
+
+    Examples
+    --------
+    >>> # Issue a login only after the normal dAuth admission checks.
+    """
+    username = self.bc.maybe_add_prefix(requester_node_address)  # Keep the verified key's case and canonical prefix.
+    if not re.fullmatch(r"0xai_[A-Za-z0-9_-]{44}", username):
+      raise ValueError("The dAuth requester has no canonical MQTT identity.")
+    expire = int(self.time()) + self._mqtt_jwt_ttl_minutes * 60  # JWT NumericDate is in seconds since the epoch.
+    payload = json.dumps({"username": username, "exp": expire}, separators=(",", ":")).encode("ascii")
+    signing_input = _MQTT_JWT_HEADER + b"." + urlsafe_b64encode(payload).rstrip(b"=")
+    # cryptography emits DER, while JWT ES256 uses fixed-width, concatenated ECDSA components.
+    r, s = decode_dss_signature(private_key.sign(signing_input, ec.ECDSA(hashes.SHA256())))
+    signature = urlsafe_b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).rstrip(b"=")
+    return {"EE_MQTT_USER": username, "EE_MQTT": (signing_input + b"." + signature).decode("ascii")}
+
+
   def fill_dauth_data(
     self,
     dauth_data,
@@ -1569,17 +1603,7 @@ class _DauthMixin(object):
       raise ValueError("The dAuth MQTT signing key is invalid.")
     private_key = self._mqtt_jwt_private_key
     if private_key is not None:
-      username = self.bc.maybe_add_prefix(requester_node_address)  # Keep the verified key's case and canonical prefix.
-      if not re.fullmatch(r"0xai_[A-Za-z0-9_-]{44}", username):
-        raise ValueError("The dAuth requester has no canonical MQTT identity.")
-      expire = int(self.time()) + self._mqtt_jwt_ttl_minutes * 60  # JWT NumericDate is in seconds since the epoch.
-      payload = json.dumps({"username": username, "exp": expire}, separators=(",", ":")).encode("ascii")
-      signing_input = _MQTT_JWT_HEADER + b"." + urlsafe_b64encode(payload).rstrip(b"=")
-      # cryptography emits DER, while JWT ES256 uses fixed-width, concatenated ECDSA components.
-      r, s = decode_dss_signature(private_key.sign(signing_input, ec.ECDSA(hashes.SHA256())))
-      signature = urlsafe_b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).rstrip(b"=")
-      dauth_data["EE_MQTT_USER"] = username
-      dauth_data["EE_MQTT"] = (signing_input + b"." + signature).decode("ascii")
+      dauth_data.update(self._issue_dauth_mqtt_login(requester_node_address, private_key))
       if requester_is_protocol_oracle and MQTT_JWT_TTL in self.cfg_supervisor_keys:
         dauth_data[MQTT_JWT_TTL] = str(self._mqtt_jwt_ttl_minutes)
     else:
@@ -1781,6 +1805,11 @@ class _DauthMixin(object):
         error = None
     # end if DEBUG_BYPASS
     
+    # Only an admitted signed request can select the MQTT-only response.
+    mqtt_renewal = error is None and body.get(_MQTT_RENEWAL) is True
+    if mqtt_renewal and self._mqtt_jwt_private_key is None:
+      error = "MQTT JWT renewal is unavailable."  # A JWT renewal must never return a static password.
+
     ####### now we prepare env variables ########
     short_requester = requester[:8] + '...' + requester[-4:]
     short_eth = requester_eth[:6] + '...' + requester_eth[-4:]
@@ -1791,35 +1820,35 @@ class _DauthMixin(object):
         sender_nonce, short_requester, requester_alias, short_eth, source_ip, error), color=refusal_color
       )
     else:
-      if _non_critical_error is not None:
-        dct_dauth['error'] = _non_critical_error
-        self.Pd("Non-critical error on request from {}: {}".format(requester, _non_critical_error))
-      ### Finally we fill the data with the authentication data
-      self.fill_dauth_data(
-        dauth_data=dct_dauth, requester_node_address=requester, is_node=is_requester_a_node,
-        # The signed request says its client keeps memory-only secrets out of its environment and logs; only
-        # then may an oracle get the oracle-only secret. A previous-release client never sends it.
-        requester_memory_secrets=body.get(dAuth.DAUTH_SENDER_MEMORY_SECRETS) is True,
-        requester_mqtt_jwt_key=body.get(_MQTT_JWT_KEY_CAPABILITY) is True,  # It was covered by the request signature.
-        sender_eth_address=requester_eth
-      )
+      if mqtt_renewal:
+        # Renewal uses the existing broker assignment and needs only the newly signed password and its username.
+        data[dAuthConst.DAUTH_SUBKEY] = self._issue_dauth_mqtt_login(requester, self._mqtt_jwt_private_key)
+      else:
+        if _non_critical_error is not None:
+          dct_dauth['error'] = _non_critical_error
+          self.Pd("Non-critical error on request from {}: {}".format(requester, _non_critical_error))
+        self.fill_dauth_data(
+          dauth_data=dct_dauth, requester_node_address=requester, is_node=is_requester_a_node,
+          # Only clients with private memory intake may receive the corresponding protected credential.
+          requester_memory_secrets=body.get(dAuth.DAUTH_SENDER_MEMORY_SECRETS) is True,
+          requester_mqtt_jwt_key=body.get(_MQTT_JWT_KEY_CAPABILITY) is True,
+          sender_eth_address=requester_eth
+        )
       self.P("dAuth req '{}' success for <{}> '{}' (ETH: {}) from {}".format(
         sender_nonce, short_requester, requester_alias, short_eth, source_ip)
       )
-      ### end fill data
-              
-      # record the node_address and the auth data      
-      self.chainstore_store_dauth_request(
-        node_address=requester, node_address_eth=requester_eth, 
-        dauth_data=data, sender_nonce=sender_nonce
+      if not mqtt_renewal:
+        self.chainstore_store_dauth_request(
+          node_address=requester, node_address_eth=requester_eth,
+          dauth_data=data, sender_nonce=sender_nonce
+        )
+
+    if not mqtt_renewal:
+      # Startups and pre-admission refusals retain the existing response metadata.
+      self.fill_extra_info(
+        data=data, body=body, sender_eth_address=requester_eth,
+        version_check_data=version_check_data
       )
-    #end no errors
-    
-    ####### add some extra info to payloads ########
-    self.fill_extra_info(
-      data=data, body=body, sender_eth_address=requester_eth,
-      version_check_data=version_check_data
-    )
     return data
 
 
