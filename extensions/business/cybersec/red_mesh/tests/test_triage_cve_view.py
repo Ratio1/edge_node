@@ -58,9 +58,9 @@ class TestRiskWalkWithHostTriage(unittest.TestCase):
   def test_confirm_moves_a_possible_finding_into_the_score_on_the_rerun(self):
     findings = [raw(1, "CRITICAL", confidence="tentative", reason="banner_only", kev=True)]
     before, _ = compute(findings)
-    self.assertEqual((before["findings_score"], before["possible_cves"]), (0.0, 1))
+    self.assertEqual((before["worst_severity"], before["possible_cves"]), (None, 1))
     after, flat = compute(findings, {"id0001": {"status": "open", "confirmed": True, "confirmed_by": "a"}})
-    self.assertGreater(after["findings_score"], 0)
+    self.assertEqual(after["worst_severity"], "CRITICAL")
     self.assertEqual((after["finding_counts"]["CRITICAL"], after["cve_view_counts"]["possible"]), (1, 0))
     # the stored list is not stamped: a confirmed possible finding reads certain only through the live map
     self.assertEqual((flat[0]["confidence"], flat[0]["confidence_reason"]), ("tentative", "banner_only"))
@@ -70,7 +70,7 @@ class TestRiskWalkWithHostTriage(unittest.TestCase):
     findings = [raw(1, "CRITICAL", kev=True), raw(2, "HIGH")]
     base, _ = compute(findings)
     closed, flat = compute(findings, {"id0002": {"status": "false_positive", "actor": "a"}})
-    self.assertLess(closed["findings_score"], base["findings_score"])
+    self.assertLess(closed["band_fill"], base["band_fill"])
     self.assertEqual(closed["cve_view_counts"]["closed"], 1)
     by_id = {f["finding_id"]: f for f in flat}
     # the persisted list keeps a closed CVE (exports see it) but no triage record: R1FS is immutable

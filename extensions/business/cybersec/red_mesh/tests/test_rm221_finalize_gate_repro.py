@@ -10,8 +10,6 @@ Fake: the tenant service (records reauthorize calls), R1FS, attestation submit, 
 from copy import deepcopy
 import json
 
-import pytest
-
 from extensions.business.cybersec.red_mesh.tenancy.assets import canonical_digest
 
 from . import test_api as _api
@@ -33,15 +31,6 @@ def webapp_binding():
   return binding
 
 
-@pytest.fixture(autouse=True)
-def _the_end_entry_is_recorded_as_the_attestation(monkeypatch):
-  """RM-313: the end of a test is the launcher's `test_ended` entry; this file counts its writes where it counted V1 submits."""
-  def write_ended(owner, job_specs, workers, score, report_cid, report_bytes=None):
-    owner.attestations.append({"report_cid": report_cid})
-    return {"seq": 1, "entry_hash": "a" * 64}
-  monkeypatch.setattr(finalization.job_chain, "write_ended", write_ended)
-
-
 class RecordingService:
   def __init__(self):
     self.calls = []
@@ -56,7 +45,6 @@ class RealStoreOwner(FinalizationOwner):
 
   def __init__(self):
     super().__init__()
-    self.cfg_attestation = {"CHAIN_ID": 31337, "RECORD_LOG_ADDRESS": "0x" + "11" * 20, "PRIVATE_KEY": "0x" + "22" * 32}
     self.store = {}
     self.service = RecordingService()
     binding = webapp_binding()

@@ -21,8 +21,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from .read_endpoint_fixtures import allow_pentester, as_role
-from .audit_fixtures import audited_read_endpoint_fixture as read_endpoint_fixture
+from .read_endpoint_fixtures import allow_pentester, as_role, read_endpoint_fixture
 from .test_tenant_read_native import (  # noqa: F401  (read_native is a fixture)
   install, read_native, request, scheduler_comms,
 )

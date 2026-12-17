@@ -64,7 +64,7 @@ EFFECT_ROUTES = ("dry_run_opencti_export", "dry_run_taxii_export", "export_stix_
 # 403/404 in both cases. They still get `Cache-Control: no-store` via `_NO_STORE_PATHS`, which the
 # guard would otherwise be the only thing to set. Rendered here so the wire tests exercise the real
 # production route.
-UNGUARDED_ROUTES = ("analyze_job", "get_raw_model_test_evidence", "delete_job_engagement", "get_report_content")
+UNGUARDED_ROUTES = ("analyze_job", "get_raw_model_test_evidence", "delete_job_engagement")
 LEGACY_READ_ROUTES = ACTOR_ONLY_READ_ROUTES
 JOB_READ_ROUTES = (
   "get_job_status", "get_job_data", "get_job_archive", "get_job_triage", "get_job_progress",
@@ -134,7 +134,6 @@ def _render_native(default_route=None):
         "analyze_job": ("self", "job_id", "analysis_type", "focus_areas", "request_actor",
                         "tenant_id"),
         "get_raw_model_test_evidence": ("self", "job_id", "request_actor", "tenant_id"),
-        "get_report_content": ("self", "job_id", "pass_nr", "request_actor", "tenant_id"),
         "delete_job_engagement": ("self", "job_id", "delete_documents", "request_actor",
                                   "tenant_id"),
       }[method.name]

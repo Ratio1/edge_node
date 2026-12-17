@@ -33,10 +33,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
     self.events = []
-    def collect(event, details, *, required=False, projection=None):
-      self.events.append((event, details))
-      return {"seq": len(self.events)}
-    self.plugin._log_audit_event = collect
+    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
     self.actor = {"account_id": "creator"}
     request = str(uuid4())
     prepared = self.plugin.prepare_tenant(self.actor, request, "Example", "example", "initial",
@@ -178,7 +175,6 @@ class TestTenantEngagementPlugin(unittest.TestCase):
       "not a list": {"document_refs": same},
       "21 references": {"document_refs": ["ref-%d" % index for index in range(21)]},
     }
-    self.events.clear()
     for name, changes in cases.items():
       with self.subTest(name):
         self.refused(self.create(**changes), 400, "document_invalid")
@@ -223,37 +219,21 @@ class TestTenantEngagementPlugin(unittest.TestCase):
                                 engagement_id=engagement["engagementId"], document_id="ed_1"),
                  409, "document_integrity")
 
-  def test_status_changes_require_durable_decision_before_row_write(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    eid = self.create()["data"]["engagementId"]
-    repo = self.plugin._execution_service().store
-    probe = AdministrativeAuditProbe(self.plugin)
-    for method, event in (("suspend_engagement", "engagement_suspended"), ("resume_engagement", "engagement_resumed"),
-                          ("revoke_engagement", "engagement_revoked")):
-      operation = lambda: getattr(self.plugin, method)(self.actor, self.tenant, eid, "Amended")
-      probe.check_change(self, operation, event, lambda: repo.get("engagement", self.tenant, eid),
-                         tenant_id=self.tenant, object_kind="engagement", object_id=eid)
-      previous = probe.entries()
-      self.assertTrue(operation()["data"]["replayed"])
-      self.assertEqual(probe.entries(), previous)
-
   def test_create_and_revoke_are_audited_once(self):
     request = str(uuid4())
     refs = [self.upload(), self.upload(PNG, "roe.png")]
-    self.events.clear()
     engagement = self.create(request_id=request, document_refs=refs)["data"]
     self.assertTrue(self.create(request_id=request, document_refs=refs)["success"])
     for _ in range(2):
       revoked = self.call_json("revoke_engagement", actor=self.actor,
                                tenant_id=self.tenant, engagement_id=engagement["engagementId"], reason="Done")
       self.assertTrue(revoked["success"], revoked)
-    self.assertEqual([event for event, _ in self.events], ["engagement_created", "engagement_revoked"])
-    self.assertEqual((self.events[0][1]["tenant_id"], self.events[0][1]["actor"],
-                      self.events[0][1]["audit_request_id"], self.events[0][1]["change_payload"]["document_refs"]),
-                     (self.tenant, "creator", request, refs))
-    self.assertEqual(self.events[1][1], {"tenant_id": self.tenant,
-      "engagement_id": engagement["engagementId"], "engagement_hash": engagement["engagementHash"],
-      "actor": "creator"})
+    self.assertEqual(self.events, [
+      ("engagement_created", {"tenant_id": self.tenant, "engagement_id": engagement["engagementId"],
+                              "engagement_hash": engagement["engagementHash"], "actor": "creator"}),
+      ("engagement_revoked", {"tenant_id": self.tenant, "engagement_id": engagement["engagementId"],
+                              "engagement_hash": engagement["engagementHash"], "actor": "creator"}),
+    ])
 
   def test_suspend_and_resume_need_the_revoke_permission_and_are_audited_once_with_a_reason(self):
     # RM-248
@@ -269,8 +249,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
                               engagement_id=engagement["engagementId"], reason="Amended")
       self.assertTrue(result["success"], result)
     base = {"tenant_id": self.tenant, "engagement_id": engagement["engagementId"],
-            "engagement_hash": engagement["engagementHash"], "actor": "creator"}
-    # The operator's reason is in the hashed change payload only, never in the event details.
+            "engagement_hash": engagement["engagementHash"], "actor": "creator", "reason": "Amended"}
     self.assertEqual(self.events, [("engagement_suspended", base), ("engagement_resumed", base)])
 
   def test_capability_status_advertises_engagements(self):

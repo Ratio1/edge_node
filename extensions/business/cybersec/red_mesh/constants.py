@@ -412,20 +412,16 @@ REDMESH_BACKEND_VERSION = "0.14.3"
 
 RISK_SEVERITY_WEIGHTS = {"CRITICAL": 40, "HIGH": 25, "MEDIUM": 10, "LOW": 2, "INFO": 0}
 RISK_CONFIDENCE_MULTIPLIERS = {"certain": 1.0, "firm": 0.8, "tentative": 0.5}
-RISK_SIGMOID_K = 0.02  # retained: legacy logistic constant, no longer used for scoring
-# Raw total that maps to 100. The score is log-compressed rather than logistic,
-# because raw_total grows linearly with finding count and the logistic curve
-# pinned at 100 once it passed ~300 — about eight CRITICAL findings. Three real
-# archived runs spanning 46 to 600 findings all scored exactly 100, so the
-# number could not move across a remediation cycle. See normalize_risk_score.
-RISK_RAW_TOTAL_CEILING = 20000.0
-RISK_CRED_PENALTY_PER = 15
-RISK_CRED_PENALTY_CAP = 30
-# An accepted default credential is direct access. The additive penalty alone,
-# log-compressed, moved a real report one point (59 -> 60); any accepted
-# credential now lifts the score to at least the CRITICAL tier (owner decision,
-# RM-090).
-RISK_CRED_SCORE_FLOOR = 80
+# RM-317, scoring version 2: the worst confirmed issue sets the band, the other
+# confirmed issues fill it by top-decay. Weights sorted high to low, the first
+# dropped, the i-th of the rest counted RISK_DECAY^i into S; the band fills by
+# S / (S + RISK_FILL_HALF_POINT). The bands are the console tier table, so the
+# tier equals the worst confirmed severity. Chosen on 297 replayed lab passes
+# (RM-316). Archives without `scoring_version` are version 1 and keep their score.
+RISK_SCORING_VERSION = 2
+RISK_DECAY = 0.95
+RISK_FILL_HALF_POINT = 100
+RISK_BANDS = {"CRITICAL": (80, 100), "HIGH": (60, 80), "MEDIUM": (40, 60), "LOW": (20, 40)}
 
 # =====================================================================
 # Job archive

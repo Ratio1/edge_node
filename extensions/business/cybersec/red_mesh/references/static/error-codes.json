@@ -2,10 +2,6 @@
   "schema": "redmesh.error_codes.v1",
   "codes": [
     {
-      "code": "account_changed",
-      "params": []
-    },
-    {
       "code": "analysis_busy",
       "params": [
         "job_id",
@@ -190,16 +186,10 @@
     },
     {
       "code": "attestation_failed",
-      "params": [
-        "reason"
-      ]
-    },
-    {
-      "code": "attestation_not_failed",
       "params": []
     },
     {
-      "code": "audit_append_failed",
+      "code": "attestation_not_failed",
       "params": []
     },
     {
@@ -251,23 +241,11 @@
       "params": []
     },
     {
-      "code": "demo_audit_daily_cap",
-      "params": []
-    },
-    {
-      "code": "demo_audit_disabled",
-      "params": []
-    },
-    {
       "code": "demo_job_required",
       "params": []
     },
     {
       "code": "demo_only_deployment",
-      "params": []
-    },
-    {
-      "code": "demo_tenant_required",
       "params": []
     },
     {
@@ -412,10 +390,6 @@
     },
     {
       "code": "invalid_messages",
-      "params": []
-    },
-    {
-      "code": "invalid_pass_nr",
       "params": []
     },
     {
@@ -686,10 +660,6 @@
       "params": []
     },
     {
-      "code": "operation_failed",
-      "params": []
-    },
-    {
       "code": "pass_not_found",
       "params": [
         "available_passes",
@@ -803,10 +773,6 @@
         "cid",
         "job_id"
       ]
-    },
-    {
-      "code": "rate_limited",
-      "params": []
     },
     {
       "code": "raw_evidence_invalid",
@@ -1071,10 +1037,6 @@
       ]
     },
     {
-      "code": "unknown_action_type",
-      "params": []
-    },
-    {
       "code": "unknown_control",
       "params": []
     },
@@ -1124,12 +1086,6 @@
       "params": [
         "ok",
         "provider"
-      ]
-    },
-    {
-      "code": "write_failed",
-      "params": [
-        "tenant_id"
       ]
     }
   ]
