@@ -77,9 +77,11 @@ An update that omits a field keeps the saved preference for the retained
 instance or matching selector. In a signed update, set `EDGE_NODE_NETWORKING`
 to `null` to choose Automatic at that layer, even when a lower layer has a
 manual choice. The selector precedence is base, default, by-index, then by-node.
-An omitted `PER_NODE_CONFIG`
-keeps saved security choices and managed auth bindings for retained targets.
-Submit a replacement map to remove selectors from it.
+An omitted `PER_NODE_CONFIG` keeps saved security choices and managed auth
+bindings for retained targets. In a current signed edit, an empty selector
+object keeps the saved permission settings for that selector. Remove a
+selector from a supplied replacement map to clear its settings. The
+`default` section can also be removed with `default: null`.
 
 An explicit signed CStore enable can request missing auth defaults for its
 effective target. A compatibility edit keeps each existing auth value or its

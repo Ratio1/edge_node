@@ -43,7 +43,7 @@ def runner_storage_overlays(instance):
   for section, entries in raw.items():
     kind = section.replace("_", "").lower()  # Treat API section aliases as the same selector.
     if kind == "default":
-      if entries:
+      if isinstance(entries, dict):  # An empty object retains the existing selector. Null removes it.
         overlays[("default", None)] = ((section,), entries)
     elif entries:
       for key, overlay in entries.items():

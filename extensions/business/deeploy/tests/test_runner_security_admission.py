@@ -90,6 +90,32 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     self.assertEqual(edited["PER_NODE_CONFIG"]["byNode"][NODES[0]], {"ENV": {"APP_VALUE": "updated"}})
     self.assertEqual(edited["PER_NODE_CONFIG"]["byNode"][NODES[1]]["RUNNER_SECURITY_GRANTS"], {"WRITABLE_ROOT": True})
 
+  def test_current_edit_preserves_empty_default_selector_and_respects_removal(self):
+    """Signed ordinary edits retain a default-only grant unless the selector is removed or changed."""
+    created = self.prepare([(CAR, {
+      "INSTANCE_ID": "runner",
+      "PER_NODE_CONFIG": {"default": {"WRITABLE_ROOT": True}},
+    })])[NODES[0]]
+    for label, selection, grant in (
+      ("omitted-map", {}, True),
+      ("empty-default", {"PER_NODE_CONFIG": {"default": {}}}, True),
+      ("empty-default-alias", {"PER_NODE_CONFIG": {"DEFAULT": {}}}, True),
+      ("null-default", {"PER_NODE_CONFIG": {"default": None}}, None),
+      ("removed-default", {"PER_NODE_CONFIG": {"byIndex": {"0": {}}}}, None),
+      ("explicit-denial", {"PER_NODE_CONFIG": {"default": {"WRITABLE_ROOT": False}}}, False),
+    ):
+      with self.subTest(selector=label):
+        desired = {"plugin_signature": CAR, "INSTANCE_ID": "runner", "ENV": {"APP_VALUE": label}, **selection}
+        request = {"runner_security_policy_version": 2, "plugins": [desired]}
+        self.coordinator._normalize_signed_runner_security(request, allow_network_reset=True)
+        edited = self.prepare([(CAR, desired)], prior=created, clear=True)[NODES[0]]
+        for node in NODES:
+          groups = self.coordinator._materialize_plugins_for_node(edited["PLUGINS"], node_addr=node)
+          effective = groups[0]["INSTANCES"][0]
+          self.assertIs(effective["WRITABLE_ROOT"], grant is True)
+          self.assertIs(effective["RUNNER_SECURITY_GRANTS"].get("WRITABLE_ROOT"), grant)
+          self.assertEqual(effective["ENV"]["APP_VALUE"], label)
+
   def prepare(self, rows, *, job_type="stack", prior=None, clear=False):
     # Simulate the planner's canonical inputs on each target, with an isolated saved revision.
     plugins = [
