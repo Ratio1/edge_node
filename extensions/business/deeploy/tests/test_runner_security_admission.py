@@ -23,6 +23,73 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
   def setUp(self):
     self.coordinator = make_deeploy_plugin()
 
+  def test_reset_pre_cutover_authored_and_materialized_permissions_without_erasing_env(self):
+    """Restore and ordinary edit clear old grants and retain custody and unrelated overlays."""
+    prior = {"NAME": "app", "PLUGINS": [{"SIGNATURE": WAR, "INSTANCES": [{
+      "INSTANCE_ID": "runner",
+      "RUNNER_SECURITY_V": 1,
+      "RUNNER_SECURITY_LEGACY": True,
+      **dict.fromkeys(RUNNER_SECURITY_FLAGS, True),
+      "ENV": {"APP_VALUE": "saved", "R1EN_CSTORE_AUTH_SECRET": "synthetic-retained"},
+      "PER_NODE_CONFIG": {"byNode": {NODES[1]: {
+        "EDGE_NODE_NETWORKING": False, "FULL_CONTAINER_CAPABILITIES": True,
+        "ENV": {"LOCAL_APP": "saved"},
+      }}},
+      "PER_NODE_TARGET_NODES": NODES,
+    }]}]}
+    restored = self.coordinator._materialize_saved_runner_security(copy.deepcopy(prior))
+    restored_row = restored["PLUGINS"][0]["INSTANCES"][0]
+    self.assertEqual(restored_row["RUNNER_SECURITY_V"], 2)
+    self.assertTrue(all(restored_row[flag] is False for flag in RUNNER_SECURITY_FLAGS[:-1]))
+    self.assertNotIn("EDGE_NODE_NETWORKING", restored_row)
+    self.assertEqual(restored_row["ENV"], prior["PLUGINS"][0]["INSTANCES"][0]["ENV"])
+    self.assertEqual(restored_row["PER_NODE_CONFIG"]["byNode"][NODES[1]], {"ENV": {"LOCAL_APP": "saved"}})
+
+    elevated = self.prepare([(WAR, {"INSTANCE_ID": "runner", "WRITABLE_ROOT": True})], prior=prior)[NODES[0]]
+    row = elevated["PLUGINS"][0]["INSTANCES"][0]
+    self.assertEqual(row["RUNNER_SECURITY_GRANTS"], {"WRITABLE_ROOT": True})
+    self.assertFalse(row["CSTORE_ENABLED"])
+    self.assertNotIn("RUNNER_SECURITY_LEGACY", row)
+
+  def test_signed_flat_choices_require_current_policy_for_base_and_overlays(self):
+    """Old submitted flags cannot become permission grants on create or edit."""
+    for version in (None, True, 1, 2, "2", 3):
+      with self.subTest(version=version):
+        overlay = {"r1fs_enabled": True, "ENV": {"APP_VALUE": "fixture"}}
+        row = {"plugin_signature": CAR, "WRITABLE_ROOT": True, "perNodeConfig": {"default": overlay}}
+        request = {"plugins": [row]}
+        if version is not None:
+          request["runner_security_policy_version"] = version
+        self.coordinator._normalize_signed_runner_security(request)
+        allowed = version == 2 and type(version) is int
+        self.assertEqual(row.get("WRITABLE_ROOT"), True if allowed else None)
+        self.assertEqual(overlay.get("R1FS_ENABLED"), True if allowed else None)
+        self.assertEqual(overlay["ENV"], {"APP_VALUE": "fixture"})
+
+    spoofed = {"plugins": [{"plugin_signature": CAR, "RUNNER_SECURITY_GRANTS": {"WRITABLE_ROOT": True}}],
+               "runner_security_policy_version": 2}
+    with self.assertRaisesRegex(ValueError, "security provenance"):
+      self.coordinator._normalize_signed_runner_security(spoofed)
+
+  def test_markerless_replacement_of_app_overlays_preserves_current_grants(self):
+    """A markerless edit cannot grant rights or drop prior target-specific policy."""
+    original = {
+      "INSTANCE_ID": "runner",
+      "PER_NODE_CONFIG": {"byNode": {NODES[1]: {"WRITABLE_ROOT": True}}},
+    }
+    created = self.prepare([(CAR, original)])[NODES[0]]
+    desired = {"NAME": "app", "PLUGINS": [{"SIGNATURE": CAR, "INSTANCES": [{
+      "INSTANCE_ID": "runner", "PER_NODE_TARGET_NODES": NODES,
+      "WRITABLE_ROOT": True,  # An older edit echoes the old flat profile.
+      "PER_NODE_CONFIG": {"byNode": {NODES[0]: {"ENV": {"APP_VALUE": "updated"}}}},
+    }]}]}
+    edited = self.coordinator._prepare_runner_storage_configs(
+      {NODES[0]: desired}, prior_pipeline=created, allow_runner_grant_edit=False,
+    )[NODES[0]]["PLUGINS"][0]["INSTANCES"][0]
+    self.assertFalse(edited["WRITABLE_ROOT"])
+    self.assertEqual(edited["PER_NODE_CONFIG"]["byNode"][NODES[0]], {"ENV": {"APP_VALUE": "updated"}})
+    self.assertEqual(edited["PER_NODE_CONFIG"]["byNode"][NODES[1]]["RUNNER_SECURITY_GRANTS"], {"WRITABLE_ROOT": True})
+
   def prepare(self, rows, *, job_type="stack", prior=None, clear=False):
     # Simulate the planner's canonical inputs on each target, with an isolated saved revision.
     plugins = [
@@ -116,7 +183,8 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     row = cleared["PLUGINS"][0]["INSTANCES"][0]
     self.assertNotIn("EDGE_NODE_NETWORKING", row)
     self.assertEqual(row["PER_NODE_CONFIG"]["byNode"][NODES[1]],
-                     {"EDGE_NODE_NETWORKING": None, "R1FS_ENABLED": False})
+                     {"EDGE_NODE_NETWORKING": None, "R1FS_ENABLED": False,
+                      "RUNNER_SECURITY_GRANTS": {"EDGE_NODE_NETWORKING": None, "R1FS_ENABLED": False}})
     self.assertEqual(self.effective(cleared, NODES[0]), {"runner": False})
     self.assertEqual(self.effective(cleared, NODES[1]), {"runner": False})
     self.assertIs(edited["PLUGINS"][0]["INSTANCES"][0]["EDGE_NODE_NETWORKING"], True)
@@ -147,7 +215,7 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
       with self.assertRaisesRegex(ValueError, "security provenance"):
         self.coordinator._normalize_signed_runner_security({"plugins": [{"plugin_signature": CAR, **fields}]})
 
-  def test_flagless_previous_rows_keep_permissions_and_auth_absence(self):
+  def test_flagless_previous_rows_reset_permissions_and_keep_auth_absence(self):
     prior = {"NAME": "app", "PLUGINS": [
       {"SIGNATURE": CAR, "INSTANCES": [{"INSTANCE_ID": "existing", "ENV": {"APP_VALUE": "fixture"}}]},
       {"SIGNATURE": WAR, "INSTANCES": [{"INSTANCE_ID": "current", "WRITABLE_ROOT": None,
@@ -160,17 +228,17 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
       replayed = self.coordinator._prepare_runner_storage_configs({NODES[0]: edited}, prior_pipeline=edited)
       random_secret.assert_not_called()
     existing, current, new = (group["INSTANCES"][0] for group in edited["PLUGINS"])
-    self.assertIs(existing[RUNNER_SECURITY_LEGACY_KEY], True)
-    self.assertTrue(all(existing[key] is True for key in RUNNER_SECURITY_FLAGS))
-    self.assertNotIn("ENV", existing)  # Legacy endpoint access alone issues no CStore credentials.
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, existing)
+    self.assertTrue(all(existing[key] is False for key in RUNNER_SECURITY_FLAGS[:-1]))
+    self.assertNotIn("ENV", existing)  # Resetting permissions issues no CStore credentials.
     self.assertNotIn("ENV", replayed[NODES[0]]["PLUGINS"][0]["INSTANCES"][0])
-    self.assertIs(replayed[NODES[0]]["PLUGINS"][0]["INSTANCES"][0][RUNNER_SECURITY_LEGACY_KEY], True)
-    self.assertIsNone(current["WRITABLE_ROOT"])
-    self.assertTrue(all(row[RUNNER_SECURITY_VERSION_KEY] == 1 for row in (existing, current, new)))
+    self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, replayed[NODES[0]]["PLUGINS"][0]["INSTANCES"][0])
+    self.assertIs(current["WRITABLE_ROOT"], False)
+    self.assertTrue(all(row[RUNNER_SECURITY_VERSION_KEY] == 2 for row in (existing, current, new)))
     self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, current)
     self.assertNotIn(RUNNER_SECURITY_LEGACY_KEY, new)
-    self.assertEqual(self.effective(edited, NODES[0]), {"existing": True, "current": False, "new": False})
-    self.assertEqual(self.effective(edited, NODES[1]), {"existing": True, "current": True, "new": False})
+    self.assertEqual(self.effective(edited, NODES[0]), {"existing": False, "current": False, "new": False})
+    self.assertEqual(self.effective(edited, NODES[1]), {"existing": False, "current": False, "new": False})
 
     transition = {**dict.fromkeys(RUNNER_SECURITY_FLAGS, False), "EDGE_NODE_NETWORKING": None}
     migrated = self.prepare([(CAR, {"INSTANCE_ID": "existing", **transition})], prior=edited, clear=True)[NODES[0]]
@@ -193,7 +261,8 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     source = {
       "NAME": "app",
       "PLUGINS": [{"SIGNATURE": WAR, "INSTANCES": [{
-        "INSTANCE_ID": "runner", "CSTORE_ENABLED": True, "WRITABLE_ROOT": True, "EDGE_NODE_NETWORKING": True,
+        "INSTANCE_ID": "runner", "RUNNER_SECURITY_V": 2,
+        "RUNNER_SECURITY_GRANTS": {"CSTORE_ENABLED": True, "WRITABLE_ROOT": True, "EDGE_NODE_NETWORKING": True},
         "ENV": {"R1EN_CSTORE_AUTH_SECRET": "erased-source-value"},
       }]}],
     }

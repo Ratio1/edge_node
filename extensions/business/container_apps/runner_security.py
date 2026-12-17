@@ -9,33 +9,60 @@ RUNNER_SECURITY_FLAGS = (
 RUNNER_SIGNATURES = ("CONTAINER_APP_RUNNER", "WORKER_APP_RUNNER")
 RUNNER_SECURITY_VERSION_KEY = "RUNNER_SECURITY_V"
 RUNNER_SECURITY_LEGACY_KEY = "RUNNER_SECURITY_LEGACY"
-RUNNER_SECURITY_VERSION = 1
+RUNNER_SECURITY_GRANTS_KEY = "RUNNER_SECURITY_GRANTS"
+RUNNER_SECURITY_REQUEST_VERSION_KEY = "runner_security_policy_version"
+RUNNER_SECURITY_VERSION = 2
 DEEPLOY_GENERATED_SEMAPHORE_WAITS = "DEEPLOY_GENERATED_SEMAPHORE_WAITS"
 
 
-def runner_uses_legacy_security(instance):
-  """Recognize the flagless runner format used by pre-policy senders.
+def runner_uses_current_security(instance):
+  """Recognize the exact current runner permission schema.
 
   Parameters
   ----------
   instance : dict
-      Raw runner configuration before plugin defaults are merged.
+      Runner configuration with its saved base-layer marker.
 
   Returns
   -------
   bool
-      True when the row has no security schema or authored permission.
+      Whether the base row uses the current schema.
 
   Examples
   --------
-  >>> runner_uses_legacy_security({"INSTANCE_ID": "existing"})
+  >>> runner_uses_current_security({"RUNNER_SECURITY_V": 2})
   True
-  >>> runner_uses_legacy_security({"RUNNER_SECURITY_V": 1})
-  False
   """
-  raw = next((instance[key] for key in PER_NODE_CONFIG_KEYS if key in instance), None)
-  fields = (*RUNNER_SECURITY_FLAGS, RUNNER_SECURITY_VERSION_KEY)
-  return not any(key.upper() in fields for settings in (instance, *iter_overlays(raw)) for key in settings)
+  version = instance.get(RUNNER_SECURITY_VERSION_KEY)
+  return type(version) is int and version == RUNNER_SECURITY_VERSION
+
+
+def runner_security_grants(settings):
+  """Read only typed permission grants from a version-authorized layer.
+
+  Parameters
+  ----------
+  settings : dict
+      Base or selector settings whose base row is already confirmed current.
+
+  Returns
+  -------
+  dict
+      The whitelisted grants. Missing values use the restrictive defaults.
+
+  Examples
+  --------
+  >>> runner_security_grants({"RUNNER_SECURITY_GRANTS": {"WRITABLE_ROOT": True}})
+  {'WRITABLE_ROOT': True}
+  """
+  grants = settings.get(RUNNER_SECURITY_GRANTS_KEY)
+  if not isinstance(grants, dict):
+    return {}
+  # A null network value is an intentional Automatic override of a lower layer.
+  return {
+    flag: value for flag, value in grants.items()
+    if flag in RUNNER_SECURITY_FLAGS and (type(value) is bool or (flag == "EDGE_NODE_NETWORKING" and value is None))
+  }
 
 
 def runner_identity(signature, instance_id):

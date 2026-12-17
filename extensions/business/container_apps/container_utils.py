@@ -8,7 +8,7 @@ import os
 import socket
 
 from extensions.business.container_apps.fixed_volume import safe_path_component
-from extensions.business.container_apps.runner_security import runner_uses_legacy_security
+from extensions.business.container_apps.runner_security import runner_security_grants, runner_uses_current_security
 
 # Path for container volumes
 CONTAINER_VOLUMES_PATH = "/edge_node/_local_cache/_data/container_volumes"
@@ -266,14 +266,15 @@ class _ContainerUtilsMixin:
       disabled.update(EDGE_HOST_IP_ENV_KEYS)
     return disabled
 
-  def _uses_legacy_runner_security(self):
-    # Core keeps the authoritative wire row before defaults and local overlay materialization.
-    raw = getattr(self, "_upstream_config", None)
-    return isinstance(raw, dict) and runner_uses_legacy_security(raw)
-
   def _runner_permission_enabled(self, key):
-    # Only a true boolean enables a current permission, including after a per-node override.
-    return self._uses_legacy_runner_security() or getattr(self, f"cfg_{key.lower()}", False) is True
+    settings = getattr(self, "config_data", None)
+    if not isinstance(settings, dict):
+      return False
+    # Check the raw row as well so a node overlay cannot promote an older wire format.
+    raw = getattr(self, "_upstream_config", settings)
+    if not isinstance(raw, dict) or not runner_uses_current_security(raw) or not runner_uses_current_security(settings):
+      return False
+    return runner_security_grants(settings).get(key) is True
 
   def _disabled_storage_env_keys(self):
     """Return exact storage names suppressed for this workload.

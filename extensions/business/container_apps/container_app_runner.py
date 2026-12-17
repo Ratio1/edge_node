@@ -86,8 +86,9 @@ from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTun
 
 from .container_utils import _ContainerUtilsMixin, image_repository
 from .runner_security import (
-  DEEPLOY_GENERATED_SEMAPHORE_WAITS, RUNNER_SECURITY_FLAGS, edge_networking_enabled,
-  explicit_semaphore_wait_keys, runner_identity, semaphore_network_participants, semaphore_wait_keys,
+  DEEPLOY_GENERATED_SEMAPHORE_WAITS, RUNNER_SECURITY_GRANTS_KEY, RUNNER_SECURITY_VERSION_KEY, edge_networking_enabled,
+  explicit_semaphore_wait_keys, runner_identity, runner_security_grants, runner_uses_current_security,
+  semaphore_network_participants, semaphore_wait_keys,
 )
 from .restricted_network import ensure_restricted_network, maintain_restricted_network
 from .fixed_volume import safe_path_component
@@ -1643,7 +1644,7 @@ class ContainerAppRunnerPlugin(
     config = getattr(self, "config_data", None)
     if isinstance(config, dict):
       return config
-    keys = (*RUNNER_SECURITY_FLAGS, "DYNAMIC_ENV", "SEMAPHORE", "SEMAPHORED_KEYS", "INSTANCE_ID")
+    keys = (RUNNER_SECURITY_GRANTS_KEY, RUNNER_SECURITY_VERSION_KEY, "DYNAMIC_ENV", "SEMAPHORE", "SEMAPHORED_KEYS", "INSTANCE_ID")
     return {key: getattr(self, f"cfg_{key.lower()}") for key in keys if hasattr(self, f"cfg_{key.lower()}")}
 
   def _resolve_runner_network(self):
@@ -1683,10 +1684,13 @@ class ContainerAppRunnerPlugin(
       if isinstance(row.get("SEMAPHORE"), str) and row["SEMAPHORE"]
     }
     waits = semaphore_wait_keys(instance, provider_keys)
-    if self._uses_legacy_runner_security():
-      return True, waits  # The old wire format used Docker's regular network.
+    raw_config = getattr(self, "_upstream_config", current)
+    # An old or invalid preference resets to Automatic. Real local dependencies still determine the network.
+    grants = runner_security_grants(instance) if (
+      isinstance(raw_config, dict) and runner_uses_current_security(raw_config) and runner_uses_current_security(instance)
+    ) else {}
     required = identity in semaphore_network_participants(groups)
-    return edge_networking_enabled(instance, semaphore_required=required), waits
+    return edge_networking_enabled(grants, semaphore_required=required), waits
 
   def _refresh_runner_network(self):
     if self._storage_env_opt_in:  # Keep the separate admin runner's previous network and wait behavior.

@@ -295,24 +295,27 @@ actual kernel remains to be qualified.
 
 ### Upgrading existing runners
 
-The old flagless CAR/WAR format retains a writable root, Docker's usual
-capabilities and exec behavior, ordinary Docker networking, and the node's
-R1FS/CStore endpoint and peer settings. The direct SDK never issues CStore
-credentials. An existing direct SDK workload keeps only its configured
-credentials. A partial saved policy honors its supplied settings with the
-current defaults for omitted fields.
+An upgraded worker launches every standard CAR and WAR saved before Runner
+policy 2 with read-only root, dropped capabilities, no new privileges, and
+no managed R1FS or CStore environment. Old manual networking choices reset
+to Automatic. Real local semaphore relationships still receive the networking
+they require. The reset takes effect when the upgraded runner creates its
+workload container. It preserves configured persistent volumes and saved
+application environment. The separate admin runner keeps its existing policy.
 
-Current Deeploy coordinators and supported new SDK runner creations send
-`RUNNER_SECURITY_V: 1` or explicit current permissions. For hand-authored
-new SDK configurations, set `RUNNER_SECURITY_V: 1` in the runner instance
-config, or send explicit permission flags. Leave `EDGE_NODE_NETWORKING`
-unset for Automatic. To upgrade an existing direct SDK runner, set all five
-boolean permissions explicitly and use a null networking preference for
-Automatic. Use an instance update so saved fields and other settings are kept.
-If you replace the pipeline's full plugin list, include the desired policy
-on each existing runner. Older workers accept the fields and keep using
-their prior runtime behavior. Deploy onto a worker build that supports the
-policy before relying on enforcement.
+Use the protected Deeploy editor or an updated SDK to grant individual
+permissions. For hand-authored direct configurations, set integer
+`RUNNER_SECURITY_V: 2` at the runner's base and put new choices in
+`RUNNER_SECURITY_GRANTS`. A target selector can include its own grants.
+Use JSON `null` for `EDGE_NODE_NETWORKING` to choose Automatic at that layer.
+Version 2 with only old flat permission flags still uses defaults. Existing
+direct SDK workloads retain their stored credentials outside the container
+when CStore is disabled. The direct SDK never issues CStore credentials.
+
+The upgraded coordinator sends compatible flat settings to workers from
+the previous policy release when it starts a workload. A worker that predates
+Runner security cannot enforce these settings. Upgrade the worker before
+relying on them, including when restoring a saved deployment.
 
 ### Local Env Overrides
 

@@ -580,7 +580,10 @@ class TestLifecycleRestart(unittest.TestCase):
     # A runner whose app has crashed.
     plugin, client, _ = self._launch_and_crash()
     # Its configuration read as on a node (each read of the block is a copy): SYNC enabled, but no KEY.
-    read_config_like_a_node(plugin, SYNC={"ENABLED": True, "KEY": "", "TYPE": "provider"})
+    read_config_like_a_node(
+      plugin, SYNC={"ENABLED": True, "KEY": "", "TYPE": "provider"},
+      RUNNER_SECURITY_V=2, RUNNER_SECURITY_GRANTS={"EDGE_NODE_NETWORKING": True},
+    )
     # The system volume was provisioned.
     plugin._sync_unavailable = False
     # The container the restart will start.
