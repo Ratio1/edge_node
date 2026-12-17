@@ -13,7 +13,7 @@ from ratio1.const.base import dAuth
 
 from constants import ADMIN_PIPELINE, DAUTH_CLOUDFLARE_KEYS
 from extensions.business.dauth import dauth_mixin
-from extensions.business.dauth.dauth_grants import STOCK_CREDENTIAL_KEYS
+from extensions.business.dauth.dauth_grants import MQTT_JWT_SIGNING_KEY, STOCK_CREDENTIAL_KEYS
 from extensions.business.dauth.test_dauth_oracle_secret import _engine
 from extensions.business.dauth.test_dauth_registry_gating import DauthManagerPlugin
 from extensions.business.dauth.test_dauth_revoked_nodes import ALLOWED, REVOKED, _auth_body, _harness
@@ -35,7 +35,8 @@ class PrivateDauthIssuerTests(unittest.TestCase):
     stock_config.start()
 
     # Use distinguishable disposable inputs at the exact Core handoff boundary, even on legacy Core.
-    self.values = {key: secrets.token_hex(24) for key in STOCK_CREDENTIAL_KEYS}
+    # This fixture represents pre-JWT provisioning. The signing key has its own encrypted grant tests.
+    self.values = {key: secrets.token_hex(24) for key in STOCK_CREDENTIAL_KEYS - {MQTT_JWT_SIGNING_KEY}}
     self.holder = Mock(snapshot=lambda keys: {key: self.values[key] for key in keys if key in self.values})
     self.provider = Mock(return_value=self.holder)
     core_api = SimpleNamespace(get_dauth_credentials=self.provider)
