@@ -63,6 +63,7 @@ EXTRA_TUNNELS Feature:
 """
 
 import docker
+import json
 import os
 import requests
 import re
@@ -73,6 +74,7 @@ import threading
 import time
 import socket
 import subprocess
+from pathlib import Path
 from posixpath import normpath
 from naeural_core.utils.process_credentials import child_environment, launch_with_tunnel_token, redact_command
 from extensions.utils.runtime_dauth import dauth_redaction_values
@@ -86,7 +88,7 @@ from naeural_core.business.base.web_app.base_tunnel_engine_plugin import BaseTun
 
 from .container_utils import _ContainerUtilsMixin, image_repository
 from .runner_security import (
-  DEEPLOY_GENERATED_SEMAPHORE_WAITS, RUNNER_SECURITY_GRANTS_KEY, RUNNER_SECURITY_VERSION_KEY, edge_networking_enabled,
+  authorized_app_control, DEEPLOY_GENERATED_SEMAPHORE_WAITS, RUNNER_SECURITY_GRANTS_KEY, RUNNER_SECURITY_VERSION_KEY, edge_networking_enabled,
   explicit_semaphore_wait_keys, runner_identity, runner_security_grants, runner_uses_current_security,
   semaphore_network_participants, semaphore_wait_keys,
 )
@@ -101,10 +103,15 @@ from .mixins import (
   _TunnelBackoffMixin,
 )
 from .env_overrides import _EnvOverridesMixin
+from .env_overrides.constants import ENV_OVERRIDES_SUBDIR
 from .reset import _ResetMixin
+from .reset.constants import RESET_SUBDIR
 from .sync import _SyncMixin
 # The 64-hex pattern that checks a set's sync secret, and the two archive format tags the "SYNC enabled" line names.
-from .sync.constants import ARCHIVE_ENCRYPTION, ARCHIVE_ENCRYPTION_SET, HEX64_RE
+from .sync.constants import (
+  ARCHIVE_ENCRYPTION, ARCHIVE_ENCRYPTION_SET, HEX64_RE, SYSTEM_VOLUME_MOUNT, VOLUME_SYNC_SUBDIR,
+)
+from .sync.control_files import write_json_atomic
 
 __VER__ = "0.7.1"
 
@@ -317,10 +324,10 @@ _CONFIG = {
   "PER_NODE_CONFIG": {},    # Deeploy per-node overlays; materialized locally by node address/index
   "PER_NODE_TARGET_NODES": [], # Full Deeploy target order used for PER_NODE_CONFIG.byIndex
   "ENV_OVERRIDES": {
-    "ENABLED": True,        # app-local request.json patches under /r1en_system/env-overrides
+    "ENABLED": False,       # app-local request.json patches under /r1en_system/env-overrides
   },
   "RESET": {
-    "ENABLED": True,        # app-local request.json reset under /r1en_system/reset
+    "ENABLED": False,       # app-local request.json reset under /r1en_system/reset
   },
   "EXPOSED_PORTS": {},      # normalized container-port config keyed by internal container port
   "CONTAINER_RESOURCES" : {
@@ -748,6 +755,7 @@ class ContainerAppRunnerPlugin(
     # the first time a tick fires (or on_init for early provisioning).
     self._sync_manager = None
     self._sync_unavailable = False
+    self._sync_control_unavailable = False
     self._runtime_stop_degraded = False
     self._env_overrides_manager = None
     self._env_overrides_unavailable = False
@@ -1529,7 +1537,7 @@ class ContainerAppRunnerPlugin(
     """
     # Each run decides again: without this a block refused once would stay refused after it was corrected.
     self._sync_config_refused = False
-    if not self._sync_enabled():
+    if not self._sync_requested():
       return
     sync = self._sync_cfg()
     key = sync.get("KEY")
@@ -1739,6 +1747,87 @@ class ContainerAppRunnerPlugin(
       return False
     return True
 
+  def _app_control_enabled(self, key):
+    config = getattr(self, "_upstream_config", getattr(self, "config_data", None))
+    return isinstance(config, dict) and authorized_app_control(config.get(key)) is True
+
+  def _requested_system_controls(self):
+    role = self._sync_role() if self._sync_requested() and not self._sync_config_refused else None
+    return {ENV_OVERRIDES_SUBDIR: self._env_overrides_enabled(), RESET_SUBDIR: self._reset_enabled(),
+            VOLUME_SYNC_SUBDIR: role}
+
+  def _system_control_state_path(self):
+    # Store continuity outside the app-writable filesystem so off also works without provisioning it.
+    return Path(self.get_data_folder()) / self._get_instance_data_subfolder() / "plugin_data" / "app_controls.json"
+
+  def _record_system_control_revocations(self):
+    path = self._system_control_state_path()
+    try:
+      state = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+      state = {}  # An unreadable schema cannot authorize processing an earlier queue.
+    if not isinstance(state, dict):
+      state = {}
+    desired = self._requested_system_controls()
+    retained = {name: grant for name, grant in state.items() if grant and grant == desired.get(name)}
+    if state != retained:
+      write_json_atomic(path, retained)  # Persist withdrawal even when all control mounts are disabled.
+    return retained
+
+  def _disable_revoked_system_controls(self):
+    try:
+      self._validate_sync_config()  # Evaluate SYNC before recording a withdrawal or role change.
+      retained = self._record_system_control_revocations()
+    except OSError as exc:
+      self._sync_unavailable = True  # Stop servicing controls while a withdrawal cannot be recorded.
+      self.P(f"Cannot record app control revocation: {exc}", color="r")
+      return
+    if VOLUME_SYNC_SUBDIR not in retained:
+      self._sync_control_unavailable = True
+    if ENV_OVERRIDES_SUBDIR not in retained:
+      self._env_overrides_unavailable = True
+    if RESET_SUBDIR not in retained:
+      self._reset_unavailable = True
+
+  def _activate_system_control(self, control_file):
+    name = control_file.root.name
+    grant = self._requested_system_controls().get(name)
+    if not grant:
+      raise ValueError("app control is disabled")
+    if self._active_system_controls.get(name) != grant:
+      control_file.discard_requests()  # Never revive pending or processing files from a previous permission period.
+      active = {**self._active_system_controls, name: grant}
+      write_json_atomic(self._system_control_state_path(), active)
+      self._active_system_controls = active  # Retain queued work across restarts with a continuous grant.
+
+  def _configure_app_control_plane(self):
+    self._validate_sync_config()  # An unconfigured or invalid sync block must never expose an app mount.
+    if self._storage_env_opt_in:
+      for source, spec in list(self.volumes.items()):
+        target = normpath("/" + spec["bind"].lstrip("/"))
+        if target == SYSTEM_VOLUME_MOUNT or target.startswith(SYSTEM_VOLUME_MOUNT + "/"):
+          self.volumes.pop(source)  # The control namespace cannot be backed by ordinary workload volumes.
+      try:
+        self._active_system_controls = self._record_system_control_revocations()
+      except OSError as exc:
+        self._sync_unavailable = True  # Fail closed if previous control requests cannot be safely retired.
+        self.P(f"Cannot load app control state: {exc}", color="r")
+        return
+      desired = {name: grant for name, grant in self._requested_system_controls().items() if grant}
+      if not desired:
+        return
+      if desired != self._active_system_controls and not self._ensure_no_stale_container():
+        self._sync_unavailable = True  # A prior container must stop writing before its queue can be retired.
+        return
+    self._configure_system_volume()
+    if self._storage_env_opt_in and self._requested_system_controls()[VOLUME_SYNC_SUBDIR] and not self._sync_unavailable:
+      self._sync_control_unavailable = not self._configure_sync_control_dir()
+    self._configure_env_overrides_control_dir()
+    self._configure_reset_control_dir()
+    self._recover_stale_processing()
+    self._recover_env_overrides_processing()
+    self._recover_reset_processing()
+
   def _assemble_launch_env(self):
     self._configure_dynamic_env()
     self._setup_env_and_ports()
@@ -1776,6 +1865,8 @@ class ContainerAppRunnerPlugin(
     super(ContainerAppRunnerPlugin, self).on_init()
     self._apply_per_node_config()
     self._refresh_runner_network()
+    if self._storage_env_opt_in:
+      self._disable_revoked_system_controls()  # Applies even when an image or volume delays the first launch.
 
     # Defer chainstore response until container is healthy
     self.set_plugin_ready(False)
@@ -1826,19 +1917,9 @@ class ContainerAppRunnerPlugin(
 
 
   def _configure_initial_volume_state(self):
-    # Fixed-volume recovery cleans all stale mounts, including /r1en_system.
-    # Keep control setup and its environment after that cleanup on retries too.
-    self._configure_fixed_size_volumes() # setup fixed-size file-backed volumes
-    self._configure_system_volume() # always-on /r1en_system control-plane volume
-    self._configure_env_overrides_control_dir()
-    self._configure_reset_control_dir()
-
-    # If a prior plugin run crashed mid-publish, request.json.processing may
-    # be left over inside volume-sync/. Rename it back so the next tick retries.
-    self._recover_stale_processing()
-    self._recover_env_overrides_processing()
-    self._recover_reset_processing()
-    self._validate_sync_config()
+    # Fixed-volume recovery runs first so control mounts survive retries with volume reconfiguration.
+    self._configure_fixed_size_volumes()
+    self._configure_app_control_plane()
 
     # If we have semaphored keys, defer _setup_env_and_ports() until semaphores are ready
     # This ensures we get the env vars from provider plugins before starting the container
@@ -1951,6 +2032,8 @@ class ContainerAppRunnerPlugin(
     restart the container. The user must send a RESTART command to resume.
     """
     self.P(f"Received an updated config for {self.__class__.__name__}")
+    if self._storage_env_opt_in:
+      self._disable_revoked_system_controls()
 
     # Check if container is paused (manual stop) - do NOT restart
     if self.container_state == ContainerState.PAUSED:
@@ -3016,8 +3099,8 @@ class ContainerAppRunnerPlugin(
 
     Returns
     -------
-    None
-      A failed removal is logged, not raised; the start that follows then fails on the name that is still taken.
+    bool
+      True if no stale app remains. Logs the error and returns False if it cannot remove the container.
 
     Notes
     -----
@@ -3041,9 +3124,11 @@ class ContainerAppRunnerPlugin(
       stale.remove(force=True, v=True)
       self.P("Stale container removed.")
     except docker.errors.NotFound:
-      pass
+      pass  # The name is already free.
     except Exception as exc:
       self.P(f"Failed to remove stale container: {exc}", color='r')
+      return False
+    return True
 
 
   def start_container(self):
@@ -4623,13 +4708,7 @@ class ContainerAppRunnerPlugin(
     self._configure_volumes()
     self._configure_file_volumes()
     self._configure_fixed_size_volumes()
-    self._configure_system_volume()
-    self._configure_env_overrides_control_dir()
-    self._configure_reset_control_dir()
-    self._recover_stale_processing()
-    self._recover_env_overrides_processing()
-    self._recover_reset_processing()
-    self._validate_sync_config()
+    self._configure_app_control_plane()
 
     # For semaphored containers (consumers), defer env setup and container start
     # to _handle_initial_launch() which properly waits for provider semaphores.

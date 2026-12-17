@@ -45,7 +45,7 @@ The Container Apps module provides plugins for managing Docker containers with i
 - **Normalized exposed ports**: `EXPOSED_PORTS` is the forward-looking config surface for container port exposure and per-port tunnel settings.
 - **Explicit semaphore networking keys**: container apps now publish `HOST_IP`, `HOST_PORT`, `CONTAINER_IP`, and `CONTAINER_PORT` in addition to legacy `HOST`, `PORT`, and `URL`.
 - **UI-friendly dynamic env support**: Deeploy can compile `DYNAMIC_ENV_UI` fragments to backend `DYNAMIC_ENV` entries, including generic plugin semaphore lookups.
-- **App-local control files**: apps can request local env overrides and fixed-volume resets through `/r1en_system`.
+- **App-local control files**: owners can grant independent access to local env overrides and fixed-volume resets through `/r1en_system`.
 
 ### Health Check Configuration
 
@@ -317,16 +317,41 @@ the previous policy release when it starts a workload. A worker that predates
 Runner security cannot enforce these settings. Upgrade the worker before
 relying on them, including when restoring a saved deployment.
 
+### App control permissions
+
+Standard Container App Runner and Worker App Runner instances default to Off
+for app-requested environment changes and fixed-volume resets. Grant either
+operation using the Deeploy app controls or updated SDK. Hand-authored direct
+runner base configurations use `{"ENABLED": true, "CONTROL_VERSION": 1}` in
+`ENV_OVERRIDES` or `RESET`. A signed Deeploy request uses
+`runner_app_controls_version: 1` and a base control block containing only
+`ENABLED`. Omitted actions retain previous deliberate choices. These settings
+and `SYNC` are base-instance settings. `PER_NODE_CONFIG` cannot set them.
+
+Historical `ENABLED: true` alone defaults to Off for these two app request
+permissions. The worker applies previously saved environment overrides on
+launch even while requests are disabled. Re-enabling lets the app submit a
+fresh patch, including an explicit removal of an old saved override.
+
+The worker binds only the available operation directories. When no controls
+are active, the runner provides no `/r1en_system` mount or control environment
+variables. With any active control, `R1_SYSTEM_VOLUME` identifies the container
+path that contains the individual mounts. Revoking a permission stops request
+processing and removes its mount and variables on recreation. A new permission
+period starts with empty pending and processing queues. The separate admin
+runner keeps its existing behavior.
+
+Capability version 1 describes the coordinator's support for signed new
+choices. Upgrade the worker before relying on enforcement or on continued
+saved-environment replay after sending `ENV_OVERRIDES.ENABLED: false` to the
+worker. Previous workers only know the nested enable/disable settings. A
+previous worker with an unchanged historical configuration may still expose
+the entire system volume and take requests under its earlier defaults.
+
 ### Local Env Overrides
 
-`ENV_OVERRIDES` lets an app add or override its own container environment
-without changing Deeploy/config. The feature is enabled by default:
-
-```python
-"ENV_OVERRIDES": {
-    "ENABLED": True,
-}
-```
+The environment-change permission lets an app add or override its own
+container environment without changing the saved Deeploy configuration.
 
 Apps write one request to `/r1en_system/env-overrides/request.json`:
 
@@ -363,14 +388,8 @@ and active override count, not a full effective env dump.
 
 ### Reset
 
-`RESET` lets an app request a local destructive reset of CAR-managed fixed-size
-app data volumes followed by a container restart. The feature is enabled by default:
-
-```python
-"RESET": {
-    "ENABLED": True,
-}
-```
+The reset permission lets an app request a destructive reset of runner-managed
+fixed-size app data volumes followed by a container restart.
 
 Apps write one request to `/r1en_system/reset/request.json`:
 
@@ -439,10 +458,11 @@ non-persistent paths, but only when the provider operator locally sets
 CAR writes provider results to `/r1en_system/volume-sync/response.json` and
 consumer apply results to `/r1en_system/volume-sync/last_apply.json`. Invalid
 requests are preserved as `request.json.invalid` with a sanitized error.
-`/r1en_system` is CAR-owned control plane: the mount root and `volume-sync/`
-directory are enforced as root-owned. Apps can write requests through the sticky
-`01777` `volume-sync/` directory, but cannot own or replace the control
-directory. CAR-owned result files are app-readable but not app-writable.
+The sync provider mounts its root-owned `volume-sync/` request directory with
+sticky mode `01777` and receives `R1_SYNC_REQUEST_FILE`. A consumer mounts only
+that operation directory read-only to access `last_apply.json`. Sync uses the
+runner's R1FS and ChainStore clients. Enabling sync confers no app storage
+credentials, host routing, or other app control permissions.
 
 Consumer lifecycle is local policy. Providers may publish runtime metadata, but
 consumers apply according to their own `CONSUMER_APPLY_MODE`:

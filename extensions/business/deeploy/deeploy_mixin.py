@@ -52,6 +52,7 @@ from extensions.business.container_apps.container_utils import (
   validate_exposed_ports_origin_tls_options,
 )
 from extensions.business.container_apps.runner_security import (
+  APP_CONTROL_REQUEST_VERSION_KEY, APP_CONTROL_SETTINGS, APP_CONTROL_VERSION, APP_CONTROL_VERSION_KEY,
   DEEPLOY_GENERATED_SEMAPHORE_WAITS as GENERATED_SEMAPHORE_WAITS,
   RUNNER_SECURITY_FLAGS,
   RUNNER_SECURITY_GRANTS_KEY,
@@ -2627,6 +2628,8 @@ class _DeeployMixin:
       raise ValueError("Runner security provenance is assigned by the Deeploy coordinator.")
     policy_version = request.get(RUNNER_SECURITY_REQUEST_VERSION_KEY)
     accepts_grants = type(policy_version) is int and policy_version == RUNNER_SECURITY_VERSION
+    controls_version = request.get(APP_CONTROL_REQUEST_VERSION_KEY)
+    accepts_controls = type(controls_version) is int and controls_version == APP_CONTROL_VERSION
     rows = request.get(DEEPLOY_KEYS.PLUGINS)
     if not isinstance(rows, list):
       return  # The existing plugin validator reports a malformed array.
@@ -2641,6 +2644,20 @@ class _DeeployMixin:
           if any(key.upper() in protected_keys for key in settings):
             raise ValueError(f"plugins[{index}]: Runner security provenance is assigned by the Deeploy coordinator.")
         self._validate_runner_security_fields(row, f"plugins[{index}]", allow_network_reset=allow_network_reset)
+        controls = [key for key in row if key.upper() in APP_CONTROL_SETTINGS]
+        signed_controls = {}
+        for key in controls:
+          settings = row.pop(key)  # Older dashboards may echo saved controls as arbitrary custom parameters.
+          if not accepts_controls:
+            continue
+          control = key.upper()
+          # Only the authenticated request's explicit boolean is actionable on this route.
+          if not isinstance(settings, dict) or set(settings) != {"ENABLED"} or type(settings["ENABLED"]) is not bool:
+            raise ValueError(f"plugins[{index}].{control} must be an object containing a JSON boolean ENABLED.")
+          if control in signed_controls:
+            raise ValueError(f"plugins[{index}].{control} has duplicate spellings.")
+          signed_controls[control] = {"ENABLED": settings["ENABLED"], APP_CONTROL_VERSION_KEY: APP_CONTROL_VERSION}
+        row.update(signed_controls)
         layers = (row, *(settings for _, settings in self._runner_storage_overlays(row).values()))
         for settings in layers:
           for key in list(settings):
@@ -2762,6 +2779,10 @@ class _DeeployMixin:
       for flag in RUNNER_SECURITY_FLAGS:
         if flag in previous_keys and flag not in current_keys:
           current[flag] = previous[previous_keys[flag]]  # Omitted fields keep their saved setting.
+      if not overlay:
+        for control in APP_CONTROL_SETTINGS:
+          if control in previous and control not in current:
+            current[control] = previous[control]  # Omitted actions retain the prior deliberately approved block.
       env_key = current_keys.get("ENV", "ENV") if overlay else "ENV"
       prior_env = previous.get(previous_keys.get("ENV", "ENV") if overlay else "ENV")
       if inherit_cstore_auth and isinstance(prior_env, dict):
@@ -7837,6 +7858,7 @@ class _DeeployMixin:
           DEEPLOY_KEYS.ONLINE: online_apps,
           DEEPLOY_KEYS.CHAIN_JOB: chain_job,
           RUNNER_SECURITY_REQUEST_VERSION_KEY: RUNNER_SECURITY_VERSION,
+          APP_CONTROL_REQUEST_VERSION_KEY: APP_CONTROL_VERSION,
         }
         continue
 
@@ -7861,6 +7883,7 @@ class _DeeployMixin:
         DEEPLOY_KEYS.ONLINE: online_apps,
         DEEPLOY_KEYS.CHAIN_JOB: chain_job,
         RUNNER_SECURITY_REQUEST_VERSION_KEY: RUNNER_SECURITY_VERSION,
+        APP_CONTROL_REQUEST_VERSION_KEY: APP_CONTROL_VERSION,
       }
 
     if failed_pipeline_cids:

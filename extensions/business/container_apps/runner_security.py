@@ -12,7 +12,38 @@ RUNNER_SECURITY_LEGACY_KEY = "RUNNER_SECURITY_LEGACY"
 RUNNER_SECURITY_GRANTS_KEY = "RUNNER_SECURITY_GRANTS"
 RUNNER_SECURITY_REQUEST_VERSION_KEY = "runner_security_policy_version"
 RUNNER_SECURITY_VERSION = 2
+APP_CONTROL_SETTINGS = ("ENV_OVERRIDES", "RESET")
+APP_CONTROL_VERSION_KEY = "CONTROL_VERSION"
+APP_CONTROL_REQUEST_VERSION_KEY = "runner_app_controls_version"
+APP_CONTROL_VERSION = 1
 DEEPLOY_GENERATED_SEMAPHORE_WAITS = "DEEPLOY_GENERATED_SEMAPHORE_WAITS"
+
+
+def authorized_app_control(settings):
+  """Return the proven boolean for a standard runner control.
+
+  Parameters
+  ----------
+  settings : dict
+      Stored base-instance control block.
+
+  Returns
+  -------
+  bool or None
+      The approved choice, or None for historical or invalid input.
+
+  Examples
+  --------
+  >>> authorized_app_control({"ENABLED": True, "CONTROL_VERSION": 1})
+  True
+  """
+  if not isinstance(settings, dict):
+    return None
+  version = settings.get(APP_CONTROL_VERSION_KEY)  # Only an exact version proves deliberate consent.
+  enabled = settings.get("ENABLED")
+  if type(version) is int and version == APP_CONTROL_VERSION and type(enabled) is bool:
+    return enabled
+  return None
 
 
 def runner_uses_current_security(instance):

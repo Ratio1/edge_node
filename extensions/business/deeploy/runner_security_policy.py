@@ -1,6 +1,7 @@
 """Prepare current runner permission mirrors without changing stored deployment artifacts."""
 
 from extensions.business.container_apps.runner_security import (
+  APP_CONTROL_SETTINGS, APP_CONTROL_VERSION, APP_CONTROL_VERSION_KEY, authorized_app_control,
   RUNNER_SECURITY_FLAGS,
   RUNNER_SECURITY_GRANTS_KEY,
   RUNNER_SECURITY_LEGACY_KEY,
@@ -94,6 +95,13 @@ def project_runner_security(row, *, from_flat=False, mirror_defaults=False):
       layer[RUNNER_SECURITY_GRANTS_KEY] = grants
     layer.update(grants)  # Previous policy workers use the safe flat mirror.
   row[RUNNER_SECURITY_VERSION_KEY] = RUNNER_SECURITY_VERSION
+  for control in APP_CONTROL_SETTINGS:
+    # Historical true values do not prove consent. Use a false mirror for older workers on dispatch.
+    enabled = authorized_app_control(row.pop(control, None))
+    if enabled is True or (enabled is False and not mirror_defaults):
+      row[control] = {"ENABLED": enabled, APP_CONTROL_VERSION_KEY: APP_CONTROL_VERSION}
+    elif mirror_defaults:
+      row[control] = {"ENABLED": False}  # A later dotted ENABLED update cannot revive proof after revocation.
 
 def materialize_saved_runner_security(pipeline):
   """Make the policy of a proven saved revision explicit in its restore copy.

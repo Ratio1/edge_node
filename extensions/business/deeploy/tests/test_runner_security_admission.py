@@ -71,6 +71,50 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     with self.assertRaisesRegex(ValueError, "security provenance"):
       self.coordinator._normalize_signed_runner_security(spoofed)
 
+  def test_app_control_intent_and_replay_stay_independent(self):
+    def configured(choices, version=None, prior=None):
+      plugin = {"plugin_signature": CAR, "INSTANCE_ID": "runner", **choices}
+      request = {"plugins": [plugin]}
+      if version is not None:
+        request["runner_app_controls_version"] = version
+      self.coordinator._normalize_signed_runner_security(request)
+      return self.prepare([(CAR, plugin)], prior=prior)[NODES[0]]
+
+    def base(pipeline):
+      return pipeline["PLUGINS"][0]["INSTANCES"][0]
+
+    enabled = {"ENABLED": True, "CONTROL_VERSION": 1}
+    disabled = {"ENABLED": False}
+    old = configured({"ENV_OVERRIDES": {"ENABLED": True}, "RESET": enabled}, version=True)
+    self.assertEqual(base(old)["ENV_OVERRIDES"], disabled)
+    self.assertEqual(base(old)["RESET"], disabled)
+    created = configured({"ENV_OVERRIDES": {"ENABLED": True}}, version=1)
+    self.assertEqual(base(created)["ENV_OVERRIDES"], enabled)
+    self.assertEqual(base(created)["RESET"], disabled)
+    self.assertEqual(base(created)["RUNNER_SECURITY_GRANTS"], {})
+    old_edit = configured({"ENV_OVERRIDES": disabled, "RESET": enabled}, prior=created)
+    self.assertEqual(base(old_edit)["ENV_OVERRIDES"], enabled)
+    self.assertEqual(base(old_edit)["RESET"], disabled)
+    switched = configured({"RESET": {"ENABLED": True}, "ENV_OVERRIDES": disabled}, version=1, prior=old_edit)
+    self.assertEqual(base(switched)["ENV_OVERRIDES"], disabled)
+    self.assertEqual(base(switched)["RESET"], enabled)
+    replayed = self.coordinator._materialize_saved_runner_security(copy.deepcopy(switched))
+    self.assertEqual(base(replayed)["ENV_OVERRIDES"], disabled)
+    self.assertEqual(base(replayed)["RESET"], enabled)
+    # Older merge paths may update just the old ENABLED leaf. A revoked block has no reusable proof.
+    base(replayed)["ENV_OVERRIDES"]["ENABLED"] = True
+    self.assertEqual(base(self.coordinator._materialize_saved_runner_security(replayed))["ENV_OVERRIDES"], disabled)
+
+  def test_app_controls_reject_forged_proof_and_per_node_roles(self):
+    for settings in ({"RESET": {"ENABLED": "true"}}, {"RESET": {"ENABLED": True, "CONTROL_VERSION": 1}},
+                     {"PER_NODE_CONFIG": {"default": {"ENV_OVERRIDES": {"ENABLED": True}}}}):
+      request = {"runner_app_controls_version": 1, "plugins": [{"plugin_signature": WAR, **settings}]}
+      with self.subTest(settings=settings), self.assertRaises(ValueError):
+        self.coordinator._normalize_signed_runner_security(request)
+    native = {"plugin_signature": NATIVE, "RESET": {"ENABLED": "native-field"}}
+    self.coordinator._normalize_signed_runner_security({"runner_app_controls_version": 1, "plugins": [native]})
+    self.assertEqual(native["RESET"], {"ENABLED": "native-field"})
+
   def test_markerless_replacement_of_app_overlays_preserves_current_grants(self):
     """A markerless edit cannot grant rights or drop prior target-specific policy."""
     original = {
