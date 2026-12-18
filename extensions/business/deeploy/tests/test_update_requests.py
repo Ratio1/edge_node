@@ -2072,6 +2072,61 @@ class DeeployUpdateRequestPreparationTests(unittest.TestCase):
     self.assertNotIn("raw-token", "\n".join(logs))
     self.assertNotIn("raw-password", "\n".join(logs))
 
+  def test_native_worker_edit_keeps_native_metadata_and_protects_runner_policy(self):
+    native, worker = "CERVIGUARD_API", "WORKER_APP_RUNNER"
+    rows = [
+      make_plugin_entry(native, instance_id="api-1", plugin_name="api", RUNNER_SECURITY_V=1,
+                        PER_NODE_CONFIG={"default": {"RUNNER_SECURITY_GRANTS": {"WRITABLE_ROOT": True}}}),
+      make_plugin_entry(worker, instance_id="worker-1", plugin_name="worker", IMAGE="repo/worker:2.0",
+                        CONTAINER_RESOURCES={"cpu": 1, "memory": "256m"}),
+    ]
+    request = {
+      "app_id": "app-123", "app_alias": "app", "job_id": 11, "job_app_type": "native",
+      "pipeline_input_type": "void", "chainstore_response": False, "target_nodes": ["node-1"],
+      "target_nodes_count": 1, "request_id": "mixed-native-update", "expected_revision": 0,
+      "runner_security_policy_version": 2, "plugins": rows,
+    }
+    # Use the normal endpoint and planner; the preparation fixture isolates the wallet and durable writes.
+    def submit(payload):
+      discovered = [
+        {DEEPLOY_PLUGIN_DATA.INSTANCE_ID: row["instance_id"],
+         DEEPLOY_PLUGIN_DATA.PLUGIN_SIGNATURE: row["plugin_signature"],
+         DEEPLOY_PLUGIN_DATA.NODE: "node-1",
+         DEEPLOY_PLUGIN_DATA.PLUGIN_INSTANCE: {"instance_conf": {}}}
+        for row in rows
+      ]
+      plugin, called = self._make_process_update_plugin(discovered)
+      del plugin._normalize_plugins_input  # Run the actual signed input normalization.
+      return plugin.update_pipeline(copy.deepcopy(payload)), called
+
+    response, called = submit(request)
+    self.assertEqual(response[DEEPLOY_KEYS.STATUS], "accepted", response)
+    self.assertEqual(called["admitted"], 1)
+    native_row, worker_row = (group["INSTANCES"][0] for group in called["admitted_pipeline"]["PLUGINS"])
+    self.assertEqual(native_row["RUNNER_SECURITY_V"], 1)
+    self.assertEqual(native_row["PER_NODE_CONFIG"], rows[0]["PER_NODE_CONFIG"])
+    self.assertTrue(native_row["SEMAPHORE"].endswith("__api"))
+    self.assertEqual(worker_row["SEMAPHORED_KEYS"], [native_row["SEMAPHORE"]])
+    self.assertIs(worker_row["WRITABLE_ROOT"], False)
+    self.assertEqual(worker_row["RUNNER_SECURITY_GRANTS"], {})
+
+    for row_index, fields, message in (
+      (None, {"RUNNER_SECURITY_V": 2}, "security provenance"),
+      (1, {"RUNNER_SECURITY_GRANTS": {"WRITABLE_ROOT": True}}, "security provenance"),
+      (1, {"PER_NODE_CONFIG": {"default": {"RUNNER_SECURITY_V": 2}}}, "security provenance"),
+      (0, {"PER_NODE_CONFIG": {"default": {"DEEPLOY_GENERATED_SEMAPHORE_WAITS": ["api"]}}},
+       "coordinator-generated semaphore waits"),
+      (0, {"plugin_signature": "ADMIN_CONTAINER_APP_RUNNER"}, "is not allowed"),
+    ):
+      with self.subTest(row_index=row_index, fields=fields):
+        tampered = copy.deepcopy(request)
+        target = tampered if row_index is None else tampered["plugins"][row_index]
+        target.update(fields)
+        denied, calls = submit(tampered)
+        self.assertEqual(denied["status_code"], 400)
+        self.assertIn(message, str(denied[DEEPLOY_KEYS.ERROR]))
+        self.assertEqual(calls["admitted"], 0)
+
   def test_process_update_rejects_duplicate_plugin_names_before_delete(self):
     plugin, called = self._make_process_update_plugin(
       discovered_instances=[

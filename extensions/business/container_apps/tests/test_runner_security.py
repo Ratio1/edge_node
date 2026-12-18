@@ -15,6 +15,46 @@ from extensions.business.container_apps.runner_security import (
 
 
 class RunnerSecurityTests(unittest.TestCase):
+  def test_reset_boundary_never_promotes_old_flat_permissions(self):
+    """Only willing grants in the exact current wire format change effective permissions."""
+    for version in (None, 1, 2, 3, "2", True):
+      with self.subTest(version=version):
+        stored = {
+          "INSTANCE_ID": "runner",
+          "WRITABLE_ROOT": True,
+          "FULL_CONTAINER_CAPABILITIES": True,
+          "ALLOW_NEW_PRIVILEGES": True,
+          "EDGE_NODE_NETWORKING": True,
+          "R1FS_ENABLED": True,
+          "CSTORE_ENABLED": True,
+        }
+        if version is not None:
+          stored["RUNNER_SECURITY_V"] = version  # A marker-only instance delta has no authorization.
+        runner, _, _ = make_lifecycle_runner()
+        runner._upstream_config = stored
+        runner.config_data = dict(stored)
+        self.assertEqual(runner._resolve_runner_network(), (False, []))
+        for flag in ("WRITABLE_ROOT", "FULL_CONTAINER_CAPABILITIES", "ALLOW_NEW_PRIVILEGES", "R1FS_ENABLED", "CSTORE_ENABLED"):
+          self.assertFalse(runner._runner_permission_enabled(flag))
+
+  def test_current_grants_only_override_effective_target_layer(self):
+    """A current selector overrides base grants while stale unscoped fields remain inert."""
+    runner, _, _ = make_lifecycle_runner()
+    runner._upstream_config = {
+      "INSTANCE_ID": "runner",
+      "RUNNER_SECURITY_V": 2,
+      "RUNNER_SECURITY_GRANTS": {"WRITABLE_ROOT": True, "EDGE_NODE_NETWORKING": True},
+      "PER_NODE_CONFIG": {"default": {
+        "R1FS_ENABLED": True,
+        "RUNNER_SECURITY_GRANTS": {"WRITABLE_ROOT": False, "EDGE_NODE_NETWORKING": None},
+      }},
+    }
+    runner.config_data = dict(runner._upstream_config)
+    runner._apply_per_node_config()
+    self.assertFalse(runner._runner_permission_enabled("WRITABLE_ROOT"))
+    self.assertFalse(runner._runner_permission_enabled("R1FS_ENABLED"))
+    self.assertEqual(runner._resolve_runner_network(), (False, []))
+
   def test_default_docker_options_use_private_input_policy_and_respect_tmp_mount(self):
     runner, _, _ = make_lifecycle_runner()
     runner._runtime_edge_networking = False
@@ -31,28 +71,26 @@ class RunnerSecurityTests(unittest.TestCase):
   def test_explicit_docker_defaults_are_independent(self):
     runner, _, _ = make_lifecycle_runner()
     runner._runtime_edge_networking = True
-    runner.cfg_full_container_capabilities = True
-    runner.cfg_allow_new_privileges = True
+    runner.config_data = {"RUNNER_SECURITY_V": 2, "RUNNER_SECURITY_GRANTS": {
+      "FULL_CONTAINER_CAPABILITIES": True, "ALLOW_NEW_PRIVILEGES": True,
+    }}
     runner.volumes = {}
     arguments = {}
     runner._apply_runner_security_options(arguments)
     self.assertTrue(arguments["read_only"])
     self.assertEqual(set(arguments["tmpfs"]), {"/tmp"})
     self.assertFalse({"privileged", "cap_add", "cap_drop", "security_opt", "network"} & set(arguments))
-    runner.cfg_writable_root = True
+    runner.config_data["RUNNER_SECURITY_GRANTS"]["WRITABLE_ROOT"] = True
     arguments = {}
     runner._apply_runner_security_options(arguments)
     self.assertEqual(arguments, {})
 
-  def test_unversioned_wire_format_uses_legacy_permissions_before_merging_defaults(self):
+  def test_unversioned_wire_format_uses_restricted_permissions_before_merging_defaults(self):
     runner, _, _ = make_lifecycle_runner()
     runner.config_data = {"INSTANCE_ID": "runner"}
     runner._upstream_config = {"INSTANCE_ID": "runner", "ENV": {"APP_KEY": "fixture"}}
-    self.assertEqual(runner._resolve_runner_network(), (True, []))
-    self.assertTrue(runner._runner_permission_enabled("CSTORE_ENABLED"))
-    arguments = {}
-    runner._apply_runner_security_options(arguments)
-    self.assertEqual(arguments, {})
+    self.assertEqual(runner._resolve_runner_network(), (False, []))
+    self.assertFalse(runner._runner_permission_enabled("CSTORE_ENABLED"))
     for settings in ({"WRITABLE_ROOT": None}, {"RUNNER_SECURITY_V": 1},
                      {"PER_NODE_CONFIG": {"default": {"CSTORE_ENABLED": False}}}):
       runner._upstream_config = {"INSTANCE_ID": "runner", **settings}
@@ -65,7 +103,9 @@ class RunnerSecurityTests(unittest.TestCase):
       with self.subTest(cstore_enabled=enabled):
         # A saved binding can be present at runtime even when the owner disables its service.
         runner, _, _ = make_lifecycle_runner(cfg_cstore_enabled=enabled, cfg_env={"APP_VALUE": "updated", **credentials})
-        runner._upstream_config = {"RUNNER_SECURITY_V": 1, "CSTORE_ENABLED": enabled, "ENV": runner.cfg_env}
+        runner._upstream_config = {"RUNNER_SECURITY_V": 2, "RUNNER_SECURITY_GRANTS": {"CSTORE_ENABLED": enabled},
+                                   "ENV": runner.cfg_env}
+        runner.config_data = dict(runner._upstream_config)
         runner._setup_env_and_ports()
         self.assertEqual(runner.env["APP_VALUE"], "updated")
         managed_names = CSTORE_AUTH_ENV_KEYS + CSTORE_ENDPOINT_ENV_KEYS + CSTORE_PEER_ENV_KEYS
@@ -174,6 +214,9 @@ class RunnerSecurityTests(unittest.TestCase):
 
   def test_incompatible_edit_does_not_stop_a_healthy_container(self):
     runner, _, container = make_lifecycle_runner(cfg_edge_node_networking=False, cfg_r1fs_enabled=True)
+    runner.config_data = {"RUNNER_SECURITY_V": 2, "RUNNER_SECURITY_GRANTS": {
+      "EDGE_NODE_NETWORKING": False, "R1FS_ENABLED": True,
+    }}
     runner.container = container
     runner.container_state = container_app_runner.ContainerState.RUNNING
     runner._stop_container_and_save_logs_to_disk = Mock()

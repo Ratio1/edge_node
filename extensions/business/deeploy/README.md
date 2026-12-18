@@ -53,27 +53,35 @@ or `WORKER_APP_RUNNER` instance. Use the plugin entry in `plugins[]` or
 | `EDGE_NODE_NETWORKING` | Permit new connections from the workload to locally delivered services in the Edge network namespace and expose the managed Edge host aliases. |
 
 New runners use the current restrictive defaults, including new rows in an
-existing job. Deeploy writes `RUNNER_SECURITY_V: 1` to each admitted runner
-config. Security provenance fields are coordinator-owned.
+existing job. Send `runner_security_policy_version: 2` at the top level of
+the signed request to make new permission choices on create or edit.
+Requests without that marker continue to work with restrictive defaults
+and preserve already-authorized choices on retained runners. The
+`get_apps` response and stored-pipeline read advertise the current policy.
+The signed request uses flat settings. Deeploy-owned
+`RUNNER_SECURITY_V` and `RUNNER_SECURITY_GRANTS` record admitted choices
+on the saved row and its target selectors.
 An omitted networking preference enables access only where effective R1FS,
 CStore, or a semaphore relationship requires it. Deeploy computes those
 requirements independently for each worker and involved standard runner.
 An explicit networking denial that conflicts with a dependency fails admission.
 
-An existing flagless runner retains its old Docker settings and workload
-endpoints on restart, edit and rollback. Deeploy records those permissions
-on the saved row and `RUNNER_SECURITY_LEGACY: true` while it carries that
-compatibility profile. An existing partial policy keeps its authored settings.
-To adopt the current profile, set the five booleans to `false` and choose
-Automatic for networking. The saved choices then apply to subsequent edits.
+Every standard runner saved before policy 2 resets the five switches to
+`false` and networking to Automatic. This includes earlier explicit choices,
+legacy materialization, and per-node settings. The current coordinator
+applies this policy when it dispatches a replay or rollback. The original
+saved artifact remains available with its original settings. The CSP can
+grant the settings needed through a current signed edit.
 
 An update that omits a field keeps the saved preference for the retained
 instance or matching selector. In a signed update, set `EDGE_NODE_NETWORKING`
 to `null` to choose Automatic at that layer, even when a lower layer has a
 manual choice. The selector precedence is base, default, by-index, then by-node.
-An omitted `PER_NODE_CONFIG`
-keeps saved security choices and managed auth bindings for retained targets.
-Submit a replacement map to remove selectors from it.
+An omitted `PER_NODE_CONFIG` keeps saved security choices and managed auth
+bindings for retained targets. In a current signed edit, an empty selector
+object keeps the saved permission settings for that selector. Remove a
+selector from a supplied replacement map to clear its settings. The
+`default` section can also be removed with `default: null`.
 
 An explicit signed CStore enable can request missing auth defaults for its
 effective target. A compatibility edit keeps each existing auth value or its
@@ -84,10 +92,10 @@ and reports a restoration error when prior required material is missing.
 Job status publication and the pipeline's `CHAINSTORE_PEERS` configuration
 are independent of workload CStore injection.
 
-Roll out the coordinator change before relying on provenance for new jobs.
-Older workers accept current fields and continue to use their prior Docker
-and environment behavior. Use policy-capable workers for jobs that require
-these settings, including during restore and rollback. [Runner configuration](../container_apps/README.md)
+Roll out the coordinator before relying on current permission choices.
+The previous policy release understands the safe flat settings in dispatched
+plans. Workers that predate Runner security must be upgraded before relying
+on enforcement, including during restore and rollback. [Runner configuration](../container_apps/README.md)
 
 ## Updates and Hidden Values
 
