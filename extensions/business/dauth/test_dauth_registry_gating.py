@@ -119,7 +119,8 @@ class _FakeBasePlugin:
 
 
 class _FakeDauthMixin:
-  pass
+  def _init_dauth_mqtt_jwt(self):
+    self._lifecycle_events.append("mqtt_jwt_init")  # The registry fixture records when the issuer loads its settings.
 
 
 class _FakeNodeTagsMixin:
@@ -1144,7 +1145,7 @@ class DauthServerRegistryGateTests(unittest.TestCase):
     self.assertTrue(plugin._check_dauth_server_enabled_on_start())  # pylint: disable=protected-access
     self.assertEqual(plugin.bc.calls, 1)
     self.assertEqual(plugin._base_init_calls, 1)
-    self.assertEqual(plugin._lifecycle_events, ["base_init"])
+    self.assertEqual(plugin._lifecycle_events, ["mqtt_jwt_init", "base_init"])
     self.assertEqual(
       plugin._dauth_registry_internal_peers,
       ["node-address", "peer-address"],
@@ -1214,6 +1215,7 @@ class DauthServerRegistryGateTests(unittest.TestCase):
     self.assertEqual(
       plugin._lifecycle_events,
       [
+        "mqtt_jwt_init",
         "base_init",
         "stop_commands",
         "stop_log_readers",
