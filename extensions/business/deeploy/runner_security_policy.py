@@ -11,7 +11,7 @@ from extensions.business.container_apps.runner_security import (
   runner_security_grants,
   runner_uses_current_security,
 )
-from extensions.utils.per_node_config import PER_NODE_CONFIG_KEYS, PER_NODE_CONFIG_STRUCTURED_KEYS
+from extensions.utils.per_node_config import PER_NODE_CONFIG_KEYS, PER_NODE_CONFIG_STRUCTURED_KEYS, normalize_config
 from .selected_secrets import iter_instances
 
 
@@ -74,6 +74,10 @@ def project_runner_security(row, *, from_flat=False, mirror_defaults=False):
   --------
   >>> project_runner_security({"WRITABLE_ROOT": True})
   """
+  if not from_flat:
+    for key in PER_NODE_CONFIG_KEYS:
+      if key in row:
+        normalize_config(row[key])  # Validate archived selectors before reading or mutating any permission layer.
   current = runner_uses_current_security(row)
   layers = (row, *(layer for _, layer in runner_storage_overlays(row).values()))
   for layer in layers:

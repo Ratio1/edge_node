@@ -2856,7 +2856,9 @@ class _DeeployMixin:
           if kind == "default":
             supplied[section] = storage
           else:
-            supplied.setdefault(section, {})[path[-1]] = storage
+            entries = supplied.get(section) or {}  # A null section has no entries to merge on a markerless edit.
+            entries[path[-1]] = storage
+            supplied[section] = entries
 
     def retain_restored_selections(instance, authored, previous, relocations):
       current, previous_paths = instance.get("SECRET_PATHS"), previous.get("SECRET_PATHS", [])

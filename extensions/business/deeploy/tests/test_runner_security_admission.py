@@ -115,6 +115,69 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     self.coordinator._normalize_signed_runner_security({"runner_app_controls_version": 1, "plugins": [native]})
     self.assertEqual(native["RESET"], {"ENABLED": "native-field"})
 
+  def test_saved_authority_rejects_malformed_and_base_only_selectors_before_projection(self):
+    examples = (
+      ([], "must be a dictionary"),
+      ({"default": []}, "must be a dictionary"),
+      ({"BY_INDEX": []}, "must be a dictionary"),
+      ({"fixture": None}, "must be a dictionary"),
+      ({"BY_NODE": {"fixture": []}}, "must be a dictionary"),
+      ({"byIndex": {"1": None}}, "must be a dictionary"),
+      ({"DEFAULT": {"Env_Overrides": {"ENABLED": False}}}, "system-managed"),
+      ({"BY_NODE": {"fixture": {"reset": {"ENABLED": False}}}}, "system-managed"),
+    )
+    for number, (selectors, error) in enumerate(examples):
+      with self.subTest(case=number):
+        saved = {"INSTANCE_ID": "runner", "WRITABLE_ROOT": True, "PER_NODE_CONFIG": selectors}
+        pipeline = {"PLUGINS": [{"SIGNATURE": CAR, "INSTANCES": [saved]}]}
+        before = copy.deepcopy(pipeline)
+        # Prior-config planning and legacy reconciliation are separate saved-input entry points.
+        with self.assertRaisesRegex(ValueError, error):
+          self.coordinator._materialize_saved_runner_security(pipeline)
+        self.assertEqual(pipeline, before)
+        with self.assertRaisesRegex(ValueError, error):
+          self.coordinator._pipeline_plugins_to_reconcile_request(pipeline)
+        self.assertEqual(pipeline, before)
+
+  def test_saved_projection_preserves_null_sections_empty_overlays_and_raw_paths(self):
+    for selectors in (None, {"DEFAULT": None, "BY_NODE": None, "byIndex": None}):
+      saved = {"INSTANCE_ID": "runner", "perNodeConfig": selectors}
+      self.coordinator._project_runner_security(saved)
+      self.assertIs(saved["perNodeConfig"], selectors)
+
+    overlay = {"env": {"FIXTURE_SETTING": "preserved"}, "RUNNER_SECURITY_GRANTS": {"WRITABLE_ROOT": True}}
+    empty_default = {}
+    saved = {"INSTANCE_ID": "runner", "RUNNER_SECURITY_V": 2, "PER_NODE_CONFIG": {
+      "DEFAULT": empty_default, "BY_INDEX": {"01": overlay}, "byNode": None,
+    }, "SECRET_PATHS": [["PER_NODE_CONFIG", "BY_INDEX", "01", "env", "FIXTURE_SETTING"]]}
+    paths = copy.deepcopy(saved["SECRET_PATHS"])
+    self.coordinator._project_runner_security(saved)
+    selections = self.coordinator._runner_storage_overlays(saved)
+    self.assertIs(selections["default", None][1], empty_default)  # Empty default can retain an earlier grant.
+    raw, settings = selections["index", 1]
+    self.assertEqual(raw, ("BY_INDEX", "01"))
+    self.assertIs(settings, overlay)
+    self.assertEqual(saved["SECRET_PATHS"], paths)
+    self.assertTrue(settings["WRITABLE_ROOT"])
+
+  def test_null_named_sections_preserve_old_grants_and_clear_only_with_current_intent(self):
+    for section, selector in (("byIndex", "1"), ("BY_NODE", NODES[1])):
+      prior = self.prepare([(CAR, {"INSTANCE_ID": "runner", "PER_NODE_CONFIG": {
+        section: {selector: {"WRITABLE_ROOT": True}},
+      }})])[NODES[0]]
+      for current in (False, True):
+        with self.subTest(section=section, current=current):
+          instance = {"plugin_signature": CAR, "INSTANCE_ID": "runner", "PER_NODE_CONFIG": {section: None}}
+          request = {"plugins": [instance]}
+          if current:
+            request["runner_security_policy_version"] = 2
+          self.coordinator._normalize_signed_runner_security(request, allow_network_reset=True)
+          result = self.prepare([(CAR, instance)], prior=prior, clear=True, grant_edit=current)[NODES[0]]
+          effective = self.coordinator._materialize_plugins_for_node(result["PLUGINS"], NODES[1])
+          self.assertIs(effective[0]["INSTANCES"][0]["WRITABLE_ROOT"], not current)
+          if current:
+            self.assertIsNone(result["PLUGINS"][0]["INSTANCES"][0]["PER_NODE_CONFIG"][section])
+
   def test_markerless_replacement_of_app_overlays_preserves_current_grants(self):
     """A markerless edit cannot grant rights or drop prior target-specific policy."""
     original = {
@@ -160,7 +223,7 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
           self.assertIs(effective["RUNNER_SECURITY_GRANTS"].get("WRITABLE_ROOT"), grant)
           self.assertEqual(effective["ENV"]["APP_VALUE"], label)
 
-  def prepare(self, rows, *, job_type="stack", prior=None, clear=False):
+  def prepare(self, rows, *, job_type="stack", prior=None, clear=False, grant_edit=True):
     # Simulate the planner's canonical inputs on each target, with an isolated saved revision.
     plugins = [
       {"SIGNATURE": signature, "INSTANCES": [{"PER_NODE_TARGET_NODES": NODES, **row}]}
@@ -169,7 +232,7 @@ class RunnerSecurityAdmissionTests(unittest.TestCase):
     self.coordinator._resolve_deployment_semaphore_wiring(plugins, "app", job_type)
     pipeline = {"NAME": "app", "PLUGINS": plugins}
     return self.coordinator._prepare_runner_storage_configs(
-      dict.fromkeys(NODES, pipeline), prior_pipeline=prior, allow_network_reset=clear,
+      dict.fromkeys(NODES, pipeline), prior_pipeline=prior, allow_network_reset=clear, allow_runner_grant_edit=grant_edit,
     )
 
   def effective(self, pipeline, node):
