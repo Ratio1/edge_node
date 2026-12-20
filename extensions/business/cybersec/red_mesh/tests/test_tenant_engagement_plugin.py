@@ -13,7 +13,7 @@ from extensions.business.cybersec.red_mesh.services.tenant_contract import docum
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .test_tenant_administration import FakeAdministrationStore
-from .contract_fixture import install_contract
+from .contract_fixture import install_attestation, install_contract
 
 PDF = signed_variant("fixture signed authorization")
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -35,6 +35,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     self.plugin._stream_id = "deployment"
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
+    install_attestation(self.plugin)  # RM-339: activations and lifecycle calls queue their anchors
     self.events = []
     self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
     self.actor = {"account_id": "creator"}

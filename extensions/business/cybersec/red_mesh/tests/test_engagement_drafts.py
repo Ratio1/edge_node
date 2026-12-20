@@ -740,8 +740,9 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     self.assertEqual(result, {"engagementId": "en_" + engagement_draft_id[4:], "replayed": True})
     self.assertIsNone(self.stored_child(engagement_draft_id))
     self.assertEqual(len(self.engagement_rows()), 1)
-    # The replay only removed the row: one tombstone, no event.
-    self.assertEqual(len(self.store.writes), writes + 1)
+    # The replay removed the row (one tombstone) and queued the engagement's anchor the crashed call never reached
+    # (RM-339: the index entry and the outbox row); no audit event.
+    self.assertEqual(len(self.store.writes), writes + 3)
     self.assertEqual(self.events, [])
     refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 404, "not_found")
 
@@ -979,20 +980,6 @@ class TestEngagementReplacement(_EngagementDraftCase):
                                                          supersedes=first_id))
     self.assertEqual([(doc["kind"], doc["title"]) for doc in draft["carried_documents"]],
                      [("third_party_consent", "Hosting consent"), ("other", "Scope notes")])
-
-  def test_an_operator_file_titled_like_the_generated_pack_is_carried(self):
-    ref = ok(self, self.plugin.upload_engagement_document(
-      self.actor, self.tenant_id, "doc.pdf", base64.b64encode(NOTES_PDF).decode("ascii"), "other",
-      "Generated engagement pack (unsigned)", ""))["ref"]
-    signed = ok(self, self.plugin.upload_engagement_document(
-      self.actor, self.tenant_id, "doc.pdf", base64.b64encode(PACK_PDF).decode("ascii"), "agreement", "Signed", ""))["ref"]
-    old_id = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Look-alike", COMPLETE["valid_from"], COMPLETE["valid_until"],
-      COMPLETE["context"], [pick(self.asset_in(self.tenant_id))], [signed, ref]))["engagementId"]
-    draft = ok(self, self.plugin.create_engagement_draft(self.actor, self.tenant_id, str(uuid4()), "Again",
-                                                         supersedes=old_id))
-    self.assertEqual([(doc["kind"], doc["title"]) for doc in draft["carried_documents"]],
-                     [("other", "Generated engagement pack (unsigned)")])
 
   def test_carried_documents_can_be_removed_before_signing_and_their_files_stay(self):
     engagement_draft_id = self.replacement(sign=False)

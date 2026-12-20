@@ -52,8 +52,17 @@ CARRIED_KINDS = ("third_party_consent", "other")
 ADDED_KINDS = (*CARRIED_KINDS, "agreement")
 # The title activation gives the generated pack; an old engagement's generated pack is not carried.
 GENERATED_PACK_TITLE = "Generated engagement pack (unsigned)"
+# The title activation gives the signed pack it binds. Both titles are reserved: a user document never takes one,
+# because the anchors and the DTO tell a pack from a document by its title.
+SIGNED_PACK_TITLE = "Engagement pack"
+RESERVED_TITLES = (SIGNED_PACK_TITLE, GENERATED_PACK_TITLE)
 # The signed pack's comment names the generated pack it was signed from (activation writes it).
 BASELINE_PREFIX = "baseline sha256 "
+
+
+def reserved_title(title):
+  return isinstance(title, str) and title.strip() in RESERVED_TITLES
+
 # RM-261: a document added to the draft (`added: true`, id `ad_<n>`) has no `ed_<n>` until activation binds it.
 _DOCUMENT_ID = re.compile(r"(ed|ad)_[1-9][0-9]*")
 

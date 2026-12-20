@@ -30,7 +30,7 @@ def anchor_event(owner, *, tenant_id, subject_id, category, event_type, item_typ
   `tenant_id` comes from the caller's resolved tenant context, never from the payload. The same
   (tenant_id, event_key) returns the first anchor again, whatever the retry passes; no event_key (or a new
   one) gets a fresh salt. simplicity: no compare-and-set in CStore, so one event_key has one writer node;
-  revisit when RM-339 callers can race.
+  two nodes racing on one key may anchor it twice, a race deferred to RM-344 (the drain wiring).
   """
   store = JobStateRepository(owner)
   store.attest_hkey(tenant_id)  # validate the tenant before anything is written
@@ -65,6 +65,33 @@ def list_anchors(owner, tenant_id, subject_id):
   """The anchor rows of one subject, read from that tenant's hkey only."""
   rows = JobStateRepository(owner).list_attest(tenant_id)
   return [value for key, value in rows.items() if _is_row(key, value) and value.get("subject_id") == subject_id]
+
+
+def event_index(rows):
+  """`{event_key: index entry}` of one `list_attest` read: the tenant-scoped `ek:` entries."""
+  return {key[len(_EVENT_KEY):]: value for key, value in rows.items()
+          if isinstance(key, str) and key.startswith(_EVENT_KEY) and isinstance(value, dict)
+          and isinstance(value.get("hash"), str) and value.get("cid")}
+
+
+def find_anchor(rows, event_key):
+  """One anchor by its event key from an already listed outbox (`list_attest`), or None. An index entry whose
+  row is missing (a crash between the two writes) reads as queued, as `anchor_event` finishes it."""
+  entry = event_index(rows).get(str(event_key))
+  if entry is None:
+    return None
+  row = rows.get(entry["hash"])
+  return row if isinstance(row, dict) and "status" in row else _row(None, entry)
+
+
+def attestation_dto(rows, event_key):
+  """The wire `attestation` of one item: the raw outbox status, the body hash and, once sent, the tx hash;
+  None while the item has no anchor (absent = not anchored) or its status is not one of the four."""
+  row = find_anchor(rows, event_key)
+  if row is None or row["status"] not in (QUEUED, SENT, ANCHORED, FAILED):
+    return None
+  tx_hash = row.get("tx_hash")
+  return {"status": row["status"], "hash": row["hash"], **({"txHash": tx_hash} if isinstance(tx_hash, str) and tx_hash else {})}
 
 
 def read_body(owner, tenant_id, hash_hex):

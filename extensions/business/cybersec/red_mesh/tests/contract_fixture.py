@@ -2,6 +2,7 @@
 import base64
 import copy
 import hashlib
+import json
 from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.tenancy.ports import DocumentStoreError
@@ -42,6 +43,30 @@ class FakeDocumentStore:
       raise DocumentStoreError("fake store down")
     self.deleted.append(ref)
     self.envelopes.pop(ref, None)
+
+
+class FakeR1fs:
+  """The R1FS side of an attestation anchor body: `add_json` and `get_json`."""
+
+  def __init__(self):
+    self.bodies = {}
+
+  def add_json(self, payload, **kwargs):
+    cid = "cid%d" % len(self.bodies)
+    self.bodies[cid] = json.loads(json.dumps(payload))
+    return cid
+
+  def get_json(self, cid, **kwargs):
+    return self.bodies.get(cid)
+
+
+def install_attestation(plugin):
+  """What `anchor_event` needs of a plugin built by `object.__new__`: an instance id, a node, its address and R1FS."""
+  plugin.cfg_instance_id = getattr(plugin, "cfg_instance_id", None) or "jobs"
+  plugin.ee_addr = "0xai_node1"
+  plugin.bc = type("BC", (), {"eth_address": "0x" + "ab" * 20})()
+  plugin.r1fs = FakeR1fs()
+  return plugin.r1fs
 
 
 def contract_b64(raw=CONTRACT_PDF):

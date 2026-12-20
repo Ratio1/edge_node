@@ -5,11 +5,15 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from .contract_fixture import (CONTRACT_PDF, CONTRACT_SHA256, LEGAL, FakeDocumentStore, contract_b64,
-                               contract_ref, contract_terms, envelope, install_contract, legal_dto)
+                               contract_ref, contract_terms, envelope, install_attestation, install_contract, legal_dto)
 from . import test_tenant_administration as administration_tests
 from .test_tenant_administration import FakeAdministrationStore
 
 PNG = b"\x89PNG\r\n\x1a\nnot a contract"
+
+
+def without_attestation(reference):
+  return {key: value for key, value in reference.items() if key != "attestation"}
 
 
 class _PluginCase(unittest.TestCase):
@@ -28,6 +32,7 @@ class _PluginCase(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
     self.plugin._document_store = lambda: self.documents
+    install_attestation(self.plugin)  # RM-339: an activation queues its anchor
     self.actor = {"account_id": "creator"}
 
 
@@ -88,7 +93,8 @@ class TestUploadTenantContract(_PluginCase):
     tenant_id = prepared["data"]["tenantId"]
     self.store.grant("initial", tenant_id)
     self.assertTrue(self.plugin.activate_tenant(self.actor, request)["success"])
-    self.assertEqual(self.plugin.get_tenant_contract(self.actor, tenant_id)["data"]["contract"], ref)
+    # RM-339: the first contract's anchor rides on its reference
+    self.assertEqual(without_attestation(self.plugin.get_tenant_contract(self.actor, tenant_id)["data"]["contract"]), ref)
     downloaded = self.plugin.download_tenant_contract(self.actor, tenant_id)["data"]
     self.assertEqual((downloaded["sha256"], downloaded["content_b64"]), (CONTRACT_SHA256, contract_b64()))
 
@@ -292,6 +298,7 @@ class TestReadTenantContract(_PluginCase):
     self.assertEqual(result["status_code"], 200, result)
     # RM-110: the stored four-key block answers the optional party fields empty; no baseline.
     # RM-133: the read names its contract (`c_1`) and the lineage keys, null until a revision exists.
+    result["data"]["contract"] = without_attestation(result["data"]["contract"])  # RM-339: the anchor of c_1
     self.assertEqual(result["data"], {"legal": legal_dto(LEGAL), "contract": contract_ref(store="fake"),
                                       "compliance_types": None, "framework_agreement": None,
                                       "data_handling": None, "governance": None, "contract_generated": None,

@@ -1078,6 +1078,48 @@ class TenantAdministrationService:
       return "engagement_not_found"
     return self._end_reason(tenant_id, self.store.get("engagement", tenant_id, engagement_id))
 
+  def attestation_facts(self, tenant_id):
+    """RM-339: the committed agreement rows one tenant's anchors derive from (`attestation_v2.body.agreement_events`).
+
+    System-internal like `engagement_end_reason`, no authorization and no document read: it answers stored
+    references and timestamps only. A store it cannot read raises `TenantStoreError`. A contract `c_n` is
+    listed only once its block is on the tenant row, an engagement only once its row exists, so a draft
+    parent has no entry. The signed engagement pack and the generated one are set apart from its documents:
+    the signed pack is the engagement's own `document_sha256`, the generated one is never anchored."""
+    tenant = self.store.get("tenant", tenant_id)
+    facts = {"tenantId": tenant_id, "contracts": [], "engagements": [], "supporting": []}
+    if not isinstance(tenant, dict) or tenant.get("active") is not True or tenant.get("contract") is None:
+      return facts
+    blocks = _contract_blocks(tenant)
+    for contract_id in (tenant_contracts.FIRST_CONTRACT_ID, *blocks):
+      first = contract_id == tenant_contracts.FIRST_CONTRACT_ID
+      _, _, nodes, node_ips = self._contract_lineage(tenant, contract_id)
+      facts["contracts"].append({
+        "id": contract_id, "version": tenant_contracts.contract_no(contract_id), "nodes": nodes, "node_ips": node_ips,
+        "at": tenant["created_at"] if first else blocks[contract_id]["activated_at"],
+        "contract": tenant["contract"] if first else blocks[contract_id]["contract"],
+        "slots": {slot: tenant.get(slot) for slot in ("framework_agreement", "data_handling")} if first else {}})
+    owners = [entry["id"] for entry in facts["contracts"]]
+    for row in self.store.list_engagements(tenant_id):
+      contract_id, _ = self._engagement_contract(tenant, row["contract_sha256"])
+      fleet = next((entry for entry in facts["contracts"] if entry["id"] == contract_id), {"nodes": [], "node_ips": {}})
+      pack = next((doc for doc in row["documents"]
+                   if doc["kind"] == "agreement" and doc["title"] == engagement_drafts.SIGNED_PACK_TITLE), None)
+      generated = [doc for doc in row["documents"] if doc["title"] == engagement_drafts.GENERATED_PACK_TITLE]
+      facts["engagements"].append({
+        "id": row["engagement_id"], "at": row["created_at"], "pack": pack, "nodes": fleet["nodes"], "node_ips": fleet["node_ips"],
+        "documents": [doc for doc in row["documents"] if doc is not pack and doc not in generated],
+        "active": row["active"], "suspended": row.get("suspended") is True, "suspended_at": row.get("suspended_at"),
+        "resumed_at": row.get("resumed_at")})
+      owners.append(row["engagement_id"])
+    for owner_id in owners:
+      for row in self.store.list_supporting_documents(tenant_id, owner_id):
+        facts["supporting"].append({"owner_id": owner_id, "document_id": row["document_id"], "kind": row["document_kind"],
+                                    "ref": supporting_documents.doc_ref(row),
+                                    "uploaded_at": row["uploaded_at"], "withdrawn": row["withdrawn"],
+                                    "on_draft": row.get("on_draft") is True})
+    return facts
+
   def engagement_stop_state(self, tenant_id, engagement_id):
     """RM-165 stop-all, RM-164 (I-116): one row read for the per-node tick, `{generation, stop_all_at, ended}`.
 
@@ -1448,6 +1490,8 @@ class TenantAdministrationService:
           or existing["created_by"] != account.account_id):
         raise AdministrationDenied(409, "conflict")
       return {**self._engagement_row(existing, tenant), "replayed": True}
+    if any(engagement_drafts.reserved_title(document.get("title")) for document in documents):
+      raise AdministrationDenied(400, "document_invalid")  # a user document never takes a pack title; an existing engagement replays above
     stored = self._engagement_assets(request["assets"], {"tenant_id": tenant_id})
     self._roe_checked(assets, stored)
     self._exclusions_checked(stored, request.get("exclusions"))
@@ -1541,6 +1585,12 @@ class TenantAdministrationService:
     return {"engagement": self._replaced_row(row, tenant, self._replacements(self.store.list_engagements(tenant_id))),
             "canRevokeEngagements": self._permission(account, tenant, "engagements:revoke"),
             "canDownloadDocuments": self._permission(account, tenant, "engagements:documents")}
+
+  @_endpoint
+  def authorize_engagement_operation(self, actor, tenant_id, required):
+    """Succeeds only for a caller who holds the `required` operation in the tenant (the plugin's pre-call reconcile gate)."""
+    self._authorized_tenant(actor, tenant_id, required)
+    return {"allowed": True}
 
   @_endpoint
   def revoke_engagement(self, actor, tenant_id, engagement_id, reason):
@@ -1770,7 +1820,7 @@ class TenantAdministrationService:
     """Write the row for a stored file (`document`: its reference and labels, as `store_engagement_document`
     answers plus `store`). A replay answers the stored row; `ref` is the file the row holds, so the plugin
     discards a second file of the same request."""
-    _, account = self._supporting_owner(actor, tenant_id, owner_id, "engagements:create")
+    tenant, account = self._supporting_owner(actor, tenant_id, owner_id, "engagements:create")
     document_id = supporting_documents.document_id_for(_request_id(request_id))
     row = self.store.get("supporting_document", tenant_id, owner_id, document_id)
     if row is not None:
@@ -1783,6 +1833,9 @@ class TenantAdministrationService:
       row = supporting_documents.new_row(tenant_id, owner_id, document_id, document)
     except ValueError:
       raise AdministrationDenied(400, "document_invalid") from None
+    if (tenant_contracts.valid_contract_id(owner_id) and owner_id not in _contract_blocks(tenant)
+        and self.store.get("tenant_contract_draft", tenant_id, owner_id) is not None):
+      row["on_draft"] = True  # RM-339: bound to a draft, so anchored as `activated` with the contract, whatever the clock says; once the contract is on the tenant (its draft row waits for finish) it is an upload
     self.store.put("supporting_document", tenant_id, owner_id, document_id, record=row)
     return {"document": supporting_documents.dto(self.store.get("supporting_document", tenant_id, owner_id, document_id), True, True),
             "replayed": False, "ref": row["ref"]}
@@ -3644,7 +3697,7 @@ class TenantAdministrationService:
     # RM-133: the draft's pick, checked again now (the contract may have gone since the pick).
     contract_sha256 = None if preflight else self._tenant_contract_sha256(tenant, engagement_drafts.contract_pick(row))
     generated = slot["generated"]
-    packs = [{**stored["signed"], "kind": "agreement", "title": "Engagement pack",
+    packs = [{**stored["signed"], "kind": "agreement", "title": engagement_drafts.SIGNED_PACK_TITLE,
               "comment": "" if generated is None else engagement_drafts.BASELINE_PREFIX + generated["sha256"]}]
     if generated is not None:
       packs.append({**stored["generated"], "kind": "other", "title": engagement_drafts.GENERATED_PACK_TITLE,

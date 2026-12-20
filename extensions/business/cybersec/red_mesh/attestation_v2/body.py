@@ -85,3 +85,135 @@ def link_hash(tenant_id, subject_id, parent_id):
   """Contract section 5 link: SHA-256 (not keccak), lowercase hex, of the JCS `{tenant_id, subject_id, parent_id}`."""
   return hashlib.sha256(canonical_bytes({"tenant_id": tenant_id, "subject_id": subject_id,
                                          "parent_id": parent_id})).hexdigest()
+
+
+# ── Agreement anchors (RM-339) ─────────────────────────────────────────────
+# Pure derivation: the committed agreement rows (`TenantAdministrationService.attestation_facts`) to the
+# events that should exist, each with a deterministic `event_key`. Nothing here reads or writes a store.
+
+# simplicity: one fixed cutoff, not a per-deployment release stamp; revisit when RM-344 wires a release date.
+ATTEST_V2_CUTOFF = datetime(2026, 12, 19, tzinfo=timezone.utc)
+_DOCUMENT_ITEMS = {"framework_agreement": "framework_agreement", "data_handling": "data_handling_schedule",
+                   "third_party_consent": "third_party_consent", "other": "other", "agreement": "other"}
+_ENGAGEMENT_VERSION = 1
+
+
+def is_v2(stamp):
+  """False for a row stamped before the cutoff (or unreadable): such an item has no anchor and never gets one."""
+  try:
+    return _utc(stamp) >= ATTEST_V2_CUTOFF
+  except (AttributeError, ValueError):
+    return False
+
+
+def activation_key(tenant_id, subject_id, version):
+  return f"{tenant_id}:{subject_id}:activated:{version}"
+
+
+def document_key(owner_id, document_id, event):
+  return f"{owner_id}:{document_id}:{event}:1"
+
+
+def slot_document_id(contract_id, slot):
+  """`c_1`'s framework agreement and data handling schedule have no document id of their own."""
+  return f"{contract_id}-{slot}"
+
+
+def _signer(signer_of, ref):
+  """`{}` (field absent) for an unsigned file, `{"signer": {...}}` for one signer, None for several: the
+  contract defines `signer` as one object, so such a file is held, not anchored (RM-339 Decision)."""
+  signers = signer_of(ref)
+  if not signers:
+    return {}
+  if len(signers) > 1:
+    return None
+  return {"signer": {"fingerprint": signers[0]["fingerprint"], "subject": signers[0]["subject"]}}
+
+
+def _nodes(entry):
+  return [{"address": node["node_address"], "ip": entry["node_ips"].get(node["node_address"])} for node in entry["nodes"]]
+
+
+def agreement_events(facts, signer_of):
+  """The events the rows call for, predecessors first. Each is `{key, scope, subject_id, event_type,
+  item_type, depends, build}`; `build(depends_hash)` makes the payload, or None to hold the event (several
+  signers). `scope` is the contract or engagement the event belongs to; `depends` the key it follows."""
+  tenant_id, events = facts["tenantId"], []
+
+  def add(key, scope, subject_id, event_type, item_type, build, depends=None):
+    events.append({"key": key, "scope": scope, "subject_id": subject_id, "event_type": event_type,
+                   "item_type": item_type, "depends": depends, "build": build})
+
+  def file_event(owner_id, document_id, ref, event, kind):
+    def build(_):
+      signed = _signer(signer_of, ref)
+      return None if signed is None else {"parent_id": owner_id, "file_sha256": ref["sha256"], **signed}
+    add(document_key(owner_id, document_id, event), owner_id, document_id, event, _DOCUMENT_ITEMS[kind], build)
+
+  def main_event(subject_id, item_type, entry, ref):
+    def build(_):
+      signed = _signer(signer_of, ref) if ref is not None else {}
+      if signed is None:
+        return None
+      return {"version": entry["version"], "nodes": _nodes(entry),
+              **({"document_sha256": ref["sha256"]} if ref is not None else {}), **signed}
+    add(activation_key(tenant_id, subject_id, entry["version"]), subject_id, subject_id, "activated", item_type, build)
+
+  times = {}
+  for contract in facts["contracts"]:
+    times[contract["id"]] = contract["at"]
+    if not is_v2(contract["at"]):
+      continue
+    main_event(contract["id"], "contract", contract, contract["contract"])
+    for slot, ref in contract["slots"].items():
+      if ref is not None:
+        file_event(contract["id"], slot_document_id(contract["id"], slot), ref, "activated", slot)
+  for engagement in facts["engagements"]:
+    times[engagement["id"]] = engagement["at"]
+    if not is_v2(engagement["at"]):
+      continue
+    entry = {**engagement, "version": _ENGAGEMENT_VERSION}
+    main_event(engagement["id"], "engagement", entry, engagement["pack"])
+    for document in engagement["documents"]:
+      file_event(engagement["id"], document["document_id"], document, "activated", document["kind"])
+  for row in facts["supporting"]:
+    event = upload_event(row, times)
+    if event is not None:
+      file_event(row["owner_id"], row["document_id"], row["ref"], event, row["kind"])
+  for engagement in facts["engagements"]:
+    if not is_v2(engagement["at"]):
+      continue
+    scope, activated = engagement["id"], activation_key(tenant_id, engagement["id"], _ENGAGEMENT_VERSION)
+    follow = lambda depends: {"depends_on": depends}
+    if engagement["suspended"]:
+      add(f"{tenant_id}:{scope}:suspended:{engagement['suspended_at']}", scope, scope, "suspended", "engagement",
+          follow, activated)
+    if engagement["resumed_at"] and engagement["active"] and not engagement["suspended"]:
+      add(f"{tenant_id}:{scope}:resumed:{engagement['resumed_at']}", scope, scope, "resumed", "engagement",
+          follow, activated)
+    if not engagement["active"]:
+      add(f"{tenant_id}:{scope}:revoked:1", scope, scope, "revoked", "engagement", follow, activated)
+  for row in facts["supporting"]:
+    event = upload_event(row, times)
+    if row["withdrawn"] is None or event is None:
+      continue
+    upload = document_key(row["owner_id"], row["document_id"], event)
+    add(document_key(row["owner_id"], row["document_id"], "withdrawn"), row["owner_id"], row["document_id"],
+        "withdrawn", _DOCUMENT_ITEMS[row["kind"]],
+        lambda depends, row=row: {"parent_id": row["owner_id"], "file_sha256": row["ref"]["sha256"],
+                                  "depends_on": depends}, upload)
+  return events
+
+
+def _utc(stamp):
+  moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+  return moment.replace(tzinfo=moment.tzinfo or timezone.utc)
+
+
+def upload_event(row, times):
+  """`activated` for a supporting file added while its parent was a draft (`on_draft`, written when the row is bound),
+  `uploaded` for one added to a live parent; None for a pre-v2 file or a parent not yet active (a draft: the file is anchored at its activation)."""
+  parent = times.get(row["owner_id"])
+  if parent is None or not is_v2(row["uploaded_at"]):
+    return None
+  return "activated" if row["on_draft"] else "uploaded"
