@@ -630,6 +630,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     methods = ("TRACE",) if getattr(self, "roe_strict", False) else ("TRACE", "PUT", "DELETE")
     dangerous = []
     statuses = {}
+    attempted = {}
     host_is_catch_all = getattr(self, "_host_is_catch_all", None)
     catch_all = host_is_catch_all(url) if host_is_catch_all is not None else None
     _root = (((getattr(self, "state", None) or {}).get("scan_metadata") or {}).get("web_root") or {}).get(port)
@@ -643,6 +644,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       for method in methods:
         try:
           r = requests.request(method, url, timeout=self._target_timeout(3), verify=False)
+          attempted[method] = r.status_code
           if r.status_code < 400:
             dangerous.append(method)
             statuses[method] = r.status_code
@@ -667,30 +669,39 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         cwe_id="CWE-693",
         confidence="tentative",
       ))
-    if "PUT" in dangerous:
-      findings.append(Finding(
-        severity=Severity.HIGH,
-        cvss_vector=V.UNAUTHENTICATED_WRITE,
-        title="HTTP PUT method enabled (potential unauthorized file upload).",
-        description="The server accepted a PUT request below status 400. Corroborate with the OPTIONS Allow header (_web_test_http_methods) or a manual upload test before treating it as writable.",
-        evidence=_status_only("PUT"),
-        remediation="Disable the PUT method or restrict it to authenticated users.",
-        owasp_id="A01:2021",
-        cwe_id="CWE-749",
-        confidence="tentative",
-      ))
-    if "DELETE" in dangerous:
-      findings.append(Finding(
-        severity=Severity.HIGH,
-        cvss_vector=V.UNAUTHENTICATED_WRITE,
-        title="HTTP DELETE method enabled (potential unauthorized file deletion).",
-        description="The server accepted a DELETE request below status 400. Corroborate with the OPTIONS Allow header (_web_test_http_methods) or a manual test before treating it as destructive.",
-        evidence=_status_only("DELETE"),
-        remediation="Disable the DELETE method or restrict it to authenticated users.",
-        owasp_id="A01:2021",
-        cwe_id="CWE-749",
-        confidence="tentative",
-      ))
+    # RM-269: no probe sends a body, so a write is never verified and PUT/DELETE
+    # are never HIGH. A verb is raised only when OPTIONS `Allow` lists it and a
+    # bogus-verb canary is refused; a bare status proves nothing and is withheld.
+    if any(m in attempted for m in ("PUT", "DELETE")):
+      allow = self._http_allow_probe(url)
+      withheld = {}
+      for method in ("PUT", "DELETE"):
+        if method not in attempted:
+          continue
+        if method not in allow["allow"] or not allow["canary_refused"]:
+          if attempted[method] < 400:
+            withheld[method] = "allow_not_listed" if method not in allow["allow"] else "canary_accepted"
+          continue
+        accepted = attempted[method] < 400
+        what = "file upload" if method == "PUT" else "file deletion"
+        findings.append(Finding(
+          severity=Severity.MEDIUM,
+          title=f"HTTP {method} method advertised" + (" and accepted" if accepted else ""),
+          description=(
+            f"Server advertises and accepts {method}; no write was verified. "
+            if accepted else f"Server advertises {method} in OPTIONS Allow but the {method} request was refused. "
+          ) + f"Corroborate manually before treating it as {what}.",
+          evidence=(
+            f"OPTIONS Allow lists {method}; {method} {url} returned HTTP {attempted[method]}; "
+            "a bogus-verb canary was refused; no body sent, no write verified."
+          ),
+          remediation=f"Disable the {method} method or restrict it to authenticated users.",
+          owasp_id="A05:2021",
+          cwe_id="CWE-749",
+          confidence="firm",
+        ))
+      if withheld:
+        result["dangerous_methods_withheld"] = withheld
 
     return probe_result(raw_data=result, findings=findings)
 
@@ -1187,15 +1198,14 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       result["arbitrary_credentials_accepted"] = f"{ruser}:{rpass}"
       control = CONTROL_ACCEPTED
       findings.append(Finding(
-        severity=Severity.CRITICAL,
-        cvss_vector=V.UNAUTHENTICATED_READ_WRITE,
-        title="FTP accepts arbitrary credentials",
-        description="Random credentials were accepted, indicating a dangerous misconfiguration or deceptive service.",
+        severity=Severity.MEDIUM,
+        title="FTP accepts arbitrary credentials (possible deceptive responder)",
+        description="Random credentials were accepted. This is consistent with a deceptive responder (honeypot) as well as a broken authentication check; no read, write or control was verified.",
         evidence="Randomly generated credentials were accepted by the FTP service.",
-        remediation="Investigate immediately — authentication is non-functional.",
+        remediation="Investigate why the service accepts any credentials; confirm whether it is a honeypot or a misconfiguration.",
         owasp_id="A07:2021",
         cwe_id="CWE-287",
-        confidence="certain",
+        confidence="tentative",
       ))
       try:
         ftp_rand.quit()
@@ -1351,15 +1361,14 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         result["arbitrary_credentials_accepted"] = f"{random_user}:{random_pass}"
         control = CONTROL_ACCEPTED
         findings.append(Finding(
-          severity=Severity.CRITICAL,
-          cvss_vector=V.UNAUTHENTICATED_FULL_CONTROL,
-          title="SSH accepts arbitrary credentials",
-          description="Random credentials were accepted, indicating a dangerous misconfiguration or deceptive service.",
+          severity=Severity.MEDIUM,
+          title="SSH accepts arbitrary credentials (possible deceptive responder)",
+          description="Random credentials were accepted. This is consistent with a deceptive responder (honeypot) as well as a broken authentication check; no read, write or control was verified.",
           evidence="Randomly generated credentials were accepted by the SSH service.",
-          remediation="Investigate immediately — authentication is non-functional.",
+          remediation="Investigate why the service accepts any credentials; confirm whether it is a honeypot or a misconfiguration.",
           owasp_id="A07:2021",
           cwe_id="CWE-287",
-          confidence="certain",
+          confidence="tentative",
         ))
         client.close()
       except paramiko.AuthenticationException:
@@ -2329,14 +2338,15 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       result["arbitrary_credentials_accepted"] = f"{ruser}:{rpass}"
       control = CONTROL_ACCEPTED
       findings.append(Finding(
-        severity=Severity.CRITICAL,
-        title="Telnet accepts arbitrary credentials",
-        description="Random credentials were accepted, indicating a dangerous misconfiguration or deceptive service.",
+        severity=Severity.MEDIUM,
+        cvss_vector=V.INFO_DISCLOSURE_MEDIUM,  # exposed service; no read/write/control vector (RM-269)
+        title="Telnet accepts arbitrary credentials (possible deceptive responder)",
+        description="Random credentials were accepted. This is consistent with a deceptive responder (honeypot) as well as a broken authentication check; no read, write or control was verified.",
         evidence="Randomly generated credentials were accepted by the Telnet service.",
-        remediation="Investigate immediately — authentication is non-functional.",
+        remediation="Investigate why the service accepts any credentials; confirm whether it is a honeypot or a misconfiguration.",
         owasp_id="A07:2021",
         cwe_id="CWE-287",
-        confidence="certain",
+        confidence="tentative",
       ))
     result["auth_control"] = {"random_credentials": control}
     findings += _default_credential_findings(

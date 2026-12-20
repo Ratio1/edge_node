@@ -82,6 +82,21 @@ _CLEAN_POSTURE_PATTERNS = (
 
 _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{3,7}\b", re.I)
 
+# RM-269 B: "compromised" / "bypass" claims need a certain finding on the same port or service.
+_COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
+_NEGATED_COMPROMISE_RE = re.compile(
+  r"\b(?:not|no|never|without|cannot|can't|nor|neither|\w+n't)\b(?:\W+\w+){0,3}?\W+(?:compromis|bypass)", re.I)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+# A contrast conjunction starts a new claim: "SSH is not compromised, but FTP is compromised".
+_CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b", re.I)
+_PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
+_SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
+                  "vnc", "snmp", "ldap", "imap", "pop3", "dns")
+# What a finding must say to back an access or compromise claim; "FTP without TLS" does not.
+_ACCESS_CLAIM_SUPPORT_RE = re.compile(
+  r"default credential|arbitrary credential|anonymous|unauthenticated|authentication bypass|auth bypass|"
+  r"remote code execution|command execution|\brce\b|\bshell\b|compromis|takeover|full control|backdoor", re.I)
+
 
 # ---------------------------------------------------------------------
 # Roadmap buckets
@@ -547,4 +562,48 @@ def _validate_narrative_against_findings(
       field="overall_posture/recommendation_summary/attack_chain_narratives/conclusion",
     ))
 
+  out.extend(_unsupported_compromise_claims(output, findings))
+  return out
+
+
+def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dict]) -> list[ValidationIssue]:
+  """Errors for a "compromised"/"bypass" sentence no certain finding on the same port or service backs.
+
+  A sentence naming neither a port nor a service cannot be backed. Negated wording ("not compromised") passes.
+  """
+  certain = [f for f in findings or [] if isinstance(f, dict) and str(f.get("confidence", "")).lower() == "certain"]
+  fields = (
+    ("executive_headline", output.executive_headline),
+    ("overall_posture", output.overall_posture),
+    ("conclusion", output.conclusion),
+    ("recommendation_summary", " ".join(output.recommendation_summary)),
+    ("attack_chain_narratives", " ".join(output.attack_chain_narratives)),
+  )
+  out: list[ValidationIssue] = []
+  for field_name, text in fields:
+    if not isinstance(text, str):
+      continue
+    for sentence in (c for s in _SENTENCE_SPLIT_RE.split(text) for c in _CLAUSE_SPLIT_RE.split(s)):
+      if not _COMPROMISE_RE.search(sentence) or _NEGATED_COMPROMISE_RE.search(sentence):
+        continue
+      ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(sentence)}
+      lowered = sentence.lower()
+      services = {n for n in _SERVICE_NAMES if re.search(rf"\b{n}\b", lowered)}
+
+      def backs(f):
+        title = str(f.get("title", "")).lower()
+        if not _ACCESS_CLAIM_SUPPORT_RE.search(f"{title} {f.get('description', '')}"):
+          return False
+        asset_ports = {str(a.get("port")) for a in f.get("affected_assets") or [] if isinstance(a, dict)}
+        if ports:  # a named port must match; the service name alone cannot back another port
+          return bool(ports & asset_ports)
+        return any(re.search(rf"\b{n}\b", title) for n in services)
+
+      if not (ports or services) or not any(backs(f) for f in certain):
+        out.append(ValidationIssue(
+          SEVERITY_ERROR, "unsupported_compromise_claim",
+          f"{field_name} claims compromise or bypass ({sentence.strip()[:120]!r}) but no certain finding on the "
+          "same port or service supports it",
+          field=field_name,
+        ))
   return out

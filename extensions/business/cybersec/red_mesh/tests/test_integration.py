@@ -1087,7 +1087,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
     plugin._normalize_job_record.side_effect = lambda job_id, payload: (job_id, payload)
     plugin.P = MagicMock()
     plugin._log_audit_event = MagicMock()
-    plugin.time.side_effect = [100.0, 100.0, 100.0]
+    plugin.time.return_value = 100.0
 
     job_specs = {
       "job_id": "job-3",
@@ -1132,6 +1132,11 @@ class TestPhase12LiveProgress(unittest.TestCase):
     self.assertEqual(persisted["workers"]["worker-C"]["terminal_reason"], "unreachable")
     self.assertEqual(persisted["workers"]["worker-C"]["retry_reason"], "startup_timeout")
     self.assertIn("worker-C", persisted["workers"]["worker-C"]["error"])
+    # RM-269 K: a system stop with a known cause, so the report cover is not the neutral line.
+    self.assertEqual(
+      (persisted["stop_info"]["reason"], persisted["stop_info"]["actor"]),
+      ("worker_unreachable", "system"),
+    )
 
   def test_maybe_reannounce_skips_when_local_live_has_terminal_row(self):
     """Defensive guard: a matching terminal :live row repairs the durable record

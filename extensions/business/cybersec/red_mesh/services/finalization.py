@@ -42,6 +42,7 @@ from .event_hooks import (
   emit_lifecycle_event as _emit_lifecycle_event,
 )
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
+from .reconciliation import build_stop_info
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
 from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
@@ -246,7 +247,7 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
     job_specs, "engagement_ended", f"Engagement ended ({reason}): job stopped",
     actor_type="system", meta={"engagement_id": engagement_id, "reason": reason},
   )
-  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs)
+  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs, stop_info=(reason, "system"))
   if not isinstance(result, dict) or result.get("error"):
     return False
   checks.pop(job_id, None)
@@ -277,7 +278,8 @@ def stop_for_stop_all(owner, job_specs, state):
   event's reason `engagement_stop_all`. True when it was stopped."""
   job_id = job_specs.get("job_id")
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs,
-                           system_meta={"reason": STOP_ALL_REASON, "stop_all_at": state["stop_all_at"]})
+                           system_meta={"reason": STOP_ALL_REASON, "stop_all_at": state["stop_all_at"]},
+                           stop_info=(STOP_ALL_REASON, "system"))
   if not isinstance(result, dict) or result.get("error"):
     return False
   binding = job_specs.get("execution_binding") or {}
@@ -743,6 +745,9 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     return
 
   if stop_scheduled:
+    job_specs["stop_info"] = build_stop_info(owner, job_specs, "soft_stop", "user", completed_pass=True)
+    if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
+      job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(
@@ -775,6 +780,9 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     return
 
   if job_pass >= MAX_CONTINUOUS_PASSES:
+    job_specs["stop_info"] = build_stop_info(owner, job_specs, "max_passes", "system", completed_pass=True)
+    if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
+      job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(

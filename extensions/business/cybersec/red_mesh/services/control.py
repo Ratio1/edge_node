@@ -19,6 +19,7 @@ from ..tenancy.effects import EffectState
 from . import checkpoint
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
+from .reconciliation import build_stop_info
 from .report_upload import delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable, signed_report_cids, unlisted_signed_rows
 from .state_machine import is_terminal_job_status, set_job_status
 
@@ -133,6 +134,7 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
         worker_entry["cancel_requested"] = True
         if is_model_test_job(job_specs):
           worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
+    job_specs["stop_info"] = build_stop_info(owner, job_specs, "operator", "user")
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
     emit_lifecycle_event(
@@ -1162,14 +1164,16 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
   }
 
 
-def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None, system_meta=None):
+def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None, system_meta=None,
+                    stop_info=None):
   """
   Stop a job (any run mode with HARD stop, continuous-only for SOFT stop).
 
   `checked_job` is the admitted snapshot (RM-026 I1b B10). It is already normalized, so this does
   not re-read or re-normalize the record. `ledger` records the stop once it is persisted; an
   internal caller supplies neither and keeps the legacy behaviour. `system_meta` (RM-165 stop-all) makes
-  the `stopped` event a system one carrying that meta (its `reason`).
+  the `stopped` event a system one carrying that meta (its `reason`). `stop_info` (RM-269 K) is `(reason, actor)` of
+  a system stop (engagement end, stop-all); it defaults to the operator's.
   """
   if checked_job is None:
     raw_job_specs = _job_repo(owner).get_job(job_id)
@@ -1237,6 +1241,7 @@ def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=
       worker_entry["finished"] = True
       worker_entry["canceled"] = True
 
+      job_specs["stop_info"] = build_stop_info(owner, job_specs, *(stop_info or ("operator", "user")))
       set_job_status(job_specs, JOB_STATUS_STOPPED)
       owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="system" if system_meta else "user",
                                  meta=system_meta)

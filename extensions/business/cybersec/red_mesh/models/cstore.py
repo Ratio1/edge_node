@@ -170,6 +170,8 @@ class CStoreJobRunning:
   safety_profile: str = None
   # RM-165 stop-all: the snapshot's `engagement_stop_generation`, so every node's tick compares it without a config read.
   engagement_stop_generation: int = None
+  # RM-269 K: why, by whom, when and how far a STOPPED job was stopped; absent on any other job.
+  stop_info: dict = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -233,6 +235,7 @@ class CStoreJobRunning:
       ),
       safety_profile=d.get("safety_profile"),
       engagement_stop_generation=d.get("engagement_stop_generation"),
+      stop_info=d.get("stop_info"),
     )
 
 
@@ -284,6 +287,7 @@ class CStoreJobFinalized:
   model_test_summary: dict = None
   model_test_node_selection: dict = None
   model_test_raw_evidence: dict = None
+  stop_info: dict = None            # RM-269 K: kept from the job record so the stub shows why the job stopped
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -344,6 +348,7 @@ class CStoreJobFinalized:
       model_test_raw_evidence=_sanitize_raw_evidence_if_present(
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata")
       ),
+      stop_info=d.get("stop_info"),
     )
 
 
