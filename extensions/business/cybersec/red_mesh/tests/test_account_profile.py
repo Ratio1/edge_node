@@ -557,6 +557,24 @@ class TestCertificates(_ProfileCase):
       self.plugin._anchor_all_agreements()
     self.assertEqual((set(self.anchors()), self.owed()), ({attached}, {}))
 
+  def test_a_certificate_detached_before_the_pass_after_its_backend_died_unmarked_is_still_anchored(self):
+    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
+    for detach in ("delete", "replace"):
+      with self.subTest(detach=detach):
+        self.r1fs.fail = True
+        attached = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+        # the backend died after the attach and before marking its record; the user detaches before any pass
+        self.store.data[(ATTEST_HKEY, FIELD + attached)] = {
+          key: value for key, value in self.owed()[attached].items() if key != "attached"}
+        if detach == "delete":
+          ok(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, attached))
+        else:
+          ok(self, self.upload(filename="new.png"))
+        self.r1fs.fail = False
+        with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
+          self.plugin._anchor_all_agreements()
+        self.assertIn(attached, self.anchors())
+
   def test_a_refused_attach_whose_record_could_not_be_dropped_is_never_anchored(self):
     import extensions.business.cybersec.red_mesh.pentester_api_01 as api
     self.service.attach_account_certificate = lambda *args, **kwargs: refused_result

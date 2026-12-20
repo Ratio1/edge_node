@@ -76,6 +76,26 @@ class TestReportReviewVerdicts(unittest.TestCase):
     self.assertEqual(approved["review_revision"], 2)
     self.assertEqual([event for event, _ in owner.audit_events], [EVENT_REJECTED, EVENT_APPROVED])
 
+  def test_a_decision_whose_audit_append_failed_gets_its_entry_before_the_next_decision_replaces_it(self):
+    owner = _Owner()
+    repo_type = type(JobStateRepository(owner))
+    real_append = repo_type.append_report_review_audit
+    def failing(self, entry):
+      raise RuntimeError("cstore down")
+    repo_type.append_report_review_audit = failing
+    try:
+      with self.assertRaises(RuntimeError):
+        approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    finally:
+      repo_type.append_report_review_audit = real_append
+    decided_at = get_report_review(owner, "job-1")["review"]["decided_at"]
+    rejected = reject_report(owner, "job-1", expected_review_revision=1, note="Wrong scope", actor="bob", reviewer=None)
+    self.assertEqual(rejected["review_revision"], 2, rejected)
+    audit = JobStateRepository(owner).get_report_review_audit("job-1")
+    self.assertEqual([(row["event_type"], row["review_revision"]) for row in audit],
+                     [(EVENT_APPROVED, 1), (EVENT_REJECTED, 2)])
+    self.assertEqual(audit[0]["timestamp"], decided_at)  # the decision's own time, as the anchor sweep reads it
+
   def test_a_stale_revision_is_a_typed_conflict_and_a_repeat_is_a_replay(self):
     owner = _Owner()
     approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)

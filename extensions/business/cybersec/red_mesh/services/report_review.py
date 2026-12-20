@@ -240,14 +240,7 @@ def _admit_mutation(owner, job_id, expected_review_revision, actor, checked_job,
   return expected, signer, job_specs, None
 
 
-def _write(owner, repo, state, event_type, ledger):
-  if ledger is not None:
-    # Revalidate right before the write, then record it: the put and the audit
-    # append are not atomic, so a failure between them must never read "no trace".
-    ledger.checkpoint()
-  payload = repo.put_report_review(state)
-  if ledger is not None:
-    ledger.record(EffectState.PERSISTED)
+def _append_audit(repo, state, event_type, timestamp):
   repo.append_report_review_audit(ReportReviewAuditEntry(
     job_id=state.job_id,
     event_type=event_type,
@@ -256,8 +249,23 @@ def _write(owner, repo, state, event_type, ledger):
     note=state.note,
     review_revision=state.review_revision,
     pass_nr=state.pass_nr,
-    timestamp=_utc_timestamp(_owner_time(owner)),
+    timestamp=timestamp,
   ))
+
+
+def _event_for(verdict):
+  return EVENT_APPROVED if verdict == "approved" else EVENT_REJECTED
+
+
+def _write(owner, repo, state, event_type, ledger):
+  if ledger is not None:
+    # Revalidate right before the write, then record it: the put and the audit
+    # append are not atomic, so a failure between them must never read "no trace".
+    ledger.checkpoint()
+  payload = repo.put_report_review(state)
+  if ledger is not None:
+    ledger.record(EffectState.PERSISTED)
+  _append_audit(repo, state, event_type, _utc_timestamp(_owner_time(owner)))
   if hasattr(owner, "_log_audit_event"):
     owner._log_audit_event(event_type, {
       "job_id": state.job_id,
@@ -328,7 +336,13 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       nis2_submission_ref=submission_ref,
       **_snapshot(reviewer, signer, job_specs),
     )
-    _write(owner, repo, state, EVENT_APPROVED if verdict == "approved" else EVENT_REJECTED, ledger)
+    if review is not None and review.state in ("approved", "rejected") and not any(
+        entry.get("pass_nr") == review.pass_nr and entry.get("review_revision") == review.review_revision
+        for entry in repo.get_report_review_audit(job_id)):
+      # The decision this one replaces lost its audit entry (the append after its row failed). Written now, with the
+      # decision's own time, so the audit keeps every revision: the scan anchor sweep derives verdicts from it.
+      _append_audit(repo, review, _event_for(review.state), review.decided_at)
+    _write(owner, repo, state, _event_for(verdict), ledger)
     rows[latest] = state
     return _view(owner, job_id, job_specs, rows)
 

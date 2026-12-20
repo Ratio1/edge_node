@@ -757,6 +757,18 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
                                            [pick(self.asset_in(tenant_id))]))
     refused(self, self.plugin.activate_engagement_draft(self.actor, "ted_" + request_id), 404, "not_found")
 
+  def test_a_direct_engagement_with_a_drafts_uuid_neither_locks_nor_replays_that_draft(self):
+    _, tenant_id = self.active_tenant()
+    engagement_draft_id = self.ready_child(tenant_id)
+    ok(self, self.plugin.create_engagement(self.actor, tenant_id, engagement_draft_id[4:], COMPLETE["display_name"],
+                                           COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+                                           [pick(self.asset_in(tenant_id))]))
+    ok(self, self.update_child(engagement_draft_id, {"display_name": "Still editable"}))
+    refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 409, "conflict")
+    self.assertIsNotNone(self.stored_child(engagement_draft_id))
+    engagement, = self.engagement_rows()
+    self.assertEqual(engagement["documents"], [])  # the direct engagement, not overwritten by the draft's
+
   def test_a_pack_uploader_must_hold_the_platform_role(self):
     _, tenant_id = self.active_tenant()
     engagement_draft_id = self.ready_child(tenant_id, uploader={"account_id": "other-sta"})

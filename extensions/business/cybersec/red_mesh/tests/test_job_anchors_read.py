@@ -152,8 +152,9 @@ def test_a_long_stop_type_is_cut_in_the_display_not_in_the_body():
   assert _body(owner, _anchors(owner)[0])["stop_type"] == "X" * 5000
 
 
-def test_a_deployment_without_an_attestation_key_answers_anchor_status_disabled():
+def test_a_deployment_without_an_attestation_key_answers_anchor_status_disabled_and_lists_none():
   with read_endpoint_fixture() as fixture:
+    _seed(fixture, "job-1", "scan:job-1:launched", "launched", {"job_id": "job-1"})  # anchored before the key was removed
     fixture.owner.cfg_attestation = {"PRIVATE_KEY": ""}
     result = _call(fixture)
     assert (result["anchorStatus"], result["scanAnchors"]) == ("disabled", [])

@@ -128,6 +128,12 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(scan_events.sweep(owner), 0)
     self.assertEqual(_anchors(owner), [])
 
+  def test_a_model_test_records_no_scan_intent(self):
+    owner = _owner()
+    job = _job("model_test", job_type="model_test")  # tenant-bound; its hard stop goes through the scan stop path
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    self.assertNotIn("anchor_intents", job)
+
   def test_sweep_is_throttled(self):
     owner = _owner()
     owner.time = lambda: 1000.0
@@ -181,10 +187,14 @@ class TestScanEventSweep(unittest.TestCase):
     bodies = sorted((_body(owner, row)["stop_type"], _body(owner, row)["pass"]) for row in _anchors(owner))
     self.assertEqual(bodies, [("HARD", 2), ("SOFT", 2)])
 
-  def _decide(self, owner, job, pass_nr, revision, state="approved", at="2026-12-20T00:00:00Z"):
-    """What the review step stores for one decision: the row and its audit entry, each with the decision time."""
+  def _decide(self, owner, job, pass_nr, revision, state="approved", at="2026-12-20T00:00:00Z", launched=True):
+    """What the review step stores for one decision: the row and its audit entry, each with the decision time. With
+    `launched`, the job's launch anchor exists first (a job launched with a key)."""
     from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewAuditEntry, ReportReviewState
     from extensions.business.cybersec.red_mesh.services.report_review import EVENT_APPROVED, EVENT_REJECTED
+    if launched:
+      scan_events.anchor_scan_event(owner, job, "launched", {"engagement_hash": "", "scan_type": "network", "nodes": [],
+                                                             "ips": []}, key="launched", occurred_at="2026-12-19T00:00:00Z")
     repo = JobStateRepository(owner)
     repo.put_report_review(ReportReviewState(job_id=job["job_id"], pass_nr=pass_nr, state=state,
                                              review_revision=revision, reviewer="bob", decided_at=at))
@@ -205,6 +215,14 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(scan_events.sweep(owner), 0)
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)  # anchored once
     self.assertEqual(_anchors(owner, event_type=9), [])  # pass 2 ends later; the verdict never pointed at completed:1
+
+  def test_a_scan_launched_before_the_key_gets_no_verdict_anchor_after_the_key_is_configured(self):
+    owner = _owner()  # the key is configured now; the job was launched without one, so it has no launch anchor
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._decide(owner, job, 1, 1, launched=False)
+    self.assertEqual(scan_events.sweep(owner), 0)
+    self.assertEqual(_anchors(owner), [])
 
   def test_every_revision_anchors_once_with_no_cap(self):
     owner = _owner()
@@ -289,7 +307,7 @@ class TestScanEventSweep(unittest.TestCase):
     owner = _owner()
     job = {"job_id": "job-1", "launcher": "0xai_node1", "job_status": "FINALIZED"}
     _store_job(owner, job)
-    self._decide(owner, job, 1, 1)
+    self._decide(owner, job, 1, 1, launched=False)
     for _ in range(3):
       self.assertEqual(scan_events.sweep(owner), 0)
     warnings = [c for c in owner.P.call_args_list if c.kwargs.get("color") == "y"]

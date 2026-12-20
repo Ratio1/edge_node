@@ -3030,14 +3030,26 @@ class TenantAdministrationService:
       if tenant_draft is not None and tenant_draft["activation"] is not None:
         raise AdministrationDenied(409, "draft_locked")
 
+  @staticmethod
+  def _activated(engagement):
+    """True for an engagement row an activation wrote: only an activation binds the signed pack (a direct create
+    refuses its title), so a direct engagement whose request id is a draft's UUID is never that draft's."""
+    return engagement is not None and any(document["kind"] == "agreement"
+                                          and document["title"] == engagement_drafts.SIGNED_PACK_TITLE
+                                          for document in engagement["documents"])
+
+  def _draft_engagement(self, tenant_id, engagement_draft_id):
+    """The engagement this draft's activation wrote under `tenant_id`, or None."""
+    existing = self.store.get("engagement", tenant_id, engagement_id_for(engagement_draft_id[4:]))
+    return existing if self._activated(existing) else None
+
   def _unlocked_engagement_draft(self, engagement_draft_id):
     """A draft that may still change. Once its engagement exists the row is the activation's own until the replay
     deletes it: its packs are the live engagement's files, so no edit, upload or delete may touch them."""
     row = self._engagement_draft(engagement_draft_id)
     self._parent_unlocked(row["parent"])
     tenant_id = row["parent"].get("tenant_id")
-    if tenant_id is not None and self.store.get(
-        "engagement", tenant_id, engagement_id_for(engagement_draft_id[4:])) is not None:
+    if tenant_id is not None and self._draft_engagement(tenant_id, engagement_draft_id) is not None:
       raise AdministrationDenied(409, "draft_locked")
     return row
 
@@ -3687,12 +3699,8 @@ class TenantAdministrationService:
     engagement_id = engagement_id_for(engagement_draft_id[4:])
     for raw in self.store.raw_rows("engagement"):
       if raw.get("engagement_id") == engagement_id and isinstance(raw.get("tenant_id"), str):
-        existing = self.store.get("engagement", raw["tenant_id"], engagement_id)
-        # Only an activation binds the signed pack (a direct create refuses its title): a direct engagement whose
-        # request id is the same UUID is not this draft's.
-        if existing is not None and any(document["kind"] == "agreement"
-                                        and document["title"] == engagement_drafts.SIGNED_PACK_TITLE
-                                        for document in existing["documents"]):
+        existing = self._draft_engagement(raw["tenant_id"], engagement_draft_id)
+        if existing is not None:
           self._authorized_tenant(actor, raw["tenant_id"])
           return raw["tenant_id"], existing
     return None
@@ -3739,6 +3747,9 @@ class TenantAdministrationService:
     tenant_id, request_id = row["parent"]["tenant_id"], engagement_draft_id[4:]
     engagement_id = engagement_id_for(request_id)
     existing = self.store.get("engagement", tenant_id, engagement_id)
+    if existing is not None and not self._activated(existing):
+      # a direct engagement made with this draft's UUID as its request id: never this draft's, never replaced or replayed
+      raise AdministrationDenied(409, "conflict")
     if existing is not None:
       if preflight:
         return None
@@ -4060,7 +4071,7 @@ class TenantAdministrationService:
     def moves(row):
       old = self.store.get("engagement", tenant_id, row[engagement_drafts.SUPERSEDES])
       return (old is not None and self._engagement_status(old) not in ("revoked", "expired")
-              or self.store.get("engagement", tenant_id, engagement_id_for(row["engagement_draft_id"][4:])) is not None)
+              or self._draft_engagement(tenant_id, row["engagement_draft_id"]) is not None)
     return sorted((row for row in self.store.list_engagement_drafts()
                    if row["parent"].get("tenant_id") == tenant_id and engagement_drafts.contract_pick(row) == contract_id
                    and row.get(engagement_drafts.SUPERSEDES) is not None and moves(row)),

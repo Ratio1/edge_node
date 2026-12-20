@@ -12,8 +12,9 @@ restart or a second writer lands on the same row with the same hash.
 Durability: launched, stopped and completed intents ride in the job record (`anchor_intents`) the step
 already writes, so a restart loses none; the sweep drops an intent from the record once its row exists.
 Verdict intents need no record of their own: the review step already writes the review row and one audit entry per
-decision. Every sweep of a job anchors each stored decision that has no anchor yet, whatever the job status and
-whichever node stored it, so a restart loses none and every revision is anchored.
+decision. Every sweep of a job whose launch is anchored anchors each stored decision that has no anchor yet, whatever
+the job status and whichever node stored it, so a restart loses none and every revision is anchored. A job launched
+without a key has no launch anchor, so its later decisions are not anchored either (no backfill).
 A completed intent keeps its pass report pinned: the archive step skips that CID and the sweep unpins it once anchored.
 A deployment without an attestation key anchors nothing: the intents wait in the record.
 
@@ -23,6 +24,7 @@ cannot stall the plugin tick.
 import hashlib
 from datetime import datetime, timezone
 
+from ..model_testing.constants import is_model_test_job
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
 from . import codes
@@ -92,10 +94,11 @@ def record_intent(owner, job_specs, event_type, *parts, **fields):
 
   `parts` make the key, so a repeat of the same step (a re-run pass, a second stop of one kind) is one intent and
   keeps the first event time. An untenanted job is skipped (logged): it could never be anchored. A deployment
-  without an attestation key records nothing: no intent accumulates and no report stays pinned.
+  without an attestation key records nothing: no intent accumulates and no report stays pinned. A model test is no
+  scan: it records nothing (its stop shares the scan's stop path).
   """
   try:
-    if attestation_secret(owner) is None:
+    if attestation_secret(owner) is None or is_model_test_job(job_specs):
       return
     if _tenant_id(job_specs) is None:
       raise ValueError("job has no tenant binding")
@@ -203,6 +206,9 @@ def _anchor_verdicts(owner, repo, job_specs):
   from ..services.report_review import _latest_pass_nr
   job_id = job_specs["job_id"]
   tenant_id = _tenant_id(job_specs)
+  launched = _event_key(job_id, "launched")
+  if known_anchor(owner, tenant_id, launched, repo.get_attest(tenant_id, launched)) is None:
+    return 0  # launched with no key (no backfill), or its launch anchor still owed: no verdict anchor yet
   queued = 0
   for (pass_nr, revision), (verdict, at) in sorted(_decisions(repo, job_id, repo.get_report_review_model(
       job_id, _latest_pass_nr(job_specs))).items()):
