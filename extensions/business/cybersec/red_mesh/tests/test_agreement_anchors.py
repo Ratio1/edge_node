@@ -39,7 +39,7 @@ from .signed_pdf_fixture import signed_variant
 from .test_engagement_drafts import SCHEDULE_PDF
 from .test_supporting_documents import PNG_A, PNG_B, PNG_C, _SupportingCase, b64
 from .test_tenant_contracts import SHARED_A, SHARED_C
-from .test_tenant_drafts import ok, refused
+from .test_tenant_drafts import TENANCY_HKEY, ok, refused
 
 PLUGIN = "extensions.business.cybersec.red_mesh.pentester_api_01"
 ACTIVATED, UPLOADED, REVOKED, SUSPENDED, RESUMED, WITHDRAWN = 1, 2, 3, 4, 5, 6
@@ -169,8 +169,9 @@ class TestActivationAnchors(_AnchorCase):
     self.assertEqual(set(body), {"version", "nodes", "document_sha256", "signer"})  # no engagement hash, no term
     self.assertEqual((body["version"], body["document_sha256"]), (1, contract["sha256"]))
     self.assertEqual([node["ip"] for node in body["nodes"]], [None] * len(body["nodes"]))  # legacy: no IP printed
-    self.assertEqual(body["signer"], [{key: signer[key] for key in ("fingerprint", "subject")}
-                                      for signer in document_signer(self.documents, contract)])
+    signers = document_signer(self.documents, contract)
+    self.assertTrue(all(signer["subject"] for signer in signers))  # the envelope keeps the subject; the body does not
+    self.assertEqual(body["signer"], [{"fingerprint": signer["fingerprint"]} for signer in signers])
     before = self.anchored(tenant_id)
     created = ok(self, self.engagement_with(tenant_id, ("other", "Scope", PNG_A), ("third_party_consent", "Consent", PNG_B),
                                             ("agreement", "Letter", signed_variant("letter"))))
@@ -760,7 +761,7 @@ class TestAnyNodeAnchors(_AnchorCase):
   def test_a_tenant_deleted_after_its_requests_keeps_its_anchors_and_their_signers(self):
     tenant_id = self.slots_tenant()
     contract = self.tenant_row(tenant_id)["contract"]
-    signers = [{key: signer[key] for key in ("fingerprint", "subject")} for signer in document_signer(self.documents, contract)]
+    signers = [{"fingerprint": signer["fingerprint"]} for signer in document_signer(self.documents, contract)]
     self.assertTrue(signers)
     ok(self, self.plugin.delete_tenant(self.actor, tenant_id))  # the files go with the tenant
     self.assertIsNone(self.documents.get(contract["ref"]))
@@ -878,5 +879,114 @@ class TestAnchorInputsAndScope(_AnchorCase):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     listed = self.plugin.list_supporting_documents(self.actor, tenant_id, engagement_id)
     self.assertEqual((listed["success"], listed["anchorStatus"]), (True, "disabled"))
+    draft_id, request_id = self.ready_without_admin(nodes=[SHARED_A], domain_id="nokey"), str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    activated = self.plugin.activate_tenant(self.actor, request_id)
+    other = activated["data"]["tenantId"]
+    amended = self.plain_tenant()
+    replies = [activated, self.plugin.activate_engagement_draft(self.actor, self.ready_child(other)),
+               self.engagement(other), self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"),
+               self.activate_contract(amended, self.ready_contract(amended, [SHARED_C]))]
+    self.assertEqual([(reply["success"], reply.get("anchorStatus")) for reply in replies], [(True, "disabled")] * 5)
     self.plugin._anchor_all_agreements()
     self.assertEqual(len([message for message in logged if "ATTESTATION.PRIVATE_KEY" in message]), 1)
+
+
+class TestActivationDecidesAnchoring(_AnchorCase):
+  """Whether an activation is anchored is decided when it is committed; the draft's last save stays its time."""
+  SAVED = "2026-12-18T10:00:00+00:00"
+
+  def saved_before_the_cutoff(self, kind, *ids):
+    self.repo.put(kind, *ids, record={**self.repo.get(kind, *ids), "updated_at": self.SAVED})
+
+  def test_a_tenant_a_contract_and_an_engagement_saved_before_the_cutoff_and_activated_after_it_are_anchored(self):
+    draft_id, request_id = self.ready_without_admin(nodes=[SHARED_A]), str(uuid4())
+    tenant_id = ok(self, self.activate(draft_id, request_id))["tenantId"]
+    for (hkey, key), value in self.store.data.items():  # prepared before the cutoff: the receipt and the tenant row
+      if hkey == TENANCY_HKEY and json.loads(key)[0] in ("receipt", "tenant") and value.get("tenant_id") == tenant_id:
+        value["created_at"] = self.SAVED
+    ok(self, self.plugin.activate_tenant(self.actor, request_id))
+    child = self.ready_child(tenant_id)
+    self.saved_before_the_cutoff("engagement_draft", child)
+    ok(self, self.plugin.activate_engagement_draft(self.actor, child))
+    engagement_id = "en_" + child[4:]
+    amended = self.plain_tenant()
+    contract_id = self.ready_contract(amended, [SHARED_C])
+    self.saved_before_the_cutoff("tenant_contract_draft", amended, contract_id)
+    ok(self, self.activate_contract(amended, contract_id))
+    for owner, key in ((tenant_id, "c_1:activated:1"), (tenant_id, "%s:activated:1" % engagement_id),
+                       (amended, "%s:activated:2" % contract_id)):
+      self.assertEqual(self.body(owner, "%s:%s" % (owner, key))["occurred_at"], "2026-12-18T10:00:00Z")
+    ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))  # its lifecycle follows
+    self.assertIn((SUSPENDED, ENGAGEMENT, engagement_id), self.anchored(tenant_id))
+
+  def test_an_activation_committed_before_the_cutoff_is_never_anchored(self):
+    tenant_id = self.plain_tenant()
+    child = self.ready_child(tenant_id)
+    with patch("extensions.business.cybersec.red_mesh.attestation_v2.body.ATTEST_V2_CUTOFF",
+               datetime(2100, 1, 1, tzinfo=timezone.utc)):
+      ok(self, self.plugin.activate_engagement_draft(self.actor, child))
+      self.plugin._anchor_all_agreements()
+    self.assertNotIn("%s:%s:activated:1" % (tenant_id, "en_" + child[4:]), self.keys(tenant_id))
+
+
+class TestRequestScope(_AnchorCase):
+  def stuck_engagement(self, tenant_id):
+    """A revoked engagement whose agreement envelope is gone for good: its anchors fail on every call."""
+    ref = self.upload_document(tenant_id, "agreement", "Letter", signed_variant("letter"))
+    real_get, gone = self.documents.get, []
+    self.documents.get = lambda key: None if key == ref and gone else real_get(key)
+    with patch(PLUGIN + ".agreement_events", lambda facts: gone.append(1) or agreement_events(facts)):
+      refused(self, self.engagement(tenant_id, document_refs=[ref]), 503, "unavailable")
+    stuck = self.repo.list_engagements(tenant_id)[0]["engagement_id"]
+    refused(self, self.plugin.revoke_engagement(self.actor, tenant_id, stuck, "done"), 503, "unavailable")
+    return stuck
+
+  def test_a_tenant_activation_replay_and_an_amendment_never_fail_for_another_engagements_anchor(self):
+    draft_id, request_id = self.ready_without_admin(nodes=[SHARED_A]), str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    tenant_id = ok(self, self.plugin.activate_tenant(self.actor, request_id))["tenantId"]
+    stuck = self.stuck_engagement(tenant_id)
+    ok(self, self.plugin.activate_tenant(self.actor, request_id))  # replay
+    contract_id = self.ready_contract(tenant_id, [SHARED_C])
+    ok(self, self.activate_contract(tenant_id, contract_id))
+    ok(self, self.activate_contract(tenant_id, contract_id))  # replay
+    self.assertIn("%s:ed_1:activated:1" % stuck, self.failed_keys())
+
+  def test_an_amendment_replay_still_answers_503_while_a_moved_engagements_anchor_is_missing(self):
+    tenant_id, old_id, _ = self.tenant_with_engagement()
+    second = self.ready_contract(tenant_id, [SHARED_C])
+    self.copy(tenant_id, old_id, second)
+    ok(self, self.activate_contract(tenant_id, second))
+    new_id = next(row["engagement_id"] for row in self.repo.list_engagements(tenant_id) if row["engagement_id"] != old_id)
+    del self.store.data[("jobs:attest:rows", "%s\x1f%s:%s:activated:1" % (tenant_id, tenant_id, new_id))]
+    with patch.object(JobStateRepository, "put_attest", side_effect=AttestationStoreError("unconfirmed")):
+      refused(self, self.activate_contract(tenant_id, second), 503, "unavailable")
+    ok(self, self.activate_contract(tenant_id, second))
+    self.assertIn("%s:%s:activated:1" % (tenant_id, new_id), self.keys(tenant_id))
+
+
+class TestDraftActivationRetry(_AnchorCase):
+  def committed_unanchored(self):
+    tenant_id = self.plain_tenant()
+    draft_id = self.ready_child(tenant_id)
+    with patch.object(JobStateRepository, "put_attest", side_effect=AttestationStoreError("unconfirmed")):
+      refused(self, self.plugin.activate_engagement_draft(self.actor, draft_id), 503, "unavailable")
+    return tenant_id, draft_id, self.stored_child(draft_id)["document"]
+
+  def test_a_retry_whose_generated_pack_is_gone_replays_and_anchors(self):
+    tenant_id, draft_id, slot = self.committed_unanchored()
+    del self.documents.envelopes[slot["generated"]["ref"]]
+    self.assertTrue(ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))["replayed"])
+    self.assertIn("%s:%s:activated:1" % (tenant_id, "en_" + draft_id[4:]), self.keys(tenant_id))
+
+  def test_a_retry_whose_signed_pack_is_gone_answers_503_not_a_document_refusal(self):
+    _, draft_id, slot = self.committed_unanchored()
+    del self.documents.envelopes[slot["document"]["ref"]]
+    refused(self, self.plugin.activate_engagement_draft(self.actor, draft_id), 503, "unavailable")
+
+  def test_a_draft_not_activated_yet_whose_pack_is_gone_is_still_refused(self):
+    draft_id = self.ready_child(self.plain_tenant())
+    del self.documents.envelopes[self.stored_child(draft_id)["document"]["document"]["ref"]]
+    result = self.plugin.activate_engagement_draft(self.actor, draft_id)
+    self.assertEqual((result["success"], result["status_code"]), (False, 400))

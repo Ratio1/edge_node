@@ -552,7 +552,8 @@ class TenantAdministrationService:
           raise AdministrationDenied(409, "initial_admin_required")
       self._refuse_node_ip_drift(_contract_nodes(tenant), self._contract_lineage(tenant, _contract_in_force(tenant))[3])
       self._assign_contract_nodes(creator, tenant, _contract_nodes(tenant))
-      tenant = {**tenant, "active": True}
+      # RM-339: the clock of the commit decides whether c_1 is anchored; `created_at` (the preparation) is its time.
+      tenant = {**tenant, "active": True, "committed_at": datetime.now(timezone.utc).isoformat()}
       self.store.put("tenant", receipt["tenant_id"], record=tenant)
     return self._detail(tenant, creator)
 
@@ -1116,6 +1117,7 @@ class TenantAdministrationService:
       facts["contracts"].append({
         "id": contract_id, "version": tenant_contracts.contract_no(contract_id), "nodes": nodes, "node_ips": node_ips,
         "at": tenant["created_at"] if first else blocks[contract_id]["activated_at"],
+        "committed_at": (tenant if first else blocks[contract_id]).get("committed_at"),
         "contract": tenant["contract"] if first else blocks[contract_id]["contract"],
         "slots": {slot: tenant.get(slot) for slot in ("framework_agreement", "data_handling")} if first else {}})
     owners = [entry["id"] for entry in facts["contracts"]]
@@ -1126,7 +1128,8 @@ class TenantAdministrationService:
                    if doc["kind"] == "agreement" and doc["title"] == engagement_drafts.SIGNED_PACK_TITLE), None)
       generated = [doc for doc in row["documents"] if doc["title"] == engagement_drafts.GENERATED_PACK_TITLE]
       facts["engagements"].append({
-        "id": row["engagement_id"], "at": row["created_at"], "pack": pack, "nodes": fleet["nodes"], "node_ips": fleet["node_ips"],
+        "id": row["engagement_id"], "at": row["created_at"], "committed_at": row.get("committed_at"),
+        "pack": pack, "nodes": fleet["nodes"], "node_ips": fleet["node_ips"],
         "documents": [doc for doc in row["documents"] if doc is not pack and doc not in generated],
         "active": row["active"], "revoked_at": row.get("revoked_at"), "suspension_log": row.get("suspension_log", [])})
       owners.append(row["engagement_id"])
@@ -1136,6 +1139,24 @@ class TenantAdministrationService:
                                     "ref": supporting_documents.doc_ref(row),
                                     "uploaded_at": row["uploaded_at"], "withdrawn": row["withdrawn"],
                                     "on_draft": row.get("on_draft") is True})
+    return facts
+
+  def certificate_facts(self):
+    """RM-342: every certificate attached on a profile row, `{account_id, qualification_id, document_id, sha256,
+    uploaded_at}`, for the certificate anchor pass. System-internal like `attestation_facts`: no authorization, no
+    document read. Raw rows, so a row of an earlier incarnation of the account is listed too (the plugin skips a
+    certificate uploaded before its account was erased); a malformed entry is left out. A store it cannot read raises."""
+    facts = []
+    for raw in self.store.raw_rows(account_profile.KIND):
+      ids = raw.get("ids")
+      for qualification in raw.get("qualifications") or []:
+        certificate = qualification.get("certificate") if isinstance(qualification, dict) else None
+        if not (isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], str) and isinstance(certificate, dict)):
+          continue
+        values = [qualification.get("qualification_id"), *(certificate.get(key) for key in ("document_id", "sha256", "uploaded_at"))]
+        if all(isinstance(value, str) and value for value in values):
+          facts.append({"account_id": ids[0], "qualification_id": qualification["qualification_id"],
+                        **{key: certificate[key] for key in ("document_id", "sha256", "uploaded_at")}})
     return facts
 
   def engagement_stop_state(self, tenant_id, engagement_id):
@@ -1560,7 +1581,9 @@ class TenantAdministrationService:
                          created_at=None):
     """The stored row of a new engagement, hashed; `request` is `_engagement_request`'s answer and
     `documents` the verified references in the order they are numbered. `created_at` is a stored time the
-    event fixes (a draft's), so two writers of one activation write one row; None: this writer's clock."""
+    event fixes (a draft's), so two writers of one activation write one row; None: this writer's clock. With
+    `created_at`, `committed_at` (outside the hash) is this writer's clock: it decides whether the activation is
+    anchored (RM-339), the draft's time stays the anchor's time."""
     engagement_id = engagement_id_for(request_id)
     intent = {"namespace": self.store.namespace, "tenant_id": tenant_id, "engagement_id": engagement_id,
               "request_id": request_id, "created_by": account.account_id, "request": request}
@@ -1577,6 +1600,7 @@ class TenantAdministrationService:
       **{key: request[key] for key in ROE_RECORD_KEYS if key in request},
       "active": True, "created_by": account.account_id,
       "created_at": created_at or datetime.now(timezone.utc).isoformat(),
+      **({"committed_at": datetime.now(timezone.utc).isoformat()} if created_at is not None else {}),
       "create_intent_digest": canonical_digest(intent),
     }
     record["engagement_hash"] = engagement_hash(record)
@@ -3682,11 +3706,12 @@ class TenantAdministrationService:
 
   @_endpoint
   def activate_engagement_draft(self, actor, engagement_draft_id, documents=None, revoke_superseded=False,
-                                keep_draft=False):
-    return self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded, keep_draft=keep_draft)
+                                keep_draft=False, replay_only=False):
+    return self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded, keep_draft=keep_draft,
+                                replay_only=replay_only)
 
   def _activate_draft(self, actor, engagement_draft_id, documents, revoke_superseded, amendment=False, preflight=False,
-                      keep_draft=False):
+                      keep_draft=False, replay_only=False):
     """One locked step, no marker. `documents` are the draft's packs (`signed`, `generated`) as
     `resolve_engagement_pack` verified them outside this lock, each bound to this draft and the
     pack slot; this method never reads the document store.
@@ -3706,6 +3731,8 @@ class TenantAdministrationService:
     RM-249: a draft picking a contract draft goes live only for its activation (`amendment`);
     `preflight` runs the checks and returns before the write. `keep_draft` leaves the row for a second call to
     delete (the replay), so the caller can write what the engagement owes while a retry still finds the draft.
+    `replay_only` answers the replay of an engagement that exists and refuses (`draft_changed`) before any other
+    check otherwise: the plugin's retry whose draft files no longer verify.
     """
     account = self._actor(actor, creator=True)
     row = None if preflight or amendment else self._activated_without_draft(actor, engagement_draft_id)
@@ -3727,6 +3754,8 @@ class TenantAdministrationService:
         self.store.delete("engagement_draft", engagement_draft_id)
       return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": True,
               "engagementHash": existing["engagement_hash"], "actor": account.account_id, "revoked": revoked}
+    if replay_only:
+      raise AdministrationDenied(409, "draft_changed")
     supersedes = row.get(engagement_drafts.SUPERSEDES)
     if type(revoke_superseded) is not bool or (revoke_superseded and supersedes is None):
       raise AdministrationDenied(400, "invalid_request")
@@ -3992,8 +4021,8 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "invalid_request")
     blocks = _contract_blocks(tenant)
     if contract_id in blocks:
-      if self.store.get("tenant_contract_draft", tenant_id, contract_id) is None:
-        return {"tenantId": tenant_id, "contractId": contract_id, "replayed": True, "actor": account.account_id, "moves": None}
+      if self.store.get("tenant_contract_draft", tenant_id, contract_id) is None:  # the engagement moves, for the anchors
+        return {**self._amendment_writes(actor, account, tenant_id, contract_id, {}, write=False), "replayed": True}
       return self._amendment_writes(actor, account, tenant_id, contract_id, copies or {},
                                     write=contract_id == _contract_in_force(tenant))
     row = self._tenant_contract_draft(tenant_id, contract_id)
@@ -4023,8 +4052,10 @@ class TenantAdministrationService:
       replaced = {"contract_superseded_by": contract_id}
     else:
       blocks = {**blocks, row["supersedes"]: {**blocks[row["supersedes"]], "superseded_by": contract_id}}
-    # The draft's last stored write, not this writer's clock: the contract's anchors are a function of the rows.
-    block = tenant_contracts.block_for(row, row["document"], row["generated"], account.account_id, row["updated_at"])
+    # The draft's last stored write, not this writer's clock, is the anchor's time: the contract's anchors are a
+    # function of the rows. The clock of this commit (`committed_at`) decides whether it is anchored.
+    block = {**tenant_contracts.block_for(row, row["document"], row["generated"], account.account_id, row["updated_at"]),
+             "committed_at": datetime.now(timezone.utc).isoformat()}
     self.store.put("tenant", tenant_id, record={**tenant, **replaced, "contracts": {**blocks, contract_id: block}})
     return self._amendment_writes(actor, account, tenant_id, contract_id, copies or {})
 

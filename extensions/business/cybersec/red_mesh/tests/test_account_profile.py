@@ -476,12 +476,29 @@ class TestCertificates(_ProfileCase):
     ok(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, second))
     self.assertEqual(len(self.anchors()), 2)
 
-  def test_an_anchor_failure_leaves_no_file_and_no_row(self):
+  def test_a_replacement_during_an_anchor_outage_keeps_the_new_certificate_and_the_anchor_pass_writes_its_anchor(self):
+    ok(self, self.upload())  # the valid certificate it replaces
     self.r1fs.fail = True
-    refused(self, self.upload(), 503, "unavailable")
-    self.assertEqual(self.documents.envelopes, {})
+    replaced = ok(self, self.upload(filename="new.pdf", raw=CONTRACT_PDF))["qualifications"][0]["certificate"]
+    self.assertEqual((replaced["filename"], replaced["anchorStatus"]), ("new.pdf", "queued"))
+    self.assertEqual(self.row("tuser")["qualifications"][0]["certificate"]["ref"], "doc-2")
+    self.assertEqual((self.documents.deleted, list(self.documents.envelopes)), (["doc-1"], ["doc-2"]))
+    self.assertNotIn(replaced["document_id"], {row["subject_id"] for row in self.anchors().values()})
+    self.plugin._anchor_all_agreements()  # the outage lasts: logged, nothing changes
+    self.r1fs.fail = False
+    self.plugin._anchor_all_agreements()
+    row = next(row for row in self.anchors().values() if row["subject_id"] == replaced["document_id"])
+    self.assertEqual(self.r1fs.bodies[row["cid"]]["payload"]["file_sha256"], replaced["sha256"])
+    self.assertEqual(ok(self, self.get("tuser"))["qualifications"][0]["certificate"]["anchorStatus"], "queued")
+
+  def test_the_anchor_pass_skips_a_certificate_uploaded_before_its_account_was_erased(self):
+    from extensions.business.cybersec.red_mesh.attestation_v2 import mark_account_erased
+    self.r1fs.fail = True
+    ok(self, self.upload())
+    self.r1fs.fail = False
+    mark_account_erased(self.plugin, "deployment", "tuser")  # a purge that has not removed the profile row yet
+    self.plugin._anchor_all_agreements()
     self.assertEqual(self.anchors(), {})
-    self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
 
   def test_a_failed_attach_leaves_no_anchor_row_no_body_and_no_file(self):
     self.service.attach_account_certificate = lambda *args, **kwargs: refused_result
@@ -490,7 +507,7 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.documents.envelopes, {})
     self.assertEqual(self.anchors(), {})  # attach first: no body naming the person for a certificate never attached
 
-  def test_an_anchor_write_failure_discards_the_file_and_a_refused_caller_leaves_no_row(self):
+  def test_an_unconfirmed_anchor_write_keeps_the_certificate_and_a_refused_caller_leaves_no_row(self):
     hset = self.plugin.chainstore_hset
 
     def failing(hkey=None, **kwargs):
@@ -498,19 +515,11 @@ class TestCertificates(_ProfileCase):
         raise RuntimeError("cstore down")
       return hset(hkey=hkey, **kwargs)
     self.plugin.chainstore_hset = failing
-    refused(self, self.upload(), 503, "unavailable")
-    self.assertEqual(self.documents.envelopes, {})
-    self.assertEqual(self.anchors(), {})
+    certificate = ok(self, self.upload())["qualifications"][0]["certificate"]
+    self.assertEqual((certificate["anchorStatus"], list(self.documents.envelopes), self.anchors()), ("queued", ["doc-1"], {}))
     self.plugin.chainstore_hset = hset
     refused(self, self.upload(actor="tpent", account_id="tuser"), 404, "not_found")
     self.assertEqual(self.anchors(), {})
-
-  def test_a_failed_discard_after_an_anchor_failure_still_answers_503_and_attaches_nothing(self):
-    self.r1fs.fail = True
-    self.documents.fail_delete = {"doc-1"}
-    refused(self, self.upload(), 503, "unavailable")
-    self.assertEqual(self.anchors(), {})
-    self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
 
   def test_a_failed_attach_that_was_applied_keeps_the_file_the_profile_names(self):
     attach = self.service.attach_account_certificate

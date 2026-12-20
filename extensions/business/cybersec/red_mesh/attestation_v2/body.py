@@ -112,6 +112,13 @@ def is_v2(stamp):
     return False
 
 
+def owed(entry):
+  """Whether a contract or engagement entry of the facts is anchored: decided by when its activation was committed
+  (`committed_at`, the writer's clock), not by `at`, the body's time, which may be a draft's earlier save. A row
+  written before `committed_at` existed: by `at`."""
+  return is_v2(entry.get("committed_at") or entry["at"])
+
+
 def activation_key(tenant_id, subject_id, version):
   return f"{tenant_id}:{subject_id}:activated:{version}"
 
@@ -126,9 +133,10 @@ def slot_document_id(contract_id, slot):
 
 
 def _signer(signer_of, ref):
-  """`{"signer": [...]}`: one `{fingerprint, subject}` per signature, an empty list for an unsigned file or no file (owner Q6)."""
-  return {"signer": [{"fingerprint": s["fingerprint"], "subject": s["subject"]}
-                     for s in (signer_of(ref) if ref is not None else None) or ()]}
+  """`{"signer": [...]}`: one `{fingerprint}` per signature, an empty list for an unsigned file or no file (owner Q6).
+  The DER SHA-256 fingerprint names the certificate, which the signed PDF carries; the subject (it may hold a person's
+  name or email) stays in the file's envelope only, so no body holds person data that erasure cannot find (Q7)."""
+  return {"signer": [{"fingerprint": s["fingerprint"]} for s in (signer_of(ref) if ref is not None else None) or ()]}
 
 
 def _nodes(entry):
@@ -171,16 +179,16 @@ def agreement_events(facts):
 
   times = {}
   for contract in facts["contracts"]:
-    times[contract["id"]] = contract["at"]
-    if not is_v2(contract["at"]):
+    times[contract["id"]] = contract["at"], owed(contract)
+    if not owed(contract):
       continue
     main_event(contract["id"], "contract", contract, contract["contract"])
     for slot, ref in contract["slots"].items():
       if ref is not None:
         file_event(contract["id"], slot_document_id(contract["id"], slot), ref, "activated", slot, contract["at"])
   for engagement in facts["engagements"]:
-    times[engagement["id"]] = engagement["at"]
-    if not is_v2(engagement["at"]):
+    times[engagement["id"]] = engagement["at"], owed(engagement)
+    if not owed(engagement):
       continue
     entry = {**engagement, "version": _ENGAGEMENT_VERSION}
     main_event(engagement["id"], "engagement", entry, engagement["pack"])
@@ -190,9 +198,9 @@ def agreement_events(facts):
     event = upload_event(row, times)
     if event is not None:  # a file bound to a draft is activated with its parent, at the parent's time
       file_event(row["owner_id"], row["document_id"], row["ref"], event, row["kind"],
-                 times[row["owner_id"]] if event == "activated" else row["uploaded_at"])
+                 times[row["owner_id"]][0] if event == "activated" else row["uploaded_at"])
   for engagement in facts["engagements"]:
-    if not is_v2(engagement["at"]):
+    if not owed(engagement):
       continue
     scope, activated = engagement["id"], activation_key(tenant_id, engagement["id"], _ENGAGEMENT_VERSION)
     for step in engagement["suspension_log"]:  # every transition, anchored with the time it happened (owner Q8)
@@ -220,8 +228,11 @@ def _utc(stamp):
 
 def upload_event(row, times):
   """`activated` for a supporting file added while its parent was a draft (`on_draft`, written when the row is bound),
-  `uploaded` for one added to a live parent; None for a pre-v2 file or a parent not yet active (a draft: the file is anchored at its activation)."""
+  anchored when its parent is; `uploaded` for one added to a live parent; None for a pre-v2 file or parent, or a parent
+  not yet active (a draft: the file is anchored at its activation). `times` maps a parent to `(at, owed)`."""
   parent = times.get(row["owner_id"])
-  if parent is None or not is_v2(row["uploaded_at"]):
+  if parent is None:
     return None
-  return "activated" if row["on_draft"] else "uploaded"
+  if row["on_draft"]:
+    return "activated" if parent[1] else None
+  return "uploaded" if is_v2(row["uploaded_at"]) else None

@@ -292,7 +292,8 @@ class TestIncompleteActivation(_AmendmentCase):
     row = self.stored_contract(tenant_id, second)
     for ref in (row["document"]["ref"], row["generated"]["ref"]):
       self.documents.envelopes.pop(ref)
-    ok(self, self.activate_contract(tenant_id, second))
+    # the writes finish without the files; only the contract's anchor needs its signed file's signer (503, retryable)
+    refused(self, self.activate_contract(tenant_id, second), 503, "unavailable")
     self.assertIsNone(self.stored_contract(tenant_id, second))
 
   def test_a_copy_pack_is_still_resolved_on_the_resume(self):

@@ -203,7 +203,7 @@ class TestLifecycle(_ContractSetCase):
     tenant = self.tenant_row(tenant_id)
     block = tenant["contracts"][contract_id]
     self.assertEqual(set(block), {"contract", "contract_generated", "effective_from", "effective_until", "nodes", "note",
-                                  "activated_by", "activated_at", "supersedes", "superseded_by"})
+                                  "activated_by", "activated_at", "committed_at", "supersedes", "superseded_by"})
     self.assertEqual((block["contract"], block["contract_generated"]["nodes"], block["effective_from"],
                       block["effective_until"], block["nodes"], block["activated_by"], block["supersedes"], block["superseded_by"]),
                      (signed["document"], [SHARED_A, PRIVATE_B], "2027-01-01", "2027-12-31", [SHARED_A, PRIVATE_B],
