@@ -38,7 +38,7 @@ LIST_SWEEP_LIMIT = 1  # a list waits on at most one anchor (peer timeouts add up
 KIND = "redmesh_signed_report"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _ANCHORING = set()  # revision keys being anchored by this process; a second anchor of one skips
-_UNCONFIRMED = {}  # revision guard -> the status this process wrote without confirmation; the sweep treats it as due
+_SETTLED = {}  # revision guard -> the `queued` status this process wrote and saw confirmed; any other `queued` row is due again (a restart empties this)
 _ANCHORING_GUARD = threading.Lock()  # guards both sets; cleared per job on purge
 _CONFIRMED_HASHES = set()  # simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
 _CHILD = Path(__file__).parents[1] / "report_identify.py"  # a script path, replaced in tests; red_mesh has no package init
@@ -257,10 +257,13 @@ def _anchor_row(owner, row):
 
 
 def _due(row, guard):
-  """A revision to anchor: `pending`, or still in the status this process wrote without confirmation."""
+  """A revision to anchor: `pending`, or `queued` without a confirmed write seen by this process (a write that timed
+  out, or one before a restart, may have reached only this node). `anchor_event` is idempotent, so a re-check is safe."""
   state = row.get("anchor_state", "pending")
   with _ANCHORING_GUARD:
-    return state == "pending" or _UNCONFIRMED.get(guard) == state
+    if _SETTLED.get(guard) != state:
+      _SETTLED.pop(guard, None)  # the row moved on
+    return state == "pending" or (state == "queued" and guard not in _SETTLED)
 
 
 def _anchor_guarded(owner, row, hkey, key, guard):
@@ -284,13 +287,12 @@ def _anchor_guarded(owner, row, hkey, key, guard):
         return current
       updated = {**current, "anchor_state": anchored["status"]}
       if owner.chainstore_hset(hkey=hkey, key=key, value=updated) is True:
-        with _ANCHORING_GUARD:
-          _UNCONFIRMED.pop(guard, None)
+        if updated["anchor_state"] == "queued":
+          with _ANCHORING_GUARD:
+            _SETTLED[guard] = "queued"
         return updated
-      # Unconfirmed: this node may hold the new state, and no second confirmation wait may follow. Remember it:
-      # the sweep retries this revision (`anchor_event` is idempotent) until a write is confirmed.
-      with _ANCHORING_GUARD:
-        _UNCONFIRMED[guard] = updated["anchor_state"]
+      # Unconfirmed: this node may hold the new state, and no second confirmation wait may follow. The row stays
+      # unsettled, so the sweep re-checks it (also after a restart) until a write is confirmed.
   except Exception as exc:  # noqa: BLE001 - the upload stands; the sweep retries
     if hasattr(owner, "P"):
       owner.P(f"signed report anchor deferred: {type(exc).__name__}", color="r")
@@ -380,8 +382,8 @@ def delete_job_signed_reports(owner, job_id):
   confirmed, tombstoned = True, False
   forget_confirmed_hashes(job_id)
   with _ANCHORING_GUARD:
-    for guard in [g for g in _UNCONFIRMED if g[2].startswith(f"{job_id}:")]:
-      del _UNCONFIRMED[guard]
+    for guard in [g for g in _SETTLED if g[2].startswith(f"{job_id}:")]:
+      del _SETTLED[guard]
   for hkey in _hkeys(owner):
     rows = owner.chainstore_hgetall(hkey=hkey)
     if not isinstance(rows, dict):

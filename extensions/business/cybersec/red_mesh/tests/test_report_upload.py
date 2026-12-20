@@ -676,25 +676,30 @@ class TestAnchor(unittest.TestCase):
 
   @contextmanager
   def unconfirmed_upload(self, fx, tenant):
-    """Upload one revision whose status write loses its confirmation; any later `pending` write waits for `release`."""
-    real, release, lost = fx.owner.chainstore_hset, threading.Event(), []
+    """Upload one revision whose `queued` status write reaches this node but loses its confirmation."""
+    real = fx.owner.chainstore_hset
 
     def store(hkey, key, value, **kwargs):
-      if lost and isinstance(value, dict) and value.get("anchor_state") == "pending":
-        release.wait(5)  # a rollback to pending, held back
       real(hkey=hkey, key=key, value=value, **kwargs)
-      if isinstance(value, dict) and value.get("anchor_state") == "queued":
-        lost.append(True)
-        return False
-      return True
+      return not (isinstance(value, dict) and value.get("anchor_state") == "queued")
 
-    try:
-      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset", side_effect=store):
+    with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset", side_effect=store):
+      upload(fx, tenant, sign(build_report()), request_id="r-1")
+    yield anchors
+
+  def test_an_unconfirmed_queued_row_is_anchored_again_by_the_next_list_after_a_restart(self):
+    with reviewer() as (fx, tenant):
+      real = fx.owner.chainstore_hset
+      lost = lambda hkey, key, value, **kw: (real(hkey=hkey, key=key, value=value, **kw), not (isinstance(value, dict) and value.get("anchor_state") == "queued"))[1]
+      with anchoring(), mock.patch.object(fx.owner, "chainstore_hset", side_effect=lost):
         upload(fx, tenant, sign(build_report()), request_id="r-1")
-      yield anchors
-    finally:
-      release.set()
-      time.sleep(0.05)  # let any held-back write land before the assertions
+      self.assertEqual(row_state(fx), "queued")  # this node holds it; the peers do not
+      report_upload._SETTLED.clear()  # a restart
+      with anchoring() as anchors:
+        listing(fx, tenant)
+        self.assertEqual(len(anchors.calls), 1)
+        listing(fx, tenant)  # the confirmed write settles it: no third anchor
+        self.assertEqual(len(anchors.calls), 1)
 
   def test_a_purge_after_an_unconfirmed_status_write_is_not_undone_by_a_later_list(self):
     with reviewer() as (fx, tenant):
