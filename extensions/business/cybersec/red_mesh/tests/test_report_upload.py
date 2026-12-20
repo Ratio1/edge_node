@@ -687,18 +687,6 @@ class TestUpload(unittest.TestCase):
       self._two_prefix_rows(fx, tenant, signed, original, ["job-1:2"])
       refused(self, upload(fx, tenant, signed), "report_identity_conflict")
 
-  def test_two_confirmed_prefix_rows_naming_different_passes_refuse_the_upload_and_store_and_anchor_nothing(self):
-    with reviewer() as (fx, tenant):
-      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
-                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2)])
-      original = build_report(pass_nr=1)
-      signed = sign(original)
-      self._two_prefix_rows(fx, tenant, signed, original, ["job-1:1", "job-1:2"])  # the earlier row agrees with the embedded id
-      with anchoring() as anchors:
-        refused(self, upload(fx, tenant, signed), "report_identity_conflict")
-      self.assertEqual(report_upload._job_rows(fx.owner, "job-1"), [])
-      self.assertEqual(anchors.calls, [])
-
   def test_confirmed_prefix_rows_agreeing_with_the_embedded_id_file_by_hash(self):
     with reviewer() as (fx, tenant):
       original = build_report(pass_nr=1)

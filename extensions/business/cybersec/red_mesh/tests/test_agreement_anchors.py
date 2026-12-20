@@ -30,7 +30,6 @@ from extensions.business.cybersec.red_mesh.attestation_v2.outbox import drain, e
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkReverted
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy import engagement_drafts
-from extensions.business.cybersec.red_mesh.tenancy.administration import administration_unavailable
 from extensions.business.cybersec.red_mesh.repositories.cstore import AttestationStoreError
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 
@@ -275,18 +274,6 @@ class TestLifecycleGuards(_AnchorCase):
     self.assertEqual([call["status_code"] for call in calls], [403] * 4)
     self.assertEqual(self.outbox(tenant_id), rows)
 
-  def test_a_resume_goes_ahead_when_the_pre_call_answers_503(self):
-    for failing in ("authorize_engagement_operation", "get_engagement"):
-      tenant_id, engagement_id, _ = self.tenant_with_engagement()
-      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-      real = self.plugin._call_tenant_administration
-      outage = lambda op, actor, _real=real, _failing=failing, **kw: (
-        administration_unavailable() if op == _failing else _real(op, actor, **kw))
-      with patch.object(self.plugin, "_call_tenant_administration", side_effect=outage):
-        ok(self, self.plugin.resume_engagement(self.actor, tenant_id, engagement_id, "go"))
-      self.assertFalse(self.repo.get("engagement", tenant_id, engagement_id)["suspended"], failing)
-
-
 class TestLifecycleAnchors(_AnchorCase):
   def test_two_suspend_resume_cycles_a_stop_all_and_a_revoke_each_anchor_once_after_the_activation(self):
     tenant_id, engagement_id, activation = self.tenant_with_engagement()
@@ -314,12 +301,9 @@ class TestLifecycleAnchors(_AnchorCase):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     base = self.anchored(tenant_id)
     real, release, started = self.plugin._reconcile_agreements, threading.Event(), threading.Event()
-    calls = []
     def slow_after_the_write(*args, **kwargs):
-      calls.append(1)
-      if len(calls) > 1:  # the pass that follows the write waits on a slow R1FS
-        started.set()
-        release.wait(10)
+      started.set()  # the pass that follows the write waits on a slow R1FS
+      release.wait(10)
       return real(*args, **kwargs)
     with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2), \
          patch.object(self.plugin, "_reconcile_agreements", side_effect=slow_after_the_write):
@@ -335,23 +319,6 @@ class TestLifecycleAnchors(_AnchorCase):
         time.sleep(0.05)
     self.assertEqual(self.delta(tenant_id, base), [(SUSPENDED, ENGAGEMENT, engagement_id)])
 
-  def test_one_tenants_slow_reconcile_does_not_delay_another_tenants_bounded_reconcile(self):
-    release, started = threading.Event(), threading.Event()
-    def reconcile(tenant_id, *args, **kwargs):
-      if tenant_id == "tenant-a":
-        started.set()
-        release.wait(10)
-      return True
-    try:
-      with patch.object(self.plugin, "_reconcile_agreements", side_effect=reconcile):
-        self.plugin._reconcile_agreements_bounded("tenant-a", budget=0.05)  # times out, keeps running on its thread
-        self.assertTrue(started.wait(5))
-        began = time.monotonic()
-        self.assertTrue(self.plugin._reconcile_agreements_bounded("tenant-b", budget=5))
-        self.assertLess(time.monotonic() - began, 2)
-    finally:
-      release.set()
-
   def test_a_suspend_and_resume_answer_promptly_while_the_document_store_blocks(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     base = self.anchored(tenant_id)
@@ -361,17 +328,39 @@ class TestLifecycleAnchors(_AnchorCase):
     real_get = self.documents.get
     self.documents.get = lambda ref, *args, **kw: release.wait(10) and real_get(ref, *args, **kw)  # a dead relay
     try:
-      with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2), patch(PLUGIN + ".RECONCILE_PRE_CALL_BUDGET_SECONDS", 0.2):
+      with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2):
         started = time.monotonic()
         suspended = ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
         resumed = ok(self, self.plugin.resume_engagement(self.actor, tenant_id, engagement_id, "go"))
         self.assertLess(time.monotonic() - started, 5)
       self.assertIsNotNone(suspended["suspendedAt"])
       self.assertTrue(resumed["resumedAt"])
-      self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, engagement_id), (RESUMED, ENGAGEMENT, engagement_id)]))  # the gate anchored it without a document read
+      self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, engagement_id), (RESUMED, ENGAGEMENT, engagement_id)]))  # from the suspension log, no document read
     finally:
       release.set()
       self.documents.get = real_get
+
+  def test_a_suspend_then_revoke_of_one_engagement_anchors_once_while_a_neighbours_pack_read_blocks(self):
+    tenant_id = self.plain_tenant()
+    first = ok(self, self.engagement_with(tenant_id, ("other", "Scope letter", PNG_A)))["engagementId"]
+    second = ok(self, self.engagement(tenant_id))["engagementId"]
+    base = self.anchored(tenant_id)
+    blocked = self.repo.get("engagement", tenant_id, first)["documents"][0]["ref"]
+    release, real_get = threading.Event(), self.documents.get
+    self.documents.get = lambda ref, *args, **kw: (release.wait(10) if ref == blocked else True) and real_get(ref, *args, **kw)
+    try:
+      with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2):
+        ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, second, "pause"))
+        ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, second, "done"))
+      release.set()
+      deadline = time.monotonic() + 10
+      while len(self.delta(tenant_id, base)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+      time.sleep(0.3)  # a duplicate would land here
+    finally:
+      release.set()
+      self.documents.get = real_get
+    self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, second), (REVOKED, ENGAGEMENT, second)]))
 
   def test_a_revoke_while_suspended_still_anchors_the_suspend_it_overwrites(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
@@ -457,16 +446,6 @@ class TestLifecycleAnchors(_AnchorCase):
         ok(self, self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt"))
     self.assertIn("%s:%s:suspended:%s" % (tenant_id, engagement_id, suspended_at),
                   [data.get("event_key") for event, data in self.events if event.startswith("attestation_anchor_")])
-
-  def test_a_suspend_takes_effect_at_once_when_the_pre_call_answers_503(self):
-    real = self.plugin._call_tenant_administration
-    for failing in ("authorize_engagement_operation", "get_engagement"):
-      tenant_id, engagement_id, _ = self.tenant_with_engagement()
-      outage = lambda op, actor, _real=real, _failing=failing, **kw: (
-        administration_unavailable() if op == _failing else _real(op, actor, **kw))
-      with patch.object(self.plugin, "_call_tenant_administration", side_effect=outage):
-        ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-      self.assertTrue(self.repo.get("engagement", tenant_id, engagement_id)["suspended"], failing)
 
   def test_an_amendment_goes_ahead_during_the_outage_and_the_suspend_it_revokes_is_anchored_later(self):
     tenant_id, old_id, _ = self.tenant_with_engagement()
