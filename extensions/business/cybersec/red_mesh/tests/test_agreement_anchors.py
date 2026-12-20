@@ -352,6 +352,23 @@ class TestLifecycleAnchors(_AnchorCase):
         time.sleep(0.05)
     self.assertEqual(self.delta(tenant_id, base), [(SUSPENDED, ENGAGEMENT, engagement_id)])
 
+  def test_one_tenants_slow_reconcile_does_not_delay_another_tenants_bounded_reconcile(self):
+    release, started = threading.Event(), threading.Event()
+    def reconcile(tenant_id, *args, **kwargs):
+      if tenant_id == "tenant-a":
+        started.set()
+        release.wait(10)
+      return True
+    try:
+      with patch.object(self.plugin, "_reconcile_agreements", side_effect=reconcile):
+        self.plugin._reconcile_agreements_bounded("tenant-a", budget=0.05)  # times out, keeps running on its thread
+        self.assertTrue(started.wait(5))
+        began = time.monotonic()
+        self.assertTrue(self.plugin._reconcile_agreements_bounded("tenant-b", budget=5))
+        self.assertLess(time.monotonic() - began, 2)
+    finally:
+      release.set()
+
   def test_a_suspend_and_resume_answer_promptly_while_the_document_store_blocks(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     base = self.anchored(tenant_id)

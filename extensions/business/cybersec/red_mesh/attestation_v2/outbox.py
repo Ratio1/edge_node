@@ -1,5 +1,7 @@
 """Durable anchor outbox in CStore (one hkey per tenant) and the one entry point feature code uses."""
 import re
+import threading
+from contextlib import contextmanager
 
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..repositories.cstore import AttestationStoreError
@@ -10,6 +12,27 @@ from .sink import SinkDuplicate, SinkReverted
 QUEUED, SENT, ANCHORED, FAILED = "queued", "sent", "anchored", "failed"
 _HASH_HEX = re.compile(r"[0-9a-f]{64}")
 _EVENT_KEY = "ek:"  # index entry `ek:<event_key>` -> {hash, cid, node, subject_id, codes}; anchor rows are keyed by their 64-hex hash
+
+
+_KEY_LOCKS, _KEY_LOCKS_GUARD = {}, threading.Lock()  # (tenant, event key) -> [lock, holders]; dropped when idle
+
+
+@contextmanager
+def _event_lock(tenant_id, event_key):
+  """One in-process lock per event key: the check-then-write of `anchor_event` is atomic, so two callers of one
+  key (a reconcile and a later one) get one row. simplicity: one process only; see the cross-node note below."""
+  key = (tenant_id, str(event_key))
+  with _KEY_LOCKS_GUARD:
+    entry = _KEY_LOCKS.setdefault(key, [threading.Lock(), 0])
+    entry[1] += 1
+  try:
+    with entry[0]:
+      yield
+  finally:
+    with _KEY_LOCKS_GUARD:
+      entry[1] -= 1
+      if not entry[1]:
+        _KEY_LOCKS.pop(key, None)
 
 
 def _is_row(key, value):
@@ -32,6 +55,13 @@ def anchor_event(owner, *, tenant_id, subject_id, category, event_type, item_typ
   one) gets a fresh salt. simplicity: no compare-and-set in CStore, so one event_key has one writer node;
   two nodes racing on one key may anchor it twice, a race deferred to RM-344 (the drain wiring).
   """
+  if event_key is None:
+    return _anchor_event(owner, tenant_id, subject_id, category, event_type, item_type, payload, None)
+  with _event_lock(tenant_id, event_key):
+    return _anchor_event(owner, tenant_id, subject_id, category, event_type, item_type, payload, event_key)
+
+
+def _anchor_event(owner, tenant_id, subject_id, category, event_type, item_type, payload, event_key):
   store = JobStateRepository(owner)
   store.attest_hkey(tenant_id)  # validate the tenant before anything is written
   if event_key is not None:

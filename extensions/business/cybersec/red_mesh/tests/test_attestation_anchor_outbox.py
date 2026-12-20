@@ -1,5 +1,7 @@
 """RM-337 phase 1: anchor body, outbox and sink."""
 import json
+import threading
+import time
 import unittest
 from datetime import datetime, timezone
 
@@ -125,6 +127,24 @@ class TestOutbox(unittest.TestCase):
   def setUp(self):
     self.owner = FakeOwner()
     self.sink = FakeAnchorSink()
+
+  def test_two_concurrent_callers_of_one_event_key_queue_one_anchor(self):
+    real_add, gate = self.owner.add_json, threading.Barrier(2, timeout=0.5)
+    def slow_add(payload, **kwargs):
+      try:
+        gate.wait()  # both callers would reach the write together without the per-key lock
+      except threading.BrokenBarrierError:
+        pass
+      return real_add(payload, **kwargs)
+    self.owner.add_json = slow_add
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(event(self.owner, event_key="k1"))) for _ in range(2)]
+    for thread in threads:
+      thread.start()
+    for thread in threads:
+      thread.join(10)
+    self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
+    self.assertEqual(len({result["hash"] for result in results}), 1)
 
   def test_unconfirmed_hset_raises_and_nothing_is_queued(self):
     self.owner.confirm_writes = False
