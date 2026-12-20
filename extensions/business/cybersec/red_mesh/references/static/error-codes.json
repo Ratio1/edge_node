@@ -879,6 +879,10 @@
       "params": []
     },
     {
+      "code": "report_request_id_conflict",
+      "params": []
+    },
+    {
       "code": "report_unavailable",
       "params": []
     },

@@ -49,7 +49,7 @@ _CHILD = Path(__file__).parents[1] / "report_identify.py"  # a script path, repl
 
 _STATUS = {"report_job_unknown": 404, "report_pass_unknown": 404, "report_not_found": 404, "report_file_unavailable": 503,
            "report_identity_conflict": 409, "report_job_mismatch": 409, "report_hash_conflict": 409,
-           "report_hash_limit": 409, "job_not_finalized": 409, "too_large": 413}
+           "report_hash_limit": 409, "report_request_id_conflict": 409, "job_not_finalized": 409, "too_large": 413}
 
 
 def refusal(code, status=None):
@@ -69,8 +69,8 @@ def _pass_known(job_specs, pass_nr):
 
 def _confirmed_hashes(owner, hkey, key, entries, wanted, timeout=None):
   """The subset of `wanted` hashes of this row that is confirmed: seen so by this process, else the row is written once
-  more (the write is idempotent, one attempt of `timeout` seconds when given, which also bounds the wait for the row
-  lock) and the answer is the confirmation.
+  more (the write is idempotent, one attempt; `timeout` seconds when given bound the row-lock wait and the write
+  together) and the answer is the confirmation.
   Confirmation is per hash: a sibling hash that is unconfirmed does not hide a confirmed one. A hash whose
   registration answered 503 in this process is never confirmed here: the caller was told it did not register, and
   `_UNREGISTERED` is read under the lock that registration holds. A restart empties both sets."""
@@ -82,10 +82,11 @@ def _confirmed_hashes(owner, hkey, key, entries, wanted, timeout=None):
     return settled
   job_id = str(key).rpartition(":")[0]
   lock = _submission_lock(owner, job_id, "report_hash")
+  deadline = None if timeout is None else time.monotonic() + timeout
   with contextlib.ExitStack() as held:
     if timeout is None:
       held.enter_context(lock)
-    elif lock.acquire(timeout=max(0, timeout)):  # a busy lock inside a bounded call: the row stays unconfirmed
+    elif timeout > 0 and lock.acquire(timeout=timeout):  # a busy lock inside a bounded call: the row stays unconfirmed
       held.callback(lock.release)
     else:
       return settled
@@ -96,7 +97,9 @@ def _confirmed_hashes(owner, hkey, key, entries, wanted, timeout=None):
     current = owner.chainstore_hget(hkey=hkey, key=key)
     if not isinstance(owner._get_job_from_cstore(job_id), dict) or current != entries:
       return settled
-    limits = {} if timeout is None else {"timeout": timeout, "max_retries": 0}
+    if deadline is not None and deadline - time.monotonic() <= 0:
+      return settled
+    limits = {} if deadline is None else {"timeout": deadline - time.monotonic(), "max_retries": 0}
     if owner.chainstore_hset(hkey=hkey, key=key, value=entries, **limits) is not True:
       return settled
     _CONFIRMED_HASHES.update((hkey, str(key), entry.get("sha256")) for entry in entries
@@ -183,27 +186,39 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
   """Validate, gate and identify one upload: `(document, signers, identity)` or a typed refusal dict. A
   `generated_hash` identity is confirmed after the bounded identification (`confirm(raw, identity)`, which may wait on
   the peers); an unconfirmed one is identified again without the index, so a refused registration attributes nothing.
-  One budget of `DEADLINE_SECONDS` covers the identification, the single re-confirm (half of what is left) and the
-  second identification (a hash row that conflicts with the file's own id is confirmed first, and vetoes only if it is); each step has at least 1 s, so the total may pass the budget by that."""
+  One monotonic deadline of `DEADLINE_SECONDS` covers everything: each identification and each confirmation gets what
+  is left (none left: refused as timeout, or unconfirmed). Confirmations stop half a budget before the deadline, so the
+  fallback identification keeps time. A hash row that conflicts with the file's own id vetoes only when that row is
+  confirmed: unconfirmed rows leave the index and the file is identified again."""
   try:
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
       return refusal("too_large")
     signers = verify_signed_pdf(document.raw)
     deadline = time.monotonic() + DEADLINE_SECONDS
-    def left():
-      return max(deadline - time.monotonic(), 1)
+    def identify(index):
+      left = deadline - time.monotonic()
+      if left <= 0:
+        raise _Refused("report_identify_timeout")
+      return identify_report(document.raw, index, left)
+    known = {}
+    def confirmed(row):
+      if row not in known:
+        left = deadline - DEADLINE_SECONDS / 2 - time.monotonic()
+        known[row] = left > 0 and bool(confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, left))
+      return known[row]
     index = hash_index_reader(document.raw)
     try:
-      identity = identify_report(document.raw, index, left())
+      identity = identify(index)
     except _Refused as exc:
-      # A hash row that disagrees with the file's own id vetoes only when it is confirmed: else the embedded id decides.
-      if exc.code != "report_identity_conflict" or not confirm or not index or any(
-          confirm(document.raw, {"job_id": job, "pass_nr": nr}, left() / 2) for job, nr in set(index.values())):
+      if exc.code != "report_identity_conflict" or not confirm or not index:
         raise
-      identity = identify_report(document.raw, {}, left())
-    if identity["identified_by"] == "generated_hash" and confirm and not confirm(document.raw, identity, left() / 2):
-      identity = identify_report(document.raw, {}, left())
+      kept = {sha: row for sha, row in index.items() if confirmed(row)}
+      if len(kept) == len(index):
+        raise
+      identity = identify(kept)
+    if identity["identified_by"] == "generated_hash" and confirm and not confirmed((identity["job_id"], identity["pass_nr"])):
+      identity = identify({})
     return document, signers, identity
   except AuthorizationUploadError as exc:
     return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
@@ -270,6 +285,13 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       return refusal("report_job_unknown")
     replayed = next((row for row in _job_rows(owner, job_id)
                      if request_id and row.get("request_id") == request_id and row.get("tenant_id") == tenant_id), None)
+    if replayed and replayed.get("uploaded_by") != signer:  # a request id replays only for the account that first used it
+      return refusal("report_request_id_conflict")
+    same = None if replayed else next((row for row in _revisions(owner, job_id, pass_nr)
+                                       if row.get("tenant_id") == tenant_id and row.get("sha256") == document.sha256_hex), None)
+    duplicate = same is not None
+    if duplicate:  # byte-identical to any stored revision (a lost retry id): answer that revision, no new revision or anchor
+      replayed = same
     if replayed:
       if _file_bytes(documents, replayed) is None:  # a row without its file is not a filed revision
         return refusal("report_file_unavailable")
@@ -316,7 +338,7 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       if hasattr(owner, "_log_audit_event"):
         owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
   row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
-  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row)}
+  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row), **({"unchanged": True} if duplicate else {})}
 
 
 def _anchor_row(owner, row):
