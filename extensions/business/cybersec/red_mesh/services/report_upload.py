@@ -40,7 +40,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _ANCHORING = set()  # revision keys being anchored by this process; a second anchor of one skips
 _SETTLED = {}  # revision guard -> the `queued` status this process wrote and saw confirmed; any other `queued` row is due again (a restart empties this)
 _ANCHORING_GUARD = threading.Lock()  # guards both sets; cleared per job on purge
-_CONFIRMED_HASHES = set()  # simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
+_CONFIRMED_HASHES = set()  # (hkey, key, sha256) of hash rows and revision rows whose write was confirmed. simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
 _CHILD = Path(__file__).parents[1] / "report_identify.py"  # a script path, replaced in tests; red_mesh has no package init
 
 
@@ -64,16 +64,19 @@ def _pass_known(job_specs, pass_nr):
 
 # -- download hashes ---------------------------------------------------------------------------
 
-def hash_index(owner, tenant_id):
-  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes.
+def hash_index(owner, tenant_id, confirmed_only=False):
+  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes; `confirmed_only` keeps those this process saw
+  confirmed (an unconfirmed registration answered 503, so it must not attribute a report).
 
   simplicity: one hgetall per upload or record; revisit when recorded passes pass a few thousand."""
-  rows = owner.chainstore_hgetall(hkey=_hkeys(owner)[0]) or {}
+  hkey = _hkeys(owner)[0]
+  rows = owner.chainstore_hgetall(hkey=hkey) or {}
   index = {}
   for key, entries in rows.items():
     job_id, _, pass_nr = str(key).rpartition(":")
     for entry in entries if isinstance(entries, list) else ():
-      if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id and pass_nr.isdigit():
+      if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id and pass_nr.isdigit() and (
+          not confirmed_only or (hkey, str(key), entry.get("sha256")) in _CONFIRMED_HASHES):
         index[entry.get("sha256")] = (job_id, int(pass_nr))
   return index
 
@@ -197,45 +200,55 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
     # The purge holds this lock too: a job purged while this upload waited must not get a file or a row.
     if not isinstance(owner._get_job_from_cstore(job_id), dict):
       return refusal("report_job_unknown")
-    for row in _job_rows(owner, job_id):
-      if request_id and row.get("request_id") == request_id and row.get("tenant_id") == tenant_id:
-        if _file_bytes(documents, row) is None:  # a row without its file is not a filed revision
-          return refusal("report_file_unavailable")
-        return {"status": "ok", "idempotent_replay": True, **_public(row)}
-    existing = _revisions(owner, job_id, pass_nr)
-    matched = (_matched_download(owner, document.raw, job_id, pass_nr, tenant_id)
-               if identity["identified_by"] == "generated_hash" else None)
-    revision = existing[-1]["revision"] + 1 if existing else 1
-    row = {"tenant_id": tenant_id, "job_id": job_id, "pass_nr": pass_nr, "revision": revision,
-           "sha256": document.sha256_hex, "size_bytes": document.size_bytes, "filename": document.filename,
-           "signers": signers, "uploaded_by": signer, "uploaded_at": _utc_timestamp(_owner_time(owner)),
-           "identified_by": identity["identified_by"], "unchanged": identity["unchanged"],
-           "download_recorded": matched is not None, "request_id": request_id or "", "anchor_state": "pending"}
-    if matched:
-      row.update(matched_by=matched.get("actor"), matched_at=matched.get("at"))
-    envelope = {"kind": KIND, "job_id": job_id, "pass_nr": pass_nr, "sha256": document.sha256_hex,
-                "filename": document.filename, "mime": document.mime, "size_bytes": document.size_bytes,
-                "content_b64": base64.b64encode(document.raw).decode("ascii")}
-    filed = set(signed_report_cids(owner, job_id))  # read before the put: the store may be down when the write fails
-    if ledger is not None:
-      ledger.checkpoint()
-    row["cid"] = documents.put(envelope)
-    try:
-      if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=f"{job_id}:{pass_nr}:{revision}", value=row) is not True:
-        return refusal("unavailable", 503)  # the row may be live on a peer: keep the file
-    except Exception:
+    replayed = next((row for row in _job_rows(owner, job_id)
+                     if request_id and row.get("request_id") == request_id and row.get("tenant_id") == tenant_id), None)
+    if replayed:
+      if _file_bytes(documents, replayed) is None:  # a row without its file is not a filed revision
+        return refusal("report_file_unavailable")
+      # The row may be only local (its first write timed out): write it again, and answer 200 only once confirmed.
+      rkey = f"{job_id}:{replayed['pass_nr']}:{replayed['revision']}"
+      confirmed = (_hkeys(owner)[1], rkey, replayed["sha256"])
+      if confirmed not in _CONFIRMED_HASHES:
+        if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=rkey, value=replayed) is not True:
+          return refusal("unavailable", 503)
+        _CONFIRMED_HASHES.add(confirmed)
+      row = replayed
+    else:
+      existing = _revisions(owner, job_id, pass_nr)
+      matched = (_matched_download(owner, document.raw, job_id, pass_nr, tenant_id)
+                 if identity["identified_by"] == "generated_hash" else None)
+      revision = existing[-1]["revision"] + 1 if existing else 1
+      row = {"tenant_id": tenant_id, "job_id": job_id, "pass_nr": pass_nr, "revision": revision,
+             "sha256": document.sha256_hex, "size_bytes": document.size_bytes, "filename": document.filename,
+             "signers": signers, "uploaded_by": signer, "uploaded_at": _utc_timestamp(_owner_time(owner)),
+             "identified_by": identity["identified_by"], "unchanged": identity["unchanged"],
+             "download_recorded": matched is not None, "request_id": request_id or "", "anchor_state": "pending"}
+      if matched:
+        row.update(matched_by=matched.get("actor"), matched_at=matched.get("at"))
+      envelope = {"kind": KIND, "job_id": job_id, "pass_nr": pass_nr, "sha256": document.sha256_hex,
+                  "filename": document.filename, "mime": document.mime, "size_bytes": document.size_bytes,
+                  "content_b64": base64.b64encode(document.raw).decode("ascii")}
+      filed = set(signed_report_cids(owner, job_id))  # read before the put: the store may be down when the write fails
+      if ledger is not None:
+        ledger.checkpoint()
+      row["cid"] = documents.put(envelope)
       try:
-        if row["cid"] not in filed:  # equal content may share a CID with a filed revision
-          documents.delete(row["cid"])
-      except Exception:  # noqa: BLE001 - the original failure is the one to raise
-        pass
-      raise
-    if ledger is not None:
-      ledger.record(EffectState.PERSISTED)
-    if hasattr(owner, "_log_audit_event"):
-      owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
+        if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=f"{job_id}:{pass_nr}:{revision}", value=row) is not True:
+          return refusal("unavailable", 503)  # the row may be live on a peer: keep the file
+        _CONFIRMED_HASHES.add((_hkeys(owner)[1], f"{job_id}:{pass_nr}:{revision}", document.sha256_hex))
+      except Exception:
+        try:
+          if row["cid"] not in filed:  # equal content may share a CID with a filed revision
+            documents.delete(row["cid"])
+        except Exception:  # noqa: BLE001 - the original failure is the one to raise
+          pass
+        raise
+      if ledger is not None:
+        ledger.record(EffectState.PERSISTED)
+      if hasattr(owner, "_log_audit_event"):
+        owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
   row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
-  return {"status": "ok", **_public(row)}
+  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row)}
 
 
 def _anchor_row(owner, row):

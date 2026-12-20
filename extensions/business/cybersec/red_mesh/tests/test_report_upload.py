@@ -530,6 +530,34 @@ class TestUpload(unittest.TestCase):
       fx.owner.chainstore_hset = real
       self.assertEqual(upload(fx, tenant, pdf, request_id="r-1")["revision"], 1)
 
+  def test_a_retry_while_the_row_write_is_still_unconfirmed_answers_503_and_a_confirmed_retry_replays_and_anchors(self):
+    with reviewer() as (fx, tenant):
+      real = fx.owner.chainstore_hset
+      def lands_unconfirmed(**kw):
+        real(**kw)
+        return False
+      fx.owner.chainstore_hset = lands_unconfirmed
+      pdf = sign(build_report())
+      for _ in range(2):  # the first answer and the retry while the peers are still silent
+        result = upload(fx, tenant, pdf, request_id="r-1")
+        self.assertEqual((result.get("success"), result.get("status_code")), (False, 503), result)
+      fx.owner.chainstore_hset = real
+      retry = upload(fx, tenant, pdf, request_id="r-1")
+      self.assertEqual((retry["status"], retry["revision"], retry["idempotent_replay"]), ("ok", 1, True))
+      self.assertIn(retry["anchor_state"], ("queued", "pending"))
+
+  def test_a_hash_registration_that_answered_503_does_not_attribute_the_upload_to_generated_hash(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      real = fx.owner.chainstore_hset
+      def lands_unconfirmed(**kw):
+        done = real(**kw)
+        return False if kw["hkey"].endswith(":report_hash") else done
+      fx.owner.chainstore_hset = lands_unconfirmed
+      self.assertEqual(record(fx, tenant, original).get("status_code"), 503)
+      fx.owner.chainstore_hset = real
+      self.assertNotEqual(upload(fx, tenant, sign(original))["identified_by"], "generated_hash")
+
   def test_a_replay_whose_file_is_gone_is_not_a_success(self):
     with reviewer() as (fx, tenant):
       pdf = sign(build_report())
@@ -987,6 +1015,25 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
       _, failed = control._force_purge_job(owner, "job-1", record, errors)
       self.assertGreaterEqual(failed, 1, raising)
       self.assertTrue(any(e["scope"].endswith(":report_signed") for e in errors), raising)
+
+  def test_a_first_signed_report_read_that_raises_keeps_the_job_row_and_the_purge_goes_on(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    owner, record, base = self._owner(set())
+    owner.add_graybox_job("job-2", "t", "rep-2", {})
+    real = owner.chainstore_hgetall
+    def hgetall(hkey, **kw):
+      if hkey.endswith(":report_signed") and not hgetall.raised:
+        hgetall.raised = True
+        raise RuntimeError("store down")
+      return real(hkey, **kw)
+    hgetall.raised = False
+    owner.chainstore_hgetall = hgetall
+    errors = []
+    self.assertEqual(control._force_purge_job(owner, "job-1", record, errors), (0, 1))
+    self.assertTrue(any(e["job_id"] == "job-1" and e["scope"].endswith(":report_signed") for e in errors), errors)
+    self.assertIn("job-1", owner.hashes["inst"])
+    self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-1:1:1"])
+    control._force_purge_job(owner, "job-2", owner.hashes["inst"]["job-2"], [])  # the next job is not blocked
 
   def test_a_purge_answers_success_when_the_store_keeps_tombstoned_keys_with_none_values(self):
     from extensions.business.cybersec.red_mesh.services import control

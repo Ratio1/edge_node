@@ -66,4 +66,3 @@ def edit_then_sign(pdf):
   """An unsigned incremental edit, then the signature: the hash matches the original, the file is not unchanged."""
   from .signed_pdf_fixture import build_with_later_revision
   return sign(build_with_later_revision(pdf))
-

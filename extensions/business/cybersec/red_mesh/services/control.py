@@ -547,7 +547,13 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
   # RM-121: a pass's engagement-ledger artifact belongs to the engagement asset, not the job: a job
   # purge never deletes it (tenant delete does, continuous-monitoring.md §2.1).
   cids = {c for c in _collect_cids_from_raw(raw_payload, skip=("pass_changes_cid",)) if isinstance(c, str)}
-  signed_cids = set(signed_report_cids(owner, job_id))  # a refused delete keeps their rows: nothing else names the file
+  try:
+    signed_cids = set(signed_report_cids(owner, job_id))  # a refused delete keeps their rows: nothing else names the file
+  except Exception as exc:  # noqa: BLE001 - the job stays for a retry; the other jobs go on
+    errors.append({"job_id": job_id, "scope": f"{owner.cfg_instance_id}:report_signed", "error": "purge_item_failed",
+                   "detail": type(exc).__name__})
+    owner.P(f"[PURGE_ALL_FORCE] Could not read signed reports for {job_id}; retaining rows.", color='r')
+    return 0, 1
   cids.update(signed_cids)
   submission_hkey = f"{owner.cfg_instance_id}:rulebook_review:submissions"
   try:
