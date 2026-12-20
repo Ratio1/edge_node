@@ -19,6 +19,7 @@ from ..tenancy.effects import EffectState
 from . import checkpoint
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
+from .report_upload import delete_job_signed_reports, signed_report_cids
 from .state_machine import is_terminal_job_status, set_job_status
 
 
@@ -171,6 +172,9 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
   with ExitStack() as stack:
     for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
       stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
+    # An upload being filed holds this lock: collection and deletion see its file, or it sees the job gone.
+    stack.enter_context(_submission_lock(owner, job_id, "report_signed"))
+    stack.enter_context(_submission_lock(owner, job_id, "report_hash"))  # a hash registration in flight finishes first
     return _purge_job_locked(owner, job_id, checked_job=checked_job, ledger=ledger)
 
 
@@ -300,6 +304,9 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
         "detail": "Submission artifacts are referenced by another job; CStore was kept for retry.",
       }
 
+  for signed_cid in signed_report_cids(owner, job_id):
+    _track(signed_cid, "report_signed.cid")
+
   for ri, ref in enumerate(job_specs.get("pass_reports", [])):
     report_cid = ref.get("report_cid")
     if report_cid:
@@ -416,6 +423,7 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
   _job_repo(owner).legacy_delete_job_triage(job_id)
   _job_repo(owner).delete_job_rulebook_reviews(job_id)
   _job_repo(owner).delete_job_report_review(job_id)
+  delete_job_signed_reports(owner, job_id)
   _delete_job_record(owner, job_id)
   owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=None)
 
@@ -505,6 +513,9 @@ def _force_purge_job(owner, job_id, raw_payload, errors):
   with ExitStack() as stack:
     for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
       stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
+    # An upload being filed holds this lock: collection and deletion see its file, or it sees the job gone.
+    stack.enter_context(_submission_lock(owner, job_id, "report_signed"))
+    stack.enter_context(_submission_lock(owner, job_id, "report_hash"))  # a hash registration in flight finishes first
     return _force_purge_job_locked(owner, job_id, raw_payload, errors)
 
 
@@ -520,6 +531,8 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
   # RM-121: a pass's engagement-ledger artifact belongs to the engagement asset, not the job: a job
   # purge never deletes it (tenant delete does, continuous-monitoring.md §2.1).
   cids = {c for c in _collect_cids_from_raw(raw_payload, skip=("pass_changes_cid",)) if isinstance(c, str)}
+  signed_cids = set(signed_report_cids(owner, job_id))  # a refused delete keeps their rows: nothing else names the file
+  cids.update(signed_cids)
   submission_hkey = f"{owner.cfg_instance_id}:rulebook_review:submissions"
   try:
     submission_rows = owner.chainstore_hgetall(hkey=submission_hkey) or {}
@@ -594,13 +607,13 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
       else:
         cids_failed += 1
         keep_progress = keep_progress or cid in recorded
-        if cid in job_submission_cids:
+        if cid in job_submission_cids or cid in signed_cids:
           failed_submission_cids.add(cid)
         owner.P(f"[PURGE_ALL_FORCE] delete returned False for CID {cid} ({job_id})", color='y')
     except Exception as exc:
       cids_failed += 1
       keep_progress = keep_progress or cid in recorded
-      if cid in job_submission_cids:
+      if cid in job_submission_cids or cid in signed_cids:
         failed_submission_cids.add(cid)
       owner.P(f"[PURGE_ALL_FORCE] Failed to delete CID {cid} ({job_id}): {exc}", color='r')
       errors.append({"job_id": job_id, "scope": "r1fs", "error": "purge_item_failed", "detail": type(exc).__name__})
@@ -622,6 +635,8 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
     f"{cfg_instance_id}:rulebook_review",
     f"{cfg_instance_id}:rulebook_review:audit",
     f"{cfg_instance_id}:rulebook_review:submissions",
+    f"{cfg_instance_id}:report_signed",
+    f"{cfg_instance_id}:report_hash",
   ):
     try:
       rows = owner.chainstore_hgetall(hkey=hkey)

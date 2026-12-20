@@ -64,6 +64,9 @@ _PER_JOB = (
   (":rulebook_review:submissions", dict, True),
   (":report_review", dict, True),
   (":report_review:audit", list, False),
+  # RM-340: the signed report revisions (`cid` is the stored file) and the hashes of downloaded reports.
+  (":report_signed", dict, True),
+  (":report_hash", list, True),
 )
 # RM-133: `tenant_contract_draft` is keyed `(tenant_id, contract_id)` and takes the generic related-tenant rule.
 # RM-139: the tenant `integration` kind is retired: its rows classify old and are never restored.

@@ -128,6 +128,23 @@ class TestDataMaintenance(unittest.TestCase):
     self.assertTrue(done["success"], done)
     return done["data"]["outcomes"]
 
+  def test_signed_report_rows_are_backed_up_with_their_file_and_restore(self):
+    """RM-340: the revision rows name their stored file (`cid`); both hkeys follow their job."""
+    signed, hashes = f"{JOBS}:report_signed", f"{JOBS}:report_hash"
+    row = {"job_id": "new1", "pass_nr": 1, "revision": 1, "cid": cid(30)}
+    self.put(signed, "new1:1:1", row)
+    self.put(hashes, "new1:1", [{"sha256": "0" * 64}])
+    self.put(hashes, "gone:1", [{"sha256": "1" * 64}])
+    rows = self.scan()
+    self.assertEqual(rows[(signed, "new1:1:1")]["class"], "current")
+    self.assertEqual([(entry["cid"], entry["role"]) for entry in rows[(signed, "new1:1:1")]["cids"]], [(cid(30), "cid")])
+    self.assertEqual(rows[(hashes, "new1:1")]["class"], "current")
+    self.assertEqual(rows[(hashes, "gone:1")]["class"], "orphan")
+    self.storage.data[(signed, "new1:1:1")] = None
+    restored = self.plugin.restore_redmesh_records(self.actor, [{"hkey": signed, "field": "new1:1:1", "value": row}])
+    self.assertEqual(restored["data"]["outcomes"][0]["outcome"], "written", restored)
+    self.assertEqual(self.storage.data[(signed, "new1:1:1")], row)
+
   # -- RM-120: framework assessment rows in their own hkey ---------------------------------------
 
   def assessment_row(self, tenant_id):

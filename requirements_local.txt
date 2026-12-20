@@ -5,7 +5,7 @@ protobuf
 ngrok
 openai
 sqlfluff
-pypdf
+pypdf>=7
 python-docx
 pdfplumber
 docker

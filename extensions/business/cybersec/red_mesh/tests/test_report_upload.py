@@ -1,0 +1,621 @@
+"""RM-340 phase 2: the signed assessment report upload, its identification and its storage.
+
+Identification is exercised on real PDFs (pyHanko signatures, pypdf text extraction); the endpoints
+run through the real tenant admission of `read_endpoint_fixture`, with R1FS replaced by a dict.
+"""
+import base64
+from copy import deepcopy
+import hashlib
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from unittest import mock
+
+from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
+from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer, read_endpoint_fixture
+from .report_pdf_fixture import build_report, edit_then_sign, rewrite, sign
+from .signed_pdf_fixture import build_signed, build_unsigned, flip_signed_byte
+from .test_tenant_rulebook_scope import allow_pentester_in, second_tenant
+from extensions.business.cybersec.red_mesh.constants import RUN_MODE_CONTINUOUS_MONITORING
+from extensions.business.cybersec.red_mesh.services import report_upload
+
+REAL = Path(__file__).parent / "fixtures" / "report-identity-assessment.pdf"
+REAL_SHA = "df7fedc5f5302e8dbc3b515970e67b37f652321bf57c929e89c413d2825b7a0d"
+
+
+def sha(raw):
+  return hashlib.sha256(raw).hexdigest()
+
+
+def refused(case, result, code):
+  case.assertEqual((result.get("success"), result.get("error")), (False, code), result)
+
+
+class FakeR1fs:
+  """Just enough of R1FS for the document store: add_json, get_json, delete_file."""
+
+  def __init__(self):
+    self.files, self.fail_delete = {}, False
+
+  def add_json(self, payload, show_logs=False):
+    cid = "Qm" + "".join("ABCDEFGHIJ"[int(c)] for c in str(len(self.files) + 1)).rjust(44, "A")
+    self.files[cid] = payload
+    return cid
+
+  def get_json(self, cid, **kwargs):
+    return self.files.get(cid)
+
+  def delete_file(self, cid, **kwargs):
+    return self.files.pop(cid, None) is not None
+
+
+@contextmanager
+def reviewer(role="tenant_admin"):
+  with read_endpoint_fixture(bound=True) as fx:
+    tenant = as_role(fx, role)
+    allow_pentester(fx)
+    designate_reviewer(fx)
+    fx.owner.r1fs = FakeR1fs()
+    fx.owner._get_job_from_cstore = lambda job_id: deepcopy(fx.store.jobs.get(job_id))
+    yield fx, tenant
+
+
+def upload(fx, tenant, pdf, **extra):
+  return fx.Plugin.upload_signed_report(fx.owner, filename="report.pdf", content_b64=base64.b64encode(pdf).decode(),
+                                        request_actor=fx.actor, tenant_id=tenant, **extra)
+
+
+def record(fx, tenant, raw, pass_nr=1, job_id="job-1"):
+  return fx.Plugin.report_hash_record(fx.owner, job_id, pass_nr, sha(raw), request_actor=fx.actor, tenant_id=tenant)
+
+
+def listing(fx, tenant, job_id="job-1"):
+  return fx.Plugin.list_signed_reports(fx.owner, job_id, request_actor=fx.actor, tenant_id=tenant)
+
+
+def download(fx, tenant, pass_nr=1, revision=None):
+  return fx.Plugin.download_signed_report(fx.owner, "job-1", pass_nr, revision, request_actor=fx.actor, tenant_id=tenant)
+
+
+class TestIdentification(unittest.TestCase):
+  """`identify_report` on real signed PDFs, without the endpoint."""
+
+  def test_an_incremental_signature_over_a_recorded_report_is_unchanged(self):
+    original = build_report()
+    identity = report_upload.identify_report(sign(original), {sha(original): ("job-1", 1)})
+    self.assertEqual(identity, {"job_id": "job-1", "pass_nr": 1, "identified_by": "generated_hash", "unchanged": True})
+
+  def test_a_full_rewrite_is_identified_by_the_printed_id_and_never_unchanged(self):
+    original = build_report()
+    identity = report_upload.identify_report(sign(rewrite(original)), {sha(original): ("job-1", 1)})
+    self.assertEqual((identity["identified_by"], identity["unchanged"]), ("printed_id", False))
+
+  def test_metadata_alone_and_footer_alone_each_identify(self):
+    self.assertEqual(report_upload.identify_report(sign(build_report(footer=False)), {})["identified_by"], "metadata")
+    self.assertEqual(report_upload.identify_report(sign(build_report(info=False, xmp=False)), {})["identified_by"],
+                     "printed_id")
+
+  def test_no_identifier_and_disagreeing_identifiers_are_refused(self):
+    for pdf, code in ((sign(build_report(info=False, xmp=False, footer=False)), "report_unidentified"),
+                      (sign(build_report(footer_job="job-2")), "report_identity_conflict"),
+                      (sign(build_report(footer_pass=3)), "report_identity_conflict")):
+      with self.assertRaises(report_upload._Refused) as raised:
+        report_upload.identify_report(pdf, {})
+      self.assertEqual(raised.exception.code, code)
+
+  def test_a_recorded_hash_that_disagrees_with_the_embedded_id_is_a_conflict(self):
+    original = build_report()
+    with self.assertRaises(report_upload._Refused) as raised:
+      report_upload.identify_report(sign(original), {sha(original): ("job-2", 1)})
+    self.assertEqual(raised.exception.code, "report_identity_conflict")
+
+  def test_an_edit_before_signing_still_matches_the_original_but_is_not_unchanged(self):
+    original = build_report()
+    identity = report_upload.identify_report(edit_then_sign(original), {sha(original): ("job-1", 1)})
+    self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", False))
+
+  def test_an_end_of_line_a_signing_tool_adds_after_the_marker_does_not_hide_the_original(self):
+    original = build_report()
+    for eol in (b"\n", b"\r\n", b"\r"):
+      with self.subTest(eol=eol):
+        identity = report_upload.identify_report(sign(original + eol), {sha(original): ("job-1", 1)})
+        self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", True))
+    # A browser that hashed the buffer with its end-of-line is matched too.
+    identity = report_upload.identify_report(sign(original + b"\n"), {sha(original + b"\n"): ("job-1", 1)})
+    self.assertEqual(identity["identified_by"], "generated_hash")
+
+  def test_a_literal_end_marker_inside_a_content_stream_does_not_hide_the_original(self):
+    original = build_report(comment="% %%EOF is only a comment here")
+    self.assertEqual(original.count(b"%%EOF"), 2)
+    identity = report_upload.identify_report(sign(original), {sha(original): ("job-1", 1)})
+    self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", True))
+
+  def test_the_real_p1_fixture_is_identified_by_all_three_sources(self):
+    raw = REAL.read_bytes()
+    self.assertEqual(sha(raw), REAL_SHA)
+    expected = ("a012664b-1234-5678-9abc-def012345678", 2)
+    self.assertEqual(report_upload._metadata_pair(raw), expected)
+    self.assertEqual(report_upload._printed_pairs(raw, lambda: None), {expected})
+    identity = report_upload.identify_report(build_signed(raw), {REAL_SHA: expected})
+    self.assertEqual(identity, {"job_id": expected[0], "pass_nr": 2, "identified_by": "generated_hash", "unchanged": True})
+    self.assertEqual(report_upload.identify_report(build_signed(raw), {})["identified_by"], "metadata")
+
+  def _killed_at_the_deadline(self, child_source):
+    import multiprocessing
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+      script = Path(tmp) / "child.py"
+      script.write_text(child_source)
+      with mock.patch.object(report_upload, "DEADLINE_SECONDS", 1), mock.patch.object(report_upload, "_CHILD", script):
+        started = time.monotonic()
+        with self.assertRaises(report_upload._Refused) as raised:
+          report_upload.identify_report(sign(build_report()), {})
+    self.assertEqual(raised.exception.code, "report_identify_timeout")
+    self.assertLess(time.monotonic() - started, 5)
+    self.assertEqual(multiprocessing.active_children(), [])
+
+  def test_an_identification_that_never_answers_is_killed_at_the_deadline(self):
+    self._killed_at_the_deadline("import sys, time\nsys.stdin.buffer.read()\ntime.sleep(30)\n")
+
+  def test_the_deadline_covers_a_child_that_is_slow_to_start(self):
+    self._killed_at_the_deadline("import time\ntime.sleep(30)\n")
+
+  def test_a_child_that_crashes_or_prints_garbage_is_unidentified(self):
+    import tempfile
+    for source in ("raise SystemExit(3)\n", "print('not json')\n"):
+      with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "child.py"
+        script.write_text(source)
+        with mock.patch.object(report_upload, "_CHILD", script), self.assertRaises(report_upload._Refused) as raised:
+          report_upload.identify_report(sign(build_report()), {})
+        self.assertEqual(raised.exception.code, "report_unidentified")
+
+  def test_a_content_stream_that_inflates_past_the_cap_is_refused_quickly(self):
+    from pyhanko.pdf_utils import generic
+    from pyhanko.pdf_utils.writer import PdfFileWriter
+    import pypdf
+    import zlib
+    writer = PdfFileWriter()
+    # 40 MB: over the 16 MB cap, under pypdf's own 75 MB default, so only `_pypdf_limits` refuses it.
+    bomb = generic.StreamObject(dict_data={generic.NameObject("/Filter"): generic.NameObject("/FlateDecode")},
+                                encoded_data=zlib.compress(b"0" * (40 * 1024 * 1024), 9))
+    writer.insert_page(generic.DictionaryObject({
+      generic.NameObject("/Type"): generic.NameObject("/Page"),
+      generic.NameObject("/MediaBox"): generic.ArrayObject([generic.NumberObject(n) for n in (0, 0, 20, 20)]),
+      generic.NameObject("/Contents"): writer.add_object(bomb), generic.NameObject("/Resources"): generic.DictionaryObject()}))
+    from io import BytesIO
+    out = BytesIO()
+    writer.write(out)
+    with report_upload._pypdf_limits(), self.assertRaises(Exception):
+      pypdf.PdfReader(BytesIO(out.getvalue())).pages[0].get_contents().get_data()
+    started = time.monotonic()
+    with self.assertRaises(report_upload._Refused) as raised:
+      report_upload.identify_report(sign(out.getvalue()), {})
+    self.assertEqual(raised.exception.code, "report_unidentified")
+    self.assertLess(time.monotonic() - started, 8)
+
+  def test_pypdf_decode_caps_are_lowered_while_identifying(self):
+    import pypdf
+    with report_upload._pypdf_limits():
+      self.assertEqual(pypdf.get_configuration().zlib_maximum_output_length, report_upload.PYPDF_STREAM_CAP)
+    self.assertGreater(pypdf.get_configuration().zlib_maximum_output_length, report_upload.PYPDF_STREAM_CAP)
+
+
+class TestHashRecord(unittest.TestCase):
+
+  def test_a_hash_is_recorded_once_per_pass_and_a_repeat_changes_nothing(self):
+    with reviewer() as (fx, tenant):
+      raw = build_report()
+      self.assertEqual(record(fx, tenant, raw)["recorded"], True)
+      writes = len(fx.store.writes)
+      self.assertEqual(record(fx, tenant, raw)["recorded"], True)
+      self.assertEqual(len(fx.store.writes), writes)
+
+  def test_the_same_hash_for_another_pass_is_a_conflict(self):
+    with reviewer() as (fx, tenant):
+      fx.job["pass_count"] = 2
+      raw = build_report()
+      record(fx, tenant, raw, 1)
+      refused(self, record(fx, tenant, raw, 2), "report_hash_conflict")
+
+  def test_refusals_name_the_job_the_pass_and_the_limit(self):
+    with reviewer() as (fx, tenant):
+      refused(self, record(fx, tenant, b"a", job_id="nope"), "report_job_unknown")
+      refused(self, record(fx, tenant, b"a", pass_nr=2), "report_pass_unknown")
+      refused(self, record(fx, tenant, b"a", pass_nr=0), "report_pass_unknown")
+      refused(self, fx.Plugin.report_hash_record(fx.owner, "job-1", 1, "XYZ", request_actor=fx.actor, tenant_id=tenant),
+              "report_hash_invalid")
+      for number in range(report_upload.HASH_LIMIT):
+        self.assertTrue(record(fx, tenant, str(number).encode())["recorded"])
+      refused(self, record(fx, tenant, b"one too many"), "report_hash_limit")
+
+  def test_a_view_only_user_records_a_download_and_another_tenant_cannot(self):
+    with reviewer("tenant_user") as (fx, tenant):
+      self.assertTrue(record(fx, tenant, build_report())["recorded"])
+    with reviewer() as (fx, tenant):
+      other = second_tenant(fx)
+      allow_pentester_in(fx, other)
+      fx.store.data[("deployment:auth", "reader")]["memberships"] = [{"role": "tenant_admin", "tenant_id": other}]
+      refused(self, record(fx, other, build_report()), "report_job_unknown")
+
+
+class TestUpload(unittest.TestCase):
+
+  def test_a_signed_report_is_filed_on_the_job_and_pass_it_names_and_downloads_byte_for_byte(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      record(fx, tenant, original)
+      signed = sign(original)
+      result = upload(fx, tenant, signed, request_id="r-1")
+      self.assertEqual((result["status"], result["job_id"], result["pass_nr"], result["revision"]), ("ok", "job-1", 1, 1))
+      self.assertEqual((result["identified_by"], result["unchanged"], result["anchor_state"]),
+                       ("generated_hash", True, "pending"))
+      self.assertEqual(result["sha256"], sha(signed))
+      self.assertEqual(result["signers"][0]["subject"], "O=Example Holdings SRL,CN=Ana Pop")
+      downloaded = download(fx, tenant)
+      self.assertEqual(base64.b64decode(downloaded["content_b64"]), signed)
+      for payload in (result, downloaded, listing(fx, tenant)):
+        self.assertNotIn("cid", str(payload).lower().replace("cidr", ""), payload)
+
+  def test_the_next_upload_is_the_next_revision_and_a_retry_is_a_replay(self):
+    with reviewer() as (fx, tenant):
+      pdf_a = sign(build_report(label="a"))
+      first = upload(fx, tenant, pdf_a, request_id="r-1")
+      again = upload(fx, tenant, pdf_a, request_id="r-1")
+      self.assertEqual((again["revision"], again["idempotent_replay"]), (1, True))
+      second = upload(fx, tenant, sign(build_report(label="b")), request_id="r-2")
+      self.assertEqual((first["revision"], second["revision"]), (1, 2))
+      self.assertEqual(len(fx.owner.r1fs.files), 2)
+      self.assertEqual([row["revision"] for row in listing(fx, tenant)["signed_reports"]], [2, 1])
+      self.assertEqual(base64.b64decode(download(fx, tenant, 1, 1)["content_b64"]), pdf_a)
+      self.assertEqual(download(fx, tenant)["revision"], 2)
+
+  def test_the_verdict_and_the_nis2_review_are_untouched(self):
+    with reviewer() as (fx, tenant):
+      before = {key: value for key, value in fx.store.data.items() if "report_review" in str(key[0])}
+      self.assertEqual(upload(fx, tenant, sign(build_report()))["status"], "ok")
+      self.assertEqual({key: value for key, value in fx.store.data.items() if "report_review" in str(key[0])}, before)
+
+  def test_an_unsigned_a_tampered_and_a_non_pdf_upload_are_refused(self):
+    with reviewer() as (fx, tenant):
+      refused(self, upload(fx, tenant, build_report()), "document_not_signed")
+      refused(self, upload(fx, tenant, flip_signed_byte(sign(build_report()))), "document_signature_invalid")
+      refused(self, upload(fx, tenant, b"\x89PNG\r\n\x1a\n" + b"0" * 20), "document_type_not_pdf")
+      self.assertEqual(fx.owner.r1fs.files, {})
+
+  def test_an_unidentified_a_conflicting_and_a_mismatched_upload_are_refused_before_storage(self):
+    with reviewer() as (fx, tenant):
+      refused(self, upload(fx, tenant, sign(build_signed_blank())), "report_unidentified")
+      refused(self, upload(fx, tenant, sign(build_report(footer_job="job-9"))), "report_identity_conflict")
+      refused(self, upload(fx, tenant, sign(build_report()), job_id="job-2"), "report_job_mismatch")
+      self.assertEqual(fx.owner.r1fs.files, {})
+
+  def test_an_unknown_job_an_unknown_pass_and_a_job_still_running_are_refused(self):
+    with reviewer() as (fx, tenant):
+      refused(self, upload(fx, tenant, sign(build_report("job-404"))), "report_job_unknown")
+      refused(self, upload(fx, tenant, sign(build_report(pass_nr=7))), "report_pass_unknown")
+      fx.job["job_status"] = "RUNNING"
+      fx.job["pass_reports"] = []
+      refused(self, upload(fx, tenant, sign(build_report())), "job_not_finalized")
+
+  def test_pass_three_of_a_continuous_job_is_valid_while_pass_four_exists(self):
+    with reviewer() as (fx, tenant):
+      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
+                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2, 3, 4)])
+      result = upload(fx, tenant, sign(build_report(pass_nr=3)))
+      self.assertEqual((result["status"], result["pass_nr"], result["revision"]), ("ok", 3, 1))
+      self.assertEqual(upload(fx, tenant, sign(build_report(pass_nr=4, label="x")))["pass_nr"], 4)
+
+  def test_a_report_whose_hash_was_never_recorded_is_filed_by_its_embedded_id(self):
+    with reviewer() as (fx, tenant):
+      result = upload(fx, tenant, sign(build_report()))
+      self.assertEqual((result["identified_by"], result["unchanged"], result["download_recorded"]),
+                       ("metadata", False, False))
+      self.assertNotIn("matched_by", result)
+      record(fx, tenant, b"some other download")
+      other = upload(fx, tenant, sign(build_report(label="n")))
+      self.assertEqual((other["download_recorded"], "matched_by" in other, "matched_at" in other), (False, False, False))
+
+  def test_an_upload_of_a_recorded_report_names_who_recorded_it_and_when(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      recorder = "Other-Reviewer"
+      self.assertTrue(report_upload.record_report_hash(fx.owner, "job-1", 1, sha(original), checked_job=deepcopy(fx.job),
+                                                       actor=recorder, tenant_id=tenant)["recorded"])
+      result = upload(fx, tenant, sign(original))
+      self.assertTrue(result["download_recorded"])
+      self.assertEqual(result["matched_by"], "other-reviewer")
+      self.assertNotEqual(result["matched_by"], result["uploaded_by"])
+      self.assertRegex(result["matched_at"], r"^\d{4}-\d\d-\d\dT")
+      self.assertEqual(listing(fx, tenant)["signed_reports"][0]["matched_by"], result["matched_by"])
+
+  def test_a_request_id_reused_for_another_pass_replays_the_first_revision(self):
+    with reviewer() as (fx, tenant):
+      fx.job["pass_count"] = 2
+      first = upload(fx, tenant, sign(build_report()), request_id="r-1")
+      again = upload(fx, tenant, sign(build_report(pass_nr=2)), request_id="r-1")
+      self.assertEqual((again["idempotent_replay"], again["pass_nr"], again["revision"]),
+                       (True, first["pass_nr"], first["revision"]))
+      self.assertEqual(len(fx.owner.r1fs.files), 1)
+
+  def test_a_failed_row_write_keeps_a_file_that_an_earlier_revision_shares_by_cid(self):
+    with reviewer() as (fx, tenant):
+      upload(fx, tenant, sign(build_report(label="a")))
+      shared = next(iter(fx.owner.r1fs.files))
+      fx.owner.r1fs.add_json = lambda payload, show_logs=False: shared
+      real = fx.owner.chainstore_hset
+      def failing(*, hkey, key, value):
+        if hkey.endswith(":report_signed"):
+          raise RuntimeError("store down")
+        return real(hkey=hkey, key=key, value=value)
+      fx.owner.chainstore_hset = failing
+      self.assertFalse(upload(fx, tenant, sign(build_report(label="b"))).get("status") == "ok")
+      self.assertIn(shared, fx.owner.r1fs.files)
+
+  def test_a_failed_row_write_with_the_store_down_still_deletes_the_new_file_and_keeps_a_shared_one(self):
+    with reviewer() as (fx, tenant):
+      upload(fx, tenant, sign(build_report(label="a")))
+      shared = next(iter(fx.owner.r1fs.files))
+      real_hset, real_hgetall = fx.owner.chainstore_hset, fx.owner.chainstore_hgetall
+      def down(*, hkey, **kwargs):
+        raise RuntimeError("store down")
+      def fail_after_put(*, hkey, key, value):
+        if hkey.endswith(":report_signed"):
+          fx.owner.chainstore_hgetall = down
+          raise RuntimeError("store down")
+        return real_hset(hkey=hkey, key=key, value=value)
+      fx.owner.chainstore_hset = fail_after_put
+      self.assertFalse(upload(fx, tenant, sign(build_report(label="b"))).get("status") == "ok")
+      self.assertEqual(list(fx.owner.r1fs.files), [shared])
+      fx.owner.chainstore_hgetall = real_hgetall
+      fx.owner.r1fs.add_json = lambda payload, show_logs=False: shared
+      fx.owner.chainstore_hset = fail_after_put
+      self.assertFalse(upload(fx, tenant, sign(build_report(label="c"))).get("status") == "ok")
+      self.assertIn(shared, fx.owner.r1fs.files)
+
+  def test_a_job_purged_while_the_upload_waited_gets_no_file_and_no_row(self):
+    with reviewer() as (fx, tenant):
+      job = deepcopy(fx.job)
+      fx.store.jobs.pop("job-1")
+      identity = {"job_id": "job-1", "pass_nr": 1, "identified_by": "metadata", "unchanged": False}
+      from extensions.business.cybersec.red_mesh.services.authorization_upload import validate_document
+      document = validate_document("r.pdf", base64.b64encode(sign(build_report())).decode(), accepted=("application/pdf",))
+      result = report_upload.store_signed_report(
+        fx.owner, mock.Mock(), job_id="job-1", checked_job=job, identity=identity, document=document, signers=[],
+        actor="reader", tenant_id=tenant, request_id="r-1")
+      refused(self, result, "report_job_unknown")
+      self.assertEqual(fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_signed") or {}, {})
+
+  def test_another_tenant_cannot_upload_list_or_download(self):
+    with reviewer() as (fx, tenant):
+      upload(fx, tenant, sign(build_report()))
+      other = second_tenant(fx)
+      allow_pentester_in(fx, other)
+      fx.store.data[("deployment:auth", "reader")]["memberships"] = [{"role": "tenant_admin", "tenant_id": other}]
+      refused(self, upload(fx, other, sign(build_report(label="z"))), "report_job_unknown")
+      refused(self, listing(fx, other), "report_job_unknown")
+      refused(self, download(fx, other), "report_job_unknown")
+      self.assertEqual(len(fx.owner.r1fs.files), 1)
+
+  def test_a_chainstore_failure_while_checking_an_upload_is_an_opaque_503(self):
+    with reviewer() as (fx, tenant):
+      def down(*, hkey):
+        raise RuntimeError("chainstore down")
+      fx.owner.chainstore_hgetall = down
+      result = upload(fx, tenant, sign(build_report()))
+      self.assertEqual((result["error"], result["status_code"]), ("unavailable", 503), result)
+
+  def test_every_report_endpoint_demands_a_tenant(self):
+    with reviewer() as (fx, tenant):
+      pdf = base64.b64encode(sign(build_report())).decode()
+      calls = (lambda: fx.Plugin.report_hash_record(fx.owner, "job-1", 1, "0" * 64, request_actor=fx.actor, tenant_id=None),
+               lambda: fx.Plugin.upload_signed_report(fx.owner, filename="r.pdf", content_b64=pdf, request_actor=fx.actor,
+                                                      tenant_id=None),
+               lambda: fx.Plugin.list_signed_reports(fx.owner, "job-1", request_actor=fx.actor, tenant_id=None),
+               lambda: fx.Plugin.download_signed_report(fx.owner, "job-1", 1, None, request_actor=fx.actor, tenant_id=None))
+      for call in calls:
+        self.assertEqual(call()["status_code"], 400)
+
+  def test_a_view_only_user_lists_and_downloads_but_another_tenants_hash_does_not_identify(self):
+    with reviewer() as (fx, tenant):
+      pdf = sign(build_report())
+      upload(fx, tenant, pdf)
+      as_role(fx, "tenant_user")
+      self.assertEqual(len(listing(fx, tenant)["signed_reports"]), 1)
+      self.assertEqual(base64.b64decode(download(fx, tenant)["content_b64"]), pdf)
+      original = build_report(info=False, xmp=False, footer=False)
+      record(fx, tenant, original)
+      other = second_tenant(fx)
+      self.assertEqual(report_upload.hash_index(fx.owner, other), {})
+      self.assertEqual(list(report_upload.hash_index(fx.owner, tenant)), [sha(original)])
+
+  def test_a_view_only_account_cannot_upload(self):
+    with reviewer("tenant_user") as (fx, tenant):
+      result = upload(fx, tenant, sign(build_report()))
+      self.assertFalse(result["success"], result)
+      self.assertEqual(fx.owner.r1fs.files, {})
+
+  def test_concurrent_uploads_get_distinct_revisions(self):
+    with reviewer() as (fx, tenant):
+      results = []
+      def go(number):
+        results.append(upload(fx, tenant, sign(build_report(label=str(number))), request_id=f"r-{number}"))
+      threads = [threading.Thread(target=go, args=(n,)) for n in range(5)]
+      [t.start() for t in threads]
+      [t.join() for t in threads]
+      self.assertEqual(sorted(r["revision"] for r in results), [1, 2, 3, 4, 5], results)
+
+  def test_a_failed_revision_write_removes_the_stored_file_and_a_retry_succeeds(self):
+    with reviewer() as (fx, tenant):
+      pdf = sign(build_report())
+      real = fx.owner.chainstore_hset
+      def failing(*, hkey, key, value):
+        if hkey.endswith(":report_signed"):
+          raise RuntimeError("store down")
+        return real(hkey=hkey, key=key, value=value)
+      fx.owner.chainstore_hset = failing
+      self.assertFalse(upload(fx, tenant, pdf, request_id="r-1").get("status") == "ok")
+      self.assertEqual(fx.owner.r1fs.files, {})
+      fx.owner.chainstore_hset = real
+      retry = upload(fx, tenant, pdf, request_id="r-1")
+      self.assertEqual((retry["status"], retry["revision"]), ("ok", 1))
+      self.assertEqual(len(fx.owner.r1fs.files), 1)
+
+
+def build_signed_blank():
+  return build_unsigned("plain")
+
+
+class TestHashRecordAgainstPurge(unittest.TestCase):
+
+  def test_a_hash_admitted_before_a_purge_leaves_no_row_once_the_job_is_gone(self):
+    with reviewer() as (fx, tenant):
+      snapshot = deepcopy(fx.job)
+      fx.store.jobs.pop("job-1")
+      result = report_upload.record_report_hash(fx.owner, "job-1", 1, sha(b"x"), checked_job=snapshot,
+                                                actor="reader", tenant_id=tenant)
+      refused(self, result, "report_job_unknown")
+      self.assertEqual(fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_hash") or {}, {})
+
+
+class TestStorageRegistration(unittest.TestCase):
+
+  def test_the_new_hkeys_are_in_the_backup_registry_and_the_purge_takes_the_files_and_rows(self):
+    from extensions.business.cybersec.red_mesh.services import control, data_maintenance
+    from .test_rulebook_assessment import _Owner
+    suffixes = {suffix: (kind, prefixed) for suffix, kind, prefixed in data_maintenance._PER_JOB}
+    self.assertEqual(suffixes[":report_signed"], (dict, True))
+    self.assertEqual(suffixes[":report_hash"], (list, True))
+    self.assertEqual(list(data_maintenance.references({"cid": "Qm" + "A" * 44})), [("Qm" + "A" * 44, "cid")])
+    owner = _Owner()
+    base = owner.cfg_instance_id
+    cid = "QmSignedReport1"
+    owner.chainstore_hset(f"{base}:report_signed", "job-1:1:1", {"job_id": "job-1", "cid": cid, "tenant_id": "t"})
+    owner.chainstore_hset(f"{base}:report_signed", "job-2:1:1", {"job_id": "job-2", "cid": "QmOther", "tenant_id": "t"})
+    owner.chainstore_hset(f"{base}:report_hash", "job-1:1", [{"sha256": "0" * 64, "tenant_id": "t"}])
+    owner.records[(base, "job-1")] = owner.job_specs
+    result = control.purge_job(owner, "job-1")
+    self.assertEqual(result["status"], "success", result)
+    self.assertIn(cid, owner.artifact_repo.deleted)
+    self.assertNotIn("QmOther", owner.artifact_repo.deleted)
+    self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-2:1:1"])
+    self.assertEqual(owner.chainstore_hgetall(f"{base}:report_hash"), {})
+
+  def test_a_purge_waits_for_an_upload_that_holds_the_signed_report_lock(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    from extensions.business.cybersec.red_mesh.services.rulebook_assessment import _submission_lock
+    from .test_graybox_evidence_purge import _Owner as PurgeOwner
+    from .test_triage_store import TENANT_A
+    owner = PurgeOwner()
+    owner.add_graybox_job("job-1", TENANT_A, "rep-1", {})
+    held, release, results = threading.Event(), threading.Event(), []
+
+    def upload_in_flight():
+      with _submission_lock(owner, "job-1", "report_signed"):
+        held.set()
+        release.wait(10)
+
+    holder = threading.Thread(target=upload_in_flight)
+    holder.start()
+    held.wait(10)
+    purge = threading.Thread(target=lambda: results.append(
+      control.purge_job(owner, "job-1", checked_job=deepcopy(owner.hashes["inst"]["job-1"]))))
+    purge.start()
+    purge.join(0.5)
+    self.assertTrue(purge.is_alive())
+    release.set()
+    holder.join(10)
+    purge.join(10)
+    self.assertEqual(results[0]["status"], "success", results)
+
+  def test_a_force_purge_removes_the_signed_report_files_and_both_hash_rows(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    from .test_graybox_evidence_purge import _Owner as PurgeOwner
+    from .test_triage_store import TENANT_A
+    owner = PurgeOwner()
+    record = owner.add_graybox_job("job-1", TENANT_A, "rep-1", {})
+    base = owner.cfg_instance_id
+    owner.chainstore_hset(f"{base}:report_signed", "job-1:1:1", {"job_id": "job-1", "cid": "QmSigned1"})
+    owner.chainstore_hset(f"{base}:report_signed", "job-2:1:1", {"job_id": "job-2", "cid": "QmOther"})
+    owner.chainstore_hset(f"{base}:report_hash", "job-1:1", [{"sha256": "0" * 64}])
+    control._force_purge_job(owner, "job-1", record, [])
+    self.assertIn("QmSigned1", owner.deleted)
+    self.assertNotIn("QmOther", owner.deleted)
+    self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-2:1:1"])
+    self.assertEqual(owner.chainstore_hgetall(f"{base}:report_hash"), {})
+
+
+class TestForcePurgeOfSignedReports(unittest.TestCase):
+
+  def _owner(self, refuse):
+    from .test_graybox_evidence_purge import _Owner as PurgeOwner, _Repo
+    from .test_triage_store import TENANT_A
+
+    class Repo(_Repo):
+      def delete(self, cid, **kwargs):
+        return False if cid in refuse else super().delete(cid, **kwargs)
+
+    class Owner(PurgeOwner):
+      def _get_artifact_repository(self):
+        return Repo(self)
+
+    owner = Owner()
+    record = owner.add_graybox_job("job-1", TENANT_A, "rep-1", {})
+    base = owner.cfg_instance_id
+    owner.chainstore_hset(f"{base}:report_signed", "job-1:1:1", {"job_id": "job-1", "cid": "QmSigned1"})
+    owner.chainstore_hset(f"{base}:report_hash", "job-1:1", [{"sha256": "0" * 64}])
+    return owner, record, base
+
+  def test_a_signed_file_that_r1fs_refuses_to_delete_keeps_its_row_for_a_retry(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    owner, record, base = self._owner({"QmSigned1"})
+    control._force_purge_job(owner, "job-1", record, [])
+    self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-1:1:1"])
+    owner, record, base = self._owner(set())
+    control._force_purge_job(owner, "job-1", record, [])
+    self.assertEqual(owner.chainstore_hgetall(f"{base}:report_signed"), {})
+    self.assertIn("QmSigned1", owner.deleted)
+
+  def test_a_purge_waits_for_a_hash_registration_that_holds_the_hash_lock(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    from extensions.business.cybersec.red_mesh.services.rulebook_assessment import _submission_lock
+    for purge_call in (lambda owner, record: control._force_purge_job(owner, "job-1", record, []),
+                       lambda owner, record: control.purge_job(owner, "job-1", checked_job=deepcopy(record))):
+      owner, record, base = self._owner(set())
+      held, release, done = threading.Event(), threading.Event(), []
+
+      def registration_in_flight():
+        with _submission_lock(owner, "job-1", "report_hash"):
+          held.set()
+          release.wait(10)
+
+      holder = threading.Thread(target=registration_in_flight)
+      holder.start()
+      held.wait(10)
+      purge = threading.Thread(target=lambda: done.append(purge_call(owner, record)))
+      purge.start()
+      purge.join(0.5)
+      self.assertTrue(purge.is_alive())
+      release.set()
+      holder.join(10)
+      purge.join(10)
+      self.assertTrue(done)
+
+
+class TestErrorCatalogue(unittest.TestCase):
+
+  def test_every_code_the_report_upload_can_return_is_in_the_error_catalogue(self):
+    import json
+    import re
+    root = Path(report_upload.__file__).parents[1]
+    catalogue = {entry["code"] for entry in json.loads((root / "references/static/error-codes.json").read_text())["codes"]}
+    source = Path(report_upload.__file__).read_text()
+    codes = set(report_upload._STATUS) | set(re.findall(r'(?:refusal|_Refused)\("([a-z_]+)"', source))
+    self.assertGreater(len(codes), 10)
+    self.assertEqual(codes - catalogue, set())
+
+
+if __name__ == "__main__":
+  unittest.main()

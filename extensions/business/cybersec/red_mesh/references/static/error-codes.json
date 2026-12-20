@@ -268,6 +268,18 @@
       "params": []
     },
     {
+      "code": "document_not_signed",
+      "params": []
+    },
+    {
+      "code": "document_signature_invalid",
+      "params": []
+    },
+    {
+      "code": "document_type_not_pdf",
+      "params": []
+    },
+    {
       "code": "effect_incomplete",
       "params": [
         "effect_state"
@@ -823,7 +835,51 @@
       "params": []
     },
     {
+      "code": "report_file_unavailable",
+      "params": []
+    },
+    {
+      "code": "report_hash_conflict",
+      "params": []
+    },
+    {
+      "code": "report_hash_invalid",
+      "params": []
+    },
+    {
+      "code": "report_hash_limit",
+      "params": []
+    },
+    {
+      "code": "report_identify_timeout",
+      "params": []
+    },
+    {
+      "code": "report_identity_conflict",
+      "params": []
+    },
+    {
+      "code": "report_job_mismatch",
+      "params": []
+    },
+    {
+      "code": "report_job_unknown",
+      "params": []
+    },
+    {
+      "code": "report_not_found",
+      "params": []
+    },
+    {
+      "code": "report_pass_unknown",
+      "params": []
+    },
+    {
       "code": "report_unavailable",
+      "params": []
+    },
+    {
+      "code": "report_unidentified",
       "params": []
     },
     {
@@ -1014,6 +1070,10 @@
         "integration_id",
         "job_id"
       ]
+    },
+    {
+      "code": "too_large",
+      "params": []
     },
     {
       "code": "triage_contention",
