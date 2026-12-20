@@ -558,7 +558,7 @@ class TestUpload(unittest.TestCase):
       self.assertEqual(record(fx, tenant, original).get("status_code"), 503)
       result = upload(fx, tenant, sign(original))
       self.assertNotEqual(result["identified_by"], "generated_hash")
-      self.assertEqual((result["download_recorded"], "matched_by" in result, "matched_at" in result), (False, False, False))
+      self.assertFalse(result["download_recorded"])
 
   def test_a_confirmed_hash_row_still_identifies_after_a_restart_and_an_unconfirmable_one_does_not(self):
     with reviewer() as (fx, tenant):
@@ -628,9 +628,103 @@ class TestUpload(unittest.TestCase):
       fx.owner.chainstore_hset = real  # the peers are back by the time of the upload
       result = upload(fx, tenant, sign(original))
       self.assertNotEqual(result["identified_by"], "generated_hash")
-      self.assertFalse(result["download_recorded"])
+      self.assertEqual((result["download_recorded"], "matched_by" in result, "matched_at" in result), (False, False, False))
       self.assertTrue(record(fx, tenant, original)["recorded"])  # a confirmed retry registers it again
       self.assertEqual(upload(fx, tenant, sign(original), request_id="b")["identified_by"], "generated_hash")
+
+  def test_a_failed_registration_on_another_pass_does_not_veto_a_report_whose_embedded_id_names_its_pass(self):
+    with reviewer() as (fx, tenant):
+      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
+                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2)])
+      original = build_report(pass_nr=2)
+      real = fx.owner.chainstore_hset
+      fx.owner.chainstore_hset = lambda **kw: (real(**kw) and False) if kw["hkey"].endswith(":report_hash") else real(**kw)
+      self.assertEqual(record(fx, tenant, original, pass_nr=1).get("status_code"), 503)  # the same bytes, filed under pass 1
+      result = upload(fx, tenant, sign(original))
+      self.assertEqual((result.get("pass_nr"), result.get("identified_by")), (2, "metadata"), result)
+
+  def test_a_cold_hash_row_that_cannot_be_confirmed_does_not_veto_a_report_whose_embedded_id_names_another_pass(self):
+    with reviewer() as (fx, tenant):
+      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
+                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2)])
+      original = build_report(pass_nr=2)
+      self.assertTrue(record(fx, tenant, original, pass_nr=1)["recorded"])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart: the row is cold
+      real = fx.owner.chainstore_hset
+      fx.owner.chainstore_hset = lambda **kw: False if kw["hkey"].endswith(":report_hash") else real(**kw)  # the peers do not answer
+      result = upload(fx, tenant, sign(original))
+      self.assertEqual((result.get("pass_nr"), result.get("identified_by"), result.get("download_recorded")), (2, "metadata", False), result)
+      fx.owner.chainstore_hset = real
+      report_upload._CONFIRMED_HASHES.clear()
+      refused(self, upload(fx, tenant, sign(original), request_id="b"), "report_identity_conflict")  # confirmed: it vetoes
+
+  def test_a_busy_hash_lock_counts_the_row_as_unconfirmed_within_the_identification_budget(self):
+    with reviewer() as (fx, tenant):
+      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
+                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2)])
+      original = build_report(pass_nr=2)
+      self.assertTrue(record(fx, tenant, original, pass_nr=1)["recorded"])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart: the row is cold
+      held, release = threading.Event(), threading.Event()
+      def holder():  # a concurrent record stuck in its peer write
+        with report_upload._submission_lock(fx.owner, "job-1", "report_hash"):
+          held.set()
+          release.wait(30)
+      thread = threading.Thread(target=holder)
+      thread.start()
+      try:
+        self.assertTrue(held.wait(5))
+        started = time.monotonic()
+        result = upload(fx, tenant, sign(original))
+        elapsed = time.monotonic() - started
+      finally:
+        release.set()
+        thread.join()
+      self.assertLess(elapsed, 10)
+      self.assertEqual((result.get("pass_nr"), result.get("identified_by")), (2, "metadata"), result)  # unconfirmed: the embedded id decides
+
+  def test_a_registration_that_fails_while_the_confirmation_waits_for_the_lock_attributes_nothing(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      self.assertTrue(record(fx, tenant, original)["recorded"])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart
+      hkey, key = f"{fx.owner.cfg_instance_id}:report_hash", "job-1:1"
+      entries = fx.owner.chainstore_hget(hkey=hkey, key=key)
+      real_lock = report_upload._submission_lock
+      @contextmanager
+      def registration_fails_first(*args):
+        report_upload._UNREGISTERED.add((hkey, key, sha(original)))  # the registration held the lock and answered 503
+        with real_lock(*args):
+          yield
+      writes = mock.Mock(return_value=True)
+      fx.owner.chainstore_hset = writes
+      with mock.patch.object(report_upload, "_submission_lock", registration_fails_first):
+        self.assertEqual(report_upload._confirmed_hashes(fx.owner, hkey, key, entries, [sha(original)]), set())
+      writes.assert_not_called()
+
+  def test_a_cold_hash_gets_one_bounded_reconfirm_write_and_the_wait_stays_inside_the_identification_budget(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      self.assertTrue(record(fx, tenant, original)["recorded"])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart
+      real = fx.owner.chainstore_hset
+      calls = []
+      def silent_peers(**kw):
+        if kw["hkey"].endswith(":report_hash"):
+          calls.append(kw)
+          return False
+        return real(**kw)
+      fx.owner.chainstore_hset = silent_peers
+      timeouts = []
+      real_identify = report_upload.identify_report
+      with mock.patch.object(report_upload, "identify_report", side_effect=lambda raw, index, timeout: timeouts.append(timeout) or real_identify(raw, index, timeout)):
+        result = upload(fx, tenant, sign(original))
+      self.assertNotEqual(result["identified_by"], "generated_hash")
+      self.assertEqual(len(calls), 1)  # the store does not confirm again
+      self.assertEqual(calls[0]["max_retries"], 0)
+      self.assertLessEqual(calls[0]["timeout"], report_upload.DEADLINE_SECONDS / 2)
+      self.assertEqual(len(timeouts), 2)
+      self.assertLessEqual(timeouts[0], report_upload.DEADLINE_SECONDS)
 
   def test_the_hash_confirmation_wait_comes_after_the_bounded_identification(self):
     with reviewer() as (fx, tenant):

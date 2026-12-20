@@ -14,12 +14,14 @@ Design: `docs/resources/redmesh/design/findings/report-review.md`.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from ..attestation_v2 import anchor_event
@@ -65,31 +67,47 @@ def _pass_known(job_specs, pass_nr):
 
 # -- download hashes ---------------------------------------------------------------------------
 
-def _confirmed_hashes(owner, hkey, key, entries, wanted):
+def _confirmed_hashes(owner, hkey, key, entries, wanted, timeout=None):
   """The subset of `wanted` hashes of this row that is confirmed: seen so by this process, else the row is written once
-  more (the write is idempotent) and the answer is the confirmation. Confirmation is per hash: a sibling hash that
-  is unconfirmed does not hide a confirmed one. A hash whose registration answered 503 in this process is never
-  confirmed here: the caller was told it did not register. A restart empties both sets."""
-  wanted = {sha for sha in wanted if (hkey, str(key), sha) not in _UNREGISTERED}
-  settled = {sha for sha in wanted if (hkey, str(key), sha) in _CONFIRMED_HASHES}
-  if settled == wanted:
+  more (the write is idempotent, one attempt of `timeout` seconds when given, which also bounds the wait for the row
+  lock) and the answer is the confirmation.
+  Confirmation is per hash: a sibling hash that is unconfirmed does not hide a confirmed one. A hash whose
+  registration answered 503 in this process is never confirmed here: the caller was told it did not register, and
+  `_UNREGISTERED` is read under the lock that registration holds. A restart empties both sets."""
+  def split():
+    live = {sha for sha in wanted if (hkey, str(key), sha) not in _UNREGISTERED}
+    return live, {sha for sha in live if (hkey, str(key), sha) in _CONFIRMED_HASHES}
+  live, settled = split()
+  if settled == live:
     return settled
   job_id = str(key).rpartition(":")[0]
-  with _submission_lock(owner, job_id, "report_hash"):
+  lock = _submission_lock(owner, job_id, "report_hash")
+  with contextlib.ExitStack() as held:
+    if timeout is None:
+      held.enter_context(lock)
+    elif lock.acquire(timeout=max(0, timeout)):  # a busy lock inside a bounded call: the row stays unconfirmed
+      held.callback(lock.release)
+    else:
+      return settled
+    live, settled = split()  # read again: a registration that failed while this waited is now known
+    if settled == live:
+      return settled
     # The purge holds this lock: read again, so a job or row purged since the caller's read is not written back.
     current = owner.chainstore_hget(hkey=hkey, key=key)
     if not isinstance(owner._get_job_from_cstore(job_id), dict) or current != entries:
       return settled
-    if owner.chainstore_hset(hkey=hkey, key=key, value=entries) is not True:
+    limits = {} if timeout is None else {"timeout": timeout, "max_retries": 0}
+    if owner.chainstore_hset(hkey=hkey, key=key, value=entries, **limits) is not True:
       return settled
     _CONFIRMED_HASHES.update((hkey, str(key), entry.get("sha256")) for entry in entries
                              if isinstance(entry, dict) and (hkey, str(key), entry.get("sha256")) not in _UNREGISTERED)
-  return wanted
+  return live
 
 
 def hash_index(owner, tenant_id, raw=None):
-  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes, no peer wait. With `raw`, only the hashes of
-  that file's `%%EOF` candidates. A hash found here is attributed only after `_matched_download` confirms it.
+  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes, no peer wait. With `raw` (an upload), only the
+  hashes of that file's `%%EOF` candidates, and never one whose registration answered 503 in this process: it neither
+  attributes nor vetoes. A hash found here is attributed only after `_matched_download` confirms it.
 
   simplicity: one hgetall per upload or record; revisit when recorded passes pass a few thousand."""
   hkey = _hkeys(owner)[0]
@@ -101,7 +119,8 @@ def hash_index(owner, tenant_id, raw=None):
     if not isinstance(entries, list) or not pass_nr.isdigit():
       continue
     index.update({entry.get("sha256"): (job_id, int(pass_nr)) for entry in entries if isinstance(entry, dict)
-                  and entry.get("tenant_id") == tenant_id and (wanted is None or entry.get("sha256") in wanted)})
+                  and entry.get("tenant_id") == tenant_id and (wanted is None or entry.get("sha256") in wanted)
+                  and (raw is None or (hkey, str(key), entry.get("sha256")) not in _UNREGISTERED)})
   return index
 
 
@@ -142,13 +161,13 @@ def record_report_hash(owner, job_id, pass_nr, sha256, *, checked_job, actor, te
 
 # -- identification ----------------------------------------------------------------------------
 
-def identify_report(raw, hash_index):
+def identify_report(raw, hash_index, timeout=None):
   """`report_identify` as a child process with one hard wall-clock bound: 20 MB, 8 `%%EOF` candidates, the first
   3 pages, pypdf decode caps, and `DEADLINE_SECONDS` for the whole child lifetime, start-up included. The
   child is killed at the deadline (`report_identify_timeout`); a child that fails or prints anything but
-  its one JSON line is `report_unidentified`."""
+  its one JSON line is `report_unidentified`. `timeout` (seconds) replaces the bound when the caller shares one budget."""
   try:
-    done = subprocess.run([sys.executable, "-I", str(_CHILD)], capture_output=True, timeout=DEADLINE_SECONDS,
+    done = subprocess.run([sys.executable, "-I", str(_CHILD)], capture_output=True, timeout=timeout or DEADLINE_SECONDS,
                           input=json.dumps(hash_index).encode() + b"\n" + raw)
     outcome = json.loads(done.stdout) if done.returncode == 0 else {}
   except subprocess.TimeoutExpired:
@@ -163,15 +182,28 @@ def identify_report(raw, hash_index):
 def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the reader takes the file's bytes
   """Validate, gate and identify one upload: `(document, signers, identity)` or a typed refusal dict. A
   `generated_hash` identity is confirmed after the bounded identification (`confirm(raw, identity)`, which may wait on
-  the peers); an unconfirmed one is identified again without the index, so a refused registration attributes nothing."""
+  the peers); an unconfirmed one is identified again without the index, so a refused registration attributes nothing.
+  One budget of `DEADLINE_SECONDS` covers the identification, the single re-confirm (half of what is left) and the
+  second identification (a hash row that conflicts with the file's own id is confirmed first, and vetoes only if it is); each step has at least 1 s, so the total may pass the budget by that."""
   try:
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
       return refusal("too_large")
     signers = verify_signed_pdf(document.raw)
-    identity = identify_report(document.raw, hash_index_reader(document.raw))
-    if identity["identified_by"] == "generated_hash" and confirm and not confirm(document.raw, identity):
-      identity = identify_report(document.raw, {})
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    def left():
+      return max(deadline - time.monotonic(), 1)
+    index = hash_index_reader(document.raw)
+    try:
+      identity = identify_report(document.raw, index, left())
+    except _Refused as exc:
+      # A hash row that disagrees with the file's own id vetoes only when it is confirmed: else the embedded id decides.
+      if exc.code != "report_identity_conflict" or not confirm or not index or any(
+          confirm(document.raw, {"job_id": job, "pass_nr": nr}, left() / 2) for job, nr in set(index.values())):
+        raise
+      identity = identify_report(document.raw, {}, left())
+    if identity["identified_by"] == "generated_hash" and confirm and not confirm(document.raw, identity, left() / 2):
+      identity = identify_report(document.raw, {}, left())
     return document, signers, identity
   except AuthorizationUploadError as exc:
     return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
@@ -193,15 +225,16 @@ def _revisions(owner, job_id, pass_nr):
                 key=lambda row: row["revision"])
 
 
-def _matched_download(owner, raw, job_id, pass_nr, tenant_id):
-  """The recorded-hash entry (`actor`, `at`) whose hash is this file's original revision, else None."""
+def _matched_download(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
+  """The recorded-hash entry (`actor`, `at`) whose hash is this file's original revision, else None. `timeout`
+  bounds the one re-confirm write."""
   hkey, key = _hkeys(owner)[0], f"{job_id}:{pass_nr}"
   entries = owner.chainstore_hget(hkey=hkey, key=key)
   if not isinstance(entries, list):
     return None
   hashes = {hashlib.sha256(raw[:stop]).hexdigest() for stop in _candidates(raw)}
   mine = [entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id and entry.get("sha256") in hashes]
-  confirmed = _confirmed_hashes(owner, hkey, key, entries, [entry["sha256"] for entry in mine]) if mine else set()
+  confirmed = _confirmed_hashes(owner, hkey, key, entries, [entry["sha256"] for entry in mine], timeout) if mine else set()
   return next((entry for entry in mine if entry["sha256"] in confirmed), None)  # an unconfirmed registration attributes nothing
 
 
