@@ -32,3 +32,6 @@ websocket-client>=1.8,<2
 urllib3>=2.6.0
 # RM-338: PDF digital-signature check on agreement uploads (integrity only, no trust chain); tested at 0.38.2.
 pyhanko==0.38.2
+# RM-335: keccak256 for the attestation v2 body hash (attestation_v2/body.py); eth-hash needs a backend, pycryptodome here.
+eth-utils
+eth-hash[pycryptodome]

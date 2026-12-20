@@ -18,6 +18,8 @@ Transition matrix (new anchors per path; event / item codes, `p` parent, `d` doc
 | draft save, sign, generate                        | none                                                 |
 """
 import json
+import threading
+import time
 from datetime import datetime, timezone
 from unittest.mock import patch
 from uuid import uuid4
@@ -324,6 +326,52 @@ class TestLifecycleAnchors(_AnchorCase):
     self.assertEqual(len(lifecycle), 7)
     for key in lifecycle:
       self.assertEqual(self.body(tenant_id, key)["payload"], {"depends_on": depends})
+
+  def test_a_suspend_answers_applied_while_a_slow_reconcile_runs_on_and_completes_later(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    base = self.anchored(tenant_id)
+    real, release, started = self.plugin._reconcile_agreements, threading.Event(), threading.Event()
+    calls = []
+    def slow_after_the_write(*args, **kwargs):
+      calls.append(1)
+      if len(calls) > 1:  # the pass that follows the write waits on a slow R1FS
+        started.set()
+        release.wait(10)
+      return real(*args, **kwargs)
+    with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2), \
+         patch.object(self.plugin, "_reconcile_agreements", side_effect=slow_after_the_write):
+      answered = time.monotonic()
+      result = ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+      self.assertLess(time.monotonic() - answered, 5)
+      self.assertTrue(started.is_set())
+      self.assertIsNotNone(result["suspendedAt"])
+      self.assertEqual(self.delta(tenant_id, base), [])  # not anchored yet
+      release.set()
+      deadline = time.monotonic() + 10
+      while not self.delta(tenant_id, base) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    self.assertEqual(self.delta(tenant_id, base), [(SUSPENDED, ENGAGEMENT, engagement_id)])
+
+  def test_a_suspend_and_resume_answer_promptly_while_the_document_store_blocks(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    base = self.anchored(tenant_id)
+    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+      added = ok(self, self.add(tenant_id, engagement_id, PNG_A))["document"]  # an unanchored file: its anchor reads R1FS
+    release = threading.Event()
+    real_get = self.documents.get
+    self.documents.get = lambda ref, *args, **kw: release.wait(10) and real_get(ref, *args, **kw)  # a dead relay
+    try:
+      with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2), patch(PLUGIN + ".RECONCILE_PRE_CALL_BUDGET_SECONDS", 0.2):
+        started = time.monotonic()
+        suspended = ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+        resumed = ok(self, self.plugin.resume_engagement(self.actor, tenant_id, engagement_id, "go"))
+        self.assertLess(time.monotonic() - started, 5)
+      self.assertIsNotNone(suspended["suspendedAt"])
+      self.assertTrue(resumed["resumedAt"])
+      self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, engagement_id), (RESUMED, ENGAGEMENT, engagement_id)]))  # the gate anchored it without a document read
+    finally:
+      release.set()
+      self.documents.get = real_get
 
   def test_a_revoke_while_suspended_still_anchors_the_suspend_it_overwrites(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
