@@ -67,16 +67,22 @@ class _AnchorCase(_SupportingCase):
     super().setUp()
     self.r1fs = self.plugin.r1fs
 
-  def outbox(self, tenant_id):
+  def raw_outbox(self, tenant_id):
     return JobStateRepository(self.plugin).list_attest(tenant_id)
 
-  def anchored(self, tenant_id):
-    """Every anchor as (event, item, subject), sorted."""
-    return sorted((row["event_type"], row["item_type"], row["subject_id"])
-                  for key, row in self.outbox(tenant_id).items() if not key.startswith("ek:"))
+  def outbox(self, tenant_id):
+    """The outbox after the process loop's pass: a request only writes its row or log entry, the pass anchors."""
+    self.plugin._reconcile_agreements(tenant_id)
+    return self.raw_outbox(tenant_id)
 
-  def delta(self, tenant_id, before):
-    after = self.anchored(tenant_id)
+  def anchored(self, tenant_id, swept=True):
+    """Every anchor as (event, item, subject), sorted; `swept=False` reads the outbox as it is."""
+    rows = self.outbox(tenant_id) if swept else self.raw_outbox(tenant_id)
+    return sorted((row["event_type"], row["item_type"], row["subject_id"])
+                  for key, row in rows.items() if not key.startswith("ek:"))
+
+  def delta(self, tenant_id, before, swept=True):
+    after = self.anchored(tenant_id, swept)
     for entry in before:
       after.remove(entry)
     return after
@@ -297,78 +303,110 @@ class TestLifecycleAnchors(_AnchorCase):
     for key in lifecycle:
       self.assertEqual(self.body(tenant_id, key)["payload"], {"depends_on": depends})
 
-  def test_a_suspend_answers_applied_while_a_slow_reconcile_runs_on_and_completes_later(self):
+  def test_a_stop_all_answers_and_halts_the_jobs_while_a_reconcile_blocks_and_the_loop_anchors_its_suspend_later(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     base = self.anchored(tenant_id)
-    real, release, started = self.plugin._reconcile_agreements, threading.Event(), threading.Event()
-    def slow_after_the_write(*args, **kwargs):
-      started.set()  # the pass that follows the write waits on a slow R1FS
-      release.wait(10)
-      return real(*args, **kwargs)
-    with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2), \
-         patch.object(self.plugin, "_reconcile_agreements", side_effect=slow_after_the_write):
-      answered = time.monotonic()
-      result = ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-      self.assertLess(time.monotonic() - answered, 5)
-      self.assertTrue(started.is_set())
-      self.assertIsNotNone(result["suspendedAt"])
-      self.assertEqual(self.delta(tenant_id, base), [])  # not anchored yet
-      release.set()
-      deadline = time.monotonic() + 10
-      while not self.delta(tenant_id, base) and time.monotonic() < deadline:
-        time.sleep(0.05)
-    self.assertEqual(self.delta(tenant_id, base), [(SUSPENDED, ENGAGEMENT, engagement_id)])
+    release, served = threading.Event(), []
+    real = self.plugin._reconcile_agreements
+    blocking = lambda *args, **kwargs: release.wait(10) and real(*args, **kwargs)
+    with patch.object(self.plugin, "_reconcile_agreements", side_effect=blocking), \
+         patch(PLUGIN + ".serve_stop_all", lambda owner, data: served.append(data) or data):
+      started = time.monotonic()
+      ok(self, self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt"))
+      self.assertLess(time.monotonic() - started, 5)
+    release.set()
+    self.assertEqual((len(served), self.anchored(tenant_id, swept=False)), (1, base))  # the row was written, nothing anchored yet
+    with patch(PLUGIN + ".AGREEMENT_RECONCILE_SECONDS", 0):
+      self.plugin._maybe_reconcile_agreements()  # the process loop's tick
+      self.plugin._agreement_reconcile_thread.join(10)
+    self.assertEqual(self.delta(tenant_id, base, swept=False), [(SUSPENDED, ENGAGEMENT, engagement_id)])
 
-  def test_a_suspend_and_resume_answer_promptly_while_the_document_store_blocks(self):
-    tenant_id, engagement_id, _ = self.tenant_with_engagement()
-    base = self.anchored(tenant_id)
-    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      added = ok(self, self.add(tenant_id, engagement_id, PNG_A))["document"]  # an unanchored file: its anchor reads R1FS
+  def test_no_request_handler_waits_on_a_reconcile_or_an_anchor_write(self):
     release = threading.Event()
-    real_get = self.documents.get
-    self.documents.get = lambda ref, *args, **kw: release.wait(10) and real_get(ref, *args, **kw)  # a dead relay
+    blocking = lambda *args, **kwargs: release.wait(10)
+    def lifecycle(name):
+      def call():
+        tenant_id, engagement_id, _ = self.tenant_with_engagement()
+        return getattr(self.plugin, name)(self.actor, tenant_id, engagement_id, "why")
+      return call
+    def stop_all():
+      tenant_id, engagement_id, _ = self.tenant_with_engagement()
+      with patch(PLUGIN + ".serve_stop_all", lambda owner, data: data):
+        return self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt")
+    def activate_tenant():
+      draft_id = self.ready_without_admin(nodes=[SHARED_A])
+      request_id = str(uuid4())
+      ok(self, self.activate(draft_id, request_id))
+      return self.plugin.activate_tenant(self.actor, request_id)
+    def activate_contract():
+      tenant_id, old_id = self.scenario()
+      second = self.ready_contract(tenant_id, [SHARED_C])
+      self.copy(tenant_id, old_id, second)
+      return self.activate_contract(tenant_id, second)
+    def activate_engagement_draft():
+      tenant_id = self.plain_tenant()
+      return self.plugin.activate_engagement_draft(self.actor, self.ready_child(tenant_id))
+    def supporting(withdraw):
+      def call():
+        tenant_id, engagement_id, _ = self.tenant_with_engagement()
+        request_id = str(uuid4())
+        document_id = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["document"]["documentId"]
+        if withdraw:
+          return self.withdraw(tenant_id, engagement_id, document_id)
+        return self.add(tenant_id, engagement_id, PNG_A, request_id=request_id)  # a replay
+      return call
+    handlers = {"activate_tenant": activate_tenant, "activate_tenant_contract": activate_contract,
+                "activate_engagement_draft": activate_engagement_draft,
+                "create_engagement": lambda: self.engagement(self.plain_tenant()),
+                "revoke_engagement": lifecycle("revoke_engagement"), "suspend_engagement": lifecycle("suspend_engagement"),
+                "resume_engagement": lifecycle("resume_engagement"), "stop_engagement_jobs": stop_all,
+                "add_supporting_document": supporting(False), "withdraw_supporting_document": supporting(True)}
     try:
-      with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2):
-        started = time.monotonic()
-        suspended = ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-        resumed = ok(self, self.plugin.resume_engagement(self.actor, tenant_id, engagement_id, "go"))
-        self.assertLess(time.monotonic() - started, 5)
-      self.assertIsNotNone(suspended["suspendedAt"])
-      self.assertTrue(resumed["resumedAt"])
-      self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, engagement_id), (RESUMED, ENGAGEMENT, engagement_id)]))  # from the suspension log, no document read
+      for name, call in handlers.items():
+        with self.subTest(handler=name):
+          with patch.object(self.plugin, "_reconcile_agreements", side_effect=blocking), \
+               patch(PLUGIN + ".anchor_event", side_effect=blocking):
+            started = time.monotonic()
+            ok(self, call())
+            self.assertLess(time.monotonic() - started, 5)
     finally:
       release.set()
-      self.documents.get = real_get
 
-  def test_a_suspend_then_revoke_of_one_engagement_anchors_once_while_a_neighbours_pack_read_blocks(self):
+  def test_a_suspend_then_revoke_of_one_engagement_anchors_once_while_a_tenant_wide_pass_blocks_on_a_neighbours_pack(self):
     tenant_id = self.plain_tenant()
     first = ok(self, self.engagement_with(tenant_id, ("other", "Scope letter", PNG_A)))["engagementId"]
-    second = ok(self, self.engagement(tenant_id))["engagementId"]
-    base = self.anchored(tenant_id)
+    second = ok(self, self.engagement(tenant_id))["engagementId"]  # nothing of either is anchored yet
     blocked = self.repo.get("engagement", tenant_id, first)["documents"][0]["ref"]
-    release, real_get = threading.Event(), self.documents.get
-    self.documents.get = lambda ref, *args, **kw: (release.wait(10) if ref == blocked else True) and real_get(ref, *args, **kw)
+    release, started, real_get = threading.Event(), threading.Event(), self.documents.get
+    def get(ref, *args, **kwargs):
+      if ref == blocked and not started.is_set():  # only the first read, the slow pass's, waits
+        started.set()
+        release.wait(10)
+      return real_get(ref, *args, **kwargs)
+    self.documents.get = get
+    slow = threading.Thread(target=self.plugin._reconcile_agreements, args=(tenant_id,))
     try:
-      with patch(PLUGIN + ".RECONCILE_BUDGET_SECONDS", 0.2):
-        ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, second, "pause"))
-        ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, second, "done"))
+      slow.start()
+      self.assertTrue(started.wait(10))  # the tenant-wide pass is inside A's read
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, second, "pause"))
+      ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, second, "done"))
+      self.plugin._reconcile_agreements(tenant_id)  # the next tick, while the slow pass is still reading
       release.set()
-      deadline = time.monotonic() + 10
-      while len(self.delta(tenant_id, base)) < 2 and time.monotonic() < deadline:
-        time.sleep(0.05)
-      time.sleep(0.3)  # a duplicate would land here
+      slow.join(10)
+      self.assertFalse(slow.is_alive())
     finally:
       release.set()
       self.documents.get = real_get
-    self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, second), (REVOKED, ENGAGEMENT, second)]))
+    anchors = self.anchored(tenant_id)
+    self.assertEqual([anchors.count((event, ENGAGEMENT, second)) for event in (SUSPENDED, REVOKED)], [1, 1])
+    self.assertEqual(len(anchors), len(self.keys(tenant_id)))  # one outbox row per event, none twice
 
   def test_a_revoke_while_suspended_still_anchors_the_suspend_it_overwrites(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     base = self.anchored(tenant_id)
     ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"))
-    self.assertEqual(self.delta(tenant_id, base), [(SUSPENDED, ENGAGEMENT, engagement_id)])
+    ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"))  # overwrites the row's suspend
+    self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, engagement_id), (REVOKED, ENGAGEMENT, engagement_id)]))
 
   def test_a_caller_with_no_access_to_the_tenant_reads_and_writes_no_anchor_on_any_lifecycle_endpoint(self):
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
@@ -388,9 +426,10 @@ class TestLifecycleAnchors(_AnchorCase):
   def test_a_suspend_the_outage_kept_unanchored_is_anchored_by_the_next_resume_before_it_overwrites_the_row(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     base = self.anchored(tenant_id)
+    ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-    self.assertEqual(self.anchored(tenant_id), base)
+      self.plugin._reconcile_agreements(tenant_id)  # the process loop's pass during the outage
+    self.assertEqual(self.anchored(tenant_id, swept=False), base)
     ok(self, self.plugin.resume_engagement(self.actor, tenant_id, engagement_id, "go"))
     self.assertEqual(self.delta(tenant_id, base), sorted([(SUSPENDED, ENGAGEMENT, engagement_id),
                                                           (RESUMED, ENGAGEMENT, engagement_id)]))
@@ -414,36 +453,42 @@ class TestLifecycleAnchors(_AnchorCase):
 
   def test_a_revoke_goes_ahead_during_the_outage_and_logs_the_key_of_the_suspend_it_could_not_anchor(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    self.anchored(tenant_id)
+    ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+    suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
+    ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"))
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-      suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
-      ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"))
+      self.plugin._reconcile_agreements(tenant_id)
     self.assertFalse(self.repo.get("engagement", tenant_id, engagement_id)["active"])
     self.assertIn("%s:%s:suspended:%s" % (tenant_id, engagement_id, suspended_at),
                   [data.get("event_key") for event, data in self.events if event.startswith("attestation_anchor_")])
 
   def test_a_replacement_that_revokes_goes_ahead_during_the_outage_and_logs_the_suspend_key(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    self.anchored(tenant_id)
+    ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+    suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
+    draft_id = ok(self, self.plugin.create_engagement_draft(
+      self.actor, tenant_id, str(uuid4()), "Replacement", supersedes=engagement_id))["engagement_draft_id"]
+    self.fill(draft_id)
+    self.generate_pack(draft_id)
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id, revoke_superseded=True))
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-      suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
-      draft_id = ok(self, self.plugin.create_engagement_draft(
-        self.actor, tenant_id, str(uuid4()), "Replacement", supersedes=engagement_id))["engagement_draft_id"]
-      self.fill(draft_id)
-      self.generate_pack(draft_id)
-      ok(self, self.upload_pack(draft_id))
-      ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id, revoke_superseded=True))
+      self.plugin._reconcile_agreements(tenant_id)
     self.assertFalse(self.repo.get("engagement", tenant_id, engagement_id)["active"])
     self.assertIn("%s:%s:suspended:%s" % (tenant_id, engagement_id, suspended_at),
                   [data.get("event_key") for event, data in self.events if event.startswith("attestation_anchor_")])
 
   def test_a_stop_all_goes_ahead_during_the_outage_and_logs_the_suspend_key(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    self.anchored(tenant_id)
+    ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+    suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
+    with patch(PLUGIN + ".serve_stop_all", lambda owner, data: data):
+      ok(self, self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt"))
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
-      suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
-      with patch(PLUGIN + ".serve_stop_all", lambda owner, data: data):
-        ok(self, self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt"))
+      self.plugin._reconcile_agreements(tenant_id)
     self.assertIn("%s:%s:suspended:%s" % (tenant_id, engagement_id, suspended_at),
                   [data.get("event_key") for event, data in self.events if event.startswith("attestation_anchor_")])
 
@@ -463,7 +508,8 @@ class TestLifecycleAnchors(_AnchorCase):
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
       tenant_id, engagement_id, activation = self.tenant_with_engagement()
       ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"))
-    self.assertEqual(self.anchored(tenant_id), [])
+      self.plugin._reconcile_agreements(tenant_id)
+    self.assertEqual(self.anchored(tenant_id, swept=False), [])
     self.assertIn("attestation_anchor_failed", [event for event, _ in self.events])
     self.assertNotIn("outage", json.dumps(self.events))  # the class name only
     self.plugin._reconcile_agreements(tenant_id)
@@ -481,9 +527,10 @@ class TestLifecycleAnchors(_AnchorCase):
       if kwargs["event_key"].endswith(":ed_1:activated:1"):
         raise _Crash()  # not an `Exception`: the node dies here, reconcile cannot catch and continue
       return anchor_event(owner, **kwargs)
+    first = ok(self, self.engagement(tenant_id, request_id=request_id, document_refs=refs))
     with patch(PLUGIN + ".anchor_event", crash_on_second), self.assertRaises(_Crash):
-      self.engagement(tenant_id, request_id=request_id, document_refs=refs)
-    self.assertEqual(len(self.delta(tenant_id, before)), 1)  # the engagement row is committed, one of three anchors exists
+      self.plugin._reconcile_agreements(tenant_id)
+    self.assertEqual(len(self.delta(tenant_id, before, swept=False)), 1)  # the engagement row is committed, one of three anchors exists
     replayed = ok(self, self.engagement(tenant_id, request_id=request_id, document_refs=refs))
     self.assertTrue(replayed["replayed"])
     self.assertEqual(self.delta(tenant_id, before), sorted([
@@ -536,9 +583,10 @@ class TestSupportingAnchors(_AnchorCase):
   def test_a_replayed_upload_whose_anchor_never_landed_is_anchored_by_the_replay(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     base, request_id = self.anchored(tenant_id), str(uuid4())
+    added = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["document"]
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      added = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["document"]
-    self.assertEqual(self.anchored(tenant_id), base)
+      self.plugin._reconcile_agreements(tenant_id)
+    self.assertEqual(self.anchored(tenant_id, swept=False), base)
     self.assertTrue(ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["replayed"])
     self.assertEqual(self.delta(tenant_id, base), [(UPLOADED, OTHER, added["documentId"])])
 
@@ -606,6 +654,7 @@ class TestAttestationField(_AnchorCase):
   def test_items_carry_the_raw_status_and_a_tx_hash_only_when_one_exists_beside_the_untouched_anchor(self):
     tenant_id, _ = self.scenario()
     ids = [ok(self, self.engagement_with(tenant_id, ("other", "Scope", raw)))["engagementId"] for raw in (PNG_A, PNG_B, PNG_C)]
+    self.plugin._reconcile_agreements(tenant_id)
     shown = lambda owner: ok(self, self.plugin.get_engagement(self.actor, tenant_id, owner))["engagement"]
     view = shown(ids[0])
     self.assertEqual(view["anchor"], {"status": "pending"})
@@ -652,6 +701,7 @@ class TestAttestationField(_AnchorCase):
                datetime(2100, 1, 1, tzinfo=timezone.utc)):
       tenant_id, engagement_id = self.scenario()
       ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"))
+      self.plugin._reconcile_agreements(tenant_id)
       view = ok(self, self.plugin.get_engagement(self.actor, tenant_id, engagement_id))["engagement"]
-    self.assertEqual(self.anchored(tenant_id), [])
+    self.assertEqual(self.anchored(tenant_id, swept=False), [])
     self.assertNotIn("attestation", view)
