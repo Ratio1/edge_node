@@ -80,13 +80,12 @@ def _anchor_event(owner, tenant_id, subject_id, category, event_type, item_type,
   if event_key is not None:
     known = store.get_attest(tenant_id, _EVENT_KEY + str(event_key))
     if isinstance(known, dict) and known.get("hash") and known.get("cid") and not known.get("erased"):
-      # a CStore write may be local only after a peer timeout: write the index again, confirmed, before answering
-      store.put_attest(tenant_id, _EVENT_KEY + str(event_key), known)
       row = store.get_attest(tenant_id, known["hash"])
-      if not isinstance(row, dict):  # crashed between the index and the row: finish from the index only
-        row = _row(tenant_id, known)
-      store.put_attest(tenant_id, known["hash"], row)  # confirmed whatever the status: a local-only row is not yet acknowledged
-      return {"hash": row["hash"], "cid": row["cid"], "status": row["status"]}
+      if _is_row(known["hash"], row):  # an index without its row is no anchor: it is written again below
+        # a CStore write may be local only after a peer timeout: write both again, confirmed, before answering
+        store.put_attest(tenant_id, known["hash"], row)
+        store.put_attest(tenant_id, _EVENT_KEY + str(event_key), known)
+        return {"hash": row["hash"], "cid": row["cid"], "status": row["status"]}
   codes_ = (codes.resolve(codes.CATEGORY, category), codes.resolve(codes.EVENT_TYPE, event_type),
             codes.resolve(codes.ITEM_TYPE, item_type))
   body = build_body(category=codes_[0], event_type=codes_[1], item_type=codes_[2], tenant_id=tenant_id,
@@ -100,9 +99,11 @@ def _anchor_event(owner, tenant_id, subject_id, category, event_type, item_type,
   entry = {"hash": hash_hex, "cid": cid, "node": owner.ee_addr, "subject_id": subject_id,
            "category": codes_[0], "event_type": codes_[1], "item_type": codes_[2],
            "account_id": account_id, "created_at": int(time.time())}
+  # The row first, then the index that names it: an index always has its row. A crash between the two leaves a row
+  # nothing names (the retry anchors the event under a new salt).
+  row = store.put_attest(tenant_id, hash_hex, _row(tenant_id, entry))
   if event_key is not None:
     store.put_attest(tenant_id, _EVENT_KEY + str(event_key), entry)
-  row = store.put_attest(tenant_id, hash_hex, _row(tenant_id, entry))
   return {"hash": row["hash"], "cid": row["cid"], "status": row["status"]}
 
 
@@ -113,20 +114,18 @@ def list_anchors(owner, tenant_id, subject_id):
 
 
 def event_index(rows):
-  """`{event_key: index entry}` of one `list_attest` read: the tenant-scoped `ek:` entries."""
+  """`{event_key: index entry}` of one `list_attest` read: the tenant-scoped `ek:` entries whose anchor row exists."""
   return {key[len(_EVENT_KEY):]: value for key, value in rows.items()
           if isinstance(key, str) and key.startswith(_EVENT_KEY) and isinstance(value, dict)
-          and isinstance(value.get("hash"), str) and value.get("cid") and not value.get("erased")}
+          and isinstance(value.get("hash"), str) and value.get("cid") and not value.get("erased")
+          and _is_row(value["hash"], rows.get(value["hash"]))}
 
 
 def find_anchor(rows, event_key):
-  """One anchor by its event key from an already listed outbox (`list_attest`), or None. An index entry whose
-  row is missing (a crash between the two writes) reads as queued, as `anchor_event` finishes it."""
+  """One anchor by its event key from an already listed outbox (`list_attest`), or None. An index entry
+  without its row is no anchor."""
   entry = event_index(rows).get(str(event_key))
-  if entry is None:
-    return None
-  row = rows.get(entry["hash"])
-  return row if isinstance(row, dict) and "status" in row else _row(None, entry)
+  return None if entry is None else rows[entry["hash"]]
 
 
 def attestation_dto(rows, event_key):
@@ -241,9 +240,6 @@ def drain(owner, sink, tenant_ids):
   changed = []
   for tenant_id in tenant_ids:
     rows = store.list_attest(tenant_id)
-    for entry in event_index(rows).values():  # an index entry without a row (a crash between the two writes)
-      if entry.get("node") == owner.ee_addr and not _is_row(entry["hash"], rows.get(entry["hash"])):
-        rows[entry["hash"]] = _row(tenant_id, entry)  # written by `_advance` when the row changes
     for key, row in rows.items():
       if _is_row(key, row) and row.get("node") == owner.ee_addr and row["status"] in (QUEUED, SENT):
         try:

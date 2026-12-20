@@ -11,6 +11,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2 import (
 from extensions.business.cybersec.red_mesh.attestation_v2.body import (
   build_body, canonical_bytes, hash_body, keccak256, link_hash,
 )
+from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestation_dto, event_index
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError
 
 
@@ -224,22 +225,16 @@ class TestOutbox(unittest.TestCase):
     self.assertEqual(self.sink.sends, [])
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "queued")
 
-  def test_event_key_retry_after_crash_before_row_write_keeps_hash(self):
+  def test_an_index_entry_without_its_row_is_no_anchor_and_the_retry_writes_the_row_then_the_index(self):
     first = event(self.owner, event_key="k")
-    del self.owner.store["cstore"]["jobs:attest:t:t1"][first["hash"]]
-    again = event(self.owner, event_key="k")
-    self.assertEqual(again["hash"], first["hash"])
-    self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
-
-  def test_a_drain_finishes_an_index_entry_whose_row_was_never_written_and_leaves_another_nodes_alone(self):
-    mine = event(self.owner, event_key="mine")
-    other = event(FakeOwner(self.owner.store, addr="0xai_other"), event_key="other", subject_id="job-2")
-    for hash_hex in (mine["hash"], other["hash"]):
-      del self.owner.store["cstore"]["jobs:attest:t:t1"][hash_hex]  # a crash between the index and the row
+    rows = self.owner.store["cstore"]["jobs:attest:t:t1"]
+    del rows[first["hash"]]  # an index written, its row not
+    self.assertEqual((event_index(rows), attestation_dto(rows, "k")), ({}, None))
     drain(self.owner, self.sink, ["t1"])
-    self.assertEqual(self.sink.sends, [mine["hash"]])
-    self.assertEqual(self.owner.store["cstore"]["jobs:attest:t:t1"][mine["hash"]]["status"], "sent")
-    self.assertNotIn(other["hash"], self.owner.store["cstore"]["jobs:attest:t:t1"])
+    self.assertEqual(self.sink.sends, [])  # nothing to send for an event with no row
+    again = event(self.owner, event_key="k")
+    self.assertEqual(rows[rows["ek:k"]["hash"]]["hash"], again["hash"])
+    self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
 
   def test_a_drain_does_not_rebuild_a_row_from_an_index_entry_marked_erased(self):
     first = event(self.owner, event_key="gone", account_id="acct-1")
@@ -291,7 +286,6 @@ class TestOutbox(unittest.TestCase):
 
   def test_event_key_retry_with_other_args_returns_original_anchor(self):
     first = event(self.owner, event_key="k")
-    del self.owner.store["cstore"]["jobs:attest:t:t1"][first["hash"]]  # crash between index and row writes
     again = event(self.owner, event_key="k", subject_id="job-2", category="review", event_type="stopped",
                   item_type="greybox")
     self.assertEqual(again["hash"], first["hash"])

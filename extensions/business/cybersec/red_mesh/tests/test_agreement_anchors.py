@@ -220,20 +220,22 @@ class TestActivationAnchors(_AnchorCase):
     self.assertEqual(len(payload["signer"]), 2)
 
 
-  def test_a_signed_document_whose_envelope_cannot_be_read_is_held_until_it_can_not_anchored_as_unsigned(self):
+  def test_a_signed_document_whose_envelope_cannot_be_read_when_the_request_queues_gets_no_intent_until_a_replay_can(self):
     tenant_id = self.plain_tenant()
     ref = self.upload_document(tenant_id, "agreement", "Letter", signed_variant("letter"))
-    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
-      created = ok(self, self.engagement(tenant_id, document_refs=[ref]))
+    created = ok(self, self.engagement(tenant_id, document_refs=[ref]))
+    store = JobStateRepository(self.plugin)
+    for field in store.list_intents():
+      store.owner.chainstore_hset(hkey=store.intent_hkey(), key=field, value=None)
     envelope = self.documents.envelopes.pop(ref)
+    self.assertFalse(self.plugin._record_agreement_intents(tenant_id))
     self.plugin._drain_agreement_intents()
     key = "%s:ed_1:activated:1" % created["engagementId"]
-    self.assertNotIn(key, self.keys(tenant_id))  # held, not anchored as unsigned
-    self.assertIn("attestation_anchor_failed", [event for event, _ in self.events])
+    self.assertNotIn(key, self.keys(tenant_id))  # no intent, not anchored as unsigned
+    self.assertIn("attestation_reconcile_failed", [event for event, _ in self.events])
     self.documents.envelopes[ref] = envelope
-    self.plugin._drain_agreement_intents()
+    self.assertTrue(self.plugin._record_agreement_intents(tenant_id))
     self.assertIn("signer", self.body(tenant_id, key)["payload"])
-
 
   def test_a_user_document_cannot_take_the_title_of_the_signed_or_the_generated_pack(self):
     tenant_id, engagement_id = self.scenario()
@@ -302,6 +304,17 @@ class TestLifecycleAnchors(_AnchorCase):
     self.assertEqual(len(lifecycle), 7)
     for key in lifecycle:
       self.assertEqual(self.body(tenant_id, key)["payload"], {"depends_on": depends})
+
+  def test_a_stop_all_halts_the_jobs_before_its_intent_is_replicated(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    order = []
+    def replicate(store, *args, **kwargs):
+      order.append("intent")
+    with patch.object(JobStateRepository, "put_intent", replicate), \
+         patch(PLUGIN + ".serve_stop_all", lambda owner, data: order.append("halt") or data):
+      ok(self, self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt"))
+    self.assertEqual(order[0], "halt")
+    self.assertIn("intent", order)
 
   def test_a_stop_all_answers_and_halts_the_jobs_while_a_reconcile_blocks_and_the_loop_anchors_its_suspend_later(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
@@ -372,31 +385,29 @@ class TestLifecycleAnchors(_AnchorCase):
     finally:
       release.set()
 
-  def test_a_suspend_then_revoke_of_one_engagement_anchors_once_while_a_slow_drain_blocks_on_a_neighbours_pack(self):
+  def test_a_suspend_then_revoke_of_one_engagement_anchors_once_while_a_slow_drain_blocks_on_an_anchor(self):
     tenant_id = self.plain_tenant()
     first = ok(self, self.engagement_with(tenant_id, ("other", "Scope letter", PNG_A)))["engagementId"]
     second = ok(self, self.engagement(tenant_id))["engagementId"]  # nothing of either is anchored yet
-    blocked = self.repo.get("engagement", tenant_id, first)["documents"][0]["ref"]
-    release, started, real_get = threading.Event(), threading.Event(), self.documents.get
-    def get(ref, *args, **kwargs):
-      if ref == blocked and not started.is_set():  # only the first read, the slow pass's, waits
+    release, started, real_anchor = threading.Event(), threading.Event(), anchor_event
+    def anchor(*args, **kwargs):
+      if not started.is_set():  # only the first anchor, the slow pass's, waits
         started.set()
         release.wait(10)
-      return real_get(ref, *args, **kwargs)
-    self.documents.get = get
+      return real_anchor(*args, **kwargs)
     slow = threading.Thread(target=self.plugin._drain_agreement_intents)
     try:
-      slow.start()
-      self.assertTrue(started.wait(10))  # the slow drain is inside A's read
+      with patch(PLUGIN + ".anchor_event", anchor):
+        slow.start()
+        self.assertTrue(started.wait(10))  # the slow drain is inside its first anchor
       ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, second, "pause"))
       ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, second, "done"))
-      self.plugin._drain_agreement_intents()  # the next tick, while the slow pass is still reading
+      self.plugin._drain_agreement_intents()  # the next tick, while the slow pass is still anchoring
       release.set()
       slow.join(10)
       self.assertFalse(slow.is_alive())
     finally:
       release.set()
-      self.documents.get = real_get
     anchors = self.anchored(tenant_id)
     self.assertEqual([anchors.count((event, ENGAGEMENT, second)) for event in (SUSPENDED, REVOKED)], [1, 1])
     self.assertEqual(len(anchors), len(self.keys(tenant_id)))  # one outbox row per event, none twice
@@ -724,6 +735,27 @@ class TestAnchorIntents(_AnchorCase):
     self.plugin._drain_agreement_intents()
     self.assertIn(activation, self.keys(tenant_id))
     self.assertIn((ACTIVATED, CONTRACT, "c_1"), self.anchored(tenant_id, swept=False))
+
+  def test_a_signed_contract_of_a_tenant_deleted_with_its_files_before_the_pass_is_anchored_with_its_signer(self):
+    tenant_id = self.slots_tenant()
+    contract = self.tenant_row(tenant_id)["contract"]
+    signers = [{key: signer[key] for key in ("fingerprint", "subject")} for signer in document_signer(self.documents, contract)]
+    self.assertTrue(signers)
+    ok(self, self.plugin.delete_tenant(self.actor, tenant_id))  # the files go with the tenant
+    self.assertIsNone(self.documents.get(contract["ref"]))
+    self.plugin._drain_agreement_intents()
+    self.assertEqual(self.body(tenant_id, "%s:c_1:activated:1" % tenant_id)["payload"]["signer"], signers)
+
+  def test_an_event_whose_index_exists_without_its_row_is_written_whole_before_its_intent_goes(self):
+    tenant_id, engagement_id, activation = self.tenant_with_engagement()
+    store = JobStateRepository(self.plugin)
+    stale = {"hash": "ab" * 32, "cid": "QmStale", "node": self.plugin.ee_addr}
+    store.put_attest(tenant_id, "ek:" + activation, stale)  # a node died after the index, before the row
+    self.plugin._drain_agreement_intents()
+    anchor = event_index(self.raw_outbox(tenant_id))[activation]
+    self.assertNotEqual(anchor["hash"], stale["hash"])
+    self.assertEqual(self.raw_outbox(tenant_id)[anchor["hash"]]["status"], "queued")
+    self.assertEqual([value for value in store.list_intents().values() if value], [])
 
   def test_two_nodes_draining_one_request_write_each_anchor_once(self):
     node2 = self.second_node()
