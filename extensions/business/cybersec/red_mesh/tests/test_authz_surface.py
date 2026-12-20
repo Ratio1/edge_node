@@ -118,6 +118,7 @@ ENDPOINT_FIRST_ARGS = {
   'upload_engagement_document': 'actor',
   'create_engagement': 'actor',
   'list_engagements': 'actor',
+  'list_attestation_log': 'actor',
   'get_engagement': 'actor',
   'revoke_engagement': 'actor',
   'suspend_engagement': 'actor',
