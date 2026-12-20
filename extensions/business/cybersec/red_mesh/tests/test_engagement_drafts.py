@@ -12,13 +12,17 @@ from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administratio
 )
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.tenancy.engagements import scope_of
+from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
+from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
+from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .contract_fixture import envelope
 from .test_tenant_drafts import (GENERATED_AT, PLAN, PNG, SCHEDULE_PDF, TENANCY_HKEY, _ActivationCase, ok, refused,
                                  snapshot_of)
 
-PACK_PDF = b"%PDF-1.7\n%fixture signed engagement pack\n%%EOF\n"
-GENERATED_PDF = b"%PDF-1.7\n%fixture generated engagement pack\n%%EOF\n"
+PACK_PDF = signed_variant("fixture signed engagement pack")
+# Signed bytes: the generated file is re-uploaded unchanged as the signed copy in some tests (same sha256).
+GENERATED_PDF = signed_variant("fixture generated engagement pack")
 NETWORK = {"kind": "network", "address": "192.0.2.10"}
 WEBAPP = {"kind": "webapp", "url": "https://app.example.com/", "allowedPathPrefix": "/"}
 MODEL = {"kind": "model", "adapter": "openai_compatible",
@@ -396,9 +400,10 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
 
   def test_a_wrong_file_is_document_invalid_and_an_empty_slot_is_not_found(self):
     engagement_draft_id = self.child(self.create()["draft_id"])["engagement_draft_id"]
-    for raw in (PNG, b""):
+    # RM-338: the signed pack must be a PDF, named as such; an empty file keeps `document_invalid`.
+    for raw, code in ((PNG, "document_type_not_pdf"), (b"", "document_invalid")):
       with self.subTest(raw=raw):
-        refused(self, self.upload_pack(engagement_draft_id, raw), 400, "document_invalid")
+        refused(self, self.upload_pack(engagement_draft_id, raw), 400, code)
     refused(self, self.plugin.upload_engagement_draft_document(self.actor, engagement_draft_id, "p.pdf", "not base64!"),
             400, "document_invalid")
     self.assertEqual(self.documents.puts, [])
@@ -652,6 +657,9 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     self.assertEqual((engagement["display_name"], engagement["valid_until"]),
                      ("Q4 external", "2026-10-31T00:00:00Z"))
     self.assertNotIn("allowed_run_modes", engagement)
+    # RM-338: the signed pack carries its signer into the engagement; the generated pack has none.
+    self.assertEqual(document_signer(self.documents, signed), verify_signed_pdf(PACK_PDF))
+    self.assertIsNone(document_signer(self.documents, generated))
     self.assertEqual(engagement["assets"], row["assets"])
     self.assertEqual(engagement["context"], row["context"])
     self.assertEqual(engagement["documents"], [

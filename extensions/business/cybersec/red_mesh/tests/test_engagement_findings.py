@@ -23,6 +23,7 @@ from extensions.business.cybersec.red_mesh.services.finalization import maybe_fi
 
 from .asset_fixture import pick, register_asset
 from .contract_fixture import install_contract
+from .signed_pdf_fixture import signed_variant
 from .test_tenant_execution_finalization import FinalizationOwner, MemoryArtifacts, execution_binding
 
 ASSET = "ea_1"
@@ -912,7 +913,7 @@ class TestListEngagementFindings(_EngagementPlugin):
     asset = self.plugin.get_engagement(self.actor, self.tenant, self.engagement)["data"]["engagement"]["assets"][0]
     successor = self.plugin.create_engagement(
       self.actor, self.tenant, str(uuid4()), "Q4 bis", "2026-10-01T00:00:00Z", "2027-10-01T00:00:00Z",
-      {"client_name": "Example"}, [pick(asset["assetId"])], [self.upload("Rules v2", raw=b"%PDF-1.7\n%v2\n%%EOF\n")])
+      {"client_name": "Example"}, [pick(asset["assetId"])], [self.upload("Rules v2", raw=signed_variant("v2"))])
     # RM-248: a replacement goes through an engagement draft; a new engagement plus the revoke stands in here.
     self.assertTrue(successor["success"], successor)
     self.assertTrue(self.plugin.revoke_engagement(self.actor, self.tenant, self.engagement, "replaced")["success"])

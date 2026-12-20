@@ -5,8 +5,10 @@ import hashlib
 from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.tenancy.ports import DocumentStoreError
+from .signed_pdf_fixture import signed_pdf
 
-CONTRACT_PDF = b"%PDF-1.7\n%fixture signed contract\n%%EOF\n"
+# RM-338: a real PDF signed with a self-signed certificate, as the agreement uploads now require.
+CONTRACT_PDF = signed_pdf()
 CONTRACT_SHA256 = hashlib.sha256(CONTRACT_PDF).hexdigest()
 
 

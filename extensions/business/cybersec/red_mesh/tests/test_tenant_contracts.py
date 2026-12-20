@@ -12,15 +12,18 @@ from extensions.business.cybersec.red_mesh.tenancy.administration import _contra
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.services.tenant_contract import (
   ContractRefused, resolve_contract, resolve_draft_document, resolve_engagement_pack, resolve_tenant_contract_document)
+from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
+from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
+from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick
 from .contract_fixture import FakeDocumentStore, envelope
 from .test_engagement_drafts import COMPLETE
 from .test_tenant_draft_setup import OWN_NODE, _SetupCase
 from .test_tenant_drafts import GENERATED_AT, TENANCY_HKEY, ok, refused, snapshot_of
 
-SIGNED_2 = b"%PDF-1.7\n%fixture signed second contract\n%%EOF\n"
+SIGNED_2 = signed_variant("fixture signed second contract")
 GENERATED_2 = b"%PDF-1.7\n%fixture generated second contract\n%%EOF\n"
-SIGNED_3 = b"%PDF-1.7\n%fixture signed third contract\n%%EOF\n"
+SIGNED_3 = signed_variant("fixture signed third contract")
 GENERATED_3 = b"%PDF-1.7\n%fixture generated third contract\n%%EOF\n"
 SHARED_A = {"node_address": "Node-A", "mode": "shared"}
 PRIVATE_B = {"node_address": "Node-B", "mode": "private"}
@@ -390,7 +393,7 @@ class TestInUseAndDelete(_ContractSetCase):
     refused(self, self.upload_contract(tenant_id, same, raw=SIGNED_2), 409, "contract_in_use")
     self.assertEqual(self.stored_contract(tenant_id, same)["state"], "missing")
     # And a contract draft's own files, before activation, hold their refs too.
-    fourth = self.ready_contract(tenant_id, [SHARED_A], signed=b"%PDF-1.7\n%four\n%%EOF\n", generated=b"%PDF-1.7\n%gen four\n%%EOF\n")
+    fourth = self.ready_contract(tenant_id, [SHARED_A], signed=signed_variant("four"), generated=b"%PDF-1.7\n%gen four\n%%EOF\n")
     held = self.stored_contract(tenant_id, fourth)["document"]
     result = service.prepare_tenant(self.actor, str(uuid4()), "Other", "other", "initial-2",
                                     legal={"name": "Other SRL", "registration_id": "RO2", "signer_name": "A", "signer_role": "B"},
@@ -513,6 +516,8 @@ class TestRevisions(_ContractSetCase):
     self.assertEqual(tenant["contracts"][second]["superseded_by"], third)
     self.assertEqual(tenant["contracts"][third]["supersedes"], second)
     self.assertIsNone(tenant["contracts"][third]["superseded_by"])
+    # RM-338: the signer recorded at upload is read back from the activated contract's envelope.
+    self.assertEqual(document_signer(self.documents, tenant["contracts"][third]["contract"]), verify_signed_pdf(SIGNED_3))
     contracts = ok(self, self.plugin.get_tenant(self.actor, tenant_id))["contracts"]
     self.assertEqual([(entry["contractId"], entry["supersedes"], entry["supersededBy"], entry["state"]) for entry in contracts],
                      [("c_1", None, second, "archived"), (second, "c_1", third, "archived"), (third, second, None, "active")])
@@ -530,7 +535,7 @@ class TestRevisions(_ContractSetCase):
   def test_a_contract_is_replaced_once_and_a_revision_of_a_replaced_one_is_refused(self):
     tenant_id, second = self.second_contract_tenant()
     first = self.revision(tenant_id, second)
-    rival = self.revision(tenant_id, second, signed=b"%PDF-1.7\n%rival\n%%EOF\n", generated=b"%PDF-1.7\n%gen rival\n%%EOF\n")
+    rival = self.revision(tenant_id, second, signed=signed_variant("rival"), generated=b"%PDF-1.7\n%gen rival\n%%EOF\n")
     ok(self, self.activate_contract(tenant_id, first["contract_id"]))
     tenant_before = self.tenant_row(tenant_id)
     refused(self, self.activate_contract(tenant_id, rival["contract_id"]), 409, "contract_superseded")

@@ -59,7 +59,7 @@ class TestUploadTenantContract(_PluginCase):
 
   def test_a_contract_must_be_a_pdf(self):
     result = self.upload(raw=PNG)
-    self.assertEqual((result["status_code"], result["error"]), (400, "bad_mime"))
+    self.assertEqual((result["status_code"], result["error"]), (400, "document_type_not_pdf"))
     self.assertEqual(self.documents.puts, [])
 
   def test_malformed_content_is_refused_with_the_upload_code(self):

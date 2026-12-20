@@ -8,11 +8,14 @@ from uuid import uuid4
 
 from pydantic import create_model
 
+from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
+from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
+from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .test_tenant_administration import FakeAdministrationStore
 from .contract_fixture import install_contract
 
-PDF = b"%PDF-1.7\n%fixture signed authorization\n%%EOF\n"
+PDF = signed_variant("fixture signed authorization")
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
 
 
@@ -76,7 +79,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
             "assets": [pick(self.asset)]}
     body.update(changes)
     if "document_refs" not in body:
-      body["document_refs"] = [self.upload(PNG, "roe.png", title="Rules of engagement (scan)"),
+      body["document_refs"] = [self.upload(PNG, "roe.png", kind="other", title="Rules of engagement (scan)"),
                                self.upload(kind="third_party_consent", title="Hosting consent",
                                            comment="provider ticket 42")]
     return self.call_json("create_engagement", **body)
@@ -104,7 +107,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     engagement = created["data"]
     roe, consent = engagement["documents"]
     self.assertEqual((roe["documentId"], roe["kind"], roe["title"], roe["mime"]),
-                     ("ed_1", "agreement", "Rules of engagement (scan)", "image/png"))
+                     ("ed_1", "other", "Rules of engagement (scan)", "image/png"))
     self.assertEqual((consent["documentId"], consent["kind"], consent["title"], consent["comment"]),
                      ("ed_2", "third_party_consent", "Hosting consent", "provider ticket 42"))
     for actor in (self.actor, {"account_id": "platform-pentester"}):
@@ -139,7 +142,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     self.refused(self.call_json("upload_engagement_document", actor=self.actor, tenant_id=self.tenant,
                                 filename="a.txt", content_b64=base64.b64encode(b"plain").decode("ascii"),
                                 kind="agreement", title="RoE"),
-                 400, "bad_mime")
+                 400, "document_type_not_pdf")
     before = len(self.documents.puts)
     for labels in ({"kind": "roe", "title": "RoE"}, {"kind": "agreement", "title": ""},
                    {"kind": "agreement"}, {"kind": "other", "title": "Note", "comment": "x" * 2001}):
@@ -204,8 +207,16 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     self.refused(self.create(document_refs=[]), 400, "contract_required")
     self.assertEqual(len(self.documents.puts), before)
 
+  def test_the_signer_recorded_at_upload_is_read_back_from_the_bound_agreement(self):
+    # RM-338: an agreement is a signed PDF; its signer survives create_engagement and a reload.
+    engagement = self.create(document_refs=[self.upload()])["data"]
+    ref = json.loads(json.dumps(self.plugin._call_tenant_administration(
+      "engagement_document_ref", self.actor, tenant_id=self.tenant,
+      engagement_id=engagement["engagementId"], document_id="ed_1")["data"]))
+    self.assertEqual(document_signer(self.documents, ref), verify_signed_pdf(PDF))
+
   def test_store_outage_is_unavailable(self):
-    refs = [self.upload(), self.upload(PNG, "roe.png")]
+    refs = [self.upload(), self.upload(PNG, "roe.png", kind="other")]
     self.documents.fail = True
     self.refused(self.create(document_refs=refs), 503, "unavailable")
 
@@ -221,7 +232,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
 
   def test_create_and_revoke_are_audited_once(self):
     request = str(uuid4())
-    refs = [self.upload(), self.upload(PNG, "roe.png")]
+    refs = [self.upload(), self.upload(PNG, "roe.png", kind="other")]
     engagement = self.create(request_id=request, document_refs=refs)["data"]
     self.assertTrue(self.create(request_id=request, document_refs=refs)["success"])
     for _ in range(2):

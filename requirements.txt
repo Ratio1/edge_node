@@ -30,3 +30,5 @@ websocket-client>=1.8,<2
 # stops a read(amt) from decompressing a whole chunk. The graybox capped read and the response-fingerprint path
 # need it; 1.x has no such buffer, so a downgrade would silently reopen decompression amplification (RM-065).
 urllib3>=2.6.0
+# RM-338: PDF digital-signature check on agreement uploads (integrity only, no trust chain); tested at 0.38.2.
+pyhanko==0.38.2

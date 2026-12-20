@@ -8,6 +8,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.services import data_maintenance
+from .signed_pdf_fixture import signed_variant
 from .contract_fixture import install_contract
 from .test_execution_binding_models import binding_payload
 from .test_framework_manifest import static_dir
@@ -755,7 +756,7 @@ class TestDataMaintenance(unittest.TestCase):
       generated_at="2026-10-07T10:00:00Z")
     self.assertTrue(generated["success"], generated)
     for number, kind in enumerate(("contract", "framework_agreement", "data_handling")):
-      raw = b"%PDF-1.7\n%" + kind.encode() + b"\n%%EOF\n"
+      raw = signed_variant(kind)
       uploaded = self.plugin.upload_tenant_draft_document(self.actor, draft_id, kind, f"{kind}.pdf",
                                                           base64.b64encode(raw).decode("ascii"))
       self.assertTrue(uploaded["success"], uploaded)
