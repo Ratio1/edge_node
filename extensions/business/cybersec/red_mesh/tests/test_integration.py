@@ -1834,11 +1834,18 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.return_value = True
 
     # Live hset has keys for this job and another
-    plugin.chainstore_hgetall.return_value = {
+    rows = {
       "job-1:node-A": {"progress": 100},
       "job-1:node-B": {"progress": 50},
       "job-2:node-C": {"progress": 30},
     }
+    plugin.chainstore_hgetall.side_effect = lambda *, hkey: dict(rows)
+
+    def confirmed_hset(*, hkey, key, value):  # a confirmed tombstone, and the row reads back gone
+      if value is None:
+        rows.pop(key, None)
+      return True
+    plugin.chainstore_hset.side_effect = confirmed_hset
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
 
     result = _purge_job_service(plugin, "job-1")

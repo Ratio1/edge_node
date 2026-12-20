@@ -115,7 +115,11 @@ def drain(owner, sink, tenant_ids):
   store = JobStateRepository(owner)
   changed = []
   for tenant_id in tenant_ids:
-    for key, row in store.list_attest(tenant_id).items():
+    rows = store.list_attest(tenant_id)
+    for entry in event_index(rows).values():  # an index entry without a row (a crash between the two writes)
+      if entry.get("node") == owner.ee_addr and not _is_row(entry["hash"], rows.get(entry["hash"])):
+        rows[entry["hash"]] = _row(tenant_id, entry)  # written by `_advance` when the row changes
+    for key, row in rows.items():
       if _is_row(key, row) and row.get("node") == owner.ee_addr and row["status"] in (QUEUED, SENT):
         try:
           if _advance(store, tenant_id, key, sink, row):

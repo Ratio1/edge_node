@@ -648,6 +648,10 @@
       "params": []
     },
     {
+      "code": "node_ip_mismatch",
+      "params": []
+    },
+    {
       "code": "not_available",
       "params": [
         "job_id"
@@ -956,6 +960,10 @@
     },
     {
       "code": "sharing_group_rejected",
+      "params": []
+    },
+    {
+      "code": "signature_check_unavailable",
       "params": []
     },
     {

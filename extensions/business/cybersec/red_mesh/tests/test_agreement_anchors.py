@@ -28,6 +28,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2.outbox import drain, e
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkReverted
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy import engagement_drafts
+from extensions.business.cybersec.red_mesh.tenancy.administration import administration_unavailable
 from extensions.business.cybersec.red_mesh.repositories.cstore import AttestationStoreError
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 
@@ -286,6 +287,21 @@ class TestLifecycleGuards(_AnchorCase):
     ok(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"))
 
 
+  def test_a_resume_is_refused_and_keeps_suspended_at_when_the_pre_call_answers_503(self):
+    for failing in ("authorize_engagement_operation", "get_engagement"):
+      tenant_id, engagement_id, _ = self.tenant_with_engagement()
+      with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+        ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+      suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
+      real = self.plugin._call_tenant_administration
+      outage = lambda op, actor, _real=real, _failing=failing, **kw: (
+        administration_unavailable() if op == _failing else _real(op, actor, **kw))
+      with patch.object(self.plugin, "_call_tenant_administration", side_effect=outage):
+        refused(self, self.plugin.resume_engagement(self.actor, tenant_id, engagement_id, "go"), 503, "unavailable")
+      row = self.repo.get("engagement", tenant_id, engagement_id)
+      self.assertEqual((row["suspended_at"], row.get("resumed_at")), (suspended_at, None), failing)
+
+
 class TestLifecycleAnchors(_AnchorCase):
   def test_two_suspend_resume_cycles_a_stop_all_and_a_revoke_each_anchor_once_after_the_activation(self):
     tenant_id, engagement_id, activation = self.tenant_with_engagement()
@@ -363,6 +379,55 @@ class TestLifecycleAnchors(_AnchorCase):
     self.assertFalse(self.repo.get("engagement", tenant_id, engagement_id)["active"])
     self.assertIn("%s:%s:suspended:%s" % (tenant_id, engagement_id, suspended_at),
                   [data.get("event_key") for event, data in self.events if event.startswith("attestation_anchor_")])
+
+  def test_a_replacement_that_revokes_goes_ahead_during_the_outage_and_logs_the_suspend_key(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+      suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
+      draft_id = ok(self, self.plugin.create_engagement_draft(
+        self.actor, tenant_id, str(uuid4()), "Replacement", supersedes=engagement_id))["engagement_draft_id"]
+      self.fill(draft_id)
+      self.generate_pack(draft_id)
+      ok(self, self.upload_pack(draft_id))
+      ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id, revoke_superseded=True))
+    self.assertFalse(self.repo.get("engagement", tenant_id, engagement_id)["active"])
+    self.assertIn("%s:%s:suspended:%s" % (tenant_id, engagement_id, suspended_at),
+                  [data.get("event_key") for event, data in self.events if event.startswith("attestation_anchor_")])
+
+  def test_a_stop_all_goes_ahead_during_the_outage_and_logs_the_suspend_key(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+      suspended_at = self.repo.get("engagement", tenant_id, engagement_id)["suspended_at"]
+      with patch(PLUGIN + ".serve_stop_all", lambda owner, data: data):
+        ok(self, self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt"))
+    self.assertIn("%s:%s:suspended:%s" % (tenant_id, engagement_id, suspended_at),
+                  [data.get("event_key") for event, data in self.events if event.startswith("attestation_anchor_")])
+
+  def test_a_suspend_is_refused_and_changes_nothing_when_the_pre_call_answers_503(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+    before = dict(self.repo.get("engagement", tenant_id, engagement_id))
+    real = self.plugin._call_tenant_administration
+    for failing in ("authorize_engagement_operation", "get_engagement"):
+      outage = lambda op, actor, _real=real, _failing=failing, **kw: (
+        administration_unavailable() if op == _failing else _real(op, actor, **kw))
+      with patch.object(self.plugin, "_call_tenant_administration", side_effect=outage):
+        refused(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "again"), 503, "unavailable")
+      self.assertEqual(self.repo.get("engagement", tenant_id, engagement_id), before, failing)
+
+  def test_an_amendment_is_refused_and_moves_nothing_while_a_suspend_cannot_be_anchored(self):
+    tenant_id, old_id, _ = self.tenant_with_engagement()
+    second = self.ready_contract(tenant_id, [SHARED_C])
+    self.copy(tenant_id, old_id, second)
+    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, old_id, "pause"))
+      before = dict(self.repo.get("engagement", tenant_id, old_id))
+      refused(self, self.activate_contract(tenant_id, second), 503, "unavailable")
+    self.assertEqual(self.repo.get("engagement", tenant_id, old_id), before)
+    ok(self, self.activate_contract(tenant_id, second))  # the outage over
 
   def test_an_anchor_failure_never_fails_the_transition_and_the_next_call_recovers_in_order(self):
     with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):

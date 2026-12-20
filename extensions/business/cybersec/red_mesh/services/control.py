@@ -19,7 +19,7 @@ from ..tenancy.effects import EffectState
 from . import checkpoint
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
-from .report_upload import delete_job_signed_reports, signed_report_cids
+from .report_upload import delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable, signed_report_cids
 from .state_machine import is_terminal_job_status, set_job_status
 
 
@@ -423,7 +423,23 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
   _job_repo(owner).legacy_delete_job_triage(job_id)
   _job_repo(owner).delete_job_rulebook_reviews(job_id)
   _job_repo(owner).delete_job_report_review(job_id)
-  delete_job_signed_reports(owner, job_id)
+  rows_state = delete_job_signed_reports(owner, job_id)
+  if rows_state != "gone":
+    # Never success: the job record stays, so the purge is retried and the rows go with it.
+    owner.P(f"Purge incomplete: signed-report rows of {job_id} not confirmed deleted ({rows_state}). CStore kept.", color='r')
+    _save_progress()
+    partial = {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": deleted,
+      "cids_failed": 1,
+      "cids_total": len(cids),
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Signed-report rows could not be deleted. Retry purge later.",
+    }
+    if rows_state == "unobservable":
+      partial["tombstone_peer_unconfirmed"] = True
+    return partial
   _delete_job_record(owner, job_id)
   owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=None)
 
@@ -627,6 +643,8 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
 
   cfg_instance_id = owner.cfg_instance_id
   prefix = f"{job_id}:"
+  report_rows_failed = report_rows_tombstoned = False
+  forget_confirmed_hashes(job_id)
 
   for hkey in (
     f"{cfg_instance_id}:live",
@@ -644,13 +662,28 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
       errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
       continue
     if not isinstance(rows, dict):
+      if hkey.endswith((":report_signed", ":report_hash")):  # a failed read is no evidence the rows are gone
+        errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": "unreadable"})
+        report_rows_failed = True
       continue
     for key in list(rows):
       if isinstance(key, str) and key.startswith(prefix):
         try:
-          owner.chainstore_hset(hkey=hkey, key=key, value=None)
+          report_rows_tombstoned = report_rows_tombstoned or hkey.endswith((":report_signed", ":report_hash"))
+          if owner.chainstore_hset(hkey=hkey, key=key, value=None) is not True and hkey.endswith((":report_signed", ":report_hash")):
+            # An unconfirmed tombstone of a report row: the job record stays so the purge is retried.
+            errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": "unconfirmed"})
+            report_rows_failed = True
         except Exception as exc:
           errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
+
+  if not report_rows_failed and report_rows_tombstoned and report_rows_readable(owner, job_id) != "gone":
+    # A tombstone `True` is local: a row that still reads back, or cannot be read, is not a delete.
+    errors.append({"job_id": job_id, "scope": "report_rows", "error": "purge_item_failed", "detail": "tombstone_peer_unconfirmed"})
+    report_rows_failed = True
+
+  if report_rows_failed:
+    return cids_deleted, cids_failed + 1
 
   # The progress row is the only pointer to a recorded child whose parent is gone: keep it until those
   # children are deleted, so a later purge-all can retry them.

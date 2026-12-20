@@ -32,12 +32,13 @@ from ..tenancy.identity import canonical_account_id
 HASH_LIMIT = 50  # recorded hashes per pass
 KIND = "redmesh_signed_report"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_CONFIRMED_HASHES = set()  # simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
 _CHILD = Path(__file__).parents[1] / "report_identify.py"  # a script path, replaced in tests; red_mesh has no package init
 
 
 _STATUS = {"report_job_unknown": 404, "report_pass_unknown": 404, "report_not_found": 404, "report_file_unavailable": 503,
            "report_identity_conflict": 409, "report_job_mismatch": 409, "report_hash_conflict": 409,
-           "report_hash_limit": 409, "job_not_finalized": 409}
+           "report_hash_limit": 409, "job_not_finalized": 409, "too_large": 413}
 
 
 def refusal(code, status=None):
@@ -93,7 +94,12 @@ def record_report_hash(owner, job_id, pass_nr, sha256, *, checked_job, actor, te
         return refusal("report_hash_limit")
       entries.append({"sha256": sha256, "tenant_id": tenant_id, "actor": canonical_account_id(actor) or actor,
                       "at": _utc_timestamp(_owner_time(owner))})
-      owner.chainstore_hset(hkey=hkey, key=key, value=entries)
+    confirmed = (hkey, key, sha256)
+    if known is None or confirmed not in _CONFIRMED_HASHES:
+      # A known entry may be only local (an earlier write timed out on the peers): write it again before answering.
+      if owner.chainstore_hset(hkey=hkey, key=key, value=entries) is not True:
+        return refusal("unavailable", 503)  # unconfirmed: never answer recorded
+      _CONFIRMED_HASHES.add(confirmed)
   return {"status": "ok", "recorded": True}
 
 
@@ -163,7 +169,8 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
   """File one verified, identified upload as the next revision of its pass; a retry with the same request id is a replay.
 
   Order: R1FS file, then the revision row (`anchor_state: pending`; the anchor is a later phase). A row
-  that cannot be written deletes the file again, so a retry leaves no orphan."""
+  that fails with an error deletes the file again; an unconfirmed write keeps it (the row may have landed) and
+  answers 503, so the retry with the same request id replays the row or files the same content again."""
   pass_nr = identity["pass_nr"]
   job_specs, refused = _job_for(owner, job_id, checked_job, "tenant_bound", checked_raise=False)
   if refused:
@@ -181,6 +188,8 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       return refusal("report_job_unknown")
     for row in _job_rows(owner, job_id):
       if request_id and row.get("request_id") == request_id and row.get("tenant_id") == tenant_id:
+        if _file_bytes(documents, row) is None:  # a row without its file is not a filed revision
+          return refusal("report_file_unavailable")
         return {"status": "ok", "idempotent_replay": True, **_public(row)}
     existing = _revisions(owner, job_id, pass_nr)
     matched = (_matched_download(owner, document.raw, job_id, pass_nr, tenant_id)
@@ -201,7 +210,8 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       ledger.checkpoint()
     row["cid"] = documents.put(envelope)
     try:
-      owner.chainstore_hset(hkey=_hkeys(owner)[1], key=f"{job_id}:{pass_nr}:{revision}", value=row)
+      if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=f"{job_id}:{pass_nr}:{revision}", value=row) is not True:
+        return refusal("unavailable", 503)  # the row may be live on a peer: keep the file
     except Exception:
       try:
         if row["cid"] not in filed:  # equal content may share a CID with a filed revision
@@ -223,18 +233,27 @@ def list_signed_reports(owner, job_id, *, tenant_id):
           "signed_reports": sorted(mine, key=lambda r: (-r["pass_nr"], -r["revision"]))}
 
 
-def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id):
-  """The stored file of one revision (the latest of the pass when `revision` is None), re-hashed on the way out."""
-  rows = [row for row in _revisions(owner, job_id, pass_nr) if row.get("tenant_id") == tenant_id]
-  row = next((r for r in reversed(rows) if revision is None or r["revision"] == revision), None)
-  if row is None:
-    return refusal("report_not_found")
+def _file_bytes(documents, row):
+  """The stored envelope of a revision when it is there and re-hashes to the row's sha256, else None."""
   envelope = documents.get(row["cid"])
   try:
     raw = base64.b64decode(envelope.get("content_b64") or "", validate=True) if envelope else b""
   except ValueError:
     raw = b""
-  if hashlib.sha256(raw).hexdigest() != row["sha256"]:
+  return envelope if hashlib.sha256(raw).hexdigest() == row["sha256"] else None
+
+
+def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id):
+  """The stored file of one revision (the latest of the pass when `revision` is None), re-hashed on the way out."""
+  mine = [row for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id]
+  if pass_nr is None:  # omitted: the latest pass that has a revision
+    pass_nr = max((row["pass_nr"] for row in mine), default=None)
+  rows = sorted((row for row in mine if row.get("pass_nr") == pass_nr), key=lambda row: row["revision"])
+  row = next((r for r in reversed(rows) if revision is None or r["revision"] == revision), None)
+  if row is None:
+    return refusal("report_not_found")
+  envelope = _file_bytes(documents, row)
+  if envelope is None:
     return refusal("report_file_unavailable")
   return {"status": "ok", **_public(row), "content_b64": envelope["content_b64"]}
 
@@ -244,13 +263,45 @@ def signed_report_cids(owner, job_id):
   return [row["cid"] for row in _job_rows(owner, job_id) if isinstance(row.get("cid"), str)]
 
 
-def delete_job_signed_reports(owner, job_id):
-  """Drop a job's revision rows and hash index rows (the files go through the purge's CID set)."""
+def report_rows_readable(owner, job_id):
+  """After a tombstone: `"readable"` when a row of the job still reads back, `"unobservable"` when the rows cannot
+  be read, else `"gone"`. A tombstone `True` is a local deletion, so the peers are asked through a read."""
   for hkey in _hkeys(owner):
-    for key in list((owner.chainstore_hgetall(hkey=hkey) or {})):
-      if str(key).startswith(f"{job_id}:"):
-        owner.chainstore_hset(hkey=hkey, key=key, value=None)
+    try:
+      rows = owner.chainstore_hgetall(hkey=hkey)
+    except Exception:  # noqa: BLE001 - the read is the evidence; a failure is no evidence
+      return "unobservable"
+    if not isinstance(rows, dict):  # None is a failed read, not an empty hash
+      return "unobservable"
+    if any(value is not None and str(key).startswith(f"{job_id}:") for key, value in rows.items()):  # a tombstone keeps its key
+      return "readable"
+  return "gone"
 
 
-__all__ = ["check_upload", "delete_job_signed_reports", "list_signed_reports", "read_signed_report",
-           "record_report_hash", "signed_report_cids", "store_signed_report"]
+def forget_confirmed_hashes(job_id):
+  """Drop the confirmed-write cache of a purged job, so a restored row is written to the peers again."""
+  _CONFIRMED_HASHES.difference_update({entry for entry in list(_CONFIRMED_HASHES) if entry[1].startswith(f"{job_id}:")})
+
+
+def delete_job_signed_reports(owner, job_id):
+  """Drop a job's revision rows and hash index rows (the files go through the purge's CID set).
+  `"gone"` only when every tombstone was confirmed and a read back shows no row; `"failed"` when a tombstone was
+  not confirmed or a row still reads; `"unobservable"` when the read back cannot see the rows."""
+  confirmed, tombstoned = True, False
+  forget_confirmed_hashes(job_id)
+  for hkey in _hkeys(owner):
+    rows = owner.chainstore_hgetall(hkey=hkey)
+    if not isinstance(rows, dict):
+      return "unobservable"
+    for key, value in list(rows.items()):
+      if value is not None and str(key).startswith(f"{job_id}:"):
+        tombstoned = True
+        confirmed = owner.chainstore_hset(hkey=hkey, key=key, value=None) is True and confirmed
+  if not confirmed:
+    return "failed"
+  after = report_rows_readable(owner, job_id) if tombstoned else "gone"
+  return {"readable": "failed"}.get(after, after)
+
+
+__all__ = ["check_upload", "delete_job_signed_reports", "forget_confirmed_hashes", "list_signed_reports", "read_signed_report",
+           "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report"]

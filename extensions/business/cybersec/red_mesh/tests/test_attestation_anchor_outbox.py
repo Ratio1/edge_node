@@ -211,6 +211,16 @@ class TestOutbox(unittest.TestCase):
     self.assertEqual(again["hash"], first["hash"])
     self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
 
+  def test_a_drain_finishes_an_index_entry_whose_row_was_never_written_and_leaves_another_nodes_alone(self):
+    mine = event(self.owner, event_key="mine")
+    other = event(FakeOwner(self.owner.store, addr="0xai_other"), event_key="other", subject_id="job-2")
+    for hash_hex in (mine["hash"], other["hash"]):
+      del self.owner.store["cstore"]["jobs:attest:t:t1"][hash_hex]  # a crash between the index and the row
+    drain(self.owner, self.sink, ["t1"])
+    self.assertEqual(self.sink.sends, [mine["hash"]])
+    self.assertEqual(self.owner.store["cstore"]["jobs:attest:t:t1"][mine["hash"]]["status"], "sent")
+    self.assertNotIn(other["hash"], self.owner.store["cstore"]["jobs:attest:t:t1"])
+
   def test_confirm_failure_keeps_tx_hash_and_other_tenants_advance(self):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")
