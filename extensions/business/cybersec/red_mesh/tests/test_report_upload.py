@@ -1439,6 +1439,24 @@ class TestRequestIdActorAndDuplicate(unittest.TestCase):
       self.assertNotIn("request_ids", replay)
       self.assertEqual(len(listing(fx, tenant)["signed_reports"]), 1)
 
+  def test_an_alias_write_that_stays_unconfirmed_answers_503_until_confirmed_and_then_binds_the_id(self):
+    with reviewer() as (fx, tenant):
+      pdf = sign(build_report(label="x"))
+      upload(fx, tenant, pdf, request_id="id1")
+      real = fx.owner.chainstore_hset
+      def lands_unconfirmed(**kw):  # the alias row reaches the local store, the peers never answer
+        real(**kw)
+        return False
+      fx.owner.chainstore_hset = lands_unconfirmed
+      for _ in range(2):  # the first answer and the retry while the peers are still silent
+        result = upload(fx, tenant, pdf, request_id="id2")
+        self.assertEqual((result.get("success"), result.get("status_code")), (False, 503), result)
+      writes = []
+      fx.owner.chainstore_hset = lambda **kw: writes.append(kw["value"]) or real(**kw)
+      retry = upload(fx, tenant, pdf, request_id="id2")
+      self.assertEqual((retry["revision"], retry["idempotent_replay"]), (1, True))
+      self.assertIn("id2", writes[-1]["request_ids"])  # the confirmed write carried the alias
+
 
 class TestReuploadOfAnOlderRevision(unittest.TestCase):
 

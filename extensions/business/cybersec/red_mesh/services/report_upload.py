@@ -305,8 +305,10 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
         return refusal("report_file_unavailable")
       # The row may be only local (its first write timed out): write it again, and answer 200 only once confirmed.
       rkey = f"{job_id}:{replayed['pass_nr']}:{replayed['revision']}"
-      confirmed = (_hkeys(owner)[1], rkey, replayed["sha256"])
-      if bound or confirmed not in _CONFIRMED_HASHES:
+      # An alias row is confirmed per alias set: the revision's own confirmed write does not cover a new request id.
+      aliases = ",".join(replayed.get("request_ids", ()))
+      confirmed = (_hkeys(owner)[1], rkey, f"{replayed['sha256']}|{aliases}" if aliases else replayed["sha256"])
+      if confirmed not in _CONFIRMED_HASHES:
         if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=rkey, value=replayed) is not True:
           return refusal("unavailable", 503)
         _CONFIRMED_HASHES.add(confirmed)
