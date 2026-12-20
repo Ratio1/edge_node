@@ -483,12 +483,12 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.anchors(), {})
     self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
 
-  def test_a_failed_attach_after_the_anchor_leaves_one_queued_row_and_no_file(self):
+  def test_a_failed_attach_leaves_no_anchor_row_no_body_and_no_file(self):
     self.service.attach_account_certificate = lambda *args, **kwargs: refused_result
     result = self.upload()
     self.assertFalse(result["success"])
     self.assertEqual(self.documents.envelopes, {})
-    self.assertEqual([row["status"] for row in self.anchors().values()], ["queued"])
+    self.assertEqual(self.anchors(), {})  # attach first: no body naming the person for a certificate never attached
 
   def test_an_anchor_write_failure_discards_the_file_and_a_refused_caller_leaves_no_row(self):
     hset = self.plugin.chainstore_hset
@@ -588,6 +588,11 @@ class TestCertificates(_ProfileCase):
     ok(self, self.upload(actor="tadmin", account_id="tuser"))
     (row,) = self.anchors().values()
     self.assertEqual(self.r1fs.bodies[row["cid"]]["payload"]["person_id"], "tuser")
+
+  def test_a_deployment_without_a_key_attaches_the_certificate_and_marks_it_disabled(self):
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": ""}
+    profile = ok(self, self.upload())
+    self.assertEqual((profile["qualifications"][0]["certificate"]["anchorStatus"], self.anchors()), ("disabled", {}))
 
   def test_a_certificate_without_an_anchor_row_has_no_status(self):
     ok(self, self.upload())

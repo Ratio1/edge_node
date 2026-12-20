@@ -745,7 +745,9 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     self.assertEqual(len(self.store.writes), writes + 1)
     self.assertIn(result["engagementId"], json.dumps(list(JobStateRepository(self.plugin).list_attest(tenant_id).values())))
     self.assertEqual([event for event, _ in self.events], ["engagement_created"])
-    refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 404, "not_found")
+    # a retry after the row is gone answers the same engagement, not 404, and still audits nothing
+    self.assertEqual(ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id)), result)
+    self.assertEqual([event for event, _ in self.events], ["engagement_created"])
 
   def test_a_pack_uploader_must_hold_the_platform_role(self):
     _, tenant_id = self.active_tenant()
@@ -1419,6 +1421,14 @@ class TestEngagementReplacement(_EngagementDraftCase):
     self.assertEqual([(event, details["engagement_id"]) for event, details in self.events],
                      [("engagement_revoked", self.old_id)])
 
+  def test_an_activation_takes_its_times_from_the_draft_row_so_every_writer_stamps_the_same(self):
+    engagement_draft_id = self.replacement()
+    stamped = self.stored_child(engagement_draft_id)["updated_at"]
+    ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id, revoke_superseded=True))
+    new = self.engagement("en_" + engagement_draft_id[4:])
+    # the anchored times (activation, the revoke of the replaced one) come from stored rows, not a writer's clock
+    self.assertEqual((new["created_at"], self.engagement(self.old_id)["revoked_at"]), (stamped, stamped))
+
   def test_a_crash_before_the_draft_delete_is_audited_by_the_call_that_crashed(self):
     engagement_draft_id = self.replacement()
     new_id = "en_" + engagement_draft_id[4:]
@@ -1433,11 +1443,11 @@ class TestEngagementReplacement(_EngagementDraftCase):
       refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id, revoke_superseded=True),
               503, "unavailable")
     audited = [(event, details["engagement_id"], details.get("reason")) for event, details in self.events]
-    # The change is audited before the draft delete; the replay that finishes it audits the revoke again (at least once).
+    # The change is audited before the draft delete; the replay that finishes it audits nothing again.
     self.assertEqual((self.read(self.old_id)["active"], audited), (False, [
       ("engagement_created", new_id, None), ("engagement_revoked", self.old_id, "Replaced by " + new_id)]))
     ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id))
-    self.assertEqual([event for event, _ in self.events[len(audited):]], ["engagement_revoked"])
+    self.assertEqual([event for event, _ in self.events[len(audited):]], [])
 
   def test_a_revoke_that_lands_before_the_link_write_is_kept(self):
     engagement_draft_id = self.replacement()

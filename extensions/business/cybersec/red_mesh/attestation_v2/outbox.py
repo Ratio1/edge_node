@@ -36,13 +36,23 @@ def _confirmed(owner):
 
 
 def known_anchor(owner, tenant_id, event_key, row):
-  """`row` (the stored value of the event's field) when it is an anchor, written again first unless this process has
-  seen it confirmed (a write that timed out may be local only); None when the event has no anchor yet."""
+  """The event's anchor when `row` (a value read for its field, possibly a while ago) is one, else None (no anchor yet).
+
+  Unless this process has seen the row confirmed (a write that timed out may be local only), the field is read again
+  and written back only when it still holds exactly `row`: a row another writer advanced (sent, a tx hash) or erased
+  since `row` was read is never written over. The advanced row is answered as it is; an erased one answers None.
+  simplicity: read-then-write is not atomic in CStore, a send landing between the two is overwritten by the identical
+  pre-send copy for one tick; revisit when CStore has a compare-and-set."""
   if not _is_row(row):
     return None
-  if (tenant_id, str(event_key)) not in _confirmed(owner):
-    JobStateRepository(owner).put_attest(tenant_id, event_key, row)
-    _confirmed(owner).add((tenant_id, str(event_key)))
+  if (tenant_id, str(event_key)) in _confirmed(owner):
+    return row
+  store = JobStateRepository(owner)
+  current = store.get_attest(tenant_id, event_key)
+  if current != row:
+    return current if _is_row(current) else None
+  store.put_attest(tenant_id, event_key, row)
+  _confirmed(owner).add((tenant_id, str(event_key)))
   return row
 
 
@@ -57,8 +67,9 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   its way to the chain). `account_id` is the person the anchor belongs to; with `created_at` (the event time) it is
   row metadata only, never in the body, so erasure and the upload rate limit find an account's anchors.
 
-  simplicity: two nodes writing one event at the same moment each pin a body (same content, its own CID) and the row
-  names one; the other stays pinned unreferenced; revisit when R1FS can add with a fixed CID.
+  A row that landed while the body was stored wins and the body this call stored is unpinned.
+  simplicity: two writers that both pass that check in the same instant each pin a body (same content, its own CID)
+  and the row names one; the other stays pinned unreferenced; revisit when R1FS can add with a fixed CID.
   """
   secret = attestation_secret(owner)
   if secret is None:
@@ -77,6 +88,14 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   cid = artifacts.put_json(body)  # R1FS first: a row always has its body
   if not cid:
     raise AttestationStoreError("Attestation body was not stored in R1FS")
+  raced = store.get_attest(tenant_id, event_key)  # another writer may have landed while the body was stored
+  if _is_row(raced):
+    if raced.get("cid") != cid:
+      try:
+        artifacts.delete(cid, purge=True)  # the row names the other writer's body: ours would be an orphan
+      except Exception:
+        pass  # best effort, as below
+    return known_anchor(owner, tenant_id, event_key, raced)
   try:
     row = store.put_attest(tenant_id, event_key, {
       "hash": hash_hex, "cid": cid, "tx_hash": None, "status": QUEUED, "attempts": 0, "last_error": None,
@@ -193,7 +212,17 @@ def _advance(store, sink, row):
   or keys and the row is replicated. A sink error leaves the row where it was; the tick goes on.
   """
   before = dict(row)
-  put = lambda: store.put_attest(row["tenant_id"], row["event_key"], row)
+
+  def put(expected):
+    """Persist `row` only while the stored row is still `expected`: an erase (row gone or marked) or another node's
+    step in between is never written over, so an erased row is not brought back. simplicity: read-then-write, as
+    `known_anchor`; the per-process erase lock does not cover drain; revisit when RM-344 lands."""
+    if store.get_attest(row["tenant_id"], row["event_key"]) != expected:
+      return False
+    store.put_attest(row["tenant_id"], row["event_key"], row)
+    return True
+  if store.get_attest(row["tenant_id"], row["event_key"]) != before:
+    return False  # erased or moved on since the listing: never sent from a stale copy
   if row["status"] == QUEUED:
     try:
       row["tx_hash"] = sink.send(row["hash"], row["category"], row["event_type"], row["item_type"])
@@ -207,8 +236,8 @@ def _advance(store, sink, row):
     except Exception as exc:  # transient or unexpected: retry on the next tick
       row["attempts"] += 1
       row["last_error"] = type(exc).__name__
-    if row != before:
-      put()  # the tx hash is stored before confirm can fail
+    if row != before and not put(before):  # the tx hash is stored before confirm can fail
+      return False
   if row["status"] == SENT:
     mid = dict(row)
     try:
@@ -216,6 +245,7 @@ def _advance(store, sink, row):
         row["status"], row["last_error"] = ANCHORED, None
     except Exception as exc:
       row["last_error"] = type(exc).__name__
-    if row != mid:
-      put()
+    if row != mid and not put(mid):
+      row.clear()
+      row.update(mid)  # what this tick stored, not the step it could not
   return row != before

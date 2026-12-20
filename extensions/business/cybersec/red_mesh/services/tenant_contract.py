@@ -189,11 +189,14 @@ def check_signed_pdf(document):
 def document_signer(documents, ref):
   """RM-338. The signers recorded in the envelope behind a bound document reference: a list of
   `{fingerprint, subject}`, or None for a file uploaded before the check (or one not gated). Read
-  from the stored envelope; the file is never verified again."""
+  once from the stored envelope; the file is never verified again. An envelope that cannot be read
+  raises (503), never None: an outage must not read as an unsigned file."""
   if ref.get("store") != documents.name:
     raise ContractRefused(503, "unavailable")
   envelope = documents.get(ref["ref"])
-  signer = envelope.get("signer") if isinstance(envelope, dict) else None
+  if not isinstance(envelope, dict):
+    raise ContractRefused(503, "unavailable")
+  signer = envelope.get("signer")
   return signer if isinstance(signer, list) else None
 
 

@@ -797,7 +797,16 @@ class TestAnyNodeAnchors(_AnchorCase):
       self.plugin._agreement_reconcile_thread.join(10)
     self.assertIn(activation, self.keys(tenant_id))
 
-  def run_process_tick(self):
+  def test_an_anchor_pass_that_cannot_start_never_keeps_the_tick_from_halting_jobs(self):
+    halted = []
+
+    def no_thread(*args, **kwargs):
+      raise RuntimeError("can't start new thread")
+    with patch(PLUGIN + ".AGREEMENT_RECONCILE_SECONDS", 0), patch(PLUGIN + ".threading.Thread.start", no_thread):
+      self.run_process_tick(halt=lambda owner: halted.append(owner))
+    self.assertEqual(halted, [self.plugin])
+
+  def run_process_tick(self, halt=lambda owner: None):
     """`process()` as the plugin loop runs it, with every other duty of the loop stubbed out."""
     cls = type(self.plugin)
     self.plugin.time = time.time
@@ -813,6 +822,61 @@ class TestAnyNodeAnchors(_AnchorCase):
     for name in plain:
       setattr(self.plugin, name, lambda *args, **kwargs: None)
     with patch.multiple(cls, **{name: lambda *args, **kwargs: None for name in others}), \
-         patch(PLUGIN + ".halt_local_engagement_jobs", lambda owner: None), \
+         patch(PLUGIN + ".halt_local_engagement_jobs", halt), \
          patch(PLUGIN + ".BasePlugin.process", lambda owner: None, create=True):
       cls.process(self.plugin)
+
+
+class TestAnchorInputsAndScope(_AnchorCase):
+  def test_a_draft_whose_engagement_is_live_cannot_drop_or_replace_its_signed_pack(self):
+    tenant_id = self.plain_tenant()
+    draft_id = self.ready_child(tenant_id)
+    with patch.object(JobStateRepository, "put_attest", side_effect=AttestationStoreError("unconfirmed")):
+      refused(self, self.plugin.activate_engagement_draft(self.actor, draft_id), 503, "unavailable")
+    pack = self.stored_child(draft_id)["document"]["document"]["ref"]
+    refused(self, self.update_child(draft_id, {"document": {"state": "missing"}}), 409, "draft_locked")
+    refused(self, self.upload_pack(draft_id), 409, "draft_locked")
+    self.assertIn(pack, self.documents.envelopes)  # the live engagement's agreement file stays pinned
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertIn("%s:%s:activated:1" % (tenant_id, "en_" + draft_id[4:]), self.keys(tenant_id))
+
+  def test_a_signed_envelope_is_read_once_per_anchor_so_a_later_outage_cannot_anchor_an_empty_signer(self):
+    tenant_id = self.plain_tenant()
+    ref = self.upload_document(tenant_id, "agreement", "Letter", signed_variant("letter"))
+    real_get, armed, reads = self.documents.get, [], []
+
+    def get(key):  # from the anchor pass on, the first read works and any later one times out
+      if armed and key == ref:
+        reads.append(key)
+        if len(reads) > 1:
+          return None
+      return real_get(key)
+    self.documents.get = get
+    with patch(PLUGIN + ".agreement_events", lambda facts: armed.append(1) or agreement_events(facts)):
+      created = ok(self, self.engagement(tenant_id, document_refs=[ref]))
+    self.assertEqual(len(reads), 1)
+    self.assertTrue(self.body(tenant_id, "%s:ed_1:activated:1" % created["engagementId"])["payload"]["signer"])
+
+  def test_an_engagement_whose_anchor_cannot_be_written_never_fails_another_engagements_requests(self):
+    tenant_id = self.plain_tenant()
+    ref = self.upload_document(tenant_id, "agreement", "Letter", signed_variant("letter"))
+    real_get, gone = self.documents.get, []
+    # bound while readable, then its envelope is gone for good: that engagement's own anchor fails on every call
+    self.documents.get = lambda key: None if key == ref and gone else real_get(key)
+    with patch(PLUGIN + ".agreement_events", lambda facts: gone.append(1) or agreement_events(facts)):
+      refused(self, self.engagement(tenant_id, document_refs=[ref]), 503, "unavailable")
+    stuck = self.repo.list_engagements(tenant_id)[0]["engagement_id"]
+    other = ok(self, self.engagement(tenant_id))["engagementId"]  # another engagement of the same tenant
+    ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, other, "why"))
+    refused(self, self.plugin.suspend_engagement(self.actor, tenant_id, stuck, "why"), 503, "unavailable")
+    self.assertIn("%s:ed_1:activated:1" % stuck, self.failed_keys())
+
+  def test_a_deployment_without_a_key_says_so_on_its_replies_and_logs_it_once(self):
+    logged = []
+    self.plugin.P = lambda message, **kwargs: logged.append(message)
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": ""}
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    listed = self.plugin.list_supporting_documents(self.actor, tenant_id, engagement_id)
+    self.assertEqual((listed["success"], listed["anchorStatus"]), (True, "disabled"))
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(len([message for message in logged if "ATTESTATION.PRIVATE_KEY" in message]), 1)

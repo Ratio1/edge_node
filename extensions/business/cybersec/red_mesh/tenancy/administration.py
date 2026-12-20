@@ -1556,9 +1556,11 @@ class TenantAdministrationService:
   def _with_assets(record, assets):
     return {**record, "assets": assets, "engagement_hash": engagement_hash({**record, "assets": assets})}
 
-  def _engagement_record(self, account, tenant_id, request_id, request, contract_sha256, documents, supersedes):
+  def _engagement_record(self, account, tenant_id, request_id, request, contract_sha256, documents, supersedes,
+                         created_at=None):
     """The stored row of a new engagement, hashed; `request` is `_engagement_request`'s answer and
-    `documents` the verified references in the order they are numbered."""
+    `documents` the verified references in the order they are numbered. `created_at` is a stored time the
+    event fixes (a draft's), so two writers of one activation write one row; None: this writer's clock."""
     engagement_id = engagement_id_for(request_id)
     intent = {"namespace": self.store.namespace, "tenant_id": tenant_id, "engagement_id": engagement_id,
               "request_id": request_id, "created_by": account.account_id, "request": request}
@@ -1574,7 +1576,7 @@ class TenantAdministrationService:
       "assets": request["assets"],
       **{key: request[key] for key in ROE_RECORD_KEYS if key in request},
       "active": True, "created_by": account.account_id,
-      "created_at": datetime.now(timezone.utc).isoformat(),
+      "created_at": created_at or datetime.now(timezone.utc).isoformat(),
       "create_intent_digest": canonical_digest(intent),
     }
     record["engagement_hash"] = engagement_hash(record)
@@ -3016,8 +3018,14 @@ class TenantAdministrationService:
         raise AdministrationDenied(409, "draft_locked")
 
   def _unlocked_engagement_draft(self, engagement_draft_id):
+    """A draft that may still change. Once its engagement exists the row is the activation's own until the replay
+    deletes it: its packs are the live engagement's files, so no edit, upload or delete may touch them."""
     row = self._engagement_draft(engagement_draft_id)
     self._parent_unlocked(row["parent"])
+    tenant_id = row["parent"].get("tenant_id")
+    if tenant_id is not None and self.store.get(
+        "engagement", tenant_id, engagement_id_for(engagement_draft_id[4:])) is not None:
+      raise AdministrationDenied(409, "draft_locked")
     return row
 
   def _engagement_draft_parent(self, value, present=True):
@@ -3635,25 +3643,42 @@ class TenantAdministrationService:
     """RM-248: the steps after the replacement row `new` is written, each skipped once done, so a
     replayed activation finishes what a crash left. The old engagement gets `superseded_by` and,
     with `revoke_superseded`, is revoked "Replaced by <new id>" in the same write (a revoke ends a
-    suspend). Answers the old row's read when it carries this replacement's revoke (the plugin audits
-    it): a replay after a crash before the draft delete audits it again, at least once overall."""
+    suspend). Answers the old row's read only when this call wrote the revoke (the plugin audits it), so a
+    replay never audits it twice; a crash between the write and the audit loses that audit, as for every
+    transition (`engagement_stop.py`)."""
     tenant_id, new_id = new["tenant_id"], new["engagement_id"]
     old = self.store.get("engagement", tenant_id, new["supersedes"]) if "supersedes" in new else None
     if old is None or old.get("superseded_by") not in (None, new_id):
       return None
     wanted, reason = new.get("revoke_superseded") is True, "Replaced by " + new_id
     if old.get("superseded_by") == new_id and not (wanted and old["active"]):
-      return self._engagement_row(old) if wanted and old.get("revoke_reason") == reason else None
+      return None
     # Read again just before the write: a revoke that landed meanwhile is kept, never written back active.
     old = self.store.get("engagement", tenant_id, old["engagement_id"])
     revoke = wanted and old["active"]
     record = {**old, "superseded_by": new_id}
     if revoke:
       record = {**{key: value for key, value in record.items() if key not in SUSPEND_STATE_KEYS},
-                "active": False, "revoked_by": new["created_by"], "revoked_at": datetime.now(timezone.utc).isoformat(),
+                # the replacement's own time, not this writer's clock: the revoke anchor is a function of the rows
+                "active": False, "revoked_by": new["created_by"], "revoked_at": new["created_at"],
                 "revoke_reason": reason}
     self.store.put("engagement", tenant_id, old["engagement_id"], record=record)
     return self._engagement_row(self.store.get("engagement", tenant_id, old["engagement_id"])) if revoke else None
+
+  def _activated_without_draft(self, actor, engagement_draft_id):
+    """`(tenant_id, engagement row)` when the draft row is gone and the engagement it made exists (a retry of an
+    activation another call finished), for a caller who may read that tenant; else None (the draft decides)."""
+    if not engagement_drafts.valid_engagement_draft_id(engagement_draft_id) or self.store.get(
+        "engagement_draft", engagement_draft_id) is not None:
+      return None
+    engagement_id = engagement_id_for(engagement_draft_id[4:])
+    for raw in self.store.raw_rows("engagement"):
+      if raw.get("engagement_id") == engagement_id and isinstance(raw.get("tenant_id"), str):
+        existing = self.store.get("engagement", raw["tenant_id"], engagement_id)
+        if existing is not None:
+          self._authorized_tenant(actor, raw["tenant_id"])
+          return raw["tenant_id"], existing
+    return None
 
   @_endpoint
   def activate_engagement_draft(self, actor, engagement_draft_id, documents=None, revoke_superseded=False,
@@ -3683,6 +3708,11 @@ class TenantAdministrationService:
     delete (the replay), so the caller can write what the engagement owes while a retry still finds the draft.
     """
     account = self._actor(actor, creator=True)
+    row = None if preflight or amendment else self._activated_without_draft(actor, engagement_draft_id)
+    if isinstance(row, tuple):  # the draft is gone and its engagement exists: an earlier call finished
+      tenant_id, existing = row
+      return {"engagementId": existing["engagement_id"], "tenantId": tenant_id, "replayed": True,
+              "engagementHash": existing["engagement_hash"], "actor": account.account_id, "revoked": None}
     row = self._engagement_draft(engagement_draft_id)
     if "draft_id" in row["parent"]:
       raise AdministrationDenied(409, "parent_not_active")
@@ -3758,7 +3788,10 @@ class TenantAdministrationService:
         raise AdministrationDenied(400, exc.code) from None
     if preflight:
       return None
-    record = self._engagement_record(account, tenant_id, request_id, request, contract_sha256, packs, supersedes)
+    # The draft's last stored write is the activation time: two backends activating the same draft from replicas
+    # that both lack the engagement row stamp the same time, so the row and its anchors agree whoever wins.
+    record = self._engagement_record(account, tenant_id, request_id, request, contract_sha256, packs, supersedes,
+                                     created_at=row["updated_at"])
     # The draft's own copies (already validated by `completeness`); the library is not read.
     stored = normalize_engagement_assets([with_scope(entry) for entry in row["assets"]])
     self._exclusions_checked(stored, request.get("exclusions"))
@@ -3990,8 +4023,8 @@ class TenantAdministrationService:
       replaced = {"contract_superseded_by": contract_id}
     else:
       blocks = {**blocks, row["supersedes"]: {**blocks[row["supersedes"]], "superseded_by": contract_id}}
-    now = datetime.now(timezone.utc).isoformat()
-    block = tenant_contracts.block_for(row, row["document"], row["generated"], account.account_id, now)
+    # The draft's last stored write, not this writer's clock: the contract's anchors are a function of the rows.
+    block = tenant_contracts.block_for(row, row["document"], row["generated"], account.account_id, row["updated_at"])
     self.store.put("tenant", tenant_id, record={**tenant, **replaced, "contracts": {**blocks, contract_id: block}})
     return self._amendment_writes(actor, account, tenant_id, contract_id, copies or {})
 

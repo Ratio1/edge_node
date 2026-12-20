@@ -9,7 +9,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2 import (
 from extensions.business.cybersec.red_mesh.attestation_v2.body import (
   build_body, canonical_bytes, event_salt, hash_body, keccak256, link_hash,
 )
-from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestation_dto
+from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestation_dto, erase_person, known_anchor
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError
 
 ROWS = "jobs:attest:rows"
@@ -142,24 +142,45 @@ class TestOutbox(unittest.TestCase):
   def rows(self):
     return self.owner.store["cstore"].get(ROWS, {})
 
-  def test_two_nodes_writing_one_event_at_once_leave_one_row_with_one_hash(self):
+  def test_two_nodes_writing_one_event_at_once_leave_one_row_with_one_hash_and_one_body(self):
     node2 = FakeOwner(self.owner.store, addr="0xai_node2")
-    gate = threading.Barrier(2, timeout=5)
-    for node in (self.owner, node2):
-      real_add = node.add_json
-      node.add_json = lambda payload, real_add=real_add, **kwargs: gate.wait() is None or real_add(payload, **kwargs)
+    started, done = threading.Event(), threading.Event()
+    real_add = node2.add_json
+    # node2 has read "no row" and is storing its body while the first node writes the whole anchor
+    node2.add_json = lambda payload, **kwargs: (started.set(), done.wait(5), real_add(payload, **kwargs))[2]
     results = []
-    threads = [threading.Thread(target=lambda node=node: results.append(event(node))) for node in (self.owner, node2)]
-    for thread in threads:
-      thread.start()
-    for thread in threads:
-      thread.join(10)
+    thread = threading.Thread(target=lambda: results.append(event(node2)))
+    thread.start()
+    started.wait(5)
+    results.append(event(self.owner))
+    done.set()
+    thread.join(10)
     self.assertEqual(len(self.rows()), 1)
     self.assertEqual(len({result["hash"] for result in results}), 1)
-    bodies = list(self.owner.store["r1fs"].values())
-    self.assertEqual((len(bodies), bodies[0] == bodies[1]), (2, True))  # each node pinned the same body
-    strip = lambda row: {key: value for key, value in row.items() if key != "cid"}
-    self.assertEqual(strip(results[0]), strip(results[1]))  # the rows differ in the CID R1FS gave each body only
+    row = next(iter(self.rows().values()))
+    # the node that lost the race unpinned its own copy: the one body left is the one the row names
+    self.assertEqual(list(self.owner.store["r1fs"]), [row["cid"]])
+    self.assertEqual(results[0], results[1])
+
+  def test_a_stale_copy_read_before_another_node_sent_the_row_never_overwrites_its_tx_hash(self):
+    stale = event(self.owner)  # a copy read by a node that then restarted and has confirmed nothing
+    drain(self.owner, self.sink)
+    sent = dict(next(iter(self.rows().values())))
+    self.assertTrue(sent["tx_hash"])
+    self.assertEqual(known_anchor(FakeOwner(self.owner.store), "t1", "k", stale), sent)
+    self.assertEqual(next(iter(self.rows().values())), sent)
+
+  def test_a_row_erased_while_drain_sends_it_is_not_brought_back(self):
+    event(self.owner, account_id="acc")
+    owner = self.owner
+
+    class ErasingSink(FakeAnchorSink):
+      def send(self, *args):
+        erase_person(owner, "t1", "acc")  # the purge lands between the listing and the step's write
+        return super().send(*args)
+    drain(self.owner, ErasingSink())
+    self.assertEqual({key: value for key, value in self.rows().items() if value is not None}, {})
+    self.assertEqual(self.owner.store["r1fs"], {})
 
   def test_a_node_finishing_an_event_another_node_crashed_on_writes_the_body_that_node_would_have(self):
     real_add = self.owner.add_json
