@@ -91,6 +91,26 @@ class JobStateRepository:
       raise AttestationStoreError("Attestation outbox write was not confirmed")
     return value
 
+  # RM-335 anchor intents: one hkey for the deployment; a request queues the anchors it owes here, the node
+  # named in `owner` drains them. A field is `<tenant>\x1f<event key>`; the hkey holds no outbox rows.
+  def intent_hkey(self):
+    return f"{self.owner.cfg_instance_id}:attest:intents"
+
+  @staticmethod
+  def intent_field(tenant_id, event_key):
+    return f"{tenant_id}\x1f{event_key}"
+
+  def list_intents(self):
+    return self.owner.chainstore_hgetall(hkey=self.intent_hkey()) or {}
+
+  def put_intent(self, tenant_id, event_key, value):
+    if self.owner.chainstore_hset(hkey=self.intent_hkey(), key=self.intent_field(tenant_id, event_key), value=value) is not True:
+      raise AttestationStoreError("Attestation intent write was not confirmed")
+
+  def delete_intent(self, tenant_id, event_key):
+    if self.owner.chainstore_hset(hkey=self.intent_hkey(), key=self.intent_field(tenant_id, event_key), value=None) is not True:
+      raise AttestationStoreError("Attestation intent delete was not confirmed")
+
   @staticmethod
   def _scope_part(value):
     if not isinstance(value, str) or not value.strip() or "\x1f" in value:

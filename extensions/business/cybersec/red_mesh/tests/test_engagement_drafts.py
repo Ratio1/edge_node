@@ -740,8 +740,8 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     self.assertEqual(result, {"engagementId": "en_" + engagement_draft_id[4:], "replayed": True})
     self.assertIsNone(self.stored_child(engagement_draft_id))
     self.assertEqual(len(self.engagement_rows()), 1)
-    # The replay only removed the row (one tombstone); the engagement's anchor is the process loop's, not the request's.
-    self.assertEqual(len(self.store.writes), writes + 1)
+    # The replay removed the row (one tombstone) and queued the engagement's missing anchor (one intent); the anchor itself is the process loop's.
+    self.assertEqual(len(self.store.writes), writes + 2)
     self.assertEqual(self.events, [])
     refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 404, "not_found")
 

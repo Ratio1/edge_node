@@ -272,6 +272,7 @@ class Inventory:
       names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}",
                     f"{self._instance}:attest:t:{tenant}"])
     names.append(f"{self._instance}:attest:t:deployment")  # RM-342: qualification anchors have no tenant
+    names.append(f"{self._instance}:attest:intents")  # RM-335: anchors a request queued for its node to write
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
     names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
@@ -500,6 +501,8 @@ class Inventory:
     if triage:
       return self._triage_class(*triage, field, value)
     if self._attest_tenant(hkey) is not None:
+      return (CURRENT, "") if isinstance(value, dict) else (OLD, "unrecognized")
+    if hkey == f"{self._instance}:attest:intents":
       return (CURRENT, "") if isinstance(value, dict) else (OLD, "unrecognized")
     if hkey == f"{self._instance}:node_info":
       return (CURRENT, "") if isinstance(value, dict) and set(value) == {"ip", "published_at"} else (OLD, "unrecognized")

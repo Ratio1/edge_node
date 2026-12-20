@@ -129,25 +129,38 @@ def _nodes(entry):
   return [{"address": node["node_address"], "ip": entry["node_ips"].get(node["node_address"])} for node in entry["nodes"]]
 
 
-def agreement_events(facts, signer_of):
+def build_payload(spec, depends, signer_of):
+  """The anchor payload of one event from its `spec`, a plain dict that survives a CStore round trip, so the
+  event can be queued by a request and built later by the node that drains it. `signer_of(ref)` reads the file."""
+  kind = spec["kind"]
+  if kind == "file":
+    return {"parent_id": spec["parent_id"], "file_sha256": spec["ref"]["sha256"], **_signer(signer_of, spec["ref"])}
+  if kind == "main":
+    ref = spec["ref"]
+    return {"version": spec["version"], "nodes": spec["nodes"],
+            **({"document_sha256": ref["sha256"]} if ref is not None else {}), **_signer(signer_of, ref)}
+  if kind == "withdrawn":
+    return {"parent_id": spec["parent_id"], "file_sha256": spec["file_sha256"], "depends_on": depends}
+  return {"depends_on": depends}  # follow: a lifecycle step
+
+
+def agreement_events(facts):
   """The events the rows call for, predecessors first. Each is `{key, scope, subject_id, event_type,
-  item_type, depends, build}`; `build(depends_hash)` makes the payload. `scope` is the contract or engagement the event belongs to; `depends` the key it follows."""
+  item_type, depends, at, spec}`, plain data (`build_payload(spec, depends_hash, signer_of)` makes the payload).
+  `scope` is the contract or engagement the event belongs to; `depends` the key it follows."""
   tenant_id, events = facts["tenantId"], []
 
-  def add(key, scope, subject_id, event_type, item_type, build, depends=None, at=None):
+  def add(key, scope, subject_id, event_type, item_type, spec, depends=None, at=None):
     events.append({"key": key, "scope": scope, "subject_id": subject_id, "event_type": event_type,
-                   "item_type": item_type, "depends": depends, "build": build, "at": at})
+                   "item_type": item_type, "depends": depends, "spec": spec, "at": at})
 
   def file_event(owner_id, document_id, ref, event, kind):
-    def build(_):
-      return {"parent_id": owner_id, "file_sha256": ref["sha256"], **_signer(signer_of, ref)}
-    add(document_key(owner_id, document_id, event), owner_id, document_id, event, _DOCUMENT_ITEMS[kind], build)
+    add(document_key(owner_id, document_id, event), owner_id, document_id, event, _DOCUMENT_ITEMS[kind],
+        {"kind": "file", "parent_id": owner_id, "ref": ref})
 
   def main_event(subject_id, item_type, entry, ref):
-    def build(_):
-      return {"version": entry["version"], "nodes": _nodes(entry),
-              **({"document_sha256": ref["sha256"]} if ref is not None else {}), **_signer(signer_of, ref)}
-    add(activation_key(tenant_id, subject_id, entry["version"]), subject_id, subject_id, "activated", item_type, build)
+    add(activation_key(tenant_id, subject_id, entry["version"]), subject_id, subject_id, "activated", item_type,
+        {"kind": "main", "version": entry["version"], "nodes": _nodes(entry), "ref": ref})
 
   times = {}
   for contract in facts["contracts"]:
@@ -174,12 +187,11 @@ def agreement_events(facts, signer_of):
     if not is_v2(engagement["at"]):
       continue
     scope, activated = engagement["id"], activation_key(tenant_id, engagement["id"], _ENGAGEMENT_VERSION)
-    follow = lambda depends: {"depends_on": depends}
     for step in engagement["suspension_log"]:  # every transition, anchored with the time it happened (owner Q8)
       add(f"{tenant_id}:{scope}:{step['event']}:{step['at']}", scope, scope, step["event"], "engagement",
-          follow, activated, at=step["at"])
+          {"kind": "follow"}, activated, at=step["at"])
     if not engagement["active"]:
-      add(f"{tenant_id}:{scope}:revoked:1", scope, scope, "revoked", "engagement", follow, activated)
+      add(f"{tenant_id}:{scope}:revoked:1", scope, scope, "revoked", "engagement", {"kind": "follow"}, activated)
   for row in facts["supporting"]:
     event = upload_event(row, times)
     if row["withdrawn"] is None or event is None:
@@ -187,8 +199,7 @@ def agreement_events(facts, signer_of):
     upload = document_key(row["owner_id"], row["document_id"], event)
     add(document_key(row["owner_id"], row["document_id"], "withdrawn"), row["owner_id"], row["document_id"],
         "withdrawn", _DOCUMENT_ITEMS[row["kind"]],
-        lambda depends, row=row: {"parent_id": row["owner_id"], "file_sha256": row["ref"]["sha256"],
-                                  "depends_on": depends}, upload)
+        {"kind": "withdrawn", "parent_id": row["owner_id"], "file_sha256": row["ref"]["sha256"]}, upload)
   return events
 
 
