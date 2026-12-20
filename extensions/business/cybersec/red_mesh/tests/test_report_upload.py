@@ -580,49 +580,69 @@ class TestUpload(unittest.TestCase):
       original = build_report()
       self.assertTrue(record(fx, tenant, original)["recorded"])
       report_upload._CONFIRMED_HASHES.clear()  # a restart
-      rows = fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_hash")
       real_hget, real_hset = fx.owner.chainstore_hget, fx.owner.chainstore_hset
-      def purged_first(**kw):  # the purge lands after hash_index read the rows, before the re-confirm reads
+      entries = real_hget(hkey=f"{fx.owner.cfg_instance_id}:report_hash", key="job-1:1")
+      def purged_first(**kw):  # the purge lands after the caller read the row, before the re-confirm reads
         fx.store.jobs.pop("job-1")
         real_hset(hkey=kw["hkey"], key=kw["key"], value=None)
         return real_hget(**kw)
       fx.owner.chainstore_hget = purged_first
       writes = mock.Mock(wraps=real_hset)
       fx.owner.chainstore_hset = writes
-      with mock.patch.object(fx.owner, "chainstore_hgetall", return_value=rows):
-        self.assertEqual(report_upload.hash_index(fx.owner, tenant, confirmed_only=True), {})
+      hkey = f"{fx.owner.cfg_instance_id}:report_hash"
+      self.assertEqual(report_upload._confirmed_hashes(fx.owner, hkey, "job-1:1", entries, [sha(original)]), set())
       writes.assert_not_called()
       fx.owner.chainstore_hget = real_hget
-      self.assertIsNone(real_hget(hkey=f"{fx.owner.cfg_instance_id}:report_hash", key="job-1:1"))
+      self.assertIsNone(real_hget(hkey=hkey, key="job-1:1"))
 
-  def test_an_upload_after_a_restart_reconfirms_only_the_row_of_the_uploaded_hash_for_its_own_tenant(self):
+  def test_the_hash_index_holds_only_the_callers_tenant_even_when_another_tenant_recorded_the_uploaded_hash(self):
     with reviewer() as (fx, tenant):
       original = build_report()
-      self.assertTrue(record(fx, tenant, original)["recorded"])
       other = second_tenant(fx)
       hkey = f"{fx.owner.cfg_instance_id}:report_hash"
-      for job_id, who, sha_ in (("job-2", other, "b" * 64), ("job-3", tenant, "c" * 64)):
-        fx.store.jobs[job_id] = deepcopy(fx.store.jobs["job-1"])
-        fx.owner.chainstore_hset(hkey=hkey, key=f"{job_id}:1", value=[{"sha256": sha_, "tenant_id": who, "actor": "x", "at": "t"}])
-      report_upload._CONFIRMED_HASHES.clear()  # a restart
-      real_hset = fx.owner.chainstore_hset
-      writes = mock.Mock(wraps=real_hset)
-      fx.owner.chainstore_hset = writes
-      self.assertEqual(report_upload.hash_index(fx.owner, tenant, confirmed_only=True, raw=original), {sha(original): ("job-1", 1)})
-      self.assertEqual([call.kwargs["key"] for call in writes.call_args_list], ["job-1:1"])
+      fx.store.jobs["job-2"] = deepcopy(fx.store.jobs["job-1"])
+      fx.owner.chainstore_hset(hkey=hkey, key="job-2:1", value=[{"sha256": sha(original), "tenant_id": other, "actor": "x", "at": "t"}])
+      self.assertEqual(report_upload.hash_index(fx.owner, tenant, raw=original), {})
+      self.assertEqual(report_upload.hash_index(fx.owner, other, raw=original), {sha(original): ("job-2", 1)})
 
-  def test_a_confirmed_hash_keeps_its_attribution_when_a_sibling_hash_of_the_row_is_unconfirmed(self):
+  def test_a_confirmed_hash_keeps_its_attribution_when_a_sibling_matching_hash_of_the_row_is_unconfirmed(self):
     with reviewer() as (fx, tenant):
       original = build_report()
       self.assertTrue(record(fx, tenant, original)["recorded"])
-      other = second_tenant(fx)
       hkey, key = f"{fx.owner.cfg_instance_id}:report_hash", "job-1:1"
-      entries = fx.owner.chainstore_hget(hkey=hkey, key=key) + [{"sha256": "b" * 64, "tenant_id": other, "actor": "x", "at": "t"}]
+      sibling = sha(original + b"\n")  # the same file with a newline after its %%EOF: a second candidate
+      entries = [{"sha256": sibling, "tenant_id": tenant, "actor": "x", "at": "t"}] + fx.owner.chainstore_hget(hkey=hkey, key=key)
       fx.owner.chainstore_hset(hkey=hkey, key=key, value=entries)
       report_upload._CONFIRMED_HASHES.clear()
-      report_upload._CONFIRMED_HASHES.add((hkey, key, sha(original)))  # A's hash was confirmed; B's was not
+      report_upload._CONFIRMED_HASHES.add((hkey, key, sha(original)))  # the original was confirmed; the sibling was not
       fx.owner.chainstore_hset = lambda **kw: False
-      self.assertEqual(report_upload.hash_index(fx.owner, tenant, confirmed_only=True, raw=original), {sha(original): ("job-1", 1)})
+      matched = report_upload._matched_download(fx.owner, original + b"\n", "job-1", 1, tenant)
+      self.assertEqual(matched["sha256"], sha(original))
+
+  def test_a_registration_that_answered_503_stays_unattributed_even_when_the_peers_recover_before_the_upload(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      real = fx.owner.chainstore_hset
+      fx.owner.chainstore_hset = lambda **kw: (real(**kw) and False) if kw["hkey"].endswith(":report_hash") else real(**kw)  # lands locally, unconfirmed
+      self.assertEqual(record(fx, tenant, original).get("status_code"), 503)
+      fx.owner.chainstore_hset = real  # the peers are back by the time of the upload
+      result = upload(fx, tenant, sign(original))
+      self.assertNotEqual(result["identified_by"], "generated_hash")
+      self.assertFalse(result["download_recorded"])
+      self.assertTrue(record(fx, tenant, original)["recorded"])  # a confirmed retry registers it again
+      self.assertEqual(upload(fx, tenant, sign(original), request_id="b")["identified_by"], "generated_hash")
+
+  def test_the_hash_confirmation_wait_comes_after_the_bounded_identification(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      self.assertTrue(record(fx, tenant, original)["recorded"])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart: the cold hash needs a peer wait
+      order = []
+      real_identify, real_hset = report_upload.identify_report, fx.owner.chainstore_hset
+      with mock.patch.object(report_upload, "identify_report", side_effect=lambda *a: order.append("identify") or real_identify(*a)):
+        fx.owner.chainstore_hset = lambda **kw: order.append("peer wait") or real_hset(**kw)
+        upload(fx, tenant, sign(original))
+      self.assertEqual(order[:2], ["identify", "peer wait"])
 
   def test_a_replay_whose_file_is_gone_is_not_a_success(self):
     with reviewer() as (fx, tenant):
@@ -816,7 +836,7 @@ class TestAnchor(unittest.TestCase):
     with reviewer() as (fx, tenant):
       hkey = f"{fx.owner.cfg_instance_id}:report_signed"
       with self.unconfirmed_upload(fx, tenant):
-        report_upload.delete_job_signed_reports(fx.owner, "job-1")
+        report_upload.delete_job_signed_reports(fx.owner, "job-1", report_upload.signed_report_cids(fx.owner, "job-1"))
       with anchoring() as anchors:
         self.assertEqual(listing(fx, tenant)["signed_reports"], [])
         self.assertEqual(anchors.calls, [])
@@ -1163,11 +1183,36 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
     self.assertNotEqual(errors, [])
     self.assertIn(("job-1", None), [(e.get("job_id"), None) for e in errors])
 
+  def test_a_live_signed_row_the_listing_missed_keeps_its_row_and_its_file_when_the_getter_recovers_before_the_tombstone(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    for purge in (lambda owner, record: control.purge_job(owner, "job-1")["status"],
+                  lambda owner, record: ("partial" if control._force_purge_job(owner, "job-1", record, [])[1] else "success")):
+      owner, record, base = self._owner(set())
+      real = owner.chainstore_hgetall
+      seen = []
+      def flaky(hkey, **kw):  # the first read of the signed rows is a failed getter (every row None); later reads recover
+        rows = real(hkey, **kw)
+        if hkey.endswith(":report_signed") and not seen:
+          seen.append(hkey)
+          return {key: None for key in rows}
+        return rows
+      owner.chainstore_hgetall = flaky
+      self.assertEqual(purge(owner, record), "partial")
+      self.assertEqual(real(f"{base}:report_signed")["job-1:1:1"]["cid"], "QmSigned1")  # row and pointer stay
+      self.assertIn("job-1", owner.hashes["inst"])
+
+  def test_a_none_row_that_this_purge_did_not_tombstone_is_not_gone(self):
+    with reviewer() as (fx, tenant):
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      fx.owner.chainstore_hgetall = lambda hkey, **kw: {"job-1:1:1": None}
+      self.assertEqual(report_upload.report_rows_readable(fx.owner, "job-1"), "unobservable")
+      self.assertEqual(report_upload.report_rows_readable(fx.owner, "job-1", {(f"{fx.owner.cfg_instance_id}:report_hash", "job-1:1:1"), (hkey, "job-1:1:1")}), "gone")
+
   def test_a_purge_forgets_the_confirmed_hashes_so_a_later_local_only_write_answers_503(self):
     with reviewer() as (fx, tenant):
       raw = build_report()
       self.assertTrue(record(fx, tenant, raw)["recorded"])
-      self.assertEqual(report_upload.delete_job_signed_reports(fx.owner, "job-1"), "gone")
+      self.assertEqual(report_upload.delete_job_signed_reports(fx.owner, "job-1", report_upload.signed_report_cids(fx.owner, "job-1")), "gone")
       real = fx.owner.chainstore_hset
       def lands_unconfirmed(**kw):
         real(**kw)

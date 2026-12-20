@@ -1806,6 +1806,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.side_effect = [True, Exception("disk error")]
 
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+    plugin.chainstore_hgetall.return_value = {}  # no signed-report rows: an unreadable store would keep the job instead
 
     result = _purge_job_service(plugin, "job-1")
     self.assertEqual(result["status"], "partial")
@@ -1839,7 +1840,7 @@ class TestPhase14Purge(unittest.TestCase):
       "job-1:node-B": {"progress": 50},
       "job-2:node-C": {"progress": 30},
     }
-    plugin.chainstore_hgetall.side_effect = lambda *, hkey: dict(rows)
+    plugin.chainstore_hgetall.side_effect = lambda *, hkey: {} if "report_" in hkey else dict(rows)  # the report stores hold no rows of this job
 
     def confirmed_hset(*, hkey, key, value):  # a confirmed tombstone, and the row reads back gone
       if value is None:

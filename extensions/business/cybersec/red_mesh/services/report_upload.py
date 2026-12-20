@@ -41,6 +41,7 @@ _ANCHORING = set()  # revision keys being anchored by this process; a second anc
 _SETTLED = {}  # revision guard -> the `queued` status this process wrote and saw confirmed; any other `queued` row is due again (a restart empties this)
 _ANCHORING_GUARD = threading.Lock()  # guards both sets; cleared per job on purge
 _CONFIRMED_HASHES = set()  # (hkey, key, sha256) of hash rows and revision rows whose write was confirmed. simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
+_UNREGISTERED = set()  # (hkey, key, sha256) whose registration answered 503 here: never attributed until a registration is confirmed
 _CHILD = Path(__file__).parents[1] / "report_identify.py"  # a script path, replaced in tests; red_mesh has no package init
 
 
@@ -64,29 +65,31 @@ def _pass_known(job_specs, pass_nr):
 
 # -- download hashes ---------------------------------------------------------------------------
 
-def _row_confirmed(owner, hkey, key, entries, wanted):
-  """True when the `wanted` hashes of this row are confirmed: seen so by this process, else the row is written once
-  more (the write is idempotent) and confirmed now. Confirmation is per hash: a sibling hash of the row that is
-  unconfirmed does not hide a confirmed one. A restart empties the set; a row the peers still do not confirm stays unconfirmed."""
-  shas = [entry.get("sha256") for entry in entries if isinstance(entry, dict)]
-  if all((hkey, str(key), sha) in _CONFIRMED_HASHES for sha in wanted):
-    return True
+def _confirmed_hashes(owner, hkey, key, entries, wanted):
+  """The subset of `wanted` hashes of this row that is confirmed: seen so by this process, else the row is written once
+  more (the write is idempotent) and the answer is the confirmation. Confirmation is per hash: a sibling hash that
+  is unconfirmed does not hide a confirmed one. A hash whose registration answered 503 in this process is never
+  confirmed here: the caller was told it did not register. A restart empties both sets."""
+  wanted = {sha for sha in wanted if (hkey, str(key), sha) not in _UNREGISTERED}
+  settled = {sha for sha in wanted if (hkey, str(key), sha) in _CONFIRMED_HASHES}
+  if settled == wanted:
+    return settled
   job_id = str(key).rpartition(":")[0]
   with _submission_lock(owner, job_id, "report_hash"):
     # The purge holds this lock: read again, so a job or row purged since the caller's read is not written back.
     current = owner.chainstore_hget(hkey=hkey, key=key)
     if not isinstance(owner._get_job_from_cstore(job_id), dict) or current != entries:
-      return False
+      return settled
     if owner.chainstore_hset(hkey=hkey, key=key, value=entries) is not True:
-      return False
-    _CONFIRMED_HASHES.update((hkey, str(key), sha) for sha in shas)
-  return True
+      return settled
+    _CONFIRMED_HASHES.update((hkey, str(key), entry.get("sha256")) for entry in entries
+                             if isinstance(entry, dict) and (hkey, str(key), entry.get("sha256")) not in _UNREGISTERED)
+  return wanted
 
 
-def hash_index(owner, tenant_id, confirmed_only=False, raw=None):
-  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes; `confirmed_only` keeps the confirmed ones
-  (an unconfirmed registration answered 503, so it must not attribute a report). With `raw`, only the hashes of
-  that file's `%%EOF` candidates: a row is confirmed again only when it holds the caller's tenant's entry for one.
+def hash_index(owner, tenant_id, raw=None):
+  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes, no peer wait. With `raw`, only the hashes of
+  that file's `%%EOF` candidates. A hash found here is attributed only after `_matched_download` confirms it.
 
   simplicity: one hgetall per upload or record; revisit when recorded passes pass a few thousand."""
   hkey = _hkeys(owner)[0]
@@ -97,10 +100,8 @@ def hash_index(owner, tenant_id, confirmed_only=False, raw=None):
     job_id, _, pass_nr = str(key).rpartition(":")
     if not isinstance(entries, list) or not pass_nr.isdigit():
       continue
-    mine = [entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id
-            and (wanted is None or entry.get("sha256") in wanted)]  # the tenant filter comes before any re-confirm
-    if mine and (not confirmed_only or _row_confirmed(owner, hkey, key, entries, [entry.get("sha256") for entry in mine])):
-      index.update({entry.get("sha256"): (job_id, int(pass_nr)) for entry in mine})
+    index.update({entry.get("sha256"): (job_id, int(pass_nr)) for entry in entries if isinstance(entry, dict)
+                  and entry.get("tenant_id") == tenant_id and (wanted is None or entry.get("sha256") in wanted)})
   return index
 
 
@@ -132,7 +133,9 @@ def record_report_hash(owner, job_id, pass_nr, sha256, *, checked_job, actor, te
     if known is None or confirmed not in _CONFIRMED_HASHES:
       # A known entry may be only local (an earlier write timed out on the peers): write it again before answering.
       if owner.chainstore_hset(hkey=hkey, key=key, value=entries) is not True:
+        _UNREGISTERED.add(confirmed)
         return refusal("unavailable", 503)  # unconfirmed: never answer recorded
+      _UNREGISTERED.discard(confirmed)
       _CONFIRMED_HASHES.add(confirmed)
   return {"status": "ok", "recorded": True}
 
@@ -157,14 +160,19 @@ def identify_report(raw, hash_index):
   raise _Refused(outcome.get("refused", "report_unidentified"))
 
 
-def check_upload(raw_b64, filename, hash_index_reader):  # the reader takes the file's bytes
-  """Validate, gate and identify one upload: `(document, signers, identity)` or a typed refusal dict."""
+def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the reader takes the file's bytes
+  """Validate, gate and identify one upload: `(document, signers, identity)` or a typed refusal dict. A
+  `generated_hash` identity is confirmed after the bounded identification (`confirm(raw, identity)`, which may wait on
+  the peers); an unconfirmed one is identified again without the index, so a refused registration attributes nothing."""
   try:
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
       return refusal("too_large")
     signers = verify_signed_pdf(document.raw)
-    return document, signers, identify_report(document.raw, hash_index_reader(document.raw))
+    identity = identify_report(document.raw, hash_index_reader(document.raw))
+    if identity["identified_by"] == "generated_hash" and confirm and not confirm(document.raw, identity):
+      identity = identify_report(document.raw, {})
+    return document, signers, identity
   except AuthorizationUploadError as exc:
     return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
   except SignatureRefused as exc:
@@ -192,11 +200,9 @@ def _matched_download(owner, raw, job_id, pass_nr, tenant_id):
   if not isinstance(entries, list):
     return None
   hashes = {hashlib.sha256(raw[:stop]).hexdigest() for stop in _candidates(raw)}
-  matched = next((entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id
-                  and entry.get("sha256") in hashes), None)
-  if matched and not _row_confirmed(owner, hkey, key, entries, [matched["sha256"]]):
-    return None  # an unconfirmed registration attributes nothing
-  return matched
+  mine = [entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id and entry.get("sha256") in hashes]
+  confirmed = _confirmed_hashes(owner, hkey, key, entries, [entry["sha256"] for entry in mine]) if mine else set()
+  return next((entry for entry in mine if entry["sha256"] in confirmed), None)  # an unconfirmed registration attributes nothing
 
 
 def _public(row):
@@ -406,9 +412,11 @@ def signed_report_cids(owner, job_id):
   return [row["cid"] for row in live]
 
 
-def report_rows_readable(owner, job_id):
+def report_rows_readable(owner, job_id, tombstoned=()):
   """After a tombstone: `"readable"` when a row of the job still reads back, `"unobservable"` when the rows cannot
-  be read, else `"gone"`. A tombstone `True` is a local deletion, so the peers are asked through a read."""
+  be read, else `"gone"`. A tombstone `True` is a local deletion, so the peers are asked through a read. A `None`
+  value counts as gone only for a `(hkey, key)` in `tombstoned` (this purge wrote it): a getter that failed also
+  reads `None`, so any other `None` is unobservable."""
   for hkey in _hkeys(owner):
     try:
       rows = owner.chainstore_hgetall(hkey=hkey)
@@ -416,21 +424,34 @@ def report_rows_readable(owner, job_id):
       return "unobservable"
     if not isinstance(rows, dict):  # None is a failed read, not an empty hash
       return "unobservable"
-    if any(value is not None and str(key).startswith(f"{job_id}:") for key, value in rows.items()):  # a tombstone keeps its key
-      return "readable"
+    for key, value in rows.items():
+      if str(key).startswith(f"{job_id}:"):
+        if value is not None:
+          return "readable"
+        if (hkey, key) not in tombstoned:  # a tombstone keeps its key
+          return "unobservable"
   return "gone"
+
+
+def unlisted_signed_rows(rows, job_id, cids):
+  """Keys of the job's live signed rows whose file the purge did not collect: tombstoning one would drop the only
+  pointer to a PDF that stays in R1FS (a getter that failed at the listing and recovered since)."""
+  return [key for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is not None
+          and not (isinstance(row, dict) and row.get("cid") in cids)]
 
 
 def forget_confirmed_hashes(job_id):
   """Drop the confirmed-write cache of a purged job, so a restored row is written to the peers again."""
-  _CONFIRMED_HASHES.difference_update({entry for entry in list(_CONFIRMED_HASHES) if entry[1].startswith(f"{job_id}:")})
+  for hashes in (_CONFIRMED_HASHES, _UNREGISTERED):
+    hashes.difference_update({entry for entry in list(hashes) if entry[1].startswith(f"{job_id}:")})
 
 
-def delete_job_signed_reports(owner, job_id):
-  """Drop a job's revision rows and hash index rows (the files go through the purge's CID set).
+def delete_job_signed_reports(owner, job_id, cids=()):
+  """Drop a job's revision rows and hash index rows (the files go through the purge's CID set `cids`).
   `"gone"` only when every tombstone was confirmed and a read back shows no row; `"failed"` when a tombstone was
-  not confirmed or a row still reads; `"unobservable"` when the read back cannot see the rows."""
-  confirmed, tombstoned = True, False
+  not confirmed, a row still reads or a live row names a file the purge did not collect (nothing is tombstoned
+  then); `"unobservable"` when the read back cannot see the rows."""
+  confirmed, tombstoned = True, set()
   forget_confirmed_hashes(job_id)
   with _ANCHORING_GUARD:
     for guard in [g for g in _SETTLED if g[2].startswith(f"{job_id}:")]:
@@ -439,15 +460,17 @@ def delete_job_signed_reports(owner, job_id):
     rows = owner.chainstore_hgetall(hkey=hkey)
     if not isinstance(rows, dict):
       return "unobservable"
-    for key, value in list(rows.items()):
-      if value is not None and str(key).startswith(f"{job_id}:"):
-        tombstoned = True
+    if hkey == _hkeys(owner)[1] and unlisted_signed_rows(rows, job_id, set(cids)):
+      return "failed"
+    for key in list(rows):
+      if str(key).startswith(f"{job_id}:"):  # a `None` key too: a failed getter reads the same, so the write makes it ours
+        tombstoned.add((hkey, key))
         confirmed = owner.chainstore_hset(hkey=hkey, key=key, value=None) is True and confirmed
   if not confirmed:
     return "failed"
-  after = report_rows_readable(owner, job_id) if tombstoned else "gone"
+  after = report_rows_readable(owner, job_id, tombstoned) if tombstoned else "gone"
   return {"readable": "failed"}.get(after, after)
 
 
 __all__ = ["check_upload", "delete_job_signed_reports", "forget_confirmed_hashes", "list_signed_reports", "read_signed_report",
-           "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report", "sweep_pending"]
+           "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report", "sweep_pending", "unlisted_signed_rows"]
