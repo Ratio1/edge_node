@@ -85,6 +85,7 @@ _REQUESTER_FIELDS = (("request_actor", dict, None), ("tenant_id", str, None))
 _JOB_FIELD = (("job_id", str, _REQUIRED),)
 _READ_FIELDS = {
   "get_job_status": _JOB_FIELD + _REQUESTER_FIELDS,
+  "get_job_anchors": _JOB_FIELD + _REQUESTER_FIELDS,
   "get_job_data": _JOB_FIELD + _REQUESTER_FIELDS,
   "get_job_archive": _JOB_FIELD + (("summary_only", bool, False), ("pass_offset", int, 0),
                                   ("pass_limit", int, 0)) + _REQUESTER_FIELDS,

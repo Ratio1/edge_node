@@ -25,6 +25,7 @@ from ..models import (
   WorkerReportMeta,
   render_legacy_llm_fields,
 )
+from ..attestation_v2.scan_events import record_completed
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
 from ..tenancy.engagements import ROE_STRICT
@@ -723,6 +724,9 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
         "abort_reason_class": abort_state["abort_reason_class"],
       },
     )
+
+  if run_mode == RUN_MODE_SINGLEPASS or stop_scheduled or job_pass >= MAX_CONTINUOUS_PASSES:
+    record_completed(owner, job_specs, pass_nr=job_pass, report_cid=pass_window_report_refs["pass_report_cid"])  # RM-341: last pass; intent only, the tick anchors it
 
   if run_mode == RUN_MODE_SINGLEPASS:
     set_job_status(job_specs, JOB_STATUS_FINALIZED)

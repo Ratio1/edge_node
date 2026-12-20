@@ -45,6 +45,7 @@ from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
 from ..tenancy.engagements import (ROE_ENFORCEMENT_UNAVAILABLE, ROE_STRICT, SAFETY_PROFILES, SCAN_MODES,
                                    effective_credential_attempts, feature_ids_for_kind, ports_outside)
+from ..attestation_v2.scan_events import record_launched
 from ..tenancy.tenant_assets import ENVIRONMENT_POLICY, launch_environment
 from .soc_export_policy import required_soc_launch_error
 
@@ -1544,6 +1545,8 @@ def announce_launch(
         "error": "attestation_failed",
         "detail": "Required job-start blockchain attestation failed",
       }
+
+  record_launched(owner, job_specs, workers=workers, engagement=engagement)  # RM-341: intent only, persisted with the record below; the tick anchors it
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
   if callable(write_job_record):

@@ -91,7 +91,7 @@ def known_anchor(owner, tenant_id, event_key, row):
 
 
 def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_type, item_type, payload, occurred_at,
-                 account_id=None):
+                 account_id=None, display=None):
   """Write the anchor of one event once; returns its row once confirmed, or None when the deployment has no
   attestation key.
 
@@ -99,7 +99,8 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   within the tenant and `occurred_at` (ISO 8601) is when it happened, both read from the event's own record, so a
   retry, a crash recovery or another node builds the same body. A row already there is kept as it is (it may be on
   its way to the chain). `account_id` is the person the anchor belongs to; with `created_at` (the event time) it is
-  row metadata only, never in the body, so erasure finds an account's anchors.
+  row metadata only, never in the body, so erasure finds an account's anchors. `display` (small, JSON-safe, derived
+  from the event's facts alone, so every writer stores the same) is row metadata too, so a list read needs no body read.
 
   A row that landed while the body was stored wins and the body this call stored is unpinned.
   simplicity: two writers that both pass that check in the same instant each pin a body (same content, its own CID)
@@ -135,7 +136,8 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
       "hash": hash_hex, "cid": cid, "tx_hash": None, "status": QUEUED, "attempts": 0, "last_error": None,
       "tenant_id": tenant_id, "event_key": str(event_key), "subject_id": subject_id,
       "category": codes_[0], "event_type": codes_[1], "item_type": codes_[2],
-      "account_id": account_id, "created_at": int(_utc(occurred_at).timestamp())})
+      "account_id": account_id, "created_at": int(_utc(occurred_at).timestamp()),
+      **({"display": display} if display is not None else {})})
   except Exception:
     # A body no row names is found by no purge: unpin it unless the row landed here after all (then it is kept).
     # simplicity: a process that dies between the two writes leaves the body pinned; revisit when R1FS bodies of

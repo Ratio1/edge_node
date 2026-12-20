@@ -1,0 +1,481 @@
+"""RM-341 phase 1: scan lifecycle anchors (launched, stopped, completed, verdict) through the RM-337 outbox.
+
+The steps only record intents; the plugin tick (`scan_events.sweep`) anchors them."""
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
+from .test_attestation_anchor_outbox import FakeOwner
+from . import test_api
+from extensions.business.cybersec.red_mesh.attestation_v2 import list_anchors, read_body
+from extensions.business.cybersec.red_mesh.attestation_v2 import scan_events
+from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.services import control, finalization, launch_api
+
+BINDING = test_api._bound_context(candidates=("0xai_node1",)).build_binding("0xai_node1", ["0xai_node1"]).to_dict()
+TENANT = BINDING["tenant_id"]
+
+
+def _owner(store=None):
+  owner = FakeOwner(store)
+  owner.P = MagicMock()
+  owner.clock = 0.0
+
+  def tick():  # every call is past the sweep throttle
+    owner.clock += 100
+    return owner.clock
+  owner.time = tick
+  return owner
+
+
+def _job(scan_type="network", **extra):
+  return {"job_id": "job-1", "launcher": "0xai_node1", "scan_type": scan_type, "execution_binding": dict(BINDING), **extra}
+
+
+def _full_body(owner, row, tenant_id=TENANT):
+  return json.loads(read_body(owner, tenant_id, row["event_key"]))
+
+
+def _body(owner, row):
+  return _full_body(owner, row)["payload"]
+
+
+def _store_job(owner, job):
+  JobStateRepository(owner).put_job(job["job_id"], job)
+
+
+def _stored_intents(owner, job_id="job-1"):
+  return JobStateRepository(owner).get_job(job_id).get("anchor_intents")
+
+
+def _report_file(test, data):
+  handle = tempfile.NamedTemporaryFile(delete=False)
+  handle.write(data)
+  handle.close()
+  test.addCleanup(os.unlink, handle.name)
+  return handle.name
+
+
+def _anchors(owner, job_id="job-1", event_type=None):
+  return [row for row in list_anchors(owner, TENANT, job_id) if event_type is None or row["event_type"] == event_type]
+
+
+class TestScanEventSweep(unittest.TestCase):
+
+  def test_recording_an_intent_does_no_io_and_queues_nothing(self):
+    owner = _owner()
+    owner.chainstore_hset = owner.chainstore_hget = owner.chainstore_hgetall = owner.add_json = MagicMock()
+    job = _job()
+    scan_events.record_launched(owner, job, workers={"0xai_a": {}}, engagement={"engagement_hash": "e" * 64})
+    scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=1)
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmR")
+    self.assertEqual([i["key"] for i in job["anchor_intents"]], ["launched", "stopped:SOFT:1", "completed:1"])
+    for call in (owner.chainstore_hset, owner.chainstore_hget, owner.chainstore_hgetall, owner.add_json):
+      call.assert_not_called()
+
+  def test_blackbox_and_greybox_launches_anchor_with_their_item_types_and_the_engagement_hash(self):
+    owner = _owner()
+    for scan_type, job_id, item_type in (("network", "job-bb", 9), ("webapp", "job-gb", 10)):
+      job = _job(scan_type, job_id=job_id, blockchain_attestation_enabled=False)
+      scan_events.record_launched(owner, job, workers={"0xai_b": {}, "0xai_a": {}},
+                                  engagement={"engagement_hash": "e" * 64, "declared_source_ips": ["10.1.1.1"]})
+      _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 2)
+    for scan_type, job_id, item_type in (("network", "job-bb", 9), ("webapp", "job-gb", 10)):
+      row = _anchors(owner, job_id)[0]
+      self.assertEqual((row["category"], row["event_type"], row["item_type"], row["status"]), (3, 7, item_type, "queued"))
+      self.assertEqual(_body(owner, row), {"job_id": job_id, "engagement_hash": "e" * 64, "scan_type": scan_type,
+                                           "nodes": ["0xai_a", "0xai_b"], "ips": ["10.1.1.1"]})
+      self.assertEqual(_stored_intents(owner, job_id), [])  # queued: dropped from the record
+
+  def test_intents_survive_a_restart_and_only_the_launcher_node_anchors_them(self):
+    first = _owner()
+    job = _job()
+    scan_events.record_launched(first, job, workers={"0xai_a": {}}, engagement={"engagement_hash": "e" * 64})
+    _store_job(first, job)
+    other = _owner(first.store)
+    other.ee_addr = "0xai_other"
+    self.assertEqual(scan_events.sweep(other), 0)
+    restarted = _owner(first.store)  # a new process on the same CStore and R1FS
+    self.assertEqual(scan_events.sweep(restarted), 1)
+    self.assertEqual(len(_anchors(restarted)), 1)
+
+  def test_an_anchor_is_a_function_of_its_intent_so_another_writer_lands_on_the_same_row_and_hash(self):
+    job = _job()
+    scan_events.record_stopped(_owner(), job, stop_type="SOFT", pass_nr=1)
+    first, second = _owner(), _owner()  # two nodes with nothing shared but the job record
+    for owner in (first, second):
+      _store_job(owner, job)
+      self.assertEqual(scan_events.sweep(owner), 1)
+    [row_a], [row_b] = _anchors(first), _anchors(second)
+    self.assertEqual(row_a["event_key"], "scan:job-1:stopped:SOFT:1")
+    self.assertEqual((row_a["hash"], _full_body(first, row_a)["occurred_at"]),
+                     (row_b["hash"], job["anchor_intents"][0]["at"]))
+
+  def test_a_deployment_without_an_attestation_key_anchors_nothing_and_keeps_the_intents(self):
+    owner = _owner()
+    owner.cfg_attestation = {"PRIVATE_KEY": ""}
+    job = _job()
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 0)
+    self.assertEqual(_anchors(owner), [])
+    self.assertEqual([i["key"] for i in _stored_intents(owner)], ["stopped:HARD:1"])
+
+  def test_sweep_is_throttled(self):
+    owner = _owner()
+    owner.time = lambda: 1000.0
+    self.assertEqual(scan_events.sweep(owner), 0)
+    job = _job()
+    scan_events.record_launched(owner, job, workers={})
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 0)  # same instant: skipped
+    owner.time = lambda: 1000.0 + scan_events.SWEEP_SECONDS
+    self.assertEqual(scan_events.sweep(owner), 1)
+
+  def test_completed_hashes_the_stored_report_bytes_floats_included_and_a_re_run_pass_anchors_once(self):
+    owner = _owner()
+    report = {"pass_nr": 1, "date_started": 1000000.25, "duration": 12.5, "risk_score": 25.0, "findings": [{"id": "f1"}]}
+    stored = json.dumps(report).encode()  # whatever serialization R1FS wrote: the bytes are hashed as they are
+    owner.get_file = lambda cid, **kwargs: _report_file(self, stored)
+    job = _job()
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmReport")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmReport")  # the pass finishes again after a resume
+    self.assertEqual(len(job["anchor_intents"]), 1)
+    _store_job(owner, job)
+    scan_events.sweep(owner)
+    scan_events.sweep(owner)
+    rows = _anchors(owner)
+    self.assertEqual(len(rows), 1)
+    self.assertEqual(_body(owner, rows[0]), {"job_id": "job-1", "pass": 1, "report_cid": "QmReport",
+                                             "report_sha256": hashlib.sha256(stored).hexdigest()})
+
+  def test_an_unreadable_report_keeps_the_intent_and_the_next_sweep_anchors_it(self):
+    owner = _owner()
+    owner.get_file = MagicMock(side_effect=FileNotFoundError("gone"))
+    job = _job()
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmReport")
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 0)
+    self.assertEqual(_anchors(owner), [])
+    self.assertEqual([i["key"] for i in _stored_intents(owner)], ["completed:1"])
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')  # R1FS is back
+    self.assertEqual(scan_events.sweep(owner), 1)
+    self.assertEqual(len(_anchors(owner, event_type=9)), 1)
+    self.assertEqual(_stored_intents(owner), [])
+
+  def test_a_soft_stop_then_a_hard_stop_each_anchor_with_their_own_body(self):
+    owner = _owner()
+    job = _job()
+    scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=2)
+    scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=2)  # a repeated request
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=2)
+    _store_job(owner, job)
+    scan_events.sweep(owner)
+    bodies = sorted((_body(owner, row)["stop_type"], _body(owner, row)["pass"]) for row in _anchors(owner))
+    self.assertEqual(bodies, [("HARD", 2), ("SOFT", 2)])
+
+  def _decide(self, owner, job, pass_nr, revision, state="approved", at="2026-12-20T00:00:00Z"):
+    """What the review step stores for one decision: the row and its audit entry, each with the decision time."""
+    from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewAuditEntry, ReportReviewState
+    from extensions.business.cybersec.red_mesh.services.report_review import EVENT_APPROVED, EVENT_REJECTED
+    repo = JobStateRepository(owner)
+    repo.put_report_review(ReportReviewState(job_id=job["job_id"], pass_nr=pass_nr, state=state,
+                                             review_revision=revision, reviewer="bob", decided_at=at))
+    repo.append_report_review_audit(ReportReviewAuditEntry(
+      job_id=job["job_id"], event_type=EVENT_APPROVED if state == "approved" else EVENT_REJECTED, state=state,
+      reviewer="bob", review_revision=revision, pass_nr=pass_nr, timestamp=at))
+
+  def test_a_verdict_names_no_completed_anchor_so_a_monitor_ending_on_pass_2_leaves_nothing_dangling(self):
+    owner = _owner()
+    job = _job(job_status="FINALIZED", run_mode="CONTINUOUS_MONITORING")
+    _store_job(owner, job)
+    self._decide(owner, job, 1, 1)
+    self.assertEqual(scan_events.sweep(owner), 1)  # the pass-1 verdict anchors with no completed anchor in sight
+    verdict = _anchors(owner, event_type=10)[0]
+    self.assertEqual(verdict["category"], 4)
+    self.assertEqual(_body(owner, verdict), {"job_id": "job-1", "pass": 1, "verdict": "approved", "revision": 1})
+    self.assertEqual(_full_body(owner, verdict)["occurred_at"], "2026-12-20T00:00:00Z")  # the decision time
+    self.assertEqual(scan_events.sweep(owner), 0)
+    self.assertEqual(len(_anchors(owner, event_type=10)), 1)  # anchored once
+    self.assertEqual(_anchors(owner, event_type=9), [])  # pass 2 ends later; the verdict never pointed at completed:1
+
+  def test_every_revision_anchors_once_with_no_cap(self):
+    owner = _owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    for revision in range(1, 9):
+      self._decide(owner, job, 1, revision, "approved" if revision % 2 else "rejected")
+      scan_events.sweep(owner)
+    scan_events.sweep(owner)
+    self.assertEqual(sorted(_body(owner, row)["revision"] for row in _anchors(owner, event_type=10)), list(range(1, 9)))
+
+  def test_a_sweep_reads_the_jobs_hkey_never_a_tenant_hkey(self):
+    owner = _owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._decide(owner, job, 1, 1)
+    read = owner.chainstore_hgetall
+    hkeys = []
+    owner.chainstore_hgetall = lambda hkey, **kwargs: hkeys.append(hkey) or read(hkey, **kwargs)
+    scan_events.sweep(owner)
+    self.assertEqual(hkeys, [JobStateRepository(owner)._jobs_hkey])
+    del owner.chainstore_hgetall
+    self.assertEqual(len(_anchors(owner, event_type=10)), 1)
+
+  def test_two_decisions_on_a_finalized_pass_both_anchor_after_a_restart_each_once(self):
+    owner = _owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._decide(owner, job, 1, 1, "approved")
+    self._decide(owner, job, 1, 2, "rejected")
+    restarted = _owner(owner.store)  # nothing in memory
+    self.assertEqual(scan_events.sweep(restarted), 2)
+    scan_events.sweep(_owner(owner.store))  # another restart
+    verdicts = sorted((_body(restarted, v)["revision"], _body(restarted, v)["verdict"]) for v in _anchors(restarted, event_type=10))
+    self.assertEqual(verdicts, [(1, "approved"), (2, "rejected")])
+
+  def test_a_verdict_anchors_whatever_the_job_status_even_a_failed_one(self):
+    owner = _owner()
+    job = _job(job_status="FAILED")  # pass 1 reviewed while the monitor ran, then pass 2 aggregation failed
+    _store_job(owner, job)
+    self._decide(owner, job, 1, 1)
+    self.assertEqual(scan_events.sweep(owner), 1)
+    scan_events.sweep(owner)
+    self.assertEqual(len(_anchors(owner, event_type=10)), 1)
+
+  def test_a_decision_stored_through_another_node_is_anchored_by_the_launcher_once(self):
+    store_owner = _owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(store_owner, job)
+    self.assertEqual(scan_events.sweep(store_owner), 0)  # launcher swept the job: nothing owed
+    self._decide(_owner(store_owner.store), job, 1, 1)  # node B writes the decision, node A's memory is untouched
+    self.assertEqual(scan_events.sweep(store_owner), 1)
+    scan_events.sweep(store_owner)
+    self.assertEqual(len(_anchors(store_owner, event_type=10)), 1)
+
+  def test_a_tick_touches_at_most_the_job_cap_and_the_cursor_reaches_every_job(self):
+    owner = _owner()
+    total = scan_events.MAX_JOBS_PER_SWEEP * 2 + 20
+    for number in range(total):
+      job = _job(job_id=f"job-{number:04d}")
+      scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+      _store_job(owner, job)
+    queued = [scan_events.sweep(owner) for _ in range(3)]
+    self.assertEqual(queued, [scan_events.MAX_JOBS_PER_SWEEP, scan_events.MAX_JOBS_PER_SWEEP, 20])
+
+  def test_sweep_never_raises_and_an_untenanted_job_records_no_intent(self):
+    owner = _owner()
+    with patch.object(scan_events, "anchor_event", side_effect=RuntimeError("cstore down")):
+      job = _job()
+      scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+      _store_job(owner, job)
+      self.assertEqual(scan_events.sweep(owner), 0)
+    self.assertEqual([i["key"] for i in _stored_intents(owner)], ["stopped:HARD:1"])  # retried next sweep
+    owner.chainstore_hgetall = MagicMock(side_effect=TimeoutError("cstore"))
+    self.assertEqual(scan_events.sweep(owner), 0)
+    bare = {"job_id": "j"}
+    scan_events.record_stopped(owner, bare, stop_type="HARD", pass_nr=1)
+    self.assertNotIn("anchor_intents", bare)
+
+
+  def test_an_untenanted_job_with_a_decision_is_skipped_quietly_every_tick(self):
+    owner = _owner()
+    job = {"job_id": "job-1", "launcher": "0xai_node1", "job_status": "FINALIZED"}
+    _store_job(owner, job)
+    self._decide(owner, job, 1, 1)
+    for _ in range(3):
+      self.assertEqual(scan_events.sweep(owner), 0)
+    warnings = [c for c in owner.P.call_args_list if c.kwargs.get("color") == "y"]
+    self.assertEqual(warnings, [])
+    self.assertLessEqual(owner.P.call_count, 1)  # at most one note per job per process
+
+
+class TestScanEventWiring(unittest.TestCase):
+  """The steps record intents only, and a failing recorder leaves the step's result unchanged."""
+
+  def _sweep_launch(self, harness, launch, **kwargs):
+    plugin = harness._build_mock_plugin(job_id="job-wired")
+    with patch.object(scan_events, "anchor_event") as inline:
+      result = launch(plugin, **kwargs)
+    self.assertNotIn("error", result)
+    inline.assert_not_called()  # the launch queued nothing itself
+    job = dict(result["job_specs"])
+    owner = _owner()
+    owner.ee_addr = job["launcher"]
+    _store_job(owner, job)
+    scan_events.sweep(owner)
+    return owner, job
+
+  def test_a_network_launch_records_the_intent_with_the_engagement_hash_whatever_the_flag(self):
+    harness = test_api.TestPhase1ConfigCID()
+    for enabled in (False, True):
+      plugin = harness._build_mock_plugin(job_id=f"job-{enabled}")
+      plugin._submit_redmesh_job_start_attestation = MagicMock(return_value={"tx_hash": "0xstart"})
+      result = harness._launch_network(plugin, blockchain_attestation_enabled=enabled)
+      self.assertNotIn("error", result)
+      self.assertEqual([i["key"] for i in result["job_specs"]["anchor_intents"]], ["launched"])
+      self.assertEqual(result["job_specs"]["anchor_intents"][0]["engagement_hash"], "e" * 64)
+      self.assertEqual(plugin._submit_redmesh_job_start_attestation.called, enabled)  # Ratio1 start attestation unchanged
+
+  def test_a_network_launch_is_anchored_as_blackbox_by_the_sweep(self):
+    owner, job = self._sweep_launch(test_api.TestPhase1ConfigCID(), test_api.TestPhase1ConfigCID()._launch_network)
+    row = list_anchors(owner, job["execution_binding"]["tenant_id"], "job-wired")[0]
+    self.assertEqual((row["event_type"], row["item_type"]), (7, 9))
+
+  def test_a_greybox_launch_is_anchored_end_to_end(self):
+    harness = test_api.TestPhase1ConfigCID()
+    owner, job = self._sweep_launch(harness, harness._launch_webapp)
+    self.assertEqual(job["scan_type"], "webapp")
+    rows = list_anchors(owner, job["execution_binding"]["tenant_id"], "job-wired")
+    self.assertEqual([(r["event_type"], r["item_type"]) for r in rows], [(7, 10)])
+    body = _full_body(owner, rows[0], job["execution_binding"]["tenant_id"])["payload"]
+    self.assertEqual((body["scan_type"], body["engagement_hash"]), ("webapp", "e" * 64))
+
+  def test_launch_succeeds_when_recording_the_intent_fails(self):
+    harness = test_api.TestPhase1ConfigCID()
+    plugin = harness._build_mock_plugin(job_id="job-anchor-down")
+    with patch.object(scan_events, "_tenant_id", side_effect=RuntimeError("binding broke")):
+      result = harness._launch_network(plugin)
+    self.assertNotIn("error", result)
+    self.assertNotIn("anchor_intents", result["job_specs"])
+
+  def test_stop_records_a_hard_and_a_soft_intent_and_survives_a_recorder_failure(self):
+    harness = test_api.TestPhase2PassFinalization()
+    for run_mode, stop_type in (("SINGLEPASS", "HARD"), ("CONTINUOUS_MONITORING", "SOFT")):
+      plugin, job_specs = harness._build_finalize_plugin(run_mode=run_mode)
+      job_specs["execution_binding"] = dict(BINDING)
+      plugin.chainstore_hget.return_value = job_specs
+      result = control.stop_monitoring(plugin, job_specs["job_id"], stop_type=stop_type, checked_job=job_specs)
+      self.assertNotIn("error", result)
+      self.assertEqual([i["key"] for i in job_specs["anchor_intents"]], [f"stopped:{stop_type}:1"])
+      with patch.object(scan_events, "_tenant_id", side_effect=RuntimeError("binding broke")):
+        plugin, job_specs = harness._build_finalize_plugin(run_mode=run_mode)
+        plugin.chainstore_hget.return_value = job_specs
+        self.assertNotIn("error", control.stop_monitoring(plugin, job_specs["job_id"], stop_type=stop_type, checked_job=job_specs))
+
+  def test_last_pass_records_completed_and_a_middle_pass_does_not_and_a_recorder_failure_still_finalizes(self):
+    harness = test_api.TestPhase2PassFinalization()
+    plugin_cls = harness._get_plugin_class()
+    for run_mode, failing, expected in (("SINGLEPASS", False, ["completed:1"]), ("CONTINUOUS_MONITORING", False, []),
+                                        ("SINGLEPASS", True, [])):
+      plugin, job_specs = harness._build_finalize_plugin(run_mode=run_mode)
+      harness._configure_successful_pass_finalization(plugin, job_specs)
+      job_specs["execution_binding"] = dict(BINDING)
+      job_specs["blockchain_attestation_enabled"] = True
+      with patch.object(scan_events, "_tenant_id", **({"side_effect": RuntimeError("broke")} if failing else {"wraps": scan_events._tenant_id})):
+        plugin_cls._maybe_finalize_pass(plugin)
+      intents = job_specs.get("anchor_intents") or []
+      self.assertEqual([i["key"] for i in intents], expected)
+      if run_mode == "SINGLEPASS":
+        self.assertEqual(job_specs["job_status"], "FINALIZED")
+        plugin._submit_redmesh_test_attestation.assert_called()  # Ratio1 end attestation still invoked
+        if expected:
+          self.assertTrue(intents[0]["report_cid"])
+
+
+class TestScanToSink(unittest.TestCase):
+  """A real-shaped finalized pass (floats) goes through the intent and the sweep to the outbox with the stored bytes' hash."""
+
+  def _finalize(self, run_mode, status=None, scan_type=None):
+    harness = test_api.TestPhase2PassFinalization()
+    plugin, job_specs = harness._build_finalize_plugin(run_mode=run_mode)
+    stored = {}
+    original = plugin.r1fs.add_json.side_effect
+
+    def add_json(data, show_logs=True):
+      cid = original(data, show_logs)
+      stored[cid] = data
+      return cid
+    plugin.r1fs.add_json.side_effect = add_json
+    harness._configure_successful_pass_finalization(plugin, job_specs)
+    job_specs["execution_binding"] = dict(BINDING)
+    if status:
+      job_specs["job_status"] = status
+    if scan_type:
+      job_specs["scan_type"] = scan_type
+    harness._get_plugin_class()._maybe_finalize_pass(plugin)
+    return job_specs, stored
+
+  def test_single_pass_and_a_stopped_monitor_anchor_the_stored_pass_report_hash(self):
+    for run_mode, status in (("SINGLEPASS", None), ("CONTINUOUS_MONITORING", "SCHEDULED_FOR_STOP")):
+      job_specs, stored = self._finalize(run_mode, status)
+      intents = job_specs["anchor_intents"]
+      self.assertEqual([i["key"] for i in intents], ["completed:1"], run_mode)
+      cid = intents[0]["report_cid"]
+      raw = json.dumps(stored[cid]).encode()  # floats (risk, timestamps) as R1FS persisted them
+      self.assertIn(b".", raw)
+      owner = _owner()
+      owner.ee_addr = job_specs["launcher"]
+      owner.get_file = lambda c, **kwargs: _report_file(self, raw)
+      _store_job(owner, _job(job_id=job_specs["job_id"], launcher=job_specs["launcher"], anchor_intents=intents))
+      self.assertEqual(scan_events.sweep(owner), 1)
+      row = _anchors(owner, job_specs["job_id"], event_type=9)[0]
+      self.assertEqual(_body(owner, row)["report_sha256"], hashlib.sha256(raw).hexdigest(), run_mode)
+      self.assertEqual(_body(owner, row)["report_cid"], cid)
+
+  def test_ratio1_attested_job_still_anchors_launched_and_completed_in_the_outbox(self):
+    harness = test_api.TestPhase2PassFinalization()
+    plugin, job_specs = harness._build_finalize_plugin(run_mode="SINGLEPASS")
+    harness._configure_successful_pass_finalization(plugin, job_specs)
+    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xend"})  # the Ratio1 path
+    job_specs["execution_binding"] = dict(BINDING)
+    job_specs["blockchain_attestation_enabled"] = True
+    owner = _owner()
+    owner.ee_addr = job_specs["launcher"]
+    scan_events.record_launched(owner, job_specs, workers={"0xai_node1": {}})
+    harness._get_plugin_class()._maybe_finalize_pass(plugin)
+    plugin._submit_redmesh_test_attestation.assert_called()
+    self.assertEqual(sorted(i["key"] for i in job_specs["anchor_intents"]), ["completed:1", "launched"])
+    raw = b'{"stored": 1.5}'
+    owner.get_file = lambda c, **kwargs: _report_file(self, raw)
+    _store_job(owner, job_specs)
+    self.assertEqual(scan_events.sweep(owner), 2)
+    self.assertEqual(sorted(r["event_type"] for r in _anchors(owner, job_specs["job_id"])), [7, 9])
+
+  def test_a_greybox_job_anchors_launched_and_completed_as_greybox(self):
+    job_specs, stored = self._finalize("SINGLEPASS", scan_type="webapp")
+    intents = job_specs["anchor_intents"]
+    owner = _owner()
+    owner.ee_addr = job_specs["launcher"]
+    raw = json.dumps(stored[intents[0]["report_cid"]]).encode()
+    owner.get_file = lambda c, **kwargs: _report_file(self, raw)
+    job = _job("webapp", job_id=job_specs["job_id"], launcher=job_specs["launcher"])
+    scan_events.record_launched(owner, job, workers={"0xai_node1": {}})
+    job["anchor_intents"] = job["anchor_intents"] + intents
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 2)
+    rows = _anchors(owner, job_specs["job_id"])
+    self.assertEqual(sorted((r["event_type"], r["item_type"]) for r in rows), [(7, 10), (9, 10)])
+
+
+class TestReportPinnedForItsAnchor(unittest.TestCase):
+
+  def test_archive_cleanup_keeps_a_report_whose_completed_anchor_is_owed(self):
+    harness = test_api.TestPhase3Archive()
+    plugin_cls = harness._get_plugin_class()
+    for owed, expected_kept in ((True, True), (False, False)):
+      plugin, job_specs, _, _ = harness._build_archive_plugin()
+      if owed:
+        job_specs["anchor_intents"] = [{"key": "completed:1", "event_type": "completed", "pass_nr": 1, "report_cid": "QmPassReport1"}]
+      plugin_cls._build_job_archive(plugin, "test-job", job_specs)
+      deleted = [c[0][0] for c in plugin.r1fs.delete_file.call_args_list]
+      self.assertEqual("QmPassReport1" not in deleted, expected_kept, owed)
+
+  def test_the_sweep_unpins_an_archived_jobs_report_once_its_anchor_is_queued(self):
+    owner = _owner()
+    deleted = []
+    owner.delete_file = lambda cid, **kwargs: deleted.append(cid) or True
+    owner.get_file = MagicMock(side_effect=FileNotFoundError("gone"))
+    job = _job(job_status="FINALIZED", job_cid="QmArchive")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 0)
+    self.assertEqual(deleted, [])  # anchor not queued: the report stays pinned
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    self.assertEqual(scan_events.sweep(owner), 1)
+    self.assertEqual(deleted, ["QmPass1"])

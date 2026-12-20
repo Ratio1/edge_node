@@ -13,6 +13,7 @@ from ..model_testing.constants import (
   is_model_test_job,
   selected_model_test_worker_addr,
 )
+from ..attestation_v2.scan_events import record_stopped
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy import tenancy_namespace
 from ..tenancy.effects import EffectState
@@ -1259,6 +1260,7 @@ def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=
     owner._emit_timeline_event(job_specs, "scheduled_for_stop", "Stop scheduled", actor_type="user")
     owner.P(f"[CONTINUOUS] Soft stop scheduled for job {job_id} (will stop after current pass)")
 
+  record_stopped(owner, job_specs, stop_type=stop_type, pass_nr=passes_completed)  # RM-341: intent only, the tick anchors it
   _write_job_record(owner, job_id, job_specs, context="stop_monitoring")
   if ledger is not None:
     # DELIVERED, not PERSISTED: by this point a HARD stop has already cancelled the workers and

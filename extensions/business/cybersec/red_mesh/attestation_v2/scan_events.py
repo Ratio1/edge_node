@@ -1,0 +1,269 @@
+"""RM-341: scan lifecycle anchors (launched, stopped, completed, reviewer verdict) through the RM-337 outbox.
+
+Owner decision 2026-12-20: every launch and lifecycle step is anchored, no per-launch flag, and the step
+never waits for its anchor. A step only records a cheap INTENT (`record_intent`: no IO, no raise). `sweep` runs
+from the plugin tick: it builds the body, reads the report from R1FS and writes the anchor, and retries each intent
+until its row exists.
+
+Each anchor is a pure function of its event (`outbox.anchor_event`): the event key is `scan:<job id>:<intent key>`
+and the event time is the one the intent recorded (a verdict: the time its decision was stored), so a retry, a
+restart or a second writer lands on the same row with the same hash.
+
+Durability: launched, stopped and completed intents ride in the job record (`anchor_intents`) the step
+already writes, so a restart loses none; the sweep drops an intent from the record once its row exists.
+Verdict intents need no record of their own: the review step already writes the review row and one audit entry per
+decision. Every sweep of a job anchors each stored decision that has no anchor yet, whatever the job status and
+whichever node stored it, so a restart loses none and every revision is anchored.
+A completed intent keeps its pass report pinned: the archive step skips that CID and the sweep unpins it once anchored.
+A deployment without an attestation key anchors nothing: the intents wait in the record.
+
+The sweep touches at most `MAX_JOBS_PER_SWEEP` jobs a tick and a cursor walks the rest, so a long job history
+cannot stall the plugin tick.
+"""
+import hashlib
+from datetime import datetime, timezone
+
+from ..repositories import ArtifactRepository, JobStateRepository
+from ..tenancy.execution import binding_from_record
+from . import codes
+from .outbox import anchor_event, attestation_dto, attestation_secret, known_anchor
+
+WEBAPP_SCAN_TYPE = "webapp"
+SWEEP_SECONDS = 10
+MAX_DISPLAY_CHARS = 64  # longest displayed text (a sha256 hex is 64)
+MAX_JOBS_PER_SWEEP = 50  # jobs examined per tick; the cursor resumes after them on the next tick
+
+_EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
+_ORDER = ("launched", "stopped", "completed", "verdict")
+# wire field -> body payload field, per event type (launched has none: its body is the engagement context)
+_BODY_FIELDS = {"stopped": {"stopType": "stop_type", "pass": "pass"},
+                "completed": {"pass": "pass", "reportSha256": "report_sha256"},
+                "verdict": {"pass": "pass", "verdict": "verdict", "revision": "revision"}}
+
+
+def _event_key(job_id, key):
+  return f"scan:{job_id}:{key}"
+
+
+def _tenant_id(job_specs):
+  binding = binding_from_record(job_specs)
+  return None if binding is None else binding.to_dict()["tenant_id"]
+
+
+def _iso(epoch):
+  return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stored_report_sha256(owner, report_cid):
+  """SHA-256 (hex) of the exact pass-report bytes R1FS persisted under `report_cid` (what a verifier fetches).
+  Raises when the file cannot be read."""
+  with open(owner.r1fs.get_file(report_cid), "rb") as handle:
+    return hashlib.sha256(handle.read()).hexdigest()
+
+
+def job_anchors(owner, tenant_id, job_id):
+  """The scan anchors of one job (launched, stopped, completed, verdict) as wire dicts, in lifecycle order
+  (event type, then pass, then revision). One read of the tenant's outbox, filtered by the job's event-key prefix
+  and subject; no R1FS read: the display fields are on the row. An owed anchor (no row yet) is not listed.
+  An outbox that cannot be read raises.
+  """
+  rows = JobStateRepository(owner).list_attest(tenant_id)
+  prefix = _event_key(job_id, "")
+  found = []
+  for event_key, row in rows.items():
+    if not (event_key.startswith(prefix) and isinstance(row, dict) and row.get("subject_id") == job_id):
+      continue
+    name = _EVENT_NAMES.get(row.get("event_type"))
+    dto = attestation_dto(rows, event_key)
+    if name not in _ORDER or dto is None:
+      continue
+    display = row.get("display")
+    created = row.get("created_at")
+    found.append({"eventType": name, "eventKey": event_key, **dto,
+                  **({"createdAt": _iso(created)} if isinstance(created, int) else {}),
+                  **(display if isinstance(display, dict) else {})})
+  found.sort(key=lambda a: (_ORDER.index(a["eventType"]), a.get("pass") or 0, a.get("revision") or 0, a["eventKey"]))
+  return found
+
+
+def record_intent(owner, job_specs, event_type, *parts, **fields):
+  """Note on `job_specs` that one anchor is owed, with the event time; the step's own job-record write persists it.
+  No IO, never raises.
+
+  `parts` make the key, so a repeat of the same step (a re-run pass, a second stop of one kind) is one intent and
+  keeps the first event time. An untenanted job is skipped (logged): it could never be anchored.
+  """
+  try:
+    if _tenant_id(job_specs) is None:
+      raise ValueError("job has no tenant binding")
+    key = ":".join([event_type, *[str(part) for part in parts]])
+    intents = list(job_specs.get("anchor_intents") or [])
+    if all(intent.get("key") != key for intent in intents):
+      intents.append({"key": key, "event_type": event_type, "at": _iso(int(datetime.now(timezone.utc).timestamp())),
+                      **fields})
+    job_specs["anchor_intents"] = intents
+  except Exception as exc:
+    owner.P(f"[ATTESTATION] scan anchor {event_type} not recorded: {type(exc).__name__}", color='y')
+
+
+def record_launched(owner, job_specs, *, workers, engagement=None):
+  engagement = engagement or {}
+  record_intent(owner, job_specs, "launched",
+                engagement_hash=str(engagement.get("engagement_hash") or ""),
+                nodes=sorted(str(address) for address in (workers or {})),
+                ips=sorted(str(ip) for ip in engagement.get("declared_source_ips") or []))
+
+
+def record_stopped(owner, job_specs, *, stop_type, pass_nr):
+  record_intent(owner, job_specs, "stopped", stop_type, pass_nr, stop_type=str(stop_type), pass_nr=int(pass_nr or 0))
+
+
+def record_completed(owner, job_specs, *, pass_nr, report_cid):
+  record_intent(owner, job_specs, "completed", pass_nr, pass_nr=int(pass_nr or 0), report_cid=str(report_cid))
+
+
+def _bounded(value):
+  """A displayed text is at most `MAX_DISPLAY_CHARS` (a stop type is caller-supplied); the body keeps the full value."""
+  return value[:MAX_DISPLAY_CHARS] if isinstance(value, str) else value
+
+
+def anchor_scan_event(owner, job_specs, event_type, payload, *, key, occurred_at):
+  """Write one scan anchor; returns its row, or None when it could not be written (logged).
+
+  The tenant is the job's bound tenant; `key` (with the job id) is the event key and `occurred_at` the event time,
+  both from the event's own record, so a retry returns the first anchor.
+  """
+  try:
+    job_id = job_specs["job_id"]
+    tenant_id = _tenant_id(job_specs)
+    if tenant_id is None:
+      raise ValueError("job has no tenant binding")
+    verdict = event_type == "verdict"
+    display = {wire: _bounded(payload[field]) for wire, field in _BODY_FIELDS.get(event_type, {}).items() if field in payload}
+    return anchor_event(
+      owner, tenant_id=tenant_id, event_key=_event_key(job_id, key), subject_id=job_id,
+      category="review" if verdict else "scan", event_type=event_type,
+      item_type="greybox" if job_specs.get("scan_type") == WEBAPP_SCAN_TYPE else "blackbox",
+      payload={"job_id": job_id, **payload}, occurred_at=occurred_at, display=display)
+  except Exception as exc:  # the sweep retries; the class name only (messages can carry keys)
+    owner.P(f"[ATTESTATION] scan anchor {event_type} not queued: {type(exc).__name__}", color='y')
+    return None
+
+
+def _anchor_intent(owner, job_specs, intent):
+  event_type, key = intent["event_type"], intent["key"]
+  if event_type == "launched":
+    payload = {"engagement_hash": intent.get("engagement_hash", ""), "scan_type": str(job_specs.get("scan_type") or ""),
+               "nodes": intent.get("nodes", []), "ips": intent.get("ips", [])}
+  elif event_type == "stopped":
+    payload = {"stop_type": intent["stop_type"], "pass": intent["pass_nr"]}
+  elif event_type == "completed":
+    try:
+      report_sha256 = stored_report_sha256(owner, intent["report_cid"])
+    except Exception as exc:  # R1FS may recover: the intent stays and the next sweep reads again
+      owner.P(f"[ATTESTATION] scan anchor completed not queued: {type(exc).__name__}", color='y')
+      return None
+    payload = {"pass": intent["pass_nr"], "report_cid": intent["report_cid"], "report_sha256": report_sha256}
+  else:
+    return {}  # an unknown intent is dropped
+  return anchor_scan_event(owner, job_specs, event_type, payload, key=key, occurred_at=intent["at"])
+
+
+def _unpin_archived_report(owner, report_cid):
+  """The archive step kept this pass report pinned for its anchor; now that the anchor is written, unpin it."""
+  try:
+    ArtifactRepository(owner).delete(report_cid, show_logs=False, raise_on_error=False)
+  except Exception as exc:
+    owner.P(f"[ATTESTATION] pass report {report_cid} not unpinned: {type(exc).__name__}", color='y')
+
+
+def _decisions(repo, job_id, latest_row):
+  """Every stored reviewer decision of the job as {(pass, revision): (verdict, decided at)}: the audit log (one entry
+  per decision, written with the review row) plus the latest row, in case a crash fell between the row and its audit
+  entry. The audit entry's time wins, so every sweep derives the same event time for one decision."""
+  from ..services.report_review import EVENT_APPROVED, EVENT_REJECTED  # lazy: report_review imports this module
+  decisions = {}
+  if latest_row is not None and latest_row.state in ("approved", "rejected"):
+    decisions[(latest_row.pass_nr, int(latest_row.review_revision))] = (latest_row.state, latest_row.decided_at)
+  for entry in repo.get_report_review_audit(job_id):
+    if entry.get("event_type") in (EVENT_APPROVED, EVENT_REJECTED):
+      at = entry.get("timestamp") or decisions.get((int(entry["pass_nr"]), int(entry["review_revision"])), (None, None))[1]
+      decisions[(int(entry["pass_nr"]), int(entry["review_revision"]))] = (entry["state"], at)
+  return decisions
+
+
+def _anchor_verdicts(owner, repo, job_specs):
+  """Write every stored decision of the job whose anchor does not exist yet; returns the number written.
+
+  The body names the job, pass, revision and verdict only: a completed anchor may never exist for that pass (a
+  monitor completes on its last pass), so the verdict points at none."""
+  from ..services.report_review import _latest_pass_nr
+  job_id = job_specs["job_id"]
+  tenant_id = _tenant_id(job_specs)
+  queued = 0
+  for (pass_nr, revision), (verdict, at) in sorted(_decisions(repo, job_id, repo.get_report_review_model(
+      job_id, _latest_pass_nr(job_specs))).items()):
+    key = f"verdict:{pass_nr}:{revision}"
+    event_key = _event_key(job_id, key)
+    if known_anchor(owner, tenant_id, event_key, repo.get_attest(tenant_id, event_key)) is not None:
+      continue
+    row = anchor_scan_event(owner, job_specs, "verdict", {
+      "pass": pass_nr, "verdict": verdict, "revision": revision}, key=key, occurred_at=at)
+    queued += row is not None
+  return queued
+
+
+def sweep(owner):
+  """One background pass (the plugin tick calls it, throttled): write every owed anchor of this node's jobs.
+
+  Examines at most `MAX_JOBS_PER_SWEEP` jobs (a cursor walks the history); returns the number of anchors written.
+  Does nothing on a deployment without an attestation key. Never raises.
+  """
+  now = owner.time()
+  if now - getattr(owner, "_anchor_sweep_at", 0) < SWEEP_SECONDS:
+    return 0
+  owner._anchor_sweep_at = now
+  queued = 0
+  try:
+    if attestation_secret(owner) is None:  # nothing is anchored: the intents wait in the job records
+      return 0
+    repo = JobStateRepository(owner)
+    jobs = repo.list_jobs() or {}
+    keys = sorted(jobs)
+    start = getattr(owner, "_anchor_cursor", 0) % max(len(keys), 1)
+    batch = keys[start:start + MAX_JOBS_PER_SWEEP]
+    owner._anchor_cursor = start + len(batch)
+    for job_id in batch:
+      job_specs = jobs[job_id]
+      if not isinstance(job_specs, dict) or job_specs.get("launcher") != owner.ee_addr:
+        continue
+      if _tenant_id(job_specs) is None:  # never anchorable: skip, noting it once per process
+        noted = owner.__dict__.setdefault("_anchor_untenanted_noted", set())
+        if job_id not in noted:
+          noted.add(job_id)
+          owner.P(f"[ATTESTATION] job {job_id} has no tenant binding: scan anchors skipped")
+        continue
+      try:
+        queued += _anchor_verdicts(owner, repo, job_specs)
+      except Exception as exc:  # unreadable row or CStore: checked again next cycle
+        owner.P(f"[ATTESTATION] scan anchor verdict not re-derived: {type(exc).__name__}", color='y')
+      if not job_specs.get("anchor_intents"):
+        continue
+      left = []
+      for intent in job_specs["anchor_intents"]:
+        if _anchor_intent(owner, job_specs, intent) is None:
+          left.append(intent)
+        else:
+          queued += 1
+          if intent["event_type"] == "completed" and job_specs.get("job_cid"):
+            _unpin_archived_report(owner, intent["report_cid"])
+      if len(left) != len(job_specs["anchor_intents"]):
+        job_specs["anchor_intents"] = left
+        write = getattr(type(owner), "_write_job_record", None)
+        if callable(write):  # a stale or refused write keeps the intents; writing them again lands on the same rows
+          write(owner, job_id, job_specs, context="anchor_intents", reject_stale=True)
+        else:
+          repo.put_job(job_id, job_specs)
+  except Exception as exc:  # CStore read failed: the next sweep retries
+    owner.P(f"[ATTESTATION] scan anchor sweep failed: {type(exc).__name__}", color='y')
+  return queued
