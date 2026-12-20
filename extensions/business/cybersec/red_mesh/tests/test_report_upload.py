@@ -595,6 +595,35 @@ class TestUpload(unittest.TestCase):
       fx.owner.chainstore_hget = real_hget
       self.assertIsNone(real_hget(hkey=f"{fx.owner.cfg_instance_id}:report_hash", key="job-1:1"))
 
+  def test_an_upload_after_a_restart_reconfirms_only_the_row_of_the_uploaded_hash_for_its_own_tenant(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      self.assertTrue(record(fx, tenant, original)["recorded"])
+      other = second_tenant(fx)
+      hkey = f"{fx.owner.cfg_instance_id}:report_hash"
+      for job_id, who, sha_ in (("job-2", other, "b" * 64), ("job-3", tenant, "c" * 64)):
+        fx.store.jobs[job_id] = deepcopy(fx.store.jobs["job-1"])
+        fx.owner.chainstore_hset(hkey=hkey, key=f"{job_id}:1", value=[{"sha256": sha_, "tenant_id": who, "actor": "x", "at": "t"}])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart
+      real_hset = fx.owner.chainstore_hset
+      writes = mock.Mock(wraps=real_hset)
+      fx.owner.chainstore_hset = writes
+      self.assertEqual(report_upload.hash_index(fx.owner, tenant, confirmed_only=True, raw=original), {sha(original): ("job-1", 1)})
+      self.assertEqual([call.kwargs["key"] for call in writes.call_args_list], ["job-1:1"])
+
+  def test_a_confirmed_hash_keeps_its_attribution_when_a_sibling_hash_of_the_row_is_unconfirmed(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      self.assertTrue(record(fx, tenant, original)["recorded"])
+      other = second_tenant(fx)
+      hkey, key = f"{fx.owner.cfg_instance_id}:report_hash", "job-1:1"
+      entries = fx.owner.chainstore_hget(hkey=hkey, key=key) + [{"sha256": "b" * 64, "tenant_id": other, "actor": "x", "at": "t"}]
+      fx.owner.chainstore_hset(hkey=hkey, key=key, value=entries)
+      report_upload._CONFIRMED_HASHES.clear()
+      report_upload._CONFIRMED_HASHES.add((hkey, key, sha(original)))  # A's hash was confirmed; B's was not
+      fx.owner.chainstore_hset = lambda **kw: False
+      self.assertEqual(report_upload.hash_index(fx.owner, tenant, confirmed_only=True, raw=original), {sha(original): ("job-1", 1)})
+
   def test_a_replay_whose_file_is_gone_is_not_a_success(self):
     with reviewer() as (fx, tenant):
       pdf = sign(build_report())
@@ -1071,6 +1100,38 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
     self.assertIn("job-1", owner.hashes["inst"])
     self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-1:1:1"])
     self.assertEqual(control._force_purge_job(owner, "job-2", owner.hashes["inst"]["job-2"], []), (2, 0))  # the next job is not blocked
+    self.assertNotIn("job-2", owner.hashes["inst"])
+
+  def test_a_signed_report_read_or_row_that_gives_no_cid_keeps_the_row_and_answers_partial(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    owner, record, base = self._owner(set())
+    real = owner.chainstore_hgetall
+    owner.chainstore_hgetall = lambda hkey, **kw: None if hkey.endswith(":report_signed") else real(hkey, **kw)
+    self.assertEqual(control.purge_job(owner, "job-1")["status"], "partial")
+    owner.chainstore_hgetall = real
+    self.assertEqual(list(real(f"{base}:report_signed")), ["job-1:1:1"])
+    self.assertNotIn("QmSigned1", owner.deleted)
+    owner.chainstore_hset(f"{base}:report_signed", "job-1:1:1", {"job_id": "job-1", "cid": None})
+    self.assertEqual(control.purge_job(owner, "job-1")["status"], "partial")
+    errors = []
+    control._force_purge_job(owner, "job-1", record, errors)
+    self.assertNotEqual(errors, [])
+    self.assertEqual(list(real(f"{base}:report_signed")), ["job-1:1:1"])
+
+  def test_a_purge_of_all_jobs_goes_on_with_the_next_job_after_one_signed_report_read_fails(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    owner, record, base = self._owner(set())
+    owner.add_graybox_job("job-2", "t", "rep-2", {})
+    real = owner.chainstore_hgetall
+    def hgetall(hkey, **kw):
+      if hkey.endswith(":report_signed") and hgetall.raised < 1:  # job-1's purge
+        hgetall.raised += 1
+        raise RuntimeError("store down")
+      return real(hkey, **kw)
+    hgetall.raised = 0
+    owner.chainstore_hgetall = hgetall
+    control.purge_all_jobs(owner)
+    self.assertIn("job-1", owner.hashes["inst"])
     self.assertNotIn("job-2", owner.hashes["inst"])
 
   def test_a_purge_answers_success_when_the_store_keeps_tombstoned_keys_with_none_values(self):

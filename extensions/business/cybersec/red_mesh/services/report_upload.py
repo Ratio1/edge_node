@@ -64,11 +64,12 @@ def _pass_known(job_specs, pass_nr):
 
 # -- download hashes ---------------------------------------------------------------------------
 
-def _row_confirmed(owner, hkey, key, entries):
-  """True when this hash row is confirmed: seen so by this process, else written once more (the write is
-  idempotent) and confirmed now. A restart empties the set; a row the peers still do not confirm stays unconfirmed."""
+def _row_confirmed(owner, hkey, key, entries, wanted):
+  """True when the `wanted` hashes of this row are confirmed: seen so by this process, else the row is written once
+  more (the write is idempotent) and confirmed now. Confirmation is per hash: a sibling hash of the row that is
+  unconfirmed does not hide a confirmed one. A restart empties the set; a row the peers still do not confirm stays unconfirmed."""
   shas = [entry.get("sha256") for entry in entries if isinstance(entry, dict)]
-  if all((hkey, str(key), sha) in _CONFIRMED_HASHES for sha in shas):
+  if all((hkey, str(key), sha) in _CONFIRMED_HASHES for sha in wanted):
     return True
   job_id = str(key).rpartition(":")[0]
   with _submission_lock(owner, job_id, "report_hash"):
@@ -82,21 +83,24 @@ def _row_confirmed(owner, hkey, key, entries):
   return True
 
 
-def hash_index(owner, tenant_id, confirmed_only=False):
-  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes; `confirmed_only` keeps those of confirmed rows
-  (an unconfirmed registration answered 503, so it must not attribute a report).
+def hash_index(owner, tenant_id, confirmed_only=False, raw=None):
+  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes; `confirmed_only` keeps the confirmed ones
+  (an unconfirmed registration answered 503, so it must not attribute a report). With `raw`, only the hashes of
+  that file's `%%EOF` candidates: a row is confirmed again only when it holds the caller's tenant's entry for one.
 
   simplicity: one hgetall per upload or record; revisit when recorded passes pass a few thousand."""
   hkey = _hkeys(owner)[0]
   rows = owner.chainstore_hgetall(hkey=hkey) or {}
   index = {}
+  wanted = None if raw is None else {hashlib.sha256(raw[:stop]).hexdigest() for stop in _candidates(raw)}
   for key, entries in rows.items():
     job_id, _, pass_nr = str(key).rpartition(":")
-    if not isinstance(entries, list) or not pass_nr.isdigit() or (confirmed_only and not _row_confirmed(owner, hkey, key, entries)):
+    if not isinstance(entries, list) or not pass_nr.isdigit():
       continue
-    for entry in entries:
-      if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id:
-        index[entry.get("sha256")] = (job_id, int(pass_nr))
+    mine = [entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id
+            and (wanted is None or entry.get("sha256") in wanted)]  # the tenant filter comes before any re-confirm
+    if mine and (not confirmed_only or _row_confirmed(owner, hkey, key, entries, [entry.get("sha256") for entry in mine])):
+      index.update({entry.get("sha256"): (job_id, int(pass_nr)) for entry in mine})
   return index
 
 
@@ -153,14 +157,14 @@ def identify_report(raw, hash_index):
   raise _Refused(outcome.get("refused", "report_unidentified"))
 
 
-def check_upload(raw_b64, filename, hash_index_reader):
+def check_upload(raw_b64, filename, hash_index_reader):  # the reader takes the file's bytes
   """Validate, gate and identify one upload: `(document, signers, identity)` or a typed refusal dict."""
   try:
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
       return refusal("too_large")
     signers = verify_signed_pdf(document.raw)
-    return document, signers, identify_report(document.raw, hash_index_reader())
+    return document, signers, identify_report(document.raw, hash_index_reader(document.raw))
   except AuthorizationUploadError as exc:
     return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
   except SignatureRefused as exc:
@@ -185,11 +189,14 @@ def _matched_download(owner, raw, job_id, pass_nr, tenant_id):
   """The recorded-hash entry (`actor`, `at`) whose hash is this file's original revision, else None."""
   hkey, key = _hkeys(owner)[0], f"{job_id}:{pass_nr}"
   entries = owner.chainstore_hget(hkey=hkey, key=key)
-  if not isinstance(entries, list) or not _row_confirmed(owner, hkey, key, entries):
-    return None  # an unconfirmed registration attributes nothing
+  if not isinstance(entries, list):
+    return None
   hashes = {hashlib.sha256(raw[:stop]).hexdigest() for stop in _candidates(raw)}
-  return next((entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id
-               and entry.get("sha256") in hashes), None)
+  matched = next((entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id
+                  and entry.get("sha256") in hashes), None)
+  if matched and not _row_confirmed(owner, hkey, key, entries, [matched["sha256"]]):
+    return None  # an unconfirmed registration attributes nothing
+  return matched
 
 
 def _public(row):
@@ -250,7 +257,7 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       envelope = {"kind": KIND, "job_id": job_id, "pass_nr": pass_nr, "sha256": document.sha256_hex,
                   "filename": document.filename, "mime": document.mime, "size_bytes": document.size_bytes,
                   "content_b64": base64.b64encode(document.raw).decode("ascii")}
-      filed = set(signed_report_cids(owner, job_id))  # read before the put: the store may be down when the write fails
+      filed = {row["cid"] for row in _job_rows(owner, job_id) if isinstance(row.get("cid"), str)}  # read before the put: the store may be down when the write fails
       if ledger is not None:
         ledger.checkpoint()
       row["cid"] = documents.put(envelope)
@@ -387,8 +394,16 @@ def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id
 
 
 def signed_report_cids(owner, job_id):
-  """The R1FS files of a job's signed reports, for the purge."""
-  return [row["cid"] for row in _job_rows(owner, job_id) if isinstance(row.get("cid"), str)]
+  """The R1FS files of a job's signed reports, for the purge. Raises `ValueError` when the rows cannot be read or a
+  live row names no file: the purge then keeps the row and its pointer (answers partial) instead of dropping them
+  with the PDF still stored."""
+  rows = owner.chainstore_hgetall(hkey=_hkeys(owner)[1])
+  if not isinstance(rows, dict):
+    raise ValueError("signed report rows unreadable")
+  live = [row for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is not None]
+  if not all(isinstance(row, dict) and isinstance(row.get("cid"), str) for row in live):
+    raise ValueError("signed report row without a cid")
+  return [row["cid"] for row in live]
 
 
 def report_rows_readable(owner, job_id):

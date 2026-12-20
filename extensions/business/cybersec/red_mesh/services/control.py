@@ -304,7 +304,20 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
         "detail": "Submission artifacts are referenced by another job; CStore was kept for retry.",
       }
 
-  for signed_cid in signed_report_cids(owner, job_id):
+  try:
+    signed_cids = signed_report_cids(owner, job_id)
+  except Exception as exc:  # noqa: BLE001 - the rows stay with their pointers; the purge is retried
+    owner.P(f"[PURGE] Could not list signed reports of {job_id}: {type(exc).__name__}. CStore kept.", color='r')
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 1,
+      "cids_total": len(cids),
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Signed-report files could not be listed. Retry purge later.",
+    }
+  for signed_cid in signed_cids:
     _track(signed_cid, "report_signed.cid")
 
   for ri, ref in enumerate(job_specs.get("pass_reports", [])):
