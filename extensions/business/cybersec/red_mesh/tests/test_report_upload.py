@@ -6,6 +6,7 @@ run through the real tenant admission of `read_endpoint_fixture`, with R1FS repl
 import base64
 from copy import deepcopy
 import hashlib
+import json
 import re
 import threading
 import time
@@ -948,8 +949,9 @@ class TestAnchor(unittest.TestCase):
                         call["item_type"]), (tenant, "job-1", "job-1:1:1", "signed_report", "uploaded", "assessment_report"))
       signer = first["signers"][0]
       self.assertEqual(call["payload"], {"job_id": "job-1", "pass_nr": 1, "file_sha256": sha(signed),
-          "signer": {"subject": signer["subject"], "fingerprint": signer["fingerprint"]},
+          "signer": [{"fingerprint": signer["fingerprint"]}],
           "link_hash": link_hash(tenant, "job-1", "1")})
+      self.assertNotIn(signer["subject"], json.dumps(call["payload"]))  # the subject stays in the file envelope
       self.assertEqual(row_state(fx), "queued")
 
   def test_a_second_revision_has_its_own_event(self):

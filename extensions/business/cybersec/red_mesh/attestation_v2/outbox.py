@@ -30,6 +30,31 @@ def _is_row(value):
   return isinstance(value, dict) and "status" in value and isinstance(value.get("hash"), str)
 
 
+def is_owed(value):
+  """True for an event `record_owed` wrote whose anchor row is not written yet."""
+  return isinstance(value, dict) and value.get("pending") is True and not _is_row(value)
+
+
+def record_owed(owner, tenant_id, event_key, *, account_id, created_at, facts):
+  """Write, confirmed, the record of one event whose anchor is owed, in the field its row will take: the row
+  replaces it, so the event holds one field whatever happens. `facts` is what the anchor is built from, so any node
+  writes it later (the anchor pass); `account_id` and `created_at` (epoch seconds) let the rate limit and erasure
+  find it. Never written over a row or another record of the event."""
+  store = JobStateRepository(owner)
+  current = store.get_attest(tenant_id, event_key)
+  if _is_row(current) or is_owed(current):
+    return
+  store.put_attest(tenant_id, event_key, {"pending": True, "account_id": account_id, "created_at": created_at,
+                                          "facts": facts})
+
+
+def drop_owed(owner, tenant_id, event_key):
+  """Remove the record of an event that did not happen (its change was refused); a row is left as it is."""
+  store = JobStateRepository(owner)
+  if is_owed(store.get_attest(tenant_id, event_key)):
+    store.delete_attest(tenant_id, event_key)
+
+
 def _confirmed(owner):
   """(tenant, event key) of the rows this process wrote, confirmed; a restart forgets them, so it writes them again."""
   return owner.__dict__.setdefault("_attest_confirmed", set())
@@ -133,9 +158,10 @@ def attestation_dto(rows, event_key):
 
 
 def count_recent(rows, account_id, since):
-  """How many anchors `account_id` created at or after `since` (epoch seconds), from one `list_attest` read and the
-  row metadata only."""
-  return sum(1 for value in rows.values() if _is_row(value) and value.get("account_id") == account_id
+  """How many anchors `account_id` created at or after `since` (epoch seconds), written or owed (`record_owed`), from
+  one `list_attest` read and the row metadata only."""
+  return sum(1 for value in rows.values()
+             if (_is_row(value) or is_owed(value)) and value.get("account_id") == account_id
              and (value.get("created_at") or 0) >= since)
 
 
@@ -158,14 +184,19 @@ def account_erased(owner, tenant_id, account_id, started):
 
 
 def erase_person(owner, tenant_id, account_id):
-  """Owner Q7: drop `account_id` from every anchor not yet sent, its R1FS body (remote copies included) and its row;
-  the body hash would change, so the anchor is removed, not rewritten. Each row is read again first and skipped when
+  """Owner Q7: drop `account_id` from every owed event (`record_owed`) and every anchor not yet sent, its R1FS body
+  (remote copies included) and its row; the body hash would change, so the anchor is removed, not rewritten. Each row is read again first and skipped when
   it has been sent since (its hash is on chain, so row and body stay); else it is marked failed (so no drain sends
   it), then the body is unpinned, then the row goes. Body first: a failed delete keeps the row, so the purge can
   repeat. Returns the number erased; raises when a delete is not confirmed (the erasure is idempotent)."""
   store, artifacts = JobStateRepository(owner), ArtifactRepository(owner)
   erased = 0
   for event_key, row in store.list_attest(tenant_id).items():
+    if is_owed(row) and row.get("account_id") == account_id:
+      if is_owed(store.get_attest(tenant_id, event_key)):  # no body yet: the record alone goes
+        store.delete_attest(tenant_id, event_key)
+        erased += 1
+      continue
     if not (_is_row(row) and row["status"] in (QUEUED, FAILED) and row.get("account_id") == account_id):
       continue
     current = store.get_attest(tenant_id, event_key)

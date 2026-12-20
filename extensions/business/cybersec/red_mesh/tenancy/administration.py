@@ -1141,24 +1141,6 @@ class TenantAdministrationService:
                                     "on_draft": row.get("on_draft") is True})
     return facts
 
-  def certificate_facts(self):
-    """RM-342: every certificate attached on a profile row, `{account_id, qualification_id, document_id, sha256,
-    uploaded_at}`, for the certificate anchor pass. System-internal like `attestation_facts`: no authorization, no
-    document read. Raw rows, so a row of an earlier incarnation of the account is listed too (the plugin skips a
-    certificate uploaded before its account was erased); a malformed entry is left out. A store it cannot read raises."""
-    facts = []
-    for raw in self.store.raw_rows(account_profile.KIND):
-      ids = raw.get("ids")
-      for qualification in raw.get("qualifications") or []:
-        certificate = qualification.get("certificate") if isinstance(qualification, dict) else None
-        if not (isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], str) and isinstance(certificate, dict)):
-          continue
-        values = [qualification.get("qualification_id"), *(certificate.get(key) for key in ("document_id", "sha256", "uploaded_at"))]
-        if all(isinstance(value, str) and value for value in values):
-          facts.append({"account_id": ids[0], "qualification_id": qualification["qualification_id"],
-                        **{key: certificate[key] for key in ("document_id", "sha256", "uploaded_at")}})
-    return facts
-
   def engagement_stop_state(self, tenant_id, engagement_id):
     """RM-165 stop-all, RM-164 (I-116): one row read for the per-node tick, `{generation, stop_all_at, ended}`.
 
@@ -3827,6 +3809,8 @@ class TenantAdministrationService:
     record = self._with_assets(record, stored)
     if supersedes is not None:
       record["revoke_superseded"] = revoke_superseded
+    if amendment:  # outside the hash: the amendment's moves are its own rows, never a later replacement's
+      record["amendment"] = engagement_drafts.contract_pick(row)
     self.store.put("engagement", tenant_id, engagement_id, record=record)
     revoked = self._finish_replacement(record)
     if not keep_draft:
@@ -4118,7 +4102,7 @@ class TenantAdministrationService:
     engagements = []
     for new in sorted(self.store.list_engagements(tenant_id), key=lambda item: item["engagement_id"]):
       old = self.store.get("engagement", tenant_id, new["supersedes"]) if new.get("supersedes") else None
-      if new["contract_sha256"] == block["contract"]["sha256"] and old is not None:
+      if new.get("amendment") == contract_id and old is not None:
         revoked = not old["active"] and old.get("revoke_reason") == "Replaced by " + new["engagement_id"]
         engagements.append({"engagementId": new["engagement_id"], "engagementHash": new["engagement_hash"],
                             "revoked": self._engagement_row(old) if revoked else None})

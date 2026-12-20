@@ -965,6 +965,19 @@ class TestRequestScope(_AnchorCase):
     ok(self, self.activate_contract(tenant_id, second))
     self.assertIn("%s:%s:activated:1" % (tenant_id, new_id), self.keys(tenant_id))
 
+  def test_an_amendment_replay_does_not_answer_for_a_later_replacement_under_its_contract(self):
+    tenant_id, old_id, _ = self.tenant_with_engagement()
+    second = self.ready_contract(tenant_id, [SHARED_C])
+    self.copy(tenant_id, old_id, second)
+    ok(self, self.activate_contract(tenant_id, second))
+    moved = next(row["engagement_id"] for row in self.repo.list_engagements(tenant_id) if row["engagement_id"] != old_id)
+    later = self.copy(tenant_id, moved, second)  # a standalone replacement under the contract now in force
+    with patch.object(JobStateRepository, "put_attest", side_effect=AttestationStoreError("unconfirmed")):
+      refused(self, self.plugin.activate_engagement_draft(self.actor, later), 503, "unavailable")
+    del self.documents.envelopes[self.stored_child(later)["document"]["document"]["ref"]]  # its anchor can never be built
+    replayed = ok(self, self.activate_contract(tenant_id, second))
+    self.assertTrue(replayed["replayed"])
+
 
 class TestDraftActivationRetry(_AnchorCase):
   def committed_unanchored(self):

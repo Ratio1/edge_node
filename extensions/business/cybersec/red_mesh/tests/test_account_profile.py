@@ -104,6 +104,12 @@ class _ProfileCase(unittest.TestCase):
     return {key[len(FIELD):]: value for key, value in rows.items()
             if key.startswith(FIELD) and isinstance(value, dict) and "hash" in value}
 
+  def owed(self):
+    """The deployment tenant's recorded events whose anchor is not written yet, by event key."""
+    rows = self.store.chainstore_hgetall(hkey=ATTEST_HKEY)
+    return {key[len(FIELD):]: value for key, value in rows.items()
+            if key.startswith(FIELD) and isinstance(value, dict) and value.get("pending") is True}
+
   def queue_rows(self, person, count, status="queued", *, age=0):
     """Outbox rows with an R1FS body naming `person`, as an earlier upload left them."""
     for number in range(count):
@@ -491,6 +497,43 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.r1fs.bodies[row["cid"]]["payload"]["file_sha256"], replaced["sha256"])
     self.assertEqual(ok(self, self.get("tuser"))["qualifications"][0]["certificate"]["anchorStatus"], "queued")
 
+  def test_each_certificate_replaced_during_an_anchor_outage_gets_its_own_anchor_from_the_pass(self):
+    self.r1fs.fail = True
+    first = ok(self, self.upload())["qualifications"][0]["certificate"]
+    second = ok(self, self.upload(filename="new.pdf", raw=CONTRACT_PDF))["qualifications"][0]["certificate"]
+    self.assertEqual((self.anchors(), self.documents.deleted), ({}, ["doc-1"]))  # the first file is gone, its event stays
+    self.r1fs.fail = False
+    self.plugin._anchor_all_agreements()
+    self.assertEqual({row["subject_id"]: self.r1fs.bodies[row["cid"]]["payload"]["file_sha256"] for row in self.anchors().values()},
+                     {first["document_id"]: first["sha256"], second["document_id"]: second["sha256"]})
+    self.assertEqual(self.owed(), {})
+
+  def test_an_owed_anchor_counts_against_the_cap_so_the_21st_upload_is_refused(self):
+    self.queue_rows("tuser", 19)
+    self.r1fs.fail = True
+    ok(self, self.upload())  # the 20th: accepted, its anchor owed
+    self.r1fs.fail = False
+    refused(self, self.upload(filename="new.pdf", raw=CONTRACT_PDF), 503, "unavailable")
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(len(self.anchors()), 20)
+
+  def test_the_pass_confirms_a_certificate_anchor_whose_write_landed_only_locally(self):
+    hset, writes = self.plugin.chainstore_hset, []
+    def landed_unconfirmed(hkey=None, key=None, value=None, **kwargs):
+      hset(hkey=hkey, key=key, value=value, **kwargs)
+      return not (hkey == ATTEST_HKEY and isinstance(value, dict) and "hash" in value)
+    self.plugin.chainstore_hset = landed_unconfirmed
+    document_id = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+    self.assertIn(document_id, self.anchors())  # on this node only
+    def recording(hkey=None, key=None, value=None, **kwargs):
+      writes.append(key)
+      return hset(hkey=hkey, key=key, value=value, **kwargs)
+    self.plugin.chainstore_hset = recording
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(writes, [FIELD + document_id])  # written again, now confirmed
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(writes, [FIELD + document_id])  # confirmed once per process
+
   def test_the_anchor_pass_skips_a_certificate_uploaded_before_its_account_was_erased(self):
     from extensions.business.cybersec.red_mesh.attestation_v2 import mark_account_erased
     self.r1fs.fail = True
@@ -505,15 +548,22 @@ class TestCertificates(_ProfileCase):
     result = self.upload()
     self.assertFalse(result["success"])
     self.assertEqual(self.documents.envelopes, {})
-    self.assertEqual(self.anchors(), {})  # attach first: no body naming the person for a certificate never attached
+    self.assertEqual((self.anchors(), self.owed()), ({}, {}))  # no anchor for a certificate never attached
+
+  def test_an_upload_whose_event_cannot_be_recorded_is_refused_with_no_file(self):
+    hset = self.plugin.chainstore_hset
+    self.plugin.chainstore_hset = lambda hkey=None, **kwargs: False if hkey == ATTEST_HKEY else hset(hkey=hkey, **kwargs)
+    refused(self, self.upload(), 503, "unavailable")
+    self.assertEqual(self.documents.envelopes, {})
+    self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
 
   def test_an_unconfirmed_anchor_write_keeps_the_certificate_and_a_refused_caller_leaves_no_row(self):
     hset = self.plugin.chainstore_hset
 
-    def failing(hkey=None, **kwargs):
-      if hkey == ATTEST_HKEY:
+    def failing(hkey=None, value=None, **kwargs):
+      if hkey == ATTEST_HKEY and isinstance(value, dict) and "hash" in value:
         raise RuntimeError("cstore down")
-      return hset(hkey=hkey, **kwargs)
+      return hset(hkey=hkey, value=value, **kwargs)
     self.plugin.chainstore_hset = failing
     certificate = ok(self, self.upload())["qualifications"][0]["certificate"]
     self.assertEqual((certificate["anchorStatus"], list(self.documents.envelopes), self.anchors()), ("queued", ["doc-1"], {}))
@@ -598,10 +648,16 @@ class TestCertificates(_ProfileCase):
     (row,) = self.anchors().values()
     self.assertEqual(self.r1fs.bodies[row["cid"]]["payload"]["person_id"], "tuser")
 
-  def test_a_deployment_without_a_key_attaches_the_certificate_and_marks_it_disabled(self):
+  def test_a_deployment_without_a_key_attaches_the_certificate_marks_it_disabled_and_anchors_it_once_keyed(self):
     self.plugin.cfg_attestation = {"PRIVATE_KEY": ""}
     profile = ok(self, self.upload())
     self.assertEqual((profile["qualifications"][0]["certificate"]["anchorStatus"], self.anchors()), ("disabled", {}))
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(self.anchors(), {})
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(ok(self, self.get("tuser"))["qualifications"][0]["certificate"]["anchorStatus"], "queued")
+    self.assertEqual(len(self.anchors()), 1)
 
   def test_a_certificate_without_an_anchor_row_has_no_status(self):
     ok(self, self.upload())
@@ -744,6 +800,17 @@ class TestPurge(_ProfileCase):
     ok(self, self.purge())
     self.assertEqual(self.anchors(), {})
     self.assertEqual([cid for cid in self.r1fs.bodies if cid.startswith("cid")], [])
+
+  def test_a_purge_erases_a_certificate_event_whose_anchor_is_still_owed(self):
+    self.r1fs.fail = True
+    ok(self, self.plugin.upload_account_certificate(self.actor("tuser"), None, "q1", "c.png", b64(PNG)))
+    self.r1fs.fail = False
+    self.assertEqual(len(self.owed()), 1)
+    self.deleting()
+    ok(self, self.purge())
+    self.assertEqual(self.owed(), {})
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(self.anchors(), {})
 
   def test_a_purge_reads_no_body(self):
     self.queue_rows("other", 3)
