@@ -19,6 +19,7 @@ from .report_pdf_fixture import build_report, edit_then_sign, rewrite, sign
 from .signed_pdf_fixture import build_signed, build_unsigned, flip_signed_byte
 from .test_tenant_rulebook_scope import allow_pentester_in, second_tenant
 from extensions.business.cybersec.red_mesh.constants import RUN_MODE_CONTINUOUS_MONITORING
+from extensions.business.cybersec.red_mesh.attestation_v2.body import link_hash
 from extensions.business.cybersec.red_mesh.services import report_upload
 
 REAL = Path(__file__).parent / "fixtures" / "report-identity-assessment.pdf"
@@ -534,6 +535,169 @@ class TestUpload(unittest.TestCase):
 
 def build_signed_blank():
   return build_unsigned("plain")
+
+
+class FakeAnchors:
+  """`anchor_event` by event_key, as RM-337 keeps it: the same (tenant, key) returns the first anchor."""
+
+  def __init__(self, fail=False):
+    self.fail, self.calls, self.made = fail, [], {}
+
+  def __call__(self, owner, **kwargs):
+    self.calls.append(kwargs)
+    if self.fail:
+      raise RuntimeError("cstore down")
+    return self.made.setdefault((kwargs["tenant_id"], kwargs["event_key"]), {"hash": "h" * 64, "cid": "c", "status": "queued"})
+
+
+@contextmanager
+def anchoring(**kwargs):
+  fake = FakeAnchors(**kwargs)
+  with mock.patch.object(report_upload, "anchor_event", fake):
+    yield fake
+
+
+def row_state(fx, key="job-1:1:1"):
+  return fx.owner.chainstore_hget(hkey=f"{fx.owner.cfg_instance_id}:report_signed", key=key)["anchor_state"]
+
+
+def try_lock(lock, seen):
+  """Record whether another thread could take the lock now; release it again."""
+  seen.append(lock.acquire(blocking=False))
+  if seen[-1]:
+    lock.release()
+
+
+class TestAnchor(unittest.TestCase):
+
+  def test_an_accepted_revision_is_anchored_once_with_the_interface_payload(self):
+    with reviewer() as (fx, tenant), anchoring() as anchors:
+      signed = sign(build_report(), )
+      first = upload(fx, tenant, signed, request_id="r-1")
+      upload(fx, tenant, signed, request_id="r-1")  # replay
+      report_upload.sweep_pending(fx.owner, tenant)
+      self.assertEqual(first["anchor_state"], "queued")
+      self.assertEqual(len(anchors.calls), 1)
+      call = anchors.calls[0]
+      self.assertEqual((call["tenant_id"], call["subject_id"], call["event_key"], call["category"], call["event_type"],
+                        call["item_type"]), (tenant, "job-1", "job-1:1:1", "signed_report", "uploaded", "assessment_report"))
+      signer = first["signers"][0]
+      self.assertEqual(call["payload"], {"job_id": "job-1", "pass_nr": 1, "file_sha256": sha(signed),
+          "signer": {"subject": signer["subject"], "fingerprint": signer["fingerprint"]},
+          "link_hash": link_hash(tenant, "job-1", "1")})
+      self.assertEqual(row_state(fx), "queued")
+
+  def test_a_second_revision_has_its_own_event(self):
+    with reviewer() as (fx, tenant), anchoring() as anchors:
+      upload(fx, tenant, sign(build_report(label="a")), request_id="r-1")
+      upload(fx, tenant, sign(build_report(label="b")), request_id="r-2")
+      self.assertEqual([c["event_key"] for c in anchors.calls], ["job-1:1:1", "job-1:1:2"])
+
+  def test_an_anchor_failure_keeps_the_upload_and_the_sweep_anchors_it_later(self):
+    with reviewer() as (fx, tenant):
+      with anchoring(fail=True):
+        result = upload(fx, tenant, sign(build_report()), request_id="r-1")
+      self.assertEqual((result["status"], result["anchor_state"]), ("ok", "pending"))
+      self.assertEqual(row_state(fx), "pending")
+      with anchoring() as anchors:
+        listed = listing(fx, tenant)["signed_reports"]
+      self.assertEqual([r["anchor_state"] for r in listed], ["queued"])
+      self.assertEqual(len(anchors.calls), 1)
+
+  def test_the_sweep_anchors_a_legacy_row_skips_anchored_ones_and_stays_in_its_tenant(self):
+    with reviewer() as (fx, tenant):
+      with anchoring(fail=True):
+        upload(fx, tenant, sign(build_report()), request_id="r-1")
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      row = fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1")
+      legacy = {k: v for k, v in row.items() if k != "anchor_state"}  # accepted before the anchor existed
+      fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:1", value=legacy)
+      fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:2", value={**row, "revision": 2, "anchor_state": "sent"})
+      with anchoring() as anchors:
+        report_upload.sweep_pending(fx.owner, "another-tenant")
+        self.assertEqual(anchors.calls, [])
+        report_upload.sweep_pending(fx.owner, tenant)
+        report_upload.sweep_pending(fx.owner, tenant)  # twice: idempotent
+      self.assertEqual([c["event_key"] for c in anchors.calls], ["job-1:1:1"])
+      self.assertEqual((row_state(fx), row_state(fx, "job-1:1:2")), ("queued", "sent"))
+
+  def test_an_unconfirmed_status_write_leaves_the_row_pending_for_the_sweep(self):
+    with reviewer() as (fx, tenant):
+      real = fx.owner.chainstore_hset
+
+      def applied_but_unconfirmed(hkey, key, value, **kwargs):
+        real(hkey=hkey, key=key, value=value, **kwargs)  # a peer timeout: this node holds the write
+        return False if isinstance(value, dict) and value.get("anchor_state") == "queued" else True
+
+      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset", side_effect=applied_but_unconfirmed):
+        result = upload(fx, tenant, sign(build_report()), request_id="r-1")
+        self.assertEqual((result["anchor_state"], row_state(fx)), ("pending", "pending"))
+      with anchoring() as anchors:
+        self.assertEqual(listing(fx, tenant)["signed_reports"][0]["anchor_state"], "queued")
+        self.assertEqual(len(anchors.calls), 1)
+
+  def test_a_listed_legacy_row_without_state_reads_pending_and_one_list_anchors_one_revision(self):
+    with reviewer() as (fx, tenant):
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      with anchoring(fail=True):
+        upload(fx, tenant, sign(build_report(label="a")), request_id="r-1")
+        upload(fx, tenant, sign(build_report(label="b")), request_id="r-2")
+        for key in ("job-1:1:1", "job-1:1:2"):
+          row = fx.owner.chainstore_hget(hkey=hkey, key=key)
+          fx.owner.chainstore_hset(hkey=hkey, key=key, value={k: v for k, v in row.items() if k != "anchor_state"})
+        self.assertEqual([r["anchor_state"] for r in listing(fx, tenant)["signed_reports"]], ["pending", "pending"])
+      with anchoring() as anchors:
+        listing(fx, tenant)
+        self.assertEqual(len(anchors.calls), 1)
+
+  def test_the_job_lock_is_free_while_the_anchor_waits_on_the_network(self):
+    with reviewer() as (fx, tenant):
+      with anchoring(fail=True):
+        upload(fx, tenant, sign(build_report()), request_id="r-1")
+      lock = report_upload._submission_lock(fx.owner, "job-1", "report_signed")
+      seen = []
+
+      def anchor(owner, **kwargs):
+        taker = threading.Thread(target=lambda: try_lock(lock, seen))
+        taker.start()
+        taker.join()
+        return {"hash": "h" * 64, "cid": "c", "status": "queued"}
+
+      with mock.patch.object(report_upload, "anchor_event", anchor):
+        report_upload.sweep_pending(fx.owner, tenant)
+      self.assertEqual(seen, [True])
+
+  def test_a_racing_anchor_is_not_overwritten_and_a_purged_row_is_not_recreated(self):
+    with reviewer() as (fx, tenant):
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      with anchoring(fail=True):
+        upload(fx, tenant, sign(build_report()), request_id="r-1")
+      pending = fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1")
+
+      def anchor_after(change):
+        def call(owner, **kwargs):
+          fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:1", value=change)
+          return {"hash": "h" * 64, "cid": "c", "status": "queued"}
+        return call
+
+      with mock.patch.object(report_upload, "anchor_event", anchor_after({**pending, "anchor_state": "sent"})):
+        report_upload.sweep_pending(fx.owner, tenant)
+      self.assertEqual(row_state(fx), "sent")
+      with mock.patch.object(report_upload, "anchor_event", anchor_after(None)):
+        fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:1", value=pending)
+        report_upload.sweep_pending(fx.owner, tenant)
+      self.assertIsNone(fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1"))
+
+  def test_the_maintenance_cleanup_lock_covers_signed_reports(self):
+    from extensions.business.cybersec.red_mesh.services.data_maintenance import _purge_lock
+    with reviewer() as (fx, tenant):
+      lock = report_upload._submission_lock(fx.owner, "job-1", "report_signed")
+      seen = []
+      with _purge_lock(fx.owner, "job-1"):
+        taker = threading.Thread(target=lambda: try_lock(lock, seen))
+        taker.start()
+        taker.join()
+      self.assertEqual(seen, [False])
 
 
 class TestHashRecordAgainstPurge(unittest.TestCase):

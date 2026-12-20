@@ -21,6 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..attestation_v2 import anchor_event
+from ..attestation_v2.body import link_hash
 from .authorization_upload import AuthorizationUploadError, validate_document
 from .pdf_signature import MAX_PDF_BYTES, NOT_PDF, SignatureRefused, verify_signed_pdf
 from .report_review import _job_for, _latest_pass_nr
@@ -30,6 +32,8 @@ from ..tenancy.effects import EffectState
 from ..tenancy.identity import canonical_account_id
 
 HASH_LIMIT = 50  # recorded hashes per pass
+SWEEP_LIMIT = 20  # pending revisions anchored per sweep
+LIST_SWEEP_LIMIT = 1  # a list waits on at most one anchor (peer timeouts add up; Navigator aborts at 120 s); the next list takes the next
 KIND = "redmesh_signed_report"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _CONFIRMED_HASHES = set()  # simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
@@ -161,14 +165,17 @@ def _matched_download(owner, raw, job_id, pass_nr, tenant_id):
 
 def _public(row):
   """A revision as the console sees it: never the CID or the replay key."""
-  return {key: value for key, value in row.items() if key not in ("cid", "request_id", "tenant_id")}
+  public = {key: value for key, value in row.items() if key not in ("cid", "request_id", "tenant_id")}
+  public.setdefault("anchor_state", "pending")  # a row accepted before the anchor has none
+  return public
 
 
 def store_signed_report(owner, documents, *, job_id, checked_job, identity, document, signers, actor,
                         tenant_id, request_id, ledger=None):
   """File one verified, identified upload as the next revision of its pass; a retry with the same request id is a replay.
 
-  Order: R1FS file, then the revision row (`anchor_state: pending`; the anchor is a later phase). A row
+  Order: R1FS file, then the revision row (`anchor_state: pending`), then the anchor (`_anchor_row`; a failure
+  leaves the row pending for the sweep and never fails the upload). A row
   that fails with an error deletes the file again; an unconfirmed write keeps it (the row may have landed) and
   answers 503, so the retry with the same request id replays the row or files the same content again."""
   pass_nr = identity["pass_nr"]
@@ -223,11 +230,66 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       ledger.record(EffectState.PERSISTED)
     if hasattr(owner, "_log_audit_event"):
       owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
+  row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
   return {"status": "ok", **_public(row)}
 
 
+def _anchor_row(owner, row):
+  """Hand one `pending` revision to `anchor_event` (once: `event_key` is the revision key) and record the outbox
+  status on the row. Returns the row as it stands; any failure leaves it `pending`. The job lock is held only to
+  read and to write, never across the anchor's network calls; the write re-checks the row, so a purge that ran
+  meanwhile is not undone and a racing anchor is not overwritten."""
+  hkey, key = _hkeys(owner)[1], f"{row['job_id']}:{row['pass_nr']}:{row['revision']}"
+  try:
+    with _submission_lock(owner, row["job_id"], "report_signed"):
+      current = owner.chainstore_hget(hkey=hkey, key=key)
+    if not isinstance(current, dict) or current.get("anchor_state", "pending") != "pending" \
+        or current.get("tenant_id") != row["tenant_id"]:
+      return current if isinstance(current, dict) else row
+    signer = (row.get("signers") or [{}])[0]
+    anchored = anchor_event(
+      owner, tenant_id=row["tenant_id"], subject_id=row["job_id"], event_key=key, category="signed_report",
+      event_type="uploaded", item_type="assessment_report",
+      payload={"job_id": row["job_id"], "pass_nr": row["pass_nr"], "file_sha256": row["sha256"],
+               "signer": {"subject": signer.get("subject"), "fingerprint": signer.get("fingerprint")},
+               "link_hash": link_hash(row["tenant_id"], row["job_id"], str(row["pass_nr"]))})
+    with _submission_lock(owner, row["job_id"], "report_signed"):
+      current = owner.chainstore_hget(hkey=hkey, key=key)
+      if not isinstance(current, dict):
+        return row  # purged meanwhile: never re-create the row
+      if current.get("anchor_state", "pending") != "pending":
+        return current
+      updated = {**current, "anchor_state": anchored["status"]}
+      if owner.chainstore_hset(hkey=hkey, key=key, value=updated) is True:
+        return updated
+      # Unconfirmed: this node may hold the new state. Put `pending` back so the sweep retries the confirmation.
+      owner.chainstore_hset(hkey=hkey, key=key, value=current)
+  except Exception as exc:  # noqa: BLE001 - the upload stands; the sweep retries
+    if hasattr(owner, "P"):
+      owner.P(f"signed report anchor deferred: {type(exc).__name__}", color="r")
+  return row
+
+
+def sweep_pending(owner, tenant_id, job_id=None, limit=SWEEP_LIMIT):
+  """Anchor up to `limit` of the tenant's `pending` revisions (one job when named), oldest key first. A row
+  without `anchor_state` (accepted before the anchor) counts as pending. Safe to repeat or race: `anchor_event`
+  is idempotent per revision key and each row is re-read under its job lock."""
+  rows = owner.chainstore_hgetall(hkey=_hkeys(owner)[1]) or {}
+  due = sorted((str(key), row) for key, row in rows.items() if isinstance(row, dict)
+               and row.get("tenant_id") == tenant_id and row.get("anchor_state", "pending") == "pending"
+               and (job_id is None or row.get("job_id") == job_id))
+  for _, row in due[:limit]:
+    _anchor_row(owner, row)
+
+
 def list_signed_reports(owner, job_id, *, tenant_id):
-  """Every revision of the job's signed reports, newest pass first; the caller's tenant's rows only."""
+  """Every revision of the job's signed reports, newest pass first; the caller's tenant's rows only.
+  Pending revisions are anchored first, so a console that lists them also heals them."""
+  try:
+    sweep_pending(owner, tenant_id, job_id, LIST_SWEEP_LIMIT)
+  except Exception as exc:  # noqa: BLE001 - listing never fails on the anchor
+    if hasattr(owner, "P"):
+      owner.P(f"signed report sweep failed: {type(exc).__name__}", color="r")
   mine = [_public(row) for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id]
   return {"status": "ok", "job_id": job_id,
           "signed_reports": sorted(mine, key=lambda r: (-r["pass_nr"], -r["revision"]))}
@@ -304,4 +366,4 @@ def delete_job_signed_reports(owner, job_id):
 
 
 __all__ = ["check_upload", "delete_job_signed_reports", "forget_confirmed_hashes", "list_signed_reports", "read_signed_report",
-           "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report"]
+           "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report", "sweep_pending"]

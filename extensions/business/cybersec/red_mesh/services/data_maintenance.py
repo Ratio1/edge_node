@@ -958,11 +958,12 @@ def restore_records(owner, inventory, rows):
 
 @contextmanager
 def _purge_lock(owner, job_id):
-  """The locks `purge_job` holds: every rulebook review mutation of the job waits."""
+  """The locks `purge_job` holds: every rulebook review and signed-report mutation of the job waits."""
   from .rulebook_assessment import _submission_lock, list_rulebook_profiles
   with ExitStack() as stack:
     for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
       stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
+    stack.enter_context(_submission_lock(owner, job_id, "report_signed"))
     yield
 
 
