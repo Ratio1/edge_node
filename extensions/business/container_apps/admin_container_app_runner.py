@@ -14,6 +14,8 @@ _CONFIG = {
   "RUNS_ONLY_ON_SUPERVISOR_NODE" : True,
 
   "MOUNT_EDGE_NODE_DATA_VOLUME": False,
+  "ENV_OVERRIDES": {"ENABLED": True},  # The standard runner's opt-in does not apply to oracle admin jobs.
+  "RESET": {"ENABLED": True},
 
   'VALIDATION_RULES': {
     **BasePlugin.CONFIG['VALIDATION_RULES'],

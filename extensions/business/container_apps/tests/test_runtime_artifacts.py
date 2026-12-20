@@ -1025,6 +1025,8 @@ class RuntimeArtifactTests(unittest.TestCase):
   def test_following_launch_applies_selected_image_user_after_semaphore_wait(self):
     plugin, client, container, _ = self.runner()
     plugin._deployment_source_mode = "following"
+    plugin._upstream_config = {**plugin._runner_network_config(),
+                               "ENV_OVERRIDES": {"ENABLED": True, "CONTROL_VERSION": 1}}
     plugin.cfg_fixed_size_volumes = {
       "auto": {"SIZE": "20M", "MOUNTING_POINT": "/data"},
       "explicit": {"SIZE": "20M", "MOUNTING_POINT": "/other", "OWNER_UID": 91, "OWNER_GID": 92},
@@ -1048,6 +1050,7 @@ class RuntimeArtifactTests(unittest.TestCase):
       plugin.get_data_folder = lambda: folder
       plugin.on_init()
       # Setup separately enforces root ownership of the system control directories.
+      self.assertTrue(chown.called)
       self.assertTrue(all("r1en_system" in str(args[0]) for args, _ in chown.call_args_list))
       chown.reset_mock()
       plugin.process()  # A blocked semaphore must not resolve an image or chown a data root.

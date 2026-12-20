@@ -304,7 +304,7 @@ class TestEnvInjection(unittest.TestCase):
     self.assertIsNone(seen["vol"].owner_uid)
     self.assertIsNone(seen["vol"].owner_gid)
     chown.assert_any_call(str(volume_sync_dir(plugin).parent), 0, 0)
-    chown.assert_any_call(str(volume_sync_dir(plugin)), 0, 0)
+    chown.assert_any_call(volume_sync_dir(plugin), 0, 0, follow_symlinks=False)
     self.assertFalse(plugin._sync_unavailable)
 
   def test_secret_read_from_config_not_dynamic_env(self):

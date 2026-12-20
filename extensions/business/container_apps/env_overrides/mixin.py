@@ -49,6 +49,8 @@ class _EnvOverridesMixin:
     return cfg if isinstance(cfg, dict) else {}
 
   def _env_overrides_enabled(self) -> bool:
+    if getattr(self, "_storage_env_opt_in", False):
+      return self._app_control_enabled("ENV_OVERRIDES")  # Check the raw base before any local overlays.
     cfg = self._env_overrides_cfg()
     if "ENABLED" not in cfg:
       return True
@@ -64,8 +66,8 @@ class _EnvOverridesMixin:
   # ----- manager ---------------------------------------------------------
 
   def _ensure_env_overrides_manager(self) -> Optional[EnvOverrideManager]:
-    if not self._env_overrides_enabled():
-      return None
+    if not getattr(self, "_storage_env_opt_in", False) and not self._env_overrides_enabled():
+      return None  # Preserve admin behavior. Standard saved overrides apply independently of new requests.
     manager = getattr(self, "_env_overrides_manager", None)
     if manager is None:
       manager = EnvOverrideManager(self)
@@ -117,12 +119,23 @@ class _EnvOverridesMixin:
       )
       self._env_overrides_unavailable = True
       return
+    if getattr(self, "_storage_env_opt_in", False):
+      try:
+        self._activate_system_control(self._request_env_overrides_control_file())
+      except (OSError, JsonControlFileUnsafeError, ValueError) as exc:
+        self.P(f"[env-overrides] control directory unavailable: {exc}", color="r")
+        self._env_overrides_unavailable = True
+        return
+      self.volumes[str(eod)] = {"bind": f"{SYSTEM_VOLUME_MOUNT}/{ENV_OVERRIDES_SUBDIR}", "mode": "rw"}
 
   # ----- env-var injection ----------------------------------------------
 
   def _inject_env_overrides_env_vars(self):
     if not isinstance(getattr(self, "env", None), dict):
       return
+    if getattr(self, "_storage_env_opt_in", False):
+      for key in ("R1_ENV_OVERRIDES_DIR", "R1_ENV_OVERRIDES_REQUEST_FILE", "R1_ENV_OVERRIDES_RESPONSE_FILE"):
+        self.env.pop(key, None)  # Only the runner advertises an available operation.
     if not self._env_overrides_control_available():
       return
     control_dir = f"{SYSTEM_VOLUME_MOUNT}/{ENV_OVERRIDES_SUBDIR}"
