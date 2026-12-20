@@ -320,6 +320,24 @@ class TestDataMaintenance(unittest.TestCase):
     found = {key[1]: (row["class"], row["reason"]) for key, row in self.scan().items() if key[0] == hkey}
     self.assertEqual(found, {"ab" * 32: ("current", ""), "ek:k1": ("current", ""), "junk": ("old", "unrecognized")})
 
+  def test_the_deployment_attest_hkey_is_registered_classified_and_restorable(self):
+    # RM-342: qualification anchors use tenant_id "deployment", not a `tn_` tenant.
+    hkey = f"{JOBS}:attest:t:deployment"
+    names = {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]}
+    self.assertIn(hkey, names)
+    row = {"status": "queued", "tenant_id": "deployment", "subject_id": "cd_x"}
+    self.put(hkey, "ab" * 32, row)
+    self.put(hkey, "ek:cd_x", {"hash": "ab" * 32, "cid": "cid0"})
+    rows = {key[1]: item for key, item in self.scan().items() if key[0] == hkey}
+    self.assertEqual({field: item["class"] for field, item in rows.items()}, {"ab" * 32: "current", "ek:cd_x": "current"})
+    backup = [{"hkey": hkey, "field": field, "value": item["value"]} for field, item in rows.items()]
+    for field in rows:
+      del self.storage.data[(hkey, field)]
+    done = self.plugin.restore_redmesh_records(self.actor, backup)
+    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["written", "written"])
+    self.assertEqual(self.storage.data[(hkey, "ab" * 32)], row)
+    self.assertEqual(self.storage.data[(hkey, "ek:cd_x")], {"hash": "ab" * 32, "cid": "cid0"})
+
   def test_host_triage_rows_are_registered_classified_and_restorable(self):
     # RM-169 step 4a: one hkey per tenant, field `host\x1ffinding_id`; no job owns a row.
     gone = "tn_" + str(uuid4())
@@ -667,6 +685,8 @@ class TestDataMaintenance(unittest.TestCase):
         return address
     documents = CidDocuments()
     self.plugin._document_store = lambda: documents
+    self.plugin.ee_addr, self.plugin.bc = "0xai_node1", type("BC", (), {"eth_address": "0x" + "ab" * 20})()
+    self.plugin.r1fs = type("R1fs", (), {"add_json": lambda self, payload, **kwargs: "cid-body"})()
     self.assertTrue(self.plugin.update_account_profile(self.actor, "initial", {
       "full_name": "Una User", "qualifications": [{"name": "OSCP"}]})["success"])
     uploaded = self.plugin.upload_account_certificate(self.actor, "initial", "q1", "a.png", b64(PNG))

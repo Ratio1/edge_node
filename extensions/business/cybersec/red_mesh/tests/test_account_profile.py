@@ -18,8 +18,11 @@ from .test_tenant_administration import FakeAdministrationStore
 from .test_tenant_drafts import TENANCY_HKEY, ok, refused
 from extensions.business.cybersec.red_mesh.services import tenant_contract
 from extensions.business.cybersec.red_mesh.tenancy import account_profile
+from extensions.business.cybersec.red_mesh.attestation_v2.body import link_hash
 
 KEY = lambda account: (TENANCY_HKEY, json.dumps([account_profile.KIND, "deployment", account], separators=(",", ":")))
+ATTEST_HKEY = "jobs:attest:t:deployment"
+refused_result = {"success": False, "status_code": 404, "error": "not_found"}
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 TODAY = date(2026, 11, 3)
 FULL = {"full_name": "Rita Reader", "position": "Lead Penetration Tester", "organization": "Acme Security",
@@ -28,6 +31,19 @@ FULL = {"full_name": "Rita Reader", "position": "Lead Penetration Tester", "orga
 
 def b64(raw):
   return base64.b64encode(raw).decode("ascii")
+
+
+class _FakeR1fs:
+  def __init__(self):
+    self.bodies = {}
+    self.fail = False
+
+  def add_json(self, payload, **kwargs):
+    if self.fail:
+      return None
+    cid = "cid%d" % len(self.bodies)
+    self.bodies[cid] = json.loads(json.dumps(payload))
+    return cid
 
 
 class _ProfileCase(unittest.TestCase):
@@ -48,6 +64,11 @@ class _ProfileCase(unittest.TestCase):
     self.plugin._document_store = lambda: self.documents
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
+    self.plugin.cfg_instance_id = "jobs"
+    self.plugin.ee_addr = "0xai_node1"
+    self.plugin.bc = type("BC", (), {"eth_address": "0x" + "ab" * 20})()
+    self.r1fs = _FakeR1fs()
+    self.plugin.r1fs = self.r1fs
     self.events = []
     self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
     self.service = self.plugin._execution_service()
@@ -397,7 +418,7 @@ class TestCertificates(_ProfileCase):
   def test_upload_names_the_file_never_its_reference_and_is_audited(self):
     profile = ok(self, self.upload())
     certificate = profile["qualifications"][0]["certificate"]
-    self.assertEqual(set(certificate), {"document_id", "filename", "sha256", "mime", "size_bytes"})
+    self.assertEqual(set(certificate), {"document_id", "filename", "sha256", "mime", "size_bytes", "anchorStatus"})
     self.assertEqual((certificate["filename"], certificate["mime"]), ("oscp.png", "image/png"))
     self.assertNotIn("doc-1", json.dumps(profile))
     envelope = self.documents.envelopes["doc-1"]
@@ -405,6 +426,116 @@ class TestCertificates(_ProfileCase):
                      ("redmesh_account_certificate", "tuser", "q1"))
     self.assertEqual(self.events[-1][0], "account_certificate_uploaded")
     self.assertEqual(self.events[-1][1]["document_id"], certificate["document_id"])
+
+  def anchors(self):
+    rows = self.store.chainstore_hgetall(hkey=ATTEST_HKEY)
+    return {key: value for key, value in rows.items() if not key.startswith("ek:")}
+
+  def test_an_upload_queues_one_qualification_event_with_the_contract_payload(self):
+    profile = ok(self, self.upload())
+    certificate = profile["qualifications"][0]["certificate"]
+    (row,) = self.anchors().values()
+    self.assertEqual((row["category"], row["event_type"], row["item_type"], row["status"]), (5, 2, 11, "queued"))
+    self.assertEqual((row["tenant_id"], row["subject_id"]), ("deployment", certificate["document_id"]))
+    body = self.r1fs.bodies[row["cid"]]
+    self.assertEqual(body["payload"], {
+      "person_id": "tuser", "file_sha256": certificate["sha256"],
+      "link_hash": link_hash("deployment", certificate["document_id"], "q1")})
+    self.assertEqual(profile["qualifications"][0]["certificate"]["anchorStatus"], "queued")
+    self.assertEqual(ok(self, self.get("tuser"))["qualifications"][0]["certificate"]["anchorStatus"], "queued")
+
+  def test_a_replacement_with_identical_bytes_adds_a_new_row_and_removal_adds_none(self):
+    first = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+    second = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+    self.assertNotEqual(first, second)
+    self.assertEqual({row["subject_id"] for row in self.anchors().values()}, {first, second})
+    ok(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, second))
+    self.assertEqual(len(self.anchors()), 2)
+
+  def test_an_anchor_failure_leaves_no_file_and_no_row(self):
+    self.r1fs.fail = True
+    refused(self, self.upload(), 503, "unavailable")
+    self.assertEqual(self.documents.envelopes, {})
+    self.assertEqual(self.anchors(), {})
+    self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
+
+  def test_a_failed_attach_after_the_anchor_leaves_one_queued_row_and_no_file(self):
+    self.service.attach_account_certificate = lambda *args, **kwargs: refused_result
+    result = self.upload()
+    self.assertFalse(result["success"])
+    self.assertEqual(self.documents.envelopes, {})
+    self.assertEqual([row["status"] for row in self.anchors().values()], ["queued"])
+
+  def test_an_anchor_write_failure_discards_the_file_and_a_refused_caller_leaves_no_row(self):
+    hset = self.plugin.chainstore_hset
+
+    def failing(hkey=None, **kwargs):
+      if hkey == ATTEST_HKEY:
+        raise RuntimeError("cstore down")
+      return hset(hkey=hkey, **kwargs)
+    self.plugin.chainstore_hset = failing
+    refused(self, self.upload(), 503, "unavailable")
+    self.assertEqual(self.documents.envelopes, {})
+    self.assertEqual(self.anchors(), {})
+    self.plugin.chainstore_hset = hset
+    refused(self, self.upload(actor="tpent", account_id="tuser"), 404, "not_found")
+    self.assertEqual(self.anchors(), {})
+
+  def test_a_failed_discard_after_an_anchor_failure_still_answers_503_and_attaches_nothing(self):
+    self.r1fs.fail = True
+    self.documents.fail_delete = {"doc-1"}
+    refused(self, self.upload(), 503, "unavailable")
+    self.assertEqual(self.anchors(), {})
+    self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
+
+  def test_a_failed_attach_that_was_applied_keeps_the_file_the_profile_names(self):
+    attach = self.service.attach_account_certificate
+
+    def applied_then_failed(*args, **kwargs):
+      attach(*args, **kwargs)
+      return refused_result
+    self.service.attach_account_certificate = applied_then_failed
+    self.assertFalse(self.upload()["success"])
+    self.assertIn("doc-1", self.documents.envelopes)
+    self.assertEqual(self.row("tuser")["qualifications"][0]["certificate"]["ref"], "doc-1")
+
+  def test_an_outbox_read_failure_after_a_change_degrades_to_unknown_status(self):
+    from extensions.business.cybersec.red_mesh.repositories.cstore import JobStateRepository
+    with patch.object(JobStateRepository, "list_attest", side_effect=RuntimeError("cstore down")):
+      uploaded = ok(self, self.upload())
+      document_id = uploaded["qualifications"][0]["certificate"]["document_id"]
+      self.assertEqual(uploaded["qualifications"][0]["certificate"]["anchorStatus"], "unknown")
+      updated = ok(self, self.update("tuser", None, {"full_name": "Rita R"}))
+      self.assertEqual(updated["qualifications"][0]["certificate"]["anchorStatus"], "unknown")
+      ok(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, document_id))
+    self.assertEqual(self.row("tuser")["full_name"], "Rita R")
+    self.assertIsNone(self.row("tuser")["qualifications"][0]["certificate"])
+
+  def test_a_malformed_outbox_row_reads_as_unknown_not_an_error(self):
+    document_id = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+    (key,) = self.anchors()
+    self.store.data[(ATTEST_HKEY, key)] = {**self.anchors()[key], "status": "weird"}
+    self.store.data[(ATTEST_HKEY, "x" * 64)] = {"status": "queued", "subject_id": ["x"]}
+    certificate = ok(self, self.get("tuser"))["qualifications"][0]["certificate"]
+    self.assertEqual((certificate["document_id"], certificate["anchorStatus"]), (document_id, "unknown"))
+
+  def test_the_upload_after_the_queued_anchor_cap_is_refused_with_no_file_and_no_row(self):
+    for number in range(500):
+      self.store.data[(ATTEST_HKEY, "%064x" % number)] = {"status": "queued", "subject_id": "cd_%d" % number}
+    refused(self, self.upload(), 503, "unavailable")
+    self.assertEqual(self.documents.envelopes, {})
+    self.assertEqual(len(self.anchors()), 500)
+
+  def test_an_admin_upload_for_another_account_anchors_that_person(self):
+    ok(self, self.upload(actor="tadmin", account_id="tuser"))
+    (row,) = self.anchors().values()
+    self.assertEqual(self.r1fs.bodies[row["cid"]]["payload"]["person_id"], "tuser")
+
+  def test_a_certificate_without_an_anchor_row_has_no_status(self):
+    ok(self, self.upload())
+    for key in [key for key in self.store.data if key[0] == ATTEST_HKEY]:
+      del self.store.data[key]
+    self.assertNotIn("anchorStatus", ok(self, self.get("tuser"))["qualifications"][0]["certificate"])
 
   def test_a_second_upload_replaces_and_deletes_the_first(self):
     ok(self, self.upload())

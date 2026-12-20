@@ -1,4 +1,5 @@
 """Event body (contract section 5) and its hash (section 3)."""
+import hashlib
 import secrets
 from datetime import datetime, timezone
 
@@ -78,3 +79,9 @@ def build_body(*, category, event_type, item_type, tenant_id, subject_id, node, 
     "node": node,
     "payload": payload,
   }
+
+
+def link_hash(tenant_id, subject_id, parent_id):
+  """Contract section 5 link: SHA-256 (not keccak), lowercase hex, of the JCS `{tenant_id, subject_id, parent_id}`."""
+  return hashlib.sha256(canonical_bytes({"tenant_id": tenant_id, "subject_id": subject_id,
+                                         "parent_id": parent_id})).hexdigest()

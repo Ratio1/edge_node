@@ -7,7 +7,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2 import (
   AttestationStoreError, anchor_event, drain, list_anchors, read_body,
 )
 from extensions.business.cybersec.red_mesh.attestation_v2.body import (
-  build_body, canonical_bytes, hash_body, keccak256,
+  build_body, canonical_bytes, hash_body, keccak256, link_hash,
 )
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError
 
@@ -93,6 +93,13 @@ class TestBodyHash(unittest.TestCase):
     self.assertEqual(hash_body(expected), keccak256(b"redmesh.attest.v1:" + expected).hex())
     self.assertEqual(hash_body(expected), "bd762ddd8769bce9c78b685f7647ed8241d4b04ea0c8bd4fd207f81d062014b7")
     self.assertEqual(rfc8785_module().dumps(body), expected)
+
+  def test_link_hash_known_answers(self):
+    # sha256 of the sorted-key compact JSON, computed with `printf ... | sha256sum`, not with the helper
+    self.assertEqual(link_hash("deployment", "cd_example", "q1"),
+                     "c4d1e40184c81a34d500c408edb15f8606ab1d5819069a4fe19c52e5ba949eb8")
+    self.assertEqual(link_hash("deployment", "cd_0123456789abcdef", "q1"),
+                     "7626f0674024c0a0c82139c5e1038637f150cf42a56dc0d28453652784afd2a0")
 
   def test_keccak_of_empty_input(self):
     self.assertEqual(keccak256(b"").hex(), "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470")

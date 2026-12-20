@@ -48,7 +48,7 @@ _CID = re.compile(r"(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})\Z")
 _FILENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 _TENANT_STATUS_HKEY = re.compile(r":integrations:(tn_[0-9a-f-]{36})\Z")
 # RM-169 step 4a: host-scoped finding triage and its audit log, one hkey per tenant (not per job).
-_TENANT_ATTEST_HKEY = re.compile(r":attest:t:(tn_[0-9a-f-]{36})\Z")  # RM-337 anchor outbox, one hkey per tenant
+_TENANT_ATTEST_HKEY = re.compile(r":attest:t:(tn_[0-9a-f-]{36}|deployment)\Z")  # RM-337 anchor outbox, one hkey per tenant; RM-342 `deployment`
 _TENANT_TRIAGE_HKEY = re.compile(r":triage:(t|audit):(tn_[0-9a-f-]{36})\Z")
 # Keys that hold a file reference. `ref` is a tenant document; `cid` a rulebook submission.
 _REFERENCE_KEYS = frozenset({"cid", "ref", "secret_ref", "model_provider_secret_ref", "authorization_ref"})
@@ -271,6 +271,7 @@ class Inventory:
     for tenant in self.tenant_ids():
       names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}",
                     f"{self._instance}:attest:t:{tenant}"])
+    names.append(f"{self._instance}:attest:t:deployment")  # RM-342: qualification anchors have no tenant
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
     names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
