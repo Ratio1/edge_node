@@ -1,12 +1,10 @@
 """RM-340: the identification of a signed report, run in a child process that imports only pypdf.
 
-`services.report_upload` starts this file as a script (`python -I`): it reads one JSON line (the recorded
-hash index) and then the raw PDF from stdin, and prints one JSON line, `{"ok": identity}` or
-`{"refused": code}`. Keeping the import graph to pypdf and the standard library is what bounds the
+`services.report_upload` starts this file as a script (`python -I`): it reads the raw PDF from stdin
+and prints one JSON line, `{"ok": identity}` or `{"refused": code}`. Keeping the import graph to pypdf and the standard library is what bounds the
 child's start-up (the node's own modules take seconds and hundreds of MB to import)."""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sys
@@ -22,7 +20,7 @@ MAX_TEXT = 1_000_000
 _PRINTED = re.compile(r"RedMesh report\s+([A-Za-z0-9_-]{1,64})\s+·\s+pass\s+(\d{1,6})")
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _XMP = r"<(?:\w+:)?RedMesh%s>\s*([^<]{1,64}?)\s*</"
-_PRECEDENCE = ("generated_hash", "metadata", "printed_id")
+_PRECEDENCE = ("metadata", "printed_id")
 
 
 class _Refused(Exception):
@@ -97,27 +95,20 @@ def _printed_pairs(raw, check):
   return found
 
 
-def _identify(raw, hash_index, clock=time.monotonic):
-  """The identification itself, in this process: `{"job_id", "pass_nr", "identified_by", "unchanged"}` or `_Refused`.
+def _identify(raw, clock=time.monotonic):
+  """The file's own id, in this process: `{"job_id", "pass_nr", "identified_by", "unchanged"}` or `_Refused`.
 
-  `unchanged` is true only when a recorded hash matched and the signature revision is the only one
-  after the original. The deadline is checked between sources and pages; one pypdf call cannot be
-  interrupted, so `report_upload.identify_report` runs this in a child it can kill."""
+  Only what the file says about itself (Info/XMP metadata, then the printed footer); the recorded prefix hashes are
+  matched by `report_upload.decide_identity`'s caller. The deadline is checked between sources and pages; one pypdf
+  call cannot be interrupted, so `report_upload.identify_report` runs this in a child it can kill."""
   deadline = clock() + DEADLINE_SECONDS
 
   def check():
     if clock() > deadline:
       raise _Refused("report_identify_timeout")
 
-  stops = _candidates(raw)
-  sources, matched = {}, None
-  for stop in stops:
-    row = hash_index.get(hashlib.sha256(raw[:stop]).hexdigest())
-    if row is not None:
-      sources["generated_hash"], matched = row, stop
-      break
-  check()
-  for stop in ([matched] if matched else []) + stops:
+  sources = {}
+  for stop in _candidates(raw):
     pair = _metadata_pair(raw[:stop])
     check()
     if pair is not None:
@@ -135,15 +126,13 @@ def _identify(raw, hash_index, clock=time.monotonic):
     raise _Refused("report_identity_conflict")
   by = next(name for name in _PRECEDENCE if name in sources)
   job_id, pass_nr = sources[by]
-  return {"job_id": job_id, "pass_nr": pass_nr, "identified_by": by,
-          "unchanged": by == "generated_hash" and raw.count(b"%%EOF", matched) == 1}
+  return {"job_id": job_id, "pass_nr": pass_nr, "identified_by": by, "unchanged": False}
 
 
 def main():
-  head, _, raw = sys.stdin.buffer.read().partition(b"\n")
+  raw = sys.stdin.buffer.read()
   try:
-    index = {key: tuple(value) for key, value in json.loads(head).items()}
-    outcome = {"ok": _identify(raw, index)}
+    outcome = {"ok": _identify(raw)}
   except _Refused as exc:
     outcome = {"refused": exc.code}
   except Exception:  # noqa: BLE001 - a file the parser chokes on names nothing

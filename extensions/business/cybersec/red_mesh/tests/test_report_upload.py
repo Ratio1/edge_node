@@ -80,22 +80,28 @@ def download(fx, tenant, pass_nr=1, revision=None):
   return fx.Plugin.download_signed_report(fx.owner, "job-1", pass_nr, revision, request_actor=fx.actor, tenant_id=tenant)
 
 
+def checked(pdf, index):
+  """`check_upload` on a real signed PDF with a recorded hash index, without the endpoint: the identity or the refusal."""
+  result = report_upload.check_upload(base64.b64encode(pdf).decode(), "r.pdf", lambda raw: index)
+  return result[2] if isinstance(result, tuple) else result
+
+
 class TestIdentification(unittest.TestCase):
-  """`identify_report` on real signed PDFs, without the endpoint."""
+  """Identification on real signed PDFs, without the endpoint."""
 
   def test_an_incremental_signature_over_a_recorded_report_is_unchanged(self):
     original = build_report()
-    identity = report_upload.identify_report(sign(original), {sha(original): ("job-1", 1)})
+    identity = checked(sign(original), {sha(original): ("job-1", 1)})
     self.assertEqual(identity, {"job_id": "job-1", "pass_nr": 1, "identified_by": "generated_hash", "unchanged": True})
 
   def test_a_full_rewrite_is_identified_by_the_printed_id_and_never_unchanged(self):
     original = build_report()
-    identity = report_upload.identify_report(sign(rewrite(original)), {sha(original): ("job-1", 1)})
+    identity = checked(sign(rewrite(original)), {sha(original): ("job-1", 1)})
     self.assertEqual((identity["identified_by"], identity["unchanged"]), ("printed_id", False))
 
   def test_metadata_alone_and_footer_alone_each_identify(self):
-    self.assertEqual(report_upload.identify_report(sign(build_report(footer=False)), {})["identified_by"], "metadata")
-    self.assertEqual(report_upload.identify_report(sign(build_report(info=False, xmp=False)), {})["identified_by"],
+    self.assertEqual(report_upload.identify_report(sign(build_report(footer=False)))["identified_by"], "metadata")
+    self.assertEqual(report_upload.identify_report(sign(build_report(info=False, xmp=False)))["identified_by"],
                      "printed_id")
 
   def test_no_identifier_and_disagreeing_identifiers_are_refused(self):
@@ -103,34 +109,32 @@ class TestIdentification(unittest.TestCase):
                       (sign(build_report(footer_job="job-2")), "report_identity_conflict"),
                       (sign(build_report(footer_pass=3)), "report_identity_conflict")):
       with self.assertRaises(report_upload._Refused) as raised:
-        report_upload.identify_report(pdf, {})
+        report_upload.identify_report(pdf)
       self.assertEqual(raised.exception.code, code)
 
   def test_a_recorded_hash_that_disagrees_with_the_embedded_id_is_a_conflict(self):
     original = build_report()
-    with self.assertRaises(report_upload._Refused) as raised:
-      report_upload.identify_report(sign(original), {sha(original): ("job-2", 1)})
-    self.assertEqual(raised.exception.code, "report_identity_conflict")
+    refused(self, checked(sign(original), {sha(original): ("job-2", 1)}), "report_identity_conflict")
 
   def test_an_edit_before_signing_still_matches_the_original_but_is_not_unchanged(self):
     original = build_report()
-    identity = report_upload.identify_report(edit_then_sign(original), {sha(original): ("job-1", 1)})
+    identity = checked(edit_then_sign(original), {sha(original): ("job-1", 1)})
     self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", False))
 
   def test_an_end_of_line_a_signing_tool_adds_after_the_marker_does_not_hide_the_original(self):
     original = build_report()
     for eol in (b"\n", b"\r\n", b"\r"):
       with self.subTest(eol=eol):
-        identity = report_upload.identify_report(sign(original + eol), {sha(original): ("job-1", 1)})
+        identity = checked(sign(original + eol), {sha(original): ("job-1", 1)})
         self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", True))
     # A browser that hashed the buffer with its end-of-line is matched too.
-    identity = report_upload.identify_report(sign(original + b"\n"), {sha(original + b"\n"): ("job-1", 1)})
+    identity = checked(sign(original + b"\n"), {sha(original + b"\n"): ("job-1", 1)})
     self.assertEqual(identity["identified_by"], "generated_hash")
 
   def test_a_literal_end_marker_inside_a_content_stream_does_not_hide_the_original(self):
     original = build_report(comment="% %%EOF is only a comment here")
     self.assertEqual(original.count(b"%%EOF"), 2)
-    identity = report_upload.identify_report(sign(original), {sha(original): ("job-1", 1)})
+    identity = checked(sign(original), {sha(original): ("job-1", 1)})
     self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", True))
 
   def test_the_real_p1_fixture_is_identified_by_all_three_sources(self):
@@ -139,9 +143,9 @@ class TestIdentification(unittest.TestCase):
     expected = ("a012664b-1234-5678-9abc-def012345678", 2)
     self.assertEqual(report_upload._metadata_pair(raw), expected)
     self.assertEqual(report_upload._printed_pairs(raw, lambda: None), {expected})
-    identity = report_upload.identify_report(build_signed(raw), {REAL_SHA: expected})
+    identity = checked(build_signed(raw), {REAL_SHA: expected})
     self.assertEqual(identity, {"job_id": expected[0], "pass_nr": 2, "identified_by": "generated_hash", "unchanged": True})
-    self.assertEqual(report_upload.identify_report(build_signed(raw), {})["identified_by"], "metadata")
+    self.assertEqual(report_upload.identify_report(build_signed(raw))["identified_by"], "metadata")
 
   def _killed_at_the_deadline(self, child_source):
     import multiprocessing
@@ -152,7 +156,7 @@ class TestIdentification(unittest.TestCase):
       with mock.patch.object(report_upload, "DEADLINE_SECONDS", 1), mock.patch.object(report_upload, "_CHILD", script):
         started = time.monotonic()
         with self.assertRaises(report_upload._Refused) as raised:
-          report_upload.identify_report(sign(build_report()), {})
+          report_upload.identify_report(sign(build_report()))
     self.assertEqual(raised.exception.code, "report_identify_timeout")
     self.assertLess(time.monotonic() - started, 5)
     self.assertEqual(multiprocessing.active_children(), [])
@@ -170,7 +174,7 @@ class TestIdentification(unittest.TestCase):
         script = Path(tmp) / "child.py"
         script.write_text(source)
         with mock.patch.object(report_upload, "_CHILD", script), self.assertRaises(report_upload._Refused) as raised:
-          report_upload.identify_report(sign(build_report()), {})
+          report_upload.identify_report(sign(build_report()))
         self.assertEqual(raised.exception.code, "report_unidentified")
 
   def test_a_content_stream_that_inflates_past_the_cap_is_refused_quickly(self):
@@ -193,7 +197,7 @@ class TestIdentification(unittest.TestCase):
       pypdf.PdfReader(BytesIO(out.getvalue())).pages[0].get_contents().get_data()
     started = time.monotonic()
     with self.assertRaises(report_upload._Refused) as raised:
-      report_upload.identify_report(sign(out.getvalue()), {})
+      report_upload.identify_report(sign(out.getvalue()))
     self.assertEqual(raised.exception.code, "report_unidentified")
     self.assertLess(time.monotonic() - started, 8)
 
@@ -667,6 +671,18 @@ class TestUpload(unittest.TestCase):
       self._two_prefix_rows(fx, tenant, signed, original, ["job-1:2"])
       refused(self, upload(fx, tenant, signed), "report_identity_conflict")
 
+  def test_two_confirmed_prefix_rows_naming_different_passes_refuse_the_upload_and_store_and_anchor_nothing(self):
+    with reviewer() as (fx, tenant):
+      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
+                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2)])
+      original = build_report(pass_nr=1)
+      signed = sign(original)
+      self._two_prefix_rows(fx, tenant, signed, original, ["job-1:1", "job-1:2"])  # the earlier row agrees with the embedded id
+      with anchoring() as anchors:
+        refused(self, upload(fx, tenant, signed), "report_identity_conflict")
+      self.assertEqual(report_upload._job_rows(fx.owner, "job-1"), [])
+      self.assertEqual(anchors.calls, [])
+
   def test_confirmed_prefix_rows_agreeing_with_the_embedded_id_file_by_hash(self):
     with reviewer() as (fx, tenant):
       original = build_report(pass_nr=1)
@@ -702,17 +718,17 @@ class TestUpload(unittest.TestCase):
       self.assertEqual((result.get("pass_nr"), result.get("identified_by")), (2, "generated_hash"), result)
 
   def test_identification_with_many_cold_rows_and_slow_peers_returns_within_the_budget(self):
-    rows = {f"{n:064x}": ("job-1", n) for n in range(1, 6)}
-    def identify(raw, index, timeout):
-      if index:
-        raise report_upload._Refused("report_identity_conflict")
+    raw = b"x" * 5
+    rows = {hashlib.sha256(raw[:n]).hexdigest(): ("job-1", n) for n in range(1, 6)}
+    def identify(raw, timeout):
       return {"job_id": "job-1", "pass_nr": 9, "identified_by": "metadata"}
     def slow_peers(raw, identity, timeout):
       time.sleep(min(timeout, 1))
       return False
     with mock.patch.object(report_upload, "DEADLINE_SECONDS", 4), \
          mock.patch.object(report_upload, "identify_report", identify), \
-         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=b"x", size_bytes=1)), \
+         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, size_bytes=1)), \
+         mock.patch.object(report_upload, "_candidates", return_value=list(range(1, len(raw) + 1))), \
          mock.patch.object(report_upload, "verify_signed_pdf", return_value=[]):
       started = time.monotonic()
       checked = report_upload.check_upload("", "a.pdf", lambda raw: rows, slow_peers)
@@ -721,10 +737,9 @@ class TestUpload(unittest.TestCase):
     self.assertLess(elapsed, 4)
 
   def test_a_confirmed_conflicting_row_still_vetoes_after_cold_rows_use_up_the_confirmation_window(self):
-    rows = {f"{n:064x}": ("job-1", n) for n in range(1, 7)}  # five cold rows first, the confirmed one last
-    def identify(raw, index, timeout):
-      if index:
-        raise report_upload._Refused("report_identity_conflict")
+    raw = b"x" * 6
+    rows = {hashlib.sha256(raw[:n]).hexdigest(): ("job-1", n) for n in range(1, 7)}  # five cold rows first, the confirmed one last
+    def identify(raw, timeout):
       return {"job_id": "job-1", "pass_nr": 9, "identified_by": "metadata"}
     def peers(raw, identity, timeout):
       if timeout == 0:  # the memory-only look: only the last row is confirmed in this process
@@ -733,7 +748,8 @@ class TestUpload(unittest.TestCase):
       return False
     with mock.patch.object(report_upload, "DEADLINE_SECONDS", 4), \
          mock.patch.object(report_upload, "identify_report", identify), \
-         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=b"x", size_bytes=1)), \
+         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, size_bytes=1)), \
+         mock.patch.object(report_upload, "_candidates", return_value=list(range(1, len(raw) + 1))), \
          mock.patch.object(report_upload, "verify_signed_pdf", return_value=[]):
       checked = report_upload.check_upload("", "a.pdf", lambda raw: rows, peers)
     refused(self, checked, "report_identity_conflict")
@@ -797,13 +813,13 @@ class TestUpload(unittest.TestCase):
       fx.owner.chainstore_hset = silent_peers
       timeouts = []
       real_identify = report_upload.identify_report
-      with mock.patch.object(report_upload, "identify_report", side_effect=lambda raw, index, timeout: timeouts.append(timeout) or real_identify(raw, index, timeout)):
+      with mock.patch.object(report_upload, "identify_report", side_effect=lambda raw, timeout: timeouts.append(timeout) or real_identify(raw, timeout)):
         result = upload(fx, tenant, sign(original))
       self.assertNotEqual(result["identified_by"], "generated_hash")
       self.assertEqual(len(calls), 1)  # the store does not confirm again
       self.assertEqual(calls[0]["max_retries"], 0)
       self.assertLessEqual(calls[0]["timeout"], report_upload.DEADLINE_SECONDS / 2)
-      self.assertEqual(len(timeouts), 2)
+      self.assertEqual(len(timeouts), 1)  # the file's own id is read once
       self.assertLessEqual(timeouts[0], report_upload.DEADLINE_SECONDS)
 
   def test_the_hash_confirmation_wait_comes_after_the_bounded_identification(self):
@@ -840,6 +856,34 @@ class TestUpload(unittest.TestCase):
 
 def build_signed_blank():
   return build_unsigned("plain")
+
+
+class TestDecideIdentity(unittest.TestCase):
+  """The one identification rule, over every combination of confirmed rows, embedded id and unconfirmed rows."""
+
+  def test_decision_over_confirmed_rows_the_embedded_id_and_unconfirmed_rows(self):
+    embedded = {"job_id": "j", "pass_nr": 1, "identified_by": "metadata", "unchanged": False}
+    # confirmed rows: none, one (agrees/disagrees with the embedded id), two (agree / disagree with each other)
+    confirmed = {"none": [], "one 1": [1], "one 2": [2], "two 1,1": [1, 1], "two 1,2": [1, 2], "two 2,2": [2, 2]}
+    for cname, passes in confirmed.items():
+      for ename, emb in (("embedded 1", embedded), ("absent", None)):
+        for uname, extra in (("no extra", []), ("extra 1", [1]), ("extra 2", [2])):
+          with self.subTest(confirmed=cname, embedded=ename, unconfirmed=uname):
+            rows = [("j", n, True, 5) for n in passes] + [("j", n, False, 9) for n in extra]
+            pairs = set(passes) | ({1} if emb else set())
+            if len(pairs) > 1:
+              with self.assertRaises(report_upload._Refused) as raised:
+                report_upload.decide_identity(emb, rows)
+              self.assertEqual(raised.exception.code, "report_identity_conflict")
+            elif not pairs:
+              with self.assertRaises(report_upload._Refused) as raised:
+                report_upload.decide_identity(emb, rows)
+              self.assertEqual(raised.exception.code, "report_unidentified")
+            else:
+              got = report_upload.decide_identity(emb, rows)
+              self.assertEqual(got["pass_nr"], next(iter(pairs)))
+              self.assertEqual(got["identified_by"], "generated_hash" if passes else "metadata")
+
 
 
 class FakeAnchors:
