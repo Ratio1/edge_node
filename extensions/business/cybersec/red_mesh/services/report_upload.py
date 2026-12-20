@@ -185,12 +185,13 @@ def identify_report(raw, hash_index, timeout=None):
 def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the reader takes the file's bytes
   """Validate, gate and identify one upload: `(document, signers, identity)` or a typed refusal dict. A
   `generated_hash` identity is confirmed after the bounded identification (`confirm(raw, identity)`, which may wait on
-  the peers); an unconfirmed one is identified again without the index, so a refused registration attributes nothing.
+  the peers). On a conflict or an unconfirmed identity the file is identified again with only its confirmed rows,
+  so an unconfirmed registration attributes or vetoes nothing and a confirmed one always does.
   One monotonic deadline of `DEADLINE_SECONDS` covers everything: each identification and each confirmation gets what
   is left (none left: refused as timeout, or unconfirmed). Rows already confirmed in memory are evaluated first (`confirm`
   with timeout 0 never waits), so cold rows cannot use up the window of a confirmed one. Confirmations stop half a budget before the deadline, so the
-  fallback identification keeps time. A hash row that conflicts with the file's own id vetoes only when that row is
-  confirmed: unconfirmed rows leave the index and the file is identified again."""
+  second identification keeps time. A confirmed row that conflicts with the file's own id or another confirmed row
+  vetoes; unconfirmed rows never do."""
   try:
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
@@ -209,20 +210,22 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
         known[row] = left > 0 and bool(confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, left))
       return known[row]
     index = hash_index_reader(document.raw)
+    conflict = None
     try:
       identity = identify(index)
     except _Refused as exc:
       if exc.code != "report_identity_conflict" or not confirm or not index:
         raise
+      conflict = exc
+    if confirm and index and (conflict or (identity["identified_by"] == "generated_hash"
+                                          and not confirmed((identity["job_id"], identity["pass_nr"])))):
       for row in set(index.values()):  # rows this process already knows confirmed: no wait, no budget, so they always count
         if confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, 0):
           known[row] = True
-      kept = {sha: row for sha, row in index.items() if confirmed(row)}
-      if len(kept) == len(index):
-        raise
+      kept = {sha: row for sha, row in index.items() if confirmed(row)}  # only confirmed rows attribute or veto
+      if conflict and len(kept) == len(index):
+        raise conflict
       identity = identify(kept)
-    if identity["identified_by"] == "generated_hash" and confirm and not confirmed((identity["job_id"], identity["pass_nr"])):
-      identity = identify({})
     return document, signers, identity
   except AuthorizationUploadError as exc:
     return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)

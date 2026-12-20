@@ -645,6 +645,46 @@ class TestUpload(unittest.TestCase):
       report_upload._CONFIRMED_HASHES.clear()
       refused(self, upload(fx, tenant, sign(original), request_id="b"), "report_identity_conflict")  # confirmed: it vetoes
 
+  def _two_prefix_rows(self, fx, tenant, signed, original, confirmed_keys, later="job-1:2"):
+    hkey = f"{fx.owner.cfg_instance_id}:report_hash"
+    rows = {"job-1:1": sha(original), later: sha(signed)}  # the earlier prefix names pass 1 (the embedded id), the later one `later`
+    if later == "job-1:1":
+      rows = {"job-1:1": [sha(original), sha(signed)]}
+    for key, digests in rows.items():
+      digests = digests if isinstance(digests, list) else [digests]
+      fx.owner.chainstore_hset(hkey=hkey, key=key, value=[{"sha256": d, "tenant_id": tenant, "actor": "x", "at": "t"} for d in digests])
+    report_upload._CONFIRMED_HASHES.clear()
+    report_upload._CONFIRMED_HASHES.update((hkey, key, d) for key in confirmed_keys for d in (rows[key] if isinstance(rows[key], list) else [rows[key]]))
+    real = fx.owner.chainstore_hset
+    fx.owner.chainstore_hset = lambda **kw: False if kw["hkey"].endswith(":report_hash") else real(**kw)  # peers do not answer
+
+  def test_a_confirmed_row_of_another_pass_vetoes_even_when_a_sibling_row_agreeing_with_the_embedded_id_is_unconfirmed(self):
+    with reviewer() as (fx, tenant):
+      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
+                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2)])
+      original = build_report(pass_nr=1)
+      signed = sign(original)
+      self._two_prefix_rows(fx, tenant, signed, original, ["job-1:2"])
+      refused(self, upload(fx, tenant, signed), "report_identity_conflict")
+
+  def test_confirmed_prefix_rows_agreeing_with_the_embedded_id_file_by_hash(self):
+    with reviewer() as (fx, tenant):
+      original = build_report(pass_nr=1)
+      signed = sign(original)
+      self._two_prefix_rows(fx, tenant, signed, original, ["job-1:1"], later="job-1:1")
+      result = upload(fx, tenant, signed)
+      self.assertEqual((result.get("pass_nr"), result.get("identified_by")), (1, "generated_hash"), result)
+
+  def test_unconfirmed_prefix_rows_leave_the_embedded_id_to_decide_and_agreeing_confirmed_rows_file(self):
+    with reviewer() as (fx, tenant):
+      fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
+                    pass_reports=[{"pass_nr": n, "report_cid": "pass"} for n in (1, 2)])
+      original = build_report(pass_nr=1)
+      signed = sign(original)
+      self._two_prefix_rows(fx, tenant, signed, original, [])
+      result = upload(fx, tenant, signed)
+      self.assertEqual((result.get("pass_nr"), result.get("identified_by")), (1, "metadata"), result)
+
   def test_an_unconfirmable_row_of_another_pass_does_not_veto_a_report_whose_confirmed_hash_and_embedded_id_name_one_pass(self):
     with reviewer() as (fx, tenant):
       fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
