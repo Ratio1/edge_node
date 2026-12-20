@@ -38,14 +38,23 @@ def is_owed(value):
 def record_owed(owner, tenant_id, event_key, *, account_id, created_at, facts):
   """Write, confirmed, the record of one event whose anchor is owed, in the field its row will take: the row
   replaces it, so the event holds one field whatever happens. `facts` is what the anchor is built from, so any node
-  writes it later (the anchor pass); `account_id` and `created_at` (epoch seconds) let the rate limit and erasure
-  find it. Never written over a row or another record of the event."""
+  writes it later (the anchor pass); `account_id` lets erasure find it, `created_at` (epoch seconds) is the event
+  time. Never written over a row or another record of the event."""
   store = JobStateRepository(owner)
   current = store.get_attest(tenant_id, event_key)
   if _is_row(current) or is_owed(current):
     return
   store.put_attest(tenant_id, event_key, {"pending": True, "account_id": account_id, "created_at": created_at,
                                           "facts": facts})
+
+
+def mark_attached(owner, tenant_id, event_key):
+  """Mark the record of an event whose change committed (the certificate reached the profile), so the anchor pass
+  writes its anchor without asking the profile again; a row or a missing record is left as it is."""
+  store = JobStateRepository(owner)
+  current = store.get_attest(tenant_id, event_key)
+  if is_owed(current):
+    store.put_attest(tenant_id, event_key, {**current, "attached": True})
 
 
 def drop_owed(owner, tenant_id, event_key):
@@ -90,7 +99,7 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   within the tenant and `occurred_at` (ISO 8601) is when it happened, both read from the event's own record, so a
   retry, a crash recovery or another node builds the same body. A row already there is kept as it is (it may be on
   its way to the chain). `account_id` is the person the anchor belongs to; with `created_at` (the event time) it is
-  row metadata only, never in the body, so erasure and the upload rate limit find an account's anchors.
+  row metadata only, never in the body, so erasure finds an account's anchors.
 
   A row that landed while the body was stored wins and the body this call stored is unpinned.
   simplicity: two writers that both pass that check in the same instant each pin a body (same content, its own CID)
@@ -155,14 +164,6 @@ def attestation_dto(rows, event_key):
     return None
   tx_hash = row.get("tx_hash")
   return {"status": row["status"], "hash": row["hash"], **({"txHash": tx_hash} if isinstance(tx_hash, str) and tx_hash else {})}
-
-
-def count_recent(rows, account_id, since):
-  """How many anchors `account_id` created at or after `since` (epoch seconds), written or owed (`record_owed`), from
-  one `list_attest` read and the row metadata only."""
-  return sum(1 for value in rows.values()
-             if (_is_row(value) or is_owed(value)) and value.get("account_id") == account_id
-             and (value.get("created_at") or 0) >= since)
 
 
 def _erased_key(account_id):

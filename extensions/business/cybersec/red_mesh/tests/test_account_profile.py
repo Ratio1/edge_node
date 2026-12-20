@@ -9,7 +9,6 @@ import base64
 import copy
 import hashlib
 import json
-import threading
 import time
 import unittest
 from datetime import date
@@ -508,15 +507,6 @@ class TestCertificates(_ProfileCase):
                      {first["document_id"]: first["sha256"], second["document_id"]: second["sha256"]})
     self.assertEqual(self.owed(), {})
 
-  def test_an_owed_anchor_counts_against_the_cap_so_the_21st_upload_is_refused(self):
-    self.queue_rows("tuser", 19)
-    self.r1fs.fail = True
-    ok(self, self.upload())  # the 20th: accepted, its anchor owed
-    self.r1fs.fail = False
-    refused(self, self.upload(filename="new.pdf", raw=CONTRACT_PDF), 503, "unavailable")
-    self.plugin._anchor_all_agreements()
-    self.assertEqual(len(self.anchors()), 20)
-
   def test_the_pass_confirms_a_certificate_anchor_whose_write_landed_only_locally(self):
     hset, writes = self.plugin.chainstore_hset, []
     def landed_unconfirmed(hkey=None, key=None, value=None, **kwargs):
@@ -549,6 +539,40 @@ class TestCertificates(_ProfileCase):
     self.assertFalse(result["success"])
     self.assertEqual(self.documents.envelopes, {})
     self.assertEqual((self.anchors(), self.owed()), ({}, {}))  # no anchor for a certificate never attached
+
+  def test_after_a_restart_the_pass_anchors_a_recorded_upload_only_if_the_profile_names_it(self):
+    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
+    from extensions.business.cybersec.red_mesh.attestation_v2.outbox import record_owed
+    self.r1fs.fail = True
+    attached = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+    # One backend died after the attach and before marking its record; another died before its attach.
+    record = {key: value for key, value in self.owed()[attached].items() if key != "attached"}
+    self.store.data[(ATTEST_HKEY, FIELD + attached)] = record
+    record_owed(self.plugin, "deployment", "never-attached", account_id="tuser", created_at=record["created_at"],
+                facts={**record["facts"], "document_id": "never-attached"})
+    self.r1fs.fail = False
+    self.plugin._anchor_all_agreements()
+    self.assertEqual((set(self.anchors()), set(self.owed())), ({attached}, {"never-attached"}))  # too recent to drop
+    with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
+      self.plugin._anchor_all_agreements()
+    self.assertEqual((set(self.anchors()), self.owed()), ({attached}, {}))
+
+  def test_a_refused_attach_whose_record_could_not_be_dropped_is_never_anchored(self):
+    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
+    self.service.attach_account_certificate = lambda *args, **kwargs: refused_result
+    with patch.object(api, "drop_owed", side_effect=RuntimeError("cstore down")):
+      self.assertFalse(self.upload()["success"])
+    self.assertEqual(len(self.owed()), 1)
+    self.plugin._anchor_all_agreements()
+    self.assertEqual((self.anchors(), len(self.owed())), ({}, 1))
+    with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
+      self.plugin._anchor_all_agreements()
+    self.assertEqual((self.anchors(), self.owed()), ({}, {}))
+
+  def test_an_account_with_twenty_anchors_in_a_day_still_uploads_and_is_anchored(self):
+    self.queue_rows("tuser", 20)
+    ok(self, self.upload())
+    self.assertEqual(len(self.anchors()), 21)
 
   def test_an_upload_whose_event_cannot_be_recorded_is_refused_with_no_file(self):
     hset = self.plugin.chainstore_hset
@@ -584,7 +608,7 @@ class TestCertificates(_ProfileCase):
 
   def test_an_outbox_read_failure_after_a_change_degrades_to_unknown_status(self):
     from extensions.business.cybersec.red_mesh.repositories.cstore import JobStateRepository
-    uploaded = ok(self, self.upload())  # the upload itself needs the outbox (see the unreadable-outbox test)
+    uploaded = ok(self, self.upload())
     document_id = uploaded["qualifications"][0]["certificate"]["document_id"]
     with patch.object(JobStateRepository, "list_attest", side_effect=RuntimeError("cstore down")):
       updated = ok(self, self.update("tuser", None, {"full_name": "Rita R"}))
@@ -600,48 +624,6 @@ class TestCertificates(_ProfileCase):
     self.store.data[(ATTEST_HKEY, FIELD + "x" * 64)] = {"status": "queued", "subject_id": ["x"]}
     certificate = ok(self, self.get("tuser"))["qualifications"][0]["certificate"]
     self.assertEqual((certificate["document_id"], certificate["anchorStatus"]), (document_id, "unknown"))
-
-  def test_the_upload_after_the_per_account_queued_anchor_cap_is_refused_with_no_file_and_no_row(self):
-    self.queue_rows("tuser", 20)
-    refused(self, self.upload(), 503, "unavailable")
-    self.assertEqual(self.documents.envelopes, {})
-    self.assertEqual(len(self.anchors()), 20)
-
-  def test_one_accounts_queued_anchors_do_not_count_against_another_account(self):
-    self.queue_rows("someone-else", 600)
-    ok(self, self.upload())
-    self.assertEqual(len(self.anchors()), 601)
-
-  def test_the_cap_is_a_rate_so_rows_older_than_24_hours_do_not_count(self):
-    self.queue_rows("tuser", 20, age=24 * 3600 + 60)
-    ok(self, self.upload())
-    self.queue_rows("tuser", 19)  # 20 within the day now, counting the upload
-    refused(self, self.upload(), 503, "unavailable")
-
-  def test_an_unreadable_outbox_refuses_the_upload_with_no_file_and_no_row(self):
-    real = self.plugin.chainstore_hgetall
-    def read(hkey, **kwargs):
-      if hkey == ATTEST_HKEY:
-        raise RuntimeError("cstore down")
-      return real(hkey=hkey, **kwargs)
-    self.plugin.chainstore_hgetall = read
-    refused(self, self.upload(), 503, "unavailable")
-    self.assertEqual((self.documents.envelopes, self.anchors()), ({}, {}))
-
-  def test_two_concurrent_uploads_at_19_queued_let_only_one_through(self):
-    self.queue_rows("tuser", 19)
-    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
-    real, results = api.anchor_event, []
-    def slow(*args, **kwargs):
-      time.sleep(0.2)  # the window in which a second check would still read 19
-      return real(*args, **kwargs)
-    def go(qualification):
-      results.append(self.upload(qualification_id=qualification).get("success"))
-    with patch.object(api, "anchor_event", slow):
-      threads = [threading.Thread(target=go, args=(q,)) for q in ("q1", "q1")]
-      [t.start() for t in threads]
-      [t.join() for t in threads]
-    self.assertEqual(sorted(results), [False, True])
 
   def test_an_admin_upload_for_another_account_anchors_that_person(self):
     ok(self, self.upload(actor="tadmin", account_id="tuser"))

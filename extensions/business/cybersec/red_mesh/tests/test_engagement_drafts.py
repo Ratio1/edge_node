@@ -749,6 +749,14 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     self.assertEqual(ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id)), result)
     self.assertEqual([event for event, _ in self.events], ["engagement_created"])
 
+  def test_a_draft_id_that_never_existed_does_not_replay_a_direct_engagement_with_the_same_uuid(self):
+    _, tenant_id = self.active_tenant()
+    request_id = str(uuid4())
+    ok(self, self.plugin.create_engagement(self.actor, tenant_id, request_id, COMPLETE["display_name"],
+                                           COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+                                           [pick(self.asset_in(tenant_id))]))
+    refused(self, self.plugin.activate_engagement_draft(self.actor, "ted_" + request_id), 404, "not_found")
+
   def test_a_pack_uploader_must_hold_the_platform_role(self):
     _, tenant_id = self.active_tenant()
     engagement_draft_id = self.ready_child(tenant_id, uploader={"account_id": "other-sta"})
