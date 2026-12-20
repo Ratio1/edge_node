@@ -91,9 +91,12 @@ def record_intent(owner, job_specs, event_type, *parts, **fields):
   No IO, never raises.
 
   `parts` make the key, so a repeat of the same step (a re-run pass, a second stop of one kind) is one intent and
-  keeps the first event time. An untenanted job is skipped (logged): it could never be anchored.
+  keeps the first event time. An untenanted job is skipped (logged): it could never be anchored. A deployment
+  without an attestation key records nothing: no intent accumulates and no report stays pinned.
   """
   try:
+    if attestation_secret(owner) is None:
+      return
     if _tenant_id(job_specs) is None:
       raise ValueError("job has no tenant binding")
     key = ":".join([event_type, *[str(part) for part in parts]])
@@ -225,7 +228,7 @@ def sweep(owner):
   owner._anchor_sweep_at = now
   queued = 0
   try:
-    if attestation_secret(owner) is None:  # nothing is anchored: the intents wait in the job records
+    if attestation_secret(owner) is None:  # nothing is anchored; no intent was recorded either
       return 0
     repo = JobStateRepository(owner)
     jobs = repo.list_jobs() or {}

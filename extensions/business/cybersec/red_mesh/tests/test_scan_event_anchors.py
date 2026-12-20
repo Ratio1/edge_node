@@ -116,15 +116,17 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual((row_a["hash"], _full_body(first, row_a)["occurred_at"]),
                      (row_b["hash"], job["anchor_intents"][0]["at"]))
 
-  def test_a_deployment_without_an_attestation_key_anchors_nothing_and_keeps_the_intents(self):
+  def test_a_deployment_without_an_attestation_key_records_no_scan_intent(self):
     owner = _owner()
     owner.cfg_attestation = {"PRIVATE_KEY": ""}
     job = _job()
+    scan_events.record_launched(owner, job, workers={})
     scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmR")
+    self.assertNotIn("anchor_intents", job)
     _store_job(owner, job)
     self.assertEqual(scan_events.sweep(owner), 0)
     self.assertEqual(_anchors(owner), [])
-    self.assertEqual([i["key"] for i in _stored_intents(owner)], ["stopped:HARD:1"])
 
   def test_sweep_is_throttled(self):
     owner = _owner()

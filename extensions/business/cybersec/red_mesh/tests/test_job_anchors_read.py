@@ -32,6 +32,9 @@ def _seed(fixture, job_id, event_key, event_type, payload, *, status="anchored",
 
 
 def _call(fixture, *, job_id="job-1", tenant_id=None):
+  if not hasattr(fixture.owner, "cfg_attestation"):  # the deployment key, unless the test set its own
+    fixture.owner.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
+  fixture.owner.P = lambda *args, **kwargs: None
   return fixture.Plugin.get_job_anchors(fixture.owner, job_id, request_actor=fixture.actor,
                                         tenant_id=tenant_id or fixture.tenant_id)
 
@@ -147,3 +150,15 @@ def test_a_long_stop_type_is_cut_in_the_display_not_in_the_body():
   [anchor] = scan_events.job_anchors(owner, TENANT, "job-1")
   assert anchor["stopType"] == "X" * scan_events.MAX_DISPLAY_CHARS
   assert _body(owner, _anchors(owner)[0])["stop_type"] == "X" * 5000
+
+
+def test_a_deployment_without_an_attestation_key_answers_anchor_status_disabled():
+  with read_endpoint_fixture() as fixture:
+    fixture.owner.cfg_attestation = {"PRIVATE_KEY": ""}
+    result = _call(fixture)
+    assert (result["anchorStatus"], result["scanAnchors"]) == ("disabled", [])
+
+
+def test_a_deployment_with_a_key_carries_no_anchor_status():
+  with read_endpoint_fixture() as fixture:
+    assert "anchorStatus" not in _call(fixture)
