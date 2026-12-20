@@ -10,15 +10,21 @@ scan-local collector the worker emits as `cves_not_applicable`.
 A version outside a CVE's range was never applicable and is not recorded.
 """
 
+import hashlib
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from extensions.business.cybersec.red_mesh.cve_db import (
   NOT_APPLICABLE_BACKPORT_FIXED,
   NOT_APPLICABLE_CLIENT_SIDE,
+  NOT_APPLICABLE_DIFFERENT_IMPLEMENTATION,
   check_cves,
   parse_distro_package,
   reset_not_applicable_collector,
   set_not_applicable_collector,
+  set_vulndb_reader,
 )
 from extensions.business.cybersec.red_mesh.findings import probe_port_scope
 from extensions.business.cybersec.red_mesh.models.reports import (
@@ -26,7 +32,9 @@ from extensions.business.cybersec.red_mesh.models.reports import (
   NodeReport,
   ThreadReport,
 )
+from extensions.business.cybersec.red_mesh.vulndb.reader import load_reader
 from extensions.business.cybersec.red_mesh.worker import PentestLocalWorker
+from .test_vulndb_reader import BUILD_ID, make_db
 
 BANNER = "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.10"
 
@@ -40,6 +48,43 @@ def _collect(product, version, *, package=None, port=22):
   finally:
     reset_not_applicable_collector(token)
   return findings, collector
+
+
+class TestDifferentImplementation(unittest.TestCase):
+  """RM-269 D: CVE-2025-26465 is OpenSSH's flaw; Dropbear is cleared of it on both matcher paths."""
+
+  def _assert_recorded(self, collector):
+    row = collector["22/CVE-2025-26465"]
+    self.assertEqual(row["reason"], NOT_APPLICABLE_DIFFERENT_IMPLEMENTATION)
+    self.assertEqual((row["product"], row["version"], row["port"]), ("dropbear", "2022.83", 22))
+    self.assertTrue(row["title"])
+    # Only the listed CVE: other OpenSSH CVEs stay out of Appendix H.
+    self.assertEqual(set(collector), {"22/CVE-2025-26465"})
+
+  def test_static_path_records_it_on_dropbear_only(self):
+    _findings, collector = _collect("dropbear", "2022.83")
+    self._assert_recorded(collector)
+    self.assertIn("MitM", collector["22/CVE-2025-26465"]["title"])
+
+  def test_generated_reader_path_records_it_on_dropbear(self):
+    rows = [("CVE-2025-26465", "openssh", "<9.9.2", "nvd", "firm", "nvd_range", 0, 1),
+            ("CVE-2024-6387", "openssh", "<9.8", "nvd", "firm", "nvd_range", 0, 0),
+            ("CVE-2018-15599", "dropbear", "<2018.76", "nvd", "firm", "nvd_range", 0, 0)]
+    with tempfile.TemporaryDirectory() as tmp:
+      db, pin = Path(tmp) / "v.sqlite", Path(tmp) / "pin.json"
+      make_db(db, rows=rows, schema="1.0.1")
+      pin.write_text(json.dumps({"build_id": BUILD_ID, "built_at": "2026-11-14T00:00:00Z",
+                                 "sha256_sqlite": hashlib.sha256(db.read_bytes()).hexdigest()}))
+      set_vulndb_reader(load_reader(db, pin)[0])
+      self.addCleanup(set_vulndb_reader, None)
+      _findings, collector = _collect("dropbear", "2022.83")
+    self._assert_recorded(collector)
+    self.assertEqual(collector["22/CVE-2025-26465"]["title"], "t CVE-2025-26465")
+
+  def test_openssh_hosts_are_unchanged(self):
+    _findings, collector = _collect("openssh", "8.9")
+    self.assertEqual(collector["22/CVE-2025-26465"]["reason"], NOT_APPLICABLE_CLIENT_SIDE)
+    self.assertNotIn(NOT_APPLICABLE_DIFFERENT_IMPLEMENTATION, {e["reason"] for e in collector.values()})
 
 
 class TestCheckCvesRecordsWhatItSkips(unittest.TestCase):

@@ -1,3 +1,6 @@
+import time as _time
+from datetime import datetime, timezone
+
 from ..constants import JOB_STATUS_STOPPED
 from ..models import WorkerProgress
 from .config import resolve_config_block
@@ -237,6 +240,8 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       worker_entry["error_class"] = live.error_class
       worker_entry["result"] = None
       job_specs["job_status"] = JOB_STATUS_STOPPED
+      if "stop_info" not in job_specs:
+        job_specs["stop_info"] = build_stop_info(owner, job_specs, "worker_error", "system", live_payloads=live_payloads)
       changed_workers.append(worker_addr)
       continue
 
@@ -341,3 +346,31 @@ def reconcile_job_workers(owner, job_specs, *, live_payloads=None, now=None):
 
     reconciled[worker_addr] = payload
   return reconciled
+
+
+def build_stop_info(owner, job_specs, reason, actor, *, completed_pass=False, live_payloads=None):
+  """RM-269 K: `{reason, actor, at, progress}` for a job stopped now; the caller stores it on the job record.
+
+  `progress` is the mean of the per-worker progress `get_job_progress` serves (live samples only), taken at
+  stop time; null when no worker has a sample. A stop after a completed pass (`soft_stop`, `max_passes`) is 100.
+  """
+  progress = 100.0 if completed_pass else None
+  if not completed_pass:
+    try:
+      if live_payloads is None:
+        live_payloads = _job_repo(owner).list_live_progress() or {}
+      values = [
+        float(w["progress"]) for w in reconcile_job_workers(owner, job_specs, live_payloads=live_payloads).values()
+        if isinstance(w.get("progress"), (int, float)) and not isinstance(w.get("progress"), bool)
+      ]
+      progress = round(sum(values) / len(values), 1) if values else None
+    except Exception:
+      progress = None  # the stop is recorded without a percentage rather than failing the stop
+  time_fn = getattr(owner, "time", None)
+  now = _safe_float(time_fn(), None) if callable(time_fn) else None
+  return {
+    "reason": reason,
+    "actor": actor,
+    "at": datetime.fromtimestamp(_time.time() if now is None else now, tz=timezone.utc).isoformat(),
+    "progress": progress,
+  }

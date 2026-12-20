@@ -635,7 +635,10 @@ def legacy_findings():
     return MagicMock(ok=resp.status_code < 400, status_code=resp.status_code, text=resp.text, headers=resp.headers)
 
   options = MagicMock(status_code=200, headers={"Allow": "GET, PUT, DELETE, PROPFIND"}, text="")
-  with patch(f"{DISCOVERY}.requests.get", side_effect=get), patch(f"{HARDENING}.requests.options", return_value=options):
+  with patch(f"{DISCOVERY}.requests.get", side_effect=get), patch(
+    f"{HARDENING}.requests.request",
+    side_effect=lambda method, *a, **k: MagicMock(status_code=405, headers={}) if method == "XRMCANARY" else options,
+  ):
     worker = _worker()
     del worker._host_is_catch_all  # the legacy probe uses its own (mocked `requests.get`) canary
     out = {"common": worker._web_test_common("192.0.2.10", 8888)["findings"],
