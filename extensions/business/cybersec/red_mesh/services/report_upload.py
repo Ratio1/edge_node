@@ -187,7 +187,8 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
   `generated_hash` identity is confirmed after the bounded identification (`confirm(raw, identity)`, which may wait on
   the peers); an unconfirmed one is identified again without the index, so a refused registration attributes nothing.
   One monotonic deadline of `DEADLINE_SECONDS` covers everything: each identification and each confirmation gets what
-  is left (none left: refused as timeout, or unconfirmed). Confirmations stop half a budget before the deadline, so the
+  is left (none left: refused as timeout, or unconfirmed). Rows already confirmed in memory are evaluated first (`confirm`
+  with timeout 0 never waits), so cold rows cannot use up the window of a confirmed one. Confirmations stop half a budget before the deadline, so the
   fallback identification keeps time. A hash row that conflicts with the file's own id vetoes only when that row is
   confirmed: unconfirmed rows leave the index and the file is identified again."""
   try:
@@ -213,6 +214,9 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
     except _Refused as exc:
       if exc.code != "report_identity_conflict" or not confirm or not index:
         raise
+      for row in set(index.values()):  # rows this process already knows confirmed: no wait, no budget, so they always count
+        if confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, 0):
+          known[row] = True
       kept = {sha: row for sha, row in index.items() if confirmed(row)}
       if len(kept) == len(index):
         raise
@@ -255,7 +259,7 @@ def _matched_download(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
 
 def _public(row):
   """A revision as the console sees it: never the CID or the replay key."""
-  public = {key: value for key, value in row.items() if key not in ("cid", "request_id", "tenant_id")}
+  public = {key: value for key, value in row.items() if key not in ("cid", "request_id", "request_ids", "tenant_id")}
   public.setdefault("anchor_state", "pending")  # a row accepted before the anchor has none
   return public
 
@@ -284,21 +288,25 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
     if not isinstance(owner._get_job_from_cstore(job_id), dict):
       return refusal("report_job_unknown")
     replayed = next((row for row in _job_rows(owner, job_id)
-                     if request_id and row.get("request_id") == request_id and row.get("tenant_id") == tenant_id), None)
+                     if request_id and request_id in (row.get("request_id"), *row.get("request_ids", ())) and row.get("tenant_id") == tenant_id), None)
     if replayed and replayed.get("uploaded_by") != signer:  # a request id replays only for the account that first used it
       return refusal("report_request_id_conflict")
     same = None if replayed else next((row for row in _revisions(owner, job_id, pass_nr)
                                        if row.get("tenant_id") == tenant_id and row.get("sha256") == document.sha256_hex), None)
-    duplicate = same is not None
+    duplicate, bound = same is not None, False
     if duplicate:  # byte-identical to any stored revision (a lost retry id): answer that revision, no new revision or anchor
       replayed = same
+      # simplicity: only the uploader's own new id is bound (a row holds no per-id actor); revisit when ids of other accounts must replay too
+      bound = bool(request_id) and same.get("uploaded_by") == signer and request_id not in (same.get("request_id"), *same.get("request_ids", ()))
+      if bound:  # the new id replays this revision and refuses other accounts, like a first upload's id
+        replayed = {**same, "request_ids": [*same.get("request_ids", ()), request_id]}
     if replayed:
       if _file_bytes(documents, replayed) is None:  # a row without its file is not a filed revision
         return refusal("report_file_unavailable")
       # The row may be only local (its first write timed out): write it again, and answer 200 only once confirmed.
       rkey = f"{job_id}:{replayed['pass_nr']}:{replayed['revision']}"
       confirmed = (_hkeys(owner)[1], rkey, replayed["sha256"])
-      if confirmed not in _CONFIRMED_HASHES:
+      if bound or confirmed not in _CONFIRMED_HASHES:
         if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=rkey, value=replayed) is not True:
           return refusal("unavailable", 503)
         _CONFIRMED_HASHES.add(confirmed)

@@ -680,6 +680,24 @@ class TestUpload(unittest.TestCase):
     self.assertEqual(checked[2]["pass_nr"], 9)  # unconfirmed rows: the embedded id decides
     self.assertLess(elapsed, 4)
 
+  def test_a_confirmed_conflicting_row_still_vetoes_after_cold_rows_use_up_the_confirmation_window(self):
+    rows = {f"{n:064x}": ("job-1", n) for n in range(1, 7)}  # five cold rows first, the confirmed one last
+    def identify(raw, index, timeout):
+      if index:
+        raise report_upload._Refused("report_identity_conflict")
+      return {"job_id": "job-1", "pass_nr": 9, "identified_by": "metadata"}
+    def peers(raw, identity, timeout):
+      if timeout == 0:  # the memory-only look: only the last row is confirmed in this process
+        return identity["pass_nr"] == 6
+      time.sleep(min(timeout, 1))
+      return False
+    with mock.patch.object(report_upload, "DEADLINE_SECONDS", 4), \
+         mock.patch.object(report_upload, "identify_report", identify), \
+         mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=b"x", size_bytes=1)), \
+         mock.patch.object(report_upload, "verify_signed_pdf", return_value=[]):
+      checked = report_upload.check_upload("", "a.pdf", lambda raw: rows, peers)
+    refused(self, checked, "report_identity_conflict")
+
   def test_a_busy_hash_lock_counts_the_row_as_unconfirmed_within_the_identification_budget(self):
     with reviewer() as (fx, tenant):
       fx.job.update(run_mode=RUN_MODE_CONTINUOUS_MONITORING, job_status="RUNNING",
@@ -1377,10 +1395,6 @@ class TestErrorCatalogue(unittest.TestCase):
     self.assertEqual(codes - catalogue, set())
 
 
-if __name__ == "__main__":
-  unittest.main()
-
-
 class TestRequestIdActorAndDuplicate(unittest.TestCase):
 
   def test_a_request_id_first_used_by_another_account_is_refused_not_replayed(self):
@@ -1407,6 +1421,24 @@ class TestRequestIdActorAndDuplicate(unittest.TestCase):
       self.assertEqual(len(listing(fx, tenant)["signed_reports"]), 1)
       self.assertEqual(upload(fx, tenant, sign(build_report(label="b")), request_id="r-3")["revision"], 2)
 
+  def test_a_byte_identical_reupload_binds_its_new_request_id_to_the_matched_revision(self):
+    with reviewer() as (fx, tenant):
+      pdf = sign(build_report(label="x"))
+      self.assertEqual(upload(fx, tenant, pdf, request_id="id1")["revision"], 1)
+      again = upload(fx, tenant, pdf, request_id="id2")
+      self.assertEqual((again["revision"], again["unchanged"]), (1, True))
+      real = report_upload.canonical_account_id
+      report_upload.canonical_account_id = lambda actor: "someone-else"
+      try:
+        result = upload(fx, tenant, pdf, request_id="id2")
+      finally:
+        report_upload.canonical_account_id = real
+      self.assertEqual((result["error"], result["status_code"]), ("report_request_id_conflict", 409))
+      replay = upload(fx, tenant, pdf, request_id="id2")
+      self.assertEqual((replay["revision"], replay["idempotent_replay"]), (1, True))
+      self.assertNotIn("request_ids", replay)
+      self.assertEqual(len(listing(fx, tenant)["signed_reports"]), 1)
+
 
 class TestReuploadOfAnOlderRevision(unittest.TestCase):
 
@@ -1419,3 +1451,7 @@ class TestReuploadOfAnOlderRevision(unittest.TestCase):
       self.assertEqual((third["revision"], third["unchanged"], third["idempotent_replay"]), (first["revision"], True, True))
       self.assertEqual(len(listing(fx, tenant)["signed_reports"]), 2)
       self.assertEqual(len(anchors.calls), 2)
+
+
+if __name__ == "__main__":
+  unittest.main()
