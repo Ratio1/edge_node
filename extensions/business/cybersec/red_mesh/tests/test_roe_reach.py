@@ -12,7 +12,8 @@ from extensions.business.cybersec.red_mesh.worker import transport_guard
 from .test_roe_targeting import network
 from .asset_fixture import pick
 from .test_engagement_drafts import COMPLETE, _EngagementDraftCase, ok, refused
-from .test_supporting_documents import PNG_A, _SupportingCase
+from .signed_pdf_fixture import signed_variant
+from .test_supporting_documents import _SupportingCase
 
 RULES = {"hosts": ["198.51.100.66"], "cidrs": ["203.0.113.0/24"]}
 
@@ -101,7 +102,7 @@ class TestAgreementClearsConditional(_SupportingCase):
       self.actor, self.tenant_id, str(uuid4()), "Q4 replaced", supersedes=self.old_id))["engagement_draft_id"]
     self.fill(draft_id, assets=[pick(self.asset, conditional=False)])
     if agreement:
-      ok(self, self.add_to_draft(draft_id, PNG_A, kind="agreement", title="Client confirmation"))
+      ok(self, self.add_to_draft(draft_id, signed_variant("client-confirmation"), kind="agreement", title="Client confirmation"))
     ok(self, self.upload_pack(draft_id))
     return draft_id
 
