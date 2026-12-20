@@ -6,6 +6,7 @@ run through the real tenant admission of `read_endpoint_fixture`, with R1FS repl
 import base64
 from copy import deepcopy
 import hashlib
+import re
 import threading
 import time
 import unittest
@@ -15,11 +16,12 @@ from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
 from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer, read_endpoint_fixture
-from .report_pdf_fixture import build_report, edit_then_sign, rewrite, sign
+from .report_pdf_fixture import XMP, build_report, edit_then_sign, rewrite, sign
 from .signed_pdf_fixture import build_signed, build_unsigned, build_with_later_revision, flip_signed_byte
 from .test_tenant_rulebook_scope import allow_pentester_in, second_tenant
 from extensions.business.cybersec.red_mesh.constants import RUN_MODE_CONTINUOUS_MONITORING
 from extensions.business.cybersec.red_mesh.attestation_v2.body import link_hash
+from extensions.business.cybersec.red_mesh import report_identify
 from extensions.business.cybersec.red_mesh.services import report_upload
 
 REAL = Path(__file__).parent / "fixtures" / "report-identity-assessment.pdf"
@@ -98,6 +100,20 @@ class TestIdentification(unittest.TestCase):
     original = build_report()
     identity = checked(sign(rewrite(original)), {sha(original): ("job-1", 1)})
     self.assertEqual((identity["identified_by"], identity["unchanged"]), ("printed_id", False))
+
+  def test_a_report_id_with_dots_colons_or_over_64_characters_identifies(self):
+    channels = {"printed footer": {"info": False, "xmp": False}, "info metadata": {"footer": False, "xmp": False}}
+    for name, only in channels.items():  # each channel alone, so each regex is proved
+      for job_id in ("job.2:x", "j" * 100):
+        with self.subTest(channel=name, job_id=job_id):
+          identity = report_upload.identify_report(sign(build_report(job_id=job_id, **only)), {})
+          self.assertEqual(identity["job_id"], job_id)
+
+  def test_the_xmp_job_id_pattern_takes_dots_colons_and_100_characters(self):
+    # pyHanko rewrites the XMP stream on write, so no built PDF carries XMP alone: the pattern is checked on the text
+    for job_id in ("job.2:x", "j" * 100):
+      found = re.search(report_identify._XMP % "JobId", XMP.format(job=job_id, nr=1))
+      self.assertEqual(found[1], job_id)
 
   def test_metadata_alone_and_footer_alone_each_identify(self):
     self.assertEqual(report_upload.identify_report(sign(build_report(footer=False)))["identified_by"], "metadata")

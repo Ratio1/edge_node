@@ -326,6 +326,19 @@ class TestContinuousJobHoldsItsNextPassWhileSuspended(unittest.TestCase):
         self.assertEqual(owner.job["job_pass"], 1)
 
 
+class TestContinuousJobStopsBeforeTheNextPassOnNodeIpDrift(unittest.TestCase):
+  def test_the_next_pass_is_not_started_and_the_stop_records_why(self):
+    owner = SuspendedOwner()
+    owner.new_pass_denial = "ip_changed"
+    owner.job["next_pass_at"] = 50
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("STOPPED", 1))
+    stopped = [event for event in owner.job["timeline"] if event["type"] == "stopped"]
+    self.assertEqual([event["meta"] for event in stopped], [{"reason": "ip_changed"}])
+    self.assertIn(("continuous_stopped_node_ip_changed", {"job_id": "job-1", "reason": "ip_changed", "pass_nr": 1}),
+                  owner.audit)
+
+
 class TestPluginHoldsOnlyANewPass(unittest.TestCase):
   """The plugin seam asks the service for a new pass only with `new_pass`."""
 

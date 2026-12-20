@@ -203,6 +203,13 @@ def _same_contract(stored, requested):
           and stored.get("sha256") == requested.get("sha256"))
 
 
+def _suspension_log(row, event, by, at):
+  """The engagement's suspend and resume history (owner Q8): kept across a revoke, so a transition whose anchor
+  could not be queued is anchored later with the time it happened. simplicity: unbounded, one entry per
+  human transition; revisit when an engagement can see thousands."""
+  return [*row.get("suspension_log", []), {"event": event, "at": at, "by": by}]
+
+
 class TenantAdministrationService:
   def __init__(self, accounts, store, configured_peers_reader=None, tenant_node_jobs_reader=None,
                node_directory_reader=None, super_tenant_permissions_reader=None,
@@ -560,6 +567,14 @@ class TenantAdministrationService:
                 if (reason := ip_reason(node_ips[address], current := named_entry(directory, address)["ip"]))]
     if failures:
       raise AdministrationDenied(409, "node_ip_mismatch", nodes=failures)
+
+  def _refuse_ip_changed(self, tenant, row, addresses):
+    """RM-343: `ip_changed` when one of `addresses` publishes an IP other than the one the engagement's contract printed."""
+    node_ips = self._contract_lineage(tenant, self._engagement_contract(tenant, row["contract_sha256"])[0])[3]
+    held = [address for address in addresses if address in node_ips]
+    directory = self._node_directory(held)
+    if any(ip_reason(node_ips[address], named_entry(directory, address)["ip"]) == "ip_changed" for address in held):
+      raise AdministrationDenied(409, "ip_changed")
 
   def _assign_contract_nodes(self, account, tenant, nodes, check_only=False):
     """RM-127: assign every node the contract printed, before the tenant turns active. All are checked
@@ -1022,6 +1037,8 @@ class TenantAdministrationService:
     RM-248: with `new_pass`, a suspended engagement is refused (`engagement_suspended`): the job holds
     its next pass. The current pass's checks never pass it, so a running pass is not cut off.
     RM-249: with `new_pass`, an engagement bound to an archived contract is refused (`contract_archived`).
+    RM-343 (owner, 2026-12-20): with `new_pass`, a job node publishing another IP than its contract printed is refused
+    (`ip_changed`); the launcher stops the job. A node with no fresh IP is not drift and does not refuse.
     """
     try:
       saved = (binding if isinstance(binding, ExecutionBinding) else ExecutionBinding(binding)).to_dict()
@@ -1044,6 +1061,8 @@ class TenantAdministrationService:
     # RM-249: an archived contract authorizes no new pass; the running pass is never refused here.
     if new_pass and self._engagement_contract(tenant, row["contract_sha256"])[0] not in (None, _contract_in_force(tenant)):
       raise AdministrationDenied(409, "contract_archived")
+    if new_pass:  # owner Q2: a node whose IP left the contract's pack ends the job before its next pass
+      self._refuse_ip_changed(tenant, row, saved["participant_order"])
     # RM-102: eligibility here includes a draining row (no job check); a stale job view on this
     # backend node must never cut off a job that is actually still running.
     eligible = self._reauth_eligible_nodes(saved["tenant_id"])
@@ -1109,8 +1128,7 @@ class TenantAdministrationService:
       facts["engagements"].append({
         "id": row["engagement_id"], "at": row["created_at"], "pack": pack, "nodes": fleet["nodes"], "node_ips": fleet["node_ips"],
         "documents": [doc for doc in row["documents"] if doc is not pack and doc not in generated],
-        "active": row["active"], "suspended": row.get("suspended") is True, "suspended_at": row.get("suspended_at"),
-        "resumed_at": row.get("resumed_at")})
+        "active": row["active"], "suspension_log": row.get("suspension_log", [])})
       owners.append(row["engagement_id"])
     for owner_id in owners:
       for row in self.store.list_supporting_documents(tenant_id, owner_id):
@@ -1639,6 +1657,7 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "engagement_revoked")
     now = datetime.now(timezone.utc).isoformat()
     kept = {key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS}
+    kept["suspension_log"] = _suspension_log(row, "suspended" if suspend else "resumed", account.account_id, now)
     self.store.put("engagement", tenant_id, engagement_id, record={
       **kept, **({"suspended": True, "suspended_by": account.account_id, "suspended_at": now,
                   "suspend_reason": reason} if suspend else
@@ -1683,6 +1702,7 @@ class TenantAdministrationService:
       record = dict(row)
       if row["active"] and row.get("suspended") is not True:
         record = {**{key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS},
+                  "suspension_log": _suspension_log(row, "suspended", account.account_id, now),
                   "suspended": True, "suspended_by": account.account_id, "suspended_at": now, "suspend_reason": reason}
       record.update(stop_all_generation=stop_all_generation(row) + 1, stop_all_at=now,
                     stop_all_by=account.account_id, stop_all_reason=reason, stop_all_request_id=request_id)

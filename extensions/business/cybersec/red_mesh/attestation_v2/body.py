@@ -120,14 +120,9 @@ def slot_document_id(contract_id, slot):
 
 
 def _signer(signer_of, ref):
-  """`{}` (field absent) for an unsigned file, `{"signer": {...}}` for one signer, None for several: the
-  contract defines `signer` as one object, so such a file is held, not anchored (RM-339 Decision)."""
-  signers = signer_of(ref)
-  if not signers:
-    return {}
-  if len(signers) > 1:
-    return None
-  return {"signer": {"fingerprint": signers[0]["fingerprint"], "subject": signers[0]["subject"]}}
+  """`{"signer": [...]}`: one `{fingerprint, subject}` per signature, an empty list for an unsigned file or no file (owner Q6)."""
+  return {"signer": [{"fingerprint": s["fingerprint"], "subject": s["subject"]}
+                     for s in (signer_of(ref) if ref is not None else None) or ()]}
 
 
 def _nodes(entry):
@@ -136,27 +131,22 @@ def _nodes(entry):
 
 def agreement_events(facts, signer_of):
   """The events the rows call for, predecessors first. Each is `{key, scope, subject_id, event_type,
-  item_type, depends, build}`; `build(depends_hash)` makes the payload, or None to hold the event (several
-  signers). `scope` is the contract or engagement the event belongs to; `depends` the key it follows."""
+  item_type, depends, build}`; `build(depends_hash)` makes the payload. `scope` is the contract or engagement the event belongs to; `depends` the key it follows."""
   tenant_id, events = facts["tenantId"], []
 
-  def add(key, scope, subject_id, event_type, item_type, build, depends=None):
+  def add(key, scope, subject_id, event_type, item_type, build, depends=None, at=None):
     events.append({"key": key, "scope": scope, "subject_id": subject_id, "event_type": event_type,
-                   "item_type": item_type, "depends": depends, "build": build})
+                   "item_type": item_type, "depends": depends, "build": build, "at": at})
 
   def file_event(owner_id, document_id, ref, event, kind):
     def build(_):
-      signed = _signer(signer_of, ref)
-      return None if signed is None else {"parent_id": owner_id, "file_sha256": ref["sha256"], **signed}
+      return {"parent_id": owner_id, "file_sha256": ref["sha256"], **_signer(signer_of, ref)}
     add(document_key(owner_id, document_id, event), owner_id, document_id, event, _DOCUMENT_ITEMS[kind], build)
 
   def main_event(subject_id, item_type, entry, ref):
     def build(_):
-      signed = _signer(signer_of, ref) if ref is not None else {}
-      if signed is None:
-        return None
       return {"version": entry["version"], "nodes": _nodes(entry),
-              **({"document_sha256": ref["sha256"]} if ref is not None else {}), **signed}
+              **({"document_sha256": ref["sha256"]} if ref is not None else {}), **_signer(signer_of, ref)}
     add(activation_key(tenant_id, subject_id, entry["version"]), subject_id, subject_id, "activated", item_type, build)
 
   times = {}
@@ -185,12 +175,9 @@ def agreement_events(facts, signer_of):
       continue
     scope, activated = engagement["id"], activation_key(tenant_id, engagement["id"], _ENGAGEMENT_VERSION)
     follow = lambda depends: {"depends_on": depends}
-    if engagement["suspended"]:
-      add(f"{tenant_id}:{scope}:suspended:{engagement['suspended_at']}", scope, scope, "suspended", "engagement",
-          follow, activated)
-    if engagement["resumed_at"] and engagement["active"] and not engagement["suspended"]:
-      add(f"{tenant_id}:{scope}:resumed:{engagement['resumed_at']}", scope, scope, "resumed", "engagement",
-          follow, activated)
+    for step in engagement["suspension_log"]:  # every transition, anchored with the time it happened (owner Q8)
+      add(f"{tenant_id}:{scope}:{step['event']}:{step['at']}", scope, scope, step["event"], "engagement",
+          follow, activated, at=step["at"])
     if not engagement["active"]:
       add(f"{tenant_id}:{scope}:revoked:1", scope, scope, "revoked", "engagement", follow, activated)
   for row in facts["supporting"]:

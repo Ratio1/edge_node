@@ -241,6 +241,21 @@ class TestOutbox(unittest.TestCase):
     self.assertEqual(self.owner.store["cstore"]["jobs:attest:t:t1"][mine["hash"]]["status"], "sent")
     self.assertNotIn(other["hash"], self.owner.store["cstore"]["jobs:attest:t:t1"])
 
+  def test_a_drain_does_not_rebuild_a_row_from_an_index_entry_marked_erased(self):
+    first = event(self.owner, event_key="gone", account_id="acct-1")
+    rows = self.owner.store["cstore"]["jobs:attest:t:t1"]
+    del rows[first["hash"]]  # the row is erased; a crash kept the index entry
+    rows["ek:gone"]["erased"] = True
+    drain(self.owner, self.sink, ["t1"])
+    self.assertEqual((self.sink.sends, first["hash"] in rows), ([], False))
+
+  def test_a_row_and_its_index_entry_keep_the_account_and_the_creation_time(self):
+    anchored = event(self.owner, event_key="k", account_id="acct-1")
+    rows = self.owner.store["cstore"]["jobs:attest:t:t1"]
+    for stored in (rows[anchored["hash"]], rows["ek:k"]):
+      self.assertEqual(stored["account_id"], "acct-1")
+      self.assertIsInstance(stored["created_at"], int)
+
   def test_confirm_failure_keeps_tx_hash_and_other_tenants_advance(self):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")

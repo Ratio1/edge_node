@@ -211,12 +211,21 @@ class TestLaunchSetChecksTheIp(_IpCase):
     self.service.node_directory_reader = explode
     self.assertEqual(self.launch_nodes(tenant_id, engagement)[0]["reason"], "ip_unknown")
 
-  def test_a_running_job_is_not_cut_when_the_ip_changes(self):
+  def test_a_running_pass_is_not_cut_when_the_ip_changes_but_the_next_pass_is_refused(self):
     tenant_id, engagement = self.amended_tenant({"Node-A": IP_A})
     binding = self.service.resolve_execution_admission(
       self.actor, tenant_id, engagement["engagementId"], "ea_1").build_binding("coordinator", ["Node-A"])
     self.publish("Node-A", IP_B)
-    self.service.reauthorize_execution(binding)
+    self.service.reauthorize_execution(binding)  # owner Q2: the current pass finishes
+    with self.assertRaises(AdministrationDenied) as denied:
+      self.service.reauthorize_execution(binding, new_pass=True)
+    self.assertEqual((denied.exception.status_code, denied.exception.error), (409, "ip_changed"))
+
+  def test_a_node_that_publishes_nothing_is_not_drift_and_holds_no_next_pass(self):
+    tenant_id, engagement = self.amended_tenant({"Node-A": IP_A})
+    binding = self.service.resolve_execution_admission(
+      self.actor, tenant_id, engagement["engagementId"], "ea_1").build_binding("coordinator", ["Node-A"])
+    self.publish("Node-A", IP_A, age=timedelta(hours=3))
     self.service.reauthorize_execution(binding, new_pass=True)
 
   def test_the_tenant_node_rows_carry_the_contract_ip_without_a_reason_field(self):

@@ -78,6 +78,10 @@ class JobStateRepository:
   def get_attest(self, tenant_id, key):
     return self.owner.chainstore_hget(hkey=self.attest_hkey(tenant_id), key=key)
 
+  def delete_attest(self, tenant_id, key):
+    if self.owner.chainstore_hset(hkey=self.attest_hkey(tenant_id), key=key, value=None) is not True:
+      raise AttestationStoreError("Attestation outbox delete was not confirmed")
+
   def list_attest(self, tenant_id):
     """Every field of one tenant's outbox hkey (anchor rows and event-key index entries)."""
     return self.owner.chainstore_hgetall(hkey=self.attest_hkey(tenant_id)) or {}

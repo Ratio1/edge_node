@@ -7,7 +7,10 @@ admission here and in `test_tenant_rulebook_scope`.
 """
 import base64
 import copy
+import hashlib
 import json
+import threading
+import time
 import unittest
 from datetime import date
 from unittest.mock import patch
@@ -44,6 +47,12 @@ class _FakeR1fs:
     cid = "cid%d" % len(self.bodies)
     self.bodies[cid] = json.loads(json.dumps(payload))
     return cid
+
+  def get_json(self, cid, **kwargs):
+    return self.bodies.get(cid)
+
+  def delete_file(self, cid, **kwargs):
+    return self.bodies.pop(cid, None) is not None
 
 
 class _ProfileCase(unittest.TestCase):
@@ -86,6 +95,20 @@ class _ProfileCase(unittest.TestCase):
     self.store.account("spent", memberships=[{"role": "super_pentester", "tenant_id": None}])
     self.store.writes.clear()
     self.events.clear()
+
+  def anchors(self):
+    rows = self.store.chainstore_hgetall(hkey=ATTEST_HKEY)
+    return {key: value for key, value in rows.items() if not key.startswith(("ek:", "erased:")) and value is not None}
+
+  def queue_rows(self, person, count, status="queued", *, age=0, meta=True):
+    """Outbox rows with an R1FS body naming `person`, as an earlier upload left them; `meta=False` is a row
+    written before the account id and `created_at` were kept on it."""
+    for number in range(count):
+      cid = "pre-%s-%s-%d" % (person, status, number)
+      self.r1fs.bodies[cid] = {"payload": {"person_id": person}}
+      key = hashlib.sha256(cid.encode()).hexdigest()
+      row = {"hash": key, "status": status, "subject_id": "cd_" + cid, "cid": cid, "item_type": 11}
+      self.store.data[(ATTEST_HKEY, key)] = {**row, "account_id": person, "created_at": int(time.time()) - age} if meta else row
 
   def make_tenant(self, name, domain):
     admin = self.service
@@ -427,10 +450,6 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.events[-1][0], "account_certificate_uploaded")
     self.assertEqual(self.events[-1][1]["document_id"], certificate["document_id"])
 
-  def anchors(self):
-    rows = self.store.chainstore_hgetall(hkey=ATTEST_HKEY)
-    return {key: value for key, value in rows.items() if not key.startswith("ek:")}
-
   def test_an_upload_queues_one_qualification_event_with_the_contract_payload(self):
     profile = ok(self, self.upload())
     certificate = profile["qualifications"][0]["certificate"]
@@ -501,10 +520,9 @@ class TestCertificates(_ProfileCase):
 
   def test_an_outbox_read_failure_after_a_change_degrades_to_unknown_status(self):
     from extensions.business.cybersec.red_mesh.repositories.cstore import JobStateRepository
+    uploaded = ok(self, self.upload())  # the upload itself needs the outbox (see the unreadable-outbox test)
+    document_id = uploaded["qualifications"][0]["certificate"]["document_id"]
     with patch.object(JobStateRepository, "list_attest", side_effect=RuntimeError("cstore down")):
-      uploaded = ok(self, self.upload())
-      document_id = uploaded["qualifications"][0]["certificate"]["document_id"]
-      self.assertEqual(uploaded["qualifications"][0]["certificate"]["anchorStatus"], "unknown")
       updated = ok(self, self.update("tuser", None, {"full_name": "Rita R"}))
       self.assertEqual(updated["qualifications"][0]["certificate"]["anchorStatus"], "unknown")
       ok(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, document_id))
@@ -519,12 +537,47 @@ class TestCertificates(_ProfileCase):
     certificate = ok(self, self.get("tuser"))["qualifications"][0]["certificate"]
     self.assertEqual((certificate["document_id"], certificate["anchorStatus"]), (document_id, "unknown"))
 
-  def test_the_upload_after_the_queued_anchor_cap_is_refused_with_no_file_and_no_row(self):
-    for number in range(500):
-      self.store.data[(ATTEST_HKEY, "%064x" % number)] = {"status": "queued", "subject_id": "cd_%d" % number}
+  def test_the_upload_after_the_per_account_queued_anchor_cap_is_refused_with_no_file_and_no_row(self):
+    self.queue_rows("tuser", 20)
     refused(self, self.upload(), 503, "unavailable")
     self.assertEqual(self.documents.envelopes, {})
-    self.assertEqual(len(self.anchors()), 500)
+    self.assertEqual(len(self.anchors()), 20)
+
+  def test_one_accounts_queued_anchors_do_not_count_against_another_account(self):
+    self.queue_rows("someone-else", 600)
+    ok(self, self.upload())
+    self.assertEqual(len(self.anchors()), 601)
+
+  def test_the_cap_is_a_rate_so_rows_older_than_24_hours_do_not_count(self):
+    self.queue_rows("tuser", 20, age=24 * 3600 + 60)
+    ok(self, self.upload())
+    self.queue_rows("tuser", 19)  # 20 within the day now, counting the upload
+    refused(self, self.upload(), 503, "unavailable")
+
+  def test_an_unreadable_outbox_refuses_the_upload_with_no_file_and_no_row(self):
+    real = self.plugin.chainstore_hgetall
+    def read(hkey, **kwargs):
+      if hkey == ATTEST_HKEY:
+        raise RuntimeError("cstore down")
+      return real(hkey=hkey, **kwargs)
+    self.plugin.chainstore_hgetall = read
+    refused(self, self.upload(), 503, "unavailable")
+    self.assertEqual((self.documents.envelopes, self.anchors()), ({}, {}))
+
+  def test_two_concurrent_uploads_at_19_queued_let_only_one_through(self):
+    self.queue_rows("tuser", 19)
+    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
+    real, results = api.anchor_event, []
+    def slow(*args, **kwargs):
+      time.sleep(0.2)  # the window in which a second check would still read 19
+      return real(*args, **kwargs)
+    def go(qualification):
+      results.append(self.upload(qualification_id=qualification).get("success"))
+    with patch.object(api, "anchor_event", slow):
+      threads = [threading.Thread(target=go, args=(q,)) for q in ("q1", "q1")]
+      [t.start() for t in threads]
+      [t.join() for t in threads]
+    self.assertEqual(sorted(results), [False, True])
 
   def test_an_admin_upload_for_another_account_anchors_that_person(self):
     ok(self, self.upload(actor="tadmin", account_id="tuser"))
@@ -644,6 +697,123 @@ class TestPurge(_ProfileCase):
     ok(self, self.update("tuser", None, {**FULL, "qualifications": [{"name": "OSCP"}, {"name": "CISSP"}]}))
     ok(self, self.plugin.upload_account_certificate(self.actor("tuser"), None, "q1", "a.png", b64(PNG)))
     ok(self, self.plugin.upload_account_certificate(self.actor("tuser"), None, "q2", "b.pdf", b64(CONTRACT_PDF)))
+
+  def test_purge_erases_the_person_from_unanchored_rows_and_their_bodies_and_keeps_the_rest(self):
+    self.queue_rows("other", 1)
+    self.queue_rows("tuser", 1, status="anchored")
+    before = self.anchors()
+    mine = [key for key, row in before.items()
+            if row["status"] == "queued" and self.r1fs.bodies[row["cid"]]["payload"]["person_id"] == "tuser"]
+    self.assertEqual(len(mine), 2)
+    self.deleting()
+    ok(self, self.purge())
+    after = self.anchors()
+    self.assertEqual(sorted(set(before) - set(after)), sorted(mine))
+    self.assertEqual([self.r1fs.bodies.get(before[key]["cid"]) for key in mine], [None, None])
+    self.assertFalse([key for key, value in self.store.chainstore_hgetall(hkey=ATTEST_HKEY).items()
+                      if key.startswith("ek:") and value is not None])
+    self.assertEqual({row["status"] for row in after.values()}, {"queued", "anchored"})  # the other person's and the anchored one stay
+    self.assertEqual(len(after), 2)
+
+  def test_a_failed_body_delete_keeps_the_row_and_the_retry_deletes_body_and_row(self):
+    self.deleting()
+    real = self.r1fs.delete_file
+    self.r1fs.delete_file = lambda cid, **kwargs: (_ for _ in ()).throw(RuntimeError("r1fs down"))
+    refused(self, self.purge(), 503, "unavailable")
+    mine = [row for row in self.anchors().values() if self.r1fs.bodies[row["cid"]]["payload"]["person_id"] == "tuser"]
+    self.assertEqual(len(mine), 2)  # rows and bodies stay for the retry
+    self.assertIn("failed", {row["status"] for row in mine})  # the one being erased can no longer be sent
+    self.r1fs.delete_file = real
+    ok(self, self.purge())
+    self.assertEqual(self.anchors(), {})
+    self.assertEqual([cid for cid in self.r1fs.bodies if cid.startswith("cid")], [])
+
+  def test_a_row_without_metadata_whose_body_is_unreadable_keeps_the_profile_and_marks_nothing(self):
+    self.queue_rows("other", 1, meta=False)
+    self.deleting()
+    for unreadable in (lambda cid, **kwargs: (_ for _ in ()).throw(RuntimeError("r1fs down")), lambda cid, **kwargs: None):
+      self.r1fs.get_json = unreadable
+      before = copy.deepcopy(self.store.data)
+      refused(self, self.purge(), 503, "unavailable")
+      self.assertIsNotNone(self.row("tuser"))
+      self.assertEqual({k: v for k, v in self.store.data.items() if k[0] == ATTEST_HKEY and not k[1].startswith("erased:")},
+                       {k: v for k, v in before.items() if k[0] == ATTEST_HKEY and not k[1].startswith("erased:")})
+
+  def test_a_purge_with_metadata_on_every_row_reads_no_body(self):
+    self.queue_rows("other", 3)
+    self.deleting()
+    reads = []
+    real = self.r1fs.get_json
+    self.r1fs.get_json = lambda cid, **kwargs: reads.append(cid) or real(cid)
+    ok(self, self.purge())
+    self.assertEqual(reads, [])
+
+  def test_a_purge_deletes_the_body_with_its_remote_copies(self):
+    self.deleting()
+    calls = []
+    real = self.r1fs.delete_file
+    self.r1fs.delete_file = lambda cid, **kwargs: calls.append(kwargs) or real(cid)
+    ok(self, self.purge())
+    self.assertEqual(len(calls), 2)
+    self.assertTrue(all(call.get("unpin_remote") is True for call in calls))
+
+  def test_a_purge_erases_an_index_entry_and_body_whose_row_is_missing(self):
+    self.deleting()
+    row = next(row for row in self.anchors().values() if row["status"] == "queued")
+    del self.store.data[(ATTEST_HKEY, row["hash"])]  # crash between the index write and the row write
+    ok(self, self.purge())
+    self.assertEqual(self.anchors(), {})
+    self.assertEqual([cid for cid in self.r1fs.bodies if cid.startswith("cid")], [])
+    self.assertFalse([k for k, v in self.store.chainstore_hgetall(hkey=ATTEST_HKEY).items() if k.startswith("ek:") and v is not None])
+
+  def test_a_purge_leaves_another_accounts_erasing_row_alone(self):
+    self.queue_rows("other", 1)
+    other = next(row for row in self.anchors().values() if row["account_id"] == "other")
+    self.store.data[(ATTEST_HKEY, other["hash"])] = {**other, "status": "failed", "erasing": True}
+    self.deleting()
+    ok(self, self.purge())
+    self.assertIn(other["hash"], self.anchors())
+    self.assertIn(other["cid"], self.r1fs.bodies)
+
+  def test_a_purge_does_not_erase_a_row_another_node_sent_since_the_listing(self):
+    self.deleting()
+    stale = copy.deepcopy(self.store.chainstore_hgetall(hkey=ATTEST_HKEY))
+    sent = next(row for row in self.anchors().values() if row["status"] == "queued")
+    self.store.data[(ATTEST_HKEY, sent["hash"])] = {**sent, "status": "sent", "tx_hash": "0xabc"}
+    real = self.plugin.chainstore_hgetall
+    reads = iter([stale])
+    self.plugin.chainstore_hgetall = lambda hkey, **kwargs: next(reads, None) or real(hkey=hkey, **kwargs) if hkey == ATTEST_HKEY else real(hkey=hkey, **kwargs)
+    ok(self, self.purge())
+    self.assertEqual(self.anchors()[sent["hash"]]["status"], "sent")  # its hash is on chain: row and body stay
+    self.assertIn(sent["cid"], self.r1fs.bodies)
+
+  def test_an_upload_delayed_in_file_storage_while_the_account_is_purged_queues_no_anchor(self):
+    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
+    real = api.store_account_certificate
+    def slow(*args, **kwargs):
+      stored = real(*args, **kwargs)  # the file is written; the purge completes before the anchor is queued
+      self.deleting()
+      ok(self, self.purge())
+      return stored
+    with patch.object(api, "store_account_certificate", slow):
+      refused(self, self.plugin.upload_account_certificate(self.actor("tuser"), None, "q1", "c.png", b64(PNG)), 404, "not_found")
+    self.assertEqual(self.anchors(), {})
+    self.assertFalse([b for b in self.r1fs.bodies.values() if b.get("payload", {}).get("person_id") == "tuser"])
+
+  def test_an_upload_that_begins_after_a_purge_is_accepted_and_queued(self):
+    self.deleting()
+    ok(self, self.purge())
+    self.store.account("tuser", memberships=self.store.data[("deployment:auth", "tuser")]["memberships"], state="active")
+    ok(self, self.update("tuser", None, {**FULL, "qualifications": [{"name": "OSCP"}]}))
+    ok(self, self.plugin.upload_account_certificate(self.actor("tuser"), None, "q1", "a.png", b64(PNG)))
+    self.assertEqual([v["account_id"] for v in self.anchors().values()], ["tuser"])
+
+  def test_an_anchor_row_whose_account_id_is_none_is_matched_by_its_body_on_purge(self):
+    self.deleting()
+    key = next(iter(self.anchors()))
+    self.store.data[(ATTEST_HKEY, key)] = {**self.anchors()[key], "account_id": None}
+    ok(self, self.purge())
+    self.assertNotIn(key, self.anchors())
 
   def test_only_an_account_being_deleted_can_be_purged(self):
     refused(self, self.purge(), 409, "account_not_deleting")

@@ -17,9 +17,9 @@ MAX_EOF_CANDIDATES = 8
 ID_PAGES = 3
 PYPDF_STREAM_CAP = 16 * 1024 * 1024
 MAX_TEXT = 1_000_000
-_PRINTED = re.compile(r"RedMesh report\s+([A-Za-z0-9_-]{1,64})\s+·\s+pass\s+(\d{1,6})")
-_JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
-_XMP = r"<(?:\w+:)?RedMesh%s>\s*([^<]{1,64}?)\s*</"
+_PRINTED = re.compile(r"RedMesh report\s+([A-Za-z0-9._:-]{1,128})\s+·\s+pass\s+(\d{1,6})")
+_JOB_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+_XMP = r"<(?:\w+:)?RedMesh%s>\s*([^<]{1,128}?)\s*</"
 _PRECEDENCE = ("metadata", "printed_id")
 
 
