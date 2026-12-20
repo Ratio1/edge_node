@@ -981,6 +981,22 @@ class TestEngagementReplacement(_EngagementDraftCase):
     self.assertEqual([(doc["kind"], doc["title"]) for doc in draft["carried_documents"]],
                      [("third_party_consent", "Hosting consent"), ("other", "Scope notes")])
 
+  def test_an_operator_file_titled_like_the_generated_pack_is_carried(self):
+    from extensions.business.cybersec.red_mesh.tenancy.engagements import engagement_hash
+    # Titles are reserved on upload now, so the look-alike is a stored legacy engagement: no signed pack names
+    # its hash as a baseline, so the file is the operator's and is carried.
+    request_id = str(uuid4())
+    legacy = "en_" + request_id
+    documents = [dict(doc, title="Generated engagement pack (unsigned)") if doc["kind"] == "other" else dict(doc)
+                 for doc in self.old["documents"]]
+    row = {**{key: value for key, value in self.old.items() if key not in ("schemaVersion", "namespace", "kind", "ids")},
+           "engagement_id": legacy, "request_id": request_id, "documents": documents}
+    self.repo.put("engagement", self.tenant_id, legacy, record={**row, "engagement_hash": engagement_hash(row)})
+    draft = ok(self, self.plugin.create_engagement_draft(self.actor, self.tenant_id, str(uuid4()), "Again",
+                                                         supersedes=legacy))
+    self.assertEqual([(doc["kind"], doc["title"]) for doc in draft["carried_documents"]],
+                     [("third_party_consent", "Hosting consent"), ("other", "Generated engagement pack (unsigned)")])
+
   def test_carried_documents_can_be_removed_before_signing_and_their_files_stay(self):
     engagement_draft_id = self.replacement(sign=False)
     draft = ok(self, self.update_child(engagement_draft_id, {"carried_documents": ["ed_3"]}))

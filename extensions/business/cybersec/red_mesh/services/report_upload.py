@@ -312,14 +312,15 @@ def sweep_pending(owner, tenant_id, job_id=None, limit=SWEEP_LIMIT):
     _anchor_row(owner, row)
 
 
-def list_signed_reports(owner, job_id, *, tenant_id):
+def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
   """Every revision of the job's signed reports, newest pass first; the caller's tenant's rows only.
-  Pending revisions are anchored first, so a console that lists them also heals them."""
-  try:
-    sweep_pending(owner, tenant_id, job_id, LIST_SWEEP_LIMIT)
-  except Exception as exc:  # noqa: BLE001 - listing never fails on the anchor
-    if hasattr(owner, "P"):
-      owner.P(f"signed report sweep failed: {type(exc).__name__}", color="r")
+  With `heal` (a caller who may upload) pending revisions are anchored first; otherwise the list is a pure read."""
+  if heal:
+    try:
+      sweep_pending(owner, tenant_id, job_id, LIST_SWEEP_LIMIT)
+    except Exception as exc:  # noqa: BLE001 - listing never fails on the anchor
+      if hasattr(owner, "P"):
+        owner.P(f"signed report sweep failed: {type(exc).__name__}", color="r")
   mine = [_public(row) for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id]
   return {"status": "ok", "job_id": job_id,
           "signed_reports": sorted(mine, key=lambda r: (-r["pass_nr"], -r["revision"]))}

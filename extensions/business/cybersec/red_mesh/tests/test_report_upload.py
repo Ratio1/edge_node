@@ -454,6 +454,23 @@ class TestUpload(unittest.TestCase):
       self.assertEqual(report_upload.hash_index(fx.owner, other), {})
       self.assertEqual(list(report_upload.hash_index(fx.owner, tenant)), [sha(original)])
 
+  def test_a_view_only_list_is_a_pure_read_and_an_uploader_list_still_sweeps(self):
+    with reviewer() as (fx, tenant):
+      with anchoring():
+        upload(fx, tenant, sign(build_report()))
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      row = fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1")
+      fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:1", value={**row, "anchor_state": "pending"})
+      as_role(fx, "tenant_user")
+      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset") as writes:
+        self.assertEqual(len(listing(fx, tenant)["signed_reports"]), 1)
+        self.assertEqual((anchors.calls, writes.call_count), ([], 0))
+      as_role(fx, "tenant_admin")
+      designate_reviewer(fx)
+      with anchoring() as anchors:
+        listing(fx, tenant)
+        self.assertEqual(len(anchors.calls), 1)
+
   def test_a_view_only_account_cannot_upload(self):
     with reviewer("tenant_user") as (fx, tenant):
       result = upload(fx, tenant, sign(build_report()))
@@ -944,6 +961,32 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
     control._force_purge_job(owner, "job-1", record, errors)
     self.assertNotEqual(errors, [])
     self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-1:1:1"])
+
+  def test_a_raising_report_store_keeps_the_job_in_a_force_purge(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    for raising in ("hgetall", "hset"):
+      owner, record, base = self._owner(set())
+      owner.chainstore_hset(f"{base}:report_hash", "job-1:1", None)  # only the signed rows can show the failure
+      real_set, real_getall = owner.chainstore_hset, owner.chainstore_hgetall
+
+      def hset(hkey, key, value, **kw):
+        if raising == "hset" and value is None and hkey.endswith(":report_signed"):
+          raise RuntimeError("store down")
+        return real_set(hkey, key, value, **kw)
+
+      reads = []
+
+      def hgetall(hkey, **kw):
+        reads.append(hkey)
+        if raising == "hgetall" and hkey.endswith(":report_signed") and len(reads) > 3:  # past the CID listing
+          raise RuntimeError("store down")
+        return real_getall(hkey, **kw)
+
+      owner.chainstore_hset, owner.chainstore_hgetall = hset, hgetall
+      errors = []
+      _, failed = control._force_purge_job(owner, "job-1", record, errors)
+      self.assertGreaterEqual(failed, 1, raising)
+      self.assertTrue(any(e["scope"].endswith(":report_signed") for e in errors), raising)
 
   def test_a_purge_answers_success_when_the_store_keeps_tombstoned_keys_with_none_values(self):
     from extensions.business.cybersec.red_mesh.services import control

@@ -660,6 +660,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
       rows = owner.chainstore_hgetall(hkey=hkey)
     except Exception as exc:
       errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
+      report_rows_failed = report_rows_failed or hkey.endswith((":report_signed", ":report_hash"))
       continue
     if not isinstance(rows, dict):
       if hkey.endswith((":report_signed", ":report_hash")):  # a failed read is no evidence the rows are gone
@@ -676,6 +677,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
             report_rows_failed = True
         except Exception as exc:
           errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
+          report_rows_failed = report_rows_failed or hkey.endswith((":report_signed", ":report_hash"))
 
   if not report_rows_failed and report_rows_tombstoned and report_rows_readable(owner, job_id) != "gone":
     # A tombstone `True` is local: a row that still reads back, or cannot be read, is not a delete.
