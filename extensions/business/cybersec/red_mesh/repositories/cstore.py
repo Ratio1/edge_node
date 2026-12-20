@@ -71,83 +71,35 @@ class JobStateRepository:
   def host_triage_audit_hkey(self, tenant_id):
     return f"{self.owner.cfg_instance_id}:triage:audit:{self._scope_part(tenant_id)}"
 
-  # RM-337 anchor outbox: one hkey per tenant, so a read never touches another tenant's rows.
-  def attest_hkey(self, tenant_id):
-    return f"{self.owner.cfg_instance_id}:attest:t:{self._scope_part(tenant_id)}"
+  # RM-337 anchor outbox: one hkey for the deployment, one field per (tenant, event key), so the export lists every
+  # row by field prefix whatever became of the tenant. simplicity: a tenant's read lists the deployment's rows and
+  # keeps its own; revisit when the outbox grows past what one `hgetall` should carry.
+  def attest_hkey(self):
+    return f"{self.owner.cfg_instance_id}:attest:rows"
 
-  def get_attest(self, tenant_id, key):
-    return self.owner.chainstore_hget(hkey=self.attest_hkey(tenant_id), key=key)
+  def attest_field(self, tenant_id, event_key):
+    return f"{self._scope_part(tenant_id)}\x1f{event_key}"
 
-  def delete_attest(self, tenant_id, key):
-    if self.owner.chainstore_hset(hkey=self.attest_hkey(tenant_id), key=key, value=None) is not True:
-      raise AttestationStoreError("Attestation outbox delete was not confirmed")
+  def get_attest(self, tenant_id, event_key):
+    return self.owner.chainstore_hget(hkey=self.attest_hkey(), key=self.attest_field(tenant_id, event_key))
 
-  def list_attest(self, tenant_id):
-    """Every field of one tenant's outbox hkey (anchor rows and event-key index entries)."""
-    return self.owner.chainstore_hgetall(hkey=self.attest_hkey(tenant_id)) or {}
-
-  def put_attest(self, tenant_id, key, value):
-    if self.owner.chainstore_hset(hkey=self.attest_hkey(tenant_id), key=key, value=value) is not True:
+  def put_attest(self, tenant_id, event_key, value):
+    """Write one field, confirmed; `None` deletes it."""
+    if self.owner.chainstore_hset(hkey=self.attest_hkey(), key=self.attest_field(tenant_id, event_key), value=value) is not True:
       raise AttestationStoreError("Attestation outbox write was not confirmed")
     return value
 
-  # The salt and time of an anchor not yet written: fixed per (tenant, event key) before the first write, so a retry
-  # after a crash rebuilds the same body and finds the same row. Its own hkey keeps outbox hkeys rows and index only.
-  def salt_hkey(self):
-    return f"{self.owner.cfg_instance_id}:attest:salts"
+  def delete_attest(self, tenant_id, event_key):
+    self.put_attest(tenant_id, event_key, None)
 
-  def get_salt(self, tenant_id, event_key):
-    return self.owner.chainstore_hget(hkey=self.salt_hkey(), key=self.intent_field(tenant_id, event_key))
+  def list_attest(self, tenant_id):
+    """`{event_key: value}` of one tenant's fields."""
+    prefix = self.attest_field(tenant_id, "")
+    return {field[len(prefix):]: value for field, value in self.list_all_attest().items()
+            if isinstance(field, str) and field.startswith(prefix) and value is not None}
 
-  def put_salt(self, tenant_id, event_key, value):
-    if self.owner.chainstore_hset(hkey=self.salt_hkey(), key=self.intent_field(tenant_id, event_key), value=value) is not True:
-      raise AttestationStoreError("Attestation salt write was not confirmed")
-    return value
-
-  def list_salts(self):
-    return self.owner.chainstore_hgetall(hkey=self.salt_hkey()) or {}
-
-  def delete_salt(self, field):
-    if self.owner.chainstore_hset(hkey=self.salt_hkey(), key=field, value=None) is not True:
-      raise AttestationStoreError("Attestation salt delete was not confirmed")
-
-  # Tenants that own an outbox hkey. An hkey cannot be listed, and a tenant may be deleted after its anchors are
-  # drained, so the export finds the outbox of a gone tenant through this deployment-wide list. Field = tenant id.
-  def attest_tenants_hkey(self):
-    return f"{self.owner.cfg_instance_id}:attest:tenants"
-
-  def list_attest_tenants(self):
-    return self.owner.chainstore_hgetall(hkey=self.attest_tenants_hkey()) or {}
-
-  def note_attest_tenant(self, tenant_id):
-    """Record `tenant_id`, confirmed; written again on every call, as a local-only write after a peer timeout
-    would otherwise pass for a stored one."""
-    if self.owner.chainstore_hset(hkey=self.attest_tenants_hkey(), key=tenant_id, value={"tenant_id": tenant_id}) is not True:
-      raise AttestationStoreError("Attestation tenant registry write was not confirmed")
-
-  def delete_attest_tenant(self, tenant_id):
-    if self.owner.chainstore_hset(hkey=self.attest_tenants_hkey(), key=tenant_id, value=None) is not True:
-      raise AttestationStoreError("Attestation tenant registry delete was not confirmed")
-
-  # RM-335 anchor intents: one hkey for the deployment; a request queues the anchors it owes here, the node
-  # named in `owner` drains them. A field is `<tenant>\x1f<event key>`; the hkey holds no outbox rows.
-  def intent_hkey(self):
-    return f"{self.owner.cfg_instance_id}:attest:intents"
-
-  @staticmethod
-  def intent_field(tenant_id, event_key):
-    return f"{tenant_id}\x1f{event_key}"
-
-  def list_intents(self):
-    return self.owner.chainstore_hgetall(hkey=self.intent_hkey()) or {}
-
-  def put_intent(self, tenant_id, event_key, value):
-    if self.owner.chainstore_hset(hkey=self.intent_hkey(), key=self.intent_field(tenant_id, event_key), value=value) is not True:
-      raise AttestationStoreError("Attestation intent write was not confirmed")
-
-  def delete_intent(self, tenant_id, event_key):
-    if self.owner.chainstore_hset(hkey=self.intent_hkey(), key=self.intent_field(tenant_id, event_key), value=None) is not True:
-      raise AttestationStoreError("Attestation intent delete was not confirmed")
+  def list_all_attest(self):
+    return self.owner.chainstore_hgetall(hkey=self.attest_hkey()) or {}
 
   @staticmethod
   def _scope_part(value):

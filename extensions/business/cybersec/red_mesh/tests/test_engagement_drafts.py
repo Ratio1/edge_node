@@ -735,16 +735,16 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
       refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 503, "unavailable")
     self.assertEqual(len(self.engagement_rows()), 1)
     self.assertIsNotNone(self.stored_child(engagement_draft_id))
-    self.assertEqual(self.events, [])
-    writes, waiting = len(self.store.writes), len(JobStateRepository(self.plugin).list_intents())
+    self.assertEqual([event for event, _ in self.events], ["engagement_created"])  # audited before the delete
+    writes = len(self.store.writes)
     result = ok(self, self.plugin.activate_engagement_draft({"account_id": "other-sta"}, engagement_draft_id))
     self.assertEqual(result, {"engagementId": "en_" + engagement_draft_id[4:], "replayed": True})
     self.assertIsNone(self.stored_child(engagement_draft_id))
     self.assertEqual(len(self.engagement_rows()), 1)
-    # The replay removed the row (one tombstone), queued the engagement's missing anchor (one intent) and wrote the intents
-    # already waiting again, confirmed; the anchor itself is the process loop's.
-    self.assertEqual(len(self.store.writes), writes + 2 + waiting)
-    self.assertEqual(self.events, [])
+    # The replay removed the row (one tombstone); the anchors were written before the crash. Nothing audited again.
+    self.assertEqual(len(self.store.writes), writes + 1)
+    self.assertIn(result["engagementId"], json.dumps(list(JobStateRepository(self.plugin).list_attest(tenant_id).values())))
+    self.assertEqual([event for event, _ in self.events], ["engagement_created"])
     refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 404, "not_found")
 
   def test_a_pack_uploader_must_hold_the_platform_role(self):
@@ -1419,7 +1419,7 @@ class TestEngagementReplacement(_EngagementDraftCase):
     self.assertEqual([(event, details["engagement_id"]) for event, details in self.events],
                      [("engagement_revoked", self.old_id)])
 
-  def test_a_crash_before_the_draft_delete_is_audited_by_the_replay(self):
+  def test_a_crash_before_the_draft_delete_is_audited_by_the_call_that_crashed(self):
     engagement_draft_id = self.replacement()
     new_id = "en_" + engagement_draft_id[4:]
     real_delete = CstoreTenantAdministrationStore.delete
@@ -1432,10 +1432,12 @@ class TestEngagementReplacement(_EngagementDraftCase):
     with patch.object(CstoreTenantAdministrationStore, "delete", delete):
       refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id, revoke_superseded=True),
               503, "unavailable")
-    self.assertEqual((self.read(self.old_id)["active"], self.events), (False, []))
+    audited = [(event, details["engagement_id"], details.get("reason")) for event, details in self.events]
+    # The change is audited before the draft delete; the replay that finishes it audits the revoke again (at least once).
+    self.assertEqual((self.read(self.old_id)["active"], audited), (False, [
+      ("engagement_created", new_id, None), ("engagement_revoked", self.old_id, "Replaced by " + new_id)]))
     ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id))
-    self.assertEqual([(event, details["engagement_id"], details.get("reason")) for event, details in self.events],
-                     [("engagement_revoked", self.old_id, "Replaced by " + new_id)])
+    self.assertEqual([event for event, _ in self.events[len(audited):]], ["engagement_revoked"])
 
   def test_a_revoke_that_lands_before_the_link_write_is_kept(self):
     engagement_draft_id = self.replacement()

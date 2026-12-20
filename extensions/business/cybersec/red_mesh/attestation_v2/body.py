@@ -1,6 +1,6 @@
 """Event body (contract section 5) and its hash (section 3)."""
 import hashlib
-import secrets
+import hmac
 from datetime import datetime, timezone
 
 from eth_utils import keccak
@@ -63,20 +63,26 @@ def hash_body(canonical):
   return keccak256(f"{DOMAIN}:".encode("utf-8") + canonical).hex()
 
 
-def build_body(*, category, event_type, item_type, tenant_id, subject_id, node, payload, now=None, salt=None):
-  """The common envelope. `salt` is for the known-answer test only; a caller never passes one."""
-  moment = now or datetime.now(timezone.utc)
+def event_salt(secret, tenant_id, event_key):
+  """The salt of one event: HMAC-SHA256 of the deployment attestation key over the event, lowercase hex. Every node
+  of the deployment derives the same salt, nothing is stored, and the body cannot be guessed from its chain hash."""
+  return hmac.new(secret.encode("utf-8"), f"{DOMAIN}:salt:{tenant_id}\x1f{event_key}".encode("utf-8"),
+                  hashlib.sha256).hexdigest()
+
+
+def build_body(*, category, event_type, item_type, tenant_id, subject_id, payload, occurred_at, salt):
+  """The common envelope: event facts only (no writer node, no writer clock), so one event has one body.
+  `occurred_at` is the time the event happened, as its record holds it (ISO 8601)."""
   return {
     "domain": DOMAIN,
     "schema": SCHEMA,
     "category": category,
     "event_type": event_type,
     "item_type": item_type,
-    "salt": salt or secrets.token_hex(32),
+    "salt": salt,
     "tenant_id": tenant_id,
     "subject_id": subject_id,
-    "occurred_at": moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "node": node,
+    "occurred_at": _utc(occurred_at).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "payload": payload,
   }
 
@@ -147,20 +153,21 @@ def build_payload(spec, depends, signer_of):
 def agreement_events(facts):
   """The events the rows call for, predecessors first. Each is `{key, scope, subject_id, event_type,
   item_type, depends, at, spec}`, plain data (`build_payload(spec, depends_hash, signer_of)` makes the payload).
-  `scope` is the contract or engagement the event belongs to; `depends` the key it follows."""
+  `scope` is the contract or engagement the event belongs to; `depends` the key it follows; `at` the time the
+  event happened, read from the rows, so every node builds the same body."""
   tenant_id, events = facts["tenantId"], []
 
-  def add(key, scope, subject_id, event_type, item_type, spec, depends=None, at=None):
+  def add(key, scope, subject_id, event_type, item_type, spec, at, depends=None):
     events.append({"key": key, "scope": scope, "subject_id": subject_id, "event_type": event_type,
                    "item_type": item_type, "depends": depends, "spec": spec, "at": at})
 
-  def file_event(owner_id, document_id, ref, event, kind):
+  def file_event(owner_id, document_id, ref, event, kind, at):
     add(document_key(owner_id, document_id, event), owner_id, document_id, event, _DOCUMENT_ITEMS[kind],
-        {"kind": "file", "parent_id": owner_id, "ref": ref})
+        {"kind": "file", "parent_id": owner_id, "ref": ref}, at)
 
   def main_event(subject_id, item_type, entry, ref):
     add(activation_key(tenant_id, subject_id, entry["version"]), subject_id, subject_id, "activated", item_type,
-        {"kind": "main", "version": entry["version"], "nodes": _nodes(entry), "ref": ref})
+        {"kind": "main", "version": entry["version"], "nodes": _nodes(entry), "ref": ref}, entry["at"])
 
   times = {}
   for contract in facts["contracts"]:
@@ -170,7 +177,7 @@ def agreement_events(facts):
     main_event(contract["id"], "contract", contract, contract["contract"])
     for slot, ref in contract["slots"].items():
       if ref is not None:
-        file_event(contract["id"], slot_document_id(contract["id"], slot), ref, "activated", slot)
+        file_event(contract["id"], slot_document_id(contract["id"], slot), ref, "activated", slot, contract["at"])
   for engagement in facts["engagements"]:
     times[engagement["id"]] = engagement["at"]
     if not is_v2(engagement["at"]):
@@ -178,20 +185,22 @@ def agreement_events(facts):
     entry = {**engagement, "version": _ENGAGEMENT_VERSION}
     main_event(engagement["id"], "engagement", entry, engagement["pack"])
     for document in engagement["documents"]:
-      file_event(engagement["id"], document["document_id"], document, "activated", document["kind"])
+      file_event(engagement["id"], document["document_id"], document, "activated", document["kind"], engagement["at"])
   for row in facts["supporting"]:
     event = upload_event(row, times)
-    if event is not None:
-      file_event(row["owner_id"], row["document_id"], row["ref"], event, row["kind"])
+    if event is not None:  # a file bound to a draft is activated with its parent, at the parent's time
+      file_event(row["owner_id"], row["document_id"], row["ref"], event, row["kind"],
+                 times[row["owner_id"]] if event == "activated" else row["uploaded_at"])
   for engagement in facts["engagements"]:
     if not is_v2(engagement["at"]):
       continue
     scope, activated = engagement["id"], activation_key(tenant_id, engagement["id"], _ENGAGEMENT_VERSION)
     for step in engagement["suspension_log"]:  # every transition, anchored with the time it happened (owner Q8)
       add(f"{tenant_id}:{scope}:{step['event']}:{step['at']}", scope, scope, step["event"], "engagement",
-          {"kind": "follow"}, activated, at=step["at"])
+          {"kind": "follow"}, step["at"], activated)
     if not engagement["active"]:
-      add(f"{tenant_id}:{scope}:revoked:1", scope, scope, "revoked", "engagement", {"kind": "follow"}, activated)
+      add(f"{tenant_id}:{scope}:revoked:1", scope, scope, "revoked", "engagement", {"kind": "follow"},
+          engagement["revoked_at"], activated)
   for row in facts["supporting"]:
     event = upload_event(row, times)
     if row["withdrawn"] is None or event is None:
@@ -199,7 +208,8 @@ def agreement_events(facts):
     upload = document_key(row["owner_id"], row["document_id"], event)
     add(document_key(row["owner_id"], row["document_id"], "withdrawn"), row["owner_id"], row["document_id"],
         "withdrawn", _DOCUMENT_ITEMS[row["kind"]],
-        {"kind": "withdrawn", "parent_id": row["owner_id"], "file_sha256": row["ref"]["sha256"]}, upload)
+        {"kind": "withdrawn", "parent_id": row["owner_id"], "file_sha256": row["ref"]["sha256"]},
+        row["withdrawn"]["at"], upload)
   return events
 
 

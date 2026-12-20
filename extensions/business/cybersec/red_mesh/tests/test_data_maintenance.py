@@ -301,52 +301,37 @@ class TestDataMaintenance(unittest.TestCase):
     # `:triage:t:{tenant}` is a per-tenant family like `:integrations:{tenant}`: the tenant names are asserted below.
     self.assertIn(":triage:t", built)
     built.discard(":triage:t")
-    # RM-337 `:attest:t:{tenant}` (anchor outbox) is per-tenant in the same way.
-    self.assertIn(":attest:t", built)
-    built.discard(":attest:t")
     hkeys = self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]
     names = {item["hkey"] for item in hkeys}
     self.assertEqual({JOBS + suffix for suffix in built} - names, set())
     self.assertLessEqual({JOBS, TENANCY, COMPLIANCE, "deployment:auth", f"{JOBS}:integrations:{self.tenant}",
                           f"{JOBS}:triage:t:{self.tenant}", f"{JOBS}:triage:audit:{self.tenant}",
-                          f"{JOBS}:attest:t:{self.tenant}"}, names)
+                          f"{JOBS}:attest:rows"}, names)
     self.assertEqual([item["hkey"] for item in hkeys if item["account"]], ["deployment:auth"])
 
   def test_attest_outbox_rows_are_classified(self):
-    hkey = f"{JOBS}:attest:t:{self.tenant}"
-    self.put(hkey, "ab" * 32, {"status": "queued"})
-    self.put(hkey, "ek:k1", {"hash": "ab" * 32})
+    hkey = f"{JOBS}:attest:rows"
+    self.put(hkey, f"{self.tenant}\x1fk1", {"status": "queued"})
+    self.put(hkey, "deployment\x1ferased:acct", {"erased_at": 1.0})
     self.put(hkey, "junk", "not a dict")
     found = {key[1]: (row["class"], row["reason"]) for key, row in self.scan().items() if key[0] == hkey}
-    self.assertEqual(found, {"ab" * 32: ("current", ""), "ek:k1": ("current", ""), "junk": ("old", "unrecognized")})
+    self.assertEqual(found, {f"{self.tenant}\x1fk1": ("current", ""), "deployment\x1ferased:acct": ("current", ""),
+                             "junk": ("old", "unrecognized")})
 
-  def test_the_outbox_of_a_deleted_drained_tenant_is_still_exported_through_the_tenant_registry(self):
-    gone = "tn_" + str(uuid4())  # no tenancy row names it: it was deleted after its anchors drained
-    hkey = f"{JOBS}:attest:t:{gone}"
-    self.put(hkey, "ab" * 32, {"status": "anchored", "cid": cid(5), "tenant_id": gone})
-    self.assertNotIn(hkey, {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]})
-    self.put(f"{JOBS}:attest:tenants", gone, {"tenant_id": gone})
-    names = {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]}
-    self.assertIn(hkey, names)
-    self.assertEqual({key[1] for key in self.scan() if key[0] == hkey}, {"ab" * 32})
-
-  def test_the_deployment_attest_hkey_is_registered_classified_and_restorable(self):
-    # RM-342: qualification anchors use tenant_id "deployment", not a `tn_` tenant.
-    hkey = f"{JOBS}:attest:t:deployment"
-    names = {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]}
-    self.assertIn(hkey, names)
-    row = {"status": "queued", "tenant_id": "deployment", "subject_id": "cd_x"}
-    self.put(hkey, "ab" * 32, row)
-    self.put(hkey, "ek:cd_x", {"hash": "ab" * 32, "cid": "cid0"})
+  def test_the_anchor_rows_of_a_deleted_tenant_are_exported_and_restored(self):
+    # One hkey for the deployment, listed with no tenant registry: a tenant deleted after its anchors drained
+    # (or restored after the delete) still has its rows exported.
+    gone = "tn_" + str(uuid4())
+    hkey = f"{JOBS}:attest:rows"
+    row = {"status": "anchored", "cid": cid(5), "tenant_id": gone, "event_key": "k1"}
+    self.put(hkey, f"{gone}\x1fk1", row)
+    self.assertIn(hkey, {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]})
     rows = {key[1]: item for key, item in self.scan().items() if key[0] == hkey}
-    self.assertEqual({field: item["class"] for field, item in rows.items()}, {"ab" * 32: "current", "ek:cd_x": "current"})
-    backup = [{"hkey": hkey, "field": field, "value": item["value"]} for field, item in rows.items()]
-    for field in rows:
-      del self.storage.data[(hkey, field)]
-    done = self.plugin.restore_redmesh_records(self.actor, backup)
-    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["written", "written"])
-    self.assertEqual(self.storage.data[(hkey, "ab" * 32)], row)
-    self.assertEqual(self.storage.data[(hkey, "ek:cd_x")], {"hash": "ab" * 32, "cid": "cid0"})
+    self.assertEqual(set(rows), {f"{gone}\x1fk1"})
+    del self.storage.data[(hkey, f"{gone}\x1fk1")]
+    done = self.plugin.restore_redmesh_records(self.actor, [{"hkey": hkey, "field": f"{gone}\x1fk1", "value": row}])
+    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["written"])
+    self.assertEqual(self.storage.data[(hkey, f"{gone}\x1fk1")], row)
 
   def test_host_triage_rows_are_registered_classified_and_restorable(self):
     # RM-169 step 4a: one hkey per tenant, field `host\x1ffinding_id`; no job owns a row.

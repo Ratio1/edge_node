@@ -415,10 +415,12 @@ def _anchor_guarded(owner, row, hkey, key, guard):
     signer = (row.get("signers") or [{}])[0]
     anchored = anchor_event(
       owner, tenant_id=row["tenant_id"], subject_id=row["job_id"], event_key=key, category="signed_report",
-      event_type="uploaded", item_type="assessment_report",
+      event_type="uploaded", item_type="assessment_report", occurred_at=row["uploaded_at"],
       payload={"job_id": row["job_id"], "pass_nr": row["pass_nr"], "file_sha256": row["sha256"],
                "signer": {"subject": signer.get("subject"), "fingerprint": signer.get("fingerprint")},
                "link_hash": link_hash(row["tenant_id"], row["job_id"], str(row["pass_nr"]))})
+    if anchored is None:  # no attestation key on this deployment: the revision stays pending
+      return current
     with _submission_lock(owner, row["job_id"], "report_signed"):
       current = owner.chainstore_hget(hkey=hkey, key=key)
       if not isinstance(current, dict):

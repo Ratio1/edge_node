@@ -24,7 +24,8 @@ from extensions.business.cybersec.red_mesh.tenancy import account_profile
 from extensions.business.cybersec.red_mesh.attestation_v2.body import link_hash
 
 KEY = lambda account: (TENANCY_HKEY, json.dumps([account_profile.KIND, "deployment", account], separators=(",", ":")))
-ATTEST_HKEY = "jobs:attest:t:deployment"
+ATTEST_HKEY = "jobs:attest:rows"
+FIELD = "deployment\x1f"  # the deployment tenant's fields in the outbox hkey
 refused_result = {"success": False, "status_code": 404, "error": "not_found"}
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
 TODAY = date(2026, 11, 3)
@@ -74,6 +75,7 @@ class _ProfileCase(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
     self.plugin.cfg_instance_id = "jobs"
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
     self.plugin.ee_addr = "0xai_node1"
     self.plugin.bc = type("BC", (), {"eth_address": "0x" + "ab" * 20})()
     self.r1fs = _FakeR1fs()
@@ -97,18 +99,21 @@ class _ProfileCase(unittest.TestCase):
     self.events.clear()
 
   def anchors(self):
+    """The deployment tenant's anchor rows by event key."""
     rows = self.store.chainstore_hgetall(hkey=ATTEST_HKEY)
-    return {key: value for key, value in rows.items() if not key.startswith(("ek:", "erased:")) and value is not None}
+    return {key[len(FIELD):]: value for key, value in rows.items()
+            if key.startswith(FIELD) and isinstance(value, dict) and "hash" in value}
 
-  def queue_rows(self, person, count, status="queued", *, age=0, meta=True):
-    """Outbox rows with an R1FS body naming `person`, as an earlier upload left them; `meta=False` is a row
-    written before the account id and `created_at` were kept on it."""
+  def queue_rows(self, person, count, status="queued", *, age=0):
+    """Outbox rows with an R1FS body naming `person`, as an earlier upload left them."""
     for number in range(count):
       cid = "pre-%s-%s-%d" % (person, status, number)
       self.r1fs.bodies[cid] = {"payload": {"person_id": person}}
-      key = hashlib.sha256(cid.encode()).hexdigest()
-      row = {"hash": key, "status": status, "subject_id": "cd_" + cid, "cid": cid, "item_type": 11}
-      self.store.data[(ATTEST_HKEY, key)] = {**row, "account_id": person, "created_at": int(time.time()) - age} if meta else row
+      key = "cd_" + cid
+      self.store.data[(ATTEST_HKEY, FIELD + key)] = {
+        "hash": hashlib.sha256(cid.encode()).hexdigest(), "status": status, "subject_id": key, "cid": cid,
+        "item_type": 11, "tenant_id": "deployment", "event_key": key, "account_id": person,
+        "created_at": int(time.time()) - age}
 
   def make_tenant(self, name, domain):
     admin = self.service
@@ -532,8 +537,8 @@ class TestCertificates(_ProfileCase):
   def test_a_malformed_outbox_row_reads_as_unknown_not_an_error(self):
     document_id = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
     (key,) = self.anchors()
-    self.store.data[(ATTEST_HKEY, key)] = {**self.anchors()[key], "status": "weird"}
-    self.store.data[(ATTEST_HKEY, "x" * 64)] = {"status": "queued", "subject_id": ["x"]}
+    self.store.data[(ATTEST_HKEY, FIELD + key)] = {**self.anchors()[key], "status": "weird"}
+    self.store.data[(ATTEST_HKEY, FIELD + "x" * 64)] = {"status": "queued", "subject_id": ["x"]}
     certificate = ok(self, self.get("tuser"))["qualifications"][0]["certificate"]
     self.assertEqual((certificate["document_id"], certificate["anchorStatus"]), (document_id, "unknown"))
 
@@ -710,33 +715,8 @@ class TestPurge(_ProfileCase):
     after = self.anchors()
     self.assertEqual(sorted(set(before) - set(after)), sorted(mine))
     self.assertEqual([self.r1fs.bodies.get(before[key]["cid"]) for key in mine], [None, None])
-    self.assertFalse([key for key, value in self.store.chainstore_hgetall(hkey=ATTEST_HKEY).items()
-                      if key.startswith("ek:") and value is not None])
     self.assertEqual({row["status"] for row in after.values()}, {"queued", "anchored"})  # the other person's and the anchored one stay
     self.assertEqual(len(after), 2)
-
-  def test_purge_erases_the_salt_entries_of_unanchored_anchors_and_the_emptied_tenant_entry_but_not_a_sent_ones(self):
-    self.queue_rows("other", 1)
-    self.queue_rows("tuser", 1, status="anchored")
-    rows = self.anchors()
-    salts, tenants = "jobs:attest:salts", "jobs:attest:tenants"
-    for number, row in enumerate(rows.values()):
-      self.store.data[(salts, "deployment\x1fk%d" % number)] = {
-        "salt": "aa", "occurred_at": "t", "hash": row["hash"], "account_id": row["account_id"]}
-    self.store.data[(salts, "deployment\x1forphan")] = {"salt": "bb", "occurred_at": "t", "hash": "ff" * 32, "account_id": "tuser"}
-    self.store.data[(tenants, "deployment")] = {"tenant_id": "deployment"}
-    self.deleting()
-    ok(self, self.purge())
-    left = {key[1] for key in self.store.data if key[0] == salts and self.store.data[key] is not None}
-    sent = next(row["hash"] for row in rows.values() if row["status"] == "anchored")
-    self.assertEqual({self.store.data[(salts, field)]["hash"] for field in left},
-                     {sent, next(row["hash"] for row in rows.values() if row["account_id"] == "other")})
-    self.assertIsNotNone(self.store.data.get((tenants, "deployment")))  # the other person's row keeps the hkey in use
-    self.store.data = {k: v for k, v in self.store.data.items() if not (k[0] == ATTEST_HKEY and v and v.get("account_id") in ("other", "tuser"))}
-    self.store.data[(tenants, "deployment")] = {"tenant_id": "deployment"}
-    self.deleting()
-    ok(self, self.purge())
-    self.assertIsNone(self.store.data.get((tenants, "deployment")))
 
   def test_a_failed_body_delete_keeps_the_row_and_the_retry_deletes_body_and_row(self):
     self.deleting()
@@ -751,18 +731,7 @@ class TestPurge(_ProfileCase):
     self.assertEqual(self.anchors(), {})
     self.assertEqual([cid for cid in self.r1fs.bodies if cid.startswith("cid")], [])
 
-  def test_a_row_without_metadata_whose_body_is_unreadable_keeps_the_profile_and_marks_nothing(self):
-    self.queue_rows("other", 1, meta=False)
-    self.deleting()
-    for unreadable in (lambda cid, **kwargs: (_ for _ in ()).throw(RuntimeError("r1fs down")), lambda cid, **kwargs: None):
-      self.r1fs.get_json = unreadable
-      before = copy.deepcopy(self.store.data)
-      refused(self, self.purge(), 503, "unavailable")
-      self.assertIsNotNone(self.row("tuser"))
-      self.assertEqual({k: v for k, v in self.store.data.items() if k[0] == ATTEST_HKEY and not k[1].startswith("erased:")},
-                       {k: v for k, v in before.items() if k[0] == ATTEST_HKEY and not k[1].startswith("erased:")})
-
-  def test_a_purge_with_metadata_on_every_row_reads_no_body(self):
+  def test_a_purge_reads_no_body(self):
     self.queue_rows("other", 3)
     self.deleting()
     reads = []
@@ -780,34 +749,25 @@ class TestPurge(_ProfileCase):
     self.assertEqual(len(calls), 2)
     self.assertTrue(all(call.get("unpin_remote") is True for call in calls))
 
-  def test_a_purge_erases_an_index_entry_and_body_whose_row_is_missing(self):
-    self.deleting()
-    row = next(row for row in self.anchors().values() if row["status"] == "queued")
-    del self.store.data[(ATTEST_HKEY, row["hash"])]  # crash between the index write and the row write
-    ok(self, self.purge())
-    self.assertEqual(self.anchors(), {})
-    self.assertEqual([cid for cid in self.r1fs.bodies if cid.startswith("cid")], [])
-    self.assertFalse([k for k, v in self.store.chainstore_hgetall(hkey=ATTEST_HKEY).items() if k.startswith("ek:") and v is not None])
-
   def test_a_purge_leaves_another_accounts_erasing_row_alone(self):
     self.queue_rows("other", 1)
-    other = next(row for row in self.anchors().values() if row["account_id"] == "other")
-    self.store.data[(ATTEST_HKEY, other["hash"])] = {**other, "status": "failed", "erasing": True}
+    key, other = next((key, row) for key, row in self.anchors().items() if row["account_id"] == "other")
+    self.store.data[(ATTEST_HKEY, FIELD + key)] = {**other, "status": "failed", "erasing": True}
     self.deleting()
     ok(self, self.purge())
-    self.assertIn(other["hash"], self.anchors())
+    self.assertIn(key, self.anchors())
     self.assertIn(other["cid"], self.r1fs.bodies)
 
   def test_a_purge_does_not_erase_a_row_another_node_sent_since_the_listing(self):
     self.deleting()
     stale = copy.deepcopy(self.store.chainstore_hgetall(hkey=ATTEST_HKEY))
-    sent = next(row for row in self.anchors().values() if row["status"] == "queued")
-    self.store.data[(ATTEST_HKEY, sent["hash"])] = {**sent, "status": "sent", "tx_hash": "0xabc"}
+    key, sent = next((key, row) for key, row in self.anchors().items() if row["status"] == "queued")
+    self.store.data[(ATTEST_HKEY, FIELD + key)] = {**sent, "status": "sent", "tx_hash": "0xabc"}
     real = self.plugin.chainstore_hgetall
     reads = iter([stale])
     self.plugin.chainstore_hgetall = lambda hkey, **kwargs: next(reads, None) or real(hkey=hkey, **kwargs) if hkey == ATTEST_HKEY else real(hkey=hkey, **kwargs)
     ok(self, self.purge())
-    self.assertEqual(self.anchors()[sent["hash"]]["status"], "sent")  # its hash is on chain: row and body stay
+    self.assertEqual(self.anchors()[key]["status"], "sent")  # its hash is on chain: row and body stay
     self.assertIn(sent["cid"], self.r1fs.bodies)
 
   def test_an_upload_delayed_in_file_storage_while_the_account_is_purged_queues_no_anchor(self):
@@ -830,13 +790,6 @@ class TestPurge(_ProfileCase):
     ok(self, self.update("tuser", None, {**FULL, "qualifications": [{"name": "OSCP"}]}))
     ok(self, self.plugin.upload_account_certificate(self.actor("tuser"), None, "q1", "a.png", b64(PNG)))
     self.assertEqual([v["account_id"] for v in self.anchors().values()], ["tuser"])
-
-  def test_an_anchor_row_whose_account_id_is_none_is_matched_by_its_body_on_purge(self):
-    self.deleting()
-    key = next(iter(self.anchors()))
-    self.store.data[(ATTEST_HKEY, key)] = {**self.anchors()[key], "account_id": None}
-    ok(self, self.purge())
-    self.assertNotIn(key, self.anchors())
 
   def test_only_an_account_being_deleted_can_be_purged(self):
     refused(self, self.purge(), 409, "account_not_deleting")

@@ -1,37 +1,39 @@
 """RM-337 phase 1: anchor body, outbox and sink."""
 import json
 import threading
-import time
 import unittest
-from datetime import datetime, timezone
 
 from extensions.business.cybersec.red_mesh.attestation_v2 import (
   AttestationStoreError, anchor_event, drain, list_anchors, read_body,
 )
 from extensions.business.cybersec.red_mesh.attestation_v2.body import (
-  build_body, canonical_bytes, hash_body, keccak256, link_hash,
+  build_body, canonical_bytes, event_salt, hash_body, keccak256, link_hash,
 )
-from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestation_dto, event_index
+from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestation_dto
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError
+
+ROWS = "jobs:attest:rows"
+KEY = "0x" + "11" * 32  # the deployment attestation key, the same on every node
 
 
 class FakeOwner:
-  """CStore and R1FS shared by every owner built on the same `store`, so a restart keeps the data."""
+  """CStore and R1FS shared by every owner built on the same `store`, so a restart or a second node sees the data."""
 
-  def __init__(self, store=None, addr="0xai_node1"):
+  def __init__(self, store=None, addr="0xai_node1", key=KEY):
     self.cfg_instance_id = "jobs"
+    self.cfg_attestation = {"PRIVATE_KEY": key}
     self.ee_addr = addr
     self.store = store if store is not None else {"cstore": {}, "r1fs": {}}
     self.confirm_writes = True
     self.store_unconfirmed = False  # a peer timeout: the local copy is written, the call reports False
-    self.hset_raises = None
+    self.hset_raises = None  # field prefixes whose write times out
     self.r1fs = self
     self.chainstore_hset_calls = 0
-    self.bc = type("BC", (), {"eth_address": "0x" + "ab" * 20})()
+    self.bc = type("BC", (), {"eth_address": "0x" + ("ab" if addr == "0xai_node1" else "cd") * 20})()
 
   def chainstore_hset(self, hkey, key, value, **kwargs):
     self.chainstore_hset_calls += 1
-    if self.hset_raises and hkey in self.hset_raises:
+    if self.hset_raises and any(key.startswith(prefix) for prefix in self.hset_raises):
       raise TimeoutError("cstore")
     if not self.confirm_writes and not self.store_unconfirmed:
       return False
@@ -52,10 +54,13 @@ class FakeOwner:
   def get_json(self, cid, **kwargs):
     return self.store["r1fs"].get(cid)
 
+  def delete_file(self, cid, **kwargs):
+    return self.store["r1fs"].pop(cid, None) is not None
+
 
 def event(owner, **overrides):
-  args = dict(tenant_id="t1", subject_id="job-1", category="scan", event_type="launched",
-              item_type="blackbox", payload={"run_mode": "single"})
+  args = dict(tenant_id="t1", event_key="k", subject_id="job-1", category="scan", event_type="launched",
+              item_type="blackbox", payload={"run_mode": "single"}, occurred_at="2026-12-20T10:00:00Z")
   args.update(overrides)
   return anchor_event(owner, **args)
 
@@ -87,15 +92,20 @@ class RaisingSink(FakeAnchorSink):
 class TestBodyHash(unittest.TestCase):
   def test_known_answer_vector_matches_rfc8785_and_keccak(self):
     body = build_body(category=3, event_type=7, item_type=9, tenant_id="t1", subject_id="job-1",
-                      node="0xai_node1", payload={"z": 1, "a": ["é", "\n"], "n": None},
-                      now=datetime(2026, 12, 19, 23, 49, 4, tzinfo=timezone.utc), salt="ab" * 32)
-    expected = ('{"category":3,"domain":"redmesh.attest.v1","event_type":7,"item_type":9,"node":"0xai_node1",'
+                      payload={"z": 1, "a": ["é", "\n"], "n": None}, occurred_at="2026-12-20T01:49:04+02:00",
+                      salt="ab" * 32)
+    expected = ('{"category":3,"domain":"redmesh.attest.v1","event_type":7,"item_type":9,'
                 '"occurred_at":"2026-12-19T23:49:04Z","payload":{"a":["é","\\n"],"n":null,"z":1},'
                 f'"salt":"{"ab" * 32}","schema":1,"subject_id":"job-1","tenant_id":"t1"}}').encode("utf-8")
     self.assertEqual(canonical_bytes(body), expected)
     self.assertEqual(hash_body(expected), keccak256(b"redmesh.attest.v1:" + expected).hex())
-    self.assertEqual(hash_body(expected), "bd762ddd8769bce9c78b685f7647ed8241d4b04ea0c8bd4fd207f81d062014b7")
+    self.assertEqual(hash_body(expected), "8b41154f3c9a332a7dd00a1fd5e7f65152e1db831852b4d3a29865ceb708abd0")
     self.assertEqual(rfc8785_module().dumps(body), expected)
+
+  def test_event_salt_is_the_hmac_of_the_deployment_key_over_the_event(self):
+    # computed with `printf 'redmesh.attest.v1:salt:t1\x1fk1' | openssl dgst -sha256 -hmac deployment-key`
+    self.assertEqual(event_salt("deployment-key", "t1", "k1"),
+                     "c002fcf8b47e9d382955906350e98b9884d051a2e2525cff938872d189c8db34")
 
   def test_link_hash_known_answers(self):
     # sha256 of the sorted-key compact JSON, computed with `printf ... | sha256sum`, not with the helper
@@ -129,23 +139,62 @@ class TestOutbox(unittest.TestCase):
     self.owner = FakeOwner()
     self.sink = FakeAnchorSink()
 
-  def test_two_concurrent_callers_of_one_event_key_queue_one_anchor(self):
-    real_add, gate = self.owner.add_json, threading.Barrier(2, timeout=0.5)
-    def slow_add(payload, **kwargs):
-      try:
-        gate.wait()  # both callers would reach the write together without the per-key lock
-      except threading.BrokenBarrierError:
-        pass
-      return real_add(payload, **kwargs)
-    self.owner.add_json = slow_add
+  def rows(self):
+    return self.owner.store["cstore"].get(ROWS, {})
+
+  def test_two_nodes_writing_one_event_at_once_leave_one_row_with_one_hash(self):
+    node2 = FakeOwner(self.owner.store, addr="0xai_node2")
+    gate = threading.Barrier(2, timeout=5)
+    for node in (self.owner, node2):
+      real_add = node.add_json
+      node.add_json = lambda payload, real_add=real_add, **kwargs: gate.wait() is None or real_add(payload, **kwargs)
     results = []
-    threads = [threading.Thread(target=lambda: results.append(event(self.owner, event_key="k1"))) for _ in range(2)]
+    threads = [threading.Thread(target=lambda node=node: results.append(event(node))) for node in (self.owner, node2)]
     for thread in threads:
       thread.start()
     for thread in threads:
       thread.join(10)
-    self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
+    self.assertEqual(len(self.rows()), 1)
     self.assertEqual(len({result["hash"] for result in results}), 1)
+    bodies = list(self.owner.store["r1fs"].values())
+    self.assertEqual((len(bodies), bodies[0] == bodies[1]), (2, True))  # each node pinned the same body
+    strip = lambda row: {key: value for key, value in row.items() if key != "cid"}
+    self.assertEqual(strip(results[0]), strip(results[1]))  # the rows differ in the CID R1FS gave each body only
+
+  def test_a_node_finishing_an_event_another_node_crashed_on_writes_the_body_that_node_would_have(self):
+    real_add = self.owner.add_json
+    self.owner.add_json = lambda payload, **kwargs: (self.crashed.append(real_add(payload)), 1 / 0)
+    self.crashed = []  # node 1 stored the body, then died before its row
+    with self.assertRaises(ZeroDivisionError):
+      event(self.owner)
+    self.owner.add_json = real_add
+    node2 = FakeOwner(self.owner.store, addr="0xai_node2")  # another node, later, with its own clock
+    anchored = event(node2)
+    self.assertEqual(json.loads(read_body(node2, "t1", "k")), self.owner.store["r1fs"][self.crashed[0]])
+    self.owner.hset_raises = None
+    self.assertEqual(event(self.owner)["hash"], anchored["hash"])
+    drain(self.owner, self.sink)
+    drain(node2, self.sink)
+    self.assertEqual((len(self.rows()), self.sink.sends), (1, [anchored["hash"]]))
+
+  def test_the_body_holds_no_writer_node_and_no_writer_clock(self):
+    event(self.owner)
+    body = json.loads(read_body(self.owner, "t1", "k"))
+    self.assertNotIn("node", body)
+    self.assertEqual(body["occurred_at"], "2026-12-20T10:00:00Z")
+    self.assertNotIn("node", self.rows()["t1\x1fk"])
+
+  def test_the_salt_comes_from_the_deployment_key_and_the_event(self):
+    first = event(self.owner)
+    self.assertEqual(json.loads(read_body(self.owner, "t1", "k"))["salt"], event_salt(KEY, "t1", "k"))
+    self.assertNotEqual(event(self.owner, event_key="k2")["hash"], first["hash"])
+    other = FakeOwner(key="0x" + "22" * 32)  # another deployment
+    self.assertNotEqual(event(other)["hash"], first["hash"])
+
+  def test_a_deployment_without_an_attestation_key_writes_nothing(self):
+    owner = FakeOwner(key="  ")
+    self.assertIsNone(event(owner))
+    self.assertEqual((owner.store["r1fs"], owner.store["cstore"]), ({}, {}))
 
   def test_unconfirmed_hset_raises_and_nothing_is_queued(self):
     self.owner.confirm_writes = False
@@ -159,103 +208,80 @@ class TestOutbox(unittest.TestCase):
       event(self.owner)
     self.assertEqual(self.owner.chainstore_hset_calls, 0)
 
-  def test_two_tenants_with_one_subject_id_see_only_their_own(self):
+  def test_two_tenants_with_one_subject_and_event_key_see_only_their_own(self):
     a = event(self.owner, tenant_id="t1")
     b = event(self.owner, tenant_id="t2")
+    self.assertNotEqual(a["hash"], b["hash"])
     self.assertEqual([r["hash"] for r in list_anchors(self.owner, "t1", "job-1")], [a["hash"]])
     self.assertEqual([r["hash"] for r in list_anchors(self.owner, "t2", "job-1")], [b["hash"]])
-    self.assertIsNone(read_body(self.owner, "t2", a["hash"]))
+    self.assertEqual(json.loads(read_body(self.owner, "t2", "k"))["tenant_id"], "t2")
 
   def test_same_event_key_returns_the_same_anchor(self):
-    first = event(self.owner, event_key="k1")
-    again = event(self.owner, event_key="k1")
+    first = event(self.owner)
+    again = event(self.owner)
     self.assertEqual((first["cid"], first["hash"]), (again["cid"], again["hash"]))
     self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
 
-  def test_fresh_events_get_fresh_salts(self):
-    self.assertNotEqual(event(self.owner)["hash"], event(self.owner)["hash"])
-    self.assertNotEqual(event(self.owner, event_key="a")["hash"], event(self.owner, event_key="b")["hash"])
-
   def test_read_back_bytes_equal_hashed_bytes(self):
     anchored = event(self.owner)
-    self.assertEqual(hash_body(read_body(self.owner, "t1", anchored["hash"])), anchored["hash"])
+    self.assertEqual(hash_body(read_body(self.owner, "t1", "k")), anchored["hash"])
 
   def test_queued_anchor_survives_restart_and_anchors_once(self):
     anchored = event(self.owner)
     restarted = FakeOwner(self.owner.store)
-    drain(restarted, self.sink, ["t1"])
+    drain(restarted, self.sink)
     self.assertEqual(list_anchors(restarted, "t1", "job-1")[0]["status"], "sent")  # tx hash alone is not anchored
     self.sink.mine()
-    drain(FakeOwner(self.owner.store), self.sink, ["t1"])
-    drain(FakeOwner(self.owner.store), self.sink, ["t1"])
+    drain(FakeOwner(self.owner.store), self.sink)
+    drain(FakeOwner(self.owner.store), self.sink)
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "anchored")
     self.assertEqual(self.sink.sends, [anchored["hash"]])
 
   def test_crash_after_acceptance_replays_and_ends_anchored_once(self):
     anchored = event(self.owner)
     self.sink.send(anchored["hash"], 3, 7, 9)  # accepted, status never persisted
-    drain(self.owner, self.sink, ["t1"])  # replay: duplicate, not confirmed yet
+    drain(self.owner, self.sink)  # replay: duplicate, not confirmed yet
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "sent")
     self.sink.mine()
-    drain(self.owner, self.sink, ["t1"])
+    drain(self.owner, self.sink)
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "anchored")
     self.assertEqual(self.sink.sends, [anchored["hash"]])
 
   def test_transient_error_stays_queued_then_retries(self):
     event(self.owner)
     self.sink.transient = 1
-    drain(self.owner, self.sink, ["t1"])
+    drain(self.owner, self.sink)
     row = list_anchors(self.owner, "t1", "job-1")[0]
     self.assertEqual((row["status"], row["attempts"]), ("queued", 1))
     self.assertTrue(row["last_error"])
-    drain(self.owner, self.sink, ["t1"])
+    drain(self.owner, self.sink)
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "sent")
 
   def test_revert_is_terminal(self):
     event(self.owner)
     self.sink.revert = True
-    drain(self.owner, self.sink, ["t1"])
-    drain(self.owner, self.sink, ["t1"])
+    drain(self.owner, self.sink)
+    drain(self.owner, self.sink)
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "failed")
     self.assertEqual(self.sink.sends, [])
 
-  def test_row_of_another_node_is_not_drained(self):
-    event(FakeOwner(self.owner.store, addr="0xai_other"))
-    drain(self.owner, self.sink, ["t1"])
-    self.assertEqual(self.sink.sends, [])
-    self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "queued")
+  def test_a_row_another_node_wrote_is_drained_by_any_node_and_sent_once(self):
+    anchored = event(FakeOwner(self.owner.store, addr="0xai_other"))
+    drain(self.owner, self.sink)
+    drain(FakeOwner(self.owner.store, addr="0xai_other"), self.sink)
+    self.assertEqual(self.sink.sends, [anchored["hash"]])
+    self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "sent")
 
-  def test_an_index_entry_without_its_row_is_no_anchor_and_the_retry_writes_the_row_then_the_index(self):
-    first = event(self.owner, event_key="k")
-    rows = self.owner.store["cstore"]["jobs:attest:t:t1"]
-    del rows[first["hash"]]  # an index written, its row not
-    self.assertEqual((event_index(rows), attestation_dto(rows, "k")), ({}, None))
-    drain(self.owner, self.sink, ["t1"])
-    self.assertEqual(self.sink.sends, [])  # nothing to send for an event with no row
-    again = event(self.owner, event_key="k")
-    self.assertEqual(rows[rows["ek:k"]["hash"]]["hash"], again["hash"])
-    self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
-
-  def test_a_drain_does_not_rebuild_a_row_from_an_index_entry_marked_erased(self):
-    first = event(self.owner, event_key="gone", account_id="acct-1")
-    rows = self.owner.store["cstore"]["jobs:attest:t:t1"]
-    del rows[first["hash"]]  # the row is erased; a crash kept the index entry
-    rows["ek:gone"]["erased"] = True
-    drain(self.owner, self.sink, ["t1"])
-    self.assertEqual((self.sink.sends, first["hash"] in rows), ([], False))
-
-  def test_a_row_and_its_index_entry_keep_the_account_and_the_creation_time(self):
-    anchored = event(self.owner, event_key="k", account_id="acct-1")
-    rows = self.owner.store["cstore"]["jobs:attest:t:t1"]
-    for stored in (rows[anchored["hash"]], rows["ek:k"]):
-      self.assertEqual(stored["account_id"], "acct-1")
-      self.assertIsInstance(stored["created_at"], int)
+  def test_a_row_keeps_the_account_and_the_event_time_as_its_creation_time(self):
+    event(self.owner, account_id="acct-1")
+    stored = self.rows()["t1\x1fk"]
+    self.assertEqual((stored["account_id"], stored["created_at"]), ("acct-1", 1797760800))  # `date -ud @1797760800`: 2026-12-20T10:00:00Z
 
   def test_confirm_failure_keeps_tx_hash_and_other_tenants_advance(self):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")
     sink = RaisingSink(confirm_exc=TimeoutError("rpc https://x/KEY123"))
-    drain(self.owner, sink, ["t1", "t2"])
+    drain(self.owner, sink)
     for tenant in ("t1", "t2"):
       row = list_anchors(self.owner, tenant, "job-1")[0]
       self.assertEqual(row["status"], "sent")
@@ -267,44 +293,43 @@ class TestOutbox(unittest.TestCase):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")
     sink = RaisingSink(send_exc=ValueError("secret KEY123"))
-    drain(self.owner, sink, ["t1", "t2"])
+    drain(self.owner, sink)
     for tenant in ("t1", "t2"):
       row = list_anchors(self.owner, tenant, "job-1")[0]
       self.assertEqual((row["status"], row["attempts"], row["last_error"]), ("queued", 1, "ValueError"))
       self.assertNotIn("KEY123", json.dumps(row))
     sink.send_exc = None
-    drain(self.owner, sink, ["t1", "t2"])
+    drain(self.owner, sink)
     self.assertEqual(len(sink.sends), 2)
 
   def test_progress_clears_last_error_and_keeps_failed_attempt_count(self):
     event(self.owner)
     self.sink.transient = 1
-    drain(self.owner, self.sink, ["t1"])
-    drain(self.owner, self.sink, ["t1"])
+    drain(self.owner, self.sink)
+    drain(self.owner, self.sink)
     row = list_anchors(self.owner, "t1", "job-1")[0]
     self.assertEqual((row["status"], row["attempts"], row["last_error"]), ("sent", 1, None))
 
   def test_event_key_retry_with_other_args_returns_original_anchor(self):
-    first = event(self.owner, event_key="k")
-    again = event(self.owner, event_key="k", subject_id="job-2", category="review", event_type="stopped",
-                  item_type="greybox")
+    first = event(self.owner)
+    again = event(self.owner, subject_id="job-2", category="review", event_type="stopped", item_type="greybox")
     self.assertEqual(again["hash"], first["hash"])
     row = list_anchors(self.owner, "t1", "job-1")[0]
-    body = json.loads(read_body(self.owner, "t1", row["hash"]))
-    self.assertEqual((row["subject_id"], row["category"], row["event_type"], row["item_type"], row["node"]),
-                     (body["subject_id"], body["category"], body["event_type"], body["item_type"], "0xai_node1"))
+    body = json.loads(read_body(self.owner, "t1", "k"))
+    self.assertEqual((row["subject_id"], row["category"], row["event_type"], row["item_type"]),
+                     (body["subject_id"], body["category"], body["event_type"], body["item_type"]))
     self.assertEqual(list_anchors(self.owner, "t1", "job-2"), [])
 
-  def test_event_key_index_is_not_an_anchor_key(self):
-    event(self.owner, event_key="k")
-    self.assertIsNone(read_body(self.owner, "t1", "ek:k"))
-    self.assertIsNone(read_body(self.owner, "t1", "A" * 64))
+  def test_an_unknown_event_key_has_no_body_and_no_attestation(self):
+    event(self.owner)
+    self.assertIsNone(read_body(self.owner, "t1", "other"))
+    self.assertIsNone(attestation_dto({}, "k"))
 
   def test_body_swapped_in_r1fs_is_rejected(self):
     anchored = event(self.owner)
     self.owner.store["r1fs"][anchored["cid"]] = {"other": 1}
     with self.assertRaises(AttestationStoreError):
-      read_body(self.owner, "t1", anchored["hash"])
+      read_body(self.owner, "t1", "k")
 
   def test_invalid_tenant_writes_nothing_to_r1fs(self):
     for tenant in ("", None, "a\x1fb"):
@@ -312,73 +337,58 @@ class TestOutbox(unittest.TestCase):
         event(self.owner, tenant_id=tenant)
     self.assertEqual(self.owner.store["r1fs"], {})
 
-  def test_body_node_is_the_evm_address_and_row_node_is_ee_addr(self):
-    anchored = event(self.owner)
-    body = json.loads(read_body(self.owner, "t1", anchored["hash"]))
-    self.assertEqual(body["node"], "0x" + "ab" * 20)
-    self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["node"], "0xai_node1")
-
-  def test_event_key_retry_after_unconfirmed_write_raises_until_confirmed(self):
-    self.owner.confirm_writes = False
+  def test_a_body_whose_row_write_failed_is_unpinned_and_one_whose_row_landed_here_is_kept(self):
+    self.owner.hset_raises = {"t1\x1f"}
+    with self.assertRaises(TimeoutError):
+      event(self.owner)
+    self.assertEqual(self.owner.store["r1fs"], {})  # no row names it, so no purge would find it
+    self.owner.hset_raises, self.owner.confirm_writes, self.owner.store_unconfirmed = None, False, True
     with self.assertRaises(AttestationStoreError):
-      event(self.owner, event_key="k")
-    self.owner.confirm_writes = True
-    self.owner.store["cstore"].setdefault("jobs:attest:t:t1", {})  # peer timeout: local copy only
-    first = event(self.owner, event_key="k")
-    self.owner.confirm_writes = False
-    with self.assertRaises(AttestationStoreError):
-      event(self.owner, event_key="k")
-    self.owner.confirm_writes = True
-    self.assertEqual(event(self.owner, event_key="k")["hash"], first["hash"])
+      event(self.owner)
+    self.assertEqual(list(self.owner.store["r1fs"]), [self.rows()["t1\x1fk"]["cid"]])
 
-  def test_retry_after_local_only_writes_rewrites_index_and_row_confirmed(self):
+  def test_a_crash_at_each_write_step_converges_on_one_row_on_the_rerun(self):
+    for step in ("body", "row", "row_unconfirmed"):
+      with self.subTest(step=step):
+        owner = FakeOwner()
+        if step == "body":
+          owner.add_json = lambda payload, **kwargs: (_ for _ in ()).throw(TimeoutError("r1fs"))
+        elif step == "row":
+          owner.hset_raises = {"t1\x1f"}
+        else:
+          owner.confirm_writes, owner.store_unconfirmed = False, True  # the row is written here only
+        with self.assertRaises(Exception):
+          event(owner)
+        rerun = FakeOwner(owner.store)  # the retry, after a restart
+        first = event(rerun)
+        self.assertEqual(event(FakeOwner(owner.store, addr="0xai_node2"))["hash"], first["hash"])
+        self.assertEqual(len(owner.store["cstore"][ROWS]), 1)
+
+  def test_a_row_seen_but_not_confirmed_is_written_again_until_confirmed(self):
     self.owner.store_unconfirmed = True
     self.owner.confirm_writes = False
     with self.assertRaises(AttestationStoreError):
-      event(self.owner, event_key="k")  # both fields now exist locally, unconfirmed
+      event(self.owner)  # the row now exists locally, unconfirmed
+    with self.assertRaises(AttestationStoreError):
+      event(self.owner)  # a retry rewrites it, still unconfirmed
     self.owner.confirm_writes = True
     before = self.owner.chainstore_hset_calls
-    event(self.owner, event_key="k")
-    self.assertEqual(self.owner.chainstore_hset_calls - before, 4)  # tenant note, salt, row and index, each confirmed
+    first = event(self.owner)
+    event(self.owner)
+    self.assertEqual(self.owner.chainstore_hset_calls - before, 1)  # rewritten once, confirmed, then trusted
+    self.assertEqual(len(self.rows()), 1)
+    self.assertEqual(event(FakeOwner(self.owner.store))["hash"], first["hash"])
 
-  def test_the_row_is_written_before_the_index_that_names_it(self):
-    order = []
-    real = self.owner.chainstore_hset
-    self.owner.chainstore_hset = lambda hkey, key, value, **kw: order.append(key[:3]) or real(hkey, key, value, **kw)
-    first = event(self.owner, event_key="k")
-    self.assertEqual(order[-2:], [first["hash"][:3], "ek:"])
-
-  def test_a_crash_between_the_row_and_the_index_leaves_one_row_that_is_sent_once(self):
-    real = self.owner.chainstore_hset
-    def crash(hkey, key, value, **kw):
-      if key == "ek:k":
-        raise TimeoutError("cstore")
-      return real(hkey, key, value, **kw)
-    self.owner.chainstore_hset = crash
-    with self.assertRaises(TimeoutError):
-      event(self.owner, event_key="k")
-    self.owner.chainstore_hset = real
-    drain(self.owner, self.sink, ["t1"])  # the orphan row is already on its way
-    again = event(self.owner, event_key="k")
-    drain(self.owner, self.sink, ["t1"])
-    self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
-    self.assertEqual(self.sink.sends, [again["hash"]])
-    self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "sent")  # not reset to queued
-
-  def test_retry_of_a_sent_row_raises_when_the_rewrite_is_unconfirmed(self):
-    first = event(self.owner, event_key="k")
-    drain(self.owner, self.sink, ["t1"])
+  def test_a_rewrite_never_resets_a_sent_row(self):
+    first = event(self.owner)
+    drain(FakeOwner(self.owner.store), self.sink)
+    self.assertEqual(event(FakeOwner(self.owner.store))["status"], "sent")
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "sent")
-    real = self.owner.chainstore_hset
-    self.owner.chainstore_hset = lambda hkey, key, value, **kw: key.startswith("ek:") and real(hkey, key, value)
-    with self.assertRaises(AttestationStoreError):  # the index confirms, the sent row's rewrite does not
-      event(self.owner, event_key="k")
-    self.owner.chainstore_hset = real
-    self.assertEqual(event(self.owner, event_key="k")["hash"], first["hash"])
+    self.assertEqual(self.sink.sends, [first["hash"]])
 
   def test_retry_of_an_event_key_ignores_invalid_codes(self):
-    first = event(self.owner, event_key="k")
-    again = event(self.owner, event_key="k", category="unknown")
+    first = event(self.owner)
+    again = event(self.owner, category="unknown")
     self.assertEqual(again["hash"], first["hash"])
     with self.assertRaises(ValueError):
       event(self.owner, event_key="fresh", category="unknown")
@@ -386,8 +396,8 @@ class TestOutbox(unittest.TestCase):
   def test_store_error_on_one_row_does_not_abort_the_tick(self):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")
-    self.owner.hset_raises = {"jobs:attest:t:t1"}
-    drain(self.owner, self.sink, ["t1", "t2"])
+    self.owner.hset_raises = {"t1\x1f"}
+    drain(self.owner, self.sink)
     self.owner.hset_raises = None
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "queued")
     self.assertEqual(list_anchors(self.owner, "t2", "job-1")[0]["status"], "sent")
@@ -395,11 +405,11 @@ class TestOutbox(unittest.TestCase):
   def test_anchoring_clears_a_confirm_error(self):
     event(self.owner)
     sink = RaisingSink(confirm_exc=TimeoutError("rpc"))
-    drain(self.owner, sink, ["t1"])
+    drain(self.owner, sink)
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["last_error"], "TimeoutError")
     sink.confirm_exc = None
     sink.mine()
-    drain(self.owner, sink, ["t1"])
+    drain(self.owner, sink)
     row = list_anchors(self.owner, "t1", "job-1")[0]
     self.assertEqual((row["status"], row["last_error"]), ("anchored", None))
 

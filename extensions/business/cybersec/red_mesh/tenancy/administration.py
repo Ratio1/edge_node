@@ -1128,7 +1128,7 @@ class TenantAdministrationService:
       facts["engagements"].append({
         "id": row["engagement_id"], "at": row["created_at"], "pack": pack, "nodes": fleet["nodes"], "node_ips": fleet["node_ips"],
         "documents": [doc for doc in row["documents"] if doc is not pack and doc not in generated],
-        "active": row["active"], "suspension_log": row.get("suspension_log", [])})
+        "active": row["active"], "revoked_at": row.get("revoked_at"), "suspension_log": row.get("suspension_log", [])})
       owners.append(row["engagement_id"])
     for owner_id in owners:
       for row in self.store.list_supporting_documents(tenant_id, owner_id):
@@ -3656,10 +3656,12 @@ class TenantAdministrationService:
     return self._engagement_row(self.store.get("engagement", tenant_id, old["engagement_id"])) if revoke else None
 
   @_endpoint
-  def activate_engagement_draft(self, actor, engagement_draft_id, documents=None, revoke_superseded=False):
-    return self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded)
+  def activate_engagement_draft(self, actor, engagement_draft_id, documents=None, revoke_superseded=False,
+                                keep_draft=False):
+    return self._activate_draft(actor, engagement_draft_id, documents, revoke_superseded, keep_draft=keep_draft)
 
-  def _activate_draft(self, actor, engagement_draft_id, documents, revoke_superseded, amendment=False, preflight=False):
+  def _activate_draft(self, actor, engagement_draft_id, documents, revoke_superseded, amendment=False, preflight=False,
+                      keep_draft=False):
     """One locked step, no marker. `documents` are the draft's packs (`signed`, `generated`) as
     `resolve_engagement_pack` verified them outside this lock, each bound to this draft and the
     pack slot; this method never reads the document store.
@@ -3677,7 +3679,8 @@ class TenantAdministrationService:
     still missing, as the stored `revoke_superseded` says. `revoke_superseded` needs `engagements:revoke`.
 
     RM-249: a draft picking a contract draft goes live only for its activation (`amendment`);
-    `preflight` runs the checks and returns before the write.
+    `preflight` runs the checks and returns before the write. `keep_draft` leaves the row for a second call to
+    delete (the replay), so the caller can write what the engagement owes while a retry still finds the draft.
     """
     account = self._actor(actor, creator=True)
     row = self._engagement_draft(engagement_draft_id)
@@ -3690,7 +3693,8 @@ class TenantAdministrationService:
       if preflight:
         return None
       revoked = self._finish_replacement(existing)
-      self.store.delete("engagement_draft", engagement_draft_id)
+      if not keep_draft:
+        self.store.delete("engagement_draft", engagement_draft_id)
       return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": True,
               "engagementHash": existing["engagement_hash"], "actor": account.account_id, "revoked": revoked}
     supersedes = row.get(engagement_drafts.SUPERSEDES)
@@ -3763,7 +3767,8 @@ class TenantAdministrationService:
       record["revoke_superseded"] = revoke_superseded
     self.store.put("engagement", tenant_id, engagement_id, record=record)
     revoked = self._finish_replacement(record)
-    self.store.delete("engagement_draft", engagement_draft_id)
+    if not keep_draft:
+      self.store.delete("engagement_draft", engagement_draft_id)
     return {"engagementId": engagement_id, "tenantId": tenant_id, "replayed": False,
             "engagementHash": record["engagement_hash"], "actor": account.account_id, "revoked": revoked}
 

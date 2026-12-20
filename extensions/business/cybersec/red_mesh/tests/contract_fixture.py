@@ -61,8 +61,10 @@ class FakeR1fs:
 
 
 def install_attestation(plugin):
-  """What `anchor_event` needs of a plugin built by `object.__new__`: an instance id, a node, its address and R1FS."""
+  """What `anchor_event` needs of a plugin built by `object.__new__`: an instance id, the deployment attestation key,
+  a node, its address and R1FS."""
   plugin.cfg_instance_id = getattr(plugin, "cfg_instance_id", None) or "jobs"
+  plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
   plugin.ee_addr = "0xai_node1"
   plugin.bc = type("BC", (), {"eth_address": "0x" + "ab" * 20})()
   plugin.r1fs = FakeR1fs()
