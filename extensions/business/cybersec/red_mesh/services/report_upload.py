@@ -64,9 +64,27 @@ def _pass_known(job_specs, pass_nr):
 
 # -- download hashes ---------------------------------------------------------------------------
 
+def _row_confirmed(owner, hkey, key, entries):
+  """True when this hash row is confirmed: seen so by this process, else written once more (the write is
+  idempotent) and confirmed now. A restart empties the set; a row the peers still do not confirm stays unconfirmed."""
+  shas = [entry.get("sha256") for entry in entries if isinstance(entry, dict)]
+  if all((hkey, str(key), sha) in _CONFIRMED_HASHES for sha in shas):
+    return True
+  job_id = str(key).rpartition(":")[0]
+  with _submission_lock(owner, job_id, "report_hash"):
+    # The purge holds this lock: read again, so a job or row purged since the caller's read is not written back.
+    current = owner.chainstore_hget(hkey=hkey, key=key)
+    if not isinstance(owner._get_job_from_cstore(job_id), dict) or current != entries:
+      return False
+    if owner.chainstore_hset(hkey=hkey, key=key, value=entries) is not True:
+      return False
+    _CONFIRMED_HASHES.update((hkey, str(key), sha) for sha in shas)
+  return True
+
+
 def hash_index(owner, tenant_id, confirmed_only=False):
-  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes; `confirmed_only` keeps those this process saw
-  confirmed (an unconfirmed registration answered 503, so it must not attribute a report).
+  """`{sha256: (job_id, pass_nr)}` of this tenant's recorded hashes; `confirmed_only` keeps those of confirmed rows
+  (an unconfirmed registration answered 503, so it must not attribute a report).
 
   simplicity: one hgetall per upload or record; revisit when recorded passes pass a few thousand."""
   hkey = _hkeys(owner)[0]
@@ -74,9 +92,10 @@ def hash_index(owner, tenant_id, confirmed_only=False):
   index = {}
   for key, entries in rows.items():
     job_id, _, pass_nr = str(key).rpartition(":")
-    for entry in entries if isinstance(entries, list) else ():
-      if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id and pass_nr.isdigit() and (
-          not confirmed_only or (hkey, str(key), entry.get("sha256")) in _CONFIRMED_HASHES):
+    if not isinstance(entries, list) or not pass_nr.isdigit() or (confirmed_only and not _row_confirmed(owner, hkey, key, entries)):
+      continue
+    for entry in entries:
+      if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id:
         index[entry.get("sha256")] = (job_id, int(pass_nr))
   return index
 
@@ -164,10 +183,13 @@ def _revisions(owner, job_id, pass_nr):
 
 def _matched_download(owner, raw, job_id, pass_nr, tenant_id):
   """The recorded-hash entry (`actor`, `at`) whose hash is this file's original revision, else None."""
-  entries = owner.chainstore_hget(hkey=_hkeys(owner)[0], key=f"{job_id}:{pass_nr}")
+  hkey, key = _hkeys(owner)[0], f"{job_id}:{pass_nr}"
+  entries = owner.chainstore_hget(hkey=hkey, key=key)
+  if not isinstance(entries, list) or not _row_confirmed(owner, hkey, key, entries):
+    return None  # an unconfirmed registration attributes nothing
   hashes = {hashlib.sha256(raw[:stop]).hexdigest() for stop in _candidates(raw)}
   return next((entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id
-               and entry.get("sha256") in hashes), None) if isinstance(entries, list) else None
+               and entry.get("sha256") in hashes), None)
 
 
 def _public(row):

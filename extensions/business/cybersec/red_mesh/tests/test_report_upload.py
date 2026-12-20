@@ -542,9 +542,10 @@ class TestUpload(unittest.TestCase):
         result = upload(fx, tenant, pdf, request_id="r-1")
         self.assertEqual((result.get("success"), result.get("status_code")), (False, 503), result)
       fx.owner.chainstore_hset = real
-      retry = upload(fx, tenant, pdf, request_id="r-1")
+      with anchoring() as anchors:
+        retry = upload(fx, tenant, pdf, request_id="r-1")
       self.assertEqual((retry["status"], retry["revision"], retry["idempotent_replay"]), ("ok", 1, True))
-      self.assertIn(retry["anchor_state"], ("queued", "pending"))
+      self.assertEqual((len(anchors.calls), retry["anchor_state"]), (1, "queued"))
 
   def test_a_hash_registration_that_answered_503_does_not_attribute_the_upload_to_generated_hash(self):
     with reviewer() as (fx, tenant):
@@ -555,8 +556,44 @@ class TestUpload(unittest.TestCase):
         return False if kw["hkey"].endswith(":report_hash") else done
       fx.owner.chainstore_hset = lands_unconfirmed
       self.assertEqual(record(fx, tenant, original).get("status_code"), 503)
+      result = upload(fx, tenant, sign(original))
+      self.assertNotEqual(result["identified_by"], "generated_hash")
+      self.assertEqual((result["download_recorded"], "matched_by" in result, "matched_at" in result), (False, False, False))
+
+  def test_a_confirmed_hash_row_still_identifies_after_a_restart_and_an_unconfirmable_one_does_not(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      self.assertTrue(record(fx, tenant, original)["recorded"])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart
+      real = fx.owner.chainstore_hset
+      fx.owner.chainstore_hset = lambda **kw: (real(**kw) and False) if kw["hkey"].endswith(":report_hash") else real(**kw)
+      first = upload(fx, tenant, sign(original), request_id="a")
+      self.assertNotEqual(first["identified_by"], "generated_hash")
+      self.assertFalse(first["download_recorded"])
       fx.owner.chainstore_hset = real
-      self.assertNotEqual(upload(fx, tenant, sign(original))["identified_by"], "generated_hash")
+      report_upload._CONFIRMED_HASHES.clear()
+      second = upload(fx, tenant, sign(original), request_id="b")
+      self.assertEqual((second["identified_by"], second["download_recorded"]), ("generated_hash", True))
+
+  def test_a_purge_between_the_unconfirmed_read_and_the_reconfirm_leaves_the_hash_row_purged(self):
+    with reviewer() as (fx, tenant):
+      original = build_report()
+      self.assertTrue(record(fx, tenant, original)["recorded"])
+      report_upload._CONFIRMED_HASHES.clear()  # a restart
+      rows = fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_hash")
+      real_hget, real_hset = fx.owner.chainstore_hget, fx.owner.chainstore_hset
+      def purged_first(**kw):  # the purge lands after hash_index read the rows, before the re-confirm reads
+        fx.store.jobs.pop("job-1")
+        real_hset(hkey=kw["hkey"], key=kw["key"], value=None)
+        return real_hget(**kw)
+      fx.owner.chainstore_hget = purged_first
+      writes = mock.Mock(wraps=real_hset)
+      fx.owner.chainstore_hset = writes
+      with mock.patch.object(fx.owner, "chainstore_hgetall", return_value=rows):
+        self.assertEqual(report_upload.hash_index(fx.owner, tenant, confirmed_only=True), {})
+      writes.assert_not_called()
+      fx.owner.chainstore_hget = real_hget
+      self.assertIsNone(real_hget(hkey=f"{fx.owner.cfg_instance_id}:report_hash", key="job-1:1"))
 
   def test_a_replay_whose_file_is_gone_is_not_a_success(self):
     with reviewer() as (fx, tenant):
@@ -1033,7 +1070,8 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
     self.assertTrue(any(e["job_id"] == "job-1" and e["scope"].endswith(":report_signed") for e in errors), errors)
     self.assertIn("job-1", owner.hashes["inst"])
     self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-1:1:1"])
-    control._force_purge_job(owner, "job-2", owner.hashes["inst"]["job-2"], [])  # the next job is not blocked
+    self.assertEqual(control._force_purge_job(owner, "job-2", owner.hashes["inst"]["job-2"], []), (2, 0))  # the next job is not blocked
+    self.assertNotIn("job-2", owner.hashes["inst"])
 
   def test_a_purge_answers_success_when_the_store_keeps_tombstoned_keys_with_none_values(self):
     from extensions.business.cybersec.red_mesh.services import control
