@@ -629,12 +629,92 @@ class TestAnchor(unittest.TestCase):
         real(hkey=hkey, key=key, value=value, **kwargs)  # a peer timeout: this node holds the write
         return False if isinstance(value, dict) and value.get("anchor_state") == "queued" else True
 
-      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset", side_effect=applied_but_unconfirmed):
+      with anchoring(), mock.patch.object(fx.owner, "chainstore_hset", side_effect=applied_but_unconfirmed):
         result = upload(fx, tenant, sign(build_report()), request_id="r-1")
-        self.assertEqual((result["anchor_state"], row_state(fx)), ("pending", "pending"))
+        self.assertEqual(result["anchor_state"], "pending")
       with anchoring() as anchors:
         self.assertEqual(listing(fx, tenant)["signed_reports"][0]["anchor_state"], "queued")
         self.assertEqual(len(anchors.calls), 1)
+
+  def test_an_unconfirmed_status_write_is_not_followed_by_a_second_confirmation_wait(self):
+    with reviewer() as (fx, tenant):
+      real, status_writes = fx.owner.chainstore_hset, []
+
+      def never_confirms(hkey, key, value, **kwargs):
+        real(hkey=hkey, key=key, value=value, **kwargs)
+        if isinstance(value, dict) and "anchor_state" in value:
+          status_writes.append(value["anchor_state"])
+          return value["anchor_state"] != "queued"  # the status write loses its confirmation
+        return True
+
+      with anchoring(), mock.patch.object(fx.owner, "chainstore_hset", side_effect=never_confirms):
+        result = upload(fx, tenant, sign(build_report()), request_id="r-1")
+      self.assertEqual(status_writes, ["pending", "queued"])  # the row, then one unconfirmed status write and no rollback
+      self.assertEqual(result["anchor_state"], "pending")
+
+  def test_two_concurrent_anchors_of_one_revision_call_anchor_event_once(self):
+    with reviewer() as (fx, tenant):
+      with anchoring(fail=True):
+        upload(fx, tenant, sign(build_report()), request_id="r-1")
+      inside, release, calls = threading.Event(), threading.Event(), []
+
+      def slow(owner, **kwargs):
+        calls.append(kwargs["event_key"])
+        inside.set()
+        release.wait(5)
+        return {"hash": "h" * 64, "cid": "c", "status": "queued"}
+
+      with mock.patch.object(report_upload, "anchor_event", slow):
+        first = threading.Thread(target=report_upload.sweep_pending, args=(fx.owner, tenant))
+        first.start()
+        self.assertTrue(inside.wait(5))
+        report_upload.sweep_pending(fx.owner, tenant)  # the loser skips while the first is anchoring
+        release.set()
+        first.join()
+      self.assertEqual(calls, ["job-1:1:1"])
+      self.assertEqual(row_state(fx), "queued")
+
+  @contextmanager
+  def unconfirmed_upload(self, fx, tenant):
+    """Upload one revision whose status write loses its confirmation; any later `pending` write waits for `release`."""
+    real, release, lost = fx.owner.chainstore_hset, threading.Event(), []
+
+    def store(hkey, key, value, **kwargs):
+      if lost and isinstance(value, dict) and value.get("anchor_state") == "pending":
+        release.wait(5)  # a rollback to pending, held back
+      real(hkey=hkey, key=key, value=value, **kwargs)
+      if isinstance(value, dict) and value.get("anchor_state") == "queued":
+        lost.append(True)
+        return False
+      return True
+
+    try:
+      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset", side_effect=store):
+        upload(fx, tenant, sign(build_report()), request_id="r-1")
+      yield anchors
+    finally:
+      release.set()
+      time.sleep(0.05)  # let any held-back write land before the assertions
+
+  def test_a_purge_after_an_unconfirmed_status_write_is_not_undone_by_a_later_list(self):
+    with reviewer() as (fx, tenant):
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      with self.unconfirmed_upload(fx, tenant):
+        report_upload.delete_job_signed_reports(fx.owner, "job-1")
+      with anchoring() as anchors:
+        self.assertEqual(listing(fx, tenant)["signed_reports"], [])
+        self.assertEqual(anchors.calls, [])
+      self.assertIsNone(fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1"))
+
+  def test_a_state_set_by_another_anchor_after_an_unconfirmed_status_write_is_not_downgraded(self):
+    with reviewer() as (fx, tenant):
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      with self.unconfirmed_upload(fx, tenant):
+        row = fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1")
+        fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:1", value={**row, "anchor_state": "anchored"})
+      with anchoring() as anchors:
+        self.assertEqual(listing(fx, tenant)["signed_reports"][0]["anchor_state"], "anchored")
+        self.assertEqual(anchors.calls, [])
 
   def test_a_listed_legacy_row_without_state_reads_pending_and_one_list_anchors_one_revision(self):
     with reviewer() as (fx, tenant):

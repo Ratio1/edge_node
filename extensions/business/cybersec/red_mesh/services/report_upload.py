@@ -19,6 +19,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from ..attestation_v2 import anchor_event
@@ -36,6 +37,9 @@ SWEEP_LIMIT = 20  # pending revisions anchored per sweep
 LIST_SWEEP_LIMIT = 1  # a list waits on at most one anchor (peer timeouts add up; Navigator aborts at 120 s); the next list takes the next
 KIND = "redmesh_signed_report"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_ANCHORING = set()  # revision keys being anchored by this process; a second anchor of one skips
+_UNCONFIRMED = {}  # revision guard -> the status this process wrote without confirmation; the sweep treats it as due
+_ANCHORING_GUARD = threading.Lock()  # guards both sets; cleared per job on purge
 _CONFIRMED_HASHES = set()  # simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
 _CHILD = Path(__file__).parents[1] / "report_identify.py"  # a script path, replaced in tests; red_mesh has no package init
 
@@ -240,11 +244,30 @@ def _anchor_row(owner, row):
   read and to write, never across the anchor's network calls; the write re-checks the row, so a purge that ran
   meanwhile is not undone and a racing anchor is not overwritten."""
   hkey, key = _hkeys(owner)[1], f"{row['job_id']}:{row['pass_nr']}:{row['revision']}"
+  guard = (hkey, row["tenant_id"], key)
+  with _ANCHORING_GUARD:
+    if guard in _ANCHORING:
+      return row  # another thread is anchoring this revision; the row stays as it is
+    _ANCHORING.add(guard)
+  try:
+    return _anchor_guarded(owner, row, hkey, key, guard)
+  finally:
+    with _ANCHORING_GUARD:
+      _ANCHORING.discard(guard)
+
+
+def _due(row, guard):
+  """A revision to anchor: `pending`, or still in the status this process wrote without confirmation."""
+  state = row.get("anchor_state", "pending")
+  with _ANCHORING_GUARD:
+    return state == "pending" or _UNCONFIRMED.get(guard) == state
+
+
+def _anchor_guarded(owner, row, hkey, key, guard):
   try:
     with _submission_lock(owner, row["job_id"], "report_signed"):
       current = owner.chainstore_hget(hkey=hkey, key=key)
-    if not isinstance(current, dict) or current.get("anchor_state", "pending") != "pending" \
-        or current.get("tenant_id") != row["tenant_id"]:
+    if not isinstance(current, dict) or not _due(current, guard) or current.get("tenant_id") != row["tenant_id"]:
       return current if isinstance(current, dict) else row
     signer = (row.get("signers") or [{}])[0]
     anchored = anchor_event(
@@ -257,13 +280,17 @@ def _anchor_row(owner, row):
       current = owner.chainstore_hget(hkey=hkey, key=key)
       if not isinstance(current, dict):
         return row  # purged meanwhile: never re-create the row
-      if current.get("anchor_state", "pending") != "pending":
+      if not _due(current, guard):
         return current
       updated = {**current, "anchor_state": anchored["status"]}
       if owner.chainstore_hset(hkey=hkey, key=key, value=updated) is True:
+        with _ANCHORING_GUARD:
+          _UNCONFIRMED.pop(guard, None)
         return updated
-      # Unconfirmed: this node may hold the new state. Put `pending` back so the sweep retries the confirmation.
-      owner.chainstore_hset(hkey=hkey, key=key, value=current)
+      # Unconfirmed: this node may hold the new state, and no second confirmation wait may follow. Remember it:
+      # the sweep retries this revision (`anchor_event` is idempotent) until a write is confirmed.
+      with _ANCHORING_GUARD:
+        _UNCONFIRMED[guard] = updated["anchor_state"]
   except Exception as exc:  # noqa: BLE001 - the upload stands; the sweep retries
     if hasattr(owner, "P"):
       owner.P(f"signed report anchor deferred: {type(exc).__name__}", color="r")
@@ -275,8 +302,9 @@ def sweep_pending(owner, tenant_id, job_id=None, limit=SWEEP_LIMIT):
   without `anchor_state` (accepted before the anchor) counts as pending. Safe to repeat or race: `anchor_event`
   is idempotent per revision key and each row is re-read under its job lock."""
   rows = owner.chainstore_hgetall(hkey=_hkeys(owner)[1]) or {}
+  hkey = _hkeys(owner)[1]
   due = sorted((str(key), row) for key, row in rows.items() if isinstance(row, dict)
-               and row.get("tenant_id") == tenant_id and row.get("anchor_state", "pending") == "pending"
+               and row.get("tenant_id") == tenant_id and _due(row, (hkey, tenant_id, str(key)))
                and (job_id is None or row.get("job_id") == job_id))
   for _, row in due[:limit]:
     _anchor_row(owner, row)
@@ -351,6 +379,9 @@ def delete_job_signed_reports(owner, job_id):
   not confirmed or a row still reads; `"unobservable"` when the read back cannot see the rows."""
   confirmed, tombstoned = True, False
   forget_confirmed_hashes(job_id)
+  with _ANCHORING_GUARD:
+    for guard in [g for g in _UNCONFIRMED if g[2].startswith(f"{job_id}:")]:
+      del _UNCONFIRMED[guard]
   for hkey in _hkeys(owner):
     rows = owner.chainstore_hgetall(hkey=hkey)
     if not isinstance(rows, dict):
