@@ -19,6 +19,10 @@ class TriageStoreError(RuntimeError):
   """CStore did not confirm a triage state or audit write (`chainstore_hset` returned other than True)."""
 
 
+class AttestationStoreError(RuntimeError):
+  """CStore did not confirm an attestation outbox write (`chainstore_hset` returned other than True)."""
+
+
 RUNNING_JOB_REQUIRED_FIELDS = {
   "job_id",
   "job_status",
@@ -66,6 +70,22 @@ class JobStateRepository:
 
   def host_triage_audit_hkey(self, tenant_id):
     return f"{self.owner.cfg_instance_id}:triage:audit:{self._scope_part(tenant_id)}"
+
+  # RM-337 anchor outbox: one hkey per tenant, so a read never touches another tenant's rows.
+  def attest_hkey(self, tenant_id):
+    return f"{self.owner.cfg_instance_id}:attest:t:{self._scope_part(tenant_id)}"
+
+  def get_attest(self, tenant_id, key):
+    return self.owner.chainstore_hget(hkey=self.attest_hkey(tenant_id), key=key)
+
+  def list_attest(self, tenant_id):
+    """Every field of one tenant's outbox hkey (anchor rows and event-key index entries)."""
+    return self.owner.chainstore_hgetall(hkey=self.attest_hkey(tenant_id)) or {}
+
+  def put_attest(self, tenant_id, key, value):
+    if self.owner.chainstore_hset(hkey=self.attest_hkey(tenant_id), key=key, value=value) is not True:
+      raise AttestationStoreError("Attestation outbox write was not confirmed")
+    return value
 
   @staticmethod
   def _scope_part(value):

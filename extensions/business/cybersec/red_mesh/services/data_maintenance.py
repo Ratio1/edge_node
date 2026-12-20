@@ -48,6 +48,7 @@ _CID = re.compile(r"(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{58,})\Z")
 _FILENAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 _TENANT_STATUS_HKEY = re.compile(r":integrations:(tn_[0-9a-f-]{36})\Z")
 # RM-169 step 4a: host-scoped finding triage and its audit log, one hkey per tenant (not per job).
+_TENANT_ATTEST_HKEY = re.compile(r":attest:t:(tn_[0-9a-f-]{36})\Z")  # RM-337 anchor outbox, one hkey per tenant
 _TENANT_TRIAGE_HKEY = re.compile(r":triage:(t|audit):(tn_[0-9a-f-]{36})\Z")
 # Keys that hold a file reference. `ref` is a tenant document; `cid` a rulebook submission.
 _REFERENCE_KEYS = frozenset({"cid", "ref", "secret_ref", "model_provider_secret_ref", "authorization_ref"})
@@ -265,7 +266,8 @@ class Inventory:
     names.append(f"{self._instance}:integrations")
     names.extend(f"{self._instance}:integrations:{tenant}" for tenant in self.tenant_ids())
     for tenant in self.tenant_ids():
-      names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}"])
+      names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}",
+                    f"{self._instance}:attest:t:{tenant}"])
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
     names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
@@ -279,7 +281,8 @@ class Inventory:
     prefix = f"{self._instance}:integrations:"
     return (hkey in self.hkeys()
             or hkey.startswith(prefix) and _TENANT_STATUS_HKEY.match(hkey[len(self._instance):]) is not None
-            or self._triage_tenant(hkey) is not None)
+            or self._triage_tenant(hkey) is not None
+            or self._attest_tenant(hkey) is not None)
 
   def is_account_hkey(self, hkey):
     return hkey == self._account_hkey
@@ -434,6 +437,13 @@ class Inventory:
     match = _TENANT_TRIAGE_HKEY.fullmatch(hkey[len(self._instance):])
     return (match.group(1), match.group(2)) if match else None
 
+  def _attest_tenant(self, hkey):
+    """Tenant id of an RM-337 anchor-outbox hkey of this instance, else None."""
+    if not isinstance(hkey, str) or not hkey.startswith(self._instance):
+      return None
+    match = _TENANT_ATTEST_HKEY.fullmatch(hkey[len(self._instance):])
+    return match.group(1) if match else None
+
   def _triage_class(self, kind, tenant_id, field, value):
     """A row is current while its tenant is live, its field names a host and finding, and the value has the
     shape and identity the writer stores; with the tenant gone it is an orphan (or old when the tenant row is
@@ -485,6 +495,8 @@ class Inventory:
     triage = self._triage_tenant(hkey)
     if triage:
       return self._triage_class(*triage, field, value)
+    if self._attest_tenant(hkey) is not None:
+      return (CURRENT, "") if isinstance(value, dict) else (OLD, "unrecognized")
     if hkey == f"{self._instance}:node_info":
       return (CURRENT, "") if isinstance(value, dict) and set(value) == {"ip", "published_at"} else (OLD, "unrecognized")
     if hkey in self.ledgers():

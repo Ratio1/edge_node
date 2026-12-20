@@ -1,0 +1,54 @@
+"""Where an anchor goes. The real sender (keys, nonces, chain) is RM-344; this phase ships the interface and a fake."""
+
+
+class SinkTransientError(RuntimeError):
+  """The send did not happen (network, nonce, gas): try again later."""
+
+
+class SinkReverted(RuntimeError):
+  """The chain refused the anchor for a reason that a retry cannot change."""
+
+
+class SinkDuplicate(RuntimeError):
+  """The hash was already sent or anchored (`AlreadyAnchored`): confirm it, never resend."""
+
+
+class AnchorSink:
+  def send(self, hash_hex, category, event_type, item_type):
+    """Submit one anchor; returns a tx hash. Raises SinkTransientError, SinkReverted or SinkDuplicate."""
+    raise NotImplementedError
+
+  def confirm(self, hash_hex):
+    """True only when the chain state holds the hash (`anchoredAt[hash] != 0`). A tx hash never counts."""
+    raise NotImplementedError
+
+
+class FakeAnchorSink(AnchorSink):
+  """In-memory chain: `send` accepts, `mine` confirms. Set `transient`, `revert` or send twice to try the rest."""
+
+  def __init__(self):
+    self.accepted = {}   # hash -> codes, sent but not mined
+    self.chain = {}      # hash -> codes, confirmed
+    self.sends = []      # every send that was accepted
+    self.transient = 0   # next N sends raise SinkTransientError
+    self.revert = False  # next send raises SinkReverted
+
+  def send(self, hash_hex, category, event_type, item_type):
+    if self.transient > 0:
+      self.transient -= 1
+      raise SinkTransientError("fake sink unavailable")
+    if self.revert:
+      self.revert = False
+      raise SinkReverted("fake sink reverted")
+    if hash_hex in self.accepted or hash_hex in self.chain:
+      raise SinkDuplicate(hash_hex)
+    self.accepted[hash_hex] = (category, event_type, item_type)
+    self.sends.append(hash_hex)
+    return f"0x{len(self.sends):064x}"
+
+  def mine(self):
+    self.chain.update(self.accepted)
+    self.accepted.clear()
+
+  def confirm(self, hash_hex):
+    return hash_hex in self.chain

@@ -284,12 +284,24 @@ class TestDataMaintenance(unittest.TestCase):
     # `:triage:t:{tenant}` is a per-tenant family like `:integrations:{tenant}`: the tenant names are asserted below.
     self.assertIn(":triage:t", built)
     built.discard(":triage:t")
+    # RM-337 `:attest:t:{tenant}` (anchor outbox) is per-tenant in the same way.
+    self.assertIn(":attest:t", built)
+    built.discard(":attest:t")
     hkeys = self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]
     names = {item["hkey"] for item in hkeys}
     self.assertEqual({JOBS + suffix for suffix in built} - names, set())
     self.assertLessEqual({JOBS, TENANCY, COMPLIANCE, "deployment:auth", f"{JOBS}:integrations:{self.tenant}",
-                          f"{JOBS}:triage:t:{self.tenant}", f"{JOBS}:triage:audit:{self.tenant}"}, names)
+                          f"{JOBS}:triage:t:{self.tenant}", f"{JOBS}:triage:audit:{self.tenant}",
+                          f"{JOBS}:attest:t:{self.tenant}"}, names)
     self.assertEqual([item["hkey"] for item in hkeys if item["account"]], ["deployment:auth"])
+
+  def test_attest_outbox_rows_are_classified(self):
+    hkey = f"{JOBS}:attest:t:{self.tenant}"
+    self.put(hkey, "ab" * 32, {"status": "queued"})
+    self.put(hkey, "ek:k1", {"hash": "ab" * 32})
+    self.put(hkey, "junk", "not a dict")
+    found = {key[1]: (row["class"], row["reason"]) for key, row in self.scan().items() if key[0] == hkey}
+    self.assertEqual(found, {"ab" * 32: ("current", ""), "ek:k1": ("current", ""), "junk": ("old", "unrecognized")})
 
   def test_host_triage_rows_are_registered_classified_and_restorable(self):
     # RM-169 step 4a: one hkey per tenant, field `host\x1ffinding_id`; no job owns a row.
