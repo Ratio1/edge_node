@@ -176,10 +176,13 @@ def in_force(blocks):
 
 
 def contract_entry(contract_id, contract, generated, effective, nodes, supersedes, superseded_by, archived=False):
-  """One entry of the member-visible `contracts` list: hashes and dates, never a file name or ref."""
+  """One entry of the member-visible `contracts` list: hashes and dates, never a file name or ref.
+  RM-343: a node whose IP the pack printed carries it as `ip`."""
+  node_ips = (generated or {}).get("node_ips") or {}
   return {"contractId": contract_id, "state": "archived" if archived else "active", "sha256": contract["sha256"],
           "effectiveFrom": effective.get("effective_from"), "effectiveUntil": effective.get("effective_until"),
-          "nodes": [{"nodeAddress": entry["node_address"], "mode": entry["mode"]} for entry in nodes],
+          "nodes": [{"nodeAddress": entry["node_address"], "mode": entry["mode"],
+                    **({"ip": node_ips[entry["node_address"]]} if entry["node_address"] in node_ips else {})} for entry in nodes],
           "generatedSha256": None if generated is None else generated["sha256"],
           "supersedes": supersedes, "supersededBy": superseded_by}
 

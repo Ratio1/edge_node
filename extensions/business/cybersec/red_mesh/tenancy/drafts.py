@@ -18,6 +18,7 @@ from .assets import normalize_name, valid_digest
 from .contacts import valid_email, valid_phone
 from .engagements import valid_doc_ref
 from .identity import canonical_account_id
+from .deployment_nodes import global_ip
 from .nodes import NODE_ASSIGNMENT_MODES, valid_node_address
 
 DOCUMENT_KINDS = ("contract", "framework_agreement", "data_handling")
@@ -162,6 +163,13 @@ def normalize_nodes(value):
                 key=lambda entry: entry["node_address"])
 
 
+def valid_node_ips(value, nodes):
+  """RM-343: `{node_address: ip}` the pack printed, for planned nodes only, each a global IP; a node
+  whose IP was not known when the pack was made has no entry. A non-empty object."""
+  return (isinstance(value, dict) and bool(value) and set(value) <= {entry["node_address"] for entry in nodes}
+          and all(isinstance(ip, str) and global_ip(ip) == ip for ip in value.values()))
+
+
 def normalize_legal(value, current):
   """A partial change: only the keys sent are replaced."""
   if not isinstance(value, dict) or any(key not in LEGAL_ALL_FIELDS for key in value):
@@ -239,14 +247,18 @@ def valid_generated(value, with_nodes=False):
   """The `generated` block: the stored ref of the unsigned pack plus its baseline stamps, or null.
   RM-127: `with_nodes` (the tenant contract) also allows `nodes`, the non-empty node plan the pack
   printed, in the `normalize_nodes` shape; a block written before RM-127 has none. RM-249: and the
-  amendment `note` it printed (absent when none)."""
+  amendment `note` it printed (absent when none). RM-343: and `node_ips`, the IP the pack printed per node
+  (absent on a pack from before RM-343 and when no node's IP was known; `normalize_nodes` is untouched, the plan
+  is not the IP)."""
   nodes = isinstance(value, dict) and with_nodes and "nodes" in value
   note = nodes and "note" in value
+  node_ips = nodes and "node_ips" in value
   return (value is None
           or (isinstance(value, dict) and set(value) == {*DOC_REF_KEYS, *_GENERATED_FIELDS, *(("nodes",) if nodes else ()),
-                                                          *(("note",) if note else ())}
+                                                          *(("note",) if note else ()), *(("node_ips",) if node_ips else ())}
               and (not nodes or (bool(value["nodes"]) and _same(normalize_nodes, value["nodes"])))
               and (not note or (value["note"] is not None and _same(normalize_note, value["note"])))
+              and (not node_ips or valid_node_ips(value["node_ips"], value["nodes"]))
               and valid_doc_ref({key: value[key] for key in DOC_REF_KEYS})
               and value["mime"] == "application/pdf" and valid_digest(value["snapshot_sha256"])
               and all(_nonempty_text(value[key]) for key in ("generated_at", "generated_by"))))

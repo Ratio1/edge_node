@@ -20,7 +20,7 @@ from .policy import (PLATFORM_ROLES, TENANT_LOCAL_ROLES, TenantPolicyContext, au
 from .execution import CurrentExecutionFacts, ExecutionBinding, ResolvedExecutionContext
 from .ports import TenantStoreError
 from .nodes import NODE_ASSIGNMENT_MODES, node_assignment_mode, valid_node_address
-from .deployment_nodes import named_entry, node_readiness
+from .deployment_nodes import global_ip, ip_reason, named_entry, node_readiness
 from .assets import canonical_digest, normalize_name, valid_digest
 from .integrations import integration_ids, valid_integration_id
 from .engagements import (MAX_ENGAGEMENT_DOCUMENTS, SUSPEND_STATE_KEYS, EngagementInvalid, document_id_for, engagement_hash,
@@ -168,7 +168,10 @@ def _contract_nodes(tenant):
 
 
 # RM-211: what `_engagement_launch_set` read: see its docstring.
-LaunchSet = namedtuple("LaunchSet", "considered reasons fixed active peers")
+LaunchSet = namedtuple("LaunchSet", "considered reasons fixed active peers directory node_ips")
+# RM-343: the reasons a node's current IP does not match its contract's pack; the launch refusal and the
+# node rows carry the contract and current IP for them.
+IP_REASONS = ("ip_changed", "ip_unknown")
 
 
 def _contract_sha256s(tenant):
@@ -414,6 +417,10 @@ class TenantAdministrationService:
         raise AdministrationDenied(409, "scope_conflict")
       documents = {"contract": contract, **{kind: terms[kind] for kind in _TENANT_DOCUMENT_KINDS[1:] if kind in terms}}
       self._first_preparation_documents(documents)
+      # RM-343: a pack IP that has drifted refuses before the marker, receipt, reservation or tenant is written;
+      # `activate_tenant` checks again, since the IP can drift between the two calls.
+      generated = terms.get("contract_generated") or {}
+      self._refuse_node_ip_drift(generated.get("nodes") or [], generated.get("node_ips") or {})
       if draft is not None and draft["activation"] is None:
         # The marker goes before the receipt, so every receipt of a draft has one.
         self.store.put("tenant_draft", draft["draft_id"], record={
@@ -536,10 +543,23 @@ class TenantAdministrationService:
         admin = self._initial_admin(receipt["initial_admin_id"], receipt["initial_admin_generation"])
         if TenantMembership("tenant_admin", receipt["tenant_id"]) not in admin.tenant_memberships:
           raise AdministrationDenied(409, "initial_admin_required")
+      self._refuse_node_ip_drift(_contract_nodes(tenant), self._contract_lineage(tenant, _contract_in_force(tenant))[3])
       self._assign_contract_nodes(creator, tenant, _contract_nodes(tenant))
       tenant = {**tenant, "active": True}
       self.store.put("tenant", receipt["tenant_id"], record=tenant)
     return self._detail(tenant, creator)
+
+  def _refuse_node_ip_drift(self, nodes, node_ips):
+    """RM-343: before any write, each planned node whose pack printed an IP must publish that IP now
+    (`ip_changed`, or `ip_unknown` when nothing fresh is published). A legacy contract (no `node_ips`,
+    pre-upgrade drafts too) is not refused: the console shows "IP not certified"."""
+    addresses = [entry["node_address"] for entry in nodes if entry["node_address"] in node_ips]
+    directory = self._node_directory(addresses)
+    failures = [{"nodeAddress": address, "reason": reason, "contractIp": node_ips[address], "currentIp": current}
+                for address in addresses
+                if (reason := ip_reason(node_ips[address], current := named_entry(directory, address)["ip"]))]
+    if failures:
+      raise AdministrationDenied(409, "node_ip_mismatch", nodes=failures)
 
   def _assign_contract_nodes(self, account, tenant, nodes, check_only=False):
     """RM-127: assign every node the contract printed, before the tenant turns active. All are checked
@@ -806,17 +826,22 @@ class TenantAdministrationService:
     engagement carries (the one in force: an archived one is refused before). A contract with no node
     list (one-step tenant, pack before RM-127; only `c_1` can lack one) lends its active assignments.
     Returns a `LaunchSet`: the addresses listed, `{address: reason or None}`, whether the contract
-    lists nodes, the active assignment addresses (the one assignment read) and the configured peers (the one peer read)."""
+    lists nodes, the active assignment addresses (the one assignment read), the configured peers (the one peer read),
+    the node directory of the addresses listed (the one read) and the IPs the contract's pack printed.
+    RM-343 reason precedence: not_assigned, draining, not_a_peer, ip_changed or ip_unknown (a recorded IP
+    only), then the RM-165 egress reasons."""
     own_id = self._engagement_contract(tenant, row["contract_sha256"])[0]
-    listed = [entry["node_address"] for entry in self._contract_lineage(tenant, own_id)[2]]
+    _, _, entries, node_ips = self._contract_lineage(tenant, own_id)
+    listed = [entry["node_address"] for entry in entries]
     assigned = {assignment["node_address"]: assignment
                 for assignment in self.store.list_node_assignments(tenant["tenant_id"])}
     peers = self._configured_peers()
     fixed = bool(listed)
     considered = listed if fixed else sorted(address for address, assignment in assigned.items() if assignment["active"])
     # RM-165: with declared source IPs, a node's published egress IP must be one of them (self-reported, O3).
+    # RM-343: the one directory read also names the nodes and shows their IPs.
     declared = row.get("declared_source_ips")
-    directory = self._node_directory(considered) if declared else {}
+    directory = self._node_directory(considered)
 
     def reason(address):
       assignment = assigned.get(address)
@@ -826,12 +851,17 @@ class TenantAdministrationService:
         return "draining"
       if address not in peers:
         return "not_a_peer"
+      # RM-343: before the egress reasons; the IP is the one the contract's pack printed (none: legacy, no check).
+      egress = named_entry(directory, address)["ip"]
+      drift = ip_reason(node_ips.get(address), egress)
+      if drift:
+        return drift
       if declared:
-        egress = named_entry(directory, address)["ip"]
         return "egress_unknown" if egress is None else None if egress in declared else "egress_not_declared"
       return None
     return LaunchSet(considered, {address: reason(address) for address in considered}, fixed,
-                     {address for address, assignment in assigned.items() if assignment["active"]}, peers)
+                     {address for address, assignment in assigned.items() if assignment["active"]}, peers,
+                     directory, node_ips)
 
   def _launch_refusal_nodes(self, launch, refused):
     """RM-211: `[{nodeAddress, reason[, alias]}]` for the refused addresses. The alias is added only
@@ -845,24 +875,33 @@ class TenantAdministrationService:
         "not_in_contract" if launch.fixed else "not_assigned")}
       if address in known:
         node["alias"] = named_entry(directory, address)["alias"]
+      if node["reason"] in IP_REASONS:
+        node.update(self._node_ip_facts(launch.node_ips, launch.directory, address))
       nodes.append(node)
     return nodes
+
+  @staticmethod
+  def _node_ip_facts(node_ips, directory, address):
+    """RM-343: `{contractIp, currentIp}` of a node whose contract recorded an IP; nothing for a legacy one."""
+    return ({"contractIp": node_ips[address], "currentIp": named_entry(directory, address)["ip"]}
+            if address in node_ips else {})
 
   @_endpoint
   def get_engagement_launch_nodes(self, actor, tenant_id, engagement_id):
     """RM-211: the launch set of one engagement, for the new-task picker: its contract's nodes, each
-    `{nodeAddress, alias, tags, eligible, reason, readiness}` (readiness: RM-212); a node-less contract
+    `{nodeAddress, alias, tags, eligible, reason, readiness}` (readiness: RM-212; RM-343: and `contractIp`,
+    `currentIp` for a node whose contract recorded an IP); a node-less contract
     lists the assignments it considered. Assigned nodes outside the contract are not listed. Same
     checks as admission."""
     tenant, _, row, _ = self._execution_entry_for_account(
       self._actor(actor), tenant_id, engagement_id, None, with_entry=False)
     self._execution_engagement(tenant, row, None)
     launch = self._engagement_launch_set(tenant, row)
-    considered, reasons = launch.considered, launch.reasons
-    directory = self._node_directory(considered)
+    considered, reasons, directory = launch.considered, launch.reasons, launch.directory
     return {"tenantId": tenant_id, "engagementId": row["engagement_id"],
             "nodes": [{"nodeAddress": address, **{key: value for key, value in named_entry(directory, address).items()
                                                   if key != "ip"},
+                       **self._node_ip_facts(launch.node_ips, directory, address),
                        "readiness": node_readiness(directory, address, address in launch.peers),
                        "eligible": reasons[address] is None, "reason": reasons[address]} for address in considered]}
 
@@ -959,9 +998,11 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "invalid_request")
     selected = list(selected_peers) if selected_peers else sorted(eligible)
     if not selected or not set(selected).issubset(eligible):
-      # RM-211: the refusal names the nodes, so the caller can tell which one is wrong.
-      raise AdministrationDenied(400, "ineligible_node", nodes=self._launch_refusal_nodes(
-        launch, [address for address in selected if address not in eligible]))
+      # RM-211: the refusal names the nodes, so the caller can tell which one is wrong. RM-343: a default
+      # launch with nothing eligible names the nodes held back by their IP.
+      refused_nodes = [address for address in selected if address not in eligible] or [
+        address for address in launch.considered if launch.reasons[address] in IP_REASONS]
+      raise AdministrationDenied(400, "ineligible_node", nodes=self._launch_refusal_nodes(launch, refused_nodes))
     try:
       return ResolvedExecutionContext({"namespace": self.store.namespace, "tenant_id": tenant_id,
         **self._entry_facts(row, entry), "actor_id": account.account_id,
@@ -1104,6 +1145,15 @@ class TenantAdministrationService:
             if listed and node["state"] == "assigned" and node["nodeAddress"] not in listed else node
             for node in nodes if node is not None]
 
+  @staticmethod
+  def _tenant_node_ip(node, node_ips, directory):
+    """RM-343: `contractIp` and `ipReason` of a held node whose contract in force recorded an IP; `reason`
+    stays "retired", and the current IP is the row's existing `ip`."""
+    address = node["nodeAddress"]
+    if address not in node_ips or node["state"] == "retired":
+      return {}
+    return {"contractIp": node_ips[address], "ipReason": ip_reason(node_ips[address], named_entry(directory, address)["ip"])}
+
   @_endpoint
   def get_tenant_nodes(self, actor, tenant_id):
     tenant, account = self._authorized_tenant(actor, tenant_id)
@@ -1112,6 +1162,7 @@ class TenantAdministrationService:
     directory = self._node_directory(node["nodeAddress"] for node in nodes)
     # RM-127: a tenant whose contract lists its nodes keeps them; amendments will change them.
     fixed = bool(_contract_nodes(tenant))
+    node_ips = self._contract_lineage(tenant, _contract_in_force(tenant))[3]
     # RM-212: readiness; an unreadable peer list leaves `inDeployment` null, it does not fail the read.
     try:
       peers = self._configured_peers()
@@ -1119,7 +1170,8 @@ class TenantAdministrationService:
       peers = None
     return {"tenantId": tenant_id,
             "nodes": [{**node, **named_entry(directory, node["nodeAddress"]), "readiness": node_readiness(
-              directory, node["nodeAddress"], None if peers is None else node["nodeAddress"] in peers)}
+              directory, node["nodeAddress"], None if peers is None else node["nodeAddress"] in peers),
+                       **self._tenant_node_ip(node, node_ips, directory)}
                       for node in nodes],
             "canManageAssignments": not fixed and authorize_tenant_operation(
               account, "node_assignments:manage", TenantPolicyContext(
@@ -1272,15 +1324,17 @@ class TenantAdministrationService:
 
   @staticmethod
   def _contract_lineage(tenant, contract_id):
-    """RM-133 step 3: `(exists, superseded_by, nodes)` of one contract of the set, `c_1` included."""
+    """RM-133 step 3: `(exists, superseded_by, nodes, node_ips)` of one contract of the set, `c_1` included.
+    RM-343: `node_ips` is `{address: ip}` the pack printed; empty for a legacy contract."""
     if contract_id == tenant_contracts.FIRST_CONTRACT_ID:
       if tenant.get("contract") is None:
-        return False, None, []
-      return True, tenant.get("contract_superseded_by"), list((tenant.get("contract_generated") or {}).get("nodes") or ())
+        return False, None, [], {}
+      generated = tenant.get("contract_generated") or {}
+      return True, tenant.get("contract_superseded_by"), list(generated.get("nodes") or ()), dict(generated.get("node_ips") or {})
     block = _contract_blocks(tenant).get(contract_id)
     if block is None:
-      return False, None, []
-    return True, block["superseded_by"], list(block["nodes"])
+      return False, None, [], {}
+    return True, block["superseded_by"], list(block["nodes"]), dict((block["contract_generated"] or {}).get("node_ips") or {})
 
   def _contracts_dto(self, tenant):
     """RM-133: the member-visible contract list, `c_1` synthesized from the tenant's own fields,
@@ -3355,7 +3409,7 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "invalid_request") from None
     if nodes != row["nodes"] or (contract_id and note != row.get("note")):
       raise AdministrationDenied(409, "draft_changed")
-    return {"accountId": account.account_id, "nodes": nodes, "note": note}
+    return {"accountId": account.account_id, "nodes": nodes, "note": note, "node_ips": self._snapshot_node_ips(snapshot)}
 
   def _pack_snapshot(self, row, snapshot):
     """RM-252: the contract and nodes an engagement pack's snapshot printed, refused (`draft_changed`)
@@ -3407,6 +3461,13 @@ class TenantAdministrationService:
     return {entry["asset_id"]: printed_scope[entry["asset_id"]] for entry in row["assets"]}
 
   @staticmethod
+  def _snapshot_node_ips(snapshot):
+    """RM-343: `{address: ip}` of the snapshot's planned nodes whose printed `ip` is a global address; None
+    when no node has one. Already shape-checked by `_snapshot_nodes`."""
+    ips = {entry["nodeAddress"]: global_ip(entry.get("ip")) for entry in json.loads(snapshot).get("nodes", [])}
+    return {address: ip for address, ip in ips.items() if ip is not None} or None
+
+  @staticmethod
   def _snapshot_nodes(snapshot):
     """RM-127: the snapshot's `nodes` (`[{nodeAddress, mode, ...}]`, the console's names and IPs
     beside them) as the draft stores its plan; an absent list is empty, a malformed one invalid."""
@@ -3420,7 +3481,7 @@ class TenantAdministrationService:
   @_endpoint
   def attach_generated_document(self, actor, draft_id, engagement_draft_id, document_kind, document, snapshot_sha256,
                                 generated_at, nodes=None, tenant_id=None, contract_id=None, note=None,
-                                pack_contract=None, pack_scope=None, pack_roe=None):
+                                pack_contract=None, pack_scope=None, pack_roe=None, node_ips=None):
     """Write the `generated` block (the stored ref plus the baseline stamps; `uploaded_by` and
     `generated_by` are the generating admin) and set the item `generated`, from `missing`,
     `generated` or `awaiting_signature` (never from `signed`). Answers the row and the ref of the
@@ -3437,6 +3498,9 @@ class TenantAdministrationService:
       generated["nodes"] = nodes
       if note is not None:
         generated["note"] = note
+      # RM-343: the IPs the pack printed, the baseline activation and launch compare with.
+      if node_ips is not None:
+        generated["node_ips"] = node_ips
     if (not drafts.valid_generated(generated, with_nodes=with_nodes)
         or generated["uploaded_by"] != account.account_id):
       raise AdministrationDenied(400, refusal)
@@ -3683,7 +3747,7 @@ class TenantAdministrationService:
       raise AdministrationDenied(400, "supersedes_required")
     if not tenant_contracts.valid_contract_id(supersedes):
       raise AdministrationDenied(400, "contract_unknown")
-    exists, _, nodes = self._contract_lineage(tenant, supersedes)
+    exists, _, nodes, _ = self._contract_lineage(tenant, supersedes)
     if not exists:
       raise AdministrationDenied(400, "contract_unknown")
     if supersedes != _contract_in_force(tenant):
@@ -3871,6 +3935,7 @@ class TenantAdministrationService:
     for entry in row["nodes"]:
       self._refuse_own_node(tenant_id, entry)
     self._assign_contract_nodes(account, tenant, row["nodes"], check_only=True)
+    self._refuse_node_ip_drift(row["nodes"], row["generated"].get("node_ips") or {})
     for item in self.store.list_node_assignments(tenant_id)[:1]:  # one job read, so the release step cannot fail on it
       self._tenant_node_has_jobs(tenant_id, item["node_address"])
     drafts_ = self._amendment_copies(tenant_id, row["contract_id"])
