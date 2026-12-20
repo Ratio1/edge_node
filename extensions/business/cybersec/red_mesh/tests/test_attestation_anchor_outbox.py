@@ -339,7 +339,31 @@ class TestOutbox(unittest.TestCase):
     self.owner.confirm_writes = True
     before = self.owner.chainstore_hset_calls
     event(self.owner, event_key="k")
-    self.assertEqual(self.owner.chainstore_hset_calls - before, 2)  # index and row, each confirmed
+    self.assertEqual(self.owner.chainstore_hset_calls - before, 4)  # tenant note, salt, row and index, each confirmed
+
+  def test_the_row_is_written_before_the_index_that_names_it(self):
+    order = []
+    real = self.owner.chainstore_hset
+    self.owner.chainstore_hset = lambda hkey, key, value, **kw: order.append(key[:3]) or real(hkey, key, value, **kw)
+    first = event(self.owner, event_key="k")
+    self.assertEqual(order[-2:], [first["hash"][:3], "ek:"])
+
+  def test_a_crash_between_the_row_and_the_index_leaves_one_row_that_is_sent_once(self):
+    real = self.owner.chainstore_hset
+    def crash(hkey, key, value, **kw):
+      if key == "ek:k":
+        raise TimeoutError("cstore")
+      return real(hkey, key, value, **kw)
+    self.owner.chainstore_hset = crash
+    with self.assertRaises(TimeoutError):
+      event(self.owner, event_key="k")
+    self.owner.chainstore_hset = real
+    drain(self.owner, self.sink, ["t1"])  # the orphan row is already on its way
+    again = event(self.owner, event_key="k")
+    drain(self.owner, self.sink, ["t1"])
+    self.assertEqual(len(list_anchors(self.owner, "t1", "job-1")), 1)
+    self.assertEqual(self.sink.sends, [again["hash"]])
+    self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "sent")  # not reset to queued
 
   def test_retry_of_a_sent_row_raises_when_the_rewrite_is_unconfirmed(self):
     first = event(self.owner, event_key="k")

@@ -715,6 +715,29 @@ class TestPurge(_ProfileCase):
     self.assertEqual({row["status"] for row in after.values()}, {"queued", "anchored"})  # the other person's and the anchored one stay
     self.assertEqual(len(after), 2)
 
+  def test_purge_erases_the_salt_entries_of_unanchored_anchors_and_the_emptied_tenant_entry_but_not_a_sent_ones(self):
+    self.queue_rows("other", 1)
+    self.queue_rows("tuser", 1, status="anchored")
+    rows = self.anchors()
+    salts, tenants = "jobs:attest:salts", "jobs:attest:tenants"
+    for number, row in enumerate(rows.values()):
+      self.store.data[(salts, "deployment\x1fk%d" % number)] = {
+        "salt": "aa", "occurred_at": "t", "hash": row["hash"], "account_id": row["account_id"]}
+    self.store.data[(salts, "deployment\x1forphan")] = {"salt": "bb", "occurred_at": "t", "hash": "ff" * 32, "account_id": "tuser"}
+    self.store.data[(tenants, "deployment")] = {"tenant_id": "deployment"}
+    self.deleting()
+    ok(self, self.purge())
+    left = {key[1] for key in self.store.data if key[0] == salts and self.store.data[key] is not None}
+    sent = next(row["hash"] for row in rows.values() if row["status"] == "anchored")
+    self.assertEqual({self.store.data[(salts, field)]["hash"] for field in left},
+                     {sent, next(row["hash"] for row in rows.values() if row["account_id"] == "other")})
+    self.assertIsNotNone(self.store.data.get((tenants, "deployment")))  # the other person's row keeps the hkey in use
+    self.store.data = {k: v for k, v in self.store.data.items() if not (k[0] == ATTEST_HKEY and v and v.get("account_id") in ("other", "tuser"))}
+    self.store.data[(tenants, "deployment")] = {"tenant_id": "deployment"}
+    self.deleting()
+    ok(self, self.purge())
+    self.assertIsNone(self.store.data.get((tenants, "deployment")))
+
   def test_a_failed_body_delete_keeps_the_row_and_the_retry_deletes_body_and_row(self):
     self.deleting()
     real = self.r1fs.delete_file

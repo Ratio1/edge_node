@@ -1,9 +1,10 @@
 """Durable anchor outbox in CStore (one hkey per tenant) and the one entry point feature code uses."""
 import re
+import secrets
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..repositories.cstore import AttestationStoreError
@@ -86,22 +87,36 @@ def _anchor_event(owner, tenant_id, subject_id, category, event_type, item_type,
         store.put_attest(tenant_id, known["hash"], row)
         store.put_attest(tenant_id, _EVENT_KEY + str(event_key), known)
         return {"hash": row["hash"], "cid": row["cid"], "status": row["status"]}
+  salt = None
+  held = None
+  if event_key is not None:
+    # The salt and the time are fixed once per event key (stored below, before the row): a retry after a crash
+    # rebuilds the same body, so it finds the same hash and the same row, never a second row for one event.
+    held = store.get_salt(tenant_id, event_key)
+    if not (isinstance(held, dict) and isinstance(held.get("salt"), str) and isinstance(held.get("occurred_at"), str)):
+      held = {"salt": secrets.token_hex(32), "occurred_at": occurred_at or datetime.now(timezone.utc).isoformat()}
+    salt, occurred_at = held["salt"], held["occurred_at"]
   codes_ = (codes.resolve(codes.CATEGORY, category), codes.resolve(codes.EVENT_TYPE, event_type),
             codes.resolve(codes.ITEM_TYPE, item_type))
   body = build_body(category=codes_[0], event_type=codes_[1], item_type=codes_[2], tenant_id=tenant_id,
-                    subject_id=subject_id, node=owner.bc.eth_address, payload=payload,
+                    subject_id=subject_id, node=owner.bc.eth_address, payload=payload, salt=salt,
                     now=datetime.fromisoformat(occurred_at) if occurred_at else None)
   canonical = canonical_bytes(body)  # raises on a float or a non-string key before anything is written
   hash_hex = hash_body(canonical)
   cid = ArtifactRepository(owner).put_json(body)  # R1FS first
   if not cid:
     raise AttestationStoreError("Attestation body was not stored in R1FS")
+  store.note_attest_tenant(tenant_id)  # before its first row: the export finds the hkey of a tenant deleted since
+  if held is not None:
+    # confirmed, also when read back (maybe local only); the hash and account let an erasure find it
+    store.put_salt(tenant_id, event_key, {**held, "hash": hash_hex, "account_id": account_id})
   entry = {"hash": hash_hex, "cid": cid, "node": owner.ee_addr, "subject_id": subject_id,
            "category": codes_[0], "event_type": codes_[1], "item_type": codes_[2],
            "account_id": account_id, "created_at": int(time.time())}
   # The row first, then the index that names it: an index always has its row. A crash between the two leaves a row
-  # nothing names (the retry anchors the event under a new salt).
-  row = store.put_attest(tenant_id, hash_hex, _row(tenant_id, entry))
+  # the retry finds again (same salt, same hash) and keeps, so a row already sent is not reset to queued.
+  row = store.get_attest(tenant_id, hash_hex) if event_key is not None else None
+  row = store.put_attest(tenant_id, hash_hex, row if _is_row(hash_hex, row) else _row(tenant_id, entry))
   if event_key is not None:
     store.put_attest(tenant_id, _EVENT_KEY + str(event_key), entry)
   return {"hash": row["hash"], "cid": row["cid"], "status": row["status"]}
@@ -183,6 +198,7 @@ def erase_person(owner, tenant_id, account_id):
   metadata is identified by reading its body. Each anchor, under its lock and read again first: skipped when
   another node has sent it (its hash is on chain, so row and body stay), else marked `erasing` and failed (so
   nothing sends it) and its index entries `erased`, then the body deleted, then the index entries and the row.
+  Also removes the salt entries of those anchors and the tenant's registry entry once its hkey is empty.
   Returns the number erased; raises when a body cannot be read or a delete is not confirmed, so the caller
   retries (the erasure is idempotent)."""
   store, artifacts = JobStateRepository(owner), ArtifactRepository(owner)
@@ -215,6 +231,18 @@ def erase_person(owner, tenant_id, account_id):
       if isinstance(current, dict):
         store.delete_attest(tenant_id, key)
       erased += 1
+  # The salt of an anchor not yet sent names its hash and the person, so it goes with the anchor (also one whose
+  # row a crash never wrote); the salt of a sent anchor stays. Then the tenant's registry entry, once its hkey is empty.
+  sent = {key for key, value in rows.items() if _is_row(key, value) and value["status"] not in (QUEUED, FAILED)}
+  for field, salt in store.list_salts().items():
+    if (isinstance(salt, dict) and salt.get("account_id") == account_id and salt.get("hash") not in sent
+        and str(field).startswith(tenant_id + "\x1f")):
+      store.delete_salt(field)
+  # simplicity: an anchor queued for this tenant between this read and the registry delete is missed by the export
+  # until its next anchor notes the tenant again; revisit when RM-344 gives each tenant one writer.
+  # The `erased:` markers do not keep it: the only caller erases under the deployment tenant, which the export always names.
+  if not any(not str(key).startswith("erased:") and value is not None for key, value in store.list_attest(tenant_id).items()):
+    store.delete_attest_tenant(tenant_id)
   return erased
 
 

@@ -320,6 +320,16 @@ class TestDataMaintenance(unittest.TestCase):
     found = {key[1]: (row["class"], row["reason"]) for key, row in self.scan().items() if key[0] == hkey}
     self.assertEqual(found, {"ab" * 32: ("current", ""), "ek:k1": ("current", ""), "junk": ("old", "unrecognized")})
 
+  def test_the_outbox_of_a_deleted_drained_tenant_is_still_exported_through_the_tenant_registry(self):
+    gone = "tn_" + str(uuid4())  # no tenancy row names it: it was deleted after its anchors drained
+    hkey = f"{JOBS}:attest:t:{gone}"
+    self.put(hkey, "ab" * 32, {"status": "anchored", "cid": cid(5), "tenant_id": gone})
+    self.assertNotIn(hkey, {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]})
+    self.put(f"{JOBS}:attest:tenants", gone, {"tenant_id": gone})
+    names = {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]}
+    self.assertIn(hkey, names)
+    self.assertEqual({key[1] for key in self.scan() if key[0] == hkey}, {"ab" * 32})
+
   def test_the_deployment_attest_hkey_is_registered_classified_and_restorable(self):
     # RM-342: qualification anchors use tenant_id "deployment", not a `tn_` tenant.
     hkey = f"{JOBS}:attest:t:deployment"

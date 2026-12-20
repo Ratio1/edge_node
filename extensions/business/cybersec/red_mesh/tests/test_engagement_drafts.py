@@ -11,6 +11,7 @@ from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administratio
   CstoreTenantAdministrationStore,
 )
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
+from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy.engagements import scope_of
 from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
@@ -735,13 +736,14 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     self.assertEqual(len(self.engagement_rows()), 1)
     self.assertIsNotNone(self.stored_child(engagement_draft_id))
     self.assertEqual(self.events, [])
-    writes = len(self.store.writes)
+    writes, waiting = len(self.store.writes), len(JobStateRepository(self.plugin).list_intents())
     result = ok(self, self.plugin.activate_engagement_draft({"account_id": "other-sta"}, engagement_draft_id))
     self.assertEqual(result, {"engagementId": "en_" + engagement_draft_id[4:], "replayed": True})
     self.assertIsNone(self.stored_child(engagement_draft_id))
     self.assertEqual(len(self.engagement_rows()), 1)
-    # The replay removed the row (one tombstone) and queued the engagement's missing anchor (one intent); the anchor itself is the process loop's.
-    self.assertEqual(len(self.store.writes), writes + 2)
+    # The replay removed the row (one tombstone), queued the engagement's missing anchor (one intent) and wrote the intents
+    # already waiting again, confirmed; the anchor itself is the process loop's.
+    self.assertEqual(len(self.store.writes), writes + 2 + waiting)
     self.assertEqual(self.events, [])
     refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 404, "not_found")
 

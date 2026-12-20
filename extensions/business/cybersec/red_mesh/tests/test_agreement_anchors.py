@@ -134,6 +134,28 @@ class _AnchorCase(_SupportingCase):
 
 
 class TestActivationAnchors(_AnchorCase):
+  def test_an_activation_whose_intent_write_is_not_confirmed_is_refused_and_the_retry_queues_it(self):
+    draft_id = self.ready_without_admin(nodes=[SHARED_A])
+    request_id = str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    with patch.object(JobStateRepository, "put_intent", side_effect=AttestationStoreError("unconfirmed")):
+      refused(self, self.plugin.activate_tenant(self.actor, request_id), 503, "unavailable")
+    self.assertEqual(JobStateRepository(self.plugin).list_intents(), {})
+    tenant_id = ok(self, self.plugin.activate_tenant(self.actor, request_id))["tenantId"]
+    self.assertIn((ACTIVATED, CONTRACT, "c_1"), self.anchored(tenant_id))
+
+  def test_a_replayed_activation_writes_a_queued_intent_again_confirmed_instead_of_skipping_it(self):
+    draft_id = self.ready_without_admin(nodes=[SHARED_A])
+    request_id = str(uuid4())
+    ok(self, self.activate(draft_id, request_id))
+    tenant_id = ok(self, self.plugin.activate_tenant(self.actor, request_id))["tenantId"]
+    store = JobStateRepository(self.plugin)
+    queued = store.list_intents()
+    self.assertTrue(queued)
+    with patch.object(JobStateRepository, "put_intent", autospec=True) as put:
+      ok(self, self.plugin.activate_tenant(self.actor, request_id))
+    self.assertEqual({store.intent_field(tenant_id, call.args[2]) for call in put.call_args_list}, set(queued))
+
   def test_first_contract_its_slots_and_a_direct_engagement_anchor_once_with_the_contract_payloads(self):
     tenant_id = self.slots_tenant()
     contract = self.tenant_row(tenant_id)["contract"]
@@ -334,49 +356,58 @@ class TestLifecycleAnchors(_AnchorCase):
       self.plugin._agreement_reconcile_thread.join(10)
     self.assertEqual(self.delta(tenant_id, base, swept=False), [(SUSPENDED, ENGAGEMENT, engagement_id)])
 
-  def test_no_request_handler_waits_on_a_reconcile_or_an_anchor_write(self):
-    release = threading.Event()
-    blocking = lambda *args, **kwargs: release.wait(10)
+  def handler_calls(self):
+    """Each handler that queues an anchor intent: a setup that builds its own tenant and returns the call to make."""
     def lifecycle(name):
-      def call():
+      def setup():
         tenant_id, engagement_id, _ = self.tenant_with_engagement()
-        return getattr(self.plugin, name)(self.actor, tenant_id, engagement_id, "why")
-      return call
+        return lambda: getattr(self.plugin, name)(self.actor, tenant_id, engagement_id, "why")
+      return setup
     def stop_all():
       tenant_id, engagement_id, _ = self.tenant_with_engagement()
-      with patch(PLUGIN + ".serve_stop_all", lambda owner, data: data):
-        return self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt")
+      def call():
+        with patch(PLUGIN + ".serve_stop_all", lambda owner, data: data):
+          return self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt")
+      return call
     def activate_tenant():
       draft_id = self.ready_without_admin(nodes=[SHARED_A])
       request_id = str(uuid4())
       ok(self, self.activate(draft_id, request_id))
-      return self.plugin.activate_tenant(self.actor, request_id)
+      return lambda: self.plugin.activate_tenant(self.actor, request_id)
     def activate_contract():
       tenant_id, old_id = self.scenario()
       second = self.ready_contract(tenant_id, [SHARED_C])
       self.copy(tenant_id, old_id, second)
-      return self.activate_contract(tenant_id, second)
+      return lambda: self.activate_contract(tenant_id, second)
     def activate_engagement_draft():
+      draft_id = self.ready_child(self.plain_tenant())
+      return lambda: self.plugin.activate_engagement_draft(self.actor, draft_id)
+    def create_engagement():
       tenant_id = self.plain_tenant()
-      return self.plugin.activate_engagement_draft(self.actor, self.ready_child(tenant_id))
+      return lambda: self.engagement(tenant_id)
     def supporting(withdraw):
-      def call():
+      def setup():
         tenant_id, engagement_id, _ = self.tenant_with_engagement()
         request_id = str(uuid4())
         document_id = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["document"]["documentId"]
         if withdraw:
-          return self.withdraw(tenant_id, engagement_id, document_id)
-        return self.add(tenant_id, engagement_id, PNG_A, request_id=request_id)  # a replay
-      return call
-    handlers = {"activate_tenant": activate_tenant, "activate_tenant_contract": activate_contract,
-                "activate_engagement_draft": activate_engagement_draft,
-                "create_engagement": lambda: self.engagement(self.plain_tenant()),
-                "revoke_engagement": lifecycle("revoke_engagement"), "suspend_engagement": lifecycle("suspend_engagement"),
-                "resume_engagement": lifecycle("resume_engagement"), "stop_engagement_jobs": stop_all,
-                "add_supporting_document": supporting(False), "withdraw_supporting_document": supporting(True)}
+          return lambda: self.withdraw(tenant_id, engagement_id, document_id)
+        return lambda: self.add(tenant_id, engagement_id, PNG_A, request_id=request_id)  # a replay
+      return setup
+    return {"activate_tenant": activate_tenant, "activate_tenant_contract": activate_contract,
+            "activate_engagement_draft": activate_engagement_draft, "create_engagement": create_engagement,
+            "revoke_engagement": lifecycle("revoke_engagement"), "suspend_engagement": lifecycle("suspend_engagement"),
+            "resume_engagement": lifecycle("resume_engagement"), "stop_engagement_jobs": stop_all,
+            "add_supporting_document": supporting(False), "withdraw_supporting_document": supporting(True)}
+
+  def test_no_request_handler_waits_on_a_reconcile_or_an_anchor_write(self):
+    release = threading.Event()
+    blocking = lambda *args, **kwargs: release.wait(10)
+    handlers = self.handler_calls()
     try:
-      for name, call in handlers.items():
+      for name, setup in handlers.items():
         with self.subTest(handler=name):
+          call = setup()
           with patch.object(self.plugin, "_drain_agreement_intents", side_effect=blocking), \
                patch(PLUGIN + ".anchor_event", side_effect=blocking):
             started = time.monotonic()
@@ -384,6 +415,14 @@ class TestLifecycleAnchors(_AnchorCase):
             self.assertLess(time.monotonic() - started, 5)
     finally:
       release.set()
+
+  def test_every_handler_that_queues_an_intent_answers_503_and_replays_when_the_write_is_not_confirmed(self):
+    for name, setup in self.handler_calls().items():
+      with self.subTest(handler=name):
+        call = setup()
+        with patch.object(JobStateRepository, "put_intent", side_effect=AttestationStoreError("unconfirmed")):
+          refused(self, call(), 503, "unavailable")
+        self.assertNotEqual(call().get("status_code"), 503)  # the retry replays and queues
 
   def test_a_suspend_then_revoke_of_one_engagement_anchors_once_while_a_slow_drain_blocks_on_an_anchor(self):
     tenant_id = self.plain_tenant()

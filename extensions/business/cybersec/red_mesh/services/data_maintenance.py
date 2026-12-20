@@ -242,6 +242,11 @@ class Inventory:
     self._tenants = sorted(item for item in found if _TENANT_STATUS_HKEY.match(f":integrations:{item}"))
     return self._tenants
 
+  def _attest_tenants(self):
+    """Tenant ids the outbox registry names, whether or not the tenant still exists."""
+    return [field for field in self.rows(f"{self._instance}:attest:tenants")
+            if isinstance(field, str) and re.fullmatch(r"tn_[0-9a-f-]{36}", field)]
+
   def ledgers(self):
     """RM-121: `{hkey: (tenant_id, engagement_id, engagement_asset_id)}`, the finding-ledger hkey of
     every asset of every stored engagement row (hkey names cannot be listed). Fixed for the request,
@@ -269,9 +274,12 @@ class Inventory:
     names.append(f"{self._instance}:integrations")
     names.extend(f"{self._instance}:integrations:{tenant}" for tenant in self.tenant_ids())
     for tenant in self.tenant_ids():
-      names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}",
-                    f"{self._instance}:attest:t:{tenant}"])
+      names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}"])
+    for tenant in sorted({*self.tenant_ids(), *self._attest_tenants()}):  # a deleted, drained tenant keeps its outbox
+      names.append(f"{self._instance}:attest:t:{tenant}")
     names.append(f"{self._instance}:attest:t:deployment")  # RM-342: qualification anchors have no tenant
+    names.append(f"{self._instance}:attest:salts")  # RM-335: the salt of an anchor not yet written
+    names.append(f"{self._instance}:attest:tenants")  # RM-335: which tenants own an outbox hkey
     names.append(f"{self._instance}:attest:intents")  # RM-335: anchors a request queued for its node to write
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
@@ -502,7 +510,8 @@ class Inventory:
       return self._triage_class(*triage, field, value)
     if self._attest_tenant(hkey) is not None:
       return (CURRENT, "") if isinstance(value, dict) else (OLD, "unrecognized")
-    if hkey == f"{self._instance}:attest:intents":
+    if hkey in (f"{self._instance}:attest:intents", f"{self._instance}:attest:tenants",
+                f"{self._instance}:attest:salts"):
       return (CURRENT, "") if isinstance(value, dict) else (OLD, "unrecognized")
     if hkey == f"{self._instance}:node_info":
       return (CURRENT, "") if isinstance(value, dict) and set(value) == {"ip", "published_at"} else (OLD, "unrecognized")
