@@ -38,6 +38,8 @@ class _WebHardeningMixin:
     except Exception:
       pass
     try:
+      if getattr(self, "roe_strict", False):  # no extra verbs under roe_strict, as in the service phase
+        raise RuntimeError("canary off under roe_strict")
       canary = requests.request("XRMCANARY", base_url, timeout=self._target_timeout(3), verify=False)
       canary_refused = 400 <= canary.status_code < 500 or canary.status_code == 501  # a 500 is a fault, not a refusal
     except Exception:
@@ -415,7 +417,8 @@ class _WebHardeningMixin:
       allow = ", ".join(probe["allow"])
       if allow:
         verbs = ("PUT", "DELETE", "TRACE", "CONNECT") if probe["canary_refused"] and not handled else ("TRACE", "CONNECT")
-        risky = [method for method in verbs if method in allow.upper()]
+        listed = {v.strip() for v in allow.upper().split(",")}
+        risky = [method for method in verbs if method in listed]
         if risky:
           risky_str = ", ".join(risky)
           findings_list.append(Finding(

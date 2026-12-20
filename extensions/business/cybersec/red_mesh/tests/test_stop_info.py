@@ -73,6 +73,16 @@ class TestStopInfoAtEachStopSite(unittest.TestCase):
       maybe_finalize_pass(owner)
     self.assert_info(owner.job, "soft_stop", "user", None)
 
+  def test_soft_stop_after_a_partial_abort_pass_has_no_progress(self):
+    owner = EngagementOwner()
+    owner.job["job_status"] = "SCHEDULED_FOR_STOP"
+    owner.job["job_pass"] = 2
+    owner.current_allowed = False
+    partial = {"aborted": True, "empty": False, "abort_phase": "scanning", "abort_reason": "unreachable", "abort_reason_class": "host_failed"}
+    with patch("extensions.business.cybersec.red_mesh.services.finalization._pass_abort_state", return_value=partial):
+      maybe_finalize_pass(owner)
+    self.assert_info(owner.job, "soft_stop", "user", None)
+
   def test_pass_cap_stop_is_a_completed_pass(self):
     owner = EngagementOwner()
     owner.job["job_pass"] = MAX_CONTINUOUS_PASSES

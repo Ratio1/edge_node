@@ -732,7 +732,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
 
   if stop_scheduled:
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "soft_stop", "user", completed_pass=True)
-    if empty_abort:  # the pass scanned nothing: no 100%
+    if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
@@ -767,7 +767,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
 
   if job_pass >= MAX_CONTINUOUS_PASSES:
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "max_passes", "system", completed_pass=True)
-    if empty_abort:  # the pass scanned nothing: no 100%
+    if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)

@@ -1147,6 +1147,28 @@ class RedMeshOWASPTests(unittest.TestCase):
       result = worker._web_test_http_methods("example.com", 80)
     self._assert_has_finding(result, "Risky HTTP methods")
 
+  def test_http_methods_allow_header_matches_whole_verbs(self):
+    owner, worker = self._build_worker()
+    resp = MagicMock(status_code=200, headers={"Allow": "GET, INPUT, UNDELETE"})
+    canary = MagicMock(status_code=405)
+    with patch(
+      "extensions.business.cybersec.red_mesh.worker.web.hardening.requests.request",
+      side_effect=lambda method, *a, **k: canary if method == "XRMCANARY" else resp,
+    ):
+      result = worker._web_test_http_methods("example.com", 80)
+    self.assertEqual(result["findings"], [])
+
+  def test_http_methods_probe_sends_no_canary_under_roe_strict(self):
+    owner, worker = self._build_worker()
+    worker.roe_strict = True
+    resp = MagicMock(status_code=200, headers={"Allow": "GET, PUT, TRACE"})
+    with patch(
+      "extensions.business.cybersec.red_mesh.worker.web.hardening.requests.request", return_value=resp,
+    ) as req:
+      result = worker._web_test_http_methods("example.com", 80)
+    self.assertNotIn("XRMCANARY", [c.args[0] for c in req.call_args_list])
+    self.assertEqual([f["title"] for f in result["findings"]], ["Risky HTTP methods enabled: TRACE"])
+
   # ===== NEW TESTS — findings.py =====
 
   def test_findings_severity_json_serializable(self):

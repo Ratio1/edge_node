@@ -248,6 +248,7 @@ class TestSshProbeWiring(unittest.TestCase):
     self.assertEqual(result["auth_control"], {"random_credentials": "accepted"})
     self.assertTrue(any(f["title"] == "SSH accepts arbitrary credentials (possible deceptive responder)"
                         and f["severity"] == "MEDIUM" and f["confidence"] == "tentative"
+                        and "I:H" not in (f.get("cvss_vector") or "")
                         for f in findings))
     defaults = [f for f in findings if "default credential accepted" in f["title"]]
     self.assertTrue(defaults)
@@ -489,10 +490,6 @@ class TestArbitraryCredentialsNeverCertain(unittest.TestCase):
     with patch(base + "socket.socket", _FakeHoneypotTelnet), patch("time.sleep"):
       result = worker._service_info_telnet("example.com", 23)
     self._assert_deceptive_responder(result["findings"], "Telnet")
-
-  def test_ssh_that_accepts_every_pair_is_tentative_and_not_critical(self):
-    result = TestSshProbeWiring._run(self, lambda user, password: True)
-    self._assert_deceptive_responder(result["findings"], "SSH")
 
 
 if __name__ == "__main__":

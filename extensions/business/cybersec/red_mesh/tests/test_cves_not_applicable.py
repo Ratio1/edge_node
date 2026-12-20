@@ -66,6 +66,15 @@ class TestDifferentImplementation(unittest.TestCase):
     self._assert_recorded(collector)
     self.assertIn("MitM", collector["22/CVE-2025-26465"]["title"])
 
+  def test_a_banner_the_kexinit_contradicts_records_no_exclusion(self):
+    token = set_not_applicable_collector(collector := {})
+    try:
+      with probe_port_scope(22):
+        check_cves("dropbear", "2022.83", banner_verified=False)
+    finally:
+      reset_not_applicable_collector(token)
+    self.assertNotIn("22/CVE-2025-26465", collector)
+
   def test_generated_reader_path_records_it_on_dropbear(self):
     rows = [("CVE-2025-26465", "openssh", "<9.9.2", "nvd", "firm", "nvd_range", 0, 1),
             ("CVE-2024-6387", "openssh", "<9.8", "nvd", "firm", "nvd_range", 0, 0),

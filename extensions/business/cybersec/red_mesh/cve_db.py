@@ -728,7 +728,8 @@ def check_cves(
   findings = []
   seen_cves = set()
   reader = _VULNDB_READER
-  _record_different_implementation(product, version, package, reader)
+  if banner_verified is not False:  # a banner the KEXINIT contradicts names no implementation to clear
+    _record_different_implementation(product, version, package, reader)
   lookup = norm_cpanel(version, product)  # the form the rows are in; findings keep the banner's `version`
   if inferred_span:
     inferred_span = tuple(norm_cpanel(v, product) for v in inferred_span)
