@@ -16,7 +16,7 @@ from unittest import mock
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
 from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer, read_endpoint_fixture
 from .report_pdf_fixture import build_report, edit_then_sign, rewrite, sign
-from .signed_pdf_fixture import build_signed, build_unsigned, flip_signed_byte
+from .signed_pdf_fixture import build_signed, build_unsigned, build_with_later_revision, flip_signed_byte
 from .test_tenant_rulebook_scope import allow_pentester_in, second_tenant
 from extensions.business.cybersec.red_mesh.constants import RUN_MODE_CONTINUOUS_MONITORING
 from extensions.business.cybersec.red_mesh.attestation_v2.body import link_hash
@@ -700,6 +700,18 @@ class TestUpload(unittest.TestCase):
       self._two_prefix_rows(fx, tenant, signed, original, [])
       result = upload(fx, tenant, signed)
       self.assertEqual((result.get("pass_nr"), result.get("identified_by")), (1, "metadata"), result)
+
+  def test_unchanged_is_read_from_the_confirmed_prefix_not_an_earlier_unconfirmed_one(self):
+    with reviewer() as (fx, tenant):
+      original = build_report(pass_nr=1)
+      edited = build_with_later_revision(original)  # recorded too; only this later prefix is confirmed
+      hkey = f"{fx.owner.cfg_instance_id}:report_hash"
+      fx.owner.chainstore_hset(hkey=hkey, key="job-1:1", value=[{"sha256": sha(d), "tenant_id": tenant, "actor": "x", "at": "t"} for d in (original, edited)])
+      report_upload._CONFIRMED_HASHES.clear()
+      report_upload._CONFIRMED_HASHES.add((hkey, "job-1:1", sha(edited)))
+      fx.owner.chainstore_hset = lambda **kw: False if kw["hkey"].endswith(":report_hash") else True  # the peers do not answer
+      result = upload(fx, tenant, sign(edited))
+      self.assertEqual((result.get("identified_by"), result.get("unchanged")), ("generated_hash", True), result)
 
   def test_an_unconfirmable_row_of_another_pass_does_not_veto_a_report_whose_confirmed_hash_and_embedded_id_name_one_pass(self):
     with reviewer() as (fx, tenant):
@@ -1522,6 +1534,14 @@ class TestRequestIdActorAndDuplicate(unittest.TestCase):
       self.assertEqual((replay["revision"], replay["idempotent_replay"]), (1, True))
       self.assertNotIn("request_ids", replay)
       self.assertEqual(len(listing(fx, tenant)["signed_reports"]), 1)
+
+  def test_the_replay_of_a_new_id_on_identical_bytes_answers_unchanged_like_its_first_answer(self):
+    with reviewer() as (fx, tenant):
+      pdf = sign(build_report(label="x"))
+      upload(fx, tenant, pdf, request_id="id1")
+      first = upload(fx, tenant, pdf, request_id="id2")
+      replay = upload(fx, tenant, pdf, request_id="id2")
+      self.assertEqual((first["unchanged"], replay["unchanged"], replay["idempotent_replay"]), (True, True, True))
 
   def test_an_alias_write_that_stays_unconfirmed_answers_503_until_confirmed_and_then_binds_the_id(self):
     with reviewer() as (fx, tenant):

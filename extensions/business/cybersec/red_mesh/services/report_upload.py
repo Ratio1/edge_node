@@ -217,11 +217,12 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
     signers = verify_signed_pdf(document.raw)
     deadline = time.monotonic() + DEADLINE_SECONDS
     index = hash_index_reader(document.raw)
-    matched = {}  # row -> first stop whose prefix hash names it
+    matched = {}  # row -> {prefix hash: stop} of the prefixes that name it
     for stop in _candidates(document.raw):
-      row = index.get(hashlib.sha256(document.raw[:stop]).hexdigest())
+      digest = hashlib.sha256(document.raw[:stop]).hexdigest()
+      row = index.get(digest)
       if row is not None:
-        matched.setdefault(tuple(row), stop)
+        matched.setdefault(tuple(row), {}).setdefault(digest, stop)
     left = deadline - time.monotonic()
     if left <= 0:
       raise _Refused("report_identify_timeout")
@@ -231,15 +232,19 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
       if exc.code != "report_unidentified":
         raise
       embedded = None
-    known = {row: not confirm for row in matched}
+    known = {row: set(hashes) if not confirm else set() for row, hashes in matched.items()}  # row -> its confirmed prefix hashes
     if confirm:
+      def ask(row, timeout):  # `confirm` answers the confirmed prefix hashes (a bare True: every matched one)
+        answer = confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, timeout)
+        return set(matched[row]) if answer is True else {digest for digest in (answer or ()) if digest in matched[row]}
       for row in matched:  # rows this process already knows confirmed: no wait, no budget, so they always count
-        known[row] = bool(confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, 0))
+        known[row] = ask(row, 0)
       for row in matched:
         if not known[row]:
           left = deadline - DEADLINE_SECONDS / 2 - time.monotonic()
-          known[row] = left > 0 and bool(confirm(document.raw, {"job_id": row[0], "pass_nr": row[1]}, left))
-    rows = [(row[0], row[1], known[row], stop) for row, stop in matched.items()]
+          known[row] = ask(row, left) if left > 0 else set()
+    # `unchanged` reads the earliest confirmed prefix only: an unconfirmed earlier prefix never decides it
+    rows = [(row[0], row[1], bool(known[row]), min((matched[row][d] for d in known[row]), default=0)) for row in matched]
     return document, signers, decide_identity(embedded, rows, document.raw)
   except AuthorizationUploadError as exc:
     return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
@@ -261,17 +266,22 @@ def _revisions(owner, job_id, pass_nr):
                 key=lambda row: row["revision"])
 
 
-def _matched_download(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
-  """The recorded-hash entry (`actor`, `at`) whose hash is this file's original revision, else None. `timeout`
+def _confirmed_downloads(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
+  """Every confirmed recorded-hash entry (`sha256`, `actor`, `at`) of this file's prefixes, in recorded order. `timeout`
   bounds the one re-confirm write."""
   hkey, key = _hkeys(owner)[0], f"{job_id}:{pass_nr}"
   entries = owner.chainstore_hget(hkey=hkey, key=key)
   if not isinstance(entries, list):
-    return None
+    return []
   hashes = {hashlib.sha256(raw[:stop]).hexdigest() for stop in _candidates(raw)}
   mine = [entry for entry in entries if isinstance(entry, dict) and entry.get("tenant_id") == tenant_id and entry.get("sha256") in hashes]
   confirmed = _confirmed_hashes(owner, hkey, key, entries, [entry["sha256"] for entry in mine], timeout) if mine else set()
-  return next((entry for entry in mine if entry["sha256"] in confirmed), None)  # an unconfirmed registration attributes nothing
+  return [entry for entry in mine if entry["sha256"] in confirmed]  # an unconfirmed registration attributes nothing
+
+
+def _matched_download(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
+  """The first confirmed recorded-hash entry (`actor`, `at`) whose hash is this file's original revision, else None."""
+  return next(iter(_confirmed_downloads(owner, raw, job_id, pass_nr, tenant_id, timeout)), None)
 
 
 def _public(row):
@@ -365,7 +375,7 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       if hasattr(owner, "_log_audit_event"):
         owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
   row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
-  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row), **({"unchanged": True} if duplicate else {})}
+  return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row), **({"unchanged": True} if duplicate or request_id in row.get("request_ids", ()) else {})}  # an alias id always answered a re-upload of the same bytes
 
 
 def _anchor_row(owner, row):
