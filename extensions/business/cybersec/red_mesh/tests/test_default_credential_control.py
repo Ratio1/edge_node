@@ -246,7 +246,9 @@ class TestSshProbeWiring(unittest.TestCase):
     result = self._run(lambda user, password: True)
     findings = result["findings"]
     self.assertEqual(result["auth_control"], {"random_credentials": "accepted"})
-    self.assertTrue(any(f["title"] == "SSH accepts arbitrary credentials" and f["severity"] == "CRITICAL"
+    self.assertTrue(any(f["title"] == "SSH accepts arbitrary credentials (possible deceptive responder)"
+                        and f["severity"] == "MEDIUM" and f["confidence"] == "tentative"
+                        and "I:H" not in (f.get("cvss_vector") or "")
                         for f in findings))
     defaults = [f for f in findings if "default credential accepted" in f["title"]]
     self.assertTrue(defaults)
@@ -442,6 +444,52 @@ class TestTelnetActionGate(unittest.TestCase):
     with patch("extensions.business.cybersec.red_mesh.worker.service.common._TELNET_DEFAULT_CREDS", []):
       self._run()
     self.assertEqual(_FakeTelnet.sent, [])
+
+
+class _FakeHoneypotFtp(_FakeFtp):
+  """Accepts every login and answers PWD, as a T-Pot responder does."""
+
+  def login(self, user="", passwd=""):
+    return "230 ok"
+
+
+class _FakeHoneypotTelnet(_FakeTelnet):
+  """Logs every pair in to a root shell."""
+
+  def sendall(self, data):
+    if self._stage == "pass":
+      self._stage, self._queue = "shell", [b"# ", b""]
+    else:
+      super().sendall(data)
+
+
+class TestArbitraryCredentialsNeverCertain(unittest.TestCase):
+  """RM-269 B: random-pair acceptance is tentative and at most MEDIUM whatever PWD/id returns."""
+  _worker = TestSshProbeWiring._worker
+
+  def _assert_deceptive_responder(self, findings, protocol):
+    (f,) = [f for f in findings if f["title"].startswith(f"{protocol} accepts arbitrary credentials")]
+    self.assertEqual(f["title"], f"{protocol} accepts arbitrary credentials (possible deceptive responder)")
+    self.assertEqual(f["confidence"], "tentative")
+    self.assertIn(f["severity"], ("MEDIUM", "LOW", "INFO"))
+    self.assertNotIn("I:H", f.get("cvss_vector") or "")
+
+  def test_ftp_honeypot_where_pwd_succeeds_stays_tentative(self):
+    _FakeFtp.pwd_calls = []
+    worker = TestSshProbeWiring._worker(self)
+    base = "extensions.business.cybersec.red_mesh.worker.service.common."
+    with patch(base + "ftplib.FTP", _FakeHoneypotFtp), patch(base + "check_cves", return_value=[]):
+      result = worker._service_info_ftp("example.com", 21)
+    self.assertTrue(_FakeFtp.pwd_calls)
+    self._assert_deceptive_responder(result["findings"], "FTP")
+
+  def test_telnet_that_logs_in_every_pair_is_tentative_and_not_critical(self):
+    _FakeTelnet.sent = []
+    worker = TestSshProbeWiring._worker(self)
+    base = "extensions.business.cybersec.red_mesh.worker.service.common."
+    with patch(base + "socket.socket", _FakeHoneypotTelnet), patch("time.sleep"):
+      result = worker._service_info_telnet("example.com", 23)
+    self._assert_deceptive_responder(result["findings"], "Telnet")
 
 
 if __name__ == "__main__":
