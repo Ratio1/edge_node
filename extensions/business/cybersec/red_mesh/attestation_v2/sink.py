@@ -28,6 +28,10 @@ class AnchorSink:
     """True only when the chain state holds the hash (`anchoredAt[hash] != 0`). A tx hash never counts."""
     raise NotImplementedError
 
+  def landed(self, hash_hex):
+    """True when the chain head holds the hash, confirmed or not yet: a row that landed is never sent again."""
+    return self.confirm(hash_hex)
+
 
 class FakeAnchorSink(AnchorSink):
   """In-memory chain: `send` accepts, `mine` confirms. Set `transient`, `revert` or send twice to try the rest."""

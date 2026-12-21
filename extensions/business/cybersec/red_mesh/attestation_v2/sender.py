@@ -42,6 +42,21 @@ def hold_lease(owner, now=None):
   return isinstance(lease, dict) and lease.get("node") == owner.ee_addr
 
 
+def _still_sender(owner, sink):
+  """`keep_going` for one drain: False once the sink went stale or this node lost its lease, renewed every quarter
+  lease, so a drain longer than `LEASE_SECONDS` never sends after another node took over."""
+  renewed = [time.time()]
+
+  def keep_going():
+    if sink.stale:
+      return False
+    if time.time() - renewed[0] < LEASE_SECONDS / 4:
+      return True
+    renewed[0] = time.time()
+    return hold_lease(owner)
+  return keep_going
+
+
 def _sink(owner, state, cfg):
   """The registry sink, built and checked once; a failed check is logged when its reason changes and retried after
   `SINK_RETRY_SECONDS`. None while there is no usable registry."""
@@ -67,10 +82,15 @@ def drain_once(owner):
     cfg = get_attestation_config(owner)
     if not cfg["REGISTRY_ADDRESS"] or not (cfg["PRIVATE_KEY"] or "").strip():
       return []
-    sink = _sink(owner, _state(owner), cfg)
+    state = _state(owner)
+    sink = _sink(owner, state, cfg)
     if sink is None or not hold_lease(owner):
       return []
-    return drain(owner, sink)
+    changed = drain(owner, sink, _still_sender(owner, sink))
+    if sink.stale:  # the registry refused this wallet: check it again on the next drain, which logs the reason
+      _log(owner, f"Registry refused the attestation wallet ({sink.stale}): checking the registry again")
+      state["sink"], state["sink_next"], state["reason"] = None, 0.0, None
+    return changed
   except Exception as exc:
     _log(owner, f"Anchor drain failed: {type(exc).__name__}")
     return []

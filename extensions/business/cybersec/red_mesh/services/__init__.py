@@ -58,7 +58,6 @@ from .taxii_export import (
   publish_to_taxii,
 )
 from .event_builder import (
-  build_attestation_event,
   build_export_status_event,
   build_finding_event,
   build_lifecycle_event,
@@ -94,7 +93,6 @@ from .log_export import (
 )
 from .event_hooks import (
   SOC_EVENT_STATUS_SCHEMA_VERSION,
-  emit_attestation_status_event,
   emit_export_status_event,
   emit_finding_event,
   emit_lifecycle_event,
@@ -213,7 +211,6 @@ __all__ = [
   "get_suricata_correlation_config",
   "get_taxii_export_config",
   "get_wazuh_export_config",
-  "build_attestation_event",
   "build_export_status_event",
   "build_finding_event",
   "build_lifecycle_event",
@@ -264,7 +261,6 @@ __all__ = [
   "compute_payload_hmac",
   "deliver_redmesh_event",
   "deliver_wazuh_event",
-  "emit_attestation_status_event",
   "emit_export_status_event",
   "emit_finding_event",
   "emit_lifecycle_event",

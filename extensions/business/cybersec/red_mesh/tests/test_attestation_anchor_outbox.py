@@ -1,5 +1,6 @@
 """RM-337 phase 1: anchor body, outbox and sink."""
 import json
+import time
 import threading
 import unittest
 
@@ -143,6 +144,11 @@ class TestOutbox(unittest.TestCase):
   def rows(self):
     return self.owner.store["cstore"].get(ROWS, {})
 
+  def end_retry_waits(self):
+    for row in self.rows().values():
+      if isinstance(row, dict) and "retry_at" in row:
+        row["retry_at"] = 0
+
   def test_two_nodes_writing_one_event_at_once_leave_one_row_with_one_hash_and_one_body(self):
     node2 = FakeOwner(self.owner.store, addr="0xai_node2")
     started, done = threading.Event(), threading.Event()
@@ -275,13 +281,32 @@ class TestOutbox(unittest.TestCase):
     self.assertEqual(self.rows()["t1\x1fk"]["status"], "sent")  # not yet past REQUEUE_SECONDS
     stale = {**self.rows()["t1\x1fk"], "sent_at": self.rows()["t1\x1fk"]["sent_at"] - outbox.REQUEUE_SECONDS}
     self.owner.store["cstore"][ROWS]["t1\x1fk"] = stale
+    first_tx = stale["tx_hash"]
     drain(self.owner, self.sink)
     row = self.rows()["t1\x1fk"]
-    self.assertEqual((row["status"], row["tx_hash"], row["last_error"]), ("queued", None, "Unconfirmed"))
+    self.assertEqual((row["status"], row["tx_hash"], row["last_error"]), ("queued", first_tx, "Unconfirmed"))
     drain(self.owner, self.sink)  # the first send is still on its way: a duplicate, sent again by no one
+    self.assertEqual(self.rows()["t1\x1fk"]["tx_hash"], first_tx)
     self.sink.mine()
     drain(self.owner, self.sink)
     self.assertEqual((self.rows()["t1\x1fk"]["status"], self.sink.sends), ("anchored", [anchored["hash"]]))
+
+  def test_a_sent_row_at_the_chain_head_but_not_yet_safe_is_not_queued_again(self):
+    event(self.owner)
+    sink = FakeAnchorSink()
+    sink.landed = lambda hash_hex: True
+    drain(self.owner, sink)
+    row = self.rows()["t1\x1fk"]
+    self.owner.store["cstore"][ROWS]["t1\x1fk"] = {**row, "sent_at": row["sent_at"] - outbox.REQUEUE_SECONDS}
+    drain(self.owner, sink)
+    self.assertEqual(self.rows()["t1\x1fk"]["status"], "sent")
+
+  def test_a_drain_stops_at_the_row_where_keep_going_turns_false(self):
+    event(self.owner, tenant_id="t1")
+    event(self.owner, tenant_id="t2")
+    answers = iter([True, False])
+    drain(self.owner, self.sink, keep_going=lambda: next(answers))
+    self.assertEqual(len(self.sink.sends), 1)
 
   def test_erasure_removes_a_sent_row_and_its_body_and_keeps_an_anchored_one(self):
     sent, anchored = event(self.owner, account_id="acc"), event(self.owner, event_key="k2", account_id="acc")
@@ -350,15 +375,31 @@ class TestOutbox(unittest.TestCase):
     self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "anchored")
     self.assertEqual(self.sink.sends, [anchored["hash"]])
 
-  def test_transient_error_stays_queued_then_retries(self):
+  def test_transient_error_stays_queued_and_retries_only_after_a_doubling_wait(self):
     event(self.owner)
-    self.sink.transient = 1
+    self.sink.transient = 2
     drain(self.owner, self.sink)
     row = list_anchors(self.owner, "t1", "job-1")[0]
     self.assertEqual((row["status"], row["attempts"]), ("queued", 1))
     self.assertTrue(row["last_error"])
+    first_wait = row["retry_at"] - time.time()
+    self.assertAlmostEqual(first_wait, 2 * outbox.RETRY_BASE_SECONDS, delta=5)
+    drain(self.owner, self.sink)  # inside the wait: no send, no write
+    self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0], row)
+    self.end_retry_waits()
     drain(self.owner, self.sink)
-    self.assertEqual(list_anchors(self.owner, "t1", "job-1")[0]["status"], "sent")
+    row = list_anchors(self.owner, "t1", "job-1")[0]
+    self.assertAlmostEqual(row["retry_at"] - time.time(), 2 * first_wait, delta=5)
+    self.rows()["t1\x1fk"]["attempts"] = 30
+    self.end_retry_waits()
+    self.sink.transient = 1
+    drain(self.owner, self.sink)
+    self.assertLessEqual(list_anchors(self.owner, "t1", "job-1")[0]["retry_at"] - time.time(), outbox.RETRY_MAX_SECONDS)
+    self.end_retry_waits()
+    drain(self.owner, self.sink)
+    row = list_anchors(self.owner, "t1", "job-1")[0]
+    self.assertEqual(row["status"], "sent")
+    self.assertNotIn("retry_at", row)
 
   def test_revert_is_terminal(self):
     event(self.owner)
@@ -402,6 +443,7 @@ class TestOutbox(unittest.TestCase):
       self.assertEqual((row["status"], row["attempts"], row["last_error"]), ("queued", 1, "ValueError"))
       self.assertNotIn("KEY123", json.dumps(row))
     sink.send_exc = None
+    self.end_retry_waits()
     drain(self.owner, sink)
     self.assertEqual(len(sink.sends), 2)
 
@@ -409,6 +451,7 @@ class TestOutbox(unittest.TestCase):
     event(self.owner)
     self.sink.transient = 1
     drain(self.owner, self.sink)
+    self.end_retry_waits()
     drain(self.owner, self.sink)
     row = list_anchors(self.owner, "t1", "job-1")[0]
     self.assertEqual((row["status"], row["attempts"], row["last_error"]), ("sent", 1, None))

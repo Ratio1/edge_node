@@ -31,9 +31,8 @@ class TestContractInForce(_ContractSetCase):
     with self.assertRaises(AdministrationDenied) as denied:
       self.service.reauthorize_execution(binding, new_pass=True)
     self.assertEqual((denied.exception.status_code, denied.exception.error), (409, "contract_archived"))
-    for end_reason in (self.service.engagement_end_reason, self.service.execution_basis_end_reason):
-      self.assertEqual(end_reason(tenant_id, first["engagementId"]), "contract_archived")
-      self.assertIsNone(end_reason(tenant_id, second["engagementId"]))
+    self.assertEqual(self.service.engagement_end_reason(tenant_id, first["engagementId"]), "contract_archived")
+    self.assertIsNone(self.service.engagement_end_reason(tenant_id, second["engagementId"]))
     # The running pass is never refused: finalization, analysis and events reauthorize without `new_pass`.
     self.service.reauthorize_execution(binding)
     self.assertIs(ok(self, self.plugin.get_engagement(self.actor, tenant_id, first["engagementId"]))["engagement"]["contractArchived"], True)

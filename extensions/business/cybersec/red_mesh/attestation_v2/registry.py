@@ -11,6 +11,7 @@ recordHash)) as an Ethereum signed message (`bc.eth_sign_message`). The contract
 it, so the `node` field is not node proof on chain.
 """
 import threading
+import time
 
 from . import codes
 from .sink import AnchorSink, SinkDuplicate, SinkReverted, SinkTransientError, SinkUnmapped
@@ -19,6 +20,7 @@ SIGNATURE_DOMAIN = "0x2a2782c401d39b51fad07db970530fadaf33a919a740e32867a5954ccd
 SIGNATURE_TYPES = ["bytes32", "uint256", "address", "uint8", "uint8", "bytes32"]
 CONFIRM_BLOCK = "safe"  # a row is anchored only once the attestation is in a block that will not reorg away
 GAS_MARGIN = 1.2  # over `estimate_gas`: the estimate is exact for this call, the margin covers state that moved since
+LOCAL_NONCE_SECONDS = 60  # this sink's last nonce outranks the RPC's pending count for this long after its send
 DEFAULT_RPC_URLS = {84532: "https://sepolia.base.org", 8453: "https://mainnet.base.org"}
 NETWORK_NAMES = {84532: "base-sepolia", 8453: "base"}
 
@@ -49,6 +51,9 @@ _NAMES = {table_id: {code: name for name, code in table.items()}
 # can lift (wallet, kind) leaves the row queued; one no retry can change fails it.
 _DUPLICATE = ("00b83ed4",)  # AlreadyAttested(bytes32)
 _PERMANENT = ("d356b417", "f645eedf", "fce698f7", "d78bce0c")  # ZeroRecordHash, ECDSAInvalidSignature*
+_NOT_ATTESTOR = "6ae28ec9"  # NotAttestor(address): the registry's attestor is no longer this wallet
+_UNKNOWN_KIND = "0808a249"  # UnknownKind: the catalog lacks the pair on chain
+_NONCE_REFUSED = ("nonce too low", "replacement transaction underpriced", "already known")
 
 REGISTRY_ABI = [
   {"type": "function", "name": "attest", "stateMutability": "nonpayable", "outputs": [], "inputs": [
@@ -85,6 +90,10 @@ def _classify(exc):
     return SinkDuplicate()
   if any(selector in text for selector in _PERMANENT):
     return SinkReverted(type(exc).__name__)
+  if _NOT_ATTESTOR in text:
+    return SinkTransientError("NotAttestor")
+  if _UNKNOWN_KIND in text:
+    return SinkTransientError("UnknownKind")
   if "insufficient funds" in text:
     return SinkTransientError("insufficient_funds")  # the wallet needs ETH: a hint, never the RPC text
   return SinkTransientError(type(exc).__name__)
@@ -96,10 +105,13 @@ def _hex(value):
 
 
 class RegistrySink(AnchorSink):
-  """Sends anchors to one deployment registry from the attestor wallet. One send at a time per process; the nonce is
-  read from the pending block, so a send after a mined or pending one of this wallet takes the next nonce.
-  simplicity: a send stuck in the mempool is not replaced with a higher fee; the row is requeued after
-  `outbox.REQUEUE_SECONDS` and its resend queues behind it; revisit when Base fees spike past the default."""
+  """Sends anchors to one deployment registry from the attestor wallet. One send at a time per process. The nonce is
+  the larger of the RPC's pending count and this sink's last nonce + 1: public Base RPCs keep no pending pool, so two
+  sends in one drain would otherwise both take the latest count. A refused nonce drops the local one.
+  simplicity: the local nonce counts only for `LOCAL_NONCE_SECONDS` after its send, so a dropped send leaves a nonce
+  gap at most that long; a send stuck in the mempool is not replaced with a higher fee; revisit when Base fees spike
+  past the default.
+  `stale` names why the registry stopped taking this wallet (`NotAttestor`); the sender then rebuilds the sink."""
 
   def __init__(self, w3, registry_address, chain_id, account, sign):
     """`account`: the attestor's `eth_account` account; `sign(types, values)`: the node's signature, 0x hex."""
@@ -107,6 +119,8 @@ class RegistrySink(AnchorSink):
     self._address = registry_address
     self._registry = w3.eth.contract(address=registry_address, abi=REGISTRY_ABI)
     self._lock = threading.Lock()
+    self._nonce, self._nonce_at = None, 0.0
+    self.stale = None
 
   def attested_at(self, hash_hex, block="latest"):
     """The block time the registry attested `hash_hex` at, as of `block`; 0 when it has not."""
@@ -126,17 +140,30 @@ class RegistrySink(AnchorSink):
                                                bytes.fromhex(signature.removeprefix("0x")))
         sender = self._account.address
         gas = call.estimate_gas({"from": sender})
+        nonce = self._w3.eth.get_transaction_count(sender, "pending")
+        if self._nonce is not None and time.time() - self._nonce_at < LOCAL_NONCE_SECONDS:
+          nonce = max(nonce, self._nonce + 1)
         tx = call.build_transaction({
-          "from": sender, "chainId": self._chain_id, "gas": int(gas * GAS_MARGIN),
-          "nonce": self._w3.eth.get_transaction_count(sender, "pending")})
-        return _hex(self._w3.eth.send_raw_transaction(self._account.sign_transaction(tx).raw_transaction))
+          "from": sender, "chainId": self._chain_id, "gas": int(gas * GAS_MARGIN), "nonce": nonce})
+        tx_hash = _hex(self._w3.eth.send_raw_transaction(self._account.sign_transaction(tx).raw_transaction))
+        self._nonce, self._nonce_at = nonce, time.time()
+        return tx_hash
       except (SinkDuplicate, SinkReverted, SinkTransientError):
         raise
       except Exception as exc:
-        raise _classify(exc) from None  # never the message: it can carry the RPC URL
+        error = _classify(exc)
+        text = " ".join(str(part) for part in getattr(exc, "args", ())).lower()
+        if any(marker in text for marker in _NONCE_REFUSED):
+          self._nonce = None
+        if error.args == ("NotAttestor",):
+          self.stale = "NotAttestor"
+        raise error from None  # never the message: it can carry the RPC URL
 
   def confirm(self, hash_hex):
     return self.attested_at(hash_hex, CONFIRM_BLOCK) != 0
+
+  def landed(self, hash_hex):
+    return self.attested_at(hash_hex) != 0
 
 
 def check_registry(w3, registry_address, chain_id, attestor_address, factory_address=None):

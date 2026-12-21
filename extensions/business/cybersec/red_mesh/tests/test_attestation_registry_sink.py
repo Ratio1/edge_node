@@ -1,10 +1,12 @@
 """RM-345: the registry sink (Ratio1 `attestation-sc`), its catalog mapping, start check and sender lease."""
 import unittest
+from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.attestation_v2 import codes
 from extensions.business.cybersec.red_mesh.attestation_v2.registry import (
   CONFIRM_BLOCK, SIGNATURE_DOMAIN, RegistrySink, check_registry, contract_kind,
 )
+from extensions.business.cybersec.red_mesh.attestation_v2 import sender
 from extensions.business.cybersec.red_mesh.attestation_v2.sender import LEASE_SECONDS, drain_once, hold_lease
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import (
   SinkDuplicate, SinkReverted, SinkTransientError, SinkUnmapped,
@@ -50,7 +52,7 @@ class FakeChain:
   def __init__(self, chain_id=84532, attestor=ATTESTOR, registry_id=b"\x01" * 32):
     self.chain_id, self.attestor, self.registry_id = chain_id, attestor, registry_id
     self.attested, self.reads, self.sent, self.nonce_blocks = {}, [], [], []
-    self.estimate_error = None
+    self.estimate_error, self.send_error, self.pending = None, None, 7
     outer = self
 
     class Functions:
@@ -80,9 +82,11 @@ class FakeChain:
 
       def get_transaction_count(self, address, block):
         outer.nonce_blocks.append(block)
-        return 7
+        return outer.pending
 
       def send_raw_transaction(self, raw):
+        if outer.send_error:
+          raise outer.send_error
         outer.sent.append(raw)
         return bytes.fromhex("cd" * 32)
 
@@ -137,6 +141,27 @@ class TestRegistrySink(unittest.TestCase):
     self.assertEqual(tx["args"], (4, 2, bytes.fromhex(HASH), bytes.fromhex("ee" * 65)))
     self.assertEqual(self.signed, [(["bytes32", "uint256", "address", "uint8", "uint8", "bytes32"],
                                     [SIGNATURE_DOMAIN, 84532, REGISTRY, 4, 2, "0x" + HASH])])
+
+  def test_back_to_back_sends_take_the_next_nonce_and_a_refused_nonce_rereads_the_rpc(self):
+    other = "11" * 32
+    self.send()
+    self.sink.send(other, codes.CATEGORY["scan"], codes.EVENT_TYPE["launched"], codes.ITEM_TYPE["blackbox"])
+    self.assertEqual([tx["nonce"] for tx in self.chain.sent], [7, 8])  # the RPC still answers 7: no pending pool
+    self.chain.send_error = ValueError({"code": -32000, "message": "nonce too low: next nonce 9, tx nonce 9"})
+    with self.assertRaises(SinkTransientError):
+      self.sink.send("22" * 32, codes.CATEGORY["scan"], codes.EVENT_TYPE["launched"], codes.ITEM_TYPE["blackbox"])
+    self.chain.send_error, self.chain.pending = None, 10
+    self.sink.send("33" * 32, codes.CATEGORY["scan"], codes.EVENT_TYPE["launched"], codes.ITEM_TYPE["blackbox"])
+    self.assertEqual(self.chain.sent[-1]["nonce"], 10)
+    with patch("extensions.business.cybersec.red_mesh.attestation_v2.registry.time.time", return_value=10 ** 12):
+      self.sink.send("44" * 32, codes.CATEGORY["scan"], codes.EVENT_TYPE["launched"], codes.ITEM_TYPE["blackbox"])
+    self.assertEqual(self.chain.sent[-1]["nonce"], 10)  # a local nonce older than LOCAL_NONCE_SECONDS yields to the RPC
+
+  def test_a_not_attestor_revert_marks_the_sink_stale(self):
+    self.chain.estimate_error = RevertError("0x6ae28ec9" + "00" * 32)
+    with self.assertRaises(SinkTransientError):
+      self.send()
+    self.assertEqual(self.sink.stale, "NotAttestor")
 
   def test_the_signed_message_matches_the_contract_test_vector(self):
     try:
@@ -198,6 +223,12 @@ class LeaseOwner:
   def chainstore_hget(self, hkey, key, **kwargs):
     return self.store.get((hkey, key))
 
+  def chainstore_hgetall(self, hkey, **kwargs):
+    return {key: value for (h, key), value in self.store.items() if h == hkey}
+
+  def P(self, text, **kwargs):
+    self.logs = getattr(self, "logs", []) + [text]
+
 
 class TestSenderLease(unittest.TestCase):
   def test_one_node_sends_until_its_lease_lapses(self):
@@ -208,6 +239,29 @@ class TestSenderLease(unittest.TestCase):
     self.assertTrue(hold_lease(first, now=100 + LEASE_SECONDS - 1))  # the holder renews
     self.assertTrue(hold_lease(second, now=100 + 2 * LEASE_SECONDS))  # lapsed: taken over
     self.assertFalse(hold_lease(first, now=100 + 2 * LEASE_SECONDS))
+
+  def test_a_drain_stops_once_another_node_took_the_lease(self):
+    store = {}
+    owner, other = LeaseOwner(store, "node-a"), LeaseOwner(store, "node-b")
+    sink = type("Sink", (), {"stale": None})()
+    with patch.object(sender.time, "time", return_value=1000):
+      keep_going = sender._still_sender(owner, sink)
+      self.assertTrue(hold_lease(owner, now=1000))
+    self.assertTrue(hold_lease(other, now=1000 + LEASE_SECONDS + 1))
+    with patch.object(sender.time, "time", return_value=1000 + LEASE_SECONDS / 4 - 1):
+      self.assertTrue(keep_going())  # renewed less than a quarter lease ago
+    with patch.object(sender.time, "time", return_value=1000 + LEASE_SECONDS / 2):
+      self.assertFalse(keep_going())
+
+  def test_a_stale_sink_stops_the_drain_and_is_dropped_for_a_fresh_registry_check(self):
+    owner = LeaseOwner({}, "node-a")
+    owner.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32, "REGISTRY_ADDRESS": REGISTRY, "CHAIN_ID": 84532}
+    sink = type("Sink", (), {"stale": "NotAttestor"})()
+    sender._state(owner).update(sink=sink, sink_next=10 ** 12)
+    self.assertEqual(drain_once(owner), [])
+    self.assertIsNone(sender._state(owner)["sink"])
+    self.assertEqual(sender._state(owner)["sink_next"], 0.0)
+    self.assertTrue(any("NotAttestor" in line for line in owner.logs))
 
   def test_a_deployment_without_a_registry_sends_nothing_and_takes_no_lease(self):
     owner = LeaseOwner({}, "node-a")

@@ -21,6 +21,10 @@ _HASH_HEX = re.compile(r"[0-9a-f]{64}")
 # A sent row the chain has not confirmed this long is queued again; the sink reads the chain before it resends, so a
 # send that landed late is confirmed, never sent twice. Longer than Base's `safe` lag (minutes).
 REQUEUE_SECONDS = 600
+# A failed send waits 2**attempts times this (capped) before the next: a wallet without ETH or a refused kind is not
+# retried, and its row not rewritten, on every drain.
+RETRY_BASE_SECONDS = 15
+RETRY_MAX_SECONDS = 3600
 
 
 def attestation_secret(owner):
@@ -308,13 +312,18 @@ def read_body(owner, tenant_id, event_key):
   return canonical
 
 
-def drain(owner, sink):
+def drain(owner, sink, keep_going=None):
   """One drain tick over every row of the deployment; returns the rows it changed. Any node may run it: a row sent
-  twice is a `SinkDuplicate`, confirmed, never sent again."""
+  twice is a `SinkDuplicate`, confirmed, never sent again. `keep_going()`, asked before each row, stops the drain
+  when it returns False (the sender lost its lease). A queued row inside its retry wait is skipped."""
   store = JobStateRepository(owner)
   changed = []
   for row in store.list_all_attest().values():
     if _is_row(row) and row["status"] in (QUEUED, SENT):
+      if row["status"] == QUEUED and (row.get("retry_at") or 0) > time.time():
+        continue
+      if keep_going is not None and not keep_going():
+        break
       try:
         if _advance(store, sink, row):
           changed.append(row)
@@ -328,8 +337,9 @@ def _advance(store, sink, row):
 
   `attempts` counts failed sends. `last_error` is the exception class name only: messages can carry RPC URLs
   or keys and the row is replicated. A sink error leaves the row where it was; the tick goes on. A row the sink has
-  no kind for (`SinkUnmapped`) is left queued and untouched. A sent row unconfirmed for `REQUEUE_SECONDS` is queued
-  again (its tx may have been dropped).
+  no kind for (`SinkUnmapped`) is left queued and untouched. A transient failure sets `retry_at`. A sent row
+  unconfirmed for `REQUEUE_SECONDS` and not at the chain head is queued again (its tx may have been dropped); it keeps
+  its tx hash until a resend replaces it.
   """
   before = dict(row)
 
@@ -347,17 +357,20 @@ def _advance(store, sink, row):
     try:
       row["tx_hash"] = sink.send(row["hash"], row["category"], row["event_type"], row["item_type"])
       row["status"], row["last_error"], row["sent_at"] = SENT, None, time.time()
+      row.pop("retry_at", None)
     except SinkUnmapped:
       return False
-    except SinkDuplicate:
+    except SinkDuplicate:  # keeps the tx hash of the earlier send, when this node made it
       row["status"], row["last_error"], row["sent_at"] = SENT, None, time.time()
+      row.pop("retry_at", None)
     except SinkReverted as exc:
       row["attempts"] += 1
       row["last_error"] = type(exc).__name__
       row["status"] = FAILED
-    except Exception as exc:  # transient or unexpected: retry on the next tick
+    except Exception as exc:  # transient or unexpected: retry after a wait that doubles per failure
       row["attempts"] += 1
       row["last_error"] = type(exc).__name__
+      row["retry_at"] = time.time() + min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** min(row["attempts"], 20))
     if row != before and not put(before):  # the tx hash is stored before confirm can fail
       return False
   if row["status"] == SENT:
@@ -365,8 +378,8 @@ def _advance(store, sink, row):
     try:
       if sink.confirm(row["hash"]):
         row["status"], row["last_error"] = ANCHORED, None
-      elif time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS:
-        row["status"], row["tx_hash"], row["last_error"] = QUEUED, None, "Unconfirmed"
+      elif time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS and not sink.landed(row["hash"]):
+        row["status"], row["last_error"] = QUEUED, "Unconfirmed"
         row["attempts"] += 1
     except Exception as exc:
       row["last_error"] = type(exc).__name__

@@ -492,12 +492,6 @@ def _poll_automatic_analysis(owner, all_jobs):
   }, False
 
 
-def _enqueue_misp_auto_push(owner, job_specs, pass_nr):
-  # RM-221 (owner): no automatic push while the end attestation is failed; a manual push stays possible.
-  if job_specs.get("attestation_status") != "failed":
-    enqueue_misp_auto_push(owner, job_specs, pass_nr)
-
-
 def _mark_job_failed(owner, job_key, job_specs, *, job_id, pass_nr, failure_class, message, meta=None):
   job_specs["failure_class"] = failure_class
   job_specs["failure_message"] = message
@@ -709,7 +703,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     # retry takes over and this tail (and its stop events) does not run again (I-268).
     _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
     owner._build_job_archive(job_key, job_specs)
-    _enqueue_misp_auto_push(owner, job_specs, job_pass)
+    enqueue_misp_auto_push(owner, job_specs, job_pass)
     owner._clear_live_progress(job_id, list(workers.keys()))
     return
 
@@ -737,7 +731,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     # retry takes over and this tail (and its stop events) does not run again (I-268).
     _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
     owner._build_job_archive(job_key, job_specs)
-    _enqueue_misp_auto_push(owner, job_specs, job_pass)
+    enqueue_misp_auto_push(owner, job_specs, job_pass)
     owner._clear_live_progress(job_id, list(workers.keys()))
     return
 
@@ -779,7 +773,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     # retry takes over and this tail (and its stop events) does not run again (I-268).
     _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
     owner._build_job_archive(job_key, job_specs)
-    _enqueue_misp_auto_push(owner, job_specs, job_pass)
+    enqueue_misp_auto_push(owner, job_specs, job_pass)
     owner._clear_live_progress(job_id, list(workers.keys()))
     return
 
