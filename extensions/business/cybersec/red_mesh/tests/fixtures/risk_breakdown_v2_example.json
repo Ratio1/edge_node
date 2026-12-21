@@ -1,0 +1,24 @@
+{
+  "scoring_version": 2,
+  "issue_counts": {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 0, "LOW": 1},
+  "tentative_findings": 3,
+  "worst_severity": "CRITICAL",
+  "band_base": 80,
+  "band_top": 100,
+  "band_fill": 50.56,
+  "fill_score": 6.72,
+  "constants": {
+    "severity_weights": {"CRITICAL": 40, "HIGH": 25, "MEDIUM": 10, "LOW": 2, "INFO": 0},
+    "confidence_multipliers": {"certain": 1.0, "firm": 0.8, "tentative": 0.5},
+    "decay": 0.95,
+    "fill_half_point": 100,
+    "bands": {"CRITICAL": [80, 100], "HIGH": [60, 80], "MEDIUM": [40, 60], "LOW": [20, 40]}
+  },
+  "finding_counts": {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 0, "LOW": 1, "INFO": 4},
+  "coverage_counts": {"not_vulnerable": 9, "inconclusive": 1},
+  "identity_collisions": {"count": 0, "probes": []},
+  "reference_data_enabled": true,
+  "schema_violations": {"count": 0, "errors": []},
+  "possible_cves": 0,
+  "cve_view_counts": {}
+}

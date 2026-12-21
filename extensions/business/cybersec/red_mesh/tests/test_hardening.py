@@ -27,12 +27,25 @@ class TestAttestationHelpers(unittest.TestCase):
     self.assertEqual(result, "QmWorkerCid")
 
   def test_submit_test_attestation_uses_explicit_report_cid(self):
-    from .test_redmesh_registry import JOB_SPECS, make_host
+    from extensions.business.cybersec.red_mesh.mixins.attestation import _AttestationMixin
 
-    host = make_host()
+    class MockHost(_AttestationMixin):
+      REDMESH_ATTESTATION_DOMAIN = "0x" + ("11" * 32)
+
+      def __init__(self):
+        self.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0xprivate", "RETRIES": 2}
+        self.ee_addr = "0xlauncher"
+        self.bc = MagicMock()
+        self.bc.eth_address = "0xsender"
+        self.bc.submit_attestation.return_value = "0xtxhash"
+
+      def P(self, *_args, **_kwargs):
+        return None
+
+    host = MockHost()
     result = host._submit_redmesh_test_attestation(
       job_id="jobid123",
-      job_specs=dict(JOB_SPECS),
+      job_specs={"target": "https://app.example.com", "run_mode": "SINGLEPASS"},
       workers={"0xlauncher": {"report_cid": "QmWorkerCid"}},
       vulnerability_score=7,
       node_ips=["10.0.0.10"],
@@ -40,38 +53,70 @@ class TestAttestationHelpers(unittest.TestCase):
     )
 
     self.assertEqual(result["report_cid"], "QmAggregatedCid")
-    self.assertEqual(result["commitment_plaintext"]["report_cid"], "QmAggregatedCid")
+    submit_kwargs = host.bc.submit_attestation.call_args.kwargs
+    self.assertEqual(
+      submit_kwargs["function_args"][-1],
+      host._attestation_pack_cid_obfuscated("QmAggregatedCid"),
+    )
 
   def test_submit_test_attestation_retries_transient_failure(self):
-    from .test_redmesh_registry import JOB_SPECS, make_host
+    from extensions.business.cybersec.red_mesh.mixins.attestation import _AttestationMixin
 
-    host = make_host()
-    host.w3.eth.send_errors = [RuntimeError("temporary")]
+    class MockHost(_AttestationMixin):
+      REDMESH_ATTESTATION_DOMAIN = "0x" + ("11" * 32)
+
+      def __init__(self):
+        self.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0xprivate", "RETRIES": 2}
+        self.ee_addr = "0xlauncher"
+        self.bc = MagicMock()
+        self.bc.eth_address = "0xsender"
+        self.bc.submit_attestation.side_effect = [RuntimeError("temporary"), "0xtxhash"]
+
+      def P(self, *_args, **_kwargs):
+        return None
+
+    host = MockHost()
     result = host._submit_redmesh_test_attestation(
       job_id="jobid123",
-      job_specs=dict(JOB_SPECS),
+      job_specs={"target": "https://app.example.com", "run_mode": "SINGLEPASS"},
       workers={"0xlauncher": {"report_cid": "QmWorkerCid"}},
       vulnerability_score=7,
       node_ips=["10.0.0.10"],
       report_cid="QmAggregatedCid",
     )
 
-    self.assertTrue(result["tx_hash"])
-    self.assertEqual(len(host.w3.eth.estimates), 2)
+    self.assertEqual(result["tx_hash"], "0xtxhash")
+    self.assertEqual(host.bc.submit_attestation.call_count, 2)
 
   def test_submit_job_start_attestation_records_its_network(self):
     # RM-086 item 3: the archived start record is what the PDF links from, and
     # it carried no network — the client's base-sepolia tx linked to mainnet.
-    from .test_redmesh_registry import JOB_SPECS, make_host
+    from extensions.business.cybersec.red_mesh.mixins.attestation import _AttestationMixin
 
-    host = make_host()
+    class MockHost(_AttestationMixin):
+      REDMESH_ATTESTATION_DOMAIN = "0x" + ("11" * 32)
+      REDMESH_ATTESTATION_NETWORK = "base-sepolia"
+
+      def __init__(self):
+        self.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0xprivate", "RETRIES": 2}
+        self.ee_addr = "0xlauncher"
+        self.bc = MagicMock()
+        self.bc.eth_address = "0xsender"
+        self.bc.submit_attestation.return_value = "0xtxhash"
+        self.bc.node_addr_to_eth_addr.return_value = "0x" + ("ab" * 20)
+        self.bc.eth_hash_message.return_value = "0x" + ("22" * 32)
+
+      def P(self, *_args, **_kwargs):
+        return None
+
+    host = MockHost()
     result = host._submit_redmesh_job_start_attestation(
       job_id="jobid123",
-      job_specs=dict(JOB_SPECS),
-      workers={"0xnodea": {}},
+      job_specs={"target": "10.0.0.5", "run_mode": "SINGLEPASS"},
+      workers={"0xlauncher": {}},
     )
 
-    self.assertTrue(result["tx_hash"])
+    self.assertEqual(result["tx_hash"], "0xtxhash")
     self.assertEqual(result["network"], "base-sepolia")
 
 
@@ -486,7 +531,7 @@ class TestLlmRetryHardening(unittest.TestCase):
       def Pd(self, *_args, **_kwargs):
         return None
 
-      def _log_audit_event(self, event, payload, *, required=True):
+      def _log_audit_event(self, event, payload):
         self.audit_events.append((event, payload))
 
     host = MockHost()
@@ -596,15 +641,11 @@ class TestAuditLogHardening(unittest.TestCase):
     plugin.ee_id = "node-1"
     plugin.json_dumps = json.dumps
     plugin.P = lambda *_args, **_kwargs: None
-    plugin.cfg_instance_id = "audit-hardening"
-    plugin._stream_id = "audit-hardening"
-    from .audit_fixtures import install_audit_store
-    install_audit_store(plugin, PentesterApi01Plugin)
 
     for idx in range(5):
-      plugin._log_audit_event("scan_completed", {"tenant_id": f"tenant-{idx}"})
+      plugin._log_audit_event(f"event-{idx}", {"ordinal": idx})
 
     self.assertIsInstance(plugin._audit_log, deque)
     self.assertEqual(plugin._audit_log.maxlen, 3)
     self.assertEqual(len(plugin._audit_log), 3)
-    self.assertEqual([entry["tenant_id"] for entry in plugin._audit_log], ["tenant-2", "tenant-3", "tenant-4"])
+    self.assertEqual([entry["event"] for entry in plugin._audit_log], ["event-2", "event-3", "event-4"])

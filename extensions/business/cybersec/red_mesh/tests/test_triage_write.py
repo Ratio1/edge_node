@@ -6,9 +6,6 @@ from unittest.mock import patch
 from extensions.business.cybersec.red_mesh.services import rulebook_assessment, triage
 from extensions.business.cybersec.red_mesh.tenancy.assets import canonical_digest
 from extensions.business.cybersec.red_mesh.tenancy.effects import EffectLedger, EffectState
-from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_audit import CstoreAuditStore
-from extensions.business.cybersec.red_mesh.tenancy.audit import new_body
-from extensions.business.cybersec.red_mesh.models import FindingTriageState
 from .test_execution_binding_models import binding_payload
 from .test_triage_store import TENANT_A, TENANT_B, _Store
 
@@ -81,45 +78,6 @@ class TestTriageWrite(unittest.TestCase):
     self.owner = _Owner()
     self.owner.add_job("job-1")
     self.hkey = f"inst:triage:t:{TENANT_A}"
-
-  def test_failed_decision_reference_is_stored_for_raised_and_refused_writes(self):
-    class AuditedOwner(_Owner):
-      def _log_audit_event(self, event, details, *, required=True):
-        body = new_body(
-          tenant_id=details["tenant_id"],
-          actor={"account_id": "analyst", "role": "tenant_admin", "source": "api"},
-          action=event, object_kind="finding", object_id="f1",
-          outcome=details.get("outcome", "allowed"), payload=details.get("change_payload", {}))
-        if "ref_seq" in details:
-          body["ref_seq"] = details["ref_seq"]
-        return CstoreAuditStore(self, "deployment").append(body)
-
-    class RefusingRepo:
-      def __init__(self, mode):
-        self.mode = mode
-
-      def put_host_triage(self, state):
-        if self.mode == "raise_state":
-          raise RuntimeError("write unavailable")
-        if self.mode == "refuse_state":
-          return {"success": False}
-        return state.to_dict()
-
-      def append_host_triage_audit(self, *args, **kwargs):
-        return {"success": False}
-
-    for mode in ("raise_state", "refuse_state", "refuse_audit"):
-      with self.subTest(mode=mode):
-        owner = AuditedOwner()
-        state = FindingTriageState(job_id="job-1", finding_id="f1", status="remediated",
-                                   actor="analyst", tenant_id=TENANT_A, host=HOST,
-                                   audit_entry_id="audit-1")
-        with self.assertRaises((RuntimeError, ValueError)):
-          triage._commit_triage(owner, RefusingRepo(mode), "f1", state, None, lambda _: None)
-        entries = CstoreAuditStore(owner, "deployment").list(tenant_id=TENANT_A)["entries"]
-        self.assertEqual([entry["action"] for entry in entries],
-                         ["finding_triage_updated", "finding_triage_updated_failed"])
-        self.assertEqual(entries[1]["ref_seq"], entries[0]["seq"])
 
   def test_one_finding_is_stored_by_tenant_and_host_with_audit_and_event(self):
     result, emit = write(self.owner, note="n")
@@ -288,8 +246,7 @@ class TestTriageWrite(unittest.TestCase):
     self.assertFalse(result["complete"])
     emit.assert_not_called()
     soc_write.assert_not_called()
-    self.assertEqual([event for event, _ in self.owner.audit],
-                     ["finding_triage_updated", "finding_triage_updated"])
+    self.assertEqual(self.owner.audit, [])
     self.assertNotIn(f"inst:triage:audit:{TENANT_A}", self.owner.hashes)
 
   def test_a_refused_audit_write_is_reported(self):
@@ -301,7 +258,7 @@ class TestTriageWrite(unittest.TestCase):
     self.assertFalse(result["complete"])
     emit.assert_not_called()
     soc_write.assert_not_called()
-    self.assertEqual([event for event, _ in self.owner.audit], ["finding_triage_updated"])
+    self.assertEqual(self.owner.audit, [])
 
   def test_a_retry_after_a_refused_audit_write_writes_the_entry_once(self):
     real = self.owner.chainstore_hset

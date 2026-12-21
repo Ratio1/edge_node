@@ -439,6 +439,7 @@ def _sanitize_finding(f: dict) -> dict:
     "impact": _sanitize(f.get("impact", ""), MAX_FINDING_IMPACT_CHARS),
     "remediation": _sanitize(f.get("remediation", ""), MAX_FINDING_REMEDIATION_CHARS),
     "confidence": _sanitize(f.get("confidence", ""), 32),
+    "confidence_reason": _sanitize(f.get("confidence_reason", ""), 48),
     "owasp_id": _sanitize(f.get("owasp_id", ""), 32),
     "cwe_id": _sanitize(f.get("cwe_id", ""), 32),
     "cvss_vector": _sanitize(_cvss_vector_or_empty(f.get("cvss_vector")), 256),

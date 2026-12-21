@@ -12,7 +12,7 @@ from .test_tenant_drafts import TENANCY_HKEY, ok, refused
 
 BRANDING_KEY = (TENANCY_HKEY, '["super_tenant_branding","deployment","deployment"]')
 NAME_OFF = {"title": False, "header": False}
-EMPTY = {"theme": "dark", "logo": None, "display_name": "", "name_in": NAME_OFF}
+EMPTY = {"theme": "dark", "logo": None, "display_name": "", "name_in": NAME_OFF, "report_footer": ""}
 
 
 def png(width=300, height=80, size=2048):
@@ -51,8 +51,10 @@ class _BrandingCase(unittest.TestCase):
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.store, name))
     self.events = []
-    self.plugin._log_audit_event = lambda event, details, **kwargs: (self.events.append((event, details)) or {"seq": len(self.events)})
+    self.plugin._log_audit_event = lambda event, details: self.events.append((event, details))
     self.actor = {"account_id": "creator"}
+    # RM-314: branding is locked by default; these tests run on a deployment that unlocked it.
+    self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}
     # A tenant member: an active account without a platform role.
     self.member = {"account_id": "initial"}
 
@@ -160,9 +162,7 @@ class TestBrandingLogo(_BrandingCase):
     envelope = self.documents.puts[0]
     self.assertEqual((envelope["kind"], envelope["document_kind"]), ("redmesh_tenant_contract", "branding_logo"))
     self.assertNotIn("draft_id", envelope)
-    self.assertEqual([event for event, _ in self.events],
-                     ["document_uploaded", "super_tenant_branding_updated"])
-    self.assertEqual(self.events[-1][1], {"actor": "creator", "changed": ["logo", "theme"]})
+    self.assertEqual(self.events, [("super_tenant_branding_updated", {"actor": "creator", "changed": ["logo", "theme"]})])
     # The member's read names the logo by hash only, never its reference or filename.
     self.assertEqual(ok(self, self.get(self.member)), data)
     got = ok(self, self.download(self.member))
@@ -207,12 +207,12 @@ class TestBrandingLogo(_BrandingCase):
     ok(self, self.update({"logo": None}))
     self.assertEqual((self.documents.deleted, len(self.events)), (["doc-1", "doc-2"], events))
 
-  def test_invalid_settings_with_a_valid_logo_leave_no_new_file_or_decision(self):
+  def test_a_bind_refused_after_the_store_deletes_the_new_file(self):
     ok(self, self.update({"logo": upload(png())}))
     before = copy.deepcopy(self.store.data)
-    before_events = list(self.events)
+    # The theme is checked under the lock, after the file was stored.
     refused(self, self.update({"logo": upload(png(size=4096)), "theme": "pink"}), 400, "invalid_request")
-    self.assertEqual((len(self.documents.puts), self.documents.deleted, self.events), (1, [], before_events))
+    self.assertEqual(self.documents.deleted, ["doc-2"])
     self.assertEqual(self.store.data, before)
 
   def test_a_failed_delete_is_logged_and_the_write_stands(self):
@@ -246,6 +246,57 @@ class TestBrandingLogo(_BrandingCase):
                                     uploaded_by="creator")["mime"], "application/pdf")
 
 
+class TestBrandingReportFooter(_BrandingCase):
+  def test_the_footer_is_written_stripped_and_read_and_a_bad_one_is_refused(self):
+    self.assertEqual(ok(self, self.update({"report_footer": "  Acme Cyber, Confidential  "}))["report_footer"],
+                     "Acme Cyber, Confidential")
+    self.assertEqual(ok(self, self.get(self.member))["report_footer"], "Acme Cyber, Confidential")
+    self.assertEqual(len(ok(self, self.update({"report_footer": "x" * 120}))["report_footer"]), 120)
+    writes = len(self.store.writes)
+    for label, value in {"too long": "x" * 121, "newline": "a\nb", "carriage return": "a\rb", "line separator": "a\u2028b",
+                         "trailing newline": "Acme\n", "leading newline": "\nAcme", "newline alone": "\n",
+                         "trailing line separator": "Acme\u2028", "line separator alone": "\u2028",
+                         "paragraph separator alone": "\u2029", "interior tab": "A\tB", "many interior tabs": "A" + "\t" * 27 + "B", "leading FS": "\x1cAcme", "trailing RS": "Acme\x1e",
+                         "next line": "a\x85b", "vertical tab": "Acme\x0b", "form feed": "\x0cAcme", "trailing carriage return": "Acme\r",
+                         "type": 3, "none": None}.items():
+      with self.subTest(label):
+        refused(self, self.update({"report_footer": value}), 400, "invalid_request")
+    self.assertEqual(len(self.store.writes), writes)
+    self.assertEqual(ok(self, self.update({"report_footer": "  Acme\t "}))["report_footer"], "Acme")
+    for raw in (" Acme\u3000", "\t Acme \t", "\tAcme\t", "\u00a0Acme\u00a0"):
+      self.assertEqual(ok(self, self.update({"report_footer": raw}))["report_footer"], "Acme")
+    self.assertEqual(ok(self, self.update({"report_footer": "\u3000"}))["report_footer"], "")
+    self.assertEqual(ok(self, self.update({"report_footer": ""}))["report_footer"], "")
+    ok(self, self.update({"report_footer": "Acme"}))
+    refused(self, self.update({"report_footer": "\n"}), 400, "invalid_request")
+    self.assertEqual(ok(self, self.get())["report_footer"], "Acme")
+    self.assertEqual(ok(self, self.update({"report_footer": "   "}))["report_footer"], "")
+
+  def test_a_locked_deployment_answers_no_logo_and_an_empty_footer_even_when_both_are_stored(self):
+    raw = png()
+    data = ok(self, self.update({"logo": upload(raw), "report_footer": "Acme", "theme": "navy"}))
+    self.assertEqual((data["logo"] is None, data["report_footer"]), (False, "Acme"))
+    self.plugin.cfg_super_tenant_permissions = {"edit_branding": False}
+    expected = {**EMPTY, "theme": "navy"}
+    self.assertEqual(ok(self, self.get(self.member)), expected)
+    self.assertEqual(ok(self, self.plugin.get_public_branding()), expected)
+    refused(self, self.update({"report_footer": "Other"}), 403, "branding_locked")
+    # Locked, neither download serves the stored file; the cleanup's own read still sees the reference.
+    refused(self, self.download(), 404, "not_found")
+    refused(self, self.plugin.download_public_branding_logo(), 404, "not_found")
+    self.assertEqual(self.plugin._execution_service().public_super_tenant_branding_logo()["data"]["sha256"],
+                     hashlib.sha256(raw).hexdigest())
+    self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}
+    self.assertEqual(ok(self, self.get(self.member))["report_footer"], "Acme")
+    self.assertEqual(base64.b64decode(ok(self, self.download())["content_b64"]), raw)
+    self.assertEqual(base64.b64decode(ok(self, self.plugin.download_public_branding_logo())["content_b64"]), raw)
+
+  def test_the_default_deployment_is_locked(self):
+    del self.plugin.cfg_super_tenant_permissions
+    refused(self, self.update({"report_footer": "Acme"}), 403, "branding_locked")
+    self.assertEqual(self.store.writes, [])
+
+
 class TestBrandingGates(_BrandingCase):
   def test_only_a_full_portfolio_super_tenant_admin_writes_and_no_file_is_stored_first(self):
     actors = {"tenant member": self.member, "super pentester": {"account_id": "pentester"},
@@ -268,8 +319,8 @@ class TestBrandingGates(_BrandingCase):
     self.assertEqual(ok(self, self.get(self.member))["theme"], "umber")
     profile = ok(self, self.plugin.get_super_tenant_profile(self.actor))
     self.assertEqual(profile["permissions"], {"edit_company_details": True, "edit_branding": False})
-    # The company-details lock leaves branding open.
-    self.plugin.cfg_super_tenant_permissions = {"edit_company_details": False}
+    # The company-details lock leaves branding as its own flag says.
+    self.plugin.cfg_super_tenant_permissions = {"edit_company_details": False, "edit_branding": True}
     self.assertEqual(ok(self, self.update({"theme": "navy"}))["theme"], "navy")
 
   def test_no_namespace_means_unavailable_before_any_storage_access(self):
@@ -320,7 +371,7 @@ class TestBrandingStoredRow(unittest.TestCase):
             "size_bytes": 10, "uploaded_at": "2026-10-13T00:00:00Z", "uploaded_by": "creator"}
     good = {"theme": "navy", "logo": logo, "updated_by": "creator", "updated_at": "2026-10-13T00:00:00Z"}
     self.assertIs(validate_super_tenant_branding(good, ["deployment"]), good)
-    named = {**good, "display_name": "Acme", "name_in": {"title": True, "header": False}}
+    named = {**good, "display_name": "Acme", "name_in": {"title": True, "header": False}, "report_footer": "Acme, Confidential"}
     self.assertIs(validate_super_tenant_branding(named, ["deployment"]), named)
     bad = {"id": ({}, ["other"]), "theme": ({"theme": "pink"}, None), "mime": ({"logo": {**logo, "mime": "image/svg+xml"}}, None),
            "size": ({"logo": {**logo, "size_bytes": 2 * 1024 * 1024 + 1}}, None), "logo keys": ({"logo": {"ref": "doc-1"}}, None),
@@ -329,6 +380,8 @@ class TestBrandingStoredRow(unittest.TestCase):
            "name unstripped": ({"display_name": " Acme"}, None), "name control": ({"display_name": "a\nb"}, None),
            "name bidi": ({"display_name": "a\u202eb"}, None), "name not nfc": ({"display_name": "Cafe\u0301"}, None),
            "name marks only": ({"display_name": "\u0301"}, None), "name surrogate": ({"display_name": "a\ud800"}, None),
+           "footer long": ({"report_footer": "x" * 121}, None), "footer newline": ({"report_footer": "a\nb"}, None),
+           "footer type": ({"report_footer": 3}, None), "footer unstripped": ({"report_footer": " a"}, None),
            "name_in keys": ({"name_in": {"title": True}}, None), "name_in type": ({"name_in": {"title": 1, "header": 0}}, None)}
     for label, (change, ids) in bad.items():
       with self.subTest(label), self.assertRaises(ValueError):
@@ -338,50 +391,3 @@ class TestBrandingStoredRow(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
-
-
-class TestBrandingWriteAhead(_BrandingCase):
-  def test_settings_and_logo_add_replace_remove(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    probe = AdministrativeAuditProbe(self.plugin)
-    state = lambda: (self.store.data.get(BRANDING_KEY), self.documents.envelopes,
-                     len(self.documents.puts), list(self.documents.deleted))
-    for changes in ({"theme": "navy", "display_name": "Example", "name_in": NAME_OFF},
-                    {"logo": upload(png())}, {"logo": upload(png(size=4096))}, {"logo": None}):
-      probe.check_change(self, lambda: self.update(changes), "super_tenant_branding_updated", state,
-                         object_kind="branding", object_id="deployment")
-      if changes.get("logo"):
-        entries = probe.entries()
-        self.assertEqual([row["action"] for row in entries[-2:]], [
-          "document_uploaded", "super_tenant_branding_updated"])
-
-  def test_unconfirmed_bind_never_discards_the_referenced_logo(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    probe = AdministrativeAuditProbe(self.plugin)
-    self.store.fail_write = len(self.store.writes) + 1
-    self.store.fail_after_write = True
-    refused(self, self.update({"logo": upload(png())}), 503, "unavailable")
-    ref = self.store.data[BRANDING_KEY]["logo"]["ref"]
-    self.assertIn(ref, self.documents.envelopes)
-    self.assertEqual(self.documents.deleted, [])
-    decisions = probe.entries()
-    self.assertEqual([(row["action"], row.get("ref_seq")) for row in decisions], [
-      ("document_uploaded", None), ("super_tenant_branding_updated", None),
-      ("super_tenant_branding_updated_failed", decisions[1]["seq"])])
-
-  def test_permission_lost_before_bind_removes_only_the_new_logo(self):
-    from .audit_fixtures import AdministrativeAuditProbe
-    ok(self, self.update({"logo": upload(png())}))
-    old = copy.deepcopy(self.store.data[BRANDING_KEY])
-    probe = AdministrativeAuditProbe(self.plugin)
-    put = self.documents.put
-    def lose_permission(envelope):
-      ref = put(envelope)
-      self.store.account("creator", memberships=[])
-      return ref
-    self.documents.put = lose_permission
-    refused(self, self.update({"logo": upload(png(size=4096))}), 403, "forbidden")
-    self.assertEqual(self.store.data[BRANDING_KEY], old)
-    self.assertEqual(set(self.documents.envelopes), {old["logo"]["ref"]})
-    self.assertEqual([row["action"] for row in probe.entries()], [
-      "document_uploaded", "super_tenant_branding_updated", "super_tenant_branding_updated_failed"])

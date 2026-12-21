@@ -162,10 +162,6 @@ class CStoreJobRunning:
   # RM-221: end-attestation outcome of a finished scan: submitted | failed | submitting.
   attestation_status: str = None
   attestation_failure_reason: str = None
-  # RM-295: the on-chain event that blocked the attestation (the key was anchored with other commitments).
-  redmesh_attestation_conflict: dict = None
-  # RM-295: the preimage, salts and commitments of each on-chain call, stored before it is sent and reused by every retry.
-  redmesh_attestation_inputs: dict = None
   job_type: str = None
   model_test_summary: dict = None
   model_test_node_selection: dict = None
@@ -174,6 +170,8 @@ class CStoreJobRunning:
   safety_profile: str = None
   # RM-165 stop-all: the snapshot's `engagement_stop_generation`, so every node's tick compares it without a config read.
   engagement_stop_generation: int = None
+  # RM-269 K: why, by whom, when and how far a STOPPED job was stopped; absent on any other job.
+  stop_info: dict = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -229,8 +227,6 @@ class CStoreJobRunning:
       failure_message=d.get("failure_message", ""),
       attestation_status=d.get("attestation_status"),
       attestation_failure_reason=d.get("attestation_failure_reason"),
-      redmesh_attestation_conflict=d.get("redmesh_attestation_conflict"),
-      redmesh_attestation_inputs=d.get("redmesh_attestation_inputs"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),
       model_test_node_selection=d.get("model_test_node_selection"),
@@ -239,6 +235,7 @@ class CStoreJobRunning:
       ),
       safety_profile=d.get("safety_profile"),
       engagement_stop_generation=d.get("engagement_stop_generation"),
+      stop_info=d.get("stop_info"),
     )
 
 
@@ -285,15 +282,12 @@ class CStoreJobFinalized:
   # RM-221: end-attestation outcome of a finished scan: submitted | failed | submitting.
   attestation_status: str = None
   attestation_failure_reason: str = None
-  # RM-295: the on-chain event that blocked the attestation (the key was anchored with other commitments).
-  redmesh_attestation_conflict: dict = None
-  # RM-295: the preimage, salts and commitments of each on-chain call, stored before it is sent and reused by every retry.
-  redmesh_attestation_inputs: dict = None
   redmesh_test_attestation: dict = None  # the end attestation a retry submitted; the archive stays as written
   job_type: str = None
   model_test_summary: dict = None
   model_test_node_selection: dict = None
   model_test_raw_evidence: dict = None
+  stop_info: dict = None            # RM-269 K: kept from the job record so the stub shows why the job stopped
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -347,8 +341,6 @@ class CStoreJobFinalized:
       failure_message=d.get("failure_message", ""),
       attestation_status=d.get("attestation_status"),
       attestation_failure_reason=d.get("attestation_failure_reason"),
-      redmesh_attestation_conflict=d.get("redmesh_attestation_conflict"),
-      redmesh_attestation_inputs=d.get("redmesh_attestation_inputs"),
       redmesh_test_attestation=d.get("redmesh_test_attestation"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),
@@ -356,6 +348,7 @@ class CStoreJobFinalized:
       model_test_raw_evidence=_sanitize_raw_evidence_if_present(
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata")
       ),
+      stop_info=d.get("stop_info"),
     )
 
 

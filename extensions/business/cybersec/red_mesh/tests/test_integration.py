@@ -1087,7 +1087,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
     plugin._normalize_job_record.side_effect = lambda job_id, payload: (job_id, payload)
     plugin.P = MagicMock()
     plugin._log_audit_event = MagicMock()
-    plugin.time.side_effect = [100.0, 100.0, 100.0]
+    plugin.time.return_value = 100.0
 
     job_specs = {
       "job_id": "job-3",
@@ -1132,6 +1132,11 @@ class TestPhase12LiveProgress(unittest.TestCase):
     self.assertEqual(persisted["workers"]["worker-C"]["terminal_reason"], "unreachable")
     self.assertEqual(persisted["workers"]["worker-C"]["retry_reason"], "startup_timeout")
     self.assertIn("worker-C", persisted["workers"]["worker-C"]["error"])
+    # RM-269 K: a system stop with a known cause, so the report cover is not the neutral line.
+    self.assertEqual(
+      (persisted["stop_info"]["reason"], persisted["stop_info"]["actor"]),
+      ("worker_unreachable", "system"),
+    )
 
   def test_maybe_reannounce_skips_when_local_live_has_terminal_row(self):
     """Defensive guard: a matching terminal :live row repairs the durable record
@@ -1919,7 +1924,7 @@ class TestPhase14Purge(unittest.TestCase):
     # Verify purge was called. The ledger is forwarded so a raise inside the purge cannot report
     # "nothing happened" after the workers were stopped and the SOC was told (RM-026 I1b B9); the
     # snapshot is deliberately not forwarded, because the stop above just rewrote the record.
-    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None, decided=False)
+    purge_mock.assert_called_once_with(plugin, "job-1", ledger=None)
     self.assertEqual(result, purge_result)
 
   def test_stop_and_delete_refuses_a_stored_record_the_normalizer_refuses(self):
@@ -1977,7 +1982,7 @@ class TestPurgeAllJobs(unittest.TestCase):
     # attributes this class stubs and asserts against, with the historical one-argument shape.
     from extensions.business.cybersec.red_mesh.services import control as control_module
     for name in ("purge_job", "stop_and_delete_job"):
-      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id, decided=False: getattr(plugin, n)(job_id)))(name))
+      patcher = patch.object(control_module, name, (lambda n: (lambda owner, job_id: getattr(plugin, n)(job_id)))(name))
       patcher.start()
       self.addCleanup(patcher.stop)
     plugin.cfg_instance_id = "test-instance"
@@ -2482,9 +2487,8 @@ class TestPurgeAllJobs(unittest.TestCase):
     plugin = self._make_plugin({"job-1": {"job_id": "job-1"}})
 
     with patch.object(Plugin, "_effect_operation",
-                      staticmethod(lambda _self, _actor, _tenant, apply_effect, **kwargs:
-                                   kwargs["precheck"]({})
-                                   or apply_effect({}, "tenant_bound", EffectLedger()))):
+                      staticmethod(lambda _self, _actor, _tenant, apply_effect, **_kwargs:
+                                   apply_effect({}, "tenant_bound", EffectLedger()))):
       result = Plugin.purge_all_redmesh_data(plugin, request_actor={"account_id": "reader"},
                                              tenant_id="tn_7bd2f70d-0000-4000-8000-000000000002")
     self.assertEqual(result["status"], "error")

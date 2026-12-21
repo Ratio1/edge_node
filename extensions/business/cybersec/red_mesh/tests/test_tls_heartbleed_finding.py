@@ -40,7 +40,7 @@ def _heartbleed_positive_probe():
   from extensions.business.cybersec.red_mesh.findings import Finding, Severity
   probe = _ServiceTlsMixin.__new__(_ServiceTlsMixin)
   # Stub every sibling pass to no-op except heartbleed → positive.
-  probe._tls_unverified_connect = lambda t, p: ("TLSv1.2", "ECDHE-RSA-AES256-GCM-SHA384", None)
+  probe._tls_unverified_connect = lambda t, p, **kw: ("TLSv1.2", "ECDHE-RSA-AES256-GCM-SHA384", None)
   probe._tls_check_protocol = lambda proto, cipher: []
   probe._tls_parse_san_from_der = lambda d: ([], [])
   probe._tls_check_signature_algorithm = lambda d: []

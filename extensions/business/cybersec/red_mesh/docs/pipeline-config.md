@@ -74,14 +74,13 @@ call.
 | `GRAYBOX_BUDGETS` | 10 / 100 / 1 | Web app probe budgets |
 | `SCAN_TARGET_ALLOWLIST` | `[]` | Extra allowed targets |
 | `REDMESH_DEMO_ONLY` | `false` | Demo-only deployment: every real launch is refused |
-| `SUPER_TENANT_PERMISSIONS` | all `true` | What the super-tenant may edit about itself |
+| `SUPER_TENANT_PERMISSIONS` | all `true`, except `edit_branding` (`false`) | What the super-tenant may edit about itself. With `edit_branding` off, branding edits return `403 branding_locked` and reports use the default logo and footer; set it to `true` per deployment to allow white-label branding |
 
 ### Attestation (live jobs)
 
 ```json
 "ATTESTATION": {
   "ENABLED": true,
-  "REGISTRY_DEPLOY_BLOCK": 0,
   "PRIVATE_KEY": "<live attestation wallet key>",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400,
   "RETRIES": 2
@@ -89,26 +88,6 @@ call.
 ```
 
 Live jobs attest on the node's own network (`EE_EVM_NET`). An empty key skips live attestation.
-
-`REGISTRY_DEPLOY_BLOCK` (int >= 0, default 0) is the lowest block a reconcile searches when a submit finds the
-key already anchored. Set it to the registry's create block. Blocks a pruned RPC no longer serves (the public
-Base Sepolia RPC prunes old history) count as older than the anchor, so the search still finds an anchoring
-block the RPC can read; if the anchoring block itself cannot be read, the attestation is recorded as failed
-with reason `reconcile_rpc_error`, with nothing sent. A value above the block that anchored the key, or above
-the chain head, is recorded as `reconcile_deploy_block_too_high`, also with nothing sent: use the create block,
-never a later one.
-
-`FACTORY_ADDRESS` (the canonical factory, EIP-55 checksummed or all lowercase) and `DEPLOYMENT_ID_HASH` (`0x` + 64 hex)
-pin the registry's origin (RM-291). With both set, the anchor sweep and the audit verify and export require the factory's
-`RegistryCreated` log for `REGISTRY_ADDRESS` and that hash; a registry it does not name sends nothing and fails every
-checkpoint as `registry_not_created_by_factory`. One set, or either malformed, fails as `factory_pin_invalid`. With neither
-set the check does not run and verify and export report `factory_check: "skipped"`. The check reads factory logs from
-`REGISTRY_DEPLOY_BLOCK` to the head in pages of 5000 blocks, at most 20 pages (100000 blocks). `REGISTRY_DEPLOY_BLOCK` MUST
-be the registry's create block (the block of its `RegistryCreated` log; Base Sepolia dev registry
-`0x6c0aa8508e8865a2A8D622b22fa8102FE0Ea20B5`: `68714778`). The default 0 on a long chain cannot finish the scan within the
-cap: the check ends `rpc_unavailable` (not cached; the sweep skips, verify reports `not_checked`, a launch runs without
-proof). A scan that finds no matching log inside its range answers `registry_not_created_by_factory`, and a value above the
-block of the `RegistryCreated` log refuses the real registry.
 
 ### `DEMO`: what the edge does for the Navigator Demo
 

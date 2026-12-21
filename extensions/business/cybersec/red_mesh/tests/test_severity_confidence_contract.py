@@ -101,7 +101,7 @@ class TestTheRiskWalkAgreesWithWhatIsStored(unittest.TestCase):
         "title": "t", "severity": "HIGH", "confidence": confidence,
       }]}}},
     })
-    return risk["breakdown"]["findings_score"], flat[0]
+    return risk["score"], flat[0]
 
   def test_an_unrecognised_confidence_is_normalised_in_the_stored_finding(self):
     """It scored as `tentative` while the finding said `probably`, so the number

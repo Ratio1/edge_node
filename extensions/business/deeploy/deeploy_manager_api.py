@@ -10,8 +10,9 @@ from naeural_core.main.net_mon import NetMonCt
 from naeural_core import constants as ct
 from .deeploy_job_mixin import _DeeployJobMixin
 from .deployment_operations import (
-  FAILED_CREATE_REPLACEMENT, STATELESS_REPLACEMENT, deployment_operation_phase,
+  FAILED_CREATE_REPLACEMENT, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, deployment_operation_phase,
   _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, DeploymentCustodyError, StaleReplacementReviewError,
+  only_published_replacement_stops, outstanding_handoffs,
 )
 
 from .deployment_mutations import _DeploymentMutationsMixin, DeleteScopeUnavailable
@@ -53,6 +54,7 @@ _CONFIG = {
   'ASSETS' : 'nothing', # TODO: this should not be required in future
   'REQUEST_TIMEOUT': 600,
   'DEPLOYMENT_READINESS_TIMEOUT': 900,
+  'BASE_CLOUDFLARE_URL': 'https://api.cloudflare.com',  # Same trusted provider endpoint used by Tunnel Manager.
 
   'DEEPLOY_VERBOSE' : 10,
   'LOG_REQUESTS': True,
@@ -170,6 +172,9 @@ class DeeployManagerApiPlugin(
     self._deployment_operations_stop.set()
     self._deployment_operations_event.set()
     self._deployment_operations_thread.join()
+    attempt = getattr(self, "_r1db_provider_attempt", None)
+    if attempt is not None:
+      attempt[2].join()  # A replacement plugin cannot start while a previous provider request still has authority.
     super(DeeployManagerApiPlugin, self).on_close()
 
   def _claim_managed_update_action(self, owner, app_id, action):
@@ -440,6 +445,42 @@ class DeeployManagerApiPlugin(
       "deeploy_specs": deeploy_specs,
       "from_persisted_pipeline": True,
     }
+
+  def _implicit_current_placement(self, owner, app_id, job_id):
+    """Resolve omitted update targets after a successful reviewed placement change.
+
+    Parameters
+    ----------
+    owner, app_id, job_id
+      Authenticated request scope.
+
+    Returns
+    -------
+    dict or None
+      Verified published configuration when previous reviewed workers are still unresolved.
+
+    Examples
+    --------
+    >>> oracle._implicit_current_placement(owner, 'app', 31)  # doctest: +SKIP
+    """
+    pending = outstanding_handoffs(row for row in self._operation_records(job_id=job_id).values()
+                                  if row.get("owner", "").lower() == owner.lower())
+    if not pending or not only_published_replacement_stops(pending):
+      return None  # The ordinary discovery path still applies outside acknowledged replacement history.
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+    if not isinstance(pointer, dict) or not self._history_pointer(pointer, job_id, pointer.get("pipeline_cid")):
+      raise DeploymentConflictError("The published placement could not be verified. Refresh before updating.")
+    pipeline = self.get_pipeline_from_r1fs(pointer["pipeline_cid"], timeout=30, pin=False, raise_on_error=False, show_logs=False)
+    specs = pipeline.get("DEEPLOY_SPECS") if isinstance(pipeline, dict) else None
+    specs = specs if isinstance(specs, dict) else {}
+    targets = specs.get("current_target_nodes")
+    if (not isinstance(pipeline, dict) or pipeline.get("NAME") != app_id
+        or str(pipeline.get("OWNER", "")).lower() != owner.lower() or str(specs.get("job_id")) != str(job_id)
+        or not isinstance(targets, list) or not targets
+        or any(not isinstance(node, str) or not node for node in targets) or len(targets) != len(set(targets))
+        or self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id)) != pointer):
+      raise DeploymentConflictError("The published placement could not be verified. Refresh before updating.")
+    return pipeline
 
   def __handle_error(self, exc, request, extra_error_code=DEEPLOY_ERRORS.GENERIC):
     """
@@ -881,6 +922,7 @@ class DeeployManagerApiPlugin(
     cockroachdb_legacy_compat_contexts = None
     create_job_claim_key = None
     replacing = False
+    force_edit = False
     try:
       self.__ensure_eth_balance()
       request_type = "create pipeline" if is_create else "update pipeline"
@@ -897,8 +939,15 @@ class DeeployManagerApiPlugin(
           raise ValueError("The repair requires a versioned signed wallet update.")
         if not isinstance(request["repair"].get("proposal"), dict):
           raise ValueError("A reviewed repair proposal is required.")
-        replacing = request["repair"].get("replace_stateless") is True
-        request_type = "repair update pipeline"  # The signed repair object distinguishes the two operations.
+        approval = request["repair"]
+        force_edit = approval.get("force_edit") is True
+        if ("force_edit" in approval or "accept_data_loss" in approval or approval["proposal"].get("mode") is not None):
+          if (not force_edit or "replace_stateless" in approval or approval.get("accept_data_loss") is not True
+              or approval.get("accept_unconfirmed_stop") is not True or approval["proposal"].get("mode") != FORCE_EDIT_MODE
+              or type(request.get("job_id")) is not int or request["job_id"] < 1):
+            raise ValueError("Force edit requires the reviewed proposal and explicit acceptance of data loss and unconfirmed stops.")
+        replacing = force_edit or approval.get("replace_stateless") is True
+        request_type = "force edit pipeline" if force_edit else "repair update pipeline"
       elif "repair" in request:
         raise ValueError("Send a reviewed recovery only to the signed repair endpoint.")
       sender, inputs = self.deeploy_verify_and_get_inputs(request, request_type=request_type)
@@ -960,7 +1009,8 @@ class DeeployManagerApiPlugin(
         )
       else:
         existing_operation = self._find_request_operation(
-          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "create" if is_create else "update")
+          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "create" if is_create else "update",
+          **({"check_current_placement": True} if not is_create else {}))
       resume_paid = (recover_create and existing_operation and existing_operation.get("mutation") == FAILED_CREATE_REPLACEMENT
                      and deployment_operation_phase(existing_operation) == "preparing")
       if existing_operation and not resume_paid:
@@ -972,7 +1022,9 @@ class DeeployManagerApiPlugin(
         refusal = self._refused_replacement_request(request, owner)
         if refusal:
           return self._replacement_refusal_response(refusal)
-        current_review, replacement_pipeline = self._stateless_replacement_proposal(job_id, owner)
+        current_review, replacement_pipeline = self._stateless_replacement_proposal(
+          job_id, owner, **({"force_edit": True} if force_edit else {}),
+        )
         preferred = current_review["coordinator"]  # Derive the original from current trusted history, not the wallet's route.
         if not self._matches_stateless_replacement_review(current_review, proposal):
           raise StaleReplacementReviewError("The reviewed job or its operation changed. Review replacement again.")
@@ -1109,6 +1161,11 @@ class DeeployManagerApiPlugin(
         )
       else:
         # Discover the live deployment so we can validate node affinity and reuse existing specs.
+        implicit_pipeline = None
+        if not repair_update and not inputs.get(DEEPLOY_KEYS.TARGET_NODES):
+          implicit_pipeline = self._implicit_current_placement(auth_result[DEEPLOY_KEYS.ESCROW_OWNER], app_id, job_id)
+          if implicit_pipeline is not None:
+            prior_pipeline = implicit_pipeline  # Preserve the signed publication alongside its exact ordered workers.
         try:
           pipeline_context = (self._gather_persisted_pipeline_update_context(
             owner=auth_result[DEEPLOY_KEYS.ESCROW_OWNER], app_id=app_id, job_id=job_id,
@@ -1117,6 +1174,8 @@ class DeeployManagerApiPlugin(
             owner=auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
             app_id=app_id,
             job_id=job_id,
+            **({"published_targets": implicit_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]}
+               if implicit_pipeline is not None else {}),
           ))
         except ValueError as exc:
           if replacing or DEEPLOY_ERRORS.NODES3 not in str(exc):
@@ -1129,14 +1188,18 @@ class DeeployManagerApiPlugin(
           )
           update_context_from_persisted_pipeline = True
         discovered_plugin_instances = pipeline_context["discovered_instances"]
-        current_nodes = pipeline_context["nodes"]
-        deeploy_specs_for_update = pipeline_context["deeploy_specs"]
+        if implicit_pipeline is not None:
+          deeploy_specs_for_update = self.deepcopy(implicit_pipeline["DEEPLOY_SPECS"])
+          current_nodes = deeploy_specs_for_update["current_target_nodes"]
+        else:
+          current_nodes = pipeline_context["nodes"]
+          deeploy_specs_for_update = pipeline_context["deeploy_specs"]
         service_kind = self._resolve_deeploy_service_kind(
           inputs=inputs,
           deeploy_specs=deeploy_specs_for_update,
           discovered_plugin_instances=discovered_plugin_instances,
         )
-        if replacing and service_kind:
+        if replacing and service_kind and not force_edit:
           raise ValueError("Managed services cannot use stateless replacement.")
         cockroachdb_legacy_compat_contexts = (
           self._get_cockroachdb_legacy_compat_contexts_from_discovered(
@@ -1157,6 +1220,8 @@ class DeeployManagerApiPlugin(
         normalized_requested_nodes = [
           self._check_and_maybe_convert_address(node) for node in requested_nodes or []
         ] if requested_nodes else []
+        if force_edit and len(set(normalized_requested_nodes)) != len(normalized_requested_nodes):
+          raise ValueError("Force edit requires distinct, explicitly selected workers.")
         if normalized_requested_nodes:
           # preserve order while removing duplicates
           seen = set()
@@ -1186,13 +1251,16 @@ class DeeployManagerApiPlugin(
         if not deployment_targets:
           msg = f"{DEEPLOY_ERRORS.NODES2}: Update request must include at least one target node."
           raise ValueError(msg)
-        self._validate_managed_service_target_change(
-          service_kind=service_kind,
-          current_nodes=current_nodes,
-          requested_nodes=deployment_targets,
-          inputs=inputs,
-          discovered_plugin_instances=discovered_plugin_instances,
-        )
+        if force_edit and service_kind:
+          self._prepare_force_edit_service(inputs, replacement_pipeline, deployment_targets)
+        else:
+          self._validate_managed_service_target_change(
+            service_kind=service_kind,
+            current_nodes=current_nodes,
+            requested_nodes=deployment_targets,
+            inputs=inputs,
+            discovered_plugin_instances=discovered_plugin_instances,
+          )
         inputs[DEEPLOY_KEYS.TARGET_NODES] = deployment_targets
         inputs.target_nodes = deployment_targets
         inputs[DEEPLOY_KEYS.TARGET_NODES_COUNT] = len(deployment_targets)
@@ -1290,12 +1358,8 @@ class DeeployManagerApiPlugin(
           app_id,
           managed_action,
         )
-        self._inherit_managed_service_runtime_config(
-          service_kind,
-          inputs,
-          discovered_plugin_instances,
-          deployment_targets,
-        )
+        if not (force_edit and service_kind):
+          self._inherit_managed_service_runtime_config(service_kind, inputs, discovered_plugin_instances, deployment_targets)
 
         try:
           validated_nodes = self._check_nodes_availability(inputs)
@@ -1322,6 +1386,7 @@ class DeeployManagerApiPlugin(
           dct_deeploy_specs=deeploy_specs_payload,
           service_kind=service_kind,
           cockroachdb_legacy_compat_contexts=cockroachdb_legacy_compat_contexts,
+          **({"force_edit": True} if force_edit and service_kind else {}),
         )
         deployment_nodes = list(validated_nodes)
 
@@ -1733,14 +1798,21 @@ class DeeployManagerApiPlugin(
     --------
     >>> preview = oracle.get_job_repair_preview(request)  # doctest: +SKIP
     """
+    response_mode = {}
     try:
       job_id, coordinator = request.get("job_id"), request.get("coordinator")
+      replacing = request.get("replace_stateless") is True
+      mode = request.get("replacement_mode")
+      force_edit = mode == FORCE_EDIT_MODE and replacing
+      if force_edit:
+        response_mode["replacement_mode"] = FORCE_EDIT_MODE  # A released oracle omits this capability response.
+      elif mode is not None:
+        raise ValueError("Unsupported replacement preview mode.")
       nonce = request.get("nonce")
       if not isinstance(nonce, str) or not nonce.strip():
         raise ValueError("A nonce is required for the repair preview.")
       if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", nonce):
         raise ValueError("The repair preview nonce must be a hexadecimal timestamp.")
-      replacing = request.get("replace_stateless") is True
       if replacing and request.get("network") != self.evm_network:
         raise ValueError("The signed replacement preview must name this network.")
       if (not request.get("EE_HASH") or type(job_id) is not int or job_id <= 0
@@ -1749,18 +1821,23 @@ class DeeployManagerApiPlugin(
       _, inputs = self.deeploy_verify_and_get_inputs(request, request_type="get job repair preview")
       owner = self.deeploy_get_auth_result(inputs)[DEEPLOY_KEYS.ESCROW_OWNER]
       if replacing:
-        proposal, pipeline = self._stateless_replacement_proposal(job_id, owner)
+        proposal, pipeline = self._stateless_replacement_proposal(
+          job_id, owner, **({"force_edit": True} if force_edit else {}),
+        )
         observed = self._stateless_replacement_observations(pipeline)
-        review = dict(status="reviewable", proposal=proposal, observed_previous_nodes=observed)
+        review = dict(status="reviewable", proposal=proposal, observed_previous_nodes=observed, **response_mode)
         preferred = proposal["coordinator"]
         if preferred == self.bc.address:
           return self._get_response(review)
         if not self._is_repair_relay_oracle(self.bc.address):
+          if force_edit:
+            raise ValueError("Force edit requires a trusted Deeploy coordinator to confirm support.")
           return self._get_response(review)  # This ingress can route the review but cannot become its executor.
         if not self._is_repair_relay_oracle(preferred):
           return self._replacement_fallback_preview(review)  # A departed historical writer cannot accept a new request.
         # A harmless authenticated reply keeps the original route. Only absence permits a new signed route.
-        return self._queue_job_repair_request({"coordinator": preferred}, preferred, "stateless_presence", presence=review)
+        probe = dict(coordinator=preferred, **response_mode)  # No job or wallet data crosses the presence check.
+        return self._queue_job_repair_request(probe, preferred, "stateless_presence", presence=review)
       if coordinator != self.bc.address:
         forwarded = self._forward_job_repair(request, owner, "preview")
         if forwarded is not None:
@@ -1769,9 +1846,9 @@ class DeeployManagerApiPlugin(
       proposal = self._assess_job_repair(job_id, owner, coordinator)[0]
       return self._get_response(dict(status="reviewable", proposal=proposal))
     except ValueError as exc:
-      return self._get_response(dict(status="blocked", reason=str(exc)))
+      return self._get_response(dict(status="blocked", reason=str(exc), **response_mode))
     except Exception:
-      return self._get_response(dict(status="blocked", reason="The current job, license or worker evidence is unavailable."))
+      return self._get_response(dict(status="blocked", reason="The current job, license or worker evidence is unavailable.", **response_mode))
 
   @BasePlugin.endpoint(method="post", forward_accepted_status=True)
   def repair_update_pipeline(self, request: dict):

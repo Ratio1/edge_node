@@ -20,7 +20,6 @@ from ..models.report_review import (
   ReportReviewAuditEntry,
   ReportReviewState,
 )
-from ..tenancy import tenancy_namespace
 from ..tenancy.administration import AdministrationDenied
 from ..tenancy.effects import EffectState
 from ..tenancy.identity import canonical_account_id
@@ -35,7 +34,6 @@ from .rulebook_assessment import (
   _utc_timestamp,
 )
 from .scan_guards import reject_model_test_for_scan_operation
-from . import report_wallet_signature as wallet
 
 
 _UNSET = object()
@@ -43,7 +41,6 @@ _LOCK_SCOPE = "report_review"
 
 EVENT_APPROVED = "report_review_approved"
 EVENT_REJECTED = "report_review_rejected"
-EVENT_WALLET_SIGNED = "report_wallet_signed"
 
 
 def _error(code, job_id, message, *, retryable=False, **extra):
@@ -243,44 +240,12 @@ def _admit_mutation(owner, job_id, expected_review_revision, actor, checked_job,
   return expected, signer, job_specs, None
 
 
-def _log_failed(owner, state, event_type, entry):
-  """Best-effort compensation for a durable `entry` whose put did not follow (write-ahead pattern)."""
-  if isinstance(entry, dict) and type(entry.get("seq")) is int and entry["seq"] > 0:
-    owner._log_audit_event(event_type + "_failed", {"job_id": state.job_id,
-      "outcome": "failed", "ref_seq": entry["seq"]}, required=False)
-
-
-def _write(owner, repo, state, event_type, ledger, wallet_digest=None):
-  """Append the audit entries, then put the row (contract wallet-signed-report-approval §6).
-
-  A row with `wallet_signature` also appends `report_wallet_signed` right after `event_type`, and
-  every durable entry that the put did not follow gets its `_failed` compensation, newest first."""
+def _write(owner, repo, state, event_type, ledger):
   if ledger is not None:
     # Revalidate right before the write, then record it: the put and the audit
     # append are not atomic, so a failure between them must never read "no trace".
     ledger.checkpoint()
-  decision = None
-  signed = None
-  if hasattr(owner, "_log_audit_event"):
-    decision = owner._log_audit_event(event_type, {
-      "job_id": state.job_id, "state": state.state,
-      "review_revision": state.review_revision, "pass_nr": state.pass_nr,
-      "change_payload": state.to_dict(),
-      # §14.4: the policy asked for a wallet and the decision is written without one.
-      **({"wallet_signed": False} if state.wallet_required and state.wallet_signature is None else {}),
-    })
-    if state.wallet_signature is not None:
-      try:
-        signed = owner._log_audit_event(EVENT_WALLET_SIGNED, _wallet_audit_details(state, decision, wallet_digest))
-      except Exception:
-        _log_failed(owner, state, event_type, decision)
-        raise
-  try:
-    payload = repo.put_report_review(state)
-  except Exception:
-    _log_failed(owner, state, EVENT_WALLET_SIGNED, signed)
-    _log_failed(owner, state, event_type, decision)
-    raise
+  payload = repo.put_report_review(state)
   if ledger is not None:
     ledger.record(EffectState.PERSISTED)
   repo.append_report_review_audit(ReportReviewAuditEntry(
@@ -293,79 +258,24 @@ def _write(owner, repo, state, event_type, ledger, wallet_digest=None):
     pass_nr=state.pass_nr,
     timestamp=_utc_timestamp(_owner_time(owner)),
   ))
-  return signed is not None  # whether an audit entry carries the wallet signature (RM-308: a miss is not a commitment)
-
-
-def _wallet_audit_details(state, decision, digest):
-  """The `report_wallet_signed` entry. `actor_signature` is the signature's SHA-256 commitment:
-  the audit validator takes only `[a-zA-Z0-9_.:-]{1,128}`; the full signature lives on the row."""
-  signature = state.wallet_signature
-  message = signature["typed_data"]["message"]
-  details = {
-    "job_id": state.job_id, "actor": state.reviewer, "wallet_signed": True,
-    "actor_signature": wallet.actor_signature(signature["signature"]),
-    "change_payload": {
-      "job_id": state.job_id, "pass_nr": state.pass_nr, "review_revision": state.review_revision,
-      "report_sha256": message["reportSha256"], "nis2Submission": message["nis2Submission"],
-      "address": signature["address"], "typed_data_hash": digest,
-    },
-  }
-  if isinstance(decision, dict) and type(decision.get("seq")) is int:
-    details["ref_seq"] = decision["seq"]
-  return details
-
-
-def _nis2_ref(nis2):
-  """`{profile_id, revision, cid}` an approval rests on, or "" when the job has no NIS2 assessment."""
-  if nis2 is None:
-    return ""
-  return {"profile_id": nis2["profile_id"], "revision": nis2["submission"]["revision"],
-          "cid": nis2["submission"]["cid"]}
-
-
-def _signing_context(owner, job_specs):
-  """`(deployment, tenant_id)` the signed message names: both derived inside RedMesh, never requested."""
-  binding = job_specs.get("execution_binding")
-  tenant_id = binding.get("tenant_id") if isinstance(binding, dict) else None
-  deployment = tenancy_namespace(owner)
-  if not isinstance(tenant_id, str) or not tenant_id or not deployment:
-    raise wallet.WalletRefusal("report_content_unavailable", "The job has no signing scope.")
-  return deployment, tenant_id
-
-
-def _expected_message(owner, job_id, job_specs, snapshot_mode, signer, reviewer, revision, nis2_ref, signed_at):
-  """What the edge would have signed for this approval, built from its own state."""
-  deployment, tenant_id = _signing_context(owner, job_specs)
-  content = wallet.report_content_json(owner, job_specs, job_id, _latest_pass_nr(job_specs), snapshot_mode)
-  return wallet.build_message(
-    deployment=deployment, tenant_id=tenant_id, job_id=job_id, report_sha256=wallet.sha256_hex(content),
-    report_revision=revision, nis2_ref=nis2_ref, signed_at=signed_at,
-    reviewer={"accountId": signer, "fullName": reviewer["full_name"], "signatureLine": reviewer["signature"],
-              "organization": reviewer["organization"]})
-
-
-def wallet_signature_intent_valid(value):
-  """`reviewed_intent` of an approval: exactly `reportSha256` and `nis2Submission`, both strings."""
-  return (isinstance(value, dict) and set(value) == {"reportSha256", "nis2Submission"}
-          and all(isinstance(item, str) for item in value.values()))
+  if hasattr(owner, "_log_audit_event"):
+    owner._log_audit_event(event_type, {
+      "job_id": state.job_id,
+      "state": state.state,
+      "review_revision": state.review_revision,
+      "pass_nr": state.pass_nr,
+    })
+  return payload
 
 
 def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
-            checked_job, snapshot_mode, ledger, reviewer, wallet_signature=None,
-            wallet_required=False, reviewed_intent=None):
+            checked_job, snapshot_mode, ledger, reviewer):
   """Write `verdict` for the latest pass under the fence; shared by approve and reject.
 
   `reviewer` is the actor's profile as of now (`{full_name, signature, organization}`, the plugin
   reads it). Required: an empty `full_name` refuses with `reviewer_profile_incomplete` and the row
   stores it as the snapshot, with `self_approved`. `None` (tests only) skips the gate and the
-  snapshot: the row reads as one written before RM-155.
-
-  `wallet_signature` (approve only) is `{address, signature, typed_data}`; it is verified under the
-  lock before any write and stored on the row. A replay stores nothing, so it is not verified.
-
-  RM-292 phase 4a: `wallet_required` (the tenant's mode is `user_wallet`) is stored on the row, and an unsigned
-  approval then writes `wallet_signed: false` on its decision entry. `reviewed_intent`
-  (`{reportSha256, nis2Submission}`, §14.6) is compared under the lock after the replay check."""
+  snapshot: the row reads as one written before RM-155."""
   hmac_secret = str(getattr(owner, "cfg_instance_id", "") or "redmesh-report-review")
   safe_note = _safe_text(note or "", hmac_secret=hmac_secret, max_len=1000).strip()
   if verdict == "rejected" and not safe_note:
@@ -377,11 +287,6 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   if reviewer is not None and not reviewer.get("full_name"):
     return _error("reviewer_profile_incomplete", job_id,
                   "Save your full name in your profile before approving or rejecting a report.")
-  if (wallet_signature is not None or reviewed_intent is not None) and reviewer is None:
-    return _error("reviewer_profile_incomplete", job_id, "A wallet signature needs the reviewer's profile.")
-  if reviewed_intent is not None and not (
-      verdict == "approved" and wallet_signature_intent_valid(reviewed_intent)):
-    return _error("invalid_request", job_id, "reviewed_intent is not a report approval intent.")
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
     latest = _latest_pass_nr(job_specs)
@@ -403,40 +308,15 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       if blocked:
         return _error("approve_blocked", job_id, "The report cannot be approved yet.",
                       approve_blocked=blocked)
-      submission_ref = _nis2_ref(nis2)
+      if nis2 is not None:
+        submission_ref = {"profile_id": nis2["profile_id"], "revision": nis2["submission"]["revision"],
+                          "cid": nis2["submission"]["cid"]}
       reopened = _reopened(review, nis2, blocked)
     # Approving a reopened approval writes a fresh one against the current submission.
     if review is not None and review.state == verdict and reopened is None:
       result = _view(owner, job_id, job_specs, rows)
       result["idempotent_replay"] = True
-      if wallet_signature is not None:
-        result["wallet_signature_committed"] = False  # a replay verifies and stores nothing (§14.4)
       return result
-    verified = None
-    stored_signature = None
-    if reviewed_intent is not None:
-      try:
-        rebuilt = _expected_message(owner, job_id, job_specs, snapshot_mode, signer, reviewer, current + 1,
-                                    submission_ref, int(_owner_time(owner)))
-        for key in ("reportSha256", "nis2Submission"):
-          if reviewed_intent[key] != rebuilt[key]:
-            raise wallet.WalletRefusal("wallet_typed_data_mismatch", "The reviewed report changed.",
-                                       detail={"field": key})
-      except wallet.WalletRefusal as refusal:
-        return _error(refusal.code, job_id, refusal.message, **refusal.detail)
-    if wallet_signature is not None:
-      try:
-        now = _owner_time(owner)
-        recovered = wallet.recover_signer(wallet_signature)  # before the archive is read
-        verified = wallet.match_approval(
-          recovered,
-          _expected_message(owner, job_id, job_specs, snapshot_mode, signer, reviewer, current + 1,
-                            submission_ref, int(now)),
-          now=now)
-      except wallet.WalletRefusal as refusal:
-        return _error(refusal.code, job_id, refusal.message, **refusal.detail)
-      stored_signature = {"address": verified["address"], "signature": verified["signature"],
-                          "typed_data": verified["typed_data"], "verified_at": _utc_timestamp(now)}
     state = ReportReviewState(
       job_id=job_id,
       pass_nr=latest,
@@ -446,17 +326,11 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       note=safe_note,
       decided_at=_utc_timestamp(_owner_time(owner)),
       nis2_submission_ref=submission_ref,
-      wallet_signature=stored_signature,
-      wallet_required=True if wallet_required else None,
       **_snapshot(reviewer, signer, job_specs),
     )
-    signed = _write(owner, repo, state, EVENT_APPROVED if verdict == "approved" else EVENT_REJECTED, ledger,
-                    wallet_digest=verified["digest"] if verified else None)
+    _write(owner, repo, state, EVENT_APPROVED if verdict == "approved" else EVENT_REJECTED, ledger)
     rows[latest] = state
-    result = _view(owner, job_id, job_specs, rows)
-    if verified is not None:
-      result["wallet_signature_committed"] = signed
-    return result
+    return _view(owner, job_id, job_specs, rows)
 
 
 def _snapshot(reviewer, signer, job_specs):
@@ -470,83 +344,15 @@ def _snapshot(reviewer, signer, job_specs):
 
 
 def approve_report(owner, job_id, *, expected_review_revision=None, note="", actor="",
-                   checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer,
-                   wallet_signature=None, wallet_required=False, reviewed_intent=None):
+                   checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer):
   """Approve the report for the latest pass. Refused with `approve_blocked` while the gate says no.
 
   An approve over an existing approval at the current revision is a replay and
-  writes nothing. `wallet_signature` is the optional EIP-712 signature of this approval
-  (contract wallet-signed-report-approval §4.2); `None` is the unchanged name-based approval.
+  writes nothing.
   """
   return _decide(owner, job_id, "approved", expected_review_revision=expected_review_revision,
                  note=note, actor=actor, checked_job=checked_job, snapshot_mode=snapshot_mode,
-                 ledger=ledger, reviewer=reviewer, wallet_signature=wallet_signature,
-                 wallet_required=wallet_required, reviewed_intent=reviewed_intent)
-
-
-def get_report_approval_payload(owner, job_id, *, expected_review_revision=None, actor="",
-                                checked_job=_UNSET, snapshot_mode="tenant_bound", reviewer):
-  """The EIP-712 request a reviewer signs to approve the latest pass (contract §4.1). Writes nothing.
-
-  Fenced and gated as `approve_report` is, so the revision and NIS2 reference it names are the ones
-  an approve now would write."""
-  expected, signer, job_specs, err = _admit_mutation(
-    owner, job_id, expected_review_revision, actor, checked_job, snapshot_mode)
-  if err:
-    return err
-  if reviewer is None or not reviewer.get("full_name"):
-    return _error("reviewer_profile_incomplete", job_id,
-                  "Save your full name in your profile before approving or rejecting a report.")
-  repo = _job_repo(owner)
-  latest = _latest_pass_nr(job_specs)
-  try:
-    rows = repo.list_job_report_review_models(job_id, latest)
-  except ValueError:
-    return _unsupported(job_id)
-  review = rows.get(latest)
-  current = review.review_revision if review is not None else 0
-  if expected != current:
-    return _error("review_revision_conflict", job_id, "The report review changed. Reload before deciding.",
-                  current_review_revision=current)
-  nis2 = current_rulebook_submission(owner, job_id, job_specs)
-  blocked = approve_blocked_reasons(owner, job_id, job_specs, nis2)
-  if blocked:
-    return _error("approve_blocked", job_id, "The report cannot be approved yet.", approve_blocked=blocked)
-  nis2_ref = _nis2_ref(nis2)
-  signed_at = int(_owner_time(owner))
-  try:
-    message = _expected_message(owner, job_id, job_specs, snapshot_mode, signer, reviewer, current + 1,
-                                nis2_ref, signed_at)
-  except wallet.WalletRefusal as refusal:
-    return _error(refusal.code, job_id, refusal.message, **refusal.detail)
-  return {
-    "status": "ok", "job_id": job_id, "pass_nr": latest,
-    "review_contract_version": REPORT_REVIEW_CONTRACT_VERSION,
-    "schema": wallet.SCHEMA_APPROVAL, "deployment": message["deployment"],
-    "report_sha256": message["reportSha256"], "report_revision": current + 1,
-    "nis2_submission_ref": nis2_ref,
-    "reviewer": {"account_id": signer, "full_name": reviewer["full_name"],
-                 "signature_line": reviewer["signature"], "organization": reviewer["organization"]},
-    "signed_at": signed_at, "typed_data": wallet.build_typed_data(message),
-  }
-
-
-def get_report_content(owner, job_id, *, pass_nr=None, checked_job=_UNSET, snapshot_mode="tenant_bound"):
-  """The canonical report text of one pass, for Verify and the offline bundle (contract §4.4)."""
-  if type(pass_nr) is not int or pass_nr < 1:
-    return _error("invalid_pass_nr", job_id, "pass_nr must be an integer of at least 1.")
-  job_specs, err = _job_for(owner, job_id, checked_job, snapshot_mode, checked_raise=False)
-  if err:
-    return err
-  not_found = wallet.WalletRefusal("pass_not_found", "The report has no such pass.")
-  try:
-    if pass_nr > _latest_pass_nr(job_specs):
-      raise not_found
-    text = wallet.report_content_json(owner, job_specs, job_id, pass_nr, snapshot_mode, absent=not_found)
-  except wallet.WalletRefusal as refusal:
-    return _error(refusal.code, job_id, refusal.message, **refusal.detail)
-  return {"status": "ok", "job_id": job_id, "pass_nr": pass_nr,
-          "report_sha256": wallet.sha256_hex(text), "canonical_json": text}
+                 ledger=ledger, reviewer=reviewer)
 
 
 def reject_report(owner, job_id, *, expected_review_revision=None, note="", actor="",

@@ -19,6 +19,34 @@ class _WebHardeningMixin:
   and HTTP methods (OWASP WSTG-CONF).
   """
 
+  def _http_allow_probe(self, base_url):
+    """OPTIONS `Allow` verbs of `base_url` plus whether a bogus verb is refused.
+
+    One OPTIONS request and one bogus-verb canary per endpoint (scheme, host,
+    port: virtual hosts share a port), memoised in `state["http_allow"]` so the
+    service and web phases agree. `canary_refused` is True when the bogus verb
+    answers 4xx or 501; a server that accepts it makes `Allow` and verb statuses
+    prove nothing. RM-269.
+    """
+    memo = self.state.setdefault("http_allow", {})
+    if base_url in memo:
+      return memo[base_url]
+    allow, canary_refused = [], False
+    try:
+      resp = requests.request("OPTIONS", base_url, timeout=self._target_timeout(3), verify=False)
+      allow = [v.strip().upper() for v in (resp.headers.get("Allow") or "").split(",") if v.strip()]
+    except Exception:
+      pass
+    try:
+      if getattr(self, "roe_strict", False):  # no extra verbs under roe_strict, as in the service phase
+        raise RuntimeError("canary off under roe_strict")
+      canary = requests.request("XRMCANARY", base_url, timeout=self._target_timeout(3), verify=False)
+      canary_refused = 400 <= canary.status_code < 500 or canary.status_code == 501  # a 500 is a fault, not a refusal
+    except Exception:
+      pass
+    memo[base_url] = {"allow": allow, "canary_refused": canary_refused}
+    return memo[base_url]
+
   @register_probe(
     display_name="Cookie security flags",
     description="Audit Set-Cookie for missing Secure / HttpOnly / SameSite flags.",
@@ -381,16 +409,22 @@ class _WebHardeningMixin:
     scheme = web_scheme(self, port)
     base_url = web_base_url(target, port, scheme)
     try:
-      resp = requests.options(base_url, timeout=self._target_timeout(3), verify=False)
-      allow = resp.headers.get("Allow", "")
+      # PUT/DELETE are rated by `_service_info_http` once it has probed this endpoint; otherwise they
+      # count only when the shared OPTIONS helper saw a bogus verb refused (RM-269). One OPTIONS per endpoint.
+      # A catch-all host is withheld by the service phase without an OPTIONS probe; it stays withheld here.
+      handled = base_url in self.state.get("http_allow", {}) or bool(self._host_is_catch_all(base_url))
+      probe = self._http_allow_probe(base_url)
+      allow = ", ".join(probe["allow"])
       if allow:
-        risky = [method for method in ("PUT", "DELETE", "TRACE", "CONNECT") if method in allow.upper()]
+        verbs = ("PUT", "DELETE", "TRACE", "CONNECT") if probe["canary_refused"] and not handled else ("TRACE", "CONNECT")
+        listed = {v.strip() for v in allow.upper().split(",")}
+        risky = [method for method in verbs if method in listed]
         if risky:
           risky_str = ", ".join(risky)
           findings_list.append(Finding(
             severity=Severity.MEDIUM,
             title=f"Risky HTTP methods enabled: {risky_str}",
-            description=f"OPTIONS response lists dangerous methods on {base_url}.",
+            description=f"OPTIONS response lists dangerous methods on {base_url}; no request using them was verified.",
             evidence=f"Allow: {allow}",
             remediation="Disable risky HTTP methods in the web server configuration.",
             owasp_id="A05:2021",
