@@ -120,12 +120,17 @@ def record_intent(owner, job_specs, event_type, *parts, **fields):
       raise ValueError("job has no tenant binding")
     key = ":".join([event_type, *[str(part) for part in parts]])
     intents = list(job_specs.get("anchor_intents") or [])
-    if all(intent.get("key") != key for intent in intents):
+    # A malformed entry (D3) is kept for the sweep to drop, never matched: it cannot hide a real intent.
+    if not any(_valid_intent(intent) and intent["key"] == key for intent in intents):
       intents.append({"key": key, "event_type": event_type, "at": _iso(int(datetime.now(timezone.utc).timestamp())),
                       **fields})
     job_specs["anchor_intents"] = intents
   except Exception as exc:
     owner.P(f"[ATTESTATION] scan anchor {event_type} not recorded: {type(exc).__name__}", color='y')
+
+
+def _valid_intent(intent):
+  return isinstance(intent, dict) and isinstance(intent.get("key"), str) and isinstance(intent.get("event_type"), str)
 
 
 def record_launched(owner, job_specs, *, workers, engagement=None):

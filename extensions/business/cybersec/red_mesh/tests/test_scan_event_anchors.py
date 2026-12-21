@@ -615,3 +615,78 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
     owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
     self.assertEqual(scan_events.sweep(owner), 1)
     self.assertEqual(deleted, ["QmPass1"])
+
+
+class TestEveryStopIsRecorded(unittest.TestCase):
+  """Each transition to a stop (spec §1.1) writes its intent in the same job-record write; stop-and-delete and
+  completed are proven above (`test_stop_and_delete_anchors_the_stop_before_the_job_is_deleted`, the finalize test)."""
+
+  def _monitor_stop(self, stop_type):
+    plugin, job_specs = test_api.TestPhase2PassFinalization()._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    job_specs["execution_binding"] = dict(BINDING)
+    plugin.chainstore_hget.return_value = job_specs
+    written = []
+    with patch.object(control, "_write_job_record", side_effect=lambda o, k, job, context: written.append(json.loads(json.dumps(job)))):
+      control.stop_monitoring(plugin, job_specs["job_id"], stop_type=stop_type, checked_job=job_specs)
+    return written[-1]
+
+  def _unreachable_stop(self):
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+    plugin = MagicMock()
+    plugin.cfg_instance_id, plugin.ee_addr, plugin.cfg_check_jobs_each = "test-instance", "node-launcher", 15
+    plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
+    plugin.cfg_distributed_job_reconciliation = {"STARTUP_TIMEOUT": 30, "STALE_GRACE": 20, "MAX_REANNOUNCE_ATTEMPTS": 3}
+    plugin._last_worker_reconcile_check = 0
+    plugin._normalize_job_record.side_effect = lambda job_id, payload: (job_id, payload)
+    plugin.time.return_value = 100.0
+    job = {"job_id": "job-3", "job_status": "RUNNING", "job_pass": 2, "run_mode": "SINGLEPASS", "launcher": "node-launcher",
+           "date_created": 10.0, "execution_binding": dict(BINDING), "timeline": [], "pass_reports": [],
+           "workers": {"worker-C": {"start_port": 1, "end_port": 9, "assignment_revision": 4, "assigned_at": 10.0,
+                                    "reannounce_count": 3}}}
+    plugin.chainstore_hgetall.side_effect = lambda *, hkey: {"job-3": dict(job)} if hkey == "test-instance" else {}
+    plugin.chainstore_hget.return_value = dict(job)
+    PentesterApi01Plugin._maybe_reannounce_worker_assignments(plugin)
+    return plugin.chainstore_hset.call_args.kwargs["value"]
+
+  def _worker_error_stop(self, runs=1):
+    from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
+    job = {"job_id": "job-1", "job_status": "RUNNING", "job_pass": 2, "launcher": "launcher-A", "execution_binding": dict(BINDING),
+           "workers": {"worker-A": {"start_port": 1, "end_port": 10, "assignment_revision": 3}}}
+    live = {"job-1:worker-A": {"job_id": "job-1", "worker_addr": "worker-A", "pass_nr": 2, "assignment_revision_seen": 3,
+                               "progress": 50.0, "phase": "failed", "finished": True, "report_cid": None,
+                               "error_class": "launch_failed", "updated_at": 100.0}}
+    owner, repo = MagicMock(), MagicMock()
+    owner.ee_addr, owner.cfg_attestation = "launcher-A", {"PRIVATE_KEY": "0x" + "11" * 32}
+    repo.get_job.return_value = job
+    owner._get_job_state_repository.return_value = repo
+    owner._normalize_job_record.return_value = ("job-1", job)
+    written = []
+    owner._write_job_record.side_effect = lambda key, specs, context: written.append(json.loads(json.dumps(specs)))
+    for _ in range(runs):
+      reconcile_workers_from_live(owner, "job-1", live_payloads=live)
+    return written[-1]
+
+  def test_each_stop_transition_persists_its_intent_in_the_job_record_write(self):
+    for label, stop, status, key in (
+        ("soft", lambda: self._monitor_stop("SOFT"), "SCHEDULED_FOR_STOP", "stopped:SOFT:1"),
+        ("other caller text", lambda: self._monitor_stop("later"), "SCHEDULED_FOR_STOP", "stopped:UNKNOWN:1"),
+        ("hard", lambda: self._monitor_stop("HARD"), "STOPPED", "stopped:HARD:1"),
+        ("worker unreachable", self._unreachable_stop, "STOPPED", "stopped:HARD:2"),
+        ("live worker_error", self._worker_error_stop, "STOPPED", "stopped:HARD:2")):
+      with self.subTest(label):
+        persisted = stop()
+        self.assertEqual((persisted["job_status"], [i["key"] for i in persisted.get("anchor_intents") or []]), (status, [key]))
+
+  def test_reconciling_a_worker_error_job_twice_records_one_stop_intent(self):
+    self.assertEqual([i["key"] for i in self._worker_error_stop(runs=2)["anchor_intents"]], ["stopped:HARD:2"])
+
+  def test_a_stop_is_recorded_beside_a_first_intent_that_is_not_a_dict(self):
+    job = _job(anchor_intents=["garbage"])
+    scan_events.record_stopped(_owner(), job, stop_type="HARD", pass_nr=1)
+    self.assertEqual(job["anchor_intents"][0], "garbage")
+    self.assertEqual([i["key"] for i in job["anchor_intents"][1:]], ["stopped:HARD:1"])
+
+  def test_a_malformed_intent_holding_the_stop_key_does_not_hide_the_real_stop(self):
+    job = _job(anchor_intents=[{"key": "stopped:HARD:1"}])
+    scan_events.record_stopped(_owner(), job, stop_type="HARD", pass_nr=1)
+    self.assertEqual(job["anchor_intents"][1]["event_type"], "stopped")
