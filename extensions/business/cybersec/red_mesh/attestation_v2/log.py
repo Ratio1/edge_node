@@ -62,10 +62,10 @@ def _public_row(event_key, row, rows, jobs):
     engagement = binding.get("engagement_id") if isinstance(binding, dict) else None
   shown_display = row.get("display")
   if (category, event) == ("scan", "stopped"):
-    # A row anchored before the stop-type allowlist can carry caller text in its key or display: rebuild both.
-    stop = stop_view(subject, event_key, shown_display if isinstance(shown_display, dict) else {})
-    event_key = stop.pop("eventKey")
-    shown_display = stop
+    stop = stop_view(subject, event_key)  # the key's allowlisted parts only; a key in another shape is not shown
+    if stop is None:
+      return None
+    shown_display = {"stopType": stop["stopType"], "pass": stop["pass"]}
   display = _display(shown_display, category, event)
   return {"eventKey": event_key, "category": category, "kind": event, "itemType": _NAMES["item"][item],
           "subjectId": subject, **({"engagementId": engagement} if valid_engagement_id(engagement) else {}),

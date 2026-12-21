@@ -22,6 +22,7 @@ The sweep touches at most `MAX_JOBS_PER_SWEEP` jobs a tick and a cursor walks th
 cannot stall the plugin tick.
 """
 import hashlib
+import re
 from datetime import datetime, timezone
 
 from ..repositories import ArtifactRepository, JobStateRepository
@@ -62,18 +63,13 @@ def stored_report_sha256(owner, report_cid):
     return hashlib.sha256(handle.read()).hexdigest()
 
 
-def stop_view(job_id, event_key, display):
-  """The public face of a stopped row, built from trusted parts only: the stop type through the allowlist (else
-  UNKNOWN), the pass from the display (a whole number) or the key's last segment (digits only), and the key rebuilt from
-  the job id. Whatever else a legacy key or display holds is never returned."""
-  stop_type = display.get("stopType")
-  stop_type = stop_type if stop_type in STOP_TYPES else "UNKNOWN"
-  pass_nr = display.get("pass")
-  if type(pass_nr) is not int or pass_nr < 0:
-    tail = event_key.rsplit(":", 1)[-1]
-    pass_nr = int(tail) if tail.isdigit() and len(tail) < 10 else None
-  return {"eventKey": _event_key(job_id, f"stopped:{stop_type}:{pass_nr or 0}"), "stopType": stop_type,
-          **({"pass": pass_nr} if pass_nr is not None else {})}
+def stop_view(job_id, event_key):
+  """The public face of a stopped row, from its stored key only: `scan:<job>:stopped:<SOFT|HARD|UNKNOWN>:<pass>`.
+  A key in any other shape returns None and the row is not shown, so no caller text is ever returned."""
+  match = re.fullmatch(re.escape(_event_key(job_id, "stopped:")) + r"(SOFT|HARD|UNKNOWN):(\d{1,9})", event_key)
+  if match is None:
+    return None
+  return {"eventKey": event_key, "stopType": match.group(1), "pass": int(match.group(2))}
 
 
 def job_anchors(owner, tenant_id, job_id):
@@ -95,9 +91,11 @@ def job_anchors(owner, tenant_id, job_id):
     display = row.get("display")
     created = row.get("created_at")
     display = display if isinstance(display, dict) else {}
-    if name == "stopped":  # only trusted parts: a stored key or stop type may carry caller text (legacy rows)
-      stop = stop_view(job_id, event_key, display)
-      event_key, display = stop["eventKey"], {"stopType": stop["stopType"], **({"pass": stop["pass"]} if "pass" in stop else {})}
+    if name == "stopped":  # the key's allowlisted parts only; a key in another shape is not shown
+      stop = stop_view(job_id, event_key)
+      if stop is None:
+        continue
+      display = {"stopType": stop["stopType"], "pass": stop["pass"]}
     found.append({"eventType": name, "eventKey": event_key, **dto,
                   **({"createdAt": _iso(created)} if isinstance(created, int) else {}), **display})
   found.sort(key=lambda a: (_ORDER.index(a["eventType"]), a.get("pass") or 0, a.get("revision") or 0, a["eventKey"]))
@@ -182,10 +180,6 @@ def anchor_scan_event(owner, job_specs, event_type, payload, *, key, occurred_at
 
 def _anchor_intent(owner, job_specs, intent):
   event_type, key = intent["event_type"], intent["key"]
-  if event_type == "stopped" and intent.get("stop_type") not in STOP_TYPES:
-    # An intent recorded before the allowlist still carries caller text: anchor it as UNKNOWN, key included.
-    intent = {**intent, "stop_type": "UNKNOWN"}
-    key = f"stopped:UNKNOWN:{intent.get('pass_nr', 0)}"
   if event_type == "launched":
     payload = {"engagement_hash": intent.get("engagement_hash", ""), "scan_type": str(job_specs.get("scan_type") or ""),
                "nodes": intent.get("nodes", []), "ips": intent.get("ips", [])}

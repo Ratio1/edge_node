@@ -153,14 +153,11 @@ def test_a_caller_supplied_stop_type_is_anchored_as_unknown_in_the_display_and_t
 
 
 @pytest.mark.parametrize("stop_type", ["ACCT-DEMO:SOFT", "acct-9f3:HARD", "plain-text"])
-def test_a_legacy_stop_row_never_shows_caller_text_in_its_key_or_stop_type(stop_type):
+def test_a_stopped_row_not_in_the_recorded_shape_is_not_listed(stop_type):
   with read_endpoint_fixture() as fixture:
     _seed(fixture, "job-1", f"scan:job-1:stopped:{stop_type}:3", "stopped",
           {"stop_type": stop_type, "pass": 3})
-    [anchor] = _call(fixture)["scanAnchors"]
-    assert anchor["eventKey"] == "scan:job-1:stopped:UNKNOWN:3"
-    assert anchor["stopType"] == "UNKNOWN" and anchor["pass"] == 3
-    assert "ACCT" not in str(anchor) and "acct" not in str(anchor) and "plain" not in str(anchor)
+    assert _call(fixture)["scanAnchors"] == []
 
 
 def test_a_deployment_without_an_attestation_key_answers_anchor_status_disabled_and_lists_none():

@@ -163,23 +163,17 @@ def test_no_attestation_key_answers_an_empty_disabled_page_without_reading_the_o
 def test_a_stored_display_outside_the_known_keys_and_values_is_left_out():
   with read_endpoint_fixture() as fixture:
     _bind_job(fixture, ENGAGEMENT)
-    _seed(fixture, "scan:job-1:stopped:X:1", "scan", "stopped", "blackbox", "job-1",
-          display={"stopType": "ACCT-secret", "pass": -1, "revision": 1, "verdict": "approved", "extra": "x"})
     _seed(fixture, "scan:job-1:stopped:HARD:2", "scan", "stopped", "blackbox", "job-1", created=1_766_000_001,
-          display={"stopType": "HARD", "pass": True})
-    rows = {row["eventKey"]: row for row in _call(fixture)["data"]["rows"]}
-    assert rows["scan:job-1:stopped:UNKNOWN:1"]["display"] == {"pass": 1, "stopType": "UNKNOWN"}  # the key text is the caller's
-    assert not any("X:1" in key for key in rows)
-    assert rows["scan:job-1:stopped:HARD:2"]["display"] == {"pass": 2, "stopType": "HARD"}  # a bad pass falls back to the key digits
+          display={"stopType": "ACCT-secret", "pass": True, "revision": 1, "verdict": "approved", "extra": "x"})
+    [row] = _call(fixture)["data"]["rows"]
+    assert row["display"] == {"pass": 2, "stopType": "HARD"}  # stop type and pass come from the key
+    assert "ACCT" not in str(row)
 
 
-@pytest.mark.parametrize("stop_type", ["ACCT-DEMO:SOFT", "acct-9f3:HARD", "plain-text", ""])
-def test_a_legacy_stop_row_never_shows_caller_text_in_its_key_or_display(stop_type):
+@pytest.mark.parametrize("stop_type", ["ACCT-DEMO:SOFT", "acct-9f3:HARD", "plain-text", "", "X"])
+def test_a_stopped_row_not_in_the_recorded_shape_is_not_listed(stop_type):
   with read_endpoint_fixture() as fixture:
     _bind_job(fixture, ENGAGEMENT)
     _seed(fixture, f"scan:job-1:stopped:{stop_type}:3", "scan", "stopped", "blackbox", "job-1",
           display={"stopType": stop_type, "pass": 3})
-    [row] = _call(fixture)["data"]["rows"]
-    assert row["eventKey"] == "scan:job-1:stopped:UNKNOWN:3"
-    assert row["display"] == {"pass": 3, "stopType": "UNKNOWN"}
-    assert "ACCT" not in str(row) and "acct" not in str(row) and "plain" not in str(row)
+    assert _call(fixture)["data"]["rows"] == []
