@@ -1596,5 +1596,21 @@ class TestReuploadOfAnOlderRevision(unittest.TestCase):
       self.assertEqual(len(anchors.calls), 2)
 
 
+class TestLauncherOnlyUpload(unittest.TestCase):
+
+  def test_a_signed_upload_on_a_node_that_did_not_launch_the_job_files_nothing(self):
+    with reviewer() as (fx, tenant):
+      fx.owner.ee_addr, fx.owner._log_audit_event = "another-node", mock.MagicMock()
+      refused(self, upload(fx, tenant, sign(build_report()), request_id="r-1"), "job_launcher_mismatch")
+      self.assertEqual(fx.owner.r1fs.files, {})
+      self.assertEqual(fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_signed") or {}, {})
+
+  def test_a_signed_row_carries_the_job_launcher(self):
+    with reviewer() as (fx, tenant):
+      self.assertEqual(upload(fx, tenant, sign(build_report()), request_id="r-1")["status"], "ok")
+      row = fx.owner.chainstore_hget(hkey=f"{fx.owner.cfg_instance_id}:report_signed", key="job-1:1:1")
+      self.assertEqual(row["launcher"], "node-a")
+
+
 if __name__ == "__main__":
   unittest.main()

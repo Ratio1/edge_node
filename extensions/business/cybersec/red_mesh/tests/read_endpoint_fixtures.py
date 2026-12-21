@@ -142,7 +142,7 @@ def read_endpoint_fixture(*, bound=True, archived=True, role="tenant_admin"):
       raise value
     return value
   owner = SimpleNamespace(cfg_instance_id=store.cfg_instance_id, _stream_id="deployment",
-    cfg_chainstore_peers=[],
+    cfg_chainstore_peers=[], ee_addr=job["launcher"],  # this node launched job-1 (R10 launcher-only writes)
     chainstore_hget=store.chainstore_hget, chainstore_hgetall=store.chainstore_hgetall,
     chainstore_hkeys=store.chainstore_hkeys, chainstore_hset=store.chainstore_hset,
     r1fs=SimpleNamespace(get_json=get_json),

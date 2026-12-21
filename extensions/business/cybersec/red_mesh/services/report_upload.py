@@ -310,6 +310,9 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
   signer = canonical_account_id(actor)
   if not signer:
     return refusal("invalid_review_actor")
+  from .control import _foreign_launcher_error  # local: control imports this module
+  if _foreign_launcher_error(owner, job_id, job_specs, "signed_upload"):  # R10: only the launcher files a job's revisions
+    return refusal("job_launcher_mismatch", 409)
   with _submission_lock(owner, job_id, "report_signed"):
     # The purge holds this lock too: a job purged while this upload waited must not get a file or a row.
     if not isinstance(owner._get_job_from_cstore(job_id), dict):
@@ -349,7 +352,8 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
              "sha256": document.sha256_hex, "size_bytes": document.size_bytes, "filename": document.filename,
              "signers": signers, "uploaded_by": signer, "uploaded_at": _utc_timestamp(_owner_time(owner)),
              "identified_by": identity["identified_by"], "unchanged": identity["unchanged"],
-             "download_recorded": matched is not None, "request_id": request_id or "", "anchor_state": "pending"}
+             "download_recorded": matched is not None, "request_id": request_id or "", "anchor_state": "pending",
+             "launcher": job_specs.get("launcher")}
       if matched:
         row.update(matched_by=matched.get("actor"), matched_at=matched.get("at"))
       envelope = {"kind": KIND, "job_id": job_id, "pass_nr": pass_nr, "sha256": document.sha256_hex,

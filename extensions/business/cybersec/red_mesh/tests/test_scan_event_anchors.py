@@ -290,16 +290,6 @@ class TestScanEventSweep(unittest.TestCase):
     scan_events.sweep(owner)
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
-  def test_a_decision_stored_through_another_node_is_anchored_by_the_launcher_once(self):
-    store_owner = _owner()
-    job = _job(job_status="FINALIZED")
-    _store_job(store_owner, job)
-    self.assertEqual(scan_events.sweep(store_owner), 0)  # launcher swept the job: nothing owed
-    self._decide(_owner(store_owner.store), job, 1, 1)  # node B writes the decision, node A's memory is untouched
-    self.assertEqual(scan_events.sweep(store_owner), 1)
-    scan_events.sweep(store_owner)
-    self.assertEqual(len(_anchors(store_owner, event_type=10)), 1)
-
   def test_a_tick_touches_at_most_the_job_cap_and_the_cursor_reaches_every_job(self):
     owner = _owner()
     total = scan_events.MAX_JOBS_PER_SWEEP * 2 + 20

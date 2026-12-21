@@ -295,6 +295,10 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   if reviewer is not None and not reviewer.get("full_name"):
     return _error("reviewer_profile_incomplete", job_id,
                   "Save your full name in your profile before approving or rejecting a report.")
+  from .control import _foreign_launcher_error  # local: control imports report_upload, which imports this module
+  foreign = _foreign_launcher_error(owner, job_id, job_specs, "decide")  # R10: only the launcher writes a job's verdicts
+  if foreign:
+    return foreign
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
     if owner._get_job_from_cstore(job_id) is None:  # a purge (it holds this lock, PURGE-1) deleted the job meanwhile
