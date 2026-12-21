@@ -31,7 +31,11 @@ class FakeOwner:
     self.hset_raises = None  # field prefixes whose write times out
     self.r1fs = self
     self.chainstore_hset_calls = 0
+    self.logs = []
     self.bc = type("BC", (), {"eth_address": "0x" + ("ab" if addr == "0xai_node1" else "cd") * 20})()
+
+  def P(self, text, **kwargs):
+    self.logs.append(text)
 
   def chainstore_hset(self, hkey, key, value, **kwargs):
     self.chainstore_hset_calls += 1
@@ -471,6 +475,19 @@ class TestOutbox(unittest.TestCase):
       drain(self.owner, self.sink)
     row = self.rows()["t1\x1fk"]
     self.assertEqual((row["status"], row["tx_hash"], row["tx_lookups"]), ("anchored", None, outbox.TX_LOOKUPS))
+
+  def test_a_row_error_is_logged_once_per_change_and_a_storm_is_capped(self):
+    for index in range(outbox.LOG_LINES_PER_DRAIN + 2):
+      event(self.owner, tenant_id=f"t{index}")
+    sink = RaisingSink(send_exc=SinkTransientError("rpc https://x/KEY123"))
+    drain(self.owner, sink)
+    self.assertEqual(len(self.owner.logs), outbox.LOG_LINES_PER_DRAIN + 1)
+    self.assertIn("2 more anchor errors", self.owner.logs[-1])
+    self.assertIn("queued: SinkTransientError", self.owner.logs[0])
+    self.assertFalse(any("KEY123" in line for line in self.owner.logs))
+    self.end_retry_waits()
+    drain(self.owner, sink)  # the same error again: nothing new to log
+    self.assertEqual(len(self.owner.logs), outbox.LOG_LINES_PER_DRAIN + 1)
 
   def test_plain_send_exception_does_not_abort_the_tick(self):
     event(self.owner, tenant_id="t1")

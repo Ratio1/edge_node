@@ -28,6 +28,9 @@ RETRY_MAX_SECONDS = 3600
 # An anchored row without a tx hash (it reached the chain by `SinkDuplicate`: a send whose answer or write this node lost)
 # looks its tx up from the chain log this many drains at most.
 TX_LOOKUPS = 5
+# A drain logs a row's send or confirm error only when its (status, error) changes, and at most this many lines a
+# tick: a rate-limit storm over many rows prints these and one count line.
+LOG_LINES_PER_DRAIN = 5
 
 
 def attestation_secret(owner):
@@ -320,18 +323,28 @@ def drain(owner, sink, keep_going=None):
   twice is a `SinkDuplicate`, confirmed, never sent again. `keep_going()`, asked before each row, stops the drain
   when it returns False (the sender lost its lease). A queued row inside its retry wait is skipped."""
   store = JobStateRepository(owner)
-  changed = []
+  changed, logged, unlogged = [], 0, 0
   for row in store.list_all_attest().values():
     if _is_row(row) and (row["status"] in (QUEUED, SENT) or _lacks_tx(row)):
       if row["status"] == QUEUED and (row.get("retry_at") or 0) > time.time():
         continue
       if keep_going is not None and not keep_going():
         break
+      seen = (row["status"], row.get("last_error"))
       try:
         if _advance(store, sink, row):
           changed.append(row)
       except Exception:  # CStore write timed out: the row stays as stored; a resend returns SinkDuplicate
         continue
+      if row.get("last_error") and (row["status"], row["last_error"]) != seen:
+        if logged < LOG_LINES_PER_DRAIN:  # class name and public hash prefix only: never an RPC text or key
+          owner.P(f"[ATTEST] anchor {row['hash'][:10]} (event type {row['event_type']}) {row['status']}: "
+                  f"{row['last_error']}", color='y')
+          logged += 1
+        else:
+          unlogged += 1
+  if unlogged:
+    owner.P(f"[ATTEST] {unlogged} more anchor errors in this drain not logged", color='y')
   return changed
 
 
