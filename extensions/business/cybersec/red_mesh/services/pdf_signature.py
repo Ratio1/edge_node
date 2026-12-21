@@ -10,6 +10,7 @@ are recorded for the upload envelope.
 import hashlib
 import logging
 import re
+import zlib
 from io import BytesIO
 
 
@@ -24,6 +25,7 @@ MAX_DOCUMENT_BYTES = 64 * 1024 * 1024
 MAX_SIGNATURES = 10
 SUBJECT_MAX = 256
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_STREAM = re.compile(rb"stream\r?\n")
 
 
 class SignatureRefused(Exception):
@@ -34,6 +36,26 @@ class SignatureRefused(Exception):
     self.error = error
 
 
+def _inflates_within_budget(raw):
+  """The decode budget for a pyHanko without decode limits (before 0.26): False when one Flate stream inflates past
+  `MAX_STREAM_BYTES`, or all of them together past `MAX_DOCUMENT_BYTES` plus the file size. Image streams are not
+  counted: the signature check never decodes them, and a scanned contract is mostly images. Flate only; a stream
+  under another filter is not measured."""
+  budget = MAX_DOCUMENT_BYTES + len(raw)
+  for found in _STREAM.finditer(raw):
+    if b"/Image" in raw[max(0, raw.rfind(b"obj", 0, found.start())):found.start()]:
+      continue
+    end = raw.find(b"endstream", found.end())
+    try:
+      size = len(zlib.decompressobj().decompress(raw[found.end():end if end >= 0 else len(raw)], MAX_STREAM_BYTES + 1))
+    except zlib.error:
+      continue
+    budget -= size
+    if size > MAX_STREAM_BYTES or budget < 0:
+      return False
+  return True
+
+
 def verify_signed_pdf(raw):
   """The signer list `[{"fingerprint", "subject"}]` of a signed PDF, one per signature.
 
@@ -42,7 +64,6 @@ def verify_signed_pdf(raw):
   PDF) or 503 `signature_check_unavailable` (pyHanko cannot be imported). Never returns on doubt.
   """
   try:
-    from pyhanko.pdf_utils.decode_limits import DecodeLimits, DocumentDecodeBudget, StreamDecodeLimits
     from pyhanko.pdf_utils.reader import PdfFileReader
     from pyhanko.sign.validation import validate_pdf_signature
     from pyhanko.sign.validation.status import SignatureCoverageLevel
@@ -55,10 +76,19 @@ def verify_signed_pdf(raw):
   try:
     if len(raw) > MAX_PDF_BYTES:
       raise SignatureRefused(400, INVALID)
-    # pyHanko's untrusted-input default allows 256 MiB per stream and ~2 GB per document: too loose for a contract.
-    limits = DecodeLimits(per_stream=StreamDecodeLimits(max_output_size=MAX_STREAM_BYTES),
-                          document_budget=DocumentDecodeBudget(base_allowance=MAX_DOCUMENT_BYTES, max_ratio=1))
-    reader = PdfFileReader(BytesIO(raw), decode_limits=limits)
+    try:
+      from pyhanko.pdf_utils.decode_limits import DecodeLimits, DocumentDecodeBudget, StreamDecodeLimits
+    except ImportError:
+      # The image pins pyHanko 0.25.1, the newest that takes the cryptography version naeural-core pins; it has no
+      # decode limits, so the budget is checked here first.
+      if not _inflates_within_budget(raw):
+        raise SignatureRefused(400, INVALID)
+      reader = PdfFileReader(BytesIO(raw))
+    else:
+      # pyHanko's untrusted-input default allows 256 MiB per stream and ~2 GB per document: too loose for a contract.
+      limits = DecodeLimits(per_stream=StreamDecodeLimits(max_output_size=MAX_STREAM_BYTES),
+                            document_budget=DocumentDecodeBudget(base_allowance=MAX_DOCUMENT_BYTES, max_ratio=1))
+      reader = PdfFileReader(BytesIO(raw), decode_limits=limits)
     if reader.encrypted:
       raise SignatureRefused(400, INVALID)
     everything = list(reader.embedded_signatures)
