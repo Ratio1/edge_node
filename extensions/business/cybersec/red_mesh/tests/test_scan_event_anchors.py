@@ -730,6 +730,29 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
     self.assertEqual(scan_events.sweep(owner), 1)
     self.assertEqual(deleted, ["QmPass1"])
 
+  def test_a_completed_intent_and_its_report_pin_survive_a_refused_re_put_of_a_cached_row_and_a_restart(self):
+    owner = _owner()
+    deleted = []
+    owner.delete_file = lambda cid, **kwargs: deleted.append(cid) or True
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    job = _job(job_status="FINALIZED", job_cid="QmArchive")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
+    _store_job(owner, job)
+    self.assertIsNotNone(scan_events._anchor_intent(owner, job, job["anchor_intents"][0]))  # confirmed, cached
+    rows = owner.store["cstore"]["jobs:attest:rows"]
+    for field in rows:  # a drain write that landed locally only: the stored row no longer equals the cached one
+      rows[field] = {**rows[field], "status": "failed"}
+    for node in (owner, _owner(owner.store)):  # the same process, then a restart
+      node.delete_file, node.get_file = owner.delete_file, owner.get_file
+      node.confirm_writes = False  # every re-put is refused
+      scan_events.sweep(node)
+      self.assertEqual(len(_stored_intents(node)), 1)
+      self.assertEqual(deleted, [])
+    restarted = _owner(owner.store)
+    restarted.delete_file, restarted.get_file = owner.delete_file, owner.get_file
+    scan_events.sweep(restarted)  # the re-put lands: the intent goes and the report is unpinned
+    self.assertEqual((_stored_intents(restarted), deleted), ([], ["QmPass1"]))
+
 
 class TestEveryStopIsRecorded(unittest.TestCase):
   """Each transition to a stop (spec §1.1) writes its intent in the same job-record write; stop-and-delete and

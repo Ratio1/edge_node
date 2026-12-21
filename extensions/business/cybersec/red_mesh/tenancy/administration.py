@@ -1106,10 +1106,14 @@ class TenantAdministrationService:
     listed only once its block is on the tenant row, an engagement only once its row exists, so a draft
     parent has no entry. The signed engagement pack and the generated one are set apart from its documents:
     the signed pack is the engagement's own `document_sha256`, the generated one is never anchored.
-    `written` (RM-335 R2a), an engagement record a request just put, stands in for that engagement's stored row."""
+    `written` (RM-335 R2a), an engagement record a request just put, stands in for that engagement's stored row.
+    RM-335 R5d: a tenant marked `deleting` is listed, so its delete can settle; a missing row raises, never empty facts."""
     tenant = self.store.get("tenant", tenant_id)
+    if not isinstance(tenant, dict):
+      raise TenantStoreError("Tenant row not found")
     facts = {"tenantId": tenant_id, "contracts": [], "engagements": [], "supporting": []}
-    if not isinstance(tenant, dict) or tenant.get("active") is not True or tenant.get("contract") is None:
+    listed = tenant.get("active") is True or isinstance(tenant.get("deleting"), dict)
+    if not listed or tenant.get("contract") is None:
       return facts
     blocks = _contract_blocks(tenant)
     for contract_id in (tenant_contracts.FIRST_CONTRACT_ID, *blocks):
@@ -4112,12 +4116,15 @@ class TenantAdministrationService:
     block = _contract_blocks(tenant)[contract_id]
     if write:
       self._assign_contract_nodes(account, tenant, block["nodes"])
+    put = {}  # RM-335 R2a: the revokes this call wrote, by old engagement id, each with the record it put
     for draft in self._amendment_copies(tenant_id, contract_id) if write else ():
       draft_id = draft["engagement_draft_id"]
       try:
-        self._activate_draft(actor, draft_id, copies.get(draft_id), True, amendment=True)
+        activated = self._activate_draft(actor, draft_id, copies.get(draft_id), True, amendment=True)
       except AdministrationDenied as exc:
         raise AdministrationDenied(409, "copy_failed", engagementDraftId=draft_id, reason=exc.error) from None
+      if activated and activated.get("revoked"):
+        put[activated["revoked"]["written"]["engagement_id"]] = activated["revoked"]
     listed = {entry["node_address"] for entry in block["nodes"]}
     for held in sorted(self.store.list_node_assignments(tenant_id), key=lambda item: item["node_address"]):
       if write and held["active"] is True and held["node_address"] not in listed:
@@ -4128,7 +4135,7 @@ class TenantAdministrationService:
       if new.get("amendment") == contract_id and old is not None:
         revoked = not old["active"] and old.get("revoke_reason") == "Replaced by " + new["engagement_id"]
         engagements.append({"engagementId": new["engagement_id"], "engagementHash": new["engagement_hash"],
-                            "revoked": self._engagement_row(old) if revoked else None})
+                            "revoked": put.get(old["engagement_id"]) or (self._engagement_row(old) if revoked else None)})
     nodes = [{"nodeAddress": held["node_address"], "state": "draining" if held["active"] is True else "released"}
              for held in self.store.list_node_assignments(tenant_id)
              if write and held["node_address"] not in listed and held.get("changed_at", "") >= block["activated_at"]

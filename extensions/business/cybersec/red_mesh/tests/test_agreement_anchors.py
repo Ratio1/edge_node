@@ -33,6 +33,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchor
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy import engagement_drafts
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
+from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.repositories.cstore import AttestationStoreError
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 
@@ -339,9 +340,11 @@ def lifecycle_key(record):
 
 class TestLifecycleAnchors(_AnchorCase):
   def racing_calls(self):
-    """The five handlers that write a kind 8/9 step: a setup returning (tenant id, the call)."""
+    """The six handlers that write a kind 8/9 step: a setup returning (tenant id, the call). An amendment revokes the
+    engagement it moves."""
     calls = {name: setup for name, setup in self.handler_calls().items()
-             if name in ("revoke_engagement", "suspend_engagement", "resume_engagement", "stop_engagement_jobs")}
+             if name in ("revoke_engagement", "suspend_engagement", "resume_engagement", "stop_engagement_jobs",
+                         "activate_tenant_contract")}
     def replacement():
       tenant_id, engagement_id, _ = self.tenant_with_engagement()
       draft_id = ok(self, self.plugin.create_engagement_draft(
@@ -1089,3 +1092,33 @@ class TestDraftActivationRetry(_AnchorCase):
     del self.documents.envelopes[self.stored_child(draft_id)["document"]["document"]["ref"]]
     result = self.plugin.activate_engagement_draft(self.actor, draft_id)
     self.assertEqual((result["success"], result["status_code"]), (False, 400))
+
+
+class TestTenantDeleteSettlesAgreements(_AnchorCase):
+  """RM-335 R5d: a tenant delete writes its agreement anchors, confirmed, before the first document goes."""
+
+  def test_a_delete_whose_owed_anchor_cannot_be_written_answers_503_after_the_mark_and_its_retry_finishes(self):
+    tenant_id = self.slots_tenant()
+    contract = self.tenant_row(tenant_id)["contract"]
+    for key in [key for key in self.store.data if key[0] == "jobs:attest:rows"]:
+      del self.store.data[key]  # lost: every anchor of the tenant is owed again
+    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+      refused(self, self.plugin.delete_tenant(self.actor, tenant_id), 503, "unavailable")
+    self.assertIsInstance(self.repo.get("tenant", tenant_id)["deleting"], dict)  # marked: settled from a marked row
+    self.assertIsNotNone(self.documents.get(contract["ref"]))
+    ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
+    self.assertIsNone(self.documents.get(contract["ref"]))
+    self.assertIn((ACTIVATED, CONTRACT, "c_1"), self.anchored(tenant_id))
+
+  def test_without_a_key_a_delete_proceeds_and_logs_the_never_keyed_anchors_it_drops(self):
+    logged = []
+    self.plugin.P = lambda message, **kwargs: logged.append(message)
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": ""}
+    tenant_id = self.slots_tenant()
+    ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
+    self.assertIsNone(self.repo.get("tenant", tenant_id))
+    self.assertTrue([message for message in logged if "never-keyed agreement anchor(s) of %s dropped" % tenant_id in message])
+
+  def test_the_facts_of_a_tenant_that_cannot_be_read_raise_never_answer_empty(self):
+    with self.assertRaises(TenantStoreError):
+      self.plugin._execution_service().attestation_facts("t_absent")
