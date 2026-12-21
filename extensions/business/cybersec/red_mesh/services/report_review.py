@@ -15,6 +15,9 @@ Contract: `docs/resources/redmesh/contracts/report-review.md` (project-red-mesh)
 """
 from __future__ import annotations
 
+import base64
+from dataclasses import replace
+
 from ..models.report_review import (
   REPORT_REVIEW_CONTRACT_VERSION,
   ReportReviewAuditEntry,
@@ -41,6 +44,7 @@ _LOCK_SCOPE = "report_review"
 
 EVENT_APPROVED = "report_review_approved"
 EVENT_REJECTED = "report_review_rejected"
+EVENT_REVIEWED_UPLOADED = "report_review_file_uploaded"
 
 
 def _error(code, job_id, message, *, retryable=False, **extra):
@@ -169,6 +173,14 @@ def _public(review):
   return {key: row[key] for key in _PUBLIC_FIELDS if key in row}
 
 
+def _reviewed_document(review):
+  """`{"reviewedDocument": {...}}` when the stored decision carries the reviewer's signed PDF, else nothing (never the CID)."""
+  if review is None or not review.reviewed_sha256:
+    return {}
+  return {"reviewedDocument": {"sha256": review.reviewed_sha256, "filename": review.reviewed_filename,
+                               "size": review.reviewed_size, "uploadedAt": review.reviewed_at}}
+
+
 def _view(owner, job_id, job_specs, rows):
   """The one read shape: the latest pass's verdict, the gate, and earlier passes as history."""
   latest_pass_nr = _latest_pass_nr(job_specs)
@@ -179,6 +191,7 @@ def _view(owner, job_id, job_specs, rows):
     "job_id": job_id,
     "review_contract_version": REPORT_REVIEW_CONTRACT_VERSION,
     "review_status": review_status,
+    **_reviewed_document(review),
     "latest_pass_nr": latest_pass_nr,
     # A reopened approval is shown under `reopened`, not as the verdict; the
     # fence still follows the stored row's revision.
@@ -324,13 +337,16 @@ def _write(owner, repo, state, event_type, ledger):
 
 
 def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
-            checked_job, snapshot_mode, ledger, reviewer):
+            checked_job, snapshot_mode, ledger, reviewer, reviewed=None, documents=None):
   """Write `verdict` for the latest pass under the fence; shared by approve and reject.
 
   `reviewer` is the actor's profile as of now (`{full_name, signature, organization}`, the plugin
   reads it). Required: an empty `full_name` refuses with `reviewer_profile_incomplete` and the row
   stores it as the snapshot, with `self_approved`. `None` (tests only) skips the gate and the
-  snapshot: the row reads as one written before RM-155."""
+  snapshot: the row reads as one written before RM-155.
+
+  `reviewed` (RM-345, optional): the reviewer's validated signed PDF (a `ValidatedDocument`); it is filed in R1FS through
+  `documents` and the row keeps its pointer. A replay of an earlier request writes nothing, so it files nothing."""
   hmac_secret = str(getattr(owner, "cfg_instance_id", "") or "redmesh-report-review")
   safe_note = _safe_text(note or "", hmac_secret=hmac_secret, max_len=1000).strip()
   if verdict == "rejected" and not safe_note:
@@ -388,6 +404,12 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     copy = _anchor_copy(owner, repo, job_id, fresh if isinstance(fresh, dict) else job_specs)
     if copy is None:
       return _attestation_unavailable(job_id)
+    # R2: row N is overwritten by N+1 only after N's anchor passes R3 (the row is its only source).
+    if review is not None and settle_verdicts(owner, [review]):
+      return _attestation_unavailable(job_id)
+    decided_at = _utc_timestamp(_owner_time(owner))
+    file = ({**_file_reviewed(documents, reviewed, job_id, latest, decided_at), "reviewed_on_verdict": True}
+            if reviewed is not None else {})
     state = ReportReviewState(
       job_id=job_id,
       pass_nr=latest,
@@ -395,17 +417,85 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       review_revision=current + 1,
       reviewer=signer,
       note=safe_note,
-      decided_at=_utc_timestamp(_owner_time(owner)),
+      decided_at=decided_at,
       nis2_submission_ref=submission_ref,
       **_snapshot(reviewer, signer, job_specs),
       **copy,
+      **file,
     )
-    # R2: row N is overwritten by N+1 only after N's anchor passes R3 (the row is its only source).
-    if review is not None and settle_verdicts(owner, [review]):
-      return _attestation_unavailable(job_id)
+    # simplicity: a write that fails may have landed, so its file is kept (an orphan pin at worst); revisit when a failed write reports its outcome.
     _write(owner, repo, state, _event_for(verdict), ledger)
+    if review is not None and review.reviewed_cid and review.reviewed_cid != state.reviewed_cid:
+      _drop_file(documents, review.reviewed_cid)  # the overwritten decision's file: nothing names it now
     rows[latest] = state
     return _view(owner, job_id, job_specs, rows)
+
+
+def _file_reviewed(documents, document, job_id, pass_nr, decided_at):
+  """File the reviewer's signed PDF in R1FS; the row fields that name it."""
+  cid = documents.put({"kind": "redmesh_reviewed_report", "job_id": job_id, "pass_nr": pass_nr,
+                       "sha256": document.sha256_hex, "filename": document.filename, "mime": document.mime,
+                       "size_bytes": document.size_bytes, "content_b64": base64.b64encode(document.raw).decode("ascii")})
+  return {"reviewed_cid": cid, "reviewed_sha256": document.sha256_hex, "reviewed_filename": document.filename,
+          "reviewed_size": document.size_bytes, "reviewed_at": decided_at}
+
+
+def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=None, actor="", checked_job=_UNSET,
+                           snapshot_mode="tenant_bound", ledger=None, documents):
+  """RM-345: attach the reviewer's signed PDF (a validated document) to the latest pass's verdict, after it.
+
+  Refused with `review_required` while the pass has no verdict. A second upload replaces the first (the latest wins;
+  the earlier file is unpinned, its anchor stays); the same bytes again is a replay. The file anchors as its own row
+  (`scan_events.anchor_reviewed`, swept like a verdict). `expected_review_revision` is optional: given, it must be
+  the decision's current revision."""
+  expected, signer, job_specs, err = _admit_mutation(
+    owner, job_id, 0 if expected_review_revision is None else expected_review_revision, actor, checked_job, snapshot_mode)
+  if err:
+    return err
+  from .control import _foreign_launcher_error  # local: control imports report_upload, which imports this module
+  foreign = _foreign_launcher_error(owner, job_id, job_specs, "decide")
+  if foreign:
+    return foreign
+  from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
+  with _submission_lock(owner, job_id, _LOCK_SCOPE):
+    repo = _job_repo(owner)
+    if owner._get_job_from_cstore(job_id) is None:  # a purge (it holds this lock) deleted the job meanwhile
+      return _error("job_not_found", job_id, "Job not found.")
+    latest = _latest_pass_nr(job_specs)
+    try:
+      rows = repo.list_job_report_review_models(job_id, latest)
+    except ValueError:
+      return _unsupported(job_id)
+    review = rows.get(latest)
+    if review is None:
+      listed = owner.chainstore_hgetall(hkey=repo._report_review_hkey)
+      if not isinstance(listed, dict) or repo.report_review_key(job_id, latest) in listed:
+        return _attestation_unavailable(job_id)
+      return _error("review_required", job_id, "The report needs a verdict before the reviewed PDF is uploaded.")
+    if expected_review_revision is not None and expected != review.review_revision:
+      return _error("review_revision_conflict", job_id, "The report review changed. Reload before uploading.",
+                    current_review_revision=review.review_revision)
+    if review.reviewed_sha256 == document.sha256_hex:
+      result = _view(owner, job_id, job_specs, rows)
+      result["idempotent_replay"] = True
+      return result
+    if settle_verdicts(owner, [review]):  # the file it replaces keeps its anchor: written before the row moves on
+      return _attestation_unavailable(job_id)
+    state = replace(review, **_file_reviewed(documents, document, job_id, latest, _utc_timestamp(_owner_time(owner))),
+                    reviewed_on_verdict=False)
+    _write(owner, repo, state, EVENT_REVIEWED_UPLOADED, ledger)
+    _drop_file(documents, review.reviewed_cid)
+    rows[latest] = state
+    return _view(owner, job_id, job_specs, rows)
+
+
+def _drop_file(documents, cid):
+  if documents is None or not cid:
+    return
+  try:
+    documents.delete(cid)
+  except Exception:  # noqa: BLE001 - best effort: the decision stands
+    pass
 
 
 def _snapshot(reviewer, signer, job_specs):
@@ -419,7 +509,8 @@ def _snapshot(reviewer, signer, job_specs):
 
 
 def approve_report(owner, job_id, *, expected_review_revision=None, note="", actor="",
-                   checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer):
+                   checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer,
+                   reviewed=None, documents=None):
   """Approve the report for the latest pass. Refused with `approve_blocked` while the gate says no.
 
   An approve over an existing approval at the current revision is a replay and
@@ -427,15 +518,16 @@ def approve_report(owner, job_id, *, expected_review_revision=None, note="", act
   """
   return _decide(owner, job_id, "approved", expected_review_revision=expected_review_revision,
                  note=note, actor=actor, checked_job=checked_job, snapshot_mode=snapshot_mode,
-                 ledger=ledger, reviewer=reviewer)
+                 ledger=ledger, reviewer=reviewer, reviewed=reviewed, documents=documents)
 
 
 def reject_report(owner, job_id, *, expected_review_revision=None, note="", actor="",
-                  checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer):
+                  checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer,
+                  reviewed=None, documents=None):
   """Reject the report for the latest pass; the note saying why is required."""
   return _decide(owner, job_id, "rejected", expected_review_revision=expected_review_revision,
                  note=note, actor=actor, checked_job=checked_job, snapshot_mode=snapshot_mode,
-                 ledger=ledger, reviewer=reviewer)
+                 ledger=ledger, reviewer=reviewer, reviewed=reviewed, documents=documents)
 
 
 def review_summaries(owner, jobs):
@@ -460,7 +552,8 @@ def review_summaries(owner, jobs):
       summaries[job_id] = None
       continue
     latest = _latest_pass_nr(job_specs)
-    summary = {"review_status": "pending", "pass_nr": latest, "reviewer": "", "decided_at": ""}
+    summary = {"review_status": "pending", "pass_nr": latest, "reviewer": "", "decided_at": "", "reviewed": False,
+               "reviewedAt": ""}
     try:
       review = repo.get_report_review_model(job_id, latest)
     except ValueError:
@@ -470,6 +563,7 @@ def review_summaries(owner, jobs):
       if status == "approved":
         # Only an approval can be reopened; its NIS2 basis is two more keyed reads.
         status, _, _ = _effective(owner, job_id, job_specs, review)
-      summary.update(review_status=status, reviewer=review.reviewer, decided_at=review.decided_at)
+      summary.update(review_status=status, reviewer=review.reviewer, decided_at=review.decided_at,
+                     reviewed=bool(review.reviewed_sha256), reviewedAt=review.reviewed_at or "")  # RM-345: the reviewer's signed PDF is in
     summaries[job_id] = summary
   return summaries

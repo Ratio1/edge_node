@@ -30,7 +30,7 @@ from ..attestation_v2.outbox import MISMATCH, attestation_secret, content_mismat
 from .authorization_upload import AuthorizationUploadError, validate_document
 from .pdf_signature import MAX_PDF_BYTES, NOT_PDF, SignatureRefused, verify_signed_pdf
 from .report_review import _job_for, _latest_pass_nr
-from .rulebook_assessment import _owner_time, _submission_lock, _utc_timestamp, reviewable_job
+from .rulebook_assessment import _job_repo, _owner_time, _submission_lock, _utc_timestamp, reviewable_job
 from ..report_identify import DEADLINE_SECONDS, PYPDF_STREAM_CAP, _Refused, _candidates, _metadata_pair, _printed_pairs, _pypdf_limits  # noqa: F401  (the tests read the last four here)
 from ..tenancy.effects import EffectState
 from ..tenancy.identity import canonical_account_id
@@ -201,6 +201,21 @@ def decide_identity(embedded, rows, raw=b""):
   job_id, pass_nr, _, stop = confirmed[0]
   return {"job_id": job_id, "pass_nr": pass_nr, "identified_by": "generated_hash",
           "unchanged": raw.count(b"%%EOF", stop) == 1}
+
+
+def check_reviewed(raw_b64, filename):
+  """RM-345: validate the reviewer's signed PDF as an upload is (PDF, size, signature): the document or a typed refusal
+  dict. It is stored with the verdict, so its identity is the decision's pass, never read from the file."""
+  try:
+    document = validate_document(filename, raw_b64, accepted=("application/pdf",))
+    if document.size_bytes > MAX_PDF_BYTES:
+      return refusal("too_large")
+    verify_signed_pdf(document.raw)
+    return document
+  except AuthorizationUploadError as exc:
+    return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
+  except SignatureRefused as exc:
+    return refusal(exc.error, exc.status_code)
 
 
 def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the reader takes the file's bytes
@@ -524,6 +539,8 @@ def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
       if hasattr(owner, "P"):
         owner.P(f"signed report sweep failed: {type(exc).__name__}", color="r")
   mine = [_public(row) for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id]
+  reviewed = {pass_nr: _has_reviewed(owner, job_id, pass_nr) for pass_nr in {row["pass_nr"] for row in mine}}
+  mine = [{**row, "hasReviewed": reviewed[row["pass_nr"]]} for row in mine]  # RM-345: the console shows "Original" before any download
   return {"status": "ok", "job_id": job_id,
           "signed_reports": sorted(mine, key=lambda r: (-r["pass_nr"], -r["revision"]))}
 
@@ -536,7 +553,7 @@ def signed_report_files(owner, tenant_id):
 
 
 def _file_bytes(documents, row):
-  """The stored envelope of a revision when it is there and re-hashes to the row's sha256, else None."""
+  """The stored envelope of a revision (or any `{cid, sha256}`) when it is there and re-hashes to the sha256, else None."""
   envelope = documents.get(row["cid"])
   try:
     raw = base64.b64decode(envelope.get("content_b64") or "", validate=True) if envelope else b""
@@ -545,8 +562,26 @@ def _file_bytes(documents, row):
   return envelope if hashlib.sha256(raw).hexdigest() == row["sha256"] else None
 
 
-def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id):
-  """The stored file of one revision (the latest of the pass when `revision` is None), re-hashed on the way out."""
+def _reviewed_row(owner, job_id, pass_nr):
+  """The pass's decision row, or None (also for a row of an unsupported contract version)."""
+  try:
+    return _job_repo(owner).get_report_review_model(job_id, pass_nr)
+  except ValueError:
+    return None
+
+
+def _has_reviewed(owner, job_id, pass_nr):
+  review = _reviewed_row(owner, job_id, pass_nr)
+  return bool(review and review.reviewed_cid)
+
+
+def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id, variant="reviewed"):
+  """The stored file of one revision (the latest of the pass when `revision` is None), re-hashed on the way out.
+
+  RM-345: `variant` `reviewed` (default) serves the reviewer's signed PDF of the pass's decision when it has one, else
+  the original; `original` always the client-signed revision. `variant` (the one served) and `hasReviewed` say which."""
+  if variant not in ("reviewed", "original"):
+    return refusal("invalid_variant")
   mine = [row for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id]
   if pass_nr is None:  # omitted: the latest pass that has a revision
     pass_nr = max((row["pass_nr"] for row in mine), default=None)
@@ -554,10 +589,20 @@ def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id
   row = next((r for r in reversed(rows) if revision is None or r["revision"] == revision), None)
   if row is None:
     return refusal("report_not_found")
+  review = _reviewed_row(owner, job_id, pass_nr)
+  has_reviewed = bool(review and review.reviewed_cid)
+  if variant == "reviewed" and has_reviewed:
+    envelope = _file_bytes(documents, {"cid": review.reviewed_cid, "sha256": review.reviewed_sha256})
+    if envelope is None:
+      return refusal("report_file_unavailable")
+    return {"status": "ok", **_public(row), "sha256": review.reviewed_sha256, "size_bytes": review.reviewed_size,
+            "filename": review.reviewed_filename, "variant": "reviewed", "hasReviewed": True,
+            "content_b64": envelope["content_b64"]}
   envelope = _file_bytes(documents, row)
   if envelope is None:
     return refusal("report_file_unavailable")
-  return {"status": "ok", **_public(row), "content_b64": envelope["content_b64"]}
+  return {"status": "ok", **_public(row), "variant": "original", "hasReviewed": has_reviewed,
+          "content_b64": envelope["content_b64"]}
 
 
 def signed_report_cids(rows):
@@ -661,6 +706,6 @@ def delete_job_signed_reports(owner, job_id, cids=(), on_erase=None):
   return {"readable": "failed"}.get(after, after)
 
 
-__all__ = ["check_upload", "delete_job_signed_reports", "forget_confirmed_hashes", "list_signed_reports", "read_signed_report",
+__all__ = ["check_reviewed", "check_upload", "delete_job_signed_reports", "forget_confirmed_hashes", "list_signed_reports", "read_signed_report",
            "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report", "sweep_pending", "unlisted_signed_rows",
            "unreleased_none_rows"]

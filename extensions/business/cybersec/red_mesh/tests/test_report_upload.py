@@ -1761,6 +1761,49 @@ class TestLauncherOnlyUpload(unittest.TestCase):
       self.assertNotIn("launcher", download(fx, tenant))
 
 
+class TestReviewedReport(unittest.TestCase):
+  """RM-345: the reviewer's signed PDF is validated like an upload and served as the default download."""
+
+  @staticmethod
+  def check(pdf, name="reviewed.pdf"):
+    return report_upload.check_reviewed(base64.b64encode(pdf).decode(), name)
+
+  def test_a_reviewed_pdf_is_validated_like_a_signed_upload(self):
+    signed = sign(build_report())
+    self.assertEqual(self.check(signed).sha256_hex, sha(signed))
+    refused(self, self.check(build_report()), "document_not_signed")
+    refused(self, self.check(flip_signed_byte(signed)), "document_signature_invalid")
+    refused(self, self.check(b"\x89PNG\r\n\x1a\n" + b"0" * 20), "document_type_not_pdf")
+
+  def test_the_download_serves_the_reviewed_file_by_default_the_original_on_request_and_falls_back_without_one(self):
+    from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+    from extensions.business.cybersec.red_mesh.tenancy.adapters.r1fs_documents import R1fsDocumentStore
+    with reviewer() as (fx, tenant):
+      original = sign(build_report(label="orig"))
+      reviewed = sign(build_report(label="rev"))
+      uploaded = upload(fx, tenant, original)
+      self.assertEqual(uploaded.get("status"), "ok", uploaded)
+      plain = download(fx, tenant)
+      self.assertEqual((plain["variant"], plain["hasReviewed"], base64.b64decode(plain["content_b64"])),
+                       ("original", False, original))
+      cid = R1fsDocumentStore(fx.Plugin._get_artifact_repository(fx.owner)).put(
+        {"content_b64": base64.b64encode(reviewed).decode()})
+      JobStateRepository(fx.owner).put_report_review({
+        "job_id": "job-1", "pass_nr": 1, "state": "approved", "review_revision": 1, "reviewed_cid": cid,
+        "reviewed_sha256": sha(reviewed), "reviewed_filename": "rev.pdf", "reviewed_size": len(reviewed)})
+      self.assertEqual([row["hasReviewed"] for row in listing(fx, tenant)["signed_reports"]], [True])
+      served = download(fx, tenant)
+      self.assertEqual((served["variant"], served["hasReviewed"], served["sha256"], served["filename"]),
+                       ("reviewed", True, sha(reviewed), "rev.pdf"))
+      self.assertEqual(base64.b64decode(served["content_b64"]), reviewed)
+      back = fx.Plugin.download_signed_report(fx.owner, "job-1", 1, None, variant="original",
+                                              request_actor=fx.actor, tenant_id=tenant)
+      self.assertEqual((back["variant"], back["hasReviewed"], base64.b64decode(back["content_b64"])),
+                       ("original", True, original))
+      refused(self, fx.Plugin.download_signed_report(fx.owner, "job-1", 1, None, variant="x",
+                                                     request_actor=fx.actor, tenant_id=tenant), "invalid_variant")
+
+
 if __name__ == "__main__":
   unittest.main()
 

@@ -26,7 +26,7 @@ _HASH_HEX = re.compile(r"[0-9a-f]{64}")
 # activated or uploaded), not the contract or engagement activation (`main`), whose body names the PDF too.
 _FILE_EVENTS = {(codes.CATEGORY[category], codes.EVENT_TYPE[event_type]) for category, event_type in (
   ("agreement", "activated"), ("agreement", "uploaded"), ("signed_report", "uploaded"),
-  ("qualification", "uploaded"), ("scan", "completed"))}
+  ("qualification", "uploaded"), ("scan", "completed"), ("review", "verdict"))}
 _MAIN_ITEMS = (codes.ITEM_TYPE["contract"], codes.ITEM_TYPE["engagement"])
 INVALID_FILE_HASH = "InvalidFileHash"  # `last_error` of a file row whose stored file hash is not 64 lowercase hex
 # A sent row the chain has not confirmed this long is queued again; the sink reads the chain before it resends, so a

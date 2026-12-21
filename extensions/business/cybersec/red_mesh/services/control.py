@@ -455,7 +455,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
       }
 
   try:
-    signed_cids = signed_report_cids(signed_rows)
+    signed_cids = [*signed_report_cids(signed_rows), *(row.reviewed_cid for row in _job_review_rows(owner, job_id) if row.reviewed_cid)]
   except Exception as exc:  # noqa: BLE001 - the rows stay with their pointers; the purge is retried
     owner.P(f"[PURGE] Could not list signed reports of {job_id}: {type(exc).__name__}. CStore kept.", color='r')
     return {

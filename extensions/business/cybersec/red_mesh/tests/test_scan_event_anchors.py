@@ -14,7 +14,7 @@ from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin st
 from .test_attestation_anchor_outbox import FakeOwner
 from . import test_api
 from extensions.business.cybersec.red_mesh.attestation_v2 import list_anchors, read_body
-from extensions.business.cybersec.red_mesh.attestation_v2 import scan_events
+from extensions.business.cybersec.red_mesh.attestation_v2 import codes, scan_events
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services import control, finalization, launch_api
 
@@ -445,6 +445,30 @@ class TestScanEventSweep(unittest.TestCase):
 
 
 
+class _Docs:
+  """A document store double: put, get and delete by CID."""
+
+  def __init__(self):
+    self.files = {}
+
+  def put(self, envelope):
+    cid = f"Qm{len(self.files) + 1}"
+    self.files[cid] = envelope
+    return cid
+
+  def get(self, cid):
+    return self.files.get(cid)
+
+  def delete(self, cid):
+    return self.files.pop(cid, None) is not None
+
+
+def _pdf(raw=b"%PDF reviewed"):
+  from types import SimpleNamespace
+  return SimpleNamespace(raw=raw, sha256_hex=hashlib.sha256(raw).hexdigest(), filename="reviewed.pdf",
+                         mime="application/pdf", size_bytes=len(raw))
+
+
 class TestVerdictRowRooted(unittest.TestCase):
   """Slice 5 (R1 kind 13, R2, G6, G11, A3): a decision row carries its own launch evidence and anchor context, and
   the launcher's row sweep anchors verdicts from those rows alone."""
@@ -468,6 +492,49 @@ class TestVerdictRowRooted(unittest.TestCase):
 
   def _row(self, owner, pass_nr=1):
     return JobStateRepository(owner).get_report_review("job-1", pass_nr)
+
+  def _decided(self, owner, **kwargs):
+    from extensions.business.cybersec.red_mesh.services.report_review import approve_report
+    return approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None, **kwargs)
+
+  def _keyed_job(self, owner):
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._launched(owner, job)
+
+  def test_a_verdict_anchors_by_its_body_hash_or_by_the_attached_pdf_hash(self):
+    for reviewed in (None, _pdf()):
+      owner = self._owner()
+      self._keyed_job(owner)
+      view = self._decided(owner, **({"reviewed": reviewed, "documents": _Docs()} if reviewed else {}))
+      self.assertEqual(scan_events.verdict_sweep(owner), 1)
+      anchor = _anchors(owner, event_type=10)[0]
+      row = JobStateRepository(owner).get_attest(TENANT, anchor["event_key"])
+      self.assertEqual(row["item_type"], codes.ITEM_TYPE["approved"])
+      if reviewed:
+        self.assertEqual((row["hash"], row["content_sha256"]), (reviewed.sha256_hex,) * 2)
+        self.assertEqual(view["reviewedDocument"]["sha256"], reviewed.sha256_hex)
+      else:
+        self.assertEqual(row["hash"], row.get("body_hash", row["hash"]))
+        self.assertNotIn("content_sha256", row)
+        self.assertNotIn("reviewedDocument", view)
+
+  def test_a_reviewed_pdf_uploaded_after_the_verdict_anchors_as_its_own_row_and_the_latest_one_wins(self):
+    from extensions.business.cybersec.red_mesh.services.report_review import upload_reviewed_report
+    owner, docs = self._owner(), _Docs()
+    self._keyed_job(owner)
+    upload = lambda pdf: upload_reviewed_report(owner, "job-1", pdf, actor="alice", documents=docs)
+    self.assertEqual(upload(_pdf())["error"], "review_required")  # no verdict yet
+    self._decided(owner)
+    first, second = _pdf(b"%PDF one"), _pdf(b"%PDF two")
+    self.assertEqual(upload(first)["reviewedDocument"]["sha256"], first.sha256_hex)
+    self.assertEqual(upload(first)["idempotent_replay"], True)
+    self.assertEqual(upload(second)["reviewedDocument"]["sha256"], second.sha256_hex)
+    self.assertEqual(len(docs.files), 1)  # the first file is unpinned: the latest wins
+    scan_events.verdict_sweep(owner)
+    hashes = {JobStateRepository(owner).get_attest(TENANT, a["event_key"])["hash"] for a in _anchors(owner, event_type=10)}
+    self.assertIn(second.sha256_hex, hashes)
+    self.assertEqual(len(hashes), 3)  # the verdict by its body, the first file's anchor and the second's
 
   def test_no_launch_intent_and_no_launch_row_owe_no_verdict_even_after_the_key_is_added(self):
     owner = self._owner()  # the key is configured now; the job was launched without one

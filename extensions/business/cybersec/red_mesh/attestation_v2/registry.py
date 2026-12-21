@@ -30,13 +30,15 @@ SEEK_STEPS = 4  # block-time steps towards the block whose time is `attestedAt` 
 
 # Our (category, event type) -> the contract's category (catalog of the handoff, section 5, registered on Base Sepolia
 # 2026-12-20): 1 agreement_uploaded, 2 signed_report_uploaded, 3 qualification_uploaded, 4 scan_launched,
-# 5 scan_stopped, 6 scan_completed. Agreement revoked, suspended, resumed, withdrawn and the review verdict have no
-# catalog pair yet (a request to the contract owner): their rows stay queued.
+# 5 scan_stopped, 6 scan_completed, 7 report_reviewed (items 1 approved, 2 rejected). Agreement revoked, suspended,
+# resumed and withdrawn have no catalog pair yet (a request to the contract owner): their rows stay queued. A verdict
+# row queued before its item was the verdict (blackbox, greybox) stays queued for the same reason.
 _CONTRACT_CATEGORY = {
   ("agreement", "activated"): 1, ("agreement", "uploaded"): 1,
   ("signed_report", "uploaded"): 2,
   ("qualification", "uploaded"): 3,
   ("scan", "launched"): 4, ("scan", "stopped"): 5, ("scan", "completed"): 6,
+  ("review", "verdict"): 7,
 }
 _SCAN_ITEMS = {"blackbox": 1, "greybox": 2}
 # The contract's item codes per contract category. Our `third_party_consent` item covers consent and elevated-risk
@@ -47,6 +49,7 @@ _CONTRACT_ITEM = {
   2: {"assessment_report": 1},
   3: {"qualification_certificate": 1},
   4: _SCAN_ITEMS, 5: _SCAN_ITEMS, 6: _SCAN_ITEMS,
+  7: {"approved": 1, "rejected": 2},
 }
 _NAMES = {table_id: {code: name for name, code in table.items()}
           for table_id, table in (("c", codes.CATEGORY), ("e", codes.EVENT_TYPE), ("i", codes.ITEM_TYPE))}

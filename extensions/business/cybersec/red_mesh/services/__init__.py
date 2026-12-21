@@ -102,6 +102,7 @@ from .report_review import (
   approve_report,
   get_report_review,
   reject_report,
+  upload_reviewed_report,
 )
 from .control import (
   purge_all_jobs,
@@ -280,6 +281,7 @@ __all__ = [
   "approve_report",
   "get_report_review",
   "reject_report",
+  "upload_reviewed_report",
   "save_rulebook_review_draft",
   "submit_rulebook_review",
   "maybe_finalize_pass",

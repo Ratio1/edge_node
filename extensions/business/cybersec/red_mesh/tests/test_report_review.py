@@ -67,6 +67,16 @@ class TestReportReviewVerdicts(unittest.TestCase):
     for row in (view["review"], *view["history"]):
       self.assertEqual(set(row) & set(storage), set(), row)
 
+  def test_the_jobs_list_summary_says_whether_a_reviewed_pdf_is_in(self):
+    from extensions.business.cybersec.red_mesh.services.report_review import review_summaries
+    owner = _Owner()
+    self.assertEqual(review_summaries(owner, {"job-1": owner.job_specs})["job-1"]["reviewed"], False)
+    JobStateRepository(owner).put_report_review({"job_id": "job-1", "pass_nr": 1, "state": "rejected", "review_revision": 1,
+                                                 "reviewed_sha256": "a" * 64, "reviewed_at": "2026-12-21T10:00:00Z"})
+    summary = review_summaries(owner, {"job-1": owner.job_specs})["job-1"]
+    self.assertEqual((summary["review_status"], summary["reviewed"], summary["reviewedAt"]),
+                     ("rejected", True, "2026-12-21T10:00:00Z"))
+
   def test_reject_requires_a_note(self):
     owner = _Owner()
     for note in ("", "   ", None):
@@ -324,7 +334,8 @@ class TestReportReviewContinuousJobs(unittest.TestCase):
     from extensions.business.cybersec.red_mesh.services.query import list_network_jobs
     owner.records[(owner.cfg_instance_id, "job-1")] = owner.job_specs
     self.assertEqual(list_network_jobs(owner)["job-1"]["review"],
-                     {"review_status": "pending", "pass_nr": 2, "reviewer": "", "decided_at": ""})
+                     {"review_status": "pending", "pass_nr": 2, "reviewer": "", "decided_at": "", "reviewed": False,
+                      "reviewedAt": ""})
 
   def test_a_running_monitors_job_data_carries_its_review(self):
     from extensions.business.cybersec.red_mesh.services.query import get_job_data
@@ -439,7 +450,8 @@ class TestReportReviewOnTheJobsList(unittest.TestCase):
   def test_a_finalized_job_lists_pending_then_its_verdict(self):
     owner = _Owner()
     self.assertEqual(self._list(owner)["job-1"]["review"], {
-      "review_status": "pending", "pass_nr": 1, "reviewer": "", "decided_at": ""})
+      "review_status": "pending", "pass_nr": 1, "reviewer": "", "decided_at": "", "reviewed": False,
+      "reviewedAt": ""})
     approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
     review = self._list(owner)["job-1"]["review"]
     self.assertEqual((review["review_status"], review["pass_nr"], review["reviewer"]),

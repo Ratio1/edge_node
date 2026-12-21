@@ -13,6 +13,7 @@ ITEM_TYPE = {
   "contract": 1, "engagement": 2, "framework_agreement": 3, "data_handling_schedule": 4,
   "contract_amendment": 5, "third_party_consent": 6, "other": 7, "assessment_report": 8,
   "blackbox": 9, "greybox": 10, "qualification_certificate": 11,
+  "approved": 12, "rejected": 13,
   "cra_report": 100, "phishops_report": 101, "cra_scan": 102, "phishops_scan": 103,
 }
 

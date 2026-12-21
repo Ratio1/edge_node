@@ -191,6 +191,7 @@ ENDPOINT_FIRST_ARGS = {
   'download_signed_report': 'job_id',
   'approve_report': 'job_id',
   'reject_report': 'job_id',
+  'upload_reviewed_report': 'job_id',
   'dry_run_opencti_export': 'job_id',
   'push_to_opencti': 'job_id',
   'get_opencti_export_status': 'job_id',

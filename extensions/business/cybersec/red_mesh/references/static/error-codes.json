@@ -443,6 +443,10 @@
       "params": []
     },
     {
+      "code": "invalid_variant",
+      "params": []
+    },
+    {
       "code": "job_archive_fetch_failed",
       "params": []
     },
@@ -928,6 +932,10 @@
     },
     {
       "code": "review_reopen_failed",
+      "params": []
+    },
+    {
+      "code": "review_required",
       "params": []
     },
     {

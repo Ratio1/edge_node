@@ -120,6 +120,8 @@ class TestCatalogMapping(unittest.TestCase):
     self.assertEqual(kind("agreement", "activated", "other"), (1, 255))
     self.assertEqual(kind("signed_report", "uploaded", "assessment_report"), (2, 1))
     self.assertEqual(kind("qualification", "uploaded", "qualification_certificate"), (3, 1))
+    self.assertEqual(kind("review", "verdict", "approved"), (7, 1))
+    self.assertEqual(kind("review", "verdict", "rejected"), (7, 2))
 
   def test_events_the_catalog_lacks_have_no_kind(self):
     for args in (("agreement", "revoked", "contract"), ("agreement", "suspended", "engagement"),

@@ -412,9 +412,33 @@ def anchor_verdict(owner, row):
 
   The body names the job, pass, revision and verdict only: a completed anchor may never exist for that pass (a
   monitor completes on its last pass), so the verdict points at none."""
-  return _anchor(owner, row.job_id, row.tenant_id, row.item_type or "blackbox", "verdict",
-                 {"pass": row.pass_nr, "verdict": row.state, "revision": row.review_revision},
+  file = {"file_sha256": row.reviewed_sha256} if row.reviewed_sha256 and row.reviewed_on_verdict else {}  # a PDF filed with the decision: the anchor names it
+  return _anchor(owner, row.job_id, row.tenant_id, row.state, "verdict",  # the contract's item is the verdict
+                 {"pass": row.pass_nr, "verdict": row.state, "revision": row.review_revision, **file},
                  key=_verdict_key(row), occurred_at=row.decided_at)
+
+
+def reviewed_owed(row):
+  """RM-345: a decision's reviewer PDF uploaded after the verdict owes its own anchor, one per file."""
+  return verdict_owed(row) and bool(row.reviewed_sha256) and not row.reviewed_on_verdict
+
+
+def _reviewed_key(row):
+  return f"reviewed:{row.pass_nr}:{row.review_revision}:{row.reviewed_sha256[:16]}"
+
+
+def anchor_reviewed(owner, row):
+  """The anchor of an uploaded reviewer PDF: the verdict's item, `recordHash` the file's SHA-256; its row, or None."""
+  return _anchor(owner, row.job_id, row.tenant_id, row.state, "verdict",
+                 {"pass": row.pass_nr, "verdict": row.state, "revision": row.review_revision,
+                  "file_sha256": row.reviewed_sha256},
+                 key=_reviewed_key(row), occurred_at=row.reviewed_at)
+
+
+def _owed_anchors(row):
+  """`(event key suffix, anchor function)` of each anchor the decision row owes."""
+  owed = [(_verdict_key(row), anchor_verdict)] if verdict_owed(row) else []
+  return owed + ([(_reviewed_key(row), anchor_reviewed)] if reviewed_owed(row) else [])
 
 
 def settle_verdicts(owner, rows):
@@ -422,11 +446,10 @@ def settle_verdicts(owner, rows):
   repo = JobStateRepository(owner)
   left = 0
   for row in rows:
-    if not verdict_owed(row):
-      continue
-    event_key = _event_key(row.job_id, _verdict_key(row))
-    if known_anchor(owner, row.tenant_id, event_key, repo.get_attest(row.tenant_id, event_key)) is None:
-      left += anchor_verdict(owner, row) is None
+    for key, anchor in _owed_anchors(row):
+      event_key = _event_key(row.job_id, key)
+      if known_anchor(owner, row.tenant_id, event_key, repo.get_attest(row.tenant_id, event_key)) is None:
+        left += anchor(owner, row) is None
   return left
 
 
@@ -463,21 +486,21 @@ def verdict_sweep(owner):
         continue
       try:  # R8: one malformed row never stops the next
         row = ReportReviewState.from_dict(value)
-        if verdict_owed(row):
-          owed.append((row, repo.attest_field(row.tenant_id, _event_key(row.job_id, _verdict_key(row)))))
+        for owed_key, anchor in _owed_anchors(row):
+          owed.append((row, repo.attest_field(row.tenant_id, _event_key(row.job_id, owed_key)), anchor))
       except Exception as exc:
         owner.P(f"[ATTESTATION] verdict row {key} skipped: {type(exc).__name__}", color='y')
     outbox = repo.list_all_attest() if owed else {}
-    due = sorted(((field, row) for row, field in owed if outbox.get(field) is None), key=lambda item: str(item[0]))
+    due = sorted(((field, row, anchor) for row, field, anchor in owed if outbox.get(field) is None), key=lambda item: str(item[0]))
     cursor = getattr(owner, "_verdict_sweep_cursor", "")
     due.sort(key=lambda item: str(item[0]) <= cursor)  # R8: the fields after the cursor first, then from the start
     batch = due[:MAX_VERDICTS_PER_SWEEP]
     if batch:
       owner._verdict_sweep_cursor = str(batch[-1][0])
-    owed_keys = {("verdict", str(field)) for field, _row in due}
+    owed_keys = {("verdict", str(field)) for field, _row, _anchor in due}
     _drop_unowed(owner, lambda key: key[0] == "verdict" and key not in owed_keys)
-    for field, row in batch:
-      _owe(owner, ("verdict", str(field)), lambda row=row: anchor_verdict(owner, row), now=now)
+    for field, row, anchor in batch:
+      _owe(owner, ("verdict", str(field)), lambda row=row, anchor=anchor: anchor(owner, row), now=now)
     from ..services.report_upload import sweep_pending  # lazy: the services package imports this module
     written = sum(key[0] == "verdict" for key, _row in sweep_pending(owner, now=now, until=until))  # runs both kinds
   except Exception as exc:  # CStore read failed: the next sweep retries
