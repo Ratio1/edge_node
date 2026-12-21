@@ -4,18 +4,20 @@ Wire of `list_attestation_log` (docs/resources/redmesh/contracts/attestation-v2.
 and never the salt, body, cid or account id. A row is only what the outbox row already holds (no R1FS read); the
 engagement of a job's row comes from the tenant's checked job list the caller read. A row that names a file is checked
 against the file its item holds now (the caller's `files`), as every other anchor read is. Rows outside the five
-public categories (cra, phishops) and the erased markers are left out. The deployment-level certificate rows live
-under the pseudo-tenant `deployment`, not under a tenant, so no tenant's log lists them.
+public categories (cra, phishops) and the erased markers are left out; an owed agreement event is listed `pending`.
+The deployment-level certificate rows live under the pseudo-tenant `deployment`, not under a tenant, so no tenant's log
+lists them.
 """
 from datetime import datetime, timezone
 
 from ..repositories import JobStateRepository
 from ..tenancy.engagements import valid_engagement_id
 from . import codes
-from .outbox import attestation_dto
+from .outbox import attestation_dto, owed_event
 from .scan_events import stop_view
 
 MAX_LIMIT = 100
+PENDING = "pending"  # an event recorded whose anchor row is not written yet: no hash, no tx hash
 # the display keys each event shows, by (category, kind): what Navigator renders (`parseDisplay`), nothing else
 _DISPLAY_KEYS = {("signed_report", "uploaded"): ("pass", "revision"), ("scan", "stopped"): ("pass", "stopType"),
                  ("scan", "completed"): ("pass",), ("review", "verdict"): ("pass", "revision", "verdict")}
@@ -49,10 +51,18 @@ def _owner_engagement(event_key):
 
 def _public_row(owner, event_key, row, rows, jobs, files):
   """The wire row of one outbox row, or None when the row is not shown. `files` (`{event key: sha256}`) checks the
-  anchor against the file its item holds now (`attestation_dto`)."""
+  anchor against the file its item holds now (`attestation_dto`). An attached owed agreement event (recorded, its anchor
+  row not written yet) is listed `pending` from its own facts; its row replaces it in the same field, so one row each."""
+  owed = owed_event(row)
+  if owed is not None:
+    row = {"category": codes.CATEGORY["agreement"], "event_type": codes.EVENT_TYPE.get(owed.get("event_type")),
+           "item_type": codes.ITEM_TYPE.get(owed.get("item_type")), "subject_id": owed.get("subject_id"),
+           "created_at": row.get("created_at")}
+    dto = {"status": PENDING}
+  else:
+    dto = attestation_dto(rows, event_key, files.get(event_key), owner)
   category, event = _NAMES["category"].get(row.get("category")), _NAMES["event"].get(row.get("event_type"))
   item, created = row.get("item_type"), row.get("created_at")
-  dto = attestation_dto(rows, event_key, files.get(event_key), owner)
   subject = row.get("subject_id")
   if (category not in _PUBLIC_CATEGORIES or event is None or item not in _PUBLIC_ITEMS or dto is None
       or not isinstance(subject, str) or not subject or type(created) is not int):

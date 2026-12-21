@@ -497,7 +497,10 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=
   batch = due[:limit]
   if batch:
     setattr(owner, cursor_name, batch[-1][0])
-  for key, row in due_first(owner, batch, lambda item: [("signed", hkey, item[0])]):
+  owed_keys = {("signed", hkey, key) for key, _row in due}
+  forget = None if tenant_id is not None or job_id is not None else (  # a narrowed sweep does not see every owed row
+    lambda key: key[:2] == ("signed", hkey) and key not in owed_keys)
+  for key, row in due_first(owner, batch, lambda item: [("signed", hkey, item[0])], settled=forget):
     try:
       _off_tick(owner, ("signed", hkey, key), lambda row=row: _anchor_row(owner, row), now=now, until=until,
                 ok=lambda result: result.get("anchor_state", "pending") != "pending")

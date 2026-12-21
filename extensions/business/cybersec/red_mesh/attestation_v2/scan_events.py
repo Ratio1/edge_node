@@ -170,19 +170,21 @@ def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not Non
   return True, value
 
 
-def due_first(owner, items, keys_of):
+def due_first(owner, items, keys_of, settled=None):
   """`items` in the order a sweep tries them, an item by the earliest next due time of its `_off_tick` keys
   (`keys_of(item)`): items with a key that never failed first, then by due time, oldest first, so a key that just
   failed goes to the back (stable: ties keep their order).
-  Every sweep passes here first: an outcome or a retry state no pass took for `FORGET_SECONDS` belongs to a key no
-  sweep asks for any more (a call that settled its own key after the pass stopped waiting) and is dropped; one of
-  these `items` is kept."""
+  Every sweep passes here first: an outcome or a retry state no pass took for `FORGET_SECONDS` is dropped once
+  `settled(key)` says its key is no longer owed (its call settled it after the pass stopped waiting, or its job left).
+  A key still owed keeps its state however long its cursor lap is, so a failing key backs off. `settled` None (a
+  narrowed sweep that does not see every owed key) drops nothing; one of these `items` is never dropped."""
   state = _off_tick_state(owner)
   asked = {key for item in items for key in keys_of(item)}
   stale = time.monotonic() - FORGET_SECONDS
   with state["lock"]:
-    for name in ("ended", "retry"):
-      for key in [key for key, entry in state[name].items() if entry[-1] < stale and key not in asked]:
+    for name in ("ended", "retry") if settled is not None else ():
+      for key in [key for key, entry in state[name].items()
+                  if entry[-1] < stale and key not in asked and settled(key)]:
         state[name].pop(key)
     due = {key: entry[0] for key, entry in state["retry"].items()}
   return sorted(items, key=lambda item: min((due.get(key, 0) for key in keys_of(item)), default=0))
@@ -452,7 +454,9 @@ def verdict_sweep(owner):
     batch = due[:MAX_VERDICTS_PER_SWEEP]
     if batch:
       owner._verdict_sweep_cursor = str(batch[-1][0])
-    for field, row in due_first(owner, batch, lambda item: [("verdict", str(item[0]))]):
+    owed_keys = {("verdict", str(field)) for field, _row in due}
+    for field, row in due_first(owner, batch, lambda item: [("verdict", str(item[0]))],
+                                settled=lambda key: key[0] == "verdict" and key not in owed_keys):
       done, anchored = _off_tick(owner, ("verdict", str(field)), lambda row=row: anchor_verdict(owner, row),
                                  now=now, until=until)  # never raises
       written += done and anchored is not None
@@ -484,7 +488,11 @@ def sweep(owner):
     start = getattr(owner, "_anchor_cursor", 0) % max(len(keys), 1)
     batch = keys[start:start + MAX_JOBS_PER_SWEEP]
     owner._anchor_cursor = start + len(batch)
-    for job_id in due_first(owner, batch, lambda job_id: _intent_keys(job_id, jobs[job_id])):
+    owed_keys = {key for job_id in keys for key in _intent_keys(job_id, jobs[job_id])}
+    owed_keys |= {("scan", job_id, "malformed") for job_id in keys
+                  if isinstance(jobs[job_id], dict) and jobs[job_id].get("anchor_intents")}
+    for job_id in due_first(owner, batch, lambda job_id: _intent_keys(job_id, jobs[job_id]),
+                            settled=lambda key: key[0] == "scan" and key not in owed_keys):
       try:  # R8: one job that cannot be read or written never stops the next
         queued += _sweep_job(owner, job_id, jobs[job_id], now=now, until=until)
       except Exception as exc:

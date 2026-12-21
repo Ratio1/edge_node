@@ -194,3 +194,22 @@ def test_a_stopped_row_not_in_the_recorded_shape_is_not_listed(stop_type):
     _seed(fixture, f"scan:job-1:stopped:{stop_type}:3", "scan", "stopped", "blackbox", "job-1",
           display={"stopType": stop_type, "pass": 3})
     assert _call(fixture)["data"]["rows"] == []
+
+
+def test_an_owed_event_is_listed_pending_until_its_anchor_row_replaces_it():
+  with read_endpoint_fixture() as fixture:
+    key = f"{fixture.tenant_id}:{ENGAGEMENT}:suspended:7"
+    event = {"key": key, "scope": ENGAGEMENT, "subject_id": ENGAGEMENT, "event_type": "suspended",
+             "item_type": "engagement", "depends": f"{fixture.tenant_id}:{ENGAGEMENT}:activated:1",
+             "spec": {"kind": "follow"}, "at": "2026-12-21T07:49:00Z"}
+    JobStateRepository(fixture.owner).put_attest(fixture.tenant_id, key, {
+      "pending": True, "account_id": "acct-secret", "created_at": 1_797_839_340, "facts": {"event": event},
+      "attached": True})
+    [row] = _call(fixture)["data"]["rows"]
+    assert row == {"eventKey": key, "category": "agreement", "kind": "suspended", "itemType": "engagement",
+                   "subjectId": ENGAGEMENT, "engagementId": ENGAGEMENT, "status": "pending",
+                   "createdAt": "2026-12-21T07:49:00Z"}
+    _seed(fixture, key, "agreement", "suspended", "engagement", ENGAGEMENT, created=1_797_839_340)
+    [row] = _call(fixture)["data"]["rows"]
+    _parses(row)
+    assert row["status"] == "anchored"

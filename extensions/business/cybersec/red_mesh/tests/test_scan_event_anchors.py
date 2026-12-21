@@ -1217,6 +1217,33 @@ class TestSweepOffTheTick(unittest.TestCase):
       scan_events.sweep(owner)
     self.assertEqual(state["ended"], {})
 
+  def test_failing_keys_still_owed_back_off_across_cursor_laps_longer_than_forget_so_a_healthy_key_runs(self):
+    owner = _owner()
+    failing, healthy = [("scan", "job-a", "x"), ("scan", "job-b", "x")], ("scan", "job-c", "x")
+    owed = {*failing, healthy}
+    ran = []
+    with patch.object(scan_events, "FORGET_SECONDS", 0):  # a cursor lap (~1300 s at 6500 jobs) outlasts FORGET
+      for lap in range(3):
+        release = threading.Event()
+
+        def fail():
+          release.wait(5)
+          raise RuntimeError("r1fs")
+        for key in scan_events.due_first(owner, [*failing, healthy], lambda key: [key],
+                                         settled=lambda key: key not in owed):
+          work = (lambda: ran.append(healthy) or 1) if key == healthy else fail
+          try:
+            scan_events._off_tick(owner, key, work, now=lap * 1300, until=time.monotonic() + 0.05)
+          except RuntimeError:
+            pass
+        release.set()
+        self._settle_threads()
+        scan_events.due_first(owner, [("scan", "job-z", "x")], lambda key: [key],  # the rest of the lap
+                              settled=lambda key: key not in owed)
+    self.assertIn(healthy, ran)
+    state = scan_events._off_tick_state(owner)
+    self.assertTrue(all(state["retry"][key][1] >= 1 for key in failing))
+
   def test_a_request_anchor_thread_the_os_refuses_frees_its_slot(self):
     mock_plugin_modules()
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
