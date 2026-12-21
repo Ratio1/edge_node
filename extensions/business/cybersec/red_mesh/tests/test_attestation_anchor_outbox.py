@@ -433,6 +433,45 @@ class TestOutbox(unittest.TestCase):
       self.assertEqual(row["last_error"], "TimeoutError")
     self.assertEqual(len(sink.sends), 2)
 
+  def test_a_send_whose_answer_was_lost_is_anchored_with_the_tx_hash_from_the_chain_log(self):
+    class LostAnswerSink(FakeAnchorSink):
+      """The first send lands but its answer is lost (RPC timeout, HTTP 429); the log lookup is rate limited once."""
+      lookups = []
+
+      def send(self, *args):
+        tx_hash = super().send(*args)
+        if len(self.sends) == 1:
+          raise SinkTransientError("HTTPError")
+        return tx_hash
+
+      def find_tx(self, hash_hex):
+        self.lookups.append(hash_hex)
+        if len(self.lookups) == 1:
+          raise SinkTransientError("HTTPError")
+        return "0x" + "ab" * 32
+
+    sink = LostAnswerSink()
+    event(self.owner)
+    drain(self.owner, sink)
+    self.end_retry_waits()
+    sink.mine()
+    drain(self.owner, sink)  # the resend is a duplicate: confirmed, its tx hash still unknown after one failed lookup
+    row = self.rows()["t1\x1fk"]
+    self.assertEqual((row["status"], row["tx_hash"], len(sink.sends)), ("anchored", None, 1))
+    drain(self.owner, sink)
+    self.assertEqual(self.rows()["t1\x1fk"]["tx_hash"], "0x" + "ab" * 32)
+    drain(self.owner, sink)
+    self.assertEqual(len(sink.lookups), 2)  # found: never looked up again
+
+  def test_an_anchored_row_whose_tx_is_not_in_the_log_stops_looking_after_the_lookup_cap(self):
+    event(self.owner)
+    self.sink.mine = lambda: None
+    self.sink.chain[next(iter(self.rows().values()))["hash"]] = ("scan", "launched", "blackbox")  # sent elsewhere
+    for _ in range(outbox.TX_LOOKUPS + 2):
+      drain(self.owner, self.sink)
+    row = self.rows()["t1\x1fk"]
+    self.assertEqual((row["status"], row["tx_hash"], row["tx_lookups"]), ("anchored", None, outbox.TX_LOOKUPS))
+
   def test_plain_send_exception_does_not_abort_the_tick(self):
     event(self.owner, tenant_id="t1")
     event(self.owner, tenant_id="t2")

@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.attestation_v2 import codes
 from extensions.business.cybersec.red_mesh.attestation_v2.registry import (
-  CONFIRM_BLOCK, SIGNATURE_DOMAIN, RegistrySink, check_registry, contract_kind,
+  ATTESTED_TOPIC, CONFIRM_BLOCK, LOG_WINDOW, SIGNATURE_DOMAIN, RegistrySink, check_registry, contract_kind,
 )
 from extensions.business.cybersec.red_mesh.attestation_v2 import sender
 from extensions.business.cybersec.red_mesh.attestation_v2.sender import LEASE_SECONDS, drain_once, hold_lease
@@ -53,6 +53,7 @@ class FakeChain:
     self.chain_id, self.attestor, self.registry_id = chain_id, attestor, registry_id
     self.attested, self.reads, self.sent, self.nonce_blocks = {}, [], [], []
     self.estimate_error, self.send_error, self.pending = None, None, 7
+    self.head, self.logs, self.log_queries = 50_000, [], []  # five blocks a second, as Base Sepolia
     outer = self
 
     class Functions:
@@ -89,6 +90,15 @@ class FakeChain:
           raise outer.send_error
         outer.sent.append(raw)
         return bytes.fromhex("cd" * 32)
+
+      def get_block(self, number):
+        number = outer.head if number == "latest" else number
+        return {"number": number, "timestamp": 1_797_000_000 + number // 5}
+
+      def get_logs(self, query):
+        outer.log_queries.append(query)
+        return [{"transactionHash": tx} for block, topics, tx in outer.logs
+                if topics == query["topics"] and query["fromBlock"] <= block <= query["toBlock"]]
 
     self.eth = Eth()
 
@@ -194,6 +204,16 @@ class TestRegistrySink(unittest.TestCase):
     with self.assertRaises(SinkUnmapped):
       self.sink.send(HASH, codes.CATEGORY["review"], codes.EVENT_TYPE["verdict"], codes.ITEM_TYPE["blackbox"])
     self.assertEqual((self.chain.reads, self.chain.sent, self.signed), ([], [], []))
+
+  def test_the_tx_of_an_attested_hash_is_found_in_one_log_query_around_its_block(self):
+    block = 31_234
+    self.chain.attested[HASH] = {"latest": 1_797_000_000 + block // 5}
+    self.chain.logs.append((block, [ATTESTED_TOPIC, "0x" + HASH], bytes.fromhex("ab" * 32)))
+    self.assertEqual(self.sink.find_tx(HASH), "0x" + "ab" * 32)
+    [query] = self.chain.log_queries
+    self.assertLessEqual(query["toBlock"] - query["fromBlock"], 2 * LOG_WINDOW)
+    self.assertIsNone(self.sink.find_tx("00" * 32))  # never attested: no log query at all
+    self.assertEqual(len(self.chain.log_queries), 1)
 
   def test_confirm_counts_only_an_attestation_in_a_safe_block(self):
     self.chain.attested[HASH] = {"latest": 1797804653}

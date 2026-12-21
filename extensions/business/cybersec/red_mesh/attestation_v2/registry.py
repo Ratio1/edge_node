@@ -23,6 +23,10 @@ GAS_MARGIN = 1.2  # over `estimate_gas`: the estimate is exact for this call, th
 LOCAL_NONCE_SECONDS = 60  # this sink's last nonce outranks the RPC's pending count for this long after its send
 DEFAULT_RPC_URLS = {84532: "https://sepolia.base.org", 8453: "https://mainnet.base.org"}
 NETWORK_NAMES = {84532: "base-sepolia", 8453: "base"}
+# keccak256("Attested(uint256,bytes32,uint8,address,uint8,uint64,string,string)"); `recordHash` is the first indexed topic
+ATTESTED_TOPIC = "0x603dbdf3b2a658fd2f23293c6264335ef9367bbfc6a942df77da21eca7fd2994"
+LOG_WINDOW = 100  # blocks each side of the attestation block in one `eth_getLogs`: sepolia.base.org refuses 400 (413)
+SEEK_STEPS = 4  # block-time steps towards the block whose time is `attestedAt` before the log query
 
 # Our (category, event type) -> the contract's category (catalog of the handoff, section 5, registered on Base Sepolia
 # 2026-12-20): 1 agreement_uploaded, 2 signed_report_uploaded, 3 qualification_uploaded, 4 scan_launched,
@@ -164,6 +168,28 @@ class RegistrySink(AnchorSink):
 
   def landed(self, hash_hex):
     return self.attested_at(hash_hex) != 0
+
+  def find_tx(self, hash_hex):
+    """The hash of the tx that attested `hash_hex`, from its `Attested` log, or None. `attestedAt` is the block time,
+    so a few steps of the average block time reach that block; one log query, filtered by the record hash, covers
+    `LOG_WINDOW` blocks each side of it. Bounded calls on a rate-limited RPC; errors reach the caller."""
+    attested_at = self.attested_at(hash_hex)
+    if not attested_at:
+      return None
+    eth = self._w3.eth
+    head = eth.get_block("latest")
+    number, stamp = head["number"], head["timestamp"]
+    probe = eth.get_block(max(0, number - 1000))
+    spacing = max((stamp - probe["timestamp"]) / max(1, number - probe["number"]), 0.001)  # seconds per block
+    for _ in range(SEEK_STEPS):
+      step = round((stamp - attested_at) / spacing)
+      if stamp == attested_at or step == 0:
+        break
+      number = min(head["number"], max(0, number - step))
+      stamp = eth.get_block(number)["timestamp"]
+    logs = eth.get_logs({"address": self._address, "topics": [ATTESTED_TOPIC, "0x" + hash_hex],
+                         "fromBlock": max(0, number - LOG_WINDOW), "toBlock": min(head["number"], number + LOG_WINDOW)})
+    return _hex(logs[0]["transactionHash"]) if logs else None
 
 
 def check_registry(w3, registry_address, chain_id, attestor_address, factory_address=None):

@@ -25,6 +25,9 @@ REQUEUE_SECONDS = 600
 # retried, and its row not rewritten, on every drain.
 RETRY_BASE_SECONDS = 15
 RETRY_MAX_SECONDS = 3600
+# An anchored row without a tx hash (it reached the chain by `SinkDuplicate`: a send whose answer or write this node lost)
+# looks its tx up from the chain log this many drains at most.
+TX_LOOKUPS = 5
 
 
 def attestation_secret(owner):
@@ -319,7 +322,7 @@ def drain(owner, sink, keep_going=None):
   store = JobStateRepository(owner)
   changed = []
   for row in store.list_all_attest().values():
-    if _is_row(row) and row["status"] in (QUEUED, SENT):
+    if _is_row(row) and (row["status"] in (QUEUED, SENT) or _lacks_tx(row)):
       if row["status"] == QUEUED and (row.get("retry_at") or 0) > time.time():
         continue
       if keep_going is not None and not keep_going():
@@ -332,6 +335,10 @@ def drain(owner, sink, keep_going=None):
   return changed
 
 
+def _lacks_tx(row):
+  return row["status"] == ANCHORED and not row.get("tx_hash") and row.get("tx_lookups", 0) < TX_LOOKUPS
+
+
 def _advance(store, sink, row):
   """Move one row a step and persist each step; True when it changed. Anchored only when the sink confirms chain state.
 
@@ -339,7 +346,8 @@ def _advance(store, sink, row):
   or keys and the row is replicated. A sink error leaves the row where it was; the tick goes on. A row the sink has
   no kind for (`SinkUnmapped`) is left queued and untouched. A transient failure sets `retry_at`. A sent row
   unconfirmed for `REQUEUE_SECONDS` and not at the chain head is queued again (its tx may have been dropped); it keeps
-  its tx hash until a resend replaces it.
+  its tx hash until a resend replaces it. An anchored row without a tx hash looks it up (`sink.find_tx`), at most
+  `TX_LOOKUPS` times.
   """
   before = dict(row)
 
@@ -373,8 +381,8 @@ def _advance(store, sink, row):
       row["retry_at"] = time.time() + min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** min(row["attempts"], 20))
     if row != before and not put(before):  # the tx hash is stored before confirm can fail
       return False
+  mid = dict(row)  # the row as stored after the send step
   if row["status"] == SENT:
-    mid = dict(row)
     try:
       if sink.confirm(row["hash"]):
         row["status"], row["last_error"] = ANCHORED, None
@@ -383,7 +391,13 @@ def _advance(store, sink, row):
         row["attempts"] += 1
     except Exception as exc:
       row["last_error"] = type(exc).__name__
-    if row != mid and not put(mid):
-      row.clear()
-      row.update(mid)  # what this tick stored, not the step it could not
+  if _lacks_tx(row):
+    row["tx_lookups"] = row.get("tx_lookups", 0) + 1
+    try:
+      row["tx_hash"] = sink.find_tx(row["hash"])
+    except Exception:  # rate limit or RPC error: the next drain tries again, up to TX_LOOKUPS
+      pass
+  if row != mid and not put(mid):
+    row.clear()
+    row.update(mid)  # what this tick stored, not the step it could not
   return row != before
