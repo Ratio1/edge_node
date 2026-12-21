@@ -1122,3 +1122,45 @@ class TestTenantDeleteSettlesAgreements(_AnchorCase):
   def test_the_facts_of_a_tenant_that_cannot_be_read_raise_never_answer_empty(self):
     with self.assertRaises(TenantStoreError):
       self.plugin._execution_service().attestation_facts("t_absent")
+
+
+class TestAgreementPassCoverage(_AnchorCase):
+  """RM-335 R7/R8: the background pass covers marked tenants and skips a refused row without hiding its neighbours."""
+
+  def erase_outbox(self):
+    for key in [key for key in self.store.data if key[0] == "jobs:attest:rows"]:
+      del self.store.data[key]
+
+  def test_a_tenant_marked_for_delete_whose_delete_is_never_retried_gets_its_owed_anchors_from_the_pass(self):
+    tenant_id = self.slots_tenant()
+    self.erase_outbox()
+    ok(self, self.plugin._call_tenant_administration("begin_tenant_delete", self.actor, tenant_id=tenant_id, mark=True))
+    self.plugin._anchor_all_agreements()  # the process died after the mark: only the pass is left
+    self.assertIn((ACTIVATED, CONTRACT, "c_1"), self.anchored(tenant_id))
+
+  def test_a_malformed_tenant_row_and_a_malformed_engagement_skip_only_themselves_and_a_delete_keeps_their_sources(self):
+    tenant_id, healthy_id = self.scenario()
+    broken_id = ok(self, self.engagement(tenant_id))["engagementId"]
+    self.erase_outbox()
+    self.store.data[(TENANCY_HKEY, json.dumps(["engagement", "deployment", tenant_id, broken_id], separators=(",", ":")))] = "{"
+    self.store.data[(TENANCY_HKEY, json.dumps(["tenant", "deployment", "t_broken"], separators=(",", ":")))] = "{"
+    certificates = []
+    with patch.object(type(self.plugin), "_anchor_all_certificates", lambda plugin: certificates.append(1)):
+      self.plugin._anchor_all_agreements()
+    keys = self.keys(tenant_id)
+    self.assertIn("%s:%s:activated:1" % (tenant_id, healthy_id), keys)
+    self.assertNotIn("%s:%s:activated:1" % (tenant_id, broken_id), keys)
+    self.assertEqual(certificates, [1])
+    contract = self.tenant_row(tenant_id)["contract"]
+    self.assertFalse(self.plugin.delete_tenant(self.actor, tenant_id).get("success"))  # a delete reads strictly
+    self.assertIsNotNone(self.documents.get(contract["ref"]))
+
+  def test_a_marked_tenant_whose_files_are_gone_and_whose_anchor_rows_were_erased_finishes_its_delete(self):
+    tenant_id = self.slots_tenant()
+    service = type(self.plugin._execution_service())
+    with patch.object(service, "finish_tenant_delete", return_value={"success": False, "status_code": 503}):
+      self.assertFalse(self.plugin.delete_tenant(self.actor, tenant_id).get("success"))
+    self.assertTrue(self.repo.get("tenant", tenant_id)["deleting"]["deleted_refs"])  # every file is gone
+    self.erase_outbox()  # erasure (D2) after the files went: nothing is owed any more
+    ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
+    self.assertIsNone(self.repo.get("tenant", tenant_id))

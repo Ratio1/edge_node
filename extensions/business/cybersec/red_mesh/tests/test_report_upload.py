@@ -1630,3 +1630,43 @@ class TestLauncherOnlyUpload(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestSignedRowSweep(unittest.TestCase):
+  """RM-335 R7/R8: the launcher's row sweep anchors pending signed revisions no one lists, a failing one never holds
+  the cursor."""
+
+  def pending_copies(self, fx, tenant, count):
+    with anchoring(fail=True):
+      upload(fx, tenant, sign(build_report()), request_id="r-1")
+    hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+    row = fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1")
+    fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:1", value=None)
+    for number in range(count):
+      fx.owner.chainstore_hset(hkey=hkey, key=f"job-{number:02d}:1:1", value={**row, "job_id": f"job-{number:02d}"})
+    return row
+
+  def test_a_pending_revision_no_one_lists_is_anchored_by_its_launcher_only(self):
+    with reviewer() as (fx, tenant):
+      row = self.pending_copies(fx, tenant, 1)
+      launcher, fx.owner.ee_addr = fx.owner.ee_addr, "another-node"
+      with anchoring() as anchors:
+        report_upload.sweep_pending(fx.owner)
+        self.assertEqual(anchors.calls, [])
+        fx.owner.ee_addr = launcher
+        report_upload.sweep_pending(fx.owner)
+      self.assertEqual((row["launcher"], row_state(fx, "job-00:1:1")), (launcher, "queued"))
+
+  def test_twenty_always_failing_revisions_do_not_starve_a_healthy_one(self):
+    with reviewer() as (fx, tenant):
+      self.pending_copies(fx, tenant, report_upload.SWEEP_LIMIT + 1)
+      healthy = f"job-{report_upload.SWEEP_LIMIT:02d}"
+
+      def anchor(owner, **kwargs):
+        if kwargs["subject_id"] != healthy:
+          raise RuntimeError("refused for good")
+        return {"hash": "h" * 64, "cid": "c", "status": "queued"}
+      with mock.patch.object(report_upload, "anchor_event", anchor):
+        for _ in range(-(-(report_upload.SWEEP_LIMIT + 1) // report_upload.SWEEP_LIMIT)):
+          report_upload.sweep_pending(fx.owner)
+      self.assertEqual(row_state(fx, f"{healthy}:1:1"), "queued")

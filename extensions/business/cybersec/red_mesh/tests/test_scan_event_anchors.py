@@ -255,8 +255,9 @@ class TestScanEventSweep(unittest.TestCase):
     scan_events.sweep(owner)
     self.assertEqual(hkeys, [JobStateRepository(owner)._jobs_hkey])
     hkeys.clear()
-    scan_events.verdict_sweep(owner)  # verdicts come from the review rows, the outbox listed once
-    self.assertEqual(hkeys, [JobStateRepository(owner)._report_review_hkey, JobStateRepository(owner).attest_hkey()])
+    scan_events.verdict_sweep(owner)  # verdicts come from the review rows, the outbox listed once, then the signed rows
+    self.assertEqual(hkeys, [JobStateRepository(owner)._report_review_hkey, JobStateRepository(owner).attest_hkey(),
+                             "jobs:report_signed"])
     del owner.chainstore_hgetall
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
@@ -1063,3 +1064,50 @@ class TestEveryStopIsRecorded(unittest.TestCase):
     with patch.object(control, "_write_job_record") as write:
       result = control.stop_monitoring(plugin, snapshot["job_id"], stop_type="SOFT", checked_job=dict(snapshot))
     self.assertEqual((result["error"], write.called), ("job_not_running", False))
+
+
+class TestSweepIsolation(unittest.TestCase):
+  """RM-335 R8: one bad job, intent or decision row is skipped (or dropped, D3); the sweep goes on to the next."""
+
+  def test_an_unparseable_binding_and_a_job_write_that_raises_do_not_stop_the_next_job(self):
+    owner = _owner()
+    for job_id, binding in (("job-0", "not a binding"), ("job-1", dict(BINDING)), ("job-2", dict(BINDING))):
+      job = _job(job_id=job_id)
+      scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+      job["execution_binding"] = binding
+      _store_job(owner, job)
+    owner.hset_raises = ["job-1"]  # the job-record write of job-1 times out
+    scan_events.sweep(owner)
+    self.assertEqual(len(_anchors(owner, "job-2")), 1)
+
+  def test_a_malformed_first_intent_is_dropped_an_unknown_kind_kept_and_the_valid_one_anchored(self):
+    owner = _owner()
+    job = _job()
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    future = {"key": "future:1", "event_type": "future"}
+    job["anchor_intents"] = ["junk", {"key": 1, "event_type": "stopped"}, future, *job["anchor_intents"]]
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 1)
+    self.assertEqual(len(_anchors(owner)), 1)
+    self.assertEqual(_stored_intents(owner), [future])
+
+  def test_a_malformed_first_decision_row_does_not_stop_the_verdict_sweep(self):
+    owner = _owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    repo = JobStateRepository(owner)
+    owner.chainstore_hset(hkey=repo._report_review_hkey, key="job-0:1", value={
+      "job_id": "job-0", "pass_nr": 1, "state": "approved", "review_revision": 1, "attest_owed": True,
+      "tenant_id": "bad\x1ftenant", "launcher": "0xai_node1"})
+    TestScanEventSweep._decide(self, owner, job, 1, 1)
+    self.assertEqual(scan_events.verdict_sweep(owner), 1)
+
+  def test_the_verdict_sweep_re_puts_no_anchor_already_in_the_outbox(self):
+    owner = _owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    TestScanEventSweep._decide(self, owner, job, 1, 1)
+    scan_events.verdict_sweep(owner)
+    restarted = _owner(owner.store)  # has confirmed nothing itself
+    self.assertEqual(scan_events.verdict_sweep(restarted), 0)
+    self.assertEqual(restarted.chainstore_hset_calls, 0)  # R3 at release confirms it, not the sweep

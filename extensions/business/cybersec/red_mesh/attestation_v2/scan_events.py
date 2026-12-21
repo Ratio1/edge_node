@@ -54,7 +54,7 @@ def _tenant_id(job_specs):
   """The job's tenant, or None when it has no binding or a corrupt one (no anchor of that job can ever be written)."""
   try:
     binding = binding_from_record(job_specs)
-  except ValueError:
+  except (ValueError, TypeError):
     return None
   return None if binding is None else binding.to_dict()["tenant_id"]
 
@@ -197,6 +197,11 @@ def _anchor(owner, job_id, tenant_id, item, event_type, payload, *, key, occurre
 
 
 def _anchor_intent(owner, job_specs, intent):
+  """The intent's row, `{}` for a malformed intent (D3: dropped, logged), or None while it stays owed (a well-formed
+  kind this version does not know is kept)."""
+  if not _valid_intent(intent):
+    owner.P(f"[ATTESTATION] malformed scan intent of {job_specs.get('job_id')} dropped", color='y')
+    return {}
   event_type, key = intent["event_type"], intent["key"]
   if event_type == "launched":
     payload = {"engagement_hash": intent.get("engagement_hash", ""), "scan_type": str(job_specs.get("scan_type") or ""),
@@ -216,7 +221,7 @@ def _anchor_intent(owner, job_specs, intent):
       return None
     payload = {"pass": intent["pass_nr"], "report_cid": intent["report_cid"], "report_sha256": report_sha256}
   else:
-    return {}  # an unknown intent is dropped
+    return None  # a kind a later version records: kept for it
   return anchor_scan_event(owner, job_specs, event_type, payload, key=key, occurred_at=intent["at"])
 
 
@@ -284,7 +289,9 @@ def settle(owner, job_specs):
 
 def verdict_sweep(owner):
   """The launcher's row sweep (plugin tick, throttled): anchor every owed decision row this node launched, the job
-  record present or not. Returns the number written; never raises.
+  record present or not, then the pending signed revisions it launched (`report_upload.sweep_pending`). Returns the
+  number of verdicts written; never raises. A decision is due when the one outbox listing lacks its row: a listed row
+  is not re-put here (R8 cheap; R3 at release confirms it).
   simplicity: lists the whole review hash each pass; revisit when it outgrows one tick."""
   from ..models.report_review import ReportReviewState  # lazy: models import order
   now = owner.time()
@@ -297,22 +304,24 @@ def verdict_sweep(owner):
       return 0
     repo = JobStateRepository(owner)
     rows = owner.chainstore_hgetall(hkey=repo._report_review_hkey) or {}
-    outbox = None
-    for value in rows.values():
+    owed = []
+    for key, value in rows.items():
       if not isinstance(value, dict) or value.get("launcher") != owner.ee_addr:
         continue
-      try:
+      try:  # R8: one malformed row never stops the next
         row = ReportReviewState.from_dict(value)
-      except (KeyError, ValueError):
-        continue
-      if not verdict_owed(row):
-        continue
-      outbox = repo.list_all_attest() if outbox is None else outbox
-      event_key = _event_key(row.job_id, _verdict_key(row))
-      if known_anchor(owner, row.tenant_id, event_key, outbox.get(repo.attest_field(row.tenant_id, event_key))) is None:
-        written += anchor_verdict(owner, row) is not None
+        if verdict_owed(row):
+          owed.append((row, repo.attest_field(row.tenant_id, _event_key(row.job_id, _verdict_key(row)))))
+      except Exception as exc:
+        owner.P(f"[ATTESTATION] verdict row {key} skipped: {type(exc).__name__}", color='y')
+    outbox = repo.list_all_attest() if owed else {}
+    for row, field in owed:
+      if outbox.get(field) is None:
+        written += anchor_verdict(owner, row) is not None  # never raises
+    from ..services.report_upload import sweep_pending  # lazy: the services package imports this module
+    sweep_pending(owner)
   except Exception as exc:  # CStore read failed: the next sweep retries
-    owner.P(f"[ATTESTATION] verdict sweep failed: {type(exc).__name__}", color='y')
+    owner.P(f"[ATTESTATION] row sweep failed: {type(exc).__name__}", color='y')
   return written
 
 
@@ -337,33 +346,42 @@ def sweep(owner):
     batch = keys[start:start + MAX_JOBS_PER_SWEEP]
     owner._anchor_cursor = start + len(batch)
     for job_id in batch:
-      job_specs = jobs[job_id]
-      if not isinstance(job_specs, dict) or job_specs.get("launcher") != owner.ee_addr:
-        continue
-      if _tenant_id(job_specs) is None:  # never anchorable: skip, noting it once per process
-        noted = owner.__dict__.setdefault("_anchor_untenanted_noted", set())
-        if job_id not in noted:
-          noted.add(job_id)
-          owner.P(f"[ATTESTATION] job {job_id} has no tenant binding: scan anchors skipped")
-        continue
-      if not job_specs.get("anchor_intents"):
-        continue
-      left = []
-      for intent in job_specs["anchor_intents"]:
-        if _anchor_intent(owner, job_specs, intent) is None:
-          left.append(intent)
-        else:
-          queued += 1
-          if (intent["event_type"] == "completed" and job_specs.get("job_cid")
-              and not unpin_report(owner, intent["report_cid"])):
-            left.append(intent)  # R6: the next pass answers the written row and unpins again
-      if len(left) != len(job_specs["anchor_intents"]):
-        job_specs["anchor_intents"] = left
-        write = getattr(type(owner), "_write_job_record", None)
-        if callable(write):  # a stale or refused write keeps the intents; writing them again lands on the same rows
-          write(owner, job_id, job_specs, context="anchor_intents", reject_stale=True)
-        else:
-          repo.put_job(job_id, job_specs)
+      try:  # R8: one job that cannot be read or written never stops the next
+        queued += _sweep_job(owner, repo, job_id, jobs[job_id])
+      except Exception as exc:
+        owner.P(f"[ATTESTATION] scan anchor sweep of {job_id} failed: {type(exc).__name__}", color='y')
   except Exception as exc:  # CStore read failed: the next sweep retries
     owner.P(f"[ATTESTATION] scan anchor sweep failed: {type(exc).__name__}", color='y')
+  return queued
+
+
+def _sweep_job(owner, repo, job_id, job_specs):
+  if not isinstance(job_specs, dict) or job_specs.get("launcher") != owner.ee_addr:
+    return 0
+  if _tenant_id(job_specs) is None:  # never anchorable: skip, noting it once per process
+    noted = owner.__dict__.setdefault("_anchor_untenanted_noted", set())
+    if job_id not in noted:
+      noted.add(job_id)
+      owner.P(f"[ATTESTATION] job {job_id} has no tenant binding: scan anchors skipped")
+    return 0
+  intents = job_specs.get("anchor_intents")
+  if not intents:
+    return 0
+  left, queued = [], 0
+  for intent in intents:
+    row = _anchor_intent(owner, job_specs, intent)
+    if row is None:
+      left.append(intent)
+    elif row:
+      queued += 1
+      if (intent["event_type"] == "completed" and job_specs.get("job_cid")
+          and not unpin_report(owner, intent.get("report_cid"))):
+        left.append(intent)  # R6: the next pass answers the written row and unpins again
+  if len(left) != len(intents):
+    job_specs["anchor_intents"] = left
+    write = getattr(type(owner), "_write_job_record", None)
+    if callable(write):  # a stale or refused write keeps the intents; writing them again lands on the same rows
+      write(owner, job_id, job_specs, context="anchor_intents", reject_stale=True)
+    else:
+      repo.put_job(job_id, job_specs)
   return queued

@@ -451,17 +451,27 @@ def _anchor_guarded(owner, row, hkey, key, guard):
   return row
 
 
-def sweep_pending(owner, tenant_id, job_id=None, limit=SWEEP_LIMIT):
-  """Anchor up to `limit` of the tenant's `pending` revisions (one job when named), oldest key first. A row
-  without `anchor_state` (accepted before the anchor) counts as pending. Safe to repeat or race: `anchor_event`
-  is idempotent per revision key and each row is re-read under its job lock."""
-  rows = owner.chainstore_hgetall(hkey=_hkeys(owner)[1]) or {}
+def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT):
+  """Anchor up to `limit` of the tenant's due revisions (one job when named). A row without `anchor_state` (accepted
+  before the anchor) counts as pending. Without `tenant_id` (the launcher's row sweep, R7): every tenant's `pending`
+  revisions this node launched; a `queued` row was written after its anchor was confirmed, so it is not re-put (R8).
+  A cursor resumes after the last revision tried, so a revision that always fails never holds back the next (R8).
+  Safe to repeat or race: `anchor_event` is idempotent per revision key and each row is re-read under its job lock."""
   hkey = _hkeys(owner)[1]
+  rows = owner.chainstore_hgetall(hkey=hkey) or {}
   due = sorted((str(key), row) for key, row in rows.items() if isinstance(row, dict)
-               and row.get("tenant_id") == tenant_id and _due(row, (hkey, tenant_id, str(key)))
+               and (row.get("tenant_id") == tenant_id if tenant_id is not None
+                    else row.get("launcher") == owner.ee_addr and row.get("anchor_state", "pending") == "pending")
+               and _due(row, (hkey, row.get("tenant_id"), str(key)))
                and (job_id is None or row.get("job_id") == job_id))
-  for _, row in due[:limit]:
-    _anchor_row(owner, row)
+  cursor = getattr(owner, "_signed_sweep_cursor", "")
+  due.sort(key=lambda item: item[0] <= cursor)  # stable: the keys after the cursor first, then from the start
+  for key, row in due[:limit]:
+    owner._signed_sweep_cursor = key
+    try:
+      _anchor_row(owner, row)
+    except Exception as exc:  # noqa: BLE001 - a malformed row is skipped, the next one goes on
+      owner.P(f"signed report row {key} skipped: {type(exc).__name__}", color="r")
 
 
 def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
