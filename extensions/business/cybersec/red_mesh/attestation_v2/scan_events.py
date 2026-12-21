@@ -18,13 +18,16 @@ launcher and item type onto the row, and the launcher's row sweep (`verdict_swee
 copy alone, so a verdict recovered after the job is gone has the same body. A row is overwritten by the next revision
 only after its anchor is written (`report_review._decide`). A job launched without a key has no launch evidence, so
 its later decisions are not anchored either (no backfill).
-A completed intent keeps its pass report pinned: the archive step skips that CID and the sweep unpins it once anchored.
+A completed intent keeps its pass report pinned: the archive step skips that CID, and the report stays pinned after its
+anchor is written, so the exact bytes whose SHA-256 is on chain stay downloadable (`get_report_raw`, owner ruling
+2026-12-21). Only a purge unpins it.
 A deployment without an attestation key anchors nothing: the intents wait in the record.
 
 The sweep touches at most `MAX_JOBS_PER_SWEEP` jobs a tick and a cursor walks the rest, so a long job history
 cannot stall the plugin tick.
 """
 import hashlib
+import json
 import os
 import re
 import threading
@@ -34,7 +37,7 @@ from datetime import datetime, timezone
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
 from . import codes
-from .outbox import anchor_event, attestation_dto, attestation_secret, known_anchor
+from .outbox import anchor_event, attestation_dto, attestation_secret, known_anchor, read_body
 
 WEBAPP_SCAN_TYPE = "webapp"
 SWEEP_SECONDS = 10
@@ -51,7 +54,7 @@ _EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
 _ORDER = ("launched", "stopped", "completed", "verdict")
 # wire field -> body payload field, per event type (launched has none: its body is the engagement context)
 _BODY_FIELDS = {"stopped": {"stopType": "stop_type", "pass": "pass"},
-                "completed": {"pass": "pass", "reportSha256": "report_sha256"},
+                "completed": {"pass": "pass", "reportSha256": "report_sha256", "reportCid": "report_cid"},
                 "verdict": {"pass": "pass", "verdict": "verdict", "revision": "revision"}}
 
 
@@ -189,6 +192,32 @@ def stored_report_bytes(owner, report_cid):
 def stored_report_sha256(owner, report_cid):
   """SHA-256 (hex) of `stored_report_bytes`."""
   return hashlib.sha256(stored_report_bytes(owner, report_cid)).hexdigest()
+
+
+def anchored_report_cids(owner, job_specs):
+  """`{report_cid: pass}` of the pass reports the job's scan-completed anchors name: an archived job's stub has no
+  `pass_reports`, and these reports stay pinned for verification. A row written before `reportCid` was displayed is
+  read from its body. A job without a tenant binding has none."""
+  job_id, tenant_id = job_specs.get("job_id"), _tenant_id(job_specs)
+  if not job_id or tenant_id is None:
+    return {}
+  found = {}
+  for event_key, row in JobStateRepository(owner).list_attest(tenant_id).items():
+    if not (isinstance(row, dict) and row.get("subject_id") == job_id
+            and row.get("event_type") == codes.EVENT_TYPE["completed"]
+            and str(event_key).startswith(_event_key(job_id, "completed:"))):
+      continue
+    display = row.get("display") if isinstance(row.get("display"), dict) else {}
+    cid, pass_nr = display.get("reportCid"), display.get("pass")
+    if not cid:
+      try:
+        payload = json.loads(read_body(owner, tenant_id, event_key))["payload"]
+      except Exception:  # an unreadable body names no report: that pass is not served
+        continue
+      cid, pass_nr = payload.get("report_cid"), payload.get("pass")
+    if isinstance(cid, str) and cid:
+      found[cid] = pass_nr
+  return found
 
 
 def stop_view(job_id, event_key):
@@ -494,19 +523,17 @@ def sweep(owner):
 
 
 def _settle_intent(owner, job_id, job_specs, intent):
-  """Off the tick: the intent's row (`_anchor_intent`), whether a completed one's report was unpinned once written
-  for an archived job (None: not tried), and whether the settled intent left the job record (None: it stays).
+  """Off the tick: the intent's row (`_anchor_intent`) and whether the settled intent left the job record (None: it
+  stays).
 
-  R6: a completed intent leaves only once its report is unpinned. Before the archive commits the archive still reads
-  the report (and its cleanup keeps owed CIDs pinned); after it, a refused unpin is retried. The next pass answers the
-  written row, never a second anchor."""
+  R6: a completed intent leaves only once the archive committed: until then the archive cleanup reads the intent and
+  keeps its report pinned. The report is never unpinned here: its bytes are what the anchor's SHA-256 names. The next
+  pass answers the written row, never a second anchor."""
   row = _anchor_intent(owner, job_specs, intent)
-  unpinned = removed = None
-  if row and intent["event_type"] == "completed" and job_specs.get("job_cid"):
-    unpinned = unpin_report(owner, intent.get("report_cid"))
-  if row and (intent["event_type"] != "completed" or unpinned is True):
+  removed = None
+  if row and (intent["event_type"] != "completed" or job_specs.get("job_cid")):
     removed = _drop_intents(owner, job_id, {intent["key"]})
-  return row, unpinned, removed
+  return row, removed
 
 
 def _drop_intents(owner, job_id, keys):
@@ -558,7 +585,7 @@ def _owe_job(owner, job_id, job_specs, *, now):
       malformed = True
       continue
     _owe(owner, ("scan", job_id, intent["key"]), lambda intent=intent: _settle_intent(owner, job_id, current(), intent),
-         now=now, ok=lambda outcome: outcome[0] is not None and outcome[1] is not False and outcome[2] is not False)
+         now=now, ok=lambda outcome: outcome[0] is not None and outcome[1] is not False)
   if malformed:
     _owe(owner, ("scan", job_id, "malformed"), lambda: _drop_intents(owner, job_id, ()), now=now,
          ok=lambda dropped: dropped is True)

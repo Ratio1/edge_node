@@ -461,7 +461,7 @@ def _advance(store, sink, row, lookups=None, listed=None):
       row.pop("retry_at", None)
       first = _first_record(listed, row) if row.get("body_hash") not in (None, row["hash"]) else None
       if first is not None:  # identical file bytes of another event: anchored by that record, not by its own
-        row["duplicate"], row["tx_hash"] = True, row.get("tx_hash") or first.get("tx_hash")
+        row["duplicate"], row["tx_hash"] = True, first.get("tx_hash")  # never its own send: dropped or reverted
     except SinkReverted as exc:
       row["attempts"] += 1
       row["last_error"] = type(exc).__name__

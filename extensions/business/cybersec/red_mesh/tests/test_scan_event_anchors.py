@@ -182,7 +182,7 @@ class TestScanEventSweep(unittest.TestCase):
     owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')  # R1FS is back
     self.assertEqual(scan_events.sweep(owner), 1)
     self.assertEqual(len(_anchors(owner, event_type=9)), 1)
-    self.assertEqual([i["key"] for i in _stored_intents(owner)], ["completed:1"])  # R6: kept until archived and unpinned
+    self.assertEqual([i["key"] for i in _stored_intents(owner)], ["completed:1"])  # R6: kept until archived
 
   def test_a_soft_stop_then_a_hard_stop_each_anchor_with_their_own_body(self):
     owner = _owner()
@@ -939,7 +939,7 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
       deleted = [c[0][0] for c in plugin.r1fs.delete_file.call_args_list]
       self.assertEqual("QmPassReport1" not in deleted, expected_kept, owed)
 
-  def test_the_sweep_unpins_an_archived_jobs_report_once_its_anchor_is_queued(self):
+  def test_the_sweep_keeps_an_archived_jobs_anchored_report_pinned_and_drops_its_intent(self):
     owner = _owner()
     deleted = []
     owner.delete_file = lambda cid, **kwargs: deleted.append(cid) or True
@@ -948,10 +948,23 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
     scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
     _store_job(owner, job)
     self.assertEqual(scan_events.sweep(owner), 0)
-    self.assertEqual(deleted, [])  # anchor not queued: the report stays pinned
     owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
     self.assertEqual(scan_events.sweep(owner), 1)
-    self.assertEqual(deleted, ["QmPass1"])
+    # the bytes whose SHA-256 is on chain stay downloadable: never unpinned, found by the anchor once the intent left
+    self.assertEqual((deleted, _stored_intents(owner)), ([], []))
+    self.assertEqual(scan_events.anchored_report_cids(owner, job), {"QmPass1": 1})
+
+  def test_a_row_written_before_report_cid_was_displayed_names_its_report_from_the_body(self):
+    owner = _owner()
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    job = _job(job_status="FINALIZED", job_cid="QmArchive")
+    scan_events.record_completed(owner, job, pass_nr=2, report_cid="QmPass2")
+    _store_job(owner, job)
+    scan_events.sweep(owner)
+    rows = owner.store["cstore"]["jobs:attest:rows"]
+    for field, row in rows.items():
+      rows[field] = {**row, "display": {"pass": 2}}
+    self.assertEqual(scan_events.anchored_report_cids(owner, job), {"QmPass2": 2})
 
   def test_a_completed_intent_and_its_report_pin_survive_a_refused_re_put_of_a_cached_row_and_a_restart(self):
     owner = _owner()
@@ -973,32 +986,13 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
       self.assertEqual(deleted, [])
     restarted = _owner(owner.store)
     restarted.delete_file, restarted.get_file = owner.delete_file, owner.get_file
-    scan_events.sweep(restarted)  # the re-put lands: the intent goes and the report is unpinned
-    self.assertEqual((_stored_intents(restarted), deleted), ([], ["QmPass1"]))
+    scan_events.sweep(restarted)  # the re-put lands: the intent goes, the report stays pinned
+    self.assertEqual((_stored_intents(restarted), deleted), ([], []))
 
-
-  def _archived(self, delete_file):
+  def test_a_completed_intent_anchored_before_the_archive_stays_until_the_archive_commits(self):
+    deleted = []
     owner = _owner()
-    owner.delete_file = delete_file
-    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
-    job = _job(job_status="FINALIZED", job_cid="QmArchive")
-    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
-    _store_job(owner, job)
-    return owner
-
-  def test_a_refused_unpin_keeps_the_completed_intent_and_the_next_pass_unpins_it_without_a_second_anchor(self):
-    answers = [False, True]
-    owner = self._archived(lambda cid, **kwargs: answers.pop(0))
-    scan_events.sweep(owner)
-    self.assertEqual(len(_stored_intents(owner)), 1)
-    scan_events.sweep(owner)
-    self.assertEqual((_stored_intents(owner), answers), ([], []))
-    self.assertEqual(len(_anchors(owner, event_type=9)), 1)
-
-  def test_a_completed_intent_anchored_before_the_archive_stays_until_its_report_is_unpinned_after_the_archive(self):
-    answers, deleted = [False, True], []
-    owner = _owner()
-    owner.delete_file = lambda cid, **kwargs: deleted.append(cid) or answers.pop(0)
+    owner.delete_file = lambda cid, **kwargs: deleted.append(cid) or True
     owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
     job = _job(job_status="FINALIZED")  # no job_cid yet: the archive failed and is retried
     scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
@@ -1007,11 +1001,9 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
     self.assertEqual((len(_stored_intents(owner)), deleted), (1, []))  # the archive still reads the report
     stored = JobStateRepository(owner).get_job("job-1")
     _store_job(owner, {**stored, "job_cid": "QmArchive"})  # the archive retry commits
-    for expected in (1, 0):  # a refused unpin keeps the intent; the next pass unpins it
-      owner._anchor_sweep_at = 0
-      scan_events.sweep(owner)
-      self.assertEqual(len(_stored_intents(owner)), expected)
-    self.assertEqual((deleted, len(_anchors(owner, event_type=9))), (["QmPass1", "QmPass1"], 1))
+    owner._anchor_sweep_at = 0
+    scan_events.sweep(owner)
+    self.assertEqual((_stored_intents(owner), deleted, len(_anchors(owner, event_type=9))), ([], [], 1))
 
   def test_an_absent_report_counts_as_unpinned_only_when_the_relay_and_ipfs_both_say_not_pinned(self):
     # Probe (rm01 Kubo): the relay's pin/rm of a CID it does not pin answers 500 with this message.
@@ -1022,11 +1014,11 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
                                         (relay_not_pinned, True, False), (relay_timeout, False, False)):
       def refuse(cid, **kwargs):
         raise RuntimeError(error)
-      owner = self._archived(refuse)
+      owner = _owner()
+      owner.delete_file = refuse
       with patch("extensions.business.cybersec.red_mesh.services.data_maintenance.pinned_locally",
-                 return_value=pinned_here):
-        scan_events.sweep(owner)
-      self.assertEqual(_stored_intents(owner) == [], dropped, (error, pinned_here))
+                 return_value=pinned_here):  # the purge's unpin of a pass report
+        self.assertEqual(scan_events.unpin_report(owner, "QmPass1"), dropped, (error, pinned_here))
 
 
 class TestSweepOffTheTick(unittest.TestCase):
@@ -1045,22 +1037,23 @@ class TestSweepOffTheTick(unittest.TestCase):
       if thread.name == "anchor-sweep":
         thread.join(5)
 
-  def test_a_hanging_relay_never_holds_the_sweep_and_the_unpin_confirms_on_a_later_pass_once_it_answers(self):
+  def test_a_hanging_report_read_never_holds_the_sweep_and_the_anchor_lands_on_a_later_pass_once_it_answers(self):
     owner, clock = _owner(), [1000.0]
     owner.time = lambda: clock[0]
     relay = {"up": threading.Event(), "answer": False, "calls": 0}
     self.addCleanup(relay["up"].set)
 
-    def delete_file(cid, **kwargs):
+    def get_file(cid, **kwargs):
       relay["calls"] += 1
       relay["up"].wait(10)
-      return relay["answer"]
-    owner.delete_file = delete_file
-    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+      if not relay["answer"]:
+        raise FileNotFoundError("relay timeout")
+      return _report_file(self, b'{"a":1}')
+    owner.get_file = get_file
     job = _job(job_status="FINALIZED", job_cid="QmArchive")
     scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
     _store_job(owner, job)
-    self._pass(owner, clock, 0)  # the unpin hangs on its thread
+    self._pass(owner, clock, 0)  # the report read hangs on its thread
     self._pass(owner, clock, 20)  # still running: no second call
     self.assertEqual((relay["calls"], len(_stored_intents(owner))), (1, 1))
     relay["up"].set()  # the relay answers: refused
@@ -1090,22 +1083,21 @@ class TestSweepOffTheTick(unittest.TestCase):
     self._pass(owner, clock, 20, scan_events.verdict_sweep)
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
-  def test_failing_unpins_for_24_hours_never_starve_a_healthy_anchor_and_every_failing_key_is_retried(self):
-    """40 archived jobs whose relay unpin hangs 45 s then refuses, for 24 h of 10 s passes; a new healthy job every
+  def test_failing_report_reads_for_24_hours_never_starve_a_healthy_anchor_and_every_failing_key_is_retried(self):
+    """40 archived jobs whose report read hangs 45 s then fails, for 24 h of 10 s passes; a new healthy job every
     3 h must be anchored on the pass it first appears in."""
     owner, clock, cond = _owner(), [0.0], threading.Condition()
     owner.time = lambda: clock[0]
-    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
     hanging, calls = {}, {}
 
-    def delete_file(cid, **kwargs):  # the relay times out after 45 s of simulated time, then refuses
+    def get_file(cid, **kwargs):  # the relay times out after 45 s of simulated time, then fails
       calls[cid] = calls.get(cid, 0) + 1
       with cond:
         end = clock[0] + 45
         hanging[threading.current_thread()] = end
         cond.wait_for(lambda: clock[0] >= end, timeout=10)
-      return False
-    owner.delete_file = delete_file
+      raise FileNotFoundError("relay timeout")
+    owner.get_file = get_file
     self.addCleanup(lambda: [clock.__setitem__(0, 1e12), cond.acquire(), cond.notify_all(), cond.release()])
     for n in range(40):
       job = dict(_job(job_status="FINALIZED", job_cid="QmArchive"), job_id=f"job-a{n:02d}")

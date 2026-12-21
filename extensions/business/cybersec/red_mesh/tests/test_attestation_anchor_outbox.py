@@ -547,6 +547,25 @@ class TestOutbox(unittest.TestCase):
                      ("anchored", "ab" * 32, first["tx_hash"], True, 1))
     self.assertNotIn("duplicate", first)
 
+  def test_a_duplicate_drops_its_own_dropped_tx_for_the_first_records_or_looks_it_up(self):
+    payload = {"pass": 1, "report_cid": "QmR", "report_sha256": "ab" * 32}
+    for first_tx_known in (True, False):
+      self.setUp()
+      event(self.owner, event_key="c1", event_type="completed", payload=payload)
+      drain(self.owner, self.sink)
+      self.sink.mine()
+      drain(self.owner, self.sink)
+      if not first_tx_known:
+        self.rows()["t1\x1fc1"]["tx_hash"] = None
+      self.sink.find_tx = lambda hash_hex: "0x" + "ee" * 32
+      event(self.owner, event_key="c2", event_type="completed", payload={**payload, "pass": 2})
+      self.rows()["t1\x1fc2"]["tx_hash"] = "0x" + "dd" * 32  # its own send, dropped and requeued
+      first = dict(self.rows()["t1\x1fc1"])
+      drain(self.owner, self.sink)
+      second = self.rows()["t1\x1fc2"]
+      expected = first["tx_hash"] if first_tx_known else "0x" + "ee" * 32
+      self.assertEqual((second["status"], second["duplicate"], second["tx_hash"]), ("anchored", True, expected))
+
   def legacy(self, key, **fields):
     """A completed row as written before the file-hash ruling: its body hash is the row hash."""
     row = event(self.owner, event_key=key, event_type="completed",

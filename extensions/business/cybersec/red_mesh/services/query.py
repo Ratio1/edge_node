@@ -11,7 +11,7 @@ from ..model_test_sanitization import (
   sanitize_model_test_summary,
   sanitize_raw_evidence_metadata,
 )
-from ..attestation_v2.scan_events import stored_report_bytes
+from ..attestation_v2.scan_events import anchored_report_cids, stored_report_bytes
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.job_artifacts import (
   MAX_ARTIFACT_REFERENCES, TenantJobArtifacts, checked_job_snapshot, validate_snapshot_mode,
@@ -678,8 +678,11 @@ def get_job_report_raw(owner, job_id: str, report_cid: str, *, checked_job, snap
     raise AdministrationDenied(400, "invalid_request")
   passes = [ref for ref in job.get("pass_reports") or []
             if isinstance(ref, dict) and ref.get("report_cid") == report_cid]
-  if not passes:
-    raise AdministrationDenied(404, "not_found")
+  if not passes:  # an archived job's stub has no pass reports: its completed anchors name the ones kept pinned
+    anchored = anchored_report_cids(owner, job)
+    if report_cid not in anchored:
+      raise AdministrationDenied(404, "not_found")
+    passes = [{"report_cid": report_cid, "pass_nr": anchored[report_cid]}]
   data = stored_report_bytes(owner, report_cid)
   result = {"job_id": job_id, "report_cid": report_cid,
             "content_b64": base64.b64encode(data).decode("ascii"),

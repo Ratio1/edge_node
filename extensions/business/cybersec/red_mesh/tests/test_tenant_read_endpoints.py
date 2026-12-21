@@ -203,6 +203,26 @@ def test_get_report_raw_returns_the_stored_bytes_matching_the_anchored_sha256(tm
     assert result["filename"] == "redmesh-job-1-pass1-report.json"
 
 
+def test_an_archived_jobs_anchored_report_is_downloadable_and_hashes_to_its_anchor(tmp_path):
+  import base64
+  import hashlib
+  from extensions.business.cybersec.red_mesh.attestation_v2 import codes
+  from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+  with read_endpoint_fixture(archived=True) as fixture:  # the stub has no pass reports
+    data = _raw_fixture_with_file(fixture, tmp_path)
+    anchor = hashlib.sha256(data).hexdigest()
+    JobStateRepository(fixture.owner).put_attest(fixture.tenant_id, "scan:job-1:completed:1", {
+      "hash": anchor, "cid": "body", "tx_hash": None, "status": "anchored", "attempts": 0, "last_error": None,
+      "tenant_id": fixture.tenant_id, "event_key": "scan:job-1:completed:1", "subject_id": "job-1",
+      "category": codes.CATEGORY["scan"], "event_type": codes.EVENT_TYPE["completed"],
+      "item_type": codes.ITEM_TYPE["blackbox"], "created_at": 1,
+      "display": {"pass": 1, "reportSha256": anchor, "reportCid": "pass"}})
+    result = invoke(fixture, "get_report_raw", args=("job-1", "pass"))
+    assert base64.b64decode(result["content_b64"]) == data and result["sha256"] == anchor
+    assert result["filename"] == "redmesh-job-1-pass1-report.json"
+    assert invoke(fixture, "get_report_raw", args=("job-1", "aggregate"))["status_code"] == 404
+
+
 def test_get_report_raw_refuses_a_cid_that_is_not_a_pass_report_of_the_job(tmp_path):
   with read_endpoint_fixture(archived=False) as fixture:
     _raw_fixture_with_file(fixture, tmp_path)

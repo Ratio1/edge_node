@@ -47,6 +47,10 @@ def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
     completed2 = _seed(fixture, "job-1", "scan:job-1:completed:2", "completed", {"job_id": "job-1", "pass": 2, "report_cid": "QmR2", "report_sha256": "b" * 64}, status="sent", tx_hash="0xtx")
     stopped = _seed(fixture, "job-1", "scan:job-1:stopped:SOFT:1", "stopped", {"job_id": "job-1", "pass": 1, "stop_type": "SOFT"})
     completed1 = _seed(fixture, "job-1", "scan:job-1:completed:1", "completed", {"job_id": "job-1", "pass": 1, "report_cid": "QmR1", "report_sha256": "a" * 64})
+    repo = JobStateRepository(fixture.owner)  # a row written before `reportCid` was displayed
+    legacy = repo.get_attest(fixture.tenant_id, "scan:job-1:completed:1")
+    repo.put_attest(fixture.tenant_id, "scan:job-1:completed:1",
+                    {**legacy, "display": {"pass": 1, "reportSha256": "a" * 64}})
     launched = _seed(fixture, "job-1", "scan:job-1:launched", "launched", {"job_id": "job-1", "engagement_hash": "", "scan_type": "network", "nodes": [], "ips": []}, status="queued")
     _seed(fixture, "job-2", "scan:job-2:launched", "launched", {"job_id": "job-2"})
     # a foreign subject filed under this job's index, and a foreign-prefix key with this job's subject, are each dropped
@@ -65,7 +69,8 @@ def test_own_tenant_job_lists_its_scan_anchors_in_order_with_body_fields():
     assert by_hash[launched]["createdAt"] == "2026-12-20T10:00:00Z"
     assert by_hash[stopped]["stopType"] == "SOFT"
     assert by_hash[completed2] == {**by_hash[completed2], "status": "sent", "txHash": "0xtx", "reportSha256": "b" * 64}
-    assert "reportCid" not in by_hash[completed2]
+    assert by_hash[completed2]["reportCid"] == "QmR2"  # Navigator's raw-download link
+    assert "reportCid" not in by_hash[completed1] and by_hash[completed1]["reportSha256"] == "a" * 64
     assert result["execution_binding"] == fixture.job["execution_binding"]
     assert by_hash[verdict]["verdict"] == "rejected" and by_hash[verdict]["revision"] == 2
 
