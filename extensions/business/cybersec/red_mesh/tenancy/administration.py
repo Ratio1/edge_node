@@ -1098,14 +1098,15 @@ class TenantAdministrationService:
       return "engagement_not_found"
     return self._end_reason(tenant_id, self.store.get("engagement", tenant_id, engagement_id))
 
-  def attestation_facts(self, tenant_id):
+  def attestation_facts(self, tenant_id, written=None):
     """RM-339: the committed agreement rows one tenant's anchors derive from (`attestation_v2.body.agreement_events`).
 
     System-internal like `engagement_end_reason`, no authorization and no document read: it answers stored
     references and timestamps only. A store it cannot read raises `TenantStoreError`. A contract `c_n` is
     listed only once its block is on the tenant row, an engagement only once its row exists, so a draft
     parent has no entry. The signed engagement pack and the generated one are set apart from its documents:
-    the signed pack is the engagement's own `document_sha256`, the generated one is never anchored."""
+    the signed pack is the engagement's own `document_sha256`, the generated one is never anchored.
+    `written` (RM-335 R2a), an engagement record a request just put, stands in for that engagement's stored row."""
     tenant = self.store.get("tenant", tenant_id)
     facts = {"tenantId": tenant_id, "contracts": [], "engagements": [], "supporting": []}
     if not isinstance(tenant, dict) or tenant.get("active") is not True or tenant.get("contract") is None:
@@ -1122,6 +1123,8 @@ class TenantAdministrationService:
         "slots": {slot: tenant.get(slot) for slot in ("framework_agreement", "data_handling")} if first else {}})
     owners = [entry["id"] for entry in facts["contracts"]]
     for row in self.store.list_engagements(tenant_id):
+      if written is not None and row["engagement_id"] == written["engagement_id"]:
+        row = written
       contract_id, _ = self._engagement_contract(tenant, row["contract_sha256"])
       fleet = next((entry for entry in facts["contracts"] if entry["id"] == contract_id), {"nodes": [], "node_ips": {}})
       pack = next((doc for doc in row["documents"]
@@ -1632,12 +1635,13 @@ class TenantAdministrationService:
     if not row["active"]:
       return {**self._engagement_row(row, tenant), "replayed": True}
     # RM-248: a revoke ends the suspend state with the engagement.
-    self.store.put("engagement", tenant_id, engagement_id, record={
-      **{key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS},
-      "active": False, "revoked_by": account.account_id,
-      "revoked_at": datetime.now(timezone.utc).isoformat(), "revoke_reason": reason})
+    record = {**{key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS},
+              "active": False, "revoked_by": account.account_id,
+              "revoked_at": datetime.now(timezone.utc).isoformat(), "revoke_reason": reason}
+    self.store.put("engagement", tenant_id, engagement_id, record=record)
+    # R2a: `written`, the record put, is what the plugin audits and anchors; a racing write may change the read-back.
     return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant),
-            "replayed": False}
+            "replayed": False, "written": record}
 
   def _change_suspension(self, actor, tenant_id, engagement_id, reason, suspend):
     """RM-248: suspend or resume an engagement (`engagements:revoke`, a Super-Tenant Admin, D-02).
@@ -1666,12 +1670,12 @@ class TenantAdministrationService:
     now = datetime.now(timezone.utc).isoformat()
     kept = {key: value for key, value in row.items() if key not in SUSPEND_STATE_KEYS}
     kept["suspension_log"] = _suspension_log(row, "suspended" if suspend else "resumed", account.account_id, now)
-    self.store.put("engagement", tenant_id, engagement_id, record={
-      **kept, **({"suspended": True, "suspended_by": account.account_id, "suspended_at": now,
-                  "suspend_reason": reason} if suspend else
-                 {"suspended": False, "resumed_by": account.account_id, "resumed_at": now})})
+    record = {**kept, **({"suspended": True, "suspended_by": account.account_id, "suspended_at": now,
+                          "suspend_reason": reason} if suspend else
+                         {"suspended": False, "resumed_by": account.account_id, "resumed_at": now})}
+    self.store.put("engagement", tenant_id, engagement_id, record=record)
     return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant),
-            "replayed": False}
+            "replayed": False, "written": record}  # R2a, as `revoke_engagement`
 
   @_endpoint
   def suspend_engagement(self, actor, tenant_id, engagement_id, reason):
@@ -1721,12 +1725,13 @@ class TenantAdministrationService:
         back = None
       confirmed = back is not None and back.get("stop_all_request_id") == request_id
       row = back if confirmed else record
-      replayed = False
+      replayed, written = False, record
     else:
-      replayed, confirmed = True, True
+      replayed, confirmed, written = True, True, None
     return {"tenantId": tenant_id, "engagementId": engagement_id, "stopAllAt": row["stop_all_at"],
             "stopAllGeneration": row["stop_all_generation"], "stopAllReason": row["stop_all_reason"],
-            "requestId": request_id, "actor": account.account_id, "replayed": replayed, "confirmed": confirmed}
+            "requestId": request_id, "actor": account.account_id, "replayed": replayed, "confirmed": confirmed,
+            "written": written}  # R2a, as `revoke_engagement`; None on a replay
 
   def _host_credential_target(self, actor, tenant_id, engagement_id, engagement_asset_id):
     """RM-167 Phase 2: the active engagement row and the network asset entry a host credential is set on.
@@ -3681,7 +3686,10 @@ class TenantAdministrationService:
                 "active": False, "revoked_by": new["created_by"], "revoked_at": new["created_at"],
                 "revoke_reason": reason}
     self.store.put("engagement", tenant_id, old["engagement_id"], record=record)
-    return self._engagement_row(self.store.get("engagement", tenant_id, old["engagement_id"])) if revoke else None
+    if not revoke:
+      return None
+    # R2a, as `revoke_engagement`: the record put rides beside the read-back.
+    return {**self._engagement_row(self.store.get("engagement", tenant_id, old["engagement_id"])), "written": record}
 
   def _activated_without_draft(self, actor, engagement_draft_id):
     """`(tenant_id, engagement row)` when the draft row is gone and the engagement it made exists (a retry of an

@@ -87,8 +87,8 @@ class TestTenantEngagements(unittest.TestCase):
 
   @staticmethod
   def view(result):
-    """The engagement DTO without the per-call `replayed` flag."""
-    return {key: value for key, value in result["data"].items() if key != "replayed"}
+    """The engagement DTO without the per-call `replayed` flag and `written` record (the plugin pops it)."""
+    return {key: value for key, value in result["data"].items() if key not in ("replayed", "written")}
 
   def refused(self, result, status, error):
     self.assertFalse(result["success"], result)

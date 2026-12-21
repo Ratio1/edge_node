@@ -21,6 +21,7 @@ Transition matrix (new anchors per path; event / item codes, `p` parent, `d` doc
 import json
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from unittest.mock import patch
 from uuid import uuid4
@@ -31,6 +32,7 @@ from extensions.business.cybersec.red_mesh.attestation_v2.outbox import drain
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkReverted
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy import engagement_drafts
+from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.repositories.cstore import AttestationStoreError
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 
@@ -310,7 +312,77 @@ class TestLifecycleGuards(_AnchorCase):
     self.assertEqual([call["status_code"] for call in calls], [403] * 4)
     self.assertEqual(self.outbox(tenant_id), rows)
 
+@contextmanager
+def racing_overwrite(written):
+  """Every write over an existing engagement row is undone at once by a racing write that puts the replaced row back
+  (CStore has no compare-and-set). `written` collects the records the request put."""
+  real = CstoreTenantAdministrationStore.put
+  def put(store, kind, *ids, record):
+    prior = store.get(kind, *ids) if kind == "engagement" else None
+    result = real(store, kind, *ids, record=record)
+    if prior is not None:
+      written.append(record)
+      real(store, kind, *ids, record=prior)
+    return result
+  with patch.object(CstoreTenantAdministrationStore, "put", put):
+    yield
+
+
+def lifecycle_key(record):
+  """The kind 8/9 event key a written engagement record owes: its revoke, else its latest suspension step."""
+  prefix = "%s:%s" % (record["tenant_id"], record["engagement_id"])
+  if not record["active"]:
+    return prefix + ":revoked:1"
+  step = record["suspension_log"][-1]
+  return "%s:%s:%s" % (prefix, step["event"], step["at"])
+
+
 class TestLifecycleAnchors(_AnchorCase):
+  def racing_calls(self):
+    """The five handlers that write a kind 8/9 step: a setup returning (tenant id, the call)."""
+    calls = {name: setup for name, setup in self.handler_calls().items()
+             if name in ("revoke_engagement", "suspend_engagement", "resume_engagement", "stop_engagement_jobs")}
+    def replacement():
+      tenant_id, engagement_id, _ = self.tenant_with_engagement()
+      draft_id = ok(self, self.plugin.create_engagement_draft(
+        self.actor, tenant_id, str(uuid4()), "Replacement", supersedes=engagement_id))["engagement_draft_id"]
+      self.fill(draft_id)
+      self.generate_pack(draft_id)
+      ok(self, self.upload_pack(draft_id))
+      return tenant_id, lambda: self.plugin.activate_engagement_draft(self.actor, draft_id, revoke_superseded=True)
+    return {**calls, "activate_engagement_draft": replacement}
+
+  def test_each_writer_anchors_the_step_it_wrote_when_a_racing_write_drops_it_from_the_row(self):
+    for name, setup in self.racing_calls().items():
+      with self.subTest(handler=name):
+        tenant_id, call = setup()
+        written = []
+        with racing_overwrite(written):
+          reply = call()
+        self.assertTrue(written)
+        self.assertNotIn("written", json.dumps(reply))  # the internal record is never answered
+        if name != "stop_engagement_jobs":  # stop-all reads back no marker: 503 for a retry, its halt stands
+          self.assertTrue(reply.get("success"), reply)
+        for record in written:
+          self.assertIn(lifecycle_key(record), self.keys(tenant_id))
+
+  def test_a_dropped_step_whose_anchor_is_refused_answers_503_and_a_fresh_retry_anchors_one_step(self):
+    for name in ("suspend_engagement", "stop_engagement_jobs"):
+      with self.subTest(handler=name):
+        tenant_id, engagement_id, _ = self.tenant_with_engagement()
+        call = lambda: self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause")
+        if name == "stop_engagement_jobs":
+          call = lambda: self.plugin.stop_engagement_jobs(self.actor, tenant_id, engagement_id, str(uuid4()), "halt")
+        with patch(PLUGIN + ".serve_stop_all", lambda owner, data: data):
+          with racing_overwrite([]), patch.object(JobStateRepository, "put_attest",
+                                                 side_effect=AttestationStoreError("unconfirmed")):
+            refused(self, call(), 503, "unavailable")
+          ok(self, call())  # the row holds no step: a fresh request writes a new one
+        stood = self.repo.get("engagement", tenant_id, engagement_id)["suspension_log"]
+        self.assertEqual(len(stood), 1)
+        self.assertEqual([key for key in self.keys(tenant_id) if ":suspended:" in key], [lifecycle_key(
+          {"tenant_id": tenant_id, "engagement_id": engagement_id, "active": True, "suspension_log": stood})])
+
   def test_two_suspend_resume_cycles_a_stop_all_and_a_revoke_each_anchor_once_after_the_activation(self):
     tenant_id, engagement_id, activation = self.tenant_with_engagement()
     base = self.anchored(tenant_id)
