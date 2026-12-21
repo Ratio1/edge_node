@@ -666,6 +666,16 @@ class TestReleaseAtDeletion(unittest.TestCase):
     self.assertEqual(control._force_purge_job(owner, "job-1", stale, [])[1], 0)
     self.assertNotIn("QmPass", owner.store["r1fs"])
 
+  def test_a_force_purge_whose_pass_report_delete_fails_keeps_the_job_record(self):
+    owner = self._owner()
+    owner.store["r1fs"]["QmPass"] = {}
+    job = _job(job_status="FINALIZED")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass")
+    _store_job(owner, job)
+    owner.delete_file = lambda cid, **kwargs: False
+    self.assertEqual(control._force_purge_job(owner, "job-1", job, [])[1], 1)
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+
   def test_purge_all_keeps_a_record_written_back_after_its_pass(self):
     owner = self._owner()
     owner.store["r1fs"]["QmArchive"] = {"passes": []}
@@ -915,6 +925,40 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
     restarted.delete_file, restarted.get_file = owner.delete_file, owner.get_file
     scan_events.sweep(restarted)  # the re-put lands: the intent goes and the report is unpinned
     self.assertEqual((_stored_intents(restarted), deleted), ([], ["QmPass1"]))
+
+
+  def _archived(self, delete_file):
+    owner = _owner()
+    owner.delete_file = delete_file
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    job = _job(job_status="FINALIZED", job_cid="QmArchive")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
+    _store_job(owner, job)
+    return owner
+
+  def test_a_refused_unpin_keeps_the_completed_intent_and_the_next_pass_unpins_it_without_a_second_anchor(self):
+    answers = [False, True]
+    owner = self._archived(lambda cid, **kwargs: answers.pop(0))
+    scan_events.sweep(owner)
+    self.assertEqual(len(_stored_intents(owner)), 1)
+    scan_events.sweep(owner)
+    self.assertEqual((_stored_intents(owner), answers), ([], []))
+    self.assertEqual(len(_anchors(owner, event_type=9)), 1)
+
+  def test_an_absent_report_counts_as_unpinned_only_when_the_relay_and_ipfs_both_say_not_pinned(self):
+    # Probe (rm01 Kubo): the relay's pin/rm of a CID it does not pin answers 500 with this message.
+    relay_not_pinned = ('Error deleting file QmPass1: Failed to notify relay to unpin CID QmPass1: '
+                        '{"Message":"not pinned or pinned indirectly","Code":0,"Type":"error"}')
+    relay_timeout = "Error deleting file QmPass1: Error notifying relay to unpin CID QmPass1: Read timed out"
+    for error, pinned_here, dropped in ((relay_not_pinned, False, True), (relay_not_pinned, None, False),
+                                        (relay_not_pinned, True, False), (relay_timeout, False, False)):
+      def refuse(cid, **kwargs):
+        raise RuntimeError(error)
+      owner = self._archived(refuse)
+      with patch("extensions.business.cybersec.red_mesh.services.data_maintenance.pinned_locally",
+                 return_value=pinned_here):
+        scan_events.sweep(owner)
+      self.assertEqual(_stored_intents(owner) == [], dropped, (error, pinned_here))
 
 
 class TestEveryStopIsRecorded(unittest.TestCase):

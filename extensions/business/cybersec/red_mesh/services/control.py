@@ -723,7 +723,8 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
   cids.difference_update(shared_submission_cids)
   force_artifacts = _artifact_repo(owner)
   unreadable_reports = set()
-  for report_cid in _report_cids_in(raw_payload):
+  pass_reports = set(_report_cids_in(raw_payload))
+  for report_cid in pass_reports:
     cids.update(_graybox_evidence_cids(force_artifacts, report_cid, unreadable_reports))
   if unreadable_reports:
     cids -= unreadable_reports
@@ -742,27 +743,30 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
   failed_submission_cids = set(shared_submission_cids)
   for cid in cids:
     try:
-      success = artifacts.delete(cid, show_logs=True, raise_on_error=False, purge=True)
+      if cid in pass_reports:  # R6: an already-unpinned report counts as deleted only per the probe
+        success = scan_events.unpin_report(owner, cid, artifacts=artifacts, purge=True)
+      else:
+        success = artifacts.delete(cid, show_logs=True, raise_on_error=False, purge=True)
       if success:
         cids_deleted += 1
         owner.P(f"[PURGE_ALL_FORCE] Deleted CID {cid} for {job_id}")
       else:
         cids_failed += 1
         keep_progress = keep_progress or cid in recorded
-        if cid in job_submission_cids or cid in signed_cids:
+        if cid in job_submission_cids or cid in signed_cids or cid in pass_reports:
           failed_submission_cids.add(cid)
         owner.P(f"[PURGE_ALL_FORCE] delete returned False for CID {cid} ({job_id})", color='y')
     except Exception as exc:
       cids_failed += 1
       keep_progress = keep_progress or cid in recorded
-      if cid in job_submission_cids or cid in signed_cids:
+      if cid in job_submission_cids or cid in signed_cids or cid in pass_reports:
         failed_submission_cids.add(cid)
       owner.P(f"[PURGE_ALL_FORCE] Failed to delete CID {cid} ({job_id}): {exc}", color='r')
       errors.append({"job_id": job_id, "scope": "r1fs", "error": "purge_item_failed", "detail": type(exc).__name__})
 
   if failed_submission_cids:
     owner.P(
-      f"[PURGE_ALL_FORCE] Retaining CStore rows for {job_id}; formal submission CIDs require retry.",
+      f"[PURGE_ALL_FORCE] Retaining CStore rows for {job_id}; formal submission or pass-report CIDs require retry.",
       color='r',
     )
     return cids_deleted, cids_failed
