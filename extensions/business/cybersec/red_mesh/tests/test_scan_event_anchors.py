@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -1030,6 +1032,68 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
                  return_value=pinned_here):
         scan_events.sweep(owner)
       self.assertEqual(_stored_intents(owner) == [], dropped, (error, pinned_here))
+
+
+class TestSweepOffTheTick(unittest.TestCase):
+  """With R1FS or its relay hanging, a sweep pass never waits on it: the call runs on an anchor thread, its result
+  lands on a later pass, and a failed call waits longer after each failure."""
+
+  def _pass(self, owner, clock, advance, sweep=scan_events.sweep):
+    clock[0] += advance
+    started = time.monotonic()
+    sweep(owner)
+    self.assertLess(time.monotonic() - started, 1.0)
+
+  @staticmethod
+  def _settle_threads():
+    for thread in threading.enumerate():
+      if thread.name == "anchor-sweep":
+        thread.join(5)
+
+  def test_a_hanging_relay_never_holds_the_sweep_and_the_unpin_confirms_on_a_later_pass_once_it_answers(self):
+    owner, clock = _owner(), [1000.0]
+    owner.time = lambda: clock[0]
+    relay = {"up": threading.Event(), "answer": False, "calls": 0}
+    self.addCleanup(relay["up"].set)
+
+    def delete_file(cid, **kwargs):
+      relay["calls"] += 1
+      relay["up"].wait(10)
+      return relay["answer"]
+    owner.delete_file = delete_file
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    job = _job(job_status="FINALIZED", job_cid="QmArchive")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
+    _store_job(owner, job)
+    self._pass(owner, clock, 0)  # the unpin hangs on its thread
+    self._pass(owner, clock, 20)  # still running: no second call
+    self.assertEqual((relay["calls"], len(_stored_intents(owner))), (1, 1))
+    relay["up"].set()  # the relay answers: refused
+    self._settle_threads()
+    for advance, calls in ((20, 1), (20, 1), (20, 2), (50, 2)):  # the refusal lands, then waits 30 s, then 60 s
+      self._pass(owner, clock, advance)
+      self.assertEqual((relay["calls"], len(_stored_intents(owner))), (calls, 1), advance)
+    relay["answer"] = True
+    self._pass(owner, clock, 20)
+    self.assertEqual((relay["calls"], _stored_intents(owner)), (3, []))
+    self.assertEqual(len(_anchors(owner, event_type=9)), 1)
+
+  def test_a_hanging_r1fs_add_never_holds_the_verdict_sweep(self):
+    owner, clock = _owner(), [1000.0]
+    owner.time = lambda: clock[0]
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    TestScanEventSweep._decide(self, owner, job, 1, 1)
+    up = threading.Event()
+    self.addCleanup(up.set)
+    add_json = owner.add_json
+    owner.add_json = lambda payload, **kwargs: up.wait(10) and add_json(payload, **kwargs)
+    self._pass(owner, clock, 0, scan_events.verdict_sweep)
+    self.assertEqual(_anchors(owner, event_type=10), [])
+    up.set()
+    self._settle_threads()
+    self._pass(owner, clock, 20, scan_events.verdict_sweep)
+    self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
 
 class TestEveryStopIsRecorded(unittest.TestCase):

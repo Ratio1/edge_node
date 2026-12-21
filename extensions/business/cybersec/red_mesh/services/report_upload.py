@@ -472,13 +472,18 @@ def _anchor_guarded(owner, row, hkey, key, guard):
   return row
 
 
-def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT):
+def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=None, until=None):
   """Anchor up to `limit` of the tenant's due revisions (one job when named). A row without `anchor_state` (accepted
   before the anchor) counts as pending. Without `tenant_id` (the launcher's row sweep, R7): every tenant's `pending`
   revisions this node launched; a `queued` row was written after its anchor was confirmed, so it is not re-put (R8).
   A cursor resumes after the last revision tried, so a revision that always fails never holds back the next (R8). A
   one-job sweep (a list's heal) keeps its own cursor, so a list between two background sweeps never rewinds theirs.
-  Safe to repeat or race: `anchor_event` is idempotent per revision key and each row is re-read under its job lock."""
+  Safe to repeat or race: `anchor_event` is idempotent per revision key and each row is re-read under its job lock.
+  Each anchor runs on an anchor thread (`scan_events._off_tick`): the caller (the plugin tick, or a list's heal on the
+  request loop) waits until `until` at most, default `SWEEP_WAIT_SECONDS` from now; a later sweep applies the rest."""
+  from ..attestation_v2.scan_events import SWEEP_WAIT_SECONDS, _off_tick  # lazy: scan_events imports the services package
+  now = _owner_time(owner) if now is None else now
+  until = time.monotonic() + SWEEP_WAIT_SECONDS if until is None else until
   hkey = _hkeys(owner)[1]
   rows = owner.chainstore_hgetall(hkey=hkey) or {}
   due = sorted((str(key), row) for key, row in rows.items() if isinstance(row, dict)
@@ -492,7 +497,8 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT):
   for key, row in due[:limit]:
     setattr(owner, cursor_name, key)
     try:
-      _anchor_row(owner, row)
+      _off_tick(owner, ("signed", hkey, key), lambda row=row: _anchor_row(owner, row), now=now, until=until,
+                ok=lambda result: result.get("anchor_state", "pending") != "pending")
     except Exception as exc:  # noqa: BLE001 - a malformed row is skipped, the next one goes on
       owner.P(f"signed report row {key} skipped: {type(exc).__name__}", color="r")
 

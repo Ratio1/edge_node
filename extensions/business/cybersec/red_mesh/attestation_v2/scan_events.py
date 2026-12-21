@@ -3,7 +3,8 @@
 Owner decision 2026-12-20: every launch and lifecycle step is anchored, no per-launch flag, and the step
 never waits for its anchor. A step only records a cheap INTENT (`record_intent`: no IO, no raise). `sweep` runs
 from the plugin tick: it builds the body, reads the report from R1FS and writes the anchor, and retries each intent
-until its row exists.
+until its row exists. Every R1FS call of a sweep runs on an anchor thread (`_off_tick`), so an R1FS or relay outage
+never holds the tick (diag G20): the tick waits at most `SWEEP_WAIT_SECONDS` a pass, a later pass applies what ended.
 
 Each anchor is a pure function of its event (`outbox.anchor_event`): the event key is `scan:<job id>:<intent key>`
 and the event time is the one the intent recorded (a verdict: the time its decision was stored), so a retry, a
@@ -25,6 +26,8 @@ cannot stall the plugin tick.
 import hashlib
 import os
 import re
+import threading
+import time
 from datetime import datetime, timezone
 
 from ..repositories import ArtifactRepository, JobStateRepository
@@ -38,6 +41,10 @@ VERDICT_SWEEP_SECONDS = 15
 MAX_DISPLAY_CHARS = 64  # longest displayed text (a sha256 hex is 64)
 MAX_JOBS_PER_SWEEP = 50  # jobs examined per tick; the cursor resumes after them on the next tick
 MAX_VERDICTS_PER_SWEEP = 20  # due verdicts tried per tick (R8); the cursor resumes after them on the next tick
+ANCHOR_THREADS = 4  # anchor work (R1FS reads and writes) of requests and sweeps running at once on this node
+MAX_SWEEP_THREADS = 2  # of them, held by sweeps: the others stay free for requests
+SWEEP_WAIT_SECONDS = 0.25  # the longest one sweep pass waits on its anchor threads; a later pass applies the rest
+RETRY_SECONDS, MAX_RETRY_SECONDS = 30, 600  # a failed sweep call waits 30 s, doubled per failure, at most 10 min
 
 _EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
 _ORDER = ("launched", "stopped", "completed", "verdict")
@@ -58,6 +65,65 @@ def _tenant_id(job_specs):
   except (ValueError, TypeError):
     return None
   return None if binding is None else binding.to_dict()["tenant_id"]
+
+
+def anchor_slots(owner):
+  """The node's `ANCHOR_THREADS` anchor thread slots, shared by request deadlines and sweeps."""
+  return owner.__dict__.setdefault("_anchor_request_slots", threading.BoundedSemaphore(ANCHOR_THREADS))
+
+
+def _off_tick_state(owner):
+  return owner.__dict__.setdefault("_sweep_calls", {"lock": threading.Lock(), "running": {}, "ended": {},
+                                                    "retry": {}})
+
+
+def _run_off_tick(state, slots, key, work):
+  outcome = ("error", RuntimeError("anchor sweep call ended without an answer"))
+  try:
+    outcome = ("value", work())
+  except Exception as exc:  # raised on the pass that takes it
+    outcome = ("error", exc)
+  finally:
+    slots.release()
+    with state["lock"]:
+      state["running"].pop(key, None)
+      state["ended"][key] = outcome
+
+
+def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not None):
+  """Run `work` (R1FS or relay calls) for `key` on an anchor thread; (True, its value) once it has ended, else
+  (False, None) and nothing waits beyond `until` (a `time.monotonic()` deadline).
+
+  Not started while a call of `key` runs, while `key` waits after a failure (`ok(value)` false, or an exception,
+  raised here), or, fail-fast, when `MAX_SWEEP_THREADS` sweep calls or every anchor slot are busy. Each failure
+  doubles the wait from `RETRY_SECONDS` up to `MAX_RETRY_SECONDS` (in memory: a restart retries at once).
+  simplicity: the value of a call whose key is never swept again stays in memory; revisit if keys churn."""
+  state = _off_tick_state(owner)
+  with state["lock"]:
+    thread = state["running"].get(key)
+    if thread is None and key not in state["ended"]:
+      if now < state["retry"].get(key, (0, 0))[0] or len(state["running"]) >= MAX_SWEEP_THREADS:
+        return False, None
+      slots = anchor_slots(owner)
+      if not slots.acquire(blocking=False):
+        return False, None
+      thread = threading.Thread(target=_run_off_tick, args=(state, slots, key, work), name="anchor-sweep", daemon=True)
+      state["running"][key] = thread
+      thread.start()
+  if thread is not None:
+    thread.join(max(0.0, until - time.monotonic()))
+  with state["lock"]:
+    if key not in state["ended"]:
+      return False, None
+    kind, value = state["ended"].pop(key)
+    if kind == "value" and ok(value):
+      state["retry"].pop(key, None)
+    else:
+      failures = state["retry"].get(key, (0, 0))[1] + 1
+      state["retry"][key] = (now + min(RETRY_SECONDS * 2 ** (failures - 1), MAX_RETRY_SECONDS), failures)
+  if kind == "error":
+    raise value
+  return True, value
 
 
 def _iso(epoch):
@@ -300,6 +366,7 @@ def verdict_sweep(owner):
   if now - getattr(owner, "_verdict_sweep_at", 0) < VERDICT_SWEEP_SECONDS:
     return 0
   owner._verdict_sweep_at = now
+  until = time.monotonic() + SWEEP_WAIT_SECONDS
   written = 0
   try:
     if attestation_secret(owner) is None:
@@ -322,9 +389,11 @@ def verdict_sweep(owner):
     due.sort(key=lambda item: str(item[0]) <= cursor)  # R8: the fields after the cursor first, then from the start
     for field, row in due[:MAX_VERDICTS_PER_SWEEP]:
       owner._verdict_sweep_cursor = str(field)
-      written += anchor_verdict(owner, row) is not None  # never raises
+      done, anchored = _off_tick(owner, ("verdict", str(field)), lambda row=row: anchor_verdict(owner, row),
+                                 now=now, until=until)  # never raises
+      written += done and anchored is not None
     from ..services.report_upload import sweep_pending  # lazy: the services package imports this module
-    sweep_pending(owner)
+    sweep_pending(owner, now=now, until=until)
   except Exception as exc:  # CStore read failed: the next sweep retries
     owner.P(f"[ATTESTATION] row sweep failed: {type(exc).__name__}", color='y')
   return written
@@ -340,6 +409,7 @@ def sweep(owner):
   if now - getattr(owner, "_anchor_sweep_at", 0) < SWEEP_SECONDS:
     return 0
   owner._anchor_sweep_at = now
+  until = time.monotonic() + SWEEP_WAIT_SECONDS
   queued = 0
   try:
     if attestation_secret(owner) is None:  # nothing is anchored; no intent was recorded either
@@ -352,7 +422,7 @@ def sweep(owner):
     owner._anchor_cursor = start + len(batch)
     for job_id in batch:
       try:  # R8: one job that cannot be read or written never stops the next
-        queued += _sweep_job(owner, repo, job_id, jobs[job_id])
+        queued += _sweep_job(owner, repo, job_id, jobs[job_id], now=now, until=until)
       except Exception as exc:
         owner.P(f"[ATTESTATION] scan anchor sweep of {job_id} failed: {type(exc).__name__}", color='y')
   except Exception as exc:  # CStore read failed: the next sweep retries
@@ -360,7 +430,17 @@ def sweep(owner):
   return queued
 
 
-def _sweep_job(owner, repo, job_id, job_specs):
+def _settle_intent(owner, job_specs, intent):
+  """Off the tick: the intent's row (`_anchor_intent`) and, once a completed one is written for an archived job,
+  whether its report was unpinned (None: not tried)."""
+  row = _anchor_intent(owner, job_specs, intent)
+  unpinned = None
+  if row and intent["event_type"] == "completed" and job_specs.get("job_cid"):
+    unpinned = unpin_report(owner, intent.get("report_cid"))
+  return row, unpinned
+
+
+def _sweep_job(owner, repo, job_id, job_specs, *, now, until):
   if not isinstance(job_specs, dict) or job_specs.get("launcher") != owner.ee_addr:
     return 0
   if _tenant_id(job_specs) is None:  # never anchorable: skip, noting it once per process
@@ -373,18 +453,24 @@ def _sweep_job(owner, repo, job_id, job_specs):
   if not intents:
     return 0
   left, queued = [], 0
+  snapshot = dict(job_specs)  # what the anchor threads read; this pass rewrites `anchor_intents` below
   for intent in intents:
+    if not _valid_intent(intent):
+      _anchor_intent(owner, job_specs, intent)  # D3: logged and dropped, no IO
+      continue
     try:  # R8: one intent that cannot be anchored (a well-formed one missing a field) never stops the next
-      row = _anchor_intent(owner, job_specs, intent)
+      done, outcome = _off_tick(
+        owner, ("scan", job_id, intent["key"]), lambda intent=intent: _settle_intent(owner, snapshot, intent),
+        now=now, until=until, ok=lambda outcome: outcome[0] is not None and outcome[1] is not False)
+      row, unpinned = outcome if done else (None, None)
     except Exception as exc:
       owner.P(f"[ATTESTATION] scan intent of {job_id} not anchored: {type(exc).__name__}", color='y')
-      row = None
-    if row is None:
+      done, row, unpinned = True, None, None
+    if not done or row is None:  # still running, waiting after a failure, or not written: kept
       left.append(intent)
     elif row:
       queued += 1
-      if intent["event_type"] == "completed" and (not job_specs.get("job_cid")
-                                                  or not unpin_report(owner, intent.get("report_cid"))):
+      if intent["event_type"] == "completed" and unpinned is not True:
         # R6: the intent leaves only once its report is unpinned. Before the archive commits the archive still reads
         # the report (and its cleanup keeps owed CIDs pinned); after it, a refused unpin is retried. The next pass
         # answers the written row, never a second anchor.

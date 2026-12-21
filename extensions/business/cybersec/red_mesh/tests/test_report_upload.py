@@ -1068,6 +1068,9 @@ class TestAnchor(unittest.TestCase):
         report_upload.sweep_pending(fx.owner, tenant)  # the loser skips while the first is anchoring
         release.set()
         first.join()
+        for thread in threading.enumerate():  # the anchor runs on, past the sweep's wait
+          if thread.name == "anchor-sweep":
+            thread.join(5)
       self.assertEqual(calls, ["job-1:1:1"])
       self.assertEqual(row_state(fx), "queued")
 
