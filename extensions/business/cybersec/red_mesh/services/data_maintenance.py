@@ -931,9 +931,12 @@ def _clean_row(owner, inventory, target, delete_file, job_id=None):
   if inventory.anchors_owed(hkey, field, value):
     return {**result, "outcome": "anchors_owed"}
   if job_id is not None:
+    from .control import source_row_released  # lazy: control imports the services package
     job = owner.chainstore_hget(hkey=inventory.instance(), key=job_id)
     if job is not None and not job_is_terminal(job):
       return {**result, "outcome": "running"}
+    if not source_row_released(owner, job_id, hkey, field, value):  # R3 on the row this tombstone drops
+      return {**result, "outcome": "anchors_owed"}
   found, complete = inventory.files(hkey, field, value)
   if not complete:
     return {**result, "outcome": "files_unknown"}

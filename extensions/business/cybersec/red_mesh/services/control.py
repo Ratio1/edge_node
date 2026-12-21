@@ -52,10 +52,10 @@ def _write_job_record(owner, job_id, job_specs, context):
 
 def _delete_job_record(owner, job_id):
   delete_job_record = getattr(type(owner), "_delete_job_record", None)
+  """The tombstone write's answer: `True` only when it was confirmed."""
   if callable(delete_job_record):
-    delete_job_record(owner, job_id)
-    return
-  _job_repo(owner).delete_job(job_id)
+    return delete_job_record(owner, job_id)
+  return _job_repo(owner).delete_job(job_id)
 
 
 def _owed_anchors_written(owner, job_id, job_specs, signed_rows, review_rows=()):
@@ -117,6 +117,10 @@ def deleting_job_sources(owner, job_id, job_hint=None):
     for scope in ("report_signed", "report_hash", "report_review"):
       stack.enter_context(_submission_lock(owner, job_id, scope))
     job = _job_repo(owner).get_job(job_id)
+    if job is None and isinstance(job_hint, dict):
+      # A listed job whose record reads None here: a failed getter or a gone record, unknown. Settling without the
+      # record would skip its scan intents, so nothing is deleted (R5a).
+      raise AnchorsOwed(job_id)
     try:
       rows = owner.chainstore_hgetall(hkey=f"{owner.cfg_instance_id}:report_signed")
     except Exception as exc:  # noqa: BLE001 - no read, no settle: the sources stay
@@ -139,6 +143,25 @@ def deleting_job_sources(owner, job_id, job_hint=None):
     if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed, reviews):
       raise AnchorsOwed(job_id)
     yield (job if isinstance(job, dict) else None), signed
+
+
+def source_row_released(owner, job_id, hkey, field, value):
+  """R3 at the tombstone, for a row read after `deleting_job_sources` listed the job's sources (data-maintenance
+  cleanup): a job record, signed revision or decision row the guard read as None was never settled there. True when
+  the row sources no owed anchor or its anchors are written; False keeps the row."""
+  from ..models.report_review import ReportReviewState
+  base = owner.cfg_instance_id
+  if hkey == base:
+    return _owed_anchors_written(owner, job_id, value if isinstance(value, dict) else None, {})
+  if hkey == f"{base}:report_signed":
+    return _owed_anchors_written(owner, job_id, None, {field: value})
+  if hkey == _job_repo(owner)._report_review_hkey and isinstance(value, dict):
+    try:
+      row = ReportReviewState.from_dict(value)
+    except (KeyError, ValueError):
+      return True  # no anchor can be built from it, as in the guard (`_job_review_rows`)
+    return _owed_anchors_written(owner, job_id, None, {}, [row])
+  return True
 
 
 def _erased_signed_keys(owner, job_id):
@@ -593,7 +616,18 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if rows_state == "unobservable":
       partial["tombstone_peer_unconfirmed"] = True
     return partial
-  _delete_job_record(owner, job_id)
+  if _delete_job_record(owner, job_id) is not True:
+    # The job survives its tombstoned signed rows: `erased` stays, so the retry counts them released.
+    owner.P(f"Purge incomplete: job record of {job_id} not confirmed deleted. Progress kept.", color='r')
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": deleted,
+      "cids_failed": 1,
+      "cids_total": len(cids),
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "The job record could not be deleted. Retry purge later.",
+    }
   owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=None)
 
   owner.P(f"Purged job {job_id}: {deleted}/{len(cids)} CIDs deleted.")
@@ -872,11 +906,17 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
 
   # The progress row is the only pointer to a recorded child whose parent is gone: keep it until those
   # children are deleted, so a later purge-all can retry them.
+  # An unconfirmed job tombstone keeps it too: its `erased` marker releases the tombstoned signed rows on the retry.
   for hkey in (cfg_instance_id,) if keep_progress else (cfg_instance_id, progress_hkey):
     try:
-      owner.chainstore_hset(hkey=hkey, key=job_id, value=None)
+      if owner.chainstore_hset(hkey=hkey, key=job_id, value=None) is not True:
+        errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": "unconfirmed"})
+        if hkey == cfg_instance_id:  # a failed job: purge-all's sweeps keep its progress row
+          return cids_deleted, cids_failed + 1
     except Exception as exc:
       errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
+      if hkey == cfg_instance_id:
+        return cids_deleted, cids_failed + 1
 
   owner.P(f"[PURGE_ALL_FORCE] Force-purged {job_id}: {cids_deleted}/{len(cids)} CIDs deleted.")
   return cids_deleted, cids_failed

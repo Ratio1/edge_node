@@ -205,8 +205,7 @@ class JobStateRepository:
     return self.put_job(payload["job_id"], payload)
 
   def delete_job(self, job_id):
-    self.owner.chainstore_hset(hkey=self._jobs_hkey, key=job_id, value=None)
-    return
+    return self.owner.chainstore_hset(hkey=self._jobs_hkey, key=job_id, value=None)
 
   def list_live_progress(self):
     return self.owner.chainstore_hgetall(hkey=self._live_hkey)

@@ -542,7 +542,7 @@ class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
       else:
         target.return_value = value
     with patch.object(self.control, "_artifact_repo", return_value=artifacts), \
-         patch.object(self.control, "_delete_job_record") as delete_record:
+         patch.object(self.control, "_delete_job_record", return_value=True) as delete_record:
       result = self.control.purge_job(owner, "job-1", checked_job=job)
     return result, artifacts, delete_record
 

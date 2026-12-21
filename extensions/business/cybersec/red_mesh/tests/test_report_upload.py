@@ -1514,6 +1514,33 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
       self.assertEqual(purge(owner, record), "partial")
       self.assertEqual(owner.hashes[f"{base}:report_signed"]["job-1:1:1"]["cid"], "QmSigned1")
 
+  def test_an_unconfirmed_job_tombstone_keeps_the_erased_marker(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    for purge in (lambda owner, record: control.purge_job(owner, "job-1")["status"],
+                  lambda owner, record: ("partial" if control._force_purge_job(owner, "job-1", record, [])[1] else "success")):
+      owner, record, base = self._owner(set())
+      real = owner.chainstore_hset
+
+      def hset(hkey, key, value, **kw):  # the job tombstone lands nowhere: the job survives its tombstoned signed rows
+        if hkey == base and value is None:
+          return False
+        return real(hkey, key, value, **kw)
+      owner.chainstore_hset = hset
+      purge(owner, record)
+      self.assertIn("job-1", owner.hashes[base])
+      self.assertEqual(owner.hashes[f"{base}:purge_progress"]["job-1"]["erased"], ["job-1:1:1"])
+
+  def test_a_force_purge_refuses_a_listed_job_whose_record_reads_none_under_the_lock(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    owner, record, base = self._owner(set())
+    real = owner.chainstore_hget
+    owner.chainstore_hget = lambda hkey, key, **kw: None if (hkey, key) == (base, "job-1") else real(hkey, key, **kw)
+    errors = []
+    self.assertEqual(control._force_purge_job(owner, "job-1", record, errors), (0, 1))
+    self.assertTrue(any(e["detail"] == "attestation_failed" for e in errors), errors)
+    self.assertEqual(owner.deleted, [])  # scan settlement was not skipped: nothing went
+    self.assertIn("job-1:1:1", owner.hashes[f"{base}:report_signed"])
+
   def test_a_force_purge_retry_counts_an_already_unpinned_signed_file_as_deleted(self):
     from extensions.business.cybersec.red_mesh.services import control
     from .test_graybox_evidence_purge import _Owner as PurgeOwner, _Repo

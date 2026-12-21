@@ -1663,6 +1663,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin = MagicMock()
     plugin.cfg_instance_id = "test-instance"
     plugin.ee_addr = "node-A"
+    plugin.chainstore_hset.return_value = True  # a confirmed write, as the store answers
     return plugin
 
   def test_purge_finalized_collects_all_cids(self):
@@ -2015,6 +2016,7 @@ class TestPurgeAllJobs(unittest.TestCase):
         bucket.pop(key, None)
       else:
         bucket[key] = value
+      return True
 
     plugin.chainstore_hgetall.side_effect = _hgetall
     plugin.chainstore_hset.side_effect = _hset
