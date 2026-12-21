@@ -10,7 +10,8 @@ from extensions.business.cybersec.red_mesh.attestation_v2.body import (
   build_body, canonical_bytes, event_salt, hash_body, keccak256, link_hash,
 )
 from extensions.business.cybersec.red_mesh.attestation_v2.outbox import attestation_dto, erase_person, known_anchor
-from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError
+from extensions.business.cybersec.red_mesh.attestation_v2 import outbox
+from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkTransientError, SinkUnmapped
 
 ROWS = "jobs:attest:rows"
 KEY = "0x" + "11" * 32  # the deployment attestation key, the same on every node
@@ -244,6 +245,54 @@ class TestOutbox(unittest.TestCase):
     self.assertNotEqual(event(self.owner, event_key="k2")["hash"], first["hash"])
     other = FakeOwner(key="0x" + "22" * 32)  # another deployment
     self.assertNotEqual(event(other)["hash"], first["hash"])
+
+  def test_a_salt_secret_keys_the_salt_instead_of_the_attestation_key(self):
+    owner = FakeOwner()
+    owner.cfg_attestation["SALT_SECRET"] = "salt-secret"
+    event(owner)
+    self.assertEqual(json.loads(read_body(owner, "t1", "k"))["salt"], event_salt("salt-secret", "t1", "k"))
+
+  def test_an_event_the_sink_has_no_kind_for_stays_queued_and_is_never_sent(self):
+    event(self.owner, event_key="verdict", event_type="verdict", category="review")
+    launched = event(self.owner)
+
+    class CatalogSink(FakeAnchorSink):
+      def send(self, hash_hex, category, event_type, item_type):
+        if category == 4:
+          raise SinkUnmapped(hash_hex)
+        return super().send(hash_hex, category, event_type, item_type)
+    sink = CatalogSink()
+    before = dict(self.rows()["t1\x1fverdict"])
+    drain(self.owner, sink)
+    drain(self.owner, sink)
+    self.assertEqual(self.rows()["t1\x1fverdict"], before)  # queued, no attempt counted, no error
+    self.assertEqual(sink.sends, [launched["hash"]])
+
+  def test_a_sent_row_never_confirmed_is_queued_again_and_confirmed_without_a_second_send(self):
+    anchored = event(self.owner)
+    drain(self.owner, self.sink)
+    drain(self.owner, self.sink)
+    self.assertEqual(self.rows()["t1\x1fk"]["status"], "sent")  # not yet past REQUEUE_SECONDS
+    stale = {**self.rows()["t1\x1fk"], "sent_at": self.rows()["t1\x1fk"]["sent_at"] - outbox.REQUEUE_SECONDS}
+    self.owner.store["cstore"][ROWS]["t1\x1fk"] = stale
+    drain(self.owner, self.sink)
+    row = self.rows()["t1\x1fk"]
+    self.assertEqual((row["status"], row["tx_hash"], row["last_error"]), ("queued", None, "Unconfirmed"))
+    drain(self.owner, self.sink)  # the first send is still on its way: a duplicate, sent again by no one
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    self.assertEqual((self.rows()["t1\x1fk"]["status"], self.sink.sends), ("anchored", [anchored["hash"]]))
+
+  def test_erasure_removes_a_sent_row_and_its_body_and_keeps_an_anchored_one(self):
+    sent, anchored = event(self.owner, account_id="acc"), event(self.owner, event_key="k2", account_id="acc")
+    self.sink.send(anchored["hash"], 3, 7, 9)
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    self.assertEqual((self.rows()["t1\x1fk"]["status"], self.rows()["t1\x1fk2"]["status"]), ("sent", "anchored"))
+    self.assertEqual(erase_person(self.owner, "t1", "acc"), 1)
+    self.assertIsNone(self.rows()["t1\x1fk"])
+    self.assertNotIn(sent["cid"], self.owner.store["r1fs"])
+    self.assertEqual(self.rows()["t1\x1fk2"]["status"], "anchored")
 
   def test_a_deployment_without_an_attestation_key_writes_nothing(self):
     owner = FakeOwner(key="  ")

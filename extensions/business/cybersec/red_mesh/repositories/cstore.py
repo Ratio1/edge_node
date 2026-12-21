@@ -105,6 +105,17 @@ class JobStateRepository:
   def list_all_attest(self):
     return self.owner.chainstore_hgetall(hkey=self.attest_hkey()) or {}
 
+  # RM-345: the lease of the one node that sends the deployment's anchors (`attestation_v2.sender`).
+  def _attest_sender_hkey(self):
+    return f"{self.owner.cfg_instance_id}:attest:sender"
+
+  def get_sender_lease(self):
+    return self.owner.chainstore_hget(hkey=self._attest_sender_hkey(), key="lease")
+
+  def put_sender_lease(self, value):
+    if self.owner.chainstore_hset(hkey=self._attest_sender_hkey(), key="lease", value=value) is not True:
+      raise AttestationStoreError("Anchor sender lease write was not confirmed")
+
   @staticmethod
   def _scope_part(value):
     if not isinstance(value, str) or not value.strip() or "\x1f" in value:

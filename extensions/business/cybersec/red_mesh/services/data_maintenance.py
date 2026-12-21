@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 
 from ..attestation_v2.body import activation_key, document_key, is_v2
-from ..attestation_v2.outbox import FAILED, QUEUED, attestation_secret, is_owed, known_anchor
+from ..attestation_v2.outbox import ERASABLE, attestation_secret, is_owed, known_anchor
 from ..constants import JOB_STATUS_FAILED, JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED
 from ..repositories import JobStateRepository
 from ..tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
@@ -141,9 +141,10 @@ def agreement_keys(kind, ids, value):
 
 
 def erasable(value):
-  """RM-335 A4: an outbox value `erase_person` could have removed: an owed record or an unsent row naming an account."""
+  """RM-335 A4: an outbox value `erase_person` could have removed: an owed record or an unanchored row naming an
+  account."""
   return isinstance(value, dict) and value.get("account_id") is not None and (
-    is_owed(value) or value.get("status") in (QUEUED, FAILED))
+    is_owed(value) or value.get("status") in ERASABLE)
 
 
 def row_sha256(value):
@@ -316,6 +317,7 @@ class Inventory:
     for tenant in self.tenant_ids():
       names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}"])
     names.append(f"{self._instance}:attest:rows")  # RM-337: every anchor row of the deployment, a deleted tenant's too
+    names.append(f"{self._instance}:attest:sender")  # RM-345: the lease of the node that sends the anchors
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
     names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])

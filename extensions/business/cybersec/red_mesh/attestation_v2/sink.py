@@ -1,4 +1,5 @@
-"""Where an anchor goes. The real sender (keys, nonces, chain) is RM-344; this phase ships the interface and a fake."""
+"""Where an anchor goes: the interface, a fake for tests, and the errors a sink raises. The real sender is
+`registry.RegistrySink` (RM-345)."""
 
 
 class SinkTransientError(RuntimeError):
@@ -13,9 +14,14 @@ class SinkDuplicate(RuntimeError):
   """The hash was already sent or anchored (`AlreadyAnchored`): confirm it, never resend."""
 
 
+class SinkUnmapped(RuntimeError):
+  """The registry has no kind for these codes: the row stays queued, untouched, and is never sent."""
+
+
 class AnchorSink:
   def send(self, hash_hex, category, event_type, item_type):
-    """Submit one anchor; returns a tx hash. Raises SinkTransientError, SinkReverted or SinkDuplicate."""
+    """Submit one anchor; returns a tx hash. Raises SinkTransientError, SinkReverted, SinkDuplicate or
+    SinkUnmapped."""
     raise NotImplementedError
 
   def confirm(self, hash_hex):

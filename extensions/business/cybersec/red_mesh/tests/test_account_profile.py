@@ -840,16 +840,16 @@ class TestPurge(_ProfileCase):
     self.assertIn(key, self.anchors())
     self.assertIn(other["cid"], self.r1fs.bodies)
 
-  def test_a_purge_does_not_erase_a_row_another_node_sent_since_the_listing(self):
+  def test_a_purge_does_not_erase_a_row_another_node_anchored_since_the_listing(self):
     self.deleting()
     stale = copy.deepcopy(self.store.chainstore_hgetall(hkey=ATTEST_HKEY))
     key, sent = next((key, row) for key, row in self.anchors().items() if row["status"] == "queued")
-    self.store.data[(ATTEST_HKEY, FIELD + key)] = {**sent, "status": "sent", "tx_hash": "0xabc"}
+    self.store.data[(ATTEST_HKEY, FIELD + key)] = {**sent, "status": "anchored", "tx_hash": "0xabc"}
     real = self.plugin.chainstore_hgetall
     reads = iter([stale])
     self.plugin.chainstore_hgetall = lambda hkey, **kwargs: next(reads, None) or real(hkey=hkey, **kwargs) if hkey == ATTEST_HKEY else real(hkey=hkey, **kwargs)
     ok(self, self.purge())
-    self.assertEqual(self.anchors()[key]["status"], "sent")  # its hash is on chain: row and body stay
+    self.assertEqual(self.anchors()[key]["status"], "anchored")  # its hash is on chain: row and body stay
     self.assertIn(sent["cid"], self.r1fs.bodies)
 
   def test_an_upload_delayed_in_file_storage_while_the_account_is_purged_queues_no_anchor(self):

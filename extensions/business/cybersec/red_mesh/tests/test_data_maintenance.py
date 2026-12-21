@@ -1126,7 +1126,7 @@ class TestDataMaintenance(unittest.TestCase):
     done = self.plugin.restore_redmesh_records(self.actor, [
       {"hkey": self.ATTEST, "field": f"deployment\x1f{name}", "value": value} for name, value in backup.items()])
     self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]],
-                     ["refused", "refused", "refused", "written", "written"])
+                     ["refused", "refused", "refused", "refused", "written"])
     self.assertIsNone(self.storage.data[(self.ATTEST, "deployment\x1fqueued")])
 
   def test_restore_writes_a_review_or_signed_row_only_on_its_launcher_and_never_over_a_tombstone(self):

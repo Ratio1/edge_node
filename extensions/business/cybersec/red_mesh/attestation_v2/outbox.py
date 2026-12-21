@@ -12,11 +12,15 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..repositories.cstore import AttestationStoreError
 from . import codes
 from .body import _utc, build_body, canonical_bytes, event_salt, hash_body
-from .sink import SinkDuplicate, SinkReverted
+from .sink import SinkDuplicate, SinkReverted, SinkUnmapped
 
 QUEUED, SENT, ANCHORED, FAILED = "queued", "sent", "anchored", "failed"
+ERASABLE = (QUEUED, SENT, FAILED)  # statuses whose row an account erasure removes: not on chain as far as we know
 MISMATCH = "mismatch"  # read-only: an anchor whose body names another file than the item shown with it
 _HASH_HEX = re.compile(r"[0-9a-f]{64}")
+# A sent row the chain has not confirmed this long is queued again; the sink reads the chain before it resends, so a
+# send that landed late is confirmed, never sent twice. Longer than Base's `safe` lag (minutes).
+REQUEUE_SECONDS = 600
 
 
 def attestation_secret(owner):
@@ -25,6 +29,14 @@ def attestation_secret(owner):
   from ..services.config import get_attestation_config  # late: the services package imports this one
   secret = (get_attestation_config(owner)["PRIVATE_KEY"] or "").strip()
   return secret or None
+
+
+def salt_secret(owner):
+  """The key of every event salt: `ATTESTATION.SALT_SECRET` (the same on every node, never the attestor or a node
+  key), else the attestation key, so a deployment that sets no salt secret keeps the salts it already wrote.
+  Changing it changes the hash of every event whose row is not written yet; a row already written keeps its hash."""
+  from ..services.config import get_attestation_config  # late: the services package imports this one
+  return (get_attestation_config(owner).get("SALT_SECRET") or "").strip() or attestation_secret(owner)
 
 
 def _is_row(value):
@@ -164,7 +176,7 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
             codes.resolve(codes.ITEM_TYPE, item_type))
   body = build_body(category=codes_[0], event_type=codes_[1], item_type=codes_[2], tenant_id=tenant_id,
                     subject_id=subject_id, payload=payload, occurred_at=occurred_at,
-                    salt=event_salt(secret, tenant_id, event_key))
+                    salt=event_salt(salt_secret(owner), tenant_id, event_key))
   hash_hex = hash_body(canonical_bytes(body))  # raises on a float or a non-string key before anything is written
   artifacts = ArtifactRepository(owner)
   cid = artifacts.put_json(body)  # R1FS first: a row always has its body
@@ -258,10 +270,11 @@ def account_erased(owner, tenant_id, account_id, started):
 
 
 def erase_person(owner, tenant_id, account_id):
-  """Owner Q7: drop `account_id` from every owed event (`record_owed`) and every anchor not yet sent, its R1FS body
-  (remote copies included) and its row; the body hash would change, so the anchor is removed, not rewritten. Each row is read again first and skipped when
-  it has been sent since (its hash is on chain, so row and body stay); else it is marked failed (so no drain sends
-  it), then the body is unpinned, then the row goes. Body first: a failed delete keeps the row, so the purge can
+  """Owner Q7: drop `account_id` from every owed event (`record_owed`) and every anchor not yet anchored, its R1FS
+  body (remote copies included) and its row; the body hash would change, so the anchor is removed, not rewritten. A
+  sent row is erased too: its send is unconfirmed, and if it lands, the chain holds a salted hash no body explains.
+  Each row is read again first and skipped when it has been anchored since (its hash is on chain, so row and body
+  stay); else it is marked failed (so no drain sends it), then the body is unpinned, then the row goes. Body first: a failed delete keeps the row, so the purge can
   repeat. Returns the number erased; raises when a delete is not confirmed (the erasure is idempotent)."""
   store, artifacts = JobStateRepository(owner), ArtifactRepository(owner)
   erased = 0
@@ -271,11 +284,11 @@ def erase_person(owner, tenant_id, account_id):
         store.delete_attest(tenant_id, event_key)
         erased += 1
       continue
-    if not (_is_row(row) and row["status"] in (QUEUED, FAILED) and row.get("account_id") == account_id):
+    if not (_is_row(row) and row["status"] in ERASABLE and row.get("account_id") == account_id):
       continue
     current = store.get_attest(tenant_id, event_key)
-    if not _is_row(current) or current["status"] not in (QUEUED, FAILED):
-      continue  # sent since the listing
+    if not _is_row(current) or current["status"] not in ERASABLE:
+      continue  # anchored since the listing
     store.put_attest(tenant_id, event_key, {**current, "status": FAILED, "erasing": True})
     artifacts.delete(current["cid"], raise_on_error=True, purge=True)
     store.delete_attest(tenant_id, event_key)
@@ -314,7 +327,9 @@ def _advance(store, sink, row):
   """Move one row a step and persist each step; True when it changed. Anchored only when the sink confirms chain state.
 
   `attempts` counts failed sends. `last_error` is the exception class name only: messages can carry RPC URLs
-  or keys and the row is replicated. A sink error leaves the row where it was; the tick goes on.
+  or keys and the row is replicated. A sink error leaves the row where it was; the tick goes on. A row the sink has
+  no kind for (`SinkUnmapped`) is left queued and untouched. A sent row unconfirmed for `REQUEUE_SECONDS` is queued
+  again (its tx may have been dropped).
   """
   before = dict(row)
 
@@ -331,9 +346,11 @@ def _advance(store, sink, row):
   if row["status"] == QUEUED:
     try:
       row["tx_hash"] = sink.send(row["hash"], row["category"], row["event_type"], row["item_type"])
-      row["status"], row["last_error"] = SENT, None
+      row["status"], row["last_error"], row["sent_at"] = SENT, None, time.time()
+    except SinkUnmapped:
+      return False
     except SinkDuplicate:
-      row["status"], row["last_error"] = SENT, None
+      row["status"], row["last_error"], row["sent_at"] = SENT, None, time.time()
     except SinkReverted as exc:
       row["attempts"] += 1
       row["last_error"] = type(exc).__name__
@@ -348,6 +365,9 @@ def _advance(store, sink, row):
     try:
       if sink.confirm(row["hash"]):
         row["status"], row["last_error"] = ANCHORED, None
+      elif time.time() - (row.get("sent_at") or 0) >= REQUEUE_SECONDS:
+        row["status"], row["tx_hash"], row["last_error"] = QUEUED, None, "Unconfirmed"
+        row["attempts"] += 1
     except Exception as exc:
       row["last_error"] = type(exc).__name__
     if row != mid and not put(mid):

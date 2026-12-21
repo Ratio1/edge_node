@@ -1,0 +1,220 @@
+"""RM-345: the registry sink (Ratio1 `attestation-sc`), its catalog mapping, start check and sender lease."""
+import unittest
+
+from extensions.business.cybersec.red_mesh.attestation_v2 import codes
+from extensions.business.cybersec.red_mesh.attestation_v2.registry import (
+  CONFIRM_BLOCK, SIGNATURE_DOMAIN, RegistrySink, check_registry, contract_kind,
+)
+from extensions.business.cybersec.red_mesh.attestation_v2.sender import LEASE_SECONDS, drain_once, hold_lease
+from extensions.business.cybersec.red_mesh.attestation_v2.sink import (
+  SinkDuplicate, SinkReverted, SinkTransientError, SinkUnmapped,
+)
+
+REGISTRY = "0x1111111111111111111111111111111111111111"
+ATTESTOR = "0x" + "aa" * 20
+HASH = "bba2d36669004a3ef16764b0dfe370dfc0c22263976dfd3d896370b3fa39be0d"
+
+
+def kind(category, event_type, item_type):
+  return contract_kind(codes.CATEGORY[category], codes.EVENT_TYPE[event_type], codes.ITEM_TYPE[item_type])
+
+
+class RevertError(Exception):
+  """What web3 raises for a custom error: the revert data carries the selector."""
+
+  def __init__(self, data):
+    super().__init__("execution reverted https://rpc.example/secret-key", data)
+    self.data = data
+
+
+class FakeCall:
+  def __init__(self, chain, value=None, args=()):
+    self.chain, self.value, self.args = chain, value, args
+
+  def call(self, block_identifier="latest"):
+    self.chain.reads.append(block_identifier)
+    return self.value(block_identifier) if callable(self.value) else self.value
+
+  def estimate_gas(self, tx):
+    if self.chain.estimate_error:
+      raise self.chain.estimate_error
+    return 150_000
+
+  def build_transaction(self, tx):
+    return {**tx, "args": self.args}
+
+
+class FakeChain:
+  """The registry, the factory and the RPC of one chain; `attested` maps a hash to (block -> attestedAt)."""
+
+  def __init__(self, chain_id=84532, attestor=ATTESTOR, registry_id=b"\x01" * 32):
+    self.chain_id, self.attestor, self.registry_id = chain_id, attestor, registry_id
+    self.attested, self.reads, self.sent, self.nonce_blocks = {}, [], [], []
+    self.estimate_error = None
+    outer = self
+
+    class Functions:
+      def getAttestation(self, record):
+        at = lambda block: outer.attested.get(record.hex(), {}).get(block, 0)
+        return FakeCall(outer, lambda block: (record, at(block), 0, 0, "0x" + "00" * 20))
+
+      def attest(self, *args):
+        return FakeCall(outer, args=args)
+
+      def attestor(self):
+        return FakeCall(outer, outer.attestor)
+
+      def idOf(self, registry):
+        return FakeCall(outer, outer.registry_id)
+
+    class Contract:
+      functions = Functions()
+
+    class Eth:
+      @property
+      def chain_id(self):
+        return outer.chain_id
+
+      def contract(self, address, abi):
+        return Contract()
+
+      def get_transaction_count(self, address, block):
+        outer.nonce_blocks.append(block)
+        return 7
+
+      def send_raw_transaction(self, raw):
+        outer.sent.append(raw)
+        return bytes.fromhex("cd" * 32)
+
+    self.eth = Eth()
+
+
+class FakeAccount:
+  address = ATTESTOR
+
+  def sign_transaction(self, tx):
+    return type("Signed", (), {"raw_transaction": tx})()
+
+
+class TestCatalogMapping(unittest.TestCase):
+  def test_every_event_with_a_catalog_pair_maps_to_the_registered_codes(self):
+    self.assertEqual(kind("scan", "launched", "blackbox"), (4, 1))
+    self.assertEqual(kind("scan", "stopped", "greybox"), (5, 2))
+    self.assertEqual(kind("scan", "completed", "blackbox"), (6, 1))
+    self.assertEqual(kind("agreement", "activated", "engagement"), (1, 2))
+    self.assertEqual(kind("agreement", "uploaded", "third_party_consent"), (1, 6))
+    self.assertEqual(kind("agreement", "activated", "other"), (1, 255))
+    self.assertEqual(kind("signed_report", "uploaded", "assessment_report"), (2, 1))
+    self.assertEqual(kind("qualification", "uploaded", "qualification_certificate"), (3, 1))
+
+  def test_events_the_catalog_lacks_have_no_kind(self):
+    for args in (("agreement", "revoked", "contract"), ("agreement", "suspended", "engagement"),
+                 ("agreement", "resumed", "contract"), ("agreement", "withdrawn", "other"),
+                 ("review", "verdict", "blackbox"), ("scan", "launched", "cra_scan"),
+                 ("agreement", "activated", "blackbox")):
+      self.assertIsNone(kind(*args), args)
+
+
+class TestRegistrySink(unittest.TestCase):
+  def setUp(self):
+    self.chain = FakeChain()
+    self.signed = []
+    self.sink = RegistrySink(self.chain, REGISTRY, 84532, FakeAccount(), self.sign)
+
+  def sign(self, types, values):
+    self.signed.append((types, values))
+    return "0x" + "ee" * 65
+
+  def send(self, item="blackbox"):
+    return self.sink.send(HASH, codes.CATEGORY["scan"], codes.EVENT_TYPE["launched"], codes.ITEM_TYPE[item])
+
+  def test_a_send_signs_the_contract_message_and_uses_the_pending_nonce(self):
+    tx_hash = self.send(item="greybox")
+    self.assertEqual(tx_hash, "0x" + "cd" * 32)
+    tx = self.chain.sent[0]
+    self.assertEqual((tx["nonce"], tx["chainId"], tx["from"]), (7, 84532, ATTESTOR))
+    self.assertEqual(self.chain.nonce_blocks, ["pending"])
+    self.assertEqual(tx["args"], (4, 2, bytes.fromhex(HASH), bytes.fromhex("ee" * 65)))
+    self.assertEqual(self.signed, [(["bytes32", "uint256", "address", "uint8", "uint8", "bytes32"],
+                                    [SIGNATURE_DOMAIN, 84532, REGISTRY, 4, 2, "0x" + HASH])])
+
+  def test_the_signed_message_matches_the_contract_test_vector(self):
+    try:
+      from web3 import Web3
+    except ImportError:
+      raise unittest.SkipTest("web3 not installed")
+    self.sink = RegistrySink(self.chain, REGISTRY, 84532, FakeAccount(), self.sign)
+    self.send()  # scan launched blackbox = contract (4, 1), the vector's kind
+    types, values = self.signed[0]
+    self.assertEqual(Web3.solidity_keccak(types, values).hex().removeprefix("0x"),
+                     "479985932e1e3edc469c6baed6c62c2cf4f218bd437cbbb940c3875dce48e550")
+
+  def test_a_hash_already_on_chain_is_a_duplicate_and_is_not_sent_again(self):
+    self.chain.attested[HASH] = {"latest": 1797804653}
+    with self.assertRaises(SinkDuplicate):
+      self.send()
+    self.assertEqual(self.chain.sent, [])
+
+  def test_reverts_map_to_duplicate_terminal_or_retry_and_never_carry_the_message(self):
+    cases = {"0x00b83ed4" + HASH: SinkDuplicate, "0xd356b417": SinkReverted, "0xf645eedf": SinkReverted,
+             "0x6ae28ec9" + "00" * 32: SinkTransientError, "0x0808a249": SinkTransientError, None: SinkTransientError}
+    for data, expected in cases.items():
+      self.chain.estimate_error = RevertError(data)
+      with self.assertRaises(expected) as caught:
+        self.send()
+      self.assertNotIn("secret-key", str(caught.exception))
+    self.assertEqual(self.chain.sent, [])
+
+  def test_an_event_without_a_catalog_pair_is_refused_before_any_chain_call(self):
+    with self.assertRaises(SinkUnmapped):
+      self.sink.send(HASH, codes.CATEGORY["review"], codes.EVENT_TYPE["verdict"], codes.ITEM_TYPE["blackbox"])
+    self.assertEqual((self.chain.reads, self.chain.sent, self.signed), ([], [], []))
+
+  def test_confirm_counts_only_an_attestation_in_a_safe_block(self):
+    self.chain.attested[HASH] = {"latest": 1797804653}
+    self.assertFalse(self.sink.confirm(HASH))
+    self.chain.attested[HASH][CONFIRM_BLOCK] = 1797804653
+    self.assertTrue(self.sink.confirm(HASH))
+    self.assertEqual(self.chain.reads[-1], "safe")
+
+
+class TestRegistryCheck(unittest.TestCase):
+  def test_the_start_check_names_each_mismatch(self):
+    self.assertIsNone(check_registry(FakeChain(), REGISTRY, 84532, ATTESTOR.upper().replace("0X", "0x")))
+    self.assertIn("chain id", check_registry(FakeChain(chain_id=8453), REGISTRY, 84532, ATTESTOR))
+    self.assertIn("attestor", check_registry(FakeChain(attestor="0x" + "bb" * 20), REGISTRY, 84532, ATTESTOR))
+    self.assertIn("factory", check_registry(FakeChain(registry_id=b"\x00" * 32), REGISTRY, 84532, ATTESTOR,
+                                            factory_address="0x" + "fa" * 20))
+
+
+class LeaseOwner:
+  def __init__(self, store, addr):
+    self.cfg_instance_id, self.ee_addr, self.store = "jobs", addr, store
+
+  def chainstore_hset(self, hkey, key, value, **kwargs):
+    self.store[(hkey, key)] = value
+    return True
+
+  def chainstore_hget(self, hkey, key, **kwargs):
+    return self.store.get((hkey, key))
+
+
+class TestSenderLease(unittest.TestCase):
+  def test_one_node_sends_until_its_lease_lapses(self):
+    store = {}
+    first, second = LeaseOwner(store, "node-a"), LeaseOwner(store, "node-b")
+    self.assertTrue(hold_lease(first, now=100))
+    self.assertFalse(hold_lease(second, now=100 + LEASE_SECONDS - 1))
+    self.assertTrue(hold_lease(first, now=100 + LEASE_SECONDS - 1))  # the holder renews
+    self.assertTrue(hold_lease(second, now=100 + 2 * LEASE_SECONDS))  # lapsed: taken over
+    self.assertFalse(hold_lease(first, now=100 + 2 * LEASE_SECONDS))
+
+  def test_a_deployment_without_a_registry_sends_nothing_and_takes_no_lease(self):
+    owner = LeaseOwner({}, "node-a")
+    owner.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
+    self.assertEqual(drain_once(owner), [])
+    self.assertEqual(owner.store, {})
+
+
+if __name__ == "__main__":
+  unittest.main()
