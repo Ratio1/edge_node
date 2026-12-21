@@ -653,6 +653,10 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.anchors(), {})
     self.plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
     self.plugin._anchor_all_agreements()
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": ""}  # the key is removed: the anchored row no longer shows
+    removed = self.get("tuser")
+    self.assertEqual((removed["anchorStatus"], removed["data"]["qualifications"][0]["certificate"]["anchorStatus"]), ("disabled", "disabled"))
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
     self.assertEqual(ok(self, self.get("tuser"))["qualifications"][0]["certificate"]["anchorStatus"], "queued")
     self.assertEqual(len(self.anchors()), 1)
 

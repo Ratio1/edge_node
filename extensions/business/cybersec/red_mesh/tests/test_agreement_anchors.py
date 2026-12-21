@@ -895,7 +895,13 @@ class TestAnchorInputsAndScope(_AnchorCase):
     replies = [activated, self.plugin.activate_engagement_draft(self.actor, self.ready_child(other)),
                self.engagement(other), self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"),
                self.activate_contract(amended, self.ready_contract(amended, [SHARED_C]))]
-    self.assertEqual([(reply["success"], reply.get("anchorStatus")) for reply in replies], [(True, "disabled")] * 5)
+    replies += [self.plugin.suspend_engagement(self.actor, other, ok(self, replies[2])["engagementId"], "why"),
+                self.plugin.get_engagement(self.actor, tenant_id, engagement_id),
+                self.plugin.list_engagements(self.actor, tenant_id)]
+    self.assertEqual([(reply["success"], reply.get("anchorStatus")) for reply in replies], [(True, "disabled")] * 8)
+    shown = [view["anchor"]["status"] for reply in replies for view in
+             [reply["data"].get("engagement", reply["data"])] + reply["data"].get("engagements", []) if "anchor" in view]
+    self.assertTrue(shown and set(shown) == {"disabled"})  # no engagement view promises an anchor, whatever its row
     self.plugin._anchor_all_agreements()
     self.assertEqual(len([message for message in logged if "ATTESTATION.PRIVATE_KEY" in message]), 1)
 

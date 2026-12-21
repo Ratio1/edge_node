@@ -8,6 +8,7 @@ from copy import deepcopy
 import hashlib
 import json
 import re
+import sys
 import threading
 import time
 import unittest
@@ -295,7 +296,7 @@ class TestUpload(unittest.TestCase):
       result = upload(fx, tenant, signed, request_id="r-1")
       self.assertEqual((result["status"], result["job_id"], result["pass_nr"], result["revision"]), ("ok", "job-1", 1, 1))
       self.assertEqual((result["identified_by"], result["unchanged"], result["anchor_state"]),
-                       ("generated_hash", True, "pending"))
+                       ("generated_hash", True, "disabled"))
       self.assertEqual(result["sha256"], sha(signed))
       self.assertEqual(result["signers"][0]["subject"], "O=Example Holdings SRL,CN=Ana Pop")
       downloaded = download(fx, tenant)
@@ -919,7 +920,9 @@ class FakeAnchors:
 @contextmanager
 def anchoring(**kwargs):
   fake = FakeAnchors(**kwargs)
-  with mock.patch.object(report_upload, "anchor_event", fake):
+  api = sys.modules["extensions.business.cybersec.red_mesh.pentester_api_01"]  # loaded by the fixture
+  with mock.patch.object(report_upload, "anchor_event", fake), mock.patch.object(  # anchoring means a keyed deployment
+      api, "attestation_secret", return_value="0x" + "11" * 32):
     yield fake
 
 
@@ -967,6 +970,9 @@ class TestAnchor(unittest.TestCase):
       uploaded = upload(fx, tenant, sign(build_report()), request_id="r-1")
       self.assertEqual((uploaded["status"], uploaded["anchorStatus"]), ("ok", "disabled"))
       self.assertEqual(listing(fx, tenant)["anchorStatus"], "disabled")
+      self.assertEqual({row["anchor_state"] for row in listing(fx, tenant)["signed_reports"]}, {"disabled"})
+      downloaded = download(fx, tenant)
+      self.assertEqual((downloaded["status"], downloaded["anchorStatus"], downloaded["anchor_state"]), ("ok", "disabled", "disabled"))
 
   def test_an_anchor_failure_keeps_the_upload_and_the_sweep_anchors_it_later(self):
     with reviewer() as (fx, tenant):
