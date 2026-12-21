@@ -78,6 +78,7 @@ class TestDataMaintenance(unittest.TestCase):
     self.plugin.cfg_instance_id = JOBS
     self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}  # RM-314: locked by default
     self.plugin.P = lambda *args, **kwargs: None
+    self.plugin.ee_addr = "node-a"  # the jobs' launcher: R10, only it deletes their rows
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
     self.events = []

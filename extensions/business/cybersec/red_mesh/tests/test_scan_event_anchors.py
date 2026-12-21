@@ -421,6 +421,130 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
 
 
+class TestReleaseAtDeletion(unittest.TestCase):
+  """Slice 4: a job's sources go only after each anchor they owe passes the release check, read under the purge lock."""
+
+  def _owner(self):
+    owner = _owner()
+    owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    owner._log_audit_event = MagicMock()
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    return owner
+
+  def _signed(self, owner, revision=1, cid="QmSigned"):
+    owner.store["r1fs"][cid] = {}
+    owner.chainstore_hset("jobs:report_signed", f"job-1:1:{revision}", {
+      "job_id": "job-1", "tenant_id": TENANT, "pass_nr": 1, "revision": revision, "cid": cid, "sha256": "0" * 64,
+      "uploaded_at": "2026-12-20T00:00:00Z", "signers": [], "anchor_state": "pending", "launcher": "0xai_node1"})
+
+  def _attest_puts_unconfirmed(self, owner):
+    hset = owner.chainstore_hset
+
+    def landing_locally(hkey, key, value, **kwargs):
+      landed = hset(hkey, key, value, **kwargs)
+      return False if hkey == "jobs:attest:rows" else landed
+    owner.chainstore_hset = landing_locally
+
+  def test_a_signed_anchor_whose_put_lands_only_locally_keeps_the_pdf_and_the_row(self):
+    owner = self._owner()
+    _store_job(owner, _job(job_status="FINALIZED"))
+    self._signed(owner)
+    self._attest_puts_unconfirmed(owner)
+    result = control.purge_job(owner, "job-1")
+    self.assertEqual((result["status"], result["error_code"]), ("partial", "attestation_failed"))
+    self.assertIn("QmSigned", owner.store["r1fs"])
+    self.assertIsNotNone(owner.chainstore_hget("jobs:report_signed", "job-1:1:1"))
+
+  def test_a_pending_signed_row_of_an_absent_job_is_kept_until_its_anchor_is_written(self):
+    owner = self._owner()
+    self._signed(owner)
+    owner.add_json = lambda payload, **kwargs: None  # R1FS down: no anchor body stored
+    with self.assertRaises(control.AnchorsOwed):
+      with control.deleting_job_sources(owner, "job-1"):
+        pass
+    del owner.add_json
+    with control.deleting_job_sources(owner, "job-1"):
+      pass
+    self.assertEqual([row["event_key"] for row in _anchors(owner)], ["job-1:1:1"])
+
+  def test_a_signed_revision_written_after_the_settle_survives_and_the_purge_is_partial(self):
+    owner = self._owner()
+    _store_job(owner, _job(job_status="FINALIZED"))
+    self._signed(owner)
+    settle = control._owed_anchors_written
+
+    def settle_then_upload(*args):
+      settled = settle(*args)
+      self._signed(owner, revision=2, cid="QmLater")
+      return settled
+    with patch.object(control, "_owed_anchors_written", settle_then_upload):
+      result = control.purge_job(owner, "job-1")
+    self.assertEqual(result["status"], "partial")
+    self.assertIn("QmLater", owner.store["r1fs"])
+    self.assertIsNotNone(owner.chainstore_hget("jobs:report_signed", "job-1:1:2"))
+
+  def test_a_purge_collects_from_the_record_read_under_the_lock_not_a_stale_snapshot(self):
+    owner = self._owner()
+    owner.store["r1fs"]["QmPass"] = {}
+    stale = _job(job_status="FINALIZED")
+    job = dict(stale)
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass")
+    _store_job(owner, job)
+    self.assertEqual(control.purge_job(owner, "job-1", checked_job=stale)["status"], "success")
+    self.assertNotIn("QmPass", owner.store["r1fs"])
+
+  def test_a_force_purge_collects_from_the_current_record_not_its_raw_payload(self):
+    owner = self._owner()
+    owner.store["r1fs"]["QmPass"] = {}
+    stale = _job(job_status="FINALIZED")
+    job = dict(stale)
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass")
+    _store_job(owner, job)
+    self.assertEqual(control._force_purge_job(owner, "job-1", stale, [])[1], 0)
+    self.assertNotIn("QmPass", owner.store["r1fs"])
+
+  def test_purge_all_keeps_a_record_written_back_after_its_pass(self):
+    owner = self._owner()
+    owner.store["r1fs"]["QmArchive"] = {"passes": []}
+    job = _job(job_status="FINALIZED", job_cid="QmArchive")
+    _store_job(owner, job)
+    purge = control.purge_job
+
+    def purge_then_write_back(*args, **kwargs):
+      result = purge(*args, **kwargs)
+      _store_job(owner, job)  # a late writer re-creates the record
+      return result
+    with patch.object(control, "purge_job", purge_then_write_back):
+      control.purge_all_jobs(owner)
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+
+  def test_maintenance_on_a_node_that_did_not_launch_the_job_deletes_nothing(self):
+    from extensions.business.cybersec.red_mesh.services import data_maintenance
+    owner = self._owner()
+    owner.ee_addr = "0xai_node2"
+    _store_job(owner, _job(job_status="FINALIZED"))
+    inventory = MagicMock()
+    inventory.hkeys.return_value = ["jobs"]
+    inventory.is_account_hkey.return_value = False
+    inventory.job_of.return_value = "job-1"
+    result = data_maintenance.cleanup(owner, inventory, [{"hkey": "jobs", "field": "job-1", "expected_sha256": "x"}],
+                                      MagicMock(), lambda job_id: control.deleting_job_sources(owner, job_id))
+    self.assertEqual(result["outcomes"][0]["outcome"], "job_launcher_mismatch")
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+
+  def test_without_a_key_an_explicit_purge_drops_never_keyed_signed_anchors_with_a_log_line(self):
+    owner = self._owner()
+    owner.cfg_attestation = {}
+    _store_job(owner, _job(job_status="FINALIZED"))
+    self._signed(owner)
+    self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+    self.assertNotIn("QmSigned", owner.store["r1fs"])
+    self.assertTrue(any("no attestation key" in str(call) for call in owner.P.call_args_list))
+
+  def test_a_corrupt_binding_has_no_tenant(self):
+    self.assertIsNone(scan_events._tenant_id({"execution_binding": "corrupt"}))
+
+
 class TestScanEventWiring(unittest.TestCase):
   """The steps record intents only, and a failing recorder leaves the step's result unchanged."""
 

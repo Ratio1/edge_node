@@ -48,7 +48,11 @@ def _event_key(job_id, key):
 
 
 def _tenant_id(job_specs):
-  binding = binding_from_record(job_specs)
+  """The job's tenant, or None when it has no binding or a corrupt one (no anchor of that job can ever be written)."""
+  try:
+    binding = binding_from_record(job_specs)
+  except ValueError:
+    return None
   return None if binding is None else binding.to_dict()["tenant_id"]
 
 

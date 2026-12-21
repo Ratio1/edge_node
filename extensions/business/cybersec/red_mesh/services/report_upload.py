@@ -509,17 +509,13 @@ def read_signed_report(owner, documents, job_id, pass_nr, revision, *, tenant_id
   return {"status": "ok", **_public(row), "content_b64": envelope["content_b64"]}
 
 
-def signed_report_cids(owner, job_id):
-  """The R1FS files of a job's signed reports, for the purge. Raises `ValueError` when the rows cannot be read or a
-  live row names no file: the purge then keeps the row and its pointer (answers partial) instead of dropping them
-  with the PDF still stored."""
-  rows = owner.chainstore_hgetall(hkey=_hkeys(owner)[1])
-  if not isinstance(rows, dict):
-    raise ValueError("signed report rows unreadable")
-  live = [row for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is not None]
-  if not all(isinstance(row, dict) and isinstance(row.get("cid"), str) for row in live):
+def signed_report_cids(rows):
+  """The R1FS files of a job's settled signed rows (`deleting_job_sources`), for the purge: a revision written after
+  the settle is not collected. Raises `ValueError` when a row names no file: the purge then keeps the row and its
+  pointer (answers partial) instead of dropping them with the PDF still stored."""
+  if not all(isinstance(row, dict) and isinstance(row.get("cid"), str) for row in rows.values()):
     raise ValueError("signed report row without a cid")
-  return [row["cid"] for row in live]
+  return [row["cid"] for row in rows.values()]
 
 
 def report_rows_readable(owner, job_id, tombstoned=()):

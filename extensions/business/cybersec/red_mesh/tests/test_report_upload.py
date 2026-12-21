@@ -1086,7 +1086,7 @@ class TestAnchor(unittest.TestCase):
     with reviewer() as (fx, tenant):
       hkey = f"{fx.owner.cfg_instance_id}:report_signed"
       with self.unconfirmed_upload(fx, tenant):
-        report_upload.delete_job_signed_reports(fx.owner, "job-1", report_upload.signed_report_cids(fx.owner, "job-1"))
+        report_upload.delete_job_signed_reports(fx.owner, "job-1", report_upload.signed_report_cids({key: row for key, row in fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_signed").items() if key.startswith("job-1:")}))
       with anchoring() as anchors:
         self.assertEqual(listing(fx, tenant)["signed_reports"], [])
         self.assertEqual(anchors.calls, [])
@@ -1367,7 +1367,7 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
     owner.chainstore_hgetall = hgetall
     errors = []
     self.assertEqual(control._force_purge_job(owner, "job-1", record, errors), (0, 1))
-    self.assertTrue(any(e["job_id"] == "job-1" and e["scope"].endswith(":report_signed") for e in errors), errors)
+    self.assertTrue(any(e["job_id"] == "job-1" and e["detail"] == "attestation_failed" for e in errors), errors)
     self.assertIn("job-1", owner.hashes["inst"])
     self.assertEqual(list(owner.chainstore_hgetall(f"{base}:report_signed")), ["job-1:1:1"])
     self.assertEqual(control._force_purge_job(owner, "job-2", owner.hashes["inst"]["job-2"], []), (2, 0))  # the next job is not blocked
@@ -1463,7 +1463,7 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
     with reviewer() as (fx, tenant):
       raw = build_report()
       self.assertTrue(record(fx, tenant, raw)["recorded"])
-      self.assertEqual(report_upload.delete_job_signed_reports(fx.owner, "job-1", report_upload.signed_report_cids(fx.owner, "job-1")), "gone")
+      self.assertEqual(report_upload.delete_job_signed_reports(fx.owner, "job-1", report_upload.signed_report_cids({key: row for key, row in fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_signed").items() if key.startswith("job-1:")})), "gone")
       real = fx.owner.chainstore_hset
       def lands_unconfirmed(**kw):
         real(**kw)
