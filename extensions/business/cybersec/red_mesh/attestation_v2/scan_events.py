@@ -46,6 +46,8 @@ ANCHOR_THREADS = 4  # anchor work (R1FS reads and writes) of requests and sweeps
 MAX_SWEEP_THREADS = 2  # of them, held by sweeps: the others stay free for requests
 SWEEP_WAIT_SECONDS = 0.25  # the longest one sweep pass waits on its anchor threads; a later pass applies the rest
 RETRY_SECONDS, MAX_RETRY_SECONDS = 30, 600  # a failed sweep call waits 30 s, doubled per failure, at most 10 min
+FORGET_SECONDS = 2 * MAX_RETRY_SECONDS  # an outcome or retry state of a key no sweep asked for in this long is dropped
+WAITING_SECONDS = 60  # a kind refused the retry slot keeps its turn this long after it last asked (sweeps: 10-15 s)
 
 _EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
 _ORDER = ("launched", "stopped", "completed", "verdict")
@@ -75,7 +77,7 @@ def anchor_slots(owner):
 
 def _off_tick_state(owner):
   return owner.__dict__.setdefault("_sweep_calls", {"lock": threading.Lock(), "running": {}, "ended": {},
-                                                    "retry": {}})
+                                                    "retry": {}, "waiting": {}, "turn": {}, "turns": 0})
 
 
 def _run_off_tick(state, slots, key, work):
@@ -88,7 +90,21 @@ def _run_off_tick(state, slots, key, work):
     slots.release()
     with state["lock"]:
       state["running"].pop(key, None)
-      state["ended"][key] = outcome
+      state["ended"][key] = (*outcome, time.monotonic())
+
+
+def _retry_turn(state, key, now):
+  """True when the retry key `key` may take the retry slot now: no other sweep kind (`key[0]`: scan, verdict, signed)
+  has a due retry waiting that got the slot less recently, so one kind's failing retries never starve another's.
+  Else `key`'s kind is noted as waiting, keeping its turn `WAITING_SECONDS` after it last asked."""
+  kind, waiting, turn = key[0], state["waiting"], state["turn"]
+  for other, asked in list(waiting.items()):
+    if now - asked > WAITING_SECONDS:  # that kind stopped asking (its keys settled or left)
+      waiting.pop(other)
+  if any(other != kind and turn.get(other, -1) < turn.get(kind, -1) for other in waiting):
+    waiting[kind] = now
+    return False
+  return True
 
 
 def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not None):
@@ -98,16 +114,25 @@ def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not Non
   Not started while a call of `key` runs, while `key` waits after a failure (`ok(value)` false, or an exception,
   raised here), or, fail-fast, when `MAX_SWEEP_THREADS` sweep calls or every anchor slot are busy. Each failure
   doubles the wait from `RETRY_SECONDS` up to `MAX_RETRY_SECONDS` (in memory: a restart retries at once). Keys that
-  failed before hold at most `MAX_SWEEP_THREADS - 1` calls, so failing retries never starve a healthy key; the sweeps
-  try keys in `due_first` order. A thread the OS refuses to start frees its slot (logged once per outage).
-  simplicity: the value of a call whose key is never swept again stays in memory; revisit if keys churn."""
+  failed before hold at most `MAX_SWEEP_THREADS - 1` calls, so failing retries never starve a healthy key, and that
+  retry slot rotates across sweep kinds (`_retry_turn`), so one kind's retries never starve another's; the sweeps
+  try keys in `due_first` order. A thread the OS refuses to start frees its slot (logged once per outage). The
+  outcome of a call whose key is never asked again (its work settled it) is dropped by `due_first`."""
   state = _off_tick_state(owner)
   with state["lock"]:
     thread = state["running"].get(key)
     if thread is None and key not in state["ended"]:
       retry = state["retry"]
-      if (now < retry.get(key, (0, 0))[0] or len(state["running"]) >= MAX_SWEEP_THREADS
-          or key in retry and sum(running in retry for running in state["running"]) >= MAX_SWEEP_THREADS - 1):
+      if now < retry.get(key, (0,))[0]:
+        return False, None
+      if key in retry:
+        if (len(state["running"]) >= MAX_SWEEP_THREADS
+            or sum(running in retry for running in state["running"]) >= MAX_SWEEP_THREADS - 1):
+          state["waiting"][key[0]] = now  # due, refused for a busy slot: its kind waits for the retry slot
+          return False, None
+        if not _retry_turn(state, key, now):
+          return False, None
+      elif len(state["running"]) >= MAX_SWEEP_THREADS:
         return False, None
       slots = anchor_slots(owner)
       if not slots.acquire(blocking=False):
@@ -124,17 +149,22 @@ def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not Non
           state["start_failed"] = True
           owner.P(f"[ATTESTATION] anchor sweep thread not started: {type(exc).__name__}", color='y')
         return False, None
+      if key in retry:  # its kind had its turn
+        state["waiting"].pop(key[0], None)
+        state["turns"] += 1
+        state["turn"][key[0]] = state["turns"]
   if thread is not None:
     thread.join(max(0.0, until - time.monotonic()))
   with state["lock"]:
     if key not in state["ended"]:
       return False, None
-    kind, value = state["ended"].pop(key)
+    kind, value, _ended = state["ended"].pop(key)
     if kind == "value" and ok(value):
       state["retry"].pop(key, None)
     else:
       failures = state["retry"].get(key, (0, 0))[1] + 1
-      state["retry"][key] = (now + min(RETRY_SECONDS * 2 ** (failures - 1), MAX_RETRY_SECONDS), failures)
+      state["retry"][key] = (now + min(RETRY_SECONDS * 2 ** (failures - 1), MAX_RETRY_SECONDS), failures,
+                             time.monotonic())
   if kind == "error":
     raise value
   return True, value
@@ -143,10 +173,18 @@ def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not Non
 def due_first(owner, items, keys_of):
   """`items` in the order a sweep tries them, an item by the earliest next due time of its `_off_tick` keys
   (`keys_of(item)`): items with a key that never failed first, then by due time, oldest first, so a key that just
-  failed goes to the back (stable: ties keep their order)."""
+  failed goes to the back (stable: ties keep their order).
+  Every sweep passes here first: an outcome or a retry state no pass took for `FORGET_SECONDS` belongs to a key no
+  sweep asks for any more (a call that settled its own key after the pass stopped waiting) and is dropped; one of
+  these `items` is kept."""
   state = _off_tick_state(owner)
+  asked = {key for item in items for key in keys_of(item)}
+  stale = time.monotonic() - FORGET_SECONDS
   with state["lock"]:
-    due = {key: at for key, (at, _failures) in state["retry"].items()}
+    for name in ("ended", "retry"):
+      for key in [key for key, entry in state[name].items() if entry[-1] < stale and key not in asked]:
+        state[name].pop(key)
+    due = {key: entry[0] for key, entry in state["retry"].items()}
   return sorted(items, key=lambda item: min((due.get(key, 0) for key in keys_of(item)), default=0))
 
 

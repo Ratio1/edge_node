@@ -488,6 +488,23 @@ class TestLifecycleAnchors(_AnchorCase):
       self.assertTrue(ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))["replayed"])
     self.assertIn(lifecycle_key(self.repo.get("engagement", tenant_id, engagement_id)), self.intents(tenant_id))
 
+  def test_a_suspend_replay_finding_an_intent_applied_locally_but_unconfirmed_answers_503_until_it_is_confirmed(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    put = JobStateRepository.put_attest
+
+    def local_only(repo, *args):  # CStore applies the write here, then times out waiting for its peers
+      put(repo, *args)
+      raise AttestationStoreError("unconfirmed")
+    with self.held_anchor_threads(), patch.object(JobStateRepository, "put_attest", local_only):
+      refused(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"), 503, "unavailable")
+      step = lifecycle_key(self.repo.get("engagement", tenant_id, engagement_id))
+      self.assertIn(step, self.intents(tenant_id))  # visible on this node, never confirmed
+      refused(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"), 503, "unavailable")
+    with self.held_anchor_threads(), patch.object(JobStateRepository, "put_attest", autospec=True,
+                                                  side_effect=put) as confirmed:
+      self.assertTrue(ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))["replayed"])
+    self.assertIn(step, [call.args[2] for call in confirmed.call_args_list])  # the replay wrote the intent again
+
   def test_a_dropped_step_whose_anchor_is_refused_answers_503_and_a_fresh_retry_anchors_one_step(self):
     for name in ("suspend_engagement", "stop_engagement_jobs"):
       with self.subTest(handler=name):

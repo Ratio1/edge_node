@@ -41,13 +41,24 @@ def record_owed(owner, tenant_id, event_key, *, account_id, created_at, facts, a
   replaces it, so the event holds one field whatever happens. `facts` is what the anchor is built from, so any node
   writes it later (the anchor pass); `account_id` lets erasure find it, `created_at` (epoch seconds) is the event
   time. `attached`: the change is committed already (as `mark_attached`). Never written over a row or another record
-  of the event."""
+  of the event.
+  RM-335 R2a: returns only once the event's field is confirmed. A record or row already there may be a write that
+  landed on this node only (its confirmation timed out), so unless this process confirmed it, a record is written
+  again (attached when `attached`) and a row confirmed as `known_anchor` does; raises when that is not confirmed."""
   store = JobStateRepository(owner)
   current = store.get_attest(tenant_id, event_key)
-  if _is_row(current) or is_owed(current):
+  if _is_row(current):
+    if _confirm_anchor(owner, tenant_id, event_key, current) is None:
+      raise AttestationStoreError("Attestation row not confirmed")
     return
-  store.put_attest(tenant_id, event_key, {"pending": True, "account_id": account_id, "created_at": created_at,
-                                          "facts": facts, **({"attached": True} if attached else {})})
+  if is_owed(current):
+    value = {**current, "attached": True} if attached else current
+  else:
+    value = {"pending": True, "account_id": account_id, "created_at": created_at, "facts": facts,
+             **({"attached": True} if attached else {})}
+  if current != value or _confirmed(owner).get((tenant_id, str(event_key))) != value:
+    store.put_attest(tenant_id, event_key, value)
+    _confirmed(owner)[(tenant_id, str(event_key))] = value
 
 
 def owed_event(value):
@@ -82,7 +93,8 @@ def drop_owed(owner, tenant_id, event_key):
 
 
 def _confirmed(owner):
-  """{(tenant, event key): row value} of the rows this process wrote or re-put, confirmed; a restart forgets them."""
+  """{(tenant, event key): value} of the rows and owed records this process wrote or re-put, confirmed; a restart
+  forgets them."""
   return owner.__dict__.setdefault("_attest_confirmed", {})
 
 

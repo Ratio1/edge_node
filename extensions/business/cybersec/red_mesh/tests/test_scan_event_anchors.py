@@ -1179,6 +1179,44 @@ class TestSweepOffTheTick(unittest.TestCase):
     logged = [call for call in owner.P.call_args_list if "thread not started" in call.args[0]]
     self.assertEqual(len(logged), 1)
 
+  def test_a_due_verdict_retry_takes_the_freed_retry_slot_before_the_next_scan_retry(self):
+    owner, until = _owner(), lambda: time.monotonic() + 5
+    verdict, scan, held = ("verdict", "f"), ("scan", "job-1", "a"), ("scan", "job-2", "b")
+    for key in (verdict, scan, held):  # each failed once at t=0: due again at t=30
+      self.assertEqual(scan_events._off_tick(owner, key, lambda: None, now=0, until=until()), (True, None))
+    release = threading.Event()
+    self.assertEqual(scan_events._off_tick(owner, held, release.wait, now=30, until=time.monotonic()), (False, None))
+    self.assertEqual(scan_events._off_tick(owner, verdict, lambda: 1, now=30, until=until()), (False, None))  # slot held
+    release.set()
+    self._settle_threads()
+    ran = []
+    self.assertEqual(scan_events._off_tick(owner, scan, lambda: ran.append(scan), now=40, until=until()), (False, None))
+    self.assertEqual(scan_events._off_tick(owner, verdict, lambda: 1, now=40, until=until()), (True, 1))
+    self.assertEqual(ran, [])
+
+  def test_an_outcome_whose_call_settled_its_own_key_after_the_pass_is_dropped_once_no_sweep_asks_for_it(self):
+    owner = _owner()
+    job = _job()
+    scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=1)
+    _store_job(owner, job)
+    hset = owner.chainstore_hset
+
+    def slow_hset(hkey, key, value, **kwargs):
+      if key == "job-1":  # the intent drop lands after the pass stopped waiting
+        time.sleep(0.5)
+      return hset(hkey, key, value, **kwargs)
+    owner.chainstore_hset = slow_hset
+    self.assertEqual(scan_events.sweep(owner), 0)
+    self._settle_threads()
+    self.assertEqual(_stored_intents(owner), [])
+    state = scan_events._off_tick_state(owner)
+    self.assertEqual(len(state["ended"]), 1)  # nothing asks for that key again
+    scan_events.sweep(owner)
+    self.assertEqual(len(state["ended"]), 1)  # kept while it may still be taken
+    with patch.object(scan_events, "FORGET_SECONDS", 0):
+      scan_events.sweep(owner)
+    self.assertEqual(state["ended"], {})
+
   def test_a_request_anchor_thread_the_os_refuses_frees_its_slot(self):
     mock_plugin_modules()
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
