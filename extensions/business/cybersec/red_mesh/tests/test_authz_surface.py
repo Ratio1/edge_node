@@ -205,7 +205,6 @@ ENDPOINT_FIRST_ARGS = {
   'get_audit_log': 'limit',
   'stop_monitoring': 'job_id',
   'analyze_job': 'job_id',
-  'retry_job_attestation': 'job_id',
   'get_analysis': 'job_id',
   'llm_health': 'request_actor',
 }

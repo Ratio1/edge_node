@@ -793,12 +793,10 @@ class TestScanEventWiring(unittest.TestCase):
     harness = test_api.TestPhase1ConfigCID()
     for enabled in (False, True):
       plugin = harness._build_mock_plugin(job_id=f"job-{enabled}")
-      plugin._submit_redmesh_job_start_attestation = MagicMock(return_value={"tx_hash": "0xstart"})
       result = harness._launch_network(plugin, blockchain_attestation_enabled=enabled)
       self.assertNotIn("error", result)
       self.assertEqual([i["key"] for i in result["job_specs"]["anchor_intents"]], ["launched"])
       self.assertEqual(result["job_specs"]["anchor_intents"][0]["engagement_hash"], "e" * 64)
-      self.assertEqual(plugin._submit_redmesh_job_start_attestation.called, enabled)  # Ratio1 start attestation unchanged
 
   def test_a_network_launch_is_anchored_as_blackbox_by_the_sweep(self):
     owner, job = self._sweep_launch(test_api.TestPhase1ConfigCID(), test_api.TestPhase1ConfigCID()._launch_network)
@@ -851,7 +849,6 @@ class TestScanEventWiring(unittest.TestCase):
       self.assertEqual([i["key"] for i in intents], expected)
       if run_mode == "SINGLEPASS":
         self.assertEqual(job_specs["job_status"], "FINALIZED")
-        plugin._submit_redmesh_test_attestation.assert_called()  # Ratio1 end attestation still invoked
         if expected:
           self.assertTrue(intents[0]["report_cid"])
 
@@ -896,18 +893,16 @@ class TestScanToSink(unittest.TestCase):
       self.assertEqual(_body(owner, row)["report_sha256"], hashlib.sha256(raw).hexdigest(), run_mode)
       self.assertEqual(_body(owner, row)["report_cid"], cid)
 
-  def test_ratio1_attested_job_still_anchors_launched_and_completed_in_the_outbox(self):
+  def test_an_attestation_flagged_job_anchors_launched_and_completed_in_the_outbox(self):
     harness = test_api.TestPhase2PassFinalization()
     plugin, job_specs = harness._build_finalize_plugin(run_mode="SINGLEPASS")
     harness._configure_successful_pass_finalization(plugin, job_specs)
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xend"})  # the Ratio1 path
     job_specs["execution_binding"] = dict(BINDING)
     job_specs["blockchain_attestation_enabled"] = True
     owner = _owner()
     owner.ee_addr = job_specs["launcher"]
     scan_events.record_launched(owner, job_specs, workers={"0xai_node1": {}})
     harness._get_plugin_class()._maybe_finalize_pass(plugin)
-    plugin._submit_redmesh_test_attestation.assert_called()
     self.assertEqual(sorted(i["key"] for i in job_specs["anchor_intents"]), ["completed:1", "launched"])
     raw = b'{"stored": 1.5}'
     owner.get_file = lambda c, **kwargs: _report_file(self, raw)

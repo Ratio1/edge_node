@@ -5,7 +5,7 @@ attestation, nothing logged); it must now name its reason on the job timeline an
 Real: maybe_finalize_pass, the finalization ownership wrapper, PentesterApi01Plugin's
 _write_job_record / _normalize_job_record / _execution_operation_allowed, JobStateRepository
 (CStoreJobRunning coercion) over a JSON round-trip chainstore, reconcile_workers_from_live.
-Fake: the tenant service (records reauthorize calls), R1FS, attestation submit, LLM provider.
+Fake: the tenant service (records reauthorize calls), R1FS, LLM provider.
 """
 from copy import deepcopy
 import json
@@ -150,12 +150,11 @@ def _pass_report(owner):
 
 
 def _assert_refused_but_kept(owner, job, denials, reason):
-  assert owner.executor.submissions == [] and owner.attestations == []
+  assert owner.executor.submissions == []
   assert [(e["meta"]["operation"], e["meta"]["reason"], e["meta"]["pass_nr"]) for e in denials] == [
-    ("llm_analysis", reason, 1), ("attestation", reason, 1)]
+    ("llm_analysis", reason, 1)]
   # The scan finished: the job keeps its normal terminal status and its results (owner, 2026-11-20).
   assert job["job_status"] == "FINALIZED" and not job.get("failure_class")
-  assert (job["attestation_status"], job["attestation_failure_reason"]) == ("failed", reason)
   assert len(job["pass_reports"]) == 1
   report = _pass_report(owner)
   assert report["llm_failed"] is True and report["llm_failure_reason"] == "execution_authority_denied"
@@ -192,7 +191,7 @@ def test_a_rolled_back_replica_names_identity_mismatch():
   _assert_refused_but_kept(owner, job, denials, "identity_mismatch")
 
 
-def test_an_allowed_pass_logs_no_denial_and_submits_the_attestation():
+def test_an_allowed_pass_logs_no_denial_and_finalizes():
   owner = RealStoreOwner()
   _finish_via_live(owner, [WORKERS[0:2], WORKERS[2:4], WORKERS[4:6], WORKERS[6:8], WORKERS[8:9]])
   finalization.maybe_finalize_pass(owner)
@@ -200,8 +199,7 @@ def test_an_allowed_pass_logs_no_denial_and_submits_the_attestation():
   finalization.maybe_finalize_pass(owner)
   job = owner.job
   assert not [e for e in job["timeline"] if e["type"] == "execution_denied"]
-  assert len(owner.attestations) == 1 and job["job_status"] == "FINALIZED"
-  assert job["attestation_status"] == "submitted"
+  assert job["job_status"] == "FINALIZED"
 
 
 class _ReasonOwner:

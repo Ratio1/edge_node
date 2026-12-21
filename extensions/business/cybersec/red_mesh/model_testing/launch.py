@@ -605,28 +605,6 @@ def launch_model_test(
     engagement_stop_generation=(engagement or {}).get("stop_all_generation"),
     execution_binding=execution_binding,
   ).to_dict()
-  if blockchain_attestation_enabled:
-    submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)
-    try:
-      redmesh_job_start_attestation = (
-        submit_start_attestation(job_id, job_specs, workers)
-        if callable(submit_start_attestation)
-        else None
-      )
-    except Exception as exc:
-      return {
-        "error": "attestation_failed",
-        "detail": f"Blockchain attestation is required but the model-test start attestation failed: {exc}",
-      }
-    if not (
-      isinstance(redmesh_job_start_attestation, dict)
-      and redmesh_job_start_attestation.get("tx_hash")
-    ):
-      return {
-        "error": "attestation_failed",
-        "detail": "Blockchain attestation is required but the model-test start attestation failed.",
-      }
-    job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
   _emit_timeline(
     owner,
     job_specs,

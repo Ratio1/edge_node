@@ -3120,7 +3120,6 @@ class TestPhase16ScanMetrics(unittest.TestCase):
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
     plugin._summarize_worker_findings = MagicMock(return_value=(0, {}, []))
     plugin._get_job_config = MagicMock(return_value={})
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
     plugin._emit_timeline_event = MagicMock()

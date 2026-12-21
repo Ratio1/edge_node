@@ -85,6 +85,8 @@ def _classify(exc):
     return SinkDuplicate()
   if any(selector in text for selector in _PERMANENT):
     return SinkReverted(type(exc).__name__)
+  if "insufficient funds" in text:
+    return SinkTransientError("insufficient_funds")  # the wallet needs ETH: a hint, never the RPC text
   return SinkTransientError(type(exc).__name__)
 
 

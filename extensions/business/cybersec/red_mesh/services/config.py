@@ -139,6 +139,8 @@ DEMO_ATTESTATION_NETWORKS = ("testnet", "devnet")
 DEFAULT_DEMO_ATTESTATION_CONFIG = {
   "ENABLED": False,
   "PRIVATE_KEY": "",
+  "REGISTRY_ADDRESS": "",  # RM-345: the Demo wallet's registry on Base Sepolia
+  "RPC_URL": "",  # empty: the public Base Sepolia RPC
   "NETWORK": "testnet",
   "RETRIES": 2,
   "SETTLE_SECONDS": 5.0,
@@ -540,9 +542,12 @@ def get_demo_attestation_config(owner):
       settle_seconds = float(merged.get("SETTLE_SECONDS", defaults["SETTLE_SECONDS"]))
     except (TypeError, ValueError):
       settle_seconds = defaults["SETTLE_SECONDS"]
+    text = lambda name: merged[name].strip() if isinstance(merged.get(name), str) else ""
     return {
       "ENABLED": config_flag(merged.get("ENABLED"), defaults["ENABLED"]),
       "PRIVATE_KEY": private_key,
+      "REGISTRY_ADDRESS": text("REGISTRY_ADDRESS"),
+      "RPC_URL": text("RPC_URL"),
       "NETWORK": network,
       "RETRIES": max(retries, 1),
       "SETTLE_SECONDS": settle_seconds if settle_seconds >= 0 else defaults["SETTLE_SECONDS"],
