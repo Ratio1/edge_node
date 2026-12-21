@@ -62,6 +62,20 @@ def stored_report_sha256(owner, report_cid):
     return hashlib.sha256(handle.read()).hexdigest()
 
 
+def stop_view(job_id, event_key, display):
+  """The public face of a stopped row, built from trusted parts only: the stop type through the allowlist (else
+  UNKNOWN), the pass from the display (a whole number) or the key's last segment (digits only), and the key rebuilt from
+  the job id. Whatever else a legacy key or display holds is never returned."""
+  stop_type = display.get("stopType")
+  stop_type = stop_type if stop_type in STOP_TYPES else "UNKNOWN"
+  pass_nr = display.get("pass")
+  if type(pass_nr) is not int or pass_nr < 0:
+    tail = event_key.rsplit(":", 1)[-1]
+    pass_nr = int(tail) if tail.isdigit() and len(tail) < 10 else None
+  return {"eventKey": _event_key(job_id, f"stopped:{stop_type}:{pass_nr or 0}"), "stopType": stop_type,
+          **({"pass": pass_nr} if pass_nr is not None else {})}
+
+
 def job_anchors(owner, tenant_id, job_id):
   """The scan anchors of one job (launched, stopped, completed, verdict) as wire dicts, in lifecycle order
   (event type, then pass, then revision). One read of the tenant's outbox, filtered by the job's event-key prefix
@@ -80,9 +94,12 @@ def job_anchors(owner, tenant_id, job_id):
       continue
     display = row.get("display")
     created = row.get("created_at")
+    display = display if isinstance(display, dict) else {}
+    if name == "stopped":  # only trusted parts: a stored key or stop type may carry caller text (legacy rows)
+      stop = stop_view(job_id, event_key, display)
+      event_key, display = stop["eventKey"], {"stopType": stop["stopType"], **({"pass": stop["pass"]} if "pass" in stop else {})}
     found.append({"eventType": name, "eventKey": event_key, **dto,
-                  **({"createdAt": _iso(created)} if isinstance(created, int) else {}),
-                  **(display if isinstance(display, dict) else {})})
+                  **({"createdAt": _iso(created)} if isinstance(created, int) else {}), **display})
   found.sort(key=lambda a: (_ORDER.index(a["eventType"]), a.get("pass") or 0, a.get("revision") or 0, a["eventKey"]))
   return found
 
@@ -194,14 +211,15 @@ def _unpin_archived_report(owner, report_cid):
     owner.P(f"[ATTESTATION] pass report {report_cid} not unpinned: {type(exc).__name__}", color='y')
 
 
-def _decisions(repo, job_id, latest_row):
+def _decisions(repo, job_id, rows):
   """Every stored reviewer decision of the job as {(pass, revision): (verdict, decided at)}: the audit log (one entry
-  per decision, written with the review row) plus the latest row, in case a crash fell between the row and its audit
-  entry. The audit entry's time wins, so every sweep derives the same event time for one decision."""
+  per decision, written with the review row) plus every pass's row, in case a crash or a failed audit write left a
+  row with no audit entry (an older pass too: a monitor may complete a newer pass before the sweep). The audit entry's time wins, so every sweep derives the same event time for one decision."""
   from ..services.report_review import EVENT_APPROVED, EVENT_REJECTED  # lazy: report_review imports this module
   decisions = {}
-  if latest_row is not None and latest_row.state in ("approved", "rejected"):
-    decisions[(latest_row.pass_nr, int(latest_row.review_revision))] = (latest_row.state, latest_row.decided_at)
+  for row in rows:
+    if row.state in ("approved", "rejected"):
+      decisions[(row.pass_nr, int(row.review_revision))] = (row.state, row.decided_at)
   for entry in repo.get_report_review_audit(job_id):
     if entry.get("event_type") in (EVENT_APPROVED, EVENT_REJECTED):
       at = entry.get("timestamp") or decisions.get((int(entry["pass_nr"]), int(entry["review_revision"])), (None, None))[1]
@@ -221,8 +239,8 @@ def _anchor_verdicts(owner, repo, job_specs):
   if known_anchor(owner, tenant_id, launched, repo.get_attest(tenant_id, launched)) is None:
     return 0  # launched with no key (no backfill), or its launch anchor still owed: no verdict anchor yet
   queued = 0
-  for (pass_nr, revision), (verdict, at) in sorted(_decisions(repo, job_id, repo.get_report_review_model(
-      job_id, _latest_pass_nr(job_specs))).items()):
+  for (pass_nr, revision), (verdict, at) in sorted(_decisions(repo, job_id, repo.list_job_report_review_models(
+      job_id, _latest_pass_nr(job_specs)).values()).items()):
     key = f"verdict:{pass_nr}:{revision}"
     event_key = _event_key(job_id, key)
     if known_anchor(owner, tenant_id, event_key, repo.get_attest(tenant_id, event_key)) is not None:

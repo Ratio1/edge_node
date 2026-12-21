@@ -233,6 +233,22 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)  # anchored once
     self.assertEqual(_anchors(owner, event_type=9), [])  # pass 2 ends later; the verdict never pointed at completed:1
 
+  def test_an_older_pass_verdict_whose_audit_write_failed_still_anchors_after_a_newer_pass_completes(self):
+    from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewState
+    owner = _owner()
+    job = _job(job_status="RUNNING", run_mode="CONTINUOUS_MONITORING", pass_count=1)
+    _store_job(owner, job)
+    scan_events.anchor_scan_event(owner, job, "launched", {"engagement_hash": "", "scan_type": "network", "nodes": [],
+                                                           "ips": []}, key="launched", occurred_at="2026-12-19T00:00:00Z")
+    # pass 1's verdict row replicated, its audit entry write failed (none stored)
+    JobStateRepository(owner).put_report_review(ReportReviewState(
+      job_id="job-1", pass_nr=1, state="approved", review_revision=1, reviewer="bob", decided_at="2026-12-20T00:00:00Z"))
+    job["pass_count"] = 2  # pass 2 completed before any sweep: the latest pass is now 2
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 1)
+    self.assertEqual([_body(owner, row)["pass"] for row in _anchors(owner, event_type=10)], [1])
+    self.assertEqual(scan_events.sweep(owner), 0)
+
   def test_a_scan_launched_before_the_key_gets_no_verdict_anchor_after_the_key_is_configured(self):
     owner = _owner()  # the key is configured now; the job was launched without one, so it has no launch anchor
     job = _job(job_status="FINALIZED")

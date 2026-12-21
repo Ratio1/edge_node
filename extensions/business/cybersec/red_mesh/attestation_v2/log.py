@@ -12,13 +12,13 @@ from ..repositories import JobStateRepository
 from ..tenancy.engagements import valid_engagement_id
 from . import codes
 from .outbox import attestation_dto
-from .scan_events import STOP_TYPES
+from .scan_events import stop_view
 
 MAX_LIMIT = 100
 # the display keys each event shows, by (category, kind): what Navigator renders (`parseDisplay`), nothing else
 _DISPLAY_KEYS = {("signed_report", "uploaded"): ("pass", "revision"), ("scan", "stopped"): ("pass", "stopType"),
                  ("scan", "completed"): ("pass",), ("review", "verdict"): ("pass", "revision", "verdict")}
-_DISPLAY_ENUMS = {"stopType": ("SOFT", "HARD"), "verdict": ("approved", "rejected")}
+_DISPLAY_ENUMS = {"stopType": ("SOFT", "HARD", "UNKNOWN"), "verdict": ("approved", "rejected")}
 _NAMES = {kind: {code: name for name, code in table.items()}
           for kind, table in (("category", codes.CATEGORY), ("event", codes.EVENT_TYPE), ("item", codes.ITEM_TYPE))}
 _PUBLIC_CATEGORIES = ("agreement", "signed_report", "scan", "review", "qualification")
@@ -60,12 +60,13 @@ def _public_row(event_key, row, rows, jobs):
   elif category in _JOB_CATEGORIES:
     binding = (jobs.get(subject) or {}).get("execution_binding")
     engagement = binding.get("engagement_id") if isinstance(binding, dict) else None
-  display = _display(row.get("display"), category, event)
+  shown_display = row.get("display")
   if (category, event) == ("scan", "stopped"):
-    # A row anchored before the stop-type allowlist can carry caller text in its key: show it as UNKNOWN.
-    head, stop_type, pass_nr = event_key.rsplit(":", 2) if event_key.count(":") >= 2 else (event_key, "", "")
-    if stop_type and stop_type not in STOP_TYPES:
-      event_key = f"{head}:UNKNOWN:{pass_nr}"
+    # A row anchored before the stop-type allowlist can carry caller text in its key or display: rebuild both.
+    stop = stop_view(subject, event_key, shown_display if isinstance(shown_display, dict) else {})
+    event_key = stop.pop("eventKey")
+    shown_display = stop
+  display = _display(shown_display, category, event)
   return {"eventKey": event_key, "category": category, "kind": event, "itemType": _NAMES["item"][item],
           "subjectId": subject, **({"engagementId": engagement} if valid_engagement_id(engagement) else {}),
           **({"jobId": subject} if category in _JOB_CATEGORIES else {}),
