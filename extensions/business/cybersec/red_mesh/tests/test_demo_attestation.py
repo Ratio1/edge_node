@@ -24,9 +24,12 @@ class _Sink:
     return self.answer() if callable(self.answer) else self.answer
 
 
-def _host(attestation=None, demo=None):
+def _host(attestation=None, demo=None, store=None):
   class MockHost:
+    cfg_instance_id = "jobs"
+
     def __init__(self):
+      self.store = {} if store is None else store
       self.cfg_attestation = attestation if attestation is not None else {
         "ENABLED": True, "PRIVATE_KEY": "0xlive", "RETRIES": 2}
       if demo is not None:
@@ -38,6 +41,13 @@ def _host(attestation=None, demo=None):
     def P(self, *_args, **_kwargs):
       return None
 
+    def chainstore_hget(self, hkey, key, **_kwargs):
+      return self.store.get((hkey, key))
+
+    def chainstore_hset(self, hkey, key, value, **_kwargs):
+      self.store[(hkey, key)] = value
+      return True
+
   return MockHost()
 
 
@@ -47,10 +57,10 @@ class _Postponed:
     self.method_kwargs = method_kwargs
 
 
-def _bridge_host(demo=None, attestation=None):
+def _bridge_host(demo=None, attestation=None, store=None):
   from extensions.business.cybersec.red_mesh.services import demo_attestation
 
-  host = _host(attestation=attestation, demo=demo if demo is not None else {
+  host = _host(attestation=attestation, store=store, demo=demo if demo is not None else {
     "ENABLED": True, "PRIVATE_KEY": DEMO_KEY, "REGISTRY_ADDRESS": REGISTRY, "SETTLE_SECONDS": 0})
   host.create_postponed_request = lambda solver_method, method_kwargs: _Postponed(solver_method, method_kwargs)
   host.solve_postponed_demo_attestation = lambda pending_id: demo_attestation.solve_demo_attestation(host, pending_id)
@@ -130,13 +140,29 @@ class TestDemoAttestationBridge(unittest.TestCase):
                               "network": "base-sepolia", "signer": "0xsender"})
     self.assertNotIn(DEMO_KEY, str(result))
 
-  def test_every_demo_record_has_its_own_hash_and_complete_is_a_completed_anchor(self):
+  def test_a_repeated_event_of_a_job_answers_the_first_send_and_never_anchors_twice(self):
+    from extensions.business.cybersec.red_mesh.services import demo_attestation
     host = _bridge_host()
-    _resolve(_submit(host, event="complete", vulnerability_score=250))
-    _resolve(_submit(host, event="complete", vulnerability_score=250))
-    first, second = host._demo_attestation_sink.sends
-    self.assertEqual(first[1:], (3, 9, 9))  # scan / completed / blackbox
-    self.assertNotEqual(first[0], second[0])  # a random salt per record: never AlreadyAttested
+    first = _resolve(_submit(host, event="complete", vulnerability_score=250))
+    (sent,) = host._demo_attestation_sink.sends
+    self.assertEqual(sent[1:], (3, 9, 9))  # scan / completed / blackbox
+    self.assertEqual(_resolve(_submit(host, event="complete", vulnerability_score=90)), first)
+    restarted = _bridge_host(store=host.store)  # same CStore, a fresh process
+    self.assertEqual(_resolve(_submit(restarted, event="complete")), first)
+    self.assertEqual(restarted._demo_attestation_sink.sends, [])
+    queued = _bridge_host()  # a repeat queued behind the first send, before it was recorded
+    with patch.object(demo_attestation.time, "sleep"):
+      one, two = _submit(queued, event="complete"), _submit(queued, event="complete")
+      self.assertEqual(_resolve(one)["tx_hash"], _resolve(two)["tx_hash"])
+    self.assertEqual(len(queued._demo_attestation_sink.sends), 1)
+    self.assertEqual(len(_resolve(_submit(queued, event="start")) and queued._demo_attestation_sink.sends), 2)
+
+  def test_an_event_already_on_chain_without_a_record_here_is_refused_not_resent(self):
+    from extensions.business.cybersec.red_mesh.attestation_v2.sink import SinkDuplicate
+    host = _bridge_host()
+    host._demo_attestation_sink.error = SinkDuplicate("00" * 32)
+    result = _resolve(_submit(host))
+    self.assertEqual((result["status_code"], result["error_class"]), (502, "already_attested"))
 
   def test_refusals_happen_before_any_submit(self):
     cases = (

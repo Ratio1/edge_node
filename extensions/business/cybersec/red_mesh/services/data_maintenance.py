@@ -318,6 +318,7 @@ class Inventory:
       names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}"])
     names.append(f"{self._instance}:attest:rows")  # RM-337: every anchor row of the deployment, a deleted tenant's too
     names.append(f"{self._instance}:attest:sender")  # RM-345: the lease of the node that sends the anchors
+    names.append(f"{self._instance}:demo:attest")  # RM-345: each Demo (job, event) already sent
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
     names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
