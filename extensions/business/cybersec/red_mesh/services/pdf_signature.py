@@ -37,13 +37,15 @@ class SignatureRefused(Exception):
 
 
 def _inflates_within_budget(raw):
-  """The decode budget for a pyHanko without decode limits (before 0.26): False when one Flate stream inflates past
-  `MAX_STREAM_BYTES`, or all of them together past `MAX_DOCUMENT_BYTES` plus the file size. Image streams are not
-  counted: the signature check never decodes them, and a scanned contract is mostly images. Flate only; a stream
-  under another filter is not measured."""
+  """The decode budget for a pyHanko without decode limits (before 0.26): False when one object stream or
+  cross-reference stream inflates past `MAX_STREAM_BYTES`, or all of them together past `MAX_DOCUMENT_BYTES` plus
+  the file size. Only these two kinds are measured: the reader inflates them to find any object, while the
+  signature check leaves page content, fonts and images packed, so a large valid document is not refused.
+  Flate only; a stream under another filter is not measured."""
   budget = MAX_DOCUMENT_BYTES + len(raw)
   for found in _STREAM.finditer(raw):
-    if b"/Image" in raw[max(0, raw.rfind(b"obj", 0, found.start())):found.start()]:
+    head = raw[max(0, raw.rfind(b"obj", 0, found.start())):found.start()]
+    if b"/ObjStm" not in head and b"/XRef" not in head:
       continue
     end = raw.find(b"endstream", found.end())
     try:
