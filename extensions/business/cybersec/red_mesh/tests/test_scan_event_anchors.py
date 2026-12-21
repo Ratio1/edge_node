@@ -347,6 +347,40 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(warnings, [])
     self.assertLessEqual(owner.P.call_count, 1)  # at most one note per job per process
 
+  def test_a_purge_keeps_the_job_until_its_owed_verdict_anchor_is_written(self):
+    owner = _owner()
+    owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    owner._log_audit_event = MagicMock()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._decide(owner, job, 1, 1)
+    owner.store["r1fs"]["QmSigned"] = {}
+    owner.chainstore_hset("jobs:report_signed", "job-1:1:1", {
+      "job_id": "job-1", "tenant_id": TENANT, "pass_nr": 1, "revision": 1, "cid": "QmSigned", "sha256": "0" * 64,
+      "uploaded_at": "2026-12-20T00:00:00Z", "signers": [], "anchor_state": "pending"})
+    add_json, owner.add_json = owner.add_json, lambda payload, **kwargs: None  # R1FS down: no anchor body stored
+    result = control.purge_job(owner, "job-1")
+    self.assertEqual((result["status"], result["error_code"]), ("partial", "attestation_failed"))
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+    self.assertEqual(len(JobStateRepository(owner).get_report_review_audit("job-1")), 1)
+    owner.add_json = add_json  # R1FS back
+    self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+    self.assertEqual(len(_anchors(owner, event_type=10)), 1)
+    self.assertEqual([row["event_key"] for row in _anchors(owner) if row["category"] == 2], ["job-1:1:1"])
+
+
+  def test_a_force_purge_deletes_nothing_while_an_owed_intent_cannot_be_anchored(self):
+    owner = _owner()
+    job = _job(job_status="FINALIZED", pass_report_cid="QmPass")
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    _store_job(owner, job)
+    owner.store["r1fs"]["QmPass"] = {}
+    owner.add_json = lambda payload, **kwargs: None
+    errors = []
+    self.assertEqual(control._force_purge_job(owner, "job-1", job, errors), (0, 1))
+    self.assertEqual(errors[0]["detail"], "attestation_failed")
+    self.assertIn("QmPass", owner.store["r1fs"])
+
 
 class TestScanEventWiring(unittest.TestCase):
   """The steps record intents only, and a failing recorder leaves the step's result unchanged."""

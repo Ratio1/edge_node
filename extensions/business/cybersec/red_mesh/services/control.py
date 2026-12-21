@@ -13,6 +13,8 @@ from ..model_testing.constants import (
   is_model_test_job,
   selected_model_test_worker_addr,
 )
+from ..attestation_v2 import scan_events
+from ..attestation_v2.outbox import attestation_secret, list_anchors
 from ..attestation_v2.scan_events import record_stopped
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy import tenancy_namespace
@@ -21,7 +23,8 @@ from . import checkpoint
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
-from .report_upload import delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable, signed_report_cids, unlisted_signed_rows
+from .report_upload import (delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable, signed_report_cids,
+                            sweep_pending, unlisted_signed_rows)
 from .state_machine import is_terminal_job_status, set_job_status
 
 
@@ -53,6 +56,34 @@ def _delete_job_record(owner, job_id):
     delete_job_record(owner, job_id)
     return
   _job_repo(owner).delete_job(job_id)
+
+
+def _owed_anchors_written(owner, job_id, job_specs):
+  """PURGE-1: True once every anchor the job owes has its outbox row (its scan intents, its verdicts, its signed-report
+  revisions), so the purge may delete their sources. Without a key or a valid tenant binding nothing is owed (nothing
+  could ever anchor). Any other failure is False: the purge then deletes nothing and is retried."""
+  if attestation_secret(owner) is None:
+    return True
+  try:
+    tenant_id = scan_events._tenant_id(job_specs)
+  except ValueError:  # a corrupt binding: no anchor of this job can ever be written
+    tenant_id = None
+  if tenant_id is None:
+    return True
+  try:
+    job_specs = {**job_specs, "job_id": job_id}
+    if scan_events.settle(owner, job_specs):
+      return False
+    sweep_pending(owner, tenant_id, job_id, limit=None)
+    rows = owner.chainstore_hgetall(hkey=f"{owner.cfg_instance_id}:report_signed")
+    if not isinstance(rows, dict):
+      return False
+    anchored = {row.get("event_key") for row in list_anchors(owner, tenant_id, job_id)}
+    return all(key in anchored for key, row in rows.items() if str(key).startswith(f"{job_id}:")
+               and isinstance(row, dict) and row.get("tenant_id") == tenant_id)
+  except Exception as exc:  # noqa: BLE001 - fail closed: the sources stay
+    owner.P(f"[PURGE] Owed anchors of {job_id} not written: {type(exc).__name__}", color='r')
+    return False
 
 
 def _foreign_launcher_error(owner, job_id, job_specs, action):
@@ -205,6 +236,15 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
   if job_status not in (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED):
     if workers and any(not w.get("finished") for w in workers.values()):
       return {"status": "error", "error_code": "job_running", "detail": "Cannot purge a running job. Stop it first."}
+  if not _owed_anchors_written(owner, job_id, job_specs):
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 0,
+      "error_code": "attestation_failed",
+      "detail": "Owed anchors could not be written; nothing deleted, CStore kept for retry.",
+    }
 
   cids = set()
   evidence_cids = set()
@@ -562,6 +602,10 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
   """
   # RM-121: a pass's engagement-ledger artifact belongs to the engagement asset, not the job: a job
   # purge never deletes it (tenant delete does, continuous-monitoring.md §2.1).
+  if not _owed_anchors_written(owner, job_id, raw_payload if isinstance(raw_payload, dict) else {}):
+    errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
+                   "detail": "attestation_failed"})
+    return 0, 1
   cids = {c for c in _collect_cids_from_raw(raw_payload, skip=("pass_changes_cid",)) if isinstance(c, str)}
   try:
     signed_cids = set(signed_report_cids(owner, job_id))  # a refused delete keeps their rows: nothing else names the file

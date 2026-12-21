@@ -228,7 +228,7 @@ def _decisions(repo, job_id, rows):
 
 
 def _anchor_verdicts(owner, repo, job_specs):
-  """Write every stored decision of the job whose anchor does not exist yet; returns the number written.
+  """Write every stored decision of the job whose anchor does not exist yet; returns (written, still owed).
 
   The body names the job, pass, revision and verdict only: a completed anchor may never exist for that pass (a
   monitor completes on its last pass), so the verdict points at none."""
@@ -237,8 +237,8 @@ def _anchor_verdicts(owner, repo, job_specs):
   tenant_id = _tenant_id(job_specs)
   launched = _event_key(job_id, "launched")
   if known_anchor(owner, tenant_id, launched, repo.get_attest(tenant_id, launched)) is None:
-    return 0  # launched with no key (no backfill), or its launch anchor still owed: no verdict anchor yet
-  queued = 0
+    return 0, 0  # launched with no key (no backfill), or its launch anchor still owed: no verdict anchor yet
+  queued = left = 0
   for (pass_nr, revision), (verdict, at) in sorted(_decisions(repo, job_id, repo.list_job_report_review_models(
       job_id, _latest_pass_nr(job_specs)).values()).items()):
     key = f"verdict:{pass_nr}:{revision}"
@@ -248,7 +248,15 @@ def _anchor_verdicts(owner, repo, job_specs):
     row = anchor_scan_event(owner, job_specs, "verdict", {
       "pass": pass_nr, "verdict": verdict, "revision": revision}, key=key, occurred_at=at)
     queued += row is not None
-  return queued
+    left += row is None
+  return queued, left
+
+
+def settle(owner, job_specs):
+  """Write every anchor the job owes now (its intents, then its verdicts), for a purge about to delete their sources
+  (PURGE-1). Returns the number still owed; raises when a source cannot be read. Never changes the job record."""
+  left = sum(_anchor_intent(owner, job_specs, intent) is None for intent in job_specs.get("anchor_intents") or [])
+  return left + _anchor_verdicts(owner, JobStateRepository(owner), job_specs)[1]
 
 
 def sweep(owner):
@@ -282,7 +290,7 @@ def sweep(owner):
           owner.P(f"[ATTESTATION] job {job_id} has no tenant binding: scan anchors skipped")
         continue
       try:
-        queued += _anchor_verdicts(owner, repo, job_specs)
+        queued += _anchor_verdicts(owner, repo, job_specs)[0]
       except Exception as exc:  # unreadable row or CStore: checked again next cycle
         owner.P(f"[ATTESTATION] scan anchor verdict not re-derived: {type(exc).__name__}", color='y')
       if not job_specs.get("anchor_intents"):
