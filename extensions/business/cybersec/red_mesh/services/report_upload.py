@@ -313,6 +313,27 @@ _PUBLIC_FIELDS = ("job_id", "pass_nr", "revision", "sha256", "size_bytes", "file
                   "anchor_state")
 
 
+def _live_anchor_states(owner, tenant_id, listed):
+  """The listed revisions with a `queued` state replaced by where the anchor is now (`sent`, `anchored`, `failed`).
+
+  The stored `anchor_state` is the one the upload saw and is not written again when the drain sends the row, so the
+  console would show `queued` for an anchor that landed. One outbox read; a failed read leaves the stored state."""
+  if not any(row.get("anchor_state") == "queued" for row in listed):
+    return listed
+  from ..repositories import JobStateRepository
+  try:
+    anchors = JobStateRepository(owner).list_attest(tenant_id)
+  except Exception:  # noqa: BLE001 - listing never fails on the anchor
+    return listed
+  def live(row):
+    if row.get("anchor_state") != "queued":
+      return row
+    anchor = anchors.get(f"{row['job_id']}:{row['pass_nr']}:{row['revision']}")
+    status = anchor.get("status") if isinstance(anchor, dict) else None
+    return {**row, "anchor_state": status} if status in ("sent", "anchored", "failed") else row
+  return [live(row) for row in listed]
+
+
 def _public(row):
   """A revision as the console sees it, allowlisted: never the CID, the replay key, the tenant or the launcher node."""
   public = {key: row[key] for key in _PUBLIC_FIELDS if key in row}
@@ -538,7 +559,7 @@ def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
     except Exception as exc:  # noqa: BLE001 - listing never fails on the anchor
       if hasattr(owner, "P"):
         owner.P(f"signed report sweep failed: {type(exc).__name__}", color="r")
-  mine = [_public(row) for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id]
+  mine = _live_anchor_states(owner, tenant_id, [_public(row) for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id])
   reviewed = {pass_nr: _has_reviewed(owner, job_id, pass_nr) for pass_nr in {row["pass_nr"] for row in mine}}
   mine = [{**row, "hasReviewed": reviewed[row["pass_nr"]]} for row in mine]  # RM-345: the console shows "Original" before any download
   return {"status": "ok", "job_id": job_id,

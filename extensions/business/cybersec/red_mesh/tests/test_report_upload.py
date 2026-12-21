@@ -25,6 +25,7 @@ from extensions.business.cybersec.red_mesh.constants import RUN_MODE_CONTINUOUS_
 from extensions.business.cybersec.red_mesh.attestation_v2.body import link_hash
 from extensions.business.cybersec.red_mesh import report_identify
 from extensions.business.cybersec.red_mesh.services import report_upload
+from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 
 REAL = Path(__file__).parent / "fixtures" / "report-identity-assessment.pdf"
 REAL_SHA = "df7fedc5f5302e8dbc3b515970e67b37f652321bf57c929e89c413d2825b7a0d"
@@ -991,6 +992,14 @@ class TestAnchor(unittest.TestCase):
         listed = listing(fx, tenant)["signed_reports"]
       self.assertEqual([r["anchor_state"] for r in listed], ["queued"])
       self.assertEqual(len(anchors.calls), 1)
+
+  def test_a_queued_revision_is_listed_with_the_state_its_anchor_has_now(self):
+    with reviewer() as (fx, tenant), anchoring():
+      upload(fx, tenant, sign(build_report()), request_id="r-1")
+      for status, shown in (("queued", "queued"), ("sent", "sent"), ("anchored", "anchored"), ("failed", "failed")):
+        with mock.patch.object(JobStateRepository, "list_attest", return_value={"job-1:1:1": {"status": status}}):
+          self.assertEqual([r["anchor_state"] for r in listing(fx, tenant)["signed_reports"]], [shown])
+      self.assertEqual(row_state(fx), "queued")  # a read never rewrites the stored row
 
   def test_a_revision_whose_anchor_names_another_nodes_pdf_is_listed_as_mismatch(self):
     with reviewer() as (fx, tenant):
