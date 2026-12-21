@@ -165,6 +165,10 @@ def anchor_scan_event(owner, job_specs, event_type, payload, *, key, occurred_at
 
 def _anchor_intent(owner, job_specs, intent):
   event_type, key = intent["event_type"], intent["key"]
+  if event_type == "stopped" and intent.get("stop_type") not in STOP_TYPES:
+    # An intent recorded before the allowlist still carries caller text: anchor it as UNKNOWN, key included.
+    intent = {**intent, "stop_type": "UNKNOWN"}
+    key = f"stopped:UNKNOWN:{intent.get('pass_nr', 0)}"
   if event_type == "launched":
     payload = {"engagement_hash": intent.get("engagement_hash", ""), "scan_type": str(job_specs.get("scan_type") or ""),
                "nodes": intent.get("nodes", []), "ips": intent.get("ips", [])}

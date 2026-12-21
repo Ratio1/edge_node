@@ -336,11 +336,9 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       nis2_submission_ref=submission_ref,
       **_snapshot(reviewer, signer, job_specs),
     )
-    if review is not None and review.state in ("approved", "rejected") and not any(
-        entry.get("pass_nr") == review.pass_nr and entry.get("review_revision") == review.review_revision
-        for entry in repo.get_report_review_audit(job_id)):
-      # The decision this one replaces lost its audit entry (the append after its row failed). Written now, with the
-      # decision's own time, so the audit keeps every revision: the scan anchor sweep derives verdicts from it.
+    if review is not None and review.state in ("approved", "rejected"):
+      # Invariant: revision N+1 is filed only after revision N's audit write returned confirmed in this call (the
+      # anchor sweep derives verdicts from the audit). Re-written every time, never inferred from the local copy.
       _append_audit(repo, review, _event_for(review.state), review.decided_at)
     _write(owner, repo, state, _event_for(verdict), ledger)
     rows[latest] = state

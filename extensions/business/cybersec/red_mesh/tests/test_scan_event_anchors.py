@@ -122,6 +122,17 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual([i["key"] for i in job["anchor_intents"]], ["stopped:UNKNOWN:1"])
     self.assertEqual(job["anchor_intents"][0]["stop_type"], "UNKNOWN")
 
+  def test_a_pending_stop_intent_recorded_before_the_allowlist_is_anchored_as_unknown(self):
+    job = _job()
+    job["anchor_intents"] = [{"key": "stopped:ACCT-0x1234:1", "event_type": "stopped", "at": "2026-12-01T00:00:00Z",
+                              "stop_type": "ACCT-0x1234", "pass_nr": 1}]
+    owner = _owner()
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 1)
+    [row] = _anchors(owner)
+    self.assertEqual(row["event_key"], "scan:job-1:stopped:UNKNOWN:1")
+    self.assertNotIn("ACCT-0x1234", str(_full_body(owner, row)))
+
   def test_a_deployment_without_an_attestation_key_records_no_scan_intent(self):
     owner = _owner()
     owner.cfg_attestation = {"PRIVATE_KEY": ""}

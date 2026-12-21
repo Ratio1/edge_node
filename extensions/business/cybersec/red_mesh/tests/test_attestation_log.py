@@ -168,5 +168,6 @@ def test_a_stored_display_outside_the_known_keys_and_values_is_left_out():
     _seed(fixture, "scan:job-1:stopped:HARD:2", "scan", "stopped", "blackbox", "job-1", created=1_766_000_001,
           display={"stopType": "HARD", "pass": True})
     rows = {row["eventKey"]: row for row in _call(fixture)["data"]["rows"]}
-    assert "display" not in rows["scan:job-1:stopped:X:1"]
+    assert "display" not in rows["scan:job-1:stopped:UNKNOWN:1"]  # the key text is the caller's, shown as UNKNOWN
+    assert not any("X:1" in key for key in rows)
     assert rows["scan:job-1:stopped:HARD:2"]["display"] == {"stopType": "HARD"}

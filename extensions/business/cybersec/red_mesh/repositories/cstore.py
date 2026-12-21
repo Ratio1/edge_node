@@ -588,9 +588,12 @@ class JobStateRepository:
     else:
       payload = ReportReviewAuditEntry.from_dict(entry).to_dict()
     audit_log = list(self.get_report_review_audit(payload["job_id"]))
-    audit_log.append(payload)
+    if not any(row.get("pass_nr") == payload["pass_nr"] and row.get("review_revision") == payload["review_revision"]
+               for row in audit_log):
+      audit_log.append(payload)
+    # Idempotent: an entry already in the local copy is written again. Only this write's result confirms replication.
     if self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=payload["job_id"], value=audit_log) is not True:
-      raise ReportReviewStoreError("Report review audit write was not confirmed")  # the repair of a lost entry relies on it
+      raise ReportReviewStoreError("Report review audit write was not confirmed")
     return audit_log
 
   def delete_job_report_review(self, job_id):

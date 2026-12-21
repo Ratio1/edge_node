@@ -12,6 +12,7 @@ from ..repositories import JobStateRepository
 from ..tenancy.engagements import valid_engagement_id
 from . import codes
 from .outbox import attestation_dto
+from .scan_events import STOP_TYPES
 
 MAX_LIMIT = 100
 # the display keys each event shows, by (category, kind): what Navigator renders (`parseDisplay`), nothing else
@@ -60,6 +61,11 @@ def _public_row(event_key, row, rows, jobs):
     binding = (jobs.get(subject) or {}).get("execution_binding")
     engagement = binding.get("engagement_id") if isinstance(binding, dict) else None
   display = _display(row.get("display"), category, event)
+  if (category, event) == ("scan", "stopped"):
+    # A row anchored before the stop-type allowlist can carry caller text in its key: show it as UNKNOWN.
+    head, stop_type, pass_nr = event_key.rsplit(":", 2) if event_key.count(":") >= 2 else (event_key, "", "")
+    if stop_type and stop_type not in STOP_TYPES:
+      event_key = f"{head}:UNKNOWN:{pass_nr}"
   return {"eventKey": event_key, "category": category, "kind": event, "itemType": _NAMES["item"][item],
           "subjectId": subject, **({"engagementId": engagement} if valid_engagement_id(engagement) else {}),
           **({"jobId": subject} if category in _JOB_CATEGORIES else {}),
