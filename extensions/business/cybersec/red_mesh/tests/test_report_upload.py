@@ -317,6 +317,13 @@ class TestUpload(unittest.TestCase):
       self.assertEqual(base64.b64decode(download(fx, tenant, 1, 1)["content_b64"]), pdf_a)
       self.assertEqual(download(fx, tenant)["revision"], 2)
 
+  def test_a_revision_tombstoned_by_a_partial_purge_is_never_reused(self):
+    with reviewer() as (fx, tenant):
+      self.assertEqual(upload(fx, tenant, sign(build_report(label="a")), request_id="r-1")["revision"], 1)
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      fx.owner.chainstore_hset(hkey=hkey, key="job-1:1:1", value=None)  # tombstoned; the job record stays
+      self.assertEqual(upload(fx, tenant, sign(build_report(label="b")), request_id="r-2")["revision"], 2)
+
   def test_the_verdict_and_the_nis2_review_are_untouched(self):
     with reviewer() as (fx, tenant):
       before = {key: value for key, value in fx.store.data.items() if "report_review" in str(key[0])}

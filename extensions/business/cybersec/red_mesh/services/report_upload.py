@@ -266,6 +266,14 @@ def _revisions(owner, job_id, pass_nr):
                 key=lambda row: row["revision"])
 
 
+def _next_revision(owner, job_id, pass_nr, existing):
+  """G19: one past every revision ever written, tombstones included: `chainstore_hkeys` lists a tombstoned field, so a
+  revision a partial purge cleared (its outbox key still names the old PDF) is never handed to a new file."""
+  prefix = f"{job_id}:{pass_nr}:"
+  listed = [key[len(prefix):] for key in owner.chainstore_hkeys(hkey=_hkeys(owner)[1]) or [] if str(key).startswith(prefix)]
+  return max([*(int(rev) for rev in listed if rev.isdigit()), *(row["revision"] for row in existing)], default=0) + 1
+
+
 def _confirmed_downloads(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
   """Every confirmed recorded-hash entry (`sha256`, `actor`, `at`) of this file's prefixes, in recorded order. `timeout`
   bounds the one re-confirm write."""
@@ -352,7 +360,7 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       existing = _revisions(owner, job_id, pass_nr)
       matched = (_matched_download(owner, document.raw, job_id, pass_nr, tenant_id)
                  if identity["identified_by"] == "generated_hash" else None)
-      revision = existing[-1]["revision"] + 1 if existing else 1
+      revision = _next_revision(owner, job_id, pass_nr, existing)
       row = {"tenant_id": tenant_id, "job_id": job_id, "pass_nr": pass_nr, "revision": revision,
              "sha256": document.sha256_hex, "size_bytes": document.size_bytes, "filename": document.filename,
              "signers": signers, "uploaded_by": signer, "uploaded_at": _utc_timestamp(_owner_time(owner)),

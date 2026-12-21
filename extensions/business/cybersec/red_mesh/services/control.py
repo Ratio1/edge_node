@@ -235,9 +235,10 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
         if is_model_test_job(job_specs):
           worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "operator", "user")
+    stopping = job_specs.get("job_status") not in (JOB_STATUS_STOPPED, JOB_STATUS_FINALIZED)
     set_job_status(job_specs, JOB_STATUS_STOPPED)
-    # PURGE-1: the stop is owed an anchor like any hard stop; the purge below writes it before deleting the job.
-    record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
+    if stopping:  # PURGE-1: a transition to STOPPED is owed a HARD anchor; the purge below writes it before deleting the job
+      record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
     emit_lifecycle_event(
       owner,
@@ -544,7 +545,11 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   # Host-scoped triage outlives any one job (report-findings.md §Triage): only legacy job-keyed rows go.
   _job_repo(owner).legacy_delete_job_triage(job_id)
   _job_repo(owner).delete_job_rulebook_reviews(job_id)
-  _job_repo(owner).delete_job_report_review(job_id)
+  try:  # R5c: each review row is tombstoned after its own release check, read now; a row it cannot release stays an orphan
+    released = [row for row in _job_review_rows(owner, job_id) if _owed_anchors_written(owner, job_id, None, {}, [row])]
+  except AnchorsOwed:
+    released = []
+  _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in released])
   rows_state = delete_job_signed_reports(owner, job_id, signed_cids)
   if rows_state != "gone":
     # Never success: the job record stays, so the purge is retried and the rows go with it.

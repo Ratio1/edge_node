@@ -597,12 +597,11 @@ class JobStateRepository:
       raise ReportReviewStoreError("Report review audit write was not confirmed")
     return audit_log
 
-  def delete_job_report_review(self, job_id):
-    prefix = f"{job_id}:"
-    payload = self.owner.chainstore_hgetall(hkey=self._report_review_hkey) or {}
-    for key in list(payload if isinstance(payload, dict) else {}):
-      if isinstance(key, str) and (key == job_id or key.startswith(prefix)):
-        self.owner.chainstore_hset(hkey=self._report_review_hkey, key=key, value=None)
+  def delete_job_report_review(self, job_id, keys):
+    """Tombstone the review rows `keys` (the caller released each), a pre-2.0 row keyed by the job id, and the audit."""
+    listed = self.owner.chainstore_hgetall(hkey=self._report_review_hkey) or {}
+    for key in [*keys, *([job_id] if isinstance(listed, dict) and job_id in listed else [])]:
+      self.owner.chainstore_hset(hkey=self._report_review_hkey, key=key, value=None)
     self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=job_id, value=None)
     return
 

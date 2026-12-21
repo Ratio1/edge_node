@@ -387,6 +387,14 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertIsNone(JobStateRepository(owner).get_job("job-1"))
     self.assertEqual([row["event_key"] for row in _anchors(owner)], ["scan:job-1:stopped:HARD:1"])
 
+  def test_stop_and_delete_of_an_already_stopped_job_records_no_new_hard_stop(self):
+    owner = self._purgeable_owner()
+    owner.scan_jobs, owner.ee_addr, owner._emit_timeline_event = {}, "0xai_node1", MagicMock()
+    _store_job(owner, _job(job_status="STOPPED", job_pass=1, workers={"0xai_node1": {"finished": True}}))
+    with patch.object(control, "emit_lifecycle_event"), patch.object(control, "build_stop_info", return_value={}):
+      self.assertEqual(control.stop_and_delete_job(owner, "job-1")["status"], "success")
+    self.assertEqual(_anchors(owner), [])
+
   def test_purge_all_keeps_a_job_whose_owed_anchor_cannot_be_written(self):
     owner = self._purgeable_owner()
     job = _job(job_status="FINALIZED")
@@ -566,6 +574,29 @@ class TestVerdictRowRooted(unittest.TestCase):
       self.assertEqual(self._row(owner), row)
       audit = JobStateRepository(owner).get_report_review_audit("job-1")
       self.assertEqual([(a["review_revision"], a["state"]) for a in audit], [(1, "approved")])
+
+  def test_a_review_row_unreadable_at_the_settle_is_tombstoned_only_after_its_own_release_check(self):
+    owner = self._owner()
+    owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._launched(owner, job)
+    self._approve(owner)  # row 1 owes its verdict anchor
+    review_hkey, real = JobStateRepository(owner)._report_review_hkey, owner.chainstore_hgetall
+    reads = []
+
+    def hgetall(hkey, **kwargs):  # the settle's listing reads the row as None; later listings read it
+      rows = real(hkey, **kwargs)
+      if hkey == review_hkey and not reads:
+        reads.append(hkey)
+        return {key: None for key in rows}
+      return rows
+    owner.chainstore_hgetall = hgetall
+    with patch.object(scan_events, "anchor_verdict", return_value=None):  # the verdict anchor cannot be written
+      result = control.purge_job(owner, "job-1")
+    self.assertEqual(result["status"], "success", result)
+    self.assertIsNone(JobStateRepository(owner).get_job("job-1"))
+    self.assertIsNotNone(self._row(owner))
 
   def test_an_orphan_decision_row_is_anchored_by_the_row_sweep_and_deleted_only_after_its_anchor(self):
     owner = self._owner()
@@ -1079,6 +1110,16 @@ class TestSweepIsolation(unittest.TestCase):
     owner.hset_raises = ["job-1"]  # the job-record write of job-1 times out
     scan_events.sweep(owner)
     self.assertEqual(len(_anchors(owner, "job-2")), 1)
+
+  def test_a_stopped_intent_without_a_pass_does_not_block_the_next_intent(self):
+    owner = _owner()
+    job = _job()
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    broken = {"key": "stopped:HARD:0", "event_type": "stopped", "stop_type": "HARD"}  # no pass_nr
+    job["anchor_intents"] = [broken, *job["anchor_intents"]]
+    _store_job(owner, job)
+    self.assertEqual(scan_events.sweep(owner), 1)
+    self.assertEqual(_stored_intents(owner), [broken])
 
   def test_a_malformed_first_intent_is_dropped_an_unknown_kind_kept_and_the_valid_one_anchored(self):
     owner = _owner()

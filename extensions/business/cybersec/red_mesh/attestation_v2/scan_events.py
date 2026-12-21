@@ -369,7 +369,11 @@ def _sweep_job(owner, repo, job_id, job_specs):
     return 0
   left, queued = [], 0
   for intent in intents:
-    row = _anchor_intent(owner, job_specs, intent)
+    try:  # R8: one intent that cannot be anchored (a well-formed one missing a field) never stops the next
+      row = _anchor_intent(owner, job_specs, intent)
+    except Exception as exc:
+      owner.P(f"[ATTESTATION] scan intent of {job_id} not anchored: {type(exc).__name__}", color='y')
+      row = None
     if row is None:
       left.append(intent)
     elif row:

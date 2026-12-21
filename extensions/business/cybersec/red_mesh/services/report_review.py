@@ -135,7 +135,7 @@ def _reopened(review, nis2, blocked):
   ):
     return None
   return {
-    "review": review.to_dict(),
+    "review": _public(review),
     "code": "nis2_review_changed",
     "detail": {
       "approved_submission_revision": recorded["revision"] if recorded else None,
@@ -159,6 +159,16 @@ def _effective(owner, job_id, job_specs, review):
   return status, blocked, reopened
 
 
+# The response shape of a decision row: the storage copies (`attest_owed`, `tenant_id`, `launcher`, `item_type`) stay on the node.
+_PUBLIC_FIELDS = ("job_id", "pass_nr", "state", "review_revision", "reviewer", "note", "decided_at", "nis2_submission_ref",
+                  "contract_version", "reviewer_name", "reviewer_signature", "reviewer_org", "self_approved")
+
+
+def _public(review):
+  row = review.to_dict()
+  return {key: row[key] for key in _PUBLIC_FIELDS if key in row}
+
+
 def _view(owner, job_id, job_specs, rows):
   """The one read shape: the latest pass's verdict, the gate, and earlier passes as history."""
   latest_pass_nr = _latest_pass_nr(job_specs)
@@ -172,12 +182,12 @@ def _view(owner, job_id, job_specs, rows):
     "latest_pass_nr": latest_pass_nr,
     # A reopened approval is shown under `reopened`, not as the verdict; the
     # fence still follows the stored row's revision.
-    "review": review.to_dict() if review is not None and reopened is None else None,
+    "review": _public(review) if review is not None and reopened is None else None,
     "review_revision": review.review_revision if review is not None else 0,
     "can_approve": not blocked,
     "approve_blocked": blocked,
     "reopened": reopened,
-    "history": [rows[nr].to_dict() for nr in sorted(rows, reverse=True) if nr != latest_pass_nr],
+    "history": [_public(rows[nr]) for nr in sorted(rows, reverse=True) if nr != latest_pass_nr],
   }
 
 
