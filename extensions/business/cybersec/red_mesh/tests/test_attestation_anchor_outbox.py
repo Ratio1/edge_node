@@ -170,6 +170,39 @@ class TestOutbox(unittest.TestCase):
     self.assertEqual(known_anchor(FakeOwner(self.owner.store), "t1", "k", stale), sent)
     self.assertEqual(next(iter(self.rows().values())), sent)
 
+  def test_a_cached_key_whose_stored_row_changed_is_released_only_after_a_confirmed_re_put(self):
+    event(self.owner)  # confirmed here: the cache holds this value
+    changed = {**next(iter(self.rows().values())), "attempts": 1}
+    self.rows()[next(iter(self.rows()))] = changed  # another node's local-only write
+    self.owner.confirm_writes = False
+    self.assertIsNone(known_anchor(self.owner, "t1", "k", changed))
+
+  def test_a_cold_cache_with_two_differing_reads_answers_none(self):
+    row = event(self.owner)
+    reader = FakeOwner(self.owner.store)
+    reads = iter([{**row, "attempts": 1}, {**row, "attempts": 2}])
+    reader.chainstore_hget = lambda hkey, key, **kwargs: next(reads)
+    reader.confirm_writes = False
+    self.assertIsNone(known_anchor(reader, "t1", "k", row))
+
+  def test_a_sent_row_with_a_tx_hash_is_answered_without_a_write(self):
+    event(self.owner)
+    drain(self.owner, self.sink)
+    sent = dict(next(iter(self.rows().values())))
+    reader = FakeOwner(self.owner.store)
+    self.assertEqual(known_anchor(reader, "t1", "k", sent), sent)
+    self.assertEqual(reader.chainstore_hset_calls, 0)
+
+  def test_a_failed_row_whose_re_put_is_not_confirmed_answers_none(self):
+    self.owner.confirm_writes, self.owner.store_unconfirmed = False, True
+    with self.assertRaises(AttestationStoreError):
+      event(self.owner)  # an unconfirmed queued row
+    self.sink.revert = True
+    drain(self.owner, self.sink)  # the sink refuses: the failed row lands here only, the put answers False
+    failed = next(iter(self.rows().values()))
+    self.assertEqual(failed["status"], "failed")
+    self.assertIsNone(known_anchor(self.owner, "t1", "k", failed))
+
   def test_a_row_erased_while_drain_sends_it_is_not_brought_back(self):
     event(self.owner, account_id="acc")
     owner = self.owner

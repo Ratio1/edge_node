@@ -65,29 +65,45 @@ def drop_owed(owner, tenant_id, event_key):
 
 
 def _confirmed(owner):
-  """(tenant, event key) of the rows this process wrote, confirmed; a restart forgets them, so it writes them again."""
-  return owner.__dict__.setdefault("_attest_confirmed", set())
+  """{(tenant, event key): row value} of the rows this process wrote or re-put, confirmed; a restart forgets them."""
+  return owner.__dict__.setdefault("_attest_confirmed", {})
+
+
+def _confirm_anchor(owner, tenant_id, event_key, row):
+  """`known_anchor`, except that a re-put not confirmed raises."""
+  if not _is_row(row):
+    return None
+  if _confirmed(owner).get((tenant_id, str(event_key))) == row:
+    return row
+  store = JobStateRepository(owner)
+  for _ in range(2):  # a read that differs from `row` gets one more round
+    current = store.get_attest(tenant_id, event_key)
+    if not _is_row(current):
+      return None
+    if current["status"] in (SENT, ANCHORED):
+      return current  # the sink accepted the event: released as read, never written over
+    if current == row:
+      store.put_attest(tenant_id, event_key, row)
+      _confirmed(owner)[(tenant_id, str(event_key))] = row
+      return row
+    row = current
+  return None
 
 
 def known_anchor(owner, tenant_id, event_key, row):
-  """The event's anchor when `row` (a value read for its field, possibly a while ago) is one, else None (no anchor yet).
+  """The event's anchor when `row` (a value read for its field, possibly a while ago) is one and is confirmed, else
+  None (no release evidence: no anchor yet, or one not confirmed).
 
-  Unless this process has seen the row confirmed (a write that timed out may be local only), the field is read again
-  and written back only when it still holds exactly `row`: a row another writer advanced (sent, a tx hash) or erased
-  since `row` was read is never written over. The advanced row is answered as it is; an erased one answers None.
+  A hit needs `row` equal to the value this process confirmed for the key. Else the field is read again: a sent or
+  anchored row is answered as read; a queued or failed row equal to the read is written back and answered only when
+  that write is confirmed (a failed row may be a drain write that landed locally only); a read that differs gets one
+  more round; an erased row answers None.
   simplicity: read-then-write is not atomic in CStore, a send landing between the two is overwritten by the identical
   pre-send copy for one tick; revisit when CStore has a compare-and-set."""
-  if not _is_row(row):
+  try:
+    return _confirm_anchor(owner, tenant_id, event_key, row)
+  except AttestationStoreError:
     return None
-  if (tenant_id, str(event_key)) in _confirmed(owner):
-    return row
-  store = JobStateRepository(owner)
-  current = store.get_attest(tenant_id, event_key)
-  if current != row:
-    return current if _is_row(current) else None
-  store.put_attest(tenant_id, event_key, row)
-  _confirmed(owner).add((tenant_id, str(event_key)))
-  return row
 
 
 def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_type, item_type, payload, occurred_at,
@@ -110,7 +126,7 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   if secret is None:
     return None
   store = JobStateRepository(owner)
-  row = known_anchor(owner, tenant_id, event_key, store.get_attest(tenant_id, event_key))  # validates the tenant first
+  row = _confirm_anchor(owner, tenant_id, event_key, store.get_attest(tenant_id, event_key))  # validates the tenant first
   if row is not None:
     return row
   codes_ = (codes.resolve(codes.CATEGORY, category), codes.resolve(codes.EVENT_TYPE, event_type),
@@ -130,7 +146,7 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
         artifacts.delete(cid, purge=True)  # the row names the other writer's body: ours would be an orphan
       except Exception:
         pass  # best effort, as below
-    return known_anchor(owner, tenant_id, event_key, raced)
+    return _confirm_anchor(owner, tenant_id, event_key, raced)
   try:
     row = store.put_attest(tenant_id, event_key, {
       "hash": hash_hex, "cid": cid, "tx_hash": None, "status": QUEUED, "attempts": 0, "last_error": None,
@@ -148,7 +164,7 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
     except Exception:
       pass  # best effort; the write error is the one to report
     raise
-  _confirmed(owner).add((tenant_id, str(event_key)))
+  _confirmed(owner)[(tenant_id, str(event_key))] = row
   return row
 
 
@@ -208,7 +224,7 @@ def erase_person(owner, tenant_id, account_id):
     store.put_attest(tenant_id, event_key, {**current, "status": FAILED, "erasing": True})
     artifacts.delete(current["cid"], raise_on_error=True, purge=True)
     store.delete_attest(tenant_id, event_key)
-    _confirmed(owner).discard((tenant_id, str(event_key)))
+    _confirmed(owner).pop((tenant_id, str(event_key)), None)
     erased += 1
   return erased
 
