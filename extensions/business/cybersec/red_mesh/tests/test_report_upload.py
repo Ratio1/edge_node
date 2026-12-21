@@ -1611,6 +1611,22 @@ class TestLauncherOnlyUpload(unittest.TestCase):
       row = fx.owner.chainstore_hget(hkey=f"{fx.owner.cfg_instance_id}:report_signed", key="job-1:1:1")
       self.assertEqual(row["launcher"], "node-a")
 
+  def test_a_heal_list_on_a_node_that_did_not_launch_the_job_anchors_and_writes_nothing(self):
+    with reviewer() as (fx, tenant):
+      with anchoring(fail=True):
+        upload(fx, tenant, sign(build_report()), request_id="r-1")  # the row stays pending
+      fx.owner.ee_addr = "another-node"
+      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset") as writes:
+        self.assertEqual([r["anchor_state"] for r in listing(fx, tenant)["signed_reports"]], ["pending"])
+        self.assertEqual((anchors.calls, writes.call_count), ([], 0))
+      self.assertEqual(row_state(fx), "pending")
+
+  def test_signed_report_list_and_download_never_show_the_launcher_node(self):
+    with reviewer() as (fx, tenant):
+      upload(fx, tenant, sign(build_report()), request_id="r-1")
+      self.assertNotIn("launcher", listing(fx, tenant)["signed_reports"][0])
+      self.assertNotIn("launcher", download(fx, tenant))
+
 
 if __name__ == "__main__":
   unittest.main()

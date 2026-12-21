@@ -284,9 +284,14 @@ def _matched_download(owner, raw, job_id, pass_nr, tenant_id, timeout=None):
   return next(iter(_confirmed_downloads(owner, raw, job_id, pass_nr, tenant_id, timeout)), None)
 
 
+_PUBLIC_FIELDS = ("job_id", "pass_nr", "revision", "sha256", "size_bytes", "filename", "signers", "uploaded_by",
+                  "uploaded_at", "identified_by", "unchanged", "download_recorded", "matched_by", "matched_at",
+                  "anchor_state")
+
+
 def _public(row):
-  """A revision as the console sees it: never the CID or the replay key."""
-  public = {key: value for key, value in row.items() if key not in ("cid", "request_id", "request_ids", "tenant_id")}
+  """A revision as the console sees it, allowlisted: never the CID, the replay key, the tenant or the launcher node."""
+  public = {key: row[key] for key in _PUBLIC_FIELDS if key in row}
   public.setdefault("anchor_state", "pending")  # a row accepted before the anchor has none
   return public
 
@@ -461,7 +466,13 @@ def sweep_pending(owner, tenant_id, job_id=None, limit=SWEEP_LIMIT):
 
 def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
   """Every revision of the job's signed reports, newest pass first; the caller's tenant's rows only.
-  With `heal` (a caller who may upload) pending revisions are anchored first; otherwise the list is a pure read."""
+  With `heal` (a caller who may upload) pending revisions are anchored first, and only on the job's launcher (R10: the
+  job record's `launcher`, else a row's copy; neither: any node, L-legacy). Otherwise the list is a pure read."""
+  if heal:
+    job = owner._get_job_from_cstore(job_id)
+    launcher = (job.get("launcher") if isinstance(job, dict)
+                else next((row.get("launcher") for row in _job_rows(owner, job_id) if row.get("launcher")), None))
+    heal = not launcher or launcher == getattr(owner, "ee_addr", None)
   if heal:
     try:
       sweep_pending(owner, tenant_id, job_id, LIST_SWEEP_LIMIT)
