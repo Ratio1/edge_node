@@ -872,6 +872,14 @@ class TestAnchorInputsAndScope(_AnchorCase):
     refused(self, self.plugin.suspend_engagement(self.actor, tenant_id, stuck, "why"), 503, "unavailable")
     self.assertIn("%s:ed_1:activated:1" % stuck, self.failed_keys())
 
+  def test_a_deployment_without_a_key_shows_a_disabled_anchor_on_the_engagement_view(self):
+    self.plugin.cfg_attestation = {"PRIVATE_KEY": ""}
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    shown = self.plugin.get_engagement(self.actor, tenant_id, engagement_id)
+    self.assertEqual((shown["anchorStatus"], ok(self, shown)["engagement"]["anchor"]), ("disabled", {"status": "disabled"}))
+    listed = ok(self, self.plugin.list_engagements(self.actor, tenant_id))
+    self.assertEqual({view["anchor"]["status"] for view in listed["engagements"]}, {"disabled"})
+
   def test_a_deployment_without_a_key_says_so_on_its_replies_and_logs_it_once(self):
     logged = []
     self.plugin.P = lambda message, **kwargs: logged.append(message)

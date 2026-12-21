@@ -961,6 +961,13 @@ class TestAnchor(unittest.TestCase):
       upload(fx, tenant, sign(build_report(label="b")), request_id="r-2")
       self.assertEqual([c["event_key"] for c in anchors.calls], ["job-1:1:1", "job-1:1:2"])
 
+  def test_a_deployment_without_a_key_marks_the_upload_and_list_replies_disabled(self):
+    with reviewer() as (fx, tenant):
+      fx.owner.cfg_attestation = {"PRIVATE_KEY": ""}
+      uploaded = upload(fx, tenant, sign(build_report()), request_id="r-1")
+      self.assertEqual((uploaded["status"], uploaded["anchorStatus"]), ("ok", "disabled"))
+      self.assertEqual(listing(fx, tenant)["anchorStatus"], "disabled")
+
   def test_an_anchor_failure_keeps_the_upload_and_the_sweep_anchors_it_later(self):
     with reviewer() as (fx, tenant):
       with anchoring(fail=True):
