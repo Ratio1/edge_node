@@ -97,7 +97,7 @@ class JobLauncherMismatch(AnchorsOwed):
 
 
 @contextmanager
-def deleting_job_sources(owner, job_id):
+def deleting_job_sources(owner, job_id, job_hint=None):
   """PURGE-1 choke point (R5a): every deletion of a job's anchor sources (its record, report review rows and audit,
   signed-report rows, R1FS reports) runs inside this block -- purge, stop-and-delete, purge-all, force purge and
   data-maintenance cleanup.
@@ -105,7 +105,9 @@ def deleting_job_sources(owner, job_id):
   It holds the lock of every write that creates such a source (rulebook reviews, signed reports, report hashes,
   verdicts), so none lands mid-delete. It reads the job record and its signed rows once, refuses on a node that did
   not launch the job (`JobLauncherMismatch`; job record gone: a signed row's copy), then writes every anchor they owe;
-  when one cannot be written it raises `AnchorsOwed` before the block runs, so nothing is deleted. It yields
+  when one cannot be written, or a signed row reads None with no released anchor (`unreleased_none_rows`, tenant from
+  the record or else `job_hint`, the force purge's payload), it raises `AnchorsOwed` before the block runs, so nothing
+  is deleted. It yields
   `(job record or None, settled signed rows)`: collect from these, never from an earlier snapshot."""
   from .rulebook_assessment import _submission_lock, list_rulebook_profiles
 
@@ -129,9 +131,24 @@ def deleting_job_sources(owner, job_id):
     owner_error = _foreign_launcher_error(owner, job_id, holder, "purge")
     if owner_error:
       raise JobLauncherMismatch(job_id, owner_error)
+    # simplicity: no record and no hint (data maintenance of a purged job's orphans) skips this check, as before the
+    # move here; revisit when a None signed row can outlive its job record without a completed purge.
+    tenant_job = job if isinstance(job, dict) else job_hint
+    if isinstance(tenant_job, dict) and unreleased_none_rows(owner, rows, job_id, tenant_job, _erased_signed_keys(owner, job_id)):
+      raise AnchorsOwed(job_id)
     if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed, reviews):
       raise AnchorsOwed(job_id)
     yield (job if isinstance(job, dict) else None), signed
+
+
+def _erased_signed_keys(owner, job_id):
+  """Signed keys an earlier run of this job's purge tombstoned (its progress row `erased`); none when unreadable."""
+  try:
+    stored = owner.chainstore_hget(hkey=f"{owner.cfg_instance_id}:purge_progress", key=job_id)
+  except Exception:  # noqa: BLE001 - no read, no release: the check stays fail closed
+    return set()
+  erased = stored.get("erased") if isinstance(stored, dict) else None
+  return {key for key in erased if isinstance(key, str)} if isinstance(erased, list) else set()
 
 
 def _job_review_rows(owner, job_id):
@@ -457,6 +474,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   stored = stored if isinstance(stored, dict) else {}
   done = {cid for cid in stored.get("deleted") or () if isinstance(cid, str)}
   known = {cid for cid in stored.get("cids") or () if isinstance(cid, str)}
+  erased = {key for key in stored.get("erased") or () if isinstance(key, str)}
   cids.update(known)
   unreadable = [(kind, cid) for kind, cid in unreadable if cid not in known]
 
@@ -497,7 +515,14 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   # R1FS deletion acknowledges local/relay unpin and garbage-collection requests.
   # The relay sweep can take up to 24 hours, and reading here can rehydrate the CID.
   def _save_progress():
-    owner.chainstore_hset(hkey=progress_hkey, key=job_id, value={"cids": sorted(cids), "deleted": sorted(done)})
+    progress = {"cids": sorted(cids), "deleted": sorted(done)}
+    if erased:
+      progress["erased"] = sorted(erased)
+    owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=progress)
+
+  def _record_erased(keys):
+    erased.update(keys)
+    _save_progress()
 
   if cids - done:
     _save_progress()
@@ -550,7 +575,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   except AnchorsOwed:
     released = []
   _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in released])
-  rows_state = delete_job_signed_reports(owner, job_id, signed_cids, raw)
+  rows_state = delete_job_signed_reports(owner, job_id, signed_cids, _record_erased)
   if rows_state != "gone":
     # Never success: the job record stays, so the purge is retried and the rows go with it.
     owner.P(f"Purge incomplete: signed-report rows of {job_id} not confirmed deleted ({rows_state}). CStore kept.", color='r')
@@ -652,7 +677,7 @@ def _collect_rulebook_submission_cids(payload):
 
 def _force_purge_job(owner, job_id, raw_payload, errors):
   try:
-    with deleting_job_sources(owner, job_id) as (raw, signed_rows):
+    with deleting_job_sources(owner, job_id, raw_payload) as (raw, signed_rows):
       return _force_purge_job_locked(owner, job_id, raw if raw is not None else raw_payload, signed_rows, errors)
   except AnchorsOwed:
     errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
@@ -717,10 +742,11 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
   cids.update(job_submission_cids - shared_submission_cids)
   progress_hkey = f"{owner.cfg_instance_id}:purge_progress"
   recorded, keep_progress = set(), False
+  progress_unread = False
   try:
     stored = owner.chainstore_hget(hkey=progress_hkey, key=job_id)
   except Exception:
-    stored, keep_progress = None, True
+    stored, keep_progress, progress_unread = None, True, True
   if isinstance(stored, dict):  # children of parents an earlier purge already deleted (RM-273)
     gone = set(stored.get("deleted") or ())
     recorded = {c for c in stored.get("cids") or () if isinstance(c, str) and c not in gone}
@@ -808,11 +834,19 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
       errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": "uncollected_cid"})
       report_rows_failed = True
       continue
-    if hkey.endswith(":report_signed") and unreleased_none_rows(owner, rows, job_id, raw_payload):
-      # A row reading None at settle and here, with no released anchor: it may be the only source of an owed anchor.
-      errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": "anchors_owed"})
-      report_rows_failed = True
-      continue
+    signed_keys = [key for key in rows if isinstance(key, str) and key.startswith(prefix)]
+    if hkey.endswith(":report_signed") and signed_keys:
+      # Recorded before the tombstones, so a retry after a stop below counts them released (`unreleased_none_rows`).
+      try:
+        if progress_unread:
+          raise RuntimeError("purge progress unreadable")
+        marker = stored if isinstance(stored, dict) else {"cids": [], "deleted": []}
+        owner.chainstore_hset(hkey=progress_hkey, key=job_id,
+                              value={**marker, "erased": sorted({*(marker.get("erased") or ()), *signed_keys})})
+      except Exception as exc:
+        errors.append({"job_id": job_id, "scope": progress_hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
+        report_rows_failed = True
+        continue
     for key in list(rows):
       if isinstance(key, str) and key.startswith(prefix):
         try:

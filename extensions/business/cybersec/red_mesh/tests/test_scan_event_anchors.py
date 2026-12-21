@@ -358,7 +358,7 @@ class TestScanEventSweep(unittest.TestCase):
     owner.add_json = add_json  # R1FS back
     self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
-    self.assertEqual([row["event_key"] for row in _anchors(owner) if row["category"] == 2], ["job-1:1:1"])
+    self.assertEqual([row["event_key"] for row in _anchors(owner, "job-1:1:1") if row["category"] == 2], ["job-1:1:1"])  # subject: the report id
 
 
   def test_a_force_purge_deletes_nothing_while_an_owed_intent_cannot_be_anchored(self):
@@ -681,7 +681,7 @@ class TestReleaseAtDeletion(unittest.TestCase):
     del owner.add_json
     with control.deleting_job_sources(owner, "job-1"):
       pass
-    self.assertEqual([row["event_key"] for row in _anchors(owner)], ["job-1:1:1"])
+    self.assertEqual([row["event_key"] for row in _anchors(owner, "job-1:1:1")], ["job-1:1:1"])
 
   def test_a_signed_revision_written_after_the_settle_survives_and_the_purge_is_partial(self):
     owner = self._owner()

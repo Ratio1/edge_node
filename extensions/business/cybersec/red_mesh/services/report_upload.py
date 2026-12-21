@@ -440,7 +440,7 @@ def _anchor_guarded(owner, row, hkey, key, guard):
     if not isinstance(current, dict) or not _due(current, guard) or current.get("tenant_id") != row["tenant_id"]:
       return current if isinstance(current, dict) else row
     anchored = anchor_event(
-      owner, tenant_id=row["tenant_id"], subject_id=row["job_id"], event_key=key, category="signed_report",
+      owner, tenant_id=row["tenant_id"], subject_id=key, event_key=key, category="signed_report",  # contract §5: the report id
       event_type="uploaded", item_type="assessment_report", occurred_at=row["uploaded_at"],
       payload={"job_id": row["job_id"], "pass_nr": row["pass_nr"], "file_sha256": row["sha256"],
                # the fingerprints only, as agreements: the subject (it may name a person) stays in the file
@@ -574,11 +574,13 @@ def unlisted_signed_rows(rows, job_id, cids):
           and not (isinstance(row, dict) and row.get("cid") in cids)]
 
 
-def unreleased_none_rows(owner, rows, job_id, job):
+def unreleased_none_rows(owner, rows, job_id, job, erased=()):
   """Keys of the job's signed rows listed with a None value (a getter that failed, or an earlier tombstone) whose anchor
   has no release evidence (R3) in the job's tenant: tombstoning one could drop the only source of an owed anchor and the
-  only pointer to its PDF. Without an attestation key nothing is owed. Any read failure keeps them all (fail closed)."""
-  keys = [key for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is None]
+  only pointer to its PDF. A key in `erased` was tombstoned by an earlier run of this job's purge (its progress row):
+  released, so a purge that stopped after it terminates on retry. Without an attestation key nothing is owed. Any read
+  failure keeps them all (fail closed)."""
+  keys = [key for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is None and key not in erased]
   if not keys or attestation_secret(owner) is None:
     return []
   from ..attestation_v2 import scan_events  # lazy: scan_events imports the services package
@@ -602,12 +604,13 @@ def forget_confirmed_hashes(job_id):
     hashes.difference_update({entry for entry in list(hashes) if entry[1].startswith(f"{job_id}:")})
 
 
-def delete_job_signed_reports(owner, job_id, cids=(), job=None):
+def delete_job_signed_reports(owner, job_id, cids=(), on_erase=None):
   """Drop a job's revision rows and hash index rows (the files go through the purge's CID set `cids`).
   `"gone"` only when every tombstone was confirmed and a read back shows no row; `"failed"` when a tombstone was
-  not confirmed, a row still reads, a live row names a file the purge did not collect, or a row reading None has no
-  released anchor (`unreleased_none_rows`, tenant from the job record `job`; nothing is tombstoned then);
-  `"unobservable"` when the read back cannot see the rows."""
+  not confirmed, a row still reads, a live row names a file the purge did not collect (nothing is tombstoned then),
+  or `on_erase(keys)` raised; `"unobservable"` when the read back cannot see the rows. `on_erase` records the signed
+  keys before their tombstones are written (`unreleased_none_rows` `erased`). The owed-anchor check of rows reading
+  None runs before any deletion, in `control.deleting_job_sources`."""
   confirmed, tombstoned = True, set()
   forget_confirmed_hashes(job_id)
   with _ANCHORING_GUARD:
@@ -617,9 +620,14 @@ def delete_job_signed_reports(owner, job_id, cids=(), job=None):
     rows = owner.chainstore_hgetall(hkey=hkey)
     if not isinstance(rows, dict):
       return "unobservable"
-    if hkey == _hkeys(owner)[1] and (unlisted_signed_rows(rows, job_id, set(cids))
-                                     or unreleased_none_rows(owner, rows, job_id, job)):
-      return "failed"
+    if hkey == _hkeys(owner)[1]:
+      if unlisted_signed_rows(rows, job_id, set(cids)):
+        return "failed"
+      if on_erase is not None:
+        try:
+          on_erase([key for key in rows if str(key).startswith(f"{job_id}:")])
+        except Exception:  # noqa: BLE001 - unrecorded, a later keyed purge could not tell the tombstone from a failed getter
+          return "failed"
     for key in list(rows):
       if str(key).startswith(f"{job_id}:"):  # a `None` key too: a failed getter reads the same, so the write makes it ours
         tombstoned.add((hkey, key))

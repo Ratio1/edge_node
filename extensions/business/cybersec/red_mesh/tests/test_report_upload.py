@@ -956,7 +956,7 @@ class TestAnchor(unittest.TestCase):
       self.assertEqual(len(anchors.calls), 1)
       call = anchors.calls[0]
       self.assertEqual((call["tenant_id"], call["subject_id"], call["event_key"], call["category"], call["event_type"],
-                        call["item_type"]), (tenant, "job-1", "job-1:1:1", "signed_report", "uploaded", "assessment_report"))
+                        call["item_type"]), (tenant, "job-1:1:1", "job-1:1:1", "signed_report", "uploaded", "assessment_report"))
       signer = first["signers"][0]
       self.assertEqual(call["payload"], {"job_id": "job-1", "pass_nr": 1, "file_sha256": sha(signed),
           "signer": [{"fingerprint": signer["fingerprint"]}],
@@ -1475,6 +1475,29 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
         self.assertEqual(known.call_args.args[1:3], (record["execution_binding"]["tenant_id"], "job-1:1:1"))
         kept = real(f"{base}:report_signed").get("job-1:1:1")
         self.assertEqual(kept is not None and kept["cid"] == "QmSigned1", released is None)
+        if released is None:  # PURGE-1: refused before the first delete, the readable archive included
+          self.assertEqual(owner.deleted, [])
+
+  def test_a_keyless_partial_purge_that_tombstoned_a_signed_row_completes_after_a_key_is_enabled(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    for purge in (lambda owner, record: control.purge_job(owner, "job-1")["status"],
+                  lambda owner, record: ("partial" if control._force_purge_job(owner, "job-1", record, [])[1] else "success")):
+      owner, record, base = self._owner(set())
+      hash_confirms = []
+
+      def hset(hkey, key, value, **kw):  # a tombstone stays listed, reading None; report_hash tombstones go unconfirmed once
+        if hkey.endswith(":report_hash") and value is None and not hash_confirms:
+          return False
+        owner.hashes.setdefault(hkey, {})[key] = value
+        return True
+      owner.chainstore_hset = hset
+      with mock.patch.object(report_upload, "attestation_secret", return_value=None):
+        self.assertEqual(purge(owner, record), "partial")
+      self.assertIsNone(owner.hashes[f"{base}:report_signed"]["job-1:1:1"])  # tombstoned keyless, the job stays
+      hash_confirms.append(True)
+      with mock.patch.object(report_upload, "attestation_secret", return_value="0x" + "11" * 32), \
+           mock.patch.object(report_upload, "known_anchor", return_value=None):
+        self.assertEqual(purge(owner, record), "success")
 
   def test_a_none_row_that_this_purge_did_not_tombstone_is_not_gone(self):
     with reviewer() as (fx, tenant):
@@ -1687,7 +1710,7 @@ class TestSignedRowSweep(unittest.TestCase):
       healthy = f"job-{report_upload.SWEEP_LIMIT:02d}"
 
       def anchor(owner, **kwargs):
-        if kwargs["subject_id"] != healthy:
+        if kwargs["payload"]["job_id"] != healthy:
           raise RuntimeError("refused for good")
         return {"hash": "h" * 64, "cid": "c", "status": "queued"}
       with mock.patch.object(report_upload, "anchor_event", anchor):
