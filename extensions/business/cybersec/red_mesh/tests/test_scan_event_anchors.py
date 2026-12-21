@@ -297,7 +297,7 @@ class TestScanEventSweep(unittest.TestCase):
         raise RuntimeError("outbox refused")
       return real(owner, **kwargs)
     with patch.object(scan_events, "anchor_event", anchor):
-      for _ in range(2):
+      for _ in range(3):  # the failed ones came due before the new one: it runs on the next pass
         owner._verdict_sweep_at = 0
         before = len(tried)
         scan_events.verdict_sweep(owner)
@@ -1179,22 +1179,7 @@ class TestSweepOffTheTick(unittest.TestCase):
     logged = [call for call in owner.P.call_args_list if "thread not started" in call.args[0]]
     self.assertEqual(len(logged), 1)
 
-  def test_a_due_verdict_retry_takes_the_freed_retry_slot_before_the_next_scan_retry(self):
-    owner, until = _owner(), lambda: time.monotonic() + 5
-    verdict, scan, held = ("verdict", "f"), ("scan", "job-1", "a"), ("scan", "job-2", "b")
-    for key in (verdict, scan, held):  # each failed once at t=0: due again at t=30
-      self.assertEqual(scan_events._off_tick(owner, key, lambda: None, now=0, until=until()), (True, None))
-    release = threading.Event()
-    self.assertEqual(scan_events._off_tick(owner, held, release.wait, now=30, until=time.monotonic()), (False, None))
-    self.assertEqual(scan_events._off_tick(owner, verdict, lambda: 1, now=30, until=until()), (False, None))  # slot held
-    release.set()
-    self._settle_threads()
-    ran = []
-    self.assertEqual(scan_events._off_tick(owner, scan, lambda: ran.append(scan), now=40, until=until()), (False, None))
-    self.assertEqual(scan_events._off_tick(owner, verdict, lambda: 1, now=40, until=until()), (True, 1))
-    self.assertEqual(ran, [])
-
-  def test_an_outcome_whose_call_settled_its_own_key_after_the_pass_is_dropped_once_no_sweep_asks_for_it(self):
+  def test_an_outcome_whose_call_settled_its_own_key_after_the_pass_is_dropped_on_the_next_pass(self):
     owner = _owner()
     job = _job()
     scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=1)
@@ -1209,40 +1194,10 @@ class TestSweepOffTheTick(unittest.TestCase):
     self.assertEqual(scan_events.sweep(owner), 0)
     self._settle_threads()
     self.assertEqual(_stored_intents(owner), [])
-    state = scan_events._off_tick_state(owner)
-    self.assertEqual(len(state["ended"]), 1)  # nothing asks for that key again
     scan_events.sweep(owner)
-    self.assertEqual(len(state["ended"]), 1)  # kept while it may still be taken
-    with patch.object(scan_events, "FORGET_SECONDS", 0):
-      scan_events.sweep(owner)
-    self.assertEqual(state["ended"], {})
+    state = scan_events._scheduler(owner)
+    self.assertEqual((state["ended"], state["owed"]), ({}, {}))
 
-  def test_failing_keys_still_owed_back_off_across_cursor_laps_longer_than_forget_so_a_healthy_key_runs(self):
-    owner = _owner()
-    failing, healthy = [("scan", "job-a", "x"), ("scan", "job-b", "x")], ("scan", "job-c", "x")
-    owed = {*failing, healthy}
-    ran = []
-    with patch.object(scan_events, "FORGET_SECONDS", 0):  # a cursor lap (~1300 s at 6500 jobs) outlasts FORGET
-      for lap in range(3):
-        release = threading.Event()
-
-        def fail():
-          release.wait(5)
-          raise RuntimeError("r1fs")
-        for key in scan_events.due_first(owner, [*failing, healthy], lambda key: [key],
-                                         settled=lambda key: key not in owed):
-          work = (lambda: ran.append(healthy) or 1) if key == healthy else fail
-          try:
-            scan_events._off_tick(owner, key, work, now=lap * 1300, until=time.monotonic() + 0.05)
-          except RuntimeError:
-            pass
-        release.set()
-        self._settle_threads()
-        scan_events.due_first(owner, [("scan", "job-z", "x")], lambda key: [key],  # the rest of the lap
-                              settled=lambda key: key not in owed)
-    self.assertIn(healthy, ran)
-    state = scan_events._off_tick_state(owner)
-    self.assertTrue(all(state["retry"][key][1] >= 1 for key in failing))
 
   def test_a_request_anchor_thread_the_os_refuses_frees_its_slot(self):
     mock_plugin_modules()
@@ -1253,6 +1208,97 @@ class TestSweepOffTheTick(unittest.TestCase):
         with self.assertRaises(RuntimeError):
           PentesterApi01Plugin._within_anchor_deadline(owner, lambda: 1)
     self.assertEqual(scan_events.anchor_slots(owner)._value, scan_events.ANCHOR_THREADS)
+
+
+class TestRetriesByDueTime(unittest.TestCase):
+  """The sweeps' shared scheduler (`scan_events._run_due`) replayed on simulated time: each 10 s pass the cursor offers
+  the owed keys of its 50-job batch, then the due keys run. A call holds its slot for its simulated duration."""
+
+  def _replay(self, jobs, owed, behave, *, seconds, arrivals=None):
+    """`owed`: job id -> its keys (a settled key leaves); `arrivals`: key -> the time it becomes owed (default 0).
+    `behave(key, start)` -> (seconds the call holds its slot, True when it settles). Returns ({key: [start times]}, {key: time first offered})."""
+    owner, ids = _owner(), sorted(jobs)
+    state, starts, offered, held, events = scan_events._scheduler(owner), {}, {}, {}, {}
+    self.addCleanup(lambda: [event.set() for event in events.values()])
+    clock, cursor = 0, 0
+
+    def work_of(key):
+      def work():
+        events.setdefault(key, threading.Event()).wait(10)
+        if not held[key][2]:
+          raise RuntimeError("r1fs")
+        return 1
+      return work
+    while clock < seconds:
+      batch, cursor = ids[cursor:cursor + scan_events.MAX_JOBS_PER_SWEEP], (cursor + scan_events.MAX_JOBS_PER_SWEEP) % len(ids)
+      owed_keys = {key for keys in owed.values() for key in keys}
+      scan_events._drop_unowed(owner, lambda key: key not in owed_keys)
+      for job_id in batch:
+        for key in [key for key in owed.get(job_id, ()) if clock >= (arrivals or {}).get(key, 0)]:
+          offered.setdefault(key, clock)
+          scan_events._owe(owner, key, work_of(key), now=clock)
+      for key, _value in scan_events._run_due(owner, now=clock, until=time.monotonic(), limit=50):
+        owed = {job_id: [k for k in keys if k != key] for job_id, keys in owed.items()}
+      with state["lock"]:
+        running = dict(state["running"])
+      for key in running:
+        if key not in held:  # started on this pass
+          starts.setdefault(key, []).append(clock)
+          held[key] = (clock, *behave(key, clock))
+          events.setdefault(key, threading.Event())
+      clock += scan_events.SWEEP_SECONDS
+      for key, thread in running.items():
+        if held[key][0] + held[key][1] <= clock:  # its call ends before the next pass
+          events.pop(key).set()
+          thread.join(5)
+          held.pop(key)
+    return starts, offered
+
+  @staticmethod
+  def _jobs(count=6500):
+    return [f"job-{n:05d}" for n in range(count)]
+
+  def test_a_healthy_key_runs_within_one_backoff_window_whatever_the_number_of_failing_keys_and_its_batch(self):
+    jobs = self._jobs()
+    for count, batch in ((1, 0), (7, 64), (100, 129)):
+      failing = [("scan", jobs[n * 61], "x") for n in range(count)]
+      healthy = ("scan", jobs[batch * 50 + 7], "x")
+      owed = {key[1]: [key] for key in failing}
+      owed.setdefault(healthy[1], []).append(healthy)
+      starts, offered = self._replay(jobs, owed, lambda key, start: (90, key == healthy), seconds=7000,
+                                     arrivals={healthy: 4600})  # 100 new failing keys take 4500 s to fail once
+      self.assertLessEqual(starts[healthy][0] - offered[healthy], scan_events.MAX_RETRY_SECONDS, count)
+
+  def test_a_recovered_key_in_a_third_batch_runs_while_two_failing_keys_in_other_batches_keep_retrying(self):
+    """g17: 6500 jobs, a 90 s failing completion intent in batches 1 and 2, a recovered one in batch 3."""
+    jobs = self._jobs()
+    first, second, recovered = (("scan", jobs[n * 50], "completed:1") for n in range(3))
+    recovery = 2600
+    starts, _offered = self._replay(
+      jobs, {key[1]: [key] for key in (first, second, recovered)},
+      lambda key, start: (90, key == recovered and start >= recovery), seconds=8 * 1300)
+    self.assertLessEqual(starts[recovered][-1], recovery + scan_events.MAX_RETRY_SECONDS + 2 * 90)
+    self.assertGreaterEqual(min(len(starts[first]), len(starts[second])), 8)
+
+  def test_two_fast_failing_keys_back_off_across_laps_and_never_hold_back_a_healthy_key_in_their_batch(self):
+    """g16 rr2: two intents with 2 s R1FS failures and a healthy third in one batch of 6500 jobs."""
+    jobs = self._jobs()
+    failing, healthy = [("scan", jobs[n], "x") for n in range(2)], ("scan", jobs[2], "x")
+    starts, offered = self._replay(jobs, {key[1]: [key] for key in (*failing, healthy)},
+                                   lambda key, start: (2, key == healthy), seconds=3 * 1300)
+    self.assertLessEqual(starts[healthy][0] - offered[healthy], scan_events.MAX_RETRY_SECONDS)
+    self.assertTrue(all(len(starts[key]) > 3 for key in failing))  # backoff state outlives a lap
+
+  def test_scan_retries_never_starve_a_recovered_verdict_retry(self):
+    """g16 rr1: 40 scan intents whose unpin fails after 46 s and a verdict that recovers after failing."""
+    jobs = self._jobs(41)
+    scans, verdict = [("scan", jobs[n], "completed:1") for n in range(40)], ("verdict", jobs[40])
+    recovery = 600
+    starts, _offered = self._replay(jobs, {key[1]: [key] for key in (*scans, verdict)},
+                                    lambda key, start: (46, key == verdict and start >= recovery), seconds=12000)
+    # one retry slot: at most every other retry that came due before it runs first
+    self.assertLessEqual(starts[verdict][-1], recovery + scan_events.MAX_RETRY_SECONDS + 40 * 50)
+    self.assertGreaterEqual(min(len(starts[key]) for key in scans), 2)
 
 
 class TestEveryStopIsRecorded(unittest.TestCase):

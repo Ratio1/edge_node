@@ -479,9 +479,9 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=
   A cursor resumes after the last revision tried, so a revision that always fails never holds back the next (R8). A
   one-job sweep (a list's heal) keeps its own cursor, so a list between two background sweeps never rewinds theirs.
   Safe to repeat or race: `anchor_event` is idempotent per revision key and each row is re-read under its job lock.
-  Each anchor runs on an anchor thread (`scan_events._off_tick`): the caller (the plugin tick, or a list's heal on the
+  Each anchor runs on an anchor thread (`scan_events._run_due`): the caller (the plugin tick, or a list's heal on the
   request loop) waits until `until` at most, default `SWEEP_WAIT_SECONDS` from now; a later sweep applies the rest."""
-  from ..attestation_v2.scan_events import SWEEP_WAIT_SECONDS, _off_tick, due_first  # lazy: scan_events imports services
+  from ..attestation_v2.scan_events import SWEEP_WAIT_SECONDS, _drop_unowed, _owe, _run_due  # lazy: scan_events imports services
   now = _owner_time(owner) if now is None else now
   until = time.monotonic() + SWEEP_WAIT_SECONDS if until is None else until
   hkey = _hkeys(owner)[1]
@@ -500,12 +500,12 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=
   owed_keys = {("signed", hkey, key) for key, _row in due}
   forget = None if tenant_id is not None or job_id is not None else (  # a narrowed sweep does not see every owed row
     lambda key: key[:2] == ("signed", hkey) and key not in owed_keys)
-  for key, row in due_first(owner, batch, lambda item: [("signed", hkey, item[0])], settled=forget):
-    try:
-      _off_tick(owner, ("signed", hkey, key), lambda row=row: _anchor_row(owner, row), now=now, until=until,
-                ok=lambda result: result.get("anchor_state", "pending") != "pending")
-    except Exception as exc:  # noqa: BLE001 - a malformed row is skipped, the next one goes on
-      owner.P(f"signed report row {key} skipped: {type(exc).__name__}", color="r")
+  if forget is not None:
+    _drop_unowed(owner, forget)
+  for key, row in batch:
+    _owe(owner, ("signed", hkey, key), lambda row=row: _anchor_row(owner, row), now=now,
+         ok=lambda result: result.get("anchor_state", "pending") != "pending")
+  return _run_due(owner, now=now, until=until, limit=limit)
 
 
 def list_signed_reports(owner, job_id, *, tenant_id, heal=False):

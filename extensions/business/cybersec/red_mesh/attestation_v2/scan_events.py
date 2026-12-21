@@ -3,7 +3,7 @@
 Owner decision 2026-12-20: every launch and lifecycle step is anchored, no per-launch flag, and the step
 never waits for its anchor. A step only records a cheap INTENT (`record_intent`: no IO, no raise). `sweep` runs
 from the plugin tick: it builds the body, reads the report from R1FS and writes the anchor, and retries each intent
-until its row exists. Every R1FS call and job-record write of a sweep runs on an anchor thread (`_off_tick`), so an
+until its row exists. Every R1FS call and job-record write of a sweep runs on an anchor thread (`_run_due`), so an
 R1FS, relay or CStore peer outage never holds the tick (diag G20): the tick waits at most `SWEEP_WAIT_SECONDS` a pass,
 a later pass applies what ended.
 
@@ -41,13 +41,11 @@ SWEEP_SECONDS = 10
 VERDICT_SWEEP_SECONDS = 15
 MAX_DISPLAY_CHARS = 64  # longest displayed text (a sha256 hex is 64)
 MAX_JOBS_PER_SWEEP = 50  # jobs examined per tick; the cursor resumes after them on the next tick
-MAX_VERDICTS_PER_SWEEP = 20  # due verdicts tried per tick (R8); the cursor resumes after them on the next tick
+MAX_VERDICTS_PER_SWEEP = 20  # due verdicts offered per tick (R8); the cursor resumes after them on the next tick
 ANCHOR_THREADS = 4  # anchor work (R1FS reads and writes) of requests and sweeps running at once on this node
 MAX_SWEEP_THREADS = 2  # of them, held by sweeps: the others stay free for requests
 SWEEP_WAIT_SECONDS = 0.25  # the longest one sweep pass waits on its anchor threads; a later pass applies the rest
 RETRY_SECONDS, MAX_RETRY_SECONDS = 30, 600  # a failed sweep call waits 30 s, doubled per failure, at most 10 min
-FORGET_SECONDS = 2 * MAX_RETRY_SECONDS  # an outcome or retry state of a key no sweep asked for in this long is dropped
-WAITING_SECONDS = 60  # a kind refused the retry slot keeps its turn this long after it last asked (sweeps: 10-15 s)
 
 _EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
 _ORDER = ("launched", "stopped", "completed", "verdict")
@@ -75,119 +73,106 @@ def anchor_slots(owner):
   return owner.__dict__.setdefault("_anchor_request_slots", threading.BoundedSemaphore(ANCHOR_THREADS))
 
 
-def _off_tick_state(owner):
-  return owner.__dict__.setdefault("_sweep_calls", {"lock": threading.Lock(), "running": {}, "ended": {},
-                                                    "retry": {}, "waiting": {}, "turn": {}, "turns": 0})
+def _scheduler(owner):
+  """Every key a sweep (scan, verdict, signed) owes, in memory: `owed[key]` = its due time, failures, work and success
+  test. A restart rediscovers each owed key as new."""
+  return owner.__dict__.setdefault("_sweep_calls", {"lock": threading.Condition(), "owed": {}, "running": {}, "ended": {}})
 
 
 def _run_off_tick(state, slots, key, work):
   outcome = ("error", RuntimeError("anchor sweep call ended without an answer"))
   try:
     outcome = ("value", work())
-  except Exception as exc:  # raised on the pass that takes it
+  except Exception as exc:  # logged by the pass that takes it
     outcome = ("error", exc)
   finally:
     slots.release()
     with state["lock"]:
       state["running"].pop(key, None)
-      state["ended"][key] = (*outcome, time.monotonic())
+      state["ended"][key] = outcome
+      state["lock"].notify_all()
 
 
-def _retry_turn(state, key, now):
-  """True when the retry key `key` may take the retry slot now: no other sweep kind (`key[0]`: scan, verdict, signed)
-  has a due retry waiting that got the slot less recently, so one kind's failing retries never starve another's.
-  Else `key`'s kind is noted as waiting, keeping its turn `WAITING_SECONDS` after it last asked."""
-  kind, waiting, turn = key[0], state["waiting"], state["turn"]
-  for other, asked in list(waiting.items()):
-    if now - asked > WAITING_SECONDS:  # that kind stopped asking (its keys settled or left)
-      waiting.pop(other)
-  if any(other != kind and turn.get(other, -1) < turn.get(kind, -1) for other in waiting):
-    waiting[kind] = now
-    return False
-  return True
-
-
-def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not None):
-  """Run `work` (R1FS or relay calls) for `key` on an anchor thread; (True, its value) once it has ended, else
-  (False, None) and nothing waits beyond `until` (a `time.monotonic()` deadline).
-
-  Not started while a call of `key` runs, while `key` waits after a failure (`ok(value)` false, or an exception,
-  raised here), or, fail-fast, when `MAX_SWEEP_THREADS` sweep calls or every anchor slot are busy. Each failure
-  doubles the wait from `RETRY_SECONDS` up to `MAX_RETRY_SECONDS` (in memory: a restart retries at once). Keys that
-  failed before hold at most `MAX_SWEEP_THREADS - 1` calls, so failing retries never starve a healthy key, and that
-  retry slot rotates across sweep kinds (`_retry_turn`), so one kind's retries never starve another's; the sweeps
-  try keys in `due_first` order. A thread the OS refuses to start frees its slot (logged once per outage). The
-  outcome of a call whose key is never asked again (its work settled it) is dropped by `due_first`."""
-  state = _off_tick_state(owner)
+def _owe(owner, key, work, *, now, ok=lambda value: value is not None):
+  """Discovery: `key` is owed and `work` (R1FS or relay calls) settles it once `ok(value)`. A new key is due `now`; a
+  known one keeps its due time and failures, only its work is refreshed. Discovery never orders execution."""
+  state = _scheduler(owner)
   with state["lock"]:
-    thread = state["running"].get(key)
-    if thread is None and key not in state["ended"]:
-      retry = state["retry"]
-      if now < retry.get(key, (0,))[0]:
-        return False, None
-      if key in retry:
-        if (len(state["running"]) >= MAX_SWEEP_THREADS
-            or sum(running in retry for running in state["running"]) >= MAX_SWEEP_THREADS - 1):
-          state["waiting"][key[0]] = now  # due, refused for a busy slot: its kind waits for the retry slot
-          return False, None
-        if not _retry_turn(state, key, now):
-          return False, None
-      elif len(state["running"]) >= MAX_SWEEP_THREADS:
-        return False, None
-      slots = anchor_slots(owner)
-      if not slots.acquire(blocking=False):
-        return False, None
-      thread = threading.Thread(target=_run_off_tick, args=(state, slots, key, work), name="anchor-sweep", daemon=True)
-      state["running"][key] = thread
-      try:
-        thread.start()
-        state.pop("start_failed", None)
-      except Exception as exc:  # out of threads: free the slot so a later pass can start once the OS recovers
-        state["running"].pop(key, None)
-        slots.release()
-        if not state.get("start_failed"):
-          state["start_failed"] = True
-          owner.P(f"[ATTESTATION] anchor sweep thread not started: {type(exc).__name__}", color='y')
-        return False, None
-      if key in retry:  # its kind had its turn
-        state["waiting"].pop(key[0], None)
-        state["turns"] += 1
-        state["turn"][key[0]] = state["turns"]
-  if thread is not None:
-    thread.join(max(0.0, until - time.monotonic()))
-  with state["lock"]:
-    if key not in state["ended"]:
-      return False, None
-    kind, value, _ended = state["ended"].pop(key)
-    if kind == "value" and ok(value):
-      state["retry"].pop(key, None)
-    else:
-      failures = state["retry"].get(key, (0, 0))[1] + 1
-      state["retry"][key] = (now + min(RETRY_SECONDS * 2 ** (failures - 1), MAX_RETRY_SECONDS), failures,
-                             time.monotonic())
-  if kind == "error":
-    raise value
-  return True, value
+    state["owed"].setdefault(key, {"due": now, "failures": 0}).update(work=work, ok=ok)
 
 
-def due_first(owner, items, keys_of, settled=None):
-  """`items` in the order a sweep tries them, an item by the earliest next due time of its `_off_tick` keys
-  (`keys_of(item)`): items with a key that never failed first, then by due time, oldest first, so a key that just
-  failed goes to the back (stable: ties keep their order).
-  Every sweep passes here first: an outcome or a retry state no pass took for `FORGET_SECONDS` is dropped once
-  `settled(key)` says its key is no longer owed (its call settled it after the pass stopped waiting, or its job left).
-  A key still owed keeps its state however long its cursor lap is, so a failing key backs off. `settled` None (a
-  narrowed sweep that does not see every owed key) drops nothing; one of these `items` is never dropped."""
-  state = _off_tick_state(owner)
-  asked = {key for item in items for key in keys_of(item)}
-  stale = time.monotonic() - FORGET_SECONDS
+def _drop_unowed(owner, settled):
+  """Drop the state of every key `settled(key)` says is no longer owed (its call settled it, or its job left)."""
+  state = _scheduler(owner)
   with state["lock"]:
-    for name in ("ended", "retry") if settled is not None else ():
-      for key in [key for key, entry in state[name].items()
-                  if entry[-1] < stale and key not in asked and settled(key)]:
-        state[name].pop(key)
-    due = {key: entry[0] for key, entry in state["retry"].items()}
-  return sorted(items, key=lambda item: min((due.get(key, 0) for key in keys_of(item)), default=0))
+    for key in [key for key in state["owed"] if settled(key)]:
+      state["owed"].pop(key)
+
+
+def _take_ended(owner, state, now):
+  """Apply the ended calls: a success drops its key, a failure moves it `RETRY_SECONDS` doubled per failure (at most
+  `MAX_RETRY_SECONDS`) behind `now`. The outcome of a key no longer owed is dropped. Returns [(key, value)] settled."""
+  settled = []
+  for key, (kind, value) in list(state["ended"].items()):
+    del state["ended"][key]
+    entry = state["owed"].get(key)
+    if entry is None:
+      continue
+    try:
+      good = kind == "value" and entry["ok"](value)
+    except Exception:  # an answer in an unexpected shape is a failure
+      good = False
+    if good:
+      del state["owed"][key]
+      settled.append((key, value))
+      continue
+    if kind == "error":  # the class name only (messages can carry keys)
+      owner.P(f"[ATTESTATION] {key[0]} anchor sweep call failed: {type(value).__name__}", color='y')
+    entry["failures"] += 1
+    entry["due"] = now + min(RETRY_SECONDS * 2 ** (entry["failures"] - 1), MAX_RETRY_SECONDS)
+  return settled
+
+
+def _run_due(owner, *, now, until, limit):
+  """Start owed keys on anchor threads, the smallest due time first across every sweep kind and batch, at most `limit`
+  this pass; wait for their outcomes until `until` (a `time.monotonic()` deadline). Returns [(key, value)] settled.
+
+  A failure sets its key's due time ahead, so a failing key always goes behind a due one. Fail-fast: at most
+  `MAX_SWEEP_THREADS` sweep calls and the free anchor slots; keys that failed before hold at most
+  `MAX_SWEEP_THREADS - 1` of them, so a key never tried runs within one call of the reserved slot. A thread the OS
+  refuses to start frees its slot (logged once per outage)."""
+  state, slots = _scheduler(owner), anchor_slots(owner)
+  settled, started = [], 0
+  with state["lock"]:
+    while True:
+      settled += _take_ended(owner, state, now)
+      owed, running = state["owed"], state["running"]
+      retries = sum(owed.get(key, {}).get("failures", 0) > 0 for key in running)
+      for key in sorted((key for key, entry in owed.items() if entry["due"] <= now and key not in running),
+                        key=lambda key: owed[key]["due"]):
+        if started >= limit or len(running) >= MAX_SWEEP_THREADS:
+          break
+        if owed[key]["failures"] and retries >= MAX_SWEEP_THREADS - 1:
+          continue
+        if not slots.acquire(blocking=False):
+          break
+        thread = threading.Thread(target=_run_off_tick, args=(state, slots, key, owed[key]["work"]),
+                                  name="anchor-sweep", daemon=True)
+        running[key] = thread
+        try:
+          thread.start()
+          state.pop("start_failed", None)
+        except Exception as exc:  # out of threads: free the slot so a later pass can start once the OS recovers
+          running.pop(key, None)
+          slots.release()
+          if not state.get("start_failed"):
+            state["start_failed"] = True
+            owner.P(f"[ATTESTATION] anchor sweep thread not started: {type(exc).__name__}", color='y')
+          break
+        started += 1
+        retries += owed[key]["failures"] > 0
+      if not running or not state["lock"].wait_for(lambda: state["ended"], max(0.0, until - time.monotonic())):
+        return settled + _take_ended(owner, state, now)
 
 
 def _iso(epoch):
@@ -422,8 +407,9 @@ def verdict_sweep(owner):
   """The launcher's row sweep (plugin tick, throttled): anchor every owed decision row this node launched, the job
   record present or not, then the pending signed revisions it launched (`report_upload.sweep_pending`). Returns the
   number of verdicts written; never raises. A decision is due when the one outbox listing lacks its row: a listed row
-  is not re-put here (R8 cheap; R3 at release confirms it). At most `MAX_VERDICTS_PER_SWEEP` due verdicts are tried
-  per tick; a cursor resumes after the last one tried, so a backlog never holds back the signed revisions (R8).
+  is not re-put here (R8 cheap; R3 at release confirms it). At most `MAX_VERDICTS_PER_SWEEP` due verdicts are offered
+  per tick and one run of `report_upload.SWEEP_LIMIT` calls serves both kinds by due time; a cursor resumes after the
+  last one offered (R8).
   simplicity: lists the whole review hash each pass; revisit when it outgrows one tick."""
   from ..models.report_review import ReportReviewState  # lazy: models import order
   now = owner.time()
@@ -455,13 +441,11 @@ def verdict_sweep(owner):
     if batch:
       owner._verdict_sweep_cursor = str(batch[-1][0])
     owed_keys = {("verdict", str(field)) for field, _row in due}
-    for field, row in due_first(owner, batch, lambda item: [("verdict", str(item[0]))],
-                                settled=lambda key: key[0] == "verdict" and key not in owed_keys):
-      done, anchored = _off_tick(owner, ("verdict", str(field)), lambda row=row: anchor_verdict(owner, row),
-                                 now=now, until=until)  # never raises
-      written += done and anchored is not None
+    _drop_unowed(owner, lambda key: key[0] == "verdict" and key not in owed_keys)
+    for field, row in batch:
+      _owe(owner, ("verdict", str(field)), lambda row=row: anchor_verdict(owner, row), now=now)
     from ..services.report_upload import sweep_pending  # lazy: the services package imports this module
-    sweep_pending(owner, now=now, until=until)
+    written = sum(key[0] == "verdict" for key, _row in sweep_pending(owner, now=now, until=until))  # runs both kinds
   except Exception as exc:  # CStore read failed: the next sweep retries
     owner.P(f"[ATTESTATION] row sweep failed: {type(exc).__name__}", color='y')
   return written
@@ -488,15 +472,17 @@ def sweep(owner):
     start = getattr(owner, "_anchor_cursor", 0) % max(len(keys), 1)
     batch = keys[start:start + MAX_JOBS_PER_SWEEP]
     owner._anchor_cursor = start + len(batch)
-    owed_keys = {key for job_id in keys for key in _intent_keys(job_id, jobs[job_id])}
-    owed_keys |= {("scan", job_id, "malformed") for job_id in keys
-                  if isinstance(jobs[job_id], dict) and jobs[job_id].get("anchor_intents")}
-    for job_id in due_first(owner, batch, lambda job_id: _intent_keys(job_id, jobs[job_id]),
-                            settled=lambda key: key[0] == "scan" and key not in owed_keys):
-      try:  # R8: one job that cannot be read or written never stops the next
-        queued += _sweep_job(owner, job_id, jobs[job_id], now=now, until=until)
+    intent_keys = {key for job_id in keys for key in _intent_keys(job_id, jobs[job_id])}
+    owed_keys = intent_keys | {("scan", job_id, "malformed") for job_id in keys
+                               if isinstance(jobs[job_id], dict) and jobs[job_id].get("anchor_intents")}
+    _drop_unowed(owner, lambda key: key[0] == "scan" and key not in owed_keys)
+    for job_id in batch:
+      try:  # R8: one job that cannot be read never stops the next
+        _owe_job(owner, job_id, jobs[job_id], now=now)
       except Exception as exc:
         owner.P(f"[ATTESTATION] scan anchor sweep of {job_id} failed: {type(exc).__name__}", color='y')
+    settled = _run_due(owner, now=now, until=until, limit=MAX_JOBS_PER_SWEEP)  # each thread drops its settled intent
+    queued = sum(key in intent_keys for key, _outcome in settled)
   except Exception as exc:  # CStore read failed: the next sweep retries
     owner.P(f"[ATTESTATION] scan anchor sweep failed: {type(exc).__name__}", color='y')
   return queued
@@ -540,42 +526,34 @@ def _drop_intents(owner, job_id, keys):
 
 
 def _intent_keys(job_id, job_specs):
-  """The `_off_tick` keys of the job's well-formed intents."""
+  """The scheduler keys of the job's well-formed intents."""
   intents = job_specs.get("anchor_intents") if isinstance(job_specs, dict) else None
   return [("scan", job_id, intent["key"]) for intent in intents or () if _valid_intent(intent)]
 
 
-def _sweep_job(owner, job_id, job_specs, *, now, until):
+def _owe_job(owner, job_id, job_specs, *, now):
+  """Offer the job's owed intents to the scheduler. Each call reads the job record again (a record seen a cursor lap
+  ago may have been archived since: R6 needs its current `job_cid`)."""
   if not isinstance(job_specs, dict) or job_specs.get("launcher") != owner.ee_addr:
-    return 0
+    return
   if _tenant_id(job_specs) is None:  # never anchorable: skip, noting it once per process
     noted = owner.__dict__.setdefault("_anchor_untenanted_noted", set())
     if job_id not in noted:
       noted.add(job_id)
       owner.P(f"[ATTESTATION] job {job_id} has no tenant binding: scan anchors skipped")
-    return 0
-  intents = job_specs.get("anchor_intents")
-  if not intents:
-    return 0
-  queued, malformed = 0, False
-  snapshot = dict(job_specs)  # what the anchor threads read
-  for intent in intents:
+    return
+
+  def current():
+    record = JobStateRepository(owner).get_job(job_id)
+    return record if isinstance(record, dict) else job_specs
+  malformed = False
+  for intent in job_specs.get("anchor_intents") or ():
     if not _valid_intent(intent):
       _anchor_intent(owner, job_specs, intent)  # D3: logged, dropped off the tick below
       malformed = True
       continue
-    try:  # R8: one intent that cannot be anchored (a well-formed one missing a field) never stops the next
-      done, outcome = _off_tick(
-        owner, ("scan", job_id, intent["key"]), lambda intent=intent: _settle_intent(owner, job_id, snapshot, intent),
-        now=now, until=until, ok=lambda outcome: outcome[0] is not None and outcome[1] is not False and outcome[2] is not False)
-    except Exception as exc:
-      owner.P(f"[ATTESTATION] scan intent of {job_id} not anchored: {type(exc).__name__}", color='y')
-      continue
-    queued += bool(done and outcome[0])  # written; its thread drops the settled intent (`_settle_intent`)
+    _owe(owner, ("scan", job_id, intent["key"]), lambda intent=intent: _settle_intent(owner, job_id, current(), intent),
+         now=now, ok=lambda outcome: outcome[0] is not None and outcome[1] is not False and outcome[2] is not False)
   if malformed:
-    try:
-      _off_tick(owner, ("scan", job_id, "malformed"), lambda: _drop_intents(owner, job_id, ()), now=now, until=until,
-                ok=lambda dropped: dropped is True)
-    except Exception as exc:
-      owner.P(f"[ATTESTATION] malformed scan intents of {job_id} not dropped: {type(exc).__name__}", color='y')
-  return queued
+    _owe(owner, ("scan", job_id, "malformed"), lambda: _drop_intents(owner, job_id, ()), now=now,
+         ok=lambda dropped: dropped is True)
