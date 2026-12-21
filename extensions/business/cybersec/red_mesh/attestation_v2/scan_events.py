@@ -3,8 +3,9 @@
 Owner decision 2026-12-20: every launch and lifecycle step is anchored, no per-launch flag, and the step
 never waits for its anchor. A step only records a cheap INTENT (`record_intent`: no IO, no raise). `sweep` runs
 from the plugin tick: it builds the body, reads the report from R1FS and writes the anchor, and retries each intent
-until its row exists. Every R1FS call of a sweep runs on an anchor thread (`_off_tick`), so an R1FS or relay outage
-never holds the tick (diag G20): the tick waits at most `SWEEP_WAIT_SECONDS` a pass, a later pass applies what ended.
+until its row exists. Every R1FS call and job-record write of a sweep runs on an anchor thread (`_off_tick`), so an
+R1FS, relay or CStore peer outage never holds the tick (diag G20): the tick waits at most `SWEEP_WAIT_SECONDS` a pass,
+a later pass applies what ended.
 
 Each anchor is a pure function of its event (`outbox.anchor_event`): the event key is `scan:<job id>:<intent key>`
 and the event time is the one the intent recorded (a verdict: the time its decision was stored), so a retry, a
@@ -96,20 +97,33 @@ def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not Non
 
   Not started while a call of `key` runs, while `key` waits after a failure (`ok(value)` false, or an exception,
   raised here), or, fail-fast, when `MAX_SWEEP_THREADS` sweep calls or every anchor slot are busy. Each failure
-  doubles the wait from `RETRY_SECONDS` up to `MAX_RETRY_SECONDS` (in memory: a restart retries at once).
+  doubles the wait from `RETRY_SECONDS` up to `MAX_RETRY_SECONDS` (in memory: a restart retries at once). Keys that
+  failed before hold at most `MAX_SWEEP_THREADS - 1` calls, so failing retries never starve a healthy key; the sweeps
+  try keys in `due_first` order. A thread the OS refuses to start frees its slot (logged once per outage).
   simplicity: the value of a call whose key is never swept again stays in memory; revisit if keys churn."""
   state = _off_tick_state(owner)
   with state["lock"]:
     thread = state["running"].get(key)
     if thread is None and key not in state["ended"]:
-      if now < state["retry"].get(key, (0, 0))[0] or len(state["running"]) >= MAX_SWEEP_THREADS:
+      retry = state["retry"]
+      if (now < retry.get(key, (0, 0))[0] or len(state["running"]) >= MAX_SWEEP_THREADS
+          or key in retry and sum(running in retry for running in state["running"]) >= MAX_SWEEP_THREADS - 1):
         return False, None
       slots = anchor_slots(owner)
       if not slots.acquire(blocking=False):
         return False, None
       thread = threading.Thread(target=_run_off_tick, args=(state, slots, key, work), name="anchor-sweep", daemon=True)
       state["running"][key] = thread
-      thread.start()
+      try:
+        thread.start()
+        state.pop("start_failed", None)
+      except Exception as exc:  # out of threads: free the slot so a later pass can start once the OS recovers
+        state["running"].pop(key, None)
+        slots.release()
+        if not state.get("start_failed"):
+          state["start_failed"] = True
+          owner.P(f"[ATTESTATION] anchor sweep thread not started: {type(exc).__name__}", color='y')
+        return False, None
   if thread is not None:
     thread.join(max(0.0, until - time.monotonic()))
   with state["lock"]:
@@ -124,6 +138,16 @@ def _off_tick(owner, key, work, *, now, until, ok=lambda value: value is not Non
   if kind == "error":
     raise value
   return True, value
+
+
+def due_first(owner, items, keys_of):
+  """`items` in the order a sweep tries them, an item by the earliest next due time of its `_off_tick` keys
+  (`keys_of(item)`): items with a key that never failed first, then by due time, oldest first, so a key that just
+  failed goes to the back (stable: ties keep their order)."""
+  state = _off_tick_state(owner)
+  with state["lock"]:
+    due = {key: at for key, (at, _failures) in state["retry"].items()}
+  return sorted(items, key=lambda item: min((due.get(key, 0) for key in keys_of(item)), default=0))
 
 
 def _iso(epoch):
@@ -387,8 +411,10 @@ def verdict_sweep(owner):
     due = sorted(((field, row) for row, field in owed if outbox.get(field) is None), key=lambda item: str(item[0]))
     cursor = getattr(owner, "_verdict_sweep_cursor", "")
     due.sort(key=lambda item: str(item[0]) <= cursor)  # R8: the fields after the cursor first, then from the start
-    for field, row in due[:MAX_VERDICTS_PER_SWEEP]:
-      owner._verdict_sweep_cursor = str(field)
+    batch = due[:MAX_VERDICTS_PER_SWEEP]
+    if batch:
+      owner._verdict_sweep_cursor = str(batch[-1][0])
+    for field, row in due_first(owner, batch, lambda item: [("verdict", str(item[0]))]):
       done, anchored = _off_tick(owner, ("verdict", str(field)), lambda row=row: anchor_verdict(owner, row),
                                  now=now, until=until)  # never raises
       written += done and anchored is not None
@@ -420,9 +446,9 @@ def sweep(owner):
     start = getattr(owner, "_anchor_cursor", 0) % max(len(keys), 1)
     batch = keys[start:start + MAX_JOBS_PER_SWEEP]
     owner._anchor_cursor = start + len(batch)
-    for job_id in batch:
+    for job_id in due_first(owner, batch, lambda job_id: _intent_keys(job_id, jobs[job_id])):
       try:  # R8: one job that cannot be read or written never stops the next
-        queued += _sweep_job(owner, repo, job_id, jobs[job_id], now=now, until=until)
+        queued += _sweep_job(owner, job_id, jobs[job_id], now=now, until=until)
       except Exception as exc:
         owner.P(f"[ATTESTATION] scan anchor sweep of {job_id} failed: {type(exc).__name__}", color='y')
   except Exception as exc:  # CStore read failed: the next sweep retries
@@ -430,17 +456,50 @@ def sweep(owner):
   return queued
 
 
-def _settle_intent(owner, job_specs, intent):
-  """Off the tick: the intent's row (`_anchor_intent`) and, once a completed one is written for an archived job,
-  whether its report was unpinned (None: not tried)."""
+def _settle_intent(owner, job_id, job_specs, intent):
+  """Off the tick: the intent's row (`_anchor_intent`), whether a completed one's report was unpinned once written
+  for an archived job (None: not tried), and whether the settled intent left the job record (None: it stays).
+
+  R6: a completed intent leaves only once its report is unpinned. Before the archive commits the archive still reads
+  the report (and its cleanup keeps owed CIDs pinned); after it, a refused unpin is retried. The next pass answers the
+  written row, never a second anchor."""
   row = _anchor_intent(owner, job_specs, intent)
-  unpinned = None
+  unpinned = removed = None
   if row and intent["event_type"] == "completed" and job_specs.get("job_cid"):
     unpinned = unpin_report(owner, intent.get("report_cid"))
-  return row, unpinned
+  if row and (intent["event_type"] != "completed" or unpinned is True):
+    removed = _drop_intents(owner, job_id, {intent["key"]})
+  return row, unpinned, removed
 
 
-def _sweep_job(owner, repo, job_id, job_specs, *, now, until):
+def _drop_intents(owner, job_id, keys):
+  """Off the tick (a CStore write can wait on its peers): remove the intents `keys` and every malformed one (D3) from
+  the job record, read again now so an intent a step added meanwhile is kept. True once written or nothing to drop;
+  False when the write was refused (stale): the next pass retries, landing on the same rows."""
+  with owner.__dict__.setdefault("_anchor_intents_lock", threading.Lock()):  # one rewrite of a record at a time
+    repo = JobStateRepository(owner)
+    current = repo.get_job(job_id)
+    intents = current.get("anchor_intents") if isinstance(current, dict) else None
+    if not intents:
+      return True
+    left = [intent for intent in intents if _valid_intent(intent) and intent["key"] not in keys]
+    if len(left) == len(intents):
+      return True
+    current = {**current, "anchor_intents": left}
+    write = getattr(type(owner), "_write_job_record", None)
+    if callable(write):  # a stale or refused write keeps the intents; writing them again lands on the same rows
+      return write(owner, job_id, current, context="anchor_intents", reject_stale=True) is not None
+    repo.put_job(job_id, current)
+    return True
+
+
+def _intent_keys(job_id, job_specs):
+  """The `_off_tick` keys of the job's well-formed intents."""
+  intents = job_specs.get("anchor_intents") if isinstance(job_specs, dict) else None
+  return [("scan", job_id, intent["key"]) for intent in intents or () if _valid_intent(intent)]
+
+
+def _sweep_job(owner, job_id, job_specs, *, now, until):
   if not isinstance(job_specs, dict) or job_specs.get("launcher") != owner.ee_addr:
     return 0
   if _tenant_id(job_specs) is None:  # never anchorable: skip, noting it once per process
@@ -452,34 +511,25 @@ def _sweep_job(owner, repo, job_id, job_specs, *, now, until):
   intents = job_specs.get("anchor_intents")
   if not intents:
     return 0
-  left, queued = [], 0
-  snapshot = dict(job_specs)  # what the anchor threads read; this pass rewrites `anchor_intents` below
+  queued, malformed = 0, False
+  snapshot = dict(job_specs)  # what the anchor threads read
   for intent in intents:
     if not _valid_intent(intent):
-      _anchor_intent(owner, job_specs, intent)  # D3: logged and dropped, no IO
+      _anchor_intent(owner, job_specs, intent)  # D3: logged, dropped off the tick below
+      malformed = True
       continue
     try:  # R8: one intent that cannot be anchored (a well-formed one missing a field) never stops the next
       done, outcome = _off_tick(
-        owner, ("scan", job_id, intent["key"]), lambda intent=intent: _settle_intent(owner, snapshot, intent),
-        now=now, until=until, ok=lambda outcome: outcome[0] is not None and outcome[1] is not False)
-      row, unpinned = outcome if done else (None, None)
+        owner, ("scan", job_id, intent["key"]), lambda intent=intent: _settle_intent(owner, job_id, snapshot, intent),
+        now=now, until=until, ok=lambda outcome: outcome[0] is not None and outcome[1] is not False and outcome[2] is not False)
     except Exception as exc:
       owner.P(f"[ATTESTATION] scan intent of {job_id} not anchored: {type(exc).__name__}", color='y')
-      done, row, unpinned = True, None, None
-    if not done or row is None:  # still running, waiting after a failure, or not written: kept
-      left.append(intent)
-    elif row:
-      queued += 1
-      if intent["event_type"] == "completed" and unpinned is not True:
-        # R6: the intent leaves only once its report is unpinned. Before the archive commits the archive still reads
-        # the report (and its cleanup keeps owed CIDs pinned); after it, a refused unpin is retried. The next pass
-        # answers the written row, never a second anchor.
-        left.append(intent)
-  if len(left) != len(intents):
-    job_specs["anchor_intents"] = left
-    write = getattr(type(owner), "_write_job_record", None)
-    if callable(write):  # a stale or refused write keeps the intents; writing them again lands on the same rows
-      write(owner, job_id, job_specs, context="anchor_intents", reject_stale=True)
-    else:
-      repo.put_job(job_id, job_specs)
+      continue
+    queued += bool(done and outcome[0])  # written; its thread drops the settled intent (`_settle_intent`)
+  if malformed:
+    try:
+      _off_tick(owner, ("scan", job_id, "malformed"), lambda: _drop_intents(owner, job_id, ()), now=now, until=until,
+                ok=lambda dropped: dropped is True)
+    except Exception as exc:
+      owner.P(f"[ATTESTATION] malformed scan intents of {job_id} not dropped: {type(exc).__name__}", color='y')
   return queued

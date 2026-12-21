@@ -1095,6 +1095,100 @@ class TestSweepOffTheTick(unittest.TestCase):
     self._pass(owner, clock, 20, scan_events.verdict_sweep)
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
+  def test_failing_unpins_for_24_hours_never_starve_a_healthy_anchor_and_every_failing_key_is_retried(self):
+    """40 archived jobs whose relay unpin hangs 45 s then refuses, for 24 h of 10 s passes; a new healthy job every
+    3 h must be anchored on the pass it first appears in."""
+    owner, clock, cond = _owner(), [0.0], threading.Condition()
+    owner.time = lambda: clock[0]
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    hanging, calls = {}, {}
+
+    def delete_file(cid, **kwargs):  # the relay times out after 45 s of simulated time, then refuses
+      calls[cid] = calls.get(cid, 0) + 1
+      with cond:
+        end = clock[0] + 45
+        hanging[threading.current_thread()] = end
+        cond.wait_for(lambda: clock[0] >= end, timeout=10)
+      return False
+    owner.delete_file = delete_file
+    self.addCleanup(lambda: [clock.__setitem__(0, 1e12), cond.acquire(), cond.notify_all(), cond.release()])
+    for n in range(40):
+      job = dict(_job(job_status="FINALIZED", job_cid="QmArchive"), job_id=f"job-a{n:02d}")
+      scan_events.record_completed(owner, job, pass_nr=1, report_cid=f"QmFail{n:02d}")
+      _store_job(owner, job)
+    with patch.object(scan_events, "SWEEP_WAIT_SECONDS", 0):
+      for tick in range(1, 24 * 360 + 1):
+        clock[0] += scan_events.SWEEP_SECONDS
+        with cond:
+          cond.notify_all()
+          ended = [thread for thread, end in hanging.items() if end <= clock[0]]
+        for thread in ended:  # the timed-out calls land before this pass, as their outcomes would
+          thread.join(5)
+          hanging.pop(thread)
+        healthy = tick % 1080 == 0 and f"job-z{tick // 1080}"
+        if healthy:
+          job = dict(_job(), job_id=healthy)
+          scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=1)
+          _store_job(owner, job)
+        scan_events.sweep(owner)
+        if healthy:
+          for thread in threading.enumerate():
+            if thread.name == "anchor-sweep" and thread not in hanging:
+              thread.join(0.5)
+          self.assertEqual(len(_anchors(owner, healthy)), 1, f"{healthy} not anchored on its first pass")
+    self.assertEqual(len(calls), 40)
+    self.assertGreaterEqual(min(calls.values()), 2, "a failing key was never retried")
+
+  def test_a_slow_job_record_write_never_holds_the_sweep_and_the_intent_leaves_once_it_lands(self):
+    owner = _owner()
+    job = _job()
+    scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=1)
+    _store_job(owner, job)
+    hset, writers = owner.chainstore_hset, []
+
+    def slow_hset(hkey, key, value, **kwargs):
+      if key == "job-1":  # the job record: a CStore peer that answers after 2 s
+        writers.append(threading.current_thread())
+        time.sleep(2)
+      return hset(hkey, key, value, **kwargs)
+    owner.chainstore_hset = slow_hset
+    started = time.monotonic()
+    self.assertEqual(scan_events.sweep(owner), 0)  # the write still runs: its outcome lands on a later pass
+    self.assertLess(time.monotonic() - started, scan_events.SWEEP_WAIT_SECONDS + 0.1)
+    self._settle_threads()
+    self.assertEqual((_stored_intents(owner), len(_anchors(owner))), ([], 1))
+    self.assertNotIn(threading.main_thread(), writers)
+
+  def test_a_sweep_thread_the_os_refuses_frees_its_slot_and_logs_once(self):
+    owner = _owner()
+    job = _job()
+    scan_events.record_stopped(owner, job, stop_type="SOFT", pass_nr=1)
+    _store_job(owner, job)
+    start, refusals = threading.Thread.start, [RuntimeError("can't start new thread")] * 3
+
+    def flaky_start(thread):
+      if thread.name == "anchor-sweep" and refusals:
+        raise refusals.pop()
+      return start(thread)
+    with patch.object(threading.Thread, "start", flaky_start):
+      for _ in range(3):
+        self.assertEqual(scan_events.sweep(owner), 0)
+      self.assertEqual(scan_events.sweep(owner), 1)
+    self.assertEqual(scan_events.anchor_slots(owner)._value, scan_events.ANCHOR_THREADS)
+    self.assertEqual(_stored_intents(owner), [])
+    logged = [call for call in owner.P.call_args_list if "thread not started" in call.args[0]]
+    self.assertEqual(len(logged), 1)
+
+  def test_a_request_anchor_thread_the_os_refuses_frees_its_slot(self):
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+    owner = _owner()
+    with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+      for _ in range(scan_events.ANCHOR_THREADS + 1):
+        with self.assertRaises(RuntimeError):
+          PentesterApi01Plugin._within_anchor_deadline(owner, lambda: 1)
+    self.assertEqual(scan_events.anchor_slots(owner)._value, scan_events.ANCHOR_THREADS)
+
 
 class TestEveryStopIsRecorded(unittest.TestCase):
   """Each transition to a stop (spec §1.1) writes its intent in the same job-record write; stop-and-delete and

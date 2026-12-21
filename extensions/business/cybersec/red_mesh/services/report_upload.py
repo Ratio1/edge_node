@@ -481,7 +481,7 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=
   Safe to repeat or race: `anchor_event` is idempotent per revision key and each row is re-read under its job lock.
   Each anchor runs on an anchor thread (`scan_events._off_tick`): the caller (the plugin tick, or a list's heal on the
   request loop) waits until `until` at most, default `SWEEP_WAIT_SECONDS` from now; a later sweep applies the rest."""
-  from ..attestation_v2.scan_events import SWEEP_WAIT_SECONDS, _off_tick  # lazy: scan_events imports the services package
+  from ..attestation_v2.scan_events import SWEEP_WAIT_SECONDS, _off_tick, due_first  # lazy: scan_events imports services
   now = _owner_time(owner) if now is None else now
   until = time.monotonic() + SWEEP_WAIT_SECONDS if until is None else until
   hkey = _hkeys(owner)[1]
@@ -494,8 +494,10 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=
   cursor_name = "_signed_sweep_cursor" if job_id is None else "_signed_list_cursor"
   cursor = getattr(owner, cursor_name, "")
   due.sort(key=lambda item: item[0] <= cursor)  # stable: the keys after the cursor first, then from the start
-  for key, row in due[:limit]:
-    setattr(owner, cursor_name, key)
+  batch = due[:limit]
+  if batch:
+    setattr(owner, cursor_name, batch[-1][0])
+  for key, row in due_first(owner, batch, lambda item: [("signed", hkey, item[0])]):
     try:
       _off_tick(owner, ("signed", hkey, key), lambda row=row: _anchor_row(owner, row), now=now, until=until,
                 ok=lambda result: result.get("anchor_state", "pending") != "pending")
