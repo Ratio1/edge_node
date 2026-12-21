@@ -401,6 +401,23 @@ class TestLifecycleAnchors(_AnchorCase):
     self.plugin._anchor_all_agreements()
     self.assertIn(lifecycle_key(record), self.keys(tenant_id))
 
+  def test_a_suspend_whose_anchor_send_hangs_answers_within_3_seconds_with_its_intent_recorded(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    release, real_add = threading.Event(), self.r1fs.add_json
+    def hung_add(*args, **kwargs):
+      release.wait(10)
+      return real_add(*args, **kwargs)
+    try:
+      with patch.object(self.r1fs, "add_json", hung_add):  # the shipped deadline, not a patched one
+        started = time.monotonic()
+        ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+        self.assertLessEqual(time.monotonic() - started, 3)  # under the Navigator's 10 s proxy timeout
+        record = self.repo.get("engagement", tenant_id, engagement_id)
+        self.assertIn(lifecycle_key(record), self.intents(tenant_id))  # recorded before the answer, not anchored
+        self.assertNotIn(lifecycle_key(record), self.keys(tenant_id))
+    finally:
+      release.set()
+
   def test_a_suspend_anchors_from_its_written_record_only_without_a_whole_tenant_pass(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     real, passes = type(self.plugin)._anchor_agreements, []
@@ -980,7 +997,7 @@ class TestSupportingAnchors(_AnchorCase):
     request_id = str(uuid4())
     release, hung = self.hang(self.r1fs, "add_json")
     try:
-      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), hung:
+      with patch.multiple(PLUGIN, AGREEMENT_ANCHOR_REQUEST_SECONDS=0.2, AGREEMENT_ANCHOR_GATE_SECONDS=0.2), hung:
         refused(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id), 503, "unavailable")
     finally:
       release.set()
@@ -993,7 +1010,7 @@ class TestSupportingAnchors(_AnchorCase):
     request_id = str(uuid4())
     release, hung = self.hang(self.r1fs, "get_json")
     try:
-      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), hung:
+      with patch.multiple(PLUGIN, AGREEMENT_ANCHOR_REQUEST_SECONDS=0.2, AGREEMENT_ANCHOR_GATE_SECONDS=0.2), hung:
         started = time.monotonic()
         refused(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id), 503, "unavailable")
         self.assertLess(time.monotonic() - started, 5)
@@ -1009,7 +1026,7 @@ class TestSupportingAnchors(_AnchorCase):
       gate.wait(10)
       return {}
     try:
-      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), \
+      with patch.multiple(PLUGIN, AGREEMENT_ANCHOR_REQUEST_SECONDS=0.2, AGREEMENT_ANCHOR_GATE_SECONDS=0.2), \
            patch.object(type(self.plugin), "_anchor_agreements", hung_pass):
         refused(self, self.plugin.delete_tenant(self.actor, tenant_id), 503, "unavailable")
     finally:
