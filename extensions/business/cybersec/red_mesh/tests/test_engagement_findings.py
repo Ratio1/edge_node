@@ -969,7 +969,7 @@ class TestForcePurgeKeepsPassChanges(unittest.TestCase):
 
     raw = {"job_id": "J", "job_config_cid": "QmConfig",
            "pass_reports": [{"pass_nr": 1, "report_cid": "QmReport", "pass_changes_cid": "QmChanges"}]}
-    _force_purge_job_locked(Owner(), "J", raw, [])
+    _force_purge_job_locked(Owner(), "J", raw, {}, [])
     self.assertEqual(sorted(files.deleted), ["QmConfig", "QmReport"])
 
 

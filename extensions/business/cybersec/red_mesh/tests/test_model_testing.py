@@ -3162,7 +3162,7 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
     owner.P = MagicMock()
     owner.r1fs.delete = MagicMock()
 
-    result = _purge_job_locked(owner, "job-1")
+    result = _purge_job_locked(owner, "job-1", deepcopy(stored), {})
 
     self.assertEqual(result["error"], "job_launcher_mismatch")
     self.assertEqual(result["status_code"], 409)
