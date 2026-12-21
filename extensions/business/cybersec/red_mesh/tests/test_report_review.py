@@ -96,6 +96,25 @@ class TestReportReviewVerdicts(unittest.TestCase):
                      [(EVENT_APPROVED, 1), (EVENT_REJECTED, 2)])
     self.assertEqual(audit[0]["timestamp"], decided_at)  # the decision's own time, as the anchor sweep reads it
 
+  def test_an_unconfirmed_audit_repair_refuses_the_next_decision_and_keeps_the_first_decision_replaceable(self):
+    owner = _Owner()
+    repo_type = type(JobStateRepository(owner))
+    real_append = repo_type.append_report_review_audit
+    def failing(self, entry):
+      raise RuntimeError("cstore down")
+    repo_type.append_report_review_audit = failing
+    try:
+      with self.assertRaises(RuntimeError):
+        approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    finally:
+      repo_type.append_report_review_audit = real_append
+    real_hset = owner.chainstore_hset
+    owner.chainstore_hset = lambda hkey, key, value: False if hkey.endswith(":audit") else real_hset(hkey, key, value)
+    with self.assertRaises(Exception):
+      reject_report(owner, "job-1", expected_review_revision=1, note="Wrong scope", actor="bob", reviewer=None)
+    owner.chainstore_hset = real_hset
+    self.assertEqual(get_report_review(owner, "job-1")["review_revision"], 1)  # revision 1 was not replaced
+
   def test_a_stale_revision_is_a_typed_conflict_and_a_repeat_is_a_replay(self):
     owner = _Owner()
     approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)

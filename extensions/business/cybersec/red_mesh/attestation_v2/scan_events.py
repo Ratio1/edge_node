@@ -120,8 +120,14 @@ def record_launched(owner, job_specs, *, workers, engagement=None):
                 ips=sorted(str(ip) for ip in engagement.get("declared_source_ips") or []))
 
 
+STOP_TYPES = ("SOFT", "HARD")
+
+
 def record_stopped(owner, job_specs, *, stop_type, pass_nr):
-  record_intent(owner, job_specs, "stopped", stop_type, pass_nr, stop_type=str(stop_type), pass_nr=int(pass_nr or 0))
+  """`stop_type` is caller-supplied text (a soft stop of a running continuous job takes any): only SOFT and HARD are
+  recorded, anything else as UNKNOWN, so no caller text reaches an event key, a body or a log row."""
+  stop_type = stop_type if stop_type in STOP_TYPES else "UNKNOWN"
+  record_intent(owner, job_specs, "stopped", stop_type, pass_nr, stop_type=stop_type, pass_nr=int(pass_nr or 0))
 
 
 def record_completed(owner, job_specs, *, pass_nr, report_cid):
@@ -129,7 +135,7 @@ def record_completed(owner, job_specs, *, pass_nr, report_cid):
 
 
 def _bounded(value):
-  """A displayed text is at most `MAX_DISPLAY_CHARS` (a stop type is caller-supplied); the body keeps the full value."""
+  """A displayed text is at most `MAX_DISPLAY_CHARS`; the body keeps the full value."""
   return value[:MAX_DISPLAY_CHARS] if isinstance(value, str) else value
 
 

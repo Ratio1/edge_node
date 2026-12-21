@@ -952,6 +952,7 @@ class TestAnchor(unittest.TestCase):
           "signer": [{"fingerprint": signer["fingerprint"]}],
           "link_hash": link_hash(tenant, "job-1", "1")})
       self.assertNotIn(signer["subject"], json.dumps(call["payload"]))  # the subject stays in the file envelope
+      self.assertEqual(call["display"], {"pass": 1, "revision": 1})  # two revisions of a pass differ in the log
       self.assertEqual(row_state(fx), "queued")
 
   def test_a_second_revision_has_its_own_event(self):

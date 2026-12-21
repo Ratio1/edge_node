@@ -14,7 +14,10 @@ from . import codes
 from .outbox import attestation_dto
 
 MAX_LIMIT = 100
-MAX_DISPLAY = 200
+# the display keys each event shows, by (category, kind): what Navigator renders (`parseDisplay`), nothing else
+_DISPLAY_KEYS = {("signed_report", "uploaded"): ("pass", "revision"), ("scan", "stopped"): ("pass", "stopType"),
+                 ("scan", "completed"): ("pass",), ("review", "verdict"): ("pass", "revision", "verdict")}
+_DISPLAY_ENUMS = {"stopType": ("SOFT", "HARD"), "verdict": ("approved", "rejected")}
 _NAMES = {kind: {code: name for name, code in table.items()}
           for kind, table in (("category", codes.CATEGORY), ("event", codes.EVENT_TYPE), ("item", codes.ITEM_TYPE))}
 _PUBLIC_CATEGORIES = ("agreement", "signed_report", "scan", "review", "qualification")
@@ -26,11 +29,14 @@ def valid_category(value):
   return value in _PUBLIC_CATEGORIES
 
 
-def _display(value):
-  """The row's display fields as one short text, or None."""
-  if isinstance(value, dict):
-    value = ", ".join(f"{key} {item}" for key, item in sorted(value.items()) if isinstance(item, (str, int)))
-  return value[:MAX_DISPLAY] if isinstance(value, str) and value else None
+def _display(value, category, kind):
+  """The row's known display fields as a flat object (whole numbers, or one of the enum names), or None."""
+  if not isinstance(value, dict):
+    return None
+  shown = {key: value[key] for key in _DISPLAY_KEYS.get((category, kind), ())
+           if (value.get(key) in _DISPLAY_ENUMS[key] if key in _DISPLAY_ENUMS
+               else type(value.get(key)) is int and value[key] >= 0)}
+  return shown or None
 
 
 def _owner_engagement(event_key):
@@ -53,7 +59,7 @@ def _public_row(event_key, row, rows, jobs):
   elif category in _JOB_CATEGORIES:
     binding = (jobs.get(subject) or {}).get("execution_binding")
     engagement = binding.get("engagement_id") if isinstance(binding, dict) else None
-  display = _display(row.get("display"))
+  display = _display(row.get("display"), category, event)
   return {"eventKey": event_key, "category": category, "kind": event, "itemType": _NAMES["item"][item],
           "subjectId": subject, **({"engagementId": engagement} if valid_engagement_id(engagement) else {}),
           **({"jobId": subject} if category in _JOB_CATEGORIES else {}),

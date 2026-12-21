@@ -575,6 +575,28 @@ class TestCertificates(_ProfileCase):
           self.plugin._anchor_all_agreements()
         self.assertIn(attached, self.anchors())
 
+  def test_a_delete_during_a_profile_read_outage_is_refused_and_the_unmarked_upload_stays_anchored(self):
+    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
+    self.r1fs.fail = True
+    attached = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+    self.store.data[(ATTEST_HKEY, FIELD + attached)] = {
+      key: value for key, value in self.owed()[attached].items() if key != "attached"}
+    real = self.service.get_account_profile
+    reads = []
+    def outage(*args, **kwargs):
+      reads.append(1)
+      return {"success": False, "status": "error", "status_code": 503, "error": "unavailable"} if len(reads) == 1 else real(*args, **kwargs)
+    self.service.get_account_profile = outage
+    try:
+      refused(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, attached), 503, "unavailable")
+    finally:
+      self.service.get_account_profile = real
+    self.assertIsNotNone(self.row("tuser")["qualifications"][0]["certificate"])  # nothing was detached
+    self.r1fs.fail = False
+    with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
+      self.plugin._anchor_all_agreements()
+    self.assertIn(attached, self.anchors())
+
   def test_a_refused_attach_whose_record_could_not_be_dropped_is_never_anchored(self):
     import extensions.business.cybersec.red_mesh.pentester_api_01 as api
     self.service.attach_account_certificate = lambda *args, **kwargs: refused_result

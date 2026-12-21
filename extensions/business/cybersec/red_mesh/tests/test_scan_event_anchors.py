@@ -116,6 +116,12 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual((row_a["hash"], _full_body(first, row_a)["occurred_at"]),
                      (row_b["hash"], job["anchor_intents"][0]["at"]))
 
+  def test_a_caller_supplied_stop_type_outside_soft_and_hard_is_recorded_as_unknown(self):
+    job = _job()
+    scan_events.record_stopped(_owner(), job, stop_type="ACCT-0x1234 secret", pass_nr=1)
+    self.assertEqual([i["key"] for i in job["anchor_intents"]], ["stopped:UNKNOWN:1"])
+    self.assertEqual(job["anchor_intents"][0]["stop_type"], "UNKNOWN")
+
   def test_a_deployment_without_an_attestation_key_records_no_scan_intent(self):
     owner = _owner()
     owner.cfg_attestation = {"PRIVATE_KEY": ""}

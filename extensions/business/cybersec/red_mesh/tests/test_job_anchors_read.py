@@ -140,7 +140,7 @@ def test_listing_is_one_outbox_read_whatever_the_number_of_anchors():
     assert outbox_reads == [("list", repo.attest_hkey())]  # one listing, no read per anchor
 
 
-def test_a_long_stop_type_is_cut_in_the_display_not_in_the_body():
+def test_a_caller_supplied_stop_type_is_anchored_as_unknown_in_the_display_and_the_body():
   from .test_scan_event_anchors import _job, _owner, _store_job, TENANT, _anchors, _body
   owner = _owner()
   job = _job()
@@ -148,8 +148,8 @@ def test_a_long_stop_type_is_cut_in_the_display_not_in_the_body():
   _store_job(owner, job)
   assert scan_events.sweep(owner) == 1
   [anchor] = scan_events.job_anchors(owner, TENANT, "job-1")
-  assert anchor["stopType"] == "X" * scan_events.MAX_DISPLAY_CHARS
-  assert _body(owner, _anchors(owner)[0])["stop_type"] == "X" * 5000
+  assert anchor["stopType"] == "UNKNOWN"
+  assert _body(owner, _anchors(owner)[0])["stop_type"] == "UNKNOWN"
 
 
 def test_a_deployment_without_an_attestation_key_answers_anchor_status_disabled_and_lists_none():

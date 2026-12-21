@@ -40,11 +40,13 @@ def _seed_every_kind(fixture):
     _seed(fixture, f"{t}:{ENGAGEMENT}:suspended:7", "agreement", "suspended", "engagement", ENGAGEMENT, created=140),
     _seed(fixture, f"{t}:{ENGAGEMENT}:resumed:8", "agreement", "resumed", "engagement", ENGAGEMENT, created=150),
     _seed(fixture, f"{t}:{ENGAGEMENT}:revoked:1", "agreement", "revoked", "engagement", ENGAGEMENT, created=160),
-    _seed(fixture, "job-1:1:1", "signed_report", "uploaded", "assessment_report", "job-1", created=170),
+    _seed(fixture, "job-1:1:1", "signed_report", "uploaded", "assessment_report", "job-1", created=170, display={"pass": 1, "revision": 2}),
     _seed(fixture, "scan:job-1:launched", "scan", "launched", "blackbox", "job-1", created=180, status="queued", tx_hash=None),
     _seed(fixture, "scan:job-1:stopped:SOFT:1", "scan", "stopped", "blackbox", "job-1", created=190, display={"stopType": "SOFT", "pass": 1}),
-    _seed(fixture, "scan:job-1:completed:1", "scan", "completed", "greybox", "job-1", created=200, status="sent"),
-    _seed(fixture, "scan:job-1:verdict:1:1", "review", "verdict", "blackbox", "job-1", created=210, status="failed"),
+    _seed(fixture, "scan:job-1:completed:1", "scan", "completed", "greybox", "job-1", created=200, status="sent",
+          display={"pass": 1, "reportSha256": "ab" * 32}),
+    _seed(fixture, "scan:job-1:verdict:1:1", "review", "verdict", "blackbox", "job-1", created=210, status="failed",
+          display={"pass": 1, "revision": 3, "verdict": "approved"}),
   ]
   return keys
 
@@ -71,6 +73,10 @@ def _parses(row):
   assert "txHash" not in row or re.fullmatch(r"0x[0-9a-f]{64}", row["txHash"])
   assert "engagementId" not in row or ENGAGEMENT_ID.match(row["engagementId"])
   assert not set(row) & set(FORBIDDEN)
+  display = row.get("display", {})  # Navigator's parseDisplay: a flat object of the known keys, whole numbers and enums
+  assert isinstance(display, dict) and set(display) <= {"pass", "revision", "stopType", "verdict"}, row
+  assert all(type(display[k]) is int and display[k] >= 0 for k in ("pass", "revision") if k in display)
+  assert display.get("stopType", "SOFT") in ("SOFT", "HARD") and display.get("verdict", "approved") in ("approved", "rejected")
 
 
 def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts():
@@ -88,7 +94,11 @@ def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts(
       _parses(row)
     by_key = {row["eventKey"]: row for row in data["rows"]}
     stopped = by_key["scan:job-1:stopped:SOFT:1"]
-    assert (stopped["jobId"], stopped["engagementId"], stopped["display"]) == ("job-1", ENGAGEMENT, "pass 1, stopType SOFT")
+    assert (stopped["jobId"], stopped["engagementId"], stopped["display"]) == ("job-1", ENGAGEMENT, {"pass": 1, "stopType": "SOFT"})
+    assert by_key["job-1:1:1"]["jobId"] == "job-1" and by_key["job-1:1:1"]["display"] == {"pass": 1, "revision": 2}
+    assert by_key["scan:job-1:completed:1"]["display"] == {"pass": 1}  # the report hash is the row's hash column
+    assert by_key["scan:job-1:verdict:1:1"]["display"] == {"pass": 1, "revision": 3, "verdict": "approved"}
+    assert "display" not in by_key["scan:job-1:launched"]
     assert "txHash" not in by_key["scan:job-1:launched"] and by_key["scan:job-1:launched"]["status"] == "queued"
     assert by_key[f"{ENGAGEMENT}:sd_1:withdrawn:1"]["engagementId"] == ENGAGEMENT
     assert "engagementId" not in by_key[f"{fixture.tenant_id}:c_1:activated:1"]
@@ -148,3 +158,15 @@ def test_no_attestation_key_answers_an_empty_disabled_page_without_reading_the_o
     _seed_every_kind(fixture)
     fixture.owner.cfg_attestation = {}
     assert _call(fixture, offset=3)["data"] == {"rows": [], "total": 0, "offset": 3, "limit": 25, "anchorStatus": "disabled"}
+
+
+def test_a_stored_display_outside_the_known_keys_and_values_is_left_out():
+  with read_endpoint_fixture() as fixture:
+    _bind_job(fixture, ENGAGEMENT)
+    _seed(fixture, "scan:job-1:stopped:X:1", "scan", "stopped", "blackbox", "job-1",
+          display={"stopType": "ACCT-secret", "pass": -1, "revision": 1, "verdict": "approved", "extra": "x"})
+    _seed(fixture, "scan:job-1:stopped:HARD:2", "scan", "stopped", "blackbox", "job-1", created=1_766_000_001,
+          display={"stopType": "HARD", "pass": True})
+    rows = {row["eventKey"]: row for row in _call(fixture)["data"]["rows"]}
+    assert "display" not in rows["scan:job-1:stopped:X:1"]
+    assert rows["scan:job-1:stopped:HARD:2"]["display"] == {"stopType": "HARD"}

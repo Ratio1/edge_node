@@ -418,7 +418,8 @@ def _anchor_guarded(owner, row, hkey, key, guard):
       payload={"job_id": row["job_id"], "pass_nr": row["pass_nr"], "file_sha256": row["sha256"],
                # the fingerprints only, as agreements: the subject (it may name a person) stays in the file
                "signer": [{"fingerprint": signer.get("fingerprint")} for signer in row.get("signers") or ()],
-               "link_hash": link_hash(row["tenant_id"], row["job_id"], str(row["pass_nr"]))})
+               "link_hash": link_hash(row["tenant_id"], row["job_id"], str(row["pass_nr"]))},
+      display={"pass": row["pass_nr"], "revision": row["revision"]})
     if anchored is None:  # no attestation key on this deployment: the revision stays pending
       return current
     with _submission_lock(owner, row["job_id"], "report_signed"):

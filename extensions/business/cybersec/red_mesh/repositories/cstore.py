@@ -19,6 +19,10 @@ class TriageStoreError(RuntimeError):
   """CStore did not confirm a triage state or audit write (`chainstore_hset` returned other than True)."""
 
 
+class ReportReviewStoreError(RuntimeError):
+  """CStore did not confirm a report review audit write (`chainstore_hset` returned other than True)."""
+
+
 class AttestationStoreError(RuntimeError):
   """CStore did not confirm an attestation outbox write (`chainstore_hset` returned other than True)."""
 
@@ -585,7 +589,8 @@ class JobStateRepository:
       payload = ReportReviewAuditEntry.from_dict(entry).to_dict()
     audit_log = list(self.get_report_review_audit(payload["job_id"]))
     audit_log.append(payload)
-    self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=payload["job_id"], value=audit_log)
+    if self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=payload["job_id"], value=audit_log) is not True:
+      raise ReportReviewStoreError("Report review audit write was not confirmed")  # the repair of a lost entry relies on it
     return audit_log
 
   def delete_job_report_review(self, job_id):
