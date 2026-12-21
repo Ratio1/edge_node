@@ -1230,8 +1230,24 @@ def purge_all_jobs(owner, *, checked_jobs=None, snapshot_mode=None, ledger=None,
   }
 
 
-def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None, system_meta=None,
-                    stop_info=None):
+def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, **kwargs):
+  """RM-335 A2: one stop at a time per job. Under the `stop` lock the stored record, not the admitted snapshot, supplies
+  `anchor_intents` and `job_status`, so a second stop from one snapshot keeps the first stop's intent and a stop after a
+  stored `STOPPED` is refused as terminal. A failed re-read answers 503 before any side effect."""
+  from .rulebook_assessment import _submission_lock
+
+  with _submission_lock(owner, job_id, "stop"):
+    if checked_job is not None:
+      stored = _job_repo(owner).get_job(job_id)
+      if not isinstance(stored, dict):
+        return {"error": "unavailable", "detail": "Job record could not be read.", "status_code": 503, "job_id": job_id}
+      checked_job["anchor_intents"] = list(stored.get("anchor_intents") or [])
+      checked_job["job_status"] = stored.get("job_status")
+    return _stop_monitoring_locked(owner, job_id, stop_type, checked_job=checked_job, **kwargs)
+
+
+def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=None, ledger=None, system_meta=None,
+                            stop_info=None):
   """
   Stop a job (any run mode with HARD stop, continuous-only for SOFT stop).
 

@@ -690,3 +690,32 @@ class TestEveryStopIsRecorded(unittest.TestCase):
     job = _job(anchor_intents=[{"key": "stopped:HARD:1"}])
     scan_events.record_stopped(_owner(), job, stop_type="HARD", pass_nr=1)
     self.assertEqual(job["anchor_intents"][1]["event_type"], "stopped")
+
+  def test_soft_then_hard_stop_from_one_snapshot_keep_both_intents(self):
+    plugin, snapshot = test_api.TestPhase2PassFinalization()._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    snapshot["execution_binding"] = dict(BINDING)
+    stored = {"job": json.loads(json.dumps(snapshot))}
+    plugin.chainstore_hget.side_effect = lambda **kwargs: json.loads(json.dumps(stored["job"]))
+
+    def write(owner, key, job, context):
+      stored["job"] = json.loads(json.dumps(job))
+
+    with patch.object(control, "_write_job_record", side_effect=write):
+      for stop_type in ("SOFT", "HARD"):
+        control.stop_monitoring(plugin, snapshot["job_id"], stop_type=stop_type, checked_job=json.loads(json.dumps(snapshot)))
+    self.assertEqual((stored["job"]["job_status"], [i["key"] for i in stored["job"]["anchor_intents"]]),
+                     ("STOPPED", ["stopped:SOFT:1", "stopped:HARD:1"]))
+
+  def test_a_stop_whose_record_reread_answers_none_is_refused_before_any_side_effect(self):
+    plugin, snapshot = test_api.TestPhase2PassFinalization()._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    plugin.chainstore_hget.side_effect = lambda **kwargs: None
+    with patch.object(control, "_write_job_record") as write:
+      result = control.stop_monitoring(plugin, snapshot["job_id"], stop_type="HARD", checked_job=snapshot)
+    self.assertEqual((result["status_code"], write.called), (503, False))
+
+  def test_a_soft_stop_after_a_stored_hard_stop_is_refused_as_terminal(self):
+    plugin, snapshot = test_api.TestPhase2PassFinalization()._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    plugin.chainstore_hget.side_effect = lambda **kwargs: dict(snapshot, job_status="STOPPED")
+    with patch.object(control, "_write_job_record") as write:
+      result = control.stop_monitoring(plugin, snapshot["job_id"], stop_type="SOFT", checked_job=dict(snapshot))
+    self.assertEqual((result["error"], write.called), ("job_not_running", False))

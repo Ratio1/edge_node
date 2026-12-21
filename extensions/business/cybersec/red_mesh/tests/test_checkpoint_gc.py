@@ -774,6 +774,7 @@ class TestStopPathsDeleteCheckpoints(_Base):
     owner = self.owner_mock()
     spec = {"job_id": "job1", "job_pass": 1, "job_status": "RUNNING", "launcher": ME, "run_mode": "SINGLEPASS",
             "workers": {ME: {}}}
+    owner.chainstore_hget.return_value = dict(spec)  # the stop re-reads the stored record
     result = control.stop_monitoring(owner, "job1", "HARD", checked_job=spec)
     self.assertNotIn("error", result)
     self.assertEqual(self.files("job1"), [])
@@ -784,6 +785,7 @@ class TestStopPathsDeleteCheckpoints(_Base):
     owner = self.owner_mock()
     spec = {"job_id": "job1", "job_pass": 1, "job_status": "RUNNING", "launcher": ME,
             "run_mode": "CONTINUOUS_MONITORING", "workers": {ME: {}}}
+    owner.chainstore_hget.return_value = dict(spec)  # the stop re-reads the stored record
     result = control.stop_monitoring(owner, "job1", "SOFT", checked_job=spec)
     self.assertNotIn("error", result)
     self.assertEqual(self.files("job1"), ["1_1.pkl", "final_1.pkl"])
@@ -801,6 +803,7 @@ class TestStopPathsDeleteCheckpoints(_Base):
     owner = self.owner_mock()
     spec = {"job_id": "job1", "job_pass": 1, "job_status": "RUNNING", "launcher": ME, "run_mode": "SINGLEPASS",
             "workers": {ME: {}}}
+    owner.chainstore_hget.return_value = dict(spec)  # the stop re-reads the stored record
     with patch.object(control.checkpoint, "delete_job", side_effect=OSError("disk")):
       result = control.stop_monitoring(owner, "job1", "HARD", checked_job=spec)
     self.assertNotIn("error", result)
