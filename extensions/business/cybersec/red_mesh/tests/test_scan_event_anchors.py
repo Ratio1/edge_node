@@ -370,6 +370,66 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(errors[0]["detail"], "attestation_failed")
     self.assertIn("QmPass", owner.store["r1fs"])
 
+  def _purgeable_owner(self):
+    owner = _owner()
+    owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    owner._log_audit_event = MagicMock()
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    return owner
+
+  def test_a_written_completed_anchor_is_answered_after_a_failed_purge_deleted_its_report(self):
+    owner = self._purgeable_owner()
+    job = _job(job_status="FINALIZED")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass")
+    self.assertEqual(scan_events.settle(owner, job), 0)
+    owner.get_file = MagicMock(side_effect=FileNotFoundError("gone"))  # the purge deleted it, then failed
+    self.assertEqual(scan_events.settle(owner, job), 0)
+    self.assertEqual(len(_anchors(owner, event_type=9)), 1)
+
+  def test_a_purge_of_an_archived_job_anchors_and_deletes_its_pinned_pass_report(self):
+    owner = self._purgeable_owner()
+    owner.store["r1fs"].update({"QmArchive": {"passes": []}, "QmPass": {}})
+    job = _job(job_status="FINALIZED", job_cid="QmArchive")
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass")
+    _store_job(owner, job)
+    self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+    self.assertEqual(len(_anchors(owner, event_type=9)), 1)
+    self.assertNotIn("QmPass", owner.store["r1fs"])
+
+  def test_stop_and_delete_anchors_the_stop_before_the_job_is_deleted(self):
+    owner = self._purgeable_owner()
+    owner.scan_jobs, owner.ee_addr, owner._emit_timeline_event = {}, "0xai_node1", MagicMock()
+    _store_job(owner, _job(job_status="RUNNING", job_pass=1, workers={"0xai_node1": {}}))
+    with patch.object(control, "emit_lifecycle_event"), patch.object(control, "build_stop_info", return_value={}):
+      self.assertEqual(control.stop_and_delete_job(owner, "job-1")["status"], "success")
+    self.assertIsNone(JobStateRepository(owner).get_job("job-1"))
+    self.assertEqual([row["event_key"] for row in _anchors(owner)], ["scan:job-1:stopped:HARD:1"])
+
+  def test_purge_all_keeps_a_job_whose_owed_anchor_cannot_be_written(self):
+    owner = self._purgeable_owner()
+    job = _job(job_status="FINALIZED")
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    _store_job(owner, job)
+    owner.add_json = lambda payload, **kwargs: None  # R1FS down: no anchor body stored
+    control.purge_all_jobs(owner)
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+
+  def test_maintenance_cleanup_keeps_the_rows_of_a_job_that_owes_an_unwritable_anchor(self):
+    from extensions.business.cybersec.red_mesh.services import data_maintenance
+    owner = self._purgeable_owner()
+    job = _job(job_status="FINALIZED")
+    scan_events.record_stopped(owner, job, stop_type="HARD", pass_nr=1)
+    _store_job(owner, job)
+    owner.add_json = lambda payload, **kwargs: None
+    inventory = MagicMock()
+    inventory.hkeys.return_value = ["jobs"]
+    inventory.is_account_hkey.return_value = False
+    inventory.job_of.return_value = "job-1"
+    result = data_maintenance.cleanup(owner, inventory, [{"hkey": "jobs", "field": "job-1", "expected_sha256": "x"}],
+                                      MagicMock(), lambda job_id: control.deleting_job_sources(owner, job_id))
+    self.assertEqual(result["outcomes"][0]["outcome"], "partial")
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+
 
 class TestScanEventWiring(unittest.TestCase):
   """The steps record intents only, and a failing recorder leaves the step's result unchanged."""

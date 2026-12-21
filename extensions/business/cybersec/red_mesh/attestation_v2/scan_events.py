@@ -187,6 +187,11 @@ def _anchor_intent(owner, job_specs, intent):
     payload = {"stop_type": intent["stop_type"], "pass": intent["pass_nr"]}
   elif event_type == "completed":
     try:
+      # A purge that failed after deleting the report retries here: its written anchor is answered, never re-hashed.
+      tenant_id, event_key = _tenant_id(job_specs), _event_key(job_specs["job_id"], key)
+      existing = known_anchor(owner, tenant_id, event_key, JobStateRepository(owner).get_attest(tenant_id, event_key))
+      if existing is not None:
+        return existing
       report_sha256 = stored_report_sha256(owner, intent["report_cid"])
     except Exception as exc:  # R1FS may recover: the intent stays and the next sweep reads again
       owner.P(f"[ATTESTATION] scan anchor completed not queued: {type(exc).__name__}", color='y')

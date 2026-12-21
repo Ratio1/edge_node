@@ -14,7 +14,6 @@ encrypts on every add with a random nonce under a random file name, so it can ne
 stored bytes nor give a restored file its old CID.
 """
 import base64
-from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -821,8 +820,10 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
 
   Each target is exactly one row: a job's other rows are targets of their own, each with the hash
   the operator saw. `delete_file(cid)` returns True when the file is gone; `job_lock(job_id)` is
-  the context manager `purge_job` serializes on, held for every row of a job.
+  `control.deleting_job_sources` (PURGE-1), held for every row of a job: a job owing an anchor that cannot be
+  written keeps its rows (`partial`).
   """
+  from .control import AnchorsOwed  # lazy: control imports the services package
   targets = _checked_targets(targets)
   outcomes = []
   for target in targets:
@@ -835,8 +836,12 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
     if job_id is None:
       outcomes.append(_clean_row(owner, inventory, target, delete_file))
     else:
-      with job_lock(job_id):
-        outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
+      try:
+        with job_lock(job_id):
+          outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
+      except AnchorsOwed:
+        outcomes.append({"hkey": hkey, "field": field, "outcome": "partial",
+                         "files_deleted": 0, "files_kept": 0, "files_unverified": 0})
   return {"outcomes": outcomes}
 
 
@@ -946,19 +951,9 @@ def restore_records(owner, inventory, rows):
 
 # -- endpoint glue -------------------------------------------------------------------------------
 
-@contextmanager
-def _purge_lock(owner, job_id):
-  """The locks `purge_job` holds: every rulebook review and signed-report mutation of the job waits."""
-  from .rulebook_assessment import _submission_lock, list_rulebook_profiles
-  with ExitStack() as stack:
-    for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
-      stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
-    stack.enter_context(_submission_lock(owner, job_id, "report_signed"))
-    yield
-
-
 def run(owner, namespace, operation, **arguments):
   """One authorized maintenance call, in the tenant-administration envelope."""
+  from .control import deleting_job_sources  # lazy: control imports the services package
   def ipfs_home():
     return getattr(getattr(owner, "r1fs", None), "ipfs_home", None) or os.environ.get("IPFS_PATH")
 
@@ -984,7 +979,7 @@ def run(owner, namespace, operation, **arguments):
       if arguments.pop("confirm", None) is not True:
         raise MaintenanceError(400, "invalid_request")
       data = cleanup(owner, inventory(), arguments["targets"], delete_file,
-                     lambda job_id: _purge_lock(owner, job_id))
+                     lambda job_id: deleting_job_sources(owner, job_id))
     elif operation == "restore_file":
       data = write_stored_file(ipfs_home=ipfs_home(), **arguments)
     elif operation == "restore_records":

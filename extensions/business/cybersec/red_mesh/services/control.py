@@ -1,5 +1,5 @@
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 
 from ..constants import (
   JOB_STATUS_FINALIZED,
@@ -60,8 +60,8 @@ def _delete_job_record(owner, job_id):
 
 def _owed_anchors_written(owner, job_id, job_specs):
   """PURGE-1: True once every anchor the job owes has its outbox row (its scan intents, its verdicts, its signed-report
-  revisions), so the purge may delete their sources. Without a key or a valid tenant binding nothing is owed (nothing
-  could ever anchor). Any other failure is False: the purge then deletes nothing and is retried."""
+  revisions), so its sources may be deleted. Without a key or a valid tenant binding nothing is owed (nothing could
+  ever anchor). Any other failure is False: nothing is deleted and the caller is retried."""
   if attestation_secret(owner) is None:
     return True
   try:
@@ -84,6 +84,33 @@ def _owed_anchors_written(owner, job_id, job_specs):
   except Exception as exc:  # noqa: BLE001 - fail closed: the sources stay
     owner.P(f"[PURGE] Owed anchors of {job_id} not written: {type(exc).__name__}", color='r')
     return False
+
+
+class AnchorsOwed(Exception):
+  """PURGE-1: an anchor the job owes could not be written, so none of its sources may be deleted."""
+
+
+@contextmanager
+def deleting_job_sources(owner, job_id):
+  """PURGE-1 choke point: every deletion of a job's anchor sources (its record, report review rows and audit,
+  signed-report rows, R1FS reports) runs inside this block -- purge, stop-and-delete, purge-all, force purge and
+  data-maintenance cleanup.
+
+  It holds the lock of every write that creates such a source (rulebook reviews, signed reports, report hashes,
+  verdicts), so none lands mid-delete: a writer waiting on it finds the job gone, or a failed delete kept it for the
+  retry. Then it writes every anchor the stored job owes; when one cannot be written it raises `AnchorsOwed` before
+  the block runs, so nothing is deleted."""
+  from .rulebook_assessment import _submission_lock, list_rulebook_profiles
+
+  with ExitStack() as stack:
+    for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
+      stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
+    for scope in ("report_signed", "report_hash", "report_review"):
+      stack.enter_context(_submission_lock(owner, job_id, scope))
+    job = _job_repo(owner).get_job(job_id)
+    if isinstance(job, dict) and not _owed_anchors_written(owner, job_id, job):
+      raise AnchorsOwed(job_id)
+    yield
 
 
 def _foreign_launcher_error(owner, job_id, job_specs, action):
@@ -168,6 +195,8 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
           worker_entry["error_class"] = MODEL_TEST_ERROR_CANCELED_BY_USER
     job_specs["stop_info"] = build_stop_info(owner, job_specs, "operator", "user")
     set_job_status(job_specs, JOB_STATUS_STOPPED)
+    # PURGE-1: the stop is owed an anchor like any hard stop; the purge below writes it before deleting the job.
+    record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_specs.get("job_pass", 1))
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
     emit_lifecycle_event(
       owner,
@@ -196,20 +225,23 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
 
 
 def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledger=None):
-  """Serialize purge with every supported rulebook review mutation for the job.
+  """Purge one job inside `deleting_job_sources` (PURGE-1): no anchor source is written or lost meanwhile.
 
   `checked_job` is the admitted snapshot (RM-026 I1b B9). `ledger` marks the point past which the
   deletion is irreversible, so a later failure cannot be reported as "nothing happened".
   """
-  from .rulebook_assessment import _submission_lock, list_rulebook_profiles
-
-  with ExitStack() as stack:
-    for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
-      stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
-    # An upload being filed holds this lock: collection and deletion see its file, or it sees the job gone.
-    stack.enter_context(_submission_lock(owner, job_id, "report_signed"))
-    stack.enter_context(_submission_lock(owner, job_id, "report_hash"))  # a hash registration in flight finishes first
-    return _purge_job_locked(owner, job_id, checked_job=checked_job, ledger=ledger)
+  try:
+    with deleting_job_sources(owner, job_id):
+      return _purge_job_locked(owner, job_id, checked_job=checked_job, ledger=ledger)
+  except AnchorsOwed:
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 0,
+      "error_code": "attestation_failed",
+      "detail": "Owed anchors could not be written; nothing deleted, CStore kept for retry.",
+    }
 
 
 def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
@@ -236,15 +268,6 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
   if job_status not in (JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED):
     if workers and any(not w.get("finished") for w in workers.values()):
       return {"status": "error", "error_code": "job_running", "detail": "Cannot purge a running job. Stop it first."}
-  if not _owed_anchors_written(owner, job_id, job_specs):
-    return {
-      "status": "partial",
-      "job_id": job_id,
-      "cids_deleted": 0,
-      "cids_failed": 0,
-      "error_code": "attestation_failed",
-      "detail": "Owed anchors could not be written; nothing deleted, CStore kept for retry.",
-    }
 
   cids = set()
   evidence_cids = set()
@@ -292,6 +315,10 @@ def _purge_job_locked(owner, job_id: str, *, checked_job=None, ledger=None):
   for addr, w in workers.items():
     _track(w.get("report_cid"), f"workers[{addr}].report_cid")
     evidence_cids.update(_graybox_evidence_cids(artifacts, w.get("report_cid"), unreadable_reports))
+  # An archived job keeps its pass report pinned for the completed anchor; the archive stub names it only here.
+  for intent in job_specs.get("anchor_intents") or []:
+    if isinstance(intent, dict):
+      _track(intent.get("report_cid"), "anchor_intents.report_cid")
 
   rulebook_assessments = job_specs.get("rulebook_assessments")
   if isinstance(rulebook_assessments, dict):
@@ -580,15 +607,13 @@ def _collect_rulebook_submission_cids(payload):
 
 
 def _force_purge_job(owner, job_id, raw_payload, errors):
-  from .rulebook_assessment import _submission_lock, list_rulebook_profiles
-
-  with ExitStack() as stack:
-    for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
-      stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
-    # An upload being filed holds this lock: collection and deletion see its file, or it sees the job gone.
-    stack.enter_context(_submission_lock(owner, job_id, "report_signed"))
-    stack.enter_context(_submission_lock(owner, job_id, "report_hash"))  # a hash registration in flight finishes first
-    return _force_purge_job_locked(owner, job_id, raw_payload, errors)
+  try:
+    with deleting_job_sources(owner, job_id):
+      return _force_purge_job_locked(owner, job_id, raw_payload, errors)
+  except AnchorsOwed:
+    errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
+                   "detail": "attestation_failed"})
+    return 0, 1
 
 
 def _force_purge_job_locked(owner, job_id, raw_payload, errors):
@@ -602,10 +627,6 @@ def _force_purge_job_locked(owner, job_id, raw_payload, errors):
   """
   # RM-121: a pass's engagement-ledger artifact belongs to the engagement asset, not the job: a job
   # purge never deletes it (tenant delete does, continuous-monitoring.md §2.1).
-  if not _owed_anchors_written(owner, job_id, raw_payload if isinstance(raw_payload, dict) else {}):
-    errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
-                   "detail": "attestation_failed"})
-    return 0, 1
   cids = {c for c in _collect_cids_from_raw(raw_payload, skip=("pass_changes_cid",)) if isinstance(c, str)}
   try:
     signed_cids = set(signed_report_cids(owner, job_id))  # a refused delete keeps their rows: nothing else names the file

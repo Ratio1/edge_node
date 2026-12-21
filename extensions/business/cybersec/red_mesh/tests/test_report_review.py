@@ -6,6 +6,7 @@ tenant admission of the three endpoints is covered by the scope matrix in
 Contract: `docs/resources/redmesh/contracts/report-review.md` (project-red-mesh).
 """
 import unittest
+from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
 from .test_rulebook_assessment import _Owner, _sample_job_specs, checked_read_producer
@@ -199,6 +200,13 @@ class TestReportReviewVerdicts(unittest.TestCase):
     hkey = f"{owner.cfg_instance_id}:report_review"
     self.assertEqual(owner.chainstore_hgetall(hkey), {})
     self.assertIsNone(owner.records[(f"{hkey}:audit", "job-1")])
+
+  def test_a_verdict_that_waited_out_a_purge_is_refused_and_writes_no_row(self):
+    owner = _Owner()
+    owner._get_job_from_cstore = mock.MagicMock(side_effect=[owner.job_specs, None])  # admitted, then purged
+    result = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    self.assertEqual(result["error"], "job_not_found")
+    self.assertEqual(owner.chainstore_hgetall(f"{owner.cfg_instance_id}:report_review"), {})
 
   def test_an_unknown_contract_version_is_refused_not_misread(self):
     owner = _Owner()

@@ -297,6 +297,8 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
                   "Save your full name in your profile before approving or rejecting a report.")
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
+    if owner._get_job_from_cstore(job_id) is None:  # a purge (it holds this lock, PURGE-1) deleted the job meanwhile
+      return _error("job_not_found", job_id, "Job not found.")
     latest = _latest_pass_nr(job_specs)
     try:
       rows = repo.list_job_report_review_models(job_id, latest)

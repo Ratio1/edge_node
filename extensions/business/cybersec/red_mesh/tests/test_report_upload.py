@@ -1148,16 +1148,17 @@ class TestAnchor(unittest.TestCase):
         report_upload.sweep_pending(fx.owner, tenant)
       self.assertIsNone(fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1"))
 
-  def test_the_maintenance_cleanup_lock_covers_signed_reports(self):
-    from extensions.business.cybersec.red_mesh.services.data_maintenance import _purge_lock
+  def test_the_job_sources_lock_covers_signed_reports_and_verdicts(self):
+    from extensions.business.cybersec.red_mesh.services import control
     with reviewer() as (fx, tenant):
-      lock = report_upload._submission_lock(fx.owner, "job-1", "report_signed")
       seen = []
-      with _purge_lock(fx.owner, "job-1"):
-        taker = threading.Thread(target=lambda: try_lock(lock, seen))
-        taker.start()
-        taker.join()
-      self.assertEqual(seen, [False])
+      with control.deleting_job_sources(fx.owner, "job-1"):
+        for scope in ("report_signed", "report_review"):
+          lock = report_upload._submission_lock(fx.owner, "job-1", scope)
+          taker = threading.Thread(target=lambda: try_lock(lock, seen))
+          taker.start()
+          taker.join()
+      self.assertEqual(seen, [False, False])
 
 
 class TestHashRecordAgainstPurge(unittest.TestCase):
