@@ -473,7 +473,8 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT):
   """Anchor up to `limit` of the tenant's due revisions (one job when named). A row without `anchor_state` (accepted
   before the anchor) counts as pending. Without `tenant_id` (the launcher's row sweep, R7): every tenant's `pending`
   revisions this node launched; a `queued` row was written after its anchor was confirmed, so it is not re-put (R8).
-  A cursor resumes after the last revision tried, so a revision that always fails never holds back the next (R8).
+  A cursor resumes after the last revision tried, so a revision that always fails never holds back the next (R8). A
+  one-job sweep (a list's heal) keeps its own cursor, so a list between two background sweeps never rewinds theirs.
   Safe to repeat or race: `anchor_event` is idempotent per revision key and each row is re-read under its job lock."""
   hkey = _hkeys(owner)[1]
   rows = owner.chainstore_hgetall(hkey=hkey) or {}
@@ -482,10 +483,11 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT):
                     else row.get("launcher") == owner.ee_addr and row.get("anchor_state", "pending") == "pending")
                and _due_or_skip(row, (hkey, row.get("tenant_id"), str(key)))
                and (job_id is None or row.get("job_id") == job_id))
-  cursor = getattr(owner, "_signed_sweep_cursor", "")
+  cursor_name = "_signed_sweep_cursor" if job_id is None else "_signed_list_cursor"
+  cursor = getattr(owner, cursor_name, "")
   due.sort(key=lambda item: item[0] <= cursor)  # stable: the keys after the cursor first, then from the start
   for key, row in due[:limit]:
-    owner._signed_sweep_cursor = key
+    setattr(owner, cursor_name, key)
     try:
       _anchor_row(owner, row)
     except Exception as exc:  # noqa: BLE001 - a malformed row is skipped, the next one goes on

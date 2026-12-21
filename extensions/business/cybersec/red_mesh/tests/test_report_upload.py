@@ -1499,6 +1499,53 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
            mock.patch.object(report_upload, "known_anchor", return_value=None):
         self.assertEqual(purge(owner, record), "success")
 
+  def test_an_unconfirmed_erased_marker_keeps_the_signed_row(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    for purge in (lambda owner, record: control.purge_job(owner, "job-1")["status"],
+                  lambda owner, record: ("partial" if control._force_purge_job(owner, "job-1", record, [])[1] else "success")):
+      owner, record, base = self._owner(set())
+      real = owner.chainstore_hset
+
+      def hset(hkey, key, value, **kw):  # the marker write lands nowhere: a keyed retry could not tell the tombstone apart
+        if hkey.endswith(":purge_progress") and isinstance(value, dict) and value.get("erased"):
+          return False
+        return real(hkey, key, value, **kw)
+      owner.chainstore_hset = hset
+      self.assertEqual(purge(owner, record), "partial")
+      self.assertEqual(owner.hashes[f"{base}:report_signed"]["job-1:1:1"]["cid"], "QmSigned1")
+
+  def test_a_force_purge_retry_counts_an_already_unpinned_signed_file_as_deleted(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    from .test_graybox_evidence_purge import _Owner as PurgeOwner, _Repo
+    from .test_triage_store import TENANT_A
+    unpinned, refuse = set(), {"QmSigned2"}
+
+    class Repo(_Repo):  # R1FS: an unpinned CID is refused again, the relay naming it "not pinned"
+      def delete(self, cid, raise_on_error=False, **kwargs):
+        if cid in refuse or cid in unpinned:
+          if raise_on_error and cid in unpinned:
+            raise RuntimeError("relay: not pinned or pinned indirectly")
+          return False
+        unpinned.add(cid)
+        return super().delete(cid, **kwargs)
+
+    class Owner(PurgeOwner):
+      def _get_artifact_repository(self):
+        return Repo(self)
+
+    owner = Owner()
+    record = owner.add_graybox_job("job-1", TENANT_A, "rep-1", {})
+    base = owner.cfg_instance_id
+    for number in (1, 2):
+      owner.chainstore_hset(f"{base}:report_signed", f"job-1:1:{number}", {"job_id": "job-1", "cid": f"QmSigned{number}"})
+    control._force_purge_job(owner, "job-1", record, [])
+    self.assertEqual(len(owner.chainstore_hgetall(f"{base}:report_signed")), 2)  # one file refused: both rows stay
+    refuse.clear()
+    with mock.patch("extensions.business.cybersec.red_mesh.services.data_maintenance.pinned_locally", return_value=False):
+      control._force_purge_job(owner, "job-1", record, [])
+    self.assertEqual(owner.chainstore_hgetall(f"{base}:report_signed"), {})
+    self.assertIn("QmSigned2", unpinned)
+
   def test_a_none_row_that_this_purge_did_not_tombstone_is_not_gone(self):
     with reviewer() as (fx, tenant):
       hkey = f"{fx.owner.cfg_instance_id}:report_signed"
@@ -1715,6 +1762,22 @@ class TestSignedRowSweep(unittest.TestCase):
         return {"hash": "h" * 64, "cid": "c", "status": "queued"}
       with mock.patch.object(report_upload, "anchor_event", anchor):
         for _ in range(-(-(report_upload.SWEEP_LIMIT + 1) // report_upload.SWEEP_LIMIT)):
+          report_upload.sweep_pending(fx.owner)
+      self.assertEqual(row_state(fx, f"{healthy}:1:1"), "queued")
+
+  def test_a_list_of_a_failing_revision_between_sweeps_does_not_starve_a_later_one(self):
+    with reviewer() as (fx, tenant):
+      count = 2 * report_upload.SWEEP_LIMIT + 1
+      self.pending_copies(fx, tenant, count)
+      healthy = f"job-{count - 1:02d}"
+
+      def anchor(owner, **kwargs):
+        if kwargs["payload"]["job_id"] != healthy:
+          raise RuntimeError("refused for good")
+        return {"hash": "h" * 64, "cid": "c", "status": "queued"}
+      with mock.patch.object(report_upload, "anchor_event", anchor):
+        for _ in range(-(-count // report_upload.SWEEP_LIMIT)):
+          report_upload.list_signed_reports(fx.owner, "job-00", tenant_id=tenant, heal=True)
           report_upload.sweep_pending(fx.owner)
       self.assertEqual(row_state(fx, f"{healthy}:1:1"), "queued")
 

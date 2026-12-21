@@ -518,11 +518,12 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     progress = {"cids": sorted(cids), "deleted": sorted(done)}
     if erased:
       progress["erased"] = sorted(erased)
-    owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=progress)
+    return owner.chainstore_hset(hkey=progress_hkey, key=job_id, value=progress)
 
   def _record_erased(keys):
     erased.update(keys)
-    _save_progress()
+    if _save_progress() is not True and keys:  # an unrecorded marker: a keyed retry could not tell the tombstones apart
+      raise RuntimeError("erased marker unconfirmed")
 
   if cids - done:
     _save_progress()
@@ -774,7 +775,7 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
   failed_submission_cids = set(shared_submission_cids)
   for cid in cids:
     try:
-      if cid in pass_reports:  # R6: an already-unpinned report counts as deleted only per the probe
+      if cid in pass_reports or cid in signed_cids:  # R6: an already-unpinned report counts as deleted only per the probe
         success = scan_events.unpin_report(owner, cid, artifacts=artifacts, purge=True)
       else:
         success = artifacts.delete(cid, show_logs=True, raise_on_error=False, purge=True)
@@ -841,8 +842,9 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
         if progress_unread:
           raise RuntimeError("purge progress unreadable")
         marker = stored if isinstance(stored, dict) else {"cids": [], "deleted": []}
-        owner.chainstore_hset(hkey=progress_hkey, key=job_id,
-                              value={**marker, "erased": sorted({*(marker.get("erased") or ()), *signed_keys})})
+        if owner.chainstore_hset(hkey=progress_hkey, key=job_id,
+                                 value={**marker, "erased": sorted({*(marker.get("erased") or ()), *signed_keys})}) is not True:
+          raise RuntimeError("erased marker unconfirmed")
       except Exception as exc:
         errors.append({"job_id": job_id, "scope": progress_hkey, "error": "purge_item_failed", "detail": type(exc).__name__})
         report_rows_failed = True
