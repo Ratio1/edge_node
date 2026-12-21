@@ -992,6 +992,15 @@ class TestAnchor(unittest.TestCase):
       self.assertEqual([r["anchor_state"] for r in listed], ["queued"])
       self.assertEqual(len(anchors.calls), 1)
 
+  def test_a_revision_whose_anchor_names_another_nodes_pdf_is_listed_as_mismatch(self):
+    with reviewer() as (fx, tenant):
+      with anchoring(fail=True):
+        upload(fx, tenant, sign(build_report()), request_id="r-1")
+      with anchoring() as anchors:  # another node filed its own PDF as revision 1 and anchored it first
+        anchors.made[(tenant, "job-1:1:1")] = {"hash": "h" * 64, "cid": "c", "status": "queued", "content_sha256": "f" * 64}
+        listed = listing(fx, tenant)["signed_reports"]
+      self.assertEqual(([r["anchor_state"] for r in listed], row_state(fx)), (["mismatch"], "mismatch"))
+
   def test_the_sweep_anchors_a_legacy_row_skips_anchored_ones_and_stays_in_its_tenant(self):
     with reviewer() as (fx, tenant):
       with anchoring(fail=True):

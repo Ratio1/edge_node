@@ -15,6 +15,7 @@ from .body import _utc, build_body, canonical_bytes, event_salt, hash_body
 from .sink import SinkDuplicate, SinkReverted
 
 QUEUED, SENT, ANCHORED, FAILED = "queued", "sent", "anchored", "failed"
+MISMATCH = "mismatch"  # read-only: an anchor whose body names another file than the item shown with it
 _HASH_HEX = re.compile(r"[0-9a-f]{64}")
 
 
@@ -117,6 +118,8 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   its way to the chain). `account_id` is the person the anchor belongs to; with `created_at` (the event time) it is
   row metadata only, never in the body, so erasure finds an account's anchors. `display` (small, JSON-safe, derived
   from the event's facts alone, so every writer stores the same) is row metadata too, so a list read needs no body read.
+  So is `content_sha256`, the file hash the body names (`file_sha256`, else `document_sha256`), written with the hash it
+  belongs to, so a read checks its item against the anchor without the body (`attestation_dto`).
 
   A row that landed while the body was stored wins and the body this call stored is unpinned.
   simplicity: two writers that both pass that check in the same instant each pin a body (same content, its own CID)
@@ -153,7 +156,9 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
       "tenant_id": tenant_id, "event_key": str(event_key), "subject_id": subject_id,
       "category": codes_[0], "event_type": codes_[1], "item_type": codes_[2],
       "account_id": account_id, "created_at": int(_utc(occurred_at).timestamp()),
-      **({"display": display} if display is not None else {})})
+      **({"display": display} if display is not None else {}),
+      **({"content_sha256": content} if (content := payload.get("file_sha256") or payload.get("document_sha256"))
+         else {})})
   except Exception:
     # A body no row names is found by no purge: unpin it unless the row landed here after all (then it is kept).
     # simplicity: a process that dies between the two writes leaves the body pinned; revisit when R1FS bodies of
@@ -174,14 +179,36 @@ def list_anchors(owner, tenant_id, subject_id):
   return [value for value in rows.values() if _is_row(value) and value.get("subject_id") == subject_id]
 
 
-def attestation_dto(rows, event_key):
+def attestation_dto(rows, event_key, sha256=None, owner=None):
   """The wire `attestation` of one item from its tenant's `list_attest` read: the raw outbox status, the body hash
-  and, once sent, the tx hash; None while the item has no anchor or its status is not one of the four."""
+  and, once sent, the tx hash; None while the item has no anchor or its status is not one of the four.
+
+  `sha256`: the content hash of the item shown with the anchor (its stored row's file). When the anchor's body names
+  another file (two nodes raced one row without a CStore compare-and-set), the status is `mismatch` and no tx hash is
+  given, so the item is never shown as anchored by another file's anchor; logged once per process with `owner`.
+  simplicity: a row written before `content_sha256` existed (pre-release only) is not checked; revisit if such rows
+  reach a release."""
   row = rows.get(str(event_key))
   if not _is_row(row) or row["status"] not in (QUEUED, SENT, ANCHORED, FAILED):
     return None
+  if content_mismatch(owner, row, sha256):
+    return {"status": MISMATCH, "hash": row["hash"]}
   tx_hash = row.get("tx_hash")
   return {"status": row["status"], "hash": row["hash"], **({"txHash": tx_hash} if isinstance(tx_hash, str) and tx_hash else {})}
+
+
+def content_mismatch(owner, row, sha256):
+  """True when the anchor `row` names a file (`content_sha256`) other than `sha256`, the item it is shown with;
+  False without either. The first mismatch of a row is logged on `owner` (tenant, key, never a hash)."""
+  content = row.get("content_sha256") if isinstance(row, dict) else None
+  if not (isinstance(sha256, str) and isinstance(content, str)) or content == sha256:
+    return False
+  seen = owner.__dict__.setdefault("_attest_mismatch_logged", set()) if owner is not None else set()
+  key = (row.get("tenant_id"), row.get("event_key"), sha256)
+  if owner is not None and key not in seen and hasattr(owner, "P"):
+    seen.add(key)
+    owner.P(f"[ATTEST] {key[0]}: anchor {key[1]} names another file than its stored item: shown as mismatch", color='r')
+  return True
 
 
 def _erased_key(account_id):

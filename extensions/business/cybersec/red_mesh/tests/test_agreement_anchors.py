@@ -795,6 +795,27 @@ class TestSupportingAnchors(_AnchorCase):
       self.plugin = node
     self.assertIn("attestation_anchor_conflict", [event for event, _ in self.events])
 
+  def test_a_row_replaced_by_another_nodes_file_reads_its_anchor_as_mismatch_and_a_matching_row_is_unchanged(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    request_id = str(uuid4())
+    first = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["document"]
+    kept = ok(self, self.add(tenant_id, engagement_id, PNG_C))["document"]
+    node, self.plugin = self.plugin, self.other_node()
+    try:
+      with self.stale_lookup():  # the second node's row (PNG_B) replaces the first under the first file's anchor
+        refused(self, self.add(tenant_id, engagement_id, PNG_B, request_id=request_id), 409, "anchor_conflict")
+    finally:
+      self.plugin = node
+    listed = {document["documentId"]: document
+              for document in ok(self, self.plugin.list_supporting_documents(self.actor, tenant_id, engagement_id))["documents"]}
+    self.assertNotEqual(listed[first["documentId"]]["sha256"], first["sha256"])  # the stored row holds PNG_B now
+    self.assertEqual(listed[first["documentId"]]["attestation"]["status"], "mismatch")
+    self.assertNotIn("txHash", listed[first["documentId"]]["attestation"])
+    self.assertEqual(listed[kept["documentId"]]["attestation"]["status"], "queued")
+    log = {row["eventKey"]: row["status"] for row in ok(self, self.plugin.list_attestation_log(self.actor, tenant_id))["rows"]}
+    self.assertEqual((log["%s:%s:uploaded:1" % (engagement_id, first["documentId"])],
+                      log["%s:%s:uploaded:1" % (engagement_id, kept["documentId"])]), ("mismatch", "queued"))
+
   def test_a_row_replaced_between_the_write_and_the_anchor_answers_the_stored_row_and_drops_this_nodes_file(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     request_id = str(uuid4())

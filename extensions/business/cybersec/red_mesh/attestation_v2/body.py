@@ -158,6 +158,15 @@ def build_payload(spec, depends, signer_of):
   return {"depends_on": depends}  # follow: a lifecycle step
 
 
+def file_sha256(spec):
+  """The file hash the payload of `spec` names (`file_sha256` or `document_sha256`), None for a lifecycle step or a
+  main event without a document: what a read compares with the anchor row's `content_sha256`."""
+  if spec["kind"] == "withdrawn":
+    return spec["file_sha256"]
+  ref = spec.get("ref")
+  return ref["sha256"] if isinstance(ref, dict) else None
+
+
 def agreement_events(facts):
   """The events the rows call for, predecessors first. Each is `{key, scope, subject_id, event_type,
   item_type, depends, at, spec}`, plain data (`build_payload(spec, depends_hash, signer_of)` makes the payload).

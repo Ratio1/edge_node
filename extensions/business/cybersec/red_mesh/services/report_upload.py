@@ -26,7 +26,7 @@ from pathlib import Path
 
 from ..attestation_v2 import anchor_event
 from ..attestation_v2.body import link_hash
-from ..attestation_v2.outbox import attestation_secret, known_anchor
+from ..attestation_v2.outbox import MISMATCH, attestation_secret, content_mismatch, known_anchor
 from .authorization_upload import AuthorizationUploadError, validate_document
 from .pdf_signature import MAX_PDF_BYTES, NOT_PDF, SignatureRefused, verify_signed_pdf
 from .report_review import _job_for, _latest_pass_nr
@@ -455,7 +455,10 @@ def _anchor_guarded(owner, row, hkey, key, guard):
         return row  # purged meanwhile: never re-create the row
       if not _due(current, guard):
         return current
-      updated = {**current, "anchor_state": anchored["status"]}
+      # Another node may have filed another PDF as this revision (no CStore compare-and-set): an anchor that names
+      # another file than the stored row is recorded as `mismatch`, so no read shows it as this file's anchor.
+      updated = {**current, "anchor_state": MISMATCH if content_mismatch(owner, anchored, current.get("sha256"))
+                 else anchored["status"]}
       if owner.chainstore_hset(hkey=hkey, key=key, value=updated) is True:
         if updated["anchor_state"] == "queued":
           with _ANCHORING_GUARD:
@@ -512,6 +515,13 @@ def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
   mine = [_public(row) for row in _job_rows(owner, job_id) if row.get("tenant_id") == tenant_id]
   return {"status": "ok", "job_id": job_id,
           "signed_reports": sorted(mine, key=lambda r: (-r["pass_nr"], -r["revision"]))}
+
+
+def signed_report_files(owner, tenant_id):
+  """`{revision key: sha256}` of the tenant's signed report revisions (a revision key is its anchor's event key)."""
+  rows = owner.chainstore_hgetall(hkey=_hkeys(owner)[1]) or {}
+  return {str(key): row["sha256"] for key, row in rows.items()
+          if isinstance(row, dict) and row.get("tenant_id") == tenant_id and isinstance(row.get("sha256"), str)}
 
 
 def _file_bytes(documents, row):

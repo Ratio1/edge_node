@@ -2,9 +2,10 @@
 
 Wire of `list_attestation_log` (docs/resources/redmesh/contracts/attestation-v2.md): names instead of numeric codes,
 and never the salt, body, cid or account id. A row is only what the outbox row already holds (no R1FS read); the
-engagement of a job's row comes from the tenant's checked job list the caller read. Rows outside the five public
-categories (cra, phishops) and the erased markers are left out. The deployment-level certificate rows live under the
-pseudo-tenant `deployment`, not under a tenant, so no tenant's log lists them.
+engagement of a job's row comes from the tenant's checked job list the caller read. A row that names a file is checked
+against the file its item holds now (the caller's `files`), as every other anchor read is. Rows outside the five
+public categories (cra, phishops) and the erased markers are left out. The deployment-level certificate rows live
+under the pseudo-tenant `deployment`, not under a tenant, so no tenant's log lists them.
 """
 from datetime import datetime, timezone
 
@@ -46,10 +47,12 @@ def _owner_engagement(event_key):
   return owner if valid_engagement_id(owner) else None
 
 
-def _public_row(event_key, row, rows, jobs):
-  """The wire row of one outbox row, or None when the row is not shown."""
+def _public_row(owner, event_key, row, rows, jobs, files):
+  """The wire row of one outbox row, or None when the row is not shown. `files` (`{event key: sha256}`) checks the
+  anchor against the file its item holds now (`attestation_dto`)."""
   category, event = _NAMES["category"].get(row.get("category")), _NAMES["event"].get(row.get("event_type"))
-  item, dto, created = row.get("item_type"), attestation_dto(rows, event_key), row.get("created_at")
+  item, created = row.get("item_type"), row.get("created_at")
+  dto = attestation_dto(rows, event_key, files.get(event_key), owner)
   subject = row.get("subject_id")
   if (category not in _PUBLIC_CATEGORIES or event is None or item not in _PUBLIC_ITEMS or dto is None
       or not isinstance(subject, str) or not subject or type(created) is not int):
@@ -74,11 +77,15 @@ def _public_row(event_key, row, rows, jobs):
           "createdAt": datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
-def attestation_log(owner, tenant_id, jobs, *, offset, limit, engagement_id=None, category=None):
-  """`{rows, total, offset, limit}`: the matching rows of the tenant's outbox, newest first, one page of them."""
+def attestation_log(owner, tenant_id, jobs, *, offset, limit, engagement_id=None, category=None, files=None):
+  """`{rows, total, offset, limit}`: the matching rows of the tenant's outbox, newest first, one page of them.
+  `files()` answers `{event key: sha256}`, the file each item holds now; called only when a row names a file, and
+  an anchor built from another file is listed as `mismatch`."""
   rows = JobStateRepository(owner).list_attest(tenant_id)
+  named = files is not None and any(isinstance(row, dict) and row.get("content_sha256") for row in rows.values())
+  held = files() if named else {}
   shown = [public for key, row in rows.items() if isinstance(row, dict) and isinstance(key, str)
-           for public in (_public_row(key, row, rows, jobs),)
+           for public in (_public_row(owner, key, row, rows, jobs, held),)
            if public is not None and (category is None or public["category"] == category)
            and (engagement_id is None or public.get("engagementId") == engagement_id)]
   shown.sort(key=lambda public: public["eventKey"])
