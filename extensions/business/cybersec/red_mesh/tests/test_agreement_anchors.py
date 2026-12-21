@@ -31,7 +31,8 @@ from extensions.business.cybersec.red_mesh.attestation_v2.body import ATTEST_V2_
 from extensions.business.cybersec.red_mesh.attestation_v2.outbox import drain
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkReverted
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
-from extensions.business.cybersec.red_mesh.tenancy import engagement_drafts
+from extensions.business.cybersec.red_mesh.tenancy import engagement_drafts, supporting_documents
+from extensions.business.cybersec.red_mesh.services.engagement_documents import store_engagement_document
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 from extensions.business.cybersec.red_mesh.repositories.cstore import AttestationStoreError
@@ -368,6 +369,13 @@ class TestLifecycleAnchors(_AnchorCase):
           self.assertTrue(reply.get("success"), reply)
         for record in written:
           self.assertIn(lifecycle_key(record), self.keys(tenant_id))
+
+  def test_a_suspend_whose_engagement_reads_none_in_the_listing_is_anchored_from_the_record_it_wrote(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    with patch.object(CstoreTenantAdministrationStore, "list_engagements", return_value=[]):
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+    record = self.repo.get("engagement", tenant_id, engagement_id)
+    self.assertIn(lifecycle_key(record), self.keys(tenant_id))
 
   def test_a_dropped_step_whose_anchor_is_refused_answers_503_and_a_fresh_retry_anchors_one_step(self):
     for name in ("suspend_engagement", "stop_engagement_jobs"):
@@ -761,6 +769,53 @@ class TestSupportingAnchors(_AnchorCase):
     self.assertNotIn((ACTIVATED, OTHER, added["documentId"]), self.anchored(tenant_id))
 
 
+  def stale_lookup(self):
+    """A node whose replica has not seen this request's supporting row yet: its reads of that row answer None until it
+    writes one itself (CStore has no compare-and-set)."""
+    real_get, real_put, state = CstoreTenantAdministrationStore.get, CstoreTenantAdministrationStore.put, {"stale": True}
+    def get(store, kind, *ids):
+      return None if kind == "supporting_document" and state["stale"] else real_get(store, kind, *ids)
+    def put(store, kind, *ids, record):
+      if kind == "supporting_document":
+        state["stale"] = False
+      return real_put(store, kind, *ids, record=record)
+    return patch.multiple(CstoreTenantAdministrationStore, get=get, put=put)
+
+  def test_a_second_node_that_replaces_an_anchored_upload_never_answers_its_file_with_the_first_files_anchor(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    request_id = str(uuid4())
+    first = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["document"]
+    upload = "%s:%s:uploaded:1" % (engagement_id, first["documentId"])
+    self.assertEqual(self.body(tenant_id, upload)["payload"]["file_sha256"], first["sha256"])
+    node, self.plugin = self.plugin, self.other_node()
+    try:
+      with self.stale_lookup():
+        refused(self, self.add(tenant_id, engagement_id, PNG_B, request_id=request_id), 409, "anchor_conflict")
+    finally:
+      self.plugin = node
+    self.assertIn("attestation_anchor_conflict", [event for event, _ in self.events])
+
+  def test_a_row_replaced_between_the_write_and_the_anchor_answers_the_stored_row_and_drops_this_nodes_file(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    request_id = str(uuid4())
+    documents, creator = self.plugin._document_store(), self.actor["account_id"]
+    other = store_engagement_document(documents, filename="letter.png", content_b64=b64(PNG_B), tenant_id=tenant_id,
+                                      uploaded_by=creator, kind="other", title="Scope letter", comment="from the client")
+    real_put, mine = CstoreTenantAdministrationStore.put, []
+    def put(store, kind, *ids, record):
+      result = real_put(store, kind, *ids, record=record)
+      if kind == "supporting_document" and not mine:  # the second node's write lands right after this one
+        mine.append(record["ref"])
+        real_put(store, kind, *ids, record=supporting_documents.new_row(*ids, {**other, "store": documents.name}))
+      return result
+    with patch.object(CstoreTenantAdministrationStore, "put", put):
+      reply = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))
+    self.assertTrue(reply["replayed"])
+    self.assertEqual(reply["document"]["sha256"], other["sha256"])
+    upload = "%s:%s:uploaded:1" % (engagement_id, reply["document"]["documentId"])
+    self.assertEqual(self.body(tenant_id, upload)["payload"]["file_sha256"], other["sha256"])
+    self.assertIsNone(self.documents.get(mine[0]))  # this node's file, named by no row, is gone
+
   def test_a_malformed_outbox_row_is_written_whole_again_and_never_fails_a_withdrawal(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     document_id = ok(self, self.add(tenant_id, engagement_id, PNG_A))["document"]["documentId"]
@@ -1109,6 +1164,27 @@ class TestTenantDeleteSettlesAgreements(_AnchorCase):
     ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
     self.assertIsNone(self.documents.get(contract["ref"]))
     self.assertIn((ACTIVATED, CONTRACT, "c_1"), self.anchored(tenant_id))
+
+  def test_a_withdrawal_committed_after_the_delete_settled_is_anchored_before_its_row_is_tombstoned(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    document_id = ok(self, self.add(tenant_id, engagement_id, PNG_A))["document"]["documentId"]
+    withdrawal = "%s:%s:withdrawn:1" % (engagement_id, document_id)
+    service = type(self.plugin._execution_service())
+    real_finish = service.finish_tenant_delete
+    def late_withdrawal(service_, actor, tenant_id, **kwargs):  # another node's withdrawal lands after the settle
+      row = self.repo.get("supporting_document", tenant_id, engagement_id, document_id)
+      if row["withdrawn"] is None:
+        self.repo.put("supporting_document", tenant_id, engagement_id, document_id, record=supporting_documents.withdraw(
+          row, "Superseded", self.actor["account_id"], datetime.now(timezone.utc).isoformat()))
+      return real_finish(service_, actor, tenant_id, **kwargs)
+    with patch.object(service, "finish_tenant_delete", late_withdrawal):
+      with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+        refused(self, self.plugin.delete_tenant(self.actor, tenant_id), 503, "unavailable")
+      self.assertIsNotNone(self.repo.get("supporting_document", tenant_id, engagement_id, document_id))  # kept: owed
+      self.assertNotIn(withdrawal, self.keys(tenant_id))
+      ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
+    self.assertIn(withdrawal, self.keys(tenant_id))
+    self.assertIsNone(self.repo.get("tenant", tenant_id))
 
   def test_without_a_key_a_delete_proceeds_and_logs_the_never_keyed_anchors_it_drops(self):
     logged = []

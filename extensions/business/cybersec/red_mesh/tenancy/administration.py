@@ -1126,9 +1126,11 @@ class TenantAdministrationService:
         "contract": tenant["contract"] if first else blocks[contract_id]["contract"],
         "slots": {slot: tenant.get(slot) for slot in ("framework_agreement", "data_handling")} if first else {}})
     owners = [entry["id"] for entry in facts["contracts"]]
-    for row in self.store.list_engagements(tenant_id):
-      if written is not None and row["engagement_id"] == written["engagement_id"]:
-        row = written
+    rows = self.store.list_engagements(tenant_id)
+    if written is not None:  # RM-335 R2a: the written record stands in for its row, even one the listing misses
+      rows = [written if row["engagement_id"] == written["engagement_id"] else row for row in rows]
+      rows += [] if written in rows else [written]
+    for row in rows:
       contract_id, _ = self._engagement_contract(tenant, row["contract_sha256"])
       fleet = next((entry for entry in facts["contracts"] if entry["id"] == contract_id), {"nodes": [], "node_ips": {}})
       pack = next((doc for doc in row["documents"]
@@ -2130,7 +2132,8 @@ class TenantAdministrationService:
   # RM-133: the tenant's contract drafts go with it (their files are in `_tenant_document_refs`).
   # RM-139: the retired tenant `integration` rows are deleted at plugin start, not here.
   # RM-261: the supporting documents of its engagements and contracts go with it, rows and files.
-  _DELETABLE_KINDS = ("engagement", "tenant_node", "tenant_contract_draft", "supporting_document")
+  # RM-335 R5d: the supporting rows go first, while their parents still give their anchors a source.
+  _DELETABLE_KINDS = ("supporting_document", "engagement", "tenant_node", "tenant_contract_draft")
 
   def _tenant_for_delete(self, actor, tenant_id):
     account = self._actor(actor)
@@ -2231,9 +2234,12 @@ class TenantAdministrationService:
     return {"tenantId": tenant_id, "deletedRefs": deleted}
 
   @_endpoint
-  def finish_tenant_delete(self, actor, tenant_id):
+  def finish_tenant_delete(self, actor, tenant_id, released=None):
     """Delete the records. The receipt goes before the tenant row, so a retried `prepare_tenant`
-    can never re-create the tenant; the domain reservation stays (owner, 2026-09-28)."""
+    can never re-create the tenant; the domain reservation stays (owner, 2026-09-28).
+    RM-335 R3: `released(owner_id)` is True once the anchors of that contract or engagement are written; a
+    withdrawn supporting row, read again just before its tombstone, stays until it is (a withdrawal another node
+    committed after the delete settled its anchors)."""
     tenant, _ = self._tenant_for_delete(actor, tenant_id)
     if not isinstance(tenant.get("deleting"), dict) or self._tenant_document_refs(tenant):
       raise AdministrationDenied(409, "conflict")
@@ -2241,6 +2247,10 @@ class TenantAdministrationService:
     for kind in self._DELETABLE_KINDS:
       ids = self.store.tenant_record_ids(kind, tenant_id)
       for record_ids in ids:
+        if kind == "supporting_document" and released is not None:
+          row = self.store.raw_record(kind, *record_ids)
+          if isinstance(row, dict) and row.get("withdrawn") is not None and not released(record_ids[1]):
+            raise TenantStoreError("Owed anchor not written")
         self.store.delete(kind, *record_ids)
       counts[kind] = len(ids)
     # RM-125: the assets name their tenant in the row, not the key; found unvalidated, as above.
