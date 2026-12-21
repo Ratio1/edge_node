@@ -197,6 +197,43 @@ def _job_for(owner, job_id, checked_job, snapshot_mode, *, checked_raise):
   return job_specs, None
 
 
+def _attestation_unavailable(job_id):
+  return {**_error("attestation_unavailable", job_id, "The attestation state could not be read. Retry.", retryable=True),
+          "success": False, "status_code": 503}
+
+
+def _anchor_copy(owner, repo, job_id, job_specs):
+  """R1 kind 13: the verdict's anchor context, copied onto the decision row so its anchor needs no job record.
+
+  `attest_owed` is True on a `launched` intent in the record, or on the launch row in a successful listing of the
+  outbox; False only when that listing lacks it (or there is no key or tenant). None when the listing failed or the
+  launch field reads None: nothing proves absence, so the caller answers 503."""
+  from ..attestation_v2 import scan_events  # lazy: scan_events imports the services package
+  from ..attestation_v2.outbox import attestation_secret
+  copy = {"tenant_id": scan_events._tenant_id(job_specs), "launcher": job_specs.get("launcher") or None,
+          "item_type": scan_events.item_type(job_specs)}
+  if attestation_secret(owner) is None or copy["tenant_id"] is None:
+    return {**copy, "attest_owed": False}
+  if any(isinstance(intent, dict) and intent.get("event_type") == "launched"
+         for intent in job_specs.get("anchor_intents") or []):
+    return {**copy, "attest_owed": True}
+  listing = owner.chainstore_hgetall(hkey=repo.attest_hkey())
+  field = repo.attest_field(copy["tenant_id"], f"scan:{job_id}:launched")
+  if not isinstance(listing, dict) or (field in listing and listing[field] is None):
+    return None
+  return {**copy, "attest_owed": field in listing}
+
+
+def _replayed(owner, repo, job_id, job_specs, rows, review):
+  """G11: a replay or a retry of the request that wrote `review` re-puts that row and its audit entry, confirmed,
+  so a crash between the two is repaired before the caller is told it landed."""
+  repo.put_report_review(review)
+  _append_audit(repo, review, _event_for(review.state), review.decided_at)
+  result = _view(owner, job_id, job_specs, rows)
+  result["idempotent_replay"] = True
+  return result
+
+
 def _unsupported(job_id):
   return _error("review_contract_unsupported", job_id,
                 "Report review contract version is not supported by this backend.")
@@ -299,9 +336,11 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   foreign = _foreign_launcher_error(owner, job_id, job_specs, "decide")  # R10: only the launcher writes a job's verdicts
   if foreign:
     return foreign
+  from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
-    if owner._get_job_from_cstore(job_id) is None:  # a purge (it holds this lock, PURGE-1) deleted the job meanwhile
+    fresh = owner._get_job_from_cstore(job_id)
+    if fresh is None:  # a purge (it holds this lock, PURGE-1) deleted the job meanwhile
       return _error("job_not_found", job_id, "Job not found.")
     latest = _latest_pass_nr(job_specs)
     try:
@@ -309,7 +348,14 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     except ValueError:
       return _unsupported(job_id)
     review = rows.get(latest)
+    if review is None:  # A3: revision 0 only when a successful listing lacks the row
+      listed = owner.chainstore_hgetall(hkey=repo._report_review_hkey)
+      if not isinstance(listed, dict) or repo.report_review_key(job_id, latest) in listed:
+        return _attestation_unavailable(job_id)
     current = review.review_revision if review is not None else 0
+    if (review is not None and expected == current - 1 and review.reviewer == signer and review.state == verdict
+        and review.note == safe_note):
+      return _replayed(owner, repo, job_id, job_specs, rows, review)  # the original request, retried
     if expected != current:
       return _error("review_revision_conflict", job_id,
                     "The report review changed. Reload before deciding.",
@@ -328,9 +374,10 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       reopened = _reopened(review, nis2, blocked)
     # Approving a reopened approval writes a fresh one against the current submission.
     if review is not None and review.state == verdict and reopened is None:
-      result = _view(owner, job_id, job_specs, rows)
-      result["idempotent_replay"] = True
-      return result
+      return _replayed(owner, repo, job_id, job_specs, rows, review)
+    copy = _anchor_copy(owner, repo, job_id, fresh if isinstance(fresh, dict) else job_specs)
+    if copy is None:
+      return _attestation_unavailable(job_id)
     state = ReportReviewState(
       job_id=job_id,
       pass_nr=latest,
@@ -341,11 +388,11 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       decided_at=_utc_timestamp(_owner_time(owner)),
       nis2_submission_ref=submission_ref,
       **_snapshot(reviewer, signer, job_specs),
+      **copy,
     )
-    if review is not None and review.state in ("approved", "rejected"):
-      # Invariant: revision N+1 is filed only after revision N's audit write returned confirmed in this call (the
-      # anchor sweep derives verdicts from the audit). Re-written every time, never inferred from the local copy.
-      _append_audit(repo, review, _event_for(review.state), review.decided_at)
+    # R2: row N is overwritten by N+1 only after N's anchor passes R3 (the row is its only source).
+    if review is not None and settle_verdicts(owner, [review]):
+      return _attestation_unavailable(job_id)
     _write(owner, repo, state, _event_for(verdict), ledger)
     rows[latest] = state
     return _view(owner, job_id, job_specs, rows)

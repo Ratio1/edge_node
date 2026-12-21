@@ -58,9 +58,9 @@ def _delete_job_record(owner, job_id):
   _job_repo(owner).delete_job(job_id)
 
 
-def _owed_anchors_written(owner, job_id, job_specs, signed_rows):
-  """PURGE-1 settle (R5b): write every anchor the job owes (its scan intents and verdicts when the record is there,
-  each of its signed revisions even when it is not), then require the release check (R3) for each signed revision.
+def _owed_anchors_written(owner, job_id, job_specs, signed_rows, review_rows=()):
+  """PURGE-1 settle (R5b): write every anchor the job owes (its scan intents when the record is there, each owed
+  decision row and each signed revision even when it is not), then require the release check (R3) for each.
   True when its sources may go. Without an attestation key an operator's explicit delete proceeds: the signed
   revisions it drops were never promised an anchor (logged). Any failure is False: nothing is deleted, the caller retries."""
   if attestation_secret(owner) is None:
@@ -71,6 +71,8 @@ def _owed_anchors_written(owner, job_id, job_specs, signed_rows):
     if isinstance(job_specs, dict) and scan_events._tenant_id(job_specs) is not None:
       if scan_events.settle(owner, {**job_specs, "job_id": job_id}):
         return False
+    if scan_events.settle_verdicts(owner, review_rows):
+      return False
     store = _job_repo(owner)
     for key, row in signed_rows.items():
       tenant_id = _anchor_row(owner, row)["tenant_id"]
@@ -120,13 +122,36 @@ def deleting_job_sources(owner, job_id):
     if not isinstance(rows, dict):
       raise AnchorsOwed(job_id)
     signed = {key: row for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is not None}
-    holder = job if isinstance(job, dict) else next((row for row in signed.values() if isinstance(row, dict)), None)
+    reviews = _job_review_rows(owner, job_id)
+    holder = job if isinstance(job, dict) else next(
+      (row for row in [*signed.values(), *(r.to_dict() for r in reviews)] if isinstance(row, dict) and row.get("launcher")),
+      None)
     owner_error = _foreign_launcher_error(owner, job_id, holder, "purge")
     if owner_error:
       raise JobLauncherMismatch(job_id, owner_error)
-    if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed):
+    if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed, reviews):
       raise AnchorsOwed(job_id)
     yield (job if isinstance(job, dict) else None), signed
+
+
+def _job_review_rows(owner, job_id):
+  """The job's decision rows from one successful listing of the review hash, else `AnchorsOwed` (nothing proves
+  absence). A row that does not parse is skipped: no anchor can be built from it."""
+  from ..models.report_review import ReportReviewState
+  try:
+    rows = owner.chainstore_hgetall(hkey=_job_repo(owner)._report_review_hkey)
+  except Exception as exc:  # noqa: BLE001 - no read, no settle: the sources stay
+    raise AnchorsOwed(job_id) from exc
+  if not isinstance(rows, dict):
+    raise AnchorsOwed(job_id)
+  found = []
+  for key, row in rows.items():
+    if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
+      try:
+        found.append(ReportReviewState.from_dict(row))
+      except (KeyError, ValueError):
+        continue
+  return found
 
 
 def _foreign_launcher_error(owner, job_id, job_specs, action):

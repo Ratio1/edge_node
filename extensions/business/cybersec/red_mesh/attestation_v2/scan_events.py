@@ -11,10 +11,11 @@ restart or a second writer lands on the same row with the same hash.
 
 Durability: launched, stopped and completed intents ride in the job record (`anchor_intents`) the step
 already writes, so a restart loses none; the sweep drops an intent from the record once its row exists.
-Verdict intents need no record of their own: the review step already writes the review row and one audit entry per
-decision. Every sweep of a job whose launch is anchored anchors each stored decision that has no anchor yet, whatever
-the job status and whichever node stored it, so a restart loses none and every revision is anchored. A job launched
-without a key has no launch anchor, so its later decisions are not anchored either (no backfill).
+Verdicts are rooted in their review row (R1 kind 13): the decision copies its launch evidence (`attest_owed`), tenant,
+launcher and item type onto the row, and the launcher's row sweep (`verdict_sweep`) anchors every owed row from that
+copy alone, so a verdict recovered after the job is gone has the same body. A row is overwritten by the next revision
+only after its anchor is written (`report_review._decide`). A job launched without a key has no launch evidence, so
+its later decisions are not anchored either (no backfill).
 A completed intent keeps its pass report pinned: the archive step skips that CID and the sweep unpins it once anchored.
 A deployment without an attestation key anchors nothing: the intents wait in the record.
 
@@ -32,6 +33,7 @@ from .outbox import anchor_event, attestation_dto, attestation_secret, known_anc
 
 WEBAPP_SCAN_TYPE = "webapp"
 SWEEP_SECONDS = 10
+VERDICT_SWEEP_SECONDS = 15
 MAX_DISPLAY_CHARS = 64  # longest displayed text (a sha256 hex is 64)
 MAX_JOBS_PER_SWEEP = 50  # jobs examined per tick; the cursor resumes after them on the next tick
 
@@ -164,23 +166,29 @@ def _bounded(value):
   return value[:MAX_DISPLAY_CHARS] if isinstance(value, str) else value
 
 
+def item_type(job_specs):
+  return "greybox" if job_specs.get("scan_type") == WEBAPP_SCAN_TYPE else "blackbox"
+
+
 def anchor_scan_event(owner, job_specs, event_type, payload, *, key, occurred_at):
   """Write one scan anchor; returns its row, or None when it could not be written (logged).
 
   The tenant is the job's bound tenant; `key` (with the job id) is the event key and `occurred_at` the event time,
   both from the event's own record, so a retry returns the first anchor.
   """
+  return _anchor(owner, job_specs.get("job_id"), _tenant_id(job_specs), item_type(job_specs), event_type, payload,
+                 key=key, occurred_at=occurred_at)
+
+
+def _anchor(owner, job_id, tenant_id, item, event_type, payload, *, key, occurred_at):
   try:
-    job_id = job_specs["job_id"]
-    tenant_id = _tenant_id(job_specs)
-    if tenant_id is None:
+    if not job_id or tenant_id is None:
       raise ValueError("job has no tenant binding")
     verdict = event_type == "verdict"
     display = {wire: _bounded(payload[field]) for wire, field in _BODY_FIELDS.get(event_type, {}).items() if field in payload}
     return anchor_event(
       owner, tenant_id=tenant_id, event_key=_event_key(job_id, key), subject_id=job_id,
-      category="review" if verdict else "scan", event_type=event_type,
-      item_type="greybox" if job_specs.get("scan_type") == WEBAPP_SCAN_TYPE else "blackbox",
+      category="review" if verdict else "scan", event_type=event_type, item_type=item,
       payload={"job_id": job_id, **payload}, occurred_at=occurred_at, display=display)
   except Exception as exc:  # the sweep retries; the class name only (messages can carry keys)
     owner.P(f"[ATTESTATION] scan anchor {event_type} not queued: {type(exc).__name__}", color='y')
@@ -219,52 +227,77 @@ def _unpin_archived_report(owner, report_cid):
     owner.P(f"[ATTESTATION] pass report {report_cid} not unpinned: {type(exc).__name__}", color='y')
 
 
-def _decisions(repo, job_id, rows):
-  """Every stored reviewer decision of the job as {(pass, revision): (verdict, decided at)}: the audit log (one entry
-  per decision, written with the review row) plus every pass's row, in case a crash or a failed audit write left a
-  row with no audit entry (an older pass too: a monitor may complete a newer pass before the sweep). The audit entry's time wins, so every sweep derives the same event time for one decision."""
-  from ..services.report_review import EVENT_APPROVED, EVENT_REJECTED  # lazy: report_review imports this module
-  decisions = {}
-  for row in rows:
-    if row.state in ("approved", "rejected"):
-      decisions[(row.pass_nr, int(row.review_revision))] = (row.state, row.decided_at)
-  for entry in repo.get_report_review_audit(job_id):
-    if entry.get("event_type") in (EVENT_APPROVED, EVENT_REJECTED):
-      at = entry.get("timestamp") or decisions.get((int(entry["pass_nr"]), int(entry["review_revision"])), (None, None))[1]
-      decisions[(int(entry["pass_nr"]), int(entry["review_revision"]))] = (entry["state"], at)
-  return decisions
+def verdict_owed(row):
+  """R1 kind 13: a decision row owes its verdict anchor iff the decision saw launch evidence (its `attest_owed` copy)."""
+  return row.state in ("approved", "rejected") and row.attest_owed is True and bool(row.tenant_id)
 
 
-def _anchor_verdicts(owner, repo, job_specs):
-  """Write every stored decision of the job whose anchor does not exist yet; returns (written, still owed).
+def _verdict_key(row):
+  return f"verdict:{row.pass_nr}:{row.review_revision}"
+
+
+def anchor_verdict(owner, row):
+  """Write the verdict anchor of one owed decision row from the row's own copy; its row, or None (logged).
 
   The body names the job, pass, revision and verdict only: a completed anchor may never exist for that pass (a
   monitor completes on its last pass), so the verdict points at none."""
-  from ..services.report_review import _latest_pass_nr
-  job_id = job_specs["job_id"]
-  tenant_id = _tenant_id(job_specs)
-  launched = _event_key(job_id, "launched")
-  if known_anchor(owner, tenant_id, launched, repo.get_attest(tenant_id, launched)) is None:
-    return 0, 0  # launched with no key (no backfill), or its launch anchor still owed: no verdict anchor yet
-  queued = left = 0
-  for (pass_nr, revision), (verdict, at) in sorted(_decisions(repo, job_id, repo.list_job_report_review_models(
-      job_id, _latest_pass_nr(job_specs)).values()).items()):
-    key = f"verdict:{pass_nr}:{revision}"
-    event_key = _event_key(job_id, key)
-    if known_anchor(owner, tenant_id, event_key, repo.get_attest(tenant_id, event_key)) is not None:
+  return _anchor(owner, row.job_id, row.tenant_id, row.item_type or "blackbox", "verdict",
+                 {"pass": row.pass_nr, "verdict": row.state, "revision": row.review_revision},
+                 key=_verdict_key(row), occurred_at=row.decided_at)
+
+
+def settle_verdicts(owner, rows):
+  """Write the anchor of each owed decision row that has none yet (R3 per row); returns the number still owed."""
+  repo = JobStateRepository(owner)
+  left = 0
+  for row in rows:
+    if not verdict_owed(row):
       continue
-    row = anchor_scan_event(owner, job_specs, "verdict", {
-      "pass": pass_nr, "verdict": verdict, "revision": revision}, key=key, occurred_at=at)
-    queued += row is not None
-    left += row is None
-  return queued, left
+    event_key = _event_key(row.job_id, _verdict_key(row))
+    if known_anchor(owner, row.tenant_id, event_key, repo.get_attest(row.tenant_id, event_key)) is None:
+      left += anchor_verdict(owner, row) is None
+  return left
 
 
 def settle(owner, job_specs):
-  """Write every anchor the job owes now (its intents, then its verdicts), for a purge about to delete their sources
-  (PURGE-1). Returns the number still owed; raises when a source cannot be read. Never changes the job record."""
-  left = sum(_anchor_intent(owner, job_specs, intent) is None for intent in job_specs.get("anchor_intents") or [])
-  return left + _anchor_verdicts(owner, JobStateRepository(owner), job_specs)[1]
+  """Write every scan intent the job owes now, for a purge about to delete their sources (PURGE-1); verdicts settle
+  from their rows (`settle_verdicts`). Returns the number still owed; raises when a source cannot be read. Never
+  changes the job record."""
+  return sum(_anchor_intent(owner, job_specs, intent) is None for intent in job_specs.get("anchor_intents") or [])
+
+
+def verdict_sweep(owner):
+  """The launcher's row sweep (plugin tick, throttled): anchor every owed decision row this node launched, the job
+  record present or not. Returns the number written; never raises.
+  simplicity: lists the whole review hash each pass; revisit when it outgrows one tick."""
+  from ..models.report_review import ReportReviewState  # lazy: models import order
+  now = owner.time()
+  if now - getattr(owner, "_verdict_sweep_at", 0) < VERDICT_SWEEP_SECONDS:
+    return 0
+  owner._verdict_sweep_at = now
+  written = 0
+  try:
+    if attestation_secret(owner) is None:
+      return 0
+    repo = JobStateRepository(owner)
+    rows = owner.chainstore_hgetall(hkey=repo._report_review_hkey) or {}
+    outbox = None
+    for value in rows.values():
+      if not isinstance(value, dict) or value.get("launcher") != owner.ee_addr:
+        continue
+      try:
+        row = ReportReviewState.from_dict(value)
+      except (KeyError, ValueError):
+        continue
+      if not verdict_owed(row):
+        continue
+      outbox = repo.list_all_attest() if outbox is None else outbox
+      event_key = _event_key(row.job_id, _verdict_key(row))
+      if known_anchor(owner, row.tenant_id, event_key, outbox.get(repo.attest_field(row.tenant_id, event_key))) is None:
+        written += anchor_verdict(owner, row) is not None
+  except Exception as exc:  # CStore read failed: the next sweep retries
+    owner.P(f"[ATTESTATION] verdict sweep failed: {type(exc).__name__}", color='y')
+  return written
 
 
 def sweep(owner):
@@ -297,10 +330,6 @@ def sweep(owner):
           noted.add(job_id)
           owner.P(f"[ATTESTATION] job {job_id} has no tenant binding: scan anchors skipped")
         continue
-      try:
-        queued += _anchor_verdicts(owner, repo, job_specs)[0]
-      except Exception as exc:  # unreadable row or CStore: checked again next cycle
-        owner.P(f"[ATTESTATION] scan anchor verdict not re-derived: {type(exc).__name__}", color='y')
       if not job_specs.get("anchor_intents"):
         continue
       left = []

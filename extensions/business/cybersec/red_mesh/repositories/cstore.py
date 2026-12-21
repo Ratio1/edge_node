@@ -20,7 +20,7 @@ class TriageStoreError(RuntimeError):
 
 
 class ReportReviewStoreError(RuntimeError):
-  """CStore did not confirm a report review audit write (`chainstore_hset` returned other than True)."""
+  """CStore did not confirm a report review row or audit write (`chainstore_hset` returned other than True)."""
 
 
 class AttestationStoreError(RuntimeError):
@@ -573,9 +573,10 @@ class JobStateRepository:
       payload = review.to_dict()
     else:
       payload = ReportReviewState.from_dict(review).to_dict()
-    self.owner.chainstore_hset(hkey=self._report_review_hkey,
-                               key=self.report_review_key(payload["job_id"], payload["pass_nr"]),
-                               value=payload)
+    if self.owner.chainstore_hset(hkey=self._report_review_hkey,
+                                  key=self.report_review_key(payload["job_id"], payload["pass_nr"]),
+                                  value=payload) is not True:
+      raise ReportReviewStoreError("Report review write was not confirmed")
     return payload
 
   def get_report_review_audit(self, job_id):

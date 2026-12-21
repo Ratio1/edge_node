@@ -194,57 +194,45 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(bodies, [("HARD", 2), ("SOFT", 2)])
 
   def _decide(self, owner, job, pass_nr, revision, state="approved", at="2026-12-20T00:00:00Z", launched=True):
-    """What the review step stores for one decision: the row and its audit entry, each with the decision time. With
-    `launched`, the job's launch anchor exists first (a job launched with a key)."""
-    from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewAuditEntry, ReportReviewState
-    from extensions.business.cybersec.red_mesh.services.report_review import EVENT_APPROVED, EVENT_REJECTED
+    """What the review step stores for one decision: the row with the decision time and its launch-evidence copy.
+    With `launched`, the job's launch anchor exists first (a job launched with a key)."""
+    from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewState
     if launched:
       scan_events.anchor_scan_event(owner, job, "launched", {"engagement_hash": "", "scan_type": "network", "nodes": [],
                                                              "ips": []}, key="launched", occurred_at="2026-12-19T00:00:00Z")
-    repo = JobStateRepository(owner)
-    repo.put_report_review(ReportReviewState(job_id=job["job_id"], pass_nr=pass_nr, state=state,
-                                             review_revision=revision, reviewer="bob", decided_at=at))
-    repo.append_report_review_audit(ReportReviewAuditEntry(
-      job_id=job["job_id"], event_type=EVENT_APPROVED if state == "approved" else EVENT_REJECTED, state=state,
-      reviewer="bob", review_revision=revision, pass_nr=pass_nr, timestamp=at))
+    JobStateRepository(owner).put_report_review(ReportReviewState(
+      job_id=job["job_id"], pass_nr=pass_nr, state=state, review_revision=revision, reviewer="bob", decided_at=at,
+      attest_owed=launched, tenant_id=scan_events._tenant_id(job), launcher=job.get("launcher"), item_type="blackbox"))
 
   def test_a_verdict_names_no_completed_anchor_so_a_monitor_ending_on_pass_2_leaves_nothing_dangling(self):
     owner = _owner()
     job = _job(job_status="FINALIZED", run_mode="CONTINUOUS_MONITORING")
     _store_job(owner, job)
     self._decide(owner, job, 1, 1)
-    self.assertEqual(scan_events.sweep(owner), 1)  # the pass-1 verdict anchors with no completed anchor in sight
+    self.assertEqual(scan_events.verdict_sweep(owner), 1)  # the pass-1 verdict anchors with no completed anchor in sight
     verdict = _anchors(owner, event_type=10)[0]
     self.assertEqual(verdict["category"], 4)
     self.assertEqual(_body(owner, verdict), {"job_id": "job-1", "pass": 1, "verdict": "approved", "revision": 1})
     self.assertEqual(_full_body(owner, verdict)["occurred_at"], "2026-12-20T00:00:00Z")  # the decision time
-    self.assertEqual(scan_events.sweep(owner), 0)
+    self.assertEqual(scan_events.verdict_sweep(owner), 0)
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)  # anchored once
     self.assertEqual(_anchors(owner, event_type=9), [])  # pass 2 ends later; the verdict never pointed at completed:1
 
-  def test_an_older_pass_verdict_whose_audit_write_failed_still_anchors_after_a_newer_pass_completes(self):
+  def test_an_older_pass_verdict_row_still_anchors_after_a_newer_pass_completes(self):
     from extensions.business.cybersec.red_mesh.models.report_review import ReportReviewState
     owner = _owner()
     job = _job(job_status="RUNNING", run_mode="CONTINUOUS_MONITORING", pass_count=1)
     _store_job(owner, job)
     scan_events.anchor_scan_event(owner, job, "launched", {"engagement_hash": "", "scan_type": "network", "nodes": [],
                                                            "ips": []}, key="launched", occurred_at="2026-12-19T00:00:00Z")
-    # pass 1's verdict row replicated, its audit entry write failed (none stored)
     JobStateRepository(owner).put_report_review(ReportReviewState(
-      job_id="job-1", pass_nr=1, state="approved", review_revision=1, reviewer="bob", decided_at="2026-12-20T00:00:00Z"))
+      job_id="job-1", pass_nr=1, state="approved", review_revision=1, reviewer="bob", decided_at="2026-12-20T00:00:00Z",
+      attest_owed=True, tenant_id=TENANT, launcher="0xai_node1", item_type="blackbox"))
     job["pass_count"] = 2  # pass 2 completed before any sweep: the latest pass is now 2
     _store_job(owner, job)
-    self.assertEqual(scan_events.sweep(owner), 1)
+    self.assertEqual(scan_events.verdict_sweep(owner), 1)
     self.assertEqual([_body(owner, row)["pass"] for row in _anchors(owner, event_type=10)], [1])
-    self.assertEqual(scan_events.sweep(owner), 0)
-
-  def test_a_scan_launched_before_the_key_gets_no_verdict_anchor_after_the_key_is_configured(self):
-    owner = _owner()  # the key is configured now; the job was launched without one, so it has no launch anchor
-    job = _job(job_status="FINALIZED")
-    _store_job(owner, job)
-    self._decide(owner, job, 1, 1, launched=False)
-    self.assertEqual(scan_events.sweep(owner), 0)
-    self.assertEqual(_anchors(owner), [])
+    self.assertEqual(scan_events.verdict_sweep(owner), 0)
 
   def test_every_revision_anchors_once_with_no_cap(self):
     owner = _owner()
@@ -252,8 +240,8 @@ class TestScanEventSweep(unittest.TestCase):
     _store_job(owner, job)
     for revision in range(1, 9):
       self._decide(owner, job, 1, revision, "approved" if revision % 2 else "rejected")
-      scan_events.sweep(owner)
-    scan_events.sweep(owner)
+      scan_events.verdict_sweep(owner)
+    scan_events.verdict_sweep(owner)
     self.assertEqual(sorted(_body(owner, row)["revision"] for row in _anchors(owner, event_type=10)), list(range(1, 9)))
 
   def test_a_sweep_reads_the_jobs_hkey_never_a_tenant_hkey(self):
@@ -266,19 +254,22 @@ class TestScanEventSweep(unittest.TestCase):
     owner.chainstore_hgetall = lambda hkey, **kwargs: hkeys.append(hkey) or read(hkey, **kwargs)
     scan_events.sweep(owner)
     self.assertEqual(hkeys, [JobStateRepository(owner)._jobs_hkey])
+    hkeys.clear()
+    scan_events.verdict_sweep(owner)  # verdicts come from the review rows, the outbox listed once
+    self.assertEqual(hkeys, [JobStateRepository(owner)._report_review_hkey, JobStateRepository(owner).attest_hkey()])
     del owner.chainstore_hgetall
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
-  def test_two_decisions_on_a_finalized_pass_both_anchor_after_a_restart_each_once(self):
+  def test_decisions_on_two_passes_both_anchor_after_a_restart_each_once(self):
     owner = _owner()
     job = _job(job_status="FINALIZED")
     _store_job(owner, job)
     self._decide(owner, job, 1, 1, "approved")
-    self._decide(owner, job, 1, 2, "rejected")
+    self._decide(owner, job, 2, 1, "rejected")
     restarted = _owner(owner.store)  # nothing in memory
-    self.assertEqual(scan_events.sweep(restarted), 2)
-    scan_events.sweep(_owner(owner.store))  # another restart
-    verdicts = sorted((_body(restarted, v)["revision"], _body(restarted, v)["verdict"]) for v in _anchors(restarted, event_type=10))
+    self.assertEqual(scan_events.verdict_sweep(restarted), 2)
+    scan_events.verdict_sweep(_owner(owner.store))  # another restart
+    verdicts = sorted((_body(restarted, v)["pass"], _body(restarted, v)["verdict"]) for v in _anchors(restarted, event_type=10))
     self.assertEqual(verdicts, [(1, "approved"), (2, "rejected")])
 
   def test_a_verdict_anchors_whatever_the_job_status_even_a_failed_one(self):
@@ -286,8 +277,8 @@ class TestScanEventSweep(unittest.TestCase):
     job = _job(job_status="FAILED")  # pass 1 reviewed while the monitor ran, then pass 2 aggregation failed
     _store_job(owner, job)
     self._decide(owner, job, 1, 1)
-    self.assertEqual(scan_events.sweep(owner), 1)
-    scan_events.sweep(owner)
+    self.assertEqual(scan_events.verdict_sweep(owner), 1)
+    scan_events.verdict_sweep(owner)
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
   def test_a_tick_touches_at_most_the_job_cap_and_the_cursor_reaches_every_job(self):
@@ -341,7 +332,7 @@ class TestScanEventSweep(unittest.TestCase):
     result = control.purge_job(owner, "job-1")
     self.assertEqual((result["status"], result["error_code"]), ("partial", "attestation_failed"))
     self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
-    self.assertEqual(len(JobStateRepository(owner).get_report_review_audit("job-1")), 1)
+    self.assertIsNotNone(JobStateRepository(owner).get_report_review("job-1", 1))
     owner.add_json = add_json  # R1FS back
     self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
@@ -420,6 +411,178 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(result["outcomes"][0]["outcome"], "partial")
     self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
 
+
+
+class TestVerdictRowRooted(unittest.TestCase):
+  """Slice 5 (R1 kind 13, R2, G6, G11, A3): a decision row carries its own launch evidence and anchor context, and
+  the launcher's row sweep anchors verdicts from those rows alone."""
+
+  def _owner(self, store=None):
+    owner = _owner(store)
+    owner._log_audit_event = MagicMock()
+    owner._get_job_from_cstore = lambda job_id: JobStateRepository(owner).get_job(job_id)
+    return owner
+
+  def _approve(self, owner, expected=0, verdict="approved", actor="alice"):
+    from extensions.business.cybersec.red_mesh.services.report_review import approve_report, reject_report
+    if verdict == "approved":
+      return approve_report(owner, "job-1", expected_review_revision=expected, actor=actor, reviewer=None)
+    return reject_report(owner, "job-1", expected_review_revision=expected, note="Wrong scope", actor=actor,
+                         reviewer=None)
+
+  def _launched(self, owner, job):
+    scan_events.anchor_scan_event(owner, job, "launched", {"engagement_hash": "", "scan_type": "network", "nodes": [],
+                                                           "ips": []}, key="launched", occurred_at="2026-12-19T00:00:00Z")
+
+  def _row(self, owner, pass_nr=1):
+    return JobStateRepository(owner).get_report_review("job-1", pass_nr)
+
+  def test_no_launch_intent_and_no_launch_row_owe_no_verdict_even_after_the_key_is_added(self):
+    owner = self._owner()  # the key is configured now; the job was launched without one
+    _store_job(owner, _job(job_status="FINALIZED"))
+    self.assertEqual(self._approve(owner)["status"], "ok")
+    self.assertIs(self._row(owner)["attest_owed"], False)
+    self.assertEqual(scan_events.verdict_sweep(owner), 0)
+    self.assertEqual(_anchors(owner), [])
+
+  def test_a_keyed_job_whose_launch_is_still_an_intent_gets_its_verdict_anchored_without_waiting(self):
+    owner = self._owner()
+    job = _job(job_status="FINALIZED", scan_type="webapp")
+    scan_events.record_launched(owner, job, workers={})
+    _store_job(owner, job)
+    self._approve(owner)
+    row = self._row(owner)
+    self.assertEqual((row["attest_owed"], row["tenant_id"], row["launcher"], row["item_type"]),
+                     (True, TENANT, "0xai_node1", "greybox"))
+    self.assertEqual(scan_events.verdict_sweep(owner), 1)
+    self.assertEqual([r["event_key"] for r in _anchors(owner, event_type=10)], ["scan:job-1:verdict:1:1"])
+
+  def test_after_the_launch_intent_is_dropped_the_launch_row_is_the_evidence_and_an_unreadable_one_answers_503(self):
+    owner = self._owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._launched(owner, job)  # the launcher's sweep wrote the row and dropped the intent
+    repo = JobStateRepository(owner)
+    hkey, field = repo.attest_hkey(), repo.attest_field(TENANT, "scan:job-1:launched")
+    launch_row = owner.store["cstore"][hkey][field]
+    owner.store["cstore"][hkey][field] = None  # listed, its value unreadable
+    result = self._approve(owner)
+    self.assertEqual((result["error"], result["status_code"]), ("attestation_unavailable", 503))
+    self.assertIsNone(self._row(owner))
+    with patch.object(owner, "chainstore_hgetall", side_effect=lambda hkey, **kw: None if hkey == repo.attest_hkey()
+                      else FakeOwner.chainstore_hgetall(owner, hkey)):
+      self.assertEqual(self._approve(owner)["status_code"], 503)  # a failed listing proves nothing
+    self.assertIsNone(self._row(owner))
+    owner.store["cstore"][hkey][field] = launch_row  # readable again
+    self.assertEqual(self._approve(owner)["status"], "ok")
+    self.assertIs(self._row(owner)["attest_owed"], True)
+
+  def test_an_unreadable_current_row_answers_503_and_is_never_overwritten(self):
+    owner = self._owner()
+    _store_job(owner, _job(job_status="FINALIZED"))
+    self._approve(owner)
+    repo = JobStateRepository(owner)
+    stored = self._row(owner)
+    owner.store["cstore"][repo._report_review_hkey]["job-1:1"] = None  # listed, its read answers None
+    result = self._approve(owner, expected=0, verdict="rejected")
+    self.assertEqual((result["error"], result["status_code"]), ("attestation_unavailable", 503))
+    self.assertIsNone(self._row(owner))  # nothing written over it
+    owner.store["cstore"][repo._report_review_hkey]["job-1:1"] = stored
+    self.assertEqual(self._row(owner), stored)
+
+  def test_decision_n_is_anchored_before_row_n_plus_1_and_a_lost_audit_read_loses_neither(self):
+    owner = self._owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._launched(owner, job)
+    self._approve(owner)
+    repo_type = type(JobStateRepository(owner))
+    with patch.object(repo_type, "get_report_review_audit", return_value=[]):  # the audit read answers None
+      self.assertEqual(self._approve(owner, expected=1, verdict="rejected")["review_revision"], 2)
+    self.assertEqual([r["event_key"] for r in _anchors(owner, event_type=10)], ["scan:job-1:verdict:1:1"])
+    scan_events.verdict_sweep(owner)
+    self.assertEqual(sorted(r["event_key"] for r in _anchors(owner, event_type=10)),
+                     ["scan:job-1:verdict:1:1", "scan:job-1:verdict:1:2"])
+
+  def test_a_refused_anchor_of_decision_n_answers_503_and_keeps_row_n(self):
+    owner = self._owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._launched(owner, job)
+    self._approve(owner)
+    owner.add_json = lambda payload, **kwargs: None  # R1FS down: no anchor body
+    result = self._approve(owner, expected=1, verdict="rejected")
+    self.assertEqual((result["error"], result["status_code"]), ("attestation_unavailable", 503))
+    self.assertEqual((self._row(owner)["state"], self._row(owner)["review_revision"]), ("approved", 1))
+
+  def test_a_greybox_verdict_from_an_orphan_row_has_the_body_it_has_with_the_job_present(self):
+    hashes = []
+    for delete_job in (False, True):
+      owner = self._owner()
+      job = _job(job_status="FINALIZED", scan_type="webapp")
+      _store_job(owner, job)
+      self._launched(owner, job)
+      self._approve(owner)
+      if delete_job:
+        JobStateRepository(owner).delete_job("job-1")
+      self.assertEqual(scan_events.verdict_sweep(owner), 1)
+      verdict = _anchors(owner, event_type=10)[0]
+      hashes.append((verdict["hash"], verdict["item_type"]))
+    self.assertEqual(hashes[0], hashes[1])
+
+  def test_a_refused_row_put_writes_no_audit_and_no_anchor(self):
+    from extensions.business.cybersec.red_mesh.repositories.cstore import ReportReviewStoreError
+    owner = self._owner()
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._launched(owner, job)
+    owner.hset_raises = None
+    real = owner.chainstore_hset
+    owner.chainstore_hset = lambda hkey, key, value, **kw: (False if hkey.endswith(":report_review")
+                                                             else real(hkey, key, value, **kw))
+    with self.assertRaises(ReportReviewStoreError):
+      self._approve(owner)
+    owner.chainstore_hset = real
+    self.assertEqual(JobStateRepository(owner).get_report_review_audit("job-1"), [])
+    scan_events.verdict_sweep(owner)
+    self.assertEqual(_anchors(owner, event_type=10), [])
+
+  def test_a_retry_after_a_crash_past_the_row_put_re_puts_the_row_and_appends_its_audit(self):
+    for expected in (0, 1):  # the original request (N-1), then a replay at N
+      owner = self._owner()
+      _store_job(owner, _job(job_status="FINALIZED"))
+      repo_type = type(JobStateRepository(owner))
+      with patch.object(repo_type, "append_report_review_audit", side_effect=RuntimeError("crash")):
+        with self.assertRaises(RuntimeError):
+          self._approve(owner)
+      row = self._row(owner)
+      puts = []
+      real = owner.chainstore_hset
+      owner.chainstore_hset = lambda hkey, key, value, **kw: puts.append(hkey) or real(hkey, key, value, **kw)
+      result = self._approve(owner, expected=expected)
+      self.assertTrue(result.get("idempotent_replay"), result)
+      self.assertIn(JobStateRepository(owner)._report_review_hkey, puts)
+      self.assertEqual(self._row(owner), row)
+      audit = JobStateRepository(owner).get_report_review_audit("job-1")
+      self.assertEqual([(a["review_revision"], a["state"]) for a in audit], [(1, "approved")])
+
+  def test_an_orphan_decision_row_is_anchored_by_the_row_sweep_and_deleted_only_after_its_anchor(self):
+    owner = self._owner()
+    owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    job = _job(job_status="FINALIZED")
+    _store_job(owner, job)
+    self._launched(owner, job)
+    self._approve(owner)
+    JobStateRepository(owner).delete_job("job-1")
+    owner.add_json = lambda payload, **kwargs: None  # R1FS down
+    with self.assertRaises(control.AnchorsOwed):
+      with control.deleting_job_sources(owner, "job-1"):
+        self.fail("an orphan row owing its anchor must not be deleted")
+    del owner.add_json
+    self.assertEqual(scan_events.verdict_sweep(owner), 1)
+    with control.deleting_job_sources(owner, "job-1"):
+      pass
+    self.assertEqual(len(_anchors(owner, event_type=10)), 1)
 
 class TestReleaseAtDeletion(unittest.TestCase):
   """Slice 4: a job's sources go only after each anchor they owe passes the release check, read under the purge lock."""
