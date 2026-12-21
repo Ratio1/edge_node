@@ -40,7 +40,8 @@ def _seed_every_kind(fixture):
     _seed(fixture, f"{t}:{ENGAGEMENT}:suspended:7", "agreement", "suspended", "engagement", ENGAGEMENT, created=140),
     _seed(fixture, f"{t}:{ENGAGEMENT}:resumed:8", "agreement", "resumed", "engagement", ENGAGEMENT, created=150),
     _seed(fixture, f"{t}:{ENGAGEMENT}:revoked:1", "agreement", "revoked", "engagement", ENGAGEMENT, created=160),
-    _seed(fixture, "job-1:1:1", "signed_report", "uploaded", "assessment_report", "job-1", created=170, display={"pass": 1, "revision": 2}),
+    _seed(fixture, "job-1:1:1", "signed_report", "uploaded", "assessment_report", "job-1:1:1", created=170,  # the report id, as the upload writes it
+          display={"pass": 1, "revision": 2}),
     _seed(fixture, "scan:job-1:launched", "scan", "launched", "blackbox", "job-1", created=180, status="queued", tx_hash=None),
     _seed(fixture, "scan:job-1:stopped:SOFT:1", "scan", "stopped", "blackbox", "job-1", created=190, display={"stopType": "SOFT", "pass": 1}),
     _seed(fixture, "scan:job-1:completed:1", "scan", "completed", "greybox", "job-1", created=200, status="sent",
@@ -95,7 +96,9 @@ def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts(
     by_key = {row["eventKey"]: row for row in data["rows"]}
     stopped = by_key["scan:job-1:stopped:SOFT:1"]
     assert (stopped["jobId"], stopped["engagementId"], stopped["display"]) == ("job-1", ENGAGEMENT, {"pass": 1, "stopType": "SOFT"})
-    assert by_key["job-1:1:1"]["jobId"] == "job-1" and by_key["job-1:1:1"]["display"] == {"pass": 1, "revision": 2}
+    report = by_key["job-1:1:1"]
+    assert (report["jobId"], report["engagementId"], report["subjectId"]) == ("job-1", ENGAGEMENT, "job-1:1:1")
+    assert report["display"] == {"pass": 1, "revision": 2}
     assert by_key["scan:job-1:completed:1"]["display"] == {"pass": 1}  # the report hash is the row's hash column
     assert by_key["scan:job-1:verdict:1:1"]["display"] == {"pass": 1, "revision": 3, "verdict": "approved"}
     assert "display" not in by_key["scan:job-1:launched"]

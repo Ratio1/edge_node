@@ -57,11 +57,13 @@ def _public_row(owner, event_key, row, rows, jobs, files):
   if (category not in _PUBLIC_CATEGORIES or event is None or item not in _PUBLIC_ITEMS or dto is None
       or not isinstance(subject, str) or not subject or type(created) is not int):
     return None
+  # a signed report's subject is its report id `<job>:<pass>:<revision>` (contract §5); scan and review rows name the job
+  job_id = subject.rsplit(":", 2)[0] if category == "signed_report" else subject
   engagement = None
   if category == "agreement":
     engagement = subject if _NAMES["item"][item] == "engagement" else _owner_engagement(event_key)
   elif category in _JOB_CATEGORIES:
-    binding = (jobs.get(subject) or {}).get("execution_binding")
+    binding = (jobs.get(job_id) or {}).get("execution_binding")
     engagement = binding.get("engagement_id") if isinstance(binding, dict) else None
   shown_display = row.get("display")
   if (category, event) == ("scan", "stopped"):
@@ -72,7 +74,7 @@ def _public_row(owner, event_key, row, rows, jobs, files):
   display = _display(shown_display, category, event)
   return {"eventKey": event_key, "category": category, "kind": event, "itemType": _NAMES["item"][item],
           "subjectId": subject, **({"engagementId": engagement} if valid_engagement_id(engagement) else {}),
-          **({"jobId": subject} if category in _JOB_CATEGORIES else {}),
+          **({"jobId": job_id} if category in _JOB_CATEGORIES else {}),
           **({"display": display} if display else {}), **dto,
           "createdAt": datetime.fromtimestamp(created, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 

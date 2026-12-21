@@ -377,6 +377,35 @@ class TestLifecycleAnchors(_AnchorCase):
     record = self.repo.get("engagement", tenant_id, engagement_id)
     self.assertIn(lifecycle_key(record), self.keys(tenant_id))
 
+  def test_a_hung_r1fs_upload_never_holds_a_suspend_past_the_deadline_and_its_anchor_is_written_later(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    release, real_add = threading.Event(), self.r1fs.add_json
+    def hung_add(*args, **kwargs):
+      release.wait(10)
+      return real_add(*args, **kwargs)
+    try:
+      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), patch.object(self.r1fs, "add_json", hung_add):
+        started = time.monotonic()
+        ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+        self.assertLess(time.monotonic() - started, 5)
+    finally:
+      release.set()
+    record = self.repo.get("engagement", tenant_id, engagement_id)
+    self.assertTrue(record["suspended"])  # committed and acknowledged, its anchor owed by the row
+    self.plugin._anchor_all_agreements()
+    self.assertIn(lifecycle_key(record), self.keys(tenant_id))
+
+  def test_a_suspend_anchors_from_its_written_record_only_without_a_whole_tenant_pass(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    real, passes = type(self.plugin)._anchor_agreements, []
+    def counted(owner, tenant, written=None, lenient=False):
+      passes.append(written is not None)
+      return real(owner, tenant, written, lenient)
+    with patch.object(type(self.plugin), "_anchor_agreements", counted):
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+    self.assertEqual(passes, [True])
+    self.assertIn(lifecycle_key(self.repo.get("engagement", tenant_id, engagement_id)), self.keys(tenant_id))
+
   def test_a_dropped_step_whose_anchor_is_refused_answers_503_and_a_fresh_retry_anchors_one_step(self):
     for name in ("suspend_engagement", "stop_engagement_jobs"):
       with self.subTest(handler=name):
