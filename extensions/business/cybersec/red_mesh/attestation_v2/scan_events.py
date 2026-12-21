@@ -24,7 +24,6 @@ cannot stall the plugin tick.
 import hashlib
 from datetime import datetime, timezone
 
-from ..model_testing.constants import is_model_test_job
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
 from . import codes
@@ -98,6 +97,8 @@ def record_intent(owner, job_specs, event_type, *parts, **fields):
   scan: it records nothing (its stop shares the scan's stop path).
   """
   try:
+    # Lazy: model_testing -> services -> services.control imports this module, so a top import is a cycle.
+    from ..model_testing.constants import is_model_test_job
     if attestation_secret(owner) is None or is_model_test_job(job_specs):
       return
     if _tenant_id(job_specs) is None:
