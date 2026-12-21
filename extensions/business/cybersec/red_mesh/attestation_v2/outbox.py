@@ -18,6 +18,12 @@ QUEUED, SENT, ANCHORED, FAILED = "queued", "sent", "anchored", "failed"
 ERASABLE = (QUEUED, SENT, FAILED)  # statuses whose row an account erasure removes: not on chain as far as we know
 MISMATCH = "mismatch"  # read-only: an anchor whose body names another file than the item shown with it
 _HASH_HEX = re.compile(r"[0-9a-f]{64}")
+# Owner ruling 2026-12-21: an event that names a stored file is attested by that file's SHA-256, so anyone checks it
+# with `sha256sum` and `getAttestation`. The row's `hash` (the record hash sent on chain) is then the file hash and
+# `body_hash` keeps the keccak of the body. Identical file bytes attested before anchor the row too (`SinkDuplicate`).
+_FILE_EVENTS = {(codes.CATEGORY[category], codes.EVENT_TYPE[event_type]) for category, event_type in (
+  ("agreement", "activated"), ("agreement", "uploaded"), ("signed_report", "uploaded"),
+  ("qualification", "uploaded"), ("scan", "completed"))}
 # A sent row the chain has not confirmed this long is queued again; the sink reads the chain before it resends, so a
 # send that landed late is confirmed, never sent twice. Longer than Base's `safe` lag (minutes).
 REQUEUE_SECONDS = 600
@@ -28,6 +34,7 @@ RETRY_MAX_SECONDS = 3600
 # An anchored row without a tx hash (it reached the chain by `SinkDuplicate`: a send whose answer or write this node lost)
 # looks its tx up from the chain log this many drains at most.
 TX_LOOKUPS = 5
+TX_LOOKUPS_PER_DRAIN = 10  # chain log searches one drain runs at most; the rest wait for the next drain
 # A drain logs a row's send or confirm error only when its (status, error) changes, and at most this many lines a
 # tick: a rate-limit storm over many rows prints these and one count line.
 LOG_LINES_PER_DRAIN = 5
@@ -157,6 +164,25 @@ def known_anchor(owner, tenant_id, event_key, row):
     return None
 
 
+def record_hash(category, event_type, file_sha256, body_hash):
+  """The hash sent on chain for an event: `file_sha256` (the stored file's SHA-256) for a file event that names one,
+  else `body_hash`. A file hash that is not 64 lowercase hex raises: it would never match the file."""
+  if (category, event_type) not in _FILE_EVENTS or not file_sha256:
+    return body_hash
+  if not isinstance(file_sha256, str) or not _HASH_HEX.fullmatch(file_sha256):
+    raise ValueError("file SHA-256 is not 64 lowercase hex")
+  return file_sha256
+
+
+def row_file_sha256(row):
+  """The file hash a file event's row names without its body (`content_sha256`, or a completed scan's displayed
+  `reportSha256`); None for any other row."""
+  if not isinstance(row, dict) or (row.get("category"), row.get("event_type")) not in _FILE_EVENTS:
+    return None
+  display = row.get("display") if isinstance(row.get("display"), dict) else {}
+  return row.get("content_sha256") or display.get("reportSha256")
+
+
 def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_type, item_type, payload, occurred_at,
                  account_id=None, display=None):
   """Write the anchor of one event once; returns its row once confirmed, or None when the deployment has no
@@ -187,7 +213,9 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
   body = build_body(category=codes_[0], event_type=codes_[1], item_type=codes_[2], tenant_id=tenant_id,
                     subject_id=subject_id, payload=payload, occurred_at=occurred_at,
                     salt=event_salt(salt_secret(owner), tenant_id, event_key))
-  hash_hex = hash_body(canonical_bytes(body))  # raises on a float or a non-string key before anything is written
+  body_hash = hash_body(canonical_bytes(body))  # raises on a float or a non-string key before anything is written
+  content = payload.get("file_sha256") or payload.get("document_sha256")
+  hash_hex = record_hash(codes_[0], codes_[1], content or payload.get("report_sha256"), body_hash)
   artifacts = ArtifactRepository(owner)
   cid = artifacts.put_json(body)  # R1FS first: a row always has its body
   if not cid:
@@ -202,13 +230,12 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
     return _confirm_anchor(owner, tenant_id, event_key, raced)
   try:
     row = store.put_attest(tenant_id, event_key, {
-      "hash": hash_hex, "cid": cid, "tx_hash": None, "status": QUEUED, "attempts": 0, "last_error": None,
+      "hash": hash_hex, **({"body_hash": body_hash} if hash_hex != body_hash else {}), "cid": cid, "tx_hash": None, "status": QUEUED, "attempts": 0, "last_error": None,
       "tenant_id": tenant_id, "event_key": str(event_key), "subject_id": subject_id,
       "category": codes_[0], "event_type": codes_[1], "item_type": codes_[2],
       "account_id": account_id, "created_at": int(_utc(occurred_at).timestamp()),
       **({"display": display} if display is not None else {}),
-      **({"content_sha256": content} if (content := payload.get("file_sha256") or payload.get("document_sha256"))
-         else {})})
+      **({"content_sha256": content} if content else {})})
   except Exception:
     # A body no row names is found by no purge: unpin it unless the row landed here after all (then it is kept).
     # simplicity: a process that dies between the two writes leaves the body pinned; revisit when R1FS bodies of
@@ -308,12 +335,14 @@ def erase_person(owner, tenant_id, account_id):
 
 
 def read_body(owner, tenant_id, event_key):
-  """The canonical body bytes of one of the tenant's anchors, checked against the stored hash; None if unknown."""
+  """The canonical body bytes of one of the tenant's anchors, checked against its body hash (`body_hash` of a file
+  event, else `hash`); None if unknown."""
   row = JobStateRepository(owner).get_attest(tenant_id, event_key)
-  if not _is_row(row) or not _HASH_HEX.fullmatch(row["hash"]):
+  body_hash = row.get("body_hash", row.get("hash")) if isinstance(row, dict) else None
+  if not _is_row(row) or not isinstance(body_hash, str) or not _HASH_HEX.fullmatch(body_hash):
     return None
   canonical = canonical_bytes(ArtifactRepository(owner).get_json(row["cid"]))
-  if hash_body(canonical) != row["hash"]:
+  if hash_body(canonical) != body_hash:
     raise AttestationStoreError("Stored attestation body does not match its hash")
   return canonical
 
@@ -324,15 +353,16 @@ def drain(owner, sink, keep_going=None):
   when it returns False (the sender lost its lease). A queued row inside its retry wait is skipped."""
   store = JobStateRepository(owner)
   changed, logged, unlogged = [], 0, 0
+  lookups = [TX_LOOKUPS_PER_DRAIN]
   for row in store.list_all_attest().values():
-    if _is_row(row) and (row["status"] in (QUEUED, SENT) or _lacks_tx(row)):
+    if _is_row(row) and (row["status"] in (QUEUED, SENT) or (_lacks_tx(row) and lookups[0] > 0)):
       if row["status"] == QUEUED and (row.get("retry_at") or 0) > time.time():
         continue
       if keep_going is not None and not keep_going():
         break
       seen = (row["status"], row.get("last_error"))
       try:
-        if _advance(store, sink, row):
+        if _advance(store, sink, row, lookups):
           changed.append(row)
       except Exception:  # CStore write timed out: the row stays as stored; a resend returns SinkDuplicate
         continue
@@ -352,15 +382,17 @@ def _lacks_tx(row):
   return row["status"] == ANCHORED and not row.get("tx_hash") and row.get("tx_lookups", 0) < TX_LOOKUPS
 
 
-def _advance(store, sink, row):
+def _advance(store, sink, row, lookups=None):
   """Move one row a step and persist each step; True when it changed. Anchored only when the sink confirms chain state.
 
   `attempts` counts failed sends. `last_error` is the exception class name only: messages can carry RPC URLs
   or keys and the row is replicated. A sink error leaves the row where it was; the tick goes on. A row the sink has
   no kind for (`SinkUnmapped`) is left queued and untouched. A transient failure sets `retry_at`. A sent row
   unconfirmed for `REQUEUE_SECONDS` and not at the chain head is queued again (its tx may have been dropped); it keeps
-  its tx hash until a resend replaces it. An anchored row without a tx hash looks it up (`sink.find_tx`), at most
-  `TX_LOOKUPS` times.
+  its tx hash until a resend replaces it. An anchored row without a tx hash looks it up (`sink.find_tx`):
+  `TX_LOOKUPS` answered lookups per row, `lookups[0]` (the drain's budget) per drain; a refused lookup (rate limit) is
+  not counted. A queued row never sent that names a file takes the file hash as its record hash (rows written before
+  the file-hash ruling), unless its old hash is already on chain.
   """
   before = dict(row)
 
@@ -374,6 +406,10 @@ def _advance(store, sink, row):
     return True
   if store.get_attest(row["tenant_id"], row["event_key"]) != before:
     return False  # erased or moved on since the listing: never sent from a stale copy
+  if row["status"] == QUEUED and not row.get("tx_hash") and not row.get("sent_at") and "body_hash" not in row:
+    file_hash = record_hash(row["category"], row["event_type"], row_file_sha256(row), row["hash"])
+    if file_hash != row["hash"] and (row["attempts"] == 0 or not sink.landed(row["hash"])):
+      row["body_hash"], row["hash"] = row["hash"], file_hash
   if row["status"] == QUEUED:
     try:
       row["tx_hash"] = sink.send(row["hash"], row["category"], row["event_type"], row["item_type"])
@@ -404,11 +440,13 @@ def _advance(store, sink, row):
         row["attempts"] += 1
     except Exception as exc:
       row["last_error"] = type(exc).__name__
-  if _lacks_tx(row):
-    row["tx_lookups"] = row.get("tx_lookups", 0) + 1
+  if _lacks_tx(row) and (lookups is None or lookups[0] > 0):
+    if lookups is not None:
+      lookups[0] -= 1
     try:
       row["tx_hash"] = sink.find_tx(row["hash"])
-    except Exception:  # rate limit or RPC error: the next drain tries again, up to TX_LOOKUPS
+      row["tx_lookups"] = row.get("tx_lookups", 0) + 1  # an answered lookup only: a rate limit costs none
+    except Exception:  # rate limit or RPC error: the next drain tries again
       pass
   if row != mid and not put(mid):
     row.clear()

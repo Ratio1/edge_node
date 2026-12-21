@@ -476,6 +476,68 @@ class TestOutbox(unittest.TestCase):
     row = self.rows()["t1\x1fk"]
     self.assertEqual((row["status"], row["tx_hash"], row["tx_lookups"]), ("anchored", None, outbox.TX_LOOKUPS))
 
+  def test_a_drain_runs_at_most_its_lookup_budget_and_a_refused_lookup_costs_none(self):
+    class RateLimited(FakeAnchorSink):
+      calls = 0
+
+      def find_tx(self, hash_hex):
+        self.calls += 1
+        raise SinkTransientError("HTTPError")
+
+    sink = RateLimited()
+    for index in range(outbox.TX_LOOKUPS_PER_DRAIN + 3):
+      sink.chain[event(self.owner, tenant_id=f"t{index}")["hash"]] = ("scan", "launched", "blackbox")  # sent elsewhere
+    drain(self.owner, sink)  # anchors every row; lookups stop at the budget
+    self.assertEqual(sink.calls, outbox.TX_LOOKUPS_PER_DRAIN)
+    self.assertTrue(all("tx_lookups" not in row for row in self.rows().values()))
+
+  def test_file_events_are_attested_by_the_file_sha256_and_keep_the_body_hash_for_the_body(self):
+    report = "ab" * 32
+    completed = event(self.owner, event_key="c", event_type="completed",
+                      payload={"pass": 1, "report_cid": "QmR", "report_sha256": report})
+    upload = event(self.owner, event_key="u", category="qualification", event_type="uploaded",
+                   item_type="qualification_certificate", payload={"person_id": "p", "file_sha256": "cd" * 32})
+    launched = event(self.owner)
+    self.assertEqual((completed["hash"], upload["hash"]), (report, "cd" * 32))
+    self.assertEqual(hash_body(read_body(self.owner, "t1", "c")), completed["body_hash"])
+    self.assertEqual(hash_body(read_body(self.owner, "t1", "k")), launched["hash"])
+    self.assertNotIn("body_hash", launched)
+    withdrawn = event(self.owner, event_key="w", category="agreement", event_type="withdrawn", item_type="other",
+                      payload={"parent_id": "c_1", "file_sha256": "cd" * 32, "depends_on": "ee" * 32})
+    self.assertEqual((withdrawn["hash"] == "cd" * 32, "body_hash" in withdrawn), (False, False))  # not a file event
+    drain(self.owner, self.sink)
+    self.assertEqual(set(self.sink.sends), {report, "cd" * 32, launched["hash"], withdrawn["hash"]})
+
+  def test_a_second_file_with_bytes_already_attested_is_anchored_by_the_first_record(self):
+    payload = {"pass": 1, "report_cid": "QmR", "report_sha256": "ab" * 32}
+    event(self.owner, event_key="c1", event_type="completed", payload=payload)
+    drain(self.owner, self.sink)
+    self.sink.mine()
+    drain(self.owner, self.sink)
+    first_tx = self.rows()["t1\x1fc1"]["tx_hash"]
+    self.sink.find_tx = lambda hash_hex: first_tx
+    event(self.owner, event_key="c2", event_type="completed", payload={**payload, "pass": 2})
+    drain(self.owner, self.sink)
+    second = self.rows()["t1\x1fc2"]
+    self.assertEqual((second["status"], second["hash"], second["tx_hash"], len(self.sink.sends)),
+                     ("anchored", "ab" * 32, first_tx, 1))
+
+  def test_a_queued_row_written_with_its_body_hash_takes_the_file_hash_unless_that_hash_landed(self):
+    for key, landed in (("old", False), ("landed", True)):
+      row = event(self.owner, event_key=key, event_type="completed",
+                  payload={"pass": 1, "report_cid": "QmR", "report_sha256": "ab" * 32}, display={"pass": 1, "reportSha256": "ab" * 32})
+      legacy = {**row, "hash": row["body_hash"], "attempts": 1}
+      legacy.pop("body_hash")
+      self.rows()["t1\x1f" + key] = legacy
+      if landed:
+        self.sink.chain[legacy["hash"]] = ("scan", "completed", "blackbox")
+    drain(self.owner, self.sink)
+    old, kept = self.rows()["t1\x1fold"], self.rows()["t1\x1flanded"]
+    self.assertEqual((old["hash"], old["status"]), ("ab" * 32, "sent"))
+    self.assertEqual(hash_body(read_body(self.owner, "t1", "old")), old["body_hash"])
+    self.assertEqual((kept["status"], "body_hash" in kept), ("anchored", False))
+    self.assertEqual(self.sink.sends, ["ab" * 32])
+
   def test_a_row_error_is_logged_once_per_change_and_a_storm_is_capped(self):
     for index in range(outbox.LOG_LINES_PER_DRAIN + 2):
       event(self.owner, tenant_id=f"t{index}")

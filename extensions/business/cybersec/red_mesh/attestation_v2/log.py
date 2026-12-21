@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from ..repositories import JobStateRepository
 from ..tenancy.engagements import valid_engagement_id
 from . import codes
-from .outbox import attestation_dto, owed_event
+from .outbox import attestation_dto, owed_event, row_file_sha256
 from .scan_events import stop_view
 
 MAX_LIMIT = 100
@@ -61,6 +61,9 @@ def _public_row(owner, event_key, row, rows, jobs, files):
     dto = {"status": PENDING}
   else:
     dto = attestation_dto(rows, event_key, files.get(event_key), owner)
+    file_sha256 = row_file_sha256(row)
+    if isinstance(file_sha256, str) and len(file_sha256) == 64:  # the record hash of a file event (contract §3)
+      dto = {**dto, "fileSha256": file_sha256} if dto is not None else None
   category, event = _NAMES["category"].get(row.get("category")), _NAMES["event"].get(row.get("event_type"))
   item, created = row.get("item_type"), row.get("created_at")
   subject = row.get("subject_id")

@@ -177,6 +177,21 @@ def test_the_page_reports_whether_v1_receipt_attestation_is_enabled_without_the_
     assert "11" * 32 not in repr(data)
 
 
+def test_file_event_rows_carry_the_file_sha256_and_other_rows_do_not():
+  with read_endpoint_fixture() as fixture:
+    _bind_job(fixture, ENGAGEMENT)
+    _seed_every_kind(fixture)
+    rows = JobStateRepository(fixture.owner)
+    upload_key = f"{ENGAGEMENT}:sd_1:uploaded:1"
+    rows.put_attest(fixture.tenant_id, upload_key, {**rows.get_attest(fixture.tenant_id, upload_key),
+                                                    "hash": "cd" * 32, "content_sha256": "cd" * 32})
+    by_key = {row["eventKey"]: row for row in _call(fixture)["data"]["rows"]}
+    assert by_key[upload_key]["fileSha256"] == by_key[upload_key]["hash"] == "cd" * 32
+    assert by_key["scan:job-1:completed:1"]["fileSha256"] == "ab" * 32  # the stored report's SHA-256
+    assert all("fileSha256" not in by_key[key] for key in ("scan:job-1:launched", "scan:job-1:stopped:SOFT:1",
+                                                            f"{ENGAGEMENT}:sd_1:withdrawn:1"))
+
+
 def test_a_stored_display_outside_the_known_keys_and_values_is_left_out():
   with read_endpoint_fixture() as fixture:
     _bind_job(fixture, ENGAGEMENT)
