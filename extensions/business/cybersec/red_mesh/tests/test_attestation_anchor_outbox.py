@@ -476,7 +476,7 @@ class TestOutbox(unittest.TestCase):
     row = self.rows()["t1\x1fk"]
     self.assertEqual((row["status"], row["tx_hash"], row["tx_lookups"]), ("anchored", None, outbox.TX_LOOKUPS))
 
-  def test_a_drain_runs_at_most_its_lookup_budget_and_a_refused_lookup_costs_none(self):
+  def test_a_drain_runs_at_most_ten_lookups_and_a_refused_lookup_costs_none(self):
     class RateLimited(FakeAnchorSink):
       calls = 0
 
@@ -485,58 +485,110 @@ class TestOutbox(unittest.TestCase):
         raise SinkTransientError("HTTPError")
 
     sink = RateLimited()
-    for index in range(outbox.TX_LOOKUPS_PER_DRAIN + 3):
+    for index in range(13):
       sink.chain[event(self.owner, tenant_id=f"t{index}")["hash"]] = ("scan", "launched", "blackbox")  # sent elsewhere
     drain(self.owner, sink)  # anchors every row; lookups stop at the budget
-    self.assertEqual(sink.calls, outbox.TX_LOOKUPS_PER_DRAIN)
+    self.assertEqual(sink.calls, 10)
     self.assertTrue(all("tx_lookups" not in row for row in self.rows().values()))
 
-  def test_file_events_are_attested_by_the_file_sha256_and_keep_the_body_hash_for_the_body(self):
-    report = "ab" * 32
-    completed = event(self.owner, event_key="c", event_type="completed",
-                      payload={"pass": 1, "report_cid": "QmR", "report_sha256": report})
-    upload = event(self.owner, event_key="u", category="qualification", event_type="uploaded",
-                   item_type="qualification_certificate", payload={"person_id": "p", "file_sha256": "cd" * 32})
-    launched = event(self.owner)
-    self.assertEqual((completed["hash"], upload["hash"]), (report, "cd" * 32))
-    self.assertEqual(hash_body(read_body(self.owner, "t1", "c")), completed["body_hash"])
-    self.assertEqual(hash_body(read_body(self.owner, "t1", "k")), launched["hash"])
-    self.assertNotIn("body_hash", launched)
-    withdrawn = event(self.owner, event_key="w", category="agreement", event_type="withdrawn", item_type="other",
-                      payload={"parent_id": "c_1", "file_sha256": "cd" * 32, "depends_on": "ee" * 32})
-    self.assertEqual((withdrawn["hash"] == "cd" * 32, "body_hash" in withdrawn), (False, False))  # not a file event
-    drain(self.owner, self.sink)
-    self.assertEqual(set(self.sink.sends), {report, "cd" * 32, launched["hash"], withdrawn["hash"]})
+  def file_events(self):
+    """One row per file-event kind, each naming its own file hash, and the rows that keep their body hash."""
+    files = {
+      "agreement_uploaded": event(self.owner, event_key="au", category="agreement", event_type="uploaded",
+                                  item_type="other", payload={"parent_id": "c_1", "file_sha256": "a1" * 32}),
+      "agreement_activated": event(self.owner, event_key="aa", category="agreement", event_type="activated",
+                                   item_type="framework_agreement", payload={"parent_id": "c_1", "file_sha256": "a2" * 32}),
+      "signed_report_uploaded": event(self.owner, event_key="sr", category="signed_report", event_type="uploaded",
+                                      item_type="assessment_report",
+                                      payload={"job_id": "job-1", "pass_nr": 1, "file_sha256": "a3" * 32}),
+      "qualification_uploaded": event(self.owner, event_key="q", category="qualification", event_type="uploaded",
+                                      item_type="qualification_certificate", payload={"person_id": "p", "file_sha256": "a4" * 32}),
+      "scan_completed": event(self.owner, event_key="c", event_type="completed",
+                              payload={"pass": 1, "report_cid": "QmR", "report_sha256": "a5" * 32}),
+    }
+    bodies = {
+      "contract_activated": event(self.owner, event_key="ca", category="agreement", event_type="activated",
+                                  item_type="contract", payload={"version": 1, "nodes": [], "document_sha256": "a2" * 32}),
+      "scan_launched": event(self.owner),
+      "scan_stopped": event(self.owner, event_key="st", event_type="stopped", payload={"stop_type": "SOFT", "pass": 1}),
+    }
+    return files, bodies
 
-  def test_a_second_file_with_bytes_already_attested_is_anchored_by_the_first_record(self):
+  def test_each_file_event_kind_is_attested_by_its_file_sha256_and_keeps_its_body_hash_for_the_body(self):
+    files, _ = self.file_events()
+    expected = {"agreement_uploaded": "a1", "agreement_activated": "a2", "signed_report_uploaded": "a3",
+                "qualification_uploaded": "a4", "scan_completed": "a5"}
+    for kind, row in files.items():
+      self.assertEqual(row["hash"], expected[kind] * 32, kind)
+      self.assertEqual(hash_body(read_body(self.owner, "t1", row["event_key"])), row["body_hash"], kind)
+
+  def test_a_parent_activation_launched_and_stopped_keep_the_body_hash(self):
+    files, bodies = self.file_events()
+    for kind, row in bodies.items():
+      self.assertNotIn("body_hash", row, kind)
+      self.assertEqual(hash_body(read_body(self.owner, "t1", row["event_key"])), row["hash"], kind)
+    # the contract's PDF names the same file as its per-file row: two records, neither a duplicate
+    self.assertNotEqual(bodies["contract_activated"]["hash"], files["agreement_activated"]["hash"])
+    drain(self.owner, self.sink)
+    self.assertEqual(len(self.sink.sends), 8)
+    self.assertFalse(any(row.get("duplicate") for row in self.rows().values()))
+
+  def test_a_second_file_with_bytes_another_row_attested_is_anchored_as_a_duplicate_with_the_first_tx(self):
     payload = {"pass": 1, "report_cid": "QmR", "report_sha256": "ab" * 32}
     event(self.owner, event_key="c1", event_type="completed", payload=payload)
     drain(self.owner, self.sink)
     self.sink.mine()
     drain(self.owner, self.sink)
-    first_tx = self.rows()["t1\x1fc1"]["tx_hash"]
-    self.sink.find_tx = lambda hash_hex: first_tx
+    first = self.rows()["t1\x1fc1"]
     event(self.owner, event_key="c2", event_type="completed", payload={**payload, "pass": 2})
     drain(self.owner, self.sink)
     second = self.rows()["t1\x1fc2"]
-    self.assertEqual((second["status"], second["hash"], second["tx_hash"], len(self.sink.sends)),
-                     ("anchored", "ab" * 32, first_tx, 1))
+    self.assertEqual((second["status"], second["hash"], second["tx_hash"], second.get("duplicate"), len(self.sink.sends)),
+                     ("anchored", "ab" * 32, first["tx_hash"], True, 1))
+    self.assertNotIn("duplicate", first)
 
-  def test_a_queued_row_written_with_its_body_hash_takes_the_file_hash_unless_that_hash_landed(self):
-    for key, landed in (("old", False), ("landed", True)):
-      row = event(self.owner, event_key=key, event_type="completed",
-                  payload={"pass": 1, "report_cid": "QmR", "report_sha256": "ab" * 32}, display={"pass": 1, "reportSha256": "ab" * 32})
-      legacy = {**row, "hash": row["body_hash"], "attempts": 1}
-      legacy.pop("body_hash")
-      self.rows()["t1\x1f" + key] = legacy
-      if landed:
-        self.sink.chain[legacy["hash"]] = ("scan", "completed", "blackbox")
+  def legacy(self, key, **fields):
+    """A completed row as written before the file-hash ruling: its body hash is the row hash."""
+    row = event(self.owner, event_key=key, event_type="completed",
+                payload={"pass": 1, "report_cid": "QmR", "report_sha256": "ab" * 32},
+                display={"pass": 1, "reportSha256": "ab" * 32})
+    old = {**row, "hash": row["body_hash"], **fields}
+    old.pop("body_hash")
+    self.rows()["t1\x1f" + key] = old
+    return old
+
+  def test_a_queued_or_failed_legacy_row_takes_the_file_hash_unless_its_body_hash_landed(self):
+    self.legacy("old", attempts=1)
+    failed = self.legacy("failed", status="failed", attempts=1, last_error="SinkReverted")
+    landed = self.legacy("landed")  # attempts 0: a lost send still counts
+    self.sink.chain[landed["hash"]] = ("scan", "completed", "blackbox")
     drain(self.owner, self.sink)
-    old, kept = self.rows()["t1\x1fold"], self.rows()["t1\x1flanded"]
+    old, kept, failed_now = (self.rows()["t1\x1f" + key] for key in ("old", "landed", "failed"))
     self.assertEqual((old["hash"], old["status"]), ("ab" * 32, "sent"))
     self.assertEqual(hash_body(read_body(self.owner, "t1", "old")), old["body_hash"])
-    self.assertEqual((kept["status"], "body_hash" in kept), ("anchored", False))
+    self.assertEqual((kept["status"], kept["hash"], kept["body_hash"]), ("anchored", landed["hash"], landed["hash"]))
+    self.assertEqual((failed_now["status"], failed_now["hash"], failed_now["body_hash"]), ("failed", "ab" * 32, failed["hash"]))
     self.assertEqual(self.sink.sends, ["ab" * 32])
+
+  def test_a_legacy_row_broadcast_once_keeps_its_body_hash(self):
+    for key, fields in (("tx", {"tx_hash": "0x" + "cd" * 32}), ("at", {"sent_at": 1.0})):
+      old = self.legacy(key, **fields)
+      drain(self.owner, self.sink)
+      row = self.rows()["t1\x1f" + key]
+      self.assertEqual((row["hash"], "body_hash" in row), (old["hash"], False), key)
+
+  def test_a_legacy_row_whose_landed_check_fails_is_neither_swapped_nor_sent(self):
+    old = self.legacy("old")
+    self.sink.landed = lambda hash_hex: (_ for _ in ()).throw(SinkTransientError("HTTPError"))
+    drain(self.owner, self.sink)
+    self.assertEqual((self.rows()["t1\x1fold"], self.sink.sends), (old, []))
+
+  def test_a_legacy_row_with_a_malformed_file_hash_fails_and_is_logged(self):
+    self.legacy("bad", display={"pass": 1, "reportSha256": "AB" * 32})
+    drain(self.owner, self.sink)
+    row = self.rows()["t1\x1fbad"]
+    self.assertEqual((row["status"], row["last_error"], self.sink.sends), ("failed", "InvalidFileHash", []))
+    self.assertTrue(any("InvalidFileHash" in line for line in self.owner.logs))
 
   def test_a_row_error_is_logged_once_per_change_and_a_storm_is_capped(self):
     for index in range(outbox.LOG_LINES_PER_DRAIN + 2):

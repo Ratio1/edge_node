@@ -20,10 +20,15 @@ MISMATCH = "mismatch"  # read-only: an anchor whose body names another file than
 _HASH_HEX = re.compile(r"[0-9a-f]{64}")
 # Owner ruling 2026-12-21: an event that names a stored file is attested by that file's SHA-256, so anyone checks it
 # with `sha256sum` and `getAttestation`. The row's `hash` (the record hash sent on chain) is then the file hash and
-# `body_hash` keeps the keccak of the body. Identical file bytes attested before anchor the row too (`SinkDuplicate`).
+# `body_hash` keeps the keccak of the body. Identical file bytes attested before anchor the row too (`SinkDuplicate`);
+# a row whose bytes another row put on chain is marked `duplicate`: the record's category and item are not its own.
+# Only a row that names one stored file is a file event: an agreement's per-file row (slot or engagement document,
+# activated or uploaded), not the contract or engagement activation (`main`), whose body names the PDF too.
 _FILE_EVENTS = {(codes.CATEGORY[category], codes.EVENT_TYPE[event_type]) for category, event_type in (
   ("agreement", "activated"), ("agreement", "uploaded"), ("signed_report", "uploaded"),
   ("qualification", "uploaded"), ("scan", "completed"))}
+_MAIN_ITEMS = (codes.ITEM_TYPE["contract"], codes.ITEM_TYPE["engagement"])
+INVALID_FILE_HASH = "InvalidFileHash"  # `last_error` of a file row whose stored file hash is not 64 lowercase hex
 # A sent row the chain has not confirmed this long is queued again; the sink reads the chain before it resends, so a
 # send that landed late is confirmed, never sent twice. Longer than Base's `safe` lag (minutes).
 REQUEUE_SECONDS = 600
@@ -164,10 +169,15 @@ def known_anchor(owner, tenant_id, event_key, row):
     return None
 
 
-def record_hash(category, event_type, file_sha256, body_hash):
+def _is_file_event(category, event_type, item_type):
+  return (category, event_type) in _FILE_EVENTS and not (category == codes.CATEGORY["agreement"]
+                                                         and item_type in _MAIN_ITEMS)
+
+
+def record_hash(category, event_type, item_type, file_sha256, body_hash):
   """The hash sent on chain for an event: `file_sha256` (the stored file's SHA-256) for a file event that names one,
   else `body_hash`. A file hash that is not 64 lowercase hex raises: it would never match the file."""
-  if (category, event_type) not in _FILE_EVENTS or not file_sha256:
+  if not _is_file_event(category, event_type, item_type) or not file_sha256:
     return body_hash
   if not isinstance(file_sha256, str) or not _HASH_HEX.fullmatch(file_sha256):
     raise ValueError("file SHA-256 is not 64 lowercase hex")
@@ -177,7 +187,7 @@ def record_hash(category, event_type, file_sha256, body_hash):
 def row_file_sha256(row):
   """The file hash a file event's row names without its body (`content_sha256`, or a completed scan's displayed
   `reportSha256`); None for any other row."""
-  if not isinstance(row, dict) or (row.get("category"), row.get("event_type")) not in _FILE_EVENTS:
+  if not isinstance(row, dict) or not _is_file_event(row.get("category"), row.get("event_type"), row.get("item_type")):
     return None
   display = row.get("display") if isinstance(row.get("display"), dict) else {}
   return row.get("content_sha256") or display.get("reportSha256")
@@ -215,7 +225,8 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
                     salt=event_salt(salt_secret(owner), tenant_id, event_key))
   body_hash = hash_body(canonical_bytes(body))  # raises on a float or a non-string key before anything is written
   content = payload.get("file_sha256") or payload.get("document_sha256")
-  hash_hex = record_hash(codes_[0], codes_[1], content or payload.get("report_sha256"), body_hash)
+  hash_hex = record_hash(codes_[0], codes_[1], codes_[2], payload.get("file_sha256") or payload.get("report_sha256"),
+                         body_hash)
   artifacts = ArtifactRepository(owner)
   cid = artifacts.put_json(body)  # R1FS first: a row always has its body
   if not cid:
@@ -354,15 +365,16 @@ def drain(owner, sink, keep_going=None):
   store = JobStateRepository(owner)
   changed, logged, unlogged = [], 0, 0
   lookups = [TX_LOOKUPS_PER_DRAIN]
-  for row in store.list_all_attest().values():
-    if _is_row(row) and (row["status"] in (QUEUED, SENT) or (_lacks_tx(row) and lookups[0] > 0)):
+  listed = [row for row in store.list_all_attest().values() if _is_row(row)]
+  for row in listed:
+    if row["status"] in (QUEUED, SENT) or _needs_file_hash(row) or (_lacks_tx(row) and lookups[0] > 0):
       if row["status"] == QUEUED and (row.get("retry_at") or 0) > time.time():
         continue
       if keep_going is not None and not keep_going():
         break
       seen = (row["status"], row.get("last_error"))
       try:
-        if _advance(store, sink, row, lookups):
+        if _advance(store, sink, row, lookups, listed):
           changed.append(row)
       except Exception:  # CStore write timed out: the row stays as stored; a resend returns SinkDuplicate
         continue
@@ -378,11 +390,26 @@ def drain(owner, sink, keep_going=None):
   return changed
 
 
+def _needs_file_hash(row):
+  """A queued or failed file row written before the file-hash ruling and never sent: it takes the file hash.
+  simplicity: a row with `tx_hash` or `sent_at` was broadcast once and keeps its body hash, even when that send never
+  landed (known limit of the ruling's migration); revisit if such rows are found on a deployment."""
+  return (row["status"] in (QUEUED, FAILED) and "body_hash" not in row and not row.get("tx_hash")
+          and not row.get("sent_at") and not row.get("erasing") and row.get("last_error") != INVALID_FILE_HASH
+          and row_file_sha256(row) not in (None, "", row["hash"]))
+
+
+def _first_record(listed, row):
+  """Another listed row whose send put `row`'s file hash on chain first, or None (the record is this row's own)."""
+  return next((other for other in listed or () if other is not row and other.get("hash") == row["hash"]
+               and (other.get("tx_hash") or other["status"] in (SENT, ANCHORED))), None)
+
+
 def _lacks_tx(row):
   return row["status"] == ANCHORED and not row.get("tx_hash") and row.get("tx_lookups", 0) < TX_LOOKUPS
 
 
-def _advance(store, sink, row, lookups=None):
+def _advance(store, sink, row, lookups=None, listed=None):
   """Move one row a step and persist each step; True when it changed. Anchored only when the sink confirms chain state.
 
   `attempts` counts failed sends. `last_error` is the exception class name only: messages can carry RPC URLs
@@ -391,8 +418,10 @@ def _advance(store, sink, row, lookups=None):
   unconfirmed for `REQUEUE_SECONDS` and not at the chain head is queued again (its tx may have been dropped); it keeps
   its tx hash until a resend replaces it. An anchored row without a tx hash looks it up (`sink.find_tx`):
   `TX_LOOKUPS` answered lookups per row, `lookups[0]` (the drain's budget) per drain; a refused lookup (rate limit) is
-  not counted. A queued row never sent that names a file takes the file hash as its record hash (rows written before
-  the file-hash ruling), unless its old hash is already on chain.
+  not counted; an answer of None counts. A queued or failed row never sent that names a file takes the file hash as its
+  record hash (rows written before the file-hash ruling), unless its old hash is already on chain; a file hash that is
+  not 64 lowercase hex fails the row (`InvalidFileHash`). A file row whose bytes another listed row sent first
+  (`listed`) is anchored by that record: `duplicate` is set and the tx hash is that row's.
   """
   before = dict(row)
 
@@ -406,10 +435,20 @@ def _advance(store, sink, row, lookups=None):
     return True
   if store.get_attest(row["tenant_id"], row["event_key"]) != before:
     return False  # erased or moved on since the listing: never sent from a stale copy
-  if row["status"] == QUEUED and not row.get("tx_hash") and not row.get("sent_at") and "body_hash" not in row:
-    file_hash = record_hash(row["category"], row["event_type"], row_file_sha256(row), row["hash"])
-    if file_hash != row["hash"] and (row["attempts"] == 0 or not sink.landed(row["hash"])):
-      row["body_hash"], row["hash"] = row["hash"], file_hash
+  if _needs_file_hash(row):
+    try:
+      file_hash = record_hash(row["category"], row["event_type"], row["item_type"], row_file_sha256(row), row["hash"])
+    except ValueError:  # a stored file hash no file can match: never sent, logged by the drain
+      row["status"], row["last_error"] = FAILED, INVALID_FILE_HASH
+    else:
+      try:
+        landed = sink.landed(row["hash"])  # a send whose answer was lost may have put the body hash on chain
+      except Exception:
+        return False  # unknown: no swap and no send this tick
+      # A landed body hash stays (`body_hash` == `hash` marks the row checked); else the file hash replaces it.
+      row["body_hash"], row["hash"] = row["hash"], (row["hash"] if landed else file_hash)
+    if row["status"] == FAILED:  # a failed row is never sent: only its hash (or its failure) is stored
+      return row != before and put(before)
   if row["status"] == QUEUED:
     try:
       row["tx_hash"] = sink.send(row["hash"], row["category"], row["event_type"], row["item_type"])
@@ -420,6 +459,9 @@ def _advance(store, sink, row, lookups=None):
     except SinkDuplicate:  # keeps the tx hash of the earlier send, when this node made it
       row["status"], row["last_error"], row["sent_at"] = SENT, None, time.time()
       row.pop("retry_at", None)
+      first = _first_record(listed, row) if row.get("body_hash") not in (None, row["hash"]) else None
+      if first is not None:  # identical file bytes of another event: anchored by that record, not by its own
+        row["duplicate"], row["tx_hash"] = True, row.get("tx_hash") or first.get("tx_hash")
     except SinkReverted as exc:
       row["attempts"] += 1
       row["last_error"] = type(exc).__name__
