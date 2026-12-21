@@ -37,6 +37,7 @@ SWEEP_SECONDS = 10
 VERDICT_SWEEP_SECONDS = 15
 MAX_DISPLAY_CHARS = 64  # longest displayed text (a sha256 hex is 64)
 MAX_JOBS_PER_SWEEP = 50  # jobs examined per tick; the cursor resumes after them on the next tick
+MAX_VERDICTS_PER_SWEEP = 20  # due verdicts tried per tick (R8); the cursor resumes after them on the next tick
 
 _EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
 _ORDER = ("launched", "stopped", "completed", "verdict")
@@ -291,7 +292,8 @@ def verdict_sweep(owner):
   """The launcher's row sweep (plugin tick, throttled): anchor every owed decision row this node launched, the job
   record present or not, then the pending signed revisions it launched (`report_upload.sweep_pending`). Returns the
   number of verdicts written; never raises. A decision is due when the one outbox listing lacks its row: a listed row
-  is not re-put here (R8 cheap; R3 at release confirms it).
+  is not re-put here (R8 cheap; R3 at release confirms it). At most `MAX_VERDICTS_PER_SWEEP` due verdicts are tried
+  per tick; a cursor resumes after the last one tried, so a backlog never holds back the signed revisions (R8).
   simplicity: lists the whole review hash each pass; revisit when it outgrows one tick."""
   from ..models.report_review import ReportReviewState  # lazy: models import order
   now = owner.time()
@@ -315,9 +317,12 @@ def verdict_sweep(owner):
       except Exception as exc:
         owner.P(f"[ATTESTATION] verdict row {key} skipped: {type(exc).__name__}", color='y')
     outbox = repo.list_all_attest() if owed else {}
-    for row, field in owed:
-      if outbox.get(field) is None:
-        written += anchor_verdict(owner, row) is not None  # never raises
+    due = sorted(((field, row) for row, field in owed if outbox.get(field) is None), key=lambda item: str(item[0]))
+    cursor = getattr(owner, "_verdict_sweep_cursor", "")
+    due.sort(key=lambda item: str(item[0]) <= cursor)  # R8: the fields after the cursor first, then from the start
+    for field, row in due[:MAX_VERDICTS_PER_SWEEP]:
+      owner._verdict_sweep_cursor = str(field)
+      written += anchor_verdict(owner, row) is not None  # never raises
     from ..services.report_upload import sweep_pending  # lazy: the services package imports this module
     sweep_pending(owner)
   except Exception as exc:  # CStore read failed: the next sweep retries
@@ -378,9 +383,12 @@ def _sweep_job(owner, repo, job_id, job_specs):
       left.append(intent)
     elif row:
       queued += 1
-      if (intent["event_type"] == "completed" and job_specs.get("job_cid")
-          and not unpin_report(owner, intent.get("report_cid"))):
-        left.append(intent)  # R6: the next pass answers the written row and unpins again
+      if intent["event_type"] == "completed" and (not job_specs.get("job_cid")
+                                                  or not unpin_report(owner, intent.get("report_cid"))):
+        # R6: the intent leaves only once its report is unpinned. Before the archive commits the archive still reads
+        # the report (and its cleanup keeps owed CIDs pinned); after it, a refused unpin is retried. The next pass
+        # answers the written row, never a second anchor.
+        left.append(intent)
   if len(left) != len(intents):
     job_specs["anchor_intents"] = left
     write = getattr(type(owner), "_write_job_record", None)

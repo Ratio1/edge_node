@@ -1459,6 +1459,23 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
       self.assertEqual(real(f"{base}:report_signed")["job-1:1:1"]["cid"], "QmSigned1")  # row and pointer stay
       self.assertIn("job-1", owner.hashes["inst"])
 
+  def test_a_signed_row_that_reads_none_at_settle_and_delete_is_kept_unless_its_anchor_is_released(self):
+    from extensions.business.cybersec.red_mesh.services import control
+    for released, expected in ((None, "partial"), ({"status": "anchored"}, "success")):
+      for purge in (lambda owner, record: control.purge_job(owner, "job-1")["status"],
+                    lambda owner, record: ("partial" if control._force_purge_job(owner, "job-1", record, [])[1] else "success")):
+        owner, record, base = self._owner(set())
+        real = owner.chainstore_hgetall
+        # the getter of the signed row fails at every read: settle skips it, the delete sees it listed as None
+        owner.chainstore_hgetall = lambda hkey, **kw: {key: (None if hkey.endswith(":report_signed") and key == "job-1:1:1"
+                                                              else row) for key, row in real(hkey, **kw).items()}
+        with mock.patch.object(report_upload, "attestation_secret", return_value="0x" + "11" * 32), \
+             mock.patch.object(report_upload, "known_anchor", return_value=released) as known:
+          self.assertEqual(purge(owner, record), expected, released)
+        self.assertEqual(known.call_args.args[1:3], (record["execution_binding"]["tenant_id"], "job-1:1:1"))
+        kept = real(f"{base}:report_signed").get("job-1:1:1")
+        self.assertEqual(kept is not None and kept["cid"] == "QmSigned1", released is None)
+
   def test_a_none_row_that_this_purge_did_not_tombstone_is_not_gone(self):
     with reviewer() as (fx, tenant):
       hkey = f"{fx.owner.cfg_instance_id}:report_signed"
@@ -1677,3 +1694,12 @@ class TestSignedRowSweep(unittest.TestCase):
         for _ in range(-(-(report_upload.SWEEP_LIMIT + 1) // report_upload.SWEEP_LIMIT)):
           report_upload.sweep_pending(fx.owner)
       self.assertEqual(row_state(fx, f"{healthy}:1:1"), "queued")
+
+  def test_a_row_with_a_non_scalar_tenant_id_does_not_block_a_healthy_one(self):
+    with reviewer() as (fx, tenant):
+      row = self.pending_copies(fx, tenant, 1)
+      hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+      fx.owner.chainstore_hset(hkey=hkey, key="job-!!:1:1", value={**row, "job_id": "job-!!", "tenant_id": ["x"]})
+      with anchoring():
+        report_upload.sweep_pending(fx.owner)
+      self.assertEqual(row_state(fx, "job-00:1:1"), "queued")

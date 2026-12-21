@@ -24,7 +24,7 @@ from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
 from .report_upload import (_anchor_row, delete_job_signed_reports, forget_confirmed_hashes, report_rows_readable,
-                            signed_report_cids, unlisted_signed_rows)
+                            signed_report_cids, unlisted_signed_rows, unreleased_none_rows)
 from .state_machine import is_terminal_job_status, set_job_status
 
 
@@ -550,7 +550,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   except AnchorsOwed:
     released = []
   _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in released])
-  rows_state = delete_job_signed_reports(owner, job_id, signed_cids)
+  rows_state = delete_job_signed_reports(owner, job_id, signed_cids, raw)
   if rows_state != "gone":
     # Never success: the job record stays, so the purge is retried and the rows go with it.
     owner.P(f"Purge incomplete: signed-report rows of {job_id} not confirmed deleted ({rows_state}). CStore kept.", color='r')
@@ -806,6 +806,11 @@ def _force_purge_job_locked(owner, job_id, raw_payload, signed_rows, errors):
     if hkey.endswith(":report_signed") and unlisted_signed_rows(rows, job_id, signed_cids):
       # A live row whose file was not collected (its getter failed at the listing): its pointer is the only one.
       errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": "uncollected_cid"})
+      report_rows_failed = True
+      continue
+    if hkey.endswith(":report_signed") and unreleased_none_rows(owner, rows, job_id, raw_payload):
+      # A row reading None at settle and here, with no released anchor: it may be the only source of an owed anchor.
+      errors.append({"job_id": job_id, "scope": hkey, "error": "purge_item_failed", "detail": "anchors_owed"})
       report_rows_failed = True
       continue
     for key in list(rows):
@@ -1275,7 +1280,7 @@ def stop_monitoring(owner, job_id: str, stop_type: str = "SOFT", *, checked_job=
     if checked_job is not None:
       stored = _job_repo(owner).get_job(job_id)
       if not isinstance(stored, dict):
-        return {"error": "unavailable", "detail": "Job record could not be read.", "status_code": 503, "job_id": job_id}
+        return {"error": "unavailable", "detail": "Job record could not be read.", "status_code": 503}
       checked_job["anchor_intents"] = list(stored.get("anchor_intents") or [])
       checked_job["job_status"] = stored.get("job_status")
     return _stop_monitoring_locked(owner, job_id, stop_type, checked_job=checked_job, **kwargs)

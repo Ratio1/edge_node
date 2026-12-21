@@ -180,7 +180,7 @@ class TestScanEventSweep(unittest.TestCase):
     owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')  # R1FS is back
     self.assertEqual(scan_events.sweep(owner), 1)
     self.assertEqual(len(_anchors(owner, event_type=9)), 1)
-    self.assertEqual(_stored_intents(owner), [])
+    self.assertEqual([i["key"] for i in _stored_intents(owner)], ["completed:1"])  # R6: kept until archived and unpinned
 
   def test_a_soft_stop_then_a_hard_stop_each_anchor_with_their_own_body(self):
     owner = _owner()
@@ -281,6 +281,27 @@ class TestScanEventSweep(unittest.TestCase):
     self.assertEqual(scan_events.verdict_sweep(owner), 1)
     scan_events.verdict_sweep(owner)
     self.assertEqual(len(_anchors(owner, event_type=10)), 1)
+
+  def test_a_verdict_backlog_is_tried_at_most_the_cap_per_tick_and_a_failing_verdict_never_starves_the_next(self):
+    owner = _owner()
+    cap = scan_events.MAX_VERDICTS_PER_SWEEP
+    for number in range(cap + 1):
+      self._decide(owner, _job(job_id=f"job-{number:04d}"), 1, 1)
+    healthy, real, tried = f"job-{cap:04d}", scan_events.anchor_event, []
+
+    def anchor(owner, **kwargs):
+      tried.append(kwargs["subject_id"])
+      if kwargs["subject_id"] != healthy:
+        raise RuntimeError("outbox refused")
+      return real(owner, **kwargs)
+    with patch.object(scan_events, "anchor_event", anchor):
+      for _ in range(2):
+        owner._verdict_sweep_at = 0
+        before = len(tried)
+        scan_events.verdict_sweep(owner)
+        self.assertLessEqual(len(tried) - before, cap)
+    self.assertEqual(len(_anchors(owner, healthy, event_type=10)), 1)
+    self.assertEqual(_anchors(owner, "job-0000", event_type=10), [])
 
   def test_a_tick_touches_at_most_the_job_cap_and_the_cursor_reaches_every_job(self):
     owner = _owner()
@@ -976,6 +997,24 @@ class TestReportPinnedForItsAnchor(unittest.TestCase):
     scan_events.sweep(owner)
     self.assertEqual((_stored_intents(owner), answers), ([], []))
     self.assertEqual(len(_anchors(owner, event_type=9)), 1)
+
+  def test_a_completed_intent_anchored_before_the_archive_stays_until_its_report_is_unpinned_after_the_archive(self):
+    answers, deleted = [False, True], []
+    owner = _owner()
+    owner.delete_file = lambda cid, **kwargs: deleted.append(cid) or answers.pop(0)
+    owner.get_file = lambda cid, **kwargs: _report_file(self, b'{"a":1}')
+    job = _job(job_status="FINALIZED")  # no job_cid yet: the archive failed and is retried
+    scan_events.record_completed(owner, job, pass_nr=1, report_cid="QmPass1")
+    _store_job(owner, job)
+    scan_events.sweep(owner)
+    self.assertEqual((len(_stored_intents(owner)), deleted), (1, []))  # the archive still reads the report
+    stored = JobStateRepository(owner).get_job("job-1")
+    _store_job(owner, {**stored, "job_cid": "QmArchive"})  # the archive retry commits
+    for expected in (1, 0):  # a refused unpin keeps the intent; the next pass unpins it
+      owner._anchor_sweep_at = 0
+      scan_events.sweep(owner)
+      self.assertEqual(len(_stored_intents(owner)), expected)
+    self.assertEqual((deleted, len(_anchors(owner, event_type=9))), (["QmPass1", "QmPass1"], 1))
 
   def test_an_absent_report_counts_as_unpinned_only_when_the_relay_and_ipfs_both_say_not_pinned(self):
     # Probe (rm01 Kubo): the relay's pin/rm of a CID it does not pin answers 500 with this message.

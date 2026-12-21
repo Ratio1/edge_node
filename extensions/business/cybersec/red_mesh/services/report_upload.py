@@ -26,6 +26,7 @@ from pathlib import Path
 
 from ..attestation_v2 import anchor_event
 from ..attestation_v2.body import link_hash
+from ..attestation_v2.outbox import attestation_secret, known_anchor
 from .authorization_upload import AuthorizationUploadError, validate_document
 from .pdf_signature import MAX_PDF_BYTES, NOT_PDF, SignatureRefused, verify_signed_pdf
 from .report_review import _job_for, _latest_pass_nr
@@ -423,6 +424,15 @@ def _due(row, guard):
     return state == "pending" or (state == "queued" and guard not in _SETTLED)
 
 
+def _due_or_skip(row, guard):
+  """`_due` for the row sweep: a malformed row (a non-scalar tenant id cannot key the guard) is skipped, never raised,
+  so it does not block the healthy rows of the tick (R8)."""
+  try:
+    return _due(row, guard)
+  except TypeError:
+    return False
+
+
 def _anchor_guarded(owner, row, hkey, key, guard):
   try:
     with _submission_lock(owner, row["job_id"], "report_signed"):
@@ -470,7 +480,7 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT):
   due = sorted((str(key), row) for key, row in rows.items() if isinstance(row, dict)
                and (row.get("tenant_id") == tenant_id if tenant_id is not None
                     else row.get("launcher") == owner.ee_addr and row.get("anchor_state", "pending") == "pending")
-               and _due(row, (hkey, row.get("tenant_id"), str(key)))
+               and _due_or_skip(row, (hkey, row.get("tenant_id"), str(key)))
                and (job_id is None or row.get("job_id") == job_id))
   cursor = getattr(owner, "_signed_sweep_cursor", "")
   due.sort(key=lambda item: item[0] <= cursor)  # stable: the keys after the cursor first, then from the start
@@ -564,17 +574,40 @@ def unlisted_signed_rows(rows, job_id, cids):
           and not (isinstance(row, dict) and row.get("cid") in cids)]
 
 
+def unreleased_none_rows(owner, rows, job_id, job):
+  """Keys of the job's signed rows listed with a None value (a getter that failed, or an earlier tombstone) whose anchor
+  has no release evidence (R3) in the job's tenant: tombstoning one could drop the only source of an owed anchor and the
+  only pointer to its PDF. Without an attestation key nothing is owed. Any read failure keeps them all (fail closed)."""
+  keys = [key for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is None]
+  if not keys or attestation_secret(owner) is None:
+    return []
+  from ..attestation_v2 import scan_events  # lazy: scan_events imports the services package
+  from ..repositories import JobStateRepository
+  tenant_id = scan_events._tenant_id(job) if isinstance(job, dict) else None
+  if tenant_id is None:  # the record is gone: a live sibling row's copy
+    tenant_id = next((row.get("tenant_id") for key, row in rows.items()
+                      if str(key).startswith(f"{job_id}:") and isinstance(row, dict) and row.get("tenant_id")), None)
+  if tenant_id is None:
+    return keys
+  try:
+    store = JobStateRepository(owner)
+    return [key for key in keys if known_anchor(owner, tenant_id, key, store.get_attest(tenant_id, key)) is None]
+  except Exception:  # noqa: BLE001 - no read, no evidence: the rows stay
+    return keys
+
+
 def forget_confirmed_hashes(job_id):
   """Drop the confirmed-write cache of a purged job, so a restored row is written to the peers again."""
   for hashes in (_CONFIRMED_HASHES, _UNREGISTERED):
     hashes.difference_update({entry for entry in list(hashes) if entry[1].startswith(f"{job_id}:")})
 
 
-def delete_job_signed_reports(owner, job_id, cids=()):
+def delete_job_signed_reports(owner, job_id, cids=(), job=None):
   """Drop a job's revision rows and hash index rows (the files go through the purge's CID set `cids`).
   `"gone"` only when every tombstone was confirmed and a read back shows no row; `"failed"` when a tombstone was
-  not confirmed, a row still reads or a live row names a file the purge did not collect (nothing is tombstoned
-  then); `"unobservable"` when the read back cannot see the rows."""
+  not confirmed, a row still reads, a live row names a file the purge did not collect, or a row reading None has no
+  released anchor (`unreleased_none_rows`, tenant from the job record `job`; nothing is tombstoned then);
+  `"unobservable"` when the read back cannot see the rows."""
   confirmed, tombstoned = True, set()
   forget_confirmed_hashes(job_id)
   with _ANCHORING_GUARD:
@@ -584,7 +617,8 @@ def delete_job_signed_reports(owner, job_id, cids=()):
     rows = owner.chainstore_hgetall(hkey=hkey)
     if not isinstance(rows, dict):
       return "unobservable"
-    if hkey == _hkeys(owner)[1] and unlisted_signed_rows(rows, job_id, set(cids)):
+    if hkey == _hkeys(owner)[1] and (unlisted_signed_rows(rows, job_id, set(cids))
+                                     or unreleased_none_rows(owner, rows, job_id, job)):
       return "failed"
     for key in list(rows):
       if str(key).startswith(f"{job_id}:"):  # a `None` key too: a failed getter reads the same, so the write makes it ours
@@ -597,4 +631,5 @@ def delete_job_signed_reports(owner, job_id, cids=()):
 
 
 __all__ = ["check_upload", "delete_job_signed_reports", "forget_confirmed_hashes", "list_signed_reports", "read_signed_report",
-           "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report", "sweep_pending", "unlisted_signed_rows"]
+           "record_report_hash", "report_rows_readable", "signed_report_cids", "store_signed_report", "sweep_pending", "unlisted_signed_rows",
+           "unreleased_none_rows"]

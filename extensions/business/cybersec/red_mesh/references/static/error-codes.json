@@ -193,6 +193,10 @@
       "params": []
     },
     {
+      "code": "attestation_unavailable",
+      "params": []
+    },
+    {
       "code": "audit_persist_failed",
       "params": [
         "documents_deleted",
