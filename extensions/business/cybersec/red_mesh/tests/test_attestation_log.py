@@ -157,7 +157,21 @@ def test_no_attestation_key_answers_an_empty_disabled_page_without_reading_the_o
   with read_endpoint_fixture() as fixture:
     _seed_every_kind(fixture)
     fixture.owner.cfg_attestation = {}
-    assert _call(fixture, offset=3)["data"] == {"rows": [], "total": 0, "offset": 3, "limit": 25, "anchorStatus": "disabled"}
+    assert _call(fixture, offset=3)["data"] == {"rows": [], "total": 0, "offset": 3, "limit": 25, "anchorStatus": "disabled",
+                                                  "v1Enabled": False}
+
+
+@pytest.mark.parametrize("cfg, v1_enabled", [
+  ({"PRIVATE_KEY": "0x" + "11" * 32}, True),
+  ({"PRIVATE_KEY": "0x" + "11" * 32, "ENABLED": False}, False),
+  ({"PRIVATE_KEY": "  ", "ENABLED": True}, False),
+])
+def test_the_page_reports_whether_v1_receipt_attestation_is_enabled_without_the_key(cfg, v1_enabled):
+  with read_endpoint_fixture() as fixture:
+    fixture.owner.cfg_attestation = cfg
+    data = _call(fixture)["data"]
+    assert data["v1Enabled"] is v1_enabled
+    assert "11" * 32 not in repr(data)
 
 
 def test_a_stored_display_outside_the_known_keys_and_values_is_left_out():
