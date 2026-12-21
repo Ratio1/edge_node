@@ -1401,6 +1401,33 @@ class TestTenantDeleteSettlesAgreements(_AnchorCase):
     self.assertEqual(self.body(tenant_id, withdrawal)["payload"]["depends_on"], self.hash_of(tenant_id, upload))
     self.assertNotIn(withdrawal, self.intents(tenant_id))
 
+  def test_a_lifecycle_step_committed_after_the_delete_settled_is_recorded_from_its_marked_reread_and_anchored(self):
+    # The writers of engagement rows and the contract block (suspend, resume, revoke, stop-all, amendment) share the
+    # post-commit pass: a stale node's commit after the settle sees the mark, records its intent, then settles.
+    from extensions.business.cybersec.red_mesh.tenancy.administration import _suspension_log
+    tenant_id, engagement_id, activation = self.tenant_with_engagement()
+    service = type(self.plugin._execution_service())
+    real_finish, answers, written = service.finish_tenant_delete, [], []
+    def late_suspend(service_, actor, tenant_id, **kwargs):  # another node's suspend lands after the settle
+      if not written:
+        row, now = self.repo.get("engagement", tenant_id, engagement_id), datetime.now(timezone.utc).isoformat()
+        record = {**row, "suspension_log": _suspension_log(row, "suspended", self.actor["account_id"], now),
+                  "suspended": True, "suspended_by": self.actor["account_id"], "suspended_at": now,
+                  "suspend_reason": "pause"}
+        self.repo.put("engagement", tenant_id, engagement_id, record=record)
+        written.append(record)
+        with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):  # its own pass, before the tombstone
+          answers.append(self.plugin._agreement_anchors_unavailable(tenant_id, engagement_id, written=record))
+      return real_finish(service_, actor, tenant_id, **kwargs)
+    with patch.object(service, "finish_tenant_delete", late_suspend):
+      ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
+    step = lifecycle_key(written[0])
+    self.assertEqual(answers[0]["status_code"], 503)  # marked: it settles, never acknowledged unanchored
+    self.assertIsNone(self.repo.get("tenant", tenant_id))
+    self.assertIn(step, self.intents(tenant_id))
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(self.body(tenant_id, step)["payload"], {"depends_on": self.hash_of(tenant_id, activation)})
+
   def test_the_anchor_pass_anchors_an_owed_withdrawal_of_a_tenant_whose_rows_are_gone(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
     document_id = ok(self, self.add(tenant_id, engagement_id, PNG_A))["document"]["documentId"]
