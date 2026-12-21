@@ -182,3 +182,36 @@ def test_a_scoped_read_cannot_reach_a_job_whose_binding_is_absent_or_foreign():
       assert result["status_code"] == 404
       assert fixture.artifact_reads == []
 
+
+
+def _raw_fixture_with_file(fixture, tmp_path, data=b'{"pass_nr": 1}\n'):
+  path = tmp_path / "report.json"
+  path.write_bytes(data)
+  fixture.owner.r1fs.get_file = lambda cid: str(path)
+  return data
+
+
+def test_get_report_raw_returns_the_stored_bytes_matching_the_anchored_sha256(tmp_path):
+  import base64
+  from extensions.business.cybersec.red_mesh.attestation_v2.scan_events import stored_report_sha256
+  with read_endpoint_fixture(archived=False) as fixture:
+    data = _raw_fixture_with_file(fixture, tmp_path)
+    result = invoke(fixture, "get_report_raw", args=("job-1", "pass"))
+    assert base64.b64decode(result["content_b64"]) == data
+    assert result["sha256"] == stored_report_sha256(fixture.owner, "pass")
+    assert result["size"] == len(data)
+    assert result["filename"] == "redmesh-job-1-pass1-report.json"
+
+
+def test_get_report_raw_refuses_a_cid_that_is_not_a_pass_report_of_the_job(tmp_path):
+  with read_endpoint_fixture(archived=False) as fixture:
+    _raw_fixture_with_file(fixture, tmp_path)
+    result = invoke(fixture, "get_report_raw", args=("job-1", "aggregate"))
+    assert result["status_code"] == 404 and result["success"] is False
+
+
+def test_get_report_raw_hides_another_tenants_job(tmp_path):
+  with read_endpoint_fixture(archived=False) as fixture:
+    _raw_fixture_with_file(fixture, tmp_path)
+    fixture.job["execution_binding"]["tenant_id"] = "foreign"
+    assert invoke(fixture, "get_report_raw", args=("job-1", "pass"))["status_code"] == 404

@@ -201,6 +201,7 @@ ENDPOINT_FIRST_ARGS = {
   'purge_job': 'job_id',
   'purge_all_redmesh_data': 'confirm',
   'get_report': 'cid',
+  'get_report_raw': 'job_id',
   'get_raw_model_test_evidence': 'job_id',
   'get_audit_log': 'limit',
   'stop_monitoring': 'job_id',

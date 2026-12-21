@@ -179,11 +179,16 @@ def _iso(epoch):
   return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def stored_report_sha256(owner, report_cid):
-  """SHA-256 (hex) of the exact pass-report bytes R1FS persisted under `report_cid` (what a verifier fetches).
+def stored_report_bytes(owner, report_cid):
+  """The exact pass-report bytes R1FS persisted under `report_cid` (what a verifier fetches).
   Raises when the file cannot be read."""
   with open(owner.r1fs.get_file(report_cid), "rb") as handle:
-    return hashlib.sha256(handle.read()).hexdigest()
+    return handle.read()
+
+
+def stored_report_sha256(owner, report_cid):
+  """SHA-256 (hex) of `stored_report_bytes`."""
+  return hashlib.sha256(stored_report_bytes(owner, report_cid)).hexdigest()
 
 
 def stop_view(job_id, event_key):
