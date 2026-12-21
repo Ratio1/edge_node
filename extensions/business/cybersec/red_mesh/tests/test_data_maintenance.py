@@ -310,6 +310,16 @@ class TestDataMaintenance(unittest.TestCase):
                           f"{JOBS}:attest:rows"}, names)
     self.assertEqual([item["hkey"] for item in hkeys if item["account"]], ["deployment:auth"])
 
+  def test_the_sender_lease_and_demo_sends_export_as_current_records(self):
+    self.put(f"{JOBS}:attest:sender", "lease", {"node": "node-a", "until": 1.0})
+    self.put(f"{JOBS}:demo:attest", "demo-job-1:complete", {"record_hash": "ab" * 32, "tx_hash": "0x" + "cd" * 32})
+    self.put(f"{JOBS}:demo:attest", "junk", "not a dict")
+    found = {key: row["class"] for key, row in self.scan().items()
+             if key[0] in (f"{JOBS}:attest:sender", f"{JOBS}:demo:attest")}
+    self.assertEqual(found, {(f"{JOBS}:attest:sender", "lease"): "current",
+                             (f"{JOBS}:demo:attest", "demo-job-1:complete"): "current",
+                             (f"{JOBS}:demo:attest", "junk"): "old"})
+
   def test_attest_outbox_rows_are_classified(self):
     hkey = f"{JOBS}:attest:rows"
     self.put(hkey, f"{self.tenant}\x1fk1", {"status": "queued"})

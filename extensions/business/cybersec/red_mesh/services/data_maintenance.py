@@ -561,6 +561,10 @@ class Inventory:
       return self._triage_class(*triage, field, value)
     if hkey == f"{self._instance}:attest:rows":
       return (CURRENT, "") if isinstance(value, dict) else (OLD, "unrecognized")
+    if hkey == f"{self._instance}:attest:sender":  # RM-345: the sender lease
+      return (CURRENT, "") if field == "lease" and isinstance(value, dict) else (OLD, "unrecognized")
+    if hkey == f"{self._instance}:demo:attest":  # RM-345: a Demo (job, event) already sent
+      return (CURRENT, "") if isinstance(value, dict) and value.get("tx_hash") else (OLD, "unrecognized")
     if hkey == f"{self._instance}:node_info":
       return (CURRENT, "") if isinstance(value, dict) and set(value) == {"ip", "published_at"} else (OLD, "unrecognized")
     if hkey in self.ledgers():

@@ -104,17 +104,19 @@ def _sent(owner, job_id, event):
   return value if isinstance(value, dict) and value.get("tx_hash") and value.get("record_hash") else None
 
 
-def _remember_sent(owner, job_id, event, record_hash, tx_hash):
+def _remember_sent(owner, job_id, event, receipt):
+  """Store the answer of a send as it was given, so a repeat on any node answers it unchanged."""
   try:
-    owner.chainstore_hset(hkey=_sent_hkey(owner), key=f"{job_id}:{event}",
-                          value={"record_hash": record_hash, "tx_hash": tx_hash})
+    owner.chainstore_hset(hkey=_sent_hkey(owner), key=f"{job_id}:{event}", value=receipt)
   except Exception as exc:  # the send stands; only a repeat after a restart could send again
     owner.P(f"[DEMO-ATTESTATION] {event} for {job_id} sent but not recorded: {type(exc).__name__}", color='y')
 
 
-def _answer(owner, *, tx_hash, execution_id, record_hash):
+_RECEIPT_FIELDS = ("tx_hash", "execution_id", "record_hash", "network", "signer")
+
+
+def _receipt(owner, *, tx_hash, execution_id, record_hash):
   return {
-    "status": "ok",
     "tx_hash": tx_hash,
     "execution_id": execution_id,
     "record_hash": record_hash,
@@ -122,6 +124,10 @@ def _answer(owner, *, tx_hash, execution_id, record_hash):
     # The node that signed the attestation; the Demo wallet pays and sends.
     "signer": owner.bc.eth_address,
   }
+
+
+def _answer(receipt):
+  return {"status": "ok", **{name: receipt.get(name) for name in _RECEIPT_FIELDS}}
 
 
 def _executor(owner):
@@ -170,9 +176,10 @@ def _run_demo_submit(owner, work):
       continue
     owner._demo_attestation_last_send = time.monotonic()
     if tx_hash:
-      tx_hash = _normalize_tx_hash(tx_hash)
-      _remember_sent(owner, work["job_id"], work["event"], work["record_hash"], tx_hash)
-      return {"tx_hash": tx_hash, "record_hash": work["record_hash"]}
+      receipt = _receipt(owner, tx_hash=_normalize_tx_hash(tx_hash), execution_id=work["execution_id"],
+                         record_hash=work["record_hash"])
+      _remember_sent(owner, work["job_id"], work["event"], receipt)
+      return receipt
   return {"error_class": _classify_submit_error(last_error) if last_error else "submit_failed"}
 
 
@@ -223,14 +230,14 @@ def submit_demo_attestation(owner, *, job_id="", event="", target="", run_mode="
   execution_id = "0x" + demo_execution_id(job_id).encode("ascii").hex()
   earlier = _sent(owner, job_id, event)
   if earlier is not None:  # this event of this job is anchored already: never a second record
-    return _answer(owner, tx_hash=earlier["tx_hash"], execution_id=execution_id, record_hash=earlier["record_hash"])
+    return _answer(earlier)
   record_hash = demo_record_hash(job_id, event, mode, nodes, score)
 
   owner.P(f"[DEMO-ATTESTATION] Submitting {event} for {job_id}: execution={execution_id}, mode={mode}, "
           f"nodes={nodes}, record={record_hash}")
   pending_id = uuid4().hex
   deadline = time.monotonic() + DEADLINE_SECONDS
-  work = {"job_id": job_id, "event": event, "record_hash": record_hash, "cfg": cfg, "retries": cfg["RETRIES"],
+  work = {"job_id": job_id, "event": event, "execution_id": execution_id, "record_hash": record_hash, "cfg": cfg, "retries": cfg["RETRIES"],
           "settle_seconds": cfg["SETTLE_SECONDS"], "deadline": deadline}
   pending[pending_id] = {
     "future": _executor(owner).submit(_run_demo_submit, owner, work),
@@ -274,5 +281,4 @@ def solve_demo_attestation(owner, pending_id):
             color='y')
     return _error(502, outcome["error_class"], "The Demo attestation was not submitted.")
   owner.P(f"[DEMO-ATTESTATION] {state['event']} for {state['job_id']} sent: {outcome['tx_hash']}", color='g')
-  return _answer(owner, tx_hash=outcome["tx_hash"], execution_id=state["execution_id"],
-                 record_hash=outcome.get("record_hash") or state["record_hash"])
+  return _answer(outcome)

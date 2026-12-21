@@ -147,8 +147,10 @@ class TestDemoAttestationBridge(unittest.TestCase):
     (sent,) = host._demo_attestation_sink.sends
     self.assertEqual(sent[1:], (3, 9, 9))  # scan / completed / blackbox
     self.assertEqual(_resolve(_submit(host, event="complete", vulnerability_score=90)), first)
-    restarted = _bridge_host(store=host.store)  # same CStore, a fresh process
-    self.assertEqual(_resolve(_submit(restarted, event="complete")), first)
+    restarted = _bridge_host(store=host.store)  # same CStore, another node
+    restarted.bc.eth_address = "0xother-node"
+    self.assertEqual(_resolve(_submit(restarted, event="complete")), first)  # the first send's signer, unchanged
+    self.assertEqual(first["signer"], "0xsender")
     self.assertEqual(restarted._demo_attestation_sink.sends, [])
     queued = _bridge_host()  # a repeat queued behind the first send, before it was recorded
     with patch.object(demo_attestation.time, "sleep"):
