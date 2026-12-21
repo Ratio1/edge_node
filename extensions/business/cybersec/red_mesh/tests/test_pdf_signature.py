@@ -100,6 +100,14 @@ class TestVerifySignedPdf(unittest.TestCase):
     self.assertLess(len(bomb), 1024 * 1024)
     self.assertEqual(refusal(verify_signed_pdf, bomb), (400, "document_signature_invalid"))
 
+  def test_the_budget_for_a_pyhanko_without_decode_limits_counts_only_object_and_xref_streams(self):
+    import zlib
+    packed = zlib.compress(bytes(pdf_signature.MAX_DOCUMENT_BYTES + 1024 * 1024))
+    stream = lambda head: b"1 0 obj\n<<" + head + b"/Filter/FlateDecode>>\nstream\n" + packed + b"\nendstream\nendobj\n"
+    self.assertFalse(pdf_signature._inflates_within_budget(stream(b"/Type/ObjStm")))
+    self.assertFalse(pdf_signature._inflates_within_budget(stream(b"/Type/XRef")))
+    self.assertTrue(pdf_signature._inflates_within_budget(stream(b"")))  # page content: large and valid
+
   def test_timestamps_count_toward_the_signature_cap(self):
     from unittest.mock import PropertyMock
     from pyhanko.pdf_utils.reader import PdfFileReader

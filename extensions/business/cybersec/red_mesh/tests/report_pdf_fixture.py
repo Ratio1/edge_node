@@ -57,6 +57,7 @@ def rewrite(pdf):
   writer = PdfWriter(clone_from=BytesIO(pdf))
   writer.metadata = None
   writer._info = None
+  writer._root_object.pop("/Metadata", None)  # the XMP packet too: pypdf copies it with the catalog
   out = BytesIO()
   writer.write(out)
   return out.getvalue()
