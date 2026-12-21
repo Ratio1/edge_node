@@ -406,6 +406,35 @@ class TestLifecycleAnchors(_AnchorCase):
     self.assertEqual(passes, [True])
     self.assertIn(lifecycle_key(self.repo.get("engagement", tenant_id, engagement_id)), self.keys(tenant_id))
 
+  def test_repeated_timeouts_on_a_hung_r1fs_keep_the_anchor_threads_bounded_and_later_requests_answer_at_once(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    release, real_add = threading.Event(), self.r1fs.add_json
+    def hung_add(*args, **kwargs):
+      release.wait(10)
+      return real_add(*args, **kwargs)
+    def anchor_threads():
+      return sum(thread.name == "anchor-request" for thread in threading.enumerate())
+    limit = type(self.plugin)._ANCHOR_REQUEST_THREADS
+    try:
+      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), patch.object(self.r1fs, "add_json", hung_add):
+        for step in range(limit + 3):
+          handler = self.plugin.resume_engagement if step % 2 else self.plugin.suspend_engagement
+          ok(self, handler(self.actor, tenant_id, engagement_id, "step %d" % step))
+          self.assertLessEqual(anchor_threads(), limit)
+        started = time.monotonic()
+        ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "saturated"))
+        self.assertLess(time.monotonic() - started, 0.2)  # no free thread: answered without waiting
+        refused(self, self.plugin.delete_tenant(self.actor, tenant_id), 503, "unavailable")
+        self.assertLessEqual(anchor_threads(), limit)
+    finally:
+      release.set()
+    deadline = time.monotonic() + 5
+    while anchor_threads() and time.monotonic() < deadline:
+      time.sleep(0.01)
+    self.assertEqual(anchor_threads(), 0)
+    self.plugin._anchor_all_agreements()
+    self.assertIn(lifecycle_key(self.repo.get("engagement", tenant_id, engagement_id)), self.keys(tenant_id))
+
   def test_a_dropped_step_whose_anchor_is_refused_answers_503_and_a_fresh_retry_anchors_one_step(self):
     for name in ("suspend_engagement", "stop_engagement_jobs"):
       with self.subTest(handler=name):
@@ -876,6 +905,55 @@ class TestSupportingAnchors(_AnchorCase):
     withdrawn = ok(self, self.withdraw(tenant_id, engagement_id, document_id))
     self.assertIsNotNone(withdrawn["document"]["withdrawn"])
     self.assertEqual(self.hash_of(tenant_id, upload), row["hash"])  # the event's body, so the hash it always had
+
+  def hang(self, target, attribute):
+    """Patches `target.attribute` to block until the returned event is set (a hung R1FS relay)."""
+    release, real = threading.Event(), getattr(target, attribute)
+    def hung(*args, **kwargs):
+      release.wait(10)
+      return real(*args, **kwargs)
+    return release, patch.object(target, attribute, hung)
+
+  def test_an_upload_whose_anchor_pass_outlives_the_deadline_answers_503_and_its_replay_is_anchored(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    request_id = str(uuid4())
+    release, hung = self.hang(self.r1fs, "add_json")
+    try:
+      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), hung:
+        refused(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id), 503, "unavailable")
+    finally:
+      release.set()
+    replayed = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))
+    self.assertTrue(replayed["replayed"])
+    self.assertIn((UPLOADED, OTHER, replayed["document"]["documentId"]), self.anchored(tenant_id))
+
+  def test_an_upload_whose_conflict_check_read_outlives_the_deadline_answers_503(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    request_id = str(uuid4())
+    release, hung = self.hang(self.r1fs, "get_json")
+    try:
+      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), hung:
+        started = time.monotonic()
+        refused(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id), 503, "unavailable")
+        self.assertLess(time.monotonic() - started, 5)
+    finally:
+      release.set()
+    self.assertTrue(ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["replayed"])
+
+  def test_a_tenant_delete_whose_anchor_pass_outlives_the_deadline_answers_503_and_keeps_its_files(self):
+    tenant_id = self.slots_tenant()
+    contract = self.tenant_row(tenant_id)["contract"]
+    gate = threading.Event()
+    def hung_pass(owner, tenant, written=None, lenient=False):
+      gate.wait(10)
+      return {}
+    try:
+      with patch(PLUGIN + ".AGREEMENT_ANCHOR_REQUEST_SECONDS", 0.2), \
+           patch.object(type(self.plugin), "_anchor_agreements", hung_pass):
+        refused(self, self.plugin.delete_tenant(self.actor, tenant_id), 503, "unavailable")
+    finally:
+      gate.set()
+    self.assertIsNotNone(self.documents.get(contract["ref"]))
 
 
 class TestAttestationField(_AnchorCase):
