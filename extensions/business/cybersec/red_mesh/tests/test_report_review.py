@@ -6,10 +6,12 @@ tenant admission of the three endpoints is covered by the scope matrix in
 Contract: `docs/resources/redmesh/contracts/report-review.md` (project-red-mesh).
 """
 import unittest
+from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
 from .test_rulebook_assessment import _Owner, _sample_job_specs, checked_read_producer
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.services.control import _foreign_launcher_error
 from extensions.business.cybersec.red_mesh.services.report_review import (
   EVENT_APPROVED,
   EVENT_REJECTED,
@@ -54,6 +56,26 @@ class TestReportReviewVerdicts(unittest.TestCase):
     self.assertEqual([event for event, _ in owner.audit_events], [EVENT_APPROVED])
     audit = JobStateRepository(owner).get_report_review_audit("job-1")
     self.assertEqual([(row["event_type"], row["pass_nr"]) for row in audit], [(EVENT_APPROVED, 1)])
+
+  def test_review_responses_carry_no_storage_fields(self):
+    owner = _Owner(job_specs=_sample_job_specs(pass_count=2))
+    storage = {"attest_owed": True, "tenant_id": "t-1", "launcher": "0xai_node1", "item_type": "blackbox"}
+    for pass_nr in (1, 2):
+      JobStateRepository(owner).put_report_review({"job_id": "job-1", "pass_nr": pass_nr, "state": "approved",
+                                                   "review_revision": 1, "reviewer": "alice", **storage})
+    view = get_report_review(owner, "job-1")
+    for row in (view["review"], *view["history"]):
+      self.assertEqual(set(row) & set(storage), set(), row)
+
+  def test_the_jobs_list_summary_says_whether_a_reviewed_pdf_is_in(self):
+    from extensions.business.cybersec.red_mesh.services.report_review import review_summaries
+    owner = _Owner()
+    self.assertEqual(review_summaries(owner, {"job-1": owner.job_specs})["job-1"]["reviewed"], False)
+    JobStateRepository(owner).put_report_review({"job_id": "job-1", "pass_nr": 1, "state": "rejected", "review_revision": 1,
+                                                 "reviewed_sha256": "a" * 64, "reviewed_at": "2026-12-21T10:00:00Z"})
+    summary = review_summaries(owner, {"job-1": owner.job_specs})["job-1"]
+    self.assertEqual((summary["review_status"], summary["reviewed"], summary["reviewedAt"]),
+                     ("rejected", True, "2026-12-21T10:00:00Z"))
 
   def test_reject_requires_a_note(self):
     owner = _Owner()
@@ -160,6 +182,13 @@ class TestReportReviewVerdicts(unittest.TestCase):
     self.assertEqual(owner.chainstore_hgetall(hkey), {})
     self.assertIsNone(owner.records[(f"{hkey}:audit", "job-1")])
 
+  def test_a_verdict_that_waited_out_a_purge_is_refused_and_writes_no_row(self):
+    owner = _Owner()
+    owner._get_job_from_cstore = mock.MagicMock(side_effect=[owner.job_specs, None])  # admitted, then purged
+    result = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    self.assertEqual(result["error"], "job_not_found")
+    self.assertEqual(owner.chainstore_hgetall(f"{owner.cfg_instance_id}:report_review"), {})
+
   def test_an_unknown_contract_version_is_refused_not_misread(self):
     owner = _Owner()
     owner.chainstore_hset(f"{owner.cfg_instance_id}:report_review", "job-1:1",
@@ -173,6 +202,22 @@ class TestReportReviewVerdicts(unittest.TestCase):
                           {"job_id": "job-1", "state": "approved", "contract_version": "1.0.0",
                            "approved_pass_nr": 1})
     self.assertEqual(get_report_review(owner, "job-1")["review_status"], "pending")
+
+  def test_a_verdict_on_a_node_that_did_not_launch_the_job_is_refused_without_a_row_or_audit(self):
+    owner = _Owner()
+    owner.ee_addr = "another-node"
+    result = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    self.assertEqual((result["error"], result["status_code"]), ("job_launcher_mismatch", 409))
+    hkey = f"{owner.cfg_instance_id}:report_review"
+    self.assertEqual(owner.chainstore_hgetall(hkey), {})
+    self.assertNotIn((f"{hkey}:audit", "job-1"), owner.records)
+
+  def test_job_without_launcher_passes_gate_pending_owner_decision(self):
+    """L-legacy: a job record without `launcher` keeps the default allow until the owner rules.
+
+    Only the gate is asserted, not that writes from several nodes are safe."""
+    job_specs = {key: value for key, value in _sample_job_specs().items() if key != "launcher"}
+    self.assertIsNone(_foreign_launcher_error(_Owner(), "job-1", job_specs, "decide"))
 
 
 class TestReportReviewNis2Gate(unittest.TestCase):
@@ -289,7 +334,8 @@ class TestReportReviewContinuousJobs(unittest.TestCase):
     from extensions.business.cybersec.red_mesh.services.query import list_network_jobs
     owner.records[(owner.cfg_instance_id, "job-1")] = owner.job_specs
     self.assertEqual(list_network_jobs(owner)["job-1"]["review"],
-                     {"review_status": "pending", "pass_nr": 2, "reviewer": "", "decided_at": ""})
+                     {"review_status": "pending", "pass_nr": 2, "reviewer": "", "decided_at": "", "reviewed": False,
+                      "reviewedAt": ""})
 
   def test_a_running_monitors_job_data_carries_its_review(self):
     from extensions.business.cybersec.red_mesh.services.query import get_job_data
@@ -404,7 +450,8 @@ class TestReportReviewOnTheJobsList(unittest.TestCase):
   def test_a_finalized_job_lists_pending_then_its_verdict(self):
     owner = _Owner()
     self.assertEqual(self._list(owner)["job-1"]["review"], {
-      "review_status": "pending", "pass_nr": 1, "reviewer": "", "decided_at": ""})
+      "review_status": "pending", "pass_nr": 1, "reviewer": "", "decided_at": "", "reviewed": False,
+      "reviewedAt": ""})
     approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
     review = self._list(owner)["job-1"]["review"]
     self.assertEqual((review["review_status"], review["pass_nr"], review["reviewer"]),

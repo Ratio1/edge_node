@@ -19,6 +19,14 @@ class TriageStoreError(RuntimeError):
   """CStore did not confirm a triage state or audit write (`chainstore_hset` returned other than True)."""
 
 
+class ReportReviewStoreError(RuntimeError):
+  """CStore did not confirm a report review row or audit write (`chainstore_hset` returned other than True)."""
+
+
+class AttestationStoreError(RuntimeError):
+  """CStore did not confirm an attestation outbox write (`chainstore_hset` returned other than True)."""
+
+
 RUNNING_JOB_REQUIRED_FIELDS = {
   "job_id",
   "job_status",
@@ -66,6 +74,47 @@ class JobStateRepository:
 
   def host_triage_audit_hkey(self, tenant_id):
     return f"{self.owner.cfg_instance_id}:triage:audit:{self._scope_part(tenant_id)}"
+
+  # RM-337 anchor outbox: one hkey for the deployment, one field per (tenant, event key), so the export lists every
+  # row by field prefix whatever became of the tenant. simplicity: a tenant's read lists the deployment's rows and
+  # keeps its own; revisit when the outbox grows past what one `hgetall` should carry.
+  def attest_hkey(self):
+    return f"{self.owner.cfg_instance_id}:attest:rows"
+
+  def attest_field(self, tenant_id, event_key):
+    return f"{self._scope_part(tenant_id)}\x1f{event_key}"
+
+  def get_attest(self, tenant_id, event_key):
+    return self.owner.chainstore_hget(hkey=self.attest_hkey(), key=self.attest_field(tenant_id, event_key))
+
+  def put_attest(self, tenant_id, event_key, value):
+    """Write one field, confirmed; `None` deletes it."""
+    if self.owner.chainstore_hset(hkey=self.attest_hkey(), key=self.attest_field(tenant_id, event_key), value=value) is not True:
+      raise AttestationStoreError("Attestation outbox write was not confirmed")
+    return value
+
+  def delete_attest(self, tenant_id, event_key):
+    self.put_attest(tenant_id, event_key, None)
+
+  def list_attest(self, tenant_id):
+    """`{event_key: value}` of one tenant's fields."""
+    prefix = self.attest_field(tenant_id, "")
+    return {field[len(prefix):]: value for field, value in self.list_all_attest().items()
+            if isinstance(field, str) and field.startswith(prefix) and value is not None}
+
+  def list_all_attest(self):
+    return self.owner.chainstore_hgetall(hkey=self.attest_hkey()) or {}
+
+  # RM-345: the lease of the one node that sends the deployment's anchors (`attestation_v2.sender`).
+  def _attest_sender_hkey(self):
+    return f"{self.owner.cfg_instance_id}:attest:sender"
+
+  def get_sender_lease(self):
+    return self.owner.chainstore_hget(hkey=self._attest_sender_hkey(), key="lease")
+
+  def put_sender_lease(self, value):
+    if self.owner.chainstore_hset(hkey=self._attest_sender_hkey(), key="lease", value=value) is not True:
+      raise AttestationStoreError("Anchor sender lease write was not confirmed")
 
   @staticmethod
   def _scope_part(value):
@@ -167,8 +216,7 @@ class JobStateRepository:
     return self.put_job(payload["job_id"], payload)
 
   def delete_job(self, job_id):
-    self.owner.chainstore_hset(hkey=self._jobs_hkey, key=job_id, value=None)
-    return
+    return self.owner.chainstore_hset(hkey=self._jobs_hkey, key=job_id, value=None)
 
   def list_live_progress(self):
     return self.owner.chainstore_hgetall(hkey=self._live_hkey)
@@ -535,9 +583,10 @@ class JobStateRepository:
       payload = review.to_dict()
     else:
       payload = ReportReviewState.from_dict(review).to_dict()
-    self.owner.chainstore_hset(hkey=self._report_review_hkey,
-                               key=self.report_review_key(payload["job_id"], payload["pass_nr"]),
-                               value=payload)
+    if self.owner.chainstore_hset(hkey=self._report_review_hkey,
+                                  key=self.report_review_key(payload["job_id"], payload["pass_nr"]),
+                                  value=payload) is not True:
+      raise ReportReviewStoreError("Report review write was not confirmed")
     return payload
 
   def get_report_review_audit(self, job_id):
@@ -550,16 +599,19 @@ class JobStateRepository:
     else:
       payload = ReportReviewAuditEntry.from_dict(entry).to_dict()
     audit_log = list(self.get_report_review_audit(payload["job_id"]))
-    audit_log.append(payload)
-    self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=payload["job_id"], value=audit_log)
+    if not any(row.get("pass_nr") == payload["pass_nr"] and row.get("review_revision") == payload["review_revision"]
+               for row in audit_log):
+      audit_log.append(payload)
+    # Idempotent: an entry already in the local copy is written again. Only this write's result confirms replication.
+    if self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=payload["job_id"], value=audit_log) is not True:
+      raise ReportReviewStoreError("Report review audit write was not confirmed")
     return audit_log
 
-  def delete_job_report_review(self, job_id):
-    prefix = f"{job_id}:"
-    payload = self.owner.chainstore_hgetall(hkey=self._report_review_hkey) or {}
-    for key in list(payload if isinstance(payload, dict) else {}):
-      if isinstance(key, str) and (key == job_id or key.startswith(prefix)):
-        self.owner.chainstore_hset(hkey=self._report_review_hkey, key=key, value=None)
+  def delete_job_report_review(self, job_id, keys):
+    """Tombstone the review rows `keys` (the caller released each), a pre-2.0 row keyed by the job id, and the audit."""
+    listed = self.owner.chainstore_hgetall(hkey=self._report_review_hkey) or {}
+    for key in [*keys, *([job_id] if isinstance(listed, dict) and job_id in listed else [])]:
+      self.owner.chainstore_hset(hkey=self._report_review_hkey, key=key, value=None)
     self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=job_id, value=None)
     return
 

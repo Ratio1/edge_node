@@ -41,10 +41,11 @@ from ..graybox.scenario_runtime import (
   summarize_graybox_worker_assignments,
 )
 from .config import get_graybox_budgets_config
-from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
+from .event_hooks import emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
 from ..tenancy.engagements import (ROE_ENFORCEMENT_UNAVAILABLE, ROE_STRICT, SAFETY_PROFILES, SCAN_MODES,
                                    effective_credential_attempts, feature_ids_for_kind, ports_outside)
+from ..attestation_v2.scan_events import record_launched
 from ..tenancy.tenant_assets import ENVIRONMENT_POLICY, launch_environment
 from .soc_export_policy import required_soc_launch_error
 
@@ -1494,56 +1495,7 @@ def announce_launch(
     pass_nr=1,
   )
 
-  if blockchain_attestation_enabled:
-    try:
-      redmesh_job_start_attestation = owner._submit_redmesh_job_start_attestation(
-        job_id=job_id,
-        job_specs=job_specs,
-        workers=workers,
-      )
-      if not (
-        isinstance(redmesh_job_start_attestation, dict)
-        and redmesh_job_start_attestation.get("tx_hash")
-      ):
-        return {
-          "error": "attestation_failed",
-          "detail": "Required job-start blockchain attestation was not submitted",
-        }
-      job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
-      owner._emit_timeline_event(
-        job_specs, "blockchain_submit",
-        "Job-start attestation submitted",
-        actor_type="system",
-        meta={**redmesh_job_start_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
-      )
-      emit_attestation_status_event(
-        owner,
-        job_specs,
-        state="submitted",
-        network=owner.REDMESH_ATTESTATION_NETWORK,
-        tx_hash=redmesh_job_start_attestation.get("tx_hash"),
-        pass_nr=1,
-      )
-    except Exception as exc:
-      import traceback
-      owner.P(
-        f"[ATTESTATION] Failed to submit required job-start attestation for job {job_id}: {exc}\n"
-        f"  Type: {type(exc).__name__}\n"
-        f"  Args: {exc.args}\n"
-        f"  Traceback:\n{traceback.format_exc()}",
-        color='r'
-      )
-      emit_attestation_status_event(
-        owner,
-        job_specs,
-        state="failed",
-        network=owner.REDMESH_ATTESTATION_NETWORK,
-        pass_nr=1,
-      )
-      return {
-        "error": "attestation_failed",
-        "detail": "Required job-start blockchain attestation failed",
-      }
+  record_launched(owner, job_specs, workers=workers, engagement=engagement)  # RM-341: intent only, persisted with the record below; the tick anchors it
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
   if callable(write_job_record):

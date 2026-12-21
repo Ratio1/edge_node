@@ -123,6 +123,12 @@ DEFAULT_ATTESTATION_CONFIG = {
   "PRIVATE_KEY": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400.0,
   "RETRIES": 2,
+  # RM-345: the deployment's registry (Ratio1 `attestation-sc`). No registry address: anchors stay queued.
+  "REGISTRY_ADDRESS": "",
+  "CHAIN_ID": 0,  # 84532 Base Sepolia, 8453 Base
+  "RPC_URL": "",  # empty: the public RPC of CHAIN_ID
+  "FACTORY_ADDRESS": "",  # optional pinned factory: the start check refuses a registry it did not create
+  "SALT_SECRET": "",  # key of the event salts; empty: the attestation key
 }
 
 # The `DEMO` block holds what the edge does on behalf of the Navigator's Demo, one sub-block per
@@ -133,6 +139,8 @@ DEMO_ATTESTATION_NETWORKS = ("testnet", "devnet")
 DEFAULT_DEMO_ATTESTATION_CONFIG = {
   "ENABLED": False,
   "PRIVATE_KEY": "",
+  "REGISTRY_ADDRESS": "",  # RM-345: the Demo wallet's registry on Base Sepolia
+  "RPC_URL": "",  # empty: the public Base Sepolia RPC
   "NETWORK": "testnet",
   "RETRIES": 2,
   "SETTLE_SECONDS": 5.0,
@@ -484,11 +492,25 @@ def get_attestation_config(owner):
     if retries < 0:
       retries = defaults["RETRIES"]
 
+    try:
+      chain_id = int(merged.get("CHAIN_ID") or 0)
+    except (TypeError, ValueError):
+      chain_id = 0
+
+    def text(name):
+      value = merged.get(name)
+      return value.strip() if isinstance(value, str) else ""
+
     return {
       "ENABLED": enabled,
       "PRIVATE_KEY": private_key,
       "MIN_SECONDS_BETWEEN_SUBMITS": min_seconds,
       "RETRIES": retries,
+      "REGISTRY_ADDRESS": text("REGISTRY_ADDRESS"),
+      "CHAIN_ID": max(chain_id, 0),
+      "RPC_URL": text("RPC_URL"),
+      "FACTORY_ADDRESS": text("FACTORY_ADDRESS"),
+      "SALT_SECRET": text("SALT_SECRET"),
     }
 
   return resolve_config_block(
@@ -520,9 +542,12 @@ def get_demo_attestation_config(owner):
       settle_seconds = float(merged.get("SETTLE_SECONDS", defaults["SETTLE_SECONDS"]))
     except (TypeError, ValueError):
       settle_seconds = defaults["SETTLE_SECONDS"]
+    text = lambda name: merged[name].strip() if isinstance(merged.get(name), str) else ""
     return {
       "ENABLED": config_flag(merged.get("ENABLED"), defaults["ENABLED"]),
       "PRIVATE_KEY": private_key,
+      "REGISTRY_ADDRESS": text("REGISTRY_ADDRESS"),
+      "RPC_URL": text("RPC_URL"),
       "NETWORK": network,
       "RETRIES": max(retries, 1),
       "SETTLE_SECONDS": settle_seconds if settle_seconds >= 0 else defaults["SETTLE_SECONDS"],

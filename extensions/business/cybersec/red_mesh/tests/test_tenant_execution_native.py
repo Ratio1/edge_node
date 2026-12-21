@@ -67,7 +67,7 @@ EFFECT_ROUTES = ("dry_run_opencti_export", "dry_run_taxii_export", "export_stix_
 UNGUARDED_ROUTES = ("analyze_job", "get_raw_model_test_evidence", "delete_job_engagement")
 LEGACY_READ_ROUTES = ACTOR_ONLY_READ_ROUTES
 JOB_READ_ROUTES = (
-  "get_job_status", "get_job_data", "get_job_archive", "get_job_triage", "get_job_progress",
+  "get_job_status", "get_job_anchors", "get_job_data", "get_job_archive", "get_job_triage", "get_job_progress",
   "list_network_jobs", "list_local_jobs", "get_report", "get_audit_log", "get_analysis",
 )
 # Reads that refuse a missing tenant with 400: RM-084 P1 moved the export reads here, and P6 the job

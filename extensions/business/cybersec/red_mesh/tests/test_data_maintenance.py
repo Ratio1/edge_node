@@ -8,6 +8,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.services import data_maintenance
+from .signed_pdf_fixture import signed_variant
 from .contract_fixture import install_contract
 from .test_execution_binding_models import binding_payload
 from .test_framework_manifest import static_dir
@@ -77,6 +78,7 @@ class TestDataMaintenance(unittest.TestCase):
     self.plugin.cfg_instance_id = JOBS
     self.plugin.cfg_super_tenant_permissions = {"edit_branding": True}  # RM-314: locked by default
     self.plugin.P = lambda *args, **kwargs: None
+    self.plugin.ee_addr = "node-a"  # the jobs' launcher: R10, only it deletes their rows
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hkeys", "chainstore_hset"):
       setattr(self.plugin, name, getattr(self.storage, name))
     self.events = []
@@ -126,6 +128,23 @@ class TestDataMaintenance(unittest.TestCase):
     done = self.plugin.cleanup_redmesh_old_data(self.actor, True, [self.target(row) for row in rows])
     self.assertTrue(done["success"], done)
     return done["data"]["outcomes"]
+
+  def test_signed_report_rows_are_backed_up_with_their_file_and_restore(self):
+    """RM-340: the revision rows name their stored file (`cid`); both hkeys follow their job."""
+    signed, hashes = f"{JOBS}:report_signed", f"{JOBS}:report_hash"
+    row = {"job_id": "new1", "pass_nr": 1, "revision": 1, "cid": cid(30)}
+    self.put(signed, "new1:1:1", row)
+    self.put(hashes, "new1:1", [{"sha256": "0" * 64}])
+    self.put(hashes, "gone:1", [{"sha256": "1" * 64}])
+    rows = self.scan()
+    self.assertEqual(rows[(signed, "new1:1:1")]["class"], "current")
+    self.assertEqual([(entry["cid"], entry["role"]) for entry in rows[(signed, "new1:1:1")]["cids"]], [(cid(30), "cid")])
+    self.assertEqual(rows[(hashes, "new1:1")]["class"], "current")
+    self.assertEqual(rows[(hashes, "gone:1")]["class"], "orphan")
+    del self.storage.data[(signed, "new1:1:1")]  # never stored here (a purge's tombstone is refused: A4)
+    restored = self.plugin.restore_redmesh_records(self.actor, [{"hkey": signed, "field": "new1:1:1", "value": row}])
+    self.assertEqual(restored["data"]["outcomes"][0]["outcome"], "written", restored)
+    self.assertEqual(self.storage.data[(signed, "new1:1:1")], row)
 
   # -- RM-120: framework assessment rows in their own hkey ---------------------------------------
 
@@ -287,8 +306,43 @@ class TestDataMaintenance(unittest.TestCase):
     names = {item["hkey"] for item in hkeys}
     self.assertEqual({JOBS + suffix for suffix in built} - names, set())
     self.assertLessEqual({JOBS, TENANCY, COMPLIANCE, "deployment:auth", f"{JOBS}:integrations:{self.tenant}",
-                          f"{JOBS}:triage:t:{self.tenant}", f"{JOBS}:triage:audit:{self.tenant}"}, names)
+                          f"{JOBS}:triage:t:{self.tenant}", f"{JOBS}:triage:audit:{self.tenant}",
+                          f"{JOBS}:attest:rows"}, names)
     self.assertEqual([item["hkey"] for item in hkeys if item["account"]], ["deployment:auth"])
+
+  def test_the_sender_lease_and_demo_sends_export_as_current_records(self):
+    self.put(f"{JOBS}:attest:sender", "lease", {"node": "node-a", "until": 1.0})
+    self.put(f"{JOBS}:demo:attest", "demo-job-1:complete", {"record_hash": "ab" * 32, "tx_hash": "0x" + "cd" * 32})
+    self.put(f"{JOBS}:demo:attest", "junk", "not a dict")
+    found = {key: row["class"] for key, row in self.scan().items()
+             if key[0] in (f"{JOBS}:attest:sender", f"{JOBS}:demo:attest")}
+    self.assertEqual(found, {(f"{JOBS}:attest:sender", "lease"): "current",
+                             (f"{JOBS}:demo:attest", "demo-job-1:complete"): "current",
+                             (f"{JOBS}:demo:attest", "junk"): "old"})
+
+  def test_attest_outbox_rows_are_classified(self):
+    hkey = f"{JOBS}:attest:rows"
+    self.put(hkey, f"{self.tenant}\x1fk1", {"status": "queued"})
+    self.put(hkey, "deployment\x1ferased:acct", {"erased_at": 1.0})
+    self.put(hkey, "junk", "not a dict")
+    found = {key[1]: (row["class"], row["reason"]) for key, row in self.scan().items() if key[0] == hkey}
+    self.assertEqual(found, {f"{self.tenant}\x1fk1": ("current", ""), "deployment\x1ferased:acct": ("current", ""),
+                             "junk": ("old", "unrecognized")})
+
+  def test_the_anchor_rows_of_a_deleted_tenant_are_exported_and_restored(self):
+    # One hkey for the deployment, listed with no tenant registry: a tenant deleted after its anchors drained
+    # (or restored after the delete) still has its rows exported.
+    gone = "tn_" + str(uuid4())
+    hkey = f"{JOBS}:attest:rows"
+    row = {"status": "anchored", "cid": cid(5), "tenant_id": gone, "event_key": "k1"}
+    self.put(hkey, f"{gone}\x1fk1", row)
+    self.assertIn(hkey, {item["hkey"] for item in self.plugin.export_redmesh_records(self.actor, 0, 0, 1)["data"]["hkeys"]})
+    rows = {key[1]: item for key, item in self.scan().items() if key[0] == hkey}
+    self.assertEqual(set(rows), {f"{gone}\x1fk1"})
+    del self.storage.data[(hkey, f"{gone}\x1fk1")]
+    done = self.plugin.restore_redmesh_records(self.actor, [{"hkey": hkey, "field": f"{gone}\x1fk1", "value": row}])
+    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["written"])
+    self.assertEqual(self.storage.data[(hkey, f"{gone}\x1fk1")], row)
 
   def test_host_triage_rows_are_registered_classified_and_restorable(self):
     # RM-169 step 4a: one hkey per tenant, field `host\x1ffinding_id`; no job owns a row.
@@ -637,6 +691,8 @@ class TestDataMaintenance(unittest.TestCase):
         return address
     documents = CidDocuments()
     self.plugin._document_store = lambda: documents
+    self.plugin.ee_addr, self.plugin.bc = "0xai_node1", type("BC", (), {"eth_address": "0x" + "ab" * 20})()
+    self.plugin.r1fs = type("R1fs", (), {"add_json": lambda self, payload, **kwargs: "cid-body"})()
     self.assertTrue(self.plugin.update_account_profile(self.actor, "initial", {
       "full_name": "Una User", "qualifications": [{"name": "OSCP"}]})["success"])
     uploaded = self.plugin.upload_account_certificate(self.actor, "initial", "q1", "a.png", b64(PNG))
@@ -755,7 +811,7 @@ class TestDataMaintenance(unittest.TestCase):
       generated_at="2026-10-07T10:00:00Z")
     self.assertTrue(generated["success"], generated)
     for number, kind in enumerate(("contract", "framework_agreement", "data_handling")):
-      raw = b"%PDF-1.7\n%" + kind.encode() + b"\n%%EOF\n"
+      raw = signed_variant(kind)
       uploaded = self.plugin.upload_tenant_draft_document(self.actor, draft_id, kind, f"{kind}.pdf",
                                                           base64.b64encode(raw).decode("ascii"))
       self.assertTrue(uploaded["success"], uploaded)
@@ -1004,6 +1060,104 @@ class TestDataMaintenance(unittest.TestCase):
 
   # -- restore ----------------------------------------------------------------------------------
 
+  # -- RM-335: anchor sources in cleanup (R5e) and restore (A4) ---------------------------------
+
+  KEY = {"PRIVATE_KEY": "0x" + "11" * 32}
+  ATTEST = f"{JOBS}:attest:rows"
+
+  def supporting_row(self, tenant, document_cid):
+    """A v2 supporting file uploaded to a live parent: it sources `{owner}:{doc}:uploaded:1` (kind 6)."""
+    from extensions.business.cybersec.red_mesh.tenancy import supporting_documents
+    owner_id, document_id = "en_" + str(uuid4()), "sd_" + str(uuid4())
+    row = supporting_documents.new_row(tenant, owner_id, document_id, {
+      "kind": "other", "title": "Consent", "comment": "", "store": "r1fs", "ref": document_cid, "filename": "c.pdf",
+      "mime": "application/pdf", "size_bytes": 10, "sha256": "a" * 64, "uploaded_at": "2026-12-20T00:00:00Z",
+      "uploaded_by": "creator"})
+    ids = [tenant, owner_id, document_id]
+    field = json.dumps(["supporting_document", "deployment", *ids], separators=(",", ":"))
+    self.put(TENANCY, field, {**row, "schemaVersion": 1, "namespace": "deployment", "kind": "supporting_document",
+                              "ids": ids})
+    return field, f"{tenant}\x1f{owner_id}:{document_id}:uploaded:1"
+
+  def test_an_owed_supporting_row_of_a_gone_tenant_keeps_its_row_and_file_until_its_anchor_is_confirmed(self):
+    self.plugin.cfg_attestation = self.KEY
+    gone = "tn_" + str(uuid4())
+    field, attest = self.supporting_row(gone, cid(70))
+    self.put(self.ATTEST, attest, {"status": "queued", "hash": "b" * 64, "cid": cid(71)})
+    hset = self.plugin.chainstore_hset
+    self.plugin.chainstore_hset = lambda *, hkey, key, value, **kw: (
+      False if hkey == self.ATTEST else hset(hkey=hkey, key=key, value=value, **kw))  # the re-put is not confirmed
+    row = self.scan()[(TENANCY, field)]
+    self.assertEqual((row["class"], row["reason"]), ("orphan", "tenant_gone"))
+    self.assertEqual(self.clean(row)[0]["outcome"], "anchors_owed")
+    self.assertIsNotNone(self.storage.data[(TENANCY, field)])
+    self.assertNotIn(cid(70), self.files.deleted)
+    self.put(self.ATTEST, attest, {"status": "anchored", "hash": "b" * 64, "cid": cid(71)})
+    self.assertEqual(self.clean(row)[0]["outcome"], "deleted")
+    self.assertIn(cid(70), self.files.deleted)
+
+  def test_two_orphan_rows_sharing_a_document_release_the_settled_row_and_keep_the_file(self):
+    self.plugin.cfg_attestation = self.KEY
+    gone = "tn_" + str(uuid4())
+    settled, attest = self.supporting_row(gone, cid(72))
+    owed, _ = self.supporting_row(gone, cid(72))
+    self.put(self.ATTEST, attest, {"status": "anchored", "hash": "b" * 64, "cid": cid(71)})
+    rows = self.scan()
+    outcomes = self.clean(rows[(TENANCY, settled)], rows[(TENANCY, owed)])
+    self.assertEqual([(item["outcome"], item["files_kept"]) for item in outcomes], [("deleted", 1), ("anchors_owed", 0)])
+    self.assertIsNone(self.storage.data[(TENANCY, settled)])
+    self.assertNotIn(cid(72), self.files.deleted)
+
+  def test_an_orphan_verdict_that_turns_readable_after_the_guard_keeps_its_row_until_its_anchor_is_written(self):
+    from extensions.business.cybersec.red_mesh.attestation_v2 import scan_events
+    self.plugin.cfg_attestation = self.KEY
+    review = f"{JOBS}:report_review"
+    self.put(review, "gone1:1", {"job_id": "gone1", "pass_nr": 1, "state": "approved", "attest_owed": True,
+                                 "tenant_id": self.tenant, "launcher": "node-a"})
+    row = self.scan()[(review, "gone1:1")]
+    self.assertEqual(row["class"], "orphan")
+    hgetall = self.plugin.chainstore_hgetall
+    # the guard's listing reads the verdict as None (a failed getter); the cleanup's point read sees it
+    self.plugin.chainstore_hgetall = lambda hkey, **kw: {
+      key: (None if (hkey, key) == (review, "gone1:1") else value) for key, value in (hgetall(hkey=hkey, **kw) or {}).items()}
+    with patch.object(scan_events, "anchor_verdict", return_value=None):
+      self.assertEqual(self.clean(row)[0]["outcome"], "anchors_owed")
+    self.assertIsNotNone(self.storage.data[(review, "gone1:1")])
+
+  def test_restore_refuses_an_outbox_row_that_erasure_could_have_removed(self):
+    """A pre-erasure backup never brings a person's unsent anchor or owed record back (owner Q7)."""
+    def anchor(status, **extra):
+      return {"status": status, "hash": "c" * 64, "cid": cid(73), **extra}
+    backup = {"queued": anchor("queued", account_id="acct"), "failed": anchor("failed", account_id="acct"),
+              "owed": {"pending": True, "account_id": "acct", "created_at": 1, "facts": {}},
+              "sent": anchor("sent", account_id="acct"), "keyless": anchor("queued")}
+    for name in backup:
+      self.put(self.ATTEST, f"deployment\x1f{name}", None)  # erase_person deleted them
+    done = self.plugin.restore_redmesh_records(self.actor, [
+      {"hkey": self.ATTEST, "field": f"deployment\x1f{name}", "value": value} for name, value in backup.items()])
+    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]],
+                     ["refused", "refused", "refused", "refused", "written"])
+    self.assertIsNone(self.storage.data[(self.ATTEST, "deployment\x1fqueued")])
+
+  def test_restore_writes_a_review_or_signed_row_only_on_its_launcher_and_never_over_a_tombstone(self):
+    signed, review = f"{JOBS}:report_signed", f"{JOBS}:report_review"
+    revision = lambda job_id, number, **extra: {"job_id": job_id, "pass_nr": 1, "revision": number, "cid": cid(30),
+                                                 "launcher": "node-a", **extra}
+    self.put(signed, "new1:1:1", None)  # tombstoned by a purge
+    self.put(review, "new1:1", None)
+    rows = [{"hkey": signed, "field": "new1:1:1", "value": revision("new1", 1)},
+            {"hkey": review, "field": "new1:1", "value": {"job_id": "new1", "pass_nr": 1, "state": "approved"}},
+            {"hkey": signed, "field": "gone1:1:1", "value": revision("gone1", 1, launcher="node-b")},
+            {"hkey": signed, "field": "new1:1:2", "value": revision("new1", 2)}]
+    done = self.plugin.restore_redmesh_records(self.actor, rows)
+    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["refused", "refused", "refused", "written"])
+    self.assertIsNone(self.storage.data[(signed, "new1:1:1")])
+    self.plugin.ee_addr = "node-b"  # not the launcher of new1
+    done = self.plugin.restore_redmesh_records(self.actor, [
+      {"hkey": signed, "field": "new1:1:3", "value": revision("new1", 3)}])
+    self.assertEqual(done["data"]["outcomes"][0]["outcome"], "refused")
+    self.assertNotIn((signed, "new1:1:3"), self.storage.data)
+
   def test_restore_writes_back_what_is_gone_and_never_overwrites(self):
     rows = self.scan()
     saved = [{"hkey": key[0], "field": key[1], "value": rows[key]["value"]}
@@ -1048,6 +1202,25 @@ class TestDataMaintenance(unittest.TestCase):
     # A field that is not a tenancy key at all is still the hkey rule's to judge, never a crash.
     odd = self.plugin.restore_redmesh_records(self.actor, [{"hkey": TENANCY, "field": "not json", "value": {"x": 1}}])
     self.assertEqual(odd["data"]["outcomes"][0]["outcome"], "written")
+
+
+class TestAgreementKeys(unittest.TestCase):
+  def test_an_engagement_row_sources_the_keys_the_agreement_pass_derives_for_it(self):
+    from extensions.business.cybersec.red_mesh.attestation_v2.body import agreement_events
+    from extensions.business.cybersec.red_mesh.tenancy.engagement_drafts import GENERATED_PACK_TITLE, SIGNED_PACK_TITLE
+    pack = {"document_id": "d1", "kind": "agreement", "title": SIGNED_PACK_TITLE, "sha256": "a" * 64}
+    generated = {"document_id": "d2", "kind": "agreement", "title": GENERATED_PACK_TITLE, "sha256": "b" * 64}
+    scope = {"document_id": "d3", "kind": "other", "title": "Scope", "sha256": "c" * 64}
+    steps = [{"event": "suspended", "at": "2026-12-20T01:00:00Z"}, {"event": "resumed", "at": "2026-12-20T02:00:00Z"}]
+    row = {"created_at": "2026-12-20T00:00:00Z", "documents": [pack, generated, scope], "active": False,
+           "revoked_at": "2026-12-21T00:00:00Z", "suspension_log": steps}
+    # `attestation_facts` sets the signed pack apart and drops the generated one
+    facts = {"tenantId": "t", "contracts": [], "supporting": [], "engagements": [{
+      "id": "e", "at": row["created_at"], "committed_at": None, "pack": pack, "nodes": [], "node_ips": {},
+      "documents": [scope], "active": False, "revoked_at": row["revoked_at"], "suspension_log": steps}]}
+    self.assertEqual(sorted(data_maintenance.agreement_keys("engagement", ["t", "e"], row)),
+                     sorted(event["key"] for event in agreement_events(facts)))
+    self.assertEqual(data_maintenance.agreement_keys("engagement", ["t", "e"], {**row, "created_at": "2026-01-01T00:00:00Z"}), [])
 
 
 class TestStoredFiles(unittest.TestCase):

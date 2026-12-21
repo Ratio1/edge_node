@@ -172,6 +172,8 @@ class CStoreJobRunning:
   engagement_stop_generation: int = None
   # RM-269 K: why, by whom, when and how far a STOPPED job was stopped; absent on any other job.
   stop_info: dict = None
+  # RM-341: scan-event anchors not yet queued (`attestation_v2.scan_events`); the plugin tick drains them.
+  anchor_intents: list = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -236,6 +238,7 @@ class CStoreJobRunning:
       safety_profile=d.get("safety_profile"),
       engagement_stop_generation=d.get("engagement_stop_generation"),
       stop_info=d.get("stop_info"),
+      anchor_intents=d.get("anchor_intents"),
     )
 
 
@@ -288,6 +291,7 @@ class CStoreJobFinalized:
   model_test_node_selection: dict = None
   model_test_raw_evidence: dict = None
   stop_info: dict = None            # RM-269 K: kept from the job record so the stub shows why the job stopped
+  anchor_intents: list = None  # RM-341: see CStoreJobRunning
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -349,6 +353,7 @@ class CStoreJobFinalized:
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata")
       ),
       stop_info=d.get("stop_info"),
+      anchor_intents=d.get("anchor_intents"),
     )
 
 

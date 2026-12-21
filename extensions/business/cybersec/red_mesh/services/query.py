@@ -1,3 +1,5 @@
+import base64
+import hashlib
 from copy import deepcopy
 from collections import deque
 
@@ -9,6 +11,7 @@ from ..model_test_sanitization import (
   sanitize_model_test_summary,
   sanitize_raw_evidence_metadata,
 )
+from ..attestation_v2.scan_events import anchored_report_cids, stored_report_bytes
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.job_artifacts import (
   MAX_ARTIFACT_REFERENCES, TenantJobArtifacts, checked_job_snapshot, validate_snapshot_mode,
@@ -663,6 +666,28 @@ def get_job_report(owner, job_id: str, cid: str, *, checked_job, snapshot_mode="
   artifacts = TenantJobArtifacts(job, lambda reference: owner.r1fs.get_json(reference, pin=False),
                                  snapshot_mode=snapshot_mode)
   result = {"job_id": job_id, "cid": cid, "report": artifacts.report(cid)}
+  if snapshot_mode == "tenant_bound":
+    result["execution_binding"] = job["execution_binding"]
+  return result
+
+
+def get_job_report_raw(owner, job_id: str, report_cid: str, *, checked_job, snapshot_mode="tenant_bound"):
+  """The exact stored bytes of one of the job's pass reports, so a caller can check the SHA-256 anchored on chain."""
+  job = checked_job_snapshot(checked_job, job_id, snapshot_mode=snapshot_mode)
+  if not isinstance(report_cid, str) or not report_cid.strip():
+    raise AdministrationDenied(400, "invalid_request")
+  passes = [ref for ref in job.get("pass_reports") or []
+            if isinstance(ref, dict) and ref.get("report_cid") == report_cid]
+  if not passes:  # an archived job's stub has no pass reports: its completed anchors name the ones kept pinned
+    anchored = anchored_report_cids(owner, job)
+    if report_cid not in anchored:
+      raise AdministrationDenied(404, "not_found")
+    passes = [{"report_cid": report_cid, "pass_nr": anchored[report_cid]}]
+  data = stored_report_bytes(owner, report_cid)
+  result = {"job_id": job_id, "report_cid": report_cid,
+            "content_b64": base64.b64encode(data).decode("ascii"),
+            "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+            "filename": f"redmesh-{job_id}-pass{passes[0].get('pass_nr')}-report.json"}
   if snapshot_mode == "tenant_bound":
     result["execution_binding"] = job["execution_binding"]
   return result

@@ -86,6 +86,10 @@
       ]
     },
     {
+      "code": "anchor_conflict",
+      "params": []
+    },
+    {
       "code": "anonymous_credentials_refused",
       "params": []
     },
@@ -193,6 +197,10 @@
       "params": []
     },
     {
+      "code": "attestation_unavailable",
+      "params": []
+    },
+    {
       "code": "audit_persist_failed",
       "params": [
         "documents_deleted",
@@ -265,6 +273,18 @@
     },
     {
       "code": "document_invalid",
+      "params": []
+    },
+    {
+      "code": "document_not_signed",
+      "params": []
+    },
+    {
+      "code": "document_signature_invalid",
+      "params": []
+    },
+    {
+      "code": "document_type_not_pdf",
       "params": []
     },
     {
@@ -420,6 +440,10 @@
     },
     {
       "code": "invalid_stored_entry",
+      "params": []
+    },
+    {
+      "code": "invalid_variant",
       "params": []
     },
     {
@@ -636,6 +660,10 @@
       "params": []
     },
     {
+      "code": "node_ip_mismatch",
+      "params": []
+    },
+    {
       "code": "not_available",
       "params": [
         "job_id"
@@ -823,7 +851,55 @@
       "params": []
     },
     {
+      "code": "report_file_unavailable",
+      "params": []
+    },
+    {
+      "code": "report_hash_conflict",
+      "params": []
+    },
+    {
+      "code": "report_hash_invalid",
+      "params": []
+    },
+    {
+      "code": "report_hash_limit",
+      "params": []
+    },
+    {
+      "code": "report_identify_timeout",
+      "params": []
+    },
+    {
+      "code": "report_identity_conflict",
+      "params": []
+    },
+    {
+      "code": "report_job_mismatch",
+      "params": []
+    },
+    {
+      "code": "report_job_unknown",
+      "params": []
+    },
+    {
+      "code": "report_not_found",
+      "params": []
+    },
+    {
+      "code": "report_pass_unknown",
+      "params": []
+    },
+    {
+      "code": "report_request_id_conflict",
+      "params": []
+    },
+    {
       "code": "report_unavailable",
+      "params": []
+    },
+    {
+      "code": "report_unidentified",
       "params": []
     },
     {
@@ -856,6 +932,10 @@
     },
     {
       "code": "review_reopen_failed",
+      "params": []
+    },
+    {
+      "code": "review_required",
       "params": []
     },
     {
@@ -900,6 +980,10 @@
     },
     {
       "code": "sharing_group_rejected",
+      "params": []
+    },
+    {
+      "code": "signature_check_unavailable",
       "params": []
     },
     {
@@ -1014,6 +1098,10 @@
         "integration_id",
         "job_id"
       ]
+    },
+    {
+      "code": "too_large",
+      "params": []
     },
     {
       "code": "triage_contention",

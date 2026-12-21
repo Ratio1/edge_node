@@ -379,7 +379,6 @@ class TestSweepsStayInsideTheAdmittedTenant(unittest.TestCase):
     wrong reason."""
     self._run(checked_jobs=True)
     self.assertIn(("test-instance:live", "job-a:w1"), self.tombstoned, self.tombstoned)
-    self.assertIn(("test-instance", "job-a"), self.tombstoned, self.tombstoned)
 
   def test_an_internal_whole_node_purge_still_sweeps_everything(self):
     """`checked_jobs=None` is the legacy internal path and keeps its whole-node behaviour."""
@@ -415,6 +414,7 @@ class TestTheLedgerIsLiveOnThePurgePath(unittest.TestCase):
     owner._normalize_job_record.side_effect = lambda k, r, **kw: (k, r)
     owner.r1fs.delete_file.return_value = delete_ok
     owner.r1fs.get_json.return_value = {"passes": []}
+    owner.chainstore_hget.side_effect = lambda *, hkey, key: self._job() if (hkey, key) == ("test-instance", "job-1") else None
     return owner
 
   def _job(self):
@@ -454,21 +454,21 @@ class TestPurgeInformationalCodes(unittest.TestCase):
     from unittest.mock import MagicMock
     owner = MagicMock()
     repo = MagicMock()
-    repo.get_job.return_value = None
     with patch.object(self.control, "_job_repo", return_value=repo):
-      missing = self.control._purge_job_locked(owner, "absent")
+      missing = self.control._purge_job_locked(owner, "absent", None, {})
     self.assertEqual(missing["error_code"], "job_not_found")
     self.assertNotIn("error", missing)
 
-    repo.get_job.return_value = {"job_id": "job-1"}
     owner._normalize_job_record.return_value = ("job-1", None)
     with patch.object(self.control, "_job_repo", return_value=repo):
-      invalid = self.control._purge_job_locked(owner, "job-1")
+      invalid = self.control._purge_job_locked(owner, "job-1", {"job_id": "job-1"}, {})
     self.assertEqual(invalid["error_code"], "job_not_found")
     self.assertNotIn("error", invalid)
 
-    running = self.control._purge_job_locked(owner, "job-1", checked_job={
-      "job_status": "RUNNING", "workers": {"worker": {"finished": False}}})
+    owner._normalize_job_record.return_value = None
+    owner._normalize_job_record.side_effect = lambda k, r: (k, r)
+    running = self.control._purge_job_locked(owner, "job-1", {
+      "job_status": "RUNNING", "workers": {"worker": {"finished": False}}}, {})
     self.assertEqual(running["error_code"], "job_running")
     self.assertNotIn("error", running)
 
@@ -481,10 +481,11 @@ class TestPurgeInformationalCodes(unittest.TestCase):
       "job-1:profile": {"submissions": [{"cid": "shared-cid"}]}}
     repo = MagicMock()
     repo.list_jobs.return_value = {"job-2": {"job_config_cid": "shared-cid"}}
+    owner._normalize_job_record.side_effect = lambda k, r: (k, r)
     job = {"job_status": "FINALIZED", "launcher": "node-a", "workers": {}}
     with patch.object(self.control, "_job_repo", return_value=repo), \
          patch.object(self.control, "_artifact_repo", return_value=MagicMock()):
-      result = self.control._purge_job_locked(owner, "job-1", checked_job=job)
+      result = self.control._purge_job_locked(owner, "job-1", job, {})
     self.assertEqual(result["error_code"], "submission_artifacts_shared")
     self.assertEqual(result["status"], "partial")
     self.assertNotIn("error", result)
@@ -519,11 +520,12 @@ class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
     owner._normalize_job_record.side_effect = lambda k, r, **kw: (k, r)
     owner.r1fs.delete_file.return_value = True
     store = {} if store is None else store
-    owner.chainstore_hget.side_effect = lambda *, hkey, key: store.get((hkey, key))
     owner.chainstore_hset.side_effect = lambda *, hkey, key, value: (
       store.pop((hkey, key), None) if value is None else store.__setitem__((hkey, key), value))
     job = {"job_id": "job-1", "job_status": "FINALIZED", "launcher": "node-a",
            "job_cid": "cid-archive", "workers": {}}
+    # the record the purge reads under its lock
+    owner.chainstore_hget.side_effect = lambda *, hkey, key: job if (hkey, key) == ("test-instance", "job-1") else store.get((hkey, key))
     if with_pass_report:
       job["pass_reports"] = [{"report_cid": "cid-pass"}]
     artifacts = MagicMock()
@@ -540,7 +542,7 @@ class TestPurgeKeepsEverythingWhenAChildIsUnreadable(unittest.TestCase):
       else:
         target.return_value = value
     with patch.object(self.control, "_artifact_repo", return_value=artifacts), \
-         patch.object(self.control, "_delete_job_record") as delete_record:
+         patch.object(self.control, "_delete_job_record", return_value=True) as delete_record:
       result = self.control.purge_job(owner, "job-1", checked_job=job)
     return result, artifacts, delete_record
 

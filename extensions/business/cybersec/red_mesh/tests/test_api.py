@@ -246,8 +246,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = MagicMock()
     plugin.ee_addr = "node-1"
     plugin.ee_id = "node-alias-1"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
     plugin.cfg_instance_id = "test-instance"
+    plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}  # keyless deployments record no scan anchor intents
     plugin.cfg_redmesh_secret_store_key = "unit-test-redmesh-secret-key"
     plugin.cfg_port_order = "SEQUENTIAL"
     plugin.cfg_excluded_features = []
@@ -1389,40 +1389,22 @@ class TestPhase1ConfigCID(unittest.TestCase):
 
   def test_launch_attestation_disabled_does_not_submit_start_attestation(self):
     plugin = self._build_mock_plugin(job_id="test-job-attestation-disabled")
-    plugin._submit_redmesh_job_start_attestation = MagicMock()
 
     result = self._launch_network(plugin, blockchain_attestation_enabled=False)
 
     self.assertNotIn("error", result)
-    plugin._submit_redmesh_job_start_attestation.assert_not_called()
     job_specs = self._extract_job_specs(plugin, "test-job-attestation-disabled")
     self.assertFalse(job_specs["blockchain_attestation_enabled"])
 
-  def test_launch_requires_start_attestation_when_enabled(self):
-    plugin = self._build_mock_plugin(job_id="test-job-attestation-required")
-    plugin._submit_redmesh_job_start_attestation = MagicMock(return_value=None)
-
-    result = self._launch_network(plugin, blockchain_attestation_enabled=True)
-
-    self.assertEqual(result["error"], "attestation_failed")
-    plugin._submit_redmesh_job_start_attestation.assert_called_once()
-    self.assertFalse(plugin.chainstore_hset.called)
-
-  def test_launch_persists_start_attestation_when_enabled(self):
+  def test_launch_with_the_attestation_flag_sends_nothing_to_ratio1_and_launches(self):
+    """RM-345: the Ratio1 job-start call is gone; the launch anchor is queued in the v2 outbox instead."""
     plugin = self._build_mock_plugin(job_id="test-job-attestation-start")
-    plugin._submit_redmesh_job_start_attestation = MagicMock(
-      return_value={"tx_hash": "0xstart", "job_id": "test-job-attestation-start"}
-    )
 
     result = self._launch_network(plugin, blockchain_attestation_enabled=True)
 
     self.assertNotIn("error", result)
     job_specs = self._extract_job_specs(plugin, "test-job-attestation-start")
-    config_dict = plugin.r1fs.add_json.call_args_list[0][0][0]
-    self.assertTrue(config_dict["blockchain_attestation_enabled"])
-    self.assertTrue(config_dict["start_attestation_required"])
-    self.assertTrue(config_dict["end_attestation_required"])
-    self.assertEqual(job_specs["redmesh_job_start_attestation"]["tx_hash"], "0xstart")
+    self.assertNotIn("redmesh_job_start_attestation", job_specs)
     self.assertTrue(job_specs["blockchain_attestation_enabled"])
 
   def test_launch_webapp_scan_persists_secret_ref_not_inline_passwords(self):
@@ -2489,7 +2471,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._execution_operation_allowed = MagicMock(return_value=True)
     plugin.ee_addr = "launcher-node"
     plugin.ee_id = "launcher-alias"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
     plugin.cfg_instance_id = "test-instance"
     plugin.cfg_llm_agent = {
       "ENABLED": llm_enabled,
@@ -2500,7 +2481,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin.cfg_llm_agent_api_port = 8080
     plugin.cfg_monitor_interval = 60
     plugin.cfg_monitor_jitter = 0
-    plugin.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "", "MIN_SECONDS_BETWEEN_SUBMITS": 300, "RETRIES": 2}
+    plugin.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0x" + "11" * 32, "MIN_SECONDS_BETWEEN_SUBMITS": 300, "RETRIES": 2}
     plugin.time.return_value = 1000100.0
     plugin.json_dumps.return_value = "{}"
     plugin._automatic_analysis_state = None
@@ -2639,7 +2620,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -2663,7 +2643,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2687,7 +2666,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {"findings_score": 5}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2741,7 +2719,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "scan_type": "webapp"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {"findings_score": 5}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2768,7 +2745,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2799,7 +2775,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2826,7 +2801,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -2866,7 +2840,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -3034,7 +3007,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -3081,7 +3053,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     def _structured_success(*_args, **_kwargs):
@@ -3293,7 +3264,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "scan_type": "network"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -3370,7 +3340,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -3401,7 +3370,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -3726,7 +3694,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 42, "breakdown": {"findings_score": 30}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -3742,30 +3709,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertIn("report_cid", ref)
     self.assertEqual(ref["pass_nr"], 1)
 
-  def test_finalization_attestation_disabled_does_not_submit_end_attestation(self):
-    PentesterApi01Plugin = self._get_plugin_class()
-    plugin, job_specs = self._build_finalize_plugin()
-
-    report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
-    plugin._get_aggregated_report = MagicMock(return_value={
-      "open_ports": [80], "service_info": {}, "web_tests_info": {},
-      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
-      "port_protocols": {},
-    })
-    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
-    plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
-    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xunexpected"})
-    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
-    plugin._emit_timeline_event = MagicMock()
-
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
-
-    plugin._submit_redmesh_test_attestation.assert_not_called()
-    self.assertEqual(job_specs["job_status"], "FINALIZED")
-
-  def test_finalization_required_end_attestation_success_allows_finalize(self):
+  def test_finalization_of_an_attestation_flagged_job_neither_submits_nor_fails_an_attestation(self):
     PentesterApi01Plugin = self._get_plugin_class()
     plugin, job_specs = self._build_finalize_plugin()
     job_specs["blockchain_attestation_enabled"] = True
@@ -3784,7 +3728,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
       "blockchain_attestation_enabled": True,
     })
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xend"})
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -3792,48 +3735,14 @@ class TestPhase2PassFinalization(unittest.TestCase):
 
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
 
+    # RM-345: no Ratio1 end attestation; the completed anchor goes through the v2 outbox.
     self.assertEqual(job_specs["job_status"], "FINALIZED")
-    plugin._submit_redmesh_test_attestation.assert_called_once()
-    pass_report_dict = plugin.r1fs.add_json.call_args_list[1][0][0]
-    self.assertEqual(pass_report_dict["redmesh_test_attestation"]["tx_hash"], "0xend")
-    plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
-
-  def test_finalization_required_end_attestation_failure_keeps_job_finalized(self):
-    PentesterApi01Plugin = self._get_plugin_class()
-    plugin, job_specs = self._build_finalize_plugin()
-    job_specs["blockchain_attestation_enabled"] = True
-    job_specs["end_attestation_required"] = True
-
-    report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a})
-    plugin._get_aggregated_report = MagicMock(return_value={
-      "open_ports": [80], "service_info": {}, "web_tests_info": {},
-      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
-      "port_protocols": {},
-    })
-    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
-    plugin._get_job_config = MagicMock(return_value={
-      "target": "example.com",
-      "blockchain_attestation_enabled": True,
-    })
-    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
-    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
-    plugin._emit_timeline_event = MagicMock()
-    plugin._build_job_archive = MagicMock()
-    plugin._clear_live_progress = MagicMock()
-
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
-
-    # RM-221: the scan finished; only the attestation is failed, and the results stay.
-    self.assertEqual(job_specs["job_status"], "FINALIZED")
-    self.assertEqual(job_specs["attestation_status"], "failed")
-    self.assertIn(job_specs["attestation_failure_reason"], {"attestation_disabled", "no_tenant_key", "submit_failed"})
+    self.assertNotIn("attestation_status", job_specs)
     self.assertFalse(job_specs.get("failure_class"))
     self.assertEqual(len(job_specs["pass_reports"]), 1)
     plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
     event_types = [c.args[1] for c in plugin._emit_timeline_event.call_args_list]
-    self.assertIn("attestation_failed", event_types)
+    self.assertNotIn("attestation_failed", event_types)
 
   def _build_aborted_graybox_plugin(self, *, probes_attempted, job_pass=1, run_mode="SINGLEPASS",
                                     llm_enabled=True):
@@ -3899,21 +3808,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertEqual(pass_report["abort_reason_class"], "auth_failed")
     # The FATAL finding stays: it is the evidence of why nothing ran.
     self.assertEqual(pass_report["findings"][0]["title"], "Scan aborted")
-
-  def test_finalization_graybox_empty_abort_submits_no_attestation(self):
-    """An on-chain "0 vulnerabilities" record for a scan that never logged in is
-    worse than no record; the terminal attestation is not submitted."""
-    PentesterApi01Plugin, plugin, job_specs = self._build_aborted_graybox_plugin(probes_attempted=0,
-                                                                                 llm_enabled=False)
-    job_specs["blockchain_attestation_enabled"] = True
-    job_specs["end_attestation_required"] = True
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xend"})
-
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
-
-    plugin._submit_redmesh_test_attestation.assert_not_called()
-    self.assertEqual(job_specs["job_status"], "FAILED")
-    self.assertEqual(job_specs["failure_class"], "scan_aborted")
 
   def test_finalization_abort_reason_is_bounded_and_printable(self):
     """The reason can embed an exception or the operator's URL; the failure
