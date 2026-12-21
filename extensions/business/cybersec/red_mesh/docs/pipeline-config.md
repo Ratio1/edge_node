@@ -82,12 +82,45 @@ call.
 "ATTESTATION": {
   "ENABLED": true,
   "PRIVATE_KEY": "<live attestation wallet key>",
+  "REGISTRY_ADDRESS": "<the deployment's AttestationRegistry>",
+  "CHAIN_ID": 8453,
+  "RPC_URL": "",
+  "FACTORY_ADDRESS": "",
+  "SALT_SECRET": "",
   "MIN_SECONDS_BETWEEN_SUBMITS": 86400,
   "RETRIES": 2
 }
 ```
 
-Live jobs attest on the node's own network (`EE_EVM_NET`). An empty key skips live attestation.
+The node records each attested event on the deployment's `AttestationRegistry` contract (Ratio1
+`attestation-sc`): one record per event, whose `recordHash` is the SHA-256 of the stored file for a file
+event (signed report, reviewed report, agreement document, qualification, completed scan report) and a
+hash of the event body for the others.
+
+| Key | Default | Notes |
+|---|---|---|
+| `ENABLED` | `true` | Off: no event is recorded |
+| `PRIVATE_KEY` | `""` | The attestation wallet, one per deployment, the same on every node. Empty: anchoring is disabled |
+| `REGISTRY_ADDRESS` | `""` | **Needed to send.** The deployment's registry. Empty: every event stays `queued` and nothing is sent |
+| `CHAIN_ID` | `0` | **Needed with a registry.** `8453` Base, `84532` Base Sepolia. It must be the chain the RPC answers for |
+| `RPC_URL` | `""` | Empty: the public RPC of `CHAIN_ID`. Set your own on a busy deployment: the public ones rate-limit |
+| `FACTORY_ADDRESS` | `""` | Optional. When set, the node refuses a registry this factory did not create |
+| `SALT_SECRET` | `""` | Optional. Keys the salt of the body hashes. Empty: the attestation key keys it. Do not change it once events exist |
+
+A deployment that had only `ENABLED` and `PRIVATE_KEY` keeps starting, but sends nothing until
+`REGISTRY_ADDRESS` and `CHAIN_ID` are set.
+
+What must be true on chain, or the node sends nothing and says why in its log (`[ATTEST] ...`):
+
+1. The registry's `attestor()` is the address of `PRIVATE_KEY`.
+2. The attestation wallet holds ETH on that chain for gas.
+3. The registry's catalog has every pair the node sends: categories 1 `agreement_uploaded`,
+   2 `signed_report_uploaded`, 3 `qualification_uploaded`, 4 `scan_launched`, 5 `scan_stopped`,
+   6 `scan_completed` and 7 `report_reviewed` (items 1 approved, 2 rejected). A missing pair (`UnknownKind`)
+   leaves those events `queued` until the contract owner adds it.
+
+To check: after a restart the log has `[ATTEST] Anchor sender ready: registry <address> on chain <id>`,
+and `list_attestation_log` shows new events moving from `queued` to `anchored` with a transaction hash.
 
 ### `DEMO`: what the edge does for the Navigator Demo
 
@@ -99,6 +132,7 @@ beside it.
   "ATTESTATION": {
     "ENABLED": true,
     "PRIVATE_KEY": "<demo wallet key>",
+    "REGISTRY_ADDRESS": "<the Demo wallet's registry on Base Sepolia>",
     "NETWORK": "testnet",
     "RETRIES": 2,
     "SETTLE_SECONDS": 5
@@ -113,6 +147,8 @@ starts, one when it completes or is stopped. The node signs, the Demo wallet pay
 |---|---|---|
 | `ENABLED` | `false` | Off means the Navigator keeps simulated receipts |
 | `PRIVATE_KEY` | `""` | The Demo wallet. Must not be the live `ATTESTATION.PRIVATE_KEY`: a shared key is refused (`demo_wallet_shared`) because two senders would race its nonce |
+| `REGISTRY_ADDRESS` | `""` | **Needed.** The Demo wallet's registry on Base Sepolia. Empty: `configured` is false |
+| `RPC_URL` | `""` | Empty: the public Base Sepolia RPC |
 | `NETWORK` | `testnet` | `testnet` or `devnet`, both Base Sepolia. Anything else falls back to `testnet`; mainnet is impossible. Independent of the node's `EE_EVM_NET` |
 | `RETRIES` | `2` | Send attempts per event |
 | `SETTLE_SECONDS` | `5` | Gap between two Demo sends (the SDK does not wait for mining) |
@@ -126,8 +162,8 @@ To fill it in:
    may call.
 3. Restart the node.
 4. Check: `POST /get_demo_attestation_status` answers `{"configured": true, "network": "base-sepolia",
-   "evm_network": "testnet"}`. `configured` is false when the block is off, the key is empty, or the
-   key equals the live key.
+   "evm_network": "testnet"}`. `configured` is false when the block is off, the key or the registry
+   address is empty, or the key equals the live key.
 5. Launch a Demo job in the Navigator: its timeline shows "Job-start attestation submitted" with a
    `sepolia.basescan.org` link and the execution id. Jobs launched before the block was configured keep
    simulated receipts.
