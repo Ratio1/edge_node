@@ -2622,13 +2622,6 @@ class TenantAdministrationService:
       self.store.delete(account_profile.KIND, target_id)
     return {"accountId": caller.account_id, "targetId": target_id, "deleted": present}
 
-  def certificate_attached(self, account_id, document_id):
-    """Whether the profile of `account_id` (this incarnation) names the certificate `document_id`. Not an endpoint: the
-    anchor pass asks it with no caller. A store it cannot read raises."""
-    account = self.accounts.get_account(account_id)
-    row = None if account is None else self._own_profile_row(account)
-    return row is not None and account_profile.find_certificate(row, document_id)[1] is not None
-
   def reviewer_snapshot(self, account_id):
     """The reviewer's name, signature line and organization as of now, for a review row: empty
     `full_name` when the account has no profile of this incarnation. Not an endpoint."""

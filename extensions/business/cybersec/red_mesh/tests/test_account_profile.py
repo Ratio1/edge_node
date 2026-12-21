@@ -540,62 +540,40 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(self.documents.envelopes, {})
     self.assertEqual((self.anchors(), self.owed()), ({}, {}))  # no anchor for a certificate never attached
 
-  def test_after_a_restart_the_pass_anchors_a_recorded_upload_only_if_the_profile_names_it(self):
-    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
-    from extensions.business.cybersec.red_mesh.attestation_v2.outbox import record_owed
-    self.r1fs.fail = True
-    attached = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
-    # One backend died after the attach and before marking its record; another died before its attach.
-    record = {key: value for key, value in self.owed()[attached].items() if key != "attached"}
-    self.store.data[(ATTEST_HKEY, FIELD + attached)] = record
-    record_owed(self.plugin, "deployment", "never-attached", account_id="tuser", created_at=record["created_at"],
-                facts={**record["facts"], "document_id": "never-attached"})
-    self.r1fs.fail = False
-    self.plugin._anchor_all_agreements()
-    self.assertEqual((set(self.anchors()), set(self.owed())), ({attached}, {"never-attached"}))  # too recent to drop
-    with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
-      self.plugin._anchor_all_agreements()
-    self.assertEqual((set(self.anchors()), self.owed()), ({attached}, {}))
+  def test_the_pass_never_drops_the_record_of_a_confirmed_attach_whose_mark_reached_only_this_node(self):
+    self.r1fs.fail = True  # no anchor at the upload
+    hset = self.plugin.chainstore_hset
 
-  def test_a_certificate_detached_before_the_pass_after_its_backend_died_unmarked_is_still_anchored(self):
-    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
-    for detach in ("delete", "replace"):
-      with self.subTest(detach=detach):
-        self.r1fs.fail = True
-        attached = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
-        # the backend died after the attach and before marking its record; the user detaches before any pass
-        self.store.data[(ATTEST_HKEY, FIELD + attached)] = {
-          key: value for key, value in self.owed()[attached].items() if key != "attached"}
-        if detach == "delete":
-          ok(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, attached))
-        else:
-          ok(self, self.upload(filename="new.png"))
-        self.r1fs.fail = False
-        with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
-          self.plugin._anchor_all_agreements()
-        self.assertIn(attached, self.anchors())
-
-  def test_a_delete_during_a_profile_read_outage_is_refused_and_the_unmarked_upload_stays_anchored(self):
-    import extensions.business.cybersec.red_mesh.pentester_api_01 as api
-    self.r1fs.fail = True
+    def mark_unconfirmed(hkey=None, key=None, value=None, **kwargs):
+      written = hset(hkey=hkey, key=key, value=value, **kwargs)
+      return False if hkey == ATTEST_HKEY and isinstance(value, dict) and value.get("attached") is True else written
+    self.plugin.chainstore_hset = mark_unconfirmed
     attached = ok(self, self.upload())["qualifications"][0]["certificate"]["document_id"]
+    ok(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, attached))  # a retried delete
+    self.plugin.chainstore_hset = hset
+    # another node: the mark never replicated, the detach did
     self.store.data[(ATTEST_HKEY, FIELD + attached)] = {
       key: value for key, value in self.owed()[attached].items() if key != "attached"}
-    real = self.service.get_account_profile
-    reads = []
-    def outage(*args, **kwargs):
-      reads.append(1)
-      return {"success": False, "status": "error", "status_code": 503, "error": "unavailable"} if len(reads) == 1 else real(*args, **kwargs)
-    self.service.get_account_profile = outage
-    try:
-      refused(self, self.plugin.delete_account_certificate(self.actor("tuser"), None, attached), 503, "unavailable")
-    finally:
-      self.service.get_account_profile = real
-    self.assertIsNotNone(self.row("tuser")["qualifications"][0]["certificate"])  # nothing was detached
     self.r1fs.fail = False
-    with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
+    with patch("time.time", return_value=time.time() + 86400):  # a day later
       self.plugin._anchor_all_agreements()
-    self.assertIn(attached, self.anchors())
+    self.assertEqual((self.anchors(), set(self.owed())), ({}, {attached}))  # unconfirmed here: kept, not anchored
+
+  def test_an_attach_answered_503_is_anchored_only_once_a_confirmed_profile_write_names_it(self):
+    attach = self.service.attach_account_certificate
+
+    def applied_then_unavailable(*args, **kwargs):
+      attach(*args, **kwargs)  # landed on this node, peers did not confirm
+      return {"success": False, "status": "error", "status_code": 503, "error": "unavailable"}
+    self.service.attach_account_certificate = applied_then_unavailable
+    refused(self, self.upload(), 503, "unavailable")
+    self.service.attach_account_certificate = attach
+    (document_id,) = self.owed()
+    self.plugin._anchor_all_agreements()
+    self.assertEqual((self.anchors(), set(self.owed())), ({}, {document_id}))  # neither anchored nor dropped
+    ok(self, self.update("tuser", None, {"full_name": "Rita R"}))  # a confirmed write of the row that names it
+    self.plugin._anchor_all_agreements()
+    self.assertEqual((set(self.anchors()), self.owed()), ({document_id}, {}))
 
   def test_a_refused_attach_whose_record_could_not_be_dropped_is_never_anchored(self):
     import extensions.business.cybersec.red_mesh.pentester_api_01 as api
@@ -605,9 +583,6 @@ class TestCertificates(_ProfileCase):
     self.assertEqual(len(self.owed()), 1)
     self.plugin._anchor_all_agreements()
     self.assertEqual((self.anchors(), len(self.owed())), ({}, 1))
-    with patch.object(api, "CERT_ATTACH_GRACE_SECONDS", 0):
-      self.plugin._anchor_all_agreements()
-    self.assertEqual((self.anchors(), self.owed()), ({}, {}))
 
   def test_an_account_with_twenty_anchors_in_a_day_still_uploads_and_is_anchored(self):
     self.queue_rows("tuser", 20)
