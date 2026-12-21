@@ -1,6 +1,7 @@
 import time as _time
 from datetime import datetime, timezone
 
+from ..attestation_v2.scan_events import record_stopped
 from ..constants import JOB_STATUS_STOPPED
 from ..models import WorkerProgress
 from .config import resolve_config_block
@@ -240,6 +241,7 @@ def reconcile_workers_from_live(owner, job_id, *, live_payloads=None, now=None, 
       worker_entry["error_class"] = live.error_class
       worker_entry["result"] = None
       job_specs["job_status"] = JOB_STATUS_STOPPED
+      record_stopped(owner, job_specs, stop_type="HARD", pass_nr=pass_nr)  # rides in the write below
       if "stop_info" not in job_specs:
         job_specs["stop_info"] = build_stop_info(owner, job_specs, "worker_error", "system", live_payloads=live_payloads)
       changed_workers.append(worker_addr)

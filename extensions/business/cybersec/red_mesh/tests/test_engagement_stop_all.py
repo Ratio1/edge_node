@@ -145,7 +145,7 @@ class TestEngagementStopAllService(unittest.TestCase):
     self.stop()
     marker = {key: self.row()[key] for key in STOP_ALL_KEYS}
     new = {"tenant_id": self.tenant, "engagement_id": "en_" + str(uuid4()), "supersedes": self.id,
-           "revoke_superseded": True, "created_by": "creator"}
+           "revoke_superseded": True, "created_by": "creator", "created_at": "2026-12-20T00:00:00+00:00"}
     self.service._finish_replacement(new)
     row = self.row()
     self.assertEqual((row["active"], {key: row[key] for key in STOP_ALL_KEYS}), (False, marker))

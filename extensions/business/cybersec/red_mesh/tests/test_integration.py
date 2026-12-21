@@ -1663,6 +1663,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin = MagicMock()
     plugin.cfg_instance_id = "test-instance"
     plugin.ee_addr = "node-A"
+    plugin.chainstore_hset.return_value = True  # a confirmed write, as the store answers
     return plugin
 
   def test_purge_finalized_collects_all_cids(self):
@@ -1811,6 +1812,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.side_effect = [True, Exception("disk error")]
 
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+    plugin.chainstore_hgetall.return_value = {}  # no signed-report rows: an unreadable store would keep the job instead
 
     result = _purge_job_service(plugin, "job-1")
     self.assertEqual(result["status"], "partial")
@@ -1839,11 +1841,18 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.return_value = True
 
     # Live hset has keys for this job and another
-    plugin.chainstore_hgetall.return_value = {
+    rows = {
       "job-1:node-A": {"progress": 100},
       "job-1:node-B": {"progress": 50},
       "job-2:node-C": {"progress": 30},
     }
+    plugin.chainstore_hgetall.side_effect = lambda *, hkey: {} if "report_" in hkey else dict(rows)  # the report stores hold no rows of this job
+
+    def confirmed_hset(*, hkey, key, value):  # a confirmed tombstone, and the row reads back gone
+      if value is None:
+        rows.pop(key, None)
+      return True
+    plugin.chainstore_hset.side_effect = confirmed_hset
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
 
     result = _purge_job_service(plugin, "job-1")
@@ -2007,6 +2016,7 @@ class TestPurgeAllJobs(unittest.TestCase):
         bucket.pop(key, None)
       else:
         bucket[key] = value
+      return True
 
     plugin.chainstore_hgetall.side_effect = _hgetall
     plugin.chainstore_hset.side_effect = _hset
@@ -3110,7 +3120,6 @@ class TestPhase16ScanMetrics(unittest.TestCase):
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
     plugin._summarize_worker_findings = MagicMock(return_value=(0, {}, []))
     plugin._get_job_config = MagicMock(return_value={})
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
     plugin._emit_timeline_event = MagicMock()

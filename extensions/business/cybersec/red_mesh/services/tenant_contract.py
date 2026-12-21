@@ -10,12 +10,15 @@ import hashlib
 from ..tenancy.ports import DocumentStoreError
 from ..tenancy.super_tenant_branding import LOGO_FORMATS, LOGO_MAX_BYTES, LOGO_MAX_HEIGHT, LOGO_MAX_WIDTH
 from .authorization_upload import AuthorizationUploadError, validate_document
+from .pdf_signature import NOT_PDF, SignatureRefused, verify_signed_pdf
 
 CONTRACT_KIND = "redmesh_tenant_contract"
 CONTRACT_FORMATS = ("application/pdf",)
 CERTIFICATE_KIND = "redmesh_account_certificate"
 CERTIFICATE_MAX_BYTES = 10 * 1024 * 1024
 _REF_FIELDS = ("sha256", "filename", "mime", "size_bytes", "uploaded_at", "uploaded_by")
+# RM-338: the tenant-draft slots that hold an agreement by name, so take only a signed PDF.
+SIGNED_SLOTS = ("contract", "framework_agreement")
 # The binding keys an envelope may carry (RM-109 drafts, RM-133 contract drafts); a resolver names
 # the ones it expects, the rest must be absent.
 _UNBOUND = {"draft_id": None, "engagement_draft_id": None, "tenant_id": None, "contract_id": None}
@@ -39,7 +42,7 @@ def contract_result(operation):
 
 def store_contract(documents, *, filename, content_b64, uploaded_by, now_fn=None):
   """Validate one contract (PDF only) and store it; return its document reference."""
-  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal=None,
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal=None, signed=True,
                 envelope_fields={"schema_version": "1.0"})
 
 
@@ -49,18 +52,22 @@ def store_draft_document(documents, *, draft_id, document_kind, filename, conten
 
   The envelope is the contract's at `schema_version` 1.1, naming the draft and the slot; the
   reference keeps the contract's key set (the slot it sits in names its kind). Any failed check is
-  `contract_invalid` for the contract slot and `document_invalid` for the other two.
+  `contract_invalid` for the contract slot and `document_invalid` for the other two. RM-338: the
+  `contract` and `framework_agreement` slots take only a signed PDF (the signature codes are named,
+  not folded into that refusal); `data_handling` is a schedule and stays ungated.
   """
   return _store(documents, filename, content_b64, uploaded_by, now_fn,
                 refusal="contract_invalid" if document_kind == "contract" else "document_invalid",
+                signed=document_kind in SIGNED_SLOTS,
                 envelope_fields={"schema_version": "1.1", "document_kind": document_kind, "draft_id": draft_id})
 
 
 def store_engagement_pack(documents, *, engagement_draft_id, filename, content_b64, uploaded_by, now_fn=None):
   """RM-109 phase 4. The signed engagement pack of an engagement draft, checked as a contract. The
   envelope is the 1.1 draft envelope naming the engagement draft and the `engagement_pack` slot; no
-  tenant draft or tenant is named, since none may exist yet. Any failed check is `document_invalid`."""
-  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="document_invalid",
+  tenant draft or tenant is named, since none may exist yet. Any failed check is `document_invalid`
+  (RM-338: but the named signature codes for an unsigned or non-PDF file)."""
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="document_invalid", signed=True,
                 envelope_fields={"schema_version": "1.1", "document_kind": "engagement_pack",
                                  "engagement_draft_id": engagement_draft_id})
 
@@ -69,8 +76,9 @@ def store_tenant_contract_document(documents, *, tenant_id, contract_id, filenam
                                    now_fn=None):
   """RM-133. The signed copy of a further contract of an active tenant (a contract draft), checked
   as a contract. The envelope is the 1.1 draft envelope naming the tenant and the contract id in the
-  `contract` slot (no `draft_id`): no other resolver accepts it. Any failed check is `contract_invalid`."""
-  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="contract_invalid",
+  `contract` slot (no `draft_id`): no other resolver accepts it. Any failed check is `contract_invalid`
+  (RM-338: but the named signature codes for an unsigned or non-PDF file)."""
+  return _store(documents, filename, content_b64, uploaded_by, now_fn, refusal="contract_invalid", signed=True,
                 envelope_fields={"schema_version": "1.1", "document_kind": "contract", "tenant_id": tenant_id,
                                  "contract_id": contract_id})
 
@@ -167,12 +175,38 @@ def image_size(raw, mime):
   return None
 
 
-def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, envelope_fields,
-           accepted=CONTRACT_FORMATS, kind=CONTRACT_KIND, max_bytes=None):
+def check_signed_pdf(document):
+  """RM-338. The signers of a validated agreement upload, or the refusal that stops it before storage:
+  `document_type_not_pdf` for an image, else the signature check (`pdf_signature.verify_signed_pdf`)."""
+  if document.mime != "application/pdf":
+    raise ContractRefused(400, NOT_PDF)
   try:
-    document = validate_document(filename, content_b64, accepted=accepted)
+    return verify_signed_pdf(document.raw)
+  except SignatureRefused as exc:
+    raise ContractRefused(exc.status_code, exc.error) from None
+
+
+def document_signer(documents, ref):
+  """RM-338. The signers recorded in the envelope behind a bound document reference: a list of
+  `{fingerprint, subject}`, or None for a file uploaded before the check (or one not gated). Read
+  once from the stored envelope; the file is never verified again. An envelope that cannot be read
+  raises (503), never None: an outage must not read as an unsigned file."""
+  if ref.get("store") != documents.name:
+    raise ContractRefused(503, "unavailable")
+  envelope = documents.get(ref["ref"])
+  if not isinstance(envelope, dict):
+    raise ContractRefused(503, "unavailable")
+  signer = envelope.get("signer")
+  return signer if isinstance(signer, list) else None
+
+
+def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, envelope_fields,
+           accepted=CONTRACT_FORMATS, kind=CONTRACT_KIND, max_bytes=None, signed=False):
+  try:
+    document = validate_document(filename, content_b64, accepted=None if signed else accepted)
   except AuthorizationUploadError as exc:
-    raise ContractRefused(400, refusal or exc.code) from None
+    raise ContractRefused(400, NOT_PDF if signed and exc.code == "bad_mime" else refusal or exc.code) from None
+  signer = check_signed_pdf(document) if signed else None
   if max_bytes is not None and document.size_bytes > max_bytes:
     raise ContractRefused(400, refusal or "too_large")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()
@@ -182,6 +216,8 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
     "uploaded_at": uploaded_at, "uploaded_by": uploaded_by,
     "content_b64": content_b64 if isinstance(content_b64, str) else "",
   }
+  if signer is not None:
+    envelope["signer"] = signer
   ref = documents.put(envelope)
   return {"store": documents.name, "ref": ref, **{key: envelope[key] for key in _REF_FIELDS}}
 

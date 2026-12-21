@@ -56,6 +56,20 @@ class ReportReviewState:
   reviewer_signature: str | None = None
   reviewer_org: str | None = None
   self_approved: bool | None = None
+  # RM-335 R1 kind 13: written by the decision from its job read, so the verdict anchor needs no job record. A row
+  # without them owes no anchor (written before attestation v2).
+  attest_owed: bool | None = None
+  tenant_id: str | None = None
+  launcher: str | None = None
+  item_type: str | None = None
+  # RM-345: the reviewer's signed PDF of this decision (optional). The file is in R1FS; the row keeps its pointer and
+  # fingerprint, and the verdict anchor names the file by `reviewed_sha256`.
+  reviewed_cid: str | None = None
+  reviewed_sha256: str | None = None
+  reviewed_filename: str | None = None
+  reviewed_size: int | None = None
+  reviewed_at: str | None = None
+  reviewed_on_verdict: bool | None = None  # True: filed with the decision (its verdict anchor names the file); else a later upload
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -85,6 +99,16 @@ class ReportReviewState:
       reviewer_signature=_optional_text(payload.get("reviewer_signature")),
       reviewer_org=_optional_text(payload.get("reviewer_org")),
       self_approved=payload["self_approved"] if type(payload.get("self_approved")) is bool else None,
+      attest_owed=payload["attest_owed"] if type(payload.get("attest_owed")) is bool else None,
+      tenant_id=_optional_text(payload.get("tenant_id")),
+      launcher=_optional_text(payload.get("launcher")),
+      item_type=payload.get("item_type") if payload.get("item_type") in ("greybox", "blackbox") else None,
+      reviewed_cid=_optional_text(payload.get("reviewed_cid")),
+      reviewed_sha256=_optional_text(payload.get("reviewed_sha256")),
+      reviewed_filename=_optional_text(payload.get("reviewed_filename")),
+      reviewed_size=_int_at_least_zero(payload["reviewed_size"]) if type(payload.get("reviewed_size")) is int else None,
+      reviewed_at=_optional_text(payload.get("reviewed_at")),
+      reviewed_on_verdict=payload["reviewed_on_verdict"] if type(payload.get("reviewed_on_verdict")) is bool else None,
     )
 
 

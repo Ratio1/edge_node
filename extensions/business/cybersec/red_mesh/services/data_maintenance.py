@@ -14,7 +14,6 @@ encrypts on every add with a random nonce under a random file name, so it can ne
 stored bytes nor give a restored file its old CID.
 """
 import base64
-from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -22,10 +21,14 @@ import re
 import subprocess
 import tempfile
 
+from ..attestation_v2.body import activation_key, document_key, is_v2
+from ..attestation_v2.outbox import ERASABLE, attestation_secret, is_owed, known_anchor
 from ..constants import JOB_STATUS_FAILED, JOB_STATUS_FINALIZED, JOB_STATUS_STOPPED
+from ..repositories import JobStateRepository
 from ..tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from ..tenancy.adapters.cstore_compliance import CstoreComplianceStore
 from ..tenancy.compliance import KIND as ASSESSMENT_KIND
+from ..tenancy.engagement_drafts import GENERATED_PACK_TITLE, SIGNED_PACK_TITLE
 from ..tenancy.adapters.cstore_identity import CstoreAuthAccountReader
 from ..tenancy.execution import BINDING_SCHEMA_VERSION, ExecutionBinding
 from ..tenancy.super_tenant_integrations import KIND as INTEGRATION_OVERRIDE_KIND, withheld_for_backup
@@ -63,6 +66,9 @@ _PER_JOB = (
   (":rulebook_review:submissions", dict, True),
   (":report_review", dict, True),
   (":report_review:audit", list, False),
+  # RM-340: the signed report revisions (`cid` is the stored file) and the hashes of downloaded reports.
+  (":report_signed", dict, True),
+  (":report_hash", list, True),
 )
 # RM-133: `tenant_contract_draft` is keyed `(tenant_id, contract_id)` and takes the generic related-tenant rule.
 # RM-139: the tenant `integration` kind is retired: its rows classify old and are never restored.
@@ -78,6 +84,8 @@ _INLINE_CREDENTIALS = frozenset({
   "regular_bearer_token", "regular_api_key", "regular_bearer_refresh_token", "gateway_api_key",
   "gateway_bearer_token", "gateway_bearer_refresh_token", "target_config_secrets", "weak_candidates"})
 _ENGAGEMENT_V1_FIELDS = ("engagement_kind", "roe_document", "authorization_document")
+# RM-335 A4: rows a restore writes only on the job's launcher, under the lock their writer and the purge hold.
+_LAUNCHER_ROWS = {":report_review": "report_review", ":report_signed": "report_signed"}
 
 
 class MaintenanceError(Exception):
@@ -97,6 +105,46 @@ def _tenancy_kind(field):
   except (ValueError, RecursionError):
     return None
   return decoded[0] if isinstance(decoded, list) and decoded and isinstance(decoded[0], str) else None
+
+
+def agreement_keys(kind, ids, value):
+  """RM-335 R5e: the owed event keys (spec §1 kinds 1-9) an agreement row sources, as `agreement_events` derives
+  them; [] for none, None when the row alone cannot tell (L13: the row is then kept).
+
+  simplicity: a tenant row holding a contract, and a file bound to a draft parent, need rows that may be gone to
+  decide; both count as owed until their anchors exist. Revisit if such rows pile up in a cleanup."""
+  if kind not in ("tenant", "engagement", "supporting_document"):
+    return []
+  if not isinstance(value, dict):
+    return None
+  try:
+    if kind == "tenant":
+      return [] if value.get("contract") is None else None
+    tenant_id, owner_id = ids[0], ids[1]
+    if kind == "supporting_document":
+      on_draft = value.get("on_draft") is True
+      if not on_draft and not is_v2(value["uploaded_at"]):
+        return []
+      keys = [document_key(owner_id, ids[2], "activated" if on_draft else "uploaded")]
+      return keys + ([document_key(owner_id, ids[2], "withdrawn")] if value["withdrawn"] is not None else [])
+    if not is_v2(value.get("committed_at") or value["created_at"]):
+      return []
+    documents = value["documents"]
+    pack = next((doc for doc in documents if doc["kind"] == "agreement" and doc["title"] == SIGNED_PACK_TITLE), None)
+    keys = [activation_key(tenant_id, owner_id, 1)]  # body._ENGAGEMENT_VERSION
+    keys += [document_key(owner_id, doc["document_id"], "activated") for doc in documents
+             if doc is not pack and doc["title"] != GENERATED_PACK_TITLE]
+    keys += [f"{tenant_id}:{owner_id}:{step['event']}:{step['at']}" for step in value.get("suspension_log", [])]
+    return keys + ([f"{tenant_id}:{owner_id}:revoked:1"] if not value["active"] else [])
+  except (KeyError, TypeError, IndexError, AttributeError):
+    return None
+
+
+def erasable(value):
+  """RM-335 A4: an outbox value `erase_person` could have removed: an owed record or an unanchored row naming an
+  account."""
+  return isinstance(value, dict) and value.get("account_id") is not None and (
+    is_owed(value) or value.get("status") in ERASABLE)
 
 
 def row_sha256(value):
@@ -159,6 +207,7 @@ class Inventory:
     self._ledgers = None
     # Files this request deleted: another old row that shares one does not delete it again.
     self.deleted = set()
+    self._owed = {}
 
   # -- registry ---------------------------------------------------------------------------------
 
@@ -166,6 +215,7 @@ class Inventory:
     """Record what a fresh read or a delete found, so the rest of the request sees it."""
     self.rows(hkey)[field] = value
     self._files.pop((hkey, field), None)
+    self._owed.pop((hkey, field), None)
     if hkey == self._tenancy_hkey:
       self._tenancy = None
       self._live = None
@@ -266,6 +316,9 @@ class Inventory:
     names.extend(f"{self._instance}:integrations:{tenant}" for tenant in self.tenant_ids())
     for tenant in self.tenant_ids():
       names.extend([f"{self._instance}:triage:t:{tenant}", f"{self._instance}:triage:audit:{tenant}"])
+    names.append(f"{self._instance}:attest:rows")  # RM-337: every anchor row of the deployment, a deleted tenant's too
+    names.append(f"{self._instance}:attest:sender")  # RM-345: the lease of the node that sends the anchors
+    names.append(f"{self._instance}:demo:attest")  # RM-345: each Demo (job, event) already sent
     # RM-127: each node's self-published public IP, keyed by the node's address.
     names.append(f"{self._instance}:node_info")
     names.extend([self._tenancy_hkey, self._compliance_hkey, self._account_hkey])
@@ -323,6 +376,27 @@ class Inventory:
 
   def is_job_hkey(self, hkey):
     return hkey == self._instance
+
+  def anchors_owed(self, hkey, field, value):
+    """RM-335 R5e: True when this agreement row sources an owed anchor that has not passed the release check (R3),
+    or the row alone cannot tell (L13). Without a deployment key nothing is owed (ruling 2026-12-21)."""
+    if hkey != self._tenancy_hkey or value is None:
+      return False
+    if (hkey, field) not in self._owed:
+      kind, ids = next(((k, i) for name, k, i, _ in self._tenancy_fields() if name == field), (None, None))
+      keys = agreement_keys(kind, ids, value)
+      if keys == [] or attestation_secret(self._owner) is None:
+        owed = False
+      elif keys is None:
+        owed = True
+      else:
+        store = JobStateRepository(self._owner)
+        try:
+          owed = any(known_anchor(self._owner, ids[0], key, store.get_attest(ids[0], key)) is None for key in keys)
+        except Exception:  # noqa: BLE001 - no read, no release: the row and its files stay
+          owed = True
+      self._owed[(hkey, field)] = owed
+    return self._owed[(hkey, field)]
 
   # -- classification ---------------------------------------------------------------------------
 
@@ -485,6 +559,12 @@ class Inventory:
     triage = self._triage_tenant(hkey)
     if triage:
       return self._triage_class(*triage, field, value)
+    if hkey == f"{self._instance}:attest:rows":
+      return (CURRENT, "") if isinstance(value, dict) else (OLD, "unrecognized")
+    if hkey == f"{self._instance}:attest:sender":  # RM-345: the sender lease
+      return (CURRENT, "") if field == "lease" and isinstance(value, dict) else (OLD, "unrecognized")
+    if hkey == f"{self._instance}:demo:attest":  # RM-345: a Demo (job, event) already sent
+      return (CURRENT, "") if isinstance(value, dict) and value.get("tx_hash") else (OLD, "unrecognized")
     if hkey == f"{self._instance}:node_info":
       return (CURRENT, "") if isinstance(value, dict) and set(value) == {"ip", "published_at"} else (OLD, "unrecognized")
     if hkey in self.ledgers():
@@ -612,7 +692,8 @@ class Inventory:
 
     Computed once per request. `complete` is False when a current row's file list could not be
     read in full: a file only it names might then be missing here, so nothing with files is
-    deleted. An integration status row only remembers the last file it delivered and does not own
+    deleted. RM-335 R5e: an agreement row whose owed anchors are not confirmed keeps its files too, so a
+    document another row shares stays while one of them still owes an anchor. An integration status row only remembers the last file it delivered and does not own
     it (`purge_job` deletes such files too), so it keeps nothing.
     """
     if self._kept is None:
@@ -622,7 +703,8 @@ class Inventory:
           continue
         for field, value in self.rows(hkey).items():
           if value is None or (self.classify(hkey, field, value)[0] != CURRENT
-                               and not self._job_running(hkey, field)):
+                               and not self._job_running(hkey, field)
+                               and not self.anchors_owed(hkey, field, value)):
             continue
           found, whole = self.files(hkey, field, value)
           kept.update(item["cid"] for item in found)
@@ -815,8 +897,10 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
 
   Each target is exactly one row: a job's other rows are targets of their own, each with the hash
   the operator saw. `delete_file(cid)` returns True when the file is gone; `job_lock(job_id)` is
-  the context manager `purge_job` serializes on, held for every row of a job.
+  `control.deleting_job_sources` (PURGE-1), held for every row of a job: a job owing an anchor that cannot be
+  written keeps its rows (`partial`).
   """
+  from .control import AnchorsOwed, JobLauncherMismatch  # lazy: control imports the services package
   targets = _checked_targets(targets)
   outcomes = []
   for target in targets:
@@ -829,8 +913,13 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
     if job_id is None:
       outcomes.append(_clean_row(owner, inventory, target, delete_file))
     else:
-      with job_lock(job_id):
-        outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
+      try:
+        with job_lock(job_id):
+          outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
+      except AnchorsOwed as exc:
+        outcome = "job_launcher_mismatch" if isinstance(exc, JobLauncherMismatch) else "partial"
+        outcomes.append({"hkey": hkey, "field": field, "outcome": outcome,
+                         "files_deleted": 0, "files_kept": 0, "files_unverified": 0})
   return {"outcomes": outcomes}
 
 
@@ -846,10 +935,15 @@ def _clean_row(owner, inventory, target, delete_file, job_id=None):
     return {**result, "outcome": "changed"}
   if inventory.classify(hkey, field, value)[0] not in (OLD, ORPHAN):
     return {**result, "outcome": "not_old"}
+  if inventory.anchors_owed(hkey, field, value):
+    return {**result, "outcome": "anchors_owed"}
   if job_id is not None:
+    from .control import source_row_released  # lazy: control imports the services package
     job = owner.chainstore_hget(hkey=inventory.instance(), key=job_id)
     if job is not None and not job_is_terminal(job):
       return {**result, "outcome": "running"}
+    if not source_row_released(owner, job_id, hkey, field, value):  # R3 on the row this tombstone drops
+      return {**result, "outcome": "anchors_owed"}
   found, complete = inventory.files(hkey, field, value)
   if not complete:
     return {**result, "outcome": "files_unknown"}
@@ -898,15 +992,40 @@ def maintain_ledgers(owner, inventory, artifacts, now):
   return {"outcomes": outcomes}
 
 
-def _is_pruned_triage_audit(owner, inventory, listed, hkey, field):
-  """A triage audit entry the prune tombstoned: the field is listed but reads None. A backup taken before the
-  prune must not bring it back outside the kept window."""
-  triage = inventory._triage_tenant(hkey)
-  if triage is None or triage[0] != "audit":
-    return False
+def _is_tombstoned(owner, listed, hkey, field):
+  """The field is listed but reads None: a delete wrote its tombstone."""
   if hkey not in listed:
     listed[hkey] = set(owner.chainstore_hkeys(hkey=hkey) or [])
   return field in listed[hkey] and owner.chainstore_hget(hkey=hkey, key=field) is None
+
+
+def _is_pruned_triage_audit(owner, inventory, listed, hkey, field):
+  """A triage audit entry the prune tombstoned. A backup taken before the prune must not bring it back outside the
+  kept window."""
+  triage = inventory._triage_tenant(hkey)
+  return triage is not None and triage[0] == "audit" and _is_tombstoned(owner, listed, hkey, field)
+
+
+def _write_back(owner, inventory, hkey, field, value):
+  stored = owner.chainstore_hget(hkey=hkey, key=field)
+  if stored is not None:
+    return "same" if inventory.row_hash(hkey, field, stored) == inventory.row_hash(hkey, field, value) else "conflict"
+  owner.chainstore_hset(hkey=hkey, key=field, value=value)
+  return "written"
+
+
+def _restore_job_row(owner, inventory, listed, hkey, field, value, scope):
+  """RM-335 A4 (R5c, R10): a verdict or signed-report row is written back only on its job's launcher (the job record,
+  else the row's copy), under the lock its writer and the purge hold, and never over a purge's tombstone."""
+  from .control import _foreign_launcher_error, _job_repo  # lazy: control imports the services package
+  from .rulebook_assessment import _submission_lock
+  job_id = inventory.job_of(hkey, field)
+  with _submission_lock(owner, job_id, scope):
+    job = _job_repo(owner).get_job(job_id)
+    if (_foreign_launcher_error(owner, job_id, job if isinstance(job, dict) else value, "restore")
+        or _is_tombstoned(owner, listed, hkey, field)):
+      return "refused"
+    return _write_back(owner, inventory, hkey, field, value)
 
 
 def restore_records(owner, inventory, rows):
@@ -918,40 +1037,30 @@ def restore_records(owner, inventory, rows):
         or not isinstance(row["hkey"], str) or not isinstance(row["field"], str)
         or not row["field"] or row["value"] is None):
       raise MaintenanceError(400, "invalid_request")
-  tombstoned = {}  # audit hkey -> its fields as listed: a listed field that reads None was pruned
+  tombstoned = {}  # hkey -> its fields as listed: a listed field that reads None was deleted
+  instance = inventory.instance()
   for row in rows:
     hkey, field, value = row["hkey"], row["field"], row["value"]
-    outcome = "written"
+    scope = next((name for suffix, name in _LAUNCHER_ROWS.items() if hkey == instance + suffix), None)
     if (not inventory.accepts(hkey) or inventory.is_retired_field(hkey, field)
         or inventory.is_unreadable_override(hkey, field, value)
         or inventory.is_mismatched_triage(hkey, field, value)
-        or _is_pruned_triage_audit(owner, inventory, tombstoned, hkey, field)):
+        or _is_pruned_triage_audit(owner, inventory, tombstoned, hkey, field)
+        or hkey == f"{instance}:attest:rows" and erasable(value)):  # RM-335 A4: never undo an erasure
       outcome = "refused"
+    elif scope is not None:
+      outcome = _restore_job_row(owner, inventory, tombstoned, hkey, field, value, scope)
     else:
-      stored = owner.chainstore_hget(hkey=hkey, key=field)
-      if stored is not None:
-        same = inventory.row_hash(hkey, field, stored) == inventory.row_hash(hkey, field, value)
-        outcome = "same" if same else "conflict"
-      else:
-        owner.chainstore_hset(hkey=hkey, key=field, value=value)
+      outcome = _write_back(owner, inventory, hkey, field, value)
     outcomes.append({"hkey": hkey, "field": field, "outcome": outcome})
   return {"outcomes": outcomes}
 
 
 # -- endpoint glue -------------------------------------------------------------------------------
 
-@contextmanager
-def _purge_lock(owner, job_id):
-  """The locks `purge_job` holds: every rulebook review mutation of the job waits."""
-  from .rulebook_assessment import _submission_lock, list_rulebook_profiles
-  with ExitStack() as stack:
-    for profile in sorted(list_rulebook_profiles(), key=lambda item: item["profile_id"]):
-      stack.enter_context(_submission_lock(owner, job_id, profile["profile_id"]))
-    yield
-
-
 def run(owner, namespace, operation, **arguments):
   """One authorized maintenance call, in the tenant-administration envelope."""
+  from .control import deleting_job_sources  # lazy: control imports the services package
   def ipfs_home():
     return getattr(getattr(owner, "r1fs", None), "ipfs_home", None) or os.environ.get("IPFS_PATH")
 
@@ -977,7 +1086,7 @@ def run(owner, namespace, operation, **arguments):
       if arguments.pop("confirm", None) is not True:
         raise MaintenanceError(400, "invalid_request")
       data = cleanup(owner, inventory(), arguments["targets"], delete_file,
-                     lambda job_id: _purge_lock(owner, job_id))
+                     lambda job_id: deleting_job_sources(owner, job_id))
     elif operation == "restore_file":
       data = write_stored_file(ipfs_home=ipfs_home(), **arguments)
     elif operation == "restore_records":

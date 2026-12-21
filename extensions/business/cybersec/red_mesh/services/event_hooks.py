@@ -7,7 +7,6 @@ from .config import (IntegrationOverrideUnavailable, get_event_export_config,
                      get_suricata_correlation_config, get_wazuh_export_config)
 from .event_builder import (
   build_assessment_window,
-  build_attestation_event,
   build_export_status_event,
   build_finding_event,
   build_lifecycle_event,
@@ -173,9 +172,6 @@ def _record_job_soc_status(owner, job_specs, event, result):
   if event_type.startswith("redmesh.export."):
     status["last_siem_export_status"] = result.get("status")
     status["last_siem_export_event_id"] = event.get("event_id")
-  if event_type.startswith("redmesh.attestation."):
-    status["last_attestation_event_status"] = result.get("status")
-    status["last_attestation_event_id"] = event.get("event_id")
 
   # An unreadable override is a storage state, not a delivery failure: recording it as one would
   # accrue a failure signature and eventually a cooldown for something that never attempted to send.
@@ -461,23 +457,5 @@ def emit_export_status_event(owner, job_specs, *, adapter_type, status, pass_nr=
     pass_nr=pass_nr,
     destination_label=destination_label,
     artifact_refs=artifact_refs,
-  )
-  return emit_redmesh_event(owner, job_specs, event)
-
-
-def emit_attestation_status_event(owner, job_specs, *, state, network=None, tx_hash=None, pass_nr=None):
-  secret, error = _event_export_secret(owner)
-  if error:
-    record_integration_status(owner, "wazuh", outcome="failure", error_class=error)
-    return _skip_result(error)
-  event = build_attestation_event(
-    job_specs,
-    state=state,
-    hmac_secret=secret,
-    tenant_id=_tenant_id(owner),
-    environment=_environment(owner),
-    network=network,
-    tx_hash=tx_hash,
-    pass_nr=pass_nr,
   )
   return emit_redmesh_event(owner, job_specs, event)

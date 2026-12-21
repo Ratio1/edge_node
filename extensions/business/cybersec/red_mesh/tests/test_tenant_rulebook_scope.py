@@ -10,12 +10,14 @@ The gates differ across the group, which is the point of the matrix: `reports:vi
 reads (every member), `reports:export` for the mutations (not a tenant_user), and `evidence:read`
 for raw evidence (platform roles only, so the owning tenant's own administrator is refused).
 """
+import base64
 from uuid import uuid4
 
 import pytest
 
 from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer, read_endpoint_fixture
 from .contract_fixture import contract_terms
+from .report_pdf_fixture import build_report, sign
 
 PROFILE = "nis2.eu_baseline.v1"
 
@@ -35,6 +37,7 @@ MUTATIONS = (
   ("correlate_suricata_eve", {"eve_jsonl": "{}"}),
   ("approve_report", {"expected_review_revision": 0}),
   ("reject_report", {"expected_review_revision": 0, "note": "no"}),
+  ("upload_reviewed_report", {"pdf_b64": base64.b64encode(sign(build_report())).decode(), "pdf_name": "reviewed.pdf"}),
 )
 EVIDENCE = (("get_raw_model_test_evidence", {}),)
 # The typed rulebook artifact read answers 404 for a CID the job does not record, so its
