@@ -1098,7 +1098,7 @@ class TenantAdministrationService:
       return "engagement_not_found"
     return self._end_reason(tenant_id, self.store.get("engagement", tenant_id, engagement_id))
 
-  def attestation_facts(self, tenant_id, written=None):
+  def attestation_facts(self, tenant_id, written=None, written_document=None):
     """RM-339: the committed agreement rows one tenant's anchors derive from (`attestation_v2.body.agreement_events`).
 
     System-internal like `engagement_end_reason`, no authorization and no document read: it answers stored
@@ -1106,7 +1106,8 @@ class TenantAdministrationService:
     listed only once its block is on the tenant row, an engagement only once its row exists, so a draft
     parent has no entry. The signed engagement pack and the generated one are set apart from its documents:
     the signed pack is the engagement's own `document_sha256`, the generated one is never anchored.
-    `written` (RM-335 R2a), an engagement record a request just put, stands in for that engagement's stored row.
+    `written` (RM-335 R2a), an engagement record a request just put, stands in for that engagement's stored row;
+    `written_document`, a supporting row a request is about to put, for that file's stored row.
     RM-335 R5d: a tenant marked `deleting` is listed, so its delete can settle; a missing row raises, never empty facts."""
     tenant = self.store.get("tenant", tenant_id)
     if not isinstance(tenant, dict):
@@ -1143,7 +1144,10 @@ class TenantAdministrationService:
         "active": row["active"], "revoked_at": row.get("revoked_at"), "suspension_log": row.get("suspension_log", [])})
       owners.append(row["engagement_id"])
     for owner_id in owners:
-      for row in self.store.list_supporting_documents(tenant_id, owner_id):
+      rows = self.store.list_supporting_documents(tenant_id, owner_id)
+      if written_document is not None and written_document["owner_id"] == owner_id:
+        rows = [row for row in rows if row["document_id"] != written_document["document_id"]] + [written_document]
+      for row in rows:
         facts["supporting"].append({"owner_id": owner_id, "document_id": row["document_id"], "kind": row["document_kind"],
                                     "ref": supporting_documents.doc_ref(row),
                                     "uploaded_at": row["uploaded_at"], "withdrawn": row["withdrawn"],
@@ -1880,8 +1884,11 @@ class TenantAdministrationService:
             "replayed": False, "ref": row["ref"]}
 
   @_endpoint
-  def withdraw_supporting_document(self, actor, tenant_id, owner_id, document_id, reason):
-    """Withdraw once: a repeat answers the row and the plugin audits nothing. The file stays."""
+  def withdraw_supporting_document(self, actor, tenant_id, owner_id, document_id, reason, owe=None):
+    """Withdraw once: a repeat answers the row and the plugin audits nothing. The file stays.
+    RM-335 R2a: `owe(record)`, given, durably records the withdrawal's owed anchor before the row is put (it raises
+    to refuse: then nothing is written) and answers `attach`, called once the put landed. So a tenant delete that
+    tombstones the row after it never loses the anchor."""
     _, account = self._supporting_owner(actor, tenant_id, owner_id, "engagements:create")
     row = self._supporting_row(tenant_id, owner_id, document_id)
     replayed = row["withdrawn"] is not None
@@ -1890,7 +1897,10 @@ class TenantAdministrationService:
         withdrawn = supporting_documents.withdraw(row, reason, account.account_id, datetime.now(timezone.utc).isoformat())
       except (ValueError, TypeError):
         raise AdministrationDenied(400, "invalid_request") from None
+      attach = owe(withdrawn) if owe is not None else None
       self.store.put("supporting_document", tenant_id, owner_id, document_id, record=withdrawn)
+      if attach is not None:
+        attach()
       row = self.store.get("supporting_document", tenant_id, owner_id, document_id)
     return {"document": supporting_documents.dto(row, True, True), "replayed": replayed}
 

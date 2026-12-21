@@ -86,6 +86,10 @@
       ]
     },
     {
+      "code": "anchor_conflict",
+      "params": []
+    },
+    {
       "code": "anonymous_credentials_refused",
       "params": []
     },

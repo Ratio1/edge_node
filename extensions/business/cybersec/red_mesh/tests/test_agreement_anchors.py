@@ -28,7 +28,7 @@ from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.attestation_v2 import anchor_event, read_body
 from extensions.business.cybersec.red_mesh.attestation_v2.body import ATTEST_V2_CUTOFF, agreement_events, is_v2
-from extensions.business.cybersec.red_mesh.attestation_v2.outbox import drain
+from extensions.business.cybersec.red_mesh.attestation_v2.outbox import drain, is_owed, owed_event
 from extensions.business.cybersec.red_mesh.attestation_v2.sink import FakeAnchorSink, SinkReverted
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy import engagement_drafts, supporting_documents
@@ -73,8 +73,14 @@ class _AnchorCase(_SupportingCase):
     self.r1fs = self.plugin.r1fs
 
   def outbox(self, tenant_id):
-    """The tenant's anchor rows by event key, as stored."""
-    return JobStateRepository(self.plugin).list_attest(tenant_id)
+    """The tenant's anchor rows by event key, as stored (an owed record, the intent of a row to come, left out)."""
+    return {key: value for key, value in JobStateRepository(self.plugin).list_attest(tenant_id).items()
+            if not is_owed(value)}
+
+  def intents(self, tenant_id):
+    """The tenant's attached owed events by event key: what the anchor pass writes rows for."""
+    return {key: owed_event(value) for key, value in JobStateRepository(self.plugin).list_attest(tenant_id).items()
+            if owed_event(value) is not None}
 
   def anchored(self, tenant_id):
     """Every anchor as (event, item, subject), sorted."""
@@ -435,6 +441,36 @@ class TestLifecycleAnchors(_AnchorCase):
     self.plugin._anchor_all_agreements()
     self.assertIn(lifecycle_key(self.repo.get("engagement", tenant_id, engagement_id)), self.keys(tenant_id))
 
+  def held_anchor_threads(self):
+    """Every anchor-request thread of the node taken, as by requests whose R1FS calls hang."""
+    slots = threading.BoundedSemaphore(type(self.plugin)._ANCHOR_REQUEST_THREADS)
+    while slots.acquire(blocking=False):
+      pass
+    return patch.dict(self.plugin.__dict__, {"_anchor_request_slots": slots})
+
+  def test_a_suspend_answered_with_every_anchor_thread_held_records_its_intent_and_survives_a_racing_overwrite(self):
+    tenant_id, engagement_id, activation = self.tenant_with_engagement()
+    written = []
+    with self.held_anchor_threads(), racing_overwrite(written):
+      ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))
+    step = lifecycle_key(written[0])
+    self.assertNotIn("suspended", self.repo.get("engagement", tenant_id, engagement_id))  # the row lost the step
+    self.assertIn(step, self.intents(tenant_id))  # acknowledged only after its intent was recorded
+    self.assertNotIn(step, self.keys(tenant_id))
+    self.plugin._anchor_all_agreements()
+    self.assertEqual(self.body(tenant_id, step)["payload"], {"depends_on": self.hash_of(tenant_id, activation)})
+    self.assertNotIn(step, self.intents(tenant_id))
+
+  def test_a_suspend_whose_intent_cannot_be_recorded_with_every_anchor_thread_held_answers_503(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    with self.held_anchor_threads(), patch(PLUGIN + ".record_owed", side_effect=AttestationStoreError("unconfirmed")):
+      refused(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"), 503, "unavailable")
+    # owner Q8: the suspend took effect; its step stays owed by the row, and the replay records the intent
+    self.assertTrue(self.repo.get("engagement", tenant_id, engagement_id)["suspended"])
+    with self.held_anchor_threads():
+      self.assertTrue(ok(self, self.plugin.suspend_engagement(self.actor, tenant_id, engagement_id, "pause"))["replayed"])
+    self.assertIn(lifecycle_key(self.repo.get("engagement", tenant_id, engagement_id)), self.intents(tenant_id))
+
   def test_a_dropped_step_whose_anchor_is_refused_answers_503_and_a_fresh_retry_anchors_one_step(self):
     for name in ("suspend_engagement", "stop_engagement_jobs"):
       with self.subTest(handler=name):
@@ -561,11 +597,14 @@ class TestLifecycleAnchors(_AnchorCase):
         with patch.object(JobStateRepository, "put_attest", side_effect=AttestationStoreError("unconfirmed")):
           refused(self, call(), 503, "unavailable")
         once = plain()[audited:]
-        if name not in ("activate_tenant", "stop_engagement_jobs"):  # the two that log no audit event of their own
+        if name == "withdraw_supporting_document":  # its intent is recorded before the row: nothing was committed
+          self.assertEqual(once, [])
+        elif name not in ("activate_tenant", "stop_engagement_jobs"):  # the two that log no audit event of their own
           self.assertTrue(once)  # the change is audited before the anchors, so the 503 cannot skip it
         retried = call()
         self.assertTrue(retried.get("success"), retried)
-        self.assertEqual(plain()[audited:], once)  # the retry is a replay: audited once
+        once = once or plain()[audited:]
+        self.assertEqual(plain()[audited:], once)  # audited once whichever call committed
         tenant_id = tenant_id or retried["data"]["tenantId"]
         owed = {event["key"] for event in agreement_events(self.plugin._execution_service().attestation_facts(tenant_id))}
         self.assertTrue(owed)
@@ -736,7 +775,8 @@ class TestLifecycleAnchors(_AnchorCase):
 
     def unconfirmed(store, tenant, key, value):
       real(store, tenant, key, value)  # visible here, as after a peer timeout
-      raise AttestationStoreError("not confirmed")
+      if not is_owed(value):  # the request's intent is confirmed; its anchor row is not
+        raise AttestationStoreError("not confirmed")
     with patch.object(JobStateRepository, "put_attest", unconfirmed):
       refused(self, self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"), 503, "unavailable")
     self.assertIn(revoke, self.keys(tenant_id))  # stored here, not trusted
@@ -894,6 +934,27 @@ class TestSupportingAnchors(_AnchorCase):
     upload = "%s:%s:uploaded:1" % (engagement_id, reply["document"]["documentId"])
     self.assertEqual(self.body(tenant_id, upload)["payload"]["file_sha256"], other["sha256"])
     self.assertIsNone(self.documents.get(mine[0]))  # this node's file, named by no row, is gone
+
+  def test_a_withdrawal_of_a_file_stored_under_another_files_upload_anchor_is_refused_and_never_linked_to_it(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    request_id = str(uuid4())
+    first = ok(self, self.add(tenant_id, engagement_id, PNG_A, request_id=request_id))["document"]
+    node, self.plugin = self.plugin, self.other_node()
+    try:
+      with self.stale_lookup():  # the stored row holds PNG_B now, under PNG_A's upload anchor
+        refused(self, self.add(tenant_id, engagement_id, PNG_B, request_id=request_id), 409, "anchor_conflict")
+    finally:
+      self.plugin = node
+    document_id, withdrawal = first["documentId"], "%s:%s:withdrawn:1" % (engagement_id, first["documentId"])
+    refused(self, self.withdraw(tenant_id, engagement_id, document_id), 409, "anchor_conflict")
+    self.assertIsNone(self.repo.get("supporting_document", tenant_id, engagement_id, document_id)["withdrawn"])
+    self.assertNotIn(withdrawal, JobStateRepository(self.plugin).list_attest(tenant_id))  # no intent either
+    row = self.repo.get("supporting_document", tenant_id, engagement_id, document_id)  # withdrawn by a path without the check
+    self.repo.put("supporting_document", tenant_id, engagement_id, document_id, record=supporting_documents.withdraw(
+      row, "Superseded", self.actor["account_id"], datetime.now(timezone.utc).isoformat()))
+    self.plugin._anchor_all_agreements()
+    self.assertNotIn(withdrawal, self.keys(tenant_id))
+    self.assertIn(withdrawal, self.failed_keys())
 
   def test_a_malformed_outbox_row_is_written_whole_again_and_never_fails_a_withdrawal(self):
     tenant_id, engagement_id, _ = self.tenant_with_engagement()
@@ -1313,6 +1374,44 @@ class TestTenantDeleteSettlesAgreements(_AnchorCase):
       ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
     self.assertIn(withdrawal, self.keys(tenant_id))
     self.assertIsNone(self.repo.get("tenant", tenant_id))
+
+  def test_a_withdrawal_committed_between_the_deletes_row_read_and_its_tombstone_is_anchored_from_its_intent(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    document_id = ok(self, self.add(tenant_id, engagement_id, PNG_A))["document"]["documentId"]
+    upload, withdrawal = ("%s:%s:%s:1" % (engagement_id, document_id, event) for event in ("uploaded", "withdrawn"))
+    real_delete, landed = CstoreTenantAdministrationStore.delete, []
+    def delete(store, kind, *ids):  # another node's withdrawal, authorized before the mark, commits right here
+      if kind == "supporting_document" and not landed:
+        row = real_get(store, kind, *ids)
+        record = supporting_documents.withdraw(row, "Superseded", self.actor["account_id"],
+                                               datetime.now(timezone.utc).isoformat())
+        attach = self.plugin._owe_withdrawal(tenant_id, engagement_id, document_id)(record)  # the handler's hook
+        real_put(store, kind, *ids, record=record)
+        attach()
+        landed.append(record)
+      return real_delete(store, kind, *ids)
+    real_get, real_put = CstoreTenantAdministrationStore.get, CstoreTenantAdministrationStore.put
+    with patch.object(CstoreTenantAdministrationStore, "delete", delete):
+      ok(self, self.plugin.delete_tenant(self.actor, tenant_id))
+    self.assertTrue(landed)
+    self.assertIsNone(self.repo.get("tenant", tenant_id))
+    self.assertIn(withdrawal, self.intents(tenant_id))
+    # the withdrawing request's own pass, after the tombstone: it anchors the intent, then answers 503 (tenant gone)
+    self.assertEqual(self.plugin._agreement_anchors_unavailable(tenant_id, engagement_id)["status_code"], 503)
+    self.assertEqual(self.body(tenant_id, withdrawal)["payload"]["depends_on"], self.hash_of(tenant_id, upload))
+    self.assertNotIn(withdrawal, self.intents(tenant_id))
+
+  def test_the_anchor_pass_anchors_an_owed_withdrawal_of_a_tenant_whose_rows_are_gone(self):
+    tenant_id, engagement_id, _ = self.tenant_with_engagement()
+    document_id = ok(self, self.add(tenant_id, engagement_id, PNG_A))["document"]["documentId"]
+    withdrawal = "%s:%s:withdrawn:1" % (engagement_id, document_id)
+    with patch(PLUGIN + ".anchor_event", side_effect=RuntimeError("outage")):
+      refused(self, self.withdraw(tenant_id, engagement_id, document_id), 503, "unavailable")
+    self.assertIn(withdrawal, self.intents(tenant_id))
+    for key in [key for key in self.store.data if key[0] == TENANCY_HKEY]:
+      del self.store.data[key]  # every tenancy row gone, the outbox kept
+    self.plugin._anchor_all_agreements()
+    self.assertIn(withdrawal, self.keys(tenant_id))
 
   def test_without_a_key_a_delete_proceeds_and_logs_the_never_keyed_anchors_it_drops(self):
     logged = []

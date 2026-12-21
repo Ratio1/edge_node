@@ -36,17 +36,33 @@ def is_owed(value):
   return isinstance(value, dict) and value.get("pending") is True and not _is_row(value)
 
 
-def record_owed(owner, tenant_id, event_key, *, account_id, created_at, facts):
+def record_owed(owner, tenant_id, event_key, *, account_id, created_at, facts, attached=False):
   """Write, confirmed, the record of one event whose anchor is owed, in the field its row will take: the row
   replaces it, so the event holds one field whatever happens. `facts` is what the anchor is built from, so any node
   writes it later (the anchor pass); `account_id` lets erasure find it, `created_at` (epoch seconds) is the event
-  time. Never written over a row or another record of the event."""
+  time. `attached`: the change is committed already (as `mark_attached`). Never written over a row or another record
+  of the event."""
   store = JobStateRepository(owner)
   current = store.get_attest(tenant_id, event_key)
   if _is_row(current) or is_owed(current):
     return
   store.put_attest(tenant_id, event_key, {"pending": True, "account_id": account_id, "created_at": created_at,
-                                          "facts": facts})
+                                          "facts": facts, **({"attached": True} if attached else {})})
+
+
+def owed_event(value):
+  """The agreement event (`body.agreement_events` shape) an attached owed record holds, else None. RM-335 R2a: the
+  durable intent of a step a later write may drop from its row (a stale overwrite, a tenant delete's tombstone)."""
+  facts = value.get("facts") if is_owed(value) and value.get("attached") is True else None
+  event = facts.get("event") if isinstance(facts, dict) else None
+  return event if isinstance(event, dict) else None
+
+
+def owed_event_tenants(owner):
+  """The tenants that hold an attached owed agreement event, read from the deployment outbox."""
+  separator = "\x1f"
+  return {field.split(separator, 1)[0] for field, value in JobStateRepository(owner).list_all_attest().items()
+          if isinstance(field, str) and separator in field and owed_event(value) is not None}
 
 
 def mark_attached(owner, tenant_id, event_key):
