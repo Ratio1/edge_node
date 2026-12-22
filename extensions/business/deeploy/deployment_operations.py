@@ -82,6 +82,7 @@ BLOCKED_RECOVERY_GRACE_PERIODS = 24
 STOP_GRACE_SECONDS = 3600
 BLOCKED_OPERATION_ENDED = "BLOCKED_OPERATION_ENDED"
 CURRENT_PLACEMENT_EDIT_PHASE = "current_placement_edit_v1_"
+INDEPENDENT_PLACEMENT_PHASE = "independent_placement_v1_"
 # Check for worker receipts that reach an ended paid create after its terminal failure.
 ENDED_CREATE_CLEANUP_CHECK_SECONDS = 60
 class DeploymentAuthenticationError(ValueError):
@@ -150,6 +151,8 @@ def deployment_operation_phase(operation):
   'accepted'
   """
   phase = operation["phase"]
+  if operation.get("mutation") in (None, "scale_up") and operation.get("predecessor_pointer_signature"):
+    phase = phase.removeprefix(INDEPENDENT_PLACEMENT_PHASE)  # Older custody cannot process a move's new predecessor contract.
   if operation.get("current_placement_edit") is True:
     phase = phase.removeprefix(CURRENT_PLACEMENT_EDIT_PHASE)  # Keep older coordinators away from the narrower retirement gate.
   if operation.get(R1DB_TUNNEL_ROTATION) is True:
@@ -1388,6 +1391,28 @@ class _DeploymentOperationsMixin:
     history, _, _ = self._with_stateless_fallback_sources(records, job_id=job_id, cid=cid, app_id=app_id, owner=owner)
     return history
 
+  def _ordinary_edit_history(self, job_id, owner, app_id=None):
+    """Include signed published ancestors even after their writers leave the oracle registry.
+
+    Parameters
+    ----------
+    job_id, owner, app_id
+      Authenticated paid job, escrow owner and optional application identity.
+
+    Returns
+    -------
+    dict
+      Current scoped operations and verified published predecessor records.
+
+    Examples
+    --------
+    >>> plugin._ordinary_edit_history(31, "owner", "app")  # doctest: +SKIP
+    """
+    records = {source: row for source, row in self._operation_records(job_id=job_id).items()
+               if row.get("owner", "").lower() == owner.lower() and str(row.get("job_id")) == str(job_id)}
+    history, _, _ = self._with_stateless_fallback_sources(records, job_id=job_id, app_id=app_id, owner=owner)
+    return history
+
   def _history_slots(self, source):
     """Read only the retained operation slots named by an authenticated link.
 
@@ -1633,6 +1658,8 @@ class _DeploymentOperationsMixin:
     prefix = _OPERATION_PHASE_PREFIXES.get(operation.get("mutation"))
     if operation.get("current_placement_edit") is True:
       prefix = CURRENT_PLACEMENT_EDIT_PHASE  # The exact STOP barrier must also survive a coordinator downgrade.
+    if operation.get("mutation") in (None, "scale_up") and operation.get("predecessor_pointer_signature"):
+      prefix = INDEPENDENT_PLACEMENT_PHASE  # Require compatible custody through both preparation and finalization.
     if operation.get("stateless_fallback") is True and phase in ("preparing", "cleaning_up_preparation"):
       prefix = STATELESS_FALLBACK_PREPARATION_PREFIX  # Keep the existing worker-visible dispatch and STOP phases.
     if prefix and phase not in (None, "completed"):
@@ -1827,15 +1854,18 @@ class _DeploymentOperationsMixin:
       raise ValueError("A stable request_id of 1 to 128 characters is required.")
     digest = request_digest(request)
     job_id = str(request.get("job_id"))
-    records = [record for record in self._operation_records(job_id=job_id).values()
-               if record.get("owner", "").lower() == owner.lower()
-               and str(record.get("job_id")) == job_id]
+    if kind == "update" and check_current_placement:
+      records = list(self._ordinary_edit_history(job_id, owner).values())  # Preserve exact retries and historical stops after rotation.
+    else:
+      records = [record for record in self._operation_records(job_id=job_id).values()
+                 if record.get("owner", "").lower() == owner.lower()
+                 and str(record.get("job_id")) == job_id]
     for record in records:
       if record["request_id"] == request_id and record["kind"] == kind:
         if record["request_hash"] != digest:
           raise DeploymentConflictError("request_id was already used for different deployment input.")
         return record
-    if kind == "update" and any(row.get("stateless_fallback") for row in records):
+    if kind == "update" and not check_current_placement and any(row.get("stateless_fallback") for row in records):
       history, _, _ = self._with_stateless_fallback_sources({row["operation_id"]: row for row in records})
       records = list(history.values())
     # Terminal execution never permits an overlapping paid create while its earlier workers may still run.
@@ -2491,16 +2521,19 @@ class _DeploymentOperationsMixin:
         plan["stateless_parent_snapshot"] = historical_parent  # Preserve A's own signature and alias source plan.
     if certified_stack:
       plan[LEGACY_STACK_RAM] = True  # Each certified replica retains the original tenths across later conserved edits.
+    placement_predecessor = None
     if not is_create:
       current_pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
-      if isinstance(current_pointer, dict) and current_pointer.get("plan_cid"):
+      if isinstance(current_pointer, dict) and (current_pointer.get("plan_cid") or mutation in (None, "scale_up")):
         if mutation not in REVIEWED_HANDOFF_MUTATIONS:
           writer = self._published_placement_writer(job_id, current_pointer)
           if writer and writer != self.bc.address:
             if set(configs) != set(stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]):
-              raise DeploymentCustodyError("The job's placement coordinator must confirm this move.")
-            if set(configs) == set(previous_configs):
-              plan["placement_coordinator"] = writer  # A local settings or resource edit preserves the historical writer.
+              if mutation not in (None, "scale_up"):
+                raise DeploymentCustodyError("The job's placement coordinator must confirm this move.")
+              placement_predecessor = current_pointer  # Custody must confirm the exact prior publication before stopping workers.
+            elif set(configs) == set(previous_configs):
+              plan["placement_coordinator"] = writer  # A settings-only publication retains the existing placement authority.
     if replacement and not is_create:
       # Any signed replacement may publish while its original workers have yet to stop.
       original = self._previous_deployment_configs(stored_pipeline, reports={})
@@ -2529,8 +2562,7 @@ class _DeploymentOperationsMixin:
       confirmed_source_signature = require_source_erasure(self, source)
     placement_pointer = None
     if not is_create and not replacement and not repair:
-      history = [row for row in self._operation_records(job_id=job_id).values()
-                 if row.get("owner", "").lower() == owner.lower()]
+      history = self._ordinary_edit_history(job_id, owner, app_id).values()
       pending = outstanding_handoffs(history)
       if pending:
         pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
@@ -2617,6 +2649,9 @@ class _DeploymentOperationsMixin:
     if placement_pointer is not None:
       operation["current_placement_edit"] = True  # Require exact retirement evidence and independent custody confirmation.
       operation["phase"] = CURRENT_PLACEMENT_EDIT_PHASE + operation["phase"]
+    if placement_predecessor is not None:
+      operation["predecessor_pointer_signature"] = placement_predecessor["EE_SIGN"]  # Bind custody to the same publication.
+      operation["phase"] = INDEPENDENT_PLACEMENT_PHASE + operation["phase"]
     if node_aliases and stored_pipeline:
       # Preserve the physical source before relinking the restore/retire plan to its confirmed address.
       operation["published_previous_nodes"] = list(stored_pipeline["DEEPLOY_SPECS"]["current_target_nodes"])
@@ -2674,15 +2709,15 @@ class _DeploymentOperationsMixin:
               raise StaleReplacementReviewError("The published job changed during replacement review.")
             mode = "Force edit" if operation.get("replacement_mode") == FORCE_EDIT_MODE else "stateless replacement"
             self._save_operation(operation, message=f"Preparing {mode}.")
-      elif placement_pointer is not None:
+      elif placement_pointer is not None or placement_predecessor is not None:
         from .job_repair import HANDOFF_LOCK
         with HANDOFF_LOCK:
           existing = self._find_request_operation(request, owner, "update", check_current_placement=True)
           if existing:
             return self._accepted_operation_response(existing)
-          if self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id)) != placement_pointer:
+          if self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id)) != (placement_pointer or placement_predecessor):
             raise DeploymentConflictError("The published job changed; refresh before updating.")
-          self._save_operation(operation, message="Preparing an edit of the currently published placement.")
+          self._save_operation(operation, message="Preparing an edit of the approved deployment revision.")
       else:
         self._save_operation(operation, message="Preparing durable deployment data.")
       self._deployment_secret_request(
@@ -3643,11 +3678,13 @@ class _DeploymentOperationsMixin:
       missing = [node for node in plan["previous_configs"] if retired.get(node, {}).get("status") != "stopped"]
       if operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
         # A pre-upgrade coordinator may already have queued another ordinary edit while B's stop was unknown.
-        earlier = [row for row in self._operation_records(job_id=operation["job_id"]).values()
+        current_placement_edit = operation.get("current_placement_edit") is True
+        history = (self._ordinary_edit_history(operation["job_id"], operation["owner"], operation["app_id"])
+                   if current_placement_edit else self._operation_records(job_id=operation["job_id"]))
+        earlier = [row for row in history.values()
                    if row.get("owner", "").lower() == operation["owner"].lower()
                    and row["operation_id"] != operation["operation_id"]]
         unresolved = outstanding_handoffs(earlier)
-        current_placement_edit = operation.get("current_placement_edit") is True
         if current_placement_edit:
           pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
           safe_scope = (pointer == plan.get("current_placement_pointer")
@@ -3655,14 +3692,19 @@ class _DeploymentOperationsMixin:
                                     for row in earlier)
                         and permits_current_placement_edit(self, operation, plan, pointer, unresolved, earlier))
         else:
-          safe_scope = not unresolved
+          predecessor = operation.get("predecessor_pointer_signature")
+          pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"])) if predecessor else None
+          # A new foreign-placement update may retire only the saved revision that custody authorized.
+          safe_scope = (not unresolved and (not predecessor or (
+            self._history_pointer(pointer, operation["job_id"], operation["previous_pipeline_cid"])
+            and pointer["EE_SIGN"] == predecessor)))
         if not safe_scope:
           # A legacy in-flight operation may already have sent any planned STOP.
           attempted = set(operation.get("retirement_dispatched_nodes", plan["previous_configs"])) | set(retired)
           if "retirement_dispatched_nodes" in operation:
             operation["retirement_dispatched_nodes"] = sorted(attempted)
           operation["blocked_before_rollout"] = True  # No target revision has been started in the retirement phase.
-          message = ("The authenticated current placement changed before retirement." if current_placement_edit
+          message = ("The authenticated current placement changed before retirement." if current_placement_edit or not unresolved
                      else "A previous placement still has unconfirmed workers: " + ", ".join(sorted(unresolved)))
           self._end_blocked_operation(operation, attempted.intersection(missing), message=message)
           return  # Neither a fresh start nor automatic restoration is authorized by the queued ordinary request.

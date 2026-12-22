@@ -158,7 +158,8 @@ class JobRepairHttpTests(unittest.TestCase):
     self.replay.c.commands.clear()
     self.replay.c.plugins_shmem.clear()  # No historical relink data is needed for stateless replacement.
     self.replay.state.public.pop((lifecycle.NODE_OPERATIONS_HKEY, self.replay.oid + "|retire|newB"))
-    for name in ("_stateless_replacement_proposal", "_prepare_stateless_replacement", "_get_pipeline_from_cstore"):
+    for name in ("_stateless_replacement_proposal", "_prepare_stateless_replacement", "_get_pipeline_from_cstore",
+                 "_force_edit_requires_origin", "_ordinary_edit_history"):
       setattr(self.api, name, getattr(self.replay.c, name))
     self.api._job_reports = self.replay.c._job_reports
     self.api.get_pipeline_from_r1fs = self.replay.state.blobs.get_json
@@ -764,8 +765,8 @@ class JobRepairHttpTests(unittest.TestCase):
     self.assertFalse(self.replay.http.called)
     self.assertEqual(self.replay.c.commands, [])
 
-  def test_force_edit_presence_checks_capability_without_falling_back_from_a_reachable_peer(self):
-    """Use one authenticated presence exchange to choose a Force edit route.
+  def test_force_edit_reviews_on_the_receiving_oracle_without_a_presence_probe(self):
+    """Choose the eligible receiver regardless of the previous writer's reachability.
 
     Parameters
     ----------
@@ -774,47 +775,71 @@ class JobRepairHttpTests(unittest.TestCase):
     Returns
     -------
     None
-      Checks a capable peer, a released peer, and an unavailable preferred coordinator.
+      Checks preview without a peer exchange and refusal on an ineligible receiver.
 
     Examples
     --------
-    >>> self.test_force_edit_presence_checks_capability_without_falling_back_from_a_reachable_peer()  # doctest: +SKIP
+    >>> self.test_force_edit_reviews_on_the_receiving_oracle_without_a_presence_probe()  # doctest: +SKIP
     """
     request = self.replacement_request()
     outgoing = self._prepare_presence_relay()
-    original = dict(request["repair"]["proposal"], coordinator="original", mode="force_edit_v1")
+    original = dict(request["repair"]["proposal"], coordinator="original", mode="force_edit_v1", parent=None)
     self.api._stateless_replacement_proposal = lambda *_args, **_kwargs: (original, self.replay.stored)
-    receiver = type(self.api).__new__(type(self.api))
-    vars(receiver).update(vars(self.api), bc=SimpleNamespace(address="original"), send_encrypted_payload=Mock())
-    sender = self.api.const.PAYLOAD_DATA.EE_SENDER
-    for mode in ("current", "released", "offline"):
-      with self.subTest(mode=mode), patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
-        outgoing.reset_mock()
-        pending = self.api.get_job_repair_preview(dict(self.read, replace_stateless=True, replacement_mode="force_edit_v1"))
-        self.assertIsInstance(pending, PostponedRequest)
-        outgoing.assert_called_once()
-        probe = outgoing.call_args.kwargs[_RELAY_KEY]
-        self.assertEqual(probe["request"], {"coordinator": "original", "replacement_mode": "force_edit_v1"})
-        if mode != "offline":
-          if mode == "current":
-            receiver._handle_job_repair_peer({sender: "oracle", _RELAY_KEY: probe}, authenticated=True)
-            reply = receiver.send_encrypted_payload.call_args.kwargs[_RELAY_KEY]
-          else:
-            # The released preview endpoint answers this bare probe with its missing-nonce response.
-            reply = {"id": probe["id"], "method": "reply", "result": {"status": "blocked", "reason": "A nonce is required."}}
-          self.api._handle_job_repair_peer({sender: "original", _RELAY_KEY: reply}, authenticated=True)
-        clock.return_value += 8.1
-        result = pending.get_solver_method()(**pending.get_method_kwargs())
-        self.assertEqual(result["replacement_mode"], "force_edit_v1")
-        if mode == "released":
-          self.assertEqual(result["status"], "blocked")
-          self.assertIn("upgrade", result["reason"])
-          self.assertNotIn("proposal", result)
-        else:
-          self.assertEqual(result["status"], "reviewable")
-          self.assertEqual(result["proposal"]["coordinator"], "original" if mode == "current" else self.api.bc.address)
+    preview = dict(self.read, replace_stateless=True, replacement_mode="force_edit_v1")
+    result = self.api.get_job_repair_preview(preview)
+    self.assertEqual(result["status"], "reviewable")
+    self.assertEqual(result["replacement_mode"], "force_edit_v1")
+    self.assertEqual(result["proposal"], dict(original, coordinator=self.api.bc.address))
+    with patch.object(self.api, "_is_repair_relay_oracle", return_value=False):
+      result = self.api.get_job_repair_preview(preview)
+      self.assertEqual(result["status"], "blocked")
+      self.assertNotIn("proposal", result)
+    outgoing.assert_not_called()
     self.replay.http.assert_not_called()
     self.assertFalse(self.replay.c.commands)
+
+  def test_force_edit_with_a_blocked_relink_respects_the_parent_presence(self):
+    request = self.replacement_request()
+    outgoing = self._prepare_presence_relay()
+    # A running parent is an existing operation, even when its stop is blocked.
+    original = dict(request["repair"]["proposal"], coordinator="original", mode="force_edit_v1")
+    self.assertIsNotNone(original["parent"])
+    self.api._stateless_replacement_proposal = lambda *_args, **_kwargs: (original, self.replay.stored)
+    preview = dict(self.read, replace_stateless=True, replacement_mode="force_edit_v1")
+    with patch("extensions.business.deeploy.repair_relay.time.monotonic", return_value=100) as clock:
+      waiting = self.api.get_job_repair_preview(preview)
+      self.assertIsInstance(waiting, PostponedRequest)
+      probe = outgoing.call_args.kwargs[_RELAY_KEY]
+      reply = {"id": probe["id"], "method": "reply", "result": {"replacement_mode": "force_edit_v1"}}
+      sender = self.api.const.PAYLOAD_DATA.EE_SENDER
+      self.api._handle_job_repair_peer({sender: "original", _RELAY_KEY: reply}, authenticated=True)
+      result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+      self.assertEqual(result["proposal"]["coordinator"], "original")
+      waiting = self.api.get_job_repair_preview(preview)
+      self.assertIsInstance(waiting, PostponedRequest)
+      clock.return_value += 8.1
+      result = waiting.get_solver_method()(**waiting.get_method_kwargs())
+      self.assertEqual(result["proposal"], dict(original, coordinator=self.api.bc.address))
+
+  def test_signed_force_edit_accepts_on_the_receiver_with_the_previous_writer_still_registered(self):
+    request, outgoing, wallet, _, now = self._start_stateless_fallback()
+    # Exercise the actual existing wallet preview and submission domains on another oracle's published job.
+    preview = self._sign_request(wallet, "get job repair preview", dict(
+      job_id=31, nonce=hex(now * 1000 - 1), network=self.api.evm_network,
+      replace_stateless=True, replacement_mode="force_edit_v1",
+    ))
+    reviewed = self.api.get_job_repair_preview(preview)
+    self.assertEqual(reviewed["proposal"]["coordinator"], self.api.bc.address)
+    payload = {key: value for key, value in request.items() if not key.startswith("EE_")}
+    payload["nonce"] = hex(now * 1000 - 2)
+    payload["repair"] = dict(force_edit=True, accept_unconfirmed_stop=True, accept_data_loss=True, proposal=reviewed["proposal"])
+    update = self._sign_request(wallet, "force edit pipeline", payload)
+    result = self.api.repair_update_pipeline(update)
+    self.assertEqual(result["status_code"], 202, result)
+    operation = self.replay.c._operation_records()[result["operation_id"]]
+    self.assertTrue(operation["stateless_fallback"])
+    self.assertEqual(self.api.repair_update_pipeline(update)["operation_id"], result["operation_id"])
+    outgoing.assert_not_called()
 
   def _publish_stateless_fixture(self, job_id, coordinator):
     # Give the reader an actual signed pointer with a saved placement and no active retirement for this job.
@@ -1190,14 +1215,14 @@ class JobRepairHttpTests(unittest.TestCase):
     self.assertNotIn("abandoned_deploy_revocation_pending", record)
     return request, record
 
-  def test_ordinary_move_relays_the_same_wallet_request_to_its_signed_writer(self):
+  def test_ordinary_move_accepts_the_same_wallet_request_from_an_older_relay(self):
     request = self.reviewed_update()
     request.pop("repair")
     c, state = self.replay.c, self.replay.state
     for key in list(state.public):
       if key[0] in (OPERATIONS_HKEY, lifecycle.NODE_OPERATIONS_HKEY):
         del state.public[key]
-    pointer = dict(job_id="31", revision=0, operation_id=self.replay.oid, coordinator="oracle",
+    pointer = dict(job_id="31", revision=1, operation_id=self.replay.oid, coordinator="oracle",
                    pipeline_cid=self.replay.cid, deleted=False)
     c.bc.sign(pointer)
     state.public["DEEPLOY_DEPLOYED_JOBS", "31"] = pointer
@@ -1216,11 +1241,7 @@ class JobRepairHttpTests(unittest.TestCase):
     ingress.receive_and_decrypt_payload = writer.receive_and_decrypt_payload = lambda payload: payload
     sent = []
     ingress.send_encrypted_payload = writer.send_encrypted_payload = lambda node_addr, **msg: sent.append((node_addr, msg))
-    with patch.object(ingress, "_is_repair_relay_oracle", return_value=False):
-      unavailable = ingress.update_pipeline(copy.deepcopy(request))
-      self.assertEqual((unavailable["status_code"], unavailable["error"]["retryable"]), (503, True))
-      self.assertFalse(sent)
-    response = ingress.update_pipeline(copy.deepcopy(request))
+    response = ingress._queue_job_repair_request(copy.deepcopy(request), "oracle", "placement")
     self.assertIsInstance(response, PostponedRequest)
     dest, envelope = sent.pop()
     self.assertEqual((dest, envelope[_RELAY_KEY]["method"], envelope[_RELAY_KEY]["request"]), ("oracle", "placement", request))

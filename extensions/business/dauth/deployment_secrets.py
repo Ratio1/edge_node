@@ -10,6 +10,7 @@ from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
   fallback_prior_publication, force_edit_replica_layout, _matches_history_publication, permits_current_placement_edit,
   CURRENT_PLACEMENT_EDIT_PHASE,
+  INDEPENDENT_PLACEMENT_PHASE,
   SIGNATURE_KEYS, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
 )
 from extensions.business.deeploy.failed_create_recovery import check_failed_source, source_components
@@ -221,6 +222,15 @@ class _DauthDeploymentSecretsMixin:
           or (phase != "completed" and not phase.startswith(CURRENT_PLACEMENT_EDIT_PHASE))):
         raise ValueError("Invalid published placement edit.")
       operation = dict(operation, phase=deployment_operation_phase(operation))  # Keep verification on the original wire snapshot.
+    if operation.get("mutation") in (None, "scale_up") and (
+        operation.get("predecessor_pointer_signature") or str(operation.get("phase")).startswith(INDEPENDENT_PLACEMENT_PHASE)):
+      phase = operation.get("phase")
+      signature = operation.get("predecessor_pointer_signature")
+      if (operation["kind"] != "update" or not isinstance(signature, str) or not signature
+          or not isinstance(phase, str) or (phase != "completed" and not phase.startswith(INDEPENDENT_PLACEMENT_PHASE))
+          or not tracks_placement_handoff(operation)):
+        raise ValueError("Invalid independent placement update.")
+      operation = dict(operation, phase=deployment_operation_phase(operation))  # Verify the original wire snapshot before interpreting it.
     if "replacement_mode" in operation and (operation["replacement_mode"] != FORCE_EDIT_MODE
         or operation.get("mutation") != STATELESS_REPLACEMENT or operation["kind"] != "update"
         or body.get("node_aliases") or body.get("identity_aliases") or body.get("active_attempt") == "restore"):
@@ -648,13 +658,15 @@ class _DauthDeploymentSecretsMixin:
       pointer = saved.get("stateless_prior_pointer")  # The accepted plan freezes the next earlier link.
     return lineage
 
-  def _check_handoff_scope(self, job_id, operation, plan, records, action):
+  def _check_handoff_scope(self, job_id, operation, plan, records, action, *, canonical=None):
     """Check a job's unresolved worker history before staging or publishing a mutation.
 
     Parameters
     ----------
     job_id, operation, plan, records, action
       Authenticated job, signed operation, immutable redacted plan, local snapshots and custody action.
+    canonical : dict, optional
+      Previous saved configuration authenticated by the preparation path.
 
     Returns
     -------
@@ -674,8 +686,23 @@ class _DauthDeploymentSecretsMixin:
           raise RuntimeError("The published placement coordinator is unavailable.")
         prior = (r1fs_documents.read_r1fs_document(self.r1fs, pointer["plan_cid"], timeout=10, pin=False)
                  if pointer.get("plan_cid") else {})
-        if prior is None or (prior.get("placement_coordinator") or pointer["coordinator"]) != operation["coordinator"]:
-          raise RuntimeError("The signed placement coordinator must own this update.")
+        if prior is None:
+          raise RuntimeError("The previous signed placement plan is unavailable.")
+        writer = prior.get("placement_coordinator") or pointer["coordinator"]
+        if writer != operation["coordinator"]:
+          if (operation.get("mutation") not in (None, "scale_up")
+              or not pointer.get("EE_SIGN") or operation.get("predecessor_pointer_signature") != pointer["EE_SIGN"]
+              or plan.get("placement_coordinator") is not None
+              or type(pointer.get("revision")) is not int
+              or not operation["previous_revision"] <= pointer["revision"] < operation["target_revision"]):
+            raise RuntimeError("The edit does not match the previous signed placement.")
+          # Independently bind retirement and rollback to the published job's existing worker roster.
+          specs = (canonical or {}).get("DEEPLOY_SPECS") or {}
+          if (not canonical or canonical.get("NAME") != operation["app_id"]
+              or str(canonical.get("OWNER", "")).lower() != operation["owner"].lower()
+              or str(specs.get("job_id")) != job_id
+              or specs.get("current_target_nodes") != operation["previous_nodes"]):
+            raise ValueError("The edit does not match the published worker roster.")
     key = job_id + "|handoff_scope"
     # The per-job marker contains only public operation IDs and their authenticated writers.
     known = self.chainstore_hget(hkey=REVISIONS, key=key) or {}
@@ -1569,7 +1596,7 @@ class _DauthDeploymentSecretsMixin:
             not isinstance(pointer, dict) and pointer != prior_cid):
           raise ValueError("The offline replacement's previous publication changed.")
       history = (self.chainstore_hgetall(hkey="DEEPLOY_OPERATIONS") or {}).values()
-      self._check_handoff_scope(job_id, operation, plan, history, "prepare")
+      self._check_handoff_scope(job_id, operation, plan, history, "prepare", canonical=prior_pipeline)
     # Validate both copies before staging either. A partial replication can still
     # need recovery, but invalid target placeholders must not create an orphan.
     if is_repair:
@@ -1722,10 +1749,15 @@ class _DauthDeploymentSecretsMixin:
     if replacing and pointer != operation.get("replacement_publication"):
       raise ValueError("The replacement pointer must match the persisted publication intent.")
     already_published = current_fields == expected
-    if replacing and already_published:
+    placement_predecessor = operation.get("predecessor_pointer_signature") if not replacing else None
+    if (replacing or placement_predecessor) and already_published:
       # An unauthenticated replica cannot waive the exact placement check for a new publication.
       already_published = (current.get("EE_SENDER") == operation["coordinator"]
                            and self.bc.verify(current, return_full_info=True, log_hash_sign_fails=False).valid)
+    if placement_predecessor and not already_published and (
+        not isinstance(current, dict) or current.get("EE_SIGN") != placement_predecessor
+        or not self.bc.verify(current, return_full_info=True, log_hash_sign_fails=False).valid):
+      raise ValueError("The previous signed placement changed before publication.")
     if not already_published and (
       (isinstance(current, dict) and current.get("revision", 0) >= operation["target_revision"])
       or self._load_dauth_pipeline_cid(job_id) != operation.get("previous_pipeline_cid")

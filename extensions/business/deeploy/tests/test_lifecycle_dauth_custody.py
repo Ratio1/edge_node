@@ -13,6 +13,7 @@ from ratio1.ipfs.r1fs import R1FSEngine
 from naeural_core.config.runtime_secret_resolution import build_runtime_pipeline_config
 # The error type of a secret record the chain store refused for its size.
 from extensions.business.dauth.deployment_secrets import DeploymentSecretRecordTooLarge
+from extensions.business.dauth.dauth_mixin import DauthRefused
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, STATELESS_REPLACEMENT,
   deployment_operation_phase, outstanding_handoffs,
@@ -1591,16 +1592,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       endpoint.chainstore_hget = c.chainstore_hget
       endpoint._published_placement_writer = c._published_placement_writer
       endpoint.bc = c.bc
-      ingress = copy.copy(endpoint)
-      from types import SimpleNamespace
-      ingress.bc = SimpleNamespace(address="cold")
-      ingress._is_repair_relay_oracle = lambda writer: writer == c.bc.address
       envelope = dict(job_id=7, request_id="grow", expected_revision=1, target_nodes=["B"])
-      def relay(wallet, writer, method):
-        self.assertEqual((wallet, writer, method), (envelope, c.bc.address, "scale"))
-        return endpoint._process_scale_up_request(wallet, relayed=True)
-      ingress._queue_job_repair_request = relay
-      result = ingress.scale_up_job_workers(envelope)
+      result = endpoint.scale_up_job_workers(envelope)
       self.assertEqual(result.get("status_code"), 202, result)
       move = self.operation(result["operation_id"])
       self.assertEqual((move["previous_nodes"], move["nodes"]), (["A"], ["A", "B"]))
@@ -1786,6 +1779,64 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual((edit["outcome"], pointer["coordinator"], other._published_placement_writer(7, pointer)),
                      ("succeeded", "other", "oracle"))
     self.assertNotIn(("DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"), self.state.secrets)
+
+    # The original writer now leaves the registry. A third coordinator moves the job through real dAuth.
+    third = Coordinator(self.state)
+    third.configure(self.state, "third")
+    self.dauth.engine.web3_get_oracles = third.engine.web3_get_oracles = lambda: ["0xother", "0xthird"]
+    third.known = other.known
+    self.coordinator = third
+    moved = self.move(["B"], "move-after-rotation")
+    self.assertEqual(moved["coordinator"], "third")
+    self.assertEqual(moved["predecessor_pointer_signature"], pointer["EE_SIGN"])
+    self.assertEqual(moved["previous_nodes"], ["A"])
+    self.assertEqual(third.commands, [])  # Custody preparation alone cannot send worker commands.
+    self.finalize(moved)
+    pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+    self.assertEqual((moved["outcome"], pointer["coordinator"], third._published_placement_writer(7, pointer)),
+                     ("succeeded", "third", "third"))
+    reference = self.active()["DEEPLOY_SPECS"]["secret_revision"]
+    with self.assertRaisesRegex(DauthRefused, "not authorized"):
+      self.dauth._load_revision_runner_secret_bundle("7", reference, "A")
+    self.assertIsNotNone(self.dauth._load_revision_runner_secret_bundle("7", reference, "B"))
+
+    # The ordinary scale endpoint still authenticates its own wallet domain and admits on its receiving oracle.
+    from extensions.business.deeploy.tests.test_update_requests import DeeployUpdateRequestPreparationTests
+    endpoint, _ = DeeployUpdateRequestPreparationTests()._make_process_update_plugin([], nodes=["C"])
+    other.engine.web3_get_oracles = self.dauth.engine.web3_get_oracles
+    other.known = third.known
+    self.coordinator = other
+    endpoint._find_request_operation = other._find_request_operation
+    endpoint.deeploy_get_auth_result = lambda inputs: {"escrow_owner": "owner"}
+    endpoint._admit_scale_up_operation = other._admit_scale_up_operation
+    result = endpoint.scale_up_job_workers(dict(job_id=7, request_id="scale-at-other-oracle", expected_revision=3,
+                                               target_nodes=["C"]))
+    self.assertEqual(result["status_code"], 202, result)
+    scaled = self.operation(result["operation_id"])
+    self.assertEqual((scaled["coordinator"], scaled["previous_nodes"], scaled["nodes"]), ("other", ["B"], ["B", "C"]))
+    self.finalize(scaled)
+    self.assertEqual(scaled["outcome"], "succeeded")
+
+  def test_foreign_move_requires_the_exact_prior_publication_until_retirement(self):
+    self.admit()
+    self.finalize(self.operation())
+    pointer_key = ("DEEPLOY_DEPLOYED_JOBS", "7")
+    pointer = self.state.public[pointer_key]
+    original = self.coordinator
+    other = Coordinator(self.state)
+    other.configure(self.state, "other")
+    self.dauth.engine.web3_get_oracles = other.engine.web3_get_oracles = lambda: ["0xother"]
+    other.known = original.known
+    self.coordinator = other
+    moved = self.move(["B"], "move-on-another-oracle")
+    # Another valid signature and generation may still reference the same saved configuration CID.
+    newer_pointer = dict(pointer, revision=pointer["revision"] + 1)
+    original.bc.sign(newer_pointer)
+    self.state.public[pointer_key] = newer_pointer
+    other._advance_deployment_operation(moved)
+    self.assertEqual(moved["outcome"], "failed")
+    self.assertEqual(other.commands, [])
+    self.assertEqual(self.state.public[pointer_key], newer_pointer)
 
   def test_settings_save_without_known_handoffs_does_not_require_the_original_cid_for_delete(self):
     previous, cid = self.legacy()

@@ -609,6 +609,39 @@ class _JobRepairMixin:
         proposal[R1DB_TUNNEL_ROTATION] = True  # A wallet review can require this behavior on a moved slot.
     return proposal, pipeline
 
+  def _force_edit_requires_origin(self, proposal, owner):
+    """Keep the original recovery route if Force edit cannot inherit every unresolved stop.
+
+    Parameters
+    ----------
+    proposal : dict
+      Current verified Force edit review with the source publication and optional active parent.
+    owner : str
+      Authenticated escrow owner.
+
+    Returns
+    -------
+    bool
+      Whether active or unresolved work requires the existing coordinator recovery route.
+
+    Examples
+    --------
+    >>> plugin._force_edit_requires_origin({"parent": {"operation_id": "pending"}}, "owner")
+    True
+    """
+    if proposal["parent"] is not None:
+      return True  # A blocked relink can resume on its own coordinator.
+    records = self._operation_records(job_id=proposal["job_id"])
+    history, lineage, _ = self._with_stateless_fallback_sources(
+      records, job_id=proposal["job_id"], cid=proposal["pipeline_cid"], app_id=proposal["app_id"], owner=owner,
+    )
+    pending = outstanding_handoffs(history.values())  # Earlier verified fallback plans may retain exact worker obligations.
+    published = {row["operation_id"] for row, _ in lineage}
+    retired = {parent["operation_id"] for _, parent in lineage if parent}
+    return any(not ((row.get("blocked_phase") == "published_previous" and row["operation_id"] in published)
+                    or (row.get("blocked_phase") == "retiring_previous" and row["operation_id"] in retired))
+               for rows in pending.values() for row in rows)  # Match the custodian's authenticated inheritance rules.
+
   def _replacement_fallback_preview(self, response):
     """Offer this trusted receiver after the preferred oracle could not answer.
 

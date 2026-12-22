@@ -333,10 +333,10 @@ class _RepairRelayMixin:
     elif method == "paid_recover" and ((request.get("repair") or {}).get("proposal") or {}).get("coordinator") == self.bc.address:
       result = self.recover_failed_create(request)
     elif method == "scale":
-      result = self._process_scale_up_request(request, relayed=True)  # Recheck the distinct scale-up wallet domain.
+      result = self._process_scale_up_request(request)  # Older ingress can relay the distinct scale-up wallet domain.
     elif method == "placement":
-      # Preserve the original wallet body and its ordinary update domain. The receiver rechecks the signed writer.
-      result = self._process_pipeline_request(request, is_create=False, relayed_placement=True)
+      # Older ingress can relay the original wallet body. The receiver admits it through the ordinary update domain.
+      result = self._process_pipeline_request(request, is_create=False)
     elif method == "delete":
       # Verify the original wallet body again at this job's writer. Prevent relay loops on lagging peers.
       try:

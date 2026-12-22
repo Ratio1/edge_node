@@ -11,7 +11,7 @@ from ratio1.const.base import dAuth
 from extensions.business.dauth.deployment_secrets import CURRENT, POINTERS, REVISIONS
 from extensions.business.deeploy.deployment_mutations import DeleteScopeUnavailable
 from extensions.business.deeploy.deployment_operations import (
-  DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, required_instances,
+  DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, outstanding_handoffs, required_instances,
 )
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, Engine, State, connect, pipeline, report
 
@@ -322,6 +322,41 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.new._advance_delete_operation(operation)
     self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
     self.assertTrue(self.state.secrets[REVISIONS, grant]["revoked"])
+
+  def test_settings_after_departed_force_edit_preserve_the_old_worker_obligation(self):
+    _, _, first, plan = self._scenario(linked=False)
+    first["replacement_mode"] = "force_edit_v1"  # This successful Force edit leaves SAVED outside its active placement.
+    self._save_row(self.new, first)
+    self._custody("prepare", first)
+    pointer = self._publication(first, plan)
+    self._custody("commit", first, pointer=pointer)
+    first.update(phase="completed", outcome="succeeded", sequence=3)
+    self._save_row(self.new, first)
+    writer = Coordinator(self.state)
+    writer.configure(self.state, "settings-writer")
+    self.registered[:] = ["0xsettings-writer"]
+    writer.engine.web3_get_oracles = lambda: self.registered
+    self.assertNotIn(first["operation_id"], writer._operation_records(job_id=7))
+    published = self.state.blobs.get_json(pointer["pipeline_cid"])
+    desired = copy.deepcopy(published)
+    desired["PLUGINS"][0]["INSTANCES"][0]["RESTART_POLICY"] = "always"
+    auth = {"escrow_owner": "owner"}
+    request = dict(job_id=7, expected_revision=pointer["revision"], request_id="settings-after-rotation")
+    self.assertIsNone(writer._find_request_operation(request, "owner", "update", check_current_placement=True))
+    accepted = writer._admit_prepared_deployment(request, auth, "app", {TARGET: desired}, published, False)
+    operation = writer._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+    self.assertIs(operation["current_placement_edit"], True)
+    writer._advance_deployment_operation(operation)
+    report(self.state, operation, "retire", "stopped")
+    writer._advance_deployment_operation(operation)
+    report(self.state, operation, "deploy", "ready")
+    writer._advance_deployment_operation(operation)
+    writer._advance_deployment_operation(operation)
+    self.assertEqual(operation["outcome"], "succeeded")
+    history = writer._ordinary_edit_history(7, "owner", "app")
+    self.assertIn(first["operation_id"], history)
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs(history.values())[SAVED]],
+                     [first["operation_id"]])
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.

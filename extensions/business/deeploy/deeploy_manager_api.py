@@ -463,8 +463,7 @@ class DeeployManagerApiPlugin(
     --------
     >>> oracle._implicit_current_placement(owner, 'app', 31)  # doctest: +SKIP
     """
-    pending = outstanding_handoffs(row for row in self._operation_records(job_id=job_id).values()
-                                  if row.get("owner", "").lower() == owner.lower())
+    pending = outstanding_handoffs(self._ordinary_edit_history(job_id, owner, app_id).values())
     if not pending or not only_published_replacement_stops(pending):
       return None  # The ordinary discovery path still applies outside acknowledged replacement history.
     pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
@@ -886,7 +885,6 @@ class DeeployManagerApiPlugin(
     is_create: bool = True,
     repair_update: bool = False,
     recover_create: bool = False,
-    relayed_placement: bool = False,
     stateless_presence: tuple | None = None,
   ):
     """Authorize and admit a pipeline create or update request.
@@ -902,8 +900,6 @@ class DeeployManagerApiPlugin(
         Choose create or update admission.
     repair_update, recover_create : bool, optional
         Choose the signed domain for an update repair or a paid-create recovery.
-    relayed_placement : bool, optional
-        Continue a placement update relayed by another oracle.
     stateless_presence : tuple or None
         Original coordinator and probe ID supplied by this admission's live continuation.
 
@@ -1031,28 +1027,11 @@ class DeeployManagerApiPlugin(
         original, probe_id = stateless_presence or (None, None)
         if original is not None and original != preferred:
           raise StaleReplacementReviewError("The previous coordinator changed. Review replacement again.")
-        if preferred != self.bc.address:
+        if preferred != self.bc.address and (not force_edit or self._force_edit_requires_origin(current_review, owner)):
           waiting = self._check_stateless_fallback_presence(request, preferred, probe_id)
           if waiting is not None:
             return waiting  # The live continuation rechecks the wallet and canonical job before custody.
       prior_pipeline = None
-      if not is_create and not repair_update and inputs.get(DEEPLOY_KEYS.TARGET_NODES):
-        pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
-        if isinstance(pointer, dict):
-          # Route before local discovery, capacity checks or managed actions. The writer authenticates the wallet again.
-          prior_pipeline = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False)
-          old_nodes = ((prior_pipeline or {}).get("DEEPLOY_SPECS") or {}).get("current_target_nodes")
-          requested = {self._check_and_maybe_convert_address(node) for node in inputs[DEEPLOY_KEYS.TARGET_NODES]}
-          if old_nodes and requested != set(old_nodes):
-            writer = self._published_placement_writer(job_id, pointer)
-            if writer != self.bc.address:
-              if relayed_placement or not self._is_repair_relay_oracle(writer):
-                return self._repair_relay_unavailable("placement")
-              return self._queue_job_repair_request(request, writer, "placement")
-          elif relayed_placement:
-            return self._repair_relay_unavailable("placement")
-        elif relayed_placement:
-          return self._repair_relay_unavailable("placement")  # A stale receiver cannot forward the same request again.
       if recover_create and not resume_paid:
         current = failed_create_proposal(self, owner, job_id, source_id, request.get("target_nodes"))
         if current != proposal:
@@ -1829,6 +1808,8 @@ class DeeployManagerApiPlugin(
         preferred = proposal["coordinator"]
         if preferred == self.bc.address:
           return self._get_response(review)
+        if force_edit and not self._force_edit_requires_origin(proposal, owner):
+          return self._replacement_fallback_preview(review)  # Offer the eligible receiver when no original recovery route is needed.
         if not self._is_repair_relay_oracle(self.bc.address):
           if force_edit:
             raise ValueError("Force edit requires a trusted Deeploy coordinator to confirm support.")
@@ -1943,18 +1924,18 @@ class DeeployManagerApiPlugin(
     """
     return self._process_scale_up_request(request)
 
-  def _process_scale_up_request(self, request, relayed=False):
-    """Run an owner-signed scale-up on the coordinator that retains the job's placement history.
+  def _process_scale_up_request(self, request):
+    """Run an authorized wallet-signed scale-up on the receiving coordinator.
 
     Parameters
     ----------
-    request, relayed
-      Original wallet request and whether it has already crossed the authenticated peer relay.
+    request : dict
+      Original signed wallet request containing the expected revision and new workers.
 
     Returns
     -------
-    dict or PostponedRequest
-      Accepted operation, admission result or pending reply from the signed writer.
+    dict
+      Accepted operation or admission error.
 
     Examples
     --------
@@ -1968,15 +1949,6 @@ class DeeployManagerApiPlugin(
       existing = self._find_request_operation(request, owner, "update")
       if existing:
         return self._accepted_operation_response(existing)
-      pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(inputs.get(DEEPLOY_KEYS.JOB_ID)))
-      if isinstance(pointer, dict):
-        writer = self._published_placement_writer(inputs.get(DEEPLOY_KEYS.JOB_ID), pointer)
-        if writer != self.bc.address:
-          if relayed or not self._is_repair_relay_oracle(writer):
-            return self._repair_relay_unavailable("scale")
-          return self._queue_job_repair_request(request, writer, "scale")
-      elif relayed:
-        return self._repair_relay_unavailable("scale")
       if not self.deeploy_check_payment_and_job_owner(inputs, owner, is_create=False, debug=False):
         raise ValueError("The job is not paid or the request is not from its owner.")
       new_nodes = self._check_nodes_availability(inputs)
