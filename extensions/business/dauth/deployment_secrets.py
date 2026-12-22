@@ -823,9 +823,17 @@ class _DauthDeploymentSecretsMixin:
           continue  # Unrelated retained snapshots cannot establish a custody obligation.
         for attempt in ("deploy", "restore"):
           reference = _revision_ref(row, attempt)
-          marker = self.chainstore_hget(hkey=REVISIONS, key=f"{job_id}|{reference}|revoked")
-          if marker != dict(job_id=job_id, revision=reference):
-            raise RuntimeError("The accepted offline replacement history is pending for deletion.")
+          grant_key = f"{job_id}|{reference}"
+          marker = self.chainstore_hget(hkey=REVISIONS, key=grant_key + "|revoked")
+          if marker == dict(job_id=job_id, revision=reference):
+            continue  # Revocation explicitly disposed of a staged grant.
+          if (marker is None and attempt == "restore" and row.get("replacement_mode") == FORCE_EDIT_MODE
+              and self.chainstore_hget(hkey=REVISIONS, key=grant_key) is None):
+            # The signed plan proves an absent restore grant was never staged. A missing replica alone proves nothing.
+            saved = r1fs_documents.read_r1fs_document(self.r1fs, row["plan_cid"], timeout=10, pin=False)
+            if isinstance(saved, dict) and saved.get("previous_configs") == {} and row.get("previous_nodes") == []:
+              continue
+          raise RuntimeError("The accepted offline replacement history is pending for deletion.")
     grants = set()
     if offline_delete:
       if not lineage:

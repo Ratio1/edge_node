@@ -359,9 +359,9 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertEqual([row["operation_id"] for row in outstanding_handoffs(history.values())[SAVED]],
                      [first["operation_id"]])
 
-  def test_force_edit_remains_deletable_after_a_blocked_ordinary_move(self):
-    for damaged_marker in (False, True):
-      with self.subTest(damaged_marker=damaged_marker):
+  def test_force_edit_remains_deletable_after_an_ordinary_move(self):
+    for mode in ("blocked", "damaged_marker", "published"):
+      with self.subTest(mode=mode):
         self.setUp()
         _, _, first, plan = self._scenario(linked=False)
         config = plan["configs"].pop(TARGET)
@@ -384,6 +384,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         published = self.state.blobs.get_json(pointer["pipeline_cid"])
         writer.known = {SAVED: [published]}  # The worker is present before the admitted move starts retiring it.
         target = pipeline("fixture-next-secret")
+        target["DEEPLOY_SPECS"]["current_target_nodes"] = [TARGET]
         auth = {"escrow_owner": "owner"}
         accepted = writer._admit_prepared_deployment(
           dict(job_id=7, expected_revision=3, request_id="move-after-force"), auth, "app", {TARGET: target}, published, False,
@@ -391,9 +392,40 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         moved = writer._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
         marker_key = REVISIONS, "7|handoff_scope"
         self.assertEqual(self.state.secrets[marker_key][first["operation_id"]], self.new.bc.address)
-        if damaged_marker:
+        if mode == "damaged_marker":
           self.state.secrets[marker_key].pop(first["operation_id"])  # Recreate an already overwritten marker.
         writer._advance_deployment_operation(moved)
+        if mode == "published":
+          report(self.state, moved, "retire", "stopped")
+          writer._advance_deployment_operation(moved)
+          report(self.state, moved, "deploy", "ready")
+          writer._advance_deployment_operation(moved)
+          writer._advance_deployment_operation(moved)
+          self.assertEqual(moved["outcome"], "succeeded")
+          delete = dict(job_id=7, request_id="delete-after-success", expected_revision=moved["target_revision"])
+          historical_plan = first["plan_cid"]
+          with patch.dict(self.state.blobs.data):
+            del self.state.blobs.data[historical_plan]
+            with self.assertRaises(DeleteScopeUnavailable):
+              writer._admit_delete_operation(delete, auth)  # No historical plan is not proof of no restore.
+          with patch.dict(self.state.blobs.data, {historical_plan: dict(plan, previous_configs={SAVED: config})}):
+            with self.assertRaises(DeleteScopeUnavailable):
+              writer._admit_delete_operation(delete, auth)  # A nonempty restore plan needs confirmed revocation.
+          grant = REVISIONS, "7|" + first["operation_id"] + ":restore"
+          with patch.dict(self.state.secrets, {grant: {"job_id": "7", "revision": grant[1].split("|", 1)[1]}}):
+            with self.assertRaises(DeleteScopeUnavailable):
+              writer._admit_delete_operation(delete, auth)  # A present restore grant still needs confirmed revocation.
+          with patch.dict(self.state.secrets):
+            del self.state.secrets[REVISIONS, "7|" + first["operation_id"] + ":deploy|revoked"]
+            with self.assertRaises(DeleteScopeUnavailable):
+              writer._admit_delete_operation(delete, auth)  # The Force edit's deploy grant always requires a tombstone.
+          accepted = writer._admit_delete_operation(delete, auth)
+          deletion = writer._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+          writer._advance_delete_operation(deletion)
+          report(self.state, deletion, "retire", "stopped")
+          writer._advance_delete_operation(deletion)
+          self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
+          continue
         self.state.now = moved["deadline"] + STOP_GRACE_SECONDS
         writer._advance_deployment_operation(moved)
         delete = dict(job_id=7, request_id="delete-after-late-stop", expected_revision=3)
@@ -402,7 +434,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         report(self.state, moved, "retire", "stopped")
         self.assertTrue(writer._record_late_handoff_stops(moved))
 
-        if damaged_marker:
+        if mode == "damaged_marker":
           grant_key = REVISIONS, "7|" + first["operation_id"] + ":deploy"
           with patch.dict(self.state.secrets, {grant_key: dict(self.state.secrets[grant_key], stateless_fallback_grant={})}):
             with self.assertRaises(DeleteScopeUnavailable):
