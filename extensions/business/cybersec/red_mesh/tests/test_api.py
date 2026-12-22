@@ -5077,25 +5077,24 @@ class TestPhase5Endpoints(unittest.TestCase):
 
   def test_a_node_that_did_not_launch_the_job_writes_its_record(self):
     Plugin = self._get_plugin_class()
-    current = {
-      "job_id": "job-1",
-      "job_status": "RUNNING",
-      "launcher": "launcher-node",
-      "job_revision": 2,
-    }
-    plugin = self._build_plugin({"job-1": current})
-    plugin.ee_addr = "worker-node"
-    plugin.chainstore_hset = MagicMock()
-    plugin._log_audit_event = MagicMock()
-    plugin.P = MagicMock()
+    running = {"job_id": "job-1", "job_status": "RUNNING", "launcher": "launcher-node", "job_revision": 2}
+    finalized = {**running, "job_status": "FINALIZED", "job_cid": "cid-final"}
+    for current, context, change in (
+      (running, "stix_export", {"stix_export": {"status": "completed"}}),
+      (finalized, "finding_triage_soc_event", {"soc_event_status": {"status": "sent"}}),
+    ):
+      with self.subTest(context=context):
+        plugin = self._build_plugin({"job-1": current})
+        plugin.ee_addr = "worker-node"
+        plugin.chainstore_hset = MagicMock()
+        plugin._log_audit_event = MagicMock()
+        plugin.P = MagicMock()
 
-    result = Plugin._write_job_record(
-      plugin, "job-1", dict(current), context="stix_export",
-    )
+        Plugin._write_job_record(plugin, "job-1", {**current, **change}, context=context)
 
-    self.assertEqual((result["launcher"], result["job_revision"]), ("launcher-node", 3))
-    plugin.chainstore_hset.assert_called_once()
-    plugin._log_audit_event.assert_not_called()
+        plugin.chainstore_hset.assert_called_once()
+        self.assertEqual(plugin.chainstore_hset.call_args.kwargs["value"], {**current, **change, "job_revision": 3})
+        plugin._log_audit_event.assert_not_called()
 
   def test_terminal_write_cannot_regress(self):
     Plugin = self._get_plugin_class()

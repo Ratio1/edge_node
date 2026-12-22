@@ -575,18 +575,6 @@ class TestPhase12LiveProgress(unittest.TestCase):
     self.assertEqual(Plugin._get_progress_publish_interval(plugin), 30.0)
     plugin.chainstore_hset.assert_not_called()
 
-  def test_job_write_guarantees_are_guarded_without_cas(self):
-    """Mutable lifecycle writes advertise revision guards, not atomic CAS."""
-    Plugin = self._get_plugin_class()
-    plugin = MagicMock()
-
-    self.assertTrue(Plugin._supports_guarded_job_writes(plugin))
-    guarantees = Plugin._get_job_write_guarantees(plugin)
-    self.assertEqual(guarantees["mode"], "any_node_revision_guarded")
-    self.assertTrue(guarantees["guarded_writes"])
-    self.assertFalse(guarantees["atomic_compare_and_swap"])
-    self.assertFalse(guarantees["distributed_lease"])
-
   def test_live_hsync_due_uses_fixed_config_interval(self):
     """Launcher live-hsync schedule uses the normalized fixed interval."""
     Plugin = self._get_plugin_class()

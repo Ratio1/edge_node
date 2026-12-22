@@ -418,6 +418,24 @@ class TestApprovalAfterANis2Change(unittest.TestCase):
     again = approve_report(self.owner, "job-1", expected_review_revision=1, actor="bob", reviewer=None)
     self.assertTrue(again.get("idempotent_replay"), again)
 
+  def test_approving_again_with_another_pdf_after_a_new_nis2_submission_stores_it_on_a_fresh_approval(self):
+    self.owner = checked_read_producer("submitted")
+    self.owner.job_specs = {**self.owner.job_specs, "pass_count": 3}
+    docs, first, second = _Docs(), _pdf(b"%PDF one"), _pdf(b"%PDF two")
+    approve = lambda pdf, expected: approve_report(
+      self.owner, "job-1", expected_review_revision=expected, actor="alice", reviewer=None, reviewed=pdf, documents=docs)
+    self.assertEqual(approve(first, 0)["review_revision"], 1)
+    self._reopen_nis2()
+    self._resubmit_nis2()
+    again = approve(second, 1)
+    self.assertEqual((again["review_status"], again["review_revision"]), ("approved", 2), again)
+    self.assertEqual(again["review"]["nis2_submission_ref"]["revision"], 2)
+    self.assertEqual(again["reviewedDocument"]["sha256"], second.sha256_hex)
+    self.assertEqual([envelope["sha256"] for envelope in docs.files.values()], [second.sha256_hex])
+    for expected in (1, 2):  # the same request retried, then repeated
+      self.assertTrue(approve(second, expected).get("idempotent_replay"))
+    self.assertEqual(get_report_review(self.owner, "job-1")["review_revision"], 2)
+
 
 class TestReportReviewOnTheJobsList(unittest.TestCase):
 
