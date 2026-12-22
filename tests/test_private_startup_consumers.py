@@ -1,6 +1,7 @@
 import os
 import unittest
 from copy import deepcopy
+from functools import partial
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -9,6 +10,9 @@ from unittest.mock import Mock, patch
 import docker.errors
 import docker.types
 from huggingface_hub.utils import build_hf_headers
+from naeural_core import constants as ct
+from naeural_core.business.base import BasePluginExecutor
+from naeural_core.business.base.base_plugin_biz_loop import _BasePluginLoopMixin
 from naeural_core.business.business_manager import BusinessManager
 from naeural_core.config.runtime_dauth_credentials import DAUTH_CREDENTIALS_KEY, RuntimeDauthCredentials
 from naeural_core.serving.serving_manager import ServingManager
@@ -124,9 +128,10 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     runner.get_stream_id = lambda: stream
     runner.get_instance_id = lambda: instance_id
     runner.plugins_shmem = agent.plugins_shmem
-    runner.get_upstream_config = Mock(return_value={**upstream, 'INSTANCE_COMMAND_LAST': {}})
-    read_config_like_a_node(runner, **upstream)
-    runner.ct = SimpleNamespace(NON_ACTIONABLE_INSTANCE_CONFIG_KEYS=['INSTANCE_COMMAND_LAST'])
+    runner._upstream_config = {**upstream, 'INSTANCE_COMMAND_LAST': {}}
+    runner.get_upstream_config = partial(BasePluginExecutor.get_upstream_config, runner)
+    read_config_like_a_node(runner, INSTANCE_COMMAND={}, **upstream)
+    runner.ct = ct
     runner._start_command = upstream['CONTAINER_START_COMMAND']
     runner._build_commands = []
     runner._entrypoint = None
@@ -136,11 +141,13 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     register_vllm_launch(agent, pipeline)
     altered = deepcopy(upstream)
     altered['ENV']['DELIVERY_OVERRIDE'] = 'ordinary'
-    runner.get_upstream_config.return_value = altered
+    runner._upstream_config = altered
     self.assertIsNone(runner.start_container())
+    runner._upstream_config = {**upstream, 'INSTANCE_COMMAND': 'STOP'}
+    self.assertIsNone(runner.start_container())  # A nonempty command in the upstream config still fails the binding.
     client.containers.run.assert_not_called()
 
-    runner.get_upstream_config.return_value = upstream
+    runner._upstream_config = deepcopy(upstream)
     self.assertIs(runner.start_container(), container)
     self.assertEqual(client.containers.run.call_args.kwargs['environment']['HUGGING_FACE_HUB_TOKEN'],
                      self.values['HF_TOKEN'])
@@ -148,6 +155,29 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     runner._stream_logs(iter([token[:10].encode(), token[10:].encode() + b' ready\n']), Event())
     self.assertEqual(''.join(runner.container_logs), '[REDACTED] ready\n')
     self.assertNotIn('HUGGING_FACE_HUB_TOKEN', runner.env)
+
+    # Drive the normal Core admission and consumption of an operator RESTART, keeping Docker mocked.
+    runner._loop_wakeup = Event()
+    runner.global_shmem = {ct.CALLBACKS.INSTANCE_CONFIG_SAVER_CALLBACK: Mock()}
+    runner._BasePluginExecutor__save_config = partial(BasePluginExecutor._BasePluginExecutor__save_config, runner)
+    runner.save_config_keys = partial(BasePluginExecutor.save_config_keys, runner)
+    runner.archive_config_keys = partial(BasePluginExecutor.archive_config_keys, runner)
+    runner._BasePluginLoopMixin__on_command = runner.on_command
+    BasePluginExecutor.maybe_update_instance_config(runner, {**upstream, 'INSTANCE_COMMAND': 'RESTART'})
+    self.assertEqual(runner.cfg_instance_command, 'RESTART')
+    self.assertEqual(runner.get_upstream_config()['INSTANCE_COMMAND'], {})
+    with patch('extensions.business.container_apps.container_app_runner.docker.from_env', return_value=client):
+      self.assertTrue(_BasePluginLoopMixin._BasePluginLoopMixin__maybe_trigger_instance_command(runner))
+    self.assertEqual(runner.get_upstream_config()['INSTANCE_COMMAND_LAST'], 'RESTART')
+    self.assertIs(runner.container, container)
+    self.assertEqual(client.containers.run.call_count, 2)
+    self.assertEqual(client.containers.run.call_args.kwargs['environment']['HUGGING_FACE_HUB_TOKEN'],
+                     self.values['HF_TOKEN'])
+
+    runner._start_command += ' --delivery-override'
+    self.assertIsNone(runner.start_container())  # Empty command metadata grants no exception for the launch command.
+    self.assertEqual(client.containers.run.call_count, 2)
+    runner._start_command = upstream['CONTAINER_START_COMMAND']
 
     unregister_vllm_launch(agent, pipeline["NAME"])
     self.assertIsNone(runner.start_container())

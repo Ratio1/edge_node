@@ -89,6 +89,8 @@ def vllm_launch_token(runner):
     agent = owner()
     actual = {key: value for key, value in runner.get_upstream_config().items()
               if key not in runner.ct.NON_ACTIONABLE_INSTANCE_CONFIG_KEYS}
+    if actual.get('INSTANCE_COMMAND') in (None, '', [], {}):
+      actual.pop('INSTANCE_COMMAND', None)  # Core leaves an empty command marker after handling an operator command.
     if agent is None or expected != actual:
       return None  # Refuse modified commands, environment, images and other runner overrides.
     if (runner.cfg_image != expected['IMAGE'] or runner._entrypoint or runner._build_commands
