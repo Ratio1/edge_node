@@ -3080,7 +3080,12 @@ class ContainerAppRunnerPlugin(
     needs_vllm_agent = getattr(self, "config_data", {}).get("VLLM_AGENT_LOCAL") is True
     vllm_token = vllm_launch_token(self) if needs_vllm_agent else None
     if needs_vllm_agent and vllm_token is None:
+      if not getattr(self, "_vllm_launch_refusal_logged", False):
+        self.P("vLLM container start refused. Waiting for the local agent to authorize this runner configuration.",
+               color="y")
+        self._vllm_launch_refusal_logged = True  # A restored or stale runner can retry every process lap.
       return None  # The runner can start before its agent reconnects after a node restart.
+    self._vllm_launch_refusal_logged = False  # A later refusal is a new incident.
     self._commands_failed = False  # A fresh container gets a fresh build attempt.
     self._workload_failure_counted = False
     self._set_container_state(ContainerState.STARTING)
@@ -5257,7 +5262,8 @@ class ContainerAppRunnerPlugin(
     # end if
 
     try:
-      self.P("Initial container launch...")
+      if not getattr(self, "_vllm_launch_refusal_logged", False):
+        self.P("Initial container launch...")  # Waiting on a vLLM agent already has its own diagnostic.
 
       # Ensure image is available before starting container
       if not self._follows_image() and not self._ensure_image_available():

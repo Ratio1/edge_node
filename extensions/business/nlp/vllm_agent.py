@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Dict, Any
 from concurrent.futures import Future
 from shlex import quote
+from uuid import uuid4
 
 import psutil
 
@@ -66,6 +67,8 @@ GPU_MEMORY_UTILIZATION_MIN_VALUE = 0.6  # 60%
 GPU_MEMORY_UTILIZATION_MAX_VALUE = 0.98  # 98%
 DEFAULT_ALLOCATED_MEMORY = 12  # in GB
 DEFAULT_NUM_CORES = 2
+CLEANUP_RETRY_SECONDS = 30  # Give Core time to apply a queued deletion before retrying it.
+VLLM_LAUNCH_ID = "VLLM_AGENT_LAUNCH_ID"
 
 
 class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
@@ -82,15 +85,17 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
     self.container_port = None
     self.launched_container_config = None
     self.launched_container_pipeline_name = None
+    self._launch_id = None  # Saved runner configs from before launch IDs can still rebind.
+    self.pipeline_name_to_cleanup = None
     self.maybe_persistence_load()
     self._hf_token_hash = hash(self.get_hugging_face_api_token())  # Detect credential changes without caching another copy.
-    self.pipeline_name_to_cleanup = None
     self.in_cleanup = self.defaultdict(bool)
+    self.cleanup_retry_at = 0
     self.delayed_iterations_for_cleanup = 0
     # Check if the container config existed and if so, check any changes
     if self.container_port is not None:
       current_configured_container_pipeline_config = self.compute_vllm_container_pipeline_config()
-      if self.launched_container_config != current_configured_container_pipeline_config:
+      if self.pipeline_name_to_cleanup or self.launched_container_config != current_configured_container_pipeline_config:
         self.P("Detected change in vLLM container pipeline configuration, resetting launched container config.")
         if isinstance(self.launched_container_config, dict):
           previous_pipeline_name = self.launched_container_config.get("NAME", "")
@@ -102,6 +107,7 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
         # endif existent container_pipeline_config
       else:
         register_vllm_launch(self, current_configured_container_pipeline_config)  # Rebind the saved runner to the new agent.
+        self.in_cleanup[current_configured_container_pipeline_config["NAME"]] = False
       # endif config changed
     # endif existent container_pipeline_config
     self.last_container_running_ts = 0
@@ -112,6 +118,7 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       "container_port": self.container_port,
       "launched_container_config": self.launched_container_config,
       "launched_container_pipeline_name": self.launched_container_pipeline_name,
+      "pipeline_name_to_cleanup": self.pipeline_name_to_cleanup,  # Resume pending deletion after an interrupted replacement.
     })
     return
 
@@ -122,9 +129,11 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
     self.container_port = data.get("container_port", None)
     self.launched_container_config = data.get("launched_container_config", None)
     self.launched_container_pipeline_name = data.get("launched_container_pipeline_name", None)
+    self.pipeline_name_to_cleanup = data.get("pipeline_name_to_cleanup")
     if isinstance(self.launched_container_config, dict):
       for plugin in self.launched_container_config.get("PLUGINS", []):
         for instance in plugin.get("INSTANCES", []):
+          self._launch_id = instance.get(VLLM_LAUNCH_ID)  # Restore the saved runner's generation.
           environment = instance.get("ENV", {})
           if "HUGGING_FACE_HUB_TOKEN" in environment:
             del environment["HUGGING_FACE_HUB_TOKEN"]  # Retire the copy written by older vLLM agents.
@@ -257,6 +266,9 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       }
       res["IMAGE"] = "vllm/vllm-openai:latest" if use_gpu else "substratusai/vllm:main-cpu"
       res["VLLM_AGENT_LOCAL"] = True  # Wait for the active generating agent before launching.
+      launch_id = getattr(self, "_launch_id", None)
+      if launch_id is not None:
+        res[VLLM_LAUNCH_ID] = launch_id  # A later launch can reuse the same model, port and pipeline name.
       res["ENV"] = {}  # Credential delivery happens only at the runner's Docker launch boundary.
       if use_gpu:
         res["ENV"]["NVIDIA_VISIBLE_DEVICES"] = "all"
@@ -278,14 +290,13 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       is_running : bool
         True if the vLLM container is running, False otherwise.
       """
+      if self.container_port is None:
+        return False  # The last generation's health cannot keep a replacement from launching.
       if self.time() - self.last_container_running_ts < self.cfg_container_check_interval:
         return True
       if not skip_logs:
         self.Pd(f"Checking if vLLM container is running at port: {self.container_port}")
       is_running = False
-      if self.container_port is None:
-        return is_running
-
       health_err = ""
       health_msg = ""
       models_msg = ""
@@ -352,8 +363,10 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
         return
       if self.check_vllm_container_pipeline_started():
         return
+      self._launch_id = uuid4().hex  # A non-secret identity prevents an obsolete runner from matching.
       car_pipeline_config = self.compute_vllm_container_pipeline_config()
       register_vllm_launch(self, car_pipeline_config)  # Bind before queueing config delivery to the local runner.
+      self.in_cleanup[car_pipeline_config["NAME"]] = False  # The replacement reuses the deleted pipeline's name.
       self.Pd(f"Starting vLLM container pipeline {car_pipeline_config['NAME']}.")
       self.cmdapi_start_pipeline(self.deepcopy(car_pipeline_config))
       self.launched_container_config = car_pipeline_config
@@ -366,6 +379,8 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       self.container_port = None
       self.launched_container_config = None
       self.launched_container_pipeline_name = None
+      self._launch_id = None
+      self.last_container_running_ts = 0  # Recheck health for the next launch.
       self.persistence_save()
       return
 
@@ -374,26 +389,27 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       pipeline_name = pipeline_name or self.pipeline_name_to_cleanup
       if pipeline_name is None:
         return deletion_started
-      if self.in_cleanup[pipeline_name]:
-        return deletion_started
       current_node_pipeline = self.node_pipelines
+      if current_node_pipeline is None:
+        return deletion_started  # A missing pipeline view cannot confirm deletion.
       current_pipeline_names = [p["NAME"] for p in current_node_pipeline]
       if pipeline_name not in current_pipeline_names:
         self.P(f"vLLM container pipeline: {pipeline_name} not found among current pipelines, assuming already deleted.")
+        if pipeline_name == self.pipeline_name_to_cleanup:
+          self.pipeline_name_to_cleanup = None  # The replacement may now claim this name.
         self.reset_container_state()
         return deletion_started
+      now = self.time()
+      if self.in_cleanup[pipeline_name] and now < self.cleanup_retry_at:
+        return deletion_started  # Core has not yet applied the queued delete.
       self.P(f"Stopping vLLM container pipeline: {pipeline_name}")
       self.cmdapi_stop_pipeline(
         node_address=None,
         name=pipeline_name
       )
       self.in_cleanup[pipeline_name] = True
-      launched_pipeline_name = self.launched_container_pipeline_name
-      extracted_pipeline_name = (self.launched_container_config or {}).get("NAME", None)
-      launched_pipeline_name = launched_pipeline_name or extracted_pipeline_name
-      if pipeline_name == launched_pipeline_name:
-        self.reset_container_state()
-      # endif launched container
+      self.cleanup_retry_at = now + CLEANUP_RETRY_SECONDS  # Retry if the shutdown request was lost.
+      # Keep the launch and pending deletion record until the pipeline leaves Core's view.
       deletion_started = True
       return deletion_started
   """END VLLM CONTAINER MANAGEMENT METHODS"""
@@ -628,10 +644,11 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
     ):
       self.P("Detected change in vLLM container pipeline configuration, resetting launched container config.")
       previous_pipeline_name = self.launched_container_config.get("NAME", "")
-      if previous_pipeline_name:
+      if previous_pipeline_name and previous_pipeline_name != self.pipeline_name_to_cleanup:
         unregister_vllm_launch(self, previous_pipeline_name)  # Block restarts under the superseded agent configuration.
         self.pipeline_name_to_cleanup = previous_pipeline_name
         self.delayed_iterations_for_cleanup = 5
+        self.persistence_save()  # A restart must resume cleanup even when only the token changed.
         self.P(f"Scheduling cleanup of previous vLLM container pipeline: {previous_pipeline_name}")
       # endif previous pipeline name successfully retrieved
     # endif config changed
@@ -669,8 +686,6 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
         log_str += f", delaying further processing for cleanup."
         self.P(log_str)
       # endif started pipeline deletion
-      if self.delayed_iterations_for_cleanup == 0:
-        self.pipeline_name_to_cleanup = None
       return
     # endif deletion scheduled
 

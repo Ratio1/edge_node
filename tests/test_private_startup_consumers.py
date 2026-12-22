@@ -1,5 +1,6 @@
 import os
 import unittest
+from collections import defaultdict
 from copy import deepcopy
 from functools import partial
 from threading import Event
@@ -21,8 +22,8 @@ from extensions.business.container_apps.tests.support import make_lifecycle_runn
 from extensions.business.cybersec.edgeguard.edgeguard_api import EdgeguardApiPlugin
 from extensions.business.cybersec.red_mesh.services.secrets import R1fsSecretStore
 from extensions.business.edge_inference_api.test_base_inference_api_balancing import BaseInferenceApiPlugin
-from extensions.business.nlp.vllm_agent import VllmAgentPlugin
-from extensions.business.nlp.vllm_launch_credentials import register_vllm_launch, unregister_vllm_launch
+from extensions.business.nlp.vllm_agent import VLLM_LAUNCH_ID, VllmAgentPlugin
+from extensions.business.nlp.vllm_launch_credentials import register_vllm_launch, unregister_vllm_launch, vllm_launch_token
 from extensions.business.telegram.telegram_conversational_bot_01 import TelegramConversationalBot01Plugin
 from extensions.serving.default_inference.nlp.openai_server import OpenaiServing
 from extensions.serving.default_inference.nlp.th_hf_model_base import ThHfModelBase
@@ -102,7 +103,22 @@ class PrivateStartupConsumersTests(unittest.TestCase):
       self.assertEqual(resolve_hf_token(True, self.values.get), self.values['HF_TOKEN'])
     self.assertEqual(resolve_hf_token(None, {**self.values, 'EE_HF_TOKEN': ''}.get), '')
 
-  def test_only_the_matching_live_vllm_runner_receives_token_at_docker_launch(self):
+  def _vllm_agent(self):
+    """Build the minimal initialized agent configuration for a local runner.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    VllmAgentPlugin
+      Agent using the test holder and a fixed initial port.
+
+    Examples
+    --------
+    >>> fixture._vllm_agent()  # doctest: +SKIP
+    """
     agent = VllmAgentPlugin.__new__(VllmAgentPlugin)
     agent._BasePluginExecutor__global_shmem = self.shmem
     agent._BasePluginExecutor__plugins_shmem = {}
@@ -116,6 +132,117 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     agent.cfg_gpu_memory_utilization = 0.75
     agent.cfg_model_name = 'synthetic/example'
     agent.container_port = 17123
+    return agent
+
+  def test_repeated_replacements_revoke_old_vllm_launches(self):
+    """Replace the same pipeline after a model change and a token-only change.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> fixture.test_repeated_replacements_revoke_old_vllm_launches()  # doctest: +SKIP
+    """
+    agent = self._vllm_agent()
+    agent.in_cleanup = defaultdict(bool)
+    agent.pipeline_name_to_cleanup = agent.launched_container_pipeline_name = agent.launched_container_config = None
+    agent._hf_token_hash = hash(agent.get_hugging_face_api_token())
+    agent.check_vllm_container_running = Mock(return_value=False)
+    agent.cmdapi_start_pipeline = Mock()
+    agent.cmdapi_stop_pipeline = Mock()
+    agent.persistence_save = agent.P = agent.Pd = Mock()
+    agent.time = Mock(return_value=1000)
+    visible = []
+    with patch.object(VllmAgentPlugin, "node_pipelines", visible):
+      agent.maybe_start_vllm_container()
+      name = agent.launched_container_pipeline_name
+      visible.append({"NAME": name})  # Core has published the launch.
+      for ordinal, (field, value) in enumerate((
+        ("cfg_model_name", "synthetic/replacement"),
+        ("cfg_huggingface_api_token", "synthetic-replacement-token"),
+      )):
+        saved = deepcopy(agent.launched_container_config)
+        upstream = saved["PLUGINS"][0]["INSTANCES"][0]
+        stale = SimpleNamespace(
+          ct=ct, _signature="CONTAINER_APP_RUNNER", plugins_shmem=agent.plugins_shmem,
+          get_stream_id=lambda: name, get_instance_id=lambda: "one", get_upstream_config=lambda: upstream,
+          cfg_image=upstream["IMAGE"], _entrypoint=None, _build_commands=[],
+          _start_command=upstream["CONTAINER_START_COMMAND"], _normalize_container_command=lambda command, **_: command,
+        )
+        self.assertIsNotNone(vllm_launch_token(stale))  # The current generation can restart.
+        setattr(agent, field, value)
+        agent.on_config()
+        self.assertIsNone(vllm_launch_token(stale))
+        for _ in range(15):
+          agent._process()
+        self.assertEqual(agent.cmdapi_stop_pipeline.call_count, ordinal + 1)
+        self.assertEqual(agent.cmdapi_start_pipeline.call_count, ordinal + 1)  # Hold while the old name is present.
+        visible.clear()
+        agent._process()
+        agent.container_port = 17123  # Force an exact port reuse even for the token-only change.
+        agent.maybe_start_vllm_container()
+        current = agent.launched_container_config["PLUGINS"][0]["INSTANCES"][0]
+        self.assertNotEqual(current[VLLM_LAUNCH_ID], upstream[VLLM_LAUNCH_ID])
+        self.assertIsNone(vllm_launch_token(stale))
+        self.assertFalse(agent.in_cleanup[name])
+        self.assertNotIn("synthetic-replacement-token", repr(agent.launched_container_config))
+        visible.append({"NAME": name})
+
+  def test_restored_vllm_agent_resumes_pending_cleanup(self):
+    """Keep an interrupted token-only replacement pending across agent startup.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> fixture.test_restored_vllm_agent_resumes_pending_cleanup()  # doctest: +SKIP
+    """
+    agent = self._vllm_agent()
+    old = agent.compute_vllm_container_pipeline_config()  # A legacy saved launch has no generation marker.
+    name = old["NAME"]
+    agent.cacheapi_load_pickle = Mock(return_value={
+      "container_port": agent.container_port,
+      "launched_container_config": old,
+      "launched_container_pipeline_name": name,
+      "pipeline_name_to_cleanup": name,
+    })
+    agent.cacheapi_save_pickle = agent.P = agent.Pd = Mock()
+    agent.cfg_huggingface_api_token = "synthetic-rotated-token"
+    agent.check_vllm_container_running = Mock(return_value=False)
+    agent.cmdapi_start_pipeline = Mock()
+    agent.cmdapi_stop_pipeline = Mock()
+    agent.time = Mock(return_value=1000)
+    with patch.object(BasePluginExecutor, "on_init"):
+      agent.on_init()  # The same model and port cannot override saved cleanup intent.
+    self.addCleanup(agent._executor.shutdown)
+    self.assertFalse(agent.plugins_shmem)  # No authorization was restored for the old config.
+    visible = [{"NAME": name}]
+    with patch.object(VllmAgentPlugin, "node_pipelines", visible):
+      for _ in range(8):
+        agent._process()
+      agent.cmdapi_stop_pipeline.assert_called_once_with(node_address=None, name=name)
+      visible.clear()
+      for _ in range(5):  # Wait for the queued deletion cooldown and observe the empty pipeline view.
+        agent._process()
+        if agent.pipeline_name_to_cleanup is None:
+          break
+      self.assertIsNone(agent.pipeline_name_to_cleanup)
+    self.assertIsNone(agent.cacheapi_save_pickle.call_args.kwargs["obj"]["pipeline_name_to_cleanup"])
+
+  def test_only_the_matching_live_vllm_runner_receives_token_at_docker_launch(self):
+    agent = self._vllm_agent()
     pipeline = agent.compute_vllm_container_pipeline_config()
     manager = SimpleNamespace(_dct_config_streams={pipeline["NAME"]: pipeline})
     _, _, _, _, _, stream, signature, instance_id, upstream = BusinessManager.get_current_jobs(manager)[0]
@@ -132,6 +259,7 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     runner.get_upstream_config = partial(BasePluginExecutor.get_upstream_config, runner)
     read_config_like_a_node(runner, INSTANCE_COMMAND={}, **upstream)
     runner.ct = ct
+    runner.P = Mock()
     runner._start_command = upstream['CONTAINER_START_COMMAND']
     runner._build_commands = []
     runner._entrypoint = None
@@ -146,6 +274,7 @@ class PrivateStartupConsumersTests(unittest.TestCase):
     runner._upstream_config = {**upstream, 'INSTANCE_COMMAND': 'STOP'}
     self.assertIsNone(runner.start_container())  # A nonempty command in the upstream config still fails the binding.
     client.containers.run.assert_not_called()
+    self.assertEqual(sum("vLLM container start refused" in call.args[0] for call in runner.P.call_args_list), 1)
 
     runner._upstream_config = deepcopy(upstream)
     self.assertIs(runner.start_container(), container)
@@ -181,5 +310,7 @@ class PrivateStartupConsumersTests(unittest.TestCase):
 
     unregister_vllm_launch(agent, pipeline["NAME"])
     self.assertIsNone(runner.start_container())
+    self.assertIsNone(runner.start_container())
+    self.assertEqual(sum("vLLM container start refused" in call.args[0] for call in runner.P.call_args_list), 2)
     register_vllm_launch(agent, pipeline)
     self.assertIs(runner.start_container(), container)
