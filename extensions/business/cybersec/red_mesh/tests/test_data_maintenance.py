@@ -1148,10 +1148,15 @@ class TestDataMaintenance(unittest.TestCase):
     rows = [{"hkey": signed, "field": "new1:1:1", "value": revision("new1", 1)},
             {"hkey": review, "field": "new1:1", "value": {"job_id": "new1", "pass_nr": 1, "state": "approved"}},
             {"hkey": signed, "field": "gone1:1:1", "value": revision("gone1", 1, launcher="node-b")},
+            {"hkey": review, "field": "gone1:1", "value": {"job_id": "gone1", "pass_nr": 1, "state": "approved",
+                                                           "launcher": "node-b"}},
             {"hkey": signed, "field": "new1:1:2", "value": revision("new1", 2)}]
     done = self.plugin.restore_redmesh_records(self.actor, rows)
-    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["refused", "refused", "written", "written"])
+    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["refused", "refused", "written", "written", "written"])
     self.assertIsNone(self.storage.data[(signed, "new1:1:1")])
+    self.assertIsNone(self.storage.data[(review, "new1:1")])
+    for row in rows[2:]:
+      self.assertEqual(self.storage.data[(row["hkey"], row["field"])], row["value"])
 
   def test_restore_writes_back_what_is_gone_and_never_overwrites(self):
     rows = self.scan()

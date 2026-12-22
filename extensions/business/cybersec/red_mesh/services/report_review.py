@@ -337,14 +337,17 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       return _error("review_revision_conflict", job_id,
                     "The report review changed. Reload before deciding.",
                     current_review_revision=current)
-    if review is not None and review.state == verdict:
-      return _replayed(owner, repo, job_id, job_specs, rows, review)
     submission_ref = ""
     if verdict == "approved":
       nis2 = current_rulebook_submission(owner, job_id, job_specs)
       if nis2 is not None and not approve_recommendations(job_specs, nis2):  # only a current submission is recorded
         submission_ref = {"profile_id": nis2["profile_id"], "revision": nis2["submission"]["revision"],
                           "cid": nis2["submission"]["cid"]}
+    # Another reviewed PDF sent after the NIS2 submission changed is a new approval, not a replay: a replay files nothing.
+    new_file = (review is not None and reviewed is not None and reviewed.sha256_hex != review.reviewed_sha256
+                and submission_ref != review.nis2_submission_ref)
+    if review is not None and review.state == verdict and not new_file:
+      return _replayed(owner, repo, job_id, job_specs, rows, review)
     copy = _anchor_copy(owner, repo, job_id, fresh if isinstance(fresh, dict) else job_specs)
     if copy is None:
       return _attestation_unavailable(job_id)
@@ -454,7 +457,8 @@ def approve_report(owner, job_id, *, expected_review_revision=None, note="", act
   """Approve the report for the latest pass.
 
   An approve over an existing approval at the current revision is a replay and
-  writes nothing.
+  writes nothing, unless it brings another reviewed PDF after the NIS2
+  submission changed: that writes a fresh approval with the PDF.
   """
   return _decide(owner, job_id, "approved", expected_review_revision=expected_review_revision,
                  note=note, actor=actor, checked_job=checked_job, snapshot_mode=snapshot_mode,
