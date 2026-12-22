@@ -2,6 +2,7 @@
 import json
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 from extensions.business.cybersec.red_mesh.models import FindingTriageAuditEntry, FindingTriageState
 from extensions.business.cybersec.red_mesh.repositories.cstore import JobStateRepository
@@ -85,8 +86,10 @@ class TestTriageSurvivesPurge(unittest.TestCase):
     self.assertEqual(len(self.owner.hashes[f"inst:triage:audit:{TENANT_B}"]), 1)
 
   def test_a_failed_job_keeps_host_triage_for_the_retry(self):
-    self.owner.add_job("job-f", launcher="node-z")  # not this node's: purge refuses it
-    result = control.purge_all_jobs(self.owner)
+    purge_job = control.purge_job
+    with patch.object(control, "purge_job", side_effect=lambda owner, job_id, **kwargs: (
+        {"status": "partial", "cids_failed": 1} if job_id == "job-1" else purge_job(owner, job_id, **kwargs))):
+      result = control.purge_all_jobs(self.owner)
     self.assertNotEqual(result["status"], "success")
     self.assertEqual(set(self.host_rows(TENANT_A)), {f"{HOST}\x1ff1"})
     self.assertEqual(set(self.host_rows(TENANT_B)), {f"{HOST}\x1ff1"})

@@ -1912,7 +1912,7 @@ class TestPhase14Purge(unittest.TestCase):
       c for c in plugin.chainstore_hset.call_args_list
       if c.kwargs.get("hkey") == "test-instance" and c.kwargs.get("key") == "job-1"
     ]
-    self.assertEqual(len(hset_calls), 1)
+    self.assertEqual(len(hset_calls), 2)  # the stop, then the SOC delivery status of the stop event
     saved_specs = hset_calls[0].kwargs["value"]
     self.assertEqual(saved_specs["job_status"], "STOPPED")
     self.assertTrue(saved_specs["workers"]["node-A"]["finished"])
@@ -2242,28 +2242,25 @@ class TestPurgeAllJobs(unittest.TestCase):
     deleted_cids = {c.args[0] for c in plugin.r1fs.delete_file.call_args_list}
     self.assertEqual(deleted_cids, {"cid-x"})
 
-  def test_bulk_purge_preserves_foreign_launcher_jobs_without_force_fallback(self):
-    Plugin = self._get_plugin_class()
-    jobs = {
-      "job-foreign": {
-        "job_id": "job-foreign",
-        "job_status": "FINALIZED",
-        "job_cid": "cid-foreign",
-        "launcher": "node-B",
-      },
-    }
-    plugin = self._make_plugin(jobs)
-    plugin.r1fs = MagicMock()
+  def test_purge_all_never_force_purges_a_job_that_may_still_run(self):
+    for case, answer in (
+        ("still running", {"return_value": {"status": "error", "error_code": "job_running", "detail": "Stop it first."}}),
+        ("stop not stored", {"return_value": {"error": "unavailable", "detail": "Not stored.", "status_code": 503}}),
+        ("stop raised", {"side_effect": RuntimeError("store down")})):
+      with self.subTest(case=case):
+        jobs = {"job-running": {"job_id": "job-running", "job_status": "RUNNING", "job_config_cid": "cid-config",
+                                "launcher": "node-B"}}
+        plugin = self._make_plugin(jobs, live={"job-running:node-B": {"progress": 40}})
+        plugin.r1fs = MagicMock()
+        plugin.stop_and_delete_job.configure_mock(**answer)
 
-    result = _purge_all_service(plugin)
+        result = _purge_all_service(plugin)
 
-    self.assertEqual(result["status"], "partial")
-    self.assertEqual(result["jobs_failed"], 1)
-    self.assertEqual(result["jobs_force_purged"], 0)
-    self.assertIn("job-foreign", plugin._hashes["test-instance"])
-    plugin.purge_job.assert_not_called()
-    plugin.stop_and_delete_job.assert_not_called()
-    plugin.r1fs.delete_file.assert_not_called()
+        self.assertEqual((result["status"], result["jobs_force_purged"]), ("partial", 0))
+        self.assertEqual(result["outcomes"][0]["outcome"], "refused")
+        self.assertEqual(plugin._hashes["test-instance"], jobs)
+        self.assertIn("job-running:node-B", plugin._hashes["test-instance:live"])
+        plugin.r1fs.delete_file.assert_not_called()
 
   def test_partial_status_preserves_state_no_force_purge(self):
     """status='partial' is the retry contract — state preserved, no force-purge."""

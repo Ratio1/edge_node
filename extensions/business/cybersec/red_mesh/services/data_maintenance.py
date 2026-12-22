@@ -900,7 +900,7 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
   `control.deleting_job_sources` (PURGE-1), held for every row of a job: a job owing an anchor that cannot be
   written keeps its rows (`partial`).
   """
-  from .control import AnchorsOwed, JobLauncherMismatch  # lazy: control imports the services package
+  from .control import AnchorsOwed  # lazy: control imports the services package
   targets = _checked_targets(targets)
   outcomes = []
   for target in targets:
@@ -916,9 +916,8 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
       try:
         with job_lock(job_id):
           outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
-      except AnchorsOwed as exc:
-        outcome = "job_launcher_mismatch" if isinstance(exc, JobLauncherMismatch) else "partial"
-        outcomes.append({"hkey": hkey, "field": field, "outcome": outcome,
+      except AnchorsOwed:
+        outcomes.append({"hkey": hkey, "field": field, "outcome": "partial",
                          "files_deleted": 0, "files_kept": 0, "files_unverified": 0})
   return {"outcomes": outcomes}
 
