@@ -1504,20 +1504,67 @@ class TestStopServedByAnotherNode(unittest.TestCase):
       control.stop_monitoring(b, "job-1", "HARD")
       return control.purge_job(b, "job-1")
 
-    for action in (lambda b: control.stop_monitoring(b, "job-1", "HARD"), stop_then_purge,
-                   lambda b: control.stop_and_delete_job(b, "job-1"), control.purge_all_jobs):
+    for action, deletes in ((lambda b: control.stop_monitoring(b, "job-1", "HARD"), False), (stop_then_purge, True),
+                            (lambda b: control.stop_and_delete_job(b, "job-1"), True), (control.purge_all_jobs, True)):
       a, b, c = self._nodes()
       model_worker = MagicMock()  # the same poll stops a model test whose record was deleted
       model_worker.stop_event.is_set.return_value = False
       result = action(b)
       self.assertNotIn("error", result)
-      if JobStateRepository(b).get_job("job-1") is None:
-        self.assertEqual(result["status"], "success")
+      if deletes:
+        self.assertEqual((result["status"], JobStateRepository(b).get_job("job-1")), ("success", None))
         c.model_test_jobs = {"job-1": model_worker}
       self._poll(a, c)
       for owner in (a, c):
         owner.scan_jobs["job-1"]["w"].stop.assert_called_once()
       self.assertEqual(model_worker.stop.called, bool(c.model_test_jobs))
+
+  def _scanning_node(self, owner):
+    """Make `owner`'s worker one that can publish and close; returns the evidence file it stored while scanning."""
+    evidence = owner.add_json({"kind": "redmesh_graybox_evidence"})
+    read = owner.chainstore_hget  # a copy per read: what A edits without writing stays on A
+    owner.chainstore_hget = lambda hkey, key, **kwargs: json.loads(json.dumps(read(hkey, key)))
+    status = {"scan_type": "webapp", "graybox_results": {"443": {"probe": {"findings": [
+      {"evidence_artifacts": [{"raw_evidence_cid": evidence}]}]}}}}
+    worker = owner.scan_jobs["job-1"]["w"]
+    worker.get_status.return_value = status
+    worker.state, worker.initial_ports, worker._checkpoint_context = {}, [443], None
+    worker.metrics.build.return_value.to_dict.return_value = {}
+    owner._get_aggregated_report = lambda reports, worker_cls=None: dict(next(iter(reports.values())))
+    owner._redact_report, owner._get_job_config = (lambda report: report), (lambda specs: {})
+    owner._count_all_findings, owner._forget_execution_identity = MagicMock(return_value=1), MagicMock()
+    owner.global_shmem, owner.log, owner._last_progress_publish = {"location_data": {"ip": "10.0.0.1"}}, MagicMock(), 0
+    return evidence
+
+  def _live_rows(self, owner):
+    return {key: row for key, row in owner.chainstore_hgetall(hkey="jobs:live").items() if row is not None}
+
+  def test_a_purge_after_a_stop_releases_the_report_another_node_published(self):
+    a, b, _ = self._nodes()
+    evidence = self._scanning_node(a)
+    control.stop_monitoring(b, "job-1", "HARD")
+    test_api.TestPhase2PassFinalization()._get_plugin_class()._close_job(a, "job-1", canceled=True)
+    report = self._live_rows(b)[f"job-1:{self.A}"]["report_cid"]
+    self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+    self.assertLessEqual({report, evidence}, set(b.chainstore_hgetall(hkey="jobs:r1fs_released")))
+    self.assertFalse({report, evidence} & set(a.store["r1fs"]))
+    self.assertEqual(self._live_rows(b), {})
+
+  def test_a_worker_that_ends_after_the_purge_leaves_no_file_and_no_live_row(self):
+    a, b, _ = self._nodes()
+    evidence = self._scanning_node(a)
+    control.stop_monitoring(b, "job-1", "HARD")
+    self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    plugin_cls._publish_live_progress(a)  # the periodic publish runs before the poll that stops the worker
+    self.assertEqual(self._live_rows(b), {})
+    self._poll(a)
+    plugin_cls._close_job(a, "job-1", canceled=True)
+    self.assertEqual(self._live_rows(b), {})
+    self.assertEqual(a.store["r1fs"].get(evidence), None)
+    self.assertIn(evidence, a.chainstore_hgetall(hkey="jobs:r1fs_released"))
+    self.assertFalse([body for body in a.store["r1fs"].values() if "graybox_results" in body])
+    self.assertIsNone(JobStateRepository(b).get_job("job-1"))
 
   def test_a_job_record_that_fails_to_read_stops_no_worker(self):
     a, _, _ = self._nodes()

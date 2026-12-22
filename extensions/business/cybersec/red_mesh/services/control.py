@@ -266,9 +266,9 @@ def stop_and_delete_job(owner, job_id: str, *, checked_job=None, snapshot_mode=N
     owner._emit_timeline_event(job_specs, "stopped", "Job stopped and deleted", actor_type="user")
     if not _store_stop(owner, job_id, job_specs, "stop_and_delete", announce=True):
       return _stop_not_stored()
-    # The workers are stopped and the SOC has been told. A later raise inside the purge must not
-    # reach the caller as "nothing happened" -- a retry would stop an already-stopped job and
-    # deliver a second stop event.
+    # The stop is stored (other nodes' workers follow on their next poll) and the SOC has been told.
+    # A later raise inside the purge must not reach the caller as "nothing happened" -- a retry would
+    # stop an already-stopped job and deliver a second stop event.
     if ledger is not None:
       ledger.record(EffectState.DELIVERED)
   else:
@@ -365,6 +365,12 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   for addr, w in workers.items():
     _track(w.get("report_cid"), f"workers[{addr}].report_cid")
     evidence_cids.update(_graybox_evidence_cids(artifacts, w.get("report_cid"), unreadable_reports))
+  # A hard-stopped job is never written with its workers' reports: only their live rows, deleted below, name them.
+  live_rows = _job_repo(owner).list_live_progress()
+  for key, row in (live_rows.items() if isinstance(live_rows, dict) else ()):
+    if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
+      _track(row.get("report_cid"), f"live[{key}].report_cid")
+      evidence_cids.update(_graybox_evidence_cids(artifacts, row.get("report_cid"), unreadable_reports))
   # An archived job keeps its pass report pinned for the completed anchor; the archive stub names it only here.
   for intent in job_specs.get("anchor_intents") or []:
     if isinstance(intent, dict):
@@ -628,6 +634,18 @@ def _graybox_evidence_cids(artifacts, report_cid, unreadable=None):
     if unreadable is not None:
       unreadable.add(report_cid)
     return found
+  return _evidence_cids_in(report)
+
+
+def release_unstored_evidence(owner, reports):
+  """A scan that ends after its job was deleted stores no report, so nothing else will name its evidence files."""
+  artifacts = _artifact_repo(owner)
+  for cid in set().union(*(_evidence_cids_in(report) for report in reports)):
+    artifacts.delete(cid, purge=True)
+
+
+def _evidence_cids_in(report):
+  found = set()
   results = report.get("graybox_results") if isinstance(report, dict) else None
   for probes in (results or {}).values():
     for probe_data in (probes.values() if isinstance(probes, dict) else ()):
