@@ -1566,6 +1566,60 @@ class TestStopServedByAnotherNode(unittest.TestCase):
     self.assertFalse([body for body in a.store["r1fs"].values() if "graybox_results" in body])
     self.assertIsNone(JobStateRepository(b).get_job("job-1"))
 
+  def _plugin_writes(self, owner):
+    """Make `owner` store job records through the plugin's writer; returns the plugin class."""
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    owner.__class__ = type("PluginWriterOwner", (FakeOwner,), {"_write_job_record": plugin_cls._write_job_record})
+    return plugin_cls
+
+  def test_a_write_that_ends_after_the_purge_does_not_recreate_the_job(self):
+    a, b, _ = self._nodes()
+    self._plugin_writes(a)
+
+    def slow_soc(owner, job_specs, **kwargs):  # the purge lands while the stop on A is still telling the SOC
+      self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+      job_specs["soc_event_status"] = {"last_status": "sent"}
+
+    with patch.object(control, "emit_lifecycle_event", slow_soc):
+      control.stop_monitoring(a, "job-1", "HARD")
+    self.assertIsNone(JobStateRepository(b).get_job("job-1"))
+
+  def test_only_a_stored_copy_of_an_unlisted_job_is_refused(self):
+    a, _, _ = self._nodes()
+    plugin_cls = self._plugin_writes(a)
+    repo = JobStateRepository(a)
+    write = lambda job: plugin_cls._write_job_record(a, job["job_id"], job)
+    self.assertIsNotNone(write(_job(job_id="job-new", job_status="RUNNING")))  # first write of a launch: not listed yet
+    stored = dict(repo.get_job("job-new"))
+    read, listing = a.chainstore_hget, a.chainstore_hkeys
+    a.chainstore_hget = lambda **kwargs: None  # the record fails to read and stays listed
+    self.assertIsNotNone(write(dict(stored)))
+    a.chainstore_hkeys = MagicMock(side_effect=RuntimeError("store down"))  # in doubt: written
+    self.assertIsNotNone(write(dict(stored)))
+    a.chainstore_hget, a.chainstore_hkeys = read, listing
+    repo.delete_job("job-new")
+    self.assertIsNone(write(dict(stored)))
+    self.assertIsNone(repo.get_job("job-new"))
+    repo.put_job("job-new", stored)  # a restore writes the row back directly; later writes go through again
+    self.assertIsNotNone(write(dict(repo.get_job("job-new"))))
+
+  def test_a_purge_during_the_report_upload_leaves_no_file_and_no_live_row(self):
+    a, b, _ = self._nodes()
+    evidence = self._scanning_node(a)
+    control.stop_monitoring(b, "job-1", "HARD")
+    add = a.add_json
+
+    def add_json(payload, **kwargs):
+      if "graybox_results" in json.dumps(payload):
+        self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+      return add(payload, **kwargs)
+
+    a.add_json = add_json
+    test_api.TestPhase2PassFinalization()._get_plugin_class()._close_job(a, "job-1", canceled=True)
+    self.assertEqual(self._live_rows(b), {})
+    self.assertEqual(a.store["r1fs"].get(evidence), None)
+    self.assertFalse([body for body in a.store["r1fs"].values() if "graybox_results" in body])
+
   def test_a_job_record_that_fails_to_read_stops_no_worker(self):
     a, _, _ = self._nodes()
     a.model_test_jobs = {"job-1": MagicMock()}

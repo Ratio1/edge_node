@@ -2760,6 +2760,26 @@ class TestPhase2PassFinalization(unittest.TestCase):
     # Aggregated data should have open_ports (from AggregatedScanData)
     self.assertIn("open_ports", agg_dict)
 
+  def test_a_pass_whose_job_was_purged_meanwhile_ends_quietly(self):
+    """A refused record write (the job is gone) ends the pass at that write: no error, no later write."""
+    Plugin = self._get_plugin_class()
+    for refused in ("finalize_collecting", "finalize_analyzing", "finalize_finalizing"):
+      with self.subTest(refused=refused):
+        plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
+        self._configure_successful_pass_finalization(plugin, job_specs)
+        plugin._run_structured_report_sections = MagicMock(return_value=None)
+        plugin._last_structured_llm_failed = False
+        contexts = []
+
+        def write(owner, job_key, specs, context):
+          contexts.append(context)
+          return None if context == refused else specs
+
+        with patch("extensions.business.cybersec.red_mesh.services.finalization._write_job_record", write):
+          Plugin._maybe_finalize_pass(plugin)
+          Plugin._maybe_finalize_pass(plugin)  # the analysis result, when one was submitted
+        self.assertEqual(contexts[-1], refused)
+
   def test_continuous_pass_returns_job_status_to_running(self):
     """Continuous monitoring jobs re-enter RUNNING after pass finalization."""
     PentesterApi01Plugin = self._get_plugin_class()
