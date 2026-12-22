@@ -1854,20 +1854,22 @@ class _DeploymentOperationsMixin:
       raise ValueError("A stable request_id of 1 to 128 characters is required.")
     digest = request_digest(request)
     job_id = str(request.get("job_id"))
-    if kind == "update" and check_current_placement:
-      records = list(self._ordinary_edit_history(job_id, owner).values())  # Preserve exact retries and historical stops after rotation.
-    else:
-      records = [record for record in self._operation_records(job_id=job_id).values()
-                 if record.get("owner", "").lower() == owner.lower()
-                 and str(record.get("job_id")) == job_id]
-    for record in records:
-      if record["request_id"] == request_id and record["kind"] == kind:
-        if record["request_hash"] != digest:
-          raise DeploymentConflictError("request_id was already used for different deployment input.")
-        return record
-    if kind == "update" and not check_current_placement and any(row.get("stateless_fallback") for row in records):
-      history, _, _ = self._with_stateless_fallback_sources({row["operation_id"]: row for row in records})
+    records = [record for record in self._operation_records(job_id=job_id).values()
+               if record.get("owner", "").lower() == owner.lower()
+               and str(record.get("job_id")) == job_id]
+    match = next((row for row in records if row["request_id"] == request_id and row["kind"] == kind), None)
+    if match is None and kind == "update" and (check_current_placement or any(row.get("stateless_fallback") for row in records)):
+      history, _, _ = self._with_stateless_fallback_sources(
+        {row["operation_id"]: row for row in records}, job_id=job_id, owner=owner,
+      )
       records = list(history.values())
+      if check_current_placement:
+        # Current signed replica matches take precedence over a historical proof read.
+        match = next((row for row in records if row["request_id"] == request_id and row["kind"] == kind), None)
+    if match is not None:
+      if match["request_hash"] != digest:
+        raise DeploymentConflictError("request_id was already used for different deployment input.")
+      return match
     # Terminal execution never permits an overlapping paid create while its earlier workers may still run.
     if kind == "create" and any((not repair_parent or record.get("operation_id") != repair_parent) and record["kind"] == "create" and record.get("unconfirmed_nodes")
                                 and record["phase"] == "completed" and record.get("recovery") == "blocked"

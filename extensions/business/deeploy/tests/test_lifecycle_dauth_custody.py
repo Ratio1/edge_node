@@ -1768,12 +1768,17 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     other.engine.web3_get_oracles = self.dauth.engine.web3_get_oracles
     other.known = self.coordinator.known
     self.coordinator = other
+    request = {"job_id": 7, "request_id": "settings-at-another-ingress", "expected_revision": 1}
     accepted = other._admit_prepared_deployment(
-      request={"job_id": 7, "request_id": "settings-at-another-ingress", "expected_revision": 1},
+      request=request,
       auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": pipeline()},
       prior_pipeline=saved, is_create=False)
     edit = self.operation(accepted["operation_id"])
     self.assertNotIn("require_handoff_scope", edit)
+    with patch.object(other, "_with_stateless_fallback_sources", side_effect=RuntimeError("history unavailable")):
+      # An exact wallet retry can use the admitted signed copy before any historical reads.
+      retried = other._find_request_operation(request, "owner", "update", check_current_placement=True)
+      self.assertEqual(retried["operation_id"], edit["operation_id"])
     self.finalize(edit)
     pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
     self.assertEqual((edit["outcome"], pointer["coordinator"], other._published_placement_writer(7, pointer)),
@@ -1807,13 +1812,17 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     other.known = third.known
     self.coordinator = other
     endpoint._find_request_operation = other._find_request_operation
+    endpoint._accepted_operation_response = other._accepted_operation_response  # Use the same signer for initial admission and retry.
     endpoint.deeploy_get_auth_result = lambda inputs: {"escrow_owner": "owner"}
     endpoint._admit_scale_up_operation = other._admit_scale_up_operation
-    result = endpoint.scale_up_job_workers(dict(job_id=7, request_id="scale-at-other-oracle", expected_revision=3,
-                                               target_nodes=["C"]))
+    scale_request = dict(job_id=7, request_id="scale-at-other-oracle", expected_revision=3, target_nodes=["C"])
+    result = endpoint.scale_up_job_workers(scale_request)
     self.assertEqual(result["status_code"], 202, result)
     scaled = self.operation(result["operation_id"])
     self.assertEqual((scaled["coordinator"], scaled["previous_nodes"], scaled["nodes"]), ("other", ["B"], ["B", "C"]))
+    with patch.object(other, "_with_stateless_fallback_sources", side_effect=RuntimeError("history unavailable")):
+      retried = endpoint.scale_up_job_workers(scale_request)
+      self.assertEqual(retried.get("operation_id"), scaled["operation_id"], retried)
     self.finalize(scaled)
     self.assertEqual(scaled["outcome"], "succeeded")
 
