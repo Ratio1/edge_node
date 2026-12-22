@@ -6,6 +6,7 @@ tenant admission of the three endpoints is covered by the scope matrix in
 Contract: `docs/resources/redmesh/contracts/report-review.md` (project-red-mesh).
 """
 import unittest
+from copy import deepcopy
 from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
@@ -216,22 +217,45 @@ class TestReportReviewVerdicts(unittest.TestCase):
 
   def test_every_reviewed_pdf_uploaded_after_the_verdict_has_one_audit_entry(self):
     owner, docs = _Owner(), _Docs()
-    repo_type = type(JobStateRepository(owner))
     upload = lambda raw: upload_reviewed_report(owner, "job-1", _pdf(raw), actor="alice", documents=docs)
     events = lambda: [row["event_type"] for row in JobStateRepository(owner).get_report_review_audit("job-1")]
     approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
     upload(b"%PDF one")
     self.assertEqual(events(), [EVENT_APPROVED, EVENT_REVIEWED_UPLOADED])
     owner.time = lambda: 1770000460.0
-    with mock.patch.object(repo_type, "append_report_review_audit", side_effect=RuntimeError("crash")):
-      with self.assertRaises(RuntimeError):
-        upload(b"%PDF two")  # stored, its entry lost
-    for _ in range(2):  # the retry writes the entry, a further one adds none
-      owner.time = lambda: 1770000520.0
-      self.assertTrue(upload(b"%PDF two").get("idempotent_replay"))
-      self.assertTrue(approve_report(owner, "job-1", expected_review_revision=1, actor="alice", reviewer=None)
-                      .get("idempotent_replay"))
+    upload(b"%PDF two")
+    self.assertTrue(upload(b"%PDF two").get("idempotent_replay"))
+    self.assertTrue(approve_report(owner, "job-1", expected_review_revision=1, actor="alice", reviewer=None)
+                    .get("idempotent_replay"))
     self.assertEqual(events(), [EVENT_APPROVED, EVENT_REVIEWED_UPLOADED, EVENT_REVIEWED_UPLOADED])
+
+  def test_an_old_pdf_sent_again_to_a_node_with_a_stale_row_keeps_the_newer_pdf(self):
+    owner, docs = _Owner(), _Docs()
+    upload = lambda raw: upload_reviewed_report(owner, "job-1", _pdf(raw), actor="alice", documents=docs)
+    approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    upload(b"%PDF one")
+    repo = JobStateRepository(owner)
+    old_row, old_audit = deepcopy(repo.get_report_review("job-1", 1)), deepcopy(repo.get_report_review_audit("job-1"))
+    owner.time = lambda: 1770000460.0
+    upload(b"%PDF two")  # stored through another node
+    new_row, new_audit = deepcopy(repo.get_report_review("job-1", 1)), deepcopy(repo.get_report_review_audit("job-1"))
+    stale = {f"{owner.cfg_instance_id}:report_review": old_row,
+             f"{owner.cfg_instance_id}:report_review:audit": old_audit}
+    read = owner.chainstore_hget
+    with mock.patch.object(owner, "chainstore_hget",
+                           side_effect=lambda hkey, key: deepcopy(stale[hkey]) if hkey in stale else read(hkey=hkey, key=key)):
+      self.assertTrue(upload(b"%PDF one").get("idempotent_replay"))
+    self.assertEqual(repo.get_report_review("job-1", 1), new_row)
+    self.assertEqual(repo.get_report_review_audit("job-1"), new_audit)
+
+  def test_a_stored_pdf_sent_again_succeeds_while_the_audit_cannot_be_written(self):
+    owner, docs = _Owner(), _Docs()
+    upload = lambda: upload_reviewed_report(owner, "job-1", _pdf(), actor="alice", documents=docs)
+    approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    upload()
+    with mock.patch.object(type(JobStateRepository(owner)), "append_report_review_audit",
+                           side_effect=RuntimeError("timeout")):
+      self.assertTrue(upload().get("idempotent_replay"))
 
 
 class TestReportReviewNis2Recommendation(unittest.TestCase):

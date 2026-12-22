@@ -202,14 +202,11 @@ def _anchor_copy(owner, repo, job_id, job_specs):
   return {**copy, "attest_owed": field in listing}
 
 
-def _replayed(owner, repo, job_id, job_specs, rows, review, *, uploaded=False):
+def _replayed(owner, repo, job_id, job_specs, rows, review):
   """G11: a replay or a retry of the request that wrote `review` re-puts that row and its audit entry, confirmed,
-  so a crash between the two is repaired before the caller is told it landed. `uploaded`: that request was an upload."""
+  so a crash between the two is repaired before the caller is told it landed."""
   repo.put_report_review(review)
-  if uploaded:
-    _append_audit(repo, review, EVENT_REVIEWED_UPLOADED, review.reviewed_at)
-  else:
-    _append_audit(repo, review, _event_for(review.state), review.decided_at)
+  _append_audit(repo, review, _event_for(review.state), review.decided_at)
   result = _view(owner, job_id, job_specs, rows)
   result["idempotent_replay"] = True
   return result
@@ -283,9 +280,7 @@ def _write(owner, repo, state, event_type, ledger):
   payload = repo.put_report_review(state)
   if ledger is not None:
     ledger.record(EffectState.PERSISTED)
-  # An upload's entry carries the row's own upload time, so a replay finds it.
-  _append_audit(repo, state, event_type,
-                state.reviewed_at if event_type == EVENT_REVIEWED_UPLOADED else _utc_timestamp(_owner_time(owner)))
+  _append_audit(repo, state, event_type, _utc_timestamp(_owner_time(owner)))
   if hasattr(owner, "_log_audit_event"):
     owner._log_audit_event(event_type, {
       "job_id": state.job_id,
@@ -424,7 +419,11 @@ def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=
       return _error("review_revision_conflict", job_id, "The report review changed. Reload before uploading.",
                     current_review_revision=review.review_revision)
     if review.reviewed_sha256 == document.sha256_hex:
-      return _replayed(owner, repo, job_id, job_specs, rows, review, uploaded=not review.reviewed_on_verdict)
+      # Writes nothing: this node's row may be older than the stored one, and writing it back would drop a newer PDF.
+      # simplicity: an audit entry lost after the row write stays lost; revisit when a node can read the row current.
+      result = _view(owner, job_id, job_specs, rows)
+      result["idempotent_replay"] = True
+      return result
     if settle_verdicts(owner, [review]):  # the file it replaces keeps its anchor: written before the row moves on
       return _attestation_unavailable(job_id)
     state = replace(review, **_file_reviewed(documents, document, job_id, latest, _utc_timestamp(_owner_time(owner))),
