@@ -646,24 +646,24 @@ class TestVerdictRowRooted(unittest.TestCase):
     scan_events.verdict_sweep(owner)
     self.assertEqual(_anchors(owner, event_type=10), [])
 
-  def test_a_retry_after_a_crash_past_the_row_put_writes_nothing_and_the_verdict_still_anchors(self):
+  def test_a_retry_after_a_crash_past_the_row_put_re_puts_the_row_and_appends_its_audit(self):
     for expected in (0, 1):  # the original request (N-1), then a replay at N
       owner = self._owner()
-      job = _job(job_status="FINALIZED")
-      _store_job(owner, job)
-      self._launched(owner, job)
+      _store_job(owner, _job(job_status="FINALIZED"))
       repo_type = type(JobStateRepository(owner))
       with patch.object(repo_type, "append_report_review_audit", side_effect=RuntimeError("crash")):
         with self.assertRaises(RuntimeError):
           self._approve(owner)
+      row = self._row(owner)
       puts = []
       real = owner.chainstore_hset
       owner.chainstore_hset = lambda hkey, key, value, **kw: puts.append(hkey) or real(hkey, key, value, **kw)
       result = self._approve(owner, expected=expected)
       self.assertTrue(result.get("idempotent_replay"), result)
-      self.assertEqual(puts, [])
-      owner.chainstore_hset = real
-      self.assertEqual(scan_events.verdict_sweep(owner), 1)
+      self.assertIn(JobStateRepository(owner)._report_review_hkey, puts)
+      self.assertEqual(self._row(owner), row)
+      audit = JobStateRepository(owner).get_report_review_audit("job-1")
+      self.assertEqual([(a["review_revision"], a["state"]) for a in audit], [(1, "approved")])
 
   def test_a_review_row_unreadable_at_the_settle_is_tombstoned_only_after_its_own_release_check(self):
     owner = self._owner()

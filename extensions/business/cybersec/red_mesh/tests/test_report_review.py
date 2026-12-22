@@ -10,6 +10,7 @@ from copy import deepcopy
 from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
+from extensions.business.cybersec.red_mesh.repositories.cstore import ReportReviewStoreError
 from .test_rulebook_assessment import _Owner, _sample_job_specs, checked_read_producer
 from .test_scan_event_anchors import _Docs, _pdf
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
@@ -280,6 +281,36 @@ class TestReportReviewVerdicts(unittest.TestCase):
     with mock.patch.object(type(JobStateRepository(owner)), "append_report_review_audit",
                            side_effect=RuntimeError("timeout")):
       self.assertTrue(approve().get("idempotent_replay"))
+
+  def test_a_verdict_the_peers_did_not_acknowledge_is_written_again_before_success(self):
+    owner = _Owner()
+    approve = lambda: approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    real = owner.chainstore_hset
+    owner.chainstore_hset = lambda **kw: real(**kw) and not kw["hkey"].endswith(":report_review")  # lands locally only
+    for _ in range(2):  # the request and its retry while the peers are still silent
+      with self.assertRaises(ReportReviewStoreError):
+        approve()
+    writes = []
+    owner.chainstore_hset = lambda **kw: writes.append(kw["hkey"]) or real(**kw)
+    self.assertTrue(approve().get("idempotent_replay"))
+    self.assertEqual([hkey.split(":", 1)[1] for hkey in writes], ["report_review", "report_review:audit"])
+    writes.clear()
+    self.assertTrue(approve().get("idempotent_replay"))
+    self.assertEqual(writes, [])
+
+  def test_an_unacknowledged_verdict_replaced_since_is_not_written_again(self):
+    owner, docs = _Owner(), _Docs()
+    approve = lambda: approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    real = owner.chainstore_hset
+    owner.chainstore_hset = lambda **kw: real(**kw) and False
+    with self.assertRaises(ReportReviewStoreError):
+      approve()
+    owner.chainstore_hset = real
+    repo = JobStateRepository(owner)
+    row = {**repo.get_report_review("job-1", 1), "reviewed_sha256": "f" * 64}  # changed through another node
+    owner.chainstore_hset(hkey=f"{owner.cfg_instance_id}:report_review", key=repo.report_review_key("job-1", 1), value=row)
+    self.assertTrue(approve().get("idempotent_replay"))
+    self.assertEqual(repo.get_report_review("job-1", 1), row)
 
   def test_a_stored_pdf_sent_again_succeeds_while_the_audit_cannot_be_written(self):
     owner, docs = _Owner(), _Docs()

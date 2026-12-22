@@ -308,6 +308,21 @@ class TestTriageWrite(unittest.TestCase):
     emit.assert_not_called()
     self.assertEqual(len(self._audit()), 1)
 
+  def test_a_repair_on_a_node_with_a_stale_record_keeps_the_newer_state(self):
+    write(self.owner, ids="f1", note="why")
+    old = deepcopy(self._record())
+    self.owner.now = 2000.0
+    write(self.owner, ids="f1", status="reopened")  # through another node
+    new = deepcopy(self._record())
+    audit_hkey = f"inst:triage:audit:{TENANT_A}"
+    del self.owner.hashes[audit_hkey][self._audit_field(old["audit_entry_id"])]  # not replicated to this node
+    self.owner.__dict__.pop("_triage_unfinished_writes", None)
+    with patch.object(triage.JobStateRepository, "get_host_triage", return_value=old):
+      retry, _ = write(self.owner, ids="f1", note="why")
+    self.assertEqual([r["outcome"] for r in retry["results"]], ["updated"])
+    self.assertEqual(self._record(), new)
+    self.assertEqual(sorted(e["status"] for e in self._audit()), ["false_positive", "reopened"])
+
   def test_a_state_and_its_audit_entry_share_one_id(self):
     write(self.owner, ids="f1")
     stored = self.owner.hashes[self.hkey][f"{HOST}\x1ff1"]

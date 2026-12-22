@@ -1757,6 +1757,28 @@ class TestAnyNodeUpload(unittest.TestCase):
         self.assertEqual(len(anchors.calls), 1)
       self.assertEqual(row_state(fx), "queued")
 
+  def test_a_retry_on_a_node_with_a_stale_row_writes_nothing(self):
+    for request_id in ("r-1", ""):  # by its request id, or by its bytes
+      with self.subTest(request_id=request_id), reviewer() as (fx, tenant):
+        pdf = sign(build_report(label="x"))
+        hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+        with anchoring(fail=True):
+          upload(fx, tenant, pdf, request_id="r-1")
+        old = deepcopy(fx.owner.chainstore_hgetall(hkey=hkey))
+        with anchoring():
+          upload(fx, tenant, pdf, request_id="r-2")  # through another node: a new id and the anchor
+        new = deepcopy(fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1"))
+        report_upload._CONFIRMED_HASHES.clear()  # another process
+        hget, hgetall = fx.owner.chainstore_hget, fx.owner.chainstore_hgetall
+        fx.owner.chainstore_hget = lambda **kw: deepcopy(old.get(kw["key"])) if kw["hkey"] == hkey else hget(**kw)
+        fx.owner.chainstore_hgetall = lambda **kw: deepcopy(old) if kw["hkey"] == hkey else hgetall(**kw)
+        with anchoring() as anchors:
+          retry = upload(fx, tenant, pdf, request_id=request_id)
+        fx.owner.chainstore_hget, fx.owner.chainstore_hgetall = hget, hgetall
+        self.assertEqual((retry["revision"], retry["idempotent_replay"]), (1, True), retry)
+        self.assertEqual(fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1"), new)
+        self.assertEqual(anchors.calls, [])
+
   def test_signed_report_list_and_download_never_show_the_launcher_node(self):
     with reviewer() as (fx, tenant):
       upload(fx, tenant, sign(build_report()), request_id="r-1")

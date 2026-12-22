@@ -202,11 +202,24 @@ def _anchor_copy(owner, repo, job_id, job_specs):
   return {**copy, "attest_owed": field in listing}
 
 
-def _replayed(owner, job_id, job_specs, rows):
-  """The answer to a repeated request: the stored view, and nothing is written.
+def _unconfirmed(owner):
+  """`(job_id, pass_nr) -> row`: verdicts this process wrote whose row or audit write was not confirmed. In memory."""
+  rows = getattr(owner, "_review_unconfirmed", None)
+  if not isinstance(rows, dict):
+    rows = owner._review_unconfirmed = {}
+  return rows
 
-  This node's row and audit list may be older than the stored ones; writing them back would drop a newer PDF."""
-  # simplicity: an audit entry lost after the row write stays lost; revisit when a node can read the row current.
+
+def _replayed(owner, repo, job_id, job_specs, rows, review):
+  """The answer to a repeated request. It writes only to finish this process's own unconfirmed write, while the row
+  is still the one it wrote; any other row or audit list may be older than the stored one, so nothing is written."""
+  # simplicity: a restart forgets the unconfirmed write, and the repeat then reports the local row; revisit when a
+  # node can read the row current.
+  key = (job_id, review.pass_nr)
+  if _unconfirmed(owner).get(key) == review.to_dict():
+    repo.put_report_review(review)
+    _append_audit(repo, review, _event_for(review.state), review.decided_at)
+    del _unconfirmed(owner)[key]
   result = _view(owner, job_id, job_specs, rows)
   result["idempotent_replay"] = True
   return result
@@ -277,10 +290,13 @@ def _write(owner, repo, state, event_type, ledger):
     # Revalidate right before the write, then record it: the put and the audit
     # append are not atomic, so a failure between them must never read "no trace".
     ledger.checkpoint()
+  if event_type != EVENT_REVIEWED_UPLOADED:  # a verdict: a repeat finishes it if a write below is not confirmed
+    _unconfirmed(owner)[(state.job_id, state.pass_nr)] = state.to_dict()
   payload = repo.put_report_review(state)
   if ledger is not None:
     ledger.record(EffectState.PERSISTED)
   _append_audit(repo, state, event_type, _utc_timestamp(_owner_time(owner)))
+  _unconfirmed(owner).pop((state.job_id, state.pass_nr), None)
   if hasattr(owner, "_log_audit_event"):
     owner._log_audit_event(event_type, {
       "job_id": state.job_id,
@@ -332,7 +348,7 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     current = review.review_revision if review is not None else 0
     if (review is not None and expected == current - 1 and review.reviewer == signer and review.state == verdict
         and review.note == safe_note):
-      return _replayed(owner, job_id, job_specs, rows)  # the original request, retried
+      return _replayed(owner, repo, job_id, job_specs, rows, review)  # the original request, retried
     if expected != current:
       return _error("review_revision_conflict", job_id,
                     "The report review changed. Reload before deciding.",
@@ -347,7 +363,7 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     new_file = (review is not None and reviewed is not None and reviewed.sha256_hex != review.reviewed_sha256
                 and submission_ref != review.nis2_submission_ref)
     if review is not None and review.state == verdict and not new_file:
-      return _replayed(owner, job_id, job_specs, rows)
+      return _replayed(owner, repo, job_id, job_specs, rows, review)
     copy = _anchor_copy(owner, repo, job_id, fresh if isinstance(fresh, dict) else job_specs)
     if copy is None:
       return _attestation_unavailable(job_id)
@@ -419,7 +435,7 @@ def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=
       return _error("review_revision_conflict", job_id, "The report review changed. Reload before uploading.",
                     current_review_revision=review.review_revision)
     if review.reviewed_sha256 == document.sha256_hex:
-      return _replayed(owner, job_id, job_specs, rows)
+      return _replayed(owner, repo, job_id, job_specs, rows, review)
     if settle_verdicts(owner, [review]):  # the file it replaces keeps its anchor: written before the row moves on
       return _attestation_unavailable(job_id)
     state = replace(review, **_file_reviewed(documents, document, job_id, latest, _utc_timestamp(_owner_time(owner))),
