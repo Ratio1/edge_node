@@ -413,6 +413,7 @@ class TestTheLedgerIsLiveOnThePurgePath(unittest.TestCase):
     owner.chainstore_hgetall.side_effect = lambda *, hkey: {}
     owner._normalize_job_record.side_effect = lambda k, r, **kw: (k, r)
     owner.r1fs.delete_file.return_value = delete_ok
+    owner.chainstore_hset.return_value = True
     owner.r1fs.get_json.return_value = {"passes": []}
     owner.chainstore_hget.side_effect = lambda *, hkey, key: self._job() if (hkey, key) == ("test-instance", "job-1") else None
     return owner

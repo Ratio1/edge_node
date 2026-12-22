@@ -4,6 +4,7 @@ Identification is exercised on real PDFs (pyHanko signatures, pypdf text extract
 run through the real tenant admission of `read_endpoint_fixture`, with R1FS replaced by a dict.
 """
 import base64
+from types import SimpleNamespace
 from copy import deepcopy
 import hashlib
 import json
@@ -1564,18 +1565,26 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
 
   def test_a_force_purge_retry_counts_an_already_unpinned_signed_file_as_deleted(self):
     from extensions.business.cybersec.red_mesh.services import control
+    from extensions.business.cybersec.red_mesh.repositories import ArtifactRepository
     from .test_graybox_evidence_purge import _Owner as PurgeOwner, _Repo
     from .test_triage_store import TENANT_A
     unpinned, refuse = set(), {"QmSigned2"}
 
-    class Repo(_Repo):  # R1FS: an unpinned CID is refused again, the relay naming it "not pinned"
-      def delete(self, cid, raise_on_error=False, **kwargs):
-        if cid in refuse or cid in unpinned:
-          if raise_on_error and cid in unpinned:
-            raise RuntimeError("relay: not pinned or pinned indirectly")
-          return False
-        unpinned.add(cid)
-        return super().delete(cid, **kwargs)
+    def delete_file(cid, unpin_remote=True, **_):  # R1FS: an unpinned CID is refused again, the relay naming it
+      if cid in refuse:
+        return False
+      if cid in unpinned and unpin_remote:
+        raise RuntimeError("relay: not pinned or pinned indirectly")
+      unpinned.add(cid)
+      return True
+
+    class Repo(_Repo):
+      def delete(self, cid, **kwargs):
+        store = SimpleNamespace(r1fs=SimpleNamespace(delete_file=delete_file), P=lambda *a, **k: None,
+                                cfg_instance_id="test",
+                                chainstore_hset=lambda **_: True)
+        deleted = ArtifactRepository(store).delete(cid, **kwargs)
+        return deleted and super().delete(cid, **kwargs)
 
     class Owner(PurgeOwner):
       def _get_artifact_repository(self):

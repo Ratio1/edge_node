@@ -1068,8 +1068,8 @@ def run(owner, namespace, operation, **arguments):
     return Inventory(owner, namespace, owner._get_artifact_repository().get_json, pinned)
 
   def delete_file(cid):
-    """`deleted`, `unverified` (gone from this node, the relay's unpin was not confirmed: a file an
-    earlier cleanup deleted, one only this node held, or a relay error), or `failed`."""
+    """`deleted` (also when neither this node nor the relay pinned it), `unverified` (gone from this node, the
+    relay's unpin or the listing for the other nodes was not confirmed), or `failed`."""
     if owner._get_artifact_repository().delete(cid, show_logs=False, raise_on_error=False, purge=True) is True:
       return "deleted"
     return "unverified" if pinned(cid) is False else "failed"
