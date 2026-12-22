@@ -121,8 +121,7 @@ def test_a_caller_cannot_supply_the_identity_the_redaction_is_attributed_to():
 def test_the_audit_record_carries_the_resolved_account():
   """Not just that the caller cannot supply it -- that the resolved identity actually lands."""
   with read_endpoint_fixture(bound=True, archived=False, role="super_tenant_admin") as fixture:
-    # The launcher gate runs before the redaction, and the fixture job is launched by node-a.
-    fixture.owner.ee_addr = "node-a"
+    fixture.owner.ee_addr = "node-b"  # not the launcher (node-a)
     module = sys.modules[fixture.Plugin.__module__]
     captured = {}
 
@@ -191,7 +190,7 @@ def test_failures_do_not_publish_exception_prose(branch, code):
       writes.append(1)
       if branch == "state_persist" or (branch == "audit_persist" and len(writes) > 1):
         raise RuntimeError(SECRET)
-      return {"ok": True}
+      return _specs
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(module, "collect_engagement_document_cids", Mock(return_value=["doc-a"])), \
@@ -242,7 +241,7 @@ def test_the_delivered_state_is_recorded_once_a_document_is_gone():
       writes.append(1)
       if len(writes) > 1:
         raise RuntimeError("audit write failed")
-      return {"ok": True}
+      return _specs
 
     def _raising_printer(*_args, **_kwargs):
       raise RuntimeError("printer unavailable")
@@ -284,6 +283,7 @@ def test_the_denial_keeps_its_status_over_the_wire(read_native, response_format,
 @pytest.mark.parametrize("branch,code", (
   ("config", "config_not_found"),
   ("state_persist", "state_persist_failed"),
+  ("state_refused", "state_persist_failed"),
   ("audit_persist", "audit_persist_failed"),
 ))
 def test_failures_do_not_publish_exception_prose(branch, code):
@@ -311,7 +311,9 @@ def test_failures_do_not_publish_exception_prose(branch, code):
       writes.append(1)
       if branch == "state_persist" or (branch == "audit_persist" and len(writes) > 1):
         raise RuntimeError(SECRET)
-      return {"ok": True}
+      if branch == "state_refused":  # the job ended meanwhile: the writer answers the stored record
+        return {"job_config_cid": "cfg-cid"}
+      return _specs
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(module, "collect_engagement_document_cids", Mock(return_value=["doc-a"])), \
@@ -320,6 +322,7 @@ def test_failures_do_not_publish_exception_prose(branch, code):
         fixture.owner, **BODY, request_actor=fixture.actor, tenant_id=fixture.tenant_id)
     assert result.get("error_code") == code, result
     assert SECRET not in repr(result), result
+    assert repo.delete.called == (branch == "audit_persist")
 
 
 @pytest.mark.parametrize("role", ("tenant_user", "tenant_pentester", "tenant_admin",
@@ -375,7 +378,7 @@ def test_the_requester_is_revalidated_before_the_irreversible_delete():
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(module, "collect_engagement_document_cids", _revoke_then_collect), \
-         patch.object(fixture.Plugin, "_write_job_record", Mock(return_value={"ok": True})):
+         patch.object(fixture.Plugin, "_write_job_record", Mock(side_effect=lambda _p, _j, specs, **_k: specs)):
       result = fixture.Plugin.delete_job_engagement(
         fixture.owner, job_id="job-1", delete_documents=True,
         request_actor=fixture.actor, tenant_id=fixture.tenant_id)
@@ -412,7 +415,7 @@ def test_a_partial_redaction_reports_its_counts_over_the_wire(read_native, respo
       writes.append(1)
       if len(writes) > 1:
         raise RuntimeError("audit write failed")
-      return {"ok": True}
+      return _specs
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(plugin_module, "collect_engagement_document_cids",
