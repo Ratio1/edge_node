@@ -248,6 +248,39 @@ class TestReportReviewVerdicts(unittest.TestCase):
     self.assertEqual(repo.get_report_review("job-1", 1), new_row)
     self.assertEqual(repo.get_report_review_audit("job-1"), new_audit)
 
+  def test_a_verdict_retried_on_a_node_with_a_stale_row_keeps_the_newer_pdf_and_audit(self):
+    for verdict, decide, note in (("approved", approve_report, ""), ("rejected", reject_report, "Wrong scope")):
+      for expected in (0, 1):  # the original request, then a repeat at the current revision
+        with self.subTest(verdict=verdict, expected=expected):
+          owner, docs = _Owner(), _Docs()
+          upload = lambda raw: upload_reviewed_report(owner, "job-1", _pdf(raw), actor="alice", documents=docs)
+          retry = lambda revision: decide(owner, "job-1", expected_review_revision=revision, note=note,
+                                          actor="alice", reviewer=None)
+          retry(0)
+          upload(b"%PDF one")
+          repo = JobStateRepository(owner)
+          stale = {f"{owner.cfg_instance_id}:report_review": deepcopy(repo.get_report_review("job-1", 1)),
+                   f"{owner.cfg_instance_id}:report_review:audit": deepcopy(repo.get_report_review_audit("job-1"))}
+          owner.time = lambda: 1770000460.0
+          upload(b"%PDF two")  # stored through another node
+          new_row = deepcopy(repo.get_report_review("job-1", 1))
+          new_audit = deepcopy(repo.get_report_review_audit("job-1"))
+          read = owner.chainstore_hget
+          with mock.patch.object(owner, "chainstore_hget",
+                                 side_effect=lambda hkey, key: deepcopy(stale[hkey]) if hkey in stale
+                                 else read(hkey=hkey, key=key)):
+            self.assertTrue(retry(expected).get("idempotent_replay"))
+          self.assertEqual(repo.get_report_review("job-1", 1), new_row)
+          self.assertEqual(repo.get_report_review_audit("job-1"), new_audit)
+
+  def test_a_verdict_sent_again_succeeds_while_the_audit_cannot_be_written(self):
+    owner = _Owner()
+    approve = lambda: approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    approve()
+    with mock.patch.object(type(JobStateRepository(owner)), "append_report_review_audit",
+                           side_effect=RuntimeError("timeout")):
+      self.assertTrue(approve().get("idempotent_replay"))
+
   def test_a_stored_pdf_sent_again_succeeds_while_the_audit_cannot_be_written(self):
     owner, docs = _Owner(), _Docs()
     upload = lambda: upload_reviewed_report(owner, "job-1", _pdf(), actor="alice", documents=docs)

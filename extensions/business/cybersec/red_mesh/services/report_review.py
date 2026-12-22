@@ -202,11 +202,11 @@ def _anchor_copy(owner, repo, job_id, job_specs):
   return {**copy, "attest_owed": field in listing}
 
 
-def _replayed(owner, repo, job_id, job_specs, rows, review):
-  """G11: a replay or a retry of the request that wrote `review` re-puts that row and its audit entry, confirmed,
-  so a crash between the two is repaired before the caller is told it landed."""
-  repo.put_report_review(review)
-  _append_audit(repo, review, _event_for(review.state), review.decided_at)
+def _replayed(owner, job_id, job_specs, rows):
+  """The answer to a repeated request: the stored view, and nothing is written.
+
+  This node's row and audit list may be older than the stored ones; writing them back would drop a newer PDF."""
+  # simplicity: an audit entry lost after the row write stays lost; revisit when a node can read the row current.
   result = _view(owner, job_id, job_specs, rows)
   result["idempotent_replay"] = True
   return result
@@ -332,7 +332,7 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     current = review.review_revision if review is not None else 0
     if (review is not None and expected == current - 1 and review.reviewer == signer and review.state == verdict
         and review.note == safe_note):
-      return _replayed(owner, repo, job_id, job_specs, rows, review)  # the original request, retried
+      return _replayed(owner, job_id, job_specs, rows)  # the original request, retried
     if expected != current:
       return _error("review_revision_conflict", job_id,
                     "The report review changed. Reload before deciding.",
@@ -347,7 +347,7 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     new_file = (review is not None and reviewed is not None and reviewed.sha256_hex != review.reviewed_sha256
                 and submission_ref != review.nis2_submission_ref)
     if review is not None and review.state == verdict and not new_file:
-      return _replayed(owner, repo, job_id, job_specs, rows, review)
+      return _replayed(owner, job_id, job_specs, rows)
     copy = _anchor_copy(owner, repo, job_id, fresh if isinstance(fresh, dict) else job_specs)
     if copy is None:
       return _attestation_unavailable(job_id)
@@ -419,11 +419,7 @@ def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=
       return _error("review_revision_conflict", job_id, "The report review changed. Reload before uploading.",
                     current_review_revision=review.review_revision)
     if review.reviewed_sha256 == document.sha256_hex:
-      # Writes nothing: this node's row may be older than the stored one, and writing it back would drop a newer PDF.
-      # simplicity: an audit entry lost after the row write stays lost; revisit when a node can read the row current.
-      result = _view(owner, job_id, job_specs, rows)
-      result["idempotent_replay"] = True
-      return result
+      return _replayed(owner, job_id, job_specs, rows)
     if settle_verdicts(owner, [review]):  # the file it replaces keeps its anchor: written before the row moves on
       return _attestation_unavailable(job_id)
     state = replace(review, **_file_reviewed(documents, document, job_id, latest, _utc_timestamp(_owner_time(owner))),
