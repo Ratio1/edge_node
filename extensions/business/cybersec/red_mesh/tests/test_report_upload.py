@@ -1738,30 +1738,24 @@ class TestReuploadOfAnOlderRevision(unittest.TestCase):
       self.assertEqual(len(anchors.calls), 2)
 
 
-class TestLauncherOnlyUpload(unittest.TestCase):
+class TestAnyNodeUpload(unittest.TestCase):
 
-  def test_a_signed_upload_on_a_node_that_did_not_launch_the_job_files_nothing(self):
+  def test_a_signed_upload_on_a_node_that_did_not_launch_the_job_is_filed_with_the_job_launcher(self):
     with reviewer() as (fx, tenant):
-      fx.owner.ee_addr, fx.owner._log_audit_event = "another-node", mock.MagicMock()
-      refused(self, upload(fx, tenant, sign(build_report()), request_id="r-1"), "job_launcher_mismatch")
-      self.assertEqual(fx.owner.r1fs.files, {})
-      self.assertEqual(fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_signed") or {}, {})
-
-  def test_a_signed_row_carries_the_job_launcher(self):
-    with reviewer() as (fx, tenant):
+      fx.owner.ee_addr = "another-node"
       self.assertEqual(upload(fx, tenant, sign(build_report()), request_id="r-1")["status"], "ok")
       row = fx.owner.chainstore_hget(hkey=f"{fx.owner.cfg_instance_id}:report_signed", key="job-1:1:1")
       self.assertEqual(row["launcher"], "node-a")
 
-  def test_a_heal_list_on_a_node_that_did_not_launch_the_job_anchors_and_writes_nothing(self):
+  def test_a_heal_list_on_a_node_that_did_not_launch_the_job_anchors_the_pending_revision(self):
     with reviewer() as (fx, tenant):
       with anchoring(fail=True):
         upload(fx, tenant, sign(build_report()), request_id="r-1")  # the row stays pending
       fx.owner.ee_addr = "another-node"
-      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset") as writes:
-        self.assertEqual([r["anchor_state"] for r in listing(fx, tenant)["signed_reports"]], ["pending"])
-        self.assertEqual((anchors.calls, writes.call_count), ([], 0))
-      self.assertEqual(row_state(fx), "pending")
+      with anchoring() as anchors:
+        listing(fx, tenant)
+        self.assertEqual(len(anchors.calls), 1)
+      self.assertEqual(row_state(fx), "queued")
 
   def test_signed_report_list_and_download_never_show_the_launcher_node(self):
     with reviewer() as (fx, tenant):

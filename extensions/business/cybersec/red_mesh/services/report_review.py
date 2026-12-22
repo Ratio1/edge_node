@@ -358,10 +358,6 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   if reviewer is not None and not reviewer.get("full_name"):
     return _error("reviewer_profile_incomplete", job_id,
                   "Save your full name in your profile before approving or rejecting a report.")
-  from .control import _foreign_launcher_error  # local: control imports report_upload, which imports this module
-  foreign = _foreign_launcher_error(owner, job_id, job_specs, "decide")  # R10: only the launcher writes a job's verdicts
-  if foreign:
-    return foreign
   from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
@@ -452,10 +448,6 @@ def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=
     owner, job_id, 0 if expected_review_revision is None else expected_review_revision, actor, checked_job, snapshot_mode)
   if err:
     return err
-  from .control import _foreign_launcher_error  # local: control imports report_upload, which imports this module
-  foreign = _foreign_launcher_error(owner, job_id, job_specs, "decide")
-  if foreign:
-    return foreign
   from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)

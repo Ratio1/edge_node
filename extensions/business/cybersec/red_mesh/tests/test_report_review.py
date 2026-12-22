@@ -10,14 +10,15 @@ from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
 from .test_rulebook_assessment import _Owner, _sample_job_specs, checked_read_producer
+from .test_scan_event_anchors import _Docs, _pdf
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
-from extensions.business.cybersec.red_mesh.services.control import _foreign_launcher_error
 from extensions.business.cybersec.red_mesh.services.report_review import (
   EVENT_APPROVED,
   EVENT_REJECTED,
   approve_report,
   get_report_review,
   reject_report,
+  upload_reviewed_report,
 )
 
 
@@ -203,21 +204,14 @@ class TestReportReviewVerdicts(unittest.TestCase):
                            "approved_pass_nr": 1})
     self.assertEqual(get_report_review(owner, "job-1")["review_status"], "pending")
 
-  def test_a_verdict_on_a_node_that_did_not_launch_the_job_is_refused_without_a_row_or_audit(self):
+  def test_a_verdict_and_its_reviewed_pdf_are_stored_on_a_node_that_did_not_launch_the_job(self):
     owner = _Owner()
     owner.ee_addr = "another-node"
-    result = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
-    self.assertEqual((result["error"], result["status_code"]), ("job_launcher_mismatch", 409))
-    hkey = f"{owner.cfg_instance_id}:report_review"
-    self.assertEqual(owner.chainstore_hgetall(hkey), {})
-    self.assertNotIn((f"{hkey}:audit", "job-1"), owner.records)
-
-  def test_job_without_launcher_passes_gate_pending_owner_decision(self):
-    """L-legacy: a job record without `launcher` keeps the default allow until the owner rules.
-
-    Only the gate is asserted, not that writes from several nodes are safe."""
-    job_specs = {key: value for key, value in _sample_job_specs().items() if key != "launcher"}
-    self.assertIsNone(_foreign_launcher_error(_Owner(), "job-1", job_specs, "decide"))
+    approved = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    self.assertEqual(approved["review_status"], "approved", approved)
+    uploaded = upload_reviewed_report(owner, "job-1", _pdf(), actor="alice", documents=_Docs())
+    self.assertEqual(uploaded["status"], "ok", uploaded)
+    self.assertEqual(get_report_review(owner, "job-1")["reviewedDocument"]["sha256"], _pdf().sha256_hex)
 
 
 class TestReportReviewNis2Gate(unittest.TestCase):
