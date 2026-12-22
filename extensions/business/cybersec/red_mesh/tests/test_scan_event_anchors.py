@@ -1615,8 +1615,10 @@ class TestStopServedByAnotherNode(unittest.TestCase):
     self.assertIsNotNone(write(dict(stored)))
     a.chainstore_hget, a.chainstore_hkeys = read, listing
     repo.delete_job("job-new")
+    a._log_audit_event.reset_mock()
     self.assertIsNone(write(dict(stored)))
     self.assertIsNone(repo.get_job("job-new"))
+    self.assertEqual(a._log_audit_event.call_args.args[0], "stale_write_detected")
     repo.put_job("job-new", stored)  # a restore writes the row back directly; later writes go through again
     self.assertIsNotNone(write(dict(repo.get_job("job-new"))))
 
