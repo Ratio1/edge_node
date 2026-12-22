@@ -1584,6 +1584,23 @@ class TestStopServedByAnotherNode(unittest.TestCase):
       control.stop_monitoring(a, "job-1", "HARD")
     self.assertIsNone(JobStateRepository(b).get_job("job-1"))
 
+  def test_a_late_write_does_not_recreate_a_purged_archived_job(self):
+    a, b, _ = self._nodes()
+    plugin_cls = self._plugin_writes(a)
+    repo = JobStateRepository(a)
+    repo.put_job("job-1", _job(
+      job_status="FINALIZED", run_mode="SINGLEPASS", target="example.com", launcher=self.A,
+      job_cid=a.add_json({"job_id": "job-1", "passes": []}), job_config_cid=a.add_json({"target": "example.com"}),
+      start_port=1, end_port=443, date_created=1.0, date_completed=2.0))
+    stored = dict(repo.get_job("job-1"))
+    self.assertNotIn("job_revision", stored)  # the archive stub keeps none
+    self.assertIsNotNone(plugin_cls._write_job_record(a, "job-1", dict(stored)))  # an export on a live archived job
+    stored = dict(repo.get_job("job-1"))  # rewritten: still a stub without a revision
+    self.assertNotIn("job_revision", stored)
+    self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+    self.assertIsNone(plugin_cls._write_job_record(a, "job-1", stored))
+    self.assertIsNone(repo.get_job("job-1"))
+
   def test_only_a_stored_copy_of_an_unlisted_job_is_refused(self):
     a, _, _ = self._nodes()
     plugin_cls = self._plugin_writes(a)
