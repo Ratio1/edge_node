@@ -465,13 +465,6 @@
       "params": []
     },
     {
-      "code": "job_launcher_mismatch",
-      "params": [
-        "action",
-        "job_id"
-      ]
-    },
-    {
       "code": "job_not_finalized",
       "params": [
         "job_status",

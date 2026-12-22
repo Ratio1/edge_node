@@ -4,6 +4,7 @@ Identification is exercised on real PDFs (pyHanko signatures, pypdf text extract
 run through the real tenant admission of `read_endpoint_fixture`, with R1FS replaced by a dict.
 """
 import base64
+from types import SimpleNamespace
 from copy import deepcopy
 import hashlib
 import json
@@ -1564,18 +1565,26 @@ class TestForcePurgeOfSignedReports(unittest.TestCase):
 
   def test_a_force_purge_retry_counts_an_already_unpinned_signed_file_as_deleted(self):
     from extensions.business.cybersec.red_mesh.services import control
+    from extensions.business.cybersec.red_mesh.repositories import ArtifactRepository
     from .test_graybox_evidence_purge import _Owner as PurgeOwner, _Repo
     from .test_triage_store import TENANT_A
     unpinned, refuse = set(), {"QmSigned2"}
 
-    class Repo(_Repo):  # R1FS: an unpinned CID is refused again, the relay naming it "not pinned"
-      def delete(self, cid, raise_on_error=False, **kwargs):
-        if cid in refuse or cid in unpinned:
-          if raise_on_error and cid in unpinned:
-            raise RuntimeError("relay: not pinned or pinned indirectly")
-          return False
-        unpinned.add(cid)
-        return super().delete(cid, **kwargs)
+    def delete_file(cid, unpin_remote=True, **_):  # R1FS: an unpinned CID is refused again, the relay naming it
+      if cid in refuse:
+        return False
+      if cid in unpinned and unpin_remote:
+        raise RuntimeError("relay: not pinned or pinned indirectly")
+      unpinned.add(cid)
+      return True
+
+    class Repo(_Repo):
+      def delete(self, cid, **kwargs):
+        store = SimpleNamespace(r1fs=SimpleNamespace(delete_file=delete_file), P=lambda *a, **k: None,
+                                cfg_instance_id="test",
+                                chainstore_hset=lambda **_: True)
+        deleted = ArtifactRepository(store).delete(cid, **kwargs)
+        return deleted and super().delete(cid, **kwargs)
 
     class Owner(PurgeOwner):
       def _get_artifact_repository(self):
@@ -1738,30 +1747,46 @@ class TestReuploadOfAnOlderRevision(unittest.TestCase):
       self.assertEqual(len(anchors.calls), 2)
 
 
-class TestLauncherOnlyUpload(unittest.TestCase):
+class TestAnyNodeUpload(unittest.TestCase):
 
-  def test_a_signed_upload_on_a_node_that_did_not_launch_the_job_files_nothing(self):
+  def test_a_signed_upload_on_a_node_that_did_not_launch_the_job_is_filed_with_the_job_launcher(self):
     with reviewer() as (fx, tenant):
-      fx.owner.ee_addr, fx.owner._log_audit_event = "another-node", mock.MagicMock()
-      refused(self, upload(fx, tenant, sign(build_report()), request_id="r-1"), "job_launcher_mismatch")
-      self.assertEqual(fx.owner.r1fs.files, {})
-      self.assertEqual(fx.owner.chainstore_hgetall(hkey=f"{fx.owner.cfg_instance_id}:report_signed") or {}, {})
-
-  def test_a_signed_row_carries_the_job_launcher(self):
-    with reviewer() as (fx, tenant):
+      fx.owner.ee_addr = "another-node"
       self.assertEqual(upload(fx, tenant, sign(build_report()), request_id="r-1")["status"], "ok")
       row = fx.owner.chainstore_hget(hkey=f"{fx.owner.cfg_instance_id}:report_signed", key="job-1:1:1")
       self.assertEqual(row["launcher"], "node-a")
 
-  def test_a_heal_list_on_a_node_that_did_not_launch_the_job_anchors_and_writes_nothing(self):
+  def test_a_heal_list_on_a_node_that_did_not_launch_the_job_anchors_the_pending_revision(self):
     with reviewer() as (fx, tenant):
       with anchoring(fail=True):
         upload(fx, tenant, sign(build_report()), request_id="r-1")  # the row stays pending
       fx.owner.ee_addr = "another-node"
-      with anchoring() as anchors, mock.patch.object(fx.owner, "chainstore_hset") as writes:
-        self.assertEqual([r["anchor_state"] for r in listing(fx, tenant)["signed_reports"]], ["pending"])
-        self.assertEqual((anchors.calls, writes.call_count), ([], 0))
-      self.assertEqual(row_state(fx), "pending")
+      with anchoring() as anchors:
+        listing(fx, tenant)
+        self.assertEqual(len(anchors.calls), 1)
+      self.assertEqual(row_state(fx), "queued")
+
+  def test_a_retry_on_a_node_with_a_stale_row_writes_nothing(self):
+    for request_id in ("r-1", ""):  # by its request id, or by its bytes
+      with self.subTest(request_id=request_id), reviewer() as (fx, tenant):
+        pdf = sign(build_report(label="x"))
+        hkey = f"{fx.owner.cfg_instance_id}:report_signed"
+        with anchoring(fail=True):
+          upload(fx, tenant, pdf, request_id="r-1")
+        old = deepcopy(fx.owner.chainstore_hgetall(hkey=hkey))
+        with anchoring():
+          upload(fx, tenant, pdf, request_id="r-2")  # through another node: a new id and the anchor
+        new = deepcopy(fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1"))
+        report_upload._CONFIRMED_HASHES.clear()  # another process
+        hget, hgetall = fx.owner.chainstore_hget, fx.owner.chainstore_hgetall
+        fx.owner.chainstore_hget = lambda **kw: deepcopy(old.get(kw["key"])) if kw["hkey"] == hkey else hget(**kw)
+        fx.owner.chainstore_hgetall = lambda **kw: deepcopy(old) if kw["hkey"] == hkey else hgetall(**kw)
+        with anchoring() as anchors:
+          retry = upload(fx, tenant, pdf, request_id=request_id)
+        fx.owner.chainstore_hget, fx.owner.chainstore_hgetall = hget, hgetall
+        self.assertEqual((retry["revision"], retry["idempotent_replay"]), (1, True), retry)
+        self.assertEqual(fx.owner.chainstore_hget(hkey=hkey, key="job-1:1:1"), new)
+        self.assertEqual(anchors.calls, [])
 
   def test_signed_report_list_and_download_never_show_the_launcher_node(self):
     with reviewer() as (fx, tenant):

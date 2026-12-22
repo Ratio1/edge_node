@@ -813,7 +813,7 @@ class TestReleaseAtDeletion(unittest.TestCase):
       control.purge_all_jobs(owner)
     self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
 
-  def test_maintenance_on_a_node_that_did_not_launch_the_job_deletes_nothing(self):
+  def test_maintenance_on_a_node_that_did_not_launch_the_job_cleans_its_rows(self):
     from extensions.business.cybersec.red_mesh.services import data_maintenance
     owner = self._owner()
     owner.ee_addr = "0xai_node2"
@@ -822,10 +822,16 @@ class TestReleaseAtDeletion(unittest.TestCase):
     inventory.hkeys.return_value = ["jobs"]
     inventory.is_account_hkey.return_value = False
     inventory.job_of.return_value = "job-1"
+    inventory.instance.return_value = "jobs"
+    inventory.row_hash.return_value = "x"
+    inventory.classify.return_value = (data_maintenance.OLD, "old_job")
+    inventory.anchors_owed.return_value = False
+    inventory.files.return_value = ([], True)
+    inventory.kept_files.return_value = (set(), True)
     result = data_maintenance.cleanup(owner, inventory, [{"hkey": "jobs", "field": "job-1", "expected_sha256": "x"}],
                                       MagicMock(), lambda job_id: control.deleting_job_sources(owner, job_id))
-    self.assertEqual(result["outcomes"][0]["outcome"], "job_launcher_mismatch")
-    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+    self.assertEqual(result["outcomes"][0]["outcome"], "deleted")
+    self.assertIsNone(JobStateRepository(owner).get_job("job-1"))
 
   def test_without_a_key_an_explicit_purge_drops_never_keyed_signed_anchors_with_a_log_line(self):
     owner = self._owner()
@@ -1437,6 +1443,7 @@ class TestEveryStopIsRecorded(unittest.TestCase):
 
     def write(owner, key, job, context):
       stored["job"] = json.loads(json.dumps(job))
+      return job
 
     with patch.object(control, "_write_job_record", side_effect=write):
       for stop_type in ("SOFT", "HARD"):
@@ -1457,6 +1464,229 @@ class TestEveryStopIsRecorded(unittest.TestCase):
     with patch.object(control, "_write_job_record") as write:
       result = control.stop_monitoring(plugin, snapshot["job_id"], stop_type="SOFT", checked_job=dict(snapshot))
     self.assertEqual((result["error"], write.called), ("job_not_running", False))
+
+
+class TestStopServedByAnotherNode(unittest.TestCase):
+  """Node B serves a stop or a delete of a job node A launched; A and C scan it."""
+
+  A, B, C = "0xai_node1", "0xai_node2", "0xai_node3"
+
+  def _node(self, addr, store, scanning=False):
+    owner = _owner(store)
+    owner.ee_addr = addr
+    owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    owner._log_audit_event, owner._emit_timeline_event = MagicMock(), MagicMock()
+    owner.chainstore_hkeys = lambda hkey: [  # as the store: a deleted field is not listed
+      key for key, value in owner.store["cstore"].get(hkey, {}).items() if value is not None]
+    owner.model_test_jobs = {}
+    owner.scan_jobs = {}
+    if scanning:
+      worker = MagicMock()
+      worker.thread.is_alive.return_value = True
+      worker.stop_event.is_set.return_value = False
+      owner.scan_jobs["job-1"] = {"w": worker}
+    return owner
+
+  def _nodes(self, **job):
+    a = self._node(self.A, None, scanning=True)
+    b, c = self._node(self.B, a.store), self._node(self.C, a.store, scanning=True)
+    _store_job(a, _job(**{"job_status": "RUNNING", "run_mode": "SINGLEPASS", "job_pass": 1,
+                          "workers": {self.A: {"finished": False}, self.C: {"finished": False}}, **job}))
+    return a, b, c
+
+  def _poll(self, *owners):
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    for owner in owners:
+      plugin_cls._maybe_stop_canceled_jobs(owner)
+
+  def test_stop_delete_and_purge_all_stop_the_workers_of_every_other_node(self):
+    def stop_then_purge(b):  # both before A or C polls: they never see STOPPED, only the missing record
+      control.stop_monitoring(b, "job-1", "HARD")
+      return control.purge_job(b, "job-1")
+
+    for action, deletes in ((lambda b: control.stop_monitoring(b, "job-1", "HARD"), False), (stop_then_purge, True),
+                            (lambda b: control.stop_and_delete_job(b, "job-1"), True), (control.purge_all_jobs, True)):
+      a, b, c = self._nodes()
+      model_worker = MagicMock()  # the same poll stops a model test whose record was deleted
+      model_worker.stop_event.is_set.return_value = False
+      result = action(b)
+      self.assertNotIn("error", result)
+      if deletes:
+        self.assertEqual((result["status"], JobStateRepository(b).get_job("job-1")), ("success", None))
+        c.model_test_jobs = {"job-1": model_worker}
+      self._poll(a, c)
+      for owner in (a, c):
+        owner.scan_jobs["job-1"]["w"].stop.assert_called_once()
+      self.assertEqual(model_worker.stop.called, bool(c.model_test_jobs))
+
+  def _scanning_node(self, owner):
+    """Make `owner`'s worker one that can publish and close; returns the evidence file it stored while scanning."""
+    evidence = owner.add_json({"kind": "redmesh_graybox_evidence"})
+    read = owner.chainstore_hget  # a copy per read: what A edits without writing stays on A
+    owner.chainstore_hget = lambda hkey, key, **kwargs: json.loads(json.dumps(read(hkey, key)))
+    status = {"scan_type": "webapp", "graybox_results": {"443": {"probe": {"findings": [
+      {"evidence_artifacts": [{"raw_evidence_cid": evidence}]}]}}}}
+    worker = owner.scan_jobs["job-1"]["w"]
+    worker.get_status.return_value = status
+    worker.state, worker.initial_ports, worker._checkpoint_context = {}, [443], None
+    worker.metrics.build.return_value.to_dict.return_value = {}
+    owner._get_aggregated_report = lambda reports, worker_cls=None: dict(next(iter(reports.values())))
+    owner._redact_report, owner._get_job_config = (lambda report: report), (lambda specs: {})
+    owner._count_all_findings, owner._forget_execution_identity = MagicMock(return_value=1), MagicMock()
+    owner.global_shmem, owner.log, owner._last_progress_publish = {"location_data": {"ip": "10.0.0.1"}}, MagicMock(), 0
+    return evidence
+
+  def _live_rows(self, owner):
+    return {key: row for key, row in owner.chainstore_hgetall(hkey="jobs:live").items() if row is not None}
+
+  def test_a_purge_after_a_stop_releases_the_report_another_node_published(self):
+    a, b, _ = self._nodes()
+    evidence = self._scanning_node(a)
+    control.stop_monitoring(b, "job-1", "HARD")
+    test_api.TestPhase2PassFinalization()._get_plugin_class()._close_job(a, "job-1", canceled=True)
+    report = self._live_rows(b)[f"job-1:{self.A}"]["report_cid"]
+    self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+    self.assertLessEqual({report, evidence}, set(b.chainstore_hgetall(hkey="jobs:r1fs_released")))
+    self.assertFalse({report, evidence} & set(a.store["r1fs"]))
+    self.assertEqual(self._live_rows(b), {})
+
+  def test_a_worker_that_ends_after_the_purge_leaves_no_file_and_no_live_row(self):
+    a, b, _ = self._nodes()
+    evidence = self._scanning_node(a)
+    control.stop_monitoring(b, "job-1", "HARD")
+    self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    plugin_cls._publish_live_progress(a)  # the periodic publish runs before the poll that stops the worker
+    self.assertEqual(self._live_rows(b), {})
+    self._poll(a)
+    plugin_cls._close_job(a, "job-1", canceled=True)
+    self.assertEqual(self._live_rows(b), {})
+    self.assertEqual(a.store["r1fs"].get(evidence), None)
+    self.assertIn(evidence, a.chainstore_hgetall(hkey="jobs:r1fs_released"))
+    self.assertFalse([body for body in a.store["r1fs"].values() if "graybox_results" in body])
+    self.assertIsNone(JobStateRepository(b).get_job("job-1"))
+
+  def _plugin_writes(self, owner):
+    """Make `owner` store job records through the plugin's writer; returns the plugin class."""
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    owner.__class__ = type("PluginWriterOwner", (FakeOwner,), {"_write_job_record": plugin_cls._write_job_record})
+    return plugin_cls
+
+  def test_a_write_that_ends_after_the_purge_does_not_recreate_the_job(self):
+    a, b, _ = self._nodes()
+    self._plugin_writes(a)
+
+    def slow_soc(owner, job_specs, **kwargs):  # the purge lands while the stop on A is still telling the SOC
+      self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+      job_specs["soc_event_status"] = {"last_status": "sent"}
+
+    with patch.object(control, "emit_lifecycle_event", slow_soc):
+      control.stop_monitoring(a, "job-1", "HARD")
+    self.assertIsNone(JobStateRepository(b).get_job("job-1"))
+
+  def test_a_late_write_does_not_recreate_a_purged_archived_job(self):
+    a, b, _ = self._nodes()
+    plugin_cls = self._plugin_writes(a)
+    repo = JobStateRepository(a)
+    repo.put_job("job-1", _job(
+      job_status="FINALIZED", run_mode="SINGLEPASS", target="example.com", launcher=self.A,
+      job_cid=a.add_json({"job_id": "job-1", "passes": []}), job_config_cid=a.add_json({"target": "example.com"}),
+      start_port=1, end_port=443, date_created=1.0, date_completed=2.0))
+    stored = dict(repo.get_job("job-1"))
+    self.assertNotIn("job_revision", stored)  # the archive stub keeps none
+    self.assertIsNotNone(plugin_cls._write_job_record(a, "job-1", dict(stored)))  # an export on a live archived job
+    stored = dict(repo.get_job("job-1"))  # rewritten: still a stub without a revision
+    self.assertNotIn("job_revision", stored)
+    self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+    self.assertIsNone(plugin_cls._write_job_record(a, "job-1", stored))
+    self.assertIsNone(repo.get_job("job-1"))
+
+  def test_only_a_stored_copy_of_an_unlisted_job_is_refused(self):
+    a, _, _ = self._nodes()
+    plugin_cls = self._plugin_writes(a)
+    repo = JobStateRepository(a)
+    write = lambda job: plugin_cls._write_job_record(a, job["job_id"], job)
+    self.assertIsNotNone(write(_job(job_id="job-new", job_status="RUNNING")))  # first write of a launch: not listed yet
+    stored = dict(repo.get_job("job-new"))
+    read, listing = a.chainstore_hget, a.chainstore_hkeys
+    a.chainstore_hget = lambda **kwargs: None  # the record fails to read and stays listed
+    self.assertIsNotNone(write(dict(stored)))
+    a.chainstore_hkeys = MagicMock(side_effect=RuntimeError("store down"))  # in doubt: written
+    self.assertIsNotNone(write(dict(stored)))
+    a.chainstore_hget, a.chainstore_hkeys = read, listing
+    repo.delete_job("job-new")
+    a._log_audit_event.reset_mock()
+    self.assertIsNone(write(dict(stored)))
+    self.assertIsNone(repo.get_job("job-new"))
+    self.assertEqual(a._log_audit_event.call_args.args[0], "stale_write_detected")
+    repo.put_job("job-new", stored)  # a restore writes the row back directly; later writes go through again
+    self.assertIsNotNone(write(dict(repo.get_job("job-new"))))
+
+  def test_a_purge_during_the_report_upload_leaves_no_file_and_no_live_row(self):
+    a, b, _ = self._nodes()
+    evidence = self._scanning_node(a)
+    control.stop_monitoring(b, "job-1", "HARD")
+    add = a.add_json
+
+    def add_json(payload, **kwargs):
+      if "graybox_results" in json.dumps(payload):
+        self.assertEqual(control.purge_job(b, "job-1")["status"], "success")
+      return add(payload, **kwargs)
+
+    a.add_json = add_json
+    test_api.TestPhase2PassFinalization()._get_plugin_class()._close_job(a, "job-1", canceled=True)
+    self.assertEqual(self._live_rows(b), {})
+    self.assertEqual(a.store["r1fs"].get(evidence), None)
+    self.assertFalse([body for body in a.store["r1fs"].values() if "graybox_results" in body])
+
+  def test_a_job_record_that_fails_to_read_stops_no_worker(self):
+    a, _, _ = self._nodes()
+    a.model_test_jobs = {"job-1": MagicMock()}
+    a.model_test_jobs["job-1"].stop_event.is_set.return_value = False
+    a.chainstore_hget = lambda **kwargs: None  # every read fails: `chainstore_hget` answers None for an error
+    self._poll(a)
+    a.chainstore_hkeys = MagicMock(side_effect=RuntimeError("store down"))  # and the listing too
+    self._poll(a)
+    a.scan_jobs["job-1"]["w"].stop.assert_not_called()
+    a.model_test_jobs["job-1"].stop.assert_not_called()
+
+  def test_a_hard_stop_marks_only_the_serving_nodes_own_entry(self):
+    from extensions.business.cybersec.red_mesh.services.engagement_stop import overdue_nodes
+    for serving, finished in ((1, []), (2, [self.C])):
+      nodes = self._nodes()
+      control.stop_monitoring(nodes[serving], "job-1", "HARD")
+      job = JobStateRepository(nodes[0]).get_job("job-1")
+      self.assertEqual((job["job_status"], set(job["workers"])), ("STOPPED", {self.A, self.C}))
+      self.assertEqual([addr for addr, entry in job["workers"].items() if entry["finished"]], finished)
+      job["execution_binding"] = {"participant_order": [self.A, self.C]}
+      job["timeline"] = [{"type": "stopped", "meta": {"reason": "engagement_stop_all", "stop_all_at": "1970-01-01T00:00:00+00:00"}}]
+      self.assertEqual(overdue_nodes(nodes[0], job), [addr for addr in (self.A, self.C) if addr not in finished])
+
+  def test_a_stop_the_record_did_not_take_tells_no_soc_and_answers_no_success(self):
+    for action in (control.stop_monitoring, control.stop_and_delete_job):
+      for written in (None, {"job_id": "job-1", "job_status": "FINALIZED"}):  # refused; or the job ended meanwhile
+        _, b, _ = self._nodes()
+        args = ("HARD",) if action is control.stop_monitoring else ()
+        with patch.object(control, "_write_job_record", return_value=written), \
+             patch.object(control, "emit_lifecycle_event") as soc:
+          result = action(b, "job-1", *args)
+        self.assertEqual((result["error"], result["status_code"]), ("unavailable", 503))
+        soc.assert_not_called()
+        self.assertIsNotNone(JobStateRepository(b).get_job("job-1"))
+
+  def test_every_job_record_writer_stores_from_a_node_that_did_not_launch_the_job(self):
+    from extensions.business.cybersec.red_mesh.services import (
+      misp_export, opencti_export, rulebook_assessment, stix_export, suricata_correlation, taxii_export)
+    plugin_cls = test_api.TestPhase2PassFinalization()._get_plugin_class()
+    owner_cls = type("PluginWriterOwner", (FakeOwner,), {"_write_job_record": plugin_cls._write_job_record})
+    for module in (control, misp_export, opencti_export, rulebook_assessment, stix_export, suricata_correlation, taxii_export):
+      with self.subTest(module=module.__name__):
+        owner = owner_cls(addr=self.B)
+        owner._log_audit_event = MagicMock()
+        _store_job(owner, _job(job_status="RUNNING"))
+        job = {**JobStateRepository(owner).get_job("job-1"), "written_by": self.B}
+        module._write_job_record(owner, "job-1", job, **({} if module is suricata_correlation else {"context": "test"}))
+        self.assertEqual(JobStateRepository(owner).get_job("job-1").get("written_by"), self.B)
 
 
 class TestSweepIsolation(unittest.TestCase):

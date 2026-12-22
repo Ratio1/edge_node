@@ -599,8 +599,12 @@ class JobStateRepository:
     else:
       payload = ReportReviewAuditEntry.from_dict(entry).to_dict()
     audit_log = list(self.get_report_review_audit(payload["job_id"]))
-    if not any(row.get("pass_nr") == payload["pass_nr"] and row.get("review_revision") == payload["review_revision"]
-               for row in audit_log):
+    # One verdict entry per revision; a reviewed PDF keeps the verdict's revision, so its upload time tells uploads apart.
+    # simplicity: two uploads within one second share an entry; revisit when the entry names its file.
+    same = ("pass_nr", "review_revision", "event_type")
+    if payload["event_type"] == "report_review_file_uploaded":
+      same += ("timestamp",)
+    if not any(all(row.get(field) == payload[field] for field in same) for row in audit_log):
       audit_log.append(payload)
     # Idempotent: an entry already in the local copy is written again. Only this write's result confirms replication.
     if self.owner.chainstore_hset(hkey=self._report_review_audit_hkey, key=payload["job_id"], value=audit_log) is not True:
