@@ -302,12 +302,14 @@ class TestPerItemOutcomes(unittest.TestCase):
     outcomes = {row["job_id"]: row for row in result["outcomes"]}
     self.assertEqual(outcomes["legacy"]["outcome"], "force_purged", result)
 
-  def test_a_foreign_launcher_job_is_reported_as_refused_and_never_touched(self):
-    jobs = {"theirs": {"job_id": "theirs", "job_status": "FINALIZED", "launcher": "node-b"}}
-    result, calls = self._run(jobs, {})
-    outcomes = {row["job_id"]: row for row in result["outcomes"]}
-    self.assertEqual(outcomes["theirs"]["outcome"], "refused", result)
-    self.assertEqual(calls, [], "a foreign-launcher job was purged")
+  def test_a_finished_job_another_node_launched_is_purged(self):
+    for status in ("FINALIZED", "STOPPED", "FAILED"):
+      with self.subTest(status=status):
+        jobs = {"theirs": {"job_id": "theirs", "job_status": status, "launcher": "node-b"}}
+        with patch.object(self.control, "stop_and_delete_job", side_effect=AssertionError("already ended")), \
+             patch.object(self.control, "purge_job", return_value={"status": "success"}):
+          result = self.control.purge_all_jobs(self._owner(jobs), checked_jobs=jobs)
+        self.assertEqual(result["outcomes"][0]["outcome"], "purged", result)
 
   def test_the_outcomes_account_for_every_job_and_agree_with_the_counters(self):
     """The counters stay for compatibility, so they must not be able to drift from the list."""
@@ -467,8 +469,8 @@ class TestPurgeInformationalCodes(unittest.TestCase):
 
     owner._normalize_job_record.return_value = None
     owner._normalize_job_record.side_effect = lambda k, r: (k, r)
-    running = self.control._purge_job_locked(owner, "job-1", {
-      "job_status": "RUNNING", "workers": {"worker": {"finished": False}}}, {})
+    running = self.control._purge_job_locked(owner, "job-1", {  # every worker is done, its launcher is not
+      "job_status": "FINALIZING", "workers": {"worker": {"finished": True}}}, {})
     self.assertEqual(running["error_code"], "job_running")
     self.assertNotIn("error", running)
 

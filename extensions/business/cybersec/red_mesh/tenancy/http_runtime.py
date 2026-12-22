@@ -199,10 +199,8 @@ _TYPED_READ_ERRORS = {
   "/get_rulebook_artifact": {(400, "invalid_profile"), (400, "unsupported_job_type")},
   "/get_rulebook_review": {(400, "invalid_profile"), (400, "unsupported_job_type"),
                            (409, "job_not_finalized"), (503, "submission_contract_unsupported")},
-  # B10: the stop is refused because this node did not launch the job. Collapsed to `unavailable`
-  # it reads as an outage, and the caller retries against a node that can never serve it.
-  # `job_not_running`: the job already ended, so the stop has nothing to do and a retry never will.
-  "/stop_monitoring": {(409, "job_launcher_mismatch"), (409, "job_not_running")},
+  # B10 `job_not_running`: the job already ended, so the stop has nothing to do and a retry never will.
+  "/stop_monitoring": {(409, "job_not_running")},
   # RM-093: a job with nothing to export yet, or a pass that does not exist, is a state the caller
   # can act on; collapsed to `unavailable` it read as an outage. MISP push resolves the pass through
   # the same checked resolver, so it answers the same codes.

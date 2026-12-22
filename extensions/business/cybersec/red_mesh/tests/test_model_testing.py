@@ -2872,7 +2872,7 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
         },
       },
     }
-    owner = _owner(ee_addr="launcher-node", chainstore_hget=MagicMock(return_value=job_specs))
+    owner = _owner(ee_addr="serving-node", chainstore_hget=MagicMock(return_value=job_specs))
     owner.scan_jobs = {}
     owner.model_test_jobs = {}
     owner.chainstore_hget.return_value = job_specs
@@ -2888,101 +2888,37 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
     self.assertTrue(worker_entry["cancel_requested"])
     self.assertEqual(worker_entry["error_class"], MODEL_TEST_ERROR_CANCELED_BY_USER)
     self.assertEqual(job_specs["model_test_summary"]["overall_status"], "cancel_requested")
-    self.assertNotIn("launcher-node", job_specs["workers"])
 
-  def test_stop_monitoring_rejects_foreign_launcher_without_mutation(self):
-    from extensions.business.cybersec.red_mesh.services.control import stop_monitoring
+  def test_stop_and_delete_served_by_another_node_leaves_the_worker_to_report_its_own_end(self):
+    from extensions.business.cybersec.red_mesh.services import control
 
     stored = {
       "job_id": "job-1",
       "job_status": "RUNNING",
       "job_type": "model_test",
-      "run_mode": "SINGLEPASS",
       "launcher": "launcher-node",
       "workers": {"node-a": {"worker_type": "model_test", "finished": False}},
     }
-    local_worker = MagicMock()
     owner = _owner(
       ee_addr="worker-node",
       chainstore_hget=MagicMock(return_value=deepcopy(stored)),
     )
     owner.scan_jobs = {}
-    owner.model_test_jobs = {"job-1": local_worker}
+    owner.model_test_jobs = {}
     owner._normalize_job_record = MagicMock(
       side_effect=lambda key, specs: (key, deepcopy(specs)),
     )
+    owner._log_audit_event = MagicMock()
     owner._emit_timeline_event = MagicMock()
-    owner._log_audit_event = MagicMock()
     owner.P = MagicMock()
 
-    result = stop_monitoring(owner, "job-1", stop_type="HARD")
+    with patch.object(control, "purge_job", return_value={"status": "success"}) as purge:
+      result = control.stop_and_delete_job(owner, "job-1")
 
-    self.assertEqual(result["error"], "job_launcher_mismatch")
-    self.assertEqual(result["status_code"], 409)
-    self.assertEqual(stored["job_status"], "RUNNING")
-    owner.chainstore_hset.assert_not_called()
-    owner._emit_timeline_event.assert_not_called()
-    local_worker.stop.assert_not_called()
-
-  def test_stop_and_delete_rejects_foreign_launcher_before_side_effects(self):
-    from extensions.business.cybersec.red_mesh.services.control import stop_and_delete_job
-
-    stored = {
-      "job_id": "job-1",
-      "job_status": "RUNNING",
-      "job_type": "model_test",
-      "launcher": "launcher-node",
-      "workers": {"node-a": {"worker_type": "model_test", "finished": False}},
-    }
-    local_worker = MagicMock()
-    owner = _owner(
-      ee_addr="worker-node",
-      chainstore_hget=MagicMock(return_value=deepcopy(stored)),
-    )
-    owner.scan_jobs = {}
-    owner.model_test_jobs = {"job-1": local_worker}
-    owner._normalize_job_record = MagicMock(
-      side_effect=lambda key, specs: (key, deepcopy(specs)),
-    )
-    owner._log_audit_event = MagicMock()
-    owner.P = MagicMock()
-    owner.purge_job = MagicMock()
-
-    result = stop_and_delete_job(owner, "job-1")
-
-    self.assertEqual(result["error"], "job_launcher_mismatch")
-    self.assertEqual(result["status_code"], 409)
-    owner.chainstore_hset.assert_not_called()
-    owner.purge_job.assert_not_called()
-    local_worker.stop.assert_not_called()
-
-  def test_purge_rejects_foreign_launcher_before_artifact_deletion(self):
-    from extensions.business.cybersec.red_mesh.services.control import _purge_job_locked
-
-    stored = {
-      "job_id": "job-1",
-      "job_status": "FINALIZED",
-      "launcher": "launcher-node",
-      "job_cid": "cid-archive",
-      "workers": {},
-    }
-    owner = _owner(
-      ee_addr="worker-node",
-      chainstore_hget=MagicMock(return_value=deepcopy(stored)),
-    )
-    owner._normalize_job_record = MagicMock(
-      side_effect=lambda key, specs: (key, deepcopy(specs)),
-    )
-    owner._log_audit_event = MagicMock()
-    owner.P = MagicMock()
-    owner.r1fs.delete = MagicMock()
-
-    result = _purge_job_locked(owner, "job-1", deepcopy(stored), {})
-
-    self.assertEqual(result["error"], "job_launcher_mismatch")
-    self.assertEqual(result["status_code"], 409)
-    owner.r1fs.delete.assert_not_called()
-    owner.chainstore_hset.assert_not_called()
+    self.assertEqual(result, {"status": "success"})
+    purge.assert_called_once()
+    written = owner.chainstore_hset.call_args.kwargs["value"]
+    self.assertEqual((written["job_status"], written["workers"]), ("STOPPED", stored["workers"]))
 
   def test_maybe_stop_canceled_jobs_stops_active_model_test_worker(self):
     mock_plugin_modules()

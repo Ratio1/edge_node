@@ -52,7 +52,7 @@ EFFECT_ROUTES = ("dry_run_opencti_export", "dry_run_taxii_export", "export_stix_
 #   analyze_job (B6): analysis_busy 409, analysis_state_changed 409 retryable,
 #     analysis_request_unavailable 410, analysis_input_too_large 413, analysis_input_invalid 422,
 #     analysis_timeout 504.
-#   delete_job_engagement (B8): job_launcher_mismatch, unsupported_finalized_job, config_not_found,
+#   delete_job_engagement (B8): unsupported_finalized_job, config_not_found,
 #     state_persist_failed, audit_persist_failed -- each carrying the per-stage counts of a partial
 #     GDPR redaction, which a rebuilt body would discard.
 #   get_raw_model_test_evidence (B7): unsupported_job_type, raw_evidence_unavailable,
