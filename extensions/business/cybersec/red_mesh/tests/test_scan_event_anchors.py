@@ -1500,7 +1500,11 @@ class TestStopServedByAnotherNode(unittest.TestCase):
       plugin_cls._maybe_stop_canceled_jobs(owner)
 
   def test_stop_delete_and_purge_all_stop_the_workers_of_every_other_node(self):
-    for action in (lambda b: control.stop_monitoring(b, "job-1", "HARD"),
+    def stop_then_purge(b):  # both before A or C polls: they never see STOPPED, only the missing record
+      control.stop_monitoring(b, "job-1", "HARD")
+      return control.purge_job(b, "job-1")
+
+    for action in (lambda b: control.stop_monitoring(b, "job-1", "HARD"), stop_then_purge,
                    lambda b: control.stop_and_delete_job(b, "job-1"), control.purge_all_jobs):
       a, b, c = self._nodes()
       model_worker = MagicMock()  # the same poll stops a model test whose record was deleted
