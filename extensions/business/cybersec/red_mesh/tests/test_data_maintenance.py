@@ -1139,7 +1139,7 @@ class TestDataMaintenance(unittest.TestCase):
                      ["refused", "refused", "refused", "refused", "written"])
     self.assertIsNone(self.storage.data[(self.ATTEST, "deployment\x1fqueued")])
 
-  def test_restore_writes_a_review_or_signed_row_only_on_its_launcher_and_never_over_a_tombstone(self):
+  def test_restore_writes_a_review_or_signed_row_on_any_node_and_never_over_a_tombstone(self):
     signed, review = f"{JOBS}:report_signed", f"{JOBS}:report_review"
     revision = lambda job_id, number, **extra: {"job_id": job_id, "pass_nr": 1, "revision": number, "cid": cid(30),
                                                  "launcher": "node-a", **extra}
@@ -1150,13 +1150,8 @@ class TestDataMaintenance(unittest.TestCase):
             {"hkey": signed, "field": "gone1:1:1", "value": revision("gone1", 1, launcher="node-b")},
             {"hkey": signed, "field": "new1:1:2", "value": revision("new1", 2)}]
     done = self.plugin.restore_redmesh_records(self.actor, rows)
-    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["refused", "refused", "refused", "written"])
+    self.assertEqual([item["outcome"] for item in done["data"]["outcomes"]], ["refused", "refused", "written", "written"])
     self.assertIsNone(self.storage.data[(signed, "new1:1:1")])
-    self.plugin.ee_addr = "node-b"  # not the launcher of new1
-    done = self.plugin.restore_redmesh_records(self.actor, [
-      {"hkey": signed, "field": "new1:1:3", "value": revision("new1", 3)}])
-    self.assertEqual(done["data"]["outcomes"][0]["outcome"], "refused")
-    self.assertNotIn((signed, "new1:1:3"), self.storage.data)
 
   def test_restore_writes_back_what_is_gone_and_never_overwrites(self):
     rows = self.scan()

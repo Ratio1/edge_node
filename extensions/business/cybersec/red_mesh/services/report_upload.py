@@ -360,9 +360,6 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
   signer = canonical_account_id(actor)
   if not signer:
     return refusal("invalid_review_actor")
-  from .control import _foreign_launcher_error  # local: control imports this module
-  if _foreign_launcher_error(owner, job_id, job_specs, "signed_upload"):  # R10: only the launcher files a job's revisions
-    return refusal("job_launcher_mismatch", 409)
   with _submission_lock(owner, job_id, "report_signed"):
     # The purge holds this lock too: a job purged while this upload waited must not get a file or a row.
     if not isinstance(owner._get_job_from_cstore(job_id), dict):
@@ -546,13 +543,8 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=
 
 def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
   """Every revision of the job's signed reports, newest pass first; the caller's tenant's rows only.
-  With `heal` (a caller who may upload) pending revisions are anchored first, and only on the job's launcher (R10: the
-  job record's `launcher`, else a row's copy; neither: any node, L-legacy). Otherwise the list is a pure read."""
-  if heal:
-    job = owner._get_job_from_cstore(job_id)
-    launcher = (job.get("launcher") if isinstance(job, dict)
-                else next((row.get("launcher") for row in _job_rows(owner, job_id) if row.get("launcher")), None))
-    heal = not launcher or launcher == getattr(owner, "ee_addr", None)
+  With `heal` (a caller who may upload) pending revisions are anchored first, on any node. Otherwise the list is a pure
+  read."""
   if heal:
     try:
       sweep_pending(owner, tenant_id, job_id, LIST_SWEEP_LIMIT)

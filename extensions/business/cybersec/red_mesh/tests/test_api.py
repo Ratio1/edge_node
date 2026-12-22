@@ -5037,14 +5037,14 @@ class TestPhase5Endpoints(unittest.TestCase):
     self.assertEqual(running.job_revision, 3)
     plugin._log_audit_event.assert_not_called()
 
-  def test_job_write_guarantees_report_launcher_guard_mode(self):
+  def test_job_write_guarantees_report_the_any_node_guard_mode(self):
     """Lifecycle guards are explicit without claiming chainstore CAS."""
     Plugin = self._get_plugin_class()
     plugin = self._build_plugin({})
 
     self.assertTrue(Plugin._supports_guarded_job_writes(plugin))
     self.assertEqual(Plugin._get_job_write_guarantees(plugin), {
-      "mode": "launcher_single_writer",
+      "mode": "any_node_revision_guarded",
       "guarded_writes": True,
       "stale_write_detection": True,
       "terminal_monotonicity": True,
@@ -5072,10 +5072,10 @@ class TestPhase5Endpoints(unittest.TestCase):
       "expected_revision": 3,
       "current_revision": 5,
       "context": "close_job",
-      "write_mode": "launcher_single_writer",
+      "write_mode": "any_node_revision_guarded",
     })
 
-  def test_shared_job_write_rejects_non_launcher(self):
+  def test_a_node_that_did_not_launch_the_job_writes_its_record(self):
     Plugin = self._get_plugin_class()
     current = {
       "job_id": "job-1",
@@ -5093,9 +5093,9 @@ class TestPhase5Endpoints(unittest.TestCase):
       plugin, "job-1", dict(current), context="stix_export",
     )
 
-    self.assertIsNone(result)
-    plugin.chainstore_hset.assert_not_called()
-    plugin._log_audit_event.assert_called_once()
+    self.assertEqual((result["launcher"], result["job_revision"]), ("launcher-node", 3))
+    plugin.chainstore_hset.assert_called_once()
+    plugin._log_audit_event.assert_not_called()
 
   def test_terminal_write_cannot_regress(self):
     Plugin = self._get_plugin_class()

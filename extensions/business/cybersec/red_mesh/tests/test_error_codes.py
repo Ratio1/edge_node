@@ -12,7 +12,7 @@ CATALOGUE = ROOT / "references" / "static" / "error-codes.json"
 CODE = re.compile(r"[a-z][a-z0-9_]*\Z")
 # Dynamic `error` expressions (including `exc.code`) need an explicit catalogue entry.
 DYNAMIC_CODES = (
-  "anonymous_credentials_refused", "anonymous_mode_unavailable", "anonymous_not_allowed", "approve_blocked",
+  "anonymous_credentials_refused", "anonymous_mode_unavailable", "anonymous_not_allowed",
   "archive_unavailable", "artifact_not_found", "invalid_messages", "invalid_profile",
   "invalid_review_actor", "invalid_review_answer", "job_not_finalized", "llm_request_failed",
   "misp_export_failed", "note_required", "purge_force_purged", "purge_refused",
@@ -195,7 +195,6 @@ class TestErrorCodes(unittest.TestCase):
     self.assertEqual(params["scope_exceeded"], {"ports", "tests"})
     self.assertEqual(params["unknown_feature"], {"features"})
     self.assertEqual(params["environment_dune_floor"], {"environment", "min_seconds", "max_seconds"})
-    self.assertNotIn("approve_blocked", params["approve_blocked"])
 
 
 if __name__ == "__main__":

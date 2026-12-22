@@ -2,9 +2,9 @@
 
 RM-064 made the PDF's Final label require a reviewer. This is that reviewer: a
 named account approves or rejects the report for the job's latest scan pass. A
-pass without a verdict is `pending`. Approve is gated: where the job has a NIS2
-readiness assessment, the NIS2 review for the same pass must be submitted
-first, and every reason approve is refused is named (`approve_blocked`).
+pass without a verdict is `pending`. Only a finalized job can be approved. Where
+the job has a NIS2 readiness assessment, a missing or stale NIS2 review is named
+in `approve_recommendations`; it never blocks or reopens an approval (RM-348).
 
 It mirrors the rulebook review's admission (the endpoints run through
 `_read_operation` / `_review_operation`), server-derived actor, revision fence,
@@ -98,15 +98,11 @@ def _validated_expected_revision(value, job_id):
   return revision, None
 
 
-def approve_blocked_reasons(owner, job_id, job_specs, nis2=_UNSET):
-  """Every reason the latest pass cannot be approved; empty means approvable (contract §Approve gate).
+def approve_recommendations(job_specs, nis2):
+  """What the reviewer should know about the NIS2 review of the latest pass; never a reason to refuse (RM-348).
 
-  `nis2` is `current_rulebook_submission`'s answer when the caller already has it.
+  `nis2` is `current_rulebook_submission`'s answer; `None` (NIS2 not in play) recommends nothing.
   """
-  if not reviewable_job(job_specs):
-    return [{"code": "job_not_finalized", "detail": {"job_status": job_specs.get("job_status")}}]
-  if nis2 is _UNSET:
-    nis2 = current_rulebook_submission(owner, job_id, job_specs)
   if nis2 is None:
     return []
   latest = _latest_pass_nr(job_specs)
@@ -119,48 +115,6 @@ def approve_blocked_reasons(owner, job_id, job_specs, nis2=_UNSET):
              "detail": {"profile_id": nis2["profile_id"], "submitted_pass_nr": submission["pass_nr"],
                         "latest_pass_nr": latest}}]
   return []
-
-
-def _reopened(review, nis2, blocked):
-  """Why an approval no longer counts, or None (owner decision, RM-088).
-
-  An approval rests on the NIS2 submission that was current when it was given.
-  When NIS2 is in play and the gate now blocks, or the current submission is not
-  the one recorded, the approval is reopened: a derived state, never stored.
-  Rejections are not NIS2-gated and are never reopened.
-  """
-  if review is None or review.state != "approved" or nis2 is None:
-    return None
-  recorded = review.nis2_submission_ref or None
-  current = nis2["submission"]
-  if (
-    not blocked and current and recorded
-    and current["revision"] == recorded["revision"] and current["cid"] == recorded["cid"]
-  ):
-    return None
-  return {
-    "review": _public(review),
-    "code": "nis2_review_changed",
-    "detail": {
-      "approved_submission_revision": recorded["revision"] if recorded else None,
-      "current_submission_revision": current["revision"] if current else None,
-    },
-  }
-
-
-def _effective(owner, job_id, job_specs, review):
-  """`(review_status, approve_blocked, reopened)` for the latest pass's row."""
-  finalized = reviewable_job(job_specs)
-  nis2 = current_rulebook_submission(owner, job_id, job_specs) if finalized else None
-  blocked = approve_blocked_reasons(owner, job_id, job_specs, nis2)
-  reopened = _reopened(review, nis2, blocked)
-  if reopened is not None:
-    status = "reopened"
-  elif review is not None:
-    status = review.state
-  else:
-    status = "pending" if finalized else None
-  return status, blocked, reopened
 
 
 # The response shape of a decision row: the storage copies (`attest_owed`, `tenant_id`, `launcher`, `item_type`) stay on the node.
@@ -182,24 +136,25 @@ def _reviewed_document(review):
 
 
 def _view(owner, job_id, job_specs, rows):
-  """The one read shape: the latest pass's verdict, the gate, and earlier passes as history."""
+  """The one read shape: the latest pass's verdict, what blocks or is recommended before approve, and earlier passes as history."""
   latest_pass_nr = _latest_pass_nr(job_specs)
   review = rows.get(latest_pass_nr)
-  review_status, blocked, reopened = _effective(owner, job_id, job_specs, review)
+  finalized = reviewable_job(job_specs)
+  nis2 = current_rulebook_submission(owner, job_id, job_specs) if finalized else None
   return {
     "status": "ok",
     "job_id": job_id,
     "review_contract_version": REPORT_REVIEW_CONTRACT_VERSION,
-    "review_status": review_status,
+    "review_status": review.state if review is not None else "pending" if finalized else None,
     **_reviewed_document(review),
     "latest_pass_nr": latest_pass_nr,
-    # A reopened approval is shown under `reopened`, not as the verdict; the
-    # fence still follows the stored row's revision.
-    "review": _public(review) if review is not None and reopened is None else None,
+    "review": _public(review) if review is not None else None,
     "review_revision": review.review_revision if review is not None else 0,
-    "can_approve": not blocked,
-    "approve_blocked": blocked,
-    "reopened": reopened,
+    "can_approve": finalized,
+    "approve_blocked": [] if finalized else [
+      {"code": "job_not_finalized", "detail": {"job_status": job_specs.get("job_status")}}],
+    "approve_recommendations": approve_recommendations(job_specs, nis2),
+    "reopened": None,  # wire field kept for readers; an approval is never reopened (RM-348)
     "history": [_public(rows[nr]) for nr in sorted(rows, reverse=True) if nr != latest_pass_nr],
   }
 
@@ -358,10 +313,6 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   if reviewer is not None and not reviewer.get("full_name"):
     return _error("reviewer_profile_incomplete", job_id,
                   "Save your full name in your profile before approving or rejecting a report.")
-  from .control import _foreign_launcher_error  # local: control imports report_upload, which imports this module
-  foreign = _foreign_launcher_error(owner, job_id, job_specs, "decide")  # R10: only the launcher writes a job's verdicts
-  if foreign:
-    return foreign
   from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
@@ -386,21 +337,14 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       return _error("review_revision_conflict", job_id,
                     "The report review changed. Reload before deciding.",
                     current_review_revision=current)
+    if review is not None and review.state == verdict:
+      return _replayed(owner, repo, job_id, job_specs, rows, review)
     submission_ref = ""
-    reopened = None
     if verdict == "approved":
       nis2 = current_rulebook_submission(owner, job_id, job_specs)
-      blocked = approve_blocked_reasons(owner, job_id, job_specs, nis2)
-      if blocked:
-        return _error("approve_blocked", job_id, "The report cannot be approved yet.",
-                      approve_blocked=blocked)
-      if nis2 is not None:
+      if nis2 is not None and not approve_recommendations(job_specs, nis2):  # only a current submission is recorded
         submission_ref = {"profile_id": nis2["profile_id"], "revision": nis2["submission"]["revision"],
                           "cid": nis2["submission"]["cid"]}
-      reopened = _reopened(review, nis2, blocked)
-    # Approving a reopened approval writes a fresh one against the current submission.
-    if review is not None and review.state == verdict and reopened is None:
-      return _replayed(owner, repo, job_id, job_specs, rows, review)
     copy = _anchor_copy(owner, repo, job_id, fresh if isinstance(fresh, dict) else job_specs)
     if copy is None:
       return _attestation_unavailable(job_id)
@@ -452,10 +396,6 @@ def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=
     owner, job_id, 0 if expected_review_revision is None else expected_review_revision, actor, checked_job, snapshot_mode)
   if err:
     return err
-  from .control import _foreign_launcher_error  # local: control imports report_upload, which imports this module
-  foreign = _foreign_launcher_error(owner, job_id, job_specs, "decide")
-  if foreign:
-    return foreign
   from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
@@ -511,7 +451,7 @@ def _snapshot(reviewer, signer, job_specs):
 def approve_report(owner, job_id, *, expected_review_revision=None, note="", actor="",
                    checked_job=_UNSET, snapshot_mode="tenant_bound", ledger=None, reviewer,
                    reviewed=None, documents=None):
-  """Approve the report for the latest pass. Refused with `approve_blocked` while the gate says no.
+  """Approve the report for the latest pass.
 
   An approve over an existing approval at the current revision is a replay and
   writes nothing.
@@ -534,8 +474,7 @@ def review_summaries(owner, jobs):
   """`{job_id: summary | None}` for the jobs list: one keyed read per listed job.
 
   Keyed reads, not a hash enumeration: a tenant-scoped list must only touch
-  the rows of the jobs it was admitted to. An approved row also reads its NIS2
-  basis (keyed) so the list shows `reopened` exactly when the job page does.
+  the rows of the jobs it was admitted to.
 
   A finalized scan job gets `{review_status, pass_nr, reviewer, decided_at}` for
   its latest pass; anything else (not finalized, model test) gets `None`. An
@@ -559,11 +498,7 @@ def review_summaries(owner, jobs):
     except ValueError:
       review = None
     if review is not None:
-      status = review.state
-      if status == "approved":
-        # Only an approval can be reopened; its NIS2 basis is two more keyed reads.
-        status, _, _ = _effective(owner, job_id, job_specs, review)
-      summary.update(review_status=status, reviewer=review.reviewer, decided_at=review.decided_at,
+      summary.update(review_status=review.state, reviewer=review.reviewer, decided_at=review.decided_at,
                      reviewed=bool(review.reviewed_sha256), reviewedAt=review.reviewed_at or "")  # RM-345: the reviewer's signed PDF is in
     summaries[job_id] = summary
   return summaries

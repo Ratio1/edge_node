@@ -38,9 +38,6 @@ def _write_job_record(owner, job_id, job_specs, context):
   writer = getattr(type(owner), "_write_job_record", None)
   if callable(writer):
     return writer(owner, job_id, job_specs, context=context)
-  launcher = job_specs.get("launcher") if isinstance(job_specs, dict) else None
-  if launcher and launcher != getattr(owner, "ee_addr", None):
-    return None
   return _job_repo(owner).put_job(job_id, job_specs)
 
 
@@ -429,10 +426,6 @@ def _update_finding_triage_locked(owner, job_id, job, scope, ids, status, note, 
     return _error("not_available", f"Job {job_id} has no target to triage findings against.")
   if not job.get("job_cid"):
     return _error("not_available", f"Job {job_id} is still running (triage requires archived findings).")
-  launcher = job.get("launcher")
-  if launcher and launcher != getattr(owner, "ee_addr", None):
-    return _error("job_launcher_mismatch", "Finding triage must be handled by the job launcher.",
-                  status_code=409, job_id=job_id)
   if checked:
     archive = TenantJobArtifacts(job, _artifact_repo(owner).get_json, snapshot_mode="tenant_bound").archive()
   else:
