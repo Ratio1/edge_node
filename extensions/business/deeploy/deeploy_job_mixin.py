@@ -140,8 +140,9 @@ class _DeeployJobMixin:
   def commit_deployment_revision(self, operation, pipeline, resume_only=False):
     """Ask dAuth to publish an exact ready revision and its bound secrets.
 
-    Replacement persists the exact pointer after metadata upload and before
-    making the first custody call. A resume-only call can finish a prior write.
+    Replacement and guarded placement edits persist the exact pointer after
+    metadata upload and before the first custody call. A resume-only call can
+    finish a prior replacement write.
     A signed pointer records when the uploaded copy replaces a legacy copy, so
     a restart after publication can still produce the owner notice.
 
@@ -180,10 +181,17 @@ class _DeeployJobMixin:
     --------
     >>> plugin.commit_deployment_revision(operation, pipeline)  # doctest: +SKIP
     """
-    from .deployment_operations import ReplacementPublicationRefused, STATELESS_MUTATIONS
+    from .deployment_operations import (
+      ReplacementPublicationRefused, STATELESS_MUTATIONS, deployment_operation_phase, recovers_placement_publication,
+    )
 
     replacing = operation.get("mutation") in STATELESS_MUTATIONS
-    pointer = operation.get("replacement_publication") if replacing else None
+    guarded = operation.get("mutation") in (None, "scale_up") and (
+      operation.get("predecessor_pointer_signature") or operation.get("current_placement_edit") is True)
+    # Keep deploy and restore publications distinct even though both use the same operation generation.
+    restoring = guarded and deployment_operation_phase(operation) == "finalizing_recovery"
+    field = ("replacement_publication" if replacing else ("restore_publication" if restoring else "deploy_publication"))
+    pointer = operation.get(field) if replacing or guarded else None
     # Only the first send can report a pre-write refusal that proves no prior request was in flight.
     first_send = replacing and pointer is None and not operation.get("replacement_publication_started")
     if resume_only and pointer is None:
@@ -195,7 +203,13 @@ class _DeeployJobMixin:
                       deleted=False, plan_cid=operation["plan_cid"])
       # Prefer the published pointer after a partial finalization or a lost custody reply.
       prior = self.chainstore_hget(hkey=DEEPLOY_JOBS_CSTORE_HKEY, key=expected["job_id"])
-      if isinstance(prior, dict) and all(prior.get(key) == value for key, value in expected.items()):
+      if guarded:
+        # Older in-flight operations wrote a signed canonical pointer without a persisted intent.
+        reuse = (not (operation.get("deploy_publication") or operation.get("restore_publication"))
+                 and recovers_placement_publication(self, operation, prior, pipeline))
+      else:
+        reuse = isinstance(prior, dict) and all(prior.get(key) == value for key, value in expected.items())
+      if reuse:
         # dAuth still verifies this signature and the publication's contents.
         pointer = prior
       else:
@@ -228,6 +242,10 @@ class _DeeployJobMixin:
         # Preserve the exact signed CID before making the first custody request.
         operation.update(replacement_publication=pointer, replacement_publication_started=True)
         # A failed upload never records a custody intent.
+        self._save_operation(operation)
+      elif guarded:
+        # Recovery may see this pointer only after a restart or delayed replication.
+        operation[field] = pointer
         self._save_operation(operation)
     if first_send:
       # Only the first dispatch can prove that a signed pre-write refusal leaves no earlier send in doubt.

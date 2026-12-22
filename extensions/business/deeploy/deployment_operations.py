@@ -247,6 +247,64 @@ def _matches_history_publication(row, pointer):
           and (row.get("stateless_fallback") is not True or row.get("replacement_publication") == pointer))
 
 
+def matches_placement_publication(plugin, operation, pointer, attempt):
+  """Verify the exact signed publication issued for a guarded placement attempt.
+
+  Parameters
+  ----------
+  plugin, operation, pointer : object, dict, dict
+    Oracle, authenticated operation and currently visible publication.
+  attempt : str
+    The deploy or restore attempt whose publication was persisted before custody.
+
+  Returns
+  -------
+  bool
+    True when the current pointer is the signed intent for that attempt.
+
+  Examples
+  --------
+  >>> matches_placement_publication(None, {}, {}, "deploy")
+  False
+  """
+  return (_matches_history_publication(operation, pointer)  # Bind job, plan, writer and generation before checking the exact pointer.
+          and pointer == operation.get(attempt + "_publication")
+          and isinstance(pointer.get("pipeline_cid"), str) and bool(pointer["pipeline_cid"])
+          and plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid)
+
+
+def recovers_placement_publication(plugin, operation, pointer, config):
+  """Verify a publication created before its signed intent was saved.
+
+  Parameters
+  ----------
+  plugin, operation, pointer, config
+    Oracle, authenticated operation, visible pointer and planned configuration for finalization.
+
+  Returns
+  -------
+  bool
+    Whether the signed pointer names the canonical configuration for this finalization attempt.
+
+  Examples
+  --------
+  >>> recovers_placement_publication(None, {}, {}, {})
+  False
+  """
+  if (not _matches_history_publication(operation, pointer) or not isinstance(pointer.get("pipeline_cid"), str)
+      or not pointer["pipeline_cid"] or not plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
+    return False  # Only this coordinator's publication for the exact operation, job and plan can be adopted.
+  expected = plugin.deepcopy(plugin.extract_invariable_data_from_pipeline(config))
+  expected.pop("DEEPLOY_OPERATION", None)  # Match the canonical form already authenticated by custody.
+  published = r1fs_documents.read_r1fs_document(
+    plugin.r1fs, pointer["pipeline_cid"], timeout=10, pin=False,
+    protected_only=pointer.get(r1fs_documents.R1FS_ENCRYPTION) in r1fs_documents.PROTECTED_R1FS_MODES,
+  )
+  if published is None:
+    raise RuntimeError("The previous publication attempt is unavailable.")
+  return published == plugin._recursively_sort_pipeline_data(expected)
+
+
 def fallback_prior_publication(plugin, replacement, plan):
   """Authenticate the immediate older fallback publication preserved in a signed plan.
 
@@ -370,13 +428,15 @@ def outstanding_handoffs(records):
   return pending
 
 
-def conflicts_with_ordinary_placement(operation, row, pointer):
+def conflicts_with_ordinary_placement(operation, row, pointer, *, include_preparation=True):
   """Check whether an authenticated operation competes for the same placement.
 
   Parameters
   ----------
   operation, row, pointer : dict
     Current edit, verified latest operation snapshot and locally visible publication.
+  include_preparation : bool, optional
+    Include rows which can still seek custody but have not entered execution.
 
   Returns
   -------
@@ -388,14 +448,19 @@ def conflicts_with_ordinary_placement(operation, row, pointer):
   >>> conflicts_with_ordinary_placement({"operation_id": "move"}, {"operation_id": "move"}, {})
   False
   """
-  return (row.get("operation_id") != operation["operation_id"]
-          and row.get("kind") in ("update", "delete")
-          and row.get("app_id") == operation["app_id"]
-          and (row["phase"] != "completed" or (
-            row.get("outcome") in ("succeeded", "waiting_for_source")
-            and row.get("previous_pipeline_cid") == operation["previous_pipeline_cid"]
-            and type(row.get("target_revision")) is int and type(pointer.get("revision")) is int
-            and row["target_revision"] > pointer["revision"])))  # A newer restoration can legitimately reuse the CID.
+  if (row.get("operation_id") == operation["operation_id"] or row.get("kind") not in ("update", "delete")
+      or row.get("app_id") != operation["app_id"]):
+    return False  # Other jobs and this operation cannot compete for its placement.
+  phase = deployment_operation_phase(row) if isinstance(row.get("phase"), str) else None
+  if not include_preparation and phase in ("preparing", "cleaning_up_preparation"):
+    # A preparation has never dispatched; cleanup with recorded side effects remains a conflict.
+    return bool(row.get("dispatched_nodes") or row.get("retirement_dispatched_nodes") or row.get("retire_challenges")
+                or row.get("unconfirmed_nodes") or row.get(R1DB_TUNNEL_WRITE_INTENT) is True)
+  return (phase != "completed" or (
+    row.get("outcome") in ("succeeded", "waiting_for_source")
+    and row.get("previous_pipeline_cid") == operation["previous_pipeline_cid"]
+    and type(row.get("target_revision")) is int and type(pointer.get("revision")) is int
+    and row["target_revision"] > pointer["revision"]))  # A newer restoration can legitimately reuse the CID.
 
 
 def only_published_replacement_stops(pending):
@@ -3298,15 +3363,24 @@ class _DeploymentOperationsMixin:
         check_replacement_placement(self, operation)
         check_replacement = False
       if ordinary_start:
-        # A replica may lose or replace the predecessor after retirement. Neither start can change that placement.
+        # A restore can replace this attempt's exact deploy publication if its acknowledgement was lost.
         pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
         prior = (self._load_operation_plan(operation).get("current_placement_pointer")
                  if operation.get("current_placement_edit") is True else None)
-        if (not self._history_pointer(pointer, operation["job_id"], operation["previous_pipeline_cid"])
-            or (prior is not None and pointer != prior)
-            or (operation.get("predecessor_pointer_signature") and pointer["EE_SIGN"] != operation["predecessor_pointer_signature"])):
+        predecessor_matches = (self._history_pointer(pointer, operation["job_id"], operation["previous_pipeline_cid"])
+                               and (prior is None or pointer == prior) and (
+                                 not operation.get("predecessor_pointer_signature")
+                                 or pointer["EE_SIGN"] == operation["predecessor_pointer_signature"]))
+        recovering_publication = (attempt == "restore" and deployment_operation_phase(operation) == "restoring_previous"
+                                  and matches_placement_publication(self, operation, pointer, "deploy"))
+        if not (predecessor_matches or recovering_publication):
           return  # The existing readiness or recovery deadlines bound the wait for publication evidence.
-        ordinary_start = False  # The authenticated read covers this dispatch batch.
+        history = self._operation_records(job_id=operation["job_id"]).values()
+        earlier = [row for row in history if row.get("owner", "").lower() == operation["owner"].lower()]
+        if any(conflicts_with_ordinary_placement(operation, row, pointer, include_preparation=False)
+               and not foreign_stateless_child(row, earlier, terminal=True) for row in earlier):
+          return  # Executable competitors can arrive after the retirement phase has already advanced.
+        ordinary_start = False  # One placement and history check covers this dispatch batch.
       if check_predecessor:
         check_predecessor = False
         if operation.get("handoff_previous_nodes"):
@@ -3719,6 +3793,7 @@ class _DeploymentOperationsMixin:
       retired = self._node_operation_reports(operation, "retire")
       # Only the workers in the previous placement can satisfy its retirement barrier.
       missing = [node for node in plan["previous_configs"] if retired.get(node, {}).get("status") != "stopped"]
+      expired = self.time() >= operation["deadline"] + STOP_GRACE_SECONDS
       if operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
         # A pre-upgrade coordinator may already have queued another ordinary edit while B's stop was unknown.
         current_placement_edit = operation.get("current_placement_edit") is True
@@ -3732,11 +3807,18 @@ class _DeploymentOperationsMixin:
         competing = False
         if current_placement_edit or predecessor:
           pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
-          if self.time() >= operation["deadline"] + STOP_GRACE_SECONDS:
+          attempted = set(operation.get("retirement_dispatched_nodes", plan["previous_configs"])) | set(retired)
+          if expired:
+            # Only exact per-instance retirement can resume after the STOP retry window has ended.
+            missing = [node for node in plan["previous_configs"]
+                       if not report_confirms_retirement(retired.get(node, {}), operation["previous_instances"].get(node))]
+          if expired and (missing or pointer is None):
             operation["blocked_before_rollout"] = True  # No target revision has ever received a START.
-            attempted = operation.get("retirement_dispatched_nodes", plan["previous_configs"])
-            return self._end_blocked_operation(operation, set(attempted).intersection(missing))
-          competing = any(conflicts_with_ordinary_placement(operation, row, pointer if isinstance(pointer, dict) else {})
+            message = "The previous signed placement is unavailable after retirement." if not missing else None
+            return self._end_blocked_operation(operation, attempted.intersection(missing), message=message)
+          # A refused preparation can surface after our dispatched STOP without acquiring the placement.
+          competing = any(conflicts_with_ordinary_placement(operation, row, pointer if isinstance(pointer, dict) else {},
+                                                            include_preparation=not attempted)
                           and not foreign_stateless_child(row, earlier, terminal=True) for row in earlier)
           if pointer is None and not competing:
             return  # An absent replica is not a changed publication. Retry the persisted retirement phase.
@@ -3751,6 +3833,8 @@ class _DeploymentOperationsMixin:
         if competing or not safe_scope:
           # A legacy in-flight operation may already have sent any planned STOP.
           attempted = set(operation.get("retirement_dispatched_nodes", plan["previous_configs"])) | set(retired)
+          if competing and safe_scope and attempted and not expired:
+            return  # Keep the existing STOP window open for the competitor to settle without further side effects.
           if "retirement_dispatched_nodes" in operation:
             operation["retirement_dispatched_nodes"] = sorted(attempted)
           operation["blocked_before_rollout"] = True  # No target revision has been started in the retirement phase.
@@ -3778,7 +3862,7 @@ class _DeploymentOperationsMixin:
           operation["deadline"] = self.time() + self.cfg_deployment_readiness_timeout
           self._save_operation(operation, "waiting_for_readiness", "Previous instances stopped; starting target nodes.")
       else:
-        if self.time() >= operation["deadline"] + STOP_GRACE_SECONDS:
+        if expired:
           return self._end_blocked_operation(operation, missing)
         if operation.get("recovery") != "blocked" and (
           self.time() >= operation["deadline"] or any(r.get("status") == "failed" for r in retired.values())
@@ -3844,7 +3928,15 @@ class _DeploymentOperationsMixin:
         if state in ("failed", "legacy_failed") or (recheck and state not in ("ready", "kept")):
           # Once the revision is published, its remaining secret/metadata writes must still finish.
           pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
-          if not isinstance(pointer, dict) or pointer.get("operation_id") != operation["operation_id"]:
+          guarded = (operation.get("predecessor_pointer_signature") or operation.get("current_placement_edit") is True)
+          attempt = "restore" if restoring else "deploy"
+          published = (matches_placement_publication(self, operation, pointer, attempt)
+                       if guarded and operation.get("mutation") in (None, "scale_up")
+                       else isinstance(pointer, dict) and pointer.get("operation_id") == operation["operation_id"])
+          if guarded and not published and not (operation.get("deploy_publication") or operation.get("restore_publication")):
+            # A coordinator upgraded after the custody write can still finish the already-published attempt.
+            published = recovers_placement_publication(self, operation, pointer, next(iter(active_configs.values())))
+          if not published:
             if replacing and operation.get("replacement_publication_started"):
               resume_replacement = True  # Only dAuth may finish a publication once readiness is lost.
               break

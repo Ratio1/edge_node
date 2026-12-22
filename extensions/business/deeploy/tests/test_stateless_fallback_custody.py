@@ -349,6 +349,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertIs(operation["current_placement_edit"], True)
     writer._advance_deployment_operation(operation)
     report(self.state, operation, "retire", "stopped")
+    self.state.now = operation["deadline"] + STOP_GRACE_SECONDS  # The exact current worker already stopped before this pass.
     writer._advance_deployment_operation(operation)
     report(self.state, operation, "deploy", "ready")
     writer._advance_deployment_operation(operation)
@@ -529,6 +530,130 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     report(self.state, deletion, "retire", "stopped")
     self.new._advance_delete_operation(deletion)
     self.assertIs(self.state.public[POINTERS, "7"]["deleted"], True)
+
+  def test_stateless_fallback_then_move_releases_whole_job(self):
+    _, _, first, plan = self._scenario(linked=False)
+    config = plan["configs"].pop(TARGET)
+    config["DEEPLOY_SPECS"]["current_target_nodes"] = [SAVED]
+    plan["configs"][SAVED] = config
+    first.update(nodes=[SAVED], instances={SAVED: required_instances(config)},
+                 replacement_licenses={SAVED: [71, "license-owner"]}, plan_cid=self.state.blobs.add_json(plan))
+    self._save_row(self.new, first)
+    self._custody("prepare", first)
+    pointer = self._publication(first, plan)
+    self._custody("commit", first, pointer=pointer)
+    first.update(phase="completed", outcome="succeeded", sequence=3)
+    self._save_row(self.new, first)
+    saved = self.state.blobs.get_json(pointer["pipeline_cid"])
+    self.new.known = {SAVED: [saved]}
+    auth = {"escrow_owner": "owner"}
+    desired = pipeline("fixture-moved-secret")
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = [TARGET]
+    accepted = self.new._admit_prepared_deployment(
+      dict(job_id=7, expected_revision=3, request_id="move-after-stateless"), auth, "app", {TARGET: desired}, saved, False,
+    )
+    moved = self.new._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+    self.new._advance_deployment_operation(moved)
+    report(self.state, moved, "retire", "stopped")
+    self.new._advance_deployment_operation(moved)
+    report(self.state, moved, "deploy", "ready")
+    self.new._advance_deployment_operation(moved)
+    self.new._advance_deployment_operation(moved)
+    self.assertEqual(moved["outcome"], "succeeded")
+    request = dict(job_id=7, request_id="delete-after-stateless-move", expected_revision=moved["target_revision"])
+    deploy_marker = REVISIONS, "7|" + first["operation_id"] + ":deploy|revoked"
+    restore_grant = REVISIONS, "7|" + first["operation_id"] + ":restore"
+    self.assertIn(deploy_marker, self.state.secrets)
+    self.assertNotIn(restore_grant, self.state.secrets)
+    with patch.dict(self.state.secrets):
+      del self.state.secrets[deploy_marker]  # A staged deploy always needs explicit revocation evidence.
+      with self.assertRaises(DeleteScopeUnavailable):
+        self.new._admit_delete_operation(request, auth)
+    with patch.dict(self.state.secrets, {restore_grant: {"revision": restore_grant[1].split("|", 1)[1]}}):
+      with self.assertRaises(DeleteScopeUnavailable):
+        self.new._admit_delete_operation(request, auth)
+    deleted = self.new._admit_delete_operation(request, auth)
+    deletion = self.new._operation_records(operation_id=deleted["operation_id"])[deleted["operation_id"]]
+    self.assertEqual(deletion["previous_nodes"], [TARGET])
+    self.new._advance_delete_operation(deletion)
+    report(self.state, deletion, "retire", "stopped")
+    self.new._advance_delete_operation(deletion)
+    self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
+
+  def test_failed_second_force_keeps_settings_predecessor_custody(self):
+    _, _, first, plan = self._scenario(linked=False)
+    config = plan["configs"].pop(TARGET)
+    config["DEEPLOY_SPECS"]["current_target_nodes"] = [SAVED]
+    plan["configs"][SAVED] = config
+    first.update(nodes=[SAVED], instances={SAVED: required_instances(config)},
+                 replacement_mode="force_edit_v1", replacement_licenses={SAVED: [71, "license-owner"]},
+                 plan_cid=self.state.blobs.add_json(plan))
+    self._save_row(self.new, first)
+    self._custody("prepare", first)
+    pointer = self._publication(first, plan)
+    self._custody("commit", first, pointer=pointer)
+    first.update(phase="completed", outcome="succeeded", sequence=3)
+    self._save_row(self.new, first)
+    previous = self.state.blobs.get_json(pointer["pipeline_cid"])
+    self.new.known = {SAVED: [previous]}
+    auth = {"escrow_owner": "owner"}
+    settings = copy.deepcopy(previous)
+    settings["PLUGINS"][0]["INSTANCES"][0]["RESTART_POLICY"] = "always"
+    accepted = self.new._admit_prepared_deployment(
+      dict(job_id=7, expected_revision=3, request_id="settings-after-force"), auth, "app", {SAVED: settings}, previous, False,
+    )
+    edit = self.new._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+    self.new._advance_deployment_operation(edit)
+    report(self.state, edit, "retire", "stopped")
+    self.new._advance_deployment_operation(edit)
+    report(self.state, edit, "deploy", "ready")
+    self.new._advance_deployment_operation(edit)
+    self.new._advance_deployment_operation(edit)
+    self.assertEqual(edit["outcome"], "succeeded")
+    pointer = self.state.public[POINTERS, "7"]
+    previous = self.state.blobs.get_json(pointer["pipeline_cid"])
+    self.new.known = {SAVED: [previous]}
+
+    # The placement writer prepares a local Force edit which will never start.
+    second_id = hashlib.sha256(self.new.bc.address.encode()).hexdigest()[:16] + "-second"
+    next_config = copy.deepcopy(previous)
+    next_config["DEEPLOY_SPECS"].update(revision=5, secret_revision=second_id + ":deploy", current_target_nodes=[NEXT])
+    second_plan = dict(configs={NEXT: next_config}, previous_configs={}, handoff_previous={SAVED: previous})
+    second = dict(first, operation_id=second_id, sequence=1, phase="stateless_v1_preparing",
+                  request_id="force-again", target_revision=5, previous_pipeline_cid=pointer["pipeline_cid"],
+                  previous_revision=4, previous_operation_id=edit["operation_id"],
+                  previous_secret_revision=edit["operation_id"] + ":deploy", nodes=[NEXT],
+                  instances={NEXT: required_instances(next_config)}, replacement_licenses={NEXT: [71, "license-owner"]},
+                  plan_cid=self.state.blobs.add_json(second_plan), dispatched_nodes=[], preparation_deadline=self.state.now + 1)
+    for field in ("replacement_publication", "outcome", "stateless_fallback", "predecessor_pointer_signature"):
+      second.pop(field)
+    self._save_row(self.new, second)
+    self._custody("prepare", second)
+    marker = self.state.secrets[REVISIONS, "7|handoff_scope"]
+    self.assertEqual(marker.get(first["operation_id"]), self.new.bc.address)
+    self.state.now = second["preparation_deadline"]
+    second.update(phase="stateless_v1_cleaning_up_preparation", sequence=2)
+    self._save_row(self.new, second)
+    self._custody("revoke", second, active_attempt=None)
+    second.update(phase="completed", outcome="failed", sequence=3)
+    self._save_row(self.new, second)
+
+    # Older prepares could already have erased this entry even though settings have revoked its original grant.
+    marker.pop(first["operation_id"])
+    revoked_key = REVISIONS, "7|" + first["operation_id"] + ":deploy|revoked"
+    with patch.dict(self.state.secrets, {revoked_key: {"revision": "another-attempt"}}):
+      # The altered revocation cannot restore the first Force marker through the valid settings row.
+      prepare = dict(edit, previous_pipeline_cid=pointer["pipeline_cid"])
+      records = self.dauth.chainstore_hgetall(OPERATIONS_HKEY).values()
+      with self.assertRaises((ValueError, RuntimeError)):
+        self.dauth._accepted_fallback_lineage("7", prepare, {"canonical_record": pointer}, records, {}, marker)
+    desired = pipeline("fixture-moved-secret")
+    desired["DEEPLOY_SPECS"]["current_target_nodes"] = [TARGET]
+    accepted = self.new._admit_prepared_deployment(
+      dict(job_id=7, expected_revision=4, request_id="move-after-failed-force"), auth, "app", {TARGET: desired}, previous, False,
+    )
+    self.assertIn(accepted["operation_id"], self.new._operation_records())
+    self.assertEqual(self.state.secrets[REVISIONS, "7|handoff_scope"][first["operation_id"]], self.new.bc.address)
 
   def test_ordinary_delete_with_missing_settings_predecessor_uses_custody(self):
     """Keep a safe ordinary edit and delete usable after a replica loses an earlier settings row.

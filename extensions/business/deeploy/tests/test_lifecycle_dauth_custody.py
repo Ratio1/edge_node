@@ -1914,24 +1914,153 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
         self.coordinator = restarted
         moved = self.operation(moved["operation_id"])
         restarted._advance_deployment_operation(moved)
-        if expires:
-          self.assertEqual((moved["phase"], moved["outcome"], restarted.commands), ("completed", "failed", []))
-        else:
-          self.assertEqual(deployment_operation_phase(moved), "waiting_for_readiness")
-          newer = dict(pointer, revision=pointer["revision"] + 2)
-          original.bc.sign(newer)  # A newer, different publication with the same CID cannot authorize a START.
-          tombstone = dict(newer, deleted=True, pipeline_cid=None)
-          original.bc.sign(tombstone)
-          for replaced in (None, newer, tombstone, dict(pointer, EE_SIGN="invalid")):
-            with patch.dict(self.state.public):
-              if replaced is None:
-                del self.state.public[pointer_key]  # The pointer can disappear again after the retirement phase.
-              else:
-                self.state.public[pointer_key] = replaced
-              restarted._advance_deployment_operation(moved)
-              self.assertEqual(restarted.commands, [])
-          restarted._advance_deployment_operation(moved)
-          self.assertEqual([target for target, _ in restarted.commands], ["B"])
+        self.assertEqual(deployment_operation_phase(moved), "waiting_for_readiness")
+        newer = dict(pointer, revision=pointer["revision"] + 2)
+        original.bc.sign(newer)  # A newer, different publication with the same CID cannot authorize a START.
+        tombstone = dict(newer, deleted=True, pipeline_cid=None)
+        original.bc.sign(tombstone)
+        for replaced in (None, newer, tombstone, dict(pointer, EE_SIGN="invalid")):
+          with patch.dict(self.state.public):
+            if replaced is None:
+              del self.state.public[pointer_key]  # The pointer can disappear again after the retirement phase.
+            else:
+              self.state.public[pointer_key] = replaced
+            restarted._advance_deployment_operation(moved)
+            self.assertEqual(restarted.commands, [])
+        restarted._advance_deployment_operation(moved)
+        self.assertEqual([target for target, _ in restarted.commands], ["B"])
+
+  def test_denied_foreign_preparation_cannot_cancel_dispatched_retirement(self):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary, stale = Coordinator(self.state), Coordinator(self.state)
+    for oracle, address in ((primary, "primary"), (stale, "stale")):
+      oracle.configure(self.state, address)
+      oracle.known = original.known
+      oracle.engine.web3_get_oracles = lambda: ["0xprimary", "0xstale"]
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    self.coordinator = primary
+    move = self.move(["B"], "primary-move")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(move["retirement_dispatched_nodes"], ["A"])
+
+    self.coordinator = stale
+    prior = copy.deepcopy(self.state.secrets)
+    with patch.object(stale, "_operation_records", return_value={}):
+      # Only the custodian sees the primary's dispatched retirement.
+      with self.assertRaises(DeploymentCustodyError):
+        self.move(["C"], "stale-edit")
+    self.assertEqual(self.state.secrets, prior)
+    refused = next(row for row in stale._operation_records().values() if row["request_id"] == "stale-edit")
+    self.assertEqual(deployment_operation_phase(refused), "preparing")
+    self.assertEqual(stale.commands, [])
+
+    self.coordinator = primary
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(deployment_operation_phase(move), "waiting_for_readiness")
+    primary._advance_deployment_operation(move)
+    self.assertEqual([node for node, _ in primary.commands], ["A", "B"])
+
+  def test_recovery_restores_after_own_publication_reaches_replica(self):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary = Coordinator(self.state)
+    primary.configure(self.state, "primary")
+    primary.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xprimary"]
+    self.coordinator = primary
+    key = "DEEPLOY_DEPLOYED_JOBS", "7"
+    predecessor = self.state.public[key]
+    move = self.move(["B"], "move-with-lost-publication-reply")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "ready")
+    primary._advance_deployment_operation(move)
+    request = primary._deployment_secret_request
+
+    def lose_reply(action, operation, **kwargs):
+      request(action, operation, **kwargs)  # dAuth publishes before the transport drops the authenticated reply.
+      raise DeploymentCustodyError("fixture lost reply")
+
+    with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)
+    deployed = self.state.public[key]
+    self.assertEqual(deployed["operation_id"], move["operation_id"])
+
+    # A restarted coordinator must load the exact issued publication from the durable operation.
+    restarted = Coordinator(self.state)
+    restarted.configure(self.state, "primary")
+    restarted.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    primary = self.coordinator = restarted
+    move = self.operation(move["operation_id"])
+
+    # The coordinator sees the predecessor while the failed worker is being stopped.
+    store = primary.chainstore_hget
+    with patch.object(primary, "chainstore_hget", side_effect=lambda *args, **kw: (
+        predecessor if args == key else store(*args, **kw))):
+      report(self.state, move, "deploy", "failed")
+      primary._advance_deployment_operation(move)
+    self.assertEqual(deployment_operation_phase(move), "stopping_failed_rollout")
+    report(self.state, move, "deploy", "stopped")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(deployment_operation_phase(move), "restoring_previous")
+
+    # The replica catches up only after recovery has committed to restoring the saved worker.
+    for altered in (dict(deployed, EE_SIGN="invalid"), dict(deployed, deleted=True),
+                    dict(deployed, pipeline_cid="another-cid"), dict(deployed, revision=12)):
+      if altered["EE_SIGN"] != "invalid":
+        primary.bc.sign(altered)  # Even an authentic pointer must match the exact earlier publication.
+      with patch.dict(self.state.public, {key: altered}):
+        primary._advance_deployment_operation(move)
+        self.assertFalse(any(cmd["DEEPLOY_OPERATION"]["attempt"] == "restore" for _, cmd in primary.commands))
+    primary._advance_deployment_operation(move)
+    self.assertEqual([(node, cmd["DEEPLOY_OPERATION"]["attempt"]) for node, cmd in primary.commands][-1], ("A", "restore"))
+    report(self.state, move, "restore", "ready")
+    primary._advance_deployment_operation(move)
+    superseding = dict(deployed, pipeline_cid="another-cid")
+    primary.bc.sign(superseding)
+    with patch.dict(self.state.public, {key: superseding}):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)
+      self.assertEqual(self.state.public[key], superseding)
+    primary._advance_deployment_operation(move)
+    self.assertEqual((move["outcome"], move["recovery"]), ("failed", "completed"))
+    self.assertEqual(self.active()["DEEPLOY_SPECS"]["current_target_nodes"], ["A"])
+
+  def test_upgraded_finalization_recovers_legacy_publication_without_reupload(self):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary = Coordinator(self.state)
+    primary.configure(self.state, "primary")
+    primary.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xprimary"]
+    self.coordinator = primary
+    move = self.move(["B"], "upgrade-during-publication")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "ready")
+    primary._advance_deployment_operation(move)
+    config = primary._load_operation_plan(move)["configs"]["B"]
+    canonical = primary._recursively_sort_pipeline_data(primary.extract_invariable_data_from_pipeline(config))
+    pointer = dict(job_id="7", revision=move["target_revision"], operation_id=move["operation_id"],
+                   coordinator="primary", deleted=False, plan_cid=move["plan_cid"],
+                   pipeline_cid=primary._save_pipeline_to_r1fs(canonical))
+    primary.bc.sign(pointer)  # Simulate the older coordinator publishing without saving its pointer in the operation.
+    primary._deployment_secret_request("commit", move, pointer=pointer)
+    uploads = self.state.blobs.uploads
+    self.assertNotIn("deploy_publication", move)
+    primary._advance_deployment_operation(move)
+    self.assertEqual(move["outcome"], "succeeded")
+    self.assertEqual(move["deploy_publication"], pointer)
+    self.assertEqual(self.state.blobs.uploads, uploads)
 
   def test_settings_on_signed_legacy_publication_keep_the_baseline_delete_writer(self):
     saved, cid = self.legacy()

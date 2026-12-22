@@ -9,7 +9,7 @@ from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
   fallback_prior_publication, force_edit_replica_layout, _matches_history_publication, permits_current_placement_edit,
-  conflicts_with_ordinary_placement,
+  conflicts_with_ordinary_placement, matches_placement_publication,
   CURRENT_PLACEMENT_EDIT_PHASE,
   INDEPENDENT_PLACEMENT_PHASE,
   SIGNATURE_KEYS, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
@@ -578,6 +578,7 @@ class _DauthDeploymentSecretsMixin:
     source, cid = pointer["operation_id"], pointer["pipeline_cid"]
     revision, writer = pointer["revision"], pointer["coordinator"]
     scoped = {}
+    successor_nodes = None  # Each settings link must retain the placement of its predecessor.
     for row in records:
       if (isinstance(row, dict) and isinstance(row.get("operation_id"), str)
           and all(row.get(field) == operation.get(field) for field in ("job_id", "owner", "app_id", "network"))):
@@ -587,6 +588,8 @@ class _DauthDeploymentSecretsMixin:
       row = max(matched, key=lambda item: item["sequence"], default={})
       if (not row or (writer is not None and row["coordinator"] != writer) or row.get("target_revision") != revision
           or row.get("phase") != "completed" or row.get("outcome") != "succeeded"
+          or (source == pointer["operation_id"] and row.get("plan_cid") != pointer.get("plan_cid"))
+          or (successor_nodes is not None and row.get("nodes") != successor_nodes)
           or any(other["sequence"] == row["sequence"] and other != row for other in matched)):
         return None  # An ambiguous, unfinished or mismatched settings edit cannot carry previous scope.
       if row.get("stateless_fallback") is True:
@@ -599,6 +602,7 @@ class _DauthDeploymentSecretsMixin:
       if (not isinstance(previous, str) or row.get("previous_secret_revision") != previous + ":deploy"
           or type(generation) is not int or not 0 <= generation < revision):
         return None
+      successor_nodes = row["previous_nodes"]  # The predecessor must be the exact placement this settings row edited.
       source, cid, revision, writer = previous, row.get("previous_pipeline_cid"), generation, None
     return None
 
@@ -623,6 +627,7 @@ class _DauthDeploymentSecretsMixin:
     pointer = plan.get("stateless_prior_pointer" if fallback else "canonical_record")
     child, child_plan = (operation, plan) if fallback else (None, None)
     lineage = {}
+    replaced_by_settings = None
     expected_cid = operation["previous_pipeline_cid"]
     while isinstance(pointer, dict):
       source = pointer.get("operation_id")
@@ -645,6 +650,7 @@ class _DauthDeploymentSecretsMixin:
           pointer = prior["replacement_publication"]
           expected_cid = pointer["pipeline_cid"]
           child, child_plan = None, None  # The authenticated settings chain linked this older publication.
+          replaced_by_settings = prior["operation_id"]
           latest[prior["operation_id"]] = prior
           continue
         row = prior  # The exact publication can recover a departed writer omitted from current replicas.
@@ -658,14 +664,23 @@ class _DauthDeploymentSecretsMixin:
       if not isinstance(saved, dict):
         raise RuntimeError("The published offline predecessor plan is unavailable.")
       if known.get(source) != writer:
-        # A previous ordinary prepare could erase the marker. Only protected custody for the exact live Force edit can replace it.
-        grant = (self._deployment_secret_record(job_id, _revision_ref(row, "deploy"))
-                 if source not in known and row.get("replacement_mode") == FORCE_EDIT_MODE else None)
-        if (not grant or grant.get("stateless_fallback_grant") != _stateless_fallback_grant(row)
-            or grant.get("replacement_licenses") != row.get("replacement_licenses")
-            or grant.get("replacement_owner") != row["owner"]
-            or (grant.get(R1DB_SCOPED_PIPELINES) or grant.get("replacement_pipelines")) != saved.get("configs")):
+        if source in known or row.get("replacement_mode") != FORCE_EDIT_MODE:
           raise RuntimeError("The accepted offline predecessor history is incomplete.")
+        reference = _revision_ref(row, "deploy")
+        grant_key = job_id + "|" + reference
+        revoked = dict(job_id=job_id, revision=reference)
+        if source == replaced_by_settings and self.chainstore_hget(hkey=REVISIONS, key=grant_key + "|revoked") == revoked:
+          # A verified settings edit consumed this exact grant. Its protected erased record can restore the history marker.
+          if self.chainstore_hget(hkey=REVISIONS, key=grant_key) != dict(revoked, revoked=True):
+            raise RuntimeError("The accepted offline predecessor erasure is incomplete.")
+        else:
+          # A still-current Force edit needs the protected grant for the exact original plan and license bindings.
+          grant = self._deployment_secret_record(job_id, reference)
+          if (not grant or grant.get("stateless_fallback_grant") != _stateless_fallback_grant(row)
+              or grant.get("replacement_licenses") != row.get("replacement_licenses")
+              or grant.get("replacement_owner") != row["owner"]
+              or (grant.get(R1DB_SCOPED_PIPELINES) or grant.get("replacement_pipelines")) != saved.get("configs")):
+            raise RuntimeError("The accepted offline predecessor history is incomplete.")
       lineage[source] = (row, saved)
       child, child_plan = row, saved
       expected_cid = row["previous_pipeline_cid"]
@@ -735,7 +750,8 @@ class _DauthDeploymentSecretsMixin:
       if (not isinstance(row, dict) or str(row.get("job_id")) != job_id or row.get("network") != self.evm_network
           or row.get("owner", "").lower() != operation["owner"].lower()
           or (not tracks_placement_handoff(row) and not row.get("handoff_sources")
-              and not (row.get("app_id") == operation["app_id"] and (check_competing or (
+              and not (row.get("app_id") == operation["app_id"] and (
+                check_competing or operation.get("current_placement_edit") is True or (
                 fallback and row.get("previous_pipeline_cid") == operation["previous_pipeline_cid"]))))):
         continue
       source = row.get("operation_id")
@@ -821,13 +837,16 @@ class _DauthDeploymentSecretsMixin:
             or not isinstance(published.get("pipeline_cid"), str) or not published["pipeline_cid"]
             or not self.bc.verify(published, return_full_info=True, log_hash_sign_fails=False).valid):
           continue  # Unrelated retained snapshots cannot establish a custody obligation.
+        if operation.get("check_delete_history") is True:
+          # A missing settings link cannot establish whether the current job still needs the offline scope.
+          raise RuntimeError("The accepted offline replacement history is pending for deletion.")
         for attempt in ("deploy", "restore"):
           reference = _revision_ref(row, attempt)
           grant_key = f"{job_id}|{reference}"
           marker = self.chainstore_hget(hkey=REVISIONS, key=grant_key + "|revoked")
           if marker == dict(job_id=job_id, revision=reference):
             continue  # Revocation explicitly disposed of a staged grant.
-          if (marker is None and attempt == "restore" and row.get("replacement_mode") == FORCE_EDIT_MODE
+          if (marker is None and attempt == "restore"
               and self.chainstore_hget(hkey=REVISIONS, key=grant_key) is None):
             # The signed plan proves an absent restore grant was never staged. A missing replica alone proves nothing.
             saved = r1fs_documents.read_r1fs_document(self.r1fs, row["plan_cid"], timeout=10, pin=False)
@@ -844,11 +863,16 @@ class _DauthDeploymentSecretsMixin:
         grants.update(_revision_ref(parent, attempt) for attempt in ("deploy", "restore"))
     if operation.get("current_placement_edit") is True:
       prior = plan.get("current_placement_pointer")
-      published_retry = (action == "commit" and _matches_history_publication(operation, pointer)
-                         and self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid)
+      restoring = operation["phase"] == "finalizing_recovery"
+      published_retry = (action == "commit" and (
+        matches_placement_publication(self, operation, pointer, "restore" if restoring else "deploy")
+        or (restoring and matches_placement_publication(self, operation, pointer, "deploy"))
+        or (not operation.get("deploy_publication") and not operation.get("restore_publication")
+            and _matches_history_publication(operation, pointer)
+            and self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid)))
       if ((pointer != prior and not published_retry)
-          or any(row["operation_id"] != operation["operation_id"] and row["phase"] != "completed"
-                 and row["operation_id"] not in settled for row in latest.values())
+          or any(row["operation_id"] not in settled and conflicts_with_ordinary_placement(
+            operation, row, prior, include_preparation=action != "commit") for row in latest.values())
           or not permits_current_placement_edit(self, operation, plan, prior, pending, records)):
         raise ValueError("The edit no longer matches the authenticated current placement and its historical workers.")
       if not published_retry:
@@ -901,9 +925,10 @@ class _DauthDeploymentSecretsMixin:
         # A future delete still needs both signatures even if no live pointer names this child.
         entries.update({parent["operation_id"]: parent["coordinator"], child["operation_id"]: child["coordinator"]})
       entries.update({source: row["coordinator"] for source, (row, _) in lineage.items()})
-      if (not fallback and operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS
+      if (not fallback and (operation.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS
+                            or operation.get("mutation") == STATELESS_REPLACEMENT)
           and isinstance(pointer, dict) and pointer.get("operation_id") and pointer.get("plan_cid")):
-        # A new handoff does not retire the live predecessor's authenticated Force edit history.
+        # A new handoff, including a reviewed replacement, cannot erase authenticated placement ancestry.
         published = self._accepted_fallback_lineage(job_id, operation, dict(plan, canonical_record=pointer), records, latest, known)
         entries.update({source: row["coordinator"] for source, (row, _) in published.items()})
       entries[operation["operation_id"]] = operation["coordinator"]
@@ -1793,15 +1818,27 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("The replacement pointer must match the persisted publication intent.")
     already_published = current_fields == expected
     placement_predecessor = operation.get("predecessor_pointer_signature") if not replacing else None
-    if (replacing or placement_predecessor) and already_published:
+    guarded = placement_predecessor or operation.get("current_placement_edit") is True
+    restoring = operation["phase"] == "finalizing_recovery"
+    if guarded:
+      attempt = "restore" if restoring else "deploy"
+      if operation.get(attempt + "_publication") is not None and not matches_placement_publication(self, operation, pointer, attempt):
+        raise ValueError("The placement pointer must match the persisted publication intent.")
+    if (replacing or guarded) and already_published:
       # An unauthenticated replica cannot waive the exact placement check for a new publication.
       already_published = (current.get("EE_SENDER") == operation["coordinator"]
                            and self.bc.verify(current, return_full_info=True, log_hash_sign_fails=False).valid)
-    if placement_predecessor and not already_published and (
+      if guarded and operation.get(attempt + "_publication") is not None:
+        already_published = already_published and current == pointer  # The persisted attempt pins the exact publication.
+    restoring_deploy = (guarded and restoring and matches_placement_publication(self, operation, current, "deploy"))
+    if operation.get("current_placement_edit") is True and not (already_published or restoring_deploy) and (
+        current != plan.get("current_placement_pointer")):
+      raise ValueError("The previous signed placement changed before publication.")
+    if placement_predecessor and not (already_published or restoring_deploy) and (
         not isinstance(current, dict) or current.get("EE_SIGN") != placement_predecessor
         or not self.bc.verify(current, return_full_info=True, log_hash_sign_fails=False).valid):
       raise ValueError("The previous signed placement changed before publication.")
-    if not already_published and (
+    if not (already_published or restoring_deploy) and (
       (isinstance(current, dict) and current.get("revision", 0) >= operation["target_revision"])
       or self._load_dauth_pipeline_cid(job_id) != operation.get("previous_pipeline_cid")
     ):
