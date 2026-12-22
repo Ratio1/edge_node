@@ -888,6 +888,8 @@ def maybe_finalize_pass(owner):
 
       set_job_status(job_specs, JOB_STATUS_COLLECTING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_collecting")
+      if job_specs is None:  # refused: the job was purged meanwhile
+        continue
 
       # Retain completed/partial reports even when new execution is denied.
       # Provider work and external emissions each require their own fresh check.
@@ -984,6 +986,8 @@ def maybe_finalize_pass(owner):
         else:
           set_job_status(job_specs, JOB_STATUS_ANALYZING)
           job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_analyzing")
+          if job_specs is None:  # refused: the job was purged meanwhile
+            continue
           try:
             if _check_execution(
               owner, job_specs, operation="llm_analysis", pass_nr=job_pass, config=job_config,
@@ -1152,6 +1156,8 @@ def maybe_finalize_pass(owner):
 
       set_job_status(job_specs, JOB_STATUS_FINALIZING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
+      if job_specs is None:  # refused: the job was purged meanwhile
+        continue
       job_specs = _ensure_rulebook_assessment_after_pass(owner, job_specs, job_id=job_id, pass_nr=job_pass)
       job_specs = _record_engagement_ledger_after_pass(
         owner, job_key, job_specs, artifacts, job_id=job_id, pass_nr=job_pass,

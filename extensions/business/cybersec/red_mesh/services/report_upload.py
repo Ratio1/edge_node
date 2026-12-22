@@ -43,7 +43,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _ANCHORING = set()  # revision keys being anchored by this process; a second anchor of one skips
 _SETTLED = {}  # revision guard -> the `queued` status this process wrote and saw confirmed; any other `queued` row is due again (a restart empties this)
 _ANCHORING_GUARD = threading.Lock()  # guards both sets; cleared per job on purge
-_CONFIRMED_HASHES = set()  # (hkey, key, sha256) of hash rows and revision rows whose write was confirmed. simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
+_CONFIRMED_HASHES = set()  # (hkey, key, sha256) of hash rows whose write was confirmed. simplicity: per process; a restart writes a known hash once more; revisit when RM-344 moves writes to the drain
+_UNCONFIRMED_ROWS = {}  # (hkey, key) -> revision row this process wrote and the peers did not confirm. simplicity: per process; after a restart a retry reports the local row
 _UNREGISTERED = set()  # (hkey, key, sha256) whose registration answered 503 here: never attributed until a registration is confirmed
 _CHILD = Path(__file__).parents[1] / "report_identify.py"  # a script path, replaced in tests; red_mesh has no package init
 
@@ -360,9 +361,6 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
   signer = canonical_account_id(actor)
   if not signer:
     return refusal("invalid_review_actor")
-  from .control import _foreign_launcher_error  # local: control imports this module
-  if _foreign_launcher_error(owner, job_id, job_specs, "signed_upload"):  # R10: only the launcher files a job's revisions
-    return refusal("job_launcher_mismatch", 409)
   with _submission_lock(owner, job_id, "report_signed"):
     # The purge holds this lock too: a job purged while this upload waited must not get a file or a row.
     if not isinstance(owner._get_job_from_cstore(job_id), dict):
@@ -383,15 +381,15 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
     if replayed:
       if _file_bytes(documents, replayed) is None:  # a row without its file is not a filed revision
         return refusal("report_file_unavailable")
-      # The row may be only local (its first write timed out): write it again, and answer 200 only once confirmed.
-      rkey = f"{job_id}:{replayed['pass_nr']}:{replayed['revision']}"
-      # An alias row is confirmed per alias set: the revision's own confirmed write does not cover a new request id.
-      aliases = ",".join(replayed.get("request_ids", ()))
-      confirmed = (_hkeys(owner)[1], rkey, f"{replayed['sha256']}|{aliases}" if aliases else replayed["sha256"])
-      if confirmed not in _CONFIRMED_HASHES:
-        if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=rkey, value=replayed) is not True:
+      # A retry writes only what is new: a new request id, or a row this process wrote and the peers did not confirm
+      # (answered 200 only once confirmed). Any other row may be older than the stored one.
+      rkey = (_hkeys(owner)[1], f"{job_id}:{replayed['pass_nr']}:{replayed['revision']}")
+      write = bound or _unanchored(replayed) == _UNCONFIRMED_ROWS.get(rkey)
+      if write:
+        _UNCONFIRMED_ROWS[rkey] = _unanchored(replayed)
+        if owner.chainstore_hset(hkey=rkey[0], key=rkey[1], value=replayed) is not True:
           return refusal("unavailable", 503)
-        _CONFIRMED_HASHES.add(confirmed)
+        del _UNCONFIRMED_ROWS[rkey]
       row = replayed
     else:
       existing = _revisions(owner, job_id, pass_nr)
@@ -413,10 +411,12 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
       if ledger is not None:
         ledger.checkpoint()
       row["cid"] = documents.put(envelope)
+      rkey = (_hkeys(owner)[1], f"{job_id}:{pass_nr}:{revision}")
       try:
-        if owner.chainstore_hset(hkey=_hkeys(owner)[1], key=f"{job_id}:{pass_nr}:{revision}", value=row) is not True:
+        _UNCONFIRMED_ROWS[rkey] = _unanchored(row)
+        if owner.chainstore_hset(hkey=rkey[0], key=rkey[1], value=row) is not True:
           return refusal("unavailable", 503)  # the row may be live on a peer: keep the file
-        _CONFIRMED_HASHES.add((_hkeys(owner)[1], f"{job_id}:{pass_nr}:{revision}", document.sha256_hex))
+        del _UNCONFIRMED_ROWS[rkey]
       except Exception:
         try:
           if row["cid"] not in filed:  # equal content may share a CID with a filed revision
@@ -428,8 +428,14 @@ def store_signed_report(owner, documents, *, job_id, checked_job, identity, docu
         ledger.record(EffectState.PERSISTED)
       if hasattr(owner, "_log_audit_event"):
         owner._log_audit_event("signed_report_stored", {"job_id": job_id, "pass_nr": pass_nr, "revision": revision})
-  row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
+  if not replayed or write:  # a pure replay leaves a pending anchor to the sweep: anchoring writes the row
+    row = _anchor_row(owner, row)  # outside the lock: the anchor may wait on the network
   return {"status": "ok", **({"idempotent_replay": True} if replayed else {}), **_public(row), **({"unchanged": True} if duplicate or request_id in row.get("request_ids", ()) else {})}  # an alias id always answered a re-upload of the same bytes
+
+
+def _unanchored(row):
+  """The row without its anchor state, which the anchor may move between an upload and its retry."""
+  return {key: value for key, value in row.items() if key != "anchor_state"}
 
 
 def _anchor_row(owner, row):
@@ -496,6 +502,7 @@ def _anchor_guarded(owner, row, hkey, key, guard):
       updated = {**current, "anchor_state": MISMATCH if content_mismatch(owner, anchored, current.get("sha256"))
                  else anchored["status"]}
       if owner.chainstore_hset(hkey=hkey, key=key, value=updated) is True:
+        _UNCONFIRMED_ROWS.pop((hkey, key), None)  # the whole row is confirmed now
         if updated["anchor_state"] == "queued":
           with _ANCHORING_GUARD:
             _SETTLED[guard] = "queued"
@@ -546,13 +553,8 @@ def sweep_pending(owner, tenant_id=None, job_id=None, limit=SWEEP_LIMIT, *, now=
 
 def list_signed_reports(owner, job_id, *, tenant_id, heal=False):
   """Every revision of the job's signed reports, newest pass first; the caller's tenant's rows only.
-  With `heal` (a caller who may upload) pending revisions are anchored first, and only on the job's launcher (R10: the
-  job record's `launcher`, else a row's copy; neither: any node, L-legacy). Otherwise the list is a pure read."""
-  if heal:
-    job = owner._get_job_from_cstore(job_id)
-    launcher = (job.get("launcher") if isinstance(job, dict)
-                else next((row.get("launcher") for row in _job_rows(owner, job_id) if row.get("launcher")), None))
-    heal = not launcher or launcher == getattr(owner, "ee_addr", None)
+  With `heal` (a caller who may upload) pending revisions are anchored first, on any node. Otherwise the list is a pure
+  read."""
   if heal:
     try:
       sweep_pending(owner, tenant_id, job_id, LIST_SWEEP_LIMIT)
