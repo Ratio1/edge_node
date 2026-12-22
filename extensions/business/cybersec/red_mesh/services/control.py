@@ -113,14 +113,6 @@ class AnchorsOwed(Exception):
   """PURGE-1: an anchor the job owes could not be written, so none of its sources may be deleted."""
 
 
-class JobLauncherMismatch(AnchorsOwed):
-  """R10: only the job's launcher deletes its sources; `error` is the 409 answer."""
-
-  def __init__(self, job_id, error):
-    super().__init__(job_id)
-    self.error = error
-
-
 @contextmanager
 def deleting_job_sources(owner, job_id, job_hint=None):
   """PURGE-1 choke point (R5a): every deletion of a job's anchor sources (its record, report review rows and audit,
@@ -210,24 +202,6 @@ def _job_review_rows(owner, job_id):
       except (KeyError, ValueError):
         continue
   return found
-
-
-def _foreign_launcher_error(owner, job_id, job_specs, action):
-  launcher = job_specs.get("launcher") if isinstance(job_specs, dict) else None
-  if not launcher or launcher == getattr(owner, "ee_addr", None):
-    return None
-  owner.P(f"{action} rejected on non-launcher node for job {job_id}.", color='y')
-  owner._log_audit_event(f"job_{action}_owner_rejected", {
-    "job_id": job_id,
-    "writer": getattr(owner, "ee_addr", None),
-  })
-  return {
-    "error": "job_launcher_mismatch",
-    "detail": f"{action.replace('_', ' ').capitalize()} must be handled by the job launcher.",
-    "status_code": 409,
-    "job_id": job_id,
-    "action": action,
-  }
 
 
 def _delete_checkpoints(owner, job_id):
