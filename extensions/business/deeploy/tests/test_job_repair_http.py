@@ -2097,6 +2097,27 @@ class JobRepairHttpTests(unittest.TestCase):
     signature = account.sign_message(encode_defunct(text=message)).signature.to_0x_hex()
     return dict(payload, EE_HASH=digest, EE_ETH_SIGN=signature, EE_ETH_SENDER=account.address)
 
+  def test_signed_ordinary_edits_and_scale_up_require_the_delegated_edit_permission(self):
+    owner, editor, creator = (Account.create() for _ in range(3))  # All three wallets resolve to the same active escrow.
+    masks = {owner.address: 0, editor.address: 1 << 2, creator.address: 1}
+    now = self._use_wallet_verification(lambda address: dict(
+      isActive=True, escrowOwner=owner.address, escrowAddress="escrow", permissions=masks[address],
+    ))
+    payload = dict(job_id=31, expected_revision=1, request_id="permission-review", nonce=hex(now * 1000 - 1))
+    for domain, endpoint in (("update pipeline", self.api.update_pipeline),
+                             ("scale up workers", self.api.scale_up_job_workers)):
+      with self.subTest(domain=domain):
+        forbidden = self._sign_request(creator, domain, payload)
+        refused = endpoint(forbidden)  # Reject before validating or writing any placement.
+        self.assertEqual(refused["status_code"], 400)
+        self.assertIn("lacks permission", refused["error"]["message"])
+        for wallet in (owner, editor):
+          request = self._sign_request(wallet, domain, payload)
+          sender, inputs = self.api.deeploy_verify_and_get_inputs(request, request_type=domain)
+          self.assertEqual((sender, inputs.wallet_escrow_owner), (wallet.address, owner.address))
+    self.replay.http.assert_not_called()
+    self.assertFalse(self.replay.c.commands)
+
   def test_force_edit_requires_its_wallet_domain_and_active_editor_permission(self):
     """Verify role, wallet intent and exact-retry behavior at public admission.
 
