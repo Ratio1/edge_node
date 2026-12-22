@@ -43,6 +43,9 @@ class _FakeBaseServingProcess:
       get_model_load_config=self._fake_log_get_model_load_config,
     )
 
+  def get_node_local_credential(self, name, default=None):
+    return self.os_environ.get(name, default)  # Mimic the serving base class's standalone fallback.
+
   def _fake_log_get_model_load_config(self, **kwargs):
     self._model_load_config_calls.append(kwargs)
     weights_size = kwargs.get("weights_size")

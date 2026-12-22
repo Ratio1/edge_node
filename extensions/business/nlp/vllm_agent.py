@@ -1,11 +1,15 @@
 from naeural_core.business.base import BasePluginExecutor as BasePlugin
+from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
 from extensions.business.mixins.nlp_agent_mixin import _NlpAgentMixin, NLP_AGENT_MIXIN_CONFIG
+from extensions.business.nlp.vllm_launch_credentials import register_vllm_launch, unregister_vllm_launch
 from extensions.serving.mixins_llm.llm_utils import LlmCT
+from extensions.utils.hf_credentials import resolve_hf_token
 
 from concurrent.futures.thread import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, Any
 from concurrent.futures import Future
+from shlex import quote
 
 import psutil
 
@@ -79,6 +83,7 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
     self.launched_container_config = None
     self.launched_container_pipeline_name = None
     self.maybe_persistence_load()
+    self._hf_token_hash = hash(self.get_hugging_face_api_token())  # Detect credential changes without caching another copy.
     self.pipeline_name_to_cleanup = None
     self.in_cleanup = self.defaultdict(bool)
     self.delayed_iterations_for_cleanup = 0
@@ -87,7 +92,6 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       current_configured_container_pipeline_config = self.compute_vllm_container_pipeline_config()
       if self.launched_container_config != current_configured_container_pipeline_config:
         self.P("Detected change in vLLM container pipeline configuration, resetting launched container config.")
-        self.Pd(f"Previous config: {self.json_dumps(self.launched_container_config, indent=2)}\nNew config: {self.json_dumps(current_configured_container_pipeline_config, indent=2)}")
         if isinstance(self.launched_container_config, dict):
           previous_pipeline_name = self.launched_container_config.get("NAME", "")
           if previous_pipeline_name:
@@ -96,6 +100,8 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
             self.P(f"Scheduling cleanup of previous vLLM container pipeline: {previous_pipeline_name}")
           # endif previous pipeline name successfully retrieved
         # endif existent container_pipeline_config
+      else:
+        register_vllm_launch(self, current_configured_container_pipeline_config)  # Rebind the saved runner to the new agent.
       # endif config changed
     # endif existent container_pipeline_config
     self.last_container_running_ts = 0
@@ -116,6 +122,13 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
     self.container_port = data.get("container_port", None)
     self.launched_container_config = data.get("launched_container_config", None)
     self.launched_container_pipeline_name = data.get("launched_container_pipeline_name", None)
+    if isinstance(self.launched_container_config, dict):
+      for plugin in self.launched_container_config.get("PLUGINS", []):
+        for instance in plugin.get("INSTANCES", []):
+          environment = instance.get("ENV", {})
+          if "HUGGING_FACE_HUB_TOKEN" in environment:
+            del environment["HUGGING_FACE_HUB_TOKEN"]  # Retire the copy written by older vLLM agents.
+            self.persistence_save()
     return
 
   def get_base_container_url(self):
@@ -136,9 +149,11 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
     return DEFAULT_REQUEST_TIMEOUT
 
   def get_hugging_face_api_token(self):
-    configured_token = self.cfg_huggingface_api_token
-    env_token = self.os_environ.get("EE_HF_TOKEN", None)
-    return configured_token or env_token or ""
+    token = resolve_hf_token(
+      self.cfg_huggingface_api_token or None,
+      lambda name: get_node_local_credential(self.global_shmem, name),
+    )
+    return token if isinstance(token, str) else ""  # Docker receives an explicit string for the intentional app env.
 
   def get_gpu_memory_utilization(self, show_logs: bool = False):
     configured_utilization = self.cfg_gpu_memory_utilization
@@ -193,7 +208,7 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       command : str
         The command string to start the vLLM server.
       """
-      base_command = f"--host 0.0.0.0 --port {port} --model {model_name}"
+      base_command = f"--host 0.0.0.0 --port {port} --model {quote(model_name)}"  # The model stays one Docker argument.
       cpu_cmd_suffix = f"--dtype float16 --disable-frontend-multiprocessing --disable-async-output-proc"
       gpu_mem_util = self.get_gpu_memory_utilization(show_logs=False)
       gpu_cmd_suffix = f"--kv-cache-dtype fp8 --gpu-memory-utilization {gpu_mem_util} --quantization bitsandbytes"
@@ -241,9 +256,8 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
         }
       }
       res["IMAGE"] = "vllm/vllm-openai:latest" if use_gpu else "substratusai/vllm:main-cpu"
-      res["ENV"] = {
-        "HUGGING_FACE_HUB_TOKEN": self.get_hugging_face_api_token(),
-      }
+      res["VLLM_AGENT_LOCAL"] = True  # Wait for the active generating agent before launching.
+      res["ENV"] = {}  # Credential delivery happens only at the runner's Docker launch boundary.
       if use_gpu:
         res["ENV"]["NVIDIA_VISIBLE_DEVICES"] = "all"
         res["ENV"]["VLLM_ATTENTION_BACKEND"] = "FLASHINFER"
@@ -339,7 +353,8 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       if self.check_vllm_container_pipeline_started():
         return
       car_pipeline_config = self.compute_vllm_container_pipeline_config()
-      self.Pd(f"Starting vLLM container with config: {self.json_dumps(car_pipeline_config, indent=2)}")
+      register_vllm_launch(self, car_pipeline_config)  # Bind before queueing config delivery to the local runner.
+      self.Pd(f"Starting vLLM container pipeline {car_pipeline_config['NAME']}.")
       self.cmdapi_start_pipeline(self.deepcopy(car_pipeline_config))
       self.launched_container_config = car_pipeline_config
       self.launched_container_pipeline_name = car_pipeline_config.get("NAME", None)
@@ -347,6 +362,7 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
       return
 
     def reset_container_state(self):
+      unregister_vllm_launch(self, self.launched_container_pipeline_name)
       self.container_port = None
       self.launched_container_config = None
       self.launched_container_pipeline_name = None
@@ -606,18 +622,20 @@ class VllmAgentPlugin(BasePlugin, _NlpAgentMixin):
 
   def on_config(self):
     new_container_config = self.compute_vllm_container_pipeline_config()
-    if isinstance(self.launched_container_config, dict) and self.launched_container_config != new_container_config:
+    token_hash = hash(self.get_hugging_face_api_token())
+    if isinstance(self.launched_container_config, dict) and (
+        self.launched_container_config != new_container_config or self._hf_token_hash != token_hash
+    ):
       self.P("Detected change in vLLM container pipeline configuration, resetting launched container config.")
-      debug_log = f"Previous config: {self.json_dumps(self.launched_container_config, indent=2)}\n"
-      debug_log += f"New config: {self.json_dumps(new_container_config, indent=2)}"
-      self.Pd(debug_log)
       previous_pipeline_name = self.launched_container_config.get("NAME", "")
       if previous_pipeline_name:
+        unregister_vllm_launch(self, previous_pipeline_name)  # Block restarts under the superseded agent configuration.
         self.pipeline_name_to_cleanup = previous_pipeline_name
         self.delayed_iterations_for_cleanup = 5
         self.P(f"Scheduling cleanup of previous vLLM container pipeline: {previous_pipeline_name}")
       # endif previous pipeline name successfully retrieved
     # endif config changed
+    self._hf_token_hash = token_hash
     return
 
   def on_close(self):

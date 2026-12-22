@@ -101,6 +101,7 @@ Example balanced peer configuration (Node B):
 }
 """
 from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebAppPlugin as BasePlugin
+from naeural_core.config.runtime_dauth_credentials import STARTUP_CREDENTIAL_ENV_NAMES, get_node_local_credential
 from extensions.business.edge_inference_api.serving_handles import (
   configured_engines,
   serving_handle,
@@ -2592,7 +2593,15 @@ class BaseInferenceApiPlugin(
       env_name = self.cfg_auth_token_env
       if not env_name:
         return []
-      raw_value = self.os_environ.get(env_name, '').strip()
+      if env_name == "INFERENCE_API_TOKEN":
+        raw_value = get_node_local_credential(
+          getattr(self, "global_shmem", None), env_name, '', environment=self.os_environ
+        )  # Only the default inference token can come from the private store.
+      elif not isinstance(env_name, str) or env_name.upper() in STARTUP_CREDENTIAL_ENV_NAMES:
+        return []  # A configurable alias cannot select a different node credential.
+      else:
+        raw_value = self.os_environ.get(env_name, '')  # Preserve operator-defined ordinary aliases.
+      raw_value = (raw_value or '').strip()  # An absent or empty credential contributes no bearer token.
       if not raw_value:
         return []
       return [token.strip() for token in raw_value.split(',') if token.strip()]
