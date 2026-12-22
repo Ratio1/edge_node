@@ -2760,6 +2760,26 @@ class TestPhase2PassFinalization(unittest.TestCase):
     # Aggregated data should have open_ports (from AggregatedScanData)
     self.assertIn("open_ports", agg_dict)
 
+  def test_a_pass_whose_job_was_purged_meanwhile_ends_quietly(self):
+    """A refused record write (the job is gone) ends the pass at that write: no error, no later write."""
+    Plugin = self._get_plugin_class()
+    for refused in ("finalize_collecting", "finalize_analyzing", "finalize_finalizing"):
+      with self.subTest(refused=refused):
+        plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
+        self._configure_successful_pass_finalization(plugin, job_specs)
+        plugin._run_structured_report_sections = MagicMock(return_value=None)
+        plugin._last_structured_llm_failed = False
+        contexts = []
+
+        def write(owner, job_key, specs, context):
+          contexts.append(context)
+          return None if context == refused else specs
+
+        with patch("extensions.business.cybersec.red_mesh.services.finalization._write_job_record", write):
+          Plugin._maybe_finalize_pass(plugin)
+          Plugin._maybe_finalize_pass(plugin)  # the analysis result, when one was submitted
+        self.assertEqual(contexts[-1], refused)
+
   def test_continuous_pass_returns_job_status_to_running(self):
     """Continuous monitoring jobs re-enter RUNNING after pass finalization."""
     PentesterApi01Plugin = self._get_plugin_class()
@@ -4118,6 +4138,12 @@ class TestPhase4UiAggregate(unittest.TestCase):
 
 
 
+def _job_writes(plugin):
+  """The job records written; the pass-report prune also lists its CIDs for the other nodes (I-503)."""
+  return [c.kwargs["value"] for c in plugin.chainstore_hset.call_args_list
+          if not c.kwargs["hkey"].endswith(":r1fs_released")]
+
+
 class TestPhase3Archive(unittest.TestCase):
   """Phase 3: Job Close & Archive."""
 
@@ -4437,8 +4463,7 @@ class TestPhase3Archive(unittest.TestCase):
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
     # Extract the stub written to CStore
-    hset_call = plugin.chainstore_hset.call_args
-    stub = hset_call[1]["value"]
+    stub = _job_writes(plugin)[-1]
     self.assertEqual(stub["job_cid"], "QmArchiveCID")
     self.assertEqual(stub["job_config_cid"], "QmConfigCID")
     self.assertEqual(stub["scan_type"], "webapp")
@@ -4476,7 +4501,7 @@ class TestPhase3Archive(unittest.TestCase):
 
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
-    stub = plugin.chainstore_hset.call_args[1]["value"]
+    stub = _job_writes(plugin)[-1]
     # Verify it can be loaded into CStoreJobFinalized
     finalized = CStoreJobFinalized.from_dict(stub)
     self.assertEqual(finalized.job_id, "test-job")
@@ -4563,7 +4588,7 @@ class TestPhase3Archive(unittest.TestCase):
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
     self.assertEqual(verify_attempts["count"], 3)
-    plugin.chainstore_hset.assert_called_once()
+    self.assertEqual(len(_job_writes(plugin)), 1)
 
   def test_stuck_recovery(self):
     """FINALIZED without job_cid -> _build_job_archive retried via _maybe_finalize_pass."""
@@ -4587,7 +4612,7 @@ class TestPhase3Archive(unittest.TestCase):
     plugin, job_specs, _, _ = self._build_archive_plugin()
 
     Plugin._build_job_archive(plugin, "test-job", job_specs)
-    first_stub = plugin.chainstore_hset.call_args[1]["value"]
+    first_stub = _job_writes(plugin)[-1]
     self.assertEqual(first_stub["job_id"], "test-job")
 
     # Reset and call again (simulating a retry): the pruned stub now has this CID, so the retry
@@ -4612,7 +4637,7 @@ class TestPhase3Archive(unittest.TestCase):
     self.assertEqual(len(archive_dict["passes"]), 3)
     self.assertEqual(archive_dict["passes"][0]["pass_nr"], 1)
     self.assertEqual(archive_dict["passes"][2]["pass_nr"], 3)
-    stub = plugin.chainstore_hset.call_args[1]["value"]
+    stub = _job_writes(plugin)[-1]
     self.assertEqual(stub["pass_count"], 3)
     self.assertEqual(stub["job_status"], "STOPPED")
 
@@ -5037,14 +5062,14 @@ class TestPhase5Endpoints(unittest.TestCase):
     self.assertEqual(running.job_revision, 3)
     plugin._log_audit_event.assert_not_called()
 
-  def test_job_write_guarantees_report_launcher_guard_mode(self):
+  def test_job_write_guarantees_report_the_any_node_guard_mode(self):
     """Lifecycle guards are explicit without claiming chainstore CAS."""
     Plugin = self._get_plugin_class()
     plugin = self._build_plugin({})
 
     self.assertTrue(Plugin._supports_guarded_job_writes(plugin))
     self.assertEqual(Plugin._get_job_write_guarantees(plugin), {
-      "mode": "launcher_single_writer",
+      "mode": "any_node_revision_guarded",
       "guarded_writes": True,
       "stale_write_detection": True,
       "terminal_monotonicity": True,
@@ -5072,30 +5097,46 @@ class TestPhase5Endpoints(unittest.TestCase):
       "expected_revision": 3,
       "current_revision": 5,
       "context": "close_job",
-      "write_mode": "launcher_single_writer",
+      "write_mode": "any_node_revision_guarded",
     })
 
-  def test_shared_job_write_rejects_non_launcher(self):
+  def test_a_node_that_did_not_launch_the_job_writes_its_record(self):
     Plugin = self._get_plugin_class()
-    current = {
-      "job_id": "job-1",
-      "job_status": "RUNNING",
-      "launcher": "launcher-node",
-      "job_revision": 2,
-    }
+    current = {"job_id": "job-1", "job_status": "RUNNING", "launcher": "launcher-node", "job_revision": 2}
+    exported = {**current, "stix_export": {"status": "completed"}}
     plugin = self._build_plugin({"job-1": current})
     plugin.ee_addr = "worker-node"
     plugin.chainstore_hset = MagicMock()
     plugin._log_audit_event = MagicMock()
     plugin.P = MagicMock()
 
-    result = Plugin._write_job_record(
-      plugin, "job-1", dict(current), context="stix_export",
-    )
+    Plugin._write_job_record(plugin, "job-1", exported, context="stix_export")
 
-    self.assertIsNone(result)
-    plugin.chainstore_hset.assert_not_called()
-    plugin._log_audit_event.assert_called_once()
+    plugin.chainstore_hset.assert_called_once()
+    self.assertEqual(plugin.chainstore_hset.call_args.kwargs["value"], {**exported, "job_revision": 3})
+    plugin._log_audit_event.assert_not_called()
+
+  def test_triage_on_a_node_that_did_not_launch_the_job_stores_the_triage_and_the_soc_status(self):
+    Plugin = self._get_plugin_class()
+    from extensions.business.cybersec.red_mesh.services import event_hooks, triage
+    from .test_triage_write import HOST, TENANT_A, _Owner
+
+    class _OtherNode(_Owner):
+      ee_addr = "worker-node"
+      cfg_event_export = cfg_wazuh_export = {"ENABLED": True}
+      _write_job_record = Plugin._write_job_record
+
+      def _get_job_from_cstore(self, job_id):
+        return deepcopy(super()._get_job_from_cstore(job_id))  # only a write reaches the stored record
+
+    owner = _OtherNode()
+    owner.add_job("job-1", launcher="launcher-node")
+    with patch.object(event_hooks, "deliver_redmesh_event", return_value={"status": "sent", "integration_id": "wazuh"}):
+      result = triage.update_finding_triage(owner, "job-1", "f1", "false_positive", actor="analyst")
+
+    self.assertTrue(result["complete"], result)
+    self.assertEqual(owner.hashes[f"inst:triage:t:{TENANT_A}"][f"{HOST}\x1ff1"]["status"], "false_positive")
+    self.assertEqual(owner.hashes["inst"]["job-1"]["soc_event_status"]["last_status"], "sent")
 
   def test_terminal_write_cannot_regress(self):
     Plugin = self._get_plugin_class()

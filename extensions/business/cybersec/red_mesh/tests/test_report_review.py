@@ -6,18 +6,22 @@ tenant admission of the three endpoints is covered by the scope matrix in
 Contract: `docs/resources/redmesh/contracts/report-review.md` (project-red-mesh).
 """
 import unittest
+from copy import deepcopy
 from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
+from extensions.business.cybersec.red_mesh.repositories.cstore import ReportReviewStoreError
 from .test_rulebook_assessment import _Owner, _sample_job_specs, checked_read_producer
+from .test_scan_event_anchors import _Docs, _pdf
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
-from extensions.business.cybersec.red_mesh.services.control import _foreign_launcher_error
 from extensions.business.cybersec.red_mesh.services.report_review import (
   EVENT_APPROVED,
   EVENT_REJECTED,
+  EVENT_REVIEWED_UPLOADED,
   approve_report,
   get_report_review,
   reject_report,
+  upload_reviewed_report,
 )
 
 
@@ -203,25 +207,123 @@ class TestReportReviewVerdicts(unittest.TestCase):
                            "approved_pass_nr": 1})
     self.assertEqual(get_report_review(owner, "job-1")["review_status"], "pending")
 
-  def test_a_verdict_on_a_node_that_did_not_launch_the_job_is_refused_without_a_row_or_audit(self):
+  def test_a_verdict_and_its_reviewed_pdf_are_stored_on_a_node_that_did_not_launch_the_job(self):
     owner = _Owner()
     owner.ee_addr = "another-node"
-    result = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
-    self.assertEqual((result["error"], result["status_code"]), ("job_launcher_mismatch", 409))
-    hkey = f"{owner.cfg_instance_id}:report_review"
-    self.assertEqual(owner.chainstore_hgetall(hkey), {})
-    self.assertNotIn((f"{hkey}:audit", "job-1"), owner.records)
+    approved = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    self.assertEqual(approved["review_status"], "approved", approved)
+    uploaded = upload_reviewed_report(owner, "job-1", _pdf(), actor="alice", documents=_Docs())
+    self.assertEqual(uploaded["status"], "ok", uploaded)
+    self.assertEqual(get_report_review(owner, "job-1")["reviewedDocument"]["sha256"], _pdf().sha256_hex)
 
-  def test_job_without_launcher_passes_gate_pending_owner_decision(self):
-    """L-legacy: a job record without `launcher` keeps the default allow until the owner rules.
+  def test_every_reviewed_pdf_uploaded_after_the_verdict_has_one_audit_entry(self):
+    owner, docs = _Owner(), _Docs()
+    upload = lambda raw: upload_reviewed_report(owner, "job-1", _pdf(raw), actor="alice", documents=docs)
+    events = lambda: [row["event_type"] for row in JobStateRepository(owner).get_report_review_audit("job-1")]
+    approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    upload(b"%PDF one")
+    self.assertEqual(events(), [EVENT_APPROVED, EVENT_REVIEWED_UPLOADED])
+    owner.time = lambda: 1770000460.0
+    upload(b"%PDF two")
+    self.assertTrue(upload(b"%PDF two").get("idempotent_replay"))
+    self.assertTrue(approve_report(owner, "job-1", expected_review_revision=1, actor="alice", reviewer=None)
+                    .get("idempotent_replay"))
+    self.assertEqual(events(), [EVENT_APPROVED, EVENT_REVIEWED_UPLOADED, EVENT_REVIEWED_UPLOADED])
 
-    Only the gate is asserted, not that writes from several nodes are safe."""
-    job_specs = {key: value for key, value in _sample_job_specs().items() if key != "launcher"}
-    self.assertIsNone(_foreign_launcher_error(_Owner(), "job-1", job_specs, "decide"))
+  def test_an_old_pdf_sent_again_to_a_node_with_a_stale_row_keeps_the_newer_pdf(self):
+    owner, docs = _Owner(), _Docs()
+    upload = lambda raw: upload_reviewed_report(owner, "job-1", _pdf(raw), actor="alice", documents=docs)
+    approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    upload(b"%PDF one")
+    repo = JobStateRepository(owner)
+    old_row, old_audit = deepcopy(repo.get_report_review("job-1", 1)), deepcopy(repo.get_report_review_audit("job-1"))
+    owner.time = lambda: 1770000460.0
+    upload(b"%PDF two")  # stored through another node
+    new_row, new_audit = deepcopy(repo.get_report_review("job-1", 1)), deepcopy(repo.get_report_review_audit("job-1"))
+    stale = {f"{owner.cfg_instance_id}:report_review": old_row,
+             f"{owner.cfg_instance_id}:report_review:audit": old_audit}
+    read = owner.chainstore_hget
+    with mock.patch.object(owner, "chainstore_hget",
+                           side_effect=lambda hkey, key: deepcopy(stale[hkey]) if hkey in stale else read(hkey=hkey, key=key)):
+      self.assertTrue(upload(b"%PDF one").get("idempotent_replay"))
+    self.assertEqual(repo.get_report_review("job-1", 1), new_row)
+    self.assertEqual(repo.get_report_review_audit("job-1"), new_audit)
+
+  def test_a_verdict_retried_on_a_node_with_a_stale_row_keeps_the_newer_pdf_and_audit(self):
+    for verdict, decide, note in (("approved", approve_report, ""), ("rejected", reject_report, "Wrong scope")):
+      for expected in (0, 1):  # the original request, then a repeat at the current revision
+        with self.subTest(verdict=verdict, expected=expected):
+          owner, docs = _Owner(), _Docs()
+          upload = lambda raw: upload_reviewed_report(owner, "job-1", _pdf(raw), actor="alice", documents=docs)
+          retry = lambda revision: decide(owner, "job-1", expected_review_revision=revision, note=note,
+                                          actor="alice", reviewer=None)
+          retry(0)
+          upload(b"%PDF one")
+          repo = JobStateRepository(owner)
+          stale = {f"{owner.cfg_instance_id}:report_review": deepcopy(repo.get_report_review("job-1", 1)),
+                   f"{owner.cfg_instance_id}:report_review:audit": deepcopy(repo.get_report_review_audit("job-1"))}
+          owner.time = lambda: 1770000460.0
+          upload(b"%PDF two")  # stored through another node
+          new_row = deepcopy(repo.get_report_review("job-1", 1))
+          new_audit = deepcopy(repo.get_report_review_audit("job-1"))
+          read = owner.chainstore_hget
+          with mock.patch.object(owner, "chainstore_hget",
+                                 side_effect=lambda hkey, key: deepcopy(stale[hkey]) if hkey in stale
+                                 else read(hkey=hkey, key=key)):
+            self.assertTrue(retry(expected).get("idempotent_replay"))
+          self.assertEqual(repo.get_report_review("job-1", 1), new_row)
+          self.assertEqual(repo.get_report_review_audit("job-1"), new_audit)
+
+  def test_a_verdict_sent_again_succeeds_while_the_audit_cannot_be_written(self):
+    owner = _Owner()
+    approve = lambda: approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    approve()
+    with mock.patch.object(type(JobStateRepository(owner)), "append_report_review_audit",
+                           side_effect=RuntimeError("timeout")):
+      self.assertTrue(approve().get("idempotent_replay"))
+
+  def test_a_verdict_the_peers_did_not_acknowledge_is_written_again_before_success(self):
+    owner = _Owner()
+    approve = lambda: approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    real = owner.chainstore_hset
+    owner.chainstore_hset = lambda **kw: real(**kw) and not kw["hkey"].endswith(":report_review")  # lands locally only
+    for _ in range(2):  # the request and its retry while the peers are still silent
+      with self.assertRaises(ReportReviewStoreError):
+        approve()
+    writes = []
+    owner.chainstore_hset = lambda **kw: writes.append(kw["hkey"]) or real(**kw)
+    self.assertTrue(approve().get("idempotent_replay"))
+    self.assertEqual([hkey.split(":", 1)[1] for hkey in writes], ["report_review", "report_review:audit"])
+    writes.clear()
+    self.assertTrue(approve().get("idempotent_replay"))
+    self.assertEqual(writes, [])
+
+  def test_an_unacknowledged_verdict_replaced_since_is_not_written_again(self):
+    owner, docs = _Owner(), _Docs()
+    approve = lambda: approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    real = owner.chainstore_hset
+    owner.chainstore_hset = lambda **kw: real(**kw) and False
+    with self.assertRaises(ReportReviewStoreError):
+      approve()
+    owner.chainstore_hset = real
+    repo = JobStateRepository(owner)
+    row = {**repo.get_report_review("job-1", 1), "reviewed_sha256": "f" * 64}  # changed through another node
+    owner.chainstore_hset(hkey=f"{owner.cfg_instance_id}:report_review", key=repo.report_review_key("job-1", 1), value=row)
+    self.assertTrue(approve().get("idempotent_replay"))
+    self.assertEqual(repo.get_report_review("job-1", 1), row)
+
+  def test_a_stored_pdf_sent_again_succeeds_while_the_audit_cannot_be_written(self):
+    owner, docs = _Owner(), _Docs()
+    upload = lambda: upload_reviewed_report(owner, "job-1", _pdf(), actor="alice", documents=docs)
+    approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    upload()
+    with mock.patch.object(type(JobStateRepository(owner)), "append_report_review_audit",
+                           side_effect=RuntimeError("timeout")):
+      self.assertTrue(upload().get("idempotent_replay"))
 
 
-class TestReportReviewNis2Gate(unittest.TestCase):
-  """Approve waits for the NIS2 review of the same pass (contract §Approve gate).
+class TestReportReviewNis2Recommendation(unittest.TestCase):
+  """A missing or stale NIS2 review is recommended on the view and never blocks (RM-348).
 
   `checked_read_producer` drives the real rulebook writers; its fixture archive's
   latest pass is 3, so the job record is given `pass_count=3` to agree with it.
@@ -233,51 +335,61 @@ class TestReportReviewNis2Gate(unittest.TestCase):
     return owner
 
   def _codes(self, view):
-    return [item["code"] for item in view["approve_blocked"]]
+    return [item["code"] for item in view["approve_recommendations"]]
 
-  def test_a_job_without_a_nis2_assessment_is_approvable(self):
+  def _approve_and_attach(self, owner):
+    """Approve, then attach the reviewer's PDF; the view after both."""
+    approved = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    self.assertEqual((approved["review_status"], approved["reopened"]), ("approved", None), approved)
+    self.assertEqual(approved["review"]["nis2_submission_ref"], "")
+    view = upload_reviewed_report(owner, "job-1", _pdf(), actor="alice", documents=_Docs())
+    self.assertEqual((view["review_status"], view["reviewedDocument"]["sha256"]), ("approved", _pdf().sha256_hex), view)
+    return view
+
+  def test_a_job_without_a_nis2_assessment_gets_no_recommendation(self):
     owner = self._owner("missing")
     view = get_report_review(owner, "job-1")
     self.assertTrue(view["can_approve"], view)
-    self.assertEqual(view["approve_blocked"], [])
+    self.assertEqual((view["approve_blocked"], view["approve_recommendations"]), ([], []))
     approved = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
     self.assertEqual(approved["review_status"], "approved", approved)
     self.assertEqual(approved["review"]["nis2_submission_ref"], "")
 
-  def test_an_assessment_without_a_submitted_review_blocks_approve(self):
+  def test_an_assessment_without_a_submitted_review_is_recommended_before_and_after_approval(self):
     for nis2_state in ("generated", "draft", "reopened"):
       with self.subTest(nis2_state=nis2_state):
         owner = self._owner(nis2_state)
+        recommended = [{"code": "nis2_review_not_submitted",
+                        "detail": {"profile_id": "nis2.eu_baseline.v1", "pass_nr": 3}}]
         view = get_report_review(owner, "job-1")
-        self.assertFalse(view["can_approve"])
-        self.assertEqual(view["approve_blocked"], [{
-          "code": "nis2_review_not_submitted",
-          "detail": {"profile_id": "nis2.eu_baseline.v1", "pass_nr": 3},
-        }])
-        refused = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
-        self.assertEqual(refused["error"], "approve_blocked")
-        self.assertEqual(self._codes(refused), ["nis2_review_not_submitted"])
-        self.assertEqual(get_report_review(owner, "job-1")["review_status"], "pending")
+        self.assertEqual((view["can_approve"], view["approve_blocked"]), (True, []))
+        self.assertEqual(view["approve_recommendations"], recommended)
+        self.assertEqual(self._approve_and_attach(owner)["approve_recommendations"], recommended)
 
-  def test_reject_is_never_gated_on_nis2(self):
+  def test_a_signed_report_is_filed_without_a_nis2_submission(self):
+    from extensions.business.cybersec.red_mesh.services.report_review import _UNSET
+    from extensions.business.cybersec.red_mesh.services.report_upload import store_signed_report
     owner = self._owner("generated")
-    view = reject_report(owner, "job-1", expected_review_revision=0, note="Not ready", actor="alice", reviewer=None)
-    self.assertEqual(view["review_status"], "rejected", view)
+    owner.chainstore_hkeys = lambda hkey: list(owner.chainstore_hgetall(hkey))
+    result = store_signed_report(
+      owner, _Docs(), job_id="job-1", checked_job=_UNSET, document=_pdf(), signers=[], actor="alice",
+      identity={"pass_nr": 3, "identified_by": "footer", "unchanged": False}, tenant_id="t-1", request_id="r-1")
+    self.assertEqual((result.get("status"), result.get("revision")), ("ok", 1), result)
 
-  def test_a_submission_for_an_older_pass_is_stale(self):
+  def test_a_submission_for_an_older_pass_is_recommended_as_stale_and_not_recorded(self):
     owner = self._owner("submitted", pass_count=4)
-    view = get_report_review(owner, "job-1")
-    self.assertEqual(view["approve_blocked"], [{
+    view = self._approve_and_attach(owner)
+    self.assertEqual(view["approve_recommendations"], [{
       "code": "nis2_submission_stale",
       "detail": {"profile_id": "nis2.eu_baseline.v1", "submitted_pass_nr": 3, "latest_pass_nr": 4},
     }])
 
-  def test_a_failed_submission_keeps_the_gate_shut(self):
+  def test_a_failed_submission_reads_as_not_submitted(self):
     # The registry holds a pending entry with its error; the NIS2 view reads draft.
     owner = self._owner("submission_failed")
     self.assertEqual(self._codes(get_report_review(owner, "job-1")), ["nis2_review_not_submitted"])
 
-  def test_an_unreadable_nis2_registry_keeps_the_gate_shut(self):
+  def test_an_unreadable_nis2_registry_reads_as_not_submitted(self):
     owner = self._owner("submitted")
     owner.chainstore_hset(f"{owner.cfg_instance_id}:rulebook_review:submissions",
                           "job-1:nis2.eu_baseline.v1", {"contract_version": "9.9.9"})
@@ -285,7 +397,7 @@ class TestReportReviewNis2Gate(unittest.TestCase):
 
   def test_a_legacy_reviewed_state_counts_as_submitted_for_its_pass(self):
     owner = self._owner("legacy")
-    self.assertTrue(get_report_review(owner, "job-1")["can_approve"])
+    self.assertEqual(self._codes(get_report_review(owner, "job-1")), [])
 
   def test_a_legacy_reviewed_state_with_no_recorded_pass_is_not_submitted(self):
     owner = self._owner("legacy")
@@ -294,10 +406,9 @@ class TestReportReviewNis2Gate(unittest.TestCase):
     owner.job_specs = {**owner.job_specs, "rulebook_assessments": {"nis2.eu_baseline.v1": meta}}
     self.assertEqual(self._codes(get_report_review(owner, "job-1")), ["nis2_review_not_submitted"])
 
-  def test_a_current_submission_admits_approve_and_is_recorded(self):
+  def test_a_current_submission_gets_no_recommendation_and_is_recorded(self):
     owner = self._owner("submitted")
-    view = get_report_review(owner, "job-1")
-    self.assertTrue(view["can_approve"], view)
+    self.assertEqual(self._codes(get_report_review(owner, "job-1")), [])
     approved = approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
     self.assertEqual(approved["review_status"], "approved", approved)
     ref = approved["review"]["nis2_submission_ref"]
@@ -371,10 +482,8 @@ class TestReportReviewContinuousJobs(unittest.TestCase):
     self.assertNotEqual(get_rulebook_review(owner, "job-1").get("error"), "job_not_finalized")
 
 
-class TestReportReviewSupersededByNis2(unittest.TestCase):
-  """An approval rests on the NIS2 submission current when it was given (owner decision,
-  RM-088): once the NIS2 review is reopened or resubmitted, the approval no longer
-  counts and the pass reads `reopened`, a derived state; the stored row stays approved."""
+class TestApprovalAfterANis2Change(unittest.TestCase):
+  """An approval stays approved when the NIS2 submission it recorded changes (RM-348)."""
 
   def setUp(self):
     self.owner = checked_read_producer("submitted")
@@ -400,44 +509,40 @@ class TestReportReviewSupersededByNis2(unittest.TestCase):
                                     idempotency_key="resubmit-1", actor="fixture-reviewer")
     self.assertIsNone(result.get("error"), result)
 
-  def test_a_reopened_nis2_review_reopens_the_approval(self):
-    self._reopen_nis2()
+  def _assert_still_approved(self, recommended):
     view = get_report_review(self.owner, "job-1")
-    self.assertEqual(view["review_status"], "reopened")
-    self.assertIsNone(view["review"])
-    self.assertEqual(view["review_revision"], 1)
-    self.assertEqual(view["reopened"]["review"]["state"], "approved")
-    self.assertEqual(view["reopened"]["code"], "nis2_review_changed")
-    self.assertEqual(view["reopened"]["detail"], {
-      "approved_submission_revision": self.approved_ref["revision"], "current_submission_revision": None})
-    self.assertEqual([item["code"] for item in view["approve_blocked"]], ["nis2_review_not_submitted"])
-    from extensions.business.cybersec.red_mesh.services.query import get_job_data, list_network_jobs
-    self.owner.records[(self.owner.cfg_instance_id, "job-1")] = self.owner.job_specs
-    self.assertEqual(list_network_jobs(self.owner)["job-1"]["review"]["review_status"], "reopened")
-    self.assertEqual(get_job_data(self.owner, "job-1")["job"]["review"]["review_status"], "reopened")
+    self.assertEqual((view["review_status"], view["reopened"], view["review_revision"]), ("approved", None, 1), view)
+    self.assertEqual(view["review"]["nis2_submission_ref"], self.approved_ref)
+    self.assertEqual([item["code"] for item in view["approve_recommendations"]], recommended)
 
-  def test_a_resubmitted_nis2_review_needs_a_fresh_approval(self):
+  def test_a_reopened_or_resubmitted_nis2_review_leaves_the_approval_approved(self):
+    self._reopen_nis2()
+    self._assert_still_approved(["nis2_review_not_submitted"])
+    from extensions.business.cybersec.red_mesh.services.query import list_network_jobs
+    self.owner.records[(self.owner.cfg_instance_id, "job-1")] = self.owner.job_specs
+    self.assertEqual(list_network_jobs(self.owner)["job-1"]["review"]["review_status"], "approved")
+    self._resubmit_nis2()
+    self._assert_still_approved([])
+    again = approve_report(self.owner, "job-1", expected_review_revision=1, actor="bob", reviewer=None)
+    self.assertTrue(again.get("idempotent_replay"), again)
+
+  def test_approving_again_with_another_pdf_after_a_new_nis2_submission_stores_it_on_a_fresh_approval(self):
+    self.owner = checked_read_producer("submitted")
+    self.owner.job_specs = {**self.owner.job_specs, "pass_count": 3}
+    docs, first, second = _Docs(), _pdf(b"%PDF one"), _pdf(b"%PDF two")
+    approve = lambda pdf, expected: approve_report(
+      self.owner, "job-1", expected_review_revision=expected, actor="alice", reviewer=None, reviewed=pdf, documents=docs)
+    self.assertEqual(approve(first, 0)["review_revision"], 1)
     self._reopen_nis2()
     self._resubmit_nis2()
-    view = get_report_review(self.owner, "job-1")
-    self.assertEqual(view["review_status"], "reopened")
-    self.assertTrue(view["can_approve"], view)
-    detail = view["reopened"]["detail"]
-    self.assertEqual(detail["approved_submission_revision"], self.approved_ref["revision"])
-    self.assertGreater(detail["current_submission_revision"], self.approved_ref["revision"])
-    again = approve_report(self.owner, "job-1", expected_review_revision=1, actor="bob", reviewer=None)
-    self.assertFalse(again.get("idempotent_replay"), again)
-    self.assertEqual(again["review_status"], "approved", again)
-    self.assertEqual(again["review_revision"], 2)
-    self.assertGreater(again["review"]["nis2_submission_ref"]["revision"], self.approved_ref["revision"])
-    self.assertIsNone(again["reopened"])
-
-  def test_a_rejection_is_not_superseded_by_nis2(self):
-    reject_report(self.owner, "job-1", expected_review_revision=1, note="Wrong target", actor="bob", reviewer=None)
-    self._reopen_nis2()
-    view = get_report_review(self.owner, "job-1")
-    self.assertEqual(view["review_status"], "rejected")
-    self.assertIsNone(view["reopened"])
+    again = approve(second, 1)
+    self.assertEqual((again["review_status"], again["review_revision"]), ("approved", 2), again)
+    self.assertEqual(again["review"]["nis2_submission_ref"]["revision"], 2)
+    self.assertEqual(again["reviewedDocument"]["sha256"], second.sha256_hex)
+    self.assertEqual([envelope["sha256"] for envelope in docs.files.values()], [second.sha256_hex])
+    for expected in (1, 2):  # the same request retried, then repeated
+      self.assertTrue(approve(second, expected).get("idempotent_replay"))
+    self.assertEqual(get_report_review(self.owner, "job-1")["review_revision"], 2)
 
 
 class TestReportReviewOnTheJobsList(unittest.TestCase):

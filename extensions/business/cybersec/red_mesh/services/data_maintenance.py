@@ -84,8 +84,8 @@ _INLINE_CREDENTIALS = frozenset({
   "regular_bearer_token", "regular_api_key", "regular_bearer_refresh_token", "gateway_api_key",
   "gateway_bearer_token", "gateway_bearer_refresh_token", "target_config_secrets", "weak_candidates"})
 _ENGAGEMENT_V1_FIELDS = ("engagement_kind", "roe_document", "authorization_document")
-# RM-335 A4: rows a restore writes only on the job's launcher, under the lock their writer and the purge hold.
-_LAUNCHER_ROWS = {":report_review": "report_review", ":report_signed": "report_signed"}
+# RM-335 A4: rows a restore writes only under the lock their writer and the purge hold.
+_LOCKED_ROWS = {":report_review": "report_review", ":report_signed": "report_signed"}
 
 
 class MaintenanceError(Exception):
@@ -900,7 +900,7 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
   `control.deleting_job_sources` (PURGE-1), held for every row of a job: a job owing an anchor that cannot be
   written keeps its rows (`partial`).
   """
-  from .control import AnchorsOwed, JobLauncherMismatch  # lazy: control imports the services package
+  from .control import AnchorsOwed  # lazy: control imports the services package
   targets = _checked_targets(targets)
   outcomes = []
   for target in targets:
@@ -916,9 +916,8 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
       try:
         with job_lock(job_id):
           outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
-      except AnchorsOwed as exc:
-        outcome = "job_launcher_mismatch" if isinstance(exc, JobLauncherMismatch) else "partial"
-        outcomes.append({"hkey": hkey, "field": field, "outcome": outcome,
+      except AnchorsOwed:
+        outcomes.append({"hkey": hkey, "field": field, "outcome": "partial",
                          "files_deleted": 0, "files_kept": 0, "files_unverified": 0})
   return {"outcomes": outcomes}
 
@@ -1015,15 +1014,12 @@ def _write_back(owner, inventory, hkey, field, value):
 
 
 def _restore_job_row(owner, inventory, listed, hkey, field, value, scope):
-  """RM-335 A4 (R5c, R10): a verdict or signed-report row is written back only on its job's launcher (the job record,
-  else the row's copy), under the lock its writer and the purge hold, and never over a purge's tombstone."""
-  from .control import _foreign_launcher_error, _job_repo  # lazy: control imports the services package
+  """RM-335 A4 (R5c): a verdict or signed-report row is written back on any node, under the lock its writer and the
+  purge hold, and never over a purge's tombstone."""
   from .rulebook_assessment import _submission_lock
   job_id = inventory.job_of(hkey, field)
   with _submission_lock(owner, job_id, scope):
-    job = _job_repo(owner).get_job(job_id)
-    if (_foreign_launcher_error(owner, job_id, job if isinstance(job, dict) else value, "restore")
-        or _is_tombstoned(owner, listed, hkey, field)):
+    if _is_tombstoned(owner, listed, hkey, field):
       return "refused"
     return _write_back(owner, inventory, hkey, field, value)
 
@@ -1041,7 +1037,7 @@ def restore_records(owner, inventory, rows):
   instance = inventory.instance()
   for row in rows:
     hkey, field, value = row["hkey"], row["field"], row["value"]
-    scope = next((name for suffix, name in _LAUNCHER_ROWS.items() if hkey == instance + suffix), None)
+    scope = next((name for suffix, name in _LOCKED_ROWS.items() if hkey == instance + suffix), None)
     if (not inventory.accepts(hkey) or inventory.is_retired_field(hkey, field)
         or inventory.is_unreadable_override(hkey, field, value)
         or inventory.is_mismatched_triage(hkey, field, value)
@@ -1071,8 +1067,8 @@ def run(owner, namespace, operation, **arguments):
     return Inventory(owner, namespace, owner._get_artifact_repository().get_json, pinned)
 
   def delete_file(cid):
-    """`deleted`, `unverified` (gone from this node, the relay's unpin was not confirmed: a file an
-    earlier cleanup deleted, one only this node held, or a relay error), or `failed`."""
+    """`deleted` (also when neither this node nor the relay pinned it), `unverified` (gone from this node, the
+    relay's unpin or the listing for the other nodes was not confirmed), or `failed`."""
     if owner._get_artifact_repository().delete(cid, show_logs=False, raise_on_error=False, purge=True) is True:
       return "deleted"
     return "unverified" if pinned(cid) is False else "failed"
