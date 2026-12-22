@@ -11,7 +11,8 @@ from ratio1.const.base import dAuth
 from extensions.business.dauth.deployment_secrets import CURRENT, POINTERS, REVISIONS
 from extensions.business.deeploy.deployment_mutations import DeleteScopeUnavailable
 from extensions.business.deeploy.deployment_operations import (
-  DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, outstanding_handoffs, required_instances,
+  DeploymentConflictError, DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, STOP_GRACE_SECONDS,
+  outstanding_handoffs, required_instances,
 )
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, Engine, State, connect, pipeline, report
 
@@ -357,6 +358,63 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertIn(first["operation_id"], history)
     self.assertEqual([row["operation_id"] for row in outstanding_handoffs(history.values())[SAVED]],
                      [first["operation_id"]])
+
+  def test_force_edit_remains_deletable_after_a_blocked_ordinary_move(self):
+    for damaged_marker in (False, True):
+      with self.subTest(damaged_marker=damaged_marker):
+        self.setUp()
+        _, _, first, plan = self._scenario(linked=False)
+        config = plan["configs"].pop(TARGET)
+        config["DEEPLOY_SPECS"]["current_target_nodes"] = [SAVED]
+        plan["configs"][SAVED] = config
+        first.update(nodes=[SAVED], instances={SAVED: first["instances"][TARGET]}, replacement_licenses={SAVED: [71, "license-owner"]},
+                     replacement_mode="force_edit_v1", plan_cid=self.state.blobs.add_json(plan))
+        self._save_row(self.new, first)  # Force edit retains the worker, so there is no separate unconfirmed source.
+        self._custody("prepare", first)
+        pointer = self._publication(first, plan)
+        self._custody("commit", first, pointer=pointer)
+        first.update(phase="completed", outcome="succeeded", sequence=3)
+        self._save_row(self.new, first)
+
+        writer = Coordinator(self.state)
+        writer.configure(self.state, "third")
+        self.registered.append("0xthird")
+        writer.engine.web3_get_oracles = self.dauth.engine.web3_get_oracles
+        writer.engine.web3_get_job_details = self.dauth.engine.web3_get_job_details
+        published = self.state.blobs.get_json(pointer["pipeline_cid"])
+        writer.known = {SAVED: [published]}  # The worker is present before the admitted move starts retiring it.
+        target = pipeline("fixture-next-secret")
+        auth = {"escrow_owner": "owner"}
+        accepted = writer._admit_prepared_deployment(
+          dict(job_id=7, expected_revision=3, request_id="move-after-force"), auth, "app", {TARGET: target}, published, False,
+        )
+        moved = writer._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+        marker_key = REVISIONS, "7|handoff_scope"
+        self.assertEqual(self.state.secrets[marker_key][first["operation_id"]], self.new.bc.address)
+        if damaged_marker:
+          self.state.secrets[marker_key].pop(first["operation_id"])  # Recreate an already overwritten marker.
+        writer._advance_deployment_operation(moved)
+        self.state.now = moved["deadline"] + STOP_GRACE_SECONDS
+        writer._advance_deployment_operation(moved)
+        delete = dict(job_id=7, request_id="delete-after-late-stop", expected_revision=3)
+        with self.assertRaises(DeploymentConflictError):
+          self.new._admit_delete_operation(delete, auth)  # B cannot take over C's unresolved worker unconditionally.
+        report(self.state, moved, "retire", "stopped")
+        self.assertTrue(writer._record_late_handoff_stops(moved))
+
+        if damaged_marker:
+          grant_key = REVISIONS, "7|" + first["operation_id"] + ":deploy"
+          with patch.dict(self.state.secrets, {grant_key: dict(self.state.secrets[grant_key], stateless_fallback_grant={})}):
+            with self.assertRaises(DeleteScopeUnavailable):
+              self.new._admit_delete_operation(delete, auth)  # An invalid custody grant cannot substitute for the marker.
+        accepted = self.new._admit_delete_operation(delete, auth)
+        deletion = self.new._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+        self.assertEqual((deletion["coordinator"], deletion["previous_nodes"]), (self.new.bc.address, [SAVED]))
+        self.new._advance_delete_operation(deletion)
+        self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+        report(self.state, deletion, "retire", "stopped")
+        self.new._advance_delete_operation(deletion)
+        self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.
