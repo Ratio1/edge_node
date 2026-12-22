@@ -1476,7 +1476,8 @@ class TestStopServedByAnotherNode(unittest.TestCase):
     owner.ee_addr = addr
     owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
     owner._log_audit_event, owner._emit_timeline_event = MagicMock(), MagicMock()
-    owner.chainstore_hkeys = lambda hkey: list(owner.store["cstore"].get(hkey, {}))
+    owner.chainstore_hkeys = lambda hkey: [  # as the store: a deleted field is not listed
+      key for key, value in owner.store["cstore"].get(hkey, {}).items() if value is not None]
     owner.model_test_jobs = {}
     owner.scan_jobs = {}
     if scanning:
@@ -1516,12 +1517,14 @@ class TestStopServedByAnotherNode(unittest.TestCase):
 
   def test_a_job_record_that_fails_to_read_stops_no_worker(self):
     a, _, _ = self._nodes()
-    read, answers = a.chainstore_hget, [None]  # one failed read of a live record
-    a.chainstore_hget = lambda hkey, key, **kwargs: answers.pop() if answers else read(hkey, key)
+    a.model_test_jobs = {"job-1": MagicMock()}
+    a.model_test_jobs["job-1"].stop_event.is_set.return_value = False
+    a.chainstore_hget = lambda **kwargs: None  # every read fails: `chainstore_hget` answers None for an error
     self._poll(a)
-    a.chainstore_hget, a.chainstore_hkeys = (lambda **kwargs: None), (lambda hkey: [])  # not replicated here yet
+    a.chainstore_hkeys = MagicMock(side_effect=RuntimeError("store down"))  # and the listing too
     self._poll(a)
     a.scan_jobs["job-1"]["w"].stop.assert_not_called()
+    a.model_test_jobs["job-1"].stop.assert_not_called()
 
   def test_a_hard_stop_marks_only_the_serving_nodes_own_entry(self):
     from extensions.business.cybersec.red_mesh.services.engagement_stop import overdue_nodes
