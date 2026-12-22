@@ -195,15 +195,6 @@ class TestTriageWrite(unittest.TestCase):
     self.assertEqual(write(self.owner, job_id="missing")[0]["error"], "not_found")
     self.assertNotIn(self.hkey, self.owner.hashes)
 
-  def test_a_node_that_did_not_launch_the_job_stores_the_triage_and_the_soc_status(self):
-    record = self.owner.add_job("job-l", launcher="node-z")
-    record["soc_event_status"] = {}
-    with patch.object(triage.JobStateRepository, "put_job") as put_job:
-      result, _ = write(self.owner, job_id="job-l")
-    self.assertTrue(result["complete"], result)
-    self.assertEqual(self.owner.hashes[self.hkey][f"{HOST}\x1ff1"]["status"], "false_positive")
-    put_job.assert_called_once_with("job-l", record)
-
   def test_a_checked_snapshot_is_used_and_the_ledger_records_each_write(self):
     record = self.owner.hashes["inst"]["job-1"]
     checkpoints = []

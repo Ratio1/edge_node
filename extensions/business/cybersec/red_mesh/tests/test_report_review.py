@@ -15,6 +15,7 @@ from extensions.business.cybersec.red_mesh.repositories import JobStateRepositor
 from extensions.business.cybersec.red_mesh.services.report_review import (
   EVENT_APPROVED,
   EVENT_REJECTED,
+  EVENT_REVIEWED_UPLOADED,
   approve_report,
   get_report_review,
   reject_report,
@@ -212,6 +213,25 @@ class TestReportReviewVerdicts(unittest.TestCase):
     uploaded = upload_reviewed_report(owner, "job-1", _pdf(), actor="alice", documents=_Docs())
     self.assertEqual(uploaded["status"], "ok", uploaded)
     self.assertEqual(get_report_review(owner, "job-1")["reviewedDocument"]["sha256"], _pdf().sha256_hex)
+
+  def test_every_reviewed_pdf_uploaded_after_the_verdict_has_one_audit_entry(self):
+    owner, docs = _Owner(), _Docs()
+    repo_type = type(JobStateRepository(owner))
+    upload = lambda raw: upload_reviewed_report(owner, "job-1", _pdf(raw), actor="alice", documents=docs)
+    events = lambda: [row["event_type"] for row in JobStateRepository(owner).get_report_review_audit("job-1")]
+    approve_report(owner, "job-1", expected_review_revision=0, actor="alice", reviewer=None)
+    upload(b"%PDF one")
+    self.assertEqual(events(), [EVENT_APPROVED, EVENT_REVIEWED_UPLOADED])
+    owner.time = lambda: 1770000460.0
+    with mock.patch.object(repo_type, "append_report_review_audit", side_effect=RuntimeError("crash")):
+      with self.assertRaises(RuntimeError):
+        upload(b"%PDF two")  # stored, its entry lost
+    for _ in range(2):  # the retry writes the entry, a further one adds none
+      owner.time = lambda: 1770000520.0
+      self.assertTrue(upload(b"%PDF two").get("idempotent_replay"))
+      self.assertTrue(approve_report(owner, "job-1", expected_review_revision=1, actor="alice", reviewer=None)
+                      .get("idempotent_replay"))
+    self.assertEqual(events(), [EVENT_APPROVED, EVENT_REVIEWED_UPLOADED, EVENT_REVIEWED_UPLOADED])
 
 
 class TestReportReviewNis2Recommendation(unittest.TestCase):

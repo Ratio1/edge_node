@@ -5077,24 +5077,41 @@ class TestPhase5Endpoints(unittest.TestCase):
 
   def test_a_node_that_did_not_launch_the_job_writes_its_record(self):
     Plugin = self._get_plugin_class()
-    running = {"job_id": "job-1", "job_status": "RUNNING", "launcher": "launcher-node", "job_revision": 2}
-    finalized = {**running, "job_status": "FINALIZED", "job_cid": "cid-final"}
-    for current, context, change in (
-      (running, "stix_export", {"stix_export": {"status": "completed"}}),
-      (finalized, "finding_triage_soc_event", {"soc_event_status": {"status": "sent"}}),
-    ):
-      with self.subTest(context=context):
-        plugin = self._build_plugin({"job-1": current})
-        plugin.ee_addr = "worker-node"
-        plugin.chainstore_hset = MagicMock()
-        plugin._log_audit_event = MagicMock()
-        plugin.P = MagicMock()
+    current = {"job_id": "job-1", "job_status": "RUNNING", "launcher": "launcher-node", "job_revision": 2}
+    exported = {**current, "stix_export": {"status": "completed"}}
+    plugin = self._build_plugin({"job-1": current})
+    plugin.ee_addr = "worker-node"
+    plugin.chainstore_hset = MagicMock()
+    plugin._log_audit_event = MagicMock()
+    plugin.P = MagicMock()
 
-        Plugin._write_job_record(plugin, "job-1", {**current, **change}, context=context)
+    Plugin._write_job_record(plugin, "job-1", exported, context="stix_export")
 
-        plugin.chainstore_hset.assert_called_once()
-        self.assertEqual(plugin.chainstore_hset.call_args.kwargs["value"], {**current, **change, "job_revision": 3})
-        plugin._log_audit_event.assert_not_called()
+    plugin.chainstore_hset.assert_called_once()
+    self.assertEqual(plugin.chainstore_hset.call_args.kwargs["value"], {**exported, "job_revision": 3})
+    plugin._log_audit_event.assert_not_called()
+
+  def test_triage_on_a_node_that_did_not_launch_the_job_stores_the_triage_and_the_soc_status(self):
+    Plugin = self._get_plugin_class()
+    from extensions.business.cybersec.red_mesh.services import event_hooks, triage
+    from .test_triage_write import HOST, TENANT_A, _Owner
+
+    class _OtherNode(_Owner):
+      ee_addr = "worker-node"
+      cfg_event_export = cfg_wazuh_export = {"ENABLED": True}
+      _write_job_record = Plugin._write_job_record
+
+      def _get_job_from_cstore(self, job_id):
+        return deepcopy(super()._get_job_from_cstore(job_id))  # only a write reaches the stored record
+
+    owner = _OtherNode()
+    owner.add_job("job-1", launcher="launcher-node")
+    with patch.object(event_hooks, "deliver_redmesh_event", return_value={"status": "sent", "integration_id": "wazuh"}):
+      result = triage.update_finding_triage(owner, "job-1", "f1", "false_positive", actor="analyst")
+
+    self.assertTrue(result["complete"], result)
+    self.assertEqual(owner.hashes[f"inst:triage:t:{TENANT_A}"][f"{HOST}\x1ff1"]["status"], "false_positive")
+    self.assertEqual(owner.hashes["inst"]["job-1"]["soc_event_status"]["last_status"], "sent")
 
   def test_terminal_write_cannot_regress(self):
     Plugin = self._get_plugin_class()
