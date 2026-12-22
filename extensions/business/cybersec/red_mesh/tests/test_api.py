@@ -4118,6 +4118,12 @@ class TestPhase4UiAggregate(unittest.TestCase):
 
 
 
+def _job_writes(plugin):
+  """The job records written; the pass-report prune also lists its CIDs for the other nodes (I-503)."""
+  return [c.kwargs["value"] for c in plugin.chainstore_hset.call_args_list
+          if not c.kwargs["hkey"].endswith(":r1fs_released")]
+
+
 class TestPhase3Archive(unittest.TestCase):
   """Phase 3: Job Close & Archive."""
 
@@ -4437,8 +4443,7 @@ class TestPhase3Archive(unittest.TestCase):
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
     # Extract the stub written to CStore
-    hset_call = plugin.chainstore_hset.call_args
-    stub = hset_call[1]["value"]
+    stub = _job_writes(plugin)[-1]
     self.assertEqual(stub["job_cid"], "QmArchiveCID")
     self.assertEqual(stub["job_config_cid"], "QmConfigCID")
     self.assertEqual(stub["scan_type"], "webapp")
@@ -4476,7 +4481,7 @@ class TestPhase3Archive(unittest.TestCase):
 
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
-    stub = plugin.chainstore_hset.call_args[1]["value"]
+    stub = _job_writes(plugin)[-1]
     # Verify it can be loaded into CStoreJobFinalized
     finalized = CStoreJobFinalized.from_dict(stub)
     self.assertEqual(finalized.job_id, "test-job")
@@ -4563,7 +4568,7 @@ class TestPhase3Archive(unittest.TestCase):
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
     self.assertEqual(verify_attempts["count"], 3)
-    plugin.chainstore_hset.assert_called_once()
+    self.assertEqual(len(_job_writes(plugin)), 1)
 
   def test_stuck_recovery(self):
     """FINALIZED without job_cid -> _build_job_archive retried via _maybe_finalize_pass."""
@@ -4587,7 +4592,7 @@ class TestPhase3Archive(unittest.TestCase):
     plugin, job_specs, _, _ = self._build_archive_plugin()
 
     Plugin._build_job_archive(plugin, "test-job", job_specs)
-    first_stub = plugin.chainstore_hset.call_args[1]["value"]
+    first_stub = _job_writes(plugin)[-1]
     self.assertEqual(first_stub["job_id"], "test-job")
 
     # Reset and call again (simulating a retry): the pruned stub now has this CID, so the retry
@@ -4612,7 +4617,7 @@ class TestPhase3Archive(unittest.TestCase):
     self.assertEqual(len(archive_dict["passes"]), 3)
     self.assertEqual(archive_dict["passes"][0]["pass_nr"], 1)
     self.assertEqual(archive_dict["passes"][2]["pass_nr"], 3)
-    stub = plugin.chainstore_hset.call_args[1]["value"]
+    stub = _job_writes(plugin)[-1]
     self.assertEqual(stub["pass_count"], 3)
     self.assertEqual(stub["job_status"], "STOPPED")
 

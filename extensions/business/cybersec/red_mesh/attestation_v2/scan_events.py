@@ -28,7 +28,6 @@ cannot stall the plugin tick.
 """
 import hashlib
 import json
-import os
 import re
 import threading
 import time
@@ -375,25 +374,15 @@ def _anchor_intent(owner, job_specs, intent):
   return anchor_scan_event(owner, job_specs, event_type, payload, key=key, occurred_at=intent["at"])
 
 
-# Kubo's answer to `pin rm` of a CID it does not pin. R1FS passes it on the local unpin; the relay's HTTP 500 carries
-# it, and `raise_on_error=True` puts that body in the error (probed on a dev node, RM-335 slice 6).
-_NOT_PINNED = "not pinned or pinned indirectly"
-
-
 def unpin_report(owner, report_cid, *, artifacts=None, purge=False):
   """Unpin one pass report here and on the relay; True only when R1FS confirms it is no longer pinned (G3, R6).
 
-  A report an earlier pass already unpinned (a crash before its intent was dropped) makes the relay refuse: it
-  counts as unpinned only when the relay says "not pinned" and `ipfs pin ls` says so here."""
+  A report an earlier pass already unpinned (a crash before its intent was dropped) counts as unpinned only as
+  `ArtifactRepository.delete` allows: the relay says "not pinned" and `ipfs pin ls` says so here."""
   try:
     artifacts = artifacts or ArtifactRepository(owner)
     return artifacts.delete(report_cid, show_logs=False, raise_on_error=True, purge=purge) is True
   except Exception as exc:
-    if "relay" in str(exc) and _NOT_PINNED in str(exc):
-      from ..services.data_maintenance import pinned_locally  # lazy: the services package imports this module
-      ipfs_home = getattr(getattr(owner, "r1fs", None), "ipfs_home", None) or os.environ.get("IPFS_PATH")
-      if pinned_locally(report_cid, ipfs_home) is False:
-        return True
     owner.P(f"[ATTESTATION] pass report {report_cid} not unpinned: {type(exc).__name__}", color='y')
     return False
 

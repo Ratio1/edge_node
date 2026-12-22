@@ -1,4 +1,6 @@
 import json
+import os
+import time
 
 from ..models import JobArchive, JobConfig, PassReport
 
@@ -11,6 +13,17 @@ def json_document(payload):
     return json.loads(json.dumps(payload))
   except (TypeError, ValueError):
     return payload
+
+
+# Kubo's answer to `pin rm` of a CID it does not pin. R1FS passes it on the local unpin; the relay's HTTP 500 carries
+# it, and `raise_on_error=True` puts that body in the error (probed on a dev node, RM-335 slice 6).
+_NOT_PINNED = "not pinned or pinned indirectly"
+
+
+def released_hkey(owner):
+  """I-503: every CID deleted through the repository, so the other nodes release their copies
+  (`services.r1fs_release`). Rows are never removed: hsync skips tombstones, and an offline node must still see them."""
+  return f"{owner.cfg_instance_id}:r1fs_released"
 
 
 def _coerce_job_config_dict(payload):
@@ -42,18 +55,47 @@ class ArtifactRepository:
     return self.owner.r1fs.add_json(payload, show_logs=show_logs)
 
   def delete(self, cid, *, show_logs=False, raise_on_error=False, purge=False):
+    """Unpin here and on the relay, and list the CID for the other nodes (I-503). True only when both are done: an
+    unconfirmed listing still unpins (a rollback must not leave its file pinned) and fails, so it is retried."""
     if not cid:
       return False
+    try:
+      listed = self.owner.chainstore_hset(
+        hkey=released_hkey(self.owner), key=cid,
+        value={"ts": time.time(), "by": getattr(self.owner, "ee_addr", None)}) is True
+    except Exception:
+      listed = False
+    if not listed:  # no CID unless logs are on: a secret's reference stays out of the log
+      self.owner.P(f"[R1FS] delete{f' of {cid}' if show_logs else ''} not listed for the other nodes", color='y')
+    options = {"show_logs": show_logs}
     if purge:
-      return self.owner.r1fs.delete_file(
-        cid,
-        unpin_remote=True,
-        run_gc=True,
-        cleanup_local_files=True,
-        show_logs=show_logs,
-        raise_on_error=raise_on_error,
-      )
-    return self.owner.r1fs.delete_file(cid, show_logs=show_logs, raise_on_error=raise_on_error)
+      options.update(run_gc=True, cleanup_local_files=True)
+    try:
+      # raise_on_error: only the error says why the relay refused.
+      deleted = self.owner.r1fs.delete_file(
+        cid, raise_on_error=True, **({"unpin_remote": True} if purge else {}), **options)
+    except Exception as exc:
+      if not self._already_unpinned(cid, exc):
+        if raise_on_error:
+          raise
+        self.owner.P(f"[R1FS] delete{f' of {cid}' if show_logs else ''} failed: {type(exc).__name__}", color='y')
+        return False
+      try:
+        self.owner.r1fs.delete_file(cid, unpin_remote=False, **options)  # the cleanup the refusal skipped
+      except Exception:
+        pass  # listed: the release tick takes what is left
+      deleted = True
+    if not listed and raise_on_error:
+      raise RuntimeError(f"delete of {cid} not listed for the other nodes")
+    return deleted if listed else False
+
+  def _already_unpinned(self, cid, exc):
+    """The relay holds no pin to remove and `ipfs pin ls` says this node holds none either."""
+    if "relay" not in str(exc) or _NOT_PINNED not in str(exc):
+      return False
+    from ..services.data_maintenance import pinned_locally  # lazy: the services package imports this module
+    ipfs_home = getattr(getattr(self.owner, "r1fs", None), "ipfs_home", None) or os.environ.get("IPFS_PATH")
+    return pinned_locally(cid, ipfs_home) is False
 
   def get_job_config(self, job_specs):
     return self.get_json((job_specs or {}).get("job_config_cid"))
