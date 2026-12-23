@@ -525,6 +525,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
        "Restrict access.", "Restrict access."),
       ("Login accepts root:toor. The host is compromised. HSTS is missing.", "Login accepts root:***. HSTS is missing."),
       ("SSH accepts root:toor. Telnet is open. The host is compromised.", "SSH accepts root:***. Telnet is open."),
+      ("SSH accepts root:toor! The host is compromised. HSTS is missing.", "HSTS is missing."),
       ("Login accepts root:to.or. The host is compromised.", "Login accepts root:***."),
       ("**Findings**\n| SSH | patched. |\n| Web | compromised |\n| DB | patched |\nPatch the web host.",
        "**Findings**\n| SSH | patched. |\n| DB | patched |\nPatch the web host."),

@@ -46,6 +46,7 @@ What's NOT here
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -779,6 +780,17 @@ def _removable_spans(item: str):
   yield start, len(item), len(item)
 
 
+def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
+  """The positions, counted in words, of the claim wording the check rejects in `text`."""
+  word_starts = [word.start() for word in re.finditer(r"\S+", text)]
+  positions, done = set(), 0
+  for span, clause in _unsupported_claims(text, certain):
+    at = text.index(clause, max(span[0], done))
+    done = at + len(clause)
+    positions.update(bisect_right(word_starts, at + m.start()) - 1 for m in _COMPROMISE_RE.finditer(clause))
+  return positions
+
+
 def remove_unsupported_compromise_claims(
   output: LlmReportSections, findings: list[dict],
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
@@ -788,7 +800,7 @@ def remove_unsupported_compromise_claims(
   several; it is cut only from the items whose own part holds the claim wording. Joining the remaining
   items can form a new rejected sentence, so the caller validates again and repeats.
   """
-  output = _mask_credentials(output)
+  raw, output = output, _mask_credentials(output)
   certain = _certain_findings(findings)
   changes: dict[str, Any] = {}
   warnings: list[ValidationIssue] = []
@@ -796,6 +808,15 @@ def remove_unsupported_compromise_claims(
     items = _section_items(output, field_name)
     text = " ".join(items)
     rejected = {span for span, _ in _unsupported_claims(text, certain)}
+    # The masker can take the stop after a password, which joins a claim to a sentence that backs it. So what the
+    # check rejects before masking stays rejected. Masking changes no whitespace, so word positions still match.
+    claimed = _claim_word_positions(" ".join(_section_items(raw, field_name)), certain)
+    seen = 0
+    for span in _sentence_spans(text):
+      words = text[span[0]:span[1]].split()
+      if any(seen + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)):
+        rejected.add(span)
+      seen += len(words)
     if not rejected:
       continue
     kept, offset = [], 0
