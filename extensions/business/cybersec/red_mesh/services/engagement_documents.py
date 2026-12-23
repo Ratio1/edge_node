@@ -7,10 +7,11 @@ Storage I/O happens outside the administration lock, as for the tenant contract
 (`tenant_contract.py`, whose `contract_result` shapes these responses too); the administration
 service only sees the verified document references.
 """
+import base64
 from datetime import datetime, timezone
 
 from .authorization_upload import AuthorizationUploadError, validate_document
-from .pdf_signature import NOT_PDF
+from .pdf_signature import NOT_PDF, log_refusal
 from .tenant_contract import CONTRACT_KIND, ContractRefused, check_signed_pdf
 from ..tenancy.engagements import EngagementInvalid, normalize_document_labels
 
@@ -40,8 +41,13 @@ def store_engagement_document(documents, *, filename, content_b64, tenant_id, up
   try:
     document = validate_document(filename, content_b64, accepted=DOCUMENT_FORMATS)
   except AuthorizationUploadError as exc:
+    if labels["kind"] == "agreement":
+      log_refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
     raise ContractRefused(400, NOT_PDF if labels["kind"] == "agreement" and exc.code == "bad_mime" else exc.code) from None
-  signer = check_signed_pdf(document) if labels["kind"] == "agreement" else None
+  signer = None
+  if labels["kind"] == "agreement":
+    signer, document = check_signed_pdf(document)
+    content_b64 = base64.b64encode(document.raw).decode("ascii")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()
   envelope = {
     "kind": ENGAGEMENT_DOCUMENT_KIND, "schema_version": ENVELOPE_SCHEMA_VERSION, "tenant_id": tenant_id,

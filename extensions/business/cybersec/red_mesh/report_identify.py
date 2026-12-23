@@ -6,11 +6,14 @@ child's start-up (the node's own modules take seconds and hundreds of MB to impo
 from __future__ import annotations
 
 import json
+import logging
 import re
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 
 DEADLINE_SECONDS = 10
 MAX_EOF_CANDIDATES = 8
@@ -21,6 +24,25 @@ _PRINTED = re.compile(r"RedMesh report\s+([A-Za-z0-9._:-]{1,128})\s+·\s+pass\s+
 _JOB_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
 _XMP = r"<(?:\w+:)?RedMesh%s>\s*([^<]{1,128}?)\s*</"
 _PRECEDENCE = ("metadata", "printed_id")
+# The type name that opens a traceback's last line. The rest of stderr can quote the document and is never logged.
+_ERROR_TYPE = re.compile(rb"(?:\w+\.)*(\w*(?:Error|Exception))(?::|$)")
+logger = logging.getLogger(__name__)
+
+
+def run_child(script, raw, timeout):
+  """`script` run as `python -I` with `raw` on stdin: the JSON object it prints, `{}` when it fails or prints anything
+  else. The child is killed after `timeout` seconds (`subprocess.TimeoutExpired`)."""
+  done = subprocess.run([sys.executable, "-I", str(script)], capture_output=True, timeout=timeout, input=raw)
+  if done.returncode == 0:
+    try:
+      return json.loads(done.stdout)
+    except ValueError:
+      pass
+  lines = done.stderr.strip().splitlines()
+  kind = _ERROR_TYPE.match(lines[-1]) if lines else None
+  logger.warning("%s gave no verdict: return code %s, %s", Path(script).name, done.returncode,
+                 kind.group(1).decode() if kind else "no exception type")
+  return {}
 
 
 class _Refused(Exception):
