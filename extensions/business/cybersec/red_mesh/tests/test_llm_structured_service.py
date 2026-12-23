@@ -531,6 +531,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ("Login accepts root:toor. The host is compromised. HSTS is missing.", "Login accepts root:***. HSTS is missing."),
       ("SSH accepts root:toor. Telnet is open. The host is compromised.", "SSH accepts root:***. Telnet is open."),
       ("SSH accepts root:toor! The host is compromised. HSTS is missing.", "HSTS is missing."),
+      ("Port 443 is open! 3 hosts affected. The host is compromised.", "Port 443 is open! 3 hosts affected."),
+      ("SSH is open on 10.0.0.5:22. The host is compromised.", "SSH is open on 10.0.0.5:22."),
       ("Login accepts root:to.or. The host is compromised.", "Login accepts root:***."),
       ("**Findings**\n| SSH | patched. |\n| Web | compromised |\n| DB | patched |\nPatch the web host.",
        "**Findings**\n| SSH | patched. |\n| DB | patched |\nPatch the web host."),
@@ -597,6 +599,15 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     # Nothing marks this pair as a credential, so it cannot be masked and the sentence is not quoted.
     result = self._kept(conclusion="Act now. Attackers bypass login using root:invented9.")
     self.assertEqual(_removed(result), [("conclusion", "Not quoted: the sentence may hold a credential.")])
+
+  def test_a_password_ending_in_a_stop_stays_with_its_claim(self):
+    for claim in ("Attackers using root:Zq7! bypass the login.", "Attackers using root:!?! bypass the login.",
+                  "Attackers using root:Zq7? 2 times bypass the login.", "Attackers use 'root:Zq7\u2026' to bypass it.",
+                  "Attackers using root:Zq7! Then bypass it.", "Attackers using root:Zq7\n- bypass the login.",
+                  "Attackers bypass the login with:\n- root:Zq7"):
+      with self.subTest(claim=claim):
+        result = self._kept(conclusion=f"Act now. Default credentials: {claim}")
+        self.assertEqual(result.sections.conclusion, "Act now.")
 
   def test_random_mixes_publish_only_sentences_without_a_claim(self):
     claims = (

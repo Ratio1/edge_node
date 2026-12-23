@@ -819,6 +819,25 @@ def _quotable(sentence: str) -> str:
   return sentence
 
 
+def _cut_open_pairs(pieces: list[str], cut: list[bool]) -> None:
+  """Mark for removal the pieces next to a cut that hold a pair nothing masked.
+
+  Its password may end in the stop that split it from the claim, so the piece before a cut goes too unless it ends
+  in a full stop, and the piece after a cut that ends in ":" goes too. A table row is a unit of its own.
+  """
+  def holds_pair(piece):
+    if piece.lstrip().startswith("|"):
+      return False
+    return any(pair["secret"] for pair in _UNMASKED_PAIR_RE.finditer(piece))  # "credentials:" alone is not one
+
+  for i in reversed(range(len(pieces) - 1)):
+    if cut[i + 1] and holds_pair(pieces[i]) and not pieces[i].rstrip().endswith("."):
+      cut[i] = True
+  for i in range(1, len(pieces)):
+    if cut[i - 1] and pieces[i - 1].rstrip().endswith(":") and holds_pair(pieces[i]):
+      cut[i] = True
+
+
 def remove_unsupported_compromise_claims(
   output: LlmReportSections, findings: list[dict],
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
@@ -844,17 +863,19 @@ def remove_unsupported_compromise_claims(
       continue
     kept, seen = [], 0  # `seen` counts the words before the piece
     for item in items:
-      pieces = []
       spans = list(_removable_spans(item))
-      for start, end, next_start in spans:
+      texts, cut = [item[start:next_start] for start, _, next_start in spans], []
+      for start, end, _ in spans:
         words = item[start:end].split()
         first, seen = seen, seen + len(words)
-        if not any(first + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)):
-          pieces.append(item[start:next_start])
-          continue
-        warnings.append(ValidationIssue(
-          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, _quotable(" ".join(item[start:end].split())), field=field_name,
-        ))
+        cut.append(any(first + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)))
+      _cut_open_pairs(texts, cut)
+      for (start, end, _), dropped in zip(spans, cut):
+        if dropped:
+          warnings.append(ValidationIssue(
+            SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, _quotable(" ".join(item[start:end].split())), field=field_name,
+          ))
+      pieces = [text for text, dropped in zip(texts, cut) if not dropped]
       if len(pieces) < len(spans):
         item = "".join(piece for piece in pieces if _has_content(piece)).strip()
       if _has_content(item):
