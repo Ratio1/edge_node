@@ -545,10 +545,6 @@
       "params": []
     },
     {
-      "code": "llm_agent_timeout",
-      "params": []
-    },
-    {
       "code": "llm_agent_unreachable",
       "params": []
     },
@@ -562,10 +558,24 @@
       ]
     },
     {
+      "code": "llm_call_failed",
+      "params": []
+    },
+    {
+      "code": "llm_call_timeout",
+      "params": [
+        "limit_seconds"
+      ]
+    },
+    {
       "code": "llm_empty_response",
       "params": [
         "provider"
       ]
+    },
+    {
+      "code": "llm_provider_changed",
+      "params": []
     },
     {
       "code": "llm_provider_returned_non_object_response",
@@ -577,6 +587,10 @@
         "provider",
         "remote_provider"
       ]
+    },
+    {
+      "code": "llm_window_too_small",
+      "params": []
     },
     {
       "code": "local_llm_api_request_timed_out",

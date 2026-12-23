@@ -13,7 +13,6 @@ from extensions.business.cybersec.red_mesh.models.llm_output import (
   render_legacy_llm_fields,
 )
 from extensions.business.cybersec.red_mesh.services.llm_structured import (
-  LEGACY_SYSTEM_PROMPT,
   LOCAL_CYBERSECQWEN_PROMPT,
   get_report_sections_json_schema,
 )
@@ -57,7 +56,7 @@ class TestOutOfScope(unittest.TestCase):
     )
     chunk_prompts = [chunk.prompt for chunk in LOCAL_REPORT_CHUNKS if "coverage_gaps" in chunk.prompt]
     self.assertTrue(chunk_prompts)
-    for prompt in (LEGACY_SYSTEM_PROMPT, LOCAL_CYBERSECQWEN_PROMPT, REMOTE_RICH_USER_PROMPT_TEMPLATE,
+    for prompt in (LOCAL_CYBERSECQWEN_PROMPT, REMOTE_RICH_USER_PROMPT_TEMPLATE,
                    *chunk_prompts):
       self.assertIn("out_of_scope", prompt)
       self.assertIn("coverage_gaps", prompt)

@@ -2472,13 +2472,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin.ee_addr = "launcher-node"
     plugin.ee_id = "launcher-alias"
     plugin.cfg_instance_id = "test-instance"
-    plugin.cfg_llm_agent = {
-      "ENABLED": llm_enabled,
-      "TIMEOUT": 30,
-      "AUTO_ANALYSIS_TYPE": "security_assessment",
-    }
-    plugin.cfg_llm_agent_api_host = "localhost"
-    plugin.cfg_llm_agent_api_port = 8080
+    plugin.cfg_llm_agent = {"ENABLED": llm_enabled}
     plugin.cfg_monitor_interval = 60
     plugin.cfg_monitor_jitter = 0
     plugin.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0x" + "11" * 32, "MIN_SECONDS_BETWEEN_SUBMITS": 300, "RETRIES": 2}
@@ -3035,8 +3029,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
       return {"background_draft": "[AI generation failed validation]", "error": True}
 
     plugin._run_structured_report_sections = MagicMock(side_effect=_structured_failure)
-    plugin._run_aggregated_llm_analysis = MagicMock(side_effect=AssertionError("legacy raw LLM path must not run"))
-    plugin._run_quick_summary_analysis = MagicMock(side_effect=AssertionError("legacy quick summary path must not run"))
 
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
@@ -3058,8 +3050,8 @@ class TestPhase2PassFinalization(unittest.TestCase):
     meta = call_kwargs.get("meta", {})
     self.assertIn("pass_nr", meta)
 
-  def test_finalization_uses_structured_llm_only(self):
-    """PTES finalization must not call legacy raw aggregate/quick-summary LLM paths."""
+  def test_finalization_renders_legacy_fields_from_the_structured_sections(self):
+    """The structured analysis runs once and fills quick_summary and llm_analysis."""
     PentesterApi01Plugin = self._get_plugin_class()
     plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
 
@@ -3086,14 +3078,10 @@ class TestPhase2PassFinalization(unittest.TestCase):
       }
 
     plugin._run_structured_report_sections = MagicMock(side_effect=_structured_success)
-    plugin._run_aggregated_llm_analysis = MagicMock(side_effect=AssertionError("legacy raw LLM path must not run"))
-    plugin._run_quick_summary_analysis = MagicMock(side_effect=AssertionError("legacy quick summary path must not run"))
 
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
 
-    plugin._run_quick_summary_analysis.assert_not_called()
-    plugin._run_aggregated_llm_analysis.assert_not_called()
     plugin._run_structured_report_sections.assert_called_once()
     pass_report_dict = plugin.r1fs.add_json.call_args_list[1][0][0]
     self.assertEqual(pass_report_dict["quick_summary"], "Structured headline")
@@ -4875,13 +4863,8 @@ class TestPhase5Endpoints(unittest.TestCase):
 
     plugin = MagicMock()
     plugin.cfg_instance_id = "test-instance"
-    plugin.cfg_llm_agent = {
-      "ENABLED": True,
-      "TIMEOUT": 30,
-      "AUTO_ANALYSIS_TYPE": "security_assessment",
-    }
-    plugin.cfg_llm_agent_api_port = 8080
-    plugin.cfg_llm_agent_api_host = "127.0.0.1"
+    plugin.cfg_llm_agent = {"ENABLED": True}
+    plugin._get_llm_agent_address.return_value = ("127.0.0.1", 8080)
     plugin.cfg_request_timeout = 120
     plugin.r1fs = MagicMock()
     plugin.r1fs.get_json.return_value = {

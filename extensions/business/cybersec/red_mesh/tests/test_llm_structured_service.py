@@ -25,11 +25,17 @@ from unittest import mock
 from extensions.business.cybersec.red_mesh.constants import (
   LLM_PROMPT_VERSION_EXEC_SUMMARY,
 )
+from extensions.business.cybersec.red_mesh.llm_input_builder import build_llm_input
+from extensions.business.cybersec.red_mesh.services import llm_structured
 from extensions.business.cybersec.red_mesh.services.llm_structured import (
   PROMPT_PROFILE_LOCAL_CYBERSECQWEN_V1,
   PROMPT_PROFILE_REMOTE_RICH_V1,
+  LlmCallError,
   StructuredLlmResult,
+  build_sized_local_input,
+  estimate_prompt_tokens,
   generate_exec_summary,
+  local_output_limits,
 )
 from extensions.business.cybersec.red_mesh.models.llm_output import (
   ROADMAP_LONG_TERM,
@@ -38,6 +44,7 @@ from extensions.business.cybersec.red_mesh.models.llm_output import (
   render_legacy_llm_fields,
   validate_llm_output,
 )
+from .test_cve_view import fnd
 
 
 # ---------------------------------------------------------------------
@@ -157,6 +164,7 @@ class TestHappyPath(unittest.TestCase):
     result = generate_exec_summary(
       llm_call=llm, findings=SAMPLE_FINDINGS,
       model_name="deepseek-chat",
+      provider_path="remote",
       now_fn=lambda: "2026-05-05T22:00:00Z",
     )
     self.assertTrue(result.validation.ok)
@@ -286,7 +294,7 @@ def _run_local(findings, **sections):
   llm = _MockLlm([json.dumps(c) for c in chunks])
   return llm, generate_exec_summary(
     llm_call=llm, findings=findings, model_name="CyberSecQwen-4B.Q4_K_M.gguf",
-    provider_path="local", prompt_profile="auto",
+    provider_path="local",
   )
 
 
@@ -519,6 +527,216 @@ class TestFallbackSkeleton(unittest.TestCase):
     self.assertEqual(result.attempts, 2)
 
 
+TOKENIZER_COUNTS = (
+  ("The service accepts weak settings and discloses data. Restrict access before the next release.", 18),
+  ("Уязвимость сервиса раскрывает данные неавторизованным клиентам.", 21),
+  ("Вразливість сервісу розкриває дані неавторизованим клієнтам.", 29),
+  ("Η ευπάθεια της υπηρεσίας αποκαλύπτει δεδομένα σε μη εξουσιοδοτημένους πελάτες.", 68),
+  ("该服务的漏洞会向未经身份验证的客户端泄露数据。", 14),
+  ("該服務的漏洞會向未經身份驗證的客戶端洩露數據。", 19),
+  ("10.0.0.1:65535 192.168.100.254:8443", 35),
+  ("CVE-2021-41773, CVE-2024-3094, CVE-2019-0708", 36),
+  ('[{"host":"a","port":443},{"host":"b","port":80}]', 21),
+  ("🔥🚨✅🔐🐛💥", 6),
+  ("e\u0301\u0302\u0303 a\u0308\u0316", 11),
+  ("CRITICAL TLSv1.2 ECDHE-RSA-AES256", 17),
+)
+
+
+class TestLocalWindowSizing(unittest.TestCase):
+  """Findings, prompt and output share the window; the largest set that fits serves the whole report."""
+
+  @staticmethod
+  def _findings(count, text="The service accepts weak settings and discloses data. " * 8, **extra):
+    return [{"severity": "HIGH", "title": f"Finding {n} " + text, "description": text, "impact": text,
+             "remediation": text, "affected_assets": [{"host": "scan.example.test", "port": 443}], **extra}
+            for n in range(count)]
+
+  def _assert_fits(self, prepared, window):
+    """The prompt sent for every chunk leaves room for its reply."""
+    llm = _MockLlm(_make_valid_local_chunk_responses())
+    generate_exec_summary(llm_call=llm, prepared_input=prepared, provider_path="local", model_n_ctx=window)
+    self.assertEqual(len(llm.calls), 3)
+    for messages, output in zip(llm.calls, local_output_limits(window)):
+      self.assertLessEqual(estimate_prompt_tokens(messages) + output, window)
+
+  def test_the_estimate_is_not_below_the_count_of_the_real_tokenizer(self):
+    """Counts of the CyberSecQwen-4B tokenizer; the estimate is compared without its reserve."""
+    for text, tokens in TOKENIZER_COUNTS:
+      with self.subTest(text=text[:16]):
+        self.assertGreaterEqual(estimate_prompt_tokens([{"content": text}]) - 256, tokens)
+
+  def test_output_limits_are_a_share_of_the_window_up_to_the_api_maximum(self):
+    self.assertEqual(local_output_limits(4096), (512, 768, 768))
+    self.assertEqual(local_output_limits(8192), (1024, 1536, 1536))
+    self.assertEqual(local_output_limits(131072), (4096, 4096, 4096))
+
+  def test_a_larger_window_takes_more_findings_and_one_more_would_not_fit(self):
+    counts = []
+    for window in (4096, 8192):
+      with self.subTest(window=window):
+        findings = self._findings(40)
+        prepared = build_sized_local_input(findings=findings, model_n_ctx=window)
+        count = len(prepared.findings)
+        self._assert_fits(prepared, window)
+        self.assertTrue(1 <= count < 24)
+        self.assertEqual((prepared.scan_summary["included_findings"], prepared.scan_summary["truncated_findings"]),
+                         (count, 40 - count))
+        with self.assertRaises(AssertionError):
+          self._assert_fits(build_llm_input(findings=findings, max_findings=count + 1), window)
+        counts.append(count)
+    self.assertLess(counts[0], counts[1])
+
+  def test_never_more_than_the_maximum_count(self):
+    prepared = build_sized_local_input(findings=self._findings(40, text="x"), model_n_ctx=65536)
+    self.assertEqual(len(prepared.findings), 24)
+
+  def test_the_most_severe_findings_are_kept(self):
+    findings = self._findings(30) + [{**self._findings(1)[0], "severity": "CRITICAL", "title": "Worst"}]
+    self.assertEqual(build_sized_local_input(findings=findings).findings[0]["title"], "Worst")
+
+  def test_non_ascii_and_digit_heavy_findings_fit(self):
+    plain = len(build_sized_local_input(findings=self._findings(24)).findings)
+    for text in ("Уязвимость сервиса раскрывает данные. " * 12, "漏洞泄露数据" * 40, "10.0.0.1:65535 " * 30):
+      with self.subTest(text=text[:12]):
+        prepared = build_sized_local_input(findings=self._findings(24, text=text))
+        self._assert_fits(prepared, 4096)
+        self.assertLess(len(prepared.findings), plain)
+
+  def test_one_oversized_finding_is_shortened_instead_of_dropped(self):
+    finding = self._findings(1, text="漏洞泄露数据" * 60)[0]
+    window = 2600
+    with self.assertRaises(AssertionError):
+      self._assert_fits(build_llm_input(findings=[finding]), window)
+    prepared = build_sized_local_input(findings=[finding], model_n_ctx=window)
+    self.assertEqual(len(prepared.findings), 1)
+    self._assert_fits(prepared, window)
+
+  def test_cjk_findings_fit_a_small_window(self):
+    for repeats in (20, 60, 200):
+      with self.subTest(repeats=repeats):
+        text = "漏洞泄露数据" * repeats
+        finding = {**self._findings(1, text=text)[0], "title": text, "evidence": text, "affected_assets": [
+          {"host": text, "port": 443, "url": text}, {"host": text + "2", "port": 8443, "url": text}]}
+        prepared = build_sized_local_input(findings=[finding], model_n_ctx=2048)
+        self.assertEqual(len(prepared.findings), 1)
+        self._assert_fits(prepared, 2048)
+
+  def test_no_findings_still_give_a_report(self):
+    long_text = "漏洞泄露数据" * 200
+    engagement = {name: long_text for name in (
+      "client_name", "engagement_code", "primary_objective", "secondary_objective", "scope_rationale",
+      "data_classification", "asset_exposure", "methodology")}
+    report = {"service_info": {"443": {"_graybox_discovery": {"coverage_note": long_text}}}}
+    self._assert_fits(build_sized_local_input(findings=[]), 4096)
+    for window in (2048, 4096):
+      with self.subTest(window=window):
+        prepared = build_sized_local_input(
+          findings=[], engagement=engagement, aggregated_report=report, model_n_ctx=window)
+        self.assertTrue(prepared.engagement_summary["client_name"].startswith("漏洞"))
+        self.assertTrue(prepared.scan_summary["discovery_coverage_note"].startswith("漏洞"))
+        self._assert_fits(prepared, window)
+
+  def test_text_that_is_not_ascii_is_sent_as_written(self):
+    llm = _MockLlm(_make_valid_local_chunk_responses())
+    generate_exec_summary(llm_call=llm, findings=self._findings(1, text="Уязвимость 漏洞"), provider_path="local")
+    self.assertIn("Уязвимость 漏洞", llm.calls[0][0]["content"])
+    self.assertNotIn("\\u", llm.calls[0][0]["content"])
+
+  def test_a_shortened_text_never_shows_part_of_a_credential(self):
+    secret = "Zq7Kx9Wv3Rt5"
+    pieces = [secret[n:n + 4] for n in range(len(secret) - 3)]
+    for limit in (64, 24):
+      for offset in range(limit + 1):
+        text = "x" * offset + f" accepted credential admin:{secret} on the login form"
+        finding = self._findings(1, text=text)[0]
+        prepared = build_llm_input(findings=[{**finding, "title": text, "evidence": text}],
+                                   engagement={"scope_rationale": text}, max_text_chars=limit)
+        sent = llm_structured._compact_json(prepared.to_dict())
+        self.assertFalse([piece for piece in pieces if piece in sent], (limit, offset))
+
+  def test_a_window_too_small_for_one_finding_is_refused(self):
+    with self.assertRaises(LlmCallError) as raised:
+      build_sized_local_input(findings=self._findings(1), model_n_ctx=1024)
+    self.assertEqual(raised.exception.code, "llm_window_too_small")
+
+  def _cve_scan(self, services, other=24):
+    """`other` ordinary findings, and 20 unlisted CVEs on each service, half of them tentative."""
+    return self._findings(other) + [
+      fnd(service * 100 + n, port=8000 + service, product=f"product{service}", cvss=[],
+          score=round(4 + (service + n) % 40 / 10, 1), confidence="tentative" if n % 2 else "firm")
+      for service in range(services) for n in range(20)]
+
+  def test_a_large_cve_summary_is_shortened_so_that_findings_keep_most_of_the_window(self):
+    for services, window in ((10, 4096), (20, 4096), (10, 8192), (20, 8192)):
+      with self.subTest(services=services, window=window):
+        findings = self._cve_scan(services)
+        prepared = build_sized_local_input(findings=findings, model_n_ctx=window)
+        self._assert_fits(prepared, window)
+        without_cves = len(build_sized_local_input(findings=self._findings(24), model_n_ctx=window).findings)
+        self.assertGreaterEqual(len(prepared.findings), without_cves * 2 // 3)
+        full = build_llm_input(findings=findings).scan_summary["cve_view"]
+        view = prepared.scan_summary["cve_view"]
+        self.assertEqual(view["counts"], full["counts"])
+        for kind in ("rollups", "possible"):
+          kept = len(view[kind])
+          self.assertGreater(kept, 0)
+          self.assertEqual(view[kind], full[kind][:kept])  # the most severe rows, in the summary's own order
+          self.assertEqual(view[f"omitted_{kind}"], services - kept)
+        shown = sum(r["cve_count"] for r in view["rollups"]) + sum(p["count"] for p in view["possible"])
+        self.assertEqual(view["omitted_cves"], services * 20 - shown)
+        self.assertEqual(build_sized_local_input(findings=findings, model_n_ctx=window), prepared)
+
+  def test_the_cve_summary_takes_the_room_that_few_findings_leave(self):
+    few, many = (build_sized_local_input(findings=self._cve_scan(20, other)) for other in (2, 24))
+    self._assert_fits(few, 4096)
+    self.assertEqual(len(few.findings), 2)
+    self.assertGreater(len(few.scan_summary["cve_view"]["rollups"]), len(many.scan_summary["cve_view"]["rollups"]))
+
+  def test_a_scan_that_fits_is_sent_complete(self):
+    findings = self._cve_scan(2, other=3)
+    self.assertEqual(build_sized_local_input(findings=findings), build_llm_input(findings=findings))
+    self.assertNotIn("omitted_cves", build_sized_local_input(findings=findings).scan_summary["cve_view"])
+
+  def test_a_cve_summary_never_makes_a_window_too_small(self):
+    for other in (1, 0):
+      with self.subTest(other=other):
+        prepared = build_sized_local_input(findings=self._cve_scan(20, other), model_n_ctx=2600)
+        self._assert_fits(prepared, 2600)
+        self.assertEqual(len(prepared.findings), other)
+
+  def test_a_cve_of_the_summary_as_sent_is_known_and_one_left_out_is_not(self):
+    findings = self._cve_scan(20)
+    prepared = build_sized_local_input(findings=findings)
+    ids = lambda view: [top["cve_id"] for row in view["possible"] for top in row["top"]]
+    sent_findings = json.dumps(prepared.findings)
+    shown = ids(prepared.scan_summary["cve_view"])
+    left_out = [cve for cve in ids(build_llm_input(findings=findings).scan_summary["cve_view"]) if cve not in shown]
+    summary_only = next(cve for cve in shown if cve not in sent_findings)
+    omitted = next(cve for cve in left_out if cve not in sent_findings)
+    for cve, known in ((summary_only, True), (omitted, False), ("CVE-1999-99999", False)):
+      chunks = _make_valid_local_chunk_responses()
+      first = json.loads(chunks[0])
+      first["overall_posture"] += f" {cve} needs a check."
+      for provider, replies in (
+        ("local", [json.dumps(first), *chunks[1:]]),
+        ("remote", [json.dumps({**_make_valid_response_dict(), "overall_posture": first["overall_posture"]})] * 2),
+      ):
+        with self.subTest(cve=cve, provider=provider):
+          result = generate_exec_summary(llm_call=_MockLlm(replies), prepared_input=prepared, provider_path=provider)
+          self.assertEqual(not result.error, known, result.validation.issues)
+
+  def test_the_claim_check_reads_the_same_findings_as_the_chunks(self):
+    prepared = build_sized_local_input(findings=self._cve_scan(20))
+    with mock.patch.object(llm_structured, "validate_llm_output", wraps=llm_structured.validate_llm_output) as check:
+      llm = _MockLlm(_make_valid_local_chunk_responses())
+      generate_exec_summary(llm_call=llm, prepared_input=prepared, provider_path="local")
+    checked = check.call_args.kwargs["findings"]
+    sent = [json.loads(messages[0]["content"].split("context JSON:\n")[1].split("\n\n")[0])["findings"]
+            for messages in llm.calls]
+    self.assertEqual(sent, [checked] * 3)
+
+
 # ---------------------------------------------------------------------
 # Trust boundary integration
 # ---------------------------------------------------------------------
@@ -596,7 +814,6 @@ class TestTrustBoundary(unittest.TestCase):
       findings=SAMPLE_FINDINGS,
       model_name="CyberSecQwen-4B.Q4_K_M.gguf",
       provider_path="local",
-      prompt_profile="auto",
     )
 
     self.assertFalse(result.error)
@@ -618,7 +835,6 @@ class TestTrustBoundary(unittest.TestCase):
       findings=SAMPLE_FINDINGS,
       model_name="CyberSecQwen-4B.Q4_K_M.gguf",
       provider_path="local",
-      prompt_profile="auto",
     )
 
     self.assertTrue(result.error)
@@ -634,7 +850,6 @@ class TestTrustBoundary(unittest.TestCase):
       findings=SAMPLE_FINDINGS,
       model_name="deepseek-chat",
       provider_path="remote",
-      prompt_profile="auto",
     )
 
     self.assertFalse(result.error)

@@ -502,16 +502,6 @@ class TestPostponedAnalyze(unittest.TestCase):
     )
     work = _ManualAnalysisWork(
       llm_input=prepared,
-      llm_config={
-        "MODEL": "deepseek-chat",
-        "PROVIDER": "remote",
-        "PROMPT_PROFILE": "remote_rich_v1",
-        "LOCAL_PROMPT_PROFILE": "local_cybersecqwen_quota_v1",
-        "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-        "STRUCTURED_MAX_FINDINGS": 6,
-        "STRUCTURED_MAX_TOKENS": 1024,
-        "STRUCTURED_TEMPERATURE": 0,
-      },
       api_host="127.0.0.1",
       api_port=8080,
       deadline_monotonic=time.monotonic() + 5,
@@ -536,6 +526,12 @@ class TestPostponedAnalyze(unittest.TestCase):
     self.assertNotIn("credential-sentinel-private-body", serialized_payload)
     self.assertNotIn(SECRET_SENTINEL, serialized_payload)
     self.assertFalse(any("plugin" in name for name in work.__dataclass_fields__))
+    # Fixed settings: the local chunks at the default window, and the provider that the stored labels name.
+    payloads = [call.args[1] for call in post.call_args_list]
+    self.assertEqual([payload["max_tokens"] for payload in payloads], [512, 768, 768])
+    self.assertEqual([payload["provider"] for payload in payloads], ["local"] * 3)
+    self.assertEqual(outcome.sections["model"], "CyberSecQwen-4B.Q4_K_M.gguf")
+    self.assertEqual(outcome.sections["prompt_profile"], "local_cybersecqwen_quota_v1")
     provider_timeout = post.call_args.args[2]
     self.assertGreater(provider_timeout, 0)
     self.assertLessEqual(provider_timeout, 30)
@@ -545,16 +541,6 @@ class TestPostponedAnalyze(unittest.TestCase):
     prepared = build_llm_input(findings=[], aggregated_report={}, engagement={})
     work = _ManualAnalysisWork(
       llm_input=prepared,
-      llm_config={
-        "MODEL": "deepseek-chat",
-        "PROVIDER": "remote",
-        "PROMPT_PROFILE": "remote_rich_v1",
-        "LOCAL_PROMPT_PROFILE": "local_cybersecqwen_quota_v1",
-        "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-        "STRUCTURED_MAX_FINDINGS": 6,
-        "STRUCTURED_MAX_TOKENS": 1024,
-        "STRUCTURED_TEMPERATURE": 0,
-      },
       api_host="private.provider.internal",
       api_port=8080,
       deadline_monotonic=time.monotonic() + 5,
@@ -577,16 +563,6 @@ class TestPostponedAnalyze(unittest.TestCase):
     prepared = build_llm_input(findings=[], aggregated_report={}, engagement={})
     work = _ManualAnalysisWork(
       llm_input=prepared,
-      llm_config={
-        "MODEL": "deepseek-chat",
-        "PROVIDER": "remote",
-        "PROMPT_PROFILE": "remote_rich_v1",
-        "LOCAL_PROMPT_PROFILE": "local_cybersecqwen_quota_v1",
-        "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-        "STRUCTURED_MAX_FINDINGS": 6,
-        "STRUCTURED_MAX_TOKENS": 1024,
-        "STRUCTURED_TEMPERATURE": 0,
-      },
       api_host="private.provider.internal",
       api_port=8080,
       deadline_monotonic=time.monotonic() + 5,
@@ -610,18 +586,47 @@ class TestPostponedAnalyze(unittest.TestCase):
     self.assertNotIn("credential-sentinel", str(outcome))
     self.assertNotIn("private.provider.internal", str(outcome))
 
+  @unittest.skipUnless(
+    importlib.util.find_spec("aiohttp") is not None,
+    "aiohttp is unavailable in the host test environment",
+  )
+  def test_a_remote_agent_ends_the_analysis_and_a_redirect_is_not_followed(self):
+    paths = []
+
+    class _RemoteAgent(BaseHTTPRequestHandler):
+      def log_message(self, *_args):
+        return
+
+      def do_POST(self):
+        paths.append(self.path)
+        self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.dumps({"detail": {"code": "llm_provider_changed", "detail": "x"}}).encode()
+        self.send_response(status)
+        if status == 307:
+          self.send_header("Location", "/elsewhere")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RemoteAgent)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    self.addCleanup(server.server_close)
+    self.addCleanup(server.shutdown)
+    for status, code in ((409, "llm_provider_changed"), (307, "llm_call_failed")):
+      with self.subTest(status=status):
+        paths.clear()
+        outcome = _ManualAnalysisWorker(_ManualAnalysisWork(
+          llm_input=build_llm_input(findings=[]), api_host="127.0.0.1", api_port=server.server_port,
+          deadline_monotonic=time.monotonic() + 5,
+        )).run()
+        self.assertTrue(outcome.failed)
+        self.assertEqual([error["code"] for error in outcome.sections["validation"]["errors"]], [code])
+        self.assertEqual(paths, ["/chat"])
+
   def test_oversized_provider_response_failure_is_sanitized(self):
     prepared = build_llm_input(findings=[], aggregated_report={}, engagement={})
     work = _ManualAnalysisWork(
       llm_input=prepared,
-      llm_config={
-        "MODEL": "deepseek-chat",
-        "PROVIDER": "remote",
-        "PROMPT_PROFILE": "remote_rich_v1",
-        "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-        "STRUCTURED_MAX_FINDINGS": 6,
-        "STRUCTURED_MAX_TOKENS": 1024,
-      },
       api_host="private.provider.internal",
       api_port=8080,
       deadline_monotonic=time.monotonic() + 5,
