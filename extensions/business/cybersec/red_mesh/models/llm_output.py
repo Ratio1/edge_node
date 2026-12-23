@@ -650,19 +650,23 @@ _CLOSERS = "[\"'”’»)\\]*_`]*"
 _POSSIBLE_END_RE = re.compile(r"(?<=[.!?\"'”’»)\]*_`])\s+|\n\s*")
 _STOP_RE = re.compile(rf"[.!?]{_CLOSERS}$")
 # simplicity: a fixed list; an unlisted short form before a capital letter, a digit or a lower-case word still ends
-# the sentence. Revisit when a report shows one. "etc." and "no." are left out: only the next text tells.
+# the sentence. Revisit when a report shows one. Forms that can also end a sentence are in the two patterns below.
 _SHORT_FORM_END_RE = re.compile(
-  r"\b(?:(?:[a-z]\.)*[a-z]|nr|vs|vers?|approx|appr|ca|pp|ref|min|max|mgmt|srv|cf|incl|excl|esp|resp|figs?|sec|art|ch|vol|ed|al|mrs?|ms|dr|"
+  r"\b(?:(?:[a-z]\.)*[a-z]|nr|vs|vers?|approx|appr|ca|cf|incl|excl|esp|resp|figs?|sec|art|ch|vol|ed|al|mrs?|ms|dr|"
   r"prof|st|jr|sr|inc|ltd|corp|co|dept|est|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
   rf"\.{_CLOSERS}$", re.I)
-_NUMBER_SIGN_END_RE = re.compile(rf"\bnos?\.{_CLOSERS}$", re.I)  # "host no. 4"; else the word "no"
-_MID_SENTENCE_END_RE = re.compile(rf"(?:\betc|\.\.)\.{_CLOSERS}$", re.I)  # ends one only before a capital letter
+_BEFORE_NUMBER_END_RE = re.compile(rf"\b(?:nos?|pp|ref|min|max)\.{_CLOSERS}$", re.I)  # "no. 4"; else a word
+# Ends a sentence only before a capital letter.
+_MID_SENTENCE_END_RE = re.compile(rf"\b(?:etc|mgmt|srv|env)\.{_CLOSERS}$", re.I)
 _LONG_WORD_END_RE = re.compile(r"[^\W\d_]{7}[.!?]$")  # too long for a short form
 _LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
 _LIST_NUMBER_END_RE = re.compile(r"(?:^|[:;,]\s+)\(?\d+[.)]$")
 _LIST_MARKER_RE = re.compile(r"(?:[-*+•–—]|#+|\(?(?:\d{1,3}|[a-z])[.)])\s+", re.I)
 _SENTENCE_START_RE = re.compile(rf"(?:{_LIST_MARKER_RE.pattern})?[\"'“‘«(\[*_`]*([^\W_])", re.I)
 _ENCLOSED_RE = re.compile(r"\([^()\n]*\)|\[[^\[\]\n]*\]|“[^”\n]*”|\"[^\"\n]*\"")
+_OPENING_MARK = {"”": "“", "’": "‘", "»": "«", ")": "(", "]": "[", '"': '"', "'": "'", "*": "*", "_": "_", "`": "`"}
+# What may precede a sentence: the start of the item, a line break, or a stop or colon, then perhaps a list marker.
+_SENTENCE_OPENING_RE = re.compile(rf"(?:^|\n|[.!?:]{_CLOSERS}\s)\s*(?:{_LIST_MARKER_RE.pattern})?$", re.I)
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
 _BLANK = rf"[^\S\n{_ITEM_JOINT}]"
 
@@ -717,14 +721,24 @@ def _has_content(text: str) -> bool:
   return bool(re.search(r"[^\W_]", _LIST_NUMBER_RE.sub(" ", text)))
 
 
+def _closes_a_whole_sentence(before_gap: str) -> bool:
+  """True when `before_gap` ends in a closing mark whose opening mark stands where a sentence starts."""
+  mark = _OPENING_MARK.get(before_gap[-1:])
+  if not mark:
+    return False
+  body = before_gap.rstrip("".join(_OPENING_MARK))
+  opened = body.rfind(mark)
+  return opened >= 0 and bool(_SENTENCE_OPENING_RE.search(body[:opened].rstrip("\"'“‘«([*_`")))
+
+
 def _removable_spans(item: str):
   """Yield `(start, end, next_start)` per sentence of one item, split only where a sentence surely ends.
 
   The check splits after every stop, which is harmless for finding a claim but would leave a piece of it when
   cutting. Here a stop or line break ends the sentence only if the text before it is not a short form or a list
   number, it is not inside brackets or quotes opened within the sentence, and the next text starts like a
-  sentence: with a capital letter, or right after the stop itself with a lower-case letter or a digit. Any other
-  place keeps both sides together, so that they are published or cut together.
+  sentence: with a capital letter, or with a lower-case letter or a digit after a bare stop or after a wholly
+  quoted or bracketed sentence. Any other place keeps both sides together, so that they are published or cut together.
   """
   groups = [m.span() for m in _ENCLOSED_RE.finditer(item)]
   start = 0
@@ -742,12 +756,13 @@ def _removable_spans(item: str):
       capital = bool(next_start) and next_start[1].isupper()
       listed = line_break and (before.rstrip().endswith((":", ";")) or _LIST_MARKER_RE.match(item, after))
       if not (capital or listed) and (
-        _MID_SENTENCE_END_RE.search(before) or _NUMBER_SIGN_END_RE.search(before) and item[after:after + 1].isdigit()
+        _MID_SENTENCE_END_RE.search(before) or _BEFORE_NUMBER_END_RE.search(before) and item[after:after + 1].isdigit()
       ):
         continue
       if not (
         capital or listed
-        or next_start and before.endswith((".", "!", "?"))  # not `the "Retry." message`
+        or next_start and _STOP_RE.search(before)
+        and (before.endswith((".", "!", "?")) or _closes_a_whole_sentence(item[:gap.start()]))  # not `the "Retry."`
         or _LONG_WORD_END_RE.search(before)
       ):
         continue

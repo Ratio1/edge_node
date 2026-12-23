@@ -393,8 +393,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       {"conclusion": "Attackers can bypass controls on approx. 3 services."},
       {"conclusion": "Attackers bypass FTP, etc. and take all data."},
       {"conclusion": "Attackers bypass FTP, etc. 3 services in all."},
-      {"conclusion": "The host is compromised... and all data was taken."},
       {"conclusion": "Attackers compromised the mgmt. console."},
+      {"conclusion": "Attackers bypass the login on the srv. and env. files."},
       {"conclusion": 'Attackers use the "Retry." message to bypass login.'},
       {"conclusion": "The host was compromised approx. two weeks ago."},
       {"conclusion": "The host is compromised via TLS. attackers bypass it."},
@@ -516,6 +516,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ("The host is compromised. 3 ports are open.", "3 ports are open."),
       ("The host is compromised via TLS. 3 ports are open.", "3 ports are open."),
       ("Risk is high. The host is compromised via TLS. nginx remains exposed.", "Risk is high. nginx remains exposed."),
+      ('"Login is open. The host is compromised." nginx is exposed.', '"Login is open. nginx is exposed.'),
+      ("The host is compromised after 5 min. Restrict access.", "Restrict access."),
       ("The host is compromised if the answer is no. restrict access.", "restrict access."),
       ("The host is compromised if the answer is no. Restrict access.", "Restrict access."),
       ("The host is compromised via TLS. nginx remains exposed.", "nginx remains exposed."),
@@ -540,6 +542,17 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
           result = self._kept(findings, overall_posture=text)
           self.assertEqual(result.sections.overall_posture, separator.join(p for p in parts if p != claim))
           self.assertEqual(_removed(result), [("overall_posture", claim)])
+
+  def test_a_wholly_quoted_or_bracketed_claim_is_removed_alone(self):
+    wrappers = ("\u201c{}\u201d", '"{}"', "({})", "**{}**")
+    for wrapper, other, before in itertools.product(
+        wrappers, ("Nginx is exposed.", "nginx is exposed.", "3 ports are open."), ("", "Risk is high. ", "- ")):
+      claim = wrapper.format("The host is compromised via TLS.")
+      text = f"{before}{claim} {other}"
+      with self.subTest(text=text):
+        result = self._kept(overall_posture=text)
+        self.assertEqual(result.sections.overall_posture, other if before == "- " else before + other)
+        self.assertEqual(_removed(result), [("overall_posture", (before if before == "- " else "") + claim)])
 
   def test_a_credential_is_published_and_stored_masked(self):
     result = self._kept(recommendation_summary=[
