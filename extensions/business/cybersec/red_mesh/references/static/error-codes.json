@@ -593,15 +593,8 @@
       "params": []
     },
     {
-      "code": "local_llm_api_request_timed_out",
-      "params": [
-        "provider"
-      ]
-    },
-    {
       "code": "local_llm_api_returned_status",
       "params": [
-        "details",
         "provider",
         "upstream_status"
       ]
@@ -838,16 +831,8 @@
       ]
     },
     {
-      "code": "remote_llm_provider_request_timed_out",
-      "params": [
-        "provider",
-        "remote_provider"
-      ]
-    },
-    {
       "code": "remote_llm_provider_returned_status",
       "params": [
-        "details",
         "provider",
         "remote_provider",
         "upstream_status"
@@ -1168,13 +1153,6 @@
     {
       "code": "unsupported_job_type",
       "params": []
-    },
-    {
-      "code": "unsupported_remote_llm_provider",
-      "params": [
-        "provider",
-        "remote_provider"
-      ]
     },
     {
       "code": "validation_error",

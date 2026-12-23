@@ -270,6 +270,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertEqual(mocked_post.call_args.args[0], "https://api.deepseek.com/chat/completions")
     self.assertEqual(mocked_post.call_args.kwargs["headers"]["Authorization"], "Bearer deepseek-secret")
     self.assertEqual(mocked_post.call_args.kwargs["json"]["model"], "deepseek-flash")
+    self.assertEqual(mocked_post.call_args.kwargs["json"]["thinking"], {"type": "disabled"})
 
   def test_analyze_scan_keeps_contract_with_local_provider_metadata(self):
     plugin = _make_plugin()
@@ -624,6 +625,14 @@ class LlmSettingsTests(unittest.TestCase):
     for card in ({"SEMAPHORED_KEYS": ["inference"]}, REMOTE_CARD):
       with self.subTest(card=sorted(card)):
         self.assertNotIn("SEMAPHORED_KEYS", str(_make_plugin(card, inference_env=None).logs))
+
+  def test_a_local_call_without_an_address_names_the_wiring_once(self):
+    for keys in ([], ["inference"]):
+      with self.subTest(keys=keys):
+        plugin = _make_plugin({"SEMAPHORED_KEYS": keys}, inference_env=None)
+        for _ in range(3):
+          self.assertEqual(plugin.chat(messages=MESSAGES)["error"], "local_llm_endpoint_missing")
+        self.assertEqual(sum("SEMAPHORED_KEYS" in line for line in plugin.logs), 1, plugin.logs)
 
   def test_local_address_never_uses_the_port_of_another_plugin(self):
     for env, expected in (

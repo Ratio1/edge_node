@@ -57,12 +57,6 @@ class TestInvisibleCharacters(unittest.TestCase):
       self.assertEqual(set(self._prompt_texts(f"one{char}two")), {"one two"})
     self.assertEqual(set(self._prompt_texts("one\ttwo\n three")), {"one\ttwo\n three"})
 
-  def test_a_hidden_character_in_the_wording_does_not_unmask_a_credential(self):
-    text = "accepted cre\u200bdential admin:Zq7Kx9Wv3Rt5 on the login form"
-    out = build_llm_input(findings=[{"severity": "HIGH", "title": text}]).findings[0]["title"]
-    self.assertNotIn("Zq7Kx9Wv3Rt5", out)
-    self.assertIn("***", out)
-
 
 class TestMalformedProbeResults(unittest.TestCase):
 

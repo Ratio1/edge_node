@@ -114,6 +114,9 @@ class _FakeOwner(LlmAgentMixin):
   def semaphore_get_env(self):
     return {"API_IP": "127.0.0.1", "API_PORT": "8080"}
 
+  def _semaphore_get_keys(self):
+    return ["llm_agent"]
+
   def _call_llm_agent_api(self, *, endpoint: str, method: str, payload: dict | None = None, **_options):
     if endpoint == "/status":
       return {"status": "ok", "config": self._agent_config}
@@ -365,10 +368,11 @@ class StructuredReportAdapterTests(unittest.TestCase):
 class _HttpOwner(LlmAgentMixin):
   """The real mixin, HTTP call included, on a plugin card."""
 
-  def __init__(self, card=None, env=None):
+  def __init__(self, card=None, env=None, semaphored_keys=("llm_agent",)):
     self._card = {"LLM_AGENT": {"ENABLED": True}} if card is None else card
     self.cfg_llm_agent = self._card["LLM_AGENT"]
-    self.env = {"API_IP": "127.0.0.1", "API_PORT": "8080"} if env is None else env
+    self.env = {"API_IP": "127.0.0.1", "API_HOST": "10.0.0.1", "API_PORT": "8080"} if env is None else env
+    self.semaphored_keys = list(semaphored_keys)
     self.logs = []
 
   def P(self, message, *_args, **_kwargs):
@@ -379,6 +383,9 @@ class _HttpOwner(LlmAgentMixin):
 
   def semaphore_get_env(self):
     return self.env
+
+  def _semaphore_get_keys(self):
+    return self.semaphored_keys
 
   def get_upstream_config(self):
     return self._card
@@ -575,10 +582,40 @@ class AgentHttpTests(unittest.TestCase):
 
   def test_an_ignored_key_is_warned_about_once(self):
     owner = _HttpOwner(card={"LLM_AGENT": {"ENABLED": True, "MODEL": "x"}, "LLM_API_RETRIES": 5})
-    owner._warn_ignored_llm_keys()
+    owner._check_llm_card()
     self.run_report(owner, _status(LOCAL_AGENT), [_reply()] * 3)
     warnings = [line for line in owner.logs if "is ignored" in line]
     self.assertEqual(len(warnings), 2, warnings)
+
+  def test_analysis_without_the_agent_semaphore_names_the_missing_setting_once(self):
+    old_card = {"LLM_AGENT": {"ENABLED": True}, "LLM_AGENT_API_PORT": 5083}
+    for card, keys, expected in (
+      (old_card, (), 1),
+      (old_card, ("llm_agent",), 0),  # wired, and the agent may still start
+      ({"LLM_AGENT": {"ENABLED": False}}, (), 0),
+    ):
+      with self.subTest(card=card, keys=keys):
+        owner = _HttpOwner(card=card, env={}, semaphored_keys=keys)
+        owner._check_llm_card()
+        owner._check_llm_card()
+        self.assertEqual(sum("SEMAPHORED_KEYS" in line for line in owner.logs), expected, owner.logs)
+
+  def test_an_agent_without_an_address_names_the_setting_in_the_stored_failure(self):
+    owner = _HttpOwner(env={})
+    out = self.run_report(owner, None, [])
+    self.assertIn("SEMAPHORED_KEYS", out["validation"]["errors"][0]["message"])
+    self.assertEqual(sum("SEMAPHORED_KEYS" in line for line in owner.logs), 1, owner.logs)
+
+  def test_a_block_that_is_not_an_object_is_warned_about_once_and_keeps_analysis_off(self):
+    for value, expected in (("true", 1), (True, 1), ([], 1), (None, 0), ({}, 0)):
+      with self.subTest(value=value):
+        owner = _HttpOwner(card={"LLM_AGENT": value})
+        owner.CONFIG = {}
+        owner._check_llm_card()
+        owner._check_llm_card()
+        self.assertEqual(sum('LLM_AGENT must be an object such as {"ENABLED": true}' in line for line in owner.logs),
+                         expected, owner.logs)
+        self.assertFalse(owner._get_llm_agent_config()["ENABLED"])
 
   def test_keys_set_only_for_this_node_are_named_once_and_count_as_the_card(self):
     owner = _HttpOwner(card={"LLM_AGENT": {}, "PER_NODE_CONFIG": {"byNode": {

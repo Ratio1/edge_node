@@ -71,7 +71,13 @@ LLM_CALL_TIMEOUT = "llm_call_timeout"
 LLM_PROVIDER_CHANGED = "llm_provider_changed"
 LLM_AGENT_UNREACHABLE = "llm_agent_unreachable"
 LLM_WINDOW_TOO_SMALL = "llm_window_too_small"
-FINAL_LLM_CODES = (LLM_CALL_TIMEOUT, LLM_PROVIDER_CHANGED, LLM_AGENT_UNREACHABLE, LLM_WINDOW_TOO_SMALL)
+# The agent's own codes for a remote key or account problem, which only the operator can solve.
+REMOTE_KEY_MISSING = "remote_llm_api_key_missing"
+REMOTE_PROVIDER_STATUS = "remote_llm_provider_returned_status"
+FINAL_LLM_CODES = (
+  LLM_CALL_TIMEOUT, LLM_PROVIDER_CHANGED, LLM_AGENT_UNREACHABLE, LLM_WINDOW_TOO_SMALL,
+  REMOTE_KEY_MISSING, REMOTE_PROVIDER_STATUS,
+)
 
 
 class LlmCallError(RuntimeError):

@@ -37,11 +37,6 @@ class NativeApiSemaphoreContractTests(unittest.TestCase):
       self.assertIn("self.semaphore_set_env('API_PORT', str(port))", source, relative_path)
       self.assertIn("self.semaphore_set_env('API_URL', 'http://{}:{}'.format(localhost_ip, port))", source, relative_path)
 
-  def test_redmesh_llm_agent_consumer_prefers_api_ip(self):
-    source = self._read("extensions/business/cybersec/red_mesh/mixins/redmesh_llm_agent.py")
-    self.assertIn("env.get('API_IP') or env.get('API_HOST')\n", source)
-    self.assertIn("port = env.get('API_PORT')\n", source)
-
 
 if __name__ == "__main__":
   unittest.main()

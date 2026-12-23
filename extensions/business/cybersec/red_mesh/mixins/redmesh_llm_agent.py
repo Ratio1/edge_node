@@ -2,7 +2,7 @@
 LLM Agent API Mixin for RedMesh Pentester.
 
 This mixin provides LLM integration methods for analyzing scan results
-via the RedMesh LLM Agent API (DeepSeek).
+via the RedMesh LLM Agent API.
 
 Usage:
   class PentesterApi01Plugin(_LlmAgentMixin, BasePlugin):
@@ -28,6 +28,8 @@ from ..services.llm_structured import (
   LLM_PROVIDER_CHANGED,
   PROVIDER_PATH_LOCAL,
   PROVIDER_PATH_REMOTE,
+  REMOTE_KEY_MISSING,
+  REMOTE_PROVIDER_STATUS,
   LlmCallError,
   build_response_format_for_prompt_profile,
   build_sized_local_input,
@@ -46,6 +48,12 @@ REMOTE_REPORT_CALLS = 2  # the report and one correction
 _NON_RETRYABLE_HTTP_STATUSES = {400, 401, 403, 404, 409, 410, 413, 422}
 _NON_RETRYABLE_PROVIDER_STATUSES = _NON_RETRYABLE_HTTP_STATUSES
 
+# The agent passes on these two statuses of the remote provider. Fixed texts: the provider's own can quote the key.
+_REMOTE_REJECTIONS = {
+  401: "The remote LLM provider rejected REMOTE_LLM_API_KEY",
+  402: "The remote LLM provider account has no balance",
+}
+
 
 class _RedMeshLlmAgentMixin(object):
   """
@@ -56,12 +64,12 @@ class _RedMeshLlmAgentMixin(object):
 
   And the following methods/attributes:
   - self.semaphore_get_env(): what the LLM Agent API publishes, its address included
+  - self._semaphore_get_keys(): the semaphores in SEMAPHORED_KEYS
   - self.get_upstream_config(): the plugin's own card, without inherited defaults
   - self._materialize_per_node_config(): the card with this node's PER_NODE_CONFIG applied
   - self.r1fs: R1FS instance
   - self.P(): logging method
   - self.Pd(): debug logging method
-  - self._get_aggregated_report(): report aggregation method
   """
 
   def __init__(self, **kwargs):
@@ -81,14 +89,21 @@ class _RedMeshLlmAgentMixin(object):
       self._llm_card_cache = (deepcopy(card), merged)
     return merged
 
-  def _warn_ignored_llm_keys(self) -> list[str]:
-    """Names of the card's LLM keys that have no effect; each one is logged once, without its value."""
-    ignored = ignored_llm_keys(self._llm_card())
-    warned = self.__dict__.setdefault("_warned_llm_keys", set())
-    for key in ignored:
-      if key not in warned:
-        warned.add(key)
-        self.P(f"Configuration key {key} is ignored. Delete it from the plugin configuration.", color='y')
+  def _check_llm_card(self) -> list[str]:
+    """Log each problem of the card's LLM settings once, without values. Return the names of the ignored keys."""
+    card = self._llm_card()
+    ignored = ignored_llm_keys(card)
+    problems = [f"Configuration key {key} is ignored. Delete it from the plugin configuration." for key in ignored]
+    if card.get("LLM_AGENT") is not None and not isinstance(card["LLM_AGENT"], dict):
+      problems.append('LLM_AGENT must be an object such as {"ENABLED": true}. AI analysis stays off.')
+    if self._get_llm_agent_config()["ENABLED"] and not self._semaphore_get_keys():
+      problems.append(
+        "SEMAPHORED_KEYS is not set, so AI analysis will fail. Set it to the semaphore of the LLM agent plugin.")
+    warned = self.__dict__.setdefault("_warned_llm_problems", set())
+    for problem in problems:
+      if problem not in warned:
+        warned.add(problem)
+        self.P(problem, color='y')
     return ignored
 
   def _get_llm_agent_address(self) -> tuple[str, int] | None:
@@ -231,6 +246,16 @@ class _RedMeshLlmAgentMixin(object):
             "error": LLM_PROVIDER_CHANGED, "detail": "The LLM provider changed during the analysis",
             "status": "api_request_error", "http_status": 409,
           }
+        if final.get("detail") == REMOTE_KEY_MISSING:
+          return {
+            "error": REMOTE_KEY_MISSING, "detail": "The LLM agent has no usable REMOTE_LLM_API_KEY",
+            "status": "config_error",
+          }
+        if final.get("detail") == REMOTE_PROVIDER_STATUS and response.status_code in _REMOTE_REJECTIONS:
+          return {
+            "error": REMOTE_PROVIDER_STATUS, "detail": _REMOTE_REJECTIONS[response.status_code],
+            "status": "provider_request_error", "http_status": response.status_code,
+          }
 
         result = {
           "error": "llm_agent_api_returned_status", "upstream_status": response.status_code, "detail": f"LLM Agent API returned status {response.status_code}",
@@ -318,7 +343,9 @@ class _RedMeshLlmAgentMixin(object):
   def _read_llm_agent_status(self, address: tuple[str, int] | None) -> dict:
     """The active settings from one `/status` call. Any failure is final: the provider is never guessed."""
     if address is None:
-      raise LlmCallError(LLM_AGENT_UNREACHABLE, "LLM Agent API publishes no address")
+      raise LlmCallError(
+        LLM_AGENT_UNREACHABLE,
+        "LLM Agent API publishes no address: check SEMAPHORED_KEYS and that the agent plugin is ready")
     response = self._call_llm_agent_api(endpoint="/status", method="GET", attempts=1, address=address)
     error = response.get("error")
     if error:
@@ -441,7 +468,7 @@ class _RedMeshLlmAgentMixin(object):
       return None
 
     started = time.monotonic()
-    ignored = self._warn_ignored_llm_keys()
+    ignored = self._check_llm_card()
     address = self._get_llm_agent_address()
     agent, model_name, output_limits, scan_summary = {}, "", (), {}
     response_format = None

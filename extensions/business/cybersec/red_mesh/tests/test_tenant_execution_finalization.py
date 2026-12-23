@@ -162,6 +162,9 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
   def semaphore_get_env(self):
     return {"API_IP": "provider.example", "API_PORT": "8080"}
 
+  def _semaphore_get_keys(self):
+    return ["llm_agent"]
+
   def get_upstream_config(self):
     return {"LLM_AGENT": self.cfg_llm_agent}
 
