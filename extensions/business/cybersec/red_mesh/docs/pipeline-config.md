@@ -25,12 +25,12 @@ Scan finishes
                              LLM_TIMEOUT_SECONDS: how long may one model call take?
        local  -> LLM_INFERENCE_API   MODEL_N_CTX: how much fits in one call?
        remote -> DeepSeek            REMOTE_LLM_MODEL, REMOTE_LLM_API_KEY
-  -> report, plus one log line with the values that were used
+  -> report, plus a log line with the values that were used
 ```
 
 The number of findings and the output length of a local report follow from the window. Hosts and ports come
-from the semaphores below. Each analysis logs one line, `LLM effective config`, with every active value, its
-source and the names of ignored keys.
+from the semaphores below. Each analysis logs a line, `LLM effective config`, with every active value, its
+source and the names of ignored keys. It is written again only when a later reply names another model.
 
 ### Wiring
 
