@@ -2112,6 +2112,65 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(self.state.public[pointer_key], recovered_intent)
     self.assertEqual(move["outcome"], "succeeded")
 
+  def test_restore_clears_expired_competing_reservation_without_target_intent(self):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary, contender = Coordinator(self.state), Coordinator(self.state)
+    for oracle, signer in ((primary, "primary"), (contender, "contender")):
+      oracle.configure(self.state, signer)
+      oracle.engine.web3_get_oracles = lambda: ["0xprimary", "0xcontender"]
+      oracle.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    self.coordinator = primary
+    move = self.move(["B"], "failed-primary-move")
+    hidden = {key: row for key, row in self.state.public.items() if key[0] == OPERATIONS_HKEY
+              and row["operation_id"] == move["operation_id"]}
+    for key in hidden:
+      del self.state.public[key]  # The contender and dAuth lag the first acceptance.
+    scope_key = "DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"
+    del self.state.secrets[scope_key][move["operation_id"]]
+    self.coordinator = contender
+    stalled = self.move(["C"], "offline-contender")
+    self.state.public.update(hidden)
+    self.state.secrets[scope_key][move["operation_id"]] = move["coordinator"]
+    self.coordinator = primary
+    records = primary._operation_records
+    with patch.object(primary, "_operation_records", side_effect=lambda **kw: {
+        key: row for key, row in records(**kw).items() if key != stalled["operation_id"]}):
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "retire", "stopped")
+      primary._advance_deployment_operation(move)
+      primary._advance_deployment_operation(move)  # Replication has yet to expose the contender to the primary.
+    report(self.state, move, "deploy", "failed")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "stopped")
+    primary._advance_deployment_operation(move)
+    self.state.now = stalled["deadline"] + 5
+    self.assertEqual(deployment_operation_phase(move), "restoring_previous")
+
+    with patch.dict(self.state.public):
+      report(self.state, stalled, "deploy", "ready")  # The worker can report before the dispatch snapshot reaches the oracle.
+      primary._advance_deployment_operation(move)
+      self.assertEqual(primary.commands[-1][1]["DEEPLOY_OPERATION"]["attempt"], "deploy")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(primary.commands[-1][1]["DEEPLOY_OPERATION"]["attempt"], "restore")
+    report(self.state, move, "restore", "ready")
+    primary._advance_deployment_operation(move)
+    primary._advance_deployment_operation(move)
+    self.assertEqual((move["outcome"], move["recovery"]), ("failed", "completed"))
+
+    # A later edit can publish while the losing coordinator is still offline.
+    self.running(move, "previous_configs")
+    reedit = self.move(["B"], "after-restore")
+    self.finalize(reedit)
+    self.assertEqual(reedit["outcome"], "succeeded")
+    request = dict(job_id=7, expected_revision=reedit["target_revision"], request_id="delete-after-restore")
+    self.assertIsNone(primary._find_request_operation(request, "owner", "delete"))
+    contender._advance_deployment_operation(stalled)
+    self.assertEqual(stalled["phase"], "completed")
+    self.assertEqual(contender.commands, [])
+
   def test_settings_on_signed_legacy_publication_keep_the_baseline_delete_writer(self):
     saved, cid = self.legacy()
     original = self.coordinator

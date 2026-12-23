@@ -530,13 +530,15 @@ def placement_restore_can_pass(plugin, operation, row):
     and (own_deadline, operation["operation_id"]) < (other_deadline, row["operation_id"]))
 
 
-def restored_placement_settlements(plugin, pointer, records):
-  """Find stalled contenders superseded by the exact completed restore.
+def restored_placement_settlements(plugin, pointer, records, *, exclude=None):
+  """Find stalled contenders superseded by a restore in signed publication history.
 
   Parameters
   ----------
   plugin, pointer, records
     Reading oracle, visible publication and authenticated snapshots for the same job.
+  exclude : str or None, optional
+    Current operation when only competing records can require settlement.
 
   Returns
   -------
@@ -548,7 +550,7 @@ def restored_placement_settlements(plugin, pointer, records):
   >>> restored_placement_settlements(None, {}, {})
   set()
   """
-  candidates = {source: row for source, row in records.items() if row.get("phase") != "completed"
+  candidates = {source: row for source, row in records.items() if source != exclude and row.get("phase") != "completed"
                 and row.get("predecessor_pointer_signature") and row.get("mutation") in (None, "scale_up")}
   if (not candidates or not _historical_operation_identity(pointer)
       or not plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
@@ -2121,7 +2123,7 @@ class _DeploymentOperationsMixin:
       pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", job_id)
       settled = restored_placement_settlements(self, pointer, {row["operation_id"]: row for row in records})
     if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent)
-           and record["operation_id"] not in settled
+           and record.get("operation_id") not in settled
            and not foreign_stateless_child(record, records, terminal=True) for record in records):
       raise DeploymentConflictError("A deployment operation or recovery is already active for this job.")
     return None
@@ -3530,12 +3532,14 @@ class _DeploymentOperationsMixin:
           history = self._ordinary_edit_history(operation["job_id"], operation["owner"], operation["app_id"], publication=prior)
         else:
           history = self._operation_records(job_id=operation["job_id"])
-        settled = restored_placement_settlements(self, pointer, history)
+        settled = restored_placement_settlements(self, pointer, history, exclude=operation["operation_id"])
         earlier = [row for source, row in history.items()
                    if source not in settled and source != operation["operation_id"]
                    and row.get("owner", "").lower() == operation["owner"].lower()]
-        if plan is not None and not permits_current_placement_edit(
-            self, operation, plan, prior, outstanding_handoffs(earlier), earlier):
+        unresolved = outstanding_handoffs(earlier)
+        if plan is None and unresolved:
+          return  # A terminal competing rollout can still have unconfirmed targets after its deadline.
+        if plan is not None and not permits_current_placement_edit(self, operation, plan, prior, unresolved, earlier):
           return  # Historical settlement can disappear or change between STOP and START.
         if any(conflicts_with_ordinary_placement(operation, row, pointer, include_preparation=False)
                and not foreign_stateless_child(row, earlier, terminal=True)
@@ -3949,7 +3953,8 @@ class _DeploymentOperationsMixin:
     if predecessor and operation.get("mutation") in (None, "scale_up") and phase in (
         "accepted", "waiting_for_readiness", "restoring_previous"):
       pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
-      if isinstance(pointer, dict) and pointer.get("EE_SIGN") != predecessor:
+      if (isinstance(pointer, dict) and pointer.get("EE_SIGN") != predecessor
+          and pointer.get("operation_id") != operation["operation_id"]):
         history = self._operation_records(job_id=operation["job_id"])
         history[operation["operation_id"]] = operation
         if operation["operation_id"] in restored_placement_settlements(self, pointer, history):
@@ -3989,7 +3994,7 @@ class _DeploymentOperationsMixin:
         competing = False
         if current_placement_edit or predecessor:
           pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
-          settled = restored_placement_settlements(self, pointer, history)
+          settled = restored_placement_settlements(self, pointer, history, exclude=operation["operation_id"])
           attempted = set(operation.get("retirement_dispatched_nodes", plan["previous_configs"])) | set(retired)
           if expired:
             # Only exact per-instance retirement can resume after the STOP retry window has ended.
@@ -4301,6 +4306,9 @@ class _DeploymentOperationsMixin:
     """
     # Preserve the last work phase so readers can distinguish restore readiness from stop evidence.
     phase = deployment_operation_phase(operation)
+    if phase == "restoring_previous" and "restore_dispatched_nodes" in operation:
+      # Only workers that could have received this operation's restore remain unresolved.
+      missing = set(missing).intersection(operation["restore_dispatched_nodes"])
     # Keep every affected worker in the signed snapshot so lagging replicas can report the same result.
     missing = sorted(missing)
     # This terminal event describes the unconfirmed evidence, without claiming a workload stopped.

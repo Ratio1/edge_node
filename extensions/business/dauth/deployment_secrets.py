@@ -778,7 +778,7 @@ class _DauthDeploymentSecretsMixin:
     lineage = self._accepted_fallback_lineage(job_id, operation, plan, records, latest, known) if fallback or offline_delete else {}
     for source, (row, _) in lineage.items():
       latest[source] = row  # A signed plan can recover the exact departed publisher after its replica disappears.
-    settled_placement = restored_placement_settlements(self, pointer, latest)
+    settled_placement = restored_placement_settlements(self, pointer, latest, exclude=operation["operation_id"])
     if fallback and any(
         row["operation_id"] not in (operation["operation_id"], fallback_parent.get("operation_id"))
         and row["operation_id"] not in settled_placement
@@ -1900,12 +1900,23 @@ class _DauthDeploymentSecretsMixin:
         exact_intent = replacing or (guarded and matches_placement_publication(self, operation, pointer, attempt))
         prior_cid = current.get("pipeline_cid") if isinstance(current, dict) else current
         # A partial write from any operation means the signed pointer alone cannot prove publication was untouched.
-        unchanged_bundle = (previous_write is None or (isinstance(previous_write, dict)
-                            and previous_write.get("pipeline_cid") == prior_cid
-                            and (not isinstance(current, dict) or (
-                              previous_write.get("operation_id") == current.get("operation_id")
-                              and previous_write.get("deployment_revision") == current.get("revision")))))
-        if (not started and exact_intent and unchanged_bundle
+        if isinstance(current, dict):
+          authenticated_prior = (current.get("job_id") == job_id and current.get("deleted") is False
+                                 and current.get("EE_SENDER") == current.get("coordinator")
+                                 and self.bc.verify(current, return_full_info=True, log_hash_sign_fails=False).valid)
+          unchanged_bundle = (isinstance(previous_write, dict) and previous_write.get("job_id") == job_id
+                              and previous_write.get("pipeline_cid") == prior_cid
+                              and previous_write.get("operation_id") == current.get("operation_id")
+                              and previous_write.get("coordinator") == current.get("coordinator")
+                              and previous_write.get("deployment_revision") == current.get("revision")
+                              and previous_write.get("deleted") is False
+                              and self.bc.verify(previous_write, return_full_info=True, log_hash_sign_fails=False).valid)
+        else:
+          authenticated_prior = prior_cid == operation.get("previous_pipeline_cid")  # The legacy format stored only the CID.
+          unchanged_bundle = (previous_write is None or (isinstance(previous_write, dict)
+                              and previous_write.get("operation_id") is None
+                              and previous_write.get("pipeline_cid") in (None, prior_cid)))
+        if (not started and exact_intent and authenticated_prior and unchanged_bundle
             and self.chainstore_hget(hkey=POINTERS, key=job_id) == current
             and self._load_dauth_job_secret_bundle(job_id) == previous_write):
           raise PublicationArtifactUnavailable("The unpublished deployment artifact is unavailable.")
