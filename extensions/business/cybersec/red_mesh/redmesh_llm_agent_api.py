@@ -16,9 +16,9 @@ Pipeline configuration example:
       "INSTANCES": [
         {
           "INSTANCE_ID": "llm_agent",
-          "PORT": 5050,
+          "SEMAPHORED_KEYS": ["<semaphore of the LLM_INFERENCE_API instance>"],
           "LLM_PROVIDER": "local",
-          "LOCAL_LLM_API_PORT": 5090
+          "LLM_TIMEOUT_SECONDS": 540
         }
       ]
     }
@@ -26,30 +26,43 @@ Pipeline configuration example:
 }
 ```
 
+LLM settings (each one is read on every call, so an edit needs no restart):
+- LLM_PROVIDER: "local" (default) or "remote"
+- LLM_TIMEOUT_SECONDS: limit of one model call, 60 to 900 seconds (default 540)
+- REMOTE_LLM_MODEL: remote model id
+- REMOTE_LLM_API_KEY: remote API key (secret)
+
+Any other LLM key is ignored with a warning. The address of the local LLM_INFERENCE_API
+and its context window come from its semaphore.
+
 Available Endpoints:
 - POST /chat - Chat completion via the selected provider
 - POST /analyze_scan - Analyze RedMesh scan results with LLM
 - GET /health - Health check with API key status
-- GET /status - Request metrics
+- GET /status - Request metrics and the active LLM settings
 
 Environment Variables:
 - LLM_API_TOKEN: optional bearer token for the local LLM_INFERENCE_API
-- REMOTE_LLM_API_KEY: API key for the selected remote provider
 """
 
 import json
+import re
 import requests
-import traceback
 
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlsplit, urlunsplit
+from concurrent.futures import Future
+from copy import deepcopy
+from functools import wraps
+from threading import Thread
+from time import monotonic
+from typing import Any, Dict, List, Optional, Tuple
+
+from urllib3.exceptions import HTTPError
 
 from naeural_core.business.default.web_app.fast_api_web_app import FastApiWebAppPlugin as BasePlugin
 
 from .constants import (
   LLM_API_STATUS_OK,
   LLM_API_STATUS_ERROR,
-  LLM_API_STATUS_TIMEOUT,
   LLM_ANALYSIS_SECURITY_ASSESSMENT,
   LLM_ANALYSIS_VULNERABILITY_SUMMARY,
   LLM_ANALYSIS_REMEDIATION_PLAN,
@@ -58,6 +71,52 @@ from .constants import (
 from .llm_input_builder import MAX_FINDINGS_INCLUDED, build_llm_input
 
 __VER__ = '0.1.0'
+
+DEFAULT_LLM_PROVIDER = "local"
+DEFAULT_LLM_TIMEOUT_SECONDS = 540
+MIN_LLM_TIMEOUT_SECONDS = 60
+# The inference engine terminates the model process after 1000 s per batch, and both HTTP
+# fronts on the way answer after 960 s. A model call must end before all of them.
+MAX_LLM_TIMEOUT_SECONDS = 900
+FRONT_REQUEST_TIMEOUT_SECONDS = 960
+CONNECT_TIMEOUT_SECONDS = 10
+# A completion is a few hundred kB at most.
+MAX_REPLY_BYTES = 16 * 1024 * 1024
+
+LOCAL_COMPLETION_PATH = "/create_chat_completion"
+LOCAL_API_TOKEN_ENV = "LLM_API_TOKEN"
+LOCAL_MAX_FINDINGS = 24
+# Same default and minimum as the inference engine applies to MODEL_N_CTX.
+DEFAULT_MODEL_N_CTX = 4096
+MIN_MODEL_N_CTX = 512
+# The most output tokens the inference API accepts in one request.
+MAX_LOCAL_OUTPUT_TOKENS = 4096
+
+# DeepSeek is the only remote adapter.
+REMOTE_PROVIDER = "deepseek"
+REMOTE_API_URL = "https://api.deepseek.com/chat/completions"
+DEFAULT_REMOTE_MODEL = "deepseek-flash"
+
+DEFAULT_TEMPERATURE = 0.7
+DEFAULT_MAX_TOKENS = 1024
+DEFAULT_TOP_P = 1.0
+
+# Ids of the report prompt profiles in services/llm_structured.py, per provider.
+PROMPT_PROFILES = {
+  "local": "local_cybersecqwen_quota_v1",
+  "remote": "remote_rich_v1",
+}
+
+LLM_CONFIG_KEYS = frozenset({
+  "LLM_PROVIDER", "LLM_TIMEOUT_SECONDS", "REMOTE_LLM_MODEL", "REMOTE_LLM_API_KEY",
+})
+# Keys that look like LLM settings of this plugin but do not have "LLM" in their name.
+OTHER_IGNORED_KEYS = frozenset({
+  "DEFAULT_MAX_TOKENS", "DEFAULT_TEMPERATURE", "DEFAULT_TOP_P", "MODEL_N_CTX",
+  "REQUEST_TIMEOUT", "REQUEST_TIMEOUT_SECONDS",
+})
+
+_UPSTREAM_TIMEOUT_TEXT = re.compile(r"Request timed out after\s+(\d+)?")
 
 _CONFIG = {
   **BasePlugin.CONFIG,
@@ -75,40 +134,13 @@ _CONFIG = {
   "API_TITLE": "RedMesh LLM Agent API",
   "API_SUMMARY": "Local API for RedMesh LLM integration.",
 
-  # Provider configuration. The default is local-only: no remote key is read
-  # and no remote request is made unless LLM_PROVIDER is explicitly set to
-  # "remote".
-  "LLM_PROVIDER": "local",
-
-  # Local LLM_INFERENCE_API configuration
-  "LOCAL_LLM_API_URL": None,
-  "LOCAL_LLM_API_HOST": "127.0.0.1",
-  "LOCAL_LLM_API_PORT": None,
-  "LOCAL_LLM_API_PATH": "/create_chat_completion",
-  "LOCAL_LLM_API_TOKEN": None,
-  "LOCAL_LLM_API_TOKEN_ENV": "LLM_API_TOKEN",
-  "LOCAL_LLM_MODEL": "CyberSecQwen-4B.Q4_K_M.gguf",
-  "LOCAL_LLM_MAX_TOKENS": 4096,
-  "LOCAL_LLM_MAX_FINDINGS": 24,
-
-  # Remote provider configuration. DeepSeek is currently the implemented
-  # adapter, but public configuration stays provider-neutral.
-  "REMOTE_LLM_PROVIDER": "deepseek",
-  "REMOTE_LLM_MODEL": "deepseek-chat",
-  "REMOTE_LLM_API_URL": "https://api.deepseek.com/chat/completions",
+  # The LLM settings. The default is local-only: no remote request is made unless
+  # LLM_PROVIDER is "remote". Every other LLM value is a constant or comes from the
+  # semaphore of the inference plugin.
+  "LLM_PROVIDER": DEFAULT_LLM_PROVIDER,
+  "LLM_TIMEOUT_SECONDS": DEFAULT_LLM_TIMEOUT_SECONDS,
+  "REMOTE_LLM_MODEL": DEFAULT_REMOTE_MODEL,
   "REMOTE_LLM_API_KEY": None,
-  "REMOTE_LLM_API_KEY_ENV": "REMOTE_LLM_API_KEY",
-
-  # Request defaults
-  "DEFAULT_TEMPERATURE": 0.7,
-  "DEFAULT_MAX_TOKENS": 1024,
-  "DEFAULT_TOP_P": 1.0,
-
-  # HTTP timeouts. RM-217: both stay above the Pentester API's LOCAL_STRUCTURED_CHUNK_TIMEOUT
-  # (270 s), or this API gives up before the chunk call does. REQUEST_TIMEOUT is the HTTP front
-  # (504 after it; naeural_core default 120), REQUEST_TIMEOUT_SECONDS the call to the model.
-  "REQUEST_TIMEOUT": 300,
-  "REQUEST_TIMEOUT_SECONDS": 300,
 
   # Debug/logging
   "REDMESH_VERBOSE": 10,
@@ -273,6 +305,67 @@ def _get_analysis_prompts(scan_type: str) -> dict:
 ANALYSIS_PROMPTS = _NETWORK_PROMPTS
 
 
+class _ReplyTooLargeError(requests.exceptions.RequestException):
+  """A model API sent more than MAX_REPLY_BYTES."""
+
+
+def _http_session(provider: str) -> requests.Session:
+  """Return a session that sends scan data and credentials to the configured address only."""
+  session = requests.Session()
+  # The local address is the LAN address of this node, which NO_PROXY rarely lists.
+  session.trust_env = provider == "remote"
+  # No request follows a redirect. With `allow_redirects=False`, `requests` would still read
+  # the whole body of the redirect, past the limits of `_send_model_request`.
+  session.get_redirect_target = lambda _response: None
+  return session
+
+
+def _send_model_request(
+    provider: str,
+    url: str,
+    headers: Dict[str, str],
+    payload: Dict,
+    limit_seconds: int,
+    deadline: float,
+) -> Tuple[int, bytes]:
+  """Send one model request and return the HTTP status and the body."""
+  timeout = (min(CONNECT_TIMEOUT_SECONDS, limit_seconds), limit_seconds)
+  with _http_session(provider) as session, \
+       session.post(url, headers=headers, json=payload, timeout=timeout, stream=True) as response:
+    body = bytearray()
+    # `read1` returns what has arrived, so a slow body cannot hide the deadline.
+    try:
+      while chunk := response.raw.read1(65536, decode_content=True):
+        body += chunk
+        if len(body) > MAX_REPLY_BYTES:
+          raise _ReplyTooLargeError()
+        if monotonic() >= deadline:
+          raise requests.exceptions.Timeout()
+    except (requests.exceptions.RequestException, HTTPError):
+      # A 504 is a timeout whatever its body holds. A cut body can end inside a number.
+      if response.status_code != 504:
+        raise
+      body.clear()
+    return response.status_code, bytes(body)
+
+
+def _checks_provider_in_extras(endpoint):
+  """
+  Check a `provider` that arrives as a keyword as the endpoint checks its own argument.
+
+  The HTTP front passes every declared argument by position and `extras` as keywords, so a
+  `provider` in `extras` would otherwise be a second value for that argument: a TypeError.
+  """
+  @wraps(endpoint)
+  def call(self, *args, **kwargs):
+    if "provider" in kwargs:
+      provider_changed = self._provider_changed_error(kwargs.pop("provider"), self._llm_settings())
+      if provider_changed is not None:
+        return provider_changed
+    return endpoint(self, *args, **kwargs)
+  return call
+
+
 class RedMeshLlmAgentApiPlugin(BasePlugin):
   """
   RedMesh LLM Agent API plugin.
@@ -285,10 +378,14 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
   ----------
   CONFIG : dict
     Plugin configuration merged with BasePlugin defaults.
-  _api_key : str or None
-    Remote LLM API key loaded from environment when the remote provider is selected.
-  _local_api_token : str or None
-    Optional local LLM_INFERENCE_API bearer token.
+  _local_model : str or None
+    Model name in the last local completion.
+  _config_warnings : set of str
+    Configuration warnings already logged.
+  _card : dict or None
+    Instance configuration that `_card_key_names` was read from.
+  _card_key_names : set of str
+    Names of the keys set for this node.
   _request_count : int
     Total number of API requests made.
   _error_count : int
@@ -299,27 +396,30 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
   def on_init(self):
     """Initialize plugin and validate selected provider configuration."""
     super(RedMeshLlmAgentApiPlugin, self).on_init()
-    self._provider = self._normalize_provider(self.cfg_llm_provider)
-    self._remote_provider = self._normalize_remote_provider(self.cfg_remote_llm_provider)
-    self._api_key = self._load_remote_api_key() if self._provider == "remote" else None
-    self._local_api_token = self._load_local_api_token() if self._provider == "local" else None
+    self._local_model = None
+    self._config_warnings = set()
+    self._card = None
+    self._card_key_names = set()
     self._request_count = 0
     self._error_count = 0
     self._last_request_time = None
 
-    if self._provider == "remote" and self._remote_provider != "deepseek":
-      self.P(f"WARNING: Unsupported remote LLM provider '{self._remote_provider}'.", color='r')
-    elif self._provider == "remote" and not self._api_key:
-      env_name = self.cfg_remote_llm_api_key_env or "REMOTE_LLM_API_KEY"
-      self.P(f"WARNING: Remote LLM API key not configured! Set the {env_name} environment variable.", color='r')
-    elif self._provider == "local":
-      self.P(f"RedMesh LLM Agent API initialized. Provider: local, model: {self.cfg_local_llm_model}")
-    else:
-      self.P(
-        "RedMesh LLM Agent API initialized. "
-        f"Provider: remote/{self._remote_provider}, model: {self._remote_model()}"
+    settings = self._llm_settings()
+    if settings["provider"] == "remote" and not self._remote_api_key():
+      self.P("WARNING: Remote LLM API key not configured! Set REMOTE_LLM_API_KEY.", color='r')
+    if settings["provider"] == "local" and not self.cfg_semaphored_keys:
+      self._warn_once(
+        "SEMAPHORED_KEYS is not set, so local LLM calls will fail. Set it to the semaphore of the inference plugin."
       )
+    self.P(
+      "RedMesh LLM Agent API initialized. "
+      f"Provider: {settings['provider']}, timeout: {settings['timeout_seconds_effective']}s"
+    )
     return
+
+  def get_request_timeout(self):
+    """Limit of the HTTP front: a constant that outlasts every allowed model call."""
+    return FRONT_REQUEST_TIMEOUT_SECONDS
 
   def _setup_semaphore_env(self):
     """Set semaphore environment variables for paired plugins."""
@@ -343,82 +443,135 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     """Override to return empty dict - no node metadata in responses."""
     return {}
 
-  def _load_remote_api_key(self) -> Optional[str]:
-    """
-    Load remote LLM API key from config or environment variable.
+  def _warn_once(self, message: str):
+    """Log a configuration warning the first time it applies."""
+    if message not in self._config_warnings:
+      self._config_warnings.add(message)
+      self.P(f"WARNING: {message}", color='y')
+    return
 
-    Priority:
-    1. REMOTE_LLM_API_KEY config parameter (direct)
-    2. Environment variable specified by REMOTE_LLM_API_KEY_ENV
+  def _card_keys(self) -> set:
+    """
+    Names of the keys set on this instance, including those set only for this node in
+    PER_NODE_CONFIG.
+
+    They come from the upstream configuration, because `cfg_*` also holds inherited
+    defaults such as REQUEST_TIMEOUT.
+    """
+    card = self.get_upstream_config() or {}
+    # Only after an edit: the framework logs each time it applies PER_NODE_CONFIG.
+    if card != self._card:
+      merged = self._materialize_per_node_config({str(key).upper(): value for key, value in card.items()})
+      self._card, self._card_key_names = deepcopy(card), set(merged)
+    return self._card_key_names
+
+  def _ignored_keys(self) -> List[str]:
+    """Return the LLM keys on the card that have no effect, and warn once about each."""
+    ignored = sorted(
+      key for key in self._card_keys()
+      if key in OTHER_IGNORED_KEYS or ("LLM" in key and key not in LLM_CONFIG_KEYS)
+    )
+    for key in ignored:
+      # The name only: the value can be a credential.
+      self._warn_once(f"Configuration key {key} is ignored. Delete it from the agent configuration.")
+    return ignored
+
+  def _provider_setting(self) -> Tuple[str, str]:
+    """Return the active provider and the source of that value."""
+    provider = str(self.cfg_llm_provider or "").strip().lower()
+    if provider not in PROMPT_PROFILES:
+      if provider:
+        self._warn_once(f"LLM_PROVIDER must be 'local' or 'remote'. Using '{DEFAULT_LLM_PROVIDER}'.")
+      return DEFAULT_LLM_PROVIDER, "default"
+    return provider, "card" if "LLM_PROVIDER" in self._card_keys() else "default"
+
+  def _timeout_setting(self) -> Tuple[float, int, str]:
+    """Return the requested and the effective model-call limit, and the source of the value."""
+    value = self.cfg_llm_timeout_seconds
+    if value is None or value == "":
+      return DEFAULT_LLM_TIMEOUT_SECONDS, DEFAULT_LLM_TIMEOUT_SECONDS, "default"
+    try:
+      if isinstance(value, bool):
+        raise ValueError("a flag is not a number of seconds")
+      seconds = float(value)
+      whole = int(seconds)
+      requested = whole if whole == seconds else seconds
+    except (TypeError, ValueError, OverflowError):
+      self._warn_once(f"LLM_TIMEOUT_SECONDS is not a number. Using {DEFAULT_LLM_TIMEOUT_SECONDS}.")
+      return DEFAULT_LLM_TIMEOUT_SECONDS, DEFAULT_LLM_TIMEOUT_SECONDS, "default"
+    effective = int(max(MIN_LLM_TIMEOUT_SECONDS, min(requested, MAX_LLM_TIMEOUT_SECONDS)))
+    if not MIN_LLM_TIMEOUT_SECONDS <= requested <= MAX_LLM_TIMEOUT_SECONDS:
+      self._warn_once(
+        f"LLM_TIMEOUT_SECONDS {requested} is outside {MIN_LLM_TIMEOUT_SECONDS} to "
+        f"{MAX_LLM_TIMEOUT_SECONDS}. Using {effective}."
+      )
+    return requested, effective, "card" if "LLM_TIMEOUT_SECONDS" in self._card_keys() else "default"
+
+  def _model_n_ctx_setting(self) -> Tuple[int, str]:
+    """Return the context window published by the inference plugin, or the engine default."""
+    try:
+      return max(MIN_MODEL_N_CTX, int(self.semaphore_get_env()["MODEL_N_CTX"])), "semaphore"
+    except (KeyError, TypeError, ValueError):
+      return DEFAULT_MODEL_N_CTX, "default"
+
+  def _llm_settings(self) -> Dict[str, Any]:
+    """
+    Read the active LLM settings. Each request calls this once, so an edit of the
+    configuration or a restart of the inference plugin applies to the next call.
 
     Returns
     -------
-    str or None
-      The API key if found, otherwise None.
+    dict
+      The fields that `/status` shows. It holds no secret.
     """
-    # First check if API key is provided directly in config
-    api_key = self.cfg_remote_llm_api_key
-    if api_key:
-      api_key = api_key.strip()
-      if api_key:
-        self.Pd("Using API key from config")
-        return api_key
-
-    # Fallback to environment variable
-    env_name = self.cfg_remote_llm_api_key_env or "REMOTE_LLM_API_KEY"
-    api_key = self.os_environ.get(env_name, None)
-    if api_key:
-      api_key = api_key.strip()
-      if api_key:
-        self.Pd(f"Using API key from environment variable {env_name}")
-        return api_key
-
-    return None
-
-  def _load_local_api_token(self) -> Optional[str]:
-    """Load optional local LLM_INFERENCE_API bearer token without logging it."""
-    token = self.cfg_local_llm_api_token
-    if token:
-      token = token.strip()
-      if token:
-        return token
-
-    env_name = self.cfg_local_llm_api_token_env
-    token = self.os_environ.get(env_name, None)
-    if token:
-      token = token.strip()
-      if token:
-        return token
-    return None
-
-  def _normalize_provider(self, provider: str) -> str:
-    provider = str(provider or "local").strip().lower()
-    if provider in {"local", "llm_inference_api", "llm-inference-api"}:
-      return "local"
+    provider, provider_source = self._provider_setting()
+    requested, effective, timeout_source = self._timeout_setting()
     if provider == "remote":
-      return "remote"
-    self.P(f"Unknown LLM provider '{provider}', falling back to local.", color='y')
-    return "local"
+      card_model = str(self.cfg_remote_llm_model or "").strip()
+      model = card_model or DEFAULT_REMOTE_MODEL
+      model_source = "card" if card_model and "REMOTE_LLM_MODEL" in self._card_keys() else "default"
+      model_n_ctx, window_source = None, "default"
+    else:
+      model, model_source = self._local_model, "default"
+      model_n_ctx, window_source = self._model_n_ctx_setting()
+    return {
+      "provider": provider,
+      "model": model,
+      "prompt_profile": PROMPT_PROFILES[provider],
+      "timeout_seconds_requested": requested,
+      "timeout_seconds_effective": effective,
+      "model_n_ctx": model_n_ctx,
+      "value_sources": {
+        "provider": provider_source,
+        "model": model_source,
+        "timeout_seconds": timeout_source,
+        "model_n_ctx": window_source,
+      },
+      "ignored_keys": self._ignored_keys(),
+    }
 
-  def _normalize_remote_provider(self, provider: str) -> str:
-    return str(provider or "deepseek").strip().lower() or "deepseek"
-
-  def _redact_url(self, url: Optional[str]) -> Optional[str]:
-    """Return a URL safe for status payloads and local calls.
-
-    Query strings and fragments are intentionally dropped because operators may
-    accidentally place tokens there while configuring LOCAL_LLM_API_URL.
+  def _usable_credential(self, name: str, value: Any) -> Optional[str]:
     """
-    if not url:
-      return url
-    try:
-      parsed = urlsplit(str(url))
-    except Exception:
-      return ""
-    netloc = parsed.hostname or ""
-    if parsed.port:
-      netloc = f"{netloc}:{parsed.port}"
-    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    Return a stripped credential, or None when it is empty or cannot be an HTTP header.
+
+    `requests` quotes a header it rejects in its error text, so an unusable value must
+    not reach it.
+    """
+    credential = str(value or "").strip()
+    if not credential:
+      return None
+    if not (credential.isascii() and credential.isprintable()):
+      self._warn_once(f"{name} has characters that an HTTP header cannot carry. It is not used.")
+      return None
+    return credential
+
+  def _remote_api_key(self) -> Optional[str]:
+    """Return the remote API key from the card."""
+    return self._usable_credential("REMOTE_LLM_API_KEY", self.cfg_remote_llm_api_key)
+
+  def _local_api_token(self) -> Optional[str]:
+    """Return the optional LLM_INFERENCE_API bearer token from the environment."""
+    return self._usable_credential(LOCAL_API_TOKEN_ENV, self.os_environ.get(LOCAL_API_TOKEN_ENV))
 
   def _sanitize_local_health(self, payload: Dict) -> Dict:
     """Allowlist local health fields before exposing them through RedMesh."""
@@ -431,87 +584,41 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         sanitized[key] = value
     return sanitized
 
-  def _selected_provider(self) -> str:
-    provider = getattr(self, "_provider", None)
-    if provider is None:
-      provider = self._normalize_provider(self.cfg_llm_provider)
-      self._provider = provider
-    return provider
-
-  def _selected_remote_provider(self) -> str:
-    provider = getattr(self, "_remote_provider", None)
-    if provider is None:
-      provider = self._normalize_remote_provider(self.cfg_remote_llm_provider)
-      self._remote_provider = provider
-    return provider
-
-  def _remote_model(self) -> str:
-    """Return the configured remote model."""
-    model = getattr(self, "cfg_remote_llm_model", None)
-    return str(model or "deepseek-chat").strip() or "deepseek-chat"
-
-  def _local_llm_url(self, path: Optional[str] = None) -> Optional[str]:
-    explicit_url = self.cfg_local_llm_api_url
-    endpoint = path if path is not None else self.cfg_local_llm_api_path
-    endpoint = str(endpoint or "/create_chat_completion").strip()
-    if not endpoint.startswith("/"):
-      endpoint = "/" + endpoint
-
-    if explicit_url:
-      url = str(self._redact_url(explicit_url)).rstrip("/")
-      if url.endswith(endpoint):
-        return url
-      return url + endpoint
-
-    port = self.cfg_local_llm_api_port
-    if not port:
-      return None
-    host = self.cfg_local_llm_api_host or "127.0.0.1"
-    return f"http://{host}:{int(port)}{endpoint}"
-
   def _local_llm_base_url(self) -> Optional[str]:
-    explicit_url = self.cfg_local_llm_api_url
-    if explicit_url:
-      # LOCAL_LLM_API_URL may include the completion path. Strip the configured
-      # path when deriving the health endpoint base.
-      url = str(self._redact_url(explicit_url)).rstrip("/")
-      path = str(self.cfg_local_llm_api_path or "").strip("/")
-      suffix = "/" + path if path else ""
-      if suffix and url.endswith(suffix):
-        return url[:-len(suffix)]
-      return url
+    """
+    Return the address that the inference plugin publishes in its semaphore.
 
-    port = self.cfg_local_llm_api_port
-    if not port:
-      return None
-    host = self.cfg_local_llm_api_host or "127.0.0.1"
-    return f"http://{host}:{int(port)}"
+    None when SEMAPHORED_KEYS is not wired or the inference plugin is not ready. This
+    only reads shared memory: it never waits, so it does not delay this plugin.
+
+    PORT and HOST are never read. The variables of all wired semaphores are merged, and
+    these names can belong to another plugin, which would receive scan data and the token.
+    """
+    env = self.semaphore_get_env()
+    host = env.get("API_IP") or env.get("API_HOST")
+    port = env.get("API_PORT")
+    return f"http://{host}:{port}" if host and port else None
 
   def _local_headers(self) -> Dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    token = getattr(self, "_local_api_token", None)
+    token = self._local_api_token()
     if token:
       headers["Authorization"] = f"Bearer {token}"
     return headers
 
-  def _bounded_local_max_tokens(self, value: Optional[int]) -> int:
-    default_value = int(self.cfg_default_max_tokens or 1024)
-    try:
-      requested = int(value if value is not None else default_value)
-    except (TypeError, ValueError):
-      requested = default_value
-    try:
-      upper = int(self.cfg_local_llm_max_tokens or 4096)
-    except (TypeError, ValueError):
-      upper = 4096
-    return max(16, min(requested, upper))
+  def _bounded_local_max_tokens(self, value: Optional[int], model_n_ctx: int) -> int:
+    """
+    Bound the output of a local request to the largest output share of the window.
 
-  def _local_max_findings(self) -> int:
+    A local report uses 1/8, 3/16 and 3/16 of the window for its three chunks. The rest
+    of the window holds the prompt.
+    """
     try:
-      configured = int(getattr(self, "cfg_local_llm_max_findings", 24) or 24)
+      requested = int(value if value is not None else DEFAULT_MAX_TOKENS)
     except (TypeError, ValueError):
-      configured = 24
-    return max(1, min(configured, MAX_FINDINGS_INCLUDED))
+      requested = DEFAULT_MAX_TOKENS
+    upper = min(model_n_ctx * 3 // 16, MAX_LOCAL_OUTPUT_TOKENS)
+    return max(16, min(requested, upper))
 
   def _normalize_finding_for_llm(self, finding: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(finding, dict):
@@ -603,7 +710,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     return findings
 
   def _build_llm_scan_context(self, scan_results: Dict[str, Any], provider: str) -> Dict[str, Any]:
-    max_findings = self._local_max_findings() if provider == "local" else MAX_FINDINGS_INCLUDED
+    max_findings = LOCAL_MAX_FINDINGS if provider == "local" else MAX_FINDINGS_INCLUDED
     llm_input = build_llm_input(
       findings=self._collect_findings_for_llm(scan_results),
       aggregated_report=scan_results,
@@ -626,7 +733,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
   def _build_deepseek_request(
       self,
       messages: List[Dict],
-      model: Optional[str] = None,
+      model: str,
       temperature: Optional[float] = None,
       max_tokens: Optional[int] = None,
       top_p: Optional[float] = None,
@@ -639,8 +746,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     ----------
     messages : list of dict
       Chat messages in OpenAI format.
-    model : str, optional
-      Model name override.
+    model : str
+      Remote model id.
     temperature : float, optional
       Sampling temperature override.
     max_tokens : int, optional
@@ -654,11 +761,11 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       DeepSeek API request payload.
     """
     payload = {
-      "model": model or self._remote_model(),
+      "model": model,
       "messages": messages,
-      "temperature": temperature if temperature is not None else self.cfg_default_temperature,
-      "max_tokens": max_tokens if max_tokens is not None else self.cfg_default_max_tokens,
-      "top_p": top_p if top_p is not None else self.cfg_default_top_p,
+      "temperature": temperature if temperature is not None else DEFAULT_TEMPERATURE,
+      "max_tokens": max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS,
+      "top_p": top_p if top_p is not None else DEFAULT_TOP_P,
       "stream": False,
     }
     if response_format is not None:
@@ -668,6 +775,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
   def _build_local_request(
       self,
       messages: List[Dict],
+      model_n_ctx: int,
       model: Optional[str] = None,
       temperature: Optional[float] = None,
       max_tokens: Optional[int] = None,
@@ -677,12 +785,12 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     """Build the payload expected by LLM_INFERENCE_API."""
     payload = {
       "messages": messages,
-      "temperature": temperature if temperature is not None else self.cfg_default_temperature,
-      "max_tokens": self._bounded_local_max_tokens(max_tokens),
-      "top_p": top_p if top_p is not None else self.cfg_default_top_p,
+      "temperature": temperature if temperature is not None else DEFAULT_TEMPERATURE,
+      "max_tokens": self._bounded_local_max_tokens(max_tokens, model_n_ctx),
+      "top_p": top_p if top_p is not None else DEFAULT_TOP_P,
       "metadata": {
         "source": "redmesh_llm_agent_api",
-        "requested_model": model or self.cfg_local_llm_model,
+        "requested_model": model,
       },
     }
     if response_format is not None:
@@ -710,7 +818,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       return self._extract_assistant_content(full_output)
     return None
 
-  def _normalize_chat_response(self, response: Dict, fallback_model: Optional[str] = None) -> Dict:
+  def _normalize_chat_response(self, response: Dict, provider: str, fallback_model: Optional[str] = None) -> Dict:
     """Normalize provider output to the OpenAI-like shape RedMesh already consumes."""
     if isinstance(response, dict) and "result" in response and isinstance(response["result"], dict):
       response = response["result"]
@@ -722,14 +830,22 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       }
 
     if "error" in response:
-      return response
+      # The text is neither logged nor returned: it can quote the credential or the prompt.
+      self._error_count += 1
+      detail = f"The {provider} LLM API returned an error in a success reply"
+      self.P(detail, color='r')
+      return {
+        "error": "llm_request_failed", "detail": detail,
+        "status": LLM_API_STATUS_ERROR,
+        "provider": provider,
+      }
 
     content = self._extract_assistant_content(response)
     if content is None:
       return {
         "error": "llm_empty_response", "detail": "LLM provider response did not contain assistant content",
         "status": LLM_API_STATUS_ERROR,
-        "provider": self._selected_provider(),
+        "provider": provider,
       }
 
     if "choices" in response and isinstance(response.get("choices"), list):
@@ -752,11 +868,128 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         ],
         "usage": response.get("usage", {}),
       }
-    normalized.setdefault("provider", self._selected_provider())
-    normalized.setdefault("model", fallback_model or normalized.get("model"))
+    normalized.setdefault("provider", provider)
+    if not normalized.get("model"):
+      normalized["model"] = response.get("MODEL_NAME") or fallback_model
     return normalized
 
-  def _call_deepseek_api(self, payload: Dict) -> Dict:
+  def _timeout_error(self, detail: str, limit_seconds: Optional[int]) -> Dict:
+    """Build the final error of a model call that ran out of time."""
+    self._error_count += 1
+    self.P(detail, color='r')
+    return {
+      "status_code": 504,
+      "error": {"code": "llm_call_timeout", "detail": detail, "limit_seconds": limit_seconds},
+    }
+
+  @staticmethod
+  def _find_upstream_timeout(status_code: int, body: Any) -> Tuple[bool, Optional[int]]:
+    """
+    Tell whether an upstream reply reports a timeout, and after how many seconds.
+
+    LLM_INFERENCE_API reports its own limit as HTTP 200 or 500 with a nested error. Only
+    the error fields are searched: model output can quote the same text.
+
+    Returns
+    -------
+    tuple of (bool, int or None)
+      The limit is None when the reply does not name it.
+    """
+    timed_out = status_code == 504
+    pending = [body]
+    while pending:
+      node = pending.pop()
+      if isinstance(node, str):
+        match = _UPSTREAM_TIMEOUT_TEXT.search(node)
+        if match:
+          return True, int(match.group(1)) if match.group(1) else None
+      elif isinstance(node, dict):
+        timed_out = timed_out or node.get("status") == "timeout" or node.get("status_code") == 504
+        pending.extend((node.get("error"), node.get("detail")))
+        if isinstance(node.get("result"), dict):
+          pending.append(node["result"])
+    return timed_out, None
+
+  def _post_model_call(
+      self,
+      provider: str,
+      url: str,
+      headers: Dict[str, str],
+      payload: Dict,
+      limit_seconds: int,
+  ) -> Tuple[Optional[int], Any, Optional[Dict]]:
+    """
+    Send one model call and cut it at `limit_seconds`.
+
+    Returns
+    -------
+    tuple of (int or None, any, dict or None)
+      HTTP status, decoded body and error. The error is set for a timeout or a failed
+      request, and the other two values then have no meaning.
+    """
+    source = {"provider": provider}
+    if provider == "remote":
+      source["remote_provider"] = REMOTE_PROVIDER
+    deadline = monotonic() + limit_seconds
+    reply = Future()
+
+    def send():
+      try:
+        reply.set_result(_send_model_request(provider, url, headers, payload, limit_seconds, deadline))
+      except Exception as exc:
+        reply.set_exception(exc)
+
+    # The timeout of `requests` restarts with each received byte, so the call runs in a thread
+    # and this one waits for it until the deadline.
+    # simplicity: a thread left behind ends with the next byte of the body, or after one more
+    # limit without any; response headers sent byte by byte can hold it longer. Revisit when a
+    # provider does that.
+    Thread(target=send, name="redmesh-llm-call", daemon=True).start()
+    try:
+      status_code, content = reply.result(timeout=max(0, deadline - monotonic()))
+    except Exception as e:
+      if monotonic() >= deadline:
+        return None, None, self._timeout_error(
+          f"The {provider} model call was stopped at the agent's limit, LLM_TIMEOUT_SECONDS "
+          f"({limit_seconds} seconds).",
+          limit_seconds,
+        )
+      self._error_count += 1
+      # The type only: the text can hold a proxy URL with credentials.
+      failure = {"detail": f"The {provider} LLM request failed: {type(e).__name__}", "status": LLM_API_STATUS_ERROR}
+      self.P(failure["detail"], color='r')
+      if isinstance(e, (requests.exceptions.RequestException, HTTPError)):
+        return None, None, {"error": "llm_request_failed", **failure, **source}
+      return None, None, {"error": "unexpected_error", **failure, **source}
+
+    body = content.decode("utf-8", errors="replace")
+    try:
+      body = json.loads(body)
+    except (ValueError, RecursionError):
+      pass
+
+    timed_out, upstream_limit = self._find_upstream_timeout(status_code, body)
+    if timed_out:
+      after = f" after {upstream_limit} seconds" if upstream_limit is not None else ""
+      if provider == "remote":
+        detail = f"The remote LLM provider timed out{after}."
+      else:
+        detail = (
+          f"The inference API stopped the model call{after}, at the REQUEST_TIMEOUT of the inference card, "
+          f"before the agent's limit of {limit_seconds} seconds. "
+          f"Set the inference REQUEST_TIMEOUT to {FRONT_REQUEST_TIMEOUT_SECONDS}."
+        )
+      return None, None, self._timeout_error(detail, upstream_limit)
+    if status_code != 200:
+      # The body is neither logged nor returned: a provider can quote the credential in it.
+      self._error_count += 1
+      self.P(f"The {provider} LLM API returned status {status_code}", color='r')
+    elif not isinstance(body, dict):
+      self._error_count += 1
+      self.P(f"The {provider} LLM API returned a reply that is not a JSON object", color='r')
+    return status_code, body, None
+
+  def _call_deepseek_api(self, payload: Dict, limit_seconds: int) -> Dict:
     """
     Execute HTTP request to DeepSeek API.
 
@@ -764,170 +997,89 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     ----------
     payload : dict
       Request payload for DeepSeek API.
+    limit_seconds : int
+      Limit of the call.
 
     Returns
     -------
     dict
       API response or error object.
     """
-    self._request_count += 1
-    self._last_request_time = self.time()
-
-    if not self._api_key:
+    api_key = self._remote_api_key()
+    if not api_key:
       self._error_count += 1
       return {
         "error": "remote_llm_api_key_missing", "detail": "Remote LLM API key not configured",
         "status": LLM_API_STATUS_ERROR,
         "provider": "remote",
-        "remote_provider": self._selected_remote_provider(),
+        "remote_provider": REMOTE_PROVIDER,
       }
 
     headers = {
       "Content-Type": "application/json",
-      "Authorization": f"Bearer {self._api_key}"
+      "Authorization": f"Bearer {api_key}"
     }
-
-    try:
-      self.Pd(f"Calling DeepSeek remote adapter: {self.cfg_remote_llm_api_url}")
-      response = requests.post(
-        self.cfg_remote_llm_api_url,
-        headers=headers,
-        json=payload,
-        timeout=self.cfg_request_timeout_seconds
-      )
-
-      if response.status_code != 200:
-        self._error_count += 1
-        error_detail = response.text
-        try:
-          error_detail = response.json()
-        except Exception:
-          pass
-        return {
-          "error": "remote_llm_provider_returned_status", "upstream_status": response.status_code, "detail": f"Remote LLM provider returned status {response.status_code}",
-          "status": LLM_API_STATUS_ERROR,
-          "provider": "remote",
-          "remote_provider": self._selected_remote_provider(),
-          "details": error_detail,
-        }
-
-      return response.json()
-
-    except requests.exceptions.Timeout:
-      self._error_count += 1
-      self.P("Remote LLM provider request timed out", color='r')
+    self.Pd(f"Calling DeepSeek remote adapter: {REMOTE_API_URL}")
+    status_code, body, error = self._post_model_call("remote", REMOTE_API_URL, headers, payload, limit_seconds)
+    if error is not None:
+      return error
+    if status_code != 200:
       return {
-        "error": "remote_llm_provider_request_timed_out", "detail": "Remote LLM provider request timed out",
-        "status": LLM_API_STATUS_TIMEOUT,
-        "provider": "remote",
-        "remote_provider": self._selected_remote_provider(),
-      }
-    except requests.exceptions.RequestException as e:
-      self._error_count += 1
-      self.P(f"Remote LLM provider request failed: {e}", color='r')
-      return {
-        "error": "llm_request_failed", "detail": str(e),
+        "error": "remote_llm_provider_returned_status", "upstream_status": status_code, "detail": f"Remote LLM provider returned status {status_code}",
         "status": LLM_API_STATUS_ERROR,
         "provider": "remote",
-        "remote_provider": self._selected_remote_provider(),
+        "remote_provider": REMOTE_PROVIDER,
       }
-    except Exception as e:
-      self._error_count += 1
-      self.P(f"Unexpected error calling remote LLM provider: {e}\n{traceback.format_exc()}", color='r')
-      return {
-        "error": "unexpected_error", "detail": f"Unexpected error: {e}",
-        "status": LLM_API_STATUS_ERROR,
-        "provider": "remote",
-        "remote_provider": self._selected_remote_provider(),
-      }
+    response = self._normalize_chat_response(body, provider="remote", fallback_model=payload["model"])
+    response.setdefault("provider", "remote")
+    response.setdefault("remote_provider", REMOTE_PROVIDER)
+    return response
 
-  def _call_local_llm_api(self, payload: Dict) -> Dict:
+  def _call_local_llm_api(self, payload: Dict, limit_seconds: int) -> Dict:
     """Execute HTTP request to local LLM_INFERENCE_API."""
-    self._request_count += 1
-    self._last_request_time = self.time()
-
-    url = self._local_llm_url()
-    if not url:
+    base_url = self._local_llm_base_url()
+    if not base_url:
       self._error_count += 1
       return {
-        "error": "local_llm_endpoint_missing", "detail": "Local LLM API port or URL not configured",
+        "error": "local_llm_endpoint_missing", "detail": "The inference semaphore gives no address: check SEMAPHORED_KEYS and that the inference plugin is ready",
         "status": "config_error",
         "provider": "local",
       }
-    try:
-      self.Pd(f"Calling local LLM API: {url}")
-      response = requests.post(
-        url,
-        headers=self._local_headers(),
-        json=payload,
-        timeout=self.cfg_request_timeout_seconds
-      )
-
-      if response.status_code != 200:
-        self._error_count += 1
-        error_detail = response.text
-        try:
-          error_detail = response.json()
-        except Exception:
-          pass
-        return {
-          "error": "local_llm_api_returned_status", "upstream_status": response.status_code, "detail": f"Local LLM API returned status {response.status_code}",
-          "status": LLM_API_STATUS_ERROR,
-          "provider": "local",
-          "details": error_detail,
-          "provider_status": response.status_code,
-        }
-
-      return self._normalize_chat_response(
-        response.json(),
-        fallback_model=self.cfg_local_llm_model,
-      )
-
-    except requests.exceptions.Timeout:
-      self._error_count += 1
-      self.P("Local LLM API request timed out", color='r')
+    url = base_url + LOCAL_COMPLETION_PATH
+    self.Pd(f"Calling local LLM API: {url}")
+    status_code, body, error = self._post_model_call("local", url, self._local_headers(), payload, limit_seconds)
+    if error is not None:
+      return error
+    if status_code != 200:
       return {
-        "error": "local_llm_api_request_timed_out", "detail": "Local LLM API request timed out",
-        "status": LLM_API_STATUS_TIMEOUT,
-        "provider": "local",
-      }
-    except requests.exceptions.RequestException as e:
-      self._error_count += 1
-      self.P(f"Local LLM API request failed: {e}", color='r')
-      return {
-        "error": "llm_request_failed", "detail": str(e),
+        "error": "local_llm_api_returned_status", "upstream_status": status_code, "detail": f"Local LLM API returned status {status_code}",
         "status": LLM_API_STATUS_ERROR,
         "provider": "local",
+        "provider_status": status_code,
       }
-    except Exception as e:
-      self._error_count += 1
-      self.P(f"Unexpected error calling local LLM API: {e}\n{traceback.format_exc()}", color='r')
-      return {
-        "error": "unexpected_error", "detail": f"Unexpected error: {e}",
-        "status": LLM_API_STATUS_ERROR,
-        "provider": "local",
-      }
+    response = self._normalize_chat_response(body, provider="local")
+    if "error" not in response and response.get("model"):
+      self._local_model = response["model"]
+    return response
 
-  def _call_provider_api(self, payload: Dict) -> Dict:
-    provider = self._selected_provider()
-    if provider == "remote":
-      remote_provider = self._selected_remote_provider()
-      if remote_provider != "deepseek":
-        self._error_count += 1
-        return {
-          "error": "unsupported_remote_llm_provider", "detail": f"Unsupported remote LLM provider '{remote_provider}'",
-          "status": "config_error",
-          "provider": "remote",
-          "remote_provider": remote_provider,
-        }
-      response = self._normalize_chat_response(
-        self._call_deepseek_api(payload),
-        fallback_model=self._remote_model(),
-      )
-      response.setdefault("provider", "remote")
-      response.setdefault("remote_provider", remote_provider)
-      return response
-    return self._call_local_llm_api(payload)
+  def _call_provider_api(self, payload: Dict, settings: Dict[str, Any]) -> Dict:
+    self._request_count += 1
+    self._last_request_time = self.time()
+    call = self._call_deepseek_api if settings["provider"] == "remote" else self._call_local_llm_api
+    return call(payload, settings["timeout_seconds_effective"])
+
+  @staticmethod
+  def _provider_changed_error(provider: Optional[str], settings: Dict[str, Any]) -> Optional[Dict]:
+    """Return a 409 when the request was prepared for a provider that is not the active one."""
+    if provider is None or provider == settings["provider"]:
+      return None
+    return {
+      "status_code": 409,
+      "error": {
+        "code": "llm_provider_changed",
+        "detail": f"The active LLM provider is '{settings['provider']}', not the one this request was prepared for.",
+      },
+    }
 
   def _validate_messages(self, messages: List[Dict]) -> Optional[str]:
     """
@@ -973,7 +1125,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     dict
       Health status including API key presence and metrics.
     """
-    provider = self._selected_provider()
+    settings = self._llm_settings()
+    provider = settings["provider"]
     base = {
       "status": LLM_API_STATUS_OK,
       "provider": provider,
@@ -981,43 +1134,32 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       "version": __VER__,
     }
     if provider == "remote":
-      remote_provider = self._selected_remote_provider()
       return {
         **base,
-        "remote_provider": remote_provider,
-        "api_key_configured": self._api_key is not None,
-        "model": self._remote_model(),
-        "api_url": self._redact_url(self.cfg_remote_llm_api_url),
-        **(
-          {
-            "status": "config_error",
-            "error": "unsupported_remote_llm_provider", "remote_provider": remote_provider, "detail": f"Unsupported remote LLM provider '{remote_provider}'",
-          }
-          if remote_provider != "deepseek" else {}
-        ),
+        "remote_provider": REMOTE_PROVIDER,
+        "api_key_configured": self._remote_api_key() is not None,
+        "model": settings["model"],
+        "api_url": REMOTE_API_URL,
       }
 
     local_base_url = self._local_llm_base_url()
     local_status = {
       **base,
-      "auth_token_configured": self._local_api_token is not None,
-      "model": self.cfg_local_llm_model,
-      "api_url": self._redact_url(local_base_url),
+      "auth_token_configured": self._local_api_token() is not None,
+      "model": settings["model"],
+      "api_url": local_base_url,
       "available": False,
     }
     if not local_base_url:
       return {
         **local_status,
         "status": "config_error",
-        "error": "local_llm_endpoint_missing", "detail": "Local LLM API port or URL not configured",
+        "error": "local_llm_endpoint_missing", "detail": "The inference semaphore gives no address: check SEMAPHORED_KEYS and that the inference plugin is ready",
       }
 
     try:
-      response = requests.get(
-        local_base_url.rstrip("/") + "/health",
-        headers=self._local_headers(),
-        timeout=5,
-      )
+      with _http_session("local") as session:
+        response = session.get(local_base_url + "/health", headers=self._local_headers(), timeout=5)
       local_status["provider_status"] = response.status_code
       local_status["available"] = response.status_code == 200
       if response.status_code == 200:
@@ -1041,13 +1183,15 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
   @BasePlugin.endpoint(method="GET")
   def status(self) -> Dict:
     """
-    Get detailed API status including request metrics.
+    Get request metrics and the active LLM settings. It makes no model call.
 
     Returns
     -------
     dict
       Status with request counts and configuration.
     """
+    settings = self._llm_settings()
+    is_remote = settings["provider"] == "remote"
     return {
       "status": LLM_API_STATUS_OK,
       "metrics": {
@@ -1060,24 +1204,17 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "last_request_time": self._last_request_time,
       },
       "config": {
-        "provider": self._selected_provider(),
-        "remote_provider": (
-          self._selected_remote_provider()
-          if self._selected_provider() == "remote" else None
-        ),
-        "model": self.cfg_local_llm_model if self._selected_provider() == "local" else self._remote_model(),
-        "api_url": (
-          self._redact_url(self._local_llm_base_url())
-          if self._selected_provider() == "local"
-          else self._redact_url(self.cfg_remote_llm_api_url)
-        ),
-        "default_temperature": self.cfg_default_temperature,
-        "default_max_tokens": self.cfg_default_max_tokens,
-        "timeout_seconds": self.cfg_request_timeout_seconds,
+        **settings,
+        "remote_provider": REMOTE_PROVIDER if is_remote else None,
+        "api_url": REMOTE_API_URL if is_remote else self._local_llm_base_url(),
+        "default_temperature": DEFAULT_TEMPERATURE,
+        "default_max_tokens": DEFAULT_MAX_TOKENS,
+        "timeout_seconds": settings["timeout_seconds_effective"],
       },
     }
 
   @BasePlugin.endpoint(method="POST")
+  @_checks_provider_in_extras
   def chat(
       self,
       messages: List[Dict[str, Any]],
@@ -1086,6 +1223,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       max_tokens: Optional[int] = None,
       top_p: Optional[float] = None,
       response_format: Optional[Dict[str, Any]] = None,
+      provider: Optional[str] = None,
       **kwargs
   ) -> Dict:
     """
@@ -1096,7 +1234,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     messages : list of dict
       Chat messages in OpenAI format: [{"role": "user", "content": "..."}]
     model : str, optional
-      Model name (default: deepseek-chat)
+      Remote model id (default: REMOTE_LLM_MODEL)
     temperature : float, optional
       Sampling temperature 0-2 (default: 0.7)
     max_tokens : int, optional
@@ -1105,12 +1243,20 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       Nucleus sampling (default: 1.0)
     response_format : dict, optional
       Provider-native response-format hint, e.g. {"type": "json_object"}.
+    provider : str, optional
+      The provider this request was prepared for. When it is not the active one, no model
+      is called and the answer is a 409.
 
     Returns
     -------
     dict
-      DeepSeek API response or error object.
+      Provider response or error object.
     """
+    settings = self._llm_settings()
+    provider_changed = self._provider_changed_error(provider, settings)
+    if provider_changed is not None:
+      return provider_changed
+
     # Validate messages
     err = self._validate_messages(messages)
     if err is not None:
@@ -1119,11 +1265,10 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         "status": LLM_API_STATUS_ERROR,
       }
 
-    provider = self._selected_provider()
-    if provider == "remote":
+    if settings["provider"] == "remote":
       payload = self._build_deepseek_request(
         messages=messages,
-        model=model,
+        model=model or settings["model"],
         temperature=temperature,
         max_tokens=max_tokens,
         top_p=top_p,
@@ -1132,6 +1277,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     else:
       payload = self._build_local_request(
         messages=messages,
+        model_n_ctx=settings["model_n_ctx"],
         model=model,
         temperature=temperature,
         max_tokens=max_tokens,
@@ -1139,10 +1285,11 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         response_format=response_format,
       )
 
-    self.Pd(f"Chat request: {len(messages)} messages, provider={provider}")
-    return self._call_provider_api(payload)
+    self.Pd(f"Chat request: {len(messages)} messages, provider={settings['provider']}")
+    return self._call_provider_api(payload, settings)
 
   @BasePlugin.endpoint(method="POST")
+  @_checks_provider_in_extras
   def analyze_scan(
       self,
       scan_results: Dict[str, Any],
@@ -1152,6 +1299,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       model: Optional[str] = None,
       temperature: Optional[float] = None,
       max_tokens: Optional[int] = None,
+      provider: Optional[str] = None,
       **kwargs
   ) -> Dict:
     """
@@ -1177,12 +1325,20 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       Sampling temperature override.
     max_tokens : int, optional
       Max tokens override.
+    provider : str, optional
+      The provider this request was prepared for, as in `chat`.
 
     Returns
     -------
     dict
       LLM analysis response or error object.
     """
+    settings = self._llm_settings()
+    provider_changed = self._provider_changed_error(provider, settings)
+    if provider_changed is not None:
+      return provider_changed
+    provider = settings["provider"]
+
     # Validate scan_results
     if not isinstance(scan_results, dict):
       return {
@@ -1211,8 +1367,6 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if focus_areas:
       focus_str = ", ".join(focus_areas)
       system_prompt += f"\n\nFocus your analysis on these areas: {focus_str}"
-
-    provider = self._selected_provider()
 
     # Format scan results for LLM through the RedMesh trust boundary. This
     # keeps raw target-controlled blobs out of the prompt and keeps local GGUF
@@ -1244,20 +1398,21 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if provider == "remote":
       payload = self._build_deepseek_request(
         messages=messages,
-        model=model,
+        model=model or settings["model"],
         temperature=temperature,
         max_tokens=effective_max_tokens,
       )
     else:
       payload = self._build_local_request(
         messages=messages,
+        model_n_ctx=settings["model_n_ctx"],
         model=model,
         temperature=temperature,
         max_tokens=effective_max_tokens,
       )
 
     self.Pd(f"Analyze scan request: type={analysis_type}, focus={focus_areas}")
-    response = self._call_provider_api(payload)
+    response = self._call_provider_api(payload, settings)
 
     # Extract only what we need from the response
     if "error" not in response:
