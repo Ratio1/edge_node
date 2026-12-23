@@ -17,6 +17,7 @@ Coverage:
 """
 from __future__ import annotations
 
+import itertools
 import json
 import random
 import unittest
@@ -400,6 +401,10 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       {"overall_posture": "The daemon (v. 8.0) lets anyone bypass login."},
       {"conclusion": "Attackers can bypass controls on approx. 3 services."},
       {"conclusion": "Attackers bypass FTP, etc. and take all data."},
+      {"conclusion": "Attackers bypass FTP, etc. 3 services in all."},
+      {"conclusion": "Attackers compromised the mgmt. console."},
+      {"conclusion": "Attackers bypass the login on the srv. and env. files."},
+      {"conclusion": 'Attackers use the "Retry." message to bypass login.'},
       {"conclusion": "The host was compromised approx. two weeks ago."},
       {"conclusion": "The host is compromised via TLS. attackers bypass it."},
     ):
@@ -493,6 +498,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       "The host was compromised approx. two weeks ago by an external actor.",
       "Attackers bypass login, read files, etc. and take over the database.",
       "The daemon (v. 8.0) lets anyone bypass login.",
+      *(f"Attackers bypass login on {short} 3 hosts." for short in
+        ("approx.", "ca.", "no.", "fig.", "sec.", "ver.", "v.", "p.", "pp.", "ref.", "min.", "max.", "e.g.", "i.e.", "vs.", "etc.")),
       "The daemon, ver. B, lets anyone bypass login.",
       "Attackers compromised the network of Acme Inc. Bucharest and read all files.",
       "The U.S. Office was compromised on Feb. 3 by an external actor.",
@@ -516,6 +523,12 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ('The tool reported "Login is open. The host is compromised." Restrict access.', "Restrict access."),
       ("The host is compromised. nginx is exposed.", "nginx is exposed."),
       ("The host is compromised. 3 ports are open.", "3 ports are open."),
+      ("The host is compromised via TLS. 3 ports are open.", "3 ports are open."),
+      ("Risk is high. The host is compromised via TLS. nginx remains exposed.", "Risk is high. nginx remains exposed."),
+      ('"Login is open. The host is compromised." nginx is exposed.', '"Login is open. nginx is exposed.'),
+      ("The host is compromised after 5 min. Restrict access.", "Restrict access."),
+      ("The host is compromised if the answer is no. restrict access.", "restrict access."),
+      ("The host is compromised if the answer is no. Restrict access.", "Restrict access."),
       ("The host is compromised via TLS. nginx remains exposed.", "nginx remains exposed."),
       ("The host is compromised via nginx 1.25. nginx remains exposed.", "nginx remains exposed."),
       ("1. The host is compromised. 2. Restrict access.", "2. Restrict access."),
@@ -526,11 +539,29 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       with self.subTest(text=text):
         self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
 
-  def test_a_stop_before_a_lower_case_word_ends_a_sentence_only_to_save_a_required_section(self):
-    text = "The host is compromised via TLS. nginx remains exposed."
-    result = self._kept(executive_headline=text, overall_posture=f"Risk is high. {text}")
-    self.assertEqual(result.sections.executive_headline, "")
-    self.assertEqual(result.sections.overall_posture, "Risk is high.")
+  def test_the_sentences_around_a_removed_one_stay_whatever_they_start_with(self):
+    others = ("nginx is exposed.", "3 ports are open.", "10.0.0.5 is exposed.", "CVE-2024-12345 is listed.",
+              '"Retry" is shown.', "(Port 22) is open.", "`nginx` is exposed.", "- restrict access.")
+    findings = [{**self.FINDINGS[0], "cve": ["CVE-2024-12345"]}]
+    for stop, other, separator in itertools.product(".?!", others, (" ", "\n")):
+      claim = f"The host is compromised via TLS{stop}"  # a short last word, so no long-word end
+      for parts in ((claim, other), (other, claim, other), (other, claim)):
+        text = separator.join(parts)
+        with self.subTest(text=text):
+          result = self._kept(findings, overall_posture=text)
+          self.assertEqual(result.sections.overall_posture, separator.join(p for p in parts if p != claim))
+          self.assertEqual(_removed(result), [("overall_posture", claim)])
+
+  def test_a_wholly_quoted_or_bracketed_claim_is_removed_alone(self):
+    wrappers = ("\u201c{}\u201d", '"{}"', "({})", "**{}**")
+    for wrapper, other, before in itertools.product(
+        wrappers, ("Nginx is exposed.", "nginx is exposed.", "3 ports are open."), ("", "Risk is high. ", "- ")):
+      claim = wrapper.format("The host is compromised via TLS.")
+      text = f"{before}{claim} {other}"
+      with self.subTest(text=text):
+        result = self._kept(overall_posture=text)
+        self.assertEqual(result.sections.overall_posture, other if before == "- " else before + other)
+        self.assertEqual(_removed(result), [("overall_posture", (before if before == "- " else "") + claim)])
 
   def test_a_credential_is_published_and_stored_masked(self):
     result = self._kept(recommendation_summary=[
