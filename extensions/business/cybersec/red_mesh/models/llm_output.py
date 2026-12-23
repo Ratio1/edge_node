@@ -46,6 +46,8 @@ What's NOT here
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -655,8 +657,8 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
 
 # Where a cut may start or end (`_removable_spans`). The claim check does not use these patterns.
 _CLOSERS = "[\"'”’»)\\]*_`]*"
-_POSSIBLE_END_RE = re.compile(r"(?<=[.!?\"'”’»)\]*_`])\s+|\n\s*")
-_STOP_RE = re.compile(rf"[.!?]{_CLOSERS}$")
+_POSSIBLE_END_RE = re.compile(r"(?<=[.!?…\"'”’»)\]*_`])\s+|\n\s*")
+_STOP_RE = re.compile(rf"[.!?…]{_CLOSERS}$")
 # simplicity: a fixed list; an unlisted short form before a capital letter, a digit or a lower-case word still ends
 # the sentence. Revisit when a report shows one. Forms that can also end a sentence are in the two patterns below.
 _SHORT_FORM_END_RE = re.compile(
@@ -666,21 +668,23 @@ _SHORT_FORM_END_RE = re.compile(
 _NUMBER_SIGN_END_RE = re.compile(rf"\bnos?\.{_CLOSERS}$", re.I)  # "host no. 4"; else the word "no"
 # Ends a sentence only before a capital letter.
 _MID_SENTENCE_END_RE = re.compile(rf"\b(?:etc|mgmt|srv|env|pp|ref|min|max)\.{_CLOSERS}$", re.I)
-_LONG_WORD_END_RE = re.compile(r"[^\W\d_]{7}[.!?]$")  # too long for a short form
 _LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
 # Markdown and wrapper marks, skipped by every look at a number or at what follows a stop.
 _MARKS = r"\"'“”‘’«»()\[\]*_`~#"
 _LIST_NUMBER_END_RE = re.compile(rf"(?:^|[:;,]\s+)[{_MARKS}]*\d+[.)][{_MARKS}]*$")
 _NUMBER_START_RE = re.compile(rf"[\s{_MARKS}]*\d")
+_TOKEN_RE = re.compile(r"\S*")
 _MINUTES_END_RE = re.compile(rf"\d[{_MARKS}]*\s+[{_MARKS}]*min\.[{_MARKS}]*$", re.I)  # "5 min.", a unit
 _LIST_MARKER_RE = re.compile(r"(?:[-*+•–—]|#+|\(?(?:\d{1,3}|[a-z])[.)])\s+", re.I)
 _SENTENCE_START_RE = re.compile(rf"(?:{_LIST_MARKER_RE.pattern})?[{_MARKS}]*([^\W_])", re.I)
-_ENCLOSED_RE = re.compile(r"\([^()\n]*\)|\[[^\[\]\n]*\]|“[^”\n]*”|\"[^\"\n]*\"")
-_OPENING_MARK = {"”": "“", "’": "‘", "»": "«", ")": "(", "]": "[", '"': '"', "'": "'", "*": "*", "_": "_", "`": "`"}
-# What may precede a sentence: the start of the item, a line break, or a stop or colon, then perhaps a list marker.
-_SENTENCE_OPENING_RE = re.compile(rf"(?:^|\n|[.!?:]{_CLOSERS}\s)\s*(?:{_LIST_MARKER_RE.pattern})?$", re.I)
+_OPENERS = "\"'“‘«([*_`"
+# A sentence that opens with a mark, after a list marker or a short "Note:" lead.
+_SENTENCE_WRAPPED_RE = re.compile(
+  rf"(?:{_LIST_MARKER_RE.pattern})?(?:[^:.!?\n]{{0,80}}:\s+)?[{re.escape(_OPENERS)}]", re.I)
+# Brackets and double quotes are tracked by depth. A straight or curly apostrophe does not close one.
+_PAIR_MARK_RE = re.compile(r"[()\[\]“”‘«»\"]|’(?!\w)")
+_PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"': '"'}
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
-_BLANK = rf"[^\S\n{_ITEM_JOINT}]"
 
 
 def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
@@ -688,8 +692,7 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
 
   Items are masked joined, because the wording that marks a pair as a credential can sit in another item, and
   each line also alone, because a blank password shows only at the end of a text. A marked pair is masked
-  wherever else it occurs. An unmasked password with a sentence stop after it may go on after that stop, so the
-  next word is masked too, and so on while the words end in a stop.
+  wherever else it occurs. A stop before whitespace is not part of the password; one inside it is.
   """
   texts = {
     name: _ITEM_JOINT.join(item.replace(_ITEM_JOINT, " ") for item in _section_items(output, name))
@@ -702,18 +705,11 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
       if word != mask and ":" in pair and not pair.endswith(":***"):
         pairs.add(pair)
 
-  def mask_tail_word(word):
-    if _COMPROMISE_RE.search(word[0]):
-      return word[0]  # a mask must not hide a claim
-    return "***." if word[0].endswith(".") else "***"
-
   for pair in sorted(pairs, key=len, reverse=True):
     masked = pair.split(":", 1)[0] + ":***"
-    found = re.compile(
-      rf"(?<!\w){re.escape(pair)}(?!\w)(?:(?P<stop>[.!?]+)(?P<tail>(?:{_BLANK}+\S*[.!?](?!\S))*{_BLANK}+\S+))?")
+    found = re.compile(rf"(?<!\w){re.escape(pair)}(?!\w)")
     for name, text in texts.items():
-      texts[name] = found.sub(
-        lambda m: masked + (m["stop"] or "") + re.sub(r"\S+", mask_tail_word, m["tail"] or ""), text)
+      texts[name] = found.sub(lambda m: masked, text)
 
   def mask_line(line):  # the masker reads the heading "Default credentials:" as a user with a blank password
     return line[0] if re.search(r"credentials?:\s*$", line[0], re.I) else redact_credential_text(line[0])
@@ -733,56 +729,74 @@ def _has_content(text: str) -> bool:
   return bool(re.search(r"[^\W_]", _LIST_NUMBER_RE.sub(" ", text)))
 
 
-def _closes_a_whole_sentence(before_gap: str) -> bool:
-  """True when `before_gap` ends in a closing mark whose opening mark stands where a sentence starts."""
-  mark = _OPENING_MARK.get(before_gap[-1:])
-  if not mark:
-    return False
-  body = before_gap.rstrip("".join(_OPENING_MARK))
-  opened = body.rfind(mark)
-  return opened >= 0 and bool(_SENTENCE_OPENING_RE.search(body[:opened].rstrip("\"'“‘«([*_`")))
+def _enclosed_spans(text: str) -> list[tuple[int, int]]:
+  """The outermost bracketed or quoted stretches of `text`, in order. A mark that never closes opens none."""
+  opened, spans = {}, []
+  for mark in _PAIR_MARK_RE.finditer(text):
+    char, end = mark[0], mark.start()
+    positions = opened.get(_PAIR_OPENER.get(char))
+    if positions:
+      start = positions.pop()
+      while spans and spans[-1][1] > start:
+        start = min(start, spans.pop()[0])
+      spans.append((start, end))
+    elif char not in _PAIR_OPENER or char == '"' and not text[end - 1:end].isdigit():  # 3.5" is an inch mark
+      opened.setdefault(char, []).append(end)
+  return spans
 
 
 def _removable_spans(item: str):
-  """Yield `(start, end, next_start)` per sentence of one item, split only where a sentence surely ends.
+  """Yield `(start, end, next_start)` per sentence of one item.
 
   The check splits after every stop, which is harmless for finding a claim but would leave a piece of it when
-  cutting. Here a stop or line break ends the sentence only if the text before it is not a short form or a list
-  number, it is not inside brackets or quotes opened within the sentence, and the next text starts like a
-  sentence: with a capital letter, or with a lower-case letter or a digit after a bare stop or after a wholly
-  quoted or bracketed sentence. Any other place keeps both sides together, so that they are published or cut together.
+  cutting. Here a stop followed by whitespace ends the sentence whatever comes next, except after a short form or
+  a list number, inside brackets or quotes, or before bare punctuation. A Markdown table row is one unit. A closing mark between the stop and the
+  whitespace ends it only before a capital letter or when the sentence opened with such a mark. A line break
+  without a stop ends it before a capital letter, a list marker or after ":" or ";".
   """
-  groups = [m.span() for m in _ENCLOSED_RE.finditer(item)]
-  start = 0
+  enclosed, group = _enclosed_spans(item), 0
+  start, line_start = 0, len(item) - len(item.lstrip())
   for gap in _POSSIBLE_END_RE.finditer(item):
     before, after = item[max(start, gap.start() - 40):gap.start()], gap.end()  # the end is all the patterns need
-    line_break = "\n" in gap[0]
-    if not line_break and not _STOP_RE.search(before):
+    line_break, stop = "\n" in gap[0], _STOP_RE.search(before)
+    row = item.startswith("|", line_start)
+    if line_break:
+      line_start, row = after, row or item.startswith("|", after)
+    if not (line_break or stop) or row and not line_break:
       continue
-    if gap[0].count("\n") < 2:  # a blank line always ends the sentence
+    if not row and gap[0].count("\n") < 2:  # a table row's line break and a blank line always end the sentence
+      while group < len(enclosed) and enclosed[group][1] < gap.start():
+        group += 1
+      if group < len(enclosed) and enclosed[group][0] < gap.start():
+        continue
       if _SHORT_FORM_END_RE.search(before) or _LIST_NUMBER_END_RE.search(before):
         continue
-      if any(start < first < gap.start() and after < last for first, last in groups):
-        continue
       next_start = _SENTENCE_START_RE.match(item, after)
-      capital = bool(next_start) and next_start[1].isupper()
-      listed = line_break and (before.rstrip().endswith((":", ";")) or _LIST_MARKER_RE.match(item, after))
-      number = _NUMBER_START_RE.match(item, after)
-      if not (capital or listed) and (
-        _MID_SENTENCE_END_RE.search(before) and (number or not _MINUTES_END_RE.search(before))
-        or number and _NUMBER_SIGN_END_RE.search(before)
-      ):
-        continue
-      if not (
-        capital or listed
-        or next_start and _STOP_RE.search(before)
-        and (before.endswith((".", "!", "?")) or _closes_a_whole_sentence(item[:gap.start()]))  # not `the "Retry."`
-        or _LONG_WORD_END_RE.search(before)
-      ):
-        continue
+      marker = _LIST_MARKER_RE.match(item, after)
+      if not (next_start and next_start[1].isupper() or line_break and (marker or before.rstrip().endswith((":", ";")))):
+        if not stop or not (_SENTENCE_WRAPPED_RE.match(item, start) or before.endswith((".", "!", "?", "…"))):  # not `the "Retry." message`
+          continue
+        number = _NUMBER_START_RE.match(item, after)
+        if _MID_SENTENCE_END_RE.search(before) and (number or not _MINUTES_END_RE.search(before)):
+          continue
+        if number and _NUMBER_SIGN_END_RE.search(before):
+          continue
+        if not marker and all(unicodedata.category(c).startswith("P") for c in _TOKEN_RE.match(item, after)[0]):
+          continue
     yield start, gap.start(), after
     start = after
   yield start, len(item), len(item)
+
+
+def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
+  """The positions, counted in words, of the claim wording the check rejects in `text`."""
+  word_starts = [word.start() for word in re.finditer(r"\S+", text)]
+  positions, done = set(), 0
+  for span, clause in _unsupported_claims(text, certain):
+    at = text.index(clause, max(span[0], done))
+    done = at + len(clause)
+    positions.update(bisect_right(word_starts, at + m.start()) - 1 for m in _COMPROMISE_RE.finditer(clause))
+  return positions
 
 
 def remove_unsupported_compromise_claims(
@@ -794,7 +808,7 @@ def remove_unsupported_compromise_claims(
   several; it is cut only from the items whose own part holds the claim wording. Joining the remaining
   items can form a new rejected sentence, so the caller validates again and repeats.
   """
-  output = _mask_credentials(output)
+  raw, output = output, _mask_credentials(output)
   certain = _certain_findings(findings)
   changes: dict[str, Any] = {}
   warnings: list[ValidationIssue] = []
@@ -802,6 +816,15 @@ def remove_unsupported_compromise_claims(
     items = _section_items(output, field_name)
     text = " ".join(items)
     rejected = {span for span, _ in _unsupported_claims(text, certain)}
+    # The masker can take the stop after a password, which joins a claim to a sentence that backs it. So what the
+    # check rejects before masking stays rejected. Masking changes no whitespace, so word positions still match.
+    claimed = _claim_word_positions(" ".join(_section_items(raw, field_name)), certain)
+    seen = 0
+    for span in _sentence_spans(text):
+      words = text[span[0]:span[1]].split()
+      if any(seen + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)):
+        rejected.add(span)
+      seen += len(words)
     if not rejected:
       continue
     kept, offset = [], 0

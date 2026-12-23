@@ -526,12 +526,21 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ("(The host is compromised.) Restrict access.", "Restrict access."),
       ("**The host is compromised.** Restrict access.", "Restrict access."),
       ('The tool reported "Login is open. The host is compromised." Restrict access.', "Restrict access."),
-      ("The host is compromised. nginx is exposed.", "nginx is exposed."),
-      ("The host is compromised. 3 ports are open.", "3 ports are open."),
       ("The host is compromised via TLS. **3** ports are open.", "**3** ports are open."),
-      ("The host is compromised via TLS. ~~nginx~~ remains exposed.", "~~nginx~~ remains exposed."),
       ("Risk is high. The host is compromised via TLS. nginx remains exposed.", "Risk is high. nginx remains exposed."),
-      ('"Login is open. The host is compromised." nginx is exposed.', '"Login is open. nginx is exposed.'),
+      ('"Login is open. The host is compromised." nginx is exposed.', "nginx is exposed."),
+      ("The host is compromised via TLS. /admin remains exposed.", "/admin remains exposed."),
+      ("Attackers bypass login (see note 2. They can then read all customer records (including backups)). "
+       "Restrict access.", "Restrict access."),
+      ("Login accepts root:toor. The host is compromised. HSTS is missing.", "Login accepts root:***. HSTS is missing."),
+      ("SSH accepts root:toor. Telnet is open. The host is compromised.", "SSH accepts root:***. Telnet is open."),
+      ("SSH accepts root:toor! The host is compromised. HSTS is missing.", "HSTS is missing."),
+      ("Login accepts root:to.or. The host is compromised.", "Login accepts root:***."),
+      ("**Findings**\n| SSH | patched. |\n| Web | compromised |\n| DB | patched |\nPatch the web host.",
+       "**Findings**\n| SSH | patched. |\n| DB | patched |\nPatch the web host."),
+      ("The host is compromised\u2026 HSTS is missing.", "HSTS is missing."),
+      ('The disk is 3.5" wide. The host is compromised. The tray is 2.5" wide.',
+       'The disk is 3.5" wide. The tray is 2.5" wide.'),
       ("The host is compromised after 5 min. Restrict access.", "Restrict access."),
       ("The host is compromised after 5 min. `nginx` is exposed.", "`nginx` is exposed."),
       ("The host is compromised if the answer is no. restrict access.", "restrict access."),
@@ -577,19 +586,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     result = self._kept(overall_posture="Default credentials: root:invented1. Risk is high.",
                         conclusion="Act now. Attackers bypass login using root:invented1, then read files.")
     self.assertNotIn("invented1", json.dumps(result.sections.to_dict()) + str(_removed(result)))
-    # A stop inside the password: the words after it are masked, up to and including the first without a stop.
-    for secret, masked in (("Blue. moon9", "root:***. ***"), ("Blue? Moon", "root:*** ***"),
-                           ("Blue. moon? Nine", "root:***. *** ***")):
-      for text in (f"Login works with root:{secret} on the host. Attackers bypass login. Act now.",
-                   f"Risk is high. Attackers bypass login with root:{secret} on the host. Act now."):
-        with self.subTest(text=text):
-          result = self._kept(overall_posture=text)
-          stored = result.sections.overall_posture + str(_removed(result))
-          self.assertIn(f"{masked} on the host.", stored)
-          for word in ("Blue", "oon", "Nine"):
-            self.assertNotIn(word, stored)
-          self.assertTrue(result.sections.overall_posture.endswith("Act now."))
-    # Masking the word after a stop must not hide a claim that starts there.
+    # A stop before whitespace ends the pair's sentence; the next word is not part of the password.
     result = self._kept(overall_posture="Login works with root:invented1. Bypass of login is possible. Act now.")
     self.assertEqual(result.sections.overall_posture, "Login works with root:***. Act now.")
 
