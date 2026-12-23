@@ -46,8 +46,10 @@ What's NOT here
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
+
+from ..credential_redaction import redact_credential_text
 
 
 # ---------------------------------------------------------------------
@@ -87,6 +89,9 @@ _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
 _NEGATED_COMPROMISE_RE = re.compile(
   r"\b(?:not|no|never|without|cannot|can't|nor|neither|\w+n't)\b(?:\W+\w+){0,3}?\W+(?:compromis|bypass)", re.I)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+# These end in a period without ending the sentence. Used for removal only; the check splits after them.
+_ABBREVIATION_END_RE = re.compile(r"\b(?:e\.g|i\.e|vs)\.$", re.I)
+_LIST_MARKERS_RE = re.compile(r"\(?\d+[.)](?:\s+\(?\d+[.)])*")
 # A contrast conjunction starts a new claim: "SSH is not compromised, but FTP is compromised".
 _CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
@@ -96,6 +101,14 @@ _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp",
 _ACCESS_CLAIM_SUPPORT_RE = re.compile(
   r"default credential|arbitrary credential|anonymous|unauthenticated|authentication bypass|auth bypass|"
   r"remote code execution|command execution|\brce\b|\bshell\b|compromis|takeover|full control|backdoor", re.I)
+# The sections the claim check reads, and so the only ones a claim is removed from.
+_CLAIM_CHECKED_FIELDS = (
+  "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
+)
+
+UNSUPPORTED_COMPROMISE_CLAIM = "unsupported_compromise_claim"
+UNSUPPORTED_CLAIM_REMOVED = "unsupported_claim_removed"
+SECTION_EMPTIED_BY_REMOVAL = "section_emptied_by_removal"
 
 
 # ---------------------------------------------------------------------
@@ -571,39 +584,151 @@ def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dic
 
   A sentence naming neither a port nor a service cannot be backed. Negated wording ("not compromised") passes.
   """
-  certain = [f for f in findings or [] if isinstance(f, dict) and str(f.get("confidence", "")).lower() == "certain"]
-  fields = (
-    ("executive_headline", output.executive_headline),
-    ("overall_posture", output.overall_posture),
-    ("conclusion", output.conclusion),
-    ("recommendation_summary", " ".join(output.recommendation_summary)),
-    ("attack_chain_narratives", " ".join(output.attack_chain_narratives)),
-  )
-  out: list[ValidationIssue] = []
-  for field_name, text in fields:
-    if not isinstance(text, str):
-      continue
-    for sentence in (c for s in _SENTENCE_SPLIT_RE.split(text) for c in _CLAUSE_SPLIT_RE.split(s)):
-      if not _COMPROMISE_RE.search(sentence) or _NEGATED_COMPROMISE_RE.search(sentence):
+  certain = _certain_findings(findings)
+  return [
+    ValidationIssue(
+      SEVERITY_ERROR, UNSUPPORTED_COMPROMISE_CLAIM,
+      f"{field_name} claims compromise or bypass ({clause.strip()[:120]!r}) but no certain finding on the "
+      "same port or service supports it",
+      field=field_name,
+    )
+    for field_name in _CLAIM_CHECKED_FIELDS
+    for _, clause in _unsupported_claims(" ".join(_section_items(output, field_name)), certain)
+  ]
+
+
+def _certain_findings(findings: list[dict] | None) -> list[dict]:
+  return [f for f in findings or [] if isinstance(f, dict) and str(f.get("confidence", "")).lower() == "certain"]
+
+
+def _section_items(output: LlmReportSections, field_name: str) -> tuple[str, ...]:
+  value = getattr(output, field_name)
+  if isinstance(value, str):
+    return (value,)
+  return tuple(value or ())
+
+
+def _sentence_spans(text: str):
+  """Yield `(start, end, next_start)` per sentence; `next_start` is past the separator that follows it."""
+  start = 0
+  for separator in _SENTENCE_SPLIT_RE.finditer(text):
+    yield start, separator.start(), separator.end()
+    start = separator.end()
+  yield start, len(text), len(text)
+
+
+def _unsupported_claims(text: str, certain: list[dict]):
+  """Yield `(sentence_span, clause)` for each clause the claim check rejects."""
+  for span in _sentence_spans(text):
+    for clause in _CLAUSE_SPLIT_RE.split(text[span[0]:span[1]]):
+      if not _COMPROMISE_RE.search(clause) or _NEGATED_COMPROMISE_RE.search(clause):
         continue
-      ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(sentence)}
-      lowered = sentence.lower()
-      services = {n for n in _SERVICE_NAMES if re.search(rf"\b{n}\b", lowered)}
+      if not _claim_is_backed(clause, certain):
+        yield span, clause
 
-      def backs(f):
-        title = str(f.get("title", "")).lower()
-        if not _ACCESS_CLAIM_SUPPORT_RE.search(f"{title} {f.get('description', '')}"):
-          return False
-        asset_ports = {str(a.get("port")) for a in f.get("affected_assets") or [] if isinstance(a, dict)}
-        if ports:  # a named port must match; the service name alone cannot back another port
-          return bool(ports & asset_ports)
-        return any(re.search(rf"\b{n}\b", title) for n in services)
 
-      if not (ports or services) or not any(backs(f) for f in certain):
-        out.append(ValidationIssue(
-          SEVERITY_ERROR, "unsupported_compromise_claim",
-          f"{field_name} claims compromise or bypass ({sentence.strip()[:120]!r}) but no certain finding on the "
-          "same port or service supports it",
+def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
+  ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(clause)}
+  lowered = clause.lower()
+  services = {n for n in _SERVICE_NAMES if re.search(rf"\b{n}\b", lowered)}
+
+  def backs(f):
+    title = str(f.get("title", "")).lower()
+    if not _ACCESS_CLAIM_SUPPORT_RE.search(f"{title} {f.get('description', '')}"):
+      return False
+    asset_ports = {str(a.get("port")) for a in f.get("affected_assets") or [] if isinstance(a, dict)}
+    if ports:  # a named port must match; the service name alone cannot back another port
+      return bool(ports & asset_ports)
+    return any(re.search(rf"\b{n}\b", title) for n in services)
+
+  return any(backs(f) for f in certain)
+
+
+# ---------------------------------------------------------------------
+# Removal of unsupported claims
+# ---------------------------------------------------------------------
+
+
+def credential_masks(output: LlmReportSections) -> dict[str, str]:
+  """Map each word of the checked sections that holds a credential to its masked form.
+
+  Built from whole sections before any cut: the wording that marks a pair as a credential can sit in another
+  sentence or item. A mask adds and removes no whitespace, so the words of both texts pair up. Lookup by word
+  also masks the same word elsewhere, and does not depend on positions, which every cut shifts.
+  """
+  masks = {}
+  for field_name in _CLAIM_CHECKED_FIELDS:
+    text = " ".join(_section_items(output, field_name))
+    words, masked = text.split(), redact_credential_text(text).split()
+    if len(words) != len(masked):  # not possible with today's masker; hide every word rather than miss one
+      masked = ["***"] * len(words)
+    masks.update((word, mask) for word, mask in zip(words, masked) if word != mask)
+  return masks
+
+
+def _removable_spans(text: str):
+  """Sentence spans as in `_sentence_spans`, except that one ending in an abbreviation joins the next. For one item."""
+  start = None
+  for sentence_start, end, next_start in _sentence_spans(text):
+    start = sentence_start if start is None else start
+    if next_start < len(text) and _ABBREVIATION_END_RE.search(text[sentence_start:end]):
+      continue
+    yield start, end, next_start
+    start = None
+
+
+def remove_unsupported_compromise_claims(
+  output: LlmReportSections, findings: list[dict], masks: dict[str, str],
+) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
+  """Cut every sentence holding a rejected claim, and return the warnings that record the cuts.
+
+  One pass over the text the check reads. The check joins list items, so a rejected sentence can span
+  several; it is cut only from the items whose own part holds the claim wording. Joining the remaining
+  items can form a new rejected sentence, so the caller validates again and repeats. `masks` comes from
+  `credential_masks` on the sections before the first cut.
+  """
+  certain = _certain_findings(findings)
+  changes: dict[str, Any] = {}
+  warnings: list[ValidationIssue] = []
+  for field_name in _CLAIM_CHECKED_FIELDS:
+    items = _section_items(output, field_name)
+    text = " ".join(items)
+    rejected = {span for span, _ in _unsupported_claims(text, certain)}
+    if not rejected:
+      continue
+    kept, offset = [], 0
+    for item in items:
+      pieces = []
+      spans = list(_removable_spans(item))
+      for start, end, next_start in spans:
+        parts = (text[max(offset + start, first):min(offset + end, last)] for first, last, _ in rejected)
+        if not any(_COMPROMISE_RE.search(part) for part in parts):
+          pieces.append(item[start:next_start])
+          continue
+        removed = " ".join(masks.get(word, word) for word in item[start:end].split())
+        warnings.append(ValidationIssue(
+          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED,
+          redact_credential_text(removed),  # again: a blank password shows only at the end of a text
           field=field_name,
         ))
-  return out
+      offset += len(item) + 1
+      if len(pieces) < len(spans):
+        item = "".join(pieces).strip()
+        if not re.search(r"[^\W_]", item) or _LIST_MARKERS_RE.fullmatch(item):
+          item = ""  # only punctuation or a list marker is left
+      if item.strip():
+        kept.append(item)
+    if not kept:
+      warnings.append(ValidationIssue(
+        SEVERITY_WARNING, SECTION_EMPTIED_BY_REMOVAL,
+        "The section is empty because every sentence in it was removed.",
+        field=field_name,
+      ))
+    changes[field_name] = " ".join(kept) if isinstance(getattr(output, field_name), str) else tuple(kept)
+  return replace(output, **changes), tuple(warnings)
+
+
+def removal_validation(validation: ValidationResult) -> dict | None:
+  """The `validation` object stored with a kept report: its removal warnings only, None when nothing was removed."""
+  removals = tuple(i for i in validation.warnings if i.code in (UNSUPPORTED_CLAIM_REMOVED, SECTION_EMPTIED_BY_REMOVAL))
+  return ValidationResult(issues=removals).to_dict() if removals else None
