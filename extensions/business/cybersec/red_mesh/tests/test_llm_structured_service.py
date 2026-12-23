@@ -390,6 +390,9 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       {"overall_posture": "1. The host is compromised.\n2.\n- "},
       {"overall_posture": "The daemon (v. 8.0) lets anyone bypass login."},
       {"conclusion": "Attackers can bypass controls on approx. 3 services."},
+      {"conclusion": "Attackers bypass FTP, etc. and take all data."},
+      {"conclusion": "The host was compromised approx. two weeks ago."},
+      {"conclusion": "The host is compromised via TLS. attackers bypass it."},
     ):
       with self.subTest(sections=sections):
         self.assertEqual(self._failed_codes(**sections), {"unsupported_compromise_claim"})
@@ -504,6 +507,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ('The tool reported "Login is open. The host is compromised." Restrict access.', "Restrict access."),
       ("The host is compromised. nginx is exposed.", "nginx is exposed."),
       ("The host is compromised. 3 ports are open.", "3 ports are open."),
+      ("The host is compromised via TLS. nginx remains exposed.", "nginx remains exposed."),
+      ("The host is compromised via nginx 1.25. nginx remains exposed.", "nginx remains exposed."),
       ("1. The host is compromised. 2. Restrict access.", "2. Restrict access."),
       ("Steps: 1. The host is compromised. 2. Restrict access.", "2. Restrict access."),
       ("1. Patch FTP. 2. The host is compromised. 3. Restrict access.", "1. Patch FTP. 3. Restrict access."),
@@ -511,6 +516,12 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     ):
       with self.subTest(text=text):
         self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
+
+  def test_a_stop_before_a_lower_case_word_ends_a_sentence_only_to_save_a_required_section(self):
+    text = "The host is compromised via TLS. nginx remains exposed."
+    result = self._kept(executive_headline=text, overall_posture=f"Risk is high. {text}")
+    self.assertEqual(result.sections.executive_headline, "")
+    self.assertEqual(result.sections.overall_posture, "Risk is high.")
 
   def test_a_credential_is_published_and_stored_masked(self):
     result = self._kept(recommendation_summary=[
