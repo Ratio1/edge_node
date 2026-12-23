@@ -17,6 +17,7 @@ from ..constants import RUN_MODE_SINGLEPASS, port_key_order
 from ..credential_redaction import redact_credential_text
 from ..cve_view import apply_triage, build_cve_view, drop_closed, filter_listed, summarize_view
 from ..models.finding_schema import is_coverage_result as _is_coverage_result
+from ..models.llm_output import removal_validation
 from ..services.config import get_llm_agent_config
 from ..services.resilience import run_bounded_retry
 from ..services.llm_structured import (
@@ -1432,6 +1433,11 @@ class _RedMeshLlmAgentMixin(object):
       sections["diagnostics"] = {
         "attempt_logs": self._public_structured_llm_attempt_logs(result),
       }
+    elif removals := removal_validation(result.validation):
+      sections["validation"] = removals
+      # Names the sections only: the removed text belongs in the stored report, not in the node's log.
+      fields = ", ".join(sorted({w["field"] for w in removals["warnings"]}))
+      self.P(f"Unsupported claims removed from the LLM report of job {job_id}: {fields}", color='y')
     return sections
 
   @staticmethod

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import unittest
 from typing import Any
+from unittest import mock
 
 from extensions.business.cybersec.red_mesh.constants import (
   LLM_PROMPT_VERSION_EXEC_SUMMARY,
@@ -34,6 +35,8 @@ from extensions.business.cybersec.red_mesh.models.llm_output import (
   ROADMAP_LONG_TERM,
   ROADMAP_MID_TERM,
   ROADMAP_NEAR_TERM,
+  render_legacy_llm_fields,
+  validate_llm_output,
 )
 
 
@@ -243,7 +246,7 @@ class TestRetryOnValidationFailure(unittest.TestCase):
 
 
 class TestCompromiseClaimRejection(unittest.TestCase):
-  """RM-269 B: an unsupported "compromised" claim takes the existing retry-then-fallback paths."""
+  """An unsupported "compromised" claim: the remote path retries, the local path removes the sentence."""
 
   FINDINGS = [{"severity": "MEDIUM", "confidence": "tentative", "confidence_reason": "banner_only",
                "title": "FTP accepts arbitrary credentials (possible deceptive responder)",
@@ -259,19 +262,217 @@ class TestCompromiseClaimRejection(unittest.TestCase):
     self.assertIn("unsupported_compromise_claim", llm.calls[1][-1]["content"])
     self.assertIn("AI generation failed", result.sections.conclusion)
 
-  def test_local_path_returns_the_fallback_directly(self):
-    chunks = _make_valid_local_chunk_responses()
-    posture = json.loads(chunks[0])
-    posture["overall_posture"] = "The FTP service on port 21 is compromised."
-    chunks[0] = json.dumps(posture)
-    llm = _MockLlm(chunks)
-    result = generate_exec_summary(
-      llm_call=llm, findings=self.FINDINGS, model_name="CyberSecQwen-4B.Q4_K_M.gguf",
-      provider_path="local", prompt_profile="auto",
-    )
+  def test_local_path_falls_back_without_a_retry_when_the_posture_is_only_the_claim(self):
+    llm, result = _run_local(self.FINDINGS, overall_posture="The FTP service on port 21 is compromised.")
     self.assertTrue(result.error)
     self.assertIn("AI generation failed", result.sections.overall_posture)
+    self.assertEqual({i.code for i in result.validation.errors}, {"unsupported_compromise_claim"})
     self.assertEqual(len(llm.calls), 3)  # no retry call
+
+  def test_local_path_keeps_the_report_when_other_sentences_remain(self):
+    llm, result = _run_local(
+      self.FINDINGS, overall_posture="FTP is exposed. The FTP service on port 21 is compromised. Restrict access.")
+    self.assertFalse(result.error)
+    self.assertEqual(result.sections.overall_posture, "FTP is exposed. Restrict access.")
+    self.assertEqual(_removed(result), [("overall_posture", "The FTP service on port 21 is compromised.")])
+    self.assertEqual(len(llm.calls), 3)
+
+
+def _run_local(findings, **sections):
+  """Run the local chunked path on the valid replies with `sections` replaced."""
+  chunks = [json.loads(c) for c in _make_valid_local_chunk_responses()]
+  for name, value in sections.items():
+    next(c for c in chunks if name in c)[name] = value
+  llm = _MockLlm([json.dumps(c) for c in chunks])
+  return llm, generate_exec_summary(
+    llm_call=llm, findings=findings, model_name="CyberSecQwen-4B.Q4_K_M.gguf",
+    provider_path="local", prompt_profile="auto",
+  )
+
+
+def _removed(result):
+  return [(i.field, i.message) for i in result.validation.warnings if i.code == "unsupported_claim_removed"]
+
+
+def _emptied(result):
+  return [i.field for i in result.validation.warnings if i.code == "section_emptied_by_removal"]
+
+
+class TestUnsupportedClaimRemoval(unittest.TestCase):
+  """The local path removes the sentences the claim check rejects and keeps the rest of the report."""
+
+  FINDINGS = [{"severity": "CRITICAL", "confidence": "certain", "title": "SSH default credential accepted",
+               "affected_assets": [{"host": "h", "port": 22}]}]
+
+  SIX_FINDINGS = [
+    {"severity": severity, "confidence": "certain", "title": title, "affected_assets": [{"host": "h", "port": port}]}
+    for severity, title, port in (
+      ("CRITICAL", "SSH default credential accepted: admin:***", 22),
+      ("CRITICAL", "Telnet default credential accepted: admin:***", 23),
+      ("HIGH", "FTP allows anonymous login.", 21),
+      ("HIGH", "SMTP AUTH LOGIN accepted without credentials.", 25),
+      ("HIGH", "SMTP open relay detected (accepts mail to external domains without auth).", 25),
+      ("HIGH", "SNMP default community string 'public' accepted", 161),
+    )
+  ]
+
+  def _kept(self, findings=None, **sections):
+    _, result = _run_local(findings or self.FINDINGS, **sections)
+    self.assertFalse(result.error, result.validation.errors)
+    return result
+
+  def _failed_codes(self, **sections):
+    _, result = _run_local(self.FINDINGS, **sections)
+    self.assertTrue(result.error)
+    self.assertEqual(_removed(result), [])
+    return {i.code for i in result.validation.errors}
+
+  def test_invented_claims_leave_every_checked_section(self):
+    claims = (
+      "An attacker has already compromised the database server and exfiltrated customer records.",
+      "The host is compromised.",
+      "The MySQL service on port 3306 is compromised.",
+      "Attackers can bypass the web application login page.",
+      "The target has been compromised by an external actor using default credentials.",
+    )
+    for findings, claim in ((f, c) for f in (self.FINDINGS, self.SIX_FINDINGS) for c in claims):
+      with self.subTest(findings=len(findings), claim=claim):
+        text, items = f"Risk is high. {claim} Act now.", ["Restrict access.", claim]
+        sections = self._kept(
+          findings, executive_headline=text, overall_posture=text, conclusion=text,
+          recommendation_summary=items, attack_chain_narratives=items).sections
+        for value in (sections.executive_headline, sections.overall_posture, sections.conclusion):
+          self.assertEqual(value, "Risk is high. Act now.")
+        for value in (sections.recommendation_summary, sections.attack_chain_narratives):
+          self.assertEqual(value, ("Restrict access.",))
+
+  def test_a_following_sentence_that_refers_to_the_removed_one_stays(self):
+    result = self._kept(overall_posture="The host is compromised. This indicates weak access control.")
+    self.assertEqual(result.sections.overall_posture, "This indicates weak access control.")
+
+  def test_a_rejected_clause_removes_its_whole_sentence(self):
+    claim = "Access is restricted, but an attacker can bypass it."
+    result = self._kept(overall_posture=f"Risk is high. {claim}")
+    self.assertEqual(result.sections.overall_posture, "Risk is high.")
+    self.assertEqual(_removed(result), [("overall_posture", claim)])
+
+  def test_a_sentence_spanning_list_items_is_cut_only_where_the_claim_wording_is(self):
+    result = self._kept(attack_chain_narratives=[
+      "Login is open. Attackers reach the host", "and compromise it fully. Then they read files."])
+    self.assertEqual(result.sections.attack_chain_narratives,
+                     ("Login is open. Attackers reach the host", "Then they read files."))
+    self.assertEqual(_removed(result), [("attack_chain_narratives", "and compromise it fully.")])
+    self.assertTrue(validate_llm_output(result.sections, findings=self.FINDINGS).ok)
+    # Wording in both parts of a required section: both go, and the report fails.
+    self.assertEqual(self._failed_codes(recommendation_summary=["Attackers bypass login", "and compromise the host"]),
+                     {"unsupported_compromise_claim"})
+
+  def test_an_unpunctuated_item_without_the_claim_wording_stays(self):
+    result = self._kept(recommendation_summary=["Fix the SSH authentication bypass", "Close port 3306 to the internet"])
+    self.assertEqual(result.sections.recommendation_summary, ("Close port 3306 to the internet",))
+    self.assertEqual(_removed(result), [("recommendation_summary", "Fix the SSH authentication bypass")])
+
+  def test_removal_repeats_when_the_remaining_items_join_into_a_new_claim(self):
+    result = self._kept(recommendation_summary=[
+      "Fix the SSH authentication bypass\nThe host is compromised.", "Close port 3306 to the internet.",
+      "Rotate all credentials."])
+    self.assertEqual(result.sections.recommendation_summary,
+                     ("Close port 3306 to the internet.", "Rotate all credentials."))
+    self.assertEqual([message for _, message in _removed(result)], [
+      "The host is compromised.", "Fix the SSH authentication bypass"])
+
+  def test_an_emptied_required_section_fails_with_the_claim_as_the_cause(self):
+    for sections in (
+      {"conclusion": "1. The host is compromised."},  # the leftover number is not content
+      {"conclusion": "100. The host is compromised."},
+      {"recommendation_summary": ["The host is compromised.", ""]},
+    ):
+      with self.subTest(sections=sections):
+        self.assertEqual(self._failed_codes(**sections), {"unsupported_compromise_claim"})
+
+  def test_only_a_cut_item_left_without_content_is_dropped(self):
+    claim = "The host is compromised."
+    for items, kept in (
+      (["443", claim, "Restrict access."], ("443", "Restrict access.")),
+      (["Restrict access.", "10.0.0.5", claim], ("Restrict access.", "10.0.0.5")),
+      ([claim, " 1.", "Restrict access."], (" 1.", "Restrict access.")),  # leading space of an untouched item
+      ([f"2) {claim}", f"- {claim}", "Restrict access."], ("Restrict access.",)),
+    ):
+      with self.subTest(items=items):
+        self.assertEqual(self._kept(recommendation_summary=items).sections.recommendation_summary, kept)
+    self.assertEqual(self._kept(conclusion=f"2/10. {claim}").sections.conclusion, "2/10.")
+
+  def test_an_abbreviation_does_not_end_a_removed_sentence(self):
+    for claim in (
+      "Harden logins (e.g. MFA) to prevent compromise.",
+      "Hosts can be compromised through weak services, e.g. Telnet.",
+      "Attackers bypass the login, i.e. the form.",
+      "Compare exposure vs. full compromise.",
+    ):
+      with self.subTest(claim=claim):
+        result = self._kept(recommendation_summary=[claim, "Restrict access."], conclusion=f"Risk is high. {claim} Act now.")
+        self.assertEqual(result.sections.recommendation_summary, ("Restrict access.",))
+        self.assertEqual(result.sections.conclusion, "Risk is high. Act now.")
+        self.assertEqual(_removed(result), [("conclusion", claim), ("recommendation_summary", claim)])
+
+  def test_an_abbreviation_at_the_end_of_an_item_does_not_reach_the_next_item(self):
+    for claim, next_item in (
+      ("The host is compromised, e.g.", "Confirm that SSH was not compromised."),
+      ("The host is compromised, e.g. weak logins", "Confirm that SSH was not compromised."),
+      ("The host is compromised, i.e. ", " Confirm that SSH was not compromised."),
+    ):
+      with self.subTest(claim=claim):
+        result = self._kept(recommendation_summary=[claim, next_item, "Restrict access."])
+        self.assertEqual(result.sections.recommendation_summary, (next_item, "Restrict access."))
+        self.assertEqual(_removed(result), [("recommendation_summary", claim.strip())])
+
+  def test_an_emptied_optional_section_is_recorded(self):
+    claim = "The host is exposed to full compromise."
+    result = self._kept(executive_headline=claim, overall_posture="Risk is high.\nAct now.",
+                        attack_chain_narratives=[claim])
+    self.assertEqual(result.sections.executive_headline, "")
+    self.assertEqual(result.sections.attack_chain_narratives, ())
+    self.assertEqual(_emptied(result), ["executive_headline", "attack_chain_narratives"])
+    self.assertEqual(render_legacy_llm_fields(result.sections)[1], "Risk is high.")
+
+  def test_removal_does_not_hide_an_error_of_another_check(self):
+    for claim, code in (
+      ("CVE-2099-0001 allows a full authentication bypass.", "hallucinated_cve"),
+      ("There are no significant vulnerabilities, but attackers can bypass login.", "posture_data_mismatch"),
+    ):
+      with self.subTest(code=code):
+        self.assertIn(code, self._failed_codes(overall_posture=f"Risk is high. {claim} Act now."))
+
+  def test_credentials_in_a_removed_sentence_are_masked_over_the_whole_sentence(self):
+    for claim, stored in (
+      ("Login works with admin:admin; root:toor allows full compromise.",
+       "Login works with admin:***; root:*** allows full compromise."),
+      # Known limit: the masker recognises credential pairs, not this wording.
+      ("An attacker can bypass login using password toor.", "An attacker can bypass login using password toor."),
+    ):
+      with self.subTest(claim=claim):
+        self.assertEqual(_removed(self._kept(overall_posture=f"Risk is high. {claim}")),
+                         [("overall_posture", stored)])
+    # The wording that marks the pair as a credential is in the item that stays.
+    result = self._kept(attack_chain_narratives=["Login works with admin:admin;", "root:toor allows full compromise."])
+    self.assertEqual(_removed(result), [("attack_chain_narratives", "root:*** allows full compromise.")])
+
+  def test_a_credential_is_masked_when_its_lead_wording_is_in_another_sentence(self):
+    result = self._kept(overall_posture="Default credentials:\nroot:toor allows full compromise.")
+    self.assertEqual(_removed(result), [("overall_posture", "root:*** allows full compromise.")])
+    # The first pass removes the lead wording. Only then does the pair's sentence join a port nothing backs.
+    result = self._kept(recommendation_summary=[
+      "Close port 3306", "The host is compromised by weak credentials\n", "root:toor allows full SSH compromise."])
+    self.assertEqual([message for _, message in _removed(result)], [
+      "The host is compromised by weak credentials", "root:*** allows full SSH compromise."])
+    # A blank password is recognised only at the end of a text, here the end of the item.
+    result = self._kept(recommendation_summary=["Attackers bypass login with root:", "Restrict access."])
+    self.assertEqual(_removed(result), [("recommendation_summary", "Attackers bypass login with root:***")])
+    # A masker that changes the word count hides every word instead of shifting the mask off the secret.
+    with mock.patch("extensions.business.cybersec.red_mesh.models.llm_output.redact_credential_text",
+                    lambda text: text.replace("root:toor", "a masked pair")):
+      result = self._kept(overall_posture="Risk is high. Login as root:toor allows full compromise.")
+    self.assertEqual(_removed(result), [("overall_posture", "*** *** *** *** *** ***")])
 
 
 class TestFallbackSkeleton(unittest.TestCase):

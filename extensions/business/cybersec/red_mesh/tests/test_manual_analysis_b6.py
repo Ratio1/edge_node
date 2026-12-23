@@ -11,10 +11,13 @@ that switch it is on.
 """
 import asyncio
 import json
+import sys
+import time
 from unittest.mock import Mock, patch
 
 import pytest
 
+from extensions.business.cybersec.red_mesh.llm_input_builder import build_llm_input
 from .read_endpoint_fixtures import allow_pentester, as_role, read_endpoint_fixture
 from .test_tenant_read_native import (  # noqa: F401  (read_native is a fixture)
   install, read_native, request, scheduler_comms,
@@ -75,7 +78,6 @@ def test_completion_revalidates_the_requester_before_any_completion_effect():
   """The worker is frozen and plugin-less, so the requester travels on the state and
   _finalize_manual_analysis is the only seam that can re-check it. A requester revoked while the
   analysis ran must not have its result persisted."""
-  import sys
   for revoke, expect_denial in ((True, True), (False, False)):
     with read_endpoint_fixture(bound=True, role="tenant_pentester") as fixture:
       tenant_id = allow_pentester(fixture)
@@ -131,6 +133,33 @@ def test_the_checked_snapshot_reaches_the_preparation_step():
       "the preparation step did not receive the admitted snapshot: %r" % (received,))
     fixture.owner._get_job_from_cstore.assert_not_called()
 
+
+@pytest.mark.parametrize("conclusion,kept,validation", (
+  ("Act now.", "Act now.", None),
+  ("Act now. Login works with admin:admin; the host is compromised.", "Act now.",
+   {"ok": True, "errors": [], "warnings": [
+     {"code": "unsupported_claim_removed", "field": "conclusion",
+      "message": "Login works with admin:***; the host is compromised."}]}),
+))
+def test_the_worker_stores_removed_claims_and_nothing_for_a_clean_report(conclusion, kept, validation):
+  reply = {
+    "executive_headline": "Exposure needs attention.", "background_draft": "External assessment.",
+    "overall_posture": "Risk is high.", "recommendation_summary": ["Restrict access."],
+    "strategic_roadmap": {"near_term": [], "mid_term": [], "long_term": []},
+    "attack_chain_narratives": [], "coverage_gaps": [], "conclusion": conclusion,
+  }
+  with read_endpoint_fixture(bound=True) as fixture:
+    module = sys.modules[fixture.Plugin.__module__]
+    work = module._ManualAnalysisWork(
+      llm_input=build_llm_input(findings=[], aggregated_report={}, engagement=None),
+      llm_config={"MODEL": "CyberSecQwen-4B.Q4_K_M.gguf", "PROVIDER": "local"},
+      api_host="127.0.0.1", api_port=8080, deadline_monotonic=time.monotonic() + 60)
+    with patch.object(module, "_bounded_provider_post", return_value=json.dumps(
+        {"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()):
+      outcome = module._run_manual_analysis_worker(work)
+  assert outcome.failed is False
+  assert outcome.sections["conclusion"] == kept
+  assert outcome.sections.get("validation") == validation
 
 
 @pytest.mark.parametrize("response_format", ("RAW", "WRAPPED"))
