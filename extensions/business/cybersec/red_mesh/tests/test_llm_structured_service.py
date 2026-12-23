@@ -586,6 +586,18 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     result = self._kept(overall_posture="Login works with root:invented1. Bypass of login is possible. Act now.")
     self.assertEqual(result.sections.overall_posture, "Login works with root:***. Act now.")
 
+  def test_a_removed_sentence_is_never_stored_with_an_unmasked_password(self):
+    for secret in ("!?!", "##!", "invented9!", "invented9?!"):
+      for claim in (f"Attackers bypass login using root:{secret}", f"Attackers using root:{secret} bypass the login."):
+        with self.subTest(claim=claim):
+          result = self._kept(executive_headline=f"Default credentials: root:{secret}", conclusion=f"Act now. {claim}")
+          stored = [message for field, message in _removed(result) if field == "conclusion"]
+          self.assertEqual(stored, [claim.replace(secret, "***")])
+          self.assertNotIn(secret, result.sections.executive_headline)
+    # Nothing marks this pair as a credential, so it cannot be masked and the sentence is not quoted.
+    result = self._kept(conclusion="Act now. Attackers bypass login using root:invented9.")
+    self.assertEqual(_removed(result), [("conclusion", "Not quoted: the sentence may hold a credential.")])
+
   def test_random_mixes_publish_only_sentences_without_a_claim(self):
     claims = (
       "Attackers compromised host no. 4 and took all files.", "The daemon (v. 8.0) lets anyone bypass login.",

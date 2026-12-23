@@ -51,7 +51,7 @@ import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..credential_redaction import redact_credential_text
+from ..credential_redaction import _UNMASKED_PAIR, redact_credential_text
 
 
 # ---------------------------------------------------------------------
@@ -677,6 +677,7 @@ _PARTNER = {"“": "”", "‘": "’", "«": "»", "(": ")", "[": "]"}  # any o
 # Brackets and double quotes are tracked by depth. A straight or curly apostrophe does not close one.
 _PAIR_MARK_RE = re.compile(r"[()\[\]“”‘«»\"]|’(?!\w)")
 _PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"': '"'}
+_UNMASKED_PAIR_RE = re.compile(_UNMASKED_PAIR)
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
 
 
@@ -694,9 +695,14 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
   pairs = set()
   for text in texts.values():
     for word, mask in zip(text.split(), redact_credential_text(text).split()):  # a mask changes no whitespace
-      pair = word.removesuffix(mask.rpartition("***")[2]).lstrip("\"'“‘([").rstrip(".,;:!?\"'”’")
-      if word != mask and ":" in pair and not pair.endswith(":***"):
-        pairs.add(pair)
+      pair = word.removesuffix(mask.rpartition("***")[2]).lstrip("\"'“‘([")
+      if word == mask:
+        continue
+      # As masked, and without closing punctuation, which may belong to the sentence or to the password.
+      for form in (pair, pair.rstrip(".,;:!?\"'”’")):
+        secret = form.partition(":")[2]
+        if secret and secret != "***":
+          pairs.add(form)
 
   for pair in sorted(pairs, key=len, reverse=True):
     masked = pair.split(":", 1)[0] + ":***"
@@ -806,6 +812,13 @@ def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
   return positions
 
 
+def _quotable(sentence: str) -> str:
+  """The text a warning stores for a removed sentence: none when a pair in it is not proven masked."""
+  if _UNMASKED_PAIR_RE.search(sentence):
+    return "Not quoted: the sentence may hold a credential."
+  return sentence
+
+
 def remove_unsupported_compromise_claims(
   output: LlmReportSections, findings: list[dict],
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
@@ -840,7 +853,7 @@ def remove_unsupported_compromise_claims(
           pieces.append(item[start:next_start])
           continue
         warnings.append(ValidationIssue(
-          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, " ".join(item[start:end].split()), field=field_name,
+          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, _quotable(" ".join(item[start:end].split())), field=field_name,
         ))
       if len(pieces) < len(spans):
         item = "".join(piece for piece in pieces if _has_content(piece)).strip()
