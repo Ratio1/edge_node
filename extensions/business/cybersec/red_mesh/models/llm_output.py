@@ -660,9 +660,12 @@ _BEFORE_NUMBER_END_RE = re.compile(rf"\b(?:nos?|pp|ref|min|max)\.{_CLOSERS}$", r
 _MID_SENTENCE_END_RE = re.compile(rf"\b(?:etc|mgmt|srv|env)\.{_CLOSERS}$", re.I)
 _LONG_WORD_END_RE = re.compile(r"[^\W\d_]{7}[.!?]$")  # too long for a short form
 _LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
-_LIST_NUMBER_END_RE = re.compile(r"(?:^|[:;,]\s+)\(?\d+[.)]$")
+# Markdown and wrapper marks, skipped by every look at a number or at what follows a stop.
+_MARKS = r"\"'“”‘’«»()\[\]*_`~#"
+_LIST_NUMBER_END_RE = re.compile(rf"(?:^|[:;,]\s+)[{_MARKS}]*\d+[.)][{_MARKS}]*$")
+_NUMBER_START_RE = re.compile(rf"[\s{_MARKS}]*\d")
 _LIST_MARKER_RE = re.compile(r"(?:[-*+•–—]|#+|\(?(?:\d{1,3}|[a-z])[.)])\s+", re.I)
-_SENTENCE_START_RE = re.compile(rf"(?:{_LIST_MARKER_RE.pattern})?[\"'“‘«(\[*_`]*([^\W_])", re.I)
+_SENTENCE_START_RE = re.compile(rf"(?:{_LIST_MARKER_RE.pattern})?[{_MARKS}]*([^\W_])", re.I)
 _ENCLOSED_RE = re.compile(r"\([^()\n]*\)|\[[^\[\]\n]*\]|“[^”\n]*”|\"[^\"\n]*\"")
 _OPENING_MARK = {"”": "“", "’": "‘", "»": "«", ")": "(", "]": "[", '"': '"', "'": "'", "*": "*", "_": "_", "`": "`"}
 # What may precede a sentence: the start of the item, a line break, or a stop or colon, then perhaps a list marker.
@@ -756,7 +759,7 @@ def _removable_spans(item: str):
       capital = bool(next_start) and next_start[1].isupper()
       listed = line_break and (before.rstrip().endswith((":", ";")) or _LIST_MARKER_RE.match(item, after))
       if not (capital or listed) and (
-        _MID_SENTENCE_END_RE.search(before) or _BEFORE_NUMBER_END_RE.search(before) and item[after:after + 1].isdigit()
+        _MID_SENTENCE_END_RE.search(before) or _BEFORE_NUMBER_END_RE.search(before) and _NUMBER_START_RE.match(item, after)
       ):
         continue
       if not (
