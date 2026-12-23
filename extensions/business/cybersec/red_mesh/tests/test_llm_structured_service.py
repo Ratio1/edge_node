@@ -21,6 +21,7 @@ import json
 import random
 import unittest
 from typing import Any
+from unittest import mock
 
 from extensions.business.cybersec.red_mesh.constants import (
   LLM_PROMPT_VERSION_EXEC_SUMMARY,
