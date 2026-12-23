@@ -107,7 +107,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
       successor["DEEPLOY_SPECS"].update(revision=2, secret_revision=parent_id + ":deploy")
       parent_plan = dict(configs={ALIAS: successor}, previous_configs={ALIAS: alias})
       parent = self._save_row(self.old, dict(
-        prior, coordinator=self.old.bc.address, operation_id=parent_id, request_hash="original-change", mutation="node_relink",
+        prior, coordinator=self.old.bc.address, operation_id=parent_id, request_id="relink", request_hash="original-change", mutation="node_relink",
         nodes=[ALIAS], previous_nodes=[ALIAS], published_previous_nodes=[SAVED], target_revision=2,
         instances={ALIAS: required_instances(successor)}, previous_instances={ALIAS: required_instances(alias)},
         plan_cid=self.state.blobs.add_json(parent_plan), phase="retiring_previous", recovery="blocked", outcome=None,
@@ -325,12 +325,37 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertTrue(self.state.secrets[REVISIONS, grant]["revoked"])
 
   def test_settings_after_departed_force_edit_preserve_the_old_worker_obligation(self):
-    _, parent, first, plan = self._scenario()
-    config = plan["configs"].pop(TARGET)
-    config["DEEPLOY_SPECS"]["current_target_nodes"] = [ALIAS]
-    plan["configs"][ALIAS] = config  # The Force edit settles the relink, leaving only SAVED outside the active placement.
-    first.update(nodes=[ALIAS], instances={ALIAS: required_instances(config)}, replacement_licenses={ALIAS: [71, "license-owner"]},
-                 replacement_mode="force_edit_v1", plan_cid=self.state.blobs.add_json(plan))
+    self._settings_after_departed_force_edit(linked=False)
+
+  def test_settings_start_after_departed_force_edit_settles_visible_relink(self):
+    self._settings_after_departed_force_edit(linked=True)
+
+  def _settings_after_departed_force_edit(self, *, linked):
+    """Verify settings dispatch after the current placement writer departs.
+
+    Parameters
+    ----------
+    linked : bool
+      Whether a registered older oracle has an exact relink settled by this Force edit.
+
+    Returns
+    -------
+    None
+      Both paths dispatch the settings start and preserve the original worker obligation.
+
+    Examples
+    --------
+    >>> case._settings_after_departed_force_edit(linked=True)  # doctest: +SKIP
+    """
+    _, parent, first, plan = self._scenario(linked=linked)
+    target = ALIAS if linked else TARGET
+    if linked:
+      config = plan["configs"].pop(TARGET)
+      config["DEEPLOY_SPECS"]["current_target_nodes"] = [target]
+      plan["configs"][target] = config  # The Force edit settles the relink, leaving SAVED outside the active placement.
+      first.update(nodes=[target], instances={target: required_instances(config)}, replacement_licenses={target: [71, "license-owner"]},
+                   plan_cid=self.state.blobs.add_json(plan))
+    first["replacement_mode"] = "force_edit_v1"
     self._save_row(self.new, first)
     self._custody("prepare", first)
     pointer = self._publication(first, plan)
@@ -339,17 +364,20 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self._save_row(self.new, first)
     writer = Coordinator(self.state)
     writer.configure(self.state, "settings-writer")
-    self.registered[:] = ["0xsettings-writer", "0xoriginal"]  # The older blocked relink is visible without its departed settlement writer.
+    self.registered[:] = ["0xsettings-writer"]
+    if linked:
+      self.registered.append("0xoriginal")  # The blocked relink remains visible without its departed settlement writer.
     writer.engine.web3_get_oracles = lambda: self.registered
     self.assertNotIn(first["operation_id"], writer._operation_records(job_id=7))
-    self.assertIn(parent["operation_id"], writer._operation_records(job_id=7))
+    if linked:
+      self.assertIn(parent["operation_id"], writer._operation_records(job_id=7))
     published = self.state.blobs.get_json(pointer["pipeline_cid"])
     desired = copy.deepcopy(published)
     desired["PLUGINS"][0]["INSTANCES"][0]["RESTART_POLICY"] = "always"
     auth = {"escrow_owner": "owner"}
     request = dict(job_id=7, expected_revision=pointer["revision"], request_id="settings-after-rotation")
     self.assertIsNone(writer._find_request_operation(request, "owner", "update", check_current_placement=True))
-    accepted = writer._admit_prepared_deployment(request, auth, "app", {ALIAS: desired}, published, False)
+    accepted = writer._admit_prepared_deployment(request, auth, "app", {target: desired}, published, False)
     operation = writer._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
     self.assertIs(operation["current_placement_edit"], True)
     writer._advance_deployment_operation(operation)
@@ -358,7 +386,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     writer._advance_deployment_operation(operation)
     writer._advance_deployment_operation(operation)
     self.assertEqual(writer.commands[-1][1]["DEEPLOY_OPERATION"]["action"], "start")
-    self.assertEqual(writer.commands[-1][0], ALIAS)
+    self.assertEqual(writer.commands[-1][0], target)
     report(self.state, operation, "deploy", "ready")
     writer._advance_deployment_operation(operation)
     writer._advance_deployment_operation(operation)
@@ -557,8 +585,8 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     grant_key = REVISIONS, "7|" + first["operation_id"] + ":deploy"
     grant = self.state.secrets[grant_key]
     records = self.dauth.chainstore_hgetall(OPERATIONS_HKEY).values()
-    successor = dict(first, previous_pipeline_cid=pointer["pipeline_cid"])
-    for bad_marker, bad_grant, revoked in (({"wrong": "writer"}, None, False),
+    successor = dict(first, previous_pipeline_cid=pointer["pipeline_cid"], stateless_fallback=False)
+    for bad_marker, bad_grant, revoked in (({}, None, False),
                                           ({first["operation_id"]: self.old.bc.address}, grant, False),
                                           ({}, dict(grant, replacement_owner="another-owner"), False),
                                           ({}, grant, True)):
