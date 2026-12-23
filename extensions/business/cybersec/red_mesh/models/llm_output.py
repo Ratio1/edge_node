@@ -648,8 +648,8 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
 
 # Where a cut may start or end (`_removable_spans`). The claim check does not use these patterns.
 _CLOSERS = "[\"'”’»)\\]*_`]*"
-_POSSIBLE_END_RE = re.compile(r"(?<=[.!?\"'”’»)\]*_`])\s+|\n\s*")
-_STOP_RE = re.compile(rf"[.!?]{_CLOSERS}$")
+_POSSIBLE_END_RE = re.compile(r"(?<=[.!?…\"'”’»)\]*_`])\s+|\n\s*")
+_STOP_RE = re.compile(rf"[.!?…]{_CLOSERS}$")
 # simplicity: a fixed list; an unlisted short form before a capital letter, a digit or a lower-case word still ends
 # the sentence. Revisit when a report shows one. Forms that can also end a sentence are in the two patterns below.
 _SHORT_FORM_END_RE = re.compile(
@@ -676,7 +676,6 @@ _SENTENCE_WRAPPED_RE = re.compile(
 _PAIR_MARK_RE = re.compile(r"[()\[\]“”‘«»\"]|’(?!\w)")
 _PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"': '"'}
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
-_BLANK = rf"[^\S\n{_ITEM_JOINT}]"
 
 
 def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
@@ -684,8 +683,7 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
 
   Items are masked joined, because the wording that marks a pair as a credential can sit in another item, and
   each line also alone, because a blank password shows only at the end of a text. A marked pair is masked
-  wherever else it occurs. An unmasked password with a sentence stop after it may go on after that stop, so the
-  next word is masked too, and so on while the words end in a stop.
+  wherever else it occurs. A stop before whitespace is not part of the password; one inside it is.
   """
   texts = {
     name: _ITEM_JOINT.join(item.replace(_ITEM_JOINT, " ") for item in _section_items(output, name))
@@ -698,18 +696,11 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
       if word != mask and ":" in pair and not pair.endswith(":***"):
         pairs.add(pair)
 
-  def mask_tail_word(word):
-    if _COMPROMISE_RE.search(word[0]):
-      return word[0]  # a mask must not hide a claim
-    return "***." if word[0].endswith(".") else "***"
-
   for pair in sorted(pairs, key=len, reverse=True):
     masked = pair.split(":", 1)[0] + ":***"
-    found = re.compile(
-      rf"(?<!\w){re.escape(pair)}(?!\w)(?:(?P<stop>[.!?]+)(?P<tail>(?:{_BLANK}+\S*[.!?](?!\S))*{_BLANK}+\S+))?")
+    found = re.compile(rf"(?<!\w){re.escape(pair)}(?!\w)")
     for name, text in texts.items():
-      texts[name] = found.sub(
-        lambda m: masked + (m["stop"] or "") + re.sub(r"\S+", mask_tail_word, m["tail"] or ""), text)
+      texts[name] = found.sub(lambda m: masked, text)
 
   def mask_line(line):  # the masker reads the heading "Default credentials:" as a user with a blank password
     return line[0] if re.search(r"credentials?:\s*$", line[0], re.I) else redact_credential_text(line[0])
@@ -740,7 +731,7 @@ def _enclosed_spans(text: str) -> list[tuple[int, int]]:
       while spans and spans[-1][1] > start:
         start = min(start, spans.pop()[0])
       spans.append((start, end))
-    elif char not in _PAIR_OPENER or char == '"':
+    elif char not in _PAIR_OPENER or char == '"' and not text[end - 1:end].isdigit():  # 3.5" is an inch mark
       opened.setdefault(char, []).append(end)
   return spans
 
@@ -750,18 +741,21 @@ def _removable_spans(item: str):
 
   The check splits after every stop, which is harmless for finding a claim but would leave a piece of it when
   cutting. Here a stop followed by whitespace ends the sentence whatever comes next, except after a short form or
-  a list number, inside brackets or quotes, or before bare punctuation. A closing mark between the stop and the
+  a list number, inside brackets or quotes, or before bare punctuation. A Markdown table row is one unit. A closing mark between the stop and the
   whitespace ends it only before a capital letter or when the sentence opened with such a mark. A line break
   without a stop ends it before a capital letter, a list marker or after ":" or ";".
   """
   enclosed, group = _enclosed_spans(item), 0
-  start = 0
+  start, line_start = 0, len(item) - len(item.lstrip())
   for gap in _POSSIBLE_END_RE.finditer(item):
     before, after = item[max(start, gap.start() - 40):gap.start()], gap.end()  # the end is all the patterns need
     line_break, stop = "\n" in gap[0], _STOP_RE.search(before)
-    if not line_break and not stop:
+    row = item.startswith("|", line_start)
+    if line_break:
+      line_start, row = after, row or item.startswith("|", after)
+    if not (line_break or stop) or row and not line_break:
       continue
-    if gap[0].count("\n") < 2:  # a blank line always ends the sentence
+    if not row and gap[0].count("\n") < 2:  # a table row's line break and a blank line always end the sentence
       while group < len(enclosed) and enclosed[group][1] < gap.start():
         group += 1
       if group < len(enclosed) and enclosed[group][0] < gap.start():
@@ -771,7 +765,7 @@ def _removable_spans(item: str):
       next_start = _SENTENCE_START_RE.match(item, after)
       marker = _LIST_MARKER_RE.match(item, after)
       if not (next_start and next_start[1].isupper() or line_break and (marker or before.rstrip().endswith((":", ";")))):
-        if not stop or not (_SENTENCE_WRAPPED_RE.match(item, start) or before.endswith((".", "!", "?"))):  # not `the "Retry." message`
+        if not stop or not (_SENTENCE_WRAPPED_RE.match(item, start) or before.endswith((".", "!", "?", "…"))):  # not `the "Retry." message`
           continue
         number = _NUMBER_START_RE.match(item, after)
         if _MID_SENTENCE_END_RE.search(before) and (number or not _MINUTES_END_RE.search(before)):
