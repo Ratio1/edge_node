@@ -472,12 +472,13 @@ class _RedMeshLlmAgentMixin(object):
     address = self._get_llm_agent_address()
     agent, model_name, output_limits, scan_summary = {}, "", (), {}
     response_format = None
-    config_logged = False
+    logged_model = None
 
     def log_effective_config():
-      nonlocal config_logged
-      if not config_logged:
-        config_logged = True
+      # Of the values in the line, only the model can change after the status read: a later reply may name another.
+      nonlocal logged_model
+      if model_name != logged_model:
+        logged_model = model_name
         self._log_llm_effective_config(
           job_id, agent=agent, model=model_name, output_limits=output_limits,
           scan_summary=scan_summary, ignored=ignored,
@@ -574,7 +575,7 @@ class _RedMeshLlmAgentMixin(object):
       log_effective_config()
       return None
 
-    log_effective_config()  # no model replied
+    log_effective_config()  # writes nothing when a reply already did
     self._last_structured_llm_failed = bool(result.error)
     self._last_structured_llm_validation = result.validation.to_dict()
     if result.error:

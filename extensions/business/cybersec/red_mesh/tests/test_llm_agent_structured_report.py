@@ -395,10 +395,13 @@ class _HttpOwner(LlmAgentMixin):
     overlay = config.pop("PER_NODE_CONFIG", {}).get("byNode", {}).get("node-a", {})
     return {**config, **overlay}
 
+  def effective_configs(self):
+    return [json.loads(line.split(": ", 1)[1]) for line in self.logs if line.startswith("LLM effective config")]
+
   def effective_config(self):
-    lines = [line for line in self.logs if line.startswith("LLM effective config")]
+    lines = self.effective_configs()
     assert len(lines) == 1, lines
-    return json.loads(lines[0].split(": ", 1)[1])
+    return lines[0]
 
 
 def _http(status, body):
