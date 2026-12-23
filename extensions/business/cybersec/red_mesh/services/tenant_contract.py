@@ -5,12 +5,13 @@ and `prepare_tenant` holds a process-wide lock. The administration service only 
 resulting document reference.
 """
 from datetime import datetime, timezone
+import base64
 import hashlib
 
 from ..tenancy.ports import DocumentStoreError
 from ..tenancy.super_tenant_branding import LOGO_FORMATS, LOGO_MAX_BYTES, LOGO_MAX_HEIGHT, LOGO_MAX_WIDTH
 from .authorization_upload import AuthorizationUploadError, validate_document
-from .pdf_signature import NOT_PDF, SignatureRefused, verify_signed_pdf
+from .pdf_signature import NOT_PDF, SignatureRefused, log_refusal, verify_signed_document
 
 CONTRACT_KIND = "redmesh_tenant_contract"
 CONTRACT_FORMATS = ("application/pdf",)
@@ -176,12 +177,14 @@ def image_size(raw, mime):
 
 
 def check_signed_pdf(document):
-  """RM-338. The signers of a validated agreement upload, or the refusal that stops it before storage:
-  `document_type_not_pdf` for an image, else the signature check (`pdf_signature.verify_signed_pdf`)."""
+  """RM-338. `(signers, document)` of a validated agreement upload, the document cut to its signed part (RM-351), or
+  the refusal that stops it before storage: `document_type_not_pdf` for an image, else the signature check
+  (`pdf_signature.verify_signed_document`)."""
   if document.mime != "application/pdf":
+    log_refusal(NOT_PDF)
     raise ContractRefused(400, NOT_PDF)
   try:
-    return verify_signed_pdf(document.raw)
+    return verify_signed_document(document)
   except SignatureRefused as exc:
     raise ContractRefused(exc.status_code, exc.error) from None
 
@@ -205,8 +208,13 @@ def _store(documents, filename, content_b64, uploaded_by, now_fn, *, refusal, en
   try:
     document = validate_document(filename, content_b64, accepted=None if signed else accepted)
   except AuthorizationUploadError as exc:
+    if signed:
+      log_refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
     raise ContractRefused(400, NOT_PDF if signed and exc.code == "bad_mime" else refusal or exc.code) from None
-  signer = check_signed_pdf(document) if signed else None
+  signer = None
+  if signed:
+    signer, document = check_signed_pdf(document)
+    content_b64 = base64.b64encode(document.raw).decode("ascii")
   if max_bytes is not None and document.size_bytes > max_bytes:
     raise ContractRefused(400, refusal or "too_large")
   uploaded_at = (now_fn or (lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")))()

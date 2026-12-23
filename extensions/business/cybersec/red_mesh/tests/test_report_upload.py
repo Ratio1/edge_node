@@ -14,18 +14,21 @@ import threading
 import time
 import unittest
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 from unittest import mock
 
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
 from .read_endpoint_fixtures import allow_pentester, as_role, designate_reviewer, read_endpoint_fixture
 from .report_pdf_fixture import XMP, build_report, edit_then_sign, rewrite, sign
-from .signed_pdf_fixture import build_signed, build_unsigned, build_with_later_revision, flip_signed_byte
+from .signed_pdf_fixture import (
+  add_document_timestamp, add_info, add_validation_data, build_signed, build_unsigned, build_with_later_revision,
+  flip_signed_byte)
 from .test_tenant_rulebook_scope import allow_pentester_in, second_tenant
 from extensions.business.cybersec.red_mesh.constants import RUN_MODE_CONTINUOUS_MONITORING
 from extensions.business.cybersec.red_mesh.attestation_v2.body import link_hash
 from extensions.business.cybersec.red_mesh import report_identify
-from extensions.business.cybersec.red_mesh.services import report_upload
+from extensions.business.cybersec.red_mesh.services import pdf_signature, report_upload
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 
 REAL = Path(__file__).parent / "fixtures" / "report-identity-assessment.pdf"
@@ -140,6 +143,56 @@ class TestIdentification(unittest.TestCase):
     original = build_report()
     identity = checked(edit_then_sign(original), {sha(original): ("job-1", 1)})
     self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", False))
+
+  def test_validation_data_and_document_timestamps_after_the_signature_leave_a_report_unchanged(self):
+    original = build_report()
+    for label, pdf, unchanged in (
+        ("validation data", add_validation_data(sign(original)), True),
+        ("document timestamp", add_document_timestamp(add_validation_data(sign(original))), True),
+        ("edited before signing", add_validation_data(edit_then_sign(original)), False)):
+      with self.subTest(label):
+        identity = checked(pdf, {sha(original): ("job-1", 1)})
+        self.assertEqual((identity["identified_by"], identity["unchanged"]), ("generated_hash", unchanged))
+
+  def test_only_the_signed_part_of_a_report_is_identified_hashed_and_returned(self):
+    signed = sign(build_report())
+    nameless = sign(build_report(info=False, xmp=False, footer=False))
+    claim = {"RedMeshKind": "assessment", "RedMeshJobId": "job-2", "RedMeshPass": "1"}
+    for checked_upload in (report_upload.check_upload, report_upload.check_reviewed):
+      with self.subTest(checked_upload.__name__):
+        args = (base64.b64encode(add_info(signed, claim)).decode(), "r.pdf")
+        if checked_upload is report_upload.check_upload:
+          document, _, identity = checked_upload(*args, lambda raw: {})
+          self.assertEqual(identity["job_id"], "job-1")
+        else:
+          document = checked_upload(*args)
+        self.assertEqual((document.raw, document.sha256_hex, document.size_bytes), (signed, sha(signed), len(signed)))
+    self.assertEqual(checked(add_info(nameless, claim), {})["error"], "report_unidentified")
+
+  def test_a_report_encrypted_with_an_empty_password_is_identified(self):
+    from pypdf import PdfWriter
+    for algorithm in ("AES-128", "AES-256"):
+      with self.subTest(algorithm):
+        writer = PdfWriter(clone_from=BytesIO(build_report()))
+        writer.encrypt("", "owner", algorithm=algorithm)
+        out = BytesIO()
+        writer.write(out)
+        signed = build_signed(out.getvalue(), password="")
+        identity = checked(signed, {})
+        self.assertEqual((identity["job_id"], identity["identified_by"]), ("job-1", "metadata"))
+
+  def test_an_upload_refused_outside_the_signature_check_logs_its_cause(self):
+    large = base64.b64encode(b"%PDF-" + bytes(report_upload.MAX_PDF_BYTES)).decode()
+    for label, content, cause in (("over the signed-PDF cap", large, "too_large"), ("empty", "", "empty")):
+      for upload in (lambda: report_upload.check_upload(content, "r.pdf", lambda raw: {}),
+                     lambda: report_upload.check_reviewed(content, "r.pdf")):
+        with self.subTest(label), self.assertLogs(pdf_signature.__name__, "WARNING") as logs:
+          self.assertEqual(upload()["error"], cause)
+        self.assertEqual([r.getMessage() for r in logs.records], ["signed PDF refused: " + cause])
+    nameless = sign(build_unsigned())
+    with self.assertLogs(pdf_signature.__name__, "WARNING") as logs:
+      self.assertEqual(checked(nameless, {})["error"], "report_unidentified")
+    self.assertEqual([r.getMessage() for r in logs.records], ["signed PDF refused: report_unidentified"])
 
   def test_an_end_of_line_a_signing_tool_adds_after_the_marker_does_not_hide_the_original(self):
     original = build_report()
@@ -756,7 +809,7 @@ class TestUpload(unittest.TestCase):
          mock.patch.object(report_upload, "identify_report", identify), \
          mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, size_bytes=1)), \
          mock.patch.object(report_upload, "_candidates", return_value=list(range(1, len(raw) + 1))), \
-         mock.patch.object(report_upload, "verify_signed_pdf", return_value=[]):
+         mock.patch.object(report_upload, "verify_signed_document", lambda document: ([], document)):
       started = time.monotonic()
       checked = report_upload.check_upload("", "a.pdf", lambda raw: rows, slow_peers)
       elapsed = time.monotonic() - started
@@ -777,7 +830,7 @@ class TestUpload(unittest.TestCase):
          mock.patch.object(report_upload, "identify_report", identify), \
          mock.patch.object(report_upload, "validate_document", return_value=mock.Mock(raw=raw, size_bytes=1)), \
          mock.patch.object(report_upload, "_candidates", return_value=list(range(1, len(raw) + 1))), \
-         mock.patch.object(report_upload, "verify_signed_pdf", return_value=[]):
+         mock.patch.object(report_upload, "verify_signed_document", lambda document: ([], document)):
       checked = report_upload.check_upload("", "a.pdf", lambda raw: rows, peers)
     refused(self, checked, "report_identity_conflict")
 
