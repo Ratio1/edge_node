@@ -510,6 +510,12 @@ class AgentHttpTests(unittest.TestCase):
         self.assertEqual(posts, answered)
         self.assertEqual(_llm_failure_reason(owner), "llm_call_timeout")
 
+  def test_a_remote_reply_without_the_sent_model_keeps_the_status_model(self):
+    owner = _HttpOwner()
+    out = self.run_report(owner, _status(REMOTE_AGENT), [_reply(model="upstream-alias")])
+    self.assertNotIn("error", out)
+    self.assertEqual((out["model"], owner.effective_config()["model"]), ("deepseek-flash", "deepseek-flash"))
+
   def test_an_unusable_agent_status_fails_the_analysis_without_a_model_call(self):
     for name, env, status in (
       ("no address", {}, None),

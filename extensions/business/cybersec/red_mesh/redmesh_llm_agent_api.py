@@ -1042,6 +1042,8 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     response = self._normalize_chat_response(body, provider="remote", fallback_model=payload["model"])
     response.setdefault("provider", "remote")
     response.setdefault("remote_provider", REMOTE_PROVIDER)
+    # `model` is the upstream's own name, which can be an alias or a dated version of the one sent.
+    response["requested_model"] = payload["model"]
     return response
 
   def _call_local_llm_api(self, payload: Dict, limit_seconds: int) -> Dict:

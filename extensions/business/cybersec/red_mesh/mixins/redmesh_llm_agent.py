@@ -515,9 +515,10 @@ class _RedMeshLlmAgentMixin(object):
         if error in FINAL_LLM_CODES:
           raise LlmCallError(error, message)
         raise RuntimeError(message)
-      if agent["provider"] == PROVIDER_PATH_LOCAL:
-        # Only a reply names the local model.
-        model_name = str(response.get("model") or model_name)
+      # Only a reply names the local model. A remote reply names the model the agent sent, which may have
+      # been edited since the status read.
+      model_key = "model" if agent["provider"] == PROVIDER_PATH_LOCAL else "requested_model"
+      model_name = str(response.get(model_key) or model_name)
       log_effective_config()
       choices = response.get("choices") or []
       if not choices:
