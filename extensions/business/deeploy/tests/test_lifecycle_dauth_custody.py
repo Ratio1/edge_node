@@ -2062,6 +2062,56 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(move["deploy_publication"], pointer)
     self.assertEqual(self.state.blobs.uploads, uploads)
 
+  def test_missing_unpublished_copy_can_be_reuploaded_after_restart(self):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary = Coordinator(self.state)
+    primary.configure(self.state, "primary")
+    primary.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xprimary"]
+    self.coordinator = primary
+    pointer_key = "DEEPLOY_DEPLOYED_JOBS", "7"
+    predecessor = self.state.public[pointer_key]
+    move = self.move(["B"], "lost-unpublished-deploy-artifact")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "ready")
+    primary._advance_deployment_operation(move)
+
+    with patch.object(primary, "_deployment_secret_request", side_effect=DeploymentCustodyError("fixture transport timeout")):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)  # The exact intent already exists when transport fails.
+    original_intent = move["deploy_publication"]
+    del self.state.blobs.data[original_intent["pipeline_cid"]]  # Simulate loss before dAuth reads the artifact.
+    uploads = self.state.blobs.uploads
+    self.assertEqual(self.state.public[pointer_key], predecessor)
+
+    restarted = Coordinator(self.state)
+    restarted.configure(self.state, "primary")
+    restarted.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    self.coordinator = restarted
+    move = self.operation(move["operation_id"])
+    self.assertEqual(move["deploy_publication"], original_intent)
+    with self.assertRaises(DeploymentCustodyError):
+      restarted._advance_deployment_operation(move)  # dAuth reports pre-write read failure and the new intent is persisted.
+    recovered_intent = move["deploy_publication"]
+    self.assertNotEqual(recovered_intent, original_intent)
+    self.assertEqual(self.state.blobs.uploads, uploads + 1)
+    self.assertEqual(self.state.public[pointer_key], predecessor)
+
+    replacement = self.state.blobs.data.pop(recovered_intent["pipeline_cid"])
+    with self.assertRaises(DeploymentCustodyError):
+      restarted._advance_deployment_operation(move)  # A second failure inside the persisted window does not upload again.
+    self.assertEqual(self.state.blobs.uploads, uploads + 1)
+    self.assertEqual(move["deploy_publication"], recovered_intent)
+    self.state.blobs.data[recovered_intent["pipeline_cid"]] = replacement
+    restarted._advance_deployment_operation(move)
+    self.assertEqual(self.state.public[pointer_key], recovered_intent)
+    self.assertEqual(move["outcome"], "succeeded")
+
   def test_settings_on_signed_legacy_publication_keep_the_baseline_delete_writer(self):
     saved, cid = self.legacy()
     original = self.coordinator

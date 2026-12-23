@@ -487,9 +487,14 @@ def placement_restore_can_pass(plugin, operation, row):
       or row.get("mutation") not in (None, "scale_up") or not operation.get("previous_nodes")
       or any(row.get(field) != operation.get(field) for field in (
         "job_id", "app_id", "network", "owner", "previous_revision", "previous_pipeline_cid", "previous_operation_id",
-        "previous_secret_revision", "previous_nodes", "previous_instances", "predecessor_pointer_signature",
+        "previous_secret_revision", "previous_nodes", "predecessor_pointer_signature",
       ))):
     return False  # Require the same signed predecessor and complete worker binding.
+  instances, competing_instances = operation.get("previous_instances"), row.get("previous_instances")
+  if (not isinstance(instances, dict) or not isinstance(competing_instances, dict)
+      or set(instances) != set(operation["previous_nodes"])
+      or json.dumps(instances, sort_keys=True) != json.dumps(competing_instances, sort_keys=True)):
+    return False  # CStore can retain tuples while the signed HTTP request represents the same identities as lists.
   phase = deployment_operation_phase(row)
   now = plugin.time()
   attempts = ("restore",)
@@ -543,14 +548,58 @@ def restored_placement_settlements(plugin, pointer, records):
   >>> restored_placement_settlements(None, {}, {})
   set()
   """
-  if not isinstance(pointer, dict) or not isinstance(pointer.get("operation_id"), str):
+  candidates = {source: row for source, row in records.items() if row.get("phase") != "completed"
+                and row.get("predecessor_pointer_signature") and row.get("mutation") in (None, "scale_up")}
+  if (not candidates or not _historical_operation_identity(pointer)
+      or not plugin.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
     return set()
-  restored = records.get(pointer["operation_id"], {})
-  if (restored.get("phase") != "completed" or restored.get("outcome") != "failed"
-      or restored.get("recovery") != "completed" or not matches_placement_publication(plugin, restored, pointer, "restore")):
-    return set()
-  return {source for source, row in records.items() if source != restored["operation_id"]
-          and placement_restore_can_pass(plugin, restored, row)}
+  source = pointer["operation_id"]
+  bound = pointer
+  settled = set()
+  child = None
+  while candidates and isinstance(source, str):
+    row = records.get(source)
+    if row is None:
+      # An authenticated link can name an exact departed writer outside the current oracle projection.
+      slots = [plugin.chainstore_hget(OPERATIONS_HKEY, key)
+               for key in [source, *(f"{source}|{slot}" for slot in range(8))]]
+      signed = [item for item in slots if _historical_operation_identity(item) and item["operation_id"] == source
+                and type(item.get("sequence")) is int
+                and plugin.bc.verify(item, return_full_info=True, log_hash_sign_fails=False).valid]
+      row = max(signed, key=lambda item: item["sequence"], default={})
+      if row and any(other != row and other["sequence"] == row["sequence"] for other in signed):
+        break  # An ambiguous history cannot settle another operation.
+    if (not _historical_operation_identity(row) or str(row.get("job_id")) != pointer.get("job_id")
+        or type(row.get("target_revision")) is not int
+        or not plugin.bc.verify(row, return_full_info=True, log_hash_sign_fails=False).valid):
+      break
+    restoring = (row.get("phase") == "completed" and row.get("outcome") == "failed" and row.get("recovery") == "completed")
+    if child is None:
+      if pointer.get("deleted") is True:
+        if (row.get("kind") != "delete" or row["coordinator"] != pointer["coordinator"]
+            or row["target_revision"] != pointer.get("revision")):
+          break
+      elif not _matches_history_publication(row, pointer):
+        break
+    else:
+      content_revision = row.get("previous_revision") if restoring else row["target_revision"]
+      if (content_revision != child.get("previous_revision") or row["target_revision"] >= child["target_revision"]
+          or any(row.get(field) != child.get(field) for field in ("app_id", "network", "owner"))):
+        break  # An exact backwards revision link carries the settlement across more edits.
+      bound = row.get("restore_publication") if restoring else row.get("deploy_publication")
+      if bound is not None and (bound.get("pipeline_cid") != child.get("previous_pipeline_cid")
+                                or not matches_placement_publication(plugin, row, bound, "restore" if restoring else "deploy")):
+        break
+    if restoring and matches_placement_publication(plugin, row, bound, "restore"):
+      matched = {key for key, candidate in candidates.items() if placement_restore_can_pass(plugin, row, candidate)}
+      settled.update(matched)
+      for key in matched:
+        candidates.pop(key)
+    previous, reference = row.get("previous_operation_id"), row.get("previous_secret_revision")
+    if (not isinstance(previous, str) or not isinstance(reference, str) or reference.split(":", 1)[0] != previous):
+      break  # Legacy configurations without an authenticated link cannot carry the settlement backwards.
+    child, source = row, previous
+  return settled
 
 
 def only_published_replacement_stops(pending):
@@ -2066,8 +2115,11 @@ class _DeploymentOperationsMixin:
       pending = outstanding_handoffs(records)
       if pending and not (check_current_placement and only_published_replacement_stops(pending)):
         raise DeploymentConflictError("A previous recovery has unconfirmed workers. Review replacement or delete the entire job.")
-    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", job_id)
-    settled = restored_placement_settlements(self, pointer, {row["operation_id"]: row for row in records})
+    settled = set()
+    if kind in ("update", "delete") and any(row["phase"] != "completed" and row.get("predecessor_pointer_signature")
+                                            for row in records):
+      pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", job_id)
+      settled = restored_placement_settlements(self, pointer, {row["operation_id"]: row for row in records})
     if any(record["phase"] != "completed" and (not repair_parent or record["operation_id"] != repair_parent)
            and record["operation_id"] not in settled
            and not foreign_stateless_child(record, records, terminal=True) for record in records):
