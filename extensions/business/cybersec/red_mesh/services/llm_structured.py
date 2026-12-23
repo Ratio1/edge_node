@@ -46,7 +46,6 @@ from ..models.llm_output import (
   ROADMAP_NEAR_TERM,
   UNSUPPORTED_COMPROMISE_CLAIM,
   ValidationResult,
-  credential_masks,
   remove_unsupported_compromise_claims,
   validate_llm_output,
 )
@@ -909,13 +908,13 @@ def _drop_unsupported_claims(
   if validation.ok:
     return sections, validation
   kept, current = sections, validation
-  masks = credential_masks(sections)
   removals: tuple = ()
   while not current.ok:
     if any(issue.code != UNSUPPORTED_COMPROMISE_CLAIM for issue in current.errors):
       return sections, validation
-    kept, removed = remove_unsupported_compromise_claims(kept, findings, masks)
-    if not removed:
+    previous = kept
+    kept, removed = remove_unsupported_compromise_claims(previous, findings)
+    if kept == previous:
       return sections, validation
     removals += removed
     current = validate_llm_output(kept, findings=findings, cve_summary=cve_summary)

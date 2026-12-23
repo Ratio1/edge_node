@@ -18,9 +18,9 @@ Coverage:
 from __future__ import annotations
 
 import json
+import random
 import unittest
 from typing import Any
-from unittest import mock
 
 from extensions.business.cybersec.red_mesh.constants import (
   LLM_PROMPT_VERSION_EXEC_SUMMARY,
@@ -394,16 +394,22 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       {"conclusion": "1. The host is compromised."},  # the leftover number is not content
       {"conclusion": "100. The host is compromised."},
       {"recommendation_summary": ["The host is compromised.", ""]},
+      {"recommendation_summary": ["The host is compromised.", "-"]},
+      {"overall_posture": "1. The host is compromised.\n2.\n- "},
+      {"overall_posture": "The daemon (v. 8.0) lets anyone bypass login."},
+      {"conclusion": "Attackers can bypass controls on approx. 3 services."},
     ):
       with self.subTest(sections=sections):
         self.assertEqual(self._failed_codes(**sections), {"unsupported_compromise_claim"})
 
-  def test_only_a_cut_item_left_without_content_is_dropped(self):
+  def test_an_item_left_without_content_is_dropped(self):
     claim = "The host is compromised."
     for items, kept in (
       (["443", claim, "Restrict access."], ("443", "Restrict access.")),
       (["Restrict access.", "10.0.0.5", claim], ("Restrict access.", "10.0.0.5")),
-      ([claim, " 1.", "Restrict access."], (" 1.", "Restrict access.")),  # leading space of an untouched item
+      ([claim, " Rotate keys.", "Restrict access."], (" Rotate keys.", "Restrict access.")),  # untouched item
+      ([claim, "-", " 1.", "\u2022", "Restrict access."], ("Restrict access.",)),
+      (["1.", claim, "2.", "Restrict access."], ("Restrict access.",)),
       ([f"2) {claim}", f"- {claim}", "Restrict access."], ("Restrict access.",)),
     ):
       with self.subTest(items=items):
@@ -476,11 +482,99 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     # A blank password is recognised only at the end of a text, here the end of the item.
     result = self._kept(recommendation_summary=["Attackers bypass login with root:", "Restrict access."])
     self.assertEqual(_removed(result), [("recommendation_summary", "Attackers bypass login with root:***")])
-    # A masker that changes the word count hides every word instead of shifting the mask off the secret.
-    with mock.patch("extensions.business.cybersec.red_mesh.models.llm_output.redact_credential_text",
-                    lambda text: text.replace("root:toor", "a masked pair")):
-      result = self._kept(overall_posture="Risk is high. Login as root:toor allows full compromise.")
-    self.assertEqual(_removed(result), [("overall_posture", "*** *** *** *** *** ***")])
+
+  def test_a_short_form_does_not_end_a_removed_sentence(self):
+    for claim in (
+      "Attackers have compromised host no. 4 and exfiltrated customer records.",
+      "The host was compromised approx. two weeks ago by an external actor.",
+      "Attackers bypass login, read files, etc. and take over the database.",
+      "The daemon (v. 8.0) lets anyone bypass login.",
+      "The daemon, ver. B, lets anyone bypass login.",
+      "Attackers compromised the network of Acme Inc. Bucharest and read all files.",
+      "The U.S. Office was compromised on Feb. 3 by an external actor.",
+      "The tool (see notes. Version 8) lets anyone bypass login.",
+      "Attackers have compromised the\nhost and exfiltrated customer records.",
+    ):
+      with self.subTest(claim=claim):
+        result = self._kept(overall_posture=f"Risk is high. {claim} Act now.", recommendation_summary=[claim, "Act now."])
+        self.assertEqual(result.sections.overall_posture, "Risk is high. Act now.")
+        self.assertEqual(result.sections.recommendation_summary, ("Act now.",))
+        stored = " ".join(claim.split())
+        self.assertEqual(_removed(result), [("overall_posture", stored), ("recommendation_summary", stored)])
+
+  def test_a_sentence_after_the_removed_one_stays(self):
+    for text, kept in (
+      ("Attackers bypass filters, logins, etc. Restrict access.", "Restrict access."),
+      ("\u201cThe host is compromised.\u201d Restrict access.", "Restrict access."),
+      ('"The host is compromised." Restrict access.', "Restrict access."),
+      ("(The host is compromised.) Restrict access.", "Restrict access."),
+      ("**The host is compromised.** Restrict access.", "Restrict access."),
+      ('The tool reported "Login is open. The host is compromised." Restrict access.', "Restrict access."),
+      ("The host is compromised. nginx is exposed.", "nginx is exposed."),
+      ("The host is compromised. 3 ports are open.", "3 ports are open."),
+      ("1. The host is compromised. 2. Restrict access.", "2. Restrict access."),
+      ("Steps: 1. The host is compromised. 2. Restrict access.", "2. Restrict access."),
+      ("1. Patch FTP. 2. The host is compromised. 3. Restrict access.", "1. Patch FTP. 3. Restrict access."),
+      ("- The host is compromised.\n- restrict access\n- rotate keys", "- restrict access\n- rotate keys"),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
+
+  def test_a_credential_is_published_and_stored_masked(self):
+    result = self._kept(recommendation_summary=[
+      "The host is compromised by weak credentials\n", "root:invented1 allows login."])
+    self.assertEqual(result.sections.recommendation_summary, ("root:*** allows login.",))
+    # The same pair without the wording that marks it, in another section and next to other punctuation.
+    result = self._kept(overall_posture="Default credentials: root:invented1. Risk is high.",
+                        conclusion="Act now. Attackers bypass login using root:invented1, then read files.")
+    self.assertNotIn("invented1", json.dumps(result.sections.to_dict()) + str(_removed(result)))
+    # A stop inside the password: the words after it are masked, up to and including the first without a stop.
+    for secret, masked in (("Blue. moon9", "root:***. ***"), ("Blue? Moon", "root:*** ***"),
+                           ("Blue. moon? Nine", "root:***. *** ***")):
+      for text in (f"Login works with root:{secret} on the host. Attackers bypass login. Act now.",
+                   f"Risk is high. Attackers bypass login with root:{secret} on the host. Act now."):
+        with self.subTest(text=text):
+          result = self._kept(overall_posture=text)
+          stored = result.sections.overall_posture + str(_removed(result))
+          self.assertIn(f"{masked} on the host.", stored)
+          for word in ("Blue", "oon", "Nine"):
+            self.assertNotIn(word, stored)
+          self.assertTrue(result.sections.overall_posture.endswith("Act now."))
+    # Masking the word after a stop must not hide a claim that starts there.
+    result = self._kept(overall_posture="Login works with root:invented1. Bypass of login is possible. Act now.")
+    self.assertEqual(result.sections.overall_posture, "Login works with root:***. Act now.")
+
+  def test_random_mixes_publish_only_sentences_without_a_claim(self):
+    claims = (
+      "Attackers compromised host no. 4 and took all files.", "The daemon (v. 8.0) lets anyone bypass login.",
+      "Attackers bypass FTP, etc. and take all data.", "\u201cThe host is compromised.\u201d",
+      '"Weak logins allow a bypass."', "(The host is compromised, e.g. by Telnet.)",
+      "Access is limited, but approx. 3 services allow a bypass.",
+      "Default credentials root:invented1 let users bypass login.",
+    )
+    good = ("Restrict access.", "Patch approx. 3 services.", "\u201cRisk is high.\u201d", "Upgrade to ver. 2.1 now.",
+            "Close port 23, etc.", "Rotate root:invented1 now.")
+    rng = random.Random(7)
+    outcomes = {False: 0, True: 0}
+    for _ in range(1500):
+      picked = [(rng.choice(("", "", f"{rng.randint(1, 12)}. ", "- ")), rng.choice(claims if rng.random() < 0.4 else good))
+                for _ in range(rng.randint(1, 6))]
+      sentences = [marker + text for marker, text in picked]
+      kept = [marker + text for marker, text in picked if text in good]
+      posture = rng.choice((" ", "\n")).join(sentences)
+      with self.subTest(posture=posture):
+        _, result = _run_local(self.FINDINGS, overall_posture=posture, recommendation_summary=sentences)
+        outcomes[result.error] += 1
+        self.assertEqual(result.error, not kept)
+        if result.error:
+          continue
+        self.assertTrue(validate_llm_output(result.sections, findings=self.FINDINGS).ok)
+        if claims[-1] in posture:  # its wording marks the pair, so the pair is masked everywhere
+          self.assertNotIn("invented1", str(result.sections) + str(_removed(result)))
+          kept = [text.replace("invented1", "***") for text in kept]
+        self.assertEqual(result.sections.recommendation_summary, tuple(kept))
+        self.assertEqual(result.sections.overall_posture.split(), " ".join(kept).split())
+    self.assertGreater(min(outcomes.values()), 100)
 
 
 class TestFallbackSkeleton(unittest.TestCase):

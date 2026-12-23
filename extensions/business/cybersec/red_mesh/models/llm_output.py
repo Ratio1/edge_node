@@ -89,9 +89,6 @@ _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
 _NEGATED_COMPROMISE_RE = re.compile(
   r"\b(?:not|no|never|without|cannot|can't|nor|neither|\w+n't)\b(?:\W+\w+){0,3}?\W+(?:compromis|bypass)", re.I)
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-# These end in a period without ending the sentence. Used for removal only; the check splits after them.
-_ABBREVIATION_END_RE = re.compile(r"\b(?:e\.g|i\.e|vs)\.$", re.I)
-_LIST_MARKERS_RE = re.compile(r"\(?\d+[.)](?:\s+\(?\d+[.)])*")
 # A contrast conjunction starts a new claim: "SSH is not compromised, but FTP is compromised".
 _CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
@@ -656,45 +653,118 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
 # Removal of unsupported claims
 # ---------------------------------------------------------------------
 
+# Where a cut may start or end (`_removable_spans`). The claim check does not use these patterns.
+_CLOSERS = "[\"'”’»)\\]*_`]*"
+_POSSIBLE_END_RE = re.compile(r"(?<=[.!?\"'”’»)\]*_`])\s+|\n\s*")
+_STOP_RE = re.compile(rf"[.!?]{_CLOSERS}$")
+# simplicity: a fixed list; an unlisted short form before a capital letter still ends the sentence.
+# Revisit when a report shows one. "etc." is left out: only the next text tells whether it ends the sentence.
+_SHORT_FORM_END_RE = re.compile(
+  r"\b(?:(?:[a-z]\.)*[a-z]|nos?|nr|vs|vers?|approx|appr|ca|cf|incl|excl|esp|resp|figs?|sec|art|ch|vol|ed|al|mrs?|ms|dr|"
+  r"prof|st|jr|sr|inc|ltd|corp|co|dept|est|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
+  rf"\.{_CLOSERS}$", re.I)
+_LONG_WORD_END_RE = re.compile(r"[^\W\d_]{7}[.!?]$")  # too long for a short form
+_LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
+_LIST_NUMBER_END_RE = re.compile(r"(?:^|[:;,]\s+)\(?\d+[.)]$")
+_LIST_MARKER_RE = re.compile(r"(?:[-*+•–—]|#+|\(?(?:\d{1,3}|[a-z])[.)])\s+", re.I)
+_SENTENCE_START_RE = re.compile(rf"(?:{_LIST_MARKER_RE.pattern})?[\"'“‘«(\[*_`]*([^\W\d_])", re.I)
+_ENCLOSED_RE = re.compile(r"\([^()\n]*\)|\[[^\[\]\n]*\]|“[^”\n]*”|\"[^\"\n]*\"")
+_ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
+_BLANK = rf"[^\S\n{_ITEM_JOINT}]"
 
-def credential_masks(output: LlmReportSections) -> dict[str, str]:
-  """Map each word of the checked sections that holds a credential to its masked form.
 
-  Built from whole sections before any cut: the wording that marks a pair as a credential can sit in another
-  sentence or item. A mask adds and removes no whitespace, so the words of both texts pair up. Lookup by word
-  also masks the same word elsewhere, and does not depend on positions, which every cut shifts.
+def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
+  """Mask every credential the masker recognises in the checked sections, before any text is split or cut.
+
+  Items are masked joined, because the wording that marks a pair as a credential can sit in another item, and
+  each line also alone, because a blank password shows only at the end of a text. A marked pair is masked
+  wherever else it occurs. An unmasked password with a sentence stop after it may go on after that stop, so the
+  next word is masked too, and so on while the words end in a stop.
   """
-  masks = {}
-  for field_name in _CLAIM_CHECKED_FIELDS:
-    text = " ".join(_section_items(output, field_name))
-    words, masked = text.split(), redact_credential_text(text).split()
-    if len(words) != len(masked):  # not possible with today's masker; hide every word rather than miss one
-      masked = ["***"] * len(words)
-    masks.update((word, mask) for word, mask in zip(words, masked) if word != mask)
-  return masks
+  texts = {
+    name: _ITEM_JOINT.join(item.replace(_ITEM_JOINT, " ") for item in _section_items(output, name))
+    for name in _CLAIM_CHECKED_FIELDS
+  }
+  pairs = set()
+  for text in texts.values():
+    for word, mask in zip(text.split(), redact_credential_text(text).split()):  # a mask changes no whitespace
+      pair = word.removesuffix(mask.rpartition("***")[2]).lstrip("\"'“‘([").rstrip(".,;:!?\"'”’")
+      if word != mask and ":" in pair and not pair.endswith(":***"):
+        pairs.add(pair)
+
+  def mask_tail_word(word):
+    if _COMPROMISE_RE.search(word[0]):
+      return word[0]  # a mask must not hide a claim
+    return "***." if word[0].endswith(".") else "***"
+
+  for pair in sorted(pairs, key=len, reverse=True):
+    masked = pair.split(":", 1)[0] + ":***"
+    found = re.compile(
+      rf"(?<!\w){re.escape(pair)}(?!\w)(?:(?P<stop>[.!?]+)(?P<tail>(?:{_BLANK}+\S*[.!?](?!\S))*{_BLANK}+\S+))?")
+    for name, text in texts.items():
+      texts[name] = found.sub(
+        lambda m: masked + (m["stop"] or "") + re.sub(r"\S+", mask_tail_word, m["tail"] or ""), text)
+
+  def mask_line(line):  # the masker reads the heading "Default credentials:" as a user with a blank password
+    return line[0] if re.search(r"credentials?:\s*$", line[0], re.I) else redact_credential_text(line[0])
+
+  changes = {}
+  for name, text in texts.items():
+    text = re.sub(rf"[^\n{_ITEM_JOINT}]+", mask_line, redact_credential_text(text))
+    if isinstance(getattr(output, name), str):
+      changes[name] = text
+    elif getattr(output, name):
+      changes[name] = tuple(text.split(_ITEM_JOINT))
+  return replace(output, **changes)
 
 
-def _removable_spans(text: str):
-  """Sentence spans as in `_sentence_spans`, except that one ending in an abbreviation joins the next. For one item."""
-  start = None
-  for sentence_start, end, next_start in _sentence_spans(text):
-    start = sentence_start if start is None else start
-    if next_start < len(text) and _ABBREVIATION_END_RE.search(text[sentence_start:end]):
+def _has_content(text: str) -> bool:
+  """False for blank text, punctuation, bullets and bare list numbers."""
+  return bool(re.search(r"[^\W_]", _LIST_NUMBER_RE.sub(" ", text)))
+
+
+def _removable_spans(item: str):
+  """Yield `(start, end, next_start)` per sentence of one item, split only where a sentence surely ends.
+
+  The check splits after every stop, which is harmless for finding a claim but would leave a piece of it when
+  cutting. Here a stop or line break ends the sentence only if the text before it is not a short form or a list
+  number, it is not inside brackets or quotes opened within the sentence, and the next text starts like a
+  sentence. Any other place keeps both sides together, so that they are published or cut together.
+  """
+  groups = [m.span() for m in _ENCLOSED_RE.finditer(item)]
+  start = 0
+  for gap in _POSSIBLE_END_RE.finditer(item):
+    before, after = item[max(start, gap.start() - 40):gap.start()], gap.end()  # the end is all the patterns need
+    line_break = "\n" in gap[0]
+    if not line_break and not _STOP_RE.search(before):
       continue
-    yield start, end, next_start
-    start = None
+    if gap[0].count("\n") < 2:  # a blank line always ends the sentence
+      if _SHORT_FORM_END_RE.search(before) or _LIST_NUMBER_END_RE.search(before):
+        continue
+      if any(start < first < gap.start() and after < last for first, last in groups):
+        continue
+      next_letter = _SENTENCE_START_RE.match(item, after)
+      if not (
+        next_letter and next_letter[1].isupper()
+        or line_break and (before.rstrip().endswith((":", ";")) or _LIST_MARKER_RE.match(item, after))
+        or _LONG_WORD_END_RE.search(before)
+      ):
+        continue
+    yield start, gap.start(), after
+    start = after
+  yield start, len(item), len(item)
 
 
 def remove_unsupported_compromise_claims(
-  output: LlmReportSections, findings: list[dict], masks: dict[str, str],
+  output: LlmReportSections, findings: list[dict],
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
-  """Cut every sentence holding a rejected claim, and return the warnings that record the cuts.
+  """Mask credentials, cut every sentence holding a rejected claim, and return the warnings that record the cuts.
 
   One pass over the text the check reads. The check joins list items, so a rejected sentence can span
   several; it is cut only from the items whose own part holds the claim wording. Joining the remaining
-  items can form a new rejected sentence, so the caller validates again and repeats. `masks` comes from
-  `credential_masks` on the sections before the first cut.
+  items can form a new rejected sentence, so the caller validates again and repeats.
   """
+  output = _mask_credentials(output)
   certain = _certain_findings(findings)
   changes: dict[str, Any] = {}
   warnings: list[ValidationIssue] = []
@@ -713,18 +783,13 @@ def remove_unsupported_compromise_claims(
         if not any(_COMPROMISE_RE.search(part) for part in parts):
           pieces.append(item[start:next_start])
           continue
-        removed = " ".join(masks.get(word, word) for word in item[start:end].split())
         warnings.append(ValidationIssue(
-          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED,
-          redact_credential_text(removed),  # again: a blank password shows only at the end of a text
-          field=field_name,
+          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, " ".join(item[start:end].split()), field=field_name,
         ))
       offset += len(item) + 1
       if len(pieces) < len(spans):
-        item = "".join(pieces).strip()
-        if not re.search(r"[^\W_]", item) or _LIST_MARKERS_RE.fullmatch(item):
-          item = ""  # only punctuation or a list marker is left
-      if item.strip():
+        item = "".join(piece for piece in pieces if _has_content(piece)).strip()
+      if _has_content(item):
         kept.append(item)
     if not kept:
       warnings.append(ValidationIssue(
