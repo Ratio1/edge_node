@@ -655,15 +655,16 @@ _SHORT_FORM_END_RE = re.compile(
   r"\b(?:(?:[a-z]\.)*[a-z]|nr|vs|vers?|approx|appr|ca|cf|incl|excl|esp|resp|figs?|sec|art|ch|vol|ed|al|mrs?|ms|dr|"
   r"prof|st|jr|sr|inc|ltd|corp|co|dept|est|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
   rf"\.{_CLOSERS}$", re.I)
-_BEFORE_NUMBER_END_RE = re.compile(rf"\b(?:nos?|pp|ref|min|max)\.{_CLOSERS}$", re.I)  # "no. 4"; else a word
+_NUMBER_SIGN_END_RE = re.compile(rf"\bnos?\.{_CLOSERS}$", re.I)  # "host no. 4"; else the word "no"
 # Ends a sentence only before a capital letter.
-_MID_SENTENCE_END_RE = re.compile(rf"\b(?:etc|mgmt|srv|env)\.{_CLOSERS}$", re.I)
+_MID_SENTENCE_END_RE = re.compile(rf"\b(?:etc|mgmt|srv|env|pp|ref|min|max)\.{_CLOSERS}$", re.I)
 _LONG_WORD_END_RE = re.compile(r"[^\W\d_]{7}[.!?]$")  # too long for a short form
 _LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
 # Markdown and wrapper marks, skipped by every look at a number or at what follows a stop.
 _MARKS = r"\"'“”‘’«»()\[\]*_`~#"
 _LIST_NUMBER_END_RE = re.compile(rf"(?:^|[:;,]\s+)[{_MARKS}]*\d+[.)][{_MARKS}]*$")
 _NUMBER_START_RE = re.compile(rf"[\s{_MARKS}]*\d")
+_MINUTES_END_RE = re.compile(rf"\d[{_MARKS}]*\s+[{_MARKS}]*min\.[{_MARKS}]*$", re.I)  # "5 min.", a unit
 _LIST_MARKER_RE = re.compile(r"(?:[-*+•–—]|#+|\(?(?:\d{1,3}|[a-z])[.)])\s+", re.I)
 _SENTENCE_START_RE = re.compile(rf"(?:{_LIST_MARKER_RE.pattern})?[{_MARKS}]*([^\W_])", re.I)
 _ENCLOSED_RE = re.compile(r"\([^()\n]*\)|\[[^\[\]\n]*\]|“[^”\n]*”|\"[^\"\n]*\"")
@@ -758,8 +759,10 @@ def _removable_spans(item: str):
       next_start = _SENTENCE_START_RE.match(item, after)
       capital = bool(next_start) and next_start[1].isupper()
       listed = line_break and (before.rstrip().endswith((":", ";")) or _LIST_MARKER_RE.match(item, after))
+      number = _NUMBER_START_RE.match(item, after)
       if not (capital or listed) and (
-        _MID_SENTENCE_END_RE.search(before) or _BEFORE_NUMBER_END_RE.search(before) and _NUMBER_START_RE.match(item, after)
+        _MID_SENTENCE_END_RE.search(before) and (number or not _MINUTES_END_RE.search(before))
+        or number and _NUMBER_SIGN_END_RE.search(before)
       ):
         continue
       if not (
