@@ -16,10 +16,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import json
 import re
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -28,10 +26,10 @@ from ..attestation_v2 import anchor_event
 from ..attestation_v2.body import link_hash
 from ..attestation_v2.outbox import MISMATCH, attestation_secret, content_mismatch, known_anchor
 from .authorization_upload import AuthorizationUploadError, validate_document
-from .pdf_signature import MAX_PDF_BYTES, NOT_PDF, SignatureRefused, verify_signed_pdf
+from .pdf_signature import MAX_PDF_BYTES, NOT_PDF, SignatureRefused, log_refusal, verify_signed_document
 from .report_review import _job_for, _latest_pass_nr
 from .rulebook_assessment import _job_repo, _owner_time, _submission_lock, _utc_timestamp, reviewable_job
-from ..report_identify import DEADLINE_SECONDS, PYPDF_STREAM_CAP, _Refused, _candidates, _metadata_pair, _printed_pairs, _pypdf_limits  # noqa: F401  (the tests read the last four here)
+from ..report_identify import DEADLINE_SECONDS, PYPDF_STREAM_CAP, _Refused, _candidates, _metadata_pair, _printed_pairs, _pypdf_limits, run_child  # noqa: F401  (the tests read the last four here)
 from ..tenancy.effects import EffectState
 from ..tenancy.identity import canonical_account_id
 
@@ -172,13 +170,9 @@ def identify_report(raw, timeout=None):
   child is killed at the deadline (`report_identify_timeout`); a child that fails or prints anything but
   its one JSON line is `report_unidentified`. `timeout` (seconds) replaces the bound when the caller shares one budget."""
   try:
-    done = subprocess.run([sys.executable, "-I", str(_CHILD)], capture_output=True, timeout=timeout or DEADLINE_SECONDS,
-                          input=raw)
-    outcome = json.loads(done.stdout) if done.returncode == 0 else {}
+    outcome = run_child(_CHILD, raw, timeout or DEADLINE_SECONDS)
   except subprocess.TimeoutExpired:
     raise _Refused("report_identify_timeout") from None
-  except ValueError:  # unparsable output
-    outcome = {}
   if "ok" in outcome:
     return outcome["ok"]
   raise _Refused(outcome.get("refused", "report_unidentified"))
@@ -204,17 +198,22 @@ def decide_identity(embedded, rows, raw=b""):
           "unchanged": raw.count(b"%%EOF", stop) == 1}
 
 
+def _refused_before_check(cause):
+  """An upload refused outside the signature check, its cause logged as the check logs its own."""
+  log_refusal(cause)
+  return refusal(cause)
+
+
 def check_reviewed(raw_b64, filename):
   """RM-345: validate the reviewer's signed PDF as an upload is (PDF, size, signature): the document or a typed refusal
   dict. It is stored with the verdict, so its identity is the decision's pass, never read from the file."""
   try:
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
-      return refusal("too_large")
-    verify_signed_pdf(document.raw)
-    return document
+      return _refused_before_check("too_large")
+    return verify_signed_document(document)[1]
   except AuthorizationUploadError as exc:
-    return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
+    return _refused_before_check(NOT_PDF if exc.code == "bad_mime" else exc.code)
   except SignatureRefused as exc:
     return refusal(exc.error, exc.status_code)
 
@@ -230,8 +229,8 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
   try:
     document = validate_document(filename, raw_b64, accepted=("application/pdf",))
     if document.size_bytes > MAX_PDF_BYTES:
-      return refusal("too_large")
-    signers = verify_signed_pdf(document.raw)
+      return _refused_before_check("too_large")
+    signers, document = verify_signed_document(document)  # from here on `document` is its signed part only
     deadline = time.monotonic() + DEADLINE_SECONDS
     index = hash_index_reader(document.raw)
     matched = {}  # row -> {prefix hash: stop} of the prefixes that name it
@@ -264,11 +263,11 @@ def check_upload(raw_b64, filename, hash_index_reader, confirm=None):  # the rea
     rows = [(row[0], row[1], bool(known[row]), min((matched[row][d] for d in known[row]), default=0)) for row in matched]
     return document, signers, decide_identity(embedded, rows, document.raw)
   except AuthorizationUploadError as exc:
-    return refusal(NOT_PDF if exc.code == "bad_mime" else exc.code)
+    return _refused_before_check(NOT_PDF if exc.code == "bad_mime" else exc.code)
   except SignatureRefused as exc:
     return refusal(exc.error, exc.status_code)
   except _Refused as exc:
-    return refusal(exc.code)
+    return _refused_before_check(exc.code)
 
 
 # -- storage -----------------------------------------------------------------------------------
