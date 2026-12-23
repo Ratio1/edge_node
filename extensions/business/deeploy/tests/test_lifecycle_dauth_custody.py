@@ -1991,6 +1991,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       with self.assertRaises(DeploymentCustodyError):
         primary._advance_deployment_operation(move)
     deployed = self.state.public[key]
+    bundle_key = "DAUTH_JOB_SECRETS", "7"
+    deployed_custody = self.state.secrets[bundle_key]
     self.assertEqual(deployed["operation_id"], move["operation_id"])
 
     # A restarted coordinator must load the exact issued publication from the durable operation.
@@ -2029,8 +2031,15 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       with self.assertRaises(DeploymentCustodyError):
         primary._advance_deployment_operation(move)
       self.assertEqual(self.state.public[key], superseding)
+    with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)  # The exact restore pointer can arrive before the restored bundle replica.
+    restored_pointer = self.state.public[key]
+    self.state.secrets[bundle_key] = deployed_custody
     primary._advance_deployment_operation(move)
     self.assertEqual((move["outcome"], move["recovery"]), ("failed", "completed"))
+    self.assertEqual(self.state.public[key], restored_pointer)
+    self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
     self.assertEqual(self.active()["DEEPLOY_SPECS"]["current_target_nodes"], ["A"])
 
   def test_upgraded_finalization_recovers_legacy_publication_without_reupload(self):

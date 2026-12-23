@@ -1876,7 +1876,7 @@ class _DauthDeploymentSecretsMixin:
         started = started or (signature.valid and self.bc.is_dauth_oracle(
           node_address_eth=self.bc.node_address_to_eth_address(signature.sender),
         ))
-      elif not restoring_deploy or previous_write.get("pipeline_cid") != current["pipeline_cid"]:
+      elif not already_published and (not restoring_deploy or previous_write.get("pipeline_cid") != current["pipeline_cid"]):
         raise RuntimeError("Another custody publication of this operation is pending.")
     if resume_only and not started:
       return False
