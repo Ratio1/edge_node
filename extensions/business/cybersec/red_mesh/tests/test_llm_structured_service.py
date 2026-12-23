@@ -504,6 +504,12 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       "Attackers bypass login on ref. [#4] of the list.",
       "Attackers bypass login after min. ~5 tries.",
       "**1.** The host is compromised.",
+      "**An unauthenticated attacker** can bypass the \u201cSign in.\u201d prompt and read all customer records.",
+      "_Anyone_ can bypass the 'Sign in?' prompt and read records.",
+      "`Guest` users bypass the (Sign in!) prompt.",
+      "(Remote) users bypass the [Sign in.] prompt.",
+      "\u2018Guest\u2019 users bypass the \u2018Sign in.\u2019 prompt.",
+      '**Anyone** can bypass the "**Sign in.**" prompt.',
       "Attackers bypass the max. retry limit.",
       "The daemon, ver. B, lets anyone bypass login.",
       "Attackers compromised the network of Acme Inc. Bucharest and read all files.",
@@ -521,10 +527,9 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
   def test_a_sentence_after_the_removed_one_stays(self):
     for text, kept in (
       ("Attackers bypass filters, logins, etc. Restrict access.", "Restrict access."),
-      ("\u201cThe host is compromised.\u201d Restrict access.", "Restrict access."),
-      ('"The host is compromised." Restrict access.', "Restrict access."),
-      ("(The host is compromised.) Restrict access.", "Restrict access."),
-      ("**The host is compromised.** Restrict access.", "Restrict access."),
+      ("\u201cSSH authentication can be bypassed.\u201d However, the host is compromised.",
+       "\u201cSSH authentication can be bypassed.\u201d"),
+      ('"The host is compromised!" However, SSH can be bypassed.', "However, SSH can be bypassed."),
       ('The tool reported "Login is open. The host is compromised." Restrict access.', "Restrict access."),
       ("The host is compromised via TLS. **3** ports are open.", "**3** ports are open."),
       ("Risk is high. The host is compromised via TLS. nginx remains exposed.", "Risk is high. nginx remains exposed."),
@@ -535,6 +540,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       ("Login accepts root:toor. The host is compromised. HSTS is missing.", "Login accepts root:***. HSTS is missing."),
       ("SSH accepts root:toor. Telnet is open. The host is compromised.", "SSH accepts root:***. Telnet is open."),
       ("SSH accepts root:toor! The host is compromised. HSTS is missing.", "HSTS is missing."),
+      ("Port 443 is open! 3 hosts affected. The host is compromised.", "Port 443 is open! 3 hosts affected."),
+      ("SSH is open on 10.0.0.5:22. The host is compromised.", "SSH is open on 10.0.0.5:22."),
       ("Login accepts root:to.or. The host is compromised.", "Login accepts root:***."),
       ("**Findings**\n| SSH | patched. |\n| Web | compromised |\n| DB | patched |\nPatch the web host.",
        "**Findings**\n| SSH | patched. |\n| DB | patched |\nPatch the web host."),
@@ -568,7 +575,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
           self.assertEqual(_removed(result), [("overall_posture", claim)])
 
   def test_a_wholly_quoted_or_bracketed_claim_is_removed_alone(self):
-    wrappers = ("\u201c{}\u201d", '"{}"', "({})", "**{}**")
+    wrappers = ("\u201c{}\u201d", '"{}"', "({})", "**{}**", "'{}'", "\u2018{}\u2019", '**"{}"**', '("{}")')
     for wrapper, other, before in itertools.product(
         wrappers, ("Nginx is exposed.", "nginx is exposed.", "3 ports are open."), ("", "Risk is high. ", "- ")):
       claim = wrapper.format("The host is compromised via TLS.")
@@ -589,6 +596,27 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     # A stop before whitespace ends the pair's sentence; the next word is not part of the password.
     result = self._kept(overall_posture="Login works with root:invented1. Bypass of login is possible. Act now.")
     self.assertEqual(result.sections.overall_posture, "Login works with root:***. Act now.")
+
+  def test_a_removed_sentence_is_never_stored_with_an_unmasked_password(self):
+    for secret in ("!?!", "##!", "invented9!", "invented9?!"):
+      for claim in (f"Attackers bypass login using root:{secret}", f"Attackers using root:{secret} bypass the login."):
+        with self.subTest(claim=claim):
+          result = self._kept(executive_headline=f"Default credentials: root:{secret}", conclusion=f"Act now. {claim}")
+          stored = [message for field, message in _removed(result) if field == "conclusion"]
+          self.assertEqual(stored, [claim.replace(secret, "***")])
+          self.assertNotIn(secret, result.sections.executive_headline)
+    # Nothing marks this pair as a credential, so it cannot be masked and the sentence is not quoted.
+    result = self._kept(conclusion="Act now. Attackers bypass login using root:invented9.")
+    self.assertEqual(_removed(result), [("conclusion", "Not quoted: the sentence may hold a credential.")])
+
+  def test_a_password_ending_in_a_stop_stays_with_its_claim(self):
+    for claim in ("Attackers using root:Zq7! bypass the login.", "Attackers using root:!?! bypass the login.",
+                  "Attackers using root:Zq7? 2 times bypass the login.", "Attackers use 'root:Zq7\u2026' to bypass it.",
+                  "Attackers using root:Zq7! Then bypass it.", "Attackers using root:Zq7\n- bypass the login.",
+                  "Attackers bypass the login with:\n- root:Zq7"):
+      with self.subTest(claim=claim):
+        result = self._kept(conclusion=f"Act now. Default credentials: {claim}")
+        self.assertEqual(result.sections.conclusion, "Act now.")
 
   def test_random_mixes_publish_only_sentences_without_a_claim(self):
     claims = (

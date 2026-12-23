@@ -51,7 +51,7 @@ import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..credential_redaction import redact_credential_text
+from ..credential_redaction import _UNMASKED_PAIR, redact_credential_text
 
 
 # ---------------------------------------------------------------------
@@ -681,9 +681,11 @@ _OPENERS = "\"'“‘«([*_`"
 # A sentence that opens with a mark, after a list marker or a short "Note:" lead.
 _SENTENCE_WRAPPED_RE = re.compile(
   rf"(?:{_LIST_MARKER_RE.pattern})?(?:[^:.!?\n]{{0,80}}:\s+)?[{re.escape(_OPENERS)}]", re.I)
+_PARTNER = {"“": "”", "‘": "’", "«": "»", "(": ")", "[": "]"}  # any other mark closes itself
 # Brackets and double quotes are tracked by depth. A straight or curly apostrophe does not close one.
 _PAIR_MARK_RE = re.compile(r"[()\[\]“”‘«»\"]|’(?!\w)")
 _PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"': '"'}
+_UNMASKED_PAIR_RE = re.compile(_UNMASKED_PAIR)
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
 
 
@@ -701,9 +703,14 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
   pairs = set()
   for text in texts.values():
     for word, mask in zip(text.split(), redact_credential_text(text).split()):  # a mask changes no whitespace
-      pair = word.removesuffix(mask.rpartition("***")[2]).lstrip("\"'“‘([").rstrip(".,;:!?\"'”’")
-      if word != mask and ":" in pair and not pair.endswith(":***"):
-        pairs.add(pair)
+      pair = word.removesuffix(mask.rpartition("***")[2]).lstrip("\"'“‘([")
+      if word == mask:
+        continue
+      # As masked, and without closing punctuation, which may belong to the sentence or to the password.
+      for form in (pair, pair.rstrip(".,;:!?\"'”’")):
+        secret = form.partition(":")[2]
+        if secret and secret != "***":
+          pairs.add(form)
 
   for pair in sorted(pairs, key=len, reverse=True):
     masked = pair.split(":", 1)[0] + ":***"
@@ -745,13 +752,25 @@ def _enclosed_spans(text: str) -> list[tuple[int, int]]:
   return spans
 
 
+def _closes_the_opening_mark(item: str, start: int, before_gap: str, end: int) -> bool:
+  """True when the marks closing at `end` include the first partner of the mark the sentence opened with."""
+  opening = _SENTENCE_WRAPPED_RE.match(item, start)
+  if not opening:
+    return False
+  mark, after = opening[0][-1], opening.end()
+  while item.startswith(mark, after):  # "**"
+    after += 1
+  at = item.find(_PARTNER.get(mark, mark), after, end)
+  return at >= end - (len(before_gap) - len(before_gap.rstrip("\"'”’»)]*_`")))
+
+
 def _removable_spans(item: str):
   """Yield `(start, end, next_start)` per sentence of one item.
 
   The check splits after every stop, which is harmless for finding a claim but would leave a piece of it when
   cutting. Here a stop followed by whitespace ends the sentence whatever comes next, except after a short form or
   a list number, inside brackets or quotes, or before bare punctuation. A Markdown table row is one unit. A closing mark between the stop and the
-  whitespace ends it only before a capital letter or when the sentence opened with such a mark. A line break
+  whitespace ends it only before a capital letter or when it closes the mark the sentence opened with. A line break
   without a stop ends it before a capital letter, a list marker or after ":" or ";".
   """
   enclosed, group = _enclosed_spans(item), 0
@@ -774,7 +793,9 @@ def _removable_spans(item: str):
       next_start = _SENTENCE_START_RE.match(item, after)
       marker = _LIST_MARKER_RE.match(item, after)
       if not (next_start and next_start[1].isupper() or line_break and (marker or before.rstrip().endswith((":", ";")))):
-        if not stop or not (_SENTENCE_WRAPPED_RE.match(item, start) or before.endswith((".", "!", "?", "…"))):  # not `the "Retry." message`
+        if not stop or not (  # not `the "Retry." message`
+          before.endswith((".", "!", "?", "…")) or _closes_the_opening_mark(item, start, before, gap.start())
+        ):
           continue
         number = _NUMBER_START_RE.match(item, after)
         if _MID_SENTENCE_END_RE.search(before) and (number or not _MINUTES_END_RE.search(before)):
@@ -799,13 +820,40 @@ def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
   return positions
 
 
+def _quotable(sentence: str) -> str:
+  """The text a warning stores for a removed sentence: none when a pair in it is not proven masked."""
+  if _UNMASKED_PAIR_RE.search(sentence):
+    return "Not quoted: the sentence may hold a credential."
+  return sentence
+
+
+def _cut_open_pairs(pieces: list[str], cut: list[bool]) -> None:
+  """Mark for removal the pieces next to a cut that hold a pair nothing masked.
+
+  Its password may end in the stop that split it from the claim, so the piece before a cut goes too unless it ends
+  in a full stop, and the piece after a cut that ends in ":" goes too. A table row is a unit of its own.
+  """
+  def holds_pair(piece):
+    if piece.lstrip().startswith("|"):
+      return False
+    return any(pair["secret"] for pair in _UNMASKED_PAIR_RE.finditer(piece))  # "credentials:" alone is not one
+
+  for i in reversed(range(len(pieces) - 1)):
+    if cut[i + 1] and holds_pair(pieces[i]) and not pieces[i].rstrip().endswith("."):
+      cut[i] = True
+  for i in range(1, len(pieces)):
+    if cut[i - 1] and pieces[i - 1].rstrip().endswith(":") and holds_pair(pieces[i]):
+      cut[i] = True
+
+
 def remove_unsupported_compromise_claims(
   output: LlmReportSections, findings: list[dict],
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
   """Mask credentials, cut every sentence holding a rejected claim, and return the warnings that record the cuts.
 
-  One pass over the text the check reads. The check joins list items, so a rejected sentence can span
-  several; it is cut only from the items whose own part holds the claim wording. Joining the remaining
+  One pass over the text the check reads. A piece is cut when it holds the wording of a rejected clause; a
+  clause the check accepts stays, also in the same check sentence. The check joins list items, so a rejected
+  clause can span several. Joining the remaining
   items can form a new rejected sentence, so the caller validates again and repeats.
   """
   raw, output = output, _mask_credentials(output)
@@ -815,31 +863,27 @@ def remove_unsupported_compromise_claims(
   for field_name in _CLAIM_CHECKED_FIELDS:
     items = _section_items(output, field_name)
     text = " ".join(items)
-    rejected = {span for span, _ in _unsupported_claims(text, certain)}
     # The masker can take the stop after a password, which joins a claim to a sentence that backs it. So what the
     # check rejects before masking stays rejected. Masking changes no whitespace, so word positions still match.
-    claimed = _claim_word_positions(" ".join(_section_items(raw, field_name)), certain)
-    seen = 0
-    for span in _sentence_spans(text):
-      words = text[span[0]:span[1]].split()
-      if any(seen + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)):
-        rejected.add(span)
-      seen += len(words)
-    if not rejected:
+    claimed = _claim_word_positions(text, certain)
+    claimed |= _claim_word_positions(" ".join(_section_items(raw, field_name)), certain)
+    if not claimed:
       continue
-    kept, offset = [], 0
+    kept, seen = [], 0  # `seen` counts the words before the piece
     for item in items:
-      pieces = []
       spans = list(_removable_spans(item))
-      for start, end, next_start in spans:
-        parts = (text[max(offset + start, first):min(offset + end, last)] for first, last, _ in rejected)
-        if not any(_COMPROMISE_RE.search(part) for part in parts):
-          pieces.append(item[start:next_start])
-          continue
-        warnings.append(ValidationIssue(
-          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, " ".join(item[start:end].split()), field=field_name,
-        ))
-      offset += len(item) + 1
+      texts, cut = [item[start:next_start] for start, _, next_start in spans], []
+      for start, end, _ in spans:
+        words = item[start:end].split()
+        first, seen = seen, seen + len(words)
+        cut.append(any(first + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)))
+      _cut_open_pairs(texts, cut)
+      for (start, end, _), dropped in zip(spans, cut):
+        if dropped:
+          warnings.append(ValidationIssue(
+            SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, _quotable(" ".join(item[start:end].split())), field=field_name,
+          ))
+      pieces = [text for text, dropped in zip(texts, cut) if not dropped]
       if len(pieces) < len(spans):
         item = "".join(piece for piece in pieces if _has_content(piece)).strip()
       if _has_content(item):
