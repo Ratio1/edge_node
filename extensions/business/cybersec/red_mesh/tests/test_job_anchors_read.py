@@ -91,6 +91,28 @@ def test_an_unreadable_stored_revision_list_answers_unavailable():
     assert (result["error"], result["status_code"]) == ("unavailable", 503)
 
 
+def test_a_signed_report_whose_stored_revision_is_not_read_carries_no_file_hash_or_tx():
+  with read_endpoint_fixture() as fixture:
+    _seed_report(fixture, "job-1:1:1", "a" * 64)  # tombstoned, or the getter failed: listed with None
+    _seed_report(fixture, "job-1:1:2", "b" * 64)  # not replicated here yet: not listed
+    _seed_report(fixture, "job-1:1:3", "c" * 64)
+    hkey = report_upload._hkeys(fixture.owner)[1]
+    hgetall = fixture.owner.chainstore_hgetall
+
+    def partial(**kwargs):
+      rows = hgetall(**kwargs)
+      if kwargs["hkey"] == hkey:
+        rows = {**rows, "job-1:1:1": None}
+        del rows["job-1:1:2"]
+      return rows
+
+    fixture.owner.chainstore_hgetall = partial
+    unread, unlisted, read = _call(fixture)["scanAnchors"]
+    for report in (unread, unlisted):
+      assert report["status"] == "anchored" and "txHash" not in report and "fileSha256" not in report
+    assert (read["txHash"], read["fileSha256"]) == ("0xrep", "c" * 64)
+
+
 def test_only_the_jobs_own_signed_report_upload_rows_are_listed():
   with read_endpoint_fixture() as fixture:
     sha = "a" * 64

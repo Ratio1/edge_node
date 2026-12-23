@@ -278,7 +278,11 @@ def _signed_report_anchors(owner, tenant_id, job_id, rows):
     if dto is None or type(created) is not int:
       continue
     file_sha256 = row_file_sha256(row)
-    if file_sha256 and file_sha256 == row.get("hash"):  # as the Attestation log: a file row attested by the file hash
+    if row.get("content_sha256") and event_key not in held:
+      # Revision not read (ChainStore answers None for a failed getter, a tombstone or a row not replicated here):
+      # nothing was compared, so no file hash and no chain link, but no `mismatch` either.
+      dto.pop("txHash", None)
+    elif file_sha256 and file_sha256 == row.get("hash"):  # as the Attestation log: a file row attested by the file hash
       dto["fileSha256"] = file_sha256
     found.append({"eventType": "signed_report", "eventKey": event_key, **dto, "createdAt": _iso(created),
                   "pass": int(match[1]), "revision": int(match[2])})
