@@ -495,6 +495,12 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       "Attackers bypass login on ref. [#4] of the list.",
       "Attackers bypass login after min. ~5 tries.",
       "**1.** The host is compromised.",
+      "**An unauthenticated attacker** can bypass the \u201cSign in.\u201d prompt and read all customer records.",
+      "_Anyone_ can bypass the 'Sign in?' prompt and read records.",
+      "`Guest` users bypass the (Sign in!) prompt.",
+      "(Remote) users bypass the [Sign in.] prompt.",
+      "\u2018Guest\u2019 users bypass the \u2018Sign in.\u2019 prompt.",
+      '**Anyone** can bypass the "**Sign in.**" prompt.',
       "Attackers bypass the max. retry limit.",
       "The daemon, ver. B, lets anyone bypass login.",
       "Attackers compromised the network of Acme Inc. Bucharest and read all files.",
@@ -512,10 +518,9 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
   def test_a_sentence_after_the_removed_one_stays(self):
     for text, kept in (
       ("Attackers bypass filters, logins, etc. Restrict access.", "Restrict access."),
-      ("\u201cThe host is compromised.\u201d Restrict access.", "Restrict access."),
-      ('"The host is compromised." Restrict access.', "Restrict access."),
-      ("(The host is compromised.) Restrict access.", "Restrict access."),
-      ("**The host is compromised.** Restrict access.", "Restrict access."),
+      ("\u201cSSH authentication can be bypassed.\u201d However, the host is compromised.",
+       "\u201cSSH authentication can be bypassed.\u201d"),
+      ('"The host is compromised!" However, SSH can be bypassed.', "However, SSH can be bypassed."),
       ('The tool reported "Login is open. The host is compromised." Restrict access.', "Restrict access."),
       ("The host is compromised via TLS. **3** ports are open.", "**3** ports are open."),
       ("Risk is high. The host is compromised via TLS. nginx remains exposed.", "Risk is high. nginx remains exposed."),
@@ -559,7 +564,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
           self.assertEqual(_removed(result), [("overall_posture", claim)])
 
   def test_a_wholly_quoted_or_bracketed_claim_is_removed_alone(self):
-    wrappers = ("\u201c{}\u201d", '"{}"', "({})", "**{}**")
+    wrappers = ("\u201c{}\u201d", '"{}"', "({})", "**{}**", "'{}'", "\u2018{}\u2019", '**"{}"**', '("{}")')
     for wrapper, other, before in itertools.product(
         wrappers, ("Nginx is exposed.", "nginx is exposed.", "3 ports are open."), ("", "Risk is high. ", "- ")):
       claim = wrapper.format("The host is compromised via TLS.")
