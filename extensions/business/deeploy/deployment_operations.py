@@ -1484,13 +1484,15 @@ class _DeploymentOperationsMixin:
     history, _, _ = self._with_stateless_fallback_sources(records, job_id=job_id, cid=cid, app_id=app_id, owner=owner)
     return history
 
-  def _ordinary_edit_history(self, job_id, owner, app_id=None):
+  def _ordinary_edit_history(self, job_id, owner, app_id=None, *, publication=None):
     """Include signed published ancestors even after their writers leave the oracle registry.
 
     Parameters
     ----------
     job_id, owner, app_id
       Authenticated paid job, escrow owner and optional application identity.
+    publication : dict or None
+      Frozen predecessor when an exact publication by this edit is already visible.
 
     Returns
     -------
@@ -1503,7 +1505,9 @@ class _DeploymentOperationsMixin:
     """
     records = {source: row for source, row in self._operation_records(job_id=job_id).items()
                if row.get("owner", "").lower() == owner.lower() and str(row.get("job_id")) == str(job_id)}
-    history, _, _ = self._with_stateless_fallback_sources(records, job_id=job_id, app_id=app_id, owner=owner)
+    history, _, _ = self._with_stateless_fallback_sources(
+      records, job_id=job_id, app_id=app_id, owner=owner, publication=publication,
+    )
     return history
 
   def _history_slots(self, source):
@@ -3365,8 +3369,8 @@ class _DeploymentOperationsMixin:
       if ordinary_start:
         # A restore can replace this attempt's exact deploy publication if its acknowledgement was lost.
         pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(operation["job_id"]))
-        prior = (self._load_operation_plan(operation).get("current_placement_pointer")
-                 if operation.get("current_placement_edit") is True else None)
+        plan = self._load_operation_plan(operation) if operation.get("current_placement_edit") is True else None
+        prior = plan.get("current_placement_pointer") if plan is not None else None
         predecessor_matches = (self._history_pointer(pointer, operation["job_id"], operation["previous_pipeline_cid"])
                                and (prior is None or pointer == prior) and (
                                  not operation.get("predecessor_pointer_signature")
@@ -3375,8 +3379,16 @@ class _DeploymentOperationsMixin:
                                   and matches_placement_publication(self, operation, pointer, "deploy"))
         if not (predecessor_matches or recovering_publication):
           return  # The existing readiness or recovery deadlines bound the wait for publication evidence.
-        history = self._operation_records(job_id=operation["job_id"]).values()
-        earlier = [row for row in history if row.get("owner", "").lower() == operation["owner"].lower()]
+        if plan is not None:
+          # Use the same signed publication history as the STOP, including departed settlement writers.
+          history = self._ordinary_edit_history(operation["job_id"], operation["owner"], operation["app_id"], publication=prior)
+        else:
+          history = self._operation_records(job_id=operation["job_id"])
+        earlier = [row for source, row in history.items()
+                   if source != operation["operation_id"] and row.get("owner", "").lower() == operation["owner"].lower()]
+        if plan is not None and not permits_current_placement_edit(
+            self, operation, plan, prior, outstanding_handoffs(earlier), earlier):
+          return  # Historical settlement can disappear or change between STOP and START.
         if any(conflicts_with_ordinary_placement(operation, row, pointer, include_preparation=False)
                and not foreign_stateless_child(row, earlier, terminal=True) for row in earlier):
           return  # Executable competitors can arrive after the retirement phase has already advanced.

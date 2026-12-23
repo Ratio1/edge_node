@@ -325,8 +325,12 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertTrue(self.state.secrets[REVISIONS, grant]["revoked"])
 
   def test_settings_after_departed_force_edit_preserve_the_old_worker_obligation(self):
-    _, _, first, plan = self._scenario(linked=False)
-    first["replacement_mode"] = "force_edit_v1"  # This successful Force edit leaves SAVED outside its active placement.
+    _, parent, first, plan = self._scenario()
+    config = plan["configs"].pop(TARGET)
+    config["DEEPLOY_SPECS"]["current_target_nodes"] = [ALIAS]
+    plan["configs"][ALIAS] = config  # The Force edit settles the relink, leaving only SAVED outside the active placement.
+    first.update(nodes=[ALIAS], instances={ALIAS: required_instances(config)}, replacement_licenses={ALIAS: [71, "license-owner"]},
+                 replacement_mode="force_edit_v1", plan_cid=self.state.blobs.add_json(plan))
     self._save_row(self.new, first)
     self._custody("prepare", first)
     pointer = self._publication(first, plan)
@@ -335,22 +339,26 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self._save_row(self.new, first)
     writer = Coordinator(self.state)
     writer.configure(self.state, "settings-writer")
-    self.registered[:] = ["0xsettings-writer"]
+    self.registered[:] = ["0xsettings-writer", "0xoriginal"]  # The older blocked relink is visible without its departed settlement writer.
     writer.engine.web3_get_oracles = lambda: self.registered
     self.assertNotIn(first["operation_id"], writer._operation_records(job_id=7))
+    self.assertIn(parent["operation_id"], writer._operation_records(job_id=7))
     published = self.state.blobs.get_json(pointer["pipeline_cid"])
     desired = copy.deepcopy(published)
     desired["PLUGINS"][0]["INSTANCES"][0]["RESTART_POLICY"] = "always"
     auth = {"escrow_owner": "owner"}
     request = dict(job_id=7, expected_revision=pointer["revision"], request_id="settings-after-rotation")
     self.assertIsNone(writer._find_request_operation(request, "owner", "update", check_current_placement=True))
-    accepted = writer._admit_prepared_deployment(request, auth, "app", {TARGET: desired}, published, False)
+    accepted = writer._admit_prepared_deployment(request, auth, "app", {ALIAS: desired}, published, False)
     operation = writer._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
     self.assertIs(operation["current_placement_edit"], True)
     writer._advance_deployment_operation(operation)
     report(self.state, operation, "retire", "stopped")
     self.state.now = operation["deadline"] + STOP_GRACE_SECONDS  # The exact current worker already stopped before this pass.
     writer._advance_deployment_operation(operation)
+    writer._advance_deployment_operation(operation)
+    self.assertEqual(writer.commands[-1][1]["DEEPLOY_OPERATION"]["action"], "start")
+    self.assertEqual(writer.commands[-1][0], ALIAS)
     report(self.state, operation, "deploy", "ready")
     writer._advance_deployment_operation(operation)
     writer._advance_deployment_operation(operation)
@@ -544,6 +552,22 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self._custody("commit", first, pointer=pointer)
     first.update(phase="completed", outcome="succeeded", sequence=3)
     self._save_row(self.new, first)
+    marker = self.state.secrets[REVISIONS, "7|handoff_scope"]
+    del marker[first["operation_id"]]  # A failed Force prepare on an earlier version could erase this exact entry.
+    grant_key = REVISIONS, "7|" + first["operation_id"] + ":deploy"
+    grant = self.state.secrets[grant_key]
+    records = self.dauth.chainstore_hgetall(OPERATIONS_HKEY).values()
+    successor = dict(first, previous_pipeline_cid=pointer["pipeline_cid"])
+    for bad_marker, bad_grant, revoked in (({"wrong": "writer"}, None, False),
+                                          ({first["operation_id"]: self.old.bc.address}, grant, False),
+                                          ({}, dict(grant, replacement_owner="another-owner"), False),
+                                          ({}, grant, True)):
+      with self.subTest(bad_marker=bad_marker, revoked=revoked), patch.dict(self.state.secrets):
+        self.state.secrets[grant_key] = bad_grant
+        if revoked:
+          self.state.secrets[REVISIONS, grant_key[1] + "|revoked"] = {"job_id": "7", "revision": grant["revision"]}
+        with self.assertRaises((RuntimeError, ValueError)):
+          self.dauth._accepted_fallback_lineage("7", successor, {"canonical_record": pointer}, records, {}, bad_marker)
     saved = self.state.blobs.get_json(pointer["pipeline_cid"])
     self.new.known = {SAVED: [saved]}
     auth = {"escrow_owner": "owner"}

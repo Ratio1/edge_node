@@ -664,17 +664,18 @@ class _DauthDeploymentSecretsMixin:
       if not isinstance(saved, dict):
         raise RuntimeError("The published offline predecessor plan is unavailable.")
       if known.get(source) != writer:
-        if source in known or row.get("replacement_mode") != FORCE_EDIT_MODE:
+        if source in known or row.get("replacement_mode") not in (None, FORCE_EDIT_MODE):
           raise RuntimeError("The accepted offline predecessor history is incomplete.")
         reference = _revision_ref(row, "deploy")
         grant_key = job_id + "|" + reference
         revoked = dict(job_id=job_id, revision=reference)
-        if source == replaced_by_settings and self.chainstore_hget(hkey=REVISIONS, key=grant_key + "|revoked") == revoked:
+        if (row.get("replacement_mode") == FORCE_EDIT_MODE and source == replaced_by_settings
+            and self.chainstore_hget(hkey=REVISIONS, key=grant_key + "|revoked") == revoked):
           # A verified settings edit consumed this exact grant. Its protected erased record can restore the history marker.
           if self.chainstore_hget(hkey=REVISIONS, key=grant_key) != dict(revoked, revoked=True):
             raise RuntimeError("The accepted offline predecessor erasure is incomplete.")
         else:
-          # A still-current Force edit needs the protected grant for the exact original plan and license bindings.
+          # Either replacement mode can recover its marker from the exact unrevoked grant.
           grant = self._deployment_secret_record(job_id, reference)
           if (not grant or grant.get("stateless_fallback_grant") != _stateless_fallback_grant(row)
               or grant.get("replacement_licenses") != row.get("replacement_licenses")
