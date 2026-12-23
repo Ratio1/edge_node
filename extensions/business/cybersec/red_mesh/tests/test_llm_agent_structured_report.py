@@ -12,21 +12,26 @@ The adapter must:
   - extract `choices[0].message.content` correctly on success
   - persist the dict form of LlmReportSections on success
   - tolerate errors from generate_exec_summary itself (return None)
+  - read the provider and window from one `/status` call and pin the provider
 
-We mock `_call_llm_agent_api` and `get_llm_agent_config` so the test
-exercises only the adapter, not the HTTP layer.
+The adapter tests mock `_call_llm_agent_api`; `AgentHttpTests` replaces
+`requests` below it and answers in the agent's own HTTP shapes.
 """
 from __future__ import annotations
 
 import json
 import os
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import requests
+
+from extensions.business.cybersec.red_mesh.mixins import redmesh_llm_agent
 from extensions.business.cybersec.red_mesh.mixins.redmesh_llm_agent import _RedMeshLlmAgentMixin as LlmAgentMixin
-from extensions.business.cybersec.red_mesh.mixins.llm_agent_mixin import _RedMeshLlmAgentMixin as LegacyLlmAgentMixin
+from extensions.business.cybersec.red_mesh.services.finalization import _llm_failure_reason
 
 
 def _valid_llm_response_content() -> str:
@@ -55,6 +60,18 @@ def _valid_llm_response_content() -> str:
   })
 
 
+LOCAL_AGENT = {
+  "provider": "local", "model": None, "prompt_profile": "local_cybersecqwen_quota_v1",
+  "timeout_seconds_requested": 540, "timeout_seconds_effective": 540, "timeout_seconds": 540, "model_n_ctx": 4096,
+  "value_sources": {"provider": "default", "model": "default", "timeout_seconds": "card", "model_n_ctx": "semaphore"},
+  "ignored_keys": [],
+}
+REMOTE_AGENT = {
+  **LOCAL_AGENT, "provider": "remote", "model": "deepseek-flash", "prompt_profile": "remote_rich_v1",
+  "model_n_ctx": None, "value_sources": {**LOCAL_AGENT["value_sources"], "provider": "card"},
+}
+
+
 class _FakeOwner(LlmAgentMixin):
   """Minimal stand-in for the plugin instance LlmAgentMixin runs on.
 
@@ -67,7 +84,9 @@ class _FakeOwner(LlmAgentMixin):
     enabled: bool = True,
     chat_response: dict | None = None,
     chat_raises: Exception | None = None,
+    agent_config: dict | None = None,
   ):
+    self._agent_config = LOCAL_AGENT if agent_config is None else agent_config
     self._enabled = enabled
     self._chat_response = chat_response
     self._chat_raises = chat_raises
@@ -82,15 +101,26 @@ class _FakeOwner(LlmAgentMixin):
   def Pd(self, msg, *_args, **_kwargs):
     pass
 
-  # `get_llm_agent_config` reads ENABLED off the owner; we shim by
-  # monkeypatching the import path inside the mixin in setUp.
+  @property
+  def cfg_llm_agent(self):
+    return {"ENABLED": self._enabled}
 
-  def _call_llm_agent_api(self, *, endpoint: str, method: str, payload: dict, timeout=None):
+  def get_upstream_config(self):
+    return {"LLM_AGENT": {"ENABLED": self._enabled}}
+
+  def _materialize_per_node_config(self, config):
+    return config
+
+  def semaphore_get_env(self):
+    return {"API_IP": "127.0.0.1", "API_PORT": "8080"}
+
+  def _call_llm_agent_api(self, *, endpoint: str, method: str, payload: dict | None = None, **_options):
+    if endpoint == "/status":
+      return {"status": "ok", "config": self._agent_config}
     self._calls.append({
       "endpoint": endpoint,
       "method": method,
       "payload": payload,
-      "timeout": timeout,
     })
     if self._chat_raises is not None:
       raise self._chat_raises
@@ -102,50 +132,11 @@ def _run(owner: _FakeOwner, **kwargs):
   return LlmAgentMixin._run_structured_report_sections.__get__(owner)(**kwargs)
 
 
-class LlmHealthCodeTests(unittest.TestCase):
-  def test_health_codes_are_informational_and_upstream_failure_is_not_ok(self):
-    for mixin in (LlmAgentMixin, LegacyLlmAgentMixin):
-      for enabled, port, upstream, expected in (
-        (False, 5090, None, "llm_agent_disabled"),
-        (True, None, None, "llm_agent_port_not_configured"),
-        (True, 5090, {"status": "error", "error": "llm_request_failed", "detail": "connection failed"},
-         "llm_request_failed"),
-      ):
-        owner = SimpleNamespace(
-          _get_llm_agent_config=lambda: {"ENABLED": enabled},
-          cfg_llm_agent_api_port=port, cfg_llm_agent_api_host="localhost",
-          _call_llm_agent_api=lambda **_kwargs: upstream)
-        with self.subTest(mixin=mixin.__module__, expected=expected):
-          result = mixin._get_llm_health_status(owner)
-          self.assertEqual(result["error_code"], expected)
-          self.assertNotIn("error", result)
-          self.assertNotEqual(result["status"], "ok")
-
-
 class StructuredReportAdapterTests(unittest.TestCase):
   def setUp(self):
-    # Patch the get_llm_agent_config import the mixin uses so we can
-    # toggle ENABLED per-test without touching the global config.
-    from extensions.business.cybersec.red_mesh.mixins import redmesh_llm_agent as mod
-    self._orig_cfg = mod.get_llm_agent_config
-    self._cfg_value = {
-      "ENABLED": True,
-      "PROVIDER": "local",
-      "MODEL": "CyberSecQwen-4B.Q4_K_M.gguf",
-      "PROMPT_PROFILE": "auto",
-      "LOCAL_PROMPT_PROFILE": "local_cybersecqwen_quota_v1",
-      "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-      "STRUCTURED_MAX_FINDINGS": 6,
-      "STRUCTURED_MAX_TOKENS": 2048,
-      "STRUCTURED_TEMPERATURE": None,
-      "LOCAL_STRUCTURED_CHUNK_TIMEOUT": 270.0,
-    }
-    mod.get_llm_agent_config = lambda _self: self._cfg_value
     self._orig_live_llm = os.environ.get("LIVE_LLM")
 
   def tearDown(self):
-    from extensions.business.cybersec.red_mesh.mixins import redmesh_llm_agent as mod
-    mod.get_llm_agent_config = self._orig_cfg
     if self._orig_live_llm is None:
       os.environ.pop("LIVE_LLM", None)
     else:
@@ -153,8 +144,7 @@ class StructuredReportAdapterTests(unittest.TestCase):
 
   # -----------------------------------------------------------------
   def test_returns_none_when_llm_disabled(self):
-    self._cfg_value = {"ENABLED": False}
-    owner = _FakeOwner(chat_response={"choices": [{"message": {"content": "x"}}]})
+    owner = _FakeOwner(enabled=False, chat_response={"choices": [{"message": {"content": "x"}}]})
     out = _run(owner, job_id="j1", findings=[], aggregated_report={})
     self.assertIsNone(out)
     self.assertEqual(owner._calls, [])  # never called the chat endpoint
@@ -191,35 +181,11 @@ class StructuredReportAdapterTests(unittest.TestCase):
     self.assertIn("messages", owner._calls[0]["payload"])
     self.assertGreater(len(owner._calls[0]["payload"]["messages"]), 0)
     self.assertNotIn("response_format", owner._calls[0]["payload"])
-    self.assertEqual(owner._calls[0]["timeout"], 270)
     self.assertEqual(out["prompt_profile"], "local_cybersecqwen_quota_v1")
     self.assertEqual(out["provider_path"], "local")
 
-  def test_local_chunk_timeout_comes_from_config(self):
-    # RM-217: the configured value reaches the agent call unclamped,
-    # and the general TIMEOUT does not cap it.
-    self._cfg_value = {**self._cfg_value, "TIMEOUT": 60.0, "LOCAL_STRUCTURED_CHUNK_TIMEOUT": 400.0}
-    owner = _FakeOwner(chat_response={
-      "choices": [{"message": {"content": _valid_llm_response_content()}}],
-    })
-    _run(owner, job_id="j1", findings=[], aggregated_report={})
-
-    self.assertGreaterEqual(len(owner._calls), 1)
-    self.assertEqual({call["timeout"] for call in owner._calls}, {400.0})
-
   def test_remote_profile_uses_json_object_response_format(self):
-    self._cfg_value = {
-      "ENABLED": True,
-      "PROVIDER": "remote",
-      "MODEL": "deepseek-chat",
-      "PROMPT_PROFILE": "auto",
-      "LOCAL_PROMPT_PROFILE": "local_cybersecqwen_quota_v1",
-      "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-      "STRUCTURED_MAX_FINDINGS": 12,
-      "STRUCTURED_MAX_TOKENS": 3072,
-      "STRUCTURED_TEMPERATURE": 0.25,
-    }
-    owner = _FakeOwner(chat_response={
+    owner = _FakeOwner(agent_config=REMOTE_AGENT, chat_response={
       "choices": [{"message": {"content": _valid_llm_response_content()}}],
     })
     out = _run(
@@ -240,48 +206,18 @@ class StructuredReportAdapterTests(unittest.TestCase):
       owner._calls[0]["payload"]["response_format"],
       {"type": "json_object"},
     )
-    self.assertIsNone(owner._calls[0]["timeout"])
     self.assertEqual(owner._calls[0]["payload"]["temperature"], 0.25)
+    self.assertEqual(owner._calls[0]["payload"]["max_tokens"], 3072)
+    self.assertEqual(owner._calls[0]["payload"]["provider"], "remote")
+    self.assertEqual(out["model"], "deepseek-flash")
 
-  def test_auto_provider_with_remote_model_picks_remote_profile(self):
-    # Regression: PROVIDER="auto" must not be treated as local when the
-    # model itself is remote (e.g. deepseek-chat). Pre-resolving the
-    # "auto" prompt profile against a literal remote whitelist used to
-    # send the local json_schema profile to a remote model that only
-    # supports json_object. The auto provider now flows through the same
-    # model-based inference the structured service uses.
-    self._cfg_value = {
-      "ENABLED": True,
-      "PROVIDER": "auto",
-      "MODEL": "deepseek-chat",
-      "PROMPT_PROFILE": "auto",
-      "LOCAL_PROMPT_PROFILE": "local_cybersecqwen_quota_v1",
-      "REMOTE_PROMPT_PROFILE": "remote_rich_v1",
-      "STRUCTURED_MAX_FINDINGS": 12,
-      "STRUCTURED_MAX_TOKENS": 3072,
-      "STRUCTURED_TEMPERATURE": 0.25,
-    }
-    owner = _FakeOwner(chat_response={
+  def test_remote_report_sends_twelve_findings(self):
+    owner = _FakeOwner(agent_config=REMOTE_AGENT, chat_response={
       "choices": [{"message": {"content": _valid_llm_response_content()}}],
     })
-    out = _run(
-      owner,
-      job_id="j1",
-      findings=[{
-        "severity": "HIGH",
-        "title": "Authorization bypass",
-        "port": 443,
-      }],
-      aggregated_report={"total_findings": 1},
-    )
-
-    self.assertIsNotNone(out)
-    self.assertEqual(out["prompt_profile"], "remote_rich_v1")
-    self.assertEqual(out["provider_path"], "remote")
-    self.assertEqual(
-      owner._calls[0]["payload"]["response_format"],
-      {"type": "json_object"},
-    )
+    findings = [{"severity": "HIGH", "title": f"Finding {n}", "port": 443} for n in range(30)]
+    _run(owner, job_id="j1", findings=findings, aggregated_report={})
+    self.assertIn('"included_findings":12,"truncated_findings":18', owner._calls[0]["payload"]["messages"][1]["content"])
 
   def test_persists_fallback_skeleton_on_validation_failure(self):
     # LLM returns parseable but content-empty JSON twice — corrective
@@ -424,6 +360,239 @@ class StructuredReportAdapterTests(unittest.TestCase):
         self.assertFalse(out.get("error", False))
         self.assertGreaterEqual(len(owner._calls), 1)
         self.assertEqual(owner._calls[0]["endpoint"], "/chat")
+
+
+class _HttpOwner(LlmAgentMixin):
+  """The real mixin, HTTP call included, on a plugin card."""
+
+  def __init__(self, card=None, env=None):
+    self._card = {"LLM_AGENT": {"ENABLED": True}} if card is None else card
+    self.cfg_llm_agent = self._card["LLM_AGENT"]
+    self.env = {"API_IP": "127.0.0.1", "API_PORT": "8080"} if env is None else env
+    self.logs = []
+
+  def P(self, message, *_args, **_kwargs):
+    self.logs.append(str(message))
+
+  def Pd(self, *_args, **_kwargs):
+    pass
+
+  def semaphore_get_env(self):
+    return self.env
+
+  def get_upstream_config(self):
+    return self._card
+
+  def _materialize_per_node_config(self, config):
+    """Stand in for the framework: the overlay of this node, `node-a`."""
+    overlay = config.pop("PER_NODE_CONFIG", {}).get("byNode", {}).get("node-a", {})
+    return {**config, **overlay}
+
+  def effective_config(self):
+    lines = [line for line in self.logs if line.startswith("LLM effective config")]
+    assert len(lines) == 1, lines
+    return json.loads(lines[0].split(": ", 1)[1])
+
+
+def _http(status, body):
+  response = MagicMock(status_code=status, text=json.dumps(body))
+  response.json.return_value = body
+  return response
+
+
+def _status(config, **changes):
+  return _http(200, {"result": {"status": "ok", "metrics": {}, "config": {**config, **changes}}})
+
+
+def _reply(content=None, model="engine-model"):
+  return _http(200, {"choices": [{"message": {"content": content or _valid_llm_response_content()}}],
+                     "model": model, "provider": "local", "usage": {}})
+
+
+class AgentHttpTests(unittest.TestCase):
+  FINDINGS = [{"severity": "HIGH", "title": f"Finding {n}", "description": "Long text. " * 40, "port": 443,
+               "cve": ["CVE-2021-41773"]} for n in range(24)]
+
+  def run_report(self, owner, status, replies, **kwargs):
+    with patch.object(requests.Session, "request", side_effect=[status, *replies]) as request:
+      out = _run(owner, job_id="j1", findings=self.FINDINGS, aggregated_report={}, **kwargs)
+    self.urls = [call.args[1] for call in request.call_args_list]
+    self.status_reads = sum(url.endswith("/status") for url in self.urls)
+    self.posts = [call.kwargs["json"] for call in request.call_args_list if call.args[0] == "POST"]
+    return out
+
+  def test_one_status_read_pins_the_provider_and_one_finding_set_for_all_chunks(self):
+    owner = _HttpOwner()
+    out = self.run_report(owner, _status(LOCAL_AGENT, model_n_ctx=8192), [_reply()] * 3)
+    self.assertNotIn("error", out)
+    self.assertEqual(self.status_reads, 1)
+    self.assertEqual([body["provider"] for body in self.posts], ["local"] * 3)
+    self.assertEqual([body["max_tokens"] for body in self.posts], [1024, 1536, 1536])
+    contexts = {body["messages"][0]["content"].split("context JSON:\n")[1] for body in self.posts}
+    self.assertEqual(len(contexts), 1)
+    self.assertEqual(out["model"], "engine-model")
+
+  def test_the_address_is_read_at_each_analysis(self):
+    owner = _HttpOwner()
+    self.run_report(owner, _status(LOCAL_AGENT), [_reply()] * 3)
+    owner.env = {"API_HOST": "10.0.0.9", "API_PORT": "9001"}
+    self.run_report(owner, _status(LOCAL_AGENT), [_reply()] * 3)
+    self.assertEqual(self.urls, ["http://10.0.0.9:9001/status"] + ["http://10.0.0.9:9001/chat"] * 3)
+
+  def test_a_report_stays_at_the_address_that_answered_the_status(self):
+    owner = _HttpOwner()
+
+    def answer(method, url, **_kwargs):
+      if method == "GET":
+        owner.env = {"API_IP": "10.0.0.2", "API_PORT": "9999"}
+        return _status(LOCAL_AGENT)
+      return _reply()
+
+    with patch.object(requests.Session, "request", side_effect=answer) as request:
+      _run(owner, job_id="j1", findings=self.FINDINGS, aggregated_report={})
+    self.assertEqual([call.args[1] for call in request.call_args_list],
+                     ["http://127.0.0.1:8080/status"] + ["http://127.0.0.1:8080/chat"] * 3)
+
+  def test_scan_data_follows_no_redirect_and_no_environment_proxy(self):
+    seen = []
+
+    class Agent(BaseHTTPRequestHandler):
+      def log_message(self, *_args):
+        return
+
+      def do_POST(self):
+        seen.append(self.path)
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(307)
+        self.send_header("Location", "/elsewhere")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Agent)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    self.addCleanup(server.server_close)
+    self.addCleanup(server.shutdown)
+    # Port 9 answers nobody: a call through the proxy would never reach the agent.
+    proxy = {name: "http://127.0.0.1:9" for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")}
+    with patch.dict(os.environ, {**proxy, "no_proxy": "", "NO_PROXY": ""}):
+      result = _HttpOwner()._call_llm_agent_api(
+        "/chat", payload={}, attempts=1, address=("127.0.0.1", server.server_port))
+    self.assertEqual((seen, result["http_status"]), (["/chat"], 307))
+
+  def test_no_call_starts_after_the_limit_of_the_report(self):
+    """Each call takes its full 990 s here, and every other attempt fails.
+
+    The limit is the status read and three chunks, or the status read, the remote report and one correction.
+    """
+    for agent, answered in ((LOCAL_AGENT, [1980, 2970, 3960]), (REMOTE_AGENT, [1980, 2970])):
+      with self.subTest(provider=agent["provider"]):
+        clock = [0.0]
+
+        def slow(method, url, **_kwargs):
+          clock[0] += 990
+          if method == "GET":
+            return _status(agent)
+          posts.append(clock[0])
+          return _http(500, {"detail": "x"}) if len(posts) % 2 else _reply(replies[agent["provider"]])
+
+        posts, owner, replies = [], _HttpOwner(), {"local": None, "remote": "not json"}
+        with patch.object(redmesh_llm_agent, "time", MagicMock(monotonic=lambda: clock[0])), \
+             patch.object(requests.Session, "request", side_effect=slow):
+          out = _run(owner, job_id="j1", findings=self.FINDINGS, aggregated_report={})
+        self.assertTrue(out["error"])
+        self.assertEqual(posts, answered)
+        self.assertEqual(_llm_failure_reason(owner), "llm_call_timeout")
+
+  def test_an_unusable_agent_status_fails_the_analysis_without_a_model_call(self):
+    for name, env, status in (
+      ("no address", {}, None),
+      ("the address of another plugin", {"HOST": "10.0.0.5", "PORT": "9000", "API_IP": "10.0.0.5"}, None),
+      ("bad port", {"API_IP": "127.0.0.1", "API_PORT": "soon"}, None),
+      ("refused", None, requests.exceptions.ConnectionError("refused")),
+      ("own limit", None, requests.exceptions.ReadTimeout("busy")),
+      ("front limit", None, _http(504, {})),
+      ("server error", None, _http(500, {"detail": "broken"})),
+      ("no config", None, _http(200, {"status": "ok"})),
+      ("unknown provider", None, _status(LOCAL_AGENT, provider="auto")),
+      ("no window", None, _status(LOCAL_AGENT, model_n_ctx=None)),
+    ):
+      with self.subTest(name):
+        owner = _HttpOwner(env=env)
+        out = self.run_report(owner, status, [])
+        self.assertTrue(out["error"])
+        self.assertTrue(owner._last_structured_llm_failed)
+        self.assertEqual(_llm_failure_reason(owner), "llm_agent_unreachable")
+        self.assertLessEqual(self.status_reads, 1)
+        self.assertEqual(self.posts, [])
+        owner.effective_config()
+
+  def test_a_final_code_is_the_failure_reason_and_stops_every_further_call(self):
+    timeout = _http(504, {"detail": {"code": "llm_call_timeout", "detail": "x", "limit_seconds": 60}})
+    changed = _http(409, {"detail": {"code": "llm_provider_changed", "detail": "x"}})
+    for agent in (LOCAL_AGENT, REMOTE_AGENT):
+      for failure, reason in ((timeout, "llm_call_timeout"), (changed, "llm_provider_changed"),
+                              (requests.exceptions.ReadTimeout("busy"), "llm_call_timeout")):
+        with self.subTest(provider=agent["provider"], reason=reason, failure=type(failure).__name__):
+          owner = _HttpOwner()
+          out = self.run_report(owner, _status(agent), [failure])
+          self.assertTrue(out["error"])
+          self.assertEqual(_llm_failure_reason(owner), reason)
+          self.assertEqual(len(self.posts), 1)
+
+  def test_a_window_without_room_for_one_finding_is_its_own_reason(self):
+    owner = _HttpOwner()
+    out = self.run_report(owner, _status(LOCAL_AGENT, model_n_ctx=512), [])
+    self.assertTrue(out["error"])
+    self.assertEqual(_llm_failure_reason(owner), "llm_window_too_small")
+    self.assertEqual(owner.effective_config()["model_n_ctx"], 512)
+
+  def test_a_denied_execution_reads_no_agent(self):
+    owner = _HttpOwner()
+    denied = MagicMock(side_effect=RuntimeError("Automatic analysis execution unavailable"))
+    self.run_report(owner, None, [], before_provider_call=denied)
+    self.assertEqual(_llm_failure_reason(owner), "execution_authority_denied")
+    self.assertEqual(self.status_reads, 0)
+
+  def test_the_effective_config_line_shows_values_and_sources_and_no_secret(self):
+    card = {"LLM_AGENT": {"ENABLED": True, "TIMEOUT": 600}, "LLM_API_TOKEN": "secret-value"}
+    owner = _HttpOwner(card=card)
+    status = _status(LOCAL_AGENT, timeout_seconds_requested=2000, timeout_seconds_effective=900,
+                     ignored_keys=["REQUEST_TIMEOUT"], api_url="http://user:secret-value@host")
+    self.run_report(owner, status, [_reply()] * 3)
+    line = owner.effective_config()
+    sent = line.pop("findings_sent")
+    self.assertTrue(1 <= sent < 24)
+    self.assertIn(f'"included_findings":{sent}', self.posts[0]["messages"][0]["content"])
+    self.assertEqual(line, {
+      "enabled": True, "provider": "local", "model": "engine-model",
+      "timeout_seconds_requested": 2000, "timeout_seconds_effective": 900, "model_n_ctx": 4096,
+      "output_limits": [512, 768, 768], "findings_total": 24,
+      "sources": {"enabled": "card", "provider": "default", "model": "default", "timeout_seconds": "card",
+                  "model_n_ctx": "semaphore", "output_limits": "window", "findings": "window"},
+      "ignored_keys": {"pentester": ["LLM_AGENT.TIMEOUT", "LLM_API_TOKEN"], "llm_agent": ["REQUEST_TIMEOUT"]},
+    })
+    self.assertNotIn("secret-value", " ".join(owner.logs))
+
+  def test_an_ignored_key_is_warned_about_once(self):
+    owner = _HttpOwner(card={"LLM_AGENT": {"ENABLED": True, "MODEL": "x"}, "LLM_API_RETRIES": 5})
+    owner._warn_ignored_llm_keys()
+    self.run_report(owner, _status(LOCAL_AGENT), [_reply()] * 3)
+    warnings = [line for line in owner.logs if "is ignored" in line]
+    self.assertEqual(len(warnings), 2, warnings)
+
+  def test_keys_set_only_for_this_node_are_named_once_and_count_as_the_card(self):
+    owner = _HttpOwner(card={"LLM_AGENT": {}, "PER_NODE_CONFIG": {"byNode": {
+      "node-a": {"LLM_AGENT": {"ENABLED": True, "MODEL": "secret-value"}, "LLM_API_RETRIES": 5},
+      "node-b": {"LLM_AGENT_API_HOST": "10.0.0.1"}}}})
+    owner.cfg_llm_agent = {"ENABLED": True}  # as the framework merges it
+    for _ in range(2):
+      self.run_report(owner, _status(LOCAL_AGENT), [_reply()] * 3)
+    warnings = [line for line in owner.logs if "is ignored" in line]
+    self.assertEqual(len(warnings), 2, warnings)
+    line = json.loads([line for line in owner.logs if line.startswith("LLM effective config")][-1].split(": ", 1)[1])
+    self.assertEqual(line["ignored_keys"]["pentester"], ["LLM_AGENT.MODEL", "LLM_API_RETRIES"])
+    self.assertEqual(line["sources"]["enabled"], "card")
+    self.assertNotIn("secret-value", " ".join(owner.logs))
 
 
 if __name__ == "__main__":

@@ -152,7 +152,6 @@ def test_the_worker_stores_removed_claims_and_nothing_for_a_clean_report(conclus
     module = sys.modules[fixture.Plugin.__module__]
     work = module._ManualAnalysisWork(
       llm_input=build_llm_input(findings=[], aggregated_report={}, engagement=None),
-      llm_config={"MODEL": "CyberSecQwen-4B.Q4_K_M.gguf", "PROVIDER": "local"},
       api_host="127.0.0.1", api_port=8080, deadline_monotonic=time.monotonic() + 60)
     with patch.object(module, "_bounded_provider_post", return_value=json.dumps(
         {"choices": [{"message": {"content": json.dumps(reply)}}]}).encode()):
