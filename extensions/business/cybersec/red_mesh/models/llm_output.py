@@ -99,6 +99,7 @@ _ACCESS_CLAIM_SUPPORT_RE = re.compile(
   r"default credential|arbitrary credential|anonymous|unauthenticated|authentication bypass|auth bypass|"
   r"remote code execution|command execution|\brce\b|\bshell\b|compromis|takeover|full control|backdoor", re.I)
 # The sections the claim check reads, and so the only ones a claim is removed from.
+_REQUIRED_SECTIONS = ("overall_posture", "recommendation_summary", "conclusion")
 _CLAIM_CHECKED_FIELDS = (
   "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
 )
@@ -371,9 +372,7 @@ def validate_llm_output(
   *,
   findings: list[dict] | None = None,
   cve_summary: dict | None = None,
-  required_sections: tuple[str, ...] = (
-    "overall_posture", "recommendation_summary", "conclusion",
-  ),
+  required_sections: tuple[str, ...] = _REQUIRED_SECTIONS,
 ) -> ValidationResult:
   """Validate an LlmReportSections instance against schema + content rules.
 
@@ -663,6 +662,7 @@ _SHORT_FORM_END_RE = re.compile(
   r"\b(?:(?:[a-z]\.)*[a-z]|nos?|nr|vs|vers?|approx|appr|ca|cf|incl|excl|esp|resp|figs?|sec|art|ch|vol|ed|al|mrs?|ms|dr|"
   r"prof|st|jr|sr|inc|ltd|corp|co|dept|est|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
   rf"\.{_CLOSERS}$", re.I)
+_ETC_END_RE = re.compile(rf"\betc\.{_CLOSERS}$", re.I)  # mid-sentence when a lower-case word follows
 _LONG_WORD_END_RE = re.compile(r"[^\W\d_]{7}[.!?]$")  # too long for a short form
 _LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
 _LIST_NUMBER_END_RE = re.compile(r"(?:^|[:;,]\s+)\(?\d+[.)]$")
@@ -723,13 +723,14 @@ def _has_content(text: str) -> bool:
   return bool(re.search(r"[^\W_]", _LIST_NUMBER_RE.sub(" ", text)))
 
 
-def _removable_spans(item: str):
+def _removable_spans(item: str, loose: bool = False):
   """Yield `(start, end, next_start)` per sentence of one item, split only where a sentence surely ends.
 
   The check splits after every stop, which is harmless for finding a claim but would leave a piece of it when
   cutting. Here a stop or line break ends the sentence only if the text before it is not a short form or a list
   number, it is not inside brackets or quotes opened within the sentence, and the next text starts like a
   sentence. Any other place keeps both sides together, so that they are published or cut together.
+  With `loose`, a stop followed by a lower-case word also ends the sentence.
   """
   groups = [m.span() for m in _ENCLOSED_RE.finditer(item)]
   start = 0
@@ -748,11 +749,37 @@ def _removable_spans(item: str):
         next_letter and next_letter[1].isupper()
         or line_break and (before.rstrip().endswith((":", ";")) or _LIST_MARKER_RE.match(item, after))
         or _LONG_WORD_END_RE.search(before)
+        or loose and next_letter and _STOP_RE.search(before) and not _ETC_END_RE.search(before)
       ):
         continue
     yield start, gap.start(), after
     start = after
   yield start, len(item), len(item)
+
+
+def _cut_items(field_name: str, items: tuple[str, ...], text: str, rejected: set, loose: bool = False):
+  """Return the kept items of one section and a warning per removed sentence.
+
+  `text` is the items joined as the check reads them, and `rejected` holds the spans of its rejected sentences.
+  """
+  kept, warnings, offset = [], [], 0
+  for item in items:
+    pieces = []
+    spans = list(_removable_spans(item, loose))
+    for start, end, next_start in spans:
+      parts = (text[max(offset + start, first):min(offset + end, last)] for first, last, _ in rejected)
+      if not any(_COMPROMISE_RE.search(part) for part in parts):
+        pieces.append(item[start:next_start])
+        continue
+      warnings.append(ValidationIssue(
+        SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, " ".join(item[start:end].split()), field=field_name,
+      ))
+    offset += len(item) + 1
+    if len(pieces) < len(spans):
+      item = "".join(piece for piece in pieces if _has_content(piece)).strip()
+    if _has_content(item):
+      kept.append(item)
+  return kept, warnings
 
 
 def remove_unsupported_compromise_claims(
@@ -774,23 +801,11 @@ def remove_unsupported_compromise_claims(
     rejected = {span for span, _ in _unsupported_claims(text, certain)}
     if not rejected:
       continue
-    kept, offset = [], 0
-    for item in items:
-      pieces = []
-      spans = list(_removable_spans(item))
-      for start, end, next_start in spans:
-        parts = (text[max(offset + start, first):min(offset + end, last)] for first, last, _ in rejected)
-        if not any(_COMPROMISE_RE.search(part) for part in parts):
-          pieces.append(item[start:next_start])
-          continue
-        warnings.append(ValidationIssue(
-          SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, " ".join(item[start:end].split()), field=field_name,
-        ))
-      offset += len(item) + 1
-      if len(pieces) < len(spans):
-        item = "".join(piece for piece in pieces if _has_content(piece)).strip()
-      if _has_content(item):
-        kept.append(item)
+    kept, removed = _cut_items(field_name, items, text, rejected)
+    if not kept and field_name in _REQUIRED_SECTIONS:
+      # A stop before a lower-case word ("TLS. nginx") is not a sure end. Rather than lose the report, cut there.
+      kept, removed = _cut_items(field_name, items, text, rejected, loose=True)
+    warnings.extend(removed)
     if not kept:
       warnings.append(ValidationIssue(
         SEVERITY_WARNING, SECTION_EMPTIED_BY_REMOVAL,
