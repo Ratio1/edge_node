@@ -117,7 +117,7 @@ def approve_recommendations(job_specs, nis2):
   return []
 
 
-# The response shape of a decision row: the storage copies (`attest_owed`, `tenant_id`, `launcher`, `item_type`) stay on the node.
+# The response shape of a decision row: the reviewed file's pointer is not part of it (`_reviewed_document`).
 _PUBLIC_FIELDS = ("job_id", "pass_nr", "state", "review_revision", "reviewer", "note", "decided_at", "nis2_submission_ref",
                   "contract_version", "reviewer_name", "reviewer_signature", "reviewer_org", "self_approved")
 
@@ -175,31 +175,9 @@ def _job_for(owner, job_id, checked_job, snapshot_mode, *, checked_raise):
   return job_specs, None
 
 
-def _attestation_unavailable(job_id):
-  return {**_error("attestation_unavailable", job_id, "The attestation state could not be read. Retry.", retryable=True),
+def _review_state_unavailable(job_id):
+  return {**_error("review_state_unavailable", job_id, "The report review could not be read. Retry.", retryable=True),
           "success": False, "status_code": 503}
-
-
-def _anchor_copy(owner, repo, job_id, job_specs):
-  """R1 kind 13: the verdict's anchor context, copied onto the decision row so its anchor needs no job record.
-
-  `attest_owed` is True on a `launched` intent in the record, or on the launch row in a successful listing of the
-  outbox; False only when that listing lacks it (or there is no key or tenant). None when the listing failed or the
-  launch field reads None: nothing proves absence, so the caller answers 503."""
-  from ..attestation_v2 import scan_events  # lazy: scan_events imports the services package
-  from ..attestation_v2.outbox import attestation_secret
-  copy = {"tenant_id": scan_events._tenant_id(job_specs), "launcher": job_specs.get("launcher") or None,
-          "item_type": scan_events.item_type(job_specs)}
-  if attestation_secret(owner) is None or copy["tenant_id"] is None:
-    return {**copy, "attest_owed": False}
-  if any(isinstance(intent, dict) and intent.get("event_type") == "launched"
-         for intent in job_specs.get("anchor_intents") or []):
-    return {**copy, "attest_owed": True}
-  listing = owner.chainstore_hgetall(hkey=repo.attest_hkey())
-  field = repo.attest_field(copy["tenant_id"], f"scan:{job_id}:launched")
-  if not isinstance(listing, dict) or (field in listing and listing[field] is None):
-    return None
-  return {**copy, "attest_owed": field in listing}
 
 
 def _unconfirmed(owner):
@@ -329,11 +307,9 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
   if reviewer is not None and not reviewer.get("full_name"):
     return _error("reviewer_profile_incomplete", job_id,
                   "Save your full name in your profile before approving or rejecting a report.")
-  from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
-    fresh = owner._get_job_from_cstore(job_id)
-    if fresh is None:  # a purge (it holds this lock, PURGE-1) deleted the job meanwhile
+    if owner._get_job_from_cstore(job_id) is None:  # a purge (it holds this lock, PURGE-1) deleted the job meanwhile
       return _error("job_not_found", job_id, "Job not found.")
     latest = _latest_pass_nr(job_specs)
     try:
@@ -344,7 +320,7 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
     if review is None:  # A3: revision 0 only when a successful listing lacks the row
       listed = owner.chainstore_hgetall(hkey=repo._report_review_hkey)
       if not isinstance(listed, dict) or repo.report_review_key(job_id, latest) in listed:
-        return _attestation_unavailable(job_id)
+        return _review_state_unavailable(job_id)
     current = review.review_revision if review is not None else 0
     if (review is not None and expected == current - 1 and review.reviewer == signer and review.state == verdict
         and review.note == safe_note):
@@ -364,15 +340,8 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
                 and submission_ref != review.nis2_submission_ref)
     if review is not None and review.state == verdict and not new_file:
       return _replayed(owner, repo, job_id, job_specs, rows, review)
-    copy = _anchor_copy(owner, repo, job_id, fresh if isinstance(fresh, dict) else job_specs)
-    if copy is None:
-      return _attestation_unavailable(job_id)
-    # R2: row N is overwritten by N+1 only after N's anchor passes R3 (the row is its only source).
-    if review is not None and settle_verdicts(owner, [review]):
-      return _attestation_unavailable(job_id)
     decided_at = _utc_timestamp(_owner_time(owner))
-    file = ({**_file_reviewed(documents, reviewed, job_id, latest, decided_at), "reviewed_on_verdict": True}
-            if reviewed is not None else {})
+    file = _file_reviewed(documents, reviewed, job_id, latest, decided_at) if reviewed is not None else {}
     state = ReportReviewState(
       job_id=job_id,
       pass_nr=latest,
@@ -383,7 +352,6 @@ def _decide(owner, job_id, verdict, *, expected_review_revision, note, actor,
       decided_at=decided_at,
       nis2_submission_ref=submission_ref,
       **_snapshot(reviewer, signer, job_specs),
-      **copy,
       **file,
     )
     # simplicity: a write that fails may have landed, so its file is kept (an orphan pin at worst); revisit when a failed write reports its outcome.
@@ -408,14 +376,12 @@ def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=
   """RM-345: attach the reviewer's signed PDF (a validated document) to the latest pass's verdict, after it.
 
   Refused with `review_required` while the pass has no verdict. A second upload replaces the first (the latest wins;
-  the earlier file is unpinned, its anchor stays); the same bytes again is a replay. The file anchors as its own row
-  (`scan_events.anchor_reviewed`, swept like a verdict). `expected_review_revision` is optional: given, it must be
-  the decision's current revision."""
+  the earlier file is unpinned); the same bytes again is a replay. `expected_review_revision` is optional: given, it
+  must be the decision's current revision."""
   expected, signer, job_specs, err = _admit_mutation(
     owner, job_id, 0 if expected_review_revision is None else expected_review_revision, actor, checked_job, snapshot_mode)
   if err:
     return err
-  from ..attestation_v2.scan_events import settle_verdicts  # lazy: scan_events imports the services package
   with _submission_lock(owner, job_id, _LOCK_SCOPE):
     repo = _job_repo(owner)
     if owner._get_job_from_cstore(job_id) is None:  # a purge (it holds this lock) deleted the job meanwhile
@@ -429,17 +395,14 @@ def upload_reviewed_report(owner, job_id, document, *, expected_review_revision=
     if review is None:
       listed = owner.chainstore_hgetall(hkey=repo._report_review_hkey)
       if not isinstance(listed, dict) or repo.report_review_key(job_id, latest) in listed:
-        return _attestation_unavailable(job_id)
+        return _review_state_unavailable(job_id)
       return _error("review_required", job_id, "The report needs a verdict before the reviewed PDF is uploaded.")
     if expected_review_revision is not None and expected != review.review_revision:
       return _error("review_revision_conflict", job_id, "The report review changed. Reload before uploading.",
                     current_review_revision=review.review_revision)
     if review.reviewed_sha256 == document.sha256_hex:
       return _replayed(owner, repo, job_id, job_specs, rows, review)
-    if settle_verdicts(owner, [review]):  # the file it replaces keeps its anchor: written before the row moves on
-      return _attestation_unavailable(job_id)
-    state = replace(review, **_file_reviewed(documents, document, job_id, latest, _utc_timestamp(_owner_time(owner))),
-                    reviewed_on_verdict=False)
+    state = replace(review, **_file_reviewed(documents, document, job_id, latest, _utc_timestamp(_owner_time(owner))))
     _write(owner, repo, state, EVENT_REVIEWED_UPLOADED, ledger)
     _drop_file(documents, review.reviewed_cid)
     rows[latest] = state

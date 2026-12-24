@@ -120,13 +120,11 @@ class TestCatalogMapping(unittest.TestCase):
     self.assertEqual(kind("agreement", "activated", "other"), (1, 255))
     self.assertEqual(kind("signed_report", "uploaded", "assessment_report"), (2, 1))
     self.assertEqual(kind("qualification", "uploaded", "qualification_certificate"), (3, 1))
-    self.assertEqual(kind("review", "verdict", "approved"), (7, 1))
-    self.assertEqual(kind("review", "verdict", "rejected"), (7, 2))
 
   def test_events_the_catalog_lacks_have_no_kind(self):
     for args in (("agreement", "revoked", "contract"), ("agreement", "suspended", "engagement"),
                  ("agreement", "resumed", "contract"), ("agreement", "withdrawn", "other"),
-                 ("review", "verdict", "blackbox"), ("scan", "launched", "cra_scan"),
+                 ("scan", "launched", "cra_scan"),
                  ("agreement", "activated", "blackbox")):
       self.assertIsNone(kind(*args), args)
 
@@ -204,7 +202,7 @@ class TestRegistrySink(unittest.TestCase):
 
   def test_an_event_without_a_catalog_pair_is_refused_before_any_chain_call(self):
     with self.assertRaises(SinkUnmapped):
-      self.sink.send(HASH, codes.CATEGORY["review"], codes.EVENT_TYPE["verdict"], codes.ITEM_TYPE["blackbox"])
+      self.sink.send(HASH, 4, 10, 12)  # a retired report review row: no code table or catalog entry names it
     self.assertEqual((self.chain.reads, self.chain.sent, self.signed), ([], [], []))
 
   def test_the_tx_of_an_attested_hash_is_found_in_one_log_query_around_its_block(self):

@@ -1014,7 +1014,7 @@ def _write_back(owner, inventory, hkey, field, value):
 
 
 def _restore_job_row(owner, inventory, listed, hkey, field, value, scope):
-  """RM-335 A4 (R5c): a verdict or signed-report row is written back on any node, under the lock its writer and the
+  """RM-335 A4 (R5c): a review decision or signed-report row is written back on any node, under the lock its writer and the
   purge hold, and never over a purge's tombstone."""
   from .rulebook_assessment import _submission_lock
   job_id = inventory.job_of(hkey, field)

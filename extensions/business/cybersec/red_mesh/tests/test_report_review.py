@@ -61,9 +61,10 @@ class TestReportReviewVerdicts(unittest.TestCase):
     audit = JobStateRepository(owner).get_report_review_audit("job-1")
     self.assertEqual([(row["event_type"], row["pass_nr"]) for row in audit], [(EVENT_APPROVED, 1)])
 
-  def test_review_responses_carry_no_storage_fields(self):
+  def test_a_row_stored_with_the_old_anchor_fields_reads_without_them(self):
     owner = _Owner(job_specs=_sample_job_specs(pass_count=2))
-    storage = {"attest_owed": True, "tenant_id": "t-1", "launcher": "0xai_node1", "item_type": "blackbox"}
+    storage = {"attest_owed": True, "tenant_id": "t-1", "launcher": "0xai_node1", "item_type": "blackbox",
+               "reviewed_on_verdict": True}
     for pass_nr in (1, 2):
       JobStateRepository(owner).put_report_review({"job_id": "job-1", "pass_nr": pass_nr, "state": "approved",
                                                    "review_revision": 1, "reviewer": "alice", **storage})
