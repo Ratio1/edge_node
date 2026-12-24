@@ -11,8 +11,8 @@ from ratio1.const.base import dAuth
 from extensions.business.dauth.deployment_secrets import CURRENT, POINTERS, REVISIONS
 from extensions.business.deeploy.deployment_mutations import DeleteScopeUnavailable
 from extensions.business.deeploy.deployment_operations import (
-  DeploymentConflictError, DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, STOP_GRACE_SECONDS,
-  outstanding_handoffs, required_instances,
+  BLOCKED_OPERATION_ENDED, DeploymentConflictError, DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY,
+  STOP_GRACE_SECONDS, outstanding_handoffs, required_instances,
 )
 from extensions.business.deeploy.job_repair import _JobRepairMixin
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, Engine, State, connect, pipeline, report
@@ -543,7 +543,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertEqual((edit["phase"], edit["outcome"], edit["recovery"]), ("completed", "failed", "completed"))
     self.assertEqual((pointer["revision"], restored["DEEPLOY_SPECS"]["revision"]), (4, 3))
 
-    proposal = dict(job_id=7, app_id="app", pipeline_cid=pointer["pipeline_cid"], parent=None)
+    proposal = dict(job_id=7, app_id="app", pipeline_cid=pointer["pipeline_cid"], parent=None, expected_revision=3)
     fresh = dict(edit, operation_id="fresh-force", coordinator=reviewer.bc.address, target_revision=5,
                  phase="preparing", mutation=initial["mutation"], replacement_mode="force_edit_v1", stateless_fallback=True,
                  previous_pipeline_cid=pointer["pipeline_cid"], predecessor_pointer_signature=pointer["EE_SIGN"],
@@ -560,7 +560,7 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         self._save_row(reviewer, terminal)
         stored = reviewer._operation_records(job_id=7)
         self.assertIn(SAVED, outstanding_handoffs(stored.values()))  # Authentication preserves the earlier worker obligation.
-        self.assertFalse(reviewer._force_edit_requires_origin(proposal, "owner"))
+        self.assertFalse(reviewer._force_edit_requires_origin(proposal, "owner", restored))
         d_records = self.dauth.chainstore_hgetall(OPERATIONS_HKEY).values()
         fallback_plan = {"stateless_prior_pointer": pointer, "previous_configs": {}}
         # A purely historical worker remains recorded even when the current request never names it.
@@ -579,6 +579,83 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
           del self.state.secrets[REVISIONS, f"7|{fresh['previous_secret_revision']}"]
           with self.assertRaisesRegex(RuntimeError, "previous secret revision is unavailable"):
             self.dauth._prepare_deployment_secret_revisions("7", fresh, fallback_plan, {})
+
+  def test_force_edit_custody_after_ordinary_retirements_end(self):
+    """Prepare and publish a fresh Force edit after two signed ordinary timeouts.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      Custody preserves missing stops and abandoned grants while the new revision publishes.
+
+    Examples
+    --------
+    >>> case.test_force_edit_custody_after_ordinary_retirements_end()  # doctest: +SKIP
+    """
+    pointer, _, force, plan = self._scenario(linked=False)  # This is the live signed placement both edits targeted.
+    earlier = Coordinator(self.state)
+    earlier.configure(self.state, "earlier-update")
+    self.registered.extend(("0xoriginal", "0xearlier-update"))  # Keep both earlier writers and the reviewer eligible.
+    terminal = dict(job_id=7, app_id="app", owner="owner", network="test", kind="update", mutation=None,
+                    previous_pipeline_cid=pointer["pipeline_cid"], previous_revision=1, previous_nodes=[SAVED],
+                    nodes=[ALIAS], phase="completed", outcome="failed", recovery="blocked", blocked_phase="retiring_previous",
+                    error={"code": BLOCKED_OPERATION_ENDED}, unconfirmed_nodes=[SAVED], sequence=7,
+                    plan_cid=self.state.blobs.add_json({"previous_configs": plan["handoff_previous"]}))
+    rows = []
+    historical_grants = {}
+    for writer, revision in ((self.old, 2), (earlier, 3)):
+      prefix = hashlib.sha256(writer.address.encode()).hexdigest()[:16]
+      row = dict(terminal, coordinator=writer.address, operation_id=f"{prefix}-ordinary", target_revision=revision)
+      if writer is earlier:
+        # A foreign coordinator records dispatch intents. The older writer's signed phase is sufficient without them.
+        row.update(deploy_dispatched_nodes=[], restore_dispatched_nodes=[], predecessor_pointer_signature=pointer["EE_SIGN"])
+      rows.append(self._save_row(writer, row))
+      reference = row["operation_id"] + ":deploy"
+      marker = dict(job_id="7", revision=reference)
+      historical_grants[REVISIONS, f"7|{reference}|revoked"] = marker
+      historical_grants[REVISIONS, f"7|{reference}"] = dict(marker, revoked=True)
+    self.state.secrets.update(historical_grants)  # Both abandoned deploy revisions have been erased by their own writers.
+
+    force.update(replacement_mode="force_edit_v1", target_revision=4)
+    plan["configs"][TARGET]["DEEPLOY_SPECS"]["revision"] = 4
+    force["plan_cid"] = self.state.blobs.add_json(plan)
+    self._save_row(self.new, force)
+    for blocker, message in (
+      ({"phase": "retiring_previous"}, "unrelated deployment is still active"),
+      ({"blocked_phase": "stopping_failed_rollout"}, "original coordinator"),
+      ({"deploy_dispatched_nodes": [ALIAS]}, "original coordinator"),
+      ({"restore_dispatched_nodes": [SAVED]}, "original coordinator"),
+      ({"deploy_publication": pointer}, "original coordinator"),
+      ({"previous_pipeline_cid": "different-predecessor"}, "original coordinator"),
+      ({"mutation": "scale_up"}, "original coordinator"),
+    ):
+      with self.subTest(blocker=blocker), patch.dict(self.state.public):
+        # The custodian reads the latest signed snapshot regardless of what the reviewer observed.
+        self._save_row(earlier, {**rows[1], **blocker, "sequence": 8})
+        with self.assertRaisesRegex(ValueError, message):
+          self._custody("prepare", force)
+        self.assertNotIn((REVISIONS, f"7|{force['operation_id']}:deploy"), self.state.secrets)
+        self.assertEqual(self.state.public[POINTERS, "7"], pointer)
+
+    # Both authentic retire-only attempts stay in the handoff scope through custody and publication.
+    self.assertIs(self._custody("prepare", force)["stateless_fallback_confirmed"], True)
+    review = dict(job_id=7, app_id="app", parent=None, pipeline_cid=pointer["pipeline_cid"], expected_revision=1)
+    self.assertFalse(_JobRepairMixin._force_edit_requires_origin(
+      self.new, review, "owner", self.state.blobs.get_json(pointer["pipeline_cid"]),
+    ))
+    new_pointer = self._publication(force, plan)
+    self.assertEqual(self._custody("commit", force, pointer=new_pointer)["pipeline_cid"], new_pointer["pipeline_cid"])
+    self.assertEqual(self.state.public[POINTERS, "7"], new_pointer)
+    known = self.state.secrets[REVISIONS, "7|handoff_scope"]
+    self.assertEqual({row["operation_id"]: known[row["operation_id"]] for row in rows},
+                     {row["operation_id"]: row["coordinator"] for row in rows})
+    self.assertEqual({key: self.state.secrets[key] for key in historical_grants}, historical_grants)
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs(rows)[SAVED]],
+                     [row["operation_id"] for row in rows])
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.

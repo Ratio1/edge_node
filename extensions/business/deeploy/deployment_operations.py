@@ -622,9 +622,57 @@ def only_published_replacement_stops(pending):
   >>> only_published_replacement_stops({})
   True
   """
-  return all(row.get("blocked_phase") == "published_previous" and row.get("mutation") == STATELESS_REPLACEMENT
-             and row.get("kind") == "update" and row.get("phase") == "completed" and row.get("outcome") == "succeeded"
-             for sources in pending.values() for row in sources)
+  return only_previous_placement_stops(pending)  # Ordinary edits can carry only published replacement history.
+
+
+def only_previous_placement_stops(pending, *, operation=None, pointer=None):
+  """Check whether unresolved workers belong only to previous deployments.
+
+  Parameters
+  ----------
+  pending : dict
+    Output from ``outstanding_handoffs`` for the authenticated job.
+  operation, pointer : dict, optional
+    Fresh Force edit's prepared placement scope and authenticated prior publication.
+    Both are required to inherit an ordinary update's terminal retirement.
+
+  Returns
+  -------
+  bool
+    Whether each stop is from a published replacement or an eligible ended retirement.
+
+  Examples
+  --------
+  >>> only_previous_placement_stops({})
+  True
+  """
+  for node, rows in pending.items():
+    for row in rows:
+      if (row.get("blocked_phase") == "published_previous" and row.get("mutation") == STATELESS_REPLACEMENT
+          and row.get("kind") == "update" and row.get("phase") == "completed" and row.get("outcome") == "succeeded"):
+        continue  # An earlier signed replacement may have left this worker running.
+      # Ordinary retirement can only issue STOP. Older writers do not record empty START intent lists.
+      if (operation is None or pointer is None or row.get("kind") != "update" or row.get("mutation") is not None
+          or row.get("phase") != "completed" or row.get("outcome") != "failed" or row.get("recovery") != "blocked"
+          or row.get("blocked_phase") != "retiring_previous" or (row.get("error") or {}).get("code") != BLOCKED_OPERATION_ENDED
+          or row.get("deploy_dispatched_nodes", []) != [] or row.get("restore_dispatched_nodes", []) != []
+          or any(row.get(field) for field in (
+            "dispatched_nodes", "deploy_publication", "restore_publication", "replacement_publication", "replacement_publication_started",
+          ))):
+        return False
+      # Match the saved deployment and its workers, including legacy edits with no predecessor signature field.
+      if (not pointer.get("EE_SIGN") or pointer["EE_SIGN"] != operation.get("predecessor_pointer_signature")
+          or pointer.get("pipeline_cid") != operation.get("previous_pipeline_cid")
+          or row.get("predecessor_pointer_signature") not in (None, pointer.get("EE_SIGN"))
+          or type(pointer.get("revision")) is not int or type(row.get("target_revision")) is not int
+          or pointer["revision"] >= row["target_revision"]
+          or any(row.get(field) != operation.get(field) for field in (
+            "previous_pipeline_cid", "previous_revision", "previous_secret_revision",
+          ))
+          or node not in operation.get("handoff_previous_nodes", ())
+          or set(row.get("previous_nodes", ())) != set(operation.get("handoff_previous_nodes", ()))):
+        return False
+  return True
 
 
 def permits_current_placement_edit(plugin, operation, plan, pointer, pending, records):

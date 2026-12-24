@@ -1027,7 +1027,8 @@ class DeeployManagerApiPlugin(
         original, probe_id = stateless_presence or (None, None)
         if original is not None and original != preferred:
           raise StaleReplacementReviewError("The previous coordinator changed. Review replacement again.")
-        if preferred != self.bc.address and (not force_edit or self._force_edit_requires_origin(current_review, owner)):
+        if preferred != self.bc.address and (
+            not force_edit or self._force_edit_requires_origin(current_review, owner, replacement_pipeline)):
           waiting = self._check_stateless_fallback_presence(request, preferred, probe_id)
           if waiting is not None:
             return waiting  # The live continuation rechecks the wallet and canonical job before custody.
@@ -1808,7 +1809,7 @@ class DeeployManagerApiPlugin(
         preferred = proposal["coordinator"]
         if preferred == self.bc.address:
           return self._get_response(review)
-        if force_edit and not self._force_edit_requires_origin(proposal, owner):
+        if force_edit and not self._force_edit_requires_origin(proposal, owner, pipeline):
           return self._replacement_fallback_preview(review)  # Offer the eligible receiver when no original recovery route is needed.
         if not self._is_repair_relay_oracle(self.bc.address):
           if force_edit:

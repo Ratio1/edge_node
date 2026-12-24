@@ -870,9 +870,13 @@ operation record.
 
 A fresh Force edit can use either eligible executor after a published rollback.
 Both use guarded custody to bind the new edit to the current signed publication,
-its credential grant and the affected workers. Outstanding stops from completed
-replacements remain recorded. A blocked retirement or failed rollout can still
-require its existing recovery route.
+its credential grant and the affected workers. It can also proceed when prior
+ordinary edits against that placement ended awaiting shutdown confirmation
+before dispatching any deployment or restoration starts. The review still
+names the unconfirmed workers, and custody preserves their historical stops
+and verifies that each abandoned deployment grant was erased. Ongoing
+retirement or cleanup after a failed rollout follows its existing recovery
+route.
 
 A preview remains usable while its signed fields still match, including after
 an oracle restart or other jobs' reviews. Preview and submit each use a fresh
