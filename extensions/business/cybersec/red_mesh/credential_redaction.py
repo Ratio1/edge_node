@@ -101,6 +101,73 @@ def redact_credential_text(value):
     text = masked
 
 
+# Report prose written by a model names credentials in more ways than the probes do, and names hosts, times and
+# versions the same way. It has its own rule, so that finding text, and the finding identity computed over it,
+# stays as it is.
+#
+# The secret runs to whitespace, so a password may hold or end in punctuation; a full stop, a comma or a closing
+# bracket before whitespace stays outside it.
+_REPORT_PAIR = (
+  r"(?P<user>[^\s:]{1,64}):(?![/])"
+  r"(?P<secret>\(empty\)|(?!\*\*\*)[^\w\s]+(?=\s|$)|\S+?|(?=\s*(?:$|\()))"
+  r"(?=\s|$|[;)\]}]+[.,]?(?:\s|$)|[.,](?:\s|$))"
+)
+_REPORT_CONTEXT_RE = re.compile(
+  r"(?i)(?P<lead>(?:"
+  r"\b(?:credentials?|creds|passwords?|log-?ins?)(?!\w)"
+  r"(?:\s+(?:pair|combination|accepted|of|like|such\s+as|for|is|are|was))*(?:\s*[:=]\s*|\s+)"
+  r"|auth(?:\s+response)?\s+ok\s+for\s+"
+  r"|auth\s+code\s+\d+\s+for\s+"
+  r"|password\s+auth\s+accepted\s+for\s+"
+  r"|\baccepts\s+"
+  r"|(?P<weak>\b(?:with|using(?:\s+the)?)\s+)"
+  r")[\"'`“‘(\[*_]*)"
+  + _REPORT_PAIR
+)
+_REPORT_CONTINUATION_RE = re.compile(
+  r"(?i)(?P<lead>:\*\*\*[.\"'`]?(?:\s*[,;]\s*|\s+(?:and|or)\s+))" + _REPORT_PAIR
+)
+_URL_PASSWORD_RE = re.compile(r"(://[^/\s:@]+:)(?!\*\*\*@)[^/\s@]+(?=@)")
+
+
+def _is_no_password(user, secret, weak):
+  """A hash, an address with its port, and after "with" or "using" also a time, a version or a dotted host."""
+  if re.fullmatch(r"(?i)sha-?\d+|md5", user):
+    return True
+  port = re.fullmatch(r"\d{1,5}(?:/\S*)?", secret)
+  if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}|localhost", user, re.I):
+    return bool(port)
+  return bool(weak) and bool(
+    re.fullmatch(r"v?\d+(?:\.\d+)+", secret)
+    or user.isdigit() and re.fullmatch(r"[\d:.]+Z?", secret)
+    or "." in user.strip(".") and port)
+
+
+def masked_pair(user, secret):
+  """`user:***`. A password may end in "!" or "?": the mask takes it and leaves a "!", so the claim check still sees
+  two sentences; removal does not cut at a "!", so the two go together."""
+  return f"{user}:***" + ("!" if re.search(r"[!?…][\"'”’)\]]*$", secret) else "")
+
+
+def redact_report_text(value, found=None):
+  """Mask the password of any pair report prose introduces as a credential. `found` collects the masked pairs."""
+
+  def mask(match):
+    user, secret = match["user"], match["secret"]
+    if _is_no_password(user, secret, match.groupdict().get("weak")):
+      return match[0]
+    if found is not None and secret and secret.rstrip("!") != "***":
+      found.add(f"{user}:{secret}")
+    return match["lead"] + masked_pair(user, secret)
+
+  text = _REPORT_CONTEXT_RE.sub(mask, _URL_PASSWORD_RE.sub(r"\1***", value))
+  while True:
+    masked = _REPORT_CONTINUATION_RE.sub(mask, text)
+    if masked == text:
+      return text
+    text = masked
+
+
 # Keys whose subtree is policy-bound or an identity, never probe prose:
 # hashes, ids, enums. The walker below skips them. They are listed for
 # clarity rather than safety — a hex hash or `CRITICAL` cannot match a

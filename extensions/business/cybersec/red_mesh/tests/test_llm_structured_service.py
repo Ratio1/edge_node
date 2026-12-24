@@ -263,11 +263,10 @@ class TestCompromiseClaimRejection(unittest.TestCase):
     self.assertIn("unsupported_compromise_claim", llm.calls[1][-1]["content"])
     self.assertIn("AI generation failed", result.sections.conclusion)
 
-  def test_local_path_falls_back_without_a_retry_when_the_posture_is_only_the_claim(self):
+  def test_local_path_keeps_the_report_without_a_retry_when_the_posture_is_only_the_claim(self):
     llm, result = _run_local(self.FINDINGS, overall_posture="The FTP service on port 21 is compromised.")
-    self.assertTrue(result.error)
-    self.assertIn("AI generation failed", result.sections.overall_posture)
-    self.assertEqual({i.code for i in result.validation.errors}, {"unsupported_compromise_claim"})
+    self.assertFalse(result.error)
+    self.assertEqual(result.sections.overall_posture, FIXED["overall_posture"])
     self.assertEqual(len(llm.calls), 3)  # no retry call
 
   def test_local_path_keeps_the_report_when_other_sentences_remain(self):
@@ -300,6 +299,11 @@ def _emptied(result):
 
 
 NOT_QUOTED = "Not quoted: the sentence may hold a credential."
+FIXED = {
+  "overall_posture": "The results of this assessment are set out in this report.",
+  "recommendation_summary": "Review the results in this report and act on them according to their severity.",
+  "conclusion": "Refer to the results in this report when planning the next steps.",
+}
 
 
 class TestUnsupportedClaimRemoval(unittest.TestCase):
@@ -363,13 +367,13 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
   def test_a_sentence_spanning_list_items_is_cut_only_where_the_claim_wording_is(self):
     result = self._kept(attack_chain_narratives=[
       "Login is open. Attackers reach the host", "and compromise it fully. Then they read files."])
-    self.assertEqual(result.sections.attack_chain_narratives,
-                     ("Login is open. Attackers reach the host", "Then they read files."))
-    self.assertEqual(_removed(result), [("attack_chain_narratives", "and compromise it fully.")])
+    self.assertEqual(result.sections.attack_chain_narratives, ("Login is open.", "Then they read files."))
+    self.assertEqual(_removed(result), [("attack_chain_narratives", "Attackers reach the host"),
+                                        ("attack_chain_narratives", "and compromise it fully.")])
     self.assertTrue(validate_llm_output(result.sections, findings=self.FINDINGS).ok)
-    # Wording in both parts of a required section: both go, and the report fails.
-    self.assertEqual(self._failed_codes(recommendation_summary=["Attackers bypass login", "and compromise the host"]),
-                     {"unsupported_compromise_claim"})
+    # Wording in both parts of a required section: both go.
+    result = self._kept(recommendation_summary=["Attackers bypass login", "and compromise the host"])
+    self.assertEqual(result.sections.recommendation_summary, (FIXED["recommendation_summary"],))
 
   def test_an_unpunctuated_item_without_the_claim_wording_stays(self):
     result = self._kept(recommendation_summary=["Fix the SSH authentication bypass", "Close port 3306 to the internet"])
@@ -385,7 +389,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     self.assertEqual([message for _, message in _removed(result)], [
       "The host is compromised.", "Fix the SSH authentication bypass"])
 
-  def test_an_emptied_required_section_fails_with_the_claim_as_the_cause(self):
+  def test_an_emptied_required_section_gets_a_fixed_sentence(self):
     for sections in (
       {"conclusion": "1. The host is compromised."},  # the leftover number is not content
       {"conclusion": "100. The host is compromised."},
@@ -403,7 +407,20 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       {"conclusion": "The host is compromised via TLS. attackers bypass it."},
     ):
       with self.subTest(sections=sections):
-        self.assertEqual(self._failed_codes(**sections), {"unsupported_compromise_claim"})
+        (field, value), = sections.items()
+        result = self._kept(**sections)
+        fixed = FIXED[field]
+        self.assertEqual(getattr(result.sections, field), (fixed,) if field == "recommendation_summary" else fixed)
+        self.assertIn(field, _emptied(result))
+
+  def test_emphatic_wording_is_not_read_as_a_negation(self):
+    for claim in ("No doubt it is compromised.", "Without a doubt it is compromised.",
+                  "The login is not only bypassed but left open.", "There is no question that it is compromised."):
+      with self.subTest(claim=claim):
+        self.assertEqual(_removed(self._kept(overall_posture=f"Risk is high. {claim}")), [("overall_posture", claim)])
+    for text in ("There is no evidence of compromise.", "There is no doubt that the host was not compromised."):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, text)
 
   def test_an_item_left_without_content_is_dropped(self):
     claim = "The host is compromised."
@@ -464,8 +481,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     for claim, stored in (
       ("Login works with admin:admin; root:toor allows full compromise.",
        NOT_QUOTED),
-      # Known limit: the masker recognises credential pairs, not this wording.
-      ("An attacker can bypass login using password toor.", "An attacker can bypass login using password toor."),
+      # The masker recognises pairs, not this wording, so a sentence naming a password is not quoted.
+      ("An attacker can bypass login using password toor.", NOT_QUOTED),
     ):
       with self.subTest(claim=claim):
         self.assertEqual(_removed(self._kept(overall_posture=f"Risk is high. {claim}")),
@@ -518,42 +535,249 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         stored = " ".join(claim.split())
         self.assertEqual(_removed(result), [("overall_posture", stored), ("recommendation_summary", stored)])
 
-  def test_a_sentence_after_the_removed_one_stays(self):
-    for text, kept in (
-      ("Attackers bypass filters, logins, etc. Restrict access.", "Restrict access."),
-      ("\u201cSSH authentication can be bypassed.\u201d However, the host is compromised.",
-       "\u201cSSH authentication can be bypassed.\u201d"),
-      ('"The host is compromised!" However, SSH can be bypassed.', "However, SSH can be bypassed."),
-      ('The tool reported "Login is open. The host is compromised." Restrict access.', "Restrict access."),
-      ("The host is compromised via TLS. **3** ports are open.", "**3** ports are open."),
-      ("Risk is high. The host is compromised via TLS. nginx remains exposed.", "Risk is high. nginx remains exposed."),
-      ('"Login is open. The host is compromised." nginx is exposed.', "nginx is exposed."),
-      ("The host is compromised via TLS. /admin remains exposed.", "/admin remains exposed."),
-      ("Attackers bypass login (see note 2. They can then read all customer records (including backups)). "
-       "Restrict access.", "Restrict access."),
-      ("Login accepts root:toor. The host is compromised. HSTS is missing.", "Login accepts root:***. HSTS is missing."),
-      ("SSH accepts root:toor. Telnet is open. The host is compromised.", "SSH accepts root:***. Telnet is open."),
-      ("SSH accepts root:toor! The host is compromised. HSTS is missing.", "HSTS is missing."),
-      ("Port 443 is open! 3 hosts affected. The host is compromised.", "Port 443 is open! 3 hosts affected."),
-      ("SSH is open on 10.0.0.5:22. The host is compromised.", "SSH is open on 10.0.0.5:22."),
-      ("Login accepts root:to.or. The host is compromised.", "Login accepts root:***."),
-      ("**Findings**\n| SSH | patched. |\n| Web | compromised |\n| DB | patched |\nPatch the web host.",
-       "**Findings**\n| SSH | patched. |\n| DB | patched |\nPatch the web host."),
-      ("The host is compromised\u2026 HSTS is missing.", "HSTS is missing."),
-      ('The disk is 3.5" wide. The host is compromised. The tray is 2.5" wide.',
-       'The disk is 3.5" wide. The tray is 2.5" wide.'),
-      ("The host is compromised after 5 min. Restrict access.", "Restrict access."),
-      ("The host is compromised after 5 min. `nginx` is exposed.", "`nginx` is exposed."),
-      ("The host is compromised if the answer is no. restrict access.", "restrict access."),
-      ("The host is compromised if the answer is no. Restrict access.", "Restrict access."),
-      ("The host is compromised via nginx 1.25. nginx remains exposed.", "nginx remains exposed."),
-      ("1. The host is compromised. 2. Restrict access.", "2. Restrict access."),
-      ("Steps: 1. The host is compromised. 2. Restrict access.", "2. Restrict access."),
-      ("1. Patch FTP. 2. The host is compromised. 3. Restrict access.", "1. Patch FTP. 3. Restrict access."),
-      ("- The host is compromised.\n- restrict access\n- rotate keys", "- restrict access\n- rotate keys"),
-    ):
-      with self.subTest(text=text):
-        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
+  # (name, sections, checked field, published value or None for a failed report,
+  #  claim text the field must not publish, secrets never published or stored)
+  CASES = (
+    ('sentence beside claim', {'overall_posture': 'FTP is exposed. The host is compromised. Restrict access.'},
+     'overall_posture', 'FTP is exposed. Restrict access.',
+     ('compromised',), ()),
+    ('lowercase after claim', {'overall_posture': 'The host is compromised via TLS. nginx remains exposed.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more than wanted
+    ('claim then nginx, sentence before', {'overall_posture': 'Risk is high. The host is compromised via TLS. nginx remains exposed.'},
+     'overall_posture', 'Risk is high.',
+     ('compromised',), ()),  # loses more than wanted
+    ('number after claim', {'overall_posture': 'The host is compromised via TLS. 3 ports are open.'},
+     'overall_posture', '3 ports are open.',
+     ('compromised',), ()),
+    ('path after claim', {'conclusion': 'The host is compromised via TLS. /admin remains exposed.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('compromised',), ()),  # loses more than wanted
+    ('masked word is the claim', {'overall_posture': 'The team signed in with demo:example-bypass during testing. Rotate keys.'},
+     'overall_posture', 'The team signed in with demo:*** during testing. Rotate keys.',
+     (), ('example-bypass',)),
+    ('bold number after no.', {'conclusion': 'Attackers compromised host no. **3** and copied files.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('copied files',), ()),
+    ('nested parentheses', {'conclusion': 'Attackers bypass login (see note 2. They can then read all customer records (including backups)). Restrict access.'},
+     'conclusion', 'Restrict access.',
+     ('customer records',), ()),
+    ('quoted supported, then claim', {'conclusion': '“SSH authentication can be bypassed.” However, the host is compromised.'},
+     'conclusion', '“SSH authentication can be bypassed.”',
+     ('host is compromised',), ()),
+    ('bold lead and quoted prompt', {'overall_posture': '**An unauthenticated attacker** can bypass the “Sign in.” prompt and read all customer records. Act now.'},
+     'overall_posture', 'Act now.',
+     ('prompt', 'customer records'), ()),
+    ('outer bracket closes', {'conclusion': '(The host is compromised (see finding 2).) 3 ports remain open.'},
+     'conclusion', '3 ports remain open.',
+     ('compromised',), ()),
+    ('same wording twice', {'conclusion': '“With SSH access, the host is compromised.” However, the host is compromised.'},
+     'conclusion', '“With SSH access, the host is compromised.”',
+     ('However',), ()),
+    ('punctuation password', {'executive_headline': 'Default credentials: root:!?!', 'conclusion': 'Act now. Attackers bypass login using root:!?!'},
+     'conclusion', 'Act now.',
+     (), ('!?!',)),
+    ('secret starting with mask', {'conclusion': 'Act now. Login works with admin:admin; root:***Spring2026 allows full compromise.'},
+     'conclusion', 'Act now.',
+     (), ('Spring2026',)),
+    ('mask then punctuation', {'conclusion': 'Act now. Login works with admin:admin; root:***!, allowing full compromise.'},
+     'conclusion', 'Act now.',
+     (), ()),
+    ('clock line', {'conclusion': 'Testing began at 09:30 UTC\nThe host is compromised.'},
+     'conclusion', 'Testing began at 09:30 UTC',
+     ('compromised',), ()),
+    ('count before claim', {'conclusion': 'Open ports: 3. The host is compromised.'},
+     'conclusion', 'Open ports: 3.',
+     ('compromised',), ()),
+    ('iso time line', {'conclusion': 'The run ended at 2026-12-23T09:30:00+00:00\nThe host is compromised.'},
+     'conclusion', 'The run ended at 2026-12-23T09:30:00+00:00',
+     ('compromised',), ()),
+    ('iso time comma fraction', {'conclusion': 'The run ended at 2026-12-23T09:30:00,125+00:00\nThe host is compromised.'},
+     'conclusion', 'The run ended at 2026-12-23T09:30:00,125+00:00',
+     ('compromised',), ()),
+    ('name ending in one letter', {'conclusion': 'Patch node-a. The host is compromised.'},
+     'conclusion', 'Patch node-a.',
+     ('compromised',), ()),
+    ('inch mark in open quote', {'conclusion': 'The scanner reports "Attackers bypass the 3.5" panel. This gives them access to all records." Restrict access.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('access to all records',), ()),
+    ('quoted claim then number', {'overall_posture': '“The host is compromised.” 3 ports are open.'},
+     'overall_posture', '3 ports are open.',
+     ('compromised',), ()),
+    ('bold number item', {'recommendation_summary': ['The host is compromised.', '**1.**']},
+     'recommendation_summary', ('Review the results in this report and act on them according to their severity.',),
+     (), ()),
+    ('password then lowercase word', {'overall_posture': 'Login works with root:Blue. bypass99 on the host. Act now.'},
+     'overall_posture', 'Act now.',
+     (), ('Blue', 'bypass99')),
+    ('e.g. at line end', {'overall_posture': 'The host is compromised via weak services, e.g.,\nTelnet and FTP. Restrict access.'},
+     'overall_posture', 'Restrict access.',
+     ('Telnet',), ()),
+    ('inline numbering', {'overall_posture': 'Patch FTP. 1. 2. The host is compromised. 3. Restrict access.'},
+     'overall_posture', 'Patch FTP. 3. Restrict access.',
+     ('compromised',), ()),
+    ('version after with', {'overall_posture': 'Run with nginx:1.25 in staging.', 'conclusion': 'The host is compromised. Act now.'},
+     'overall_posture', 'Run with nginx:1.25 in staging.',
+     ('nginx:***',), ()),
+    ('quoted retry', {'conclusion': '“Login failed. Retry” messages let attackers bypass the lockout. Act now.'},
+     'conclusion', 'Act now.',
+     ('Login failed',), ()),
+    ('backticked pair', {'overall_posture': 'Default credentials: `root:invented1`. Attackers bypass login using root:invented1. Act now.'},
+     'overall_posture', 'Default credentials: `root:***. Act now.',
+     (), ('invented1',)),
+    ('quoted prompt claim', {'conclusion': '"Sign in." prompts let attackers bypass the login. Act now.'},
+     'conclusion', 'Act now.',
+     ('Sign in',), ()),
+    ('after closing quote (I-525)', {'conclusion': '“SSH authentication was bypassed.” The host is compromised. Act now.'},
+     'conclusion', '“SSH authentication was bypassed.” Act now.',
+     ('host is compromised',), ()),
+    ('after ellipsis', {'conclusion': 'SSH accepts root:x… The host is compromised.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('host is compromised',), ('root:x',)),  # loses more than wanted
+    ('credentials wording, no claim', {'overall_posture': 'We tried the credentials user:invented7 against the service.'},
+     'overall_posture', 'We tried the credentials user:*** against the service.',
+     (), ('invented7',)),
+    ('credentials wording in backticks', {'overall_posture': 'We tried the credentials `user:invented7` against the service. The host is compromised.'},
+     'overall_posture', 'We tried the credentials `user:*** against the service.',
+     ('compromised',), ('invented7',)),
+    ('credentials wording, other section', {'background_draft': 'The credentials admin:pa)ss!! were used.', 'overall_posture': 'Risk is high.'},
+     'background_draft', 'The credentials admin:***! were used.',
+     (), ('pa)ss',)),
+    ('password wording', {'overall_posture': 'Login with password root:;;; worked.'},
+     'overall_posture', 'Login with password root:*** worked.',
+     (), (';;;',)),
+    ('unmarked pair beside claim', {'conclusion': 'Act now. Attackers bypass login using admin:Password! today.'},
+     'conclusion', 'Act now.',
+     ('compromised',), ()),
+    ('unmarked pair, no lead', {'conclusion': 'admin:Password! works. The host is compromised. Act now.'},
+     'conclusion', 'admin:Password! works. Act now.',
+     ('compromised',), ()),  # known limit: no wording marks the pair
+    ('using password X', {'conclusion': 'Act now. An attacker can bypass login using password toor.'},
+     'conclusion', 'Act now.',
+     (), ('toor',)),
+    ('not credentials', {'overall_posture': 'SSH on 10.0.0.5:22 at 09:30, nginx 1.25, https://app.example.com:8443/x, using SHA256:abc123, with redis:7.2 and with db.local:5432.'},
+     'overall_posture', 'SSH on 10.0.0.5:22 at 09:30, nginx 1.25, https://app.example.com:8443/x, using SHA256:abc123, with redis:7.2 and with db.local:5432.',
+     ('***',), ()),
+    ('short form e.g.', {'conclusion': 'Hosts can be compromised through weak services, e.g. Telnet. Act now.'},
+     'conclusion', 'Act now.',
+     ('Telnet',), ()),
+    ('short form etc. then capital', {'conclusion': 'Attackers bypass filters, logins, etc. Restrict access.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('bypass',), ()),  # loses more than wanted
+    ('wrapped claim', {'conclusion': 'Attackers have compromised the\nhost and exfiltrated customer records.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('customer records',), ()),
+    ('wrapped claim, capital next', {'conclusion': 'The host is compromised via\nTelnet and FTP.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('Telnet',), ()),
+    ('claim over list items', {'attack_chain_narratives': ['Login is open. Attackers reach the host', 'and compromise it fully. Then they read files.']},
+     'attack_chain_narratives', ('Login is open.', 'Then they read files.'),
+     ('Attackers reach',), ()),
+    ('lead-in over list', {'overall_posture': 'Risk is high.\nThe following hosts were compromised:\n- web\n- db'},
+     'overall_posture', 'Risk is high.',
+     ('web', 'db'), ()),
+    ('table row', {'overall_posture': '**Findings**\n| SSH | patched. |\n| Web | compromised |\n| DB | patched |\nPatch the web host.'},
+     'overall_posture', '**Findings**\n| SSH | patched. |\n| DB | patched |\nPatch the web host.',
+     ('compromised',), ()),
+    ('list lines', {'overall_posture': '- The host is compromised.\n- restrict access\n- rotate keys'},
+     'overall_posture', '- restrict access\n- rotate keys',
+     ('compromised',), ()),
+    ('numbered sentences', {'overall_posture': '1. Patch FTP. 2. The host is compromised. 3. Restrict access.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more than wanted
+    ('Yahoo!', {'conclusion': 'Attackers compromised the Yahoo! mail account.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('mail account',), ()),
+    ('straight quoted retry', {'conclusion': "Attackers bypass the 'Login? retry' form."},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('retry',), ()),
+    ('unclosed bracket', {'conclusion': 'Attackers bypass the admin panel (why? nobody checks.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('nobody checks',), ()),
+    ('unlisted short form', {'conclusion': 'Attackers bypass the login on auth. servers.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('servers',), ()),
+    ('three dots', {'conclusion': 'The host is compromised... and all data was taken.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('all data',), ()),
+    ('unlisted form before capital', {'conclusion': 'Attackers bypass the login on auth. Nginx hosts.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('Nginx hosts',), ()),
+    ('max. before capital', {'conclusion': 'Attackers bypass the max. Nginx limit.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('Nginx limit',), ()),
+    ('doubled quotes', {'conclusion': '""Attackers bypass the panel. Then all is lost."" Act now.'},
+     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     ('all is lost',), ()),
+    ('sentence after removal 57', {'overall_posture': '"The host is compromised!" However, SSH can be bypassed.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 58', {'overall_posture': 'The tool reported "Login is open. The host is compromised." Restrict access.'},
+     'overall_posture', 'Restrict access.',
+     ('compromised',), ()),
+    ('sentence after removal 59', {'overall_posture': 'The host is compromised via TLS. **3** ports are open.'},
+     'overall_posture', '**3** ports are open.',
+     ('compromised',), ()),
+    ('sentence after removal 60', {'overall_posture': '"Login is open. The host is compromised." nginx is exposed.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 61', {'overall_posture': 'Login accepts root:toor. The host is compromised. HSTS is missing.'},
+     'overall_posture', 'Login accepts root:***. HSTS is missing.',
+     ('compromised',), ()),
+    ('sentence after removal 62', {'overall_posture': 'SSH accepts root:toor. Telnet is open. The host is compromised.'},
+     'overall_posture', 'SSH accepts root:***. Telnet is open.',
+     ('compromised',), ()),
+    ('sentence after removal 63', {'overall_posture': 'SSH accepts root:toor! The host is compromised. HSTS is missing.'},
+     'overall_posture', 'HSTS is missing.',
+     ('compromised',), ()),
+    ('sentence after removal 64', {'overall_posture': 'Port 443 is open! 3 hosts affected. The host is compromised.'},
+     'overall_posture', 'Port 443 is open! 3 hosts affected.',
+     ('compromised',), ()),
+    ('sentence after removal 65', {'overall_posture': 'SSH is open on 10.0.0.5:22. The host is compromised.'},
+     'overall_posture', 'SSH is open on 10.0.0.5:22.',
+     ('compromised',), ()),
+    ('sentence after removal 66', {'overall_posture': 'Login accepts root:to.or. The host is compromised.'},
+     'overall_posture', 'Login accepts root:***.',
+     ('compromised',), ()),
+    ('sentence after removal 67', {'overall_posture': 'The host is compromised… HSTS is missing.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 68', {'overall_posture': 'The disk is 3.5" wide. The host is compromised. The tray is 2.5" wide.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 69', {'overall_posture': 'The host is compromised after 5 min. Restrict access.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 70', {'overall_posture': 'The host is compromised after 5 min. `nginx` is exposed.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 71', {'overall_posture': 'The host is compromised if the answer is no. restrict access.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 72', {'overall_posture': 'The host is compromised if the answer is no. Restrict access.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 73', {'overall_posture': 'The host is compromised via nginx 1.25. nginx remains exposed.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 74', {'overall_posture': '1. The host is compromised. 2. Restrict access.'},
+     'overall_posture', 'The results of this assessment are set out in this report.',
+     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+    ('sentence after removal 75', {'overall_posture': 'Steps: 1. The host is compromised. 2. Restrict access.'},
+     'overall_posture', '2. Restrict access.',
+     ('compromised',), ()),
+  )
+
+  def test_every_reported_shape(self):
+    for name, sections, field, kept, claims, secrets in self.CASES:
+      with self.subTest(name=name):
+        _, result = _run_local(self.FINDINGS, **sections)
+        self.assertEqual(None if result.error else getattr(result.sections, field), kept)
+        for text in claims:
+          self.assertNotIn(text, str(getattr(result.sections, field)) if not result.error else "")
+        stored = json.dumps(result.sections.to_dict(), ensure_ascii=False) + str(result.validation.to_dict())
+        for text in secrets:
+          self.assertNotIn(text, stored)
 
   def test_the_sentences_around_a_removed_one_stay_whatever_they_start_with(self):
     others = ("nginx is exposed.", "3 ports are open.", "10.0.0.5 is exposed.", "CVE-2024-12345 is listed.",
@@ -564,9 +788,17 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       for parts in ((claim, other), (other, claim, other), (other, claim)):
         text = separator.join(parts)
         with self.subTest(text=text):
+          kept, removed = [p for p in parts if p != claim], claim
+          # On one line only a "." before a capital or a digit is a cut: what follows the claim otherwise goes with it,
+          # and a line that opens as a list item goes whole.
+          if separator == " " and parts[0].startswith("- "):
+            self.assertEqual(self._kept(findings, overall_posture=text).sections.overall_posture, FIXED["overall_posture"])
+            continue
+          if separator == " " and parts[-1] != claim and (stop != "." or other[0] in "n`-"):
+            kept, removed = kept[:-1], f"{claim} {other}"
           result = self._kept(findings, overall_posture=text)
-          self.assertEqual(result.sections.overall_posture, separator.join(p for p in parts if p != claim))
-          self.assertEqual(_removed(result), [("overall_posture", claim)])
+          self.assertEqual(result.sections.overall_posture, separator.join(kept) or FIXED["overall_posture"])
+          self.assertEqual(_removed(result), [("overall_posture", removed)])
 
   def test_a_wholly_quoted_or_bracketed_claim_is_removed_alone(self):
     wrappers = ("\u201c{}\u201d", '"{}"', "({})", "**{}**", "'{}'", "\u2018{}\u2019", '**"{}"**', '("{}")')
@@ -575,9 +807,14 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       claim = wrapper.format("The host is compromised via TLS.")
       text = f"{before}{claim} {other}"
       with self.subTest(text=text):
+        glued = other.startswith("n")  # lower case after the stop: no cut, so both sentences go
+        kept = before.strip() if glued else before + other
         result = self._kept(overall_posture=text)
-        self.assertEqual(result.sections.overall_posture, other if before == "- " else before + other)
-        self.assertEqual(_removed(result), [("overall_posture", (before if before == "- " else "") + claim)])
+        if before == "- ":  # a list item goes whole
+          self.assertEqual(result.sections.overall_posture, FIXED["overall_posture"])
+          continue
+        self.assertEqual(result.sections.overall_posture, kept or FIXED["overall_posture"])
+        self.assertEqual(_removed(result), [("overall_posture", f"{claim} {other}" if glued else claim)])
 
   def test_a_credential_is_published_and_stored_masked(self):
     result = self._kept(recommendation_summary=[
@@ -640,26 +877,29 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     good = ("Restrict access.", "Patch approx. 3 services.", "\u201cRisk is high.\u201d", "Upgrade to ver. 2.1 now.",
             "Close port 23, etc.", "Rotate root:invented1 now.")
     rng = random.Random(7)
-    outcomes = {False: 0, True: 0}
+    emptied = 0
     for _ in range(1500):
       picked = [(rng.choice(("", "", f"{rng.randint(1, 12)}. ", "- ")), rng.choice(claims if rng.random() < 0.4 else good))
                 for _ in range(rng.randint(1, 6))]
       sentences = [marker + text for marker, text in picked]
       kept = [marker + text for marker, text in picked if text in good]
-      posture = rng.choice((" ", "\n")).join(sentences)
+      separator = rng.choice((" ", "\n"))
+      posture = separator.join(sentences)
       with self.subTest(posture=posture):
-        _, result = _run_local(self.FINDINGS, overall_posture=posture, recommendation_summary=sentences)
-        outcomes[result.error] += 1
-        self.assertEqual(result.error, not kept)
-        if result.error:
-          continue
+        result = self._kept(overall_posture=posture, recommendation_summary=sentences)
         self.assertTrue(validate_llm_output(result.sections, findings=self.FINDINGS).ok)
         if claims[-1] in posture:  # its wording marks the pair, so the pair is masked everywhere
           self.assertNotIn("invented1", str(result.sections) + str(_removed(result)))
           kept = [text.replace("invented1", "***") for text in kept]
-        self.assertEqual(result.sections.recommendation_summary, tuple(kept))
-        self.assertEqual(result.sections.overall_posture.split(), " ".join(kept).split())
-    self.assertGreater(min(outcomes.values()), 100)
+        emptied += not kept
+        self.assertEqual(result.sections.recommendation_summary, tuple(kept) or (FIXED["recommendation_summary"],))
+        rest = result.sections.overall_posture
+        if separator == "\n":  # separate lines lose no good sentence; on one line one can be glued to a claim
+          self.assertEqual(rest.split(), (" ".join(kept) or FIXED["overall_posture"]).split())
+        for sentence in sorted([*kept, FIXED["overall_posture"]], key=len, reverse=True):  # only whole good sentences
+          rest = rest.replace(sentence, "")
+        self.assertEqual(rest.strip(), "")
+    self.assertGreater(emptied, 50)
 
 
 class TestFallbackSkeleton(unittest.TestCase):

@@ -844,8 +844,8 @@ def _drop_unsupported_claims(
   """Remove the sentences the claim check rejects, so that one of them does not cost the whole report.
 
   Applies only when unsupported claims are the sole errors: a removed sentence could otherwise hide what
-  another check found in it. When removal does not give a valid report, for example because a required
-  section ends up empty, the input comes back unchanged and the stored cause stays the claim.
+  another check found in it. A required section that ends up empty gets a fixed sentence. When removal does not
+  give a valid report, the input comes back unchanged and the stored cause stays the claim.
   """
   if validation.ok:
     return sections, validation
