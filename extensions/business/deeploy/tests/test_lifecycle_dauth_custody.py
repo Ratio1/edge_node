@@ -13,8 +13,9 @@ from ratio1.ipfs.r1fs import R1FSEngine
 from naeural_core.config.runtime_secret_resolution import build_runtime_pipeline_config
 # The error type of a secret record the chain store refused for its size.
 from extensions.business.dauth.deployment_secrets import DeploymentSecretRecordTooLarge
+from extensions.business.dauth.dauth_mixin import DauthRefused
 from extensions.business.deeploy.deployment_operations import (
-  BLOCKED_OPERATION_ENDED, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, STATELESS_REPLACEMENT,
+  BLOCKED_OPERATION_ENDED, DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, STATELESS_REPLACEMENT, STOP_GRACE_SECONDS,
   deployment_operation_phase, outstanding_handoffs,
 )
 from extensions.business.deeploy.tests.lifecycle_custody_support import (
@@ -1591,16 +1592,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       endpoint.chainstore_hget = c.chainstore_hget
       endpoint._published_placement_writer = c._published_placement_writer
       endpoint.bc = c.bc
-      ingress = copy.copy(endpoint)
-      from types import SimpleNamespace
-      ingress.bc = SimpleNamespace(address="cold")
-      ingress._is_repair_relay_oracle = lambda writer: writer == c.bc.address
       envelope = dict(job_id=7, request_id="grow", expected_revision=1, target_nodes=["B"])
-      def relay(wallet, writer, method):
-        self.assertEqual((wallet, writer, method), (envelope, c.bc.address, "scale"))
-        return endpoint._process_scale_up_request(wallet, relayed=True)
-      ingress._queue_job_repair_request = relay
-      result = ingress.scale_up_job_workers(envelope)
+      result = endpoint.scale_up_job_workers(envelope)
       self.assertEqual(result.get("status_code"), 202, result)
       move = self.operation(result["operation_id"])
       self.assertEqual((move["previous_nodes"], move["nodes"]), (["A"], ["A", "B"]))
@@ -1775,17 +1768,501 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     other.engine.web3_get_oracles = self.dauth.engine.web3_get_oracles
     other.known = self.coordinator.known
     self.coordinator = other
+    request = {"job_id": 7, "request_id": "settings-at-another-ingress", "expected_revision": 1}
     accepted = other._admit_prepared_deployment(
-      request={"job_id": 7, "request_id": "settings-at-another-ingress", "expected_revision": 1},
+      request=request,
       auth_result={"escrow_owner": "owner"}, app_id="app", configs={"A": pipeline()},
       prior_pipeline=saved, is_create=False)
     edit = self.operation(accepted["operation_id"])
     self.assertNotIn("require_handoff_scope", edit)
+    with patch.object(other, "_with_stateless_fallback_sources", side_effect=RuntimeError("history unavailable")):
+      # An exact wallet retry can use the admitted signed copy before any historical reads.
+      retried = other._find_request_operation(request, "owner", "update", check_current_placement=True)
+      self.assertEqual(retried["operation_id"], edit["operation_id"])
     self.finalize(edit)
     pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
     self.assertEqual((edit["outcome"], pointer["coordinator"], other._published_placement_writer(7, pointer)),
                      ("succeeded", "other", "oracle"))
     self.assertNotIn(("DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"), self.state.secrets)
+
+    # The original writer now leaves the registry. A third coordinator moves the job through real dAuth.
+    third = Coordinator(self.state)
+    third.configure(self.state, "third")
+    self.dauth.engine.web3_get_oracles = third.engine.web3_get_oracles = lambda: ["0xother", "0xthird"]
+    third.known = other.known
+    self.coordinator = third
+    moved = self.move(["B"], "move-after-rotation")
+    self.assertEqual(moved["coordinator"], "third")
+    self.assertEqual(moved["predecessor_pointer_signature"], pointer["EE_SIGN"])
+    self.assertEqual(moved["previous_nodes"], ["A"])
+    self.assertEqual(third.commands, [])  # Custody preparation alone cannot send worker commands.
+    self.finalize(moved)
+    pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+    self.assertEqual((moved["outcome"], pointer["coordinator"], third._published_placement_writer(7, pointer)),
+                     ("succeeded", "third", "third"))
+    reference = self.active()["DEEPLOY_SPECS"]["secret_revision"]
+    with self.assertRaisesRegex(DauthRefused, "not authorized"):
+      self.dauth._load_revision_runner_secret_bundle("7", reference, "A")
+    self.assertIsNotNone(self.dauth._load_revision_runner_secret_bundle("7", reference, "B"))
+
+    # The ordinary scale endpoint still authenticates its own wallet domain and admits on its receiving oracle.
+    from extensions.business.deeploy.tests.test_update_requests import DeeployUpdateRequestPreparationTests
+    endpoint, _ = DeeployUpdateRequestPreparationTests()._make_process_update_plugin([], nodes=["C"])
+    other.engine.web3_get_oracles = self.dauth.engine.web3_get_oracles
+    other.known = third.known
+    self.coordinator = other
+    endpoint._find_request_operation = other._find_request_operation
+    endpoint._accepted_operation_response = other._accepted_operation_response  # Use the same signer for initial admission and retry.
+    endpoint.deeploy_get_auth_result = lambda inputs: {"escrow_owner": "owner"}
+    endpoint._admit_scale_up_operation = other._admit_scale_up_operation
+    scale_request = dict(job_id=7, request_id="scale-at-other-oracle", expected_revision=3, target_nodes=["C"])
+    result = endpoint.scale_up_job_workers(scale_request)
+    self.assertEqual(result["status_code"], 202, result)
+    scaled = self.operation(result["operation_id"])
+    self.assertEqual((scaled["coordinator"], scaled["previous_nodes"], scaled["nodes"]), ("other", ["B"], ["B", "C"]))
+    with patch.object(other, "_with_stateless_fallback_sources", side_effect=RuntimeError("history unavailable")):
+      retried = endpoint.scale_up_job_workers(scale_request)
+      self.assertEqual(retried.get("operation_id"), scaled["operation_id"], retried)
+    self.finalize(scaled)
+    self.assertEqual(scaled["outcome"], "succeeded")
+
+  def test_foreign_move_requires_the_exact_prior_publication_until_retirement(self):
+    self.admit()
+    self.finalize(self.operation())
+    pointer_key = ("DEEPLOY_DEPLOYED_JOBS", "7")
+    pointer = self.state.public[pointer_key]
+    original = self.coordinator
+    other = Coordinator(self.state)
+    other.configure(self.state, "other")
+    self.dauth.engine.web3_get_oracles = other.engine.web3_get_oracles = lambda: ["0xother"]
+    other.known = original.known
+    self.coordinator = other
+    moved = self.move(["B"], "move-on-another-oracle")
+    # Another valid signature and generation may still reference the same saved configuration CID.
+    newer_pointer = dict(pointer, revision=pointer["revision"] + 1)
+    original.bc.sign(newer_pointer)
+    self.state.public[pointer_key] = newer_pointer
+    other._advance_deployment_operation(moved)
+    self.assertEqual(moved["outcome"], "failed")
+    self.assertEqual(other.commands, [])
+    self.assertEqual(self.state.public[pointer_key], newer_pointer)
+
+  def test_foreign_move_defers_to_a_known_settings_edit_or_delete(self):
+    for kind in ("update", "delete"):
+      for at_custody in (True, False):
+        with self.subTest(kind=kind, at_custody=at_custody):
+          self.setUp()  # Each scenario starts from a separate published revision and custody store.
+          self.admit()
+          original = self.coordinator
+          self.finalize(self.operation())
+          other = Coordinator(self.state)
+          other.configure(self.state, "other")
+          self.dauth.engine.web3_get_oracles = other.engine.web3_get_oracles = lambda: ["0xoracle", "0xother"]
+          other.known = original.known
+          self.coordinator = other
+          pointer = self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"]
+          row = dict(job_id="7", app_id="app", owner="owner", network="test", coordinator="oracle",
+                     operation_id=hashlib.sha256(b"oracle").hexdigest()[:16] + "-competing",
+                     kind=kind, phase="retiring_previous", sequence=1, request_id="earlier",
+                     previous_pipeline_cid=pointer["pipeline_cid"], nodes=["A"] if kind == "update" else [],
+                     previous_nodes=["A"])
+          original.bc.sign(row)  # Neither settings-only updates nor plain deletes have a handoff marker.
+          if at_custody:
+            self.state.public[OPERATIONS_HKEY, row["operation_id"] + "|1"] = row
+            previous = copy.deepcopy(self.state.secrets)
+            with patch.object(other, "_operation_records", return_value={}):
+              # Only the custodian sees the earlier signed operation while the new coordinator lags.
+              with self.assertRaises(DeploymentCustodyError):
+                self.move(["B"], "stale-at-custody")
+            self.assertEqual(self.state.secrets, previous)  # No scope or grants were staged for the stale move.
+          else:
+            moved = self.move(["B"], "conflict-before-first-stop")
+            self.state.public[OPERATIONS_HKEY, row["operation_id"] + "|1"] = row
+            other._advance_deployment_operation(moved)
+            self.assertEqual((moved["outcome"], moved["retirement_dispatched_nodes"], moved["unconfirmed_nodes"]),
+                             ("failed", [], []))  # There was no competing STOP or unconfirmed worker obligation.
+          self.assertEqual(other.commands, [])
+          self.assertEqual(self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"], pointer)
+
+  def test_foreign_move_retries_a_missing_pointer_after_exact_retirement(self):
+    for expires in (False, True):
+      with self.subTest(expires=expires):
+        self.setUp()
+        self.admit()
+        self.finalize(self.operation())
+        original = self.coordinator
+        other = Coordinator(self.state)
+        other.configure(self.state, "other")
+        self.dauth.engine.web3_get_oracles = other.engine.web3_get_oracles = lambda: ["0xother"]
+        other.known = original.known
+        self.coordinator = other
+        moved = self.move(["B"], "pointer-retry")
+        other._advance_deployment_operation(moved)  # Persist and dispatch the original retirement.
+        report(self.state, moved, "retire", "stopped")
+        pointer_key = "DEEPLOY_DEPLOYED_JOBS", "7"
+        pointer = self.state.public.pop(pointer_key)
+        other._advance_deployment_operation(moved)
+        self.assertEqual(deployment_operation_phase(moved), "retiring_previous")
+        self.assertEqual(len(other.commands), 1)
+        if expires:
+          self.state.now = moved["deadline"] + STOP_GRACE_SECONDS
+        self.state.public[pointer_key] = pointer
+        # A restarted coordinator reloads the attempt and exact signed stop from storage.
+        restarted = Coordinator(self.state)
+        restarted.configure(self.state, "other")
+        restarted.engine.web3_get_oracles = other.engine.web3_get_oracles
+        self.coordinator = restarted
+        moved = self.operation(moved["operation_id"])
+        restarted._advance_deployment_operation(moved)
+        self.assertEqual(deployment_operation_phase(moved), "waiting_for_readiness")
+        newer = dict(pointer, revision=pointer["revision"] + 2)
+        original.bc.sign(newer)  # A newer, different publication with the same CID cannot authorize a START.
+        tombstone = dict(newer, deleted=True, pipeline_cid=None)
+        original.bc.sign(tombstone)
+        for replaced in (None, newer, tombstone, dict(pointer, EE_SIGN="invalid")):
+          with patch.dict(self.state.public):
+            if replaced is None:
+              del self.state.public[pointer_key]  # The pointer can disappear again after the retirement phase.
+            else:
+              self.state.public[pointer_key] = replaced
+            restarted._advance_deployment_operation(moved)
+            self.assertEqual(restarted.commands, [])
+        restarted._advance_deployment_operation(moved)
+        self.assertEqual([target for target, _ in restarted.commands], ["B"])
+
+  def test_denied_foreign_preparation_cannot_cancel_dispatched_retirement(self):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary, stale = Coordinator(self.state), Coordinator(self.state)
+    for oracle, address in ((primary, "primary"), (stale, "stale")):
+      oracle.configure(self.state, address)
+      oracle.known = original.known
+      oracle.engine.web3_get_oracles = lambda: ["0xprimary", "0xstale"]
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    self.coordinator = primary
+    move = self.move(["B"], "primary-move")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(move["retirement_dispatched_nodes"], ["A"])
+
+    self.coordinator = stale
+    prior = copy.deepcopy(self.state.secrets)
+    with patch.object(stale, "_operation_records", return_value={}):
+      # Only the custodian sees the primary's dispatched retirement.
+      with self.assertRaises(DeploymentCustodyError):
+        self.move(["C"], "stale-edit")
+    self.assertEqual(self.state.secrets, prior)
+    refused = next(row for row in stale._operation_records().values() if row["request_id"] == "stale-edit")
+    self.assertEqual(deployment_operation_phase(refused), "preparing")
+    self.assertEqual(stale.commands, [])
+
+    self.coordinator = primary
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(deployment_operation_phase(move), "waiting_for_readiness")
+    primary._advance_deployment_operation(move)
+    self.assertEqual([node for node, _ in primary.commands], ["A", "B"])
+
+  def test_recovery_restores_after_own_bundle_write_without_pointer(self):
+    self.test_recovery_restores_after_own_publication_reaches_replica(bundle_only=True)
+
+  def test_recovery_restores_after_own_publication_reaches_replica(self, bundle_only=False):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary = Coordinator(self.state)
+    primary.configure(self.state, "primary")
+    primary.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xprimary"]
+    self.coordinator = primary
+    key = "DEEPLOY_DEPLOYED_JOBS", "7"
+    predecessor = self.state.public[key]
+    move = self.move(["B"], "move-with-lost-publication-reply")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "ready")
+    primary._advance_deployment_operation(move)
+    request = primary._deployment_secret_request
+
+    def lose_reply(action, operation, **kwargs):
+      request(action, operation, **kwargs)  # dAuth publishes before the transport drops the authenticated reply.
+      raise DeploymentCustodyError("fixture lost reply")
+
+    with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply) if not bundle_only else patch.object(
+        self.dauth, "_write_job_pipeline_cid", return_value=False):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)
+    deployed = move["deploy_publication"]
+    stale_move = copy.deepcopy(move)  # Keep the older deploy request for replay after the restore.
+    bundle_key = "DAUTH_JOB_SECRETS", "7"
+    deployed_custody = self.state.secrets[bundle_key]
+    self.assertEqual(deployed_custody["pipeline_cid"], deployed["pipeline_cid"])
+    self.assertEqual(self.state.public[key], predecessor if bundle_only else deployed)
+
+    # A restarted coordinator must load the exact issued publication from the durable operation.
+    restarted = Coordinator(self.state)
+    restarted.configure(self.state, "primary")
+    restarted.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    primary = self.coordinator = restarted
+    move = self.operation(move["operation_id"])
+
+    # The coordinator sees the predecessor while the failed worker is being stopped.
+    store = primary.chainstore_hget
+    with patch.object(primary, "chainstore_hget", side_effect=lambda *args, **kw: (
+        predecessor if args == key else store(*args, **kw))):
+      report(self.state, move, "deploy", "failed")
+      primary._advance_deployment_operation(move)
+    self.assertEqual(deployment_operation_phase(move), "stopping_failed_rollout")
+    report(self.state, move, "deploy", "stopped")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(deployment_operation_phase(move), "restoring_previous")
+
+    # The replica catches up only after recovery has committed to restoring the saved worker.
+    for altered in (dict(deployed, EE_SIGN="invalid"), dict(deployed, deleted=True),
+                    dict(deployed, pipeline_cid="another-cid"), dict(deployed, revision=12)):
+      if altered["EE_SIGN"] != "invalid":
+        primary.bc.sign(altered)  # Even an authentic pointer must match the exact earlier publication.
+      with patch.dict(self.state.public, {key: altered}):
+        primary._advance_deployment_operation(move)
+        self.assertFalse(any(cmd["DEEPLOY_OPERATION"]["attempt"] == "restore" for _, cmd in primary.commands))
+    primary._advance_deployment_operation(move)
+    self.assertEqual([(node, cmd["DEEPLOY_OPERATION"]["attempt"]) for node, cmd in primary.commands][-1], ("A", "restore"))
+    report(self.state, move, "restore", "ready")
+    primary._advance_deployment_operation(move)
+    superseding = dict(deployed, pipeline_cid="another-cid")
+    primary.bc.sign(superseding)
+    with patch.dict(self.state.public, {key: superseding}):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)
+      self.assertEqual(self.state.public[key], superseding)
+    if bundle_only:
+      for invalid in (dict(deployed_custody, EE_SIGN="invalid"),
+                      dict(deployed_custody, pipeline_cid="another-cid"),
+                      dict(deployed_custody, coordinator="other"),
+                      dict(deployed_custody, operation_id="another-operation")):
+        if invalid["EE_SIGN"] != "invalid":
+          self.dauth.bc.sign(invalid)  # Authentic custody metadata still needs the exact intent.
+        with patch.dict(self.state.secrets, {bundle_key: invalid}):
+          with self.assertRaises(DeploymentCustodyError):
+            primary._advance_deployment_operation(move)
+          self.assertEqual(self.state.public[key], predecessor)
+      saved_restore = move["restore_publication"]
+      uploads = self.state.blobs.uploads
+    with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)  # The exact restore pointer can arrive before the restored bundle replica.
+    restored_pointer = self.state.public[key]
+    self.state.secrets[bundle_key] = deployed_custody
+    primary._advance_deployment_operation(move)
+    self.assertEqual((move["outcome"], move["recovery"]), ("failed", "completed"))
+    self.assertEqual(self.state.public[key], restored_pointer)
+    self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
+    self.assertEqual(restored_pointer["revision"], deployed["revision"] + 1)
+    self.assertEqual(self.state.secrets[bundle_key]["deployment_revision"], restored_pointer["revision"])
+    if bundle_only:
+      self.assertEqual((restored_pointer["pipeline_cid"], self.state.blobs.uploads), (saved_restore["pipeline_cid"], uploads))
+    self.assertEqual(self.active()["DEEPLOY_SPECS"]["current_target_nodes"], ["A"])
+    with patch.dict(self.state.public):
+      for slot in tuple(self.state.public):
+        if slot[0] == OPERATIONS_HKEY and self.state.public[slot]["operation_id"] == move["operation_id"]:
+          del self.state.public[slot]  # The newer signed restore publication must also fence stale requests by itself.
+      with self.assertRaises(DeploymentCustodyError):
+        primary._deployment_secret_request("commit", stale_move, pointer=deployed)
+    self.assertEqual(self.state.public[key], restored_pointer)  # A late deploy request cannot overwrite the restoration.
+    self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
+    self.running(move, "previous_configs")
+    successor = self.move(["B"], "after-restore-publication")
+    self.assertGreater(successor["target_revision"], restored_pointer["revision"])  # Future edits allocate from the visible pointer.
+
+  def test_upgraded_finalization_recovers_legacy_restore_without_reupload(self):
+    self.test_upgraded_finalization_recovers_legacy_publication_without_reupload(restoring=True)
+
+  def test_upgraded_finalization_recovers_legacy_publication_without_reupload(self, restoring=False):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary = Coordinator(self.state)
+    primary.configure(self.state, "primary")
+    primary.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xprimary"]
+    self.coordinator = primary
+    move = self.move(["B"], "upgrade-during-publication")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    if restoring:
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "deploy", "failed")
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "deploy", "stopped")
+      primary._advance_deployment_operation(move)
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "restore", "ready")
+      primary._advance_deployment_operation(move)
+      config = primary._load_operation_plan(move)["previous_configs"]["A"]
+      intent = "restore_publication"
+    else:
+      report(self.state, move, "deploy", "ready")
+      primary._advance_deployment_operation(move)
+      config = primary._load_operation_plan(move)["configs"]["B"]
+      intent = "deploy_publication"
+    canonical = primary._recursively_sort_pipeline_data(primary.extract_invariable_data_from_pipeline(config))
+    pointer = dict(job_id="7", revision=move["target_revision"], operation_id=move["operation_id"],
+                   coordinator="primary", deleted=False, plan_cid=move["plan_cid"],
+                   pipeline_cid=primary._save_pipeline_to_r1fs(canonical))
+    primary.bc.sign(pointer)  # Simulate the older coordinator publishing without saving its pointer in the operation.
+    primary._deployment_secret_request("commit", move, pointer=pointer)
+    uploads = self.state.blobs.uploads
+    self.assertNotIn(intent, move)  # Released writers had no saved publication intent.
+    primary._advance_deployment_operation(move)
+    self.assertEqual(move["outcome"], "failed" if restoring else "succeeded")
+    if restoring:
+      self.assertEqual(move["recovery"], "completed")
+    self.assertEqual(move[intent], pointer)
+    self.assertEqual(self.state.blobs.uploads, uploads)
+
+  def test_missing_unpublished_copy_can_be_reuploaded_after_restart(self):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary = Coordinator(self.state)
+    primary.configure(self.state, "primary")
+    primary.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles = lambda: ["0xprimary"]
+    self.coordinator = primary
+    pointer_key = "DEEPLOY_DEPLOYED_JOBS", "7"
+    predecessor = self.state.public[pointer_key]
+    move = self.move(["B"], "lost-unpublished-deploy-artifact")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "retire", "stopped")
+    primary._advance_deployment_operation(move)
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "ready")
+    primary._advance_deployment_operation(move)
+
+    with patch.object(primary, "_deployment_secret_request", side_effect=DeploymentCustodyError("fixture transport timeout")):
+      with self.assertRaises(DeploymentCustodyError):
+        primary._advance_deployment_operation(move)  # The exact intent already exists when transport fails.
+    original_intent = move["deploy_publication"]
+    del self.state.blobs.data[original_intent["pipeline_cid"]]  # Simulate loss before dAuth reads the artifact.
+    uploads = self.state.blobs.uploads
+    self.assertEqual(self.state.public[pointer_key], predecessor)
+
+    restarted = Coordinator(self.state)
+    restarted.configure(self.state, "primary")
+    restarted.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    self.coordinator = restarted
+    move = self.operation(move["operation_id"])
+    self.assertEqual(move["deploy_publication"], original_intent)
+    with self.assertRaises(DeploymentCustodyError):
+      restarted._advance_deployment_operation(move)  # dAuth reports pre-write read failure and the new intent is persisted.
+    recovered_intent = move["deploy_publication"]
+    self.assertNotEqual(recovered_intent, original_intent)
+    self.assertEqual(self.state.blobs.uploads, uploads + 1)
+    self.assertEqual(self.state.public[pointer_key], predecessor)
+
+    replacement = self.state.blobs.data.pop(recovered_intent["pipeline_cid"])
+    with self.assertRaises(DeploymentCustodyError):
+      restarted._advance_deployment_operation(move)  # A second failure inside the persisted window does not upload again.
+    self.assertEqual(self.state.blobs.uploads, uploads + 1)
+    self.assertEqual(move["deploy_publication"], recovered_intent)
+    self.state.blobs.data[recovered_intent["pipeline_cid"]] = replacement
+    restarted._advance_deployment_operation(move)
+    self.assertEqual(self.state.public[pointer_key], recovered_intent)
+    self.assertEqual(move["outcome"], "succeeded")
+
+  def test_restore_clears_terminal_competing_retirement_without_target_intent(self):
+    self.test_restore_clears_expired_competing_reservation_without_target_intent(terminal=True)
+
+  def test_restore_clears_expired_competing_reservation_without_target_intent(self, terminal=False):
+    self.admit()
+    self.finalize(self.operation())
+    original = self.coordinator
+    primary, contender = Coordinator(self.state), Coordinator(self.state)
+    for oracle, signer in ((primary, "primary"), (contender, "contender")):
+      oracle.configure(self.state, signer)
+      oracle.engine.web3_get_oracles = lambda: ["0xprimary", "0xcontender"]
+      oracle.known = original.known
+    self.dauth.engine.web3_get_oracles = primary.engine.web3_get_oracles
+    self.coordinator = primary
+    move = self.move(["B"], "failed-primary-move")
+    hidden = {key: row for key, row in self.state.public.items() if key[0] == OPERATIONS_HKEY
+              and row["operation_id"] == move["operation_id"]}
+    for key in hidden:
+      del self.state.public[key]  # The contender and dAuth lag the first acceptance.
+    scope_key = "DAUTH_JOB_SECRET_REVISIONS", "7|handoff_scope"
+    del self.state.secrets[scope_key][move["operation_id"]]
+    self.coordinator = contender
+    stalled = self.move(["C"], "offline-contender")
+    self.state.public.update(hidden)
+    self.state.secrets[scope_key][move["operation_id"]] = move["coordinator"]
+    self.coordinator = primary
+    records = primary._operation_records
+    with patch.object(primary, "_operation_records", side_effect=lambda **kw: {
+        key: row for key, row in records(**kw).items() if key != stalled["operation_id"]}):
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "retire", "stopped")
+      primary._advance_deployment_operation(move)
+      primary._advance_deployment_operation(move)  # Replication has yet to expose the contender to the primary.
+    report(self.state, move, "deploy", "failed")
+    primary._advance_deployment_operation(move)
+    report(self.state, move, "deploy", "stopped")
+    primary._advance_deployment_operation(move)
+    self.state.now = stalled["deadline"] + 5
+    self.assertEqual(deployment_operation_phase(move), "restoring_previous")
+    if terminal:
+      stalled["target_revision"] = move["target_revision"] + 1  # Losing START authority cannot depend on generation ordering.
+      contender._save_operation(stalled, "retiring_previous")
+      contender._end_blocked_operation(stalled, ["A"])  # The earlier STOP never got a receipt at its coordinator.
+      self.assertEqual(stalled["blocked_phase"], "retiring_previous")
+
+    with patch.dict(self.state.public):
+      report(self.state, stalled, "deploy", "ready")  # The worker can report before the dispatch snapshot reaches the oracle.
+      primary._advance_deployment_operation(move)
+      self.assertEqual(primary.commands[-1][1]["DEEPLOY_OPERATION"]["attempt"], "deploy")
+    primary._advance_deployment_operation(move)
+    self.assertEqual(primary.commands[-1][1]["DEEPLOY_OPERATION"]["attempt"], "restore")
+    report(self.state, move, "restore", "ready")
+    primary._advance_deployment_operation(move)
+    primary._advance_deployment_operation(move)
+    self.assertEqual((move["outcome"], move["recovery"]), ("failed", "completed"))
+
+    # A later edit can publish while the losing coordinator is still offline.
+    self.running(move, "previous_configs")
+    reedit = self.move(["B"], "after-restore")
+    self.finalize(reedit)
+    self.assertEqual(reedit["outcome"], "succeeded")
+    request = dict(job_id=7, expected_revision=reedit["target_revision"], request_id="delete-after-restore")
+    self.assertIsNone(primary._find_request_operation(request, "owner", "delete"))
+    contender._advance_deployment_operation(stalled)
+    self.assertEqual(stalled["phase"], "completed")
+    self.assertEqual(contender.commands, [])
+
+  def test_settings_on_signed_legacy_publication_keep_the_baseline_delete_writer(self):
+    saved, cid = self.legacy()
+    original = self.coordinator
+    pointer = dict(job_id="7", operation_id=hashlib.sha256(b"oracle").hexdigest()[:16] + "-legacy",
+                   coordinator="oracle", revision=1, deleted=False, pipeline_cid=cid)
+    original.bc.sign(pointer)  # A signed historical pointer predates immutable deployment plans.
+    self.state.public["DEEPLOY_DEPLOYED_JOBS", "7"] = pointer
+    other = Coordinator(self.state)
+    other.configure(self.state, "other")
+    self.dauth.engine.web3_get_oracles = other.engine.web3_get_oracles = lambda: ["0xother"]
+    other.known = original.known
+    self.coordinator = other
+    auth = {"escrow_owner": "owner"}
+    accepted = other._admit_prepared_deployment(
+      {"job_id": 7, "request_id": "legacy-settings", "expected_revision": 0}, auth, "app", {"A": pipeline()}, saved, False,
+    )
+    edit = self.operation(accepted["operation_id"])
+    self.assertNotIn("placement_coordinator", other._load_operation_plan(edit))
+    self.finalize(edit)
+    revision = self.active()["DEEPLOY_SPECS"]["revision"]
+    result = other._admit_delete_operation({"job_id": 7, "request_id": "legacy-delete", "expected_revision": revision}, auth)
+    deletion = self.operation(result["operation_id"])
+    self.assertEqual(deletion["coordinator"], "other")  # The removed signer cannot pin the legacy job's deletion.
 
   def test_settings_save_without_known_handoffs_does_not_require_the_original_cid_for_delete(self):
     previous, cid = self.legacy()

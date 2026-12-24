@@ -16,7 +16,7 @@ from .r1db_tunnel_rotation import R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATIONS, m
 from .deployment_operations import (
   DeploymentConflictError, FORCE_EDIT_MODE, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT, STATELESS_MUTATIONS,
   foreign_stateless_child, force_edit_replica_layout,
-  REVIEWED_HANDOFF_MUTATIONS, check_unconfirmed_stateless_worker, outstanding_handoffs, STOP_GRACE_SECONDS, OPEN_REPAIR_SECONDS, replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
+  REVIEWED_HANDOFF_MUTATIONS, check_unconfirmed_stateless_worker, only_previous_placement_stops, outstanding_handoffs, STOP_GRACE_SECONDS, OPEN_REPAIR_SECONDS, replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
 )
 
 MUTATION = "same_host_repair_v1"
@@ -609,6 +609,51 @@ class _JobRepairMixin:
         proposal[R1DB_TUNNEL_ROTATION] = True  # A wallet review can require this behavior on a moved slot.
     return proposal, pipeline
 
+  def _force_edit_requires_origin(self, proposal, owner, pipeline):
+    """Keep the original recovery route if Force edit cannot inherit every unresolved stop.
+
+    Parameters
+    ----------
+    proposal : dict
+      Current verified Force edit review with the source publication and optional active parent.
+    owner : str
+      Authenticated escrow owner.
+    pipeline : dict
+      Saved configuration from the fresh review.
+
+    Returns
+    -------
+    bool
+      Whether active or unresolved work requires the existing coordinator recovery route.
+
+    Examples
+    --------
+    >>> plugin._force_edit_requires_origin({"parent": {"operation_id": "pending"}}, "owner", {})
+    True
+    """
+    if proposal["parent"] is not None:
+      return True  # A blocked relink can resume on its own coordinator.
+    records = self._operation_records(job_id=proposal["job_id"])
+    history, lineage, _ = self._with_stateless_fallback_sources(
+      records, job_id=proposal["job_id"], cid=proposal["pipeline_cid"], app_id=proposal["app_id"], owner=owner,
+    )
+    pending = outstanding_handoffs(history.values())  # Earlier verified fallback plans may retain exact worker obligations.
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(proposal["job_id"]))
+    signed_prior = pointer if self._history_pointer(pointer, proposal["job_id"], proposal["pipeline_cid"]) else None
+    specs = pipeline["DEEPLOY_SPECS"]  # Use the saved roster, separate from reviewed historical workers.
+    scope = dict(previous_pipeline_cid=proposal["pipeline_cid"], previous_revision=proposal["expected_revision"],
+                 previous_secret_revision=specs.get("secret_revision"), handoff_previous_nodes=specs["current_target_nodes"],
+                 predecessor_pointer_signature=(signed_prior or {}).get("EE_SIGN"))
+    if only_previous_placement_stops(pending, operation=scope, pointer=signed_prior) and all(
+        row.get("app_id") == proposal["app_id"] and row.get("owner", "").lower() == owner.lower()
+        for rows in pending.values() for row in rows):
+      return False  # The receiving oracle can use the current publication and retain the earlier stops in scope.
+    published = {row["operation_id"] for row, _ in lineage}
+    retired = {parent["operation_id"] for _, parent in lineage if parent}
+    return any(not ((row.get("blocked_phase") == "published_previous" and row["operation_id"] in published)
+                    or (row.get("blocked_phase") == "retiring_previous" and row["operation_id"] in retired))
+               for rows in pending.values() for row in rows)  # Match the custodian's authenticated inheritance rules.
+
   def _replacement_fallback_preview(self, response):
     """Offer this trusted receiver after the preferred oracle could not answer.
 
@@ -744,11 +789,14 @@ class _JobRepairMixin:
         if request["repair"]["proposal"].get(R1DB_TUNNEL_ROTATION) is not True:
           raise ValueError("Review this R1DB worker move with a Deeploy coordinator that supports tunnel rotation.")
     observed = self._stateless_replacement_observations(pipeline)
+    fallback = proposal["coordinator"] != self.bc.address or (
+      bool(validation) and not self._force_edit_requires_origin(proposal, pipeline["OWNER"], pipeline))
+    # Preferred and alternate executors use the same guarded custody when Force edit is independent.
     # Keep the canonical source only in this admission's context so the pre-save check can detect a route change.
     return {"proposal": request["repair"]["proposal"], "prior": pipeline, "licenses": licenses,
             R1DB_TUNNEL_ROTATIONS: rotations,
             "preferred_coordinator": proposal["coordinator"],
-            "stateless_fallback": proposal["coordinator"] != self.bc.address,
+            "stateless_fallback": fallback,
             "unconfirmed_previous_nodes": sorted(set(proposal["previous_nodes"]).union(observed))}
 
   def _hold_repair_parent(self, operation, repair):

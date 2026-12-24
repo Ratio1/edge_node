@@ -11,6 +11,7 @@ from . import r1fs_documents
 R1FS_FILENAME = 'data.json'
 DEEPLOY_JOBS_CSTORE_HKEY = "DEEPLOY_DEPLOYED_JOBS"
 DAUTH_JOB_SECRETS_CSTORE_HKEY = "DAUTH_JOB_SECRETS"
+PUBLICATION_REUPLOAD_SECONDS = 60
 
 
 class _DeeployJobMixin:
@@ -140,10 +141,13 @@ class _DeeployJobMixin:
   def commit_deployment_revision(self, operation, pipeline, resume_only=False):
     """Ask dAuth to publish an exact ready revision and its bound secrets.
 
-    Replacement persists the exact pointer after metadata upload and before
-    making the first custody call. A resume-only call can finish a prior write.
+    Replacement and guarded placement edits persist the exact pointer after
+    metadata upload and before the first custody call. A resume-only call can
+    finish a prior replacement write.
     A signed pointer records when the uploaded copy replaces a legacy copy, so
     a restart after publication can still produce the owner notice.
+    dAuth can confirm that a pending copy was unreadable before custody changed.
+    A retry may then upload the same plan under a new CID while the predecessor is current.
 
     Parameters
     ----------
@@ -180,63 +184,113 @@ class _DeeployJobMixin:
     --------
     >>> plugin.commit_deployment_revision(operation, pipeline)  # doctest: +SKIP
     """
-    from .deployment_operations import ReplacementPublicationRefused, STATELESS_MUTATIONS
+    from .deployment_operations import (
+      DeploymentCustodyError, ReplacementPublicationRefused, STATELESS_MUTATIONS, deployment_operation_phase,
+      matches_placement_publication, recovers_placement_publication,
+    )
 
     replacing = operation.get("mutation") in STATELESS_MUTATIONS
-    pointer = operation.get("replacement_publication") if replacing else None
+    guarded = operation.get("mutation") in (None, "scale_up") and (
+      operation.get("predecessor_pointer_signature") or operation.get("current_placement_edit") is True)
+    # The restored worker still uses its saved revision. A prior publication attempt needs a newer custody generation.
+    restoring = guarded and deployment_operation_phase(operation) == "finalizing_recovery"
+    superseding_deploy = restoring and matches_placement_publication(self, operation, operation.get("deploy_publication"), "deploy")
+    field = ("replacement_publication" if replacing else ("restore_publication" if restoring else "deploy_publication"))
+    pointer = operation.get(field) if replacing or guarded else None
     # Only the first send can report a pre-write refusal that proves no prior request was in flight.
     first_send = replacing and pointer is None and not operation.get("replacement_publication_started")
     if resume_only and pointer is None:
       raise RuntimeError("The exact replacement publication pointer is unavailable.")
+    generation = operation["target_revision"] + int(superseding_deploy)
+    expected = dict(job_id=str(operation["job_id"]), revision=generation,
+                    operation_id=operation["operation_id"], coordinator=operation["coordinator"],
+                    deleted=False, plan_cid=operation["plan_cid"])
+
+    def current_publication():
+      return self.chainstore_hget(hkey=DEEPLOY_JOBS_CSTORE_HKEY, key=expected["job_id"])
+
+    def upload_pointer(prior):
+      # Use the same immutable plan and key policy for an initial upload or confirmed pre-write recovery.
+      canonical = self.deepcopy(self.extract_invariable_data_from_pipeline(pipeline))
+      canonical.pop("DEEPLOY_OPERATION", None)
+      cid = self._save_pipeline_to_r1fs(self._recursively_sort_pipeline_data(canonical))
+      if not cid:
+        raise DeploymentCustodyError("Deployment metadata persistence is pending.")
+      uploaded = dict(expected, pipeline_cid=cid)
+      if r1fs_documents.ORACLE_R1FS_WRITES:
+        prior_cid = prior.get("pipeline_cid") if isinstance(prior, dict) else prior
+        prior_mode = prior.get(r1fs_documents.R1FS_ENCRYPTION) if isinstance(prior, dict) else None
+        rewritten = (operation.get("kind") == "update" and prior_cid
+                     and prior_cid == operation.get("previous_pipeline_cid")
+                     and prior_mode not in r1fs_documents.PROTECTED_R1FS_MODES)
+        uploaded[r1fs_documents.R1FS_ENCRYPTION] = (
+          r1fs_documents.ORACLE_REWROTE_LEGACY if rewritten else r1fs_documents.ORACLE_ENCRYPTED
+        )
+      self.bc.sign(uploaded, add_data=True, use_digest=True)  # Bind protection and exact CID to this publication.
+      return uploaded
+
     if pointer is None:
-      # The plan preserves each node's exact configuration for later updates and restore.
-      expected = dict(job_id=str(operation["job_id"]), revision=operation["target_revision"],
-                      operation_id=operation["operation_id"], coordinator=operation["coordinator"],
-                      deleted=False, plan_cid=operation["plan_cid"])
       # Prefer the published pointer after a partial finalization or a lost custody reply.
-      prior = self.chainstore_hget(hkey=DEEPLOY_JOBS_CSTORE_HKEY, key=expected["job_id"])
-      if isinstance(prior, dict) and all(prior.get(key) == value for key, value in expected.items()):
+      prior = current_publication()
+      if guarded:
+        # Older in-flight operations wrote a signed canonical pointer without a persisted intent.
+        reuse = (not (operation.get("deploy_publication") or operation.get("restore_publication"))
+                 and recovers_placement_publication(self, operation, prior, pipeline))
+      else:
+        reuse = isinstance(prior, dict) and all(prior.get(key) == value for key, value in expected.items())
+      if reuse:
         # dAuth still verifies this signature and the publication's contents.
         pointer = prior
       else:
-        # Strip deployment commands before persisting the canonical copy.
-        pipeline = self.deepcopy(self.extract_invariable_data_from_pipeline(pipeline))
-        # Never store runtime command metadata in the published copy.
-        pipeline.pop("DEEPLOY_OPERATION", None)
-        # Only the active passphrase and a fresh nonce are used to write the copy.
-        cid = self._save_pipeline_to_r1fs(self._recursively_sort_pipeline_data(pipeline))
-        if not cid:
-          raise RuntimeError("Deployment metadata persistence is pending.")
-        # The marker and notice describe this exact ciphertext and are signed with its CID.
-        pointer = dict(expected, pipeline_cid=cid)
-        if r1fs_documents.ORACLE_R1FS_WRITES:
-          # Existing copies are represented by a bare CID or by a pointer without a protection marker.
-          prior_cid = prior.get("pipeline_cid") if isinstance(prior, dict) else prior
-          # Check the marker before deciding whether this update rewrites a legacy copy.
-          prior_mode = prior.get(r1fs_documents.R1FS_ENCRYPTION) if isinstance(prior, dict) else None
-          # Skip creates, subsequent edits, and snapshots whose prior CID has already moved.
-          rewritten = (operation.get("kind") == "update" and prior_cid
-                       and prior_cid == operation.get("previous_pipeline_cid")
-                       and prior_mode not in r1fs_documents.PROTECTED_R1FS_MODES)
-          # A retried finalization can recover the original notice from its signed pointer.
-          pointer[r1fs_documents.R1FS_ENCRYPTION] = (
-            r1fs_documents.ORACLE_REWROTE_LEGACY if rewritten else r1fs_documents.ORACLE_ENCRYPTED
-          )
-        # The custodian authenticates the whole pointer before publication.
-        self.bc.sign(pointer, add_data=True, use_digest=True)
+        pointer = upload_pointer(prior)
       if replacing:
         # Preserve the exact signed CID before making the first custody request.
         operation.update(replacement_publication=pointer, replacement_publication_started=True)
         # A failed upload never records a custody intent.
         self._save_operation(operation)
+      elif guarded:
+        # Recovery may see this pointer only after a restart or delayed replication.
+        operation[field] = pointer
+        self._save_operation(operation)
+    retry_upload = {"report_unreadable_publication": True} if (replacing or guarded) and not resume_only else {}
     if first_send:
       # Only the first dispatch can prove that a signed pre-write refusal leaves no earlier send in doubt.
-      result = self._deployment_secret_request("commit", operation, pointer=pointer, report_prewrite_refusal=True)
+      result = self._deployment_secret_request("commit", operation, pointer=pointer, report_prewrite_refusal=True, **retry_upload)
       if result.get("publication_refused_before_write") is True:
         raise ReplacementPublicationRefused("dAuth refused publication before writing because the reviewed placement changed.")
     else:
       # Retrying publication reuses the original signed CID and asks status only in resume-only mode.
-      result = self._deployment_secret_request("status" if resume_only else "commit", operation, pointer=pointer)
+      result = self._deployment_secret_request("status" if resume_only else "commit", operation, pointer=pointer, **retry_upload)
+    if result.get("publication_unreadable_before_write") is True:
+      # The SDK enforces the returned CID on commit. Keep a refusal from ever becoming a completed operation.
+      if not retry_upload or result.get("pipeline_cid") != pointer["pipeline_cid"]:
+        raise DeploymentCustodyError("The custodian did not confirm the intended deployment publication.")
+      prior = current_publication()
+      predecessor_cid = operation.get("previous_pipeline_cid")
+      predecessor_signature = operation.get("predecessor_pointer_signature")
+      # Local evidence must still agree with the signed refusal before an exact intent can change.
+      if isinstance(prior, dict):
+        prior_matches = (prior.get("pipeline_cid") == predecessor_cid and prior.get("deleted") is False
+                         and prior.get("job_id") == expected["job_id"] and prior.get("EE_SENDER") == prior.get("coordinator")
+                         and (not predecessor_signature or prior.get("EE_SIGN") == predecessor_signature)
+                         and self.bc.verify(prior, return_full_info=True, log_hash_sign_fails=False).valid)
+      else:
+        prior_matches = not predecessor_signature and prior == predecessor_cid
+      if operation.get("current_placement_edit") is True:
+        prior_matches = prior_matches and prior == self._load_operation_plan(operation).get("current_placement_pointer")
+      if restoring and matches_placement_publication(self, operation, prior, "deploy"):
+        prior_matches = True  # A restore intentionally supersedes its own published deploy attempt.
+      now = self.time()
+      if (prior_matches and prior != pointer and operation.get(field) == pointer
+          and now >= operation.get("publication_upload_after", 0)):
+        # Save the retry limit before storage I/O so failed uploads and restarts keep the same cadence.
+        operation["publication_upload_after"] = now + PUBLICATION_REUPLOAD_SECONDS
+        self._save_operation(operation)
+        replacement = upload_pointer(prior)
+        if current_publication() == prior:
+          operation[field] = replacement
+          self._save_operation(operation)  # Publish only this newly signed intent on the next pass.
+      raise DeploymentCustodyError("The unpublished deployment artifact is unavailable.")
     if (pointer.get(r1fs_documents.R1FS_ENCRYPTION) == r1fs_documents.ORACLE_REWROTE_LEGACY
         and result.get("pipeline_cid") == pointer["pipeline_cid"]
         and (not resume_only or result.get("publication_committed") is True)):

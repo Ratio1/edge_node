@@ -295,9 +295,13 @@ An accepted ordinary update checks newly available handoff history before retiri
 
 Paid scale-up and confirmed license relink have the same worker-disposition requirement. Scale-up adds workers to the signed deployment target set. A relink moves an existing workload to a new address and already uses that new address for its retirement and restore plans. New signed relinks also retain the original published addresses. Earlier relinks identify that transition through the signed relink operation. For both operations a missing deploy STOP or a missing restoration keeps the exact worker and attempt in the next review and deletion. An authorized same-host repair or stateless child can inherit the active relink only through its verified signed parent reservation. An owner transfer or resource redistribution that retains the same workers adds no placement reservation.
 
-When a signed publication identifies a placement coordinator, another receiving oracle forwards a genuine placement update or scale-up over the bounded encrypted relay. The automatic relink monitor on the signed writer handles its own confirmed ChainDist event. The designated writer rechecks the original wallet body in the ordinary update domain. If it cannot be reached the API returns a retryable per-job response. A same-placement settings request on a healthy job can publish locally and preserves that worker-history route. A stock-only custodian cannot confirm an upgraded coordinator's new placement reservation. No worker receives a command for that move while preparation waits. After preparation expires and its staged grants are cleaned, the owner can submit a new request to an upgraded custodian through the ordinary update endpoint.
+An eligible receiving oracle can accept an ordinary signed placement update or paid scale-up after checking the wallet, job and expected revision. The escrow owner or an active delegate with the dashboard's **Extend nodes** permission can sign either request. A move across coordinators binds the exact signed previous publication and its worker roster. dAuth checks both before preparing the revision, and the coordinator checks the signed publication again before retirement. The previous publication remains authoritative until the handoff publishes. The accepting oracle signs and owns the new placement. A settings edit that keeps the workers preserves the existing placement authority for deletion and automatic relinks. A compatible receiving oracle can also process a signed edit forwarded by a previous release.
 
-Upgrade workers, then at least one serving dAuth seed, then the receiving coordinators. Until a compatible custodian can check the plan, an upgraded coordinator defers new whole-job deletes before dispatch. A cold ingress with only a CID cannot tell whether a capable custodian reserved a move. An older coordinator can send retirement commands before an upgraded custodian checks publication. The upgraded custodian rejects a tombstone that omits a known handoff. Independent paid creates continue normally during this interval.
+After retirement dispatch, an unfinished preparation with no worker or provider effects cannot block the operation. An executable competing operation keeps further starts on hold. The coordinator can proceed after the STOP grace period when every expected instance has a matching signed retirement receipt and the previous signed publication still matches. If deployment fails after the coordinator issued a publication and its reply was lost, recovery can use that exact signed deploy publication to start the saved restore plan after the failed targets confirm shutdown. The custodian verifies the separate restore publication and active grant before completing recovery.
+
+A later replacement preserves the authenticated fallback history of its current placement, including through completed settings edits. When a later move has retired that placement, whole-job deletion requires revocation proof for each staged historical grant. An authenticated historical plan with an empty restore roster and no protected restore record proves that a restore grant was never staged.
+
+Upgrade all serving dAuth instances before enabling independent placement edits on receiving coordinators. Earlier dAuth versions reject the versioned placement phases before staging or publishing. Worker command formats for ordinary updates and scale-up stay the same. Force edit still requires workers with support for its existing start action. Until a compatible custodian can check the plan, an upgraded coordinator defers new whole-job deletes before dispatch. A cold ingress with only a CID cannot tell whether a capable custodian reserved a move. An older coordinator can send retirement commands before an upgraded custodian checks publication. The upgraded custodian rejects a tombstone that omits a known handoff. Independent paid creates continue normally during this interval.
 
 Implemented defaults: preparation deadline 120 seconds; deployment/restoration readiness deadline 900 seconds (15 minutes; `DEPLOYMENT_READINESS_TIMEOUT`); worker wake-up 2 seconds using local operation/report replicas without namespace repair; CStore write timeout 5 seconds with one retry; nodes publish signed reports only on state change (15-second confirmation wait, retried until confirmed) and continue to report source-following status and version changes after readiness. The node replays its latest signed current field to an intended oracle that missed the observation or whose restart NetMon detected, preserving its sequence and timestamp. Bound instances stop reporting after confirmed readiness. Readiness pairs the latest ready report with NetMon command/control liveness instead of report age. Operation events retain 128 entries and each signed record uses eight sequence slots. Abort/history identities have no automatic expiry.
 
@@ -774,12 +778,13 @@ signer attests that the app can run while a previous copy may still be active.
 
 For a read-only Force edit review, send `replacement_mode: "force_edit_v1"`
 with the signed preview. A capable response identifies that mode and carries
-`proposal.mode` for an available review. Earlier oracles omit the mode. The
-encrypted presence check also verifies support on a reachable preferred
-coordinator. A reachable coordinator that lacks support returns an upgrade
-requirement. If the preferred coordinator is unavailable, the registered
-receiver can still offer its own review under the normal fallback rules. The
-signed update uses the `force edit pipeline` wallet message and submits
+`proposal.mode` for an available review. For a fresh Force edit, the
+eligible receiver offers its own review and rechecks the signed source on
+submission. An active blocked relink or unresolved worker history that
+cannot be inherited through a verified predecessor keeps its existing
+recovery route. That route uses an encrypted presence check with the
+preferred coordinator. The signed update uses the `force edit pipeline`
+wallet message and submits
 `repair: {force_edit: true, accept_unconfirmed_stop: true, accept_data_loss: true, proposal}`.
 The wallet names the job, warns that a previous copy may still run, and asks
 the signer to take responsibility for backup, migration and recovery.
@@ -855,11 +860,23 @@ fresh Force edit or ordinary update before accepting the change.
 ### Reviewed replacement authorization and recovery
 
 A fresh submission recomputes the signed review from current saved state. The
-signed executor must be registered. A fallback to that executor requires a
-fresh presence check of the recomputed original when it remains registered.
-An answer from the original, a changed source during the check, or a changed
-reviewed placement requires another review. The executor checks the same source
-and reviewed fields before saving the first operation record.
+signed executor must be registered. Legacy stateless fallback and Force edit
+through an existing recovery route require a fresh presence check of the
+recomputed original when it remains registered. An answer from the original
+requires another review when the wallet named a fallback executor. A changed
+source or changed reviewed placement also requires another review. The
+executor checks the same source and reviewed fields before saving the first
+operation record.
+
+A fresh Force edit can use either eligible executor after a published rollback.
+Both use guarded custody to bind the new edit to the current signed publication,
+its credential grant and the affected workers. It can also proceed when prior
+ordinary edits against that placement ended awaiting shutdown confirmation
+before dispatching any deployment or restoration starts. The review still
+names the unconfirmed workers, and custody preserves their historical stops
+and verifies that each abandoned deployment grant was erased. Ongoing
+retirement or cleanup after a failed rollout follows its existing recovery
+route.
 
 A preview remains usable while its signed fields still match, including after
 an oracle restart or other jobs' reviews. Preview and submit each use a fresh

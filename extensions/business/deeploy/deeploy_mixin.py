@@ -2328,7 +2328,9 @@ class _DeeployMixin:
     if require_sender_is_oracle:
       self.__check_is_oracle(inputs)
     else:
-      requires_job_edit = request_type in ("get job repair preview", "repair update pipeline", "force edit pipeline",
+      # Use the same escrow edit permission for every signed edit domain, including older relayed requests.
+      requires_job_edit = request_type in ("update pipeline", "scale up workers",
+                                           "get job repair preview", "repair update pipeline", "force edit pipeline",
                                            "get failed create recovery preview", "recover failed create")
       self.__check_allowed_wallet(inputs, require_job_edit=requires_job_edit)
 
