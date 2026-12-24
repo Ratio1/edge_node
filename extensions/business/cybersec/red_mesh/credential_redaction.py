@@ -271,7 +271,7 @@ _PASSWORD_TOOLS = _words("sshpass mysql mysqldump mariadb psql mongo mongosh smb
 # To these `-p` names a port.
 _PORT_OPTION_TOOLS = _words("psql smbclient ldapsearch nmap")
 # What follows a glued `-p` when it is a port, a list or a range: digits only, so `-p9Harbor42` is not one.
-_GLUED_PORTS_RE = re.compile(r"\d+(?:[-,:]\d+)*(?:/(?:tcp|udp))?\W*")
+_GLUED_PORTS_RE = re.compile(r"\d+(?:[-,:]\d+)*(?:/(?:tcp|udp))?[.,;:)\]}\"'`”’]*")
 # Never a password after `-p`: `-port`, `-protocol`, and a list or range of ports or a port mapping.
 _PORT_FLAG_RE = re.compile(r"-p(?:ort|rotocol)\b|\d{1,5}(?:[-,:]\d{1,5})+(?:/(?:tcp|udp))?")
 

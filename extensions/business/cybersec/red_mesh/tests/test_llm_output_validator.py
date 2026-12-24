@@ -487,13 +487,15 @@ class TestUnsupportedCompromiseClaim(unittest.TestCase):
                  "FTP allows anonymous access and attackers compromised the HTTPS service.",
                  "FTP was compromised and port 443 was compromised.",
                  "HTTPS and FTP were compromised.", "The FTP and HTTPS services were compromised.",
-                 "Attackers compromised both FTP and HTTPS."):
+                 "Attackers compromised both FTP and HTTPS.",
+                 "FTP and HTTPS authentication was bypassed.", "**FTP** and **HTTPS** were compromised."):
       with self.subTest(text=text):
         self.assertIn("unsupported_compromise_claim", self._codes(text, ftp))
     for text in ("FTP allows anonymous access, and HTTPS is exposed, so the host was compromised.",
                  "FTP allows anonymous access and was compromised.",
                  "The server was compromised through anonymous FTP, and HTTPS is also exposed.",
-                 "Anonymous access on port 21 and HTTPS exposure mean FTP was compromised."):
+                 "Anonymous access on port 21 and HTTPS exposure mean FTP was compromised.",
+                 "Attackers compromised FTP and HTTPS is exposed."):
       with self.subTest(text=text):
         self.assertNotIn("unsupported_compromise_claim", self._codes(text, ftp))
 

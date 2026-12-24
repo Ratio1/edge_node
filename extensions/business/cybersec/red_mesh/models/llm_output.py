@@ -114,9 +114,11 @@ _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp",
 # Services joined as one subject or object of the claim, "FTP and SSH were compromised": each needs its own finding.
 _SERVICE = rf"\b(?:postgresql|{'|'.join(_SERVICE_NAMES)})\b(?:\s+(?:service|server)s?)?"
 _JOINED = rf"{_SERVICE}(?:\s*(?:,\s*(?:and\s+)?|\band\s+|&\s*)(?:the\s+)?{_SERVICE})+"
+# After a list that is the object: no verb of its own, or the last name is the subject of the next statement.
+_NOT_A_SUBJECT = rf"(?!(?:\s*(?:,|and\b|&)\s*(?:the\s+)?{_SERVICE})*\s+(?:is|are|was|were|has|have|remains?)\b)"
 _JOINED_CLAIM_RE = re.compile(
-  rf"({_JOINED})\s+(?:was|were|is|are|has been|have been)\s+(?:(?:\w+ly|also|both)\s+){{0,2}}(?:compromised|bypassed)\b"
-  rf"|\b(?:compromised|bypassed)\s+(?:both\s+)?(?:the\s+)?({_JOINED})", re.I)
+  rf"({_JOINED})(?:\s+(?:authentication|auth|logins?))?\s+(?:was|were|is|are|has been|have been)\s+(?:(?:\w+ly|also|both)\s+){{0,2}}(?:compromised|bypassed)\b"
+  rf"|\b(?:compromised|bypassed)\s+(?:both\s+)?(?:the\s+)?({_JOINED}){_NOT_A_SUBJECT}", re.I)
 # What a finding must say to back an access or compromise claim; "FTP without TLS" does not.
 _ACCESS_CLAIM_SUPPORT_RE = re.compile(
   r"default credential|arbitrary credential|anonymous|unauthenticated|authentication bypass|auth bypass|"
@@ -765,7 +767,7 @@ def _claim_parts(clause: str, claimed: str) -> list[str]:
   """The parts of `clause` between commas and "and" that claim something and name their own port or service. Each
   needs its own backing besides the clause's, so a finding on one service does not back a claim about another."""
   kind = " authentication bypass" if _AUTH_BYPASS_RE.search(clause) else ""
-  joined = [name + kind for m in _JOINED_CLAIM_RE.finditer(claimed) for name in _named_services(m[1] or m[2])]
+  joined = [name + kind for m in _JOINED_CLAIM_RE.finditer(re.sub(r"[*_`]+", "", claimed)) for name in _named_services(m[1] or m[2])]
   return joined + [part for part in _COORDINATE_RE.split(claimed)
                    if _COMPROMISE_RE.search(part) and (_PORT_RE.search(part) or _named_services(part))]
 

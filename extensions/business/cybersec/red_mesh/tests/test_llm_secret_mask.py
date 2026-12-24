@@ -550,6 +550,7 @@ class TestPasswordWordingsInScanText(unittest.TestCase):
                             "Ran mysql -u root -p*** against the host."),
                            ("mysql -u root -pwonderland", "mysql -u root -p***"),
                            ("mysql -u app -p9Harbor42", "mysql -u app -p***"),
+                           ("mysql -u app -p827361!", "mysql -u app -p***."),  # the mark goes with the password
                            ("sshpass -p wonderland ssh root@10.0.0.5", "sshpass -p *** ssh root@10.0.0.5")):
       with self.subTest(text=text):
         self.assertEqual(mask_scan_data(text, config_secrets({})), expected)
