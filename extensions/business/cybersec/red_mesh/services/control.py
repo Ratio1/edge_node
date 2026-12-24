@@ -121,7 +121,8 @@ def deleting_job_sources(owner, job_id, job_hint=None):
   decisions), so none lands mid-delete. It reads the job record and its signed rows once, then writes every anchor they
   owe; when one cannot be written, or a signed row reads None with no released anchor (`unreleased_none_rows`, tenant
   from the record or else `job_hint`, the force purge's payload), it raises `AnchorsOwed` before the block runs, so
-  nothing is deleted. It yields `(job record or None, settled signed rows)`: collect from these, never from an earlier
+  nothing is deleted. A review hash that cannot be listed raises `ReviewRowsUnlisted`, also before the block: the
+  deletes tombstone rows that can hold a file's only pointer. It yields `(job record or None, settled signed rows)`: collect from these, never from an earlier
   snapshot."""
   from .rulebook_assessment import _submission_lock, list_rulebook_profiles
 
@@ -149,6 +150,7 @@ def deleting_job_sources(owner, job_id, job_hint=None):
       raise AnchorsOwed(job_id)
     if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed):
       raise AnchorsOwed(job_id)
+    _job_review_rows(owner, job_id)
     yield (job if isinstance(job, dict) else None), signed
 
 
@@ -174,16 +176,20 @@ def _erased_signed_keys(owner, job_id):
   return {key for key in erased if isinstance(key, str)} if isinstance(erased, list) else set()
 
 
+class ReviewRowsUnlisted(Exception):
+  """The review hash could not be listed, so nothing proves a job has no decision rows."""
+
+
 def _job_review_rows(owner, job_id):
-  """The job's decision rows from one successful listing of the review hash, else `AnchorsOwed` (nothing proves
-  absence). A row that does not parse is skipped."""
+  """The job's decision rows from one successful listing of the review hash, else `ReviewRowsUnlisted`. A row that
+  does not parse is skipped."""
   from ..models.report_review import ReportReviewState
   try:
     rows = owner.chainstore_hgetall(hkey=_job_repo(owner)._report_review_hkey)
   except Exception as exc:  # noqa: BLE001 - no read, no delete: the rows stay
-    raise AnchorsOwed(job_id) from exc
+    raise ReviewRowsUnlisted(job_id) from exc
   if not isinstance(rows, dict):
-    raise AnchorsOwed(job_id)
+    raise ReviewRowsUnlisted(job_id)
   found = []
   for key, row in rows.items():
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
@@ -291,6 +297,15 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_failed": 0,
       "error_code": "attestation_failed",
       "detail": "Owed anchors could not be written; nothing deleted, CStore kept for retry.",
+    }
+  except ReviewRowsUnlisted:
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 1,
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Report review rows could not be listed; nothing deleted, CStore kept for retry.",
     }
 
 
@@ -562,7 +577,7 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   _job_repo(owner).delete_job_rulebook_reviews(job_id)
   try:  # the review rows read now; a listing that fails leaves them as orphans
     reviews = _job_review_rows(owner, job_id)
-  except AnchorsOwed:
+  except ReviewRowsUnlisted:
     reviews = []
   _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in reviews])
   rows_state = delete_job_signed_reports(owner, job_id, signed_cids, _record_erased)
@@ -695,6 +710,10 @@ def _force_purge_job(owner, job_id, raw_payload, errors):
   except AnchorsOwed:
     errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
                    "detail": "attestation_failed"})
+    return 0, 1
+  except ReviewRowsUnlisted:
+    errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
+                   "detail": "purge_artifact_delete_failed"})
     return 0, 1
 
 

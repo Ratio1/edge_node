@@ -443,6 +443,84 @@ class TestReviewIsNotAttested(unittest.TestCase):
     self.assertEqual(JobStateRepository(owner).list_all_attest(), before)
     self.assertEqual(self._drain(owner), [row["hash"] for row in before.values()])  # the launch anchor only
 
+  def _store_old_decision(self, owner, **extra):
+    """A decision row as stored with the old anchor fields; written raw, `put_report_review` would drop them."""
+    repo = JobStateRepository(owner)
+    owner.chainstore_hset(repo._report_review_hkey, repo.report_review_key("job-1", 1), {
+      "job_id": "job-1", "pass_nr": 1, "state": "approved", "review_revision": 1, "reviewer": "alice",
+      "attest_owed": True, "tenant_id": TENANT, "launcher": "0xai_node1", "item_type": "blackbox",
+      "reviewed_on_verdict": True, **extra})
+
+  def test_a_sent_leftover_reviewed_row_reads_no_file_and_is_not_resent_or_in_the_way_of_a_purge(self):
+    owner = self._owner()
+    _store_job(owner, _job(job_status="FINALIZED"))
+    owner.store["r1fs"]["QmReviewed"] = {}
+    self._store_old_decision(owner, reviewed_cid="QmReviewed", reviewed_sha256="b" * 64)
+    repo = JobStateRepository(owner)
+    key = f"scan:job-1:reviewed:1:1:{'b' * 16}"
+    repo.put_attest(TENANT, key, {
+      "hash": "b" * 64, "content_sha256": "b" * 64, "cid": "QmOld", "tx_hash": "0x" + "cd" * 32, "status": "sent",
+      "sent_at": time.time(), "attempts": 0, "last_error": None, "tenant_id": TENANT, "event_key": key,
+      "subject_id": "job-1", "category": 4, "event_type": 10, "item_type": 12, "account_id": None,
+      "created_at": 1_766_000_000})
+    files = MagicMock(side_effect=OSError("no file read for this row"))
+    self.assertEqual(attestation_log(owner, TENANT, {}, offset=0, limit=25, files=files)["total"], 0)
+    files.assert_not_called()
+    self.assertEqual(scan_events.job_anchors(owner, TENANT, "job-1"), [])
+    self.assertEqual(self._drain(owner), [])
+    self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
+    self.assertIsNone(self._row(owner))
+    self.assertNotIn("QmReviewed", owner.store["r1fs"])
+
+  def test_a_force_purge_deletes_nothing_while_the_review_rows_cannot_be_listed(self):
+    owner = self._owner()
+    job = _job(job_status="FINALIZED", pass_report_cid="QmPass")
+    _store_job(owner, job)
+    owner.store["r1fs"].update({"QmPass": {}, "QmLive": {}})
+    owner.chainstore_hset("jobs:live", "job-1:1:0xai_node1", {"report_cid": "QmLive"})
+    self._store_old_decision(owner)
+    review_hkey, listing = JobStateRepository(owner)._report_review_hkey, owner.chainstore_hgetall
+
+    def unreadable(hkey):
+      if hkey == review_hkey:
+        raise TimeoutError("cstore")
+      return listing(hkey=hkey)
+    owner.chainstore_hgetall = unreadable
+    errors = []
+    self.assertEqual(control._force_purge_job(owner, "job-1", job, errors), (0, 1))
+    self.assertEqual([error["detail"] for error in errors], ["purge_artifact_delete_failed"])
+    self.assertLessEqual({"QmPass", "QmLive"}, set(owner.store["r1fs"]))
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+    self.assertIsNotNone(owner.chainstore_hget(hkey="jobs:live", key="job-1:1:0xai_node1"))
+    self.assertIsNotNone(self._row(owner))
+
+  def test_maintenance_cleanup_deletes_nothing_while_the_review_rows_cannot_be_listed(self):
+    from extensions.business.cybersec.red_mesh.services import data_maintenance
+    owner = self._owner()
+    _store_job(owner, _job(job_status="FINALIZED"))
+    review_hkey, listing = JobStateRepository(owner)._report_review_hkey, owner.chainstore_hgetall
+
+    def unreadable(hkey):
+      if hkey == review_hkey:
+        raise TimeoutError("cstore")
+      return listing(hkey=hkey)
+    owner.chainstore_hgetall = unreadable
+    inventory, delete_file = MagicMock(), MagicMock()
+    inventory.hkeys.return_value = ["jobs"]
+    inventory.is_account_hkey.return_value = False
+    inventory.job_of.return_value = "job-1"
+    inventory.instance.return_value = "jobs"
+    inventory.row_hash.return_value = "x"
+    inventory.classify.return_value = (data_maintenance.OLD, "old_job")
+    inventory.anchors_owed.return_value = False
+    inventory.files.return_value = ([], True)
+    inventory.kept_files.return_value = (set(), True)
+    result = data_maintenance.cleanup(owner, inventory, [{"hkey": "jobs", "field": "job-1", "expected_sha256": "x"}],
+                                      delete_file, lambda job_id: control.deleting_job_sources(owner, job_id))
+    self.assertEqual(result["outcomes"][0]["outcome"], "partial")
+    delete_file.assert_not_called()
+    self.assertIsNotNone(JobStateRepository(owner).get_job("job-1"))
+
   def test_leftover_review_rows_are_never_sent_and_break_neither_drain_list_nor_purge(self):
     owner = self._owner()
     _store_job(owner, _job(job_status="FINALIZED"))
@@ -453,9 +531,7 @@ class TestReviewIsNotAttested(unittest.TestCase):
                 "item_type": 12, "account_id": None, "created_at": 1_766_000_000,
                 "display": {"pass": 1, "verdict": "approved", "revision": 1}}
     repo.put_attest(TENANT, key, leftover)
-    repo.put_report_review({"job_id": "job-1", "pass_nr": 1, "state": "approved", "review_revision": 1,
-                            "reviewer": "alice", "attest_owed": True, "tenant_id": TENANT, "launcher": "0xai_node1",
-                            "item_type": "blackbox", "reviewed_on_verdict": True})
+    self._store_old_decision(owner)
     scan_events.signed_sweep(owner)
     self.assertEqual(self._drain(owner), [])
     self.assertEqual(repo.get_attest(TENANT, key), leftover)
@@ -469,8 +545,7 @@ class TestReviewIsNotAttested(unittest.TestCase):
     owner = self._owner()
     _store_job(owner, _job(job_status="FINALIZED"))
     owner.store["r1fs"]["QmReviewed"] = {}
-    JobStateRepository(owner).put_report_review({"job_id": "job-1", "pass_nr": 1, "state": "approved",
-                                                 "review_revision": 1, "reviewed_cid": "QmReviewed"})
+    self._store_old_decision(owner, reviewed_cid="QmReviewed")
     owner.add_json = lambda payload, **kwargs: None  # R1FS takes no new body
     self.assertEqual(control.purge_job(owner, "job-1")["status"], "success")
     self.assertIsNone(self._row(owner))

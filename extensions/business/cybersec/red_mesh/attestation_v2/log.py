@@ -97,7 +97,9 @@ def attestation_log(owner, tenant_id, jobs, *, offset, limit, engagement_id=None
   `files()` answers `{event key: sha256}`, the file each item holds now; called only when a row names a file, and
   an anchor built from another file is listed as `mismatch`."""
   rows = JobStateRepository(owner).list_attest(tenant_id)
-  named = files is not None and any(isinstance(row, dict) and row.get("content_sha256") for row in rows.values())
+  named = files is not None and any(isinstance(row, dict) and row.get("content_sha256")
+                                    and _NAMES["category"].get(row.get("category")) in _PUBLIC_CATEGORIES
+                                    for row in rows.values())
   held = files() if named else {}
   shown = [public for key, row in rows.items() if isinstance(row, dict) and isinstance(key, str)
            for public in (_public_row(owner, key, row, rows, jobs, held),)

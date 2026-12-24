@@ -66,8 +66,10 @@ class TestReportReviewVerdicts(unittest.TestCase):
     storage = {"attest_owed": True, "tenant_id": "t-1", "launcher": "0xai_node1", "item_type": "blackbox",
                "reviewed_on_verdict": True}
     for pass_nr in (1, 2):
-      JobStateRepository(owner).put_report_review({"job_id": "job-1", "pass_nr": pass_nr, "state": "approved",
-                                                   "review_revision": 1, "reviewer": "alice", **storage})
+      repo = JobStateRepository(owner)  # written raw: `put_report_review` would drop the old fields
+      owner.chainstore_hset(hkey=repo._report_review_hkey, key=repo.report_review_key("job-1", pass_nr),
+                            value={"job_id": "job-1", "pass_nr": pass_nr, "state": "approved", "review_revision": 1,
+                                   "reviewer": "alice", **storage})
     view = get_report_review(owner, "job-1")
     for row in (view["review"], *view["history"]):
       self.assertEqual(set(row) & set(storage), set(), row)
