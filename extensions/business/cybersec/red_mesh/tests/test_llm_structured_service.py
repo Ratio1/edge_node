@@ -403,6 +403,19 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     self.assertEqual([field for field, _ in _removed(result)],
                      ["overall_posture", "conclusion", "attack_chain_narratives"])
 
+  def test_advice_to_prevent_a_service_compromise_is_kept(self):
+    text = "Restrict remote access to prevent Telnet compromise."
+    self.assertEqual(self._kept(recommendation_summary=[text]).sections.recommendation_summary, (text,))
+
+  def test_a_remark_that_opens_with_it_is_stays_after_a_removed_claim(self):
+    remark = "It is also worth noting that SMB signing is disabled."
+    result = self._kept(overall_posture=f"Telnet was compromised. {remark}")
+    self.assertEqual(result.sections.overall_posture, remark)
+    for dependent in ("It is worth noting that this exposes all records.", "It is also a path to the database."):
+      with self.subTest(dependent=dependent):
+        got = self._kept(overall_posture=f"Risk is high. Telnet was compromised. {dependent}").sections.overall_posture
+        self.assertEqual(got, "Risk is high.")
+
   def _failed_codes(self, **sections):
     _, result = _run_local(self.FINDINGS, **sections)
     self.assertTrue(result.error)
