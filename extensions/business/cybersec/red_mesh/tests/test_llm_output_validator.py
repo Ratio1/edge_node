@@ -468,7 +468,8 @@ class TestUnsupportedCompromiseClaim(unittest.TestCase):
                  "SSH was not compromised and FTP was compromised.",
                  "SSH was not compromised, and the FTP server was compromised.",
                  "SSH was not compromised, yet FTP was compromised.",
-                 "SSH was not compromised, although FTP was compromised."):
+                 "SSH was not compromised, although FTP was compromised.",
+                 "SSH was not compromised, FTP was compromised."):
       with self.subTest(text=text):
         self.assertIn("unsupported_compromise_claim", self._codes(text, self.SSH_DEFAULT))
     for text in ("SSH is not yet compromised.", "SSH was not compromised or bypassed.",
@@ -551,6 +552,14 @@ class TestClaimWording(unittest.TestCase):
     self.assertFalse(self._claims(background_draft=text, overall_posture=text, conclusion=text,
                                   recommendation_summary=[text], **self._sections(text)))
     self.assertTrue(self._claims(conclusion="The host was compromised, which raises the risk of compromise."))
+
+  def test_advice_to_prevent_a_compromise_is_kept_in_the_recommendations(self):
+    for text in ("Enable MFA to prevent account compromise.", "Segment the network to avoid a full system compromise."):
+      with self.subTest(text=text):
+        self.assertFalse(self._claims(recommendation_summary=[text]))
+    for text in ("Rotate keys to prevent further compromise.", "The filter failed to prevent the bypass."):
+      with self.subTest(text=text):
+        self.assertTrue(self._claims(recommendation_summary=[text]))
 
   def test_the_background_keeps_no_claim_that_another_section_loses(self):
     claim = "Attackers can bypass authentication."

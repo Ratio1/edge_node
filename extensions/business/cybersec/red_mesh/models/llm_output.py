@@ -100,9 +100,10 @@ _AFFIRMING_RE = re.compile(
   r"no\s+question\s+(?:that|but)|not\s+(?:only|just|merely|simply)|no\s+denying)\b", re.I)
 # A contrast conjunction starts a new claim: "SSH is not compromised, but FTP is compromised".
 _CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*(?:yet|although|though)\b", re.I)
-# Beside a negation, "and" before a subject of its own starts one too: "SSH was not compromised and FTP was compromised".
+# Beside a negation, "and" or a comma before a subject of its own starts one too: "SSH was not compromised and FTP was
+# compromised".
 # Only there, or "it accepts default credentials and the host was compromised" would lose what backs it.
-_AND_SUBJECT_RE = re.compile(r"\band\s+(?=(?:(?!and\b)[\w-]+\s+){1,4}?(?:was|were|is|are|has|have)\b)", re.I)
+_NEW_SUBJECT_RE = re.compile(r"(?:\band\b|,)\s*(?=(?:(?!and\b)[\w-]+\s+){1,4}?(?:was|were|is|are|has|have)\b)", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
 _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
                   "vnc", "snmp", "ldap", "imap", "pop3", "dns")
@@ -118,6 +119,10 @@ _CLAIM_CHECKED_FIELDS = (
 # A risk is no claim that anything happened.
 _RISK_RE = re.compile(
   r"\brisks?\s+of\s+(?:(?:a|an|the|being|further|full|system|host|account)\s+){0,2}(?:compromis|bypass)\w*", re.I)
+# In advice, neither is preventing one. "Further" presupposes one, and "failed to prevent" states one.
+_PREVENTION_RE = re.compile(
+  r"(?<!\bfail to )(?<!\bfails to )(?<!\bfailed to )\b(?:prevent|avoid)(?:ing)?\s+"
+  r"(?:(?:a|an|the|full|system|host|account)\s+){0,3}(?:compromis|bypass)\w*", re.I)
 # These speak of what to do, test or leave untested, so only a plain statement that it happened counts there: "was
 # compromised" (not after "that" or "which", which describe the hosts to act on), "attackers bypassed",
 # "bypass confirmed", "confirmed a bypass", or "Confirmed compromise" opening the text.
@@ -663,8 +668,11 @@ def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | N
   sentences = _SENTENCE_SPLIT_RE.split(_WRAP_RE.sub(lambda m: (m.group(1) or "") + " ", unit))
   for piece in (*sentences, " ".join(unit.split())):
     for clause in (part for whole in _CLAUSE_SPLIT_RE.split(piece)
-                   for part in (_AND_SUBJECT_RE.split(whole) if _is_negated(whole) else (whole,))):
-      if not _COMPROMISE_RE.search(_RISK_RE.sub("risk", clause)) or _is_negated(clause):
+                   for part in (_NEW_SUBJECT_RE.split(whole) if _is_negated(whole) else (whole,))):
+      claimed = _RISK_RE.sub("risk", clause)
+      if field_name in _BULLET_FIELDS:
+        claimed = _PREVENTION_RE.sub("prevention", claimed)
+      if not _COMPROMISE_RE.search(claimed) or _is_negated(clause):
         continue
       if field_name in _STATED_ONLY_FIELDS and not _plainly_stated(clause):
         continue

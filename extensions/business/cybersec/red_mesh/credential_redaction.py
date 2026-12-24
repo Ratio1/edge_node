@@ -672,7 +672,7 @@ class _Masker:
     tool = any(t.word.strip(_MARK_CHARS) in _PASSWORD_TOOLS for t in around)
     if text == "-p":
       value = self.token(i + 1)
-      port = value and value.core.isdecimal() and int(value.core) in _SERVICE_PORTS
+      port = value and len(value.core) <= 5 and value.core.isdecimal() and int(value.core) in _SERVICE_PORTS
       if value and (user or tool) and not port and not value.core.startswith("-"):
         if not self.hide_quoted(i + 1):
           self.hide(i + 1)

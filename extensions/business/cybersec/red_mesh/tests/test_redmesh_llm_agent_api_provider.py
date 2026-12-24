@@ -222,10 +222,12 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
 
     with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.post", return_value=reply) as post:
       result = plugin.analyze_scan(scan_results={"findings": [
-        {"title": "Leak", "severity": "HIGH", "description": "The password is Velvet99x."}]})
+        {"title": "Leak", "severity": "HIGH", "description": "The password is Velvet99x."}]},
+        focus_areas=["The password is Velvet99x."])
 
     self.assertNotIn("Velvet99x", str(post.call_args))
     self.assertEqual(result["content"], "The password is ***.")
+    self.assertEqual(result["focus_areas"], ["The password is ***."])
 
   def test_analyze_scan_keeps_contract_with_remote_provider_metadata(self):
     plugin = _make_plugin(llm_provider="remote", api_key="deepseek-secret")

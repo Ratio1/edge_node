@@ -1212,6 +1212,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
 
     # Add focus areas if provided
     if focus_areas:
+      focus_areas = [mask_report_credentials(str(area)) for area in focus_areas]
       focus_str = ", ".join(focus_areas)
       system_prompt += f"\n\nFocus your analysis on these areas: {focus_str}"
 
