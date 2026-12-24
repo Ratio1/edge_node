@@ -17,6 +17,7 @@ import math
 
 from pymisp import MISPEvent, MISPObject, MISPAttribute, PyMISP
 
+from ..credential_redaction import mask_report_credentials
 from ..cvss_entries import cvss_entries, is_cvss_vector
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.administration import AdministrationDenied
@@ -489,7 +490,7 @@ def build_misp_event(owner, job_id, pass_nr=None, *, checked_job=_UNSET, snapsho
   actual_pass_nr = pass_data.get("pass_nr", 1)
   risk_score = pass_data.get("risk_score", 0)
   report_cid = pass_data.get("aggregated_report_cid", "")
-  quick_summary = pass_data.get("quick_summary")
+  quick_summary = mask_report_credentials(pass_data.get("quick_summary"))
   findings = pass_data.get("findings") or []
 
   # Filter by severity

@@ -14,7 +14,7 @@ import json
 from typing import Optional
 
 from ..constants import RUN_MODE_SINGLEPASS, port_key_order
-from ..credential_redaction import redact_credential_text
+from ..credential_redaction import mask_report_credentials, mask_report_object, redact_credential_text
 from ..cve_view import apply_triage, build_cve_view, drop_closed, filter_listed, summarize_view
 from ..models.finding_schema import is_coverage_result as _is_coverage_result
 from ..models.llm_output import removal_validation
@@ -1402,7 +1402,7 @@ class _RedMeshLlmAgentMixin(object):
       )
     except Exception as exc:
       self.P(
-        f"Structured LLM call failed for job {job_id}: {exc}",
+        f"Structured LLM call failed for job {job_id}: {mask_report_credentials(str(exc))}",
         color='y',
       )
       self._last_structured_llm_failed = True
@@ -1438,7 +1438,8 @@ class _RedMeshLlmAgentMixin(object):
       # Names the sections only: the removed text belongs in the stored report, not in the node's log.
       fields = ", ".join(sorted({w["field"] for w in removals["warnings"]}))
       self.P(f"Unsupported claims removed from the LLM report of job {job_id}: {fields}", color='y')
-    return sections
+    # Everything stored or served from this report (sections, warnings, errors) passes the masker here.
+    return mask_report_object(sections)
 
   @staticmethod
   def _public_structured_llm_attempt_logs(result):

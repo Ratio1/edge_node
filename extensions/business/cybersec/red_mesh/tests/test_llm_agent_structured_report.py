@@ -152,6 +152,16 @@ class StructuredReportAdapterTests(unittest.TestCase):
       os.environ["LIVE_LLM"] = self._orig_live_llm
 
   # -----------------------------------------------------------------
+  def test_a_password_the_model_wrote_is_masked_in_the_returned_report_and_log(self):
+    reply = json.loads(_valid_llm_response_content())
+    reply["conclusion"] = "Act now. The password is Velvet99x."
+    owner = _FakeOwner(chat_response={"choices": [{"message": {"content": json.dumps(reply)}}]})
+    self._cfg_value = {**self._cfg_value, "PROVIDER": "deepseek", "MODEL": "deepseek-chat"}
+    findings = [{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}]
+    out = _run(owner, job_id="job-1", findings=findings, aggregated_report={})
+    self.assertNotIn("Velvet99x", json.dumps(out) + " ".join(owner._logs))
+    self.assertIn("***", json.dumps(out))
+
   def test_returns_none_when_llm_disabled(self):
     self._cfg_value = {"ENABLED": False}
     owner = _FakeOwner(chat_response={"choices": [{"message": {"content": "x"}}]})

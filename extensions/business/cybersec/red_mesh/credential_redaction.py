@@ -83,6 +83,555 @@ _CONTINUATION_RE = re.compile(
   r"(?i)(?P<lead>:\*\*\*(?:\s*[,;]\s*|\s+(?:and|or)\s+))" + _UNMASKED_PAIR
 )
 
+# ---------------------------------------------------------------------
+# Credentials in model-written report text
+# ---------------------------------------------------------------------
+# A model words credentials freely, so lead phrases cannot cover it. The text is cut into tokens and each token is
+# judged by its neighbours:
+#   1. a login pair in one token (`name:secret`, `account/secret`) or around a separator (`admin / secret`);
+#   2. the token a password word points at (`password X`, `password is X`, `pwd=X`, `X is the password`).
+# Only the password becomes `***`. What follows it:
+#   - `.` `,` `;` `:` `…` are kept;
+#   - a closing bracket, quote or Markdown mark is kept when it closes one that is open, else it is hidden;
+#   - `!` and `?` may belong to the password, so they are hidden; where the sentence ends there, a `.` is written.
+# Masking is idempotent and linear in the length of the text.
+#
+# simplicity: word lists, not language understanding. A password that is an ordinary word of `_PLAIN_WORDS`, one with
+# no password word, account name or credential wording around it, and one split by spaces outside quotes are not
+# recognised. Revisit when a report shows one.
+
+def _words(text):
+  return frozenset(text.split())
+
+
+_ACCOUNTS = _words(
+  "admin administrator root guest test tester user postgres sa oracle ftp ftpuser anonymous pi ubuntu tomcat manager "
+  "mysql support operator vagrant demo backup webadmin sysadmin superuser dbadmin elastic kibana grafana jenkins")
+
+# Ordinary words that follow or precede a password word in normal prose, without diacritics.
+_PLAIN_WORDS = _words(
+  "a about absent accepted access account accounts across active after again against age aging all allowed allows "
+  "also always an and another any anyone applied apply are around as ask assessment at attack attacker attackers "
+  "attacks audit auth authentication authenticator based be because been before being best better between blank both "
+  "breach brute bypass but by can cannot case change changed changes changing character characters check checked "
+  "checks chosen cleartext cloud common complex complexity compromise compromised configuration configure configured "
+  "confirmed contains control controls correct could cracked cracking create created credential credentials current "
+  "currently data database days default defaults detected dictionary different directly disable disabled disclosed "
+  "disclosure do does done during each easily easy either empty enable enabled encrypted encryption enforce enforced "
+  "enforcement ensure entered entropy entry even every exists expired expires expiry expiration exposed exposes "
+  "exposure factory fail failed fails feature field fields file files finding findings for form found from "
+  "function gained gap generator given gives goes good guess guessable guessed guessing had has hash hashed hashes "
+  "hashing have having help here high history how however hygiene i identical if immediately impact implement in "
+  "including insecure instead interface into is issue issues it its itself just key kind known lack lacking lacks "
+  "leak leaked least left length less level like likely limit list listed location lockout log logged login logins "
+  "logon long longer low made make manager managers managing match matches may mechanism medium method might minimum "
+  "missing mode more most multiple must name near necessary need needed needs neither never new no nobody none nor "
+  "not now null obtained observed of off often old on once one only open option or other otherwise our out over "
+  "page panel panels part pattern per plain plaintext poor possible practice practices present prevent previous "
+  "process prompt prompts properly protect protected protection provide provided publicly quality rate reachable "
+  "readable recommendation recovery reject rejected remains remote remove replace report reported request require "
+  "required requirement requirements requires reset resets results reusable reuse reused reusing review risk risks "
+  "root rotate rotated rotation rule rules safe safely salt salted same scheme screen secret secrets secure securely "
+  "security seen sent server service services set sets setting settings share shared sharing short should shown "
+  "simple since single so some spray spraying standard still storage store stored stores storing strength string "
+  "strong stuffing such support system systems table target team temporary test tested testing than that the their "
+  "them then there these they this those through thus time to too tool traffic transit transmitted trivial two "
+  "type unable unchanged unclear under unencrypted unique unknown unless unprotected unsafe until up update updated "
+  "upon us usage use used user username users uses using valid validation value vault verified verify very via visible "
+  "vulnerable was we weak weaker weakness well were when where whether which while who whose why wide will with "
+  "within without word work works would yes yet you your "
+  "acces aceasta acest acestea acum ale al analiza analizat aplicatia au autentificare avea ca care ce cel ceruta "
+  "complexitate conturi conturile cont contul contului cu cum da de deoarece din dupa e ei el ele era este eu expirare "
+  "fara fi fiecare foarte fost goala hashuri implicita implicite in inca intr intro la le lipsa lipseste mai mult "
+  "necesara nu o ori orice pe pentru politica poate prea prin resetare reutilizare reutilizata sa sau schimbare "
+  "schimbat schimbata se si simpla slaba slabe slabire stocare stocata stocate sub sunt text clar toate trebuie un "
+  "unei unor unui utilizator utilizatori")
+
+_PASSWORD_WORD_RE = re.compile(r"(?:[a-z0-9]+[_-])*(?:password|passwords|passwd|pwd|passphrase|passcode|"
+                               r"parola|parole|parolei|parolele|parolelor)")
+# Ends a token after a password key, so that `pwd=X` reads like `password: X`.
+_KEY_END_RE = re.compile(
+  r"(?i)(?:password|passwd|pwd|passphrase|passcode|parol[aă]|(?<![a-z])(?:pass|secret)(?=[\"'`*_]{0,3}=))"
+  r"[\"'`*_]{0,3}[:=]")
+_CUE_RE = re.compile(
+  r"(?i)credential|\bcreds\b|\blog(?:s|ged|ging)?[- ]?[io]n\b|password|passwd|\bpwd\b|passphrase|parol|account|"
+  r"authenticat|autentific|\bsign(?:s|ed|ing)?[- ]?in\b|compromis|bypass|\bcont(?:ul|uri|urile)?\b|date(?:le)? de acces")
+_URL_PASSWORD_RE = re.compile(r"(://[^\s/:@\"']*:)(?!\*\*\*@)[^\s/@\"']+(?=@)")
+_BASIC_AUTH_RE = re.compile(r"(?i)(\bauthorization[\"']?\s*:\s*[\"']?(?:basic|bearer)\s+)[\w+/.=-]{8,}")
+
+_OPENERS_OF = {")": "(", "]": "[", "}": "{", ">": "<", '"': '"', "'": "'", "`": "`", "*": "*", "_": "_",
+               "”": "“", "’": "‘", "»": "«"}
+_LEADING = "\"'“”‘’«„([{<*_`"
+_QUOTES = {'"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "«": "»", "„": "”"}
+_USER_RE = re.compile(r"[^\W_][\w.@\\$+-]{0,63}")
+_HEX_PARTS_RE = re.compile(r"[\da-fA-F]{0,4}(?::[\da-fA-F]{0,4}){2,}(?:/\d+)?")
+_VECTOR_RE = re.compile(r"(?:CVSS:[\d.]+/)?[A-Z]{1,3}:[A-Z](?:/[A-Z]{1,3}:[A-Z])*/?")
+_LABELS = _words(
+  "port ports tcp udp cve cwe cpe urn capec owasp severity score status cvss mailto tel sha1 sha224 sha256 sha384 "
+  "sha512 md5 blake2b line column page section step phase finding id ref see note warning error info type key value "
+  "name title version ver host server scope target source date time ratio result evidence file path url uri method "
+  "code issue impact risk action fix remediation example summary credential credentials username login password "
+  "authorization location origin referer accept allow via upgrade connection pragma expires etag vary date")
+_SERVICES = _words("ssh ftp sftp telnet http https smtp smb rdp mysql postgres postgresql redis mongodb vnc snmp dns "
+                   "ldap imap pop3 tls ssl")
+_PRODUCTS = _SERVICES | _words("nginx apache openssh openssl php tomcat mariadb memcached elasticsearch node python "
+                               "alpine ubuntu debian jenkins grafana kibana elastic oracle")
+_SERVICE_PORTS = frozenset((21, 22, 23, 25, 53, 80, 110, 143, 161, 389, 443, 445, 465, 587, 993, 995, 1433, 1521,
+                            3000, 3306, 3389, 5000, 5432, 5672, 5900, 6379, 8000, 8080, 8443, 9200, 11211, 27017))
+_HOST_RE = re.compile(
+  r"(?i)(?:\d{1,3}\.){3}\d{1,3}|localhost|[\w.-]+\.(?:com|net|org|io|local|lan|internal|corp|test|example|invalid|ro|"
+  r"eu|de|fr|uk|us|gov|edu|info|dev|app|cloud|py|js|ts|java|php|go|rb|conf|cfg|yml|yaml|json|xml|html|txt|log|sh)")
+_HOST_LABEL_RE = re.compile(r"(?i)(?:db|node|host|srv|web|app|gw|vm|mx|ns|dc|server|broker|cache)(?:-[\w-]+|\d[\w-]*)?")
+# Names with digits or punctuation that are no password.
+_TECHNICAL_RE = re.compile(
+  r"(?i)(?:CVE|CWE|CAPEC|GHSA)-[\w-]+|(?:TLS|SSL|SSH|HTTP|SMB|SNMP|IKE|LDAP)[v/-]?\d[\d.]*|SHA-?\d+|MD[45]|"
+  r"(?:AES|RSA)-?\d+(?:-\w+)?|OAuth2?|Base64|PBKDF2|WPA[23]?|OWASP\S*|A\d\d(?::\d{4})?|v?\d+\.\d+[\w.+~-]*|"
+  r"\d+(?:ms|s|m|h|d|%|x|-bit|-character|-char|-day|-digit)|(?:\d{1,3}\.){3}\d{1,3}(?:[:/]\d+)?|/[\w./-]*|"
+  r"https?://\S*|sha\d+:\S+")
+
+_PORT_RE = re.compile(r"(\d{1,5})(?:/\S*)?")
+_NUMERIC_USER_RE = re.compile(r"[\d.-]+(?:[Tt]\d\d)?|\d+[smhd]")
+_NUMERIC_VALUE_RE = re.compile(r"[\d:.,+-]+[Zz]?|\d+[smhd]")
+_VERSION_VALUE_RE = re.compile(r"(?i)v?\d+\.\d+[\w.+-]*|latest|alpine")
+
+
+def _plain(word):
+  return word.lower().translate(str.maketrans("ăâîșşțţ", "aaisstt"))
+
+
+def _is_ordinary(word):
+  """True for a word of normal prose, also hyphenated or with a slash."""
+  parts = [part for part in re.split(r"[-/']", _plain(word)) if part]
+  return bool(parts) and all(part in _PLAIN_WORDS for part in parts)
+
+
+def _looks_secret(word):
+  """True for a shape ordinary words do not have: digits with letters, inner capitals or signs, four or more digits."""
+  if _TECHNICAL_RE.fullmatch(word):
+    return False
+  digit = any(c.isdigit() for c in word)
+  return bool(digit and (any(c.isalpha() for c in word) or len(word) >= 4)
+              or any(c in "!@#$%^&*+=~?|\\" for c in word)
+              or any(a.islower() and b.isupper() for a, b in zip(word, word[1:])))
+
+
+_MASK_RE = re.compile(r"(?<![^\W_])\*\*\*")
+
+
+# Wrappers before a value. Three stars that no letter or digit follows are a written mask, not Markdown.
+_HEAD_RE = re.compile(rf"(?:(?!\*\*\*(?![^\W_]))[{re.escape(_LEADING)}])*")
+
+
+class _Token:
+  __slots__ = ("start", "end", "text", "head", "core", "tail", "open_before")
+
+  def __init__(self, text, start, end, open_before):
+    self.start, self.end, self.text = start, end, text[start:end]
+    body = self.text[_HEAD_RE.match(self.text).end():]
+    self.head = self.text[:len(self.text) - len(body)]
+    self.open_before = open_before  # marks open before this token, by opening character
+    # Peel what closes the sentence around the token; everything else may be password.
+    cut, unused = len(body), {}
+    mask = _MASK_RE.search(body)  # a written mask is never read as Markdown
+    floor = mask.end() if mask else 0
+    while cut > floor:
+      char = body[cut - 1]
+      opener = _OPENERS_OF.get(char)
+      if opener:
+        left = unused.setdefault(opener, open_before.get(opener, 0) + self.head.count(opener))
+        if left > 0:
+          unused[opener] = left - 1
+          cut -= 1
+          continue
+      if char not in ".,;:…!?":
+        break
+      cut -= 1
+    self.core, self.tail = body[:cut], body[cut:]
+
+  @property
+  def word(self):
+    return _plain(self.core)
+
+  @property
+  def masked(self):
+    if not self.core:
+      return "***" in self.text
+    return self.core.startswith("***") or self.head.endswith("***") and self.core.startswith("&")
+
+  @property
+  def stops(self):
+    """True when a sentence or clause mark follows the core."""
+    return any(c in ".;!?…" for c in self.tail)
+
+
+def _tokenise(text):
+  tokens, open_marks = [], {}
+  for chunk in re.finditer(r"\S+", text):
+    start = chunk.start()
+    ends = [chunk.start() + key.end() for key in _KEY_END_RE.finditer(chunk[0])]
+    for end in (*ends, chunk.end()):
+      if end <= start:
+        continue
+      token = _Token(text, start, end, open_marks)
+      tokens.append(token)
+      changed = {}
+      for char in token.text:
+        opener = _OPENERS_OF.get(char)
+        if opener and opener == char:  # a symmetric mark opens or closes; inside a word it is neither
+          continue
+        if opener:
+          changed[opener] = changed.get(opener, open_marks.get(opener, 0)) - 1
+        elif char in "([{<“‘«":
+          changed[char] = changed.get(char, open_marks.get(char, 0)) + 1
+      for mark in "\"'`*_":
+        edges = (len(token.head) - len(token.head.replace(mark, ""))) - token.tail.count(mark)
+        if edges:
+          changed[mark] = max(0, open_marks.get(mark, 0) + edges)
+      if changed:
+        open_marks = {**open_marks, **{k: max(0, v) for k, v in changed.items()}}
+      start = end
+  return tokens
+
+
+def _not_a_pair(user, secret):
+  """True for a time, MAC, hash, labelled value, header, host:port or product version."""
+  name = user.lower()
+  if len(user) < 2 or secret.startswith(("//", ":")) or name in _LABELS or name.startswith(("x-", "content-")):
+    return True
+  if _NUMERIC_USER_RE.fullmatch(user) and _NUMERIC_VALUE_RE.fullmatch(secret):
+    return True
+  port = _PORT_RE.fullmatch(secret)
+  if port and int(port[1]) <= 65535:
+    common = int(port[1]) in _SERVICE_PORTS
+    if _HOST_RE.fullmatch(user) or common and (name in _SERVICES or _HOST_LABEL_RE.fullmatch(user)):
+      return True
+  if name in _PRODUCTS and _VERSION_VALUE_RE.fullmatch(secret):
+    return True
+  return name not in _ACCOUNTS and (_is_ordinary(secret) or bool(_TECHNICAL_RE.fullmatch(secret)))
+
+
+def _is_key(token):
+  """True for `pwd=` and the like, which names a value and is none."""
+  return token.text.endswith(("=", ":")) and bool(_KEY_END_RE.search(token.text))
+
+
+class _Masker:
+  def __init__(self, text, about_access):
+    self.text = text
+    self.tokens = _tokenise(text)
+    self.cue = about_access or bool(_CUE_RE.search(text))
+    self.cuts = {}  # start -> (end, replacement)
+    self.hidden = set()  # tokens already replaced
+
+  def token(self, i):
+    return self.tokens[i] if 0 <= i < len(self.tokens) else None
+
+  def word(self, i):
+    token = self.token(i)
+    return token.word if token else ""
+
+  def done(self, i):
+    return i in self.hidden or self.tokens[i].masked
+
+  def hide(self, i, offset=0):
+    """Replace the core of token `i` from `offset` on."""
+    token = self.tokens[i]
+    if self.done(i) or "***" in token.core[offset:] or _is_key(token):
+      return
+    start = token.start + len(token.head)
+    core, tail = token.core, token.tail
+    if not core:  # a password of punctuation only
+      core, tail = token.text[len(token.head):], ""
+      if not core:
+        return
+    end = start + len(core)
+    signs = tail[:len(tail) - len(tail.lstrip("!?"))]
+    mark = "***"
+    if signs:
+      end += len(signs)
+      after = self.token(i + 1)
+      line_end = after is None or "\n" in self.text[token.end:after.start]
+      if (line_end or after.core[:1].isupper()) and not tail[len(signs):].startswith("."):
+        mark = "***."
+    self.cuts[start + offset] = (end, mark)
+    self.hidden.add(i)
+
+  def quoted_end(self, i):
+    """Where the quote opening token `i` closes, within 80 characters on the same line; None when there is none."""
+    token = self.tokens[i]
+    if not token.head or token.head[-1] not in _QUOTES:
+      return None
+    start = token.start + len(token.head)
+    mark = _QUOTES[token.head[-1]]
+    at = self.text.find(mark, start + 1, start + 80)
+    while at >= 0 and at + 1 < len(self.text) and self.text[at + 1].isalnum():
+      at = self.text.find(mark, at + 1, start + 80)
+    return None if at < 0 or "\n" in self.text[start:at] else at
+
+  def hide_quoted(self, i):
+    """Hide a quoted value up to its closing mark, spaces included. False when it opens no quote."""
+    at = self.quoted_end(i)
+    if at is None or self.done(i):
+      return False
+    start = self.tokens[i].start + len(self.tokens[i].head)
+    self.cuts[start] = (at, "***")
+    j = i
+    while j < len(self.tokens) and self.tokens[j].start < at:
+      self.hidden.add(j)
+      j += 1
+    return True
+
+  # -- login pairs ----------------------------------------------------
+
+  def pairs(self):
+    for i, token in enumerate(self.tokens):
+      if token.masked or _VECTOR_RE.fullmatch(token.core) or _HEX_PARTS_RE.fullmatch(token.core):
+        continue
+      if ":" in token.core:
+        self.colon_pair(i)
+      elif "/" in token.core:
+        self.slash_pair(i)
+      self.separated_pair(i)
+
+  def colon_pair(self, i):
+    token = self.tokens[i]
+    user, _, secret = token.core.partition(":")
+    bare = secret.lstrip(_LEADING)
+    if not (_USER_RE.fullmatch(user) and bare) or "***" in secret:
+      return
+    if not (self.cue or user.lower() in _ACCOUNTS) or secret != "(empty" and _not_a_pair(user, bare or secret):
+      return
+    # `token.core` may have lost the `)` of `(empty)`.
+    if token.text[len(token.head):].startswith(f"{user}:(empty)"):
+      start = token.start + len(token.head) + len(user) + 1
+      self.cuts[start] = (start + len("(empty)"), "***")
+      self.hidden.add(i)
+      return
+    self.hide(i, len(user) + 1 + len(secret) - len(bare))
+
+  def slash_pair(self, i):
+    user, _, secret = self.tokens[i].core.partition("/")
+    if not (self.cue and user.lower() in _ACCOUNTS and secret) or "/" in secret or "***" in secret:
+      return
+    if self.word(i + 1) in ("access", "privileges", "rights", "accounts", "account", "level", "users", "roles"):
+      return
+    if _plain(secret) in ("login", "panel", "console", "page", "index", "dashboard", "users", "config", "api", "group"):
+      return
+    self.hide(i, len(user) + 1)
+
+  def separated_pair(self, i):
+    """`admin / X` after a login word, or `admin and X` among credentials."""
+    token, separator = self.tokens[i], self.token(i + 1)
+    name = token.core.lower()
+    if not separator:
+      return
+    lead = {self.word(i - back) for back in range(1, 7)}
+    glued = token.tail == "," and name in _ACCOUNTS
+    j = i + 1 if glued else i + 2
+    value = self.token(j)
+    if not value or not value.core or token.stops:
+      return
+    if separator.text == "/":
+      if name in _ACCOUNTS or lead & {"as", "credentials", "creds", "login", "acces"} and self.cue:
+        if not (_is_ordinary(value.core) and value.core.lower() not in _ACCOUNTS) and not _TECHNICAL_RE.fullmatch(value.core):
+          self.hide(j)
+      return
+    if name not in _ACCOUNTS or not _looks_secret(value.core):
+      return
+    listed = glued or separator.word in ("and", "si", "|", "&", "+", ",")
+    if (listed and lead & {"credential", "credentials", "creds", "acces", "login", "pair"}
+        or separator.word in ("with", "cu") and lead & {"as", "login", "account", "contul", "user", "utilizatorul"}):
+      self.hide(j)
+
+  # -- password words -------------------------------------------------
+
+  def password_words(self):
+    for i, token in enumerate(self.tokens):
+      name = token.word.rstrip(":=\"'`*_")
+      if name == "-p" and any(t.text == "-u" for t in self.tokens[max(0, i - 6):i]):
+        if self.token(i + 1):
+          self.hide(i + 1)
+        continue
+      key = token.text.endswith(("=", ":"))
+      if not (_PASSWORD_WORD_RE.fullmatch(name.lstrip("-")) or key and name in ("pass", "secret")):
+        continue
+      self.value_after(i)
+      self.value_before(i)
+
+  def value_after(self, i):
+    word = self.tokens[i]
+    strong = word.text.rstrip("\"'`*_)]").endswith((":", "="))
+    if word.stops and not strong:
+      return
+    led = bool({self.word(i - 1), self.word(i - 2)} & {"with", "using", "cu", "via"})
+    linked = article = False
+    j, limit = i + 1, i + 8
+    while j < limit and self.token(j):
+      token = self.tokens[j]
+      here = token.word
+      if token.text.strip("*_`\"'") == "" and not token.masked:  # the mark that closes `**Password:**`
+        j += 1
+        continue
+      if token.text in (":", "=", "->", "=>", "→", "-", "–", "—", "|"):
+        strong = True
+      elif not token.head and here in ("is", "was", "are", "were", "este", "e", "era", "sunt", "remains", "equals",
+                                       "being", "to", "as", "set", "changed", "reads"):
+        linked = True
+      elif not token.head and (linked and here in ("be", "been", "found", "confirmed", "observed", "known")):
+        pass
+      elif not token.head and here in ("such", "like", "including", "namely"):  # `passwords such as X`
+        linked = True
+      elif not token.head and here in ("which", "that", "implicita", "implicit", "currently", "still", "also", "now", "just", "simply", "literally", "inca",
+                                       "setata", "value", "string", "word"):
+        pass
+      elif not token.head and here in ("a", "an", "the", "o", "un"):
+        article = True
+      elif not token.head and token.tail.startswith(":") and _is_ordinary(token.core):  # `parola implicită: X`
+        strong = True
+        j += 1
+        continue
+      elif not (strong or linked) and here in ("for", "of", "on", "pentru", "al", "a", "lui", "contului", "contul", "de"):
+        j = self.skip_owner(j)
+        if j is None:
+          return
+        linked = True
+        continue
+      else:
+        break
+      if token.stops:
+        return
+      j += 1
+    token = self.token(j)
+    if not token or j >= limit or self.done(j):
+      return
+    quoted = bool(token.head) and token.head[-1] in _QUOTES or token.head.startswith(("*", "_"))
+    core = token.core
+    if not core:
+      if (strong or linked) and token.text.strip(_LEADING + ")]}>.,;:") and token.text not in ("***",):
+        self.hide(j)
+      return
+    if "***" in core or _PASSWORD_WORD_RE.fullmatch(token.word) and not (strong or linked or led):
+      return
+    secretive = _looks_secret(core)
+    end = self.quoted_end(j)
+    phrase = self.text[token.start + len(token.head):end] if end else core
+    ordinary = all(_is_ordinary(part) or bool(_TECHNICAL_RE.fullmatch(part)) for part in phrase.split())
+    if strong:
+      wanted = secretive or not ordinary and not article
+    elif linked:
+      wanted = secretive or not ordinary and not article and (quoted or not core.lower().endswith(("ed", "ing", "ly")))
+    else:
+      wanted = secretive or not ordinary and (quoted or led or core[0].isupper()) or token.tail.startswith("!")
+    if quoted and not ordinary:
+      wanted = True
+    if not wanted:
+      return
+    if not self.hide_quoted(j):
+      if "&" in core and word.text.endswith("="):  # a query string
+        self.cuts[token.start + len(token.head)] = (token.start + len(token.head) + core.index("&"), "***")
+        self.hidden.add(j)
+      else:
+        self.hide(j)
+    self.hide_listed(j)
+
+  def skip_owner(self, j):
+    """Pass `for <account>` after a password word: the index of what links to the value, or of a value that follows
+    the account name directly. None when the sentence ends first."""
+    for k in range(j + 1, j + 7):
+      token = self.token(k)
+      if not token or self.tokens[k - 1].stops:
+        return None
+      if token.text in (":", "=", "->", "→", "-", "–") or token.word in ("is", "was", "este", "e", "era", "remains"):
+        return k
+      if token.text.endswith((":", "=")) and not token.stops:
+        return k + 1
+      if (self.word(k - 1) in _ACCOUNTS or self.word(k - 2) in ("user", "account", "contul", "utilizatorul")) \
+          and _looks_secret(token.core):
+        return k
+    return None
+
+  def hide_listed(self, j):
+    """Further passwords of a list: `passwords A1, B2 and C3`."""
+    for _ in range(8):
+      if self.tokens[j].stops:
+        return
+      j += 1
+      if self.word(j) in ("and", "or", "si", "sau", "&"):
+        j += 1
+      token = self.token(j)
+      if not token or not _looks_secret(token.core) or ":" in token.core or self.done(j):
+        return
+      self.hide(j)
+
+  def value_before(self, i):
+    """`X is the password`, `with X as password`."""
+    j = i - 1
+    while j >= 0 and i - j < 5 and self.word(j) in (
+        "the", "a", "an", "its", "their", "his", "her", "default", "current", "admin", "root", "actual", "o", "un"):
+      j -= 1
+    if j < 1 or self.word(j) not in ("is", "as", "was", "este", "e", "era", "drept", "ca", "=", "being"):
+      return
+    value = self.tokens[j - 1]
+    if not value.core or value.stops or "***" in value.core or ":" in value.core or self.done(j - 1):
+      return
+    after = self.token(i + 1)
+    closed = self.tokens[i].tail or not after or after.word in (
+      "of", "for", "and", "pentru", "al", "a", "on", "to", "contului")
+    quoted = bool(value.head) and (value.head[-1] in _QUOTES or value.head.startswith(("*", "_")))
+    if _looks_secret(value.core) or (closed or quoted) and not _is_ordinary(value.core) \
+        and not _TECHNICAL_RE.fullmatch(value.core) and value.word not in _SERVICES:
+      self.hide(j - 1)
+
+  def result(self):
+    pieces, at = [], 0
+    for start, (end, mark) in sorted(self.cuts.items()):
+      if start < at:
+        continue
+      pieces += (self.text[at:start], mark)
+      at = end
+    pieces.append(self.text[at:])
+    return "".join(pieces)
+
+
+def mask_report_credentials(text, *, about_access=False):
+  """Mask the passwords in text a model wrote; see the rules above. Anything that is not a string comes back as is.
+  `about_access` says that the report around this text speaks of credentials or logins."""
+  if not isinstance(text, str):
+    return text
+  text = _BASIC_AUTH_RE.sub(r"\1***", _URL_PASSWORD_RE.sub(r"\1***", text))
+  for _ in range(3):  # a mask can take a bracket that changes how a neighbour reads; settle that here
+    masker = _Masker(text, about_access)
+    masker.pairs()
+    masker.password_words()
+    masked = masker.result()
+    if masked == text:
+      break
+    text = masked
+  return text
+
+
+# Keys of a report that name things and hold no prose.
+_REPORT_NAME_KEYS = frozenset(("code", "field", "prompt_profile", "provider_path", "model_name", "model", "chunk",
+                               "generated_at", "validation_codes"))
+
+
+def mask_report_object(obj):
+  """A copy of a report (dicts, lists, tuples, strings) with `mask_report_credentials` applied to its prose.
+  Credential wording anywhere in the report counts for every string of it."""
+  seen = []
+
+  def walk(value, change):
+    if isinstance(value, dict):
+      return {k: v if k in _REPORT_NAME_KEYS else walk(v, change) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+      return type(value)(walk(v, change) for v in value)
+    return change(value)
+
+  walk(obj, lambda value: seen.append(value) if isinstance(value, str) else None)
+  about_access = bool(_CUE_RE.search("\n".join(seen)))
+  return walk(obj, lambda value: mask_report_credentials(value, about_access=about_access))
+
+
 # Fields on a blackbox finding carrying probe-authored prose, and so capable of
 # carrying an interpolated credential. `evidence` was the only one redacted
 # before; `title` is the one that actually leaked.

@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from ..constants import LLM_PROMPT_VERSION_EXEC_SUMMARY
+from ..credential_redaction import mask_report_credentials
 from ..cve_view import effective_kev
 from ..llm_input_builder import LlmInput, build_llm_input
 from ..models.llm_output import (
@@ -1091,8 +1092,9 @@ def _build_attempt_log(
   """
   raw = raw or ""
   raw_len = len(raw)
-  head = raw[:_DIAG_RAW_HEAD_CHARS]
-  tail = raw[-_DIAG_RAW_TAIL_CHARS:] if raw_len > _DIAG_RAW_HEAD_CHARS else ""
+  shown = mask_report_credentials(raw)  # before the cut, which would leave a password without its context
+  head = shown[:_DIAG_RAW_HEAD_CHARS]
+  tail = shown[-_DIAG_RAW_TAIL_CHARS:] if raw_len > _DIAG_RAW_HEAD_CHARS else ""
   stripped = raw.strip()
   has_open_brace = "{" in stripped
   has_close_brace = "}" in stripped
