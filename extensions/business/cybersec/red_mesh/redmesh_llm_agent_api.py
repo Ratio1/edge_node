@@ -1061,7 +1061,17 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     self._request_count += 1
     self._last_request_time = self.time()
     call = self._call_deepseek_api if settings["provider"] == "remote" else self._call_local_llm_api
-    return call(payload, settings["timeout_seconds_effective"])
+    reply = call(payload, settings["timeout_seconds_effective"])
+    used = {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]}
+    if "error" not in reply:
+      return {**reply, "timeout_seconds": used["timeout_seconds"]}
+    # The configuration can change before the caller reads it, so a failure names what this call used.
+    if payload.get("model"):
+      used["requested_model"] = payload["model"]
+    if isinstance(reply["error"], dict):
+      return {**reply, "error": {**reply["error"], **used}}
+    # The HTTP front passes on only `result` of a reply with a status, and only the code of one without.
+    return {"status_code": 500, **reply, "result": {"detail": reply["error"], **used}}
 
   @staticmethod
   def _provider_changed_error(provider: Optional[str], settings: Dict[str, Any]) -> Optional[Dict]:

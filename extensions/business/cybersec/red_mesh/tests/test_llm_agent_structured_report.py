@@ -555,6 +555,18 @@ class AgentHttpTests(unittest.TestCase):
           self.assertEqual(_llm_failure_reason(owner), reason)
           self.assertEqual(len(self.posts), 1)
 
+  def test_an_error_reply_without_the_call_values_keeps_those_of_the_status(self):
+    for failure in (_http(504, {"detail": {"code": "llm_call_timeout", "detail": "x", "limit_seconds": 60}}),
+                    _http(500, {"detail": {"detail": "llm_request_failed"}})):
+      with self.subTest(status=failure.status_code):
+        owner = _HttpOwner()
+        out = self.run_report(owner, _status(REMOTE_AGENT), [failure] * 4)
+        self.assertTrue(out["error"])
+        line = owner.effective_config()
+        self.assertEqual((out["model"], line["model"], line["timeout_seconds_effective"]),
+                         ("deepseek-flash", "deepseek-flash", 540))
+        self.assertNotIn("timeout None", " ".join(owner.logs))
+
   def test_a_window_without_room_for_one_finding_is_its_own_reason(self):
     owner = _HttpOwner()
     out = self.run_report(owner, _status(LOCAL_AGENT, model_n_ctx=512), [])

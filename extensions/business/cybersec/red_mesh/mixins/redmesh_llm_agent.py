@@ -52,6 +52,14 @@ REMOTE_REPORT_CALLS = 2  # the report and one correction
 _NON_RETRYABLE_HTTP_STATUSES = {400, 401, 403, 404, 409, 410, 413, 422}
 _NON_RETRYABLE_PROVIDER_STATUSES = _NON_RETRYABLE_HTTP_STATUSES
 
+# What the agent says a failed call used. An agent without these fields is still understood.
+_CALL_FIELDS = (("provider", "provider", ""), ("requested_model", "model", ""), ("timeout_seconds", "timeout", " s"))
+
+
+def _describe_call(reply: dict) -> str:
+  return ", ".join(f"{name} {reply[key]}{unit}" for key, name, unit in _CALL_FIELDS if reply.get(key))
+
+
 # The agent passes on these two statuses of the remote provider. Fixed texts: the provider's own can quote the key.
 _REMOTE_REJECTIONS = {
   401: "The remote LLM provider rejected REMOTE_LLM_API_KEY",
@@ -232,9 +240,10 @@ class _RedMeshLlmAgentMixin(object):
 
         final = details.get("detail") if isinstance(details, dict) else None
         final = final if isinstance(final, dict) else {}
+        used = {key: final[key] for key, _name, _unit in _CALL_FIELDS if final.get(key)}
         # The agent's HTTP front answers 504 without a code when its own limit ends the call.
         if response.status_code == 504:
-          return self._llm_timeout_error(final.get("limit_seconds"))
+          return {**self._llm_timeout_error(final.get("limit_seconds")), **used}
         if response.status_code == 409 and final.get("code") == LLM_PROVIDER_CHANGED:
           return {
             "error": LLM_PROVIDER_CHANGED, "detail": "The LLM provider changed during the analysis",
@@ -243,12 +252,12 @@ class _RedMeshLlmAgentMixin(object):
         if final.get("detail") == REMOTE_KEY_MISSING:
           return {
             "error": REMOTE_KEY_MISSING, "detail": "The LLM agent has no usable REMOTE_LLM_API_KEY",
-            "status": "config_error",
+            "status": "config_error", **used,
           }
         if final.get("detail") == REMOTE_PROVIDER_STATUS and response.status_code in _REMOTE_REJECTIONS:
           return {
             "error": REMOTE_PROVIDER_STATUS, "detail": _REMOTE_REJECTIONS[response.status_code],
-            "status": "provider_request_error", "http_status": response.status_code,
+            "status": "provider_request_error", "http_status": response.status_code, **used,
           }
 
         result = {
@@ -256,6 +265,7 @@ class _RedMeshLlmAgentMixin(object):
           "status": "api_error",
           "details": details,
           "http_status": response.status_code,
+          **used,
         }
         if response.status_code in _NON_RETRYABLE_HTTP_STATUSES:
           result["status"] = "api_request_error"
@@ -310,19 +320,21 @@ class _RedMeshLlmAgentMixin(object):
 
     if isinstance(result, dict) and "error" in result:
       status = result.get("status")
+      call = _describe_call(result)
+      call = f" ({call})" if call else ""
       if status == "connection_error":
         self.P(f"LLM Agent API not reachable at {url}", color='y')
       elif status == "timeout":
-        self.P("LLM Agent API request timed out", color='y')
+        self.P(f"LLM Agent API request timed out{call}", color='y')
       elif self._is_non_retryable_llm_error(result):
         provider_status = result.get("provider_status")
         detail = result.get("details")
         suffix = f" (provider_status={provider_status})" if provider_status else ""
-        self.P(f"LLM Agent API request rejected{suffix}: {result.get('error')}", color='y')
+        self.P(f"LLM Agent API request rejected{suffix}: {result.get('error')}{call}", color='y')
         if detail:
           self.Pd(f"LLM Agent API rejection details: {detail}")
       else:
-        self.P(f"LLM Agent API call failed: {result.get('error')}", color='y')
+        self.P(f"LLM Agent API call failed: {result.get('error')}{call}", color='y')
       return result
     return result
 
@@ -472,22 +484,30 @@ class _RedMeshLlmAgentMixin(object):
     address = self._get_llm_agent_address()
     agent, model_name, output_limits, scan_summary = {}, "", (), {}
     response_format = None
-    logged_model = None
+    call_timeout = None  # of the last call that named it
+    logged = None
 
     def log_effective_config():
-      # Of the values in the line, only the model can change after the status read: a later reply may name another.
-      nonlocal logged_model
-      if model_name != logged_model:
-        logged_model = model_name
+      # After the status read, a reply may name another model or timeout: the card can be edited at any time.
+      nonlocal logged
+      used = agent
+      if call_timeout not in (None, agent.get("timeout_seconds_effective")):
+        sources = agent.get("value_sources")
+        used = {
+          **agent, "timeout_seconds_effective": call_timeout, "timeout_seconds_requested": None,
+          "value_sources": {**(sources if isinstance(sources, dict) else {}), "timeout_seconds": "reply"},
+        }
+      if (model_name, call_timeout) != logged:
+        logged = (model_name, call_timeout)
         self._log_llm_effective_config(
-          job_id, agent=agent, model=model_name, output_limits=output_limits,
+          job_id, agent=used, model=model_name, output_limits=output_limits,
           scan_summary=scan_summary, ignored=ignored,
         )
 
     def raw_chat_call(messages: list, max_tokens: int, temperature: float) -> str:
       """Adapter — turns the LLM Agent /chat HTTP response into the
       raw assistant content string generate_exec_summary expects."""
-      nonlocal model_name
+      nonlocal model_name, call_timeout
       payload = {
         "messages": messages,
         "max_tokens": max_tokens,
@@ -506,20 +526,25 @@ class _RedMeshLlmAgentMixin(object):
         deadline=deadline,
         **({"before_provider_call": before_provider_call} if before_provider_call is not None else {}),
       )
-      if not isinstance(response, dict) or "error" in response:
+      reply = response if isinstance(response, dict) else {}
+      # Only a successful reply names the local model. For a remote call the name is the one the agent
+      # sent, which may have been edited since the status read.
+      failed = not isinstance(response, dict) or "error" in response
+      model_key = "model" if not failed and agent["provider"] == PROVIDER_PATH_LOCAL else "requested_model"
+      model_name = str(reply.get(model_key) or model_name)
+      call_timeout = reply.get("timeout_seconds") or call_timeout
+      if failed:
         status = response.get("status") if isinstance(response, dict) else "invalid_response"
         error = response.get("error") if isinstance(response, dict) else "invalid response"
         detail = response.get("detail") if isinstance(response, dict) else None
         upstream_status = (response.get("upstream_status", response.get("http_status"))
                            if isinstance(response, dict) else None)
-        message = f"LLM Agent API {status}: {error}; HTTP status {upstream_status}; {detail}"
+        call = _describe_call(reply)
+        call = f"; {call}" if call else ""
+        message = f"LLM Agent API {status}: {error}; HTTP status {upstream_status}{call}; {detail}"
         if error in FINAL_LLM_CODES:
           raise LlmCallError(error, message)
         raise RuntimeError(message)
-      # Only a reply names the local model. A remote reply names the model the agent sent, which may have
-      # been edited since the status read.
-      model_key = "model" if agent["provider"] == PROVIDER_PATH_LOCAL else "requested_model"
-      model_name = str(response.get(model_key) or model_name)
       log_effective_config()
       choices = response.get("choices") or []
       if not choices:

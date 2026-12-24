@@ -876,7 +876,8 @@ class LlmCallTests(unittest.TestCase):
         result = _make_plugin(inference_env=server.env).chat(messages=MESSAGES)
 
         self.assertEqual((result["status_code"], result["error"]), (504, {
-          "code": "llm_call_timeout", "detail": result["error"]["detail"], "limit_seconds": None}))
+          "code": "llm_call_timeout", "detail": result["error"]["detail"], "limit_seconds": None,
+          "provider": "local", "timeout_seconds": 540}))
 
   def test_success_reply_with_a_cut_body_is_a_failed_request(self):
     with _stub_llm(mode="cut") as server:
