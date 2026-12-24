@@ -419,7 +419,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         self.assertEqual(self._kept(recommendation_summary=[text]).sections.recommendation_summary, (text,))
 
   def test_a_remark_that_opens_with_it_is_stays_after_a_removed_claim(self):
-    for remark in ("It is also worth noting that SMB signing is disabled.",
+    for remark in ("It is also worth noting that SMB signing is disabled.", "It is clear that SMB signing is disabled.",
                    "It is possible to reach the admin console without a VPN."):
       with self.subTest(remark=remark):
         result = self._kept(overall_posture=f"Telnet was compromised. {remark}")

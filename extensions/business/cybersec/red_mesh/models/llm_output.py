@@ -107,9 +107,18 @@ _CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*(?:yet|a
 # compromised".
 # Only there, or "it accepts default credentials and the host was compromised" would lose what backs it.
 _NEW_SUBJECT_RE = re.compile(r"(?:\band\b|,)\s*(?=(?:(?!and\b)[\w-]+\s+){1,4}?(?:was|were|is|are|has|have)\b)", re.I)
+_COORDINATE_RE = re.compile(r",|\band\b", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
 _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
                   "vnc", "snmp", "ldap", "imap", "pop3", "dns", "couchdb", "elasticsearch", "memcached", "influxdb", "rsync")
+# Services joined as one subject or object of the claim, "FTP and SSH were compromised": each needs its own finding.
+_SERVICE = rf"\b(?:postgresql|{'|'.join(_SERVICE_NAMES)})\b(?:\s+(?:service|server)s?)?"
+_JOINED = rf"{_SERVICE}(?:\s*(?:,\s*(?:and\s+)?|\band\s+|&\s*)(?:the\s+)?{_SERVICE})+"
+# After a list that is the object: no verb of its own, or the last name is the subject of the next statement.
+_NOT_A_SUBJECT = rf"(?!(?:\s*(?:,|and\b|&)\s*(?:the\s+)?{_SERVICE})*\s+(?:is|are|was|were|has|have|remains?)\b)"
+_JOINED_CLAIM_RE = re.compile(
+  rf"({_JOINED})(?:\s+(?:authentication|auth|logins?))?\s+(?:was|were|is|are|has been|have been)\s+(?:(?:\w+ly|also|both)\s+){{0,2}}(?:compromised|bypassed)\b"
+  rf"|\b(?:compromised|bypassed)\s+(?:both\s+)?(?:the\s+)?({_JOINED}){_NOT_A_SUBJECT}", re.I)
 # What a finding must say to back an access or compromise claim; "FTP without TLS" does not.
 _ACCESS_CLAIM_SUPPORT_RE = re.compile(
   r"default credential|arbitrary credential|anonymous|unauthenticated|authentication bypass|auth bypass|"
@@ -121,7 +130,7 @@ _MISSING_AUTH_RE = re.compile(
   r"default community", re.I)
 _AUTH_BYPASS_RE = re.compile(
   r"\bbypass\w*\s+(?:(?:the|any|its|all)\s+)?(?:\w+\s+)?(?:auth(?:entication)?|login)\b"
-  r"|\b(?:auth(?:entication)?|login)\s+(?:can\s+be\s+|is\s+)?bypass", re.I)
+  r"|\b(?:auth(?:entication)?|login)\s+(?:(?:can|could)\s+be\s+|(?:is|was|were|has\s+been)\s+)?bypass", re.I)
 # The sections the claim check reads, and so the only ones a claim is removed from.
 _CLAIM_CHECKED_FIELDS = (
   "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
@@ -740,7 +749,7 @@ def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | N
         continue
       if field_name in _STATED_ONLY_FIELDS and not _plainly_stated(clause):
         continue
-      if not _claim_is_backed(clause, certain):
+      if not all(_claim_is_backed(part, certain) for part in (clause, *_claim_parts(clause, claimed))):
         return clause
   return None
 
@@ -754,12 +763,27 @@ def _plainly_stated(clause: str) -> bool:
   return bool(statement) and not _SUPPOSED_RE.search(clause.strip()[:statement.start()])
 
 
-def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
-  ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(clause)}
-  lowered = clause.lower()
+def _named_services(text: str) -> set[str]:
+  lowered = text.lower()
   services = {n for n in _SERVICE_NAMES if re.search(rf"\b{n}\b", lowered)}
   if "postgresql" in lowered:
     services.add("postgres")
+  return services
+
+
+def _claim_parts(clause: str, claimed: str) -> list[str]:
+  """The parts of `clause` between commas and "and" that claim something and name their own port or service. Each
+  needs its own backing besides the clause's, so a finding on one service does not back a claim about another."""
+  kind = " authentication bypass" if _AUTH_BYPASS_RE.search(clause) else ""
+  joined = [name + kind for m in _JOINED_CLAIM_RE.finditer(re.sub(r"[*_`]+", "", claimed)) for name in _named_services(m[1] or m[2])]
+  return joined + [part for part in _COORDINATE_RE.split(claimed)
+                   if _COMPROMISE_RE.search(part) and (_PORT_RE.search(part) or _named_services(part))]
+
+
+def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
+  ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(clause)}
+  lowered = clause.lower()
+  services = _named_services(clause)
   auth_only = bool(_AUTH_BYPASS_RE.search(clause)) and "compromis" not in lowered
 
   def backs(f):
@@ -811,7 +835,7 @@ _PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (
 # A sentence that opens like this speaks of the one before it, so it goes when that one goes.
 _POINTS_BACK_RE = re.compile(
   # "It is worth noting that SMB ..." opens a remark of its own.
-  r"\W*(?!it is (?:also )?(?:worth (?:noting|mentioning)|important to note) that (?!(?:this|these|those|it|they)\b))(?!it is possible to\b)"
+  r"\W*(?!it is (?:also )?(?:worth (?:noting|mentioning)|important to note|clear|evident) that (?!(?:this|these|those|it|they)\b))(?!it is possible to\b)"
   r"(?:as a result|as such|consequently|therefore|thus|hence|"
   r"(?:this|these|that|those|it)\s+(?:also\b|(?:\w+\s+)?(?:is|are|was|were|means|indicates|suggests|allows|makes|"
   r"increases|compounds|poses|represents|highlights|exposes|leaves|enables|creates|could|can|may|might|would|will|"

@@ -4370,6 +4370,22 @@ class TestPhase3Archive(unittest.TestCase):
     self.assertNotIn("top_findings", archive_dict["ui_aggregate"])  # the only HIGH was closed
     self.assertEqual([f["finding_id"] for f in archive_dict["passes"][0]["findings"]], ["f1a", "f1b"])
 
+  def test_archive_masks_model_text_of_older_passes_and_leaves_the_stored_ones(self):
+    """A pass stored with a password in model text is not copied as is into the new archive."""
+    Plugin = self._get_plugin_class()
+    plugin, job_specs, stored_passes, _ = self._build_archive_plugin()
+    text = "The password is Walnut9833x."
+    stored_passes[0].update(quick_summary=text, llm_analysis=text,
+                            llm_report_sections={"conclusion": text, "recommendation_summary": [text]})
+    before = deepcopy(stored_passes[0])
+
+    Plugin._build_job_archive(plugin, "test-job", job_specs)
+
+    archived = plugin.r1fs.add_json.call_args[0][0]
+    self.assertNotIn("Walnut9833x", json.dumps(archived["passes"]))
+    self.assertEqual(archived["passes"][0]["findings"], before["findings"])
+    self.assertEqual(stored_passes[0], before)
+
   def test_duplicate_archive_finalization_reuses_existing_cid(self):
     """Retrying finalization after prune is harmless and writes no artifact."""
     Plugin = self._get_plugin_class()
