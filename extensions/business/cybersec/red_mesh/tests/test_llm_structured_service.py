@@ -613,7 +613,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
 
   def test_an_abbreviation_does_not_end_a_removed_sentence(self):
     for claim in (
-      "Harden logins (e.g. MFA) to prevent compromise.",
+      "Logins without a second factor (e.g. MFA) were compromised.",
       "Hosts can be compromised through weak services, e.g. Telnet.",
       "Attackers bypass the login, i.e. the form.",
       "Compare exposure vs. full compromise.",
