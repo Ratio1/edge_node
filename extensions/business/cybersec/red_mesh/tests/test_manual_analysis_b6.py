@@ -139,7 +139,7 @@ def test_the_checked_snapshot_reaches_the_preparation_step():
   ("Act now. Login works with admin:admin; the host is compromised.", "Act now.",
    {"ok": True, "errors": [], "warnings": [
      {"code": "unsupported_claim_removed", "field": "conclusion",
-      "message": "Login works with admin:***; the host is compromised."}]}),
+      "message": "Not quoted: the sentence may hold a credential."}]}),
 ))
 def test_the_worker_stores_removed_claims_and_nothing_for_a_clean_report(conclusion, kept, validation):
   reply = {
