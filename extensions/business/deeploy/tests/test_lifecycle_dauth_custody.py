@@ -2049,10 +2049,6 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
             primary._advance_deployment_operation(move)
           self.assertEqual(self.state.public[key], predecessor)
       saved_restore = move["restore_publication"]
-      old_restore = dict(saved_restore, revision=move["target_revision"])
-      primary.bc.sign(old_restore)  # Simulate the same artifact persisted by the older coordinator.
-      move["restore_publication"] = old_restore
-      primary._save_operation(move)
       uploads = self.state.blobs.uploads
     with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
       with self.assertRaises(DeploymentCustodyError):
@@ -2080,7 +2076,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     successor = self.move(["B"], "after-restore-publication")
     self.assertGreater(successor["target_revision"], restored_pointer["revision"])  # Future edits allocate from the visible pointer.
 
-  def test_upgraded_finalization_recovers_legacy_publication_without_reupload(self):
+  def test_upgraded_finalization_recovers_legacy_restore_without_reupload(self):
+    self.test_upgraded_finalization_recovers_legacy_publication_without_reupload(restoring=True)
+
+  def test_upgraded_finalization_recovers_legacy_publication_without_reupload(self, restoring=False):
     self.admit()
     self.finalize(self.operation())
     original = self.coordinator
@@ -2093,9 +2092,22 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     primary._advance_deployment_operation(move)
     report(self.state, move, "retire", "stopped")
     primary._advance_deployment_operation(move)
-    report(self.state, move, "deploy", "ready")
-    primary._advance_deployment_operation(move)
-    config = primary._load_operation_plan(move)["configs"]["B"]
+    if restoring:
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "deploy", "failed")
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "deploy", "stopped")
+      primary._advance_deployment_operation(move)
+      primary._advance_deployment_operation(move)
+      report(self.state, move, "restore", "ready")
+      primary._advance_deployment_operation(move)
+      config = primary._load_operation_plan(move)["previous_configs"]["A"]
+      intent = "restore_publication"
+    else:
+      report(self.state, move, "deploy", "ready")
+      primary._advance_deployment_operation(move)
+      config = primary._load_operation_plan(move)["configs"]["B"]
+      intent = "deploy_publication"
     canonical = primary._recursively_sort_pipeline_data(primary.extract_invariable_data_from_pipeline(config))
     pointer = dict(job_id="7", revision=move["target_revision"], operation_id=move["operation_id"],
                    coordinator="primary", deleted=False, plan_cid=move["plan_cid"],
@@ -2103,10 +2115,12 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     primary.bc.sign(pointer)  # Simulate the older coordinator publishing without saving its pointer in the operation.
     primary._deployment_secret_request("commit", move, pointer=pointer)
     uploads = self.state.blobs.uploads
-    self.assertNotIn("deploy_publication", move)
+    self.assertNotIn(intent, move)  # Released writers had no saved publication intent.
     primary._advance_deployment_operation(move)
-    self.assertEqual(move["outcome"], "succeeded")
-    self.assertEqual(move["deploy_publication"], pointer)
+    self.assertEqual(move["outcome"], "failed" if restoring else "succeeded")
+    if restoring:
+      self.assertEqual(move["recovery"], "completed")
+    self.assertEqual(move[intent], pointer)
     self.assertEqual(self.state.blobs.uploads, uploads)
 
   def test_missing_unpublished_copy_can_be_reuploaded_after_restart(self):

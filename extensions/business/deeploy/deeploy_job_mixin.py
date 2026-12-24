@@ -252,13 +252,6 @@ class _DeeployJobMixin:
         # Recovery may see this pointer only after a restart or delayed replication.
         operation[field] = pointer
         self._save_operation(operation)
-    elif (superseding_deploy and pointer.get("revision") == operation["target_revision"]
-          and matches_placement_publication(self, operation, pointer, "restore")):
-      # Upgrade a persisted restore that could not replace the same-generation deploy without changing its artifact.
-      pointer = dict(pointer, revision=generation)
-      self.bc.sign(pointer, add_data=True, use_digest=True)
-      operation[field] = pointer
-      self._save_operation(operation)
     retry_upload = {"report_unreadable_publication": True} if (replacing or guarded) and not resume_only else {}
     if first_send:
       # Only the first dispatch can prove that a signed pre-write refusal leaves no earlier send in doubt.
