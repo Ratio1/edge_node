@@ -17,6 +17,7 @@ from ..constants import (
   RUN_MODE_SINGLEPASS,
 )
 from ..credential_redaction import redact_credential_text
+from .secrets import job_llm_secrets
 from ..mixins.report import get_host_aggregated_report
 from ..models import (
   AggregatedScanData,
@@ -994,6 +995,7 @@ def maybe_finalize_pass(owner):
             ) is not None:
               raise _AnalysisDenied(_ANALYSIS_DENIED_MESSAGE)
             executor = owner._get_manual_analysis_executor()
+            job_secrets = job_llm_secrets(owner, job_id, job_config)
             # RM-108 phase 5: _execution_operation_allowed above already required a binding.
             provider_options = {
               "before_provider_call": partial(
@@ -1014,6 +1016,7 @@ def maybe_finalize_pass(owner):
                 if isinstance(job_config, dict) else None
               ),
               **provider_options,
+              **({"job_secrets": job_secrets} if job_secrets else {}),
             )
             owner._automatic_analysis_state = {
               "job_id": job_id,

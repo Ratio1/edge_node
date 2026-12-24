@@ -1,6 +1,7 @@
 from copy import deepcopy
 import os
 
+from ..llm_secret_mask import KnownSecrets, collect_secrets
 from ..models import JobConfig
 from ..repositories import ArtifactRepository
 from ..graybox.models.target_config import (
@@ -403,6 +404,22 @@ def persist_job_config_with_secrets(
 
   job_config_cid = _artifact_repo(owner).put_job_config(persisted_config, show_logs=False)
   return persisted_config, job_config_cid
+
+
+def job_llm_secrets(owner, job_id: str, job_config) -> KnownSecrets:
+  """The credentials this job was configured with, to be masked in model requests and replies.
+
+  The values stay in this process. A secret that cannot be read must not cost the analysis: the masks
+  then rest on what the report itself names.
+  """
+  if not isinstance(job_config, dict):
+    return KnownSecrets()
+  try:
+    return collect_secrets(job_config, resolve_job_config_secrets(
+      owner, job_config, include_secret_metadata=False, expected_job_id=job_id))
+  except Exception as exc:
+    owner.P(f"[LLM-MASK] configured secrets of job {job_id} unavailable: {type(exc).__name__}", color='y')
+    return collect_secrets(job_config)
 
 
 def resolve_job_config_secrets(
