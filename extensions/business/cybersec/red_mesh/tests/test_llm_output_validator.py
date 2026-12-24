@@ -31,6 +31,7 @@ from extensions.business.cybersec.red_mesh.models.llm_output import (
   LlmReportSections,
   ValidationIssue,
   ValidationResult,
+  remove_unsupported_compromise_claims,
   validate_llm_output,
 )
 
@@ -471,6 +472,54 @@ class TestUnsupportedCompromiseClaim(unittest.TestCase):
   def test_confidence_reason_survives_the_writer_compaction(self):
     (compact,) = self._compact(self.FTP_ARBITRARY)
     self.assertEqual(compact["confidence_reason"], "banner_only")
+
+
+class TestClaimWording(unittest.TestCase):
+
+  def _claims(self, **sections):
+    output = LlmReportSections.from_dict(sections)
+    return [i for i in validate_llm_output(output, findings=[]).issues if i.code == "unsupported_compromise_claim"]
+
+  def test_a_negation_does_not_cross_a_comma_or_and(self):
+    for text in ("Without authentication, attackers compromised the host.",
+                 "The host was not patched and was compromised.", "The host was fully com\u00adpromised."):
+      with self.subTest(text=text):
+        self.assertTrue(self._claims(overall_posture=text))
+    for text in ("The host was not compromised.", "No evidence that the host was compromised.",
+                 "The host was not accessed or compromised."):
+      with self.subTest(text=text):
+        self.assertFalse(self._claims(overall_posture=text))
+
+  def test_the_other_report_sections_lose_stated_claims_only(self):
+    claim = "The host was fully compromised."
+    output = LlmReportSections.from_dict({
+      "background_draft": f"An external scan. {claim}",
+      "strategic_roadmap": {"near_term": [claim, "Test for authentication bypass."], "mid_term": ["Add MFA."]},
+      "coverage_gaps": [claim, "Bypass of the login filter was not tested."],
+      "out_of_scope": [claim],
+    })
+    self.assertEqual({i.field for i in validate_llm_output(output, findings=[]).issues
+                      if i.code == "unsupported_compromise_claim"},
+                     {"background_draft", "strategic_roadmap", "coverage_gaps", "out_of_scope"})
+    kept, _ = remove_unsupported_compromise_claims(output, [])
+    self.assertEqual(kept.background_draft, "An external scan.")
+    self.assertEqual(kept.strategic_roadmap,
+                     {"near_term": ("Test for authentication bypass.",), "mid_term": ("Add MFA.",), "long_term": ()})
+    self.assertEqual(kept.coverage_gaps, ("Bypass of the login filter was not tested.",))
+    self.assertEqual(kept.out_of_scope, ())
+
+  def test_the_background_keeps_no_claim_that_another_section_loses(self):
+    claim = "Attackers can bypass authentication."
+    output = LlmReportSections.from_dict(
+      {"background_draft": f"An external scan. {claim}", "overall_posture": f"Risk is high. {claim}"})
+    kept, _ = remove_unsupported_compromise_claims(output, [])
+    self.assertEqual((kept.background_draft, kept.overall_posture), ("An external scan.", "Risk is high."))
+
+  def test_a_hidden_password_does_not_keep_the_lead_of_a_removed_claim(self):
+    output = LlmReportSections.from_dict(
+      {"conclusion": "Review the logs. Attackers using root:Zq7fern! Then bypass it."})
+    kept, _ = remove_unsupported_compromise_claims(output, [])
+    self.assertEqual(kept.conclusion, "Review the logs.")
 
 
 if __name__ == "__main__":

@@ -374,6 +374,25 @@ class TestPostponedAnalyze(unittest.TestCase):
     self.assertNotIn("QmExpected", str(result))
     self.assertNotIn("QmExpected", str(plugin.P.call_args_list))
 
+  def test_a_manual_rerun_leaves_no_reason_of_an_earlier_failure(self):
+    for failed in (True, False):
+      with self.subTest(failed=failed):
+        plugin = MagicMock()
+        plugin._get_job_from_cstore.return_value = {
+          "job_id": "job-1", "job_revision": 7, "pass_reports": [{"pass_nr": 1, "report_cid": "QmExpected"}],
+        }
+        plugin.r1fs.get_json.return_value = {
+          "pass_nr": 1, "llm_failed": True, "llm_failure_reason": "execution_authority_denied",
+        }
+        plugin.r1fs.add_json.return_value = None
+        state = {"job_id": "job-1", "job_revision": 7, "pass_nr": 1, "report_cid": "QmExpected",
+                 "target": "example.test", "num_workers": 1}
+        PentesterApi01Plugin._finalize_manual_analysis(
+          plugin, state, _ManualAnalysisOutcome(sections=_valid_remote_sections(), failed=failed))
+        stored = plugin.r1fs.add_json.call_args.args[0]
+        self.assertNotIn("llm_failure_reason", stored)
+        self.assertEqual(stored.get("llm_failed"), True if failed else None)
+
   def test_manual_finalization_rejects_detected_prewrite_race(self):
     current_job = {
       "job_id": "job-1",

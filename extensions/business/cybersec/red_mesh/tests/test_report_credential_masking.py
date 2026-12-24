@@ -377,5 +377,50 @@ class TestMaskReportCredentials(unittest.TestCase):
     self.assertEqual(split["b"], "bob:***")
 
 
+class TestWordings(unittest.TestCase):
+
+  def test_clock_times_and_ipv6_addresses_are_no_passwords(self):
+    for text in ("Login ended at 03:14.) Data was not lost.", "Login ended at 03:14:07.\u201d Then it closed.",
+                 "The password was changed at 14:05.", "The login filter [2001:db8::15]:22 is open.",
+                 "The account server fe80::1%eth0 answers on 2001:db8:0:1::/64."):
+      with self.subTest(text=text):
+        self.assertEqual(mask(text), text)
+
+  def test_a_url_password_holding_a_quote_is_masked(self):
+    out = mask('The URL ftp://guest:Ab"cd12x@10.0.0.5/ is scripted.')
+    self.assertEqual(out, "The URL ftp://guest:***@10.0.0.5/ is scripted.")
+
+  def test_further_realistic_wordings_hide_the_password(self):
+    for text in ("svc_backup / {} gives a shell.", "The service accepts john.doe:{}.",
+                 "Credentials: admin : {}.", "The password turned out to be {}.",
+                 "The password was changed from {} to Cedar_5521.", "The password was changed from Cedar_5521 to {}.",
+                 "The default password of {} was never rotated.",
+                 "Parola contului de administrator este {}.", "Parola administratorului este {}.",
+                 "Parola administratorului de baze de date este {}.", "{} este parola.",
+                 "Parola a fost schimbat\u0103 din Cedar_5521 \u00een {}.", "Parola a fost schimbata din {} in Cedar_5521.",
+                 "Parole g\u0103site: Cedar_5521, {} \u0219i Maple_3307.", "Parole precum {} sunt slabe."):
+      with self.subTest(text=text):
+        out = mask(text.format("Walnut_9833"))
+        self.assertNotIn("Walnut_9833", out)
+        self.assertNotIn("Cedar_5521", out)
+
+  def test_ordinary_text_beside_login_words_stays(self):
+    for text in ("Parola: obligatorie", "The login token grants user:read scope.",
+                 "The account check reads root/shadow.", "The login service on sso:9000 answers.",
+                 "The login flow between frontend / backend is logged.",
+                 "Each login request / response pair is logged."):
+      with self.subTest(text=text):
+        self.assertEqual(mask(text), text)
+
+  def test_an_id_or_version_hidden_once_stays_where_the_report_repeats_it(self):
+    for value in ("MS17-010", "OpenSSH_8.2p1"):
+      with self.subTest(value=value):
+        out = mask_report_object({"a": f"The password: {value}", "b": f"Patch {value} now."})
+        self.assertEqual(out["b"], f"Patch {value} now.")
+
+  def test_invisible_characters_do_not_hide_a_password_word(self):
+    self.assertNotIn("Velvet99x", mask("The pass\u00adword is Velvet99x."))
+
+
 if __name__ == "__main__":
   unittest.main()

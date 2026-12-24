@@ -69,11 +69,11 @@ _OPENING = r"(?:\\?[\"'`“‘„«‹(\[{<*]){0,3}"
 # one cannot make the search quadratic.
 _NAMED_PAIR_RE = re.compile(
   r"(?i)\b(?:credentials?|creds|log[- ]?in|logged in|authenticated?)\b(?:\s+(?:pair|of|with|as|using|accepted))?"
-  r"\s*(?:[:=]\s*)?[\"'`“‘(*]{0,4}(?P<user>[^\s:\"'`“‘(*/]{1,64}):(?![/\s])(?P<secret>[^\s\"'`”’<>]{1,128})")
+  r"\s*(?:[:=]\s*)?[\"'`“‘(*]{0,4}(?P<user>[^\s:\"'`“‘(*/]{1,64}):(?![/\s])(?P<secret>[^\s\"'`”’<>]+)")
 _URL_PAIR_RE = re.compile(r"://(?P<user>[^/@\s:\"']{0,64}):(?P<secret>[^/@\s\"']{1,128})@")
 # `name=value` is a value. `name: value` is often prose, so there the value must be quoted or distinct.
 _ASSIGNED_RE = re.compile(
-  rf"(?i)(?P<label>{_LABEL})[\"']?\s*(?P<sep>[=:])\s*(?P<quote>[\"'`]?)(?P<secret>[^\s\"'`&;,<>]{{1,128}})")
+  rf"(?i)(?P<label>{_LABEL})[\"']?\s*(?P<sep>[=:])\s*(?P<quote>[\"'`]?)(?P<secret>[^\s\"'`&;,<>]+)")
 _TOKEN_RES = (
   re.compile(r"\b(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b"),
   re.compile(r"(?i)\bauthorization[\"']?\s*:\s*[\"']?(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"),
@@ -87,7 +87,8 @@ _VERSION_RE = re.compile(r"(?i)v?\d+(?:\.\d+)+(?:[-+~]?[a-z0-9])*")
 
 def _distinct(value: str) -> bool:
   mixed = any(c.isalpha() for c in value) and any(not c.isalpha() for c in value)
-  return len(value) >= 20 or (len(value) >= 8 and mixed)
+  signed = any(c.isdigit() for c in value) and any(not c.isalnum() and not c.isspace() for c in value)
+  return len(value) >= 20 or mixed and (len(value) >= 8 or len(value) >= 6 and signed)
 
 
 def _spellings(value: str) -> set[str]:

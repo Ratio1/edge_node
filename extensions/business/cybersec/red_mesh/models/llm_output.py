@@ -49,7 +49,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..credential_redaction import _UNMASKED_PAIR, mask_report_object
+from ..credential_redaction import BAD_CHARS, _UNMASKED_PAIR, mask_report_object
 
 
 # ---------------------------------------------------------------------
@@ -86,8 +86,11 @@ _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{3,7}\b", re.I)
 
 # RM-269 B: "compromised" / "bypass" claims need a certain finding on the same port or service.
 _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
+# The words between a negation and the claim do not cross a comma or "and": "not patched and was compromised".
+_GAP = r"(?:[^\w,;]+(?!and\b)\w+)"
 _NEGATED_COMPROMISE_RE = re.compile(
-  r"\b(?:not|no|never|without|cannot|can't|nor|neither|\w+n't)\b(?:\W+\w+){0,3}?\W+(?:compromis|bypass)", re.I)
+  rf"\b(?:no\s+(?:evidence|indications?|signs?|proof)\s+(?:that|of){_GAP}{{0,6}}?"
+  rf"|(?:not|no|never|without|cannot|can't|nor|neither|\w+n't){_GAP}{{0,3}}?)[^\w,;]+(?:compromis|bypass)", re.I)
 # A closing quote or bracket after the stop stays with the sentence it closes.
 _SENTENCE_SPLIT_RE = re.compile(
   r"(?<=[.!?…])\s+|(?<=[.!?…][\"'”’»)\]*_`])\s+|(?<=[.!?…][\"'”’»)\]*_`]{2})\s+|(?<=[.!?…][”»])(?=[A-Z])|\n+")
@@ -107,7 +110,12 @@ _ACCESS_CLAIM_SUPPORT_RE = re.compile(
 # The sections the claim check reads, and so the only ones a claim is removed from.
 _CLAIM_CHECKED_FIELDS = (
   "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
+  "background_draft", "strategic_roadmap", "coverage_gaps", "out_of_scope",
 )
+# These speak of what to test or what was not tested, so only a claim stated as done counts there.
+_STATED_ONLY_FIELDS = ("strategic_roadmap", "coverage_gaps", "out_of_scope")
+_STATED_CLAIM_RE = re.compile(r"\b(?:compromised|bypassed)\b", re.I)
+_BULLET_FIELDS = ("recommendation_summary", "strategic_roadmap")
 
 # What a required section says when removal empties it: true of any report, with no finding facts.
 _EMPTY_SECTION_TEXT = {
@@ -201,21 +209,24 @@ class LlmReportSections:
     raw_roadmap = d.get("strategic_roadmap") or {}
     if not isinstance(raw_roadmap, dict):
       raw_roadmap = {}
-    roadmap = {
-      bucket: tuple(_str_list(raw_roadmap.get(bucket)))
-      for bucket in ROADMAP_BUCKETS
-    }
+    def text(value):  # an invisible character must not split a claim or a password word
+      return BAD_CHARS.sub("", str(value))
+
+    def texts(value):
+      return tuple(text(item) for item in _str_list(value))
+
+    roadmap = {bucket: texts(raw_roadmap.get(bucket)) for bucket in ROADMAP_BUCKETS}
     # Masked before anything reads it, so that no check, quote or cut ever holds a password.
     return cls(**mask_report_object(dict(
-      executive_headline=str(d.get("executive_headline", "")),
-      background_draft=str(d.get("background_draft", "")),
-      overall_posture=str(d.get("overall_posture", "")),
-      recommendation_summary=tuple(_str_list(d.get("recommendation_summary"))),
+      executive_headline=text(d.get("executive_headline", "")),
+      background_draft=text(d.get("background_draft", "")),
+      overall_posture=text(d.get("overall_posture", "")),
+      recommendation_summary=texts(d.get("recommendation_summary")),
       strategic_roadmap=roadmap,
-      attack_chain_narratives=tuple(_str_list(d.get("attack_chain_narratives"))),
-      coverage_gaps=tuple(_str_list(d.get("coverage_gaps"))),
-      out_of_scope=tuple(_str_list(d.get("out_of_scope"))),
-      conclusion=str(d.get("conclusion", "")),
+      attack_chain_narratives=texts(d.get("attack_chain_narratives")),
+      coverage_gaps=texts(d.get("coverage_gaps")),
+      out_of_scope=texts(d.get("out_of_scope")),
+      conclusion=text(d.get("conclusion", "")),
       model=str(d.get("model", "")),
       generated_at=str(d.get("generated_at", "")),
       prompt_version=str(d.get("prompt_version", "")),
@@ -608,7 +619,7 @@ def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dic
     # read once per section: once per claim would be quadratic
     for withheld in [_may_hold_credential(" ".join(_section_items(output, field_name)))]
     for _, _, unit in _field_units(output, field_name)
-    for clause in [_rejected_clause(unit, certain)] if clause is not None
+    for clause in [_rejected_clause(unit, certain, field_name)] if clause is not None
   ]
 
 
@@ -618,12 +629,14 @@ def _certain_findings(findings: list[dict] | None) -> list[dict]:
 
 def _section_items(output: LlmReportSections, field_name: str) -> tuple[str, ...]:
   value = getattr(output, field_name)
+  if isinstance(value, dict):
+    return tuple(item for bucket in ROADMAP_BUCKETS for item in value.get(bucket, ()))
   if isinstance(value, str):
     return (value,)
   return tuple(value or ())
 
 
-def _rejected_clause(unit: str, certain: list[dict]) -> str | None:
+def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | None:
   """The first clause of `unit` the check rejects, or None.
 
   Each sentence and unwrapped line is read alone, so a neighbour cannot back or negate a claim. The whole unit is
@@ -633,6 +646,8 @@ def _rejected_clause(unit: str, certain: list[dict]) -> str | None:
   for piece in (*sentences, " ".join(unit.split())):
     for clause in _CLAUSE_SPLIT_RE.split(piece):
       if not _COMPROMISE_RE.search(clause) or _NEGATED_COMPROMISE_RE.search(_AFFIRMING_RE.sub(",", clause)):
+        continue
+      if field_name in _STATED_ONLY_FIELDS and not _STATED_CLAIM_RE.search(clause):
         continue
       if not _claim_is_backed(clause, certain):
         return clause
@@ -699,13 +714,16 @@ _JOINING = (r"(?:,|\b(?i:a|an|the|of|to|and|or|via|with|by|on|in|for|from|throug
             r"its|their|as|at|into|de|la|în|cu|și|sau|prin|pe|din)\b)")
 # A line break is a wrap when the next line starts in lower case, or this one ends in a comma or a joining word.
 # Any other break ends a sentence, so one line does not back a claim on the next.
-_WRAP_RE = re.compile(rf"({_JOINING})[ \t]*\n\s*|(?<![.!?…:;])[ \t]*\n[ \t]*(?=[a-z])")
+# A run of spaces is read once, from its start: a try at each of its positions is quadratic.
+_WRAP_RE = re.compile(rf"({_JOINING})[ \t]*\n\s*|(?<![.!?…:; \t])[ \t]*\n[ \t]*(?=[a-z])")
 _OPEN_END_RE = re.compile(rf"{_JOINING}\s*$")
 # Across items only a joining word shows that a sentence goes on.
 _NEXT_ITEM_RE = re.compile(r"\s*(?:and|or|but|to|by|which|that|with|via|of)\b")
 _STOPPED_RE = re.compile(rf"[.!?…:;]{_CLOSERS}$")
 _PAIR_SHAPE_RE = re.compile(_UNMASKED_PAIR)
 _STOP_CONTEXT_CHARS = 256
+# "... root:***. Then bypass it": the second half is no sentence of its own, so no hidden password ends one here.
+_GOES_ON_RE = re.compile(r"then\b[^.!?\n]{0,40}?\b(?:it|them)\b", re.I)
 _ENDS_IN_MASK_RE = re.compile(r"\*\*\*[\"'”’»)\]*_`]{0,4}$")
 _PASSWORD_WORD_RE = re.compile(r"\b(?:passw(?:or)?d|pwd|passphrase)\b", re.I)
 
@@ -812,6 +830,8 @@ def _sentences(paragraph: str):
       continue
     # The words before the stop: reading the whole paragraph at every stop is quadratic.
     before = paragraph[max(0, stop.start() - _STOP_CONTEXT_CHARS):stop.start()]
+    if _ENDS_IN_MASK_RE.search(before) and _GOES_ON_RE.match(paragraph, stop.end()):
+      continue
     if not _sure_end(before) or stop.group(1).isupper() and _BEFORE_CAPITAL_SHORT_FORM_RE.search(before):
       continue
     end = len(paragraph[:stop.end()].rstrip())
@@ -852,7 +872,7 @@ def _field_units(output: LlmReportSections, field_name: str) -> list[tuple[int, 
   cut into sentences."""
   return [(index, separator, text)
           for index, item in enumerate(_section_items(output, field_name))
-          for separator, text in _units(item, field_name != "recommendation_summary")]
+          for separator, text in _units(item, field_name not in _BULLET_FIELDS)]
 
 
 def _introduces(text: str) -> bool:
@@ -953,12 +973,12 @@ def remove_unsupported_compromise_claims(
   for field_name in _CLAIM_CHECKED_FIELDS:
     items = _section_items(output, field_name)
     units = _field_units(output, field_name)
-    cut = [_rejected_clause(text, certain) is not None for _, _, text in units]
+    cut = [_rejected_clause(text, certain, field_name) is not None for _, _, text in units]
     if not any(cut):
       continue
     _spread_cuts(units, cut)
 
-    kept = []
+    kept, kept_at = [], set()
     for index, item in enumerate(items):
       mine = [(separator, text, dropped) for (at, separator, text), dropped in zip(units, cut) if at == index]
       warnings.extend(
@@ -973,6 +993,7 @@ def remove_unsupported_compromise_claims(
         item = item.strip()
       if _has_content(item):
         kept.append(item)
+        kept_at.add(index)
     if not kept:
       warnings.append(ValidationIssue(
         SEVERITY_WARNING, SECTION_EMPTIED_BY_REMOVAL,
@@ -981,7 +1002,16 @@ def remove_unsupported_compromise_claims(
       ))
       if field_name in _EMPTY_SECTION_TEXT:  # a required section: a report is not lost to the claim rule
         kept = [_EMPTY_SECTION_TEXT[field_name]]
-    changes[field_name] = " ".join(kept) if isinstance(getattr(output, field_name), str) else tuple(kept)
+    value = getattr(output, field_name)
+    if isinstance(value, dict):  # each bucket keeps what is left of its own entries
+      remaining, at = iter(kept), 0
+      changes[field_name] = {}
+      for bucket in ROADMAP_BUCKETS:
+        end = at + len(value.get(bucket, ()))
+        changes[field_name][bucket] = tuple(next(remaining) for index in range(at, end) if index in kept_at)
+        at = end
+    else:
+      changes[field_name] = " ".join(kept) if isinstance(value, str) else tuple(kept)
   return replace(output, **changes), tuple(warnings)
 
 

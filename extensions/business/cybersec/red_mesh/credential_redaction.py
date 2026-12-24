@@ -165,7 +165,9 @@ _PLAIN_WORDS = _words(
   "fara fi fiecare foarte fost goala hashuri implicita implicite in inca intr intro la le lipsa lipseste mai mult "
   "necesara nu o ori orice pe pentru politica poate prea prin resetare reutilizare reutilizata sa sau schimbare "
   "schimbat schimbata se si simpla slaba slabe slabire stocare stocata stocate sub sunt text clar toate trebuie un "
-  "unei unor unui utilizator utilizatori")
+  "unei unor unui utilizator utilizatori "
+  "backend frontend request response read write obligatorie obligatoriu optionala descoperite folosite gasite "
+  "identificate precum")
 
 # Matched at the end of a token, so that glued text (`user/password`, `DB_PASSWORD`, `{"x":"password`) still counts.
 _PASSWORD_WORD_RE = re.compile(r"(?<![a-z:])(?:password|passwords|passwd|pwd|passphrase|passcode|"
@@ -178,7 +180,9 @@ _CUE_RE = re.compile(
   r"(?i)credential|\bcreds\b|\blog(?:s|ged|ging)?[- ]?[io]n\b|password|passwd|\bpwd\b|passphrase|parol|account|"
   r"authenticat|autentific|\bsign(?:s|ed|ing)?[- ]?in\b|compromis|bypass|\bcont(?:ul|uri|urile)?\b|date(?:le)? de acces")
 # Up to the last `@` before the next URL, so a password may hold `/`, `?` or `#`. A port before a path is none.
-_URL_PASSWORD_RE = re.compile(r"(://[^\s/:@\"']*:)(?!\*\*\*@|\d{1,5}[/?#])(?:(?!://)[^\s\"'])+(?=@)")
+# A quote belongs to the password only when more of it follows; elsewhere it closes a string around the URL.
+_URL_PASSWORD_RE = re.compile(
+  r"(://[^\s/:@\"']*:)(?!\*\*\*@|\d{1,5}[/?#])(?:(?!://|[\"'](?![\w!$%^&*#@-]))\S)+(?=@)")
 # A key that holds a secret but is also an ordinary word: its value is hidden only when it looks like a secret.
 _KEYED_SECRET_RE = re.compile(
   r"(?i)((?<![a-z])(?:secret|token|api[_ -]?key)[\"'`*_]{0,3}(?:\s*[:=]|\s+(?:is|was|este))\s*[\"'`*(\[]{0,3})"
@@ -212,10 +216,11 @@ _SERVICES = _words("ssh ftp sftp telnet http https smtp smb rdp mysql postgres p
                    "ldap imap pop3 tls ssl")
 # Right sides of a pair that name who may do something, not a password.
 _GROUPS = _words("wheel staff sudo adm daemon nogroup nobody www-data shadow docker")
+_SCOPES = _words("read write")  # `user:read`
 _PRODUCTS = _SERVICES | _words("nginx apache openssh openssl php tomcat mariadb memcached elasticsearch node python "
                                "alpine ubuntu debian jenkins grafana kibana elastic oracle")
 _SERVICE_PORTS = frozenset((21, 22, 23, 25, 53, 80, 110, 143, 161, 389, 443, 445, 465, 587, 993, 995, 1433, 1521,
-                            3000, 3306, 3389, 5000, 5432, 5672, 5900, 6379, 8000, 8080, 8443, 9200, 11211, 27017))
+                            3000, 3306, 3389, 5000, 5432, 5672, 5900, 6379, 8000, 8080, 8443, 9200, 11211, 27017, 9000, 9090, 9443))
 _HOST_RE = re.compile(
   r"(?i)(?:\d{1,3}\.){3}\d{1,3}|localhost|[\w.-]+\.(?:com|net|org|io|local|lan|internal|corp|test|example|invalid|ro|"
   r"eu|de|fr|uk|us|gov|edu|info|dev|app|cloud|py|js|ts|java|php|go|rb|conf|cfg|yml|yaml|json|xml|html|txt|log|sh)")
@@ -232,6 +237,16 @@ _NUMERIC_USER_RE = re.compile(r"[\d.-]+(?:[Tt]\d\d)?|\d+[smhd]")
 _NUMERIC_VALUE_RE = re.compile(r"[\d:.,+-]+[Zz]?|\d+[smhd]")
 _VERSION_VALUE_RE = re.compile(r"(?i)v?\d+\.\d[\w.+-]*|latest|alpine")
 # A value that is all mask. A query string or the rest of a compact JSON object may follow it.
+# Never a password: a clock time, an IPv6 address.
+_CLOCK_RE = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?[Zz]?(?![\w!@#$%^&*])")
+_IPV6_RE = re.compile(r"[\da-fA-F]{0,4}(?::[\da-fA-F]{0,4}){2,}(?:%\w+)?(?![\w!@#$%^&*])")
+# `Walnut_9833` beside an account such as `svc_backup` or `john.doe` needs no other sign of a login.
+_SHAPED_RE = re.compile(r"[A-Z][a-z]{3,}[_@#+!$%&*]?\d{3,}[!@#$%&*?]*")
+_HANDLE_RE = re.compile(r"[a-z]+(?:[._][a-z0-9]+)+")
+# What a password is changed from and to.
+_CHANGE_WORDS = _words("changed modificat modificata reset rotated schimbat schimbata updated")
+# What hidden once is still no password where the report repeats it: a bulletin id, a product version.
+_PRODUCT_ID_RE = re.compile(r"(?i)MS\d{2}-\d{3}|(?:[a-z]+[_/-])?v?\d+(?:\.\d+)+(?:[-+~_]?[a-z0-9])*")
 _IS_MASK_RE = re.compile(r"\*{3,}(?:&[\w.\[\]-]+=.*|\\*[\"'][,}\]:].*)?")
 _ID_RE = re.compile(r"(?i)CVE-\d{4}-\d+|CWE-\d+|CAPEC-\d+|GHSA(?:-\w{4}){3}")
 # A quoted text that holds one of these is a quoted sentence, not a password with spaces.
@@ -387,7 +402,7 @@ def _not_a_pair(user, secret):
       return True
   if name in _PRODUCTS and _VERSION_VALUE_RE.fullmatch(secret):
     return True
-  if secret.lower() in _GROUPS:
+  if secret.lower() in _GROUPS | _SCOPES:
     return True
   if name in _ACCOUNTS:
     return False
@@ -442,6 +457,8 @@ class _Masker:
     """Replace the core of token `i` from `offset` on."""
     token = self.tokens[i]
     if self.done(i) or _settled(token.core[offset:]) or _ID_RE.fullmatch(token.core[offset:]) or _is_key(token):
+      return
+    if _CLOCK_RE.match(token.core) or _IPV6_RE.match(token.text.lstrip(_LEADING)):
       return
     start = token.start + len(token.head)
     core, tail = token.core, token.tail
@@ -522,7 +539,8 @@ class _Masker:
       return
     option = (glued or self.word(i - 1) in _OPTION_USERS) and not (user.isdigit() and bare.isdigit())
     if not option:
-      if not (self.cue or user.lower() in _ACCOUNTS or _strong_secret(bare.rstrip(_MARK_CHARS))):
+      if not (self.cue or user.lower() in _ACCOUNTS or _strong_secret(bare.rstrip(_MARK_CHARS))
+              or _HANDLE_RE.fullmatch(user) and _SHAPED_RE.fullmatch(bare.rstrip(_MARK_CHARS))):
         return
       value = bare.rstrip(_MARK_CHARS + ".,;")
       if secret != "(empty" and _not_a_pair(user, bare.rstrip("*_`") or bare):
@@ -545,6 +563,8 @@ class _Masker:
       return
     value = bare.rstrip(_MARK_CHARS)
     if self.word(i + 1) in ("access", "privileges", "rights", "accounts", "account", "level", "users", "roles"):
+      return
+    if value.lower() in _GROUPS:  # `root/shadow`
       return
     if _plain(value) in ("login", "panel", "console", "page", "index", "dashboard", "users", "config", "api", "group"):
       return
@@ -584,6 +604,10 @@ class _Masker:
     if not value or not value.core or token.stops:
       return
     secret = value.core.strip(_MARK_CHARS) or value.core
+    if separator.text == ":":  # `Credentials: admin : X`
+      if self.cue and name in _ACCOUNTS and _looks_secret(secret) and not secret.isdigit():
+        self.hide(j)
+      return
     if separator.text.strip("*_`") == "/":
       if name in _ACCOUNTS:
         wanted = not (_is_ordinary(secret) and secret.lower() not in _ACCOUNTS)
@@ -597,7 +621,7 @@ class _Masker:
         _USER_RE.fullmatch(name) and not _is_ordinary(name) and name not in _PRODUCTS | _GROUPS
         and not (_prose_like(secret) or secret.lower() in _PRODUCTS | _GROUPS | _ACCOUNTS or secret.isdigit())
         and (self.introduced(i) or _looks_secret(secret) or any(c.isdigit() or c == "_" for c in name))
-        and _CUE_RE.search(self.sentence(i)))
+        and (_SHAPED_RE.fullmatch(secret) and _HANDLE_RE.fullmatch(name) or _CUE_RE.search(self.sentence(i))))
       if secret.lower() in _GROUPS or name not in _ACCOUNTS and secret.lower() in _PRODUCTS | {"password", "parola"}:
         wanted = False
       if wanted and not _TECHNICAL_RE.fullmatch(secret):
@@ -681,6 +705,7 @@ class _Masker:
       return
     led = bool({self.word(i - 1), self.word(i - 2)} & {"with", "using", "cu", "via"})
     linked = article = False
+    romanian = word.word.lstrip("-").startswith("parol")
     j, limit = i + 1, i + 8
     while j < limit and self.token(j):
       token = self.tokens[j]
@@ -693,13 +718,18 @@ class _Masker:
       if token.text in (":", "=", "->", "=>", "→", "-", "–", "—", "|"):
         strong = True
       elif not token.head and here in ("is", "was", "are", "were", "este", "e", "era", "sunt", "remains", "equals",
-                                       "being", "to", "as", "set", "changed", "reads"):
+                                       "being", "to", "as", "set", "changed", "reads", "turned"):
         linked = True
-      elif not token.head and (linked and here in ("be", "been", "found", "confirmed", "observed", "known", "la")):
+      elif not token.head and here in _CHANGE_WORDS and self.word(j + 1) in ("from", "din"):
+        pass  # `a fost schimbata din X`
+      elif not token.head and here in ("from", "din") and self.word(j - 1) in _CHANGE_WORDS:
+        self.hide_change(j + 1)
+        return
+      elif not token.head and (linked and here in ("be", "been", "found", "confirmed", "observed", "known", "la", "out")):
         pass
       elif not token.head and here == "fost":  # `parola a fost setată la X`
         linked, article = True, False
-      elif not token.head and here in ("such", "like", "including", "namely"):  # `passwords such as X`
+      elif not token.head and here in ("such", "like", "including", "namely", "precum"):  # `passwords such as X`
         linked = True
       elif not token.head and here in ("which", "that", "implicita", "implicit", "currently", "still", "also", "now", "just", "simply", "literally", "inca",
                                        "setata", "value", "string", "word"):
@@ -712,10 +742,18 @@ class _Masker:
         j += 1
         continue
       elif not (strong or linked) and here in ("for", "of", "on", "pentru", "al", "a", "lui", "contului", "contul", "de"):
-        j = self.skip_owner(j)
-        if j is None:
+        owner, value = self.skip_owner(j), self.token(j + 1)
+        if here == "of" and self.word(i - 1) in ("default", "factory") and value and (  # `the default password of X`
+            _SHAPED_RE.fullmatch(value.core)
+            or owner is None and _looks_secret(value.core) and not _HOST_LABEL_RE.fullmatch(value.core)):
+          owner = j + 1
+        if owner is None:
           return
-        linked = True
+        j, linked = owner, True
+        continue
+      elif (not (strong or linked) and romanian and token.core.isalpha() and token.core.islower()
+            and (owner := self.skip_owner(j)) is not None):
+        j, linked = owner, True  # `parola administratorului este X`
         continue
       else:
         break
@@ -744,7 +782,6 @@ class _Masker:
       end, quoted, phrase = None, False, core
     ordinary = all(_is_ordinary(part) or bool(_TECHNICAL_RE.fullmatch(part)) for part in phrase.split())
     # A Romanian word with diacritics or an adjective ending, and no sign of a secret, is prose.
-    romanian = word.word.lstrip("-").startswith("parol")
     ordinary = ordinary or not secretive and not quoted and (
       any(c in "ăâîșşțţ" for c in core.lower()) or romanian and core.lower().endswith(_ROMANIAN_ENDINGS))
     if strong:
@@ -770,6 +807,19 @@ class _Masker:
       else:
         self.hide(j)
     self.hide_listed(j)
+
+  def hide_change(self, k):
+    """`changed from X to Y`: both are passwords."""
+    while self.word(k) in _ARTICLES:
+      k += 1
+    for k in (k, k + 2):
+      token = self.token(k)
+      if not token or not token.core:
+        return
+      if _looks_secret(token.core) or not _prose_like(token.core):
+        self.hide(k)
+      if token.stops or self.word(k + 1) not in ("to", "in", "la", "cu"):
+        return
 
   def skip_owner(self, j):
     """Pass `for <account>` after a password word: the index of what links to the value, or of a value that follows
@@ -856,7 +906,14 @@ def _mask_tables(text, found):
 
 
 def _mask_text(text, about_access, found):
-  """One string through every rule. `found` collects what was hidden."""
+  """One string through every rule, without the invisible characters that would split a word. A string in which
+  nothing is found stays as it was. `found` collects what was hidden."""
+  visible = BAD_CHARS.sub("", text)
+  masked = _mask_visible(visible, about_access, found)
+  return text if masked == visible else masked
+
+
+def _mask_visible(text, about_access, found):
 
   def whole(match):
     found.add(match[0][len(match[1]):])
@@ -891,7 +948,7 @@ def _repeats_of(found):
   for value in found:
     value = value.strip(_MARK_CHARS + ".,;:!?")
     if (6 <= len(value) <= 128 and "***" not in value and _looks_secret(value)
-        and not (_ID_RE.fullmatch(value) or _HOST_RE.fullmatch(value) or _HOST_LABEL_RE.fullmatch(value)
+        and not (_ID_RE.fullmatch(value) or _PRODUCT_ID_RE.fullmatch(value) or _HOST_RE.fullmatch(value) or _HOST_LABEL_RE.fullmatch(value)
                  or re.fullmatch(r"[^:]+:\d{1,5}", value))):
       values.add(value)
   if not values:

@@ -518,5 +518,16 @@ class TestRequestsAndReplies(unittest.TestCase):
     self.assertEqual(outcome.sections["executive_headline"], "uses ***")
 
 
+class TestLongAndShortSecrets(unittest.TestCase):
+
+  def test_a_long_token_in_scanned_text_is_masked_whole(self):
+    token = "a1B2" * 50
+    out = mask_scan_data(f"token={token} end", config_secrets({}))
+    self.assertEqual(out, "token=*** end")
+
+  def test_a_short_configured_password_with_signs_is_masked_anywhere(self):
+    self.assertEqual(mask_scan_data("Welcome Ab3!xy", _config(official_password="Ab3!xy")), "Welcome ***")
+
+
 if __name__ == "__main__":
   unittest.main()
