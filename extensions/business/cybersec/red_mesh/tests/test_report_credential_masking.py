@@ -222,6 +222,10 @@ EXACT = (
   ("curl -u mallory:wonder https://host/x", "curl -u mallory:*** https://host/x"),
   ("Run it with --user mallory:wonder now.", "Run it with --user mallory:*** now."),
   ("mysql -u root -pwonderland", "mysql -u root -p***"),
+  # login methods, not a pair; a real default pair stays masked
+  ("SSH accepted password / publickey as login methods.", "SSH accepted password / publickey as login methods."),
+  ("The server accepted user / password authentication only.", "The server accepted user / password authentication only."),
+  ("SSH accepted admin / password.", "SSH accepted admin / ***."),
   ("sshpass -p wonderland ssh root@10.0.0.5", "sshpass -p *** ssh root@10.0.0.5"),
   ("tool --password wonderland --verbose", "tool --password *** --verbose"),
   ("tool --pass=wonderland", "tool --pass=***"),

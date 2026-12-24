@@ -262,6 +262,8 @@ _PROSE_ENDINGS = ("ed", "ing", "ly", "ment", "tion", "sion", "ies", "ity", "ance
 # Adjective and participle endings, read only after a Romanian password word.
 _ROMANIAN_ENDINGS = ("ata", "ate", "ita", "ite", "uta", "iva", "ive", "toare", "bila", "bile", "ica", "ice")
 _WEAK_PASSWORDS = _words("password root test manager")  # ordinary words that are also common passwords
+# Names of login methods: two of them after "accepted" say how one may log in, not who did with what.
+_LOGIN_METHODS = _words("password publickey keyboard-interactive none user username authentication")
 # Words that announce `name / secret` when the name is not a known account.
 _PAIR_LEADS = _words("account login credentials creds as pair user acces cont contul")
 _OPTION_USERS = _words("-u --user --username")
@@ -626,6 +628,9 @@ class _Masker:
         self.hide(j)
       return
     if separator.text.strip("*_`") == "/":
+      if (name in _LOGIN_METHODS and secret.lower() in _LOGIN_METHODS
+          and lead & {"accepted", "accepts"}):
+        return
       if name in _ACCOUNTS:
         wanted = not (_is_ordinary(secret) and secret.lower() not in _ACCOUNTS)
       elif self.cue and _USER_RE.fullmatch(name):
