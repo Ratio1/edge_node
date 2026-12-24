@@ -463,6 +463,19 @@ class TestUnsupportedCompromiseClaim(unittest.TestCase):
     self.assertIn("unsupported_compromise_claim", self._codes(
       "SSH is not compromised, but FTP on port 21 is compromised.", self.SSH_DEFAULT))
 
+  def test_each_clause_beside_a_negated_one_is_judged_alone(self):
+    for text in ("SSH was not compromised, and FTP was compromised.",
+                 "SSH was not compromised and FTP was compromised.",
+                 "SSH was not compromised, and the FTP server was compromised.",
+                 "SSH was not compromised, yet FTP was compromised.",
+                 "SSH was not compromised, although FTP was compromised."):
+      with self.subTest(text=text):
+        self.assertIn("unsupported_compromise_claim", self._codes(text, self.SSH_DEFAULT))
+    for text in ("SSH is not yet compromised.", "SSH was not compromised or bypassed.",
+                 "SSH accepts default credentials, and it was compromised."):
+      with self.subTest(text=text):
+        self.assertNotIn("unsupported_compromise_claim", self._codes(text, self.SSH_DEFAULT))
+
   def test_a_service_name_does_not_back_a_claim_about_another_port(self):
     self.assertIn("unsupported_compromise_claim", self._codes("SSH on port 2222 was compromised.", self.SSH_DEFAULT))
 
@@ -518,7 +531,8 @@ class TestClaimWording(unittest.TestCase):
                  "Attackers bypassed the VPN gateway.", "The login filter has been bypassed.",
                  "Confirmed compromise of the mail server.",
                  "The scan confirmed an authentication bypass on port 443.",
-                 "The scan confirmed authentication bypass on port 443.", "SSH was not compromised, and FTP was compromised."):
+                 "The scan confirmed authentication bypass on port 443.",
+                 "The scan confirmed an SSH authentication bypass.", "SSH was not compromised, and FTP was compromised."):
       with self.subTest(text=text):
         self.assertEqual({i.field for i in self._claims(**self._sections(text))}, set(self.STATED_ONLY))
 
