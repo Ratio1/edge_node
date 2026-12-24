@@ -283,6 +283,15 @@ class StructuredReportAdapterTests(unittest.TestCase):
     self.assertEqual(len(removal_logs), 1)
     self.assertFalse(any("compromised" in line for line in owner._logs), owner._logs)
 
+  def test_dropped_value_is_not_logged_as_an_unsupported_claim(self):
+    content = {**json.loads(_valid_llm_response_content()), "coverage_gaps": ["Phishing.", 7]}
+    owner = _FakeOwner(chat_response={"choices": [{"message": {"content": json.dumps(content)}}]})
+    out = _run(owner, job_id="j1", findings=[{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}],
+               aggregated_report={})
+    self.assertEqual([w["code"] for w in out["validation"]["warnings"]], ["section_value_dropped"])
+    self.assertEqual([line for line in owner._logs if "LLM report of job" in line],
+                     ["Non-text values left out of the LLM report of job j1: coverage_gaps"])
+
   def test_clean_report_stores_no_validation(self):
     owner = _FakeOwner(chat_response={"choices": [{"message": {"content": _valid_llm_response_content()}}]})
     out = _run(owner, job_id="j1", findings=[{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}],

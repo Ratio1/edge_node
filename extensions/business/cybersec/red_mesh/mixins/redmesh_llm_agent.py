@@ -18,7 +18,7 @@ from urllib3.exceptions import ReadTimeoutError
 from ..credential_redaction import mask_log_excerpt, mask_report_credentials, mask_report_object
 from ..llm_input_builder import build_llm_input
 from ..llm_secret_mask import mask_llm_request, mask_secrets, probe_secrets
-from ..models.llm_output import removal_validation
+from ..models.llm_output import SECTION_VALUE_DROPPED, removal_validation
 from ..services.config import (
   DEFAULT_LLM_AGENT_CONFIG,
   configured_layers,
@@ -646,8 +646,13 @@ class _RedMeshLlmAgentMixin(object):
     elif removals := removal_validation(result.validation):
       sections["validation"] = removals
       # Names the sections only: the removed text belongs in the stored report, not in the node's log.
-      fields = ", ".join(sorted({w["field"] for w in removals["warnings"]}))
-      self.P(f"Unsupported claims removed from the LLM report of job {job_id}: {fields}", color='y')
+      logged_fields = {}
+      for warning in removals["warnings"]:
+        what = ("Non-text values left out of" if warning["code"] == SECTION_VALUE_DROPPED
+                else "Unsupported claims removed from")
+        logged_fields.setdefault(what, set()).add(warning["field"])
+      for what, fields in logged_fields.items():
+        self.P(f"{what} the LLM report of job {job_id}: {', '.join(sorted(fields))}", color='y')
     # Everything stored or served from this report (sections, warnings, errors) passes both masks here: the job's
     # secrets by exact match, then whatever the text itself shows as a password.
     return mask_report_object(mask_secrets(sections, secrets))
