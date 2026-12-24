@@ -216,6 +216,17 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertEqual(result["scan_summary"]["open_ports"], 1)
     self.assertEqual(result["usage"]["total_tokens"], 15)
 
+  def test_analyze_scan_sends_and_returns_no_password_the_text_shows(self):
+    plugin = _make_plugin()
+    reply = _Response(payload={"choices": [{"message": {"content": "The password is Cedar5521x."}}]})
+
+    with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.post", return_value=reply) as post:
+      result = plugin.analyze_scan(scan_results={"findings": [
+        {"title": "Leak", "severity": "HIGH", "description": "The password is Velvet99x."}]})
+
+    self.assertNotIn("Velvet99x", str(post.call_args))
+    self.assertEqual(result["content"], "The password is ***.")
+
   def test_analyze_scan_keeps_contract_with_remote_provider_metadata(self):
     plugin = _make_plugin(llm_provider="remote", api_key="deepseek-secret")
 

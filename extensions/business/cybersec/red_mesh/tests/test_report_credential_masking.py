@@ -389,6 +389,9 @@ class TestWordings(unittest.TestCase):
   def test_a_password_that_only_opens_like_a_clock_time_is_masked(self):
     self.assertEqual(mask("The password is 12:30:Vex9q for the account."), "The password is *** for the account.")
 
+  def test_a_superscript_digit_after_a_password_option_does_not_raise(self):
+    self.assertEqual(mask("The client displayed -p \u00b2."), "The client displayed -p \u00b2.")
+
   def test_a_quoted_passphrase_in_a_password_column_is_masked(self):
     table = "| User | Password |\n| --- | --- |\n| admin | `Silver fern 2026!` |"
     self.assertEqual(mask(table), "| User | Password |\n| --- | --- |\n| admin | `***` |")

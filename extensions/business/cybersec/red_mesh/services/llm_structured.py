@@ -679,7 +679,8 @@ def generate_exec_summary(
   # The reply goes back to the provider, so only what was read from it goes: the report sections, whose passwords
   # are masked, and no other key the model added.
   previous = (mask_log_excerpt(raw) if _parse_json_payload(raw) is None
-              else _compact_json({key: value for key, value in sections.to_dict().items() if value}))
+              else _compact_json({key: value for key, value in sections.to_dict().items()
+                                    if value and key not in ("model", "generated_at", "prompt_version")}))
   messages_retry = messages + [
     {"role": "assistant", "content": previous},
     {"role": "user", "content": correction},

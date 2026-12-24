@@ -248,7 +248,7 @@ class TestRetryOnValidationFailure(unittest.TestCase):
     bad = _make_valid_response_dict()
     bad["overall_posture"] = "The password is Velvet99x."
     del bad["conclusion"]
-    nested = dict(bad, credentials={"username": "admin", "password": "Cedar5521x"})
+    nested = dict(bad, credentials={"username": "admin", "password": "Cedar5521x"}, model="The password is Cedar5521x.")
     for reply in (json.dumps(bad), "Not JSON. The password is Velvet99x.", json.dumps(nested)):
       with self.subTest(reply=reply[:8]):
         llm = _MockLlm([reply, json.dumps(_make_valid_response_dict())])
