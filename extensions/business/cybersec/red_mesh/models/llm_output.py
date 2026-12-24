@@ -90,7 +90,10 @@ _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
 _GAP = r"(?:[^\w,;]+(?!and\b)\w+)"
 _NEGATED_COMPROMISE_RE = re.compile(
   rf"\b(?:no\s+(?:evidence|indications?|signs?|proof)\s+(?:that|of){_GAP}{{0,6}}?"
-  rf"|(?:not|no|never|without|cannot|can't|nor|neither|\w+n't){_GAP}{{0,3}}?)[^\w,;]+(?:compromis|bypass)", re.I)
+  rf"|(?:not|no|never|without|cannot|can't|nor|neither|\w+n't){_GAP}{{0,3}}?)[^\w,;]+(?:compromis|bypass)"
+  # Negated after the claim. "Was not detected" is left out: a compromise can go unnoticed.
+  r"|\b(?:compromise|bypass)\s+(?:was|were|has been|is)\s+(?:not|never)\s+(?:observed|confirmed|achieved|demonstrated)\b",
+  re.I)
 # A closing quote or bracket after the stop stays with the sentence it closes.
 _SENTENCE_SPLIT_RE = re.compile(
   r"(?<=[.!?…])\s+|(?<=[.!?…][\"'”’»)\]*_`])\s+|(?<=[.!?…][\"'”’»)\]*_`]{2})\s+|(?<=[.!?…][”»])(?=[A-Z])|\n+")
@@ -122,7 +125,8 @@ _RISK_RE = re.compile(
 # In advice, neither is preventing one. "Further" presupposes one, and "failed to prevent" states one.
 _PREVENTION_RE = re.compile(
   r"(?<!\bfail to )(?<!\bfails to )(?<!\bfailed to )\b(?:prevent|avoid)(?:ing)?\s+"
-  rf"(?:(?:a|an|the|full|system|host|account|authentication|auth|{'|'.join(_SERVICE_NAMES)})\s+){{0,3}}(?:compromis|bypass)\w*", re.I)
+  rf"(?:(?:(?:a|an|the|full|system|host|account|authentication|auth|{'|'.join(_SERVICE_NAMES)})\s+){{0,3}}"
+  r"|(?:[\w-]+\s+){1,3}from\s+)(?:compromis|bypass)\w*", re.I)
 # In a recommendation, what could happen is the reason for the advice. Only a possible compromise or bypass counts: in
 # "could retry, and they bypassed it" the second part states one.
 _POSSIBLE_CLAIM = (r"(?:(?:be|been|get|have)\s+(?:\w+ly\s+)?(?:compromised|bypassed)|compromis(?:e|es|ing)"

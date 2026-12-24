@@ -404,7 +404,9 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
                      ["overall_posture", "conclusion", "attack_chain_narratives"])
 
   def test_advice_to_prevent_a_service_compromise_is_kept(self):
-    for text in ("Restrict remote access to prevent Telnet compromise.", "Require MFA to prevent authentication bypass."):
+    for text in ("Restrict remote access to prevent Telnet compromise.",
+                 "Require MFA to prevent authentication bypass.",
+                 "Enable MFA to prevent attackers from bypassing authentication."):
       with self.subTest(text=text):
         self.assertEqual(self._kept(recommendation_summary=[text]).sections.recommendation_summary, (text,))
 
@@ -418,6 +420,10 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       with self.subTest(dependent=dependent):
         got = self._kept(overall_posture=f"Risk is high. Telnet was compromised. {dependent}").sections.overall_posture
         self.assertEqual(got, "Risk is high.")
+
+  def test_a_bypass_reported_as_not_observed_is_no_claim(self):
+    text = "Authentication bypass was not observed."
+    self.assertEqual(self._kept(conclusion=text).sections.conclusion, text)
 
   def _failed_codes(self, **sections):
     _, result = _run_local(self.FINDINGS, **sections)

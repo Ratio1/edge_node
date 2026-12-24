@@ -57,7 +57,7 @@ from .constants import (
 )
 from .credential_redaction import mask_report_credentials
 from .llm_input_builder import MAX_FINDINGS_INCLUDED, build_llm_input
-from .llm_secret_mask import KnownSecrets
+from .llm_secret_mask import probe_secrets
 
 __VER__ = '0.1.0'
 
@@ -610,7 +610,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       findings=self._collect_findings_for_llm(scan_results),
       aggregated_report=scan_results,
       max_findings=max_findings,
-      secrets=KnownSecrets(),  # no job secrets here; passwords the text itself shows are still masked
+      secrets=probe_secrets(scan_results),  # no job config here: what the probes recorded and the text shows
     )
     return llm_input.to_dict()
 
