@@ -8,8 +8,9 @@ Single-purpose helper that:
      NO code path here that accepts raw aggregated_report blobs.
   3. Asks the LLM (via an injected callable) for JSON conforming
      to LlmReportSections.
-  4. Parses + validates the JSON. On error-severity validation
-     issues, retries ONCE with a corrective prompt.
+  4. Parses + validates the JSON. Unsupported compromise claims are
+     removed from it. On any other error-severity validation issue,
+     retries ONCE with a corrective prompt.
   5. On second failure, returns the documented fallback skeleton
      with error=True so the PDF generator renders an explicit
      "[AI generation failed validation]" placeholder rather than
@@ -563,7 +564,11 @@ def generate_exec_summary(
     call = llm_call
 
     def llm_call(*args):
-      return mask_secrets(call(*args), secrets)
+      raw = call(*args)
+      parsed = _parse_json_payload(raw)
+      if parsed is None:
+        return mask_secrets(raw, secrets)
+      return _compact_json(mask_secrets(parsed, secrets))  # values only: a key may read like a password
 
   messages = _build_messages_for_profile(
     profile,
@@ -624,7 +629,8 @@ def generate_exec_summary(
   # The reply goes back to the provider, so only what was read from it goes: the report sections, whose passwords
   # are masked, and no other key the model added.
   previous = (mask_log_excerpt(raw) if _parse_json_payload(raw) is None
-              else _compact_json({key: value for key, value in sections.to_dict().items() if value}))
+              else _compact_json({key: value for key, value in sections.to_dict().items()
+                                    if value and key not in ("model", "generated_at", "prompt_version")}))
   messages_retry = messages + [
     {"role": "assistant", "content": previous},
     {"role": "user", "content": correction},
@@ -1019,7 +1025,7 @@ def _attempt_chunk_once(
       )
     else:
       for bucket in ROADMAP_BUCKETS:
-        if not isinstance(roadmap.get(bucket), list):
+        if not isinstance(roadmap.get(bucket), (list, str)):
           issues.append(
             _issue(
               "error",
@@ -1143,6 +1149,8 @@ def _attempt_once(
 
   parsed = LlmReportSections.from_dict(parsed_dict)
   validation = validate_llm_output(parsed, findings=findings_for_validation, cve_summary=cve_summary)
+  # A reply whose only errors are unsupported claims is kept without them, and needs no retry.
+  parsed, validation = _drop_unsupported_claims(parsed, validation, findings_for_validation, cve_summary)
   return raw, parsed, validation, elapsed
 
 

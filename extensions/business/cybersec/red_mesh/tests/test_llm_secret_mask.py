@@ -108,6 +108,14 @@ class TestKnownSecrets(unittest.TestCase):
     ):
       self.assertNotIn(secret, mask_scan_data(text, config_secrets()), text)
 
+  def test_a_plain_password_after_a_label_or_in_a_password_column_is_blanked(self):
+    for text in ("Login page shows Password: changeme", "passwd : changeme",
+                 "| User | Password |\n| --- | --- |\n| alice | Cedar5521x |"):
+      self.assertNotRegex(mask_scan_data(text, config_secrets()), "changeme|Cedar5521x", text)
+    for text in ("Password: required", "Password: not set", "PermitEmptyPasswords: yes", "Password: disabled",
+                 "| Setting | Value |\n| --- | --- |\n| Password policy | enabled |"):
+      self.assertEqual(mask_scan_data(text, config_secrets()), text)
+
   def test_long_hostile_text_is_masked_in_linear_time(self):
     secrets = _config(official_username="qa", official_password="toor")
     spaces = " " * 200_000

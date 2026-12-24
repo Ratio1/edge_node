@@ -389,6 +389,10 @@ class TestWordings(unittest.TestCase):
   def test_a_password_that_only_opens_like_a_clock_time_is_masked(self):
     self.assertEqual(mask("The password is 12:30:Vex9q for the account."), "The password is *** for the account.")
 
+  def test_an_odd_number_after_a_password_option_does_not_raise(self):
+    self.assertEqual(mask("The client displayed -p \u00b2."), "The client displayed -p \u00b2.")
+    self.assertNotIn("7777", mask("mysql -u root -p " + "7" * 5000))
+
   def test_a_quoted_passphrase_in_a_password_column_is_masked(self):
     table = "| User | Password |\n| --- | --- |\n| admin | `Silver fern 2026!` |"
     self.assertEqual(mask(table), "| User | Password |\n| --- | --- |\n| admin | `***` |")
@@ -428,6 +432,24 @@ class TestWordings(unittest.TestCase):
   def test_invisible_characters_do_not_hide_a_password_word(self):
     self.assertNotIn("Velvet99x", mask("The pass\u00adword is Velvet99x."))
 
+
+
+class TestPairAfterAccepted(unittest.TestCase):
+
+  def test_accepted_before_a_pair_announces_a_login(self):
+    for text in ("The mail host accepted demo / Sable42! during the test.",
+                 "The mail host accepts demo:sable-harbor during the test.",
+                 "The server accepted the demo / Sable42! today."):
+      with self.subTest(text=text):
+        self.assertNotRegex(mask(text), "Sable42|sable-harbor")
+
+  def test_what_a_service_accepts_otherwise_stays(self):
+    for text in ("The server accepted TLS 1.2 / TLS 1.3.", "The server accepts GET / POST requests.",
+                 "It accepts TLSv1 / TLSv1.1 connections.", "The proxy accepted localhost:8080 as a target.",
+                 "The API accepts HTTP / HTTPS.", "The form accepts name / value input.",
+                 "The host accepted redis:7.2 clients.", "The service accepts read / write operations."):
+      with self.subTest(text=text):
+        self.assertEqual(mask(text), text)
 
 if __name__ == "__main__":
   unittest.main()

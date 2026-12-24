@@ -90,7 +90,10 @@ _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
 _GAP = r"(?:[^\w,;]+(?!and\b)\w+)"
 _NEGATED_COMPROMISE_RE = re.compile(
   rf"\b(?:no\s+(?:evidence|indications?|signs?|proof)\s+(?:that|of){_GAP}{{0,6}}?"
-  rf"|(?:not|no|never|without|cannot|can't|nor|neither|\w+n't){_GAP}{{0,3}}?)[^\w,;]+(?:compromis|bypass)", re.I)
+  rf"|(?:not|no|never|without|cannot|can't|nor|neither|\w+n't){_GAP}{{0,3}}?)[^\w,;]+(?:compromis|bypass)"
+  # Negated after the claim. "Was not detected" is left out: a compromise can go unnoticed.
+  r"|\b(?:compromise|bypass)\s+(?:was|were|has been|is)\s+(?:not|never)\s+(?:observed|confirmed|achieved|demonstrated)\b",
+  re.I)
 # A closing quote or bracket after the stop stays with the sentence it closes.
 _SENTENCE_SPLIT_RE = re.compile(
   r"(?<=[.!?…])\s+|(?<=[.!?…][\"'”’»)\]*_`])\s+|(?<=[.!?…][\"'”’»)\]*_`]{2})\s+|(?<=[.!?…][”»])(?=[A-Z])|\n+")
@@ -99,15 +102,26 @@ _AFFIRMING_RE = re.compile(
   r"\b(?:(?:no|without|beyond)\s+(?:(?:a|any|the\s+slightest)\s+)?doubt|(?:without|beyond)\s+(?:a\s+|any\s+)?question|"
   r"no\s+question\s+(?:that|but)|not\s+(?:only|just|merely|simply)|no\s+denying)\b", re.I)
 # A contrast conjunction starts a new claim: "SSH is not compromised, but FTP is compromised".
-# So does "and" before a subject of its own: "SSH was not compromised, and FTP was compromised".
-_CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*and\s+(?=[\w-]+\s+(?:was|were|is|are|has|have)\b)", re.I)
+_CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*(?:yet|although|though)\b", re.I)
+# Beside a negation, "and" or a comma before a subject of its own starts one too: "SSH was not compromised and FTP was
+# compromised".
+# Only there, or "it accepts default credentials and the host was compromised" would lose what backs it.
+_NEW_SUBJECT_RE = re.compile(r"(?:\band\b|,)\s*(?=(?:(?!and\b)[\w-]+\s+){1,4}?(?:was|were|is|are|has|have)\b)", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
 _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
-                  "vnc", "snmp", "ldap", "imap", "pop3", "dns")
+                  "vnc", "snmp", "ldap", "imap", "pop3", "dns", "couchdb", "elasticsearch", "memcached", "influxdb", "rsync")
 # What a finding must say to back an access or compromise claim; "FTP without TLS" does not.
 _ACCESS_CLAIM_SUPPORT_RE = re.compile(
   r"default credential|arbitrary credential|anonymous|unauthenticated|authentication bypass|auth bypass|"
   r"remote code execution|command execution|\brce\b|\bshell\b|compromis|takeover|full control|backdoor", re.I)
+# Findings that say a service asks for no authentication. They back a statement that authentication is bypassed, and
+# no statement that something was compromised.
+_MISSING_AUTH_RE = re.compile(
+  r"open relay|without auth|no authentication|null session|security type none|no password|trust authentication|"
+  r"default community", re.I)
+_AUTH_BYPASS_RE = re.compile(
+  r"\bbypass\w*\s+(?:(?:the|any|its|all)\s+)?(?:\w+\s+)?(?:auth(?:entication)?|login)\b"
+  r"|\b(?:auth(?:entication)?|login)\s+(?:can\s+be\s+|is\s+)?bypass", re.I)
 # The sections the claim check reads, and so the only ones a claim is removed from.
 _CLAIM_CHECKED_FIELDS = (
   "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
@@ -116,6 +130,18 @@ _CLAIM_CHECKED_FIELDS = (
 # A risk is no claim that anything happened.
 _RISK_RE = re.compile(
   r"\brisks?\s+of\s+(?:(?:a|an|the|being|further|full|system|host|account)\s+){0,2}(?:compromis|bypass)\w*", re.I)
+# In advice, neither is preventing one. "Further" presupposes one, and "failed to prevent" states one.
+_PREVENTION_RE = re.compile(
+  r"(?<!\bfail to )(?<!\bfails to )(?<!\bfailed to )\b(?:prevent|avoid)(?:ing)?\s+"
+  rf"(?:(?:(?:a|an|the|full|system|host|account|authentication|auth|{'|'.join(_SERVICE_NAMES)})\s+){{0,3}}"
+  r"|(?:[\w-]+\s+){1,3}from\s+)(?:compromis|bypass)\w*", re.I)
+# In a recommendation, what could happen is the reason for the advice. Only a possible compromise or bypass counts: in
+# "could retry, and they bypassed it" the second part states one.
+_POSSIBLE_CLAIM = (r"(?:(?:be|been|get|have)\s+(?:\w+ly\s+)?(?:compromised|bypassed)|compromis(?:e|es|ing)"
+                   r"|bypass(?:es|ing)?)\b")
+_POSSIBLE_RE = re.compile(
+  rf"\b(?:could|might|may)\b(?:(?:\s+(?!(?:was|were|is|are|has|had|did|not)\b)[\w'-]+){{0,8}}?"
+  rf"\s+(?:\w+-)?{_POSSIBLE_CLAIM})+", re.I)
 # These speak of what to do, test or leave untested, so only a plain statement that it happened counts there: "was
 # compromised" (not after "that" or "which", which describe the hosts to act on), "attackers bypassed",
 # "bypass confirmed", "confirmed a bypass", or "Confirmed compromise" opening the text.
@@ -126,7 +152,8 @@ _STATEMENT_RE = re.compile(
   r"|\b(?:attackers?|we|scanner|tester|team)\s+(?:\w+ly\s+)?(?:compromised|bypassed)\b"
   r"|\b(?:compromise|bypass)(?:\s+(?:of|on)(?:\s+(?!(?:should|must|can|could|may|might|will|would|to|be)\b)[\w-]+){1,4})?"
   r"\s+(?:(?:was|has been|is)\s+)?(?:confirmed|achieved|observed|demonstrated|succeeded)\b"
-  r"|(?:^\W*confirmed|\bconfirmed\s+(?:a|an|the)|\b(?:scan|scanner|testing|tester|assessment|team|we)\s+confirmed)\s+(?:\w+\s+)?(?:compromise|bypass)\b", re.I)
+  r"|(?:^\W*confirmed|\bconfirmed\s+(?:a|an|the)|\b(?:scan|scanner|testing|tester|assessment|team|we)\s+confirmed)"
+  r"\s+(?:\w+\s+){0,2}(?:compromise|bypass)\b", re.I)
 # What makes the statement after it a question, a condition or a possibility.
 _SUPPOSED_RE = re.compile(r"\b(?:if|whether|how|when|once|unless|in case|assuming|may|might|could|would|should|must)\b", re.I)
 _STATED_ONLY_FIELDS = ("strategic_roadmap", "coverage_gaps", "out_of_scope")
@@ -142,6 +169,7 @@ _EMPTY_SECTION_TEXT = {
 UNSUPPORTED_COMPROMISE_CLAIM = "unsupported_compromise_claim"
 UNSUPPORTED_CLAIM_REMOVED = "unsupported_claim_removed"
 SECTION_EMPTIED_BY_REMOVAL = "section_emptied_by_removal"
+SECTION_VALUE_DROPPED = "section_value_dropped"
 
 
 # ---------------------------------------------------------------------
@@ -198,6 +226,9 @@ class LlmReportSections:
   generated_at: str = ""        # ISO 8601 UTC
   prompt_version: str = ""
 
+  # Sections the model sent in a shape that could not be read; not part of the report.
+  dropped_values: tuple[str, ...] = field(default=(), compare=False)
+
   def to_dict(self) -> dict:
     return {
       "executive_headline": self.executive_headline,
@@ -222,30 +253,37 @@ class LlmReportSections:
     if not isinstance(d, dict):
       return cls()
     raw_roadmap = d.get("strategic_roadmap") or {}
+    dropped = []
     if not isinstance(raw_roadmap, dict):
-      raw_roadmap = {}
+      raw_roadmap, dropped = {}, ["strategic_roadmap"]
     def text(value):  # an invisible character must not split a claim or a password word
       return BAD_CHARS.sub("", str(value))
 
-    def texts(value):
-      return tuple(text(item) for item in _str_list(value))
+    def texts(value, field_name):
+      if isinstance(value, str):  # a local model often writes a list section as one string
+        return _string_items(mask_report_object(text(value)))  # masked whole: a split could part a password word
+      items = _str_list(value)
+      if value is not None and (not isinstance(value, (list, tuple)) or len(items) != len(value)):
+        dropped.append(field_name)
+      return tuple(text(item) for item in items)
 
-    roadmap = {bucket: texts(raw_roadmap.get(bucket)) for bucket in ROADMAP_BUCKETS}
+    roadmap = {bucket: texts(raw_roadmap.get(bucket), "strategic_roadmap") for bucket in ROADMAP_BUCKETS}
     # Masked before anything reads it, so that no check, quote or cut ever holds a password.
-    return cls(**mask_report_object(dict(
+    sections = cls(**mask_report_object(dict(
       executive_headline=text(d.get("executive_headline", "")),
       background_draft=text(d.get("background_draft", "")),
       overall_posture=text(d.get("overall_posture", "")),
-      recommendation_summary=texts(d.get("recommendation_summary")),
+      recommendation_summary=texts(d.get("recommendation_summary"), "recommendation_summary"),
       strategic_roadmap=roadmap,
-      attack_chain_narratives=texts(d.get("attack_chain_narratives")),
-      coverage_gaps=texts(d.get("coverage_gaps")),
-      out_of_scope=texts(d.get("out_of_scope")),
+      attack_chain_narratives=texts(d.get("attack_chain_narratives"), "attack_chain_narratives"),
+      coverage_gaps=texts(d.get("coverage_gaps"), "coverage_gaps"),
+      out_of_scope=texts(d.get("out_of_scope"), "out_of_scope"),
       conclusion=text(d.get("conclusion", "")),
       model=str(d.get("model", "")),
       generated_at=str(d.get("generated_at", "")),
       prompt_version=str(d.get("prompt_version", "")),
     )))
+    return replace(sections, dropped_values=tuple(dict.fromkeys(dropped)))
 
 
 def render_legacy_llm_fields(sections: dict | LlmReportSections | None) -> tuple[str | None, str | None]:
@@ -335,6 +373,26 @@ def _append_legacy_roadmap(blocks: list[str], roadmap: dict[str, tuple[str, ...]
     lines.extend(f"- {item}" for item in items)
   if lines:
     blocks.append("## Strategic Roadmap\n" + "\n".join(lines))
+
+
+_LIST_MARKER_RE = re.compile(r"\s*(?:[-*•‣◦]|\(?\d{1,2}[.)])\s+")
+# A marker after a stop or a colon starts an item inside a line.
+_INLINE_ITEM_RE = re.compile(r"(?<=[.;:!?])[ \t]+(?=(?:[-•‣◦]|\d{1,2}[.)])[ \t])")
+
+
+def _string_items(value: str) -> tuple[str, ...]:
+  """A string as list items: split on line breaks and list markers. A wrapped line stays with its item."""
+  lines = [line for line in _INLINE_ITEM_RE.sub("\n", value).split("\n") if line.strip()]
+  marked = any(_LIST_MARKER_RE.match(line) for line in lines)
+  items: list[str] = []
+  for line in lines:
+    marker = _LIST_MARKER_RE.match(line)
+    body = line[marker.end() if marker else 0:].strip()
+    if items and not marker and (marked or body[:1].islower()):
+      items[-1] = f"{items[-1]} {body}"
+    else:
+      items.append(body)
+  return tuple(items)
 
 
 def _str_list(value: Any) -> list[str]:
@@ -437,7 +495,11 @@ def validate_llm_output(
   -------
   ValidationResult
   """
-  issues: list[ValidationIssue] = []
+  issues: list[ValidationIssue] = [
+    ValidationIssue(SEVERITY_WARNING, SECTION_VALUE_DROPPED,
+                    "The model sent a value that is not text; it was left out.", field=name)
+    for name in output.dropped_values
+  ]
 
   # 1. Required-but-empty checks (errors)
   for section in required_sections:
@@ -667,15 +729,24 @@ def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | N
   """
   sentences = _SENTENCE_SPLIT_RE.split(_WRAP_RE.sub(lambda m: (m.group(1) or "") + " ", unit))
   for piece in (*sentences, " ".join(unit.split())):
-    for clause in _CLAUSE_SPLIT_RE.split(piece):
-      if (not _COMPROMISE_RE.search(_RISK_RE.sub("risk", clause))
-          or _NEGATED_COMPROMISE_RE.search(_AFFIRMING_RE.sub(",", clause))):
+    for clause in (part for whole in _CLAUSE_SPLIT_RE.split(piece)
+                   for part in (_NEW_SUBJECT_RE.split(whole) if _is_negated(whole) else (whole,))):
+      claimed = _RISK_RE.sub("risk", clause)
+      if field_name in _BULLET_FIELDS:
+        claimed = _PREVENTION_RE.sub("prevention", claimed)
+      if field_name == "recommendation_summary":
+        claimed = _POSSIBLE_RE.sub("possibility", claimed)
+      if not _COMPROMISE_RE.search(claimed) or _is_negated(clause):
         continue
       if field_name in _STATED_ONLY_FIELDS and not _plainly_stated(clause):
         continue
       if not _claim_is_backed(clause, certain):
         return clause
   return None
+
+
+def _is_negated(clause: str) -> bool:
+  return bool(_NEGATED_COMPROMISE_RE.search(_AFFIRMING_RE.sub(",", clause)))
 
 
 def _plainly_stated(clause: str) -> bool:
@@ -687,15 +758,19 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
   ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(clause)}
   lowered = clause.lower()
   services = {n for n in _SERVICE_NAMES if re.search(rf"\b{n}\b", lowered)}
+  if "postgresql" in lowered:
+    services.add("postgres")
+  auth_only = bool(_AUTH_BYPASS_RE.search(clause)) and "compromis" not in lowered
 
   def backs(f):
     title = str(f.get("title", "")).lower()
-    if not _ACCESS_CLAIM_SUPPORT_RE.search(f"{title} {f.get('description', '')}"):
+    said = f"{title} {f.get('description', '')}"
+    if not (_ACCESS_CLAIM_SUPPORT_RE.search(said) or auth_only and _MISSING_AUTH_RE.search(said)):
       return False
     asset_ports = {str(a.get("port")) for a in f.get("affected_assets") or [] if isinstance(a, dict)}
     if ports:  # a named port must match; the service name alone cannot back another port
       return bool(ports & asset_ports)
-    return any(re.search(rf"\b{n}\b", title) for n in services)
+    return any(re.search(rf"\b{n}{'(?:ql)?' if n == 'postgres' else ''}\b", title) for n in services)
 
   return any(backs(f) for f in certain)
 
@@ -735,7 +810,9 @@ _TINY_SHORT_FORMS = frozenset(("al", "ca", "cf", "no", "nr", "str", "vs"))
 _PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (r"(?<!\w)['‘](?=[\w\"“(\[*_`])", r"(?<=[^\s(\[])['’](?!\w)"))
 # A sentence that opens like this speaks of the one before it, so it goes when that one goes.
 _POINTS_BACK_RE = re.compile(
-  r"\W*(?:as a result|as such|consequently|therefore|thus|hence|"
+  # "It is worth noting that SMB ..." opens a remark of its own.
+  r"\W*(?!it is (?:also )?(?:worth (?:noting|mentioning)|important to note) that (?!(?:this|these|those|it|they)\b))(?!it is possible to\b)"
+  r"(?:as a result|as such|consequently|therefore|thus|hence|"
   r"(?:this|these|that|those|it)\s+(?:also\b|(?:\w+\s+)?(?:is|are|was|were|means|indicates|suggests|allows|makes|"
   r"increases|compounds|poses|represents|highlights|exposes|leaves|enables|creates|could|can|may|might|would|will|"
   r"remains?)\b))", re.I)
@@ -1046,5 +1123,6 @@ def remove_unsupported_compromise_claims(
 
 def removal_validation(validation: ValidationResult) -> dict | None:
   """The `validation` object stored with a kept report: its removal warnings only, None when nothing was removed."""
-  removals = tuple(i for i in validation.warnings if i.code in (UNSUPPORTED_CLAIM_REMOVED, SECTION_EMPTIED_BY_REMOVAL))
+  removals = tuple(i for i in validation.warnings if i.code in (UNSUPPORTED_CLAIM_REMOVED, SECTION_EMPTIED_BY_REMOVAL,
+                                                               SECTION_VALUE_DROPPED))
   return ValidationResult(issues=removals).to_dict() if removals else None

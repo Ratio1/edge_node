@@ -519,6 +519,17 @@ class _Masker:
       self.sign_pair(i)
       self.separated_pair(i)
 
+  def accepted_pair(self, i, name, secret):
+    """`the host accepted name / secret`: what was accepted reads as a login, not as `GET / POST` or `TLS 1.2`."""
+    j = i - 1
+    while j >= 0 and self.word(j) in _ARTICLES:
+      j -= 1
+    other = _PRODUCTS | _GROUPS
+    return (j >= 0 and self.word(j) in ("accepted", "accepts") and bool(_USER_RE.fullmatch(name))
+            and not name.isdigit() and name.lower() not in other and secret.lower() not in other
+            and not (name.isupper() and secret.isupper()) and not _prose_like(secret) and not secret.isdigit()
+            and not (_PRODUCT_ID_RE.fullmatch(secret) or _TECHNICAL_RE.fullmatch(secret)))
+
   def sign_pair(self, i):
     """`root:!?!`: a password of signs only, which reads as the punctuation after the name."""
     token = self.tokens[i]
@@ -540,7 +551,7 @@ class _Masker:
       return
     option = (glued or self.word(i - 1) in _OPTION_USERS) and not (user.isdigit() and bare.isdigit())
     if not option:
-      if not (self.cue or user.lower() in _ACCOUNTS or _strong_secret(bare.rstrip(_MARK_CHARS))
+      if not (self.cue or self.accepted_pair(i, user, bare.rstrip(_MARK_CHARS + ".,;")) or user.lower() in _ACCOUNTS or _strong_secret(bare.rstrip(_MARK_CHARS))
               or _HANDLE_RE.fullmatch(user) and _SHAPED_RE.fullmatch(bare.rstrip(_MARK_CHARS))):
         return
       value = bare.rstrip(_MARK_CHARS + ".,;")
@@ -623,6 +634,7 @@ class _Masker:
         and not (_prose_like(secret) or secret.lower() in _PRODUCTS | _GROUPS | _ACCOUNTS or secret.isdigit())
         and (self.introduced(i) or _looks_secret(secret) or any(c.isdigit() or c == "_" for c in name))
         and (_SHAPED_RE.fullmatch(secret) and _HANDLE_RE.fullmatch(name) or _CUE_RE.search(self.sentence(i))))
+      wanted = wanted or self.accepted_pair(i, token.core.strip(_MARK_CHARS), secret.rstrip(".,;"))
       if secret.lower() in _GROUPS or name not in _ACCOUNTS and secret.lower() in _PRODUCTS | {"password", "parola"}:
         wanted = False
       if wanted and not _TECHNICAL_RE.fullmatch(secret):
@@ -672,7 +684,7 @@ class _Masker:
     tool = any(t.word.strip(_MARK_CHARS) in _PASSWORD_TOOLS for t in around)
     if text == "-p":
       value = self.token(i + 1)
-      port = value and value.core.isdigit() and int(value.core) in _SERVICE_PORTS
+      port = value and len(value.core) <= 5 and value.core.isdecimal() and int(value.core) in _SERVICE_PORTS
       if value and (user or tool) and not port and not value.core.startswith("-"):
         if not self.hide_quoted(i + 1):
           self.hide(i + 1)
@@ -967,16 +979,17 @@ _PASSWORD_HINT_RE = re.compile(r"(?i)pass|pwd|parol|secret")
 
 # What directly hands over a value of any shape: `the password is X`, `password 'X'`.
 _DIRECTLY_NAMED_RE = re.compile(
-  r"(?i)(?:password|passwd|\bpwd|passphrase|parol[aă])(?:\s+(?:is|was|este)\s+|(?:\s+(?:is|was|este))?\s*[\"'`“‘]+)$")
+  r"(?i)(?:password|passwd|\bpwd|passphrase|parol[aă])(?:\s+(?:is|was|este)\s+|(?:\s+(?:is|was|este))?\s*[\"'`“‘]+|\s*:\s*)$")
 
 
 def mask_password_wording(text):
   """Mask what a password word points at, for scanned text before a model reads it. The same recogniser as for
-  model prose, without its pair and table rules, as scanned text is full of `name:value` that is no login. It is
+  model prose, without its pair rules, as scanned text is full of `name:value` that is no login. It is
   full of setting and plugin names too (`PermitEmptyPasswords yes`), so a value is hidden only when it has the shape
   of a secret or is named directly."""
   if not _PASSWORD_HINT_RE.search(text):
     return text
+  text = _mask_tables(text, set())
   masker = _Masker(text, False)
   masker.password_words()
   def secret_here(start, end):
