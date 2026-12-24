@@ -2040,7 +2040,8 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     if bundle_only:
       for invalid in (dict(deployed_custody, EE_SIGN="invalid"),
                       dict(deployed_custody, pipeline_cid="another-cid"),
-                      dict(deployed_custody, coordinator="other")):
+                      dict(deployed_custody, coordinator="other"),
+                      dict(deployed_custody, operation_id="another-operation")):
         if invalid["EE_SIGN"] != "invalid":
           self.dauth.bc.sign(invalid)  # Authentic custody metadata still needs the exact intent.
         with patch.dict(self.state.secrets, {bundle_key: invalid}):
@@ -2057,8 +2058,12 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(self.state.public[key], restored_pointer)
     self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
     self.assertEqual(self.active()["DEEPLOY_SPECS"]["current_target_nodes"], ["A"])
-    with self.assertRaises(DeploymentCustodyError):
-      primary._deployment_secret_request("commit", stale_move, pointer=deployed)
+    with patch.dict(self.state.public):
+      for slot in tuple(self.state.public):
+        if slot[0] == OPERATIONS_HKEY and self.state.public[slot]["operation_id"] == move["operation_id"]:
+          del self.state.public[slot]  # The visible same-generation restore publication must also fence stale requests by itself.
+      with self.assertRaises(DeploymentCustodyError):
+        primary._deployment_secret_request("commit", stale_move, pointer=deployed)
     self.assertEqual(self.state.public[key], restored_pointer)  # A late deploy request cannot overwrite the restoration.
     self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
 
@@ -2181,6 +2186,7 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.state.now = stalled["deadline"] + 5
     self.assertEqual(deployment_operation_phase(move), "restoring_previous")
     if terminal:
+      stalled["target_revision"] = move["target_revision"] + 1  # Losing START authority cannot depend on generation ordering.
       contender._save_operation(stalled, "retiring_previous")
       contender._end_blocked_operation(stalled, ["A"])  # The earlier STOP never got a receipt at its coordinator.
       self.assertEqual(stalled["blocked_phase"], "retiring_previous")

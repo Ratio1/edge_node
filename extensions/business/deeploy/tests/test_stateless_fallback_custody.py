@@ -665,6 +665,18 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     unrelated = dict(rows[0], previous_pipeline_cid="another-deployment")
     self.assertEqual([row["operation_id"] for row in outstanding_handoffs([unrelated, rows[1], force])[SAVED]],
                      [unrelated["operation_id"], force["operation_id"]])  # Preserve an unrelated stop on the same worker.
+    reference = pointer["operation_id"] + ":deploy"
+    tracked_source = dict(rows[0], target_revision=force["target_revision"] + 1,
+                          previous_secret_revision=reference, previous_operation_id=pointer["operation_id"])
+    tracked_force = dict(force, previous_secret_revision=reference)  # Real Force admission retains the ref and leaves previous_operation_id empty.
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs([tracked_force, tracked_source])[SAVED]],
+                     [force["operation_id"]])  # The attempts may allocate their generations in either order.
+    late = dict(tracked_source, late_handoff_stops=[SAVED])
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs([tracked_force, late])[SAVED]],
+                     [force["operation_id"]])  # A late historical receipt still leaves the Force-owned delete scope.
+    mismatched_source = dict(tracked_source, previous_operation_id="different-expected-worker-operation")
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs([tracked_force, mismatched_source])[SAVED]],
+                     [force["operation_id"], mismatched_source["operation_id"]])
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.

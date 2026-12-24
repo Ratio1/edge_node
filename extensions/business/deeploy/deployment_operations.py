@@ -400,6 +400,13 @@ def outstanding_handoffs(records):
   """
   pending = {}
   history = {row["operation_id"]: row for row in records}
+  # A signed successor can carry the exact stop even if the losing coordinator allocated a later generation.
+  projections = [row for row in history.values() if row.get("phase") == "completed" and row.get("predecessor_pointer_signature")
+                 and ((row.get("outcome") == "succeeded" and row.get("mutation") == STATELESS_REPLACEMENT
+                       and row.get("replacement_mode") == FORCE_EDIT_MODE and row.get("stateless_fallback") is True
+                       and not row.get("repair_parent") and _matches_history_publication(row, row.get("replacement_publication")))
+                      or (row.get("outcome") == "failed" and row.get("recovery") == "completed"
+                          and _matches_history_publication(row, row.get("restore_publication"))))]
   for row in sorted(history.values(), key=lambda r: (r.get("target_revision", 0), r["operation_id"])):
     if row["phase"] != "completed":
       continue
@@ -416,30 +423,15 @@ def outstanding_handoffs(records):
           pending.pop(node, None)
       if row.get("mutation") == STATELESS_REPLACEMENT:
         for node in row.get("handoff_previous_nodes", ()):
-          if (row.get("replacement_mode") == FORCE_EDIT_MODE and row.get("stateless_fallback") is True
-              and not row.get("repair_parent") and row.get("predecessor_pointer_signature")
-              and _matches_history_publication(row, row.get("replacement_publication"))):
-            # The signed Force publication carries the same old worker forward under its published placement writer.
-            pending[node] = [source for source in pending.get(node, ()) if not (
-              ended_ordinary_retirement(source) and same_retired_placement(source, row, row["handoff_previous_nodes"])
-            )]
           # A new signed move can publish before an original worker stops. Retain its exact prior binding.
           pending.setdefault(node, []).append(dict(row, blocked_phase="published_previous"))
         for node in set(row["nodes"]).intersection(row.get("unconfirmed_previous_nodes", ())):
           pending.pop(node, None)
-    if (row.get("outcome") == "failed" and row.get("recovery") == "completed" and row.get("predecessor_pointer_signature")
-        and _matches_history_publication(row, row.get("restore_publication"))):
-      for node in set(pending).intersection(row.get("previous_nodes", ())):
-        # A published restore has accounted for the former occupant on every node in its exact placement.
-        pending[node] = [source for source in pending[node] if not (
-          ended_ordinary_retirement(source) and same_retired_placement(source, row, row["previous_nodes"])
-          and json.dumps(source.get("previous_instances"), sort_keys=True) == json.dumps(row.get("previous_instances"), sort_keys=True)
-        )]
-        if not pending[node]:
-          pending.pop(node)
     if (not tracks_placement_handoff(row)
         or (row.get("error") or {}).get("code") != BLOCKED_OPERATION_ENDED):
       continue
+    if ended_ordinary_retirement(row) and any(projects_ended_retirement(row, successor) for successor in projections):
+      continue  # Retain this signed source in history while the successor accounts for its identical old worker scope.
     for node in set(row.get("unconfirmed_nodes", ())) - set(row.get("late_handoff_stops", ())):
       pending.setdefault(node, []).append(row)
   return pending
@@ -496,10 +488,41 @@ def same_retired_placement(row, successor, previous_nodes):
   return (bool(successor.get("previous_pipeline_cid"))
           and all(row.get(field) == successor.get(field) for field in (
             "job_id", "app_id", "network", "owner", "previous_pipeline_cid", "previous_revision",
-            "previous_operation_id", "previous_secret_revision",
+            "previous_secret_revision",
           ))
           and row.get("predecessor_pointer_signature") in (None, successor.get("predecessor_pointer_signature"))
           and set(row.get("previous_nodes", ())) == set(previous_nodes))  # Frozen Force nodes may use a different order.
+
+
+def projects_ended_retirement(source, successor):
+  """Check whether a published successor accounts for an ended ordinary retirement.
+
+  Parameters
+  ----------
+  source, successor : dict
+    Authenticated completed retirement and published Force edit or restore.
+
+  Returns
+  -------
+  bool
+    Whether both operations describe the same worker obligations.
+
+  Examples
+  --------
+  >>> projects_ended_retirement({}, {})
+  False
+  """
+  if successor.get("outcome") == "succeeded":
+    reference = successor.get("previous_secret_revision")
+    expected = reference.split(":", 1)[0] if isinstance(reference, str) else None
+    # Force derives the expected operation from the frozen predecessor's secret reference in handoff_retirement.
+    return (source.get("previous_operation_id") == expected and successor.get("previous_operation_id") in (None, expected)
+            and same_retired_placement(source, successor, successor.get("handoff_previous_nodes", ())))
+  instances = successor.get("previous_instances")
+  previous = successor.get("previous_nodes", ())
+  return (source.get("previous_operation_id") == successor.get("previous_operation_id")
+          and same_retired_placement(source, successor, previous) and isinstance(instances, dict) and set(instances) == set(previous)
+          and json.dumps(source.get("previous_instances"), sort_keys=True) == json.dumps(instances, sort_keys=True))
 
 
 def conflicts_with_ordinary_placement(operation, row, pointer, *, include_preparation=True):
@@ -560,6 +583,7 @@ def placement_restore_can_pass(plugin, operation, row):
   if (not operation.get("predecessor_pointer_signature") or row.get("kind") != "update"
       or row.get("mutation") not in (None, "scale_up") or not operation.get("previous_nodes")
       or row.get("predecessor_pointer_signature") != operation["predecessor_pointer_signature"]
+      or row.get("previous_operation_id") != operation.get("previous_operation_id")
       or row.get("previous_nodes") != operation["previous_nodes"]
       or not same_retired_placement(row, operation, operation["previous_nodes"])):
     return False  # Require the same signed predecessor and complete worker binding.
