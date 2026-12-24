@@ -270,6 +270,8 @@ _OPTION_USERS = _words("-u --user --username")
 _PASSWORD_TOOLS = _words("sshpass mysql mysqldump mariadb psql mongo mongosh smbclient rdesktop ldapsearch hydra medusa")
 # To these `-p` names a port.
 _PORT_OPTION_TOOLS = _words("psql smbclient ldapsearch nmap")
+# What follows a glued `-p` when it is a port, a list or a range: digits only, so `-p9Harbor42` is not one.
+_GLUED_PORTS_RE = re.compile(r"\d+(?:[-,:]\d+)*(?:/(?:tcp|udp))?\W*")
 # Never a password after `-p`: `-port`, `-protocol`, and a list or range of ports or a port mapping.
 _PORT_FLAG_RE = re.compile(r"-p(?:ort|rotocol)\b|\d{1,5}(?:[-,:]\d{1,5})+(?:/(?:tcp|udp))?")
 
@@ -702,8 +704,8 @@ class _Masker:
         if not self.hide_quoted(i + 1):
           self.hide(i + 1)
       return True
-    if (text.startswith("-p") and tool and not text.startswith("-p-") and not text[2:3].isdigit()
-        and not _PORT_FLAG_RE.match(text)):
+    if (text.startswith("-p") and tool and not text.startswith("-p-") and not _PORT_FLAG_RE.match(text)
+        and not _GLUED_PORTS_RE.fullmatch(text[2:])):
       self.option_cuts.add(self.tokens[i].start + 2)
       self.hide(i, 2 - len(self.tokens[i].head))
       return True

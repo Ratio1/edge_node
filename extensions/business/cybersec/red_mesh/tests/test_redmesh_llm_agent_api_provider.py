@@ -240,6 +240,18 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
 
     self.assertNotIn("Sable42!", str(post.call_args))
 
+  def test_analyze_scan_masks_a_recorded_probe_password_in_focus_areas_and_the_reply(self):
+    plugin = _make_plugin()
+    reply = _Response(payload={"choices": [{"message": {"content": "Sable42! still works"}}]})
+
+    with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.post", return_value=reply) as post:
+      result = plugin.analyze_scan(
+        scan_results={"service_info": {"22": {"_service_info_ssh": {"accepted_credentials": ["demo:Sable42!"]}}}},
+        focus_areas=["Check whether Sable42! still works"])
+
+    self.assertNotIn("Sable42!", str(post.call_args))
+    self.assertNotIn("Sable42!", str(result))
+
   def test_analyze_scan_keeps_contract_with_remote_provider_metadata(self):
     plugin = _make_plugin(llm_provider="remote", api_key="deepseek-secret")
 

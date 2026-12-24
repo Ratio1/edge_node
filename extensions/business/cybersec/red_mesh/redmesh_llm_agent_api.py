@@ -57,7 +57,7 @@ from .constants import (
 )
 from .credential_redaction import mask_report_credentials
 from .llm_input_builder import MAX_FINDINGS_INCLUDED, build_llm_input
-from .llm_secret_mask import probe_secrets
+from .llm_secret_mask import mask_secrets, probe_secrets
 
 __VER__ = '0.1.0'
 
@@ -1211,8 +1211,9 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     system_prompt = prompts.get(analysis_type, prompts[LLM_ANALYSIS_SECURITY_ASSESSMENT])
 
     # Add focus areas if provided
+    secrets = probe_secrets(scan_results)  # the passwords our probes saw accepted, wherever they are repeated
     if focus_areas:
-      focus_areas = [mask_report_credentials(str(area)) for area in focus_areas]
+      focus_areas = [mask_report_credentials(mask_secrets(str(area), secrets)) for area in focus_areas]
       focus_str = ", ".join(focus_areas)
       system_prompt += f"\n\nFocus your analysis on these areas: {focus_str}"
 
@@ -1271,7 +1272,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       if choices:
         content = choices[0].get("message", {}).get("content", "")
       if isinstance(content, str):
-        content = mask_report_credentials(content)
+        content = mask_report_credentials(mask_secrets(content, secrets))
 
       # Get token usage for cost tracking
       usage = response.get("usage", {})

@@ -485,7 +485,9 @@ class TestUnsupportedCompromiseClaim(unittest.TestCase):
            "affected_assets": [{"host": "h", "port": 21}]}
     for text in ("FTP allows anonymous access, and HTTPS authentication was bypassed.",
                  "FTP allows anonymous access and attackers compromised the HTTPS service.",
-                 "FTP was compromised and port 443 was compromised."):
+                 "FTP was compromised and port 443 was compromised.",
+                 "HTTPS and FTP were compromised.", "The FTP and HTTPS services were compromised.",
+                 "Attackers compromised both FTP and HTTPS."):
       with self.subTest(text=text):
         self.assertIn("unsupported_compromise_claim", self._codes(text, ftp))
     for text in ("FTP allows anonymous access, and HTTPS is exposed, so the host was compromised.",
@@ -494,6 +496,11 @@ class TestUnsupportedCompromiseClaim(unittest.TestCase):
                  "Anonymous access on port 21 and HTTPS exposure mean FTP was compromised."):
       with self.subTest(text=text):
         self.assertNotIn("unsupported_compromise_claim", self._codes(text, ftp))
+
+  def test_a_missing_authentication_finding_backs_a_bypass_stated_in_the_past(self):
+    relay = {"severity": "HIGH", "confidence": "certain", "title": "SMTP open relay detected",
+             "affected_assets": [{"host": "h", "port": 25}]}
+    self.assertNotIn("unsupported_compromise_claim", self._codes("SMTP authentication was bypassed.", relay))
 
   def test_portless_compromise_claim_is_rejected(self):
     self.assertIn("unsupported_compromise_claim", self._codes("The host is compromised.", self.SSH_DEFAULT))

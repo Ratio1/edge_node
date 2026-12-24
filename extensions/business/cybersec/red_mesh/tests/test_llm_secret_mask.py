@@ -549,13 +549,14 @@ class TestPasswordWordingsInScanText(unittest.TestCase):
     for text, expected in (("Ran mysql -u root -pWalnut9833x against the host.",
                             "Ran mysql -u root -p*** against the host."),
                            ("mysql -u root -pwonderland", "mysql -u root -p***"),
+                           ("mysql -u app -p9Harbor42", "mysql -u app -p***"),
                            ("sshpass -p wonderland ssh root@10.0.0.5", "sshpass -p *** ssh root@10.0.0.5")):
       with self.subTest(text=text):
         self.assertEqual(mask_scan_data(text, config_secrets({})), expected)
         self.assertEqual(mask_mod.mask_prompt_text(text, config_secrets({}), 240), expected)
 
   def test_ordinary_tool_flags_in_scanned_text_stay(self):
-    for text in ("mysql -u root -p 3306", "mysql -h db -port 3306", "nmap -p 22,80,3306 db (mysql)",
+    for text in ("mysql -u root -p 3306", "mysql -u root -p3306.", "mysql -h db -port 3306", "nmap -p 22,80,3306 db (mysql)",
                  "nmap -sV -p 1-1024 mysql.example.com", "psql -h db -U app -p 6543", "docker run -u 1000 -p 8080:80 web",
                  "mysql client found; start it with -protocol tcp"):
       with self.subTest(text=text):
