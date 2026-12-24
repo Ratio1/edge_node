@@ -513,11 +513,12 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertNotIn("invented-key-123", "".join(plugin.logs))
 
   def test_a_key_pasted_only_as_the_model_name_is_neither_shown_nor_sent(self):
-    for pasted in ("sk-invented0123456789", "Bearer sk-invented0123456789"):
+    appended = "deepseek-flashsk-" + "0123456789abcdef" * 2
+    for pasted in ("sk-invented0123456789", "Bearer sk-invented0123456789", appended):
       with self.subTest(pasted=pasted):
         plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_MODEL": pasted})
         self.assertEqual(plugin._llm_settings()["model"], "deepseek-flash")
-        self.assertNotIn("sk-invented0123456789", "".join(plugin.logs))
+        self.assertNotIn(pasted, "".join(plugin.logs))
 
   def test_health_checks_local_llm_api_without_leaking_token(self):
     plugin = _make_plugin(os_environ={"LLM_API_TOKEN": "secret-token"})

@@ -521,8 +521,9 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if provider == "remote":
       card_model = str(self.cfg_remote_llm_model or "").strip()
       api_key = self._remote_api_key()
-      # The model name is shown, logged and sent. A key starts with `sk-`; no word of a model name does.
-      if re.search(r"(?<![A-Za-z0-9])sk-", card_model) or api_key and api_key in card_model:
+      # The model name is shown, logged and sent. No word of a model name starts with `sk-`, as a key does, and a
+      # DeepSeek key is also known by its form where it was pasted onto a name.
+      if re.search(r"(?<![A-Za-z0-9])sk-|sk-[0-9a-f]{32}", card_model) or api_key and api_key in card_model:
         self._warn_once("REMOTE_LLM_MODEL holds an API key. Using the default model.")
         card_model = ""
       model = card_model or DEFAULT_REMOTE_MODEL
