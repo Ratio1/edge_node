@@ -29,6 +29,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 
+from extensions.business.cybersec.red_mesh.llm_secret_mask import config_secrets
 from extensions.business.cybersec.red_mesh.mixins import redmesh_llm_agent
 from extensions.business.cybersec.red_mesh.mixins.redmesh_llm_agent import _RedMeshLlmAgentMixin as LlmAgentMixin
 from extensions.business.cybersec.red_mesh.services.finalization import _llm_failure_reason
@@ -146,6 +147,35 @@ class StructuredReportAdapterTests(unittest.TestCase):
       os.environ["LIVE_LLM"] = self._orig_live_llm
 
   # -----------------------------------------------------------------
+  def test_a_password_the_model_wrote_is_masked_in_the_returned_report_and_log(self):
+    reply = json.loads(_valid_llm_response_content())
+    reply["conclusion"] = "Act now. The password is Velvet99x."
+    owner = _FakeOwner(
+      chat_response={"choices": [{"message": {"content": json.dumps(reply)}}]}, agent_config=REMOTE_AGENT)
+    findings = [{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}]
+    out = _run(owner, job_id="job-1", findings=findings, aggregated_report={})
+    self.assertNotIn("Velvet99x", json.dumps(out) + " ".join(owner._logs))
+    self.assertIn("***", json.dumps(out))
+
+  def test_the_jobs_secrets_are_masked_before_either_prompt_is_built(self):
+    # The chat call is replaced, so only the masking of the input can hide a short password here.
+    for agent in (LOCAL_AGENT, REMOTE_AGENT):
+      with self.subTest(provider=agent["provider"]):
+        owner = _FakeOwner(agent_config=agent)
+        _run(owner, job_id="j1", findings=[{"severity": "HIGH", "title": "Sign in as qa / Ab12 works"}],
+             aggregated_report={}, job_secrets=config_secrets({"username": "qa", "password": "Ab12"}))
+        prompt = json.dumps(owner._calls[0]["payload"])
+        self.assertIn("qa / ***", prompt)
+        self.assertNotIn("Ab12", prompt)
+
+  def test_a_failure_before_any_model_call_is_logged_without_a_password(self):
+    owner = _FakeOwner()
+    out = _run(owner, job_id="j1", findings=[], aggregated_report={},
+               before_provider_call=MagicMock(side_effect=RuntimeError("The password is Velvet99x.")))
+    self.assertEqual(owner._calls, [])
+    self.assertNotIn("Velvet99x", json.dumps(out) + " ".join(owner._logs))
+    self.assertTrue(any("stopped before any model call" in line and "***" in line for line in owner._logs))
+
   def test_returns_none_when_llm_disabled(self):
     owner = _FakeOwner(enabled=False, chat_response={"choices": [{"message": {"content": "x"}}]})
     out = _run(owner, job_id="j1", findings=[], aggregated_report={})
@@ -241,7 +271,7 @@ class StructuredReportAdapterTests(unittest.TestCase):
     content = json.loads(_valid_llm_response_content())
     claim = "The host is compromised."
     # The long headline adds a length warning, which a kept report does not store.
-    content.update(executive_headline="Exposed service. " * 20, conclusion=f"Act now. {claim}")
+    content.update(executive_headline="Exposed service. " * 20, conclusion=f"Act now.\n\n{claim}")
     owner = _FakeOwner(chat_response={"choices": [{"message": {"content": json.dumps(content)}}]})
     out = _run(owner, job_id="j1", findings=[{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}],
                aggregated_report={})

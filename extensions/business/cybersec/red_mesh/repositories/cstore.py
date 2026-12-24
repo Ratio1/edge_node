@@ -612,7 +612,7 @@ class JobStateRepository:
     return audit_log
 
   def delete_job_report_review(self, job_id, keys):
-    """Tombstone the review rows `keys` (the caller released each), a pre-2.0 row keyed by the job id, and the audit."""
+    """Tombstone the review rows `keys` (the caller listed them), a pre-2.0 row keyed by the job id, and the audit."""
     listed = self.owner.chainstore_hgetall(hkey=self._report_review_hkey) or {}
     for key in [*keys, *([job_id] if isinstance(listed, dict) and job_id in listed else [])]:
       self.owner.chainstore_hset(hkey=self._report_review_hkey, key=key, value=None)

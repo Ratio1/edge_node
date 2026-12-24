@@ -46,8 +46,6 @@ def _seed_every_kind(fixture):
     _seed(fixture, "scan:job-1:stopped:SOFT:1", "scan", "stopped", "blackbox", "job-1", created=190, display={"stopType": "SOFT", "pass": 1}),
     _seed(fixture, "scan:job-1:completed:1", "scan", "completed", "greybox", "job-1", created=200, status="sent",
           display={"pass": 1, "reportSha256": "ab" * 32}),
-    _seed(fixture, "scan:job-1:verdict:1:1", "review", "verdict", "blackbox", "job-1", created=210, status="failed",
-          display={"pass": 1, "revision": 3, "verdict": "approved"}),
   ]
   return keys
 
@@ -66,7 +64,7 @@ def _bind_job(fixture, engagement_id):
 def _parses(row):
   """What Navigator's `projectAttestationLog` demands of one row (it answers 503 for the whole page otherwise)."""
   assert all(isinstance(row.get(field), str) and row[field] for field in REQUIRED), row
-  assert row["category"] in ("agreement", "signed_report", "scan", "review", "qualification")
+  assert row["category"] in ("agreement", "signed_report", "scan", "qualification")
   assert row["kind"] in codes.EVENT_TYPE and row["itemType"] in codes.ITEM_TYPE and codes.ITEM_TYPE[row["itemType"]] < 100
   assert re.fullmatch(r"[0-9a-f]{64}", row["hash"].removeprefix("0x"))
   assert row["status"] in ("queued", "sent", "anchored", "failed")
@@ -75,9 +73,9 @@ def _parses(row):
   assert "engagementId" not in row or ENGAGEMENT_ID.match(row["engagementId"])
   assert not set(row) & set(FORBIDDEN)
   display = row.get("display", {})  # Navigator's parseDisplay: a flat object of the known keys, whole numbers and enums
-  assert isinstance(display, dict) and set(display) <= {"pass", "revision", "stopType", "verdict"}, row
+  assert isinstance(display, dict) and set(display) <= {"pass", "revision", "stopType"}, row
   assert all(type(display[k]) is int and display[k] >= 0 for k in ("pass", "revision") if k in display)
-  assert display.get("stopType", "SOFT") in ("SOFT", "HARD") and display.get("verdict", "approved") in ("approved", "rejected")
+  assert display.get("stopType", "SOFT") in ("SOFT", "HARD")
 
 
 def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts():
@@ -86,11 +84,11 @@ def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts(
     keys = _seed_every_kind(fixture)
     result = _call(fixture)
     data = result["data"]
-    assert result["success"] is True and (data["total"], data["offset"], data["limit"]) == (13, 0, 25)
+    assert result["success"] is True and (data["total"], data["offset"], data["limit"]) == (12, 0, 25)
     assert [row["eventKey"] for row in data["rows"]] == keys[::-1]
     assert {(row["category"], row["kind"]) for row in data["rows"]} == {
       ("agreement", kind) for kind in ("activated", "uploaded", "withdrawn", "suspended", "resumed", "revoked")
-    } | {("signed_report", "uploaded"), ("scan", "launched"), ("scan", "stopped"), ("scan", "completed"), ("review", "verdict")}
+    } | {("signed_report", "uploaded"), ("scan", "launched"), ("scan", "stopped"), ("scan", "completed")}
     for row in data["rows"]:
       _parses(row)
     by_key = {row["eventKey"]: row for row in data["rows"]}
@@ -100,7 +98,6 @@ def test_every_event_kind_is_listed_newest_first_as_a_row_the_navigator_accepts(
     assert (report["jobId"], report["engagementId"], report["subjectId"]) == ("job-1", ENGAGEMENT, "job-1:1:1")
     assert report["display"] == {"pass": 1, "revision": 2}
     assert by_key["scan:job-1:completed:1"]["display"] == {"pass": 1}  # the report hash is the row's hash column
-    assert by_key["scan:job-1:verdict:1:1"]["display"] == {"pass": 1, "revision": 3, "verdict": "approved"}
     assert "display" not in by_key["scan:job-1:launched"]
     assert "txHash" not in by_key["scan:job-1:launched"] and by_key["scan:job-1:launched"]["status"] == "queued"
     assert by_key[f"{ENGAGEMENT}:sd_1:withdrawn:1"]["engagementId"] == ENGAGEMENT
@@ -112,13 +109,13 @@ def test_pages_report_the_total_and_bound_the_limit():
     keys = _seed_every_kind(fixture)
     page = _call(fixture, offset=2, limit=3)["data"]
     assert [row["eventKey"] for row in page["rows"]] == keys[::-1][2:5]
-    assert (page["total"], page["offset"], page["limit"]) == (13, 2, 3)
+    assert (page["total"], page["offset"], page["limit"]) == (12, 2, 3)
     assert _call(fixture, offset=50)["data"]["rows"] == []
     assert _call(fixture, limit=10_000)["data"]["limit"] == 100
 
 
 @pytest.mark.parametrize("query", ({"offset": -1}, {"limit": 0}, {"limit": -5}, {"offset": "1"}, {"limit": True},
-                                   {"category": "cra"}, {"engagement_id": "en_x"}))
+                                   {"category": "cra"}, {"category": "review"}, {"engagement_id": "en_x"}))
 def test_a_bad_page_or_filter_is_a_bad_request(query):
   with read_endpoint_fixture() as fixture:
     assert _call(fixture, **query) == {"success": False, "error": "invalid_request", "status_code": 400}
@@ -130,7 +127,7 @@ def test_filters_keep_the_engagement_and_category_asked_for():
     _seed_every_kind(fixture)
     _seed(fixture, f"{OTHER_ENGAGEMENT}:pack:activated:1", "agreement", "activated", "framework_agreement", "pack")
     engaged = _call(fixture, engagement_id=ENGAGEMENT)["data"]
-    assert engaged["total"] == 12 and all(row["engagementId"] == ENGAGEMENT for row in engaged["rows"])
+    assert engaged["total"] == 11 and all(row["engagementId"] == ENGAGEMENT for row in engaged["rows"])
     scans = _call(fixture, category="scan", engagement_id=ENGAGEMENT)["data"]
     assert {row["category"] for row in scans["rows"]} == {"scan"} and scans["total"] == 3
 
@@ -153,7 +150,7 @@ def test_a_foreign_or_unadmitted_tenant_is_refused_like_a_job_read():
     assert result == refused and result["success"] is False
     assert _call(fixture, tenant_id=" ")["status_code"] == 400
     as_role(fixture, "tenant_user")
-    assert _call(fixture)["data"]["total"] == 13  # reports:view is enough to read
+    assert _call(fixture)["data"]["total"] == 12  # reports:view is enough to read
 
 
 def test_no_attestation_key_answers_an_empty_disabled_page_without_reading_the_outbox():

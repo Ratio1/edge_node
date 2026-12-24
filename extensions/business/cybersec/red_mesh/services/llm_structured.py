@@ -36,8 +36,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from ..constants import LLM_PROMPT_VERSION_EXEC_SUMMARY
+from ..credential_redaction import mask_log_excerpt
 from ..cve_view import MAX_SUMMARY_ROWS, effective_kev
 from ..llm_input_builder import LlmInput, build_llm_input
+from ..llm_secret_mask import KnownSecrets, mask_secrets
 from ..models.llm_output import (
   LlmReportSections,
   ROADMAP_BUCKETS,
@@ -491,6 +493,7 @@ def generate_exec_summary(
   now_fn: Callable[[], str] | None = None,
   triage: dict | None = None,
   model_n_ctx: int = DEFAULT_MODEL_N_CTX,
+  secrets: KnownSecrets | None = None,
 ) -> StructuredLlmResult:
   """Generate an executive-summary package conforming to LlmReportSections.
 
@@ -520,6 +523,7 @@ def generate_exec_summary(
       applied.
   max_tokens, temperature : passed through to llm_call.
   now_fn : injectable for tests.
+  secrets : the job's secrets, masked in everything build_llm_input takes and in every reply.
   triage : the live host triage map, passed to build_llm_input (None closes nothing).
   model_n_ctx : context window of the local model; it sets the output limit of each
       local chunk, which an explicit max_tokens can only lower.
@@ -547,12 +551,19 @@ def generate_exec_summary(
       engagement=engagement,
       max_findings=max_findings,
       triage=triage,
+      secrets=secrets,
     )
   elif isinstance(prepared_input, LlmInput):
     llm_input = prepared_input
   else:
     raise TypeError("prepared_input must be an LlmInput")
   compact_findings = _compact_findings_for_structured_prompt(llm_input.findings)
+  if secrets:
+    # Masked before anything parses, quotes or cuts the reply: a cut secret is no longer found by exact match.
+    call = llm_call
+
+    def llm_call(*args):
+      return mask_secrets(call(*args), secrets)
 
   messages = _build_messages_for_profile(
     profile,
@@ -610,8 +621,12 @@ def generate_exec_summary(
     errors="\n".join(f"  - {i.code} ({i.field}): {i.message}"
                      for i in validation.errors)
   )
+  # The reply goes back to the provider, so only what was read from it goes: the report sections, whose passwords
+  # are masked, and no other key the model added.
+  previous = (mask_log_excerpt(raw) if _parse_json_payload(raw) is None
+              else _compact_json({key: value for key, value in sections.to_dict().items() if value}))
   messages_retry = messages + [
-    {"role": "assistant", "content": raw},
+    {"role": "assistant", "content": previous},
     {"role": "user", "content": correction},
   ]
   raw2, sections2, validation2, elapsed2 = _attempt_once(
@@ -685,6 +700,7 @@ def build_sized_local_input(
   engagement: dict | None = None,
   triage: dict | None = None,
   model_n_ctx: int = DEFAULT_MODEL_N_CTX,
+  secrets: KnownSecrets | None = None,
 ) -> LlmInput:
   """The input with the most findings, most severe first, that fits the window in every local chunk.
 
@@ -698,6 +714,7 @@ def build_sized_local_input(
     return build_llm_input(
       findings=findings, aggregated_report=aggregated_report, engagement=engagement,
       max_findings=count, triage=triage, max_text_chars=max_text_chars, max_cve_rows=cve_rows,
+      secrets=secrets,
     )
 
   def spare(prepared: LlmInput) -> int:
@@ -899,11 +916,11 @@ def _drop_unsupported_claims(
   findings: list[dict],
   cve_summary: dict | None,
 ) -> tuple[LlmReportSections, ValidationResult]:
-  """Remove the sentences the claim check rejects, so that one of them does not cost the whole report.
+  """Remove the text the claim check rejects, so that one claim does not cost the whole report.
 
-  Applies only when unsupported claims are the sole errors: a removed sentence could otherwise hide what
-  another check found in it. When removal does not give a valid report, for example because a required
-  section ends up empty, the input comes back unchanged and the stored cause stays the claim.
+  Applies only when unsupported claims are the sole errors: removed text could otherwise hide what
+  another check found in it. A required section that ends up empty gets a fixed sentence. When removal does not
+  give a valid report, the input comes back unchanged and the stored cause stays the claim.
   """
   if validation.ok:
     return sections, validation
@@ -1150,8 +1167,9 @@ def _build_attempt_log(
   """
   raw = raw or ""
   raw_len = len(raw)
-  head = raw[:_DIAG_RAW_HEAD_CHARS]
-  tail = raw[-_DIAG_RAW_TAIL_CHARS:] if raw_len > _DIAG_RAW_HEAD_CHARS else ""
+  shown = mask_log_excerpt(raw)  # before the cut, which would leave a password without its context
+  head = shown[:_DIAG_RAW_HEAD_CHARS]
+  tail = shown[-_DIAG_RAW_TAIL_CHARS:] if raw_len > _DIAG_RAW_HEAD_CHARS else ""
   stripped = raw.strip()
   has_open_brace = "{" in stripped
   has_close_brace = "}" in stripped

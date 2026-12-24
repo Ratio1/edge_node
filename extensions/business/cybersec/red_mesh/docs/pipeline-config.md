@@ -193,7 +193,7 @@ call.
 
 The node records each attested event on the deployment's `AttestationRegistry` contract (Ratio1
 `attestation-sc`): one record per event, whose `recordHash` is the SHA-256 of the stored file for a file
-event (signed report, reviewed report, agreement document, qualification, completed scan report) and a
+event (signed report, agreement document, qualification, completed scan report) and a
 hash of the event body for the others.
 
 | Key | Default | Notes |
@@ -214,8 +214,8 @@ What must be true on chain, or the node sends nothing and says why in its log (`
 1. The registry's `attestor()` is the address of `PRIVATE_KEY`.
 2. The attestation wallet holds ETH on that chain for gas.
 3. The registry's catalog has every pair the node sends: categories 1 `agreement_uploaded`,
-   2 `signed_report_uploaded`, 3 `qualification_uploaded`, 4 `scan_launched`, 5 `scan_stopped`,
-   6 `scan_completed` and 7 `report_reviewed` (items 1 approved, 2 rejected). A missing pair (`UnknownKind`)
+   2 `signed_report_uploaded`, 3 `qualification_uploaded`, 4 `scan_launched`, 5 `scan_stopped`
+   and 6 `scan_completed`. A missing pair (`UnknownKind`)
    leaves those events `queued` until the contract owner adds it.
 
 To check: after a restart the log has `[ATTEST] Anchor sender ready: registry <address> on chain <id>`,

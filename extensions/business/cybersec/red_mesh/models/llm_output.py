@@ -46,12 +46,10 @@ What's NOT here
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
-import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..credential_redaction import _UNMASKED_PAIR, redact_credential_text
+from ..credential_redaction import BAD_CHARS, _UNMASKED_PAIR, mask_report_object
 
 
 # ---------------------------------------------------------------------
@@ -88,11 +86,21 @@ _CVE_RE = re.compile(r"\bCVE-\d{4}-\d{3,7}\b", re.I)
 
 # RM-269 B: "compromised" / "bypass" claims need a certain finding on the same port or service.
 _COMPROMISE_RE = re.compile(r"\b(compromis\w*|bypass\w*)", re.I)
+# The words between a negation and the claim do not cross a comma or "and": "not patched and was compromised".
+_GAP = r"(?:[^\w,;]+(?!and\b)\w+)"
 _NEGATED_COMPROMISE_RE = re.compile(
-  r"\b(?:not|no|never|without|cannot|can't|nor|neither|\w+n't)\b(?:\W+\w+){0,3}?\W+(?:compromis|bypass)", re.I)
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+  rf"\b(?:no\s+(?:evidence|indications?|signs?|proof)\s+(?:that|of){_GAP}{{0,6}}?"
+  rf"|(?:not|no|never|without|cannot|can't|nor|neither|\w+n't){_GAP}{{0,3}}?)[^\w,;]+(?:compromis|bypass)", re.I)
+# A closing quote or bracket after the stop stays with the sentence it closes.
+_SENTENCE_SPLIT_RE = re.compile(
+  r"(?<=[.!?…])\s+|(?<=[.!?…][\"'”’»)\]*_`])\s+|(?<=[.!?…][\"'”’»)\]*_`]{2})\s+|(?<=[.!?…][”»])(?=[A-Z])|\n+")
+# Emphasis that reads as a negation and affirms the claim.
+_AFFIRMING_RE = re.compile(
+  r"\b(?:(?:no|without|beyond)\s+(?:(?:a|any|the\s+slightest)\s+)?doubt|(?:without|beyond)\s+(?:a\s+|any\s+)?question|"
+  r"no\s+question\s+(?:that|but)|not\s+(?:only|just|merely|simply)|no\s+denying)\b", re.I)
 # A contrast conjunction starts a new claim: "SSH is not compromised, but FTP is compromised".
-_CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b", re.I)
+# So does "and" before a subject of its own: "SSH was not compromised, and FTP was compromised".
+_CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*and\s+(?=[\w-]+\s+(?:was|were|is|are|has|have)\b)", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
 _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
                   "vnc", "snmp", "ldap", "imap", "pop3", "dns")
@@ -103,7 +111,33 @@ _ACCESS_CLAIM_SUPPORT_RE = re.compile(
 # The sections the claim check reads, and so the only ones a claim is removed from.
 _CLAIM_CHECKED_FIELDS = (
   "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
+  "background_draft", "strategic_roadmap", "coverage_gaps", "out_of_scope",
 )
+# A risk is no claim that anything happened.
+_RISK_RE = re.compile(
+  r"\brisks?\s+of\s+(?:(?:a|an|the|being|further|full|system|host|account)\s+){0,2}(?:compromis|bypass)\w*", re.I)
+# These speak of what to do, test or leave untested, so only a plain statement that it happened counts there: "was
+# compromised" (not after "that" or "which", which describe the hosts to act on), "attackers bypassed",
+# "bypass confirmed", "confirmed a bypass", or "Confirmed compromise" opening the text.
+# simplicity: fixed wordings, so an unlisted statement stays in these sections. Revisit when a report shows one.
+_STATEMENT_RE = re.compile(
+  r"(?<!\bthat )(?<!\bwhich )(?<!\bwho )\b(?:was|were|is|are|has been|have been|had been|got|remains?)\s+"
+  r"(?:(?:\w+ly|fully|already)\s+){0,2}(?:compromised|bypassed)\b"
+  r"|\b(?:attackers?|we|scanner|tester|team)\s+(?:\w+ly\s+)?(?:compromised|bypassed)\b"
+  r"|\b(?:compromise|bypass)(?:\s+(?:of|on)(?:\s+(?!(?:should|must|can|could|may|might|will|would|to|be)\b)[\w-]+){1,4})?"
+  r"\s+(?:(?:was|has been|is)\s+)?(?:confirmed|achieved|observed|demonstrated|succeeded)\b"
+  r"|(?:^\W*confirmed|\bconfirmed\s+(?:a|an|the)|\b(?:scan|scanner|testing|tester|assessment|team|we)\s+confirmed)\s+(?:\w+\s+)?(?:compromise|bypass)\b", re.I)
+# What makes the statement after it a question, a condition or a possibility.
+_SUPPOSED_RE = re.compile(r"\b(?:if|whether|how|when|once|unless|in case|assuming|may|might|could|would|should|must)\b", re.I)
+_STATED_ONLY_FIELDS = ("strategic_roadmap", "coverage_gaps", "out_of_scope")
+_BULLET_FIELDS = ("recommendation_summary", "strategic_roadmap")
+
+# What a required section says when removal empties it: true of any report, with no finding facts.
+_EMPTY_SECTION_TEXT = {
+  "overall_posture": "The results of this assessment are set out in this report.",
+  "recommendation_summary": "Review the results in this report and act on them according to their severity.",
+  "conclusion": "Refer to the results in this report when planning the next steps.",
+}
 
 UNSUPPORTED_COMPROMISE_CLAIM = "unsupported_compromise_claim"
 UNSUPPORTED_CLAIM_REMOVED = "unsupported_claim_removed"
@@ -190,24 +224,28 @@ class LlmReportSections:
     raw_roadmap = d.get("strategic_roadmap") or {}
     if not isinstance(raw_roadmap, dict):
       raw_roadmap = {}
-    roadmap = {
-      bucket: tuple(_str_list(raw_roadmap.get(bucket)))
-      for bucket in ROADMAP_BUCKETS
-    }
-    return cls(
-      executive_headline=str(d.get("executive_headline", "")),
-      background_draft=str(d.get("background_draft", "")),
-      overall_posture=str(d.get("overall_posture", "")),
-      recommendation_summary=tuple(_str_list(d.get("recommendation_summary"))),
+    def text(value):  # an invisible character must not split a claim or a password word
+      return BAD_CHARS.sub("", str(value))
+
+    def texts(value):
+      return tuple(text(item) for item in _str_list(value))
+
+    roadmap = {bucket: texts(raw_roadmap.get(bucket)) for bucket in ROADMAP_BUCKETS}
+    # Masked before anything reads it, so that no check, quote or cut ever holds a password.
+    return cls(**mask_report_object(dict(
+      executive_headline=text(d.get("executive_headline", "")),
+      background_draft=text(d.get("background_draft", "")),
+      overall_posture=text(d.get("overall_posture", "")),
+      recommendation_summary=texts(d.get("recommendation_summary")),
       strategic_roadmap=roadmap,
-      attack_chain_narratives=tuple(_str_list(d.get("attack_chain_narratives"))),
-      coverage_gaps=tuple(_str_list(d.get("coverage_gaps"))),
-      out_of_scope=tuple(_str_list(d.get("out_of_scope"))),
-      conclusion=str(d.get("conclusion", "")),
+      attack_chain_narratives=texts(d.get("attack_chain_narratives")),
+      coverage_gaps=texts(d.get("coverage_gaps")),
+      out_of_scope=texts(d.get("out_of_scope")),
+      conclusion=text(d.get("conclusion", "")),
       model=str(d.get("model", "")),
       generated_at=str(d.get("generated_at", "")),
       prompt_version=str(d.get("prompt_version", "")),
-    )
+    )))
 
 
 def render_legacy_llm_fields(sections: dict | LlmReportSections | None) -> tuple[str | None, str | None]:
@@ -590,17 +628,21 @@ def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dic
   """Errors for a "compromised"/"bypass" sentence no certain finding on the same port or service backs.
 
   A sentence naming neither a port nor a service cannot be backed. Negated wording ("not compromised") passes.
+  Each unit of `_field_units` is read alone, so text in one of them does not back a claim in another.
   """
   certain = _certain_findings(findings)
   return [
     ValidationIssue(
       SEVERITY_ERROR, UNSUPPORTED_COMPROMISE_CLAIM,
-      f"{field_name} claims compromise or bypass ({clause.strip()[:120]!r}) but no certain finding on the "
-      "same port or service supports it",
+      f"{field_name} claims compromise or bypass ({_quotable(clause.strip(), withheld)[:120]!r}) but no certain "
+      "finding on the same port or service supports it",
       field=field_name,
     )
     for field_name in _CLAIM_CHECKED_FIELDS
-    for _, clause in _unsupported_claims(" ".join(_section_items(output, field_name)), certain)
+    # read once per section: once per claim would be quadratic
+    for withheld in [_may_hold_credential(" ".join(_section_items(output, field_name)))]
+    for _, _, unit in _field_units(output, field_name)
+    for clause in [_rejected_clause(unit, certain, field_name)] if clause is not None
   ]
 
 
@@ -610,28 +652,35 @@ def _certain_findings(findings: list[dict] | None) -> list[dict]:
 
 def _section_items(output: LlmReportSections, field_name: str) -> tuple[str, ...]:
   value = getattr(output, field_name)
+  if isinstance(value, dict):
+    return tuple(item for bucket in ROADMAP_BUCKETS for item in value.get(bucket, ()))
   if isinstance(value, str):
     return (value,)
   return tuple(value or ())
 
 
-def _sentence_spans(text: str):
-  """Yield `(start, end, next_start)` per sentence; `next_start` is past the separator that follows it."""
-  start = 0
-  for separator in _SENTENCE_SPLIT_RE.finditer(text):
-    yield start, separator.start(), separator.end()
-    start = separator.end()
-  yield start, len(text), len(text)
+def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | None:
+  """The first clause of `unit` the check rejects, or None.
 
-
-def _unsupported_claims(text: str, certain: list[dict]):
-  """Yield `(sentence_span, clause)` for each clause the claim check rejects."""
-  for span in _sentence_spans(text):
-    for clause in _CLAUSE_SPLIT_RE.split(text[span[0]:span[1]]):
-      if not _COMPROMISE_RE.search(clause) or _NEGATED_COMPROMISE_RE.search(clause):
+  Each sentence and unwrapped line is read alone, so a neighbour cannot back or negate a claim. The whole unit is
+  read as well, so a wrong split cannot hide a port the unit names.
+  """
+  sentences = _SENTENCE_SPLIT_RE.split(_WRAP_RE.sub(lambda m: (m.group(1) or "") + " ", unit))
+  for piece in (*sentences, " ".join(unit.split())):
+    for clause in _CLAUSE_SPLIT_RE.split(piece):
+      if (not _COMPROMISE_RE.search(_RISK_RE.sub("risk", clause))
+          or _NEGATED_COMPROMISE_RE.search(_AFFIRMING_RE.sub(",", clause))):
+        continue
+      if field_name in _STATED_ONLY_FIELDS and not _plainly_stated(clause):
         continue
       if not _claim_is_backed(clause, certain):
-        yield span, clause
+        return clause
+  return None
+
+
+def _plainly_stated(clause: str) -> bool:
+  statement = _STATEMENT_RE.search(clause.strip())
+  return bool(statement) and not _SUPPOSED_RE.search(clause.strip()[:statement.start()])
 
 
 def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
@@ -655,254 +704,343 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
 # Removal of unsupported claims
 # ---------------------------------------------------------------------
 
-# Where a cut may start or end (`_removable_spans`). The claim check does not use these patterns.
+# Removal drops whole units: a list item (with its indented lines), an entry of an inline numbered list, a table row,
+# a heading, or a sentence of a plain paragraph. A paragraph is cut only at a certain sentence end (`_sentences`), so
+# at any other stop or line break more is removed with a claim. The check reads the same units, each on its own.
+_STRUCTURED_LINE_RE = re.compile(r"\s*(?:[-*+–—]\s|[•‣◦]|\||#{1,6}\s|[*_]{0,2}\(?(?:\d{1,3}|[a-z])[.)][*_]{0,2}\s)")
+_ONE_LINE_RE = re.compile(r"\s*(?:\||#{1,6}\s)")  # a table row and a heading do not go on in the next line
+_WRAPPABLE_RE = re.compile(r"\s*(?:[-–—]|\d{1,3}[.)])\s")  # a wrapped line may open with a dash or a number
+_TITLE_RE = re.compile(r"\s*(?:#{1,6}\s.*|\*\*(?![^*\n]*[.!?][\"'”’»)]*\*\*)[^*\n]+\*\*:?\s*)$")  # a heading, or a line in bold only
+# An entry number of an inline list, "1." or "(1)".
+_ENTRY_RE = re.compile(r"(?<!\S)[*_]{0,2}\(?(\d{1,2})[.)][*_]{0,2}(?=\s)")
 _CLOSERS = "[\"'”’»)\\]*_`]*"
-_POSSIBLE_END_RE = re.compile(r"(?<=[.!?…\"'”’»)\]*_`])\s+|\n\s*")
-_STOP_RE = re.compile(rf"[.!?…]{_CLOSERS}$")
-# simplicity: a fixed list; an unlisted short form before a capital letter, a digit or a lower-case word still ends
-# the sentence. Revisit when a report shows one. Forms that can also end a sentence are in the two patterns below.
-_SHORT_FORM_END_RE = re.compile(
-  r"\b(?:(?:[a-z]\.)*[a-z]|nr|vs|vers?|approx|appr|ca|cf|incl|excl|esp|resp|figs?|sec|art|ch|vol|ed|al|mrs?|ms|dr|"
-  r"prof|st|jr|sr|inc|ltd|corp|co|dept|est|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
-  rf"\.{_CLOSERS}$", re.I)
-_NUMBER_SIGN_END_RE = re.compile(rf"\bnos?\.{_CLOSERS}$", re.I)  # "host no. 4"; else the word "no"
-# Ends a sentence only before a capital letter.
-_MID_SENTENCE_END_RE = re.compile(rf"\b(?:etc|mgmt|srv|env|pp|ref|min|max)\.{_CLOSERS}$", re.I)
-_LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
-# Markdown and wrapper marks, skipped by every look at a number or at what follows a stop.
-_MARKS = r"\"'“”‘’«»()\[\]*_`~#"
-# A number that opens a line or follows a stop. After "label:" a list starts at a wrapped number or at 1; any other
-# bare number there is a count.
-_LIST_NUMBER_END_RE = re.compile(
-  rf"(?:(?:^[\s\-+•–—{_MARKS}]*|[.!?…]{_CLOSERS}\s+[{_MARKS}]*|[:;,]\s+[{_MARKS}]+)\d+|[:;,]\s+1)[.)][{_MARKS}]*$", re.M)
-_NUMBER_START_RE = re.compile(rf"[\s{_MARKS}]*\d")
-_TOKEN_RE = re.compile(r"\S*")
-_MINUTES_END_RE = re.compile(rf"\d[{_MARKS}]*\s+[{_MARKS}]*min\.[{_MARKS}]*$", re.I)  # "5 min.", a unit
-_LIST_MARKER_RE = re.compile(r"(?:[-*+•–—]|#+|\(?(?:\d{1,3}|[a-z])[.)])\s+", re.I)
-_SENTENCE_START_RE = re.compile(rf"(?:{_LIST_MARKER_RE.pattern})?[{_MARKS}]*([^\W_])", re.I)
-_OPENERS = "\"'“‘«([*_`"
-# A sentence that opens with a mark, after a list marker or a short "Note:" lead.
-_SENTENCE_WRAPPED_RE = re.compile(
-  rf"(?:{_LIST_MARKER_RE.pattern})?(?:[^:.!?\n]{{0,80}}:\s+)?[{re.escape(_OPENERS)}]", re.I)
-_PARTNER = {"“": "”", "‘": "’", "«": "»", "(": ")", "[": "]"}  # any other mark closes itself
-# Brackets and double quotes are tracked by depth. A straight or curly apostrophe does not close one.
-_PAIR_MARK_RE = re.compile(r"[()\[\]“”‘«»\"]|’(?!\w)")
-_PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"': '"'}
-_UNMASKED_PAIR_RE = re.compile(_UNMASKED_PAIR)
-# A clock time, a ratio, IP:port or a dotted or local host:port. None of them is a user name and its password.
-_NO_PASSWORD_RE = re.compile(
-  r"\W*(?:[\d.-]+(?:T\d\d)?:[\d:.-]+(?:Z|\+\d\d(?::?\d\d)?)?[.!?…]*|(?:(?:[\w-]+\.)+[a-z]{2,}|localhost):\d{1,5})(?:/\S*)?\W*", re.I)
-_ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
+_OPENERS = "\"'“‘«(\\[*_`"
+# A stop, then a space and what can open a sentence: a capital or a digit, with or without opening marks.
+_STOP_RE = re.compile(rf"[.!?]{_CLOSERS}\s+(?=[{_OPENERS}]*(\w))")
+# The word before a stop that certainly ends its sentence: a number, a version, an address, a code or a dotted name.
+_SURE_TOKEN_RE = re.compile(
+  r"\d+(?:[.:/-]\d+)*%?|\d+/(?:tcp|udp)|\d+(?:\.\d+)+[a-z]\d*"
+  r"|[\w./-]*[A-Za-z_/-]\d+(?:\.\d+)+[a-z]?\d*|[A-Z]{2,}(?:[-/v]\d+(?:\.\d+)*)+"
+  r"|(?:https?://)?[\w./-]*\.[A-Za-z][\w-]+(?::\d+)?")
+_LAST_WORD_RE = re.compile(r"(?:^|[-/])([^\W\d_]{2,})$")
+# Short forms of four letters or more, English and Romanian, so their stop may not end a sentence.
+# simplicity: a fixed list; an unlisted one before a capital letter is cut there. Revisit when a report shows one.
+_SHORT_FORMS = frozenset((
+  "appr", "approx", "aprox", "auth", "corp", "dept", "excl", "figs", "incl", "mgmt", "misc", "prof", "resp", "sect",
+  "sept", "univ", "vers", "alin"))
+# Also words that paths and account names use: before a capital letter their stop may not end a sentence.
+_BEFORE_CAPITAL_SHORT_FORM_RE = re.compile(rf"(?<![\w./-])(?:admin|config|assoc){_CLOSERS}$", re.I)
+# The short ones, which also keep a sentence open across a blank line. Other short words may end a paragraph.
+_TINY_SHORT_FORMS = frozenset(("al", "ca", "cf", "no", "nr", "str", "vs"))
+_PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (r"(?<!\w)['‘](?=[\w\"“(\[*_`])", r"(?<=[^\s(\[])['’](?!\w)"))
+# A sentence that opens like this speaks of the one before it, so it goes when that one goes.
+_POINTS_BACK_RE = re.compile(
+  r"\W*(?:as a result|as such|consequently|therefore|thus|hence|"
+  r"(?:this|these|that|those|it)\s+(?:also\b|(?:\w+\s+)?(?:is|are|was|were|means|indicates|suggests|allows|makes|"
+  r"increases|compounds|poses|represents|highlights|exposes|leaves|enables|creates|could|can|may|might|would|will|"
+  r"remains?)\b))", re.I)
+_JOINING = (r"(?:,|\b(?i:a|an|the|of|to|and|or|via|with|by|on|in|for|from|through|is|are|was|were|be|been|has|have|had|"
+            r"its|their|as|at|into|de|la|în|cu|și|sau|prin|pe|din)\b)")
+# A line break is a wrap when the next line starts in lower case, or this one ends in a comma or a joining word.
+# Any other break ends a sentence, so one line does not back a claim on the next.
+# A run of spaces is read once, from its start: a try at each of its positions is quadratic.
+_WRAP_RE = re.compile(rf"({_JOINING})[ \t]*\n\s*|(?<![.!?…:; \t])[ \t]*\n[ \t]*(?=[a-z])")
+_OPEN_END_RE = re.compile(rf"{_JOINING}\s*$")
+# Across items only a joining word shows that a sentence goes on.
+_NEXT_ITEM_RE = re.compile(r"\s*(?:and|or|but|to|by|which|that|with|via|of)\b")
+_STOPPED_RE = re.compile(rf"[.!?…:;]{_CLOSERS}$")
+_PAIR_SHAPE_RE = re.compile(_UNMASKED_PAIR)
+_STOP_CONTEXT_CHARS = 256
+# "... root:***. Then bypass it": the second half is no sentence of its own, so no hidden password ends one here.
+_GOES_ON_RE = re.compile(r"then\b[^.!?\n]{0,40}?\b(?:it|them)\b", re.I)
+_ENDS_IN_MASK_RE = re.compile(r"\*\*\*[\"'”’»)\]*_`]{0,4}$")
+_PASSWORD_WORD_RE = re.compile(r"\b(?:passw(?:or)?d|pwd|passphrase)\b", re.I)
 
 
-def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
-  """Mask every credential the masker recognises in the checked sections, before any text is split or cut.
-
-  Items are masked joined, because the wording that marks a pair as a credential can sit in another item, and
-  each line also alone, because a blank password shows only at the end of a text. A marked pair is masked
-  wherever else it occurs. A stop before whitespace is not part of the password; one inside it is.
-  """
-  texts = {
-    name: _ITEM_JOINT.join(item.replace(_ITEM_JOINT, " ") for item in _section_items(output, name))
-    for name in _CLAIM_CHECKED_FIELDS
-  }
-  pairs = set()
-  for text in texts.values():
-    for word, mask in zip(text.split(), redact_credential_text(text).split()):  # a mask changes no whitespace
-      pair = word.removesuffix(mask.rpartition("***")[2]).lstrip("\"'“‘([")
-      if word == mask:
-        continue
-      # As masked, and without closing punctuation, which may belong to the sentence or to the password.
-      for form in (pair, pair.rstrip(".,;:!?\"'”’")):
-        secret = form.partition(":")[2]
-        if secret and secret != "***":
-          pairs.add(form)
-
-  for pair in sorted(pairs, key=len, reverse=True):
-    masked = pair.split(":", 1)[0] + ":***"
-    found = re.compile(rf"(?<!\w){re.escape(pair)}(?!\w)")
-    for name, text in texts.items():
-      texts[name] = found.sub(lambda m: masked, text)
-
-  def mask_line(line):  # the masker reads the heading "Default credentials:" as a user with a blank password
-    return line[0] if re.search(r"credentials?:\s*$", line[0], re.I) else redact_credential_text(line[0])
-
-  changes = {}
-  for name, text in texts.items():
-    text = re.sub(rf"[^\n{_ITEM_JOINT}]+", mask_line, redact_credential_text(text))
-    if isinstance(getattr(output, name), str):
-      changes[name] = text
-    elif getattr(output, name):
-      changes[name] = tuple(text.split(_ITEM_JOINT))
-  return replace(output, **changes)
-
-
-def _has_content(text: str) -> bool:
-  """False for blank text, punctuation, bullets and bare list numbers."""
-  return bool(re.search(r"[^\W_]", _LIST_NUMBER_RE.sub(" ", text)))
-
-
-def _enclosed_spans(text: str) -> list[tuple[int, int]]:
-  """The outermost bracketed or quoted stretches of `text`, in order. A mark that never closes opens none."""
-  opened, spans = {}, []
-  for mark in _PAIR_MARK_RE.finditer(text):
-    char, end = mark[0], mark.start()
-    positions = opened.get(_PAIR_OPENER.get(char))
-    if positions:
-      start = positions.pop()
-      while spans and spans[-1][1] > start:
-        start = min(start, spans.pop()[0])
-      spans.append((start, end))
-    elif char not in _PAIR_OPENER or char == '"' and not text[end - 1:end].isdigit():  # 3.5" is an inch mark
-      opened.setdefault(char, []).append(end)
-  return spans
-
-
-def _closes_the_opening_mark(item: str, start: int, before_gap: str, end: int) -> bool:
-  """True when the marks closing at `end` include the first partner of the mark the sentence opened with."""
-  opening = _SENTENCE_WRAPPED_RE.match(item, start)
-  if not opening:
-    return False
-  mark, after = opening[0][-1], opening.end()
-  while item.startswith(mark, after):  # "**"
-    after += 1
-  at = item.find(_PARTNER.get(mark, mark), after, end)
-  return at >= end - (len(before_gap) - len(before_gap.rstrip("\"'”’»)]*_`")))
-
-
-def _removable_spans(item: str):
-  """Yield `(start, end, next_start)` per sentence of one item.
-
-  The check splits after every stop, which is harmless for finding a claim but would leave a piece of it when
-  cutting. Here a stop followed by whitespace ends the sentence whatever comes next, except after a short form or
-  a list number, inside brackets or quotes, or before bare punctuation. A Markdown table row is one unit. A closing mark between the stop and the
-  whitespace ends it only before a capital letter or when it closes the mark the sentence opened with. A line break
-  without a stop ends it before a capital letter, a list marker or after ":" or ";".
-  """
-  enclosed, group = _enclosed_spans(item), 0
-  start, line_start = 0, len(item) - len(item.lstrip())
-  for gap in _POSSIBLE_END_RE.finditer(item):
-    before, after = item[max(start, gap.start() - 40):gap.start()], gap.end()  # the end is all the patterns need
-    line_break, stop = "\n" in gap[0], _STOP_RE.search(before)
-    row = item.startswith("|", line_start)
-    if line_break:
-      line_start, row = after, row or item.startswith("|", after)
-    if not (line_break or stop) or row and not line_break:
-      continue
-    if not row and gap[0].count("\n") < 2:  # a table row's line break and a blank line always end the sentence
-      while group < len(enclosed) and enclosed[group][1] < gap.start():
-        group += 1
-      if group < len(enclosed) and enclosed[group][0] < gap.start():
-        continue
-      if _SHORT_FORM_END_RE.search(before) or _LIST_NUMBER_END_RE.search(item, max(0, gap.start() - 40), gap.start()):
-        continue
-      next_start = _SENTENCE_START_RE.match(item, after)
-      marker = _LIST_MARKER_RE.match(item, after)
-      if not (next_start and next_start[1].isupper() or line_break and (marker or before.rstrip().endswith((":", ";")))):
-        if not stop or not (  # not `the "Retry." message`
-          before.endswith((".", "!", "?", "…")) or _closes_the_opening_mark(item, start, before, gap.start())
-        ):
-          continue
-        number = _NUMBER_START_RE.match(item, after)
-        if _MID_SENTENCE_END_RE.search(before) and (number or not _MINUTES_END_RE.search(before)):
-          continue
-        if number and _NUMBER_SIGN_END_RE.search(before):
-          continue
-        if not marker and all(unicodedata.category(c).startswith("P") for c in _TOKEN_RE.match(item, after)[0]):
-          continue
-    yield start, gap.start(), after
-    start = after
-  yield start, len(item), len(item)
-
-
-def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
-  """The positions, counted in words, of the claim wording the check rejects in `text`."""
-  word_starts = [word.start() for word in re.finditer(r"\S+", text)]
-  positions, done = set(), 0
-  for span, clause in _unsupported_claims(text, certain):
-    at = text.index(clause, max(span[0], done))
-    done = at + len(clause)
-    positions.update(bisect_right(word_starts, at + m.start()) - 1 for m in _COMPROMISE_RE.finditer(clause))
-  return positions
-
-
-def _quotable(sentence: str) -> str:
-  """The text a warning stores for a removed sentence: none when it holds a mask or a pair shape."""
-  if "***" in sentence or _UNMASKED_PAIR_RE.search(sentence):
+def _quotable(sentence: str, withheld: bool = False) -> str:
+  """The text a warning or an error stores: none when it, or what `withheld` was read from, may hold a credential."""
+  if withheld or _may_hold_credential(sentence):
     return "Not quoted: the sentence may hold a credential."
   return sentence
 
 
-def _cut_open_pairs(pieces: list[str], cut: list[bool]) -> None:
-  """Mark for removal the pieces next to a cut that hold a pair nothing masked.
+def _may_hold_credential(text: str) -> bool:
+  return bool("***" in text or _PAIR_SHAPE_RE.search(text) or _PASSWORD_WORD_RE.search(text))
 
-  Its password may end in the stop that split it from the claim, so the piece before a cut goes too unless it ends
-  in a full stop, and the piece after a cut that ends in ":" goes too. A table row is a unit of its own.
+
+def _has_content(text: str) -> bool:
+  """False for blank text, punctuation, bullets and bare list numbers."""
+  return bool(re.search(r"[^\W_]", re.sub(r"(?<!\S)\(?\d+[.)](?!\S)", " ", re.sub(r"[*_`]", "", text))))
+
+
+def _continues(unit: str, line: str) -> bool:
+  """True when `line` is a wrapped part of `unit`: any plain line of a paragraph, only an indented one of a list
+  item, and none of a table row or heading. A line opening with a dash or a number is wrapped only when the line
+  before it is unfinished, and is neither an item nor a title. A title in bold is a heading: it starts after a
+  finished line, and only a lower-case line goes on from it."""
+  before = unit.rsplit("\n", 1)[-1].rstrip()
+  if _ONE_LINE_RE.match(unit) or _TITLE_RE.match(unit) and not line.lstrip()[:1].islower():
+    return False
+  if _TITLE_RE.match(line) and _STOPPED_RE.search(before):
+    return False
+  if _STRUCTURED_LINE_RE.match(line):
+    return bool(_WRAPPABLE_RE.match(line)) and not (
+      _STRUCTURED_LINE_RE.match(before) or _TITLE_RE.match(before) or _STOPPED_RE.search(before))
+  return line[:1].isspace() or not _STRUCTURED_LINE_RE.match(unit)
+
+
+def _blocks(item: str) -> list[list[str]]:
+  """`[separator_before, text]` for each paragraph, list item, table row and heading of one item."""
+  blocks: list[list[str]] = []
+  gap = ""
+  for line in item.split("\n"):
+    if not line.strip():
+      gap += "\n"
+    elif blocks and not gap and _continues(blocks[-1][1], line):
+      blocks[-1][1] += "\n" + line
+    else:
+      blocks.append([gap + "\n" if blocks else "", line])
+      gap = ""
+  return blocks
+
+
+def _split_at(text: str, cuts):
+  """Yield `(separator_before, piece)` for `text` cut at `(end_of_piece, start_of_next)` positions."""
+  start, gap = 0, ""
+  for end, following in cuts:
+    yield gap, text[start:end]
+    gap, start = text[end:following], following
+  yield gap, text[start:]
+
+
+def _entry_cuts(block: str) -> list[tuple[int, int]]:
+  """Where the entries of an inline numbered list begin. They count up from 1, and each follows punctuation, so a
+  number that ends a sentence is not one."""
+  cuts, number = [], 1
+  for entry in _ENTRY_RE.finditer(block):
+    before = block[:entry.start()].rstrip()
+    if int(entry.group(1)) != number or before and not re.search(
+        rf"[{':.!?' if number == 1 else '.!?;,:'}]{_CLOSERS}$", before):
+      continue
+    cuts.append((len(before), entry.start()))
+    number += 1
+  return [cut for cut in cuts if cut[1]] if number > 2 else []
+
+
+def _sure_end(before: str) -> bool:
+  """True when the word that ends `before` shows that the stop after it ends a sentence.
+
+  A hidden password does: the masker keeps the stop that ended its sentence.
+
+  A short capitalised word, single letters with dots and a listed short form may be an abbreviation. A number that
+  opens a line or follows punctuation is a list marker.
   """
-  def holds_pair(piece):
-    if piece.lstrip().startswith("|"):
-      return False
-    return any(  # "credentials:" alone is not one
-      pair["secret"] and not _NO_PASSWORD_RE.fullmatch(f"{pair['user']}:{pair['secret']}")
-      for pair in _UNMASKED_PAIR_RE.finditer(piece))
+  if _ENDS_IN_MASK_RE.search(before):
+    return True
+  last = re.search(r"\S*$", before)
+  token = last.group().rstrip("\"'”’»)]*_`").lstrip(_OPENERS)
+  if _SURE_TOKEN_RE.fullmatch(token):
+    lead = before[:last.start()].rstrip(" \t\"'”’»)]*_`")
+    return not (token.isdigit() and (not lead or lead[-1] in ":;,.!?\n"))
+  word = _LAST_WORD_RE.search(token)
+  if not word or any(mark in token for mark in ":@*."):
+    return False
+  word = word.group(1)
+  return word.isupper() or (len(word) >= 4 and word.lower() not in _SHORT_FORMS
+                            and not (word.istitle() and len(word) <= 5))
 
-  for i in reversed(range(len(pieces) - 1)):
-    if cut[i + 1] and holds_pair(pieces[i]) and not pieces[i].rstrip().endswith("."):
+
+def _sentences(paragraph: str):
+  """Yield `(separator_before, text)` per sentence, cut only at certain ends, outside quotes, brackets, code and
+  bold."""
+  cuts, counted, counts = [], 0, [0] * (4 + 2 * len(_PAIRED_MARKS))
+  for stop in () if '""' in paragraph else _STOP_RE.finditer(paragraph):
+    if not (stop.group(1).isupper() or stop.group(1).isdigit()):
+      continue
+    # The words before the stop: reading the whole paragraph at every stop is quadratic.
+    before = paragraph[max(0, stop.start() - _STOP_CONTEXT_CHARS):stop.start()]
+    if _ENDS_IN_MASK_RE.search(before) and _GOES_ON_RE.match(paragraph, stop.end()):
+      continue
+    if not _sure_end(before) or stop.group(1).isupper() and _BEFORE_CAPITAL_SHORT_FORM_RE.search(before):
+      continue
+    end = len(paragraph[:stop.end()].rstrip())
+    # The marks of the sentence so far, counted over what is new since the last stop, for the same reason.
+    counts = [total + new for total, new in zip(counts, _mark_counts(paragraph[counted:end]))]
+    counted = end
+    quotes, plain_quotes, ticks, bold, *paired = counts
+    # a quote after a digit may be an inch mark, so the count must be even both with and without it
+    if quotes % 2 or plain_quotes % 2 or ticks % 2 or bold % 2 or paired[::2] != paired[1::2]:
+      continue
+    cuts.append((end, stop.end()))
+    counted, counts = stop.end(), [0] * len(counts)
+  return _split_at(paragraph, cuts)
+
+
+def _mark_counts(text: str) -> list[int]:
+  """Quotes, code and bold marks, then each opening and closing mark of `_PAIRED_MARKS`."""
+  return [
+    text.count('"'), len(re.findall(r'(?<!\d)"', text)), text.count("`"),
+    text.replace("***", "").count("**"),  # inside code or bold, `***` is a mask
+    *(len(re.findall(mark, text)) for pair in _PAIRED_MARKS for mark in pair),
+  ]
+
+
+def _units(item: str, cut_sentences: bool):
+  """Yield `(separator_before, text)` for each removable unit of one item."""
+  for separator, block in _blocks(item):
+    for entry_gap, entry in _split_at(block, [] if _ONE_LINE_RE.match(block) else _entry_cuts(block)):
+      if cut_sentences and not _STRUCTURED_LINE_RE.match(entry):
+        for gap, text in _sentences(entry):
+          yield gap or entry_gap or separator, text
+      else:
+        yield entry_gap or separator, entry
+
+
+def _field_units(output: LlmReportSections, field_name: str) -> list[tuple[int, str, str]]:
+  """`(item_index, separator_before, text)` for each unit of one section. Recommendations are bullets and are not
+  cut into sentences."""
+  return [(index, separator, text)
+          for index, item in enumerate(_section_items(output, field_name))
+          for separator, text in _units(item, field_name not in _BULLET_FIELDS)]
+
+
+def _introduces(text: str) -> bool:
+  """True for a title and for a lead-in that ends with a colon or names what follows."""
+  return bool(_TITLE_RE.match(text) or re.search(r"(?::|\b(?:following|below)\.)[ *_`]*$", text))
+
+
+def _open_before_blank_line(text: str) -> bool:
+  """True when a blank line after `text` may fall inside its sentence: no stop, or the stop of an abbreviation."""
+  text = text.rstrip()
+  if not _STOPPED_RE.search(text):
+    return True
+  last = re.search(rf"([^\W\d_]+(?:\.[^\W\d_]+)*)\.{_CLOSERS}$", text)
+  word = last.group(1) if last else ""
+  return bool(word) and (word.lower() in _SHORT_FORMS | _TINY_SHORT_FORMS
+                         or word.istitle() and len(word) <= 5 or re.fullmatch(r"(?:\w\.)+\w", word) is not None)
+
+
+def _under(lead: str, text: str) -> bool:
+  """True when the list line `text` belongs to `lead`. A list item takes deeper items, and one that introduces a
+  list also items of another kind, not its siblings; a heading ends every list."""
+  marker, lead_marker = _STRUCTURED_LINE_RE.match(text), _STRUCTURED_LINE_RE.match(lead)
+  if not marker or _TITLE_RE.match(text):
+    return False
+  if not lead_marker or _TITLE_RE.match(lead):
+    return True
+  if len(text) - len(text.lstrip()) > len(lead) - len(lead.lstrip()):
+    return True
+  kind, lead_kind = (re.sub(r"\d+|\b[a-z]\b", "1", m.group()).strip() for m in (marker, lead_marker))
+  return kind != lead_kind and _introduces(lead)
+
+
+def _spread_cuts(units: list[tuple[int, str, str]], cut: list[bool]) -> None:
+  """Extend the cuts to the units that share a sentence with a cut one, to what a cut lead-in or heading introduces,
+  to the items nested under a cut one, to a sentence that points back at a cut one, and to a lead-in left with
+  nothing to introduce."""
+  for i in (*range(1, len(units)), *range(len(units) - 1, 0, -1)):
+    (item, separator, text), (previous_item, _, previous) = units[i], units[i - 1]
+    if item != previous_item:
+      runs_on = _NEXT_ITEM_RE.match(text)
+    elif "\n\n" in separator:  # a blank line can fall inside a sentence
+      if not (_ONE_LINE_RE.match(previous) or _STRUCTURED_LINE_RE.match(text)) and (
+          text.lstrip()[:1].islower() or _OPEN_END_RE.search(previous)
+          or not _STRUCTURED_LINE_RE.match(previous) and _STOPPED_RE.search(previous.rstrip())
+          and _open_before_blank_line(previous)):
+        cut[i] = cut[i - 1] = cut[i] or cut[i - 1]
+      continue
+    else:  # a lower-case line may be the rest of the one above it, also when it opens like a list item
+      marker = _STRUCTURED_LINE_RE.match(text)
+      runs_on = (separator == "\n" and not (marker and _STRUCTURED_LINE_RE.match(previous))
+                 and not _ONE_LINE_RE.match(previous) and text[marker.end() if marker else 0:].lstrip()[:1].islower())
+    if runs_on and not _STOPPED_RE.search(previous.rstrip().replace(":***", "")):
+      cut[i] = cut[i - 1] = cut[i] or cut[i - 1]
+  lead = None
+  for i, (item, separator, text) in enumerate(units):
+    if lead and _under(lead, text):
       cut[i] = True
-  for i in range(1, len(pieces)):
-    if cut[i - 1] and pieces[i - 1].rstrip().endswith(":") and holds_pair(pieces[i]):
-      cut[i] = True
+    else:
+      lead = None
+    if i and cut[i - 1] and not cut[i]:
+      previous_item, _, previous = units[i - 1]
+      same = item == previous_item
+      structured = _STRUCTURED_LINE_RE.match(text)
+      unfinished = same and not structured and not _ONE_LINE_RE.match(previous) and not _STOPPED_RE.search(previous.rstrip())
+      cut[i] = bool(
+        # an unmarked line under an unfinished list item, or after a blank line, may be the rest of it
+        unfinished and ("\n\n" in separator or separator == "\n" and _STRUCTURED_LINE_RE.match(previous))
+        or same and not structured and _introduces(previous)  # the line a title or lead-in introduces
+        or _POINTS_BACK_RE.match(re.sub(r"[*_`]", "", text)))
+    if cut[i] and (_introduces(text) or _STRUCTURED_LINE_RE.match(text)):
+      lead = lead or text
+  for i in range(len(units) - 1, -1, -1):
+    item, _, text = units[i]
+    if cut[i] or not _introduces(text):
+      continue
+    below = []
+    for j in range(i + 1, len(units)):
+      other, _, line = units[j]
+      if other != item or line.lstrip().startswith("#") or _TITLE_RE.match(line) and not text.lstrip().startswith("#"):
+        break
+      if not (_TITLE_RE.match(text) or j == i + 1 or _under(text, line)):
+        break
+      below.append(cut[j])
+    cut[i] = bool(below) and all(below)
 
 
 def remove_unsupported_compromise_claims(
   output: LlmReportSections, findings: list[dict],
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
-  """Mask credentials, cut every sentence holding a rejected claim, and return the warnings that record the cuts.
+  """Drop every unit holding a rejected claim, and return the warnings that record the cuts.
 
-  One pass over the text the check reads. A piece is cut when it holds the wording of a rejected clause; a
-  clause the check accepts stays, also in the same check sentence. The check joins list items, so a rejected
-  clause can span several. Joining the remaining
-  items can form a new rejected sentence, so the caller validates again and repeats.
+  One pass: units that become neighbours can form one unit the check rejects, so the caller validates again and
+  repeats.
   """
-  raw, output = output, _mask_credentials(output)
   certain = _certain_findings(findings)
   changes: dict[str, Any] = {}
   warnings: list[ValidationIssue] = []
   for field_name in _CLAIM_CHECKED_FIELDS:
     items = _section_items(output, field_name)
-    text = " ".join(items)
-    # The masker can take the stop after a password, which joins a claim to a sentence that backs it. So what the
-    # check rejects before masking stays rejected. Masking changes no whitespace, so word positions still match.
-    claimed = _claim_word_positions(text, certain)
-    claimed |= _claim_word_positions(" ".join(_section_items(raw, field_name)), certain)
-    if not claimed:
+    units = _field_units(output, field_name)
+    cut = [_rejected_clause(text, certain, field_name) is not None for _, _, text in units]
+    if not any(cut):
       continue
-    kept, seen = [], 0  # `seen` counts the words before the piece
-    for item in items:
-      spans = list(_removable_spans(item))
-      texts, cut = [item[start:next_start] for start, _, next_start in spans], []
-      for start, end, _ in spans:
-        words = item[start:end].split()
-        first, seen = seen, seen + len(words)
-        cut.append(any(first + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)))
-      _cut_open_pairs(texts, cut)
-      for (start, end, _), dropped in zip(spans, cut):
-        if dropped:
-          warnings.append(ValidationIssue(
-            SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, _quotable(" ".join(item[start:end].split())), field=field_name,
-          ))
-      pieces = [text for text, dropped in zip(texts, cut) if not dropped]
-      if len(pieces) < len(spans):
-        item = "".join(piece for piece in pieces if _has_content(piece)).strip()
+    _spread_cuts(units, cut)
+
+    kept, kept_at = [], set()
+    for index, item in enumerate(items):
+      mine = [(separator, text, dropped) for (at, separator, text), dropped in zip(units, cut) if at == index]
+      warnings.extend(
+        ValidationIssue(SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, _quotable(" ".join(text.split())), field=field_name)
+        for _, text, dropped in mine if dropped)
+      if any(dropped for _, _, dropped in mine):
+        item, gap = "", ""
+        for separator, text, dropped in mine:
+          gap = max(separator, gap, key=lambda s: s.count("\n"))  # a paragraph break outlives a removed sentence
+          if not dropped and _has_content(text):
+            item, gap = item + gap + text, ""
+        item = item.strip()
       if _has_content(item):
         kept.append(item)
+        kept_at.add(index)
     if not kept:
       warnings.append(ValidationIssue(
         SEVERITY_WARNING, SECTION_EMPTIED_BY_REMOVAL,
-        "The section is empty because every sentence in it was removed.",
+        "Every sentence in the section was removed.",
         field=field_name,
       ))
-    changes[field_name] = " ".join(kept) if isinstance(getattr(output, field_name), str) else tuple(kept)
+      if field_name in _EMPTY_SECTION_TEXT:  # a required section: a report is not lost to the claim rule
+        kept = [_EMPTY_SECTION_TEXT[field_name]]
+    value = getattr(output, field_name)
+    if isinstance(value, dict):  # each bucket keeps what is left of its own entries
+      remaining, at = iter(kept), 0
+      changes[field_name] = {}
+      for bucket in ROADMAP_BUCKETS:
+        end = at + len(value.get(bucket, ()))
+        changes[field_name][bucket] = tuple(next(remaining) for index in range(at, end) if index in kept_at)
+        at = end
+    else:
+      changes[field_name] = " ".join(kept) if isinstance(value, str) else tuple(kept)
   return replace(output, **changes), tuple(warnings)
 
 

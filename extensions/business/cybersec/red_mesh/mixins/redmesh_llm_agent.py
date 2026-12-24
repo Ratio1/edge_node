@@ -15,7 +15,9 @@ import time
 
 from urllib3.exceptions import ReadTimeoutError
 
+from ..credential_redaction import mask_log_excerpt, mask_report_credentials, mask_report_object
 from ..llm_input_builder import build_llm_input
+from ..llm_secret_mask import mask_llm_request, mask_secrets, probe_secrets
 from ..models.llm_output import removal_validation
 from ..services.config import (
   DEFAULT_LLM_AGENT_CONFIG,
@@ -172,6 +174,7 @@ class _RedMeshLlmAgentMixin(object):
       attempts: int = LLM_CHAT_ATTEMPTS,
       address: tuple[str, int] | None = None,
       deadline: float | None = None,
+      secrets=None,
   ) -> dict:
     """
     Make HTTP request to the LLM Agent API.
@@ -190,6 +193,8 @@ class _RedMeshLlmAgentMixin(object):
       Host and port of the agent. An analysis passes the one that answered its `/status`.
     deadline : float, optional
       `time.monotonic()` value after which no further attempt starts.
+    secrets : KnownSecrets, optional
+      The job's secrets, masked in the payload before it is sent.
 
     Returns
     -------
@@ -204,6 +209,7 @@ class _RedMeshLlmAgentMixin(object):
     if address is None:
       return {"error": LLM_AGENT_UNREACHABLE, "detail": "LLM Agent API publishes no address", "status": "config_error"}
 
+    payload = mask_llm_request(payload, secrets)  # every request to the model passes here
     url = f"http://{address[0]}:{address[1]}/{endpoint.lstrip('/')}"
 
     def _attempt():
@@ -332,7 +338,7 @@ class _RedMeshLlmAgentMixin(object):
         suffix = f" (provider_status={provider_status})" if provider_status else ""
         self.P(f"LLM Agent API request rejected{suffix}: {result.get('error')}{call}", color='y')
         if detail:
-          self.Pd(f"LLM Agent API rejection details: {detail}")
+          self.Pd(f"LLM Agent API rejection details: {mask_log_excerpt(str(detail))}")
       else:
         self.P(f"LLM Agent API call failed: {result.get('error')}{call}", color='y')
       return result
@@ -448,6 +454,7 @@ class _RedMeshLlmAgentMixin(object):
       engagement: dict | None = None,
       before_provider_call=None,
       triage: dict | None = None,
+      job_secrets=None,
   ) -> dict | None:
     """
     Run the Phase 4 structured-LLM call and return the dict form
@@ -479,6 +486,8 @@ class _RedMeshLlmAgentMixin(object):
     if not llm_cfg.get("ENABLED"):
       return None
 
+    # `job_secrets` holds what only the job's configuration names.
+    secrets = probe_secrets(findings, aggregated_report) | job_secrets
     started = time.monotonic()
     ignored = self._check_llm_card()
     address = self._get_llm_agent_address()
@@ -524,6 +533,7 @@ class _RedMeshLlmAgentMixin(object):
         payload=payload,
         address=address,
         deadline=deadline,
+        **({"secrets": secrets} if secrets else {}),
         **({"before_provider_call": before_provider_call} if before_provider_call is not None else {}),
       )
       reply = response if isinstance(response, dict) else {}
@@ -567,6 +577,7 @@ class _RedMeshLlmAgentMixin(object):
       context = {
         "findings": findings or [], "aggregated_report": aggregated_report,
         "engagement": engagement, "triage": triage,
+        "secrets": secrets,  # masks what the prompt takes, before it is shortened
       }
       window = {}
       if profile.provider_path == PROVIDER_PATH_LOCAL:
@@ -585,15 +596,20 @@ class _RedMeshLlmAgentMixin(object):
       result = generate_exec_summary(
         llm_call=raw_chat_call,
         prepared_input=prepared_input,
+        secrets=secrets,  # masked in every reply
         prompt_profile=profile.id,
         **window,
       )
     except LlmCallError as exc:
-      self.P(f"LLM analysis of job {job_id} stopped before any model call: {exc.code}: {exc}", color='y')
+      self.P(
+        f"LLM analysis of job {job_id} stopped before any model call: {exc.code}: "
+        f"{mask_report_credentials(mask_secrets(str(exc), secrets))}",
+        color='y',
+      )
       result = failed_llm_result(exc.code, str(exc), provider_path=agent.get("provider"))
     except Exception as exc:
       self.P(
-        f"Structured LLM call failed for job {job_id}: {exc}",
+        f"Structured LLM call failed for job {job_id}: {mask_report_credentials(mask_secrets(str(exc), secrets))}",
         color='y',
       )
       self._last_structured_llm_failed = True
@@ -602,7 +618,7 @@ class _RedMeshLlmAgentMixin(object):
 
     log_effective_config()  # writes nothing when a reply already did
     self._last_structured_llm_failed = bool(result.error)
-    self._last_structured_llm_validation = result.validation.to_dict()
+    self._last_structured_llm_validation = mask_secrets(result.validation.to_dict(), secrets)
     if result.error:
       # Fallback skeleton — let the frontend render the
       # "[AI generation failed validation]" marker rather than
@@ -614,7 +630,7 @@ class _RedMeshLlmAgentMixin(object):
         f"after {result.attempts} attempts; persisting fallback skeleton.",
         color='y',
       )
-      self._log_structured_llm_failure_diagnostics(job_id, result)
+      self._log_structured_llm_failure_diagnostics(job_id, result, secrets)
 
     sections = result.sections.to_dict()
     sections["model"] = model_name
@@ -632,7 +648,9 @@ class _RedMeshLlmAgentMixin(object):
       # Names the sections only: the removed text belongs in the stored report, not in the node's log.
       fields = ", ".join(sorted({w["field"] for w in removals["warnings"]}))
       self.P(f"Unsupported claims removed from the LLM report of job {job_id}: {fields}", color='y')
-    return sections
+    # Everything stored or served from this report (sections, warnings, errors) passes both masks here: the job's
+    # secrets by exact match, then whatever the text itself shows as a password.
+    return mask_report_object(mask_secrets(sections, secrets))
 
   @staticmethod
   def _public_structured_llm_attempt_logs(result):
@@ -647,7 +665,7 @@ class _RedMeshLlmAgentMixin(object):
       })
     return public_logs
 
-  def _log_structured_llm_failure_diagnostics(self, job_id, result):
+  def _log_structured_llm_failure_diagnostics(self, job_id, result, secrets=None):
     """Verbose per-attempt diagnostics for an LLM structured-report failure.
 
     Emits one summary line per failed attempt with parser hints
@@ -660,8 +678,9 @@ class _RedMeshLlmAgentMixin(object):
     if not attempt_logs:
       return
     for log in attempt_logs:
-      head = self._sanitize_llm_diag_text(log.get("raw_head", ""))
-      tail = self._sanitize_llm_diag_text(log.get("raw_tail", ""))
+      head, tail = (
+        self._sanitize_llm_diag_text(mask_secrets(log.get(key, ""), secrets) if secrets else log.get(key, ""))
+        for key in ("raw_head", "raw_tail"))
       codes = ",".join(log.get("validation_codes") or []) or "-"
       hints = []
       if log.get("appears_truncated"):

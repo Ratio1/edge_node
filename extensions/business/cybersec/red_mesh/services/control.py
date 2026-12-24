@@ -83,9 +83,9 @@ def _delete_job_record(owner, job_id):
   return _job_repo(owner).delete_job(job_id)
 
 
-def _owed_anchors_written(owner, job_id, job_specs, signed_rows, review_rows=()):
-  """PURGE-1 settle (R5b): write every anchor the job owes (its scan intents when the record is there, each owed
-  decision row and each signed revision even when it is not), then require the release check (R3) for each.
+def _owed_anchors_written(owner, job_id, job_specs, signed_rows):
+  """PURGE-1 settle (R5b): write every anchor the job owes (its scan intents when the record is there, each signed
+  revision even when it is not), then require the release check (R3) for each.
   True when its sources may go. Without an attestation key an operator's explicit delete proceeds: the signed
   revisions it drops were never promised an anchor (logged). Any failure is False: nothing is deleted, the caller retries."""
   if attestation_secret(owner) is None:
@@ -96,8 +96,6 @@ def _owed_anchors_written(owner, job_id, job_specs, signed_rows, review_rows=())
     if isinstance(job_specs, dict) and scan_events._tenant_id(job_specs) is not None:
       if scan_events.settle(owner, {**job_specs, "job_id": job_id}):
         return False
-    if scan_events.settle_verdicts(owner, review_rows):
-      return False
     store = _job_repo(owner)
     for key, row in signed_rows.items():
       tenant_id = _anchor_row(owner, row)["tenant_id"]
@@ -115,16 +113,17 @@ class AnchorsOwed(Exception):
 
 @contextmanager
 def deleting_job_sources(owner, job_id, job_hint=None):
-  """PURGE-1 choke point (R5a): every deletion of a job's anchor sources (its record, report review rows and audit,
-  signed-report rows, R1FS reports) runs inside this block -- purge, stop-and-delete, purge-all, force purge and
-  data-maintenance cleanup.
+  """PURGE-1 choke point (R5a): every deletion of a job's rows and files (its record, the anchor sources, report review
+  rows and audit, signed-report rows, R1FS reports) runs inside this block -- purge, stop-and-delete, purge-all, force
+  purge and data-maintenance cleanup.
 
-  It holds the lock of every write that creates such a source (rulebook reviews, signed reports, report hashes,
-  verdicts), so none lands mid-delete. It reads the job record and its signed rows once, then writes every anchor they owe;
-  when one cannot be written, or a signed row reads None with no released anchor (`unreleased_none_rows`, tenant from
-  the record or else `job_hint`, the force purge's payload), it raises `AnchorsOwed` before the block runs, so nothing
-  is deleted. It yields
-  `(job record or None, settled signed rows)`: collect from these, never from an earlier snapshot."""
+  It holds the lock of every write that creates one (rulebook reviews, signed reports, report hashes, report review
+  decisions), so none lands mid-delete. It reads the job record and its signed rows once, then writes every anchor they
+  owe; when one cannot be written, or a signed row reads None with no released anchor (`unreleased_none_rows`, tenant
+  from the record or else `job_hint`, the force purge's payload), it raises `AnchorsOwed` before the block runs, so
+  nothing is deleted. A review hash that cannot be listed raises `ReviewRowsUnlisted`, also before the block: the
+  deletes tombstone rows that can hold a file's only pointer. It yields `(job record or None, settled signed rows)`: collect from these, never from an earlier
+  snapshot."""
   from .rulebook_assessment import _submission_lock, list_rulebook_profiles
 
   with ExitStack() as stack:
@@ -144,33 +143,26 @@ def deleting_job_sources(owner, job_id, job_hint=None):
     if not isinstance(rows, dict):
       raise AnchorsOwed(job_id)
     signed = {key: row for key, row in rows.items() if str(key).startswith(f"{job_id}:") and row is not None}
-    reviews = _job_review_rows(owner, job_id)
     # simplicity: no record and no hint (data maintenance of a purged job's orphans) skips this check, as before the
     # move here; revisit when a None signed row can outlive its job record without a completed purge.
     tenant_job = job if isinstance(job, dict) else job_hint
     if isinstance(tenant_job, dict) and unreleased_none_rows(owner, rows, job_id, tenant_job, _erased_signed_keys(owner, job_id)):
       raise AnchorsOwed(job_id)
-    if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed, reviews):
+    if not _owed_anchors_written(owner, job_id, job if isinstance(job, dict) else None, signed):
       raise AnchorsOwed(job_id)
+    _job_review_rows(owner, job_id)
     yield (job if isinstance(job, dict) else None), signed
 
 
 def source_row_released(owner, job_id, hkey, field, value):
   """R3 at the tombstone, for a row read after `deleting_job_sources` listed the job's sources (data-maintenance
-  cleanup): a job record, signed revision or decision row the guard read as None was never settled there. True when
+  cleanup): a job record or signed revision the guard read as None was never settled there. True when
   the row sources no owed anchor or its anchors are written; False keeps the row."""
-  from ..models.report_review import ReportReviewState
   base = owner.cfg_instance_id
   if hkey == base:
     return _owed_anchors_written(owner, job_id, value if isinstance(value, dict) else None, {})
   if hkey == f"{base}:report_signed":
     return _owed_anchors_written(owner, job_id, None, {field: value})
-  if hkey == _job_repo(owner)._report_review_hkey and isinstance(value, dict):
-    try:
-      row = ReportReviewState.from_dict(value)
-    except (KeyError, ValueError):
-      return True  # no anchor can be built from it, as in the guard (`_job_review_rows`)
-    return _owed_anchors_written(owner, job_id, None, {}, [row])
   return True
 
 
@@ -184,16 +176,20 @@ def _erased_signed_keys(owner, job_id):
   return {key for key in erased if isinstance(key, str)} if isinstance(erased, list) else set()
 
 
+class ReviewRowsUnlisted(Exception):
+  """The review hash could not be listed, so nothing proves a job has no decision rows."""
+
+
 def _job_review_rows(owner, job_id):
-  """The job's decision rows from one successful listing of the review hash, else `AnchorsOwed` (nothing proves
-  absence). A row that does not parse is skipped: no anchor can be built from it."""
+  """The job's decision rows from one successful listing of the review hash, else `ReviewRowsUnlisted`. A row that
+  does not parse is skipped."""
   from ..models.report_review import ReportReviewState
   try:
     rows = owner.chainstore_hgetall(hkey=_job_repo(owner)._report_review_hkey)
-  except Exception as exc:  # noqa: BLE001 - no read, no settle: the sources stay
-    raise AnchorsOwed(job_id) from exc
+  except Exception as exc:  # noqa: BLE001 - no read, no delete: the rows stay
+    raise ReviewRowsUnlisted(job_id) from exc
   if not isinstance(rows, dict):
-    raise AnchorsOwed(job_id)
+    raise ReviewRowsUnlisted(job_id)
   found = []
   for key, row in rows.items():
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
@@ -301,6 +297,15 @@ def purge_job(owner, job_id: str, *, checked_job=None, snapshot_mode=None, ledge
       "cids_failed": 0,
       "error_code": "attestation_failed",
       "detail": "Owed anchors could not be written; nothing deleted, CStore kept for retry.",
+    }
+  except ReviewRowsUnlisted:
+    return {
+      "status": "partial",
+      "job_id": job_id,
+      "cids_deleted": 0,
+      "cids_failed": 1,
+      "error_code": "purge_artifact_delete_failed",
+      "detail": "Report review rows could not be listed; nothing deleted, CStore kept for retry.",
     }
 
 
@@ -570,11 +575,11 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
   # Host-scoped triage outlives any one job (report-findings.md §Triage): only legacy job-keyed rows go.
   _job_repo(owner).legacy_delete_job_triage(job_id)
   _job_repo(owner).delete_job_rulebook_reviews(job_id)
-  try:  # R5c: each review row is tombstoned after its own release check, read now; a row it cannot release stays an orphan
-    released = [row for row in _job_review_rows(owner, job_id) if _owed_anchors_written(owner, job_id, None, {}, [row])]
-  except AnchorsOwed:
-    released = []
-  _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in released])
+  try:  # the review rows read now; a listing that fails leaves them as orphans
+    reviews = _job_review_rows(owner, job_id)
+  except ReviewRowsUnlisted:
+    reviews = []
+  _job_repo(owner).delete_job_report_review(job_id, [_job_repo(owner).report_review_key(row.job_id, row.pass_nr) for row in reviews])
   rows_state = delete_job_signed_reports(owner, job_id, signed_cids, _record_erased)
   if rows_state != "gone":
     # Never success: the job record stays, so the purge is retried and the rows go with it.
@@ -705,6 +710,10 @@ def _force_purge_job(owner, job_id, raw_payload, errors):
   except AnchorsOwed:
     errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
                    "detail": "attestation_failed"})
+    return 0, 1
+  except ReviewRowsUnlisted:
+    errors.append({"job_id": job_id, "scope": owner.cfg_instance_id, "error": "purge_item_failed",
+                   "detail": "purge_artifact_delete_failed"})
     return 0, 1
 
 

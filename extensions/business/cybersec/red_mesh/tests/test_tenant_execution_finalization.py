@@ -1,5 +1,6 @@
 """Execution guards through the real finalization, aggregation and provider path."""
 from concurrent.futures import Future
+from types import SimpleNamespace
 from copy import deepcopy
 import json
 import unittest
@@ -117,6 +118,10 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
   Pd = P
   _log_audit_event = P
   _clear_live_progress = P
+
+  def _execution_service(self):
+    # The job's engagement, without a host credential for its asset.
+    return SimpleNamespace(store=SimpleNamespace(get=lambda *_key: {}))
 
   def time(self):
     return 100
