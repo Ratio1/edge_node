@@ -724,7 +724,8 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
   masked = ["\n".join(redact_report_text(line, pairs) for line in s.split("\n"))
             for s in joined.split(_ITEM_JOINT)]
   for pair in sorted(pairs, key=len, reverse=True):
-    found = re.compile(rf"(?<!\w){re.escape(pair)}(?!\w)")
+    # The literal comes first so that the search skips to it; a reply can list thousands of pairs.
+    found = re.compile(rf"{re.escape(pair)}(?<!\w{re.escape(pair)})(?!\w)")
     masked = [found.sub(lambda m: masked_pair(*pair.split(":", 1)), s) for s in masked]
 
   values = iter(masked)

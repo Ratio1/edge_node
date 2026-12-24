@@ -12,6 +12,15 @@ egress event and a rotation event for the customer, not a rendering defect.
 """
 
 import re
+import unicodedata
+
+# Control characters and every format character (category Cf: zero-width, soft hyphen, direction marks, tags).
+# The prompt builder strips them, so the mask compares text without them. Those above U+FFFF are listed only in
+# the look-behind: in the first class they make the search some sixty times slower.
+_FORMAT = "".join(
+  c for c in map(chr, (*range(0x20000), *range(0xE0000, 0xE0080))) if unicodedata.category(c) == "Cf")
+_BMP = r"\x00-\x08\x0b\x0c\x0e-\x1f\x7f" + "".join(c for c in _FORMAT if c <= "\uffff")
+BAD_CHARS = re.compile(f"[{_BMP}\U00010000-\U0010FFFF](?<=[{_BMP}{_FORMAT}])")
 
 # One credential pair. The user half runs to the colon; the secret runs to
 # whitespace or a closing bracket, and stops at a `.` or `,` only when that
@@ -50,6 +59,9 @@ _PAIR = _PAIR_TEMPLATE % ""
 # `***` as a secret it would eat `b:***` and leave `; c:three` with no lead.
 _UNMASKED_PAIR = _PAIR_TEMPLATE % r"(?!\*\*\*)"
 
+# Each run of spaces in a lead is matched by one quantifier only: `\s*[:=]?\s*` tried every split of a long
+# run, which made the search quadratic on text the scanned target controls.
+#
 # Anchoring on the credential *phrasing* rather than on a bare `a:b` shape is
 # deliberate. The MySQL description reads "MySQL on {host}:{port} accepts
 # {user}:{pass}", so a shape-only rule would mask the host and port too and
@@ -61,7 +73,7 @@ _UNMASKED_PAIR = _PAIR_TEMPLATE % r"(?!\*\*\*)"
 # is added here, which is why the tests pin the exact strings each probe emits.
 CREDENTIAL_CONTEXT_RE = re.compile(
   r"(?i)(?P<lead>"
-  r"(?:default|accepted|weak|valid)\s+credentials?(?:\s+accepted)?\s*[:=]?\s*"
+  r"(?:default|accepted|weak|valid)\s+credentials?(?:\s+accepted)?\s*(?:[:=]\s*)?"
   r"|accepted\s+random\s+creds\s+"
   r"|auth(?:\s+response)?\s+ok\s+for\s+"
   # `Auth code 0 for <pair>` — the PostgreSQL trust-auth path at
@@ -77,11 +89,12 @@ CREDENTIAL_CONTEXT_RE = re.compile(
 
 # A pair listed after an already-masked one: `admin:***, admin:password`. Each
 # match of the rule above needs its own lead, so a comma-separated list masked
-# only its first entry. The lead here is the mask itself plus a list separator,
-# and it is applied until the text stops changing.
-_CONTINUATION_RE = re.compile(
-  r"(?i)(?P<lead>:\*\*\*(?:\s*[,;]\s*|\s+(?:and|or)\s+))" + _UNMASKED_PAIR
-)
+# only its first entry. The lead here is the mask itself plus a list separator.
+# The pair after a masked one needs only the separator (`_NEXT_PAIR_RE`), so a
+# list of any length is masked in one pass.
+_SEPARATOR = r"(?:\s*[,;]\s*|\s+(?:and|or)\s+)"
+_CONTINUATION_RE = re.compile(r"(?i)(?P<lead>:\*\*\*" + _SEPARATOR + ")" + _UNMASKED_PAIR)
+_NEXT_PAIR_RE = re.compile(r"(?i)" + _SEPARATOR + _UNMASKED_PAIR)
 
 # Fields on a blackbox finding carrying probe-authored prose, and so capable of
 # carrying an interpolated credential. `evidence` was the only one redacted
@@ -94,11 +107,13 @@ def redact_credential_text(value):
   if not isinstance(value, str):
     return value
   text = CREDENTIAL_CONTEXT_RE.sub(r"\g<lead>\g<user>:***", value)
-  while True:
-    masked = _CONTINUATION_RE.sub(r"\g<lead>\g<user>:***", text)
-    if masked == text:
-      return text
-    text = masked
+  parts, done = [], 0
+  match = _CONTINUATION_RE.search(text)
+  while match:
+    parts += (text[done:match.start("user")], match["user"], ":***")
+    done = match.end()
+    match = _NEXT_PAIR_RE.match(text, done) or _CONTINUATION_RE.search(text, done)
+  return "".join(parts) + text[done:]
 
 
 # Report prose written by a model names credentials in more ways than the probes do, and names hosts, times and

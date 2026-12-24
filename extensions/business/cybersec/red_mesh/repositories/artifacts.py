@@ -40,10 +40,12 @@ class ArtifactRepository:
   def __init__(self, owner):
     self.owner = owner
 
-  def get_json(self, cid, *, secret=None, timeout=None):
+  def get_json(self, cid, *, secret=None, timeout=None, show_logs=None):
     if not cid:
       return None
     kwargs = {} if timeout is None else {"timeout": timeout}
+    if show_logs is not None:
+      kwargs["show_logs"] = show_logs
     if secret:
       return self.owner.r1fs.get_json(cid, secret=secret, **kwargs)
     return self.owner.r1fs.get_json(cid, **kwargs)

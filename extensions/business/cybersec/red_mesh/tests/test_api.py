@@ -3058,6 +3058,27 @@ class TestPhase2PassFinalization(unittest.TestCase):
     meta = call_kwargs.get("meta", {})
     self.assertIn("pass_nr", meta)
 
+  def test_unreadable_job_secrets_keep_the_report_and_skip_the_model(self):
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
+    plugin._collect_node_reports = MagicMock(return_value={"worker-A": self._sample_node_report(1, 512, [80])})
+    plugin._get_aggregated_report = MagicMock(return_value={"open_ports": [80], "service_info": {}})
+    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
+    plugin._get_job_config = MagicMock(return_value={"target": "example.com", "secret_ref": "QmSecretPath"})
+    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
+    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
+    plugin._emit_timeline_event = MagicMock()
+    plugin._run_structured_report_sections = MagicMock()
+
+    with patch("extensions.business.cybersec.red_mesh.services.secrets.R1fsSecretStore.load_graybox_credentials",
+               return_value=None):
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    plugin._run_structured_report_sections.assert_not_called()
+    pass_report = plugin.r1fs.add_json.call_args_list[1][0][0]
+    self.assertTrue(pass_report["llm_failed"])
+    self.assertEqual(pass_report["llm_failure_reason"], "job_secrets_unavailable")
+
   def test_finalization_uses_structured_llm_only(self):
     """PTES finalization must not call legacy raw aggregate/quick-summary LLM paths."""
     PentesterApi01Plugin = self._get_plugin_class()
