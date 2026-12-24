@@ -1575,6 +1575,11 @@ class TestLocalWindowSizing(unittest.TestCase):
         self.assertEqual(view["omitted_cves"], services * 20 - shown)
         self.assertEqual(build_sized_local_input(findings=findings, model_n_ctx=window), prepared)
 
+  def test_a_password_equal_to_a_summary_field_name_does_not_rename_the_field(self):
+    findings = self._cve_scan(1)
+    view = build_llm_input(findings=findings, secrets=config_secrets({"official_password": "omitted_possible"}))
+    self.assertIn("omitted_possible", view.scan_summary["cve_view"])
+
   def test_the_cve_summary_takes_the_room_that_few_findings_leave(self):
     few, many = (build_sized_local_input(findings=self._cve_scan(20, other)) for other in (2, 24))
     self._assert_fits(few, 4096)

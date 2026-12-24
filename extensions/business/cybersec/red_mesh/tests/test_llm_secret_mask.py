@@ -602,6 +602,11 @@ class TestLongAndShortSecrets(unittest.TestCase):
   def test_a_short_configured_password_with_signs_is_masked_anywhere(self):
     self.assertEqual(mask_scan_data("Welcome Ab3!xy", _config(official_password="Ab3!xy")), "Welcome ***")
 
+  def test_a_password_holding_a_separator_control_is_masked_in_a_finding_title(self):
+    password = "Blue\x85harbor9"
+    out = build_llm_input(findings=[{"severity": "HIGH", "title": f"Login with {password} works"}],
+                          secrets=_config(official_password=password))
+    self.assertEqual(out.findings[0]["title"], "Login with *** works")
 
 if __name__ == "__main__":
   unittest.main()

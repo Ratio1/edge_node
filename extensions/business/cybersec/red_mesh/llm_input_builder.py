@@ -116,12 +116,14 @@ def _space_and_strip_hidden(text: str) -> str:
 
 def _mask_known(text: str, secrets: KnownSecrets, max_chars: int) -> str:
   """`mask_prompt_text` on the text as it will be sent. A hidden character can split a secret, and a separator
-  one is then read both as a space and as nothing: the reading that shows more to mask wins."""
+  one is then read as a space, as nothing and as itself (a password can hold one): the reading that shows more
+  to mask wins."""
   masked = mask_prompt_text(text, secrets, max_chars, _space_and_strip_hidden)
   if not _SEPARATORS.search(text):
     return masked
   joined = mask_prompt_text(text, secrets, max_chars, _strip_hidden)
-  return joined if joined.count(MASK) > masked.count(MASK) else masked
+  as_is = mask_prompt_text(text, secrets, max_chars)
+  return max((masked, joined, as_is), key=lambda reading: reading.count(MASK))  # the first of equals
 
 
 def _sanitize(value: Any, max_chars: int = 0) -> str:
@@ -158,9 +160,10 @@ def _sanitize(value: Any, max_chars: int = 0) -> str:
 
 
 def _sanitize_strings(value: Any) -> Any:
-  """Apply `_sanitize` to every string in a nest of dicts and lists, keys included."""
+  """Apply `_sanitize` to every string value in a nest of dicts and lists. Keys are the field names the code
+  reads, so they stay: a password may equal one."""
   if isinstance(value, dict):
-    return {_sanitize_strings(key): _sanitize_strings(item) for key, item in value.items()}
+    return {key: _sanitize_strings(item) for key, item in value.items()}
   if isinstance(value, list):
     return [_sanitize_strings(item) for item in value]
   return _sanitize(value) if isinstance(value, str) else value

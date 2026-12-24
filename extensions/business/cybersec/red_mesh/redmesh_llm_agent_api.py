@@ -518,6 +518,10 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     requested, effective, timeout_source = self._timeout_setting()
     if provider == "remote":
       card_model = str(self.cfg_remote_llm_model or "").strip()
+      api_key = self._remote_api_key()
+      if api_key and api_key in card_model:  # the model name is shown, logged and sent
+        self._warn_once("REMOTE_LLM_MODEL holds the API key. Using the default model.")
+        card_model = ""
       model = card_model or DEFAULT_REMOTE_MODEL
       model_source = self._source("REMOTE_LLM_MODEL") if card_model else "default"
       model_n_ctx, window_source = None, "default"

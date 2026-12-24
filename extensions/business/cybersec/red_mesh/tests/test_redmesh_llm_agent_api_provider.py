@@ -492,6 +492,12 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     plugin = _make_plugin(os_environ={"LLM_API_TOKEN": " , first-token, second-token"})
     self.assertEqual(plugin._local_headers()["Authorization"], "Bearer first-token")
 
+  def test_an_api_key_pasted_as_the_model_name_is_neither_shown_nor_sent(self):
+    plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_API_KEY": "invented-key-123",
+                                "REMOTE_LLM_MODEL": "invented-key-123"})
+    self.assertEqual(plugin._llm_settings()["model"], "deepseek-flash")
+    self.assertNotIn("invented-key-123", "".join(plugin.logs))
+
   def test_health_checks_local_llm_api_without_leaking_token(self):
     plugin = _make_plugin(os_environ={"LLM_API_TOKEN": "secret-token"})
 
