@@ -967,16 +967,17 @@ _PASSWORD_HINT_RE = re.compile(r"(?i)pass|pwd|parol|secret")
 
 # What directly hands over a value of any shape: `the password is X`, `password 'X'`.
 _DIRECTLY_NAMED_RE = re.compile(
-  r"(?i)(?:password|passwd|\bpwd|passphrase|parol[aă])(?:\s+(?:is|was|este)\s+|(?:\s+(?:is|was|este))?\s*[\"'`“‘]+)$")
+  r"(?i)(?:password|passwd|\bpwd|passphrase|parol[aă])(?:\s+(?:is|was|este)\s+|(?:\s+(?:is|was|este))?\s*[\"'`“‘]+|\s*:\s*)$")
 
 
 def mask_password_wording(text):
   """Mask what a password word points at, for scanned text before a model reads it. The same recogniser as for
-  model prose, without its pair and table rules, as scanned text is full of `name:value` that is no login. It is
+  model prose, without its pair rules, as scanned text is full of `name:value` that is no login. It is
   full of setting and plugin names too (`PermitEmptyPasswords yes`), so a value is hidden only when it has the shape
   of a secret or is named directly."""
   if not _PASSWORD_HINT_RE.search(text):
     return text
+  text = _mask_tables(text, set())
   masker = _Masker(text, False)
   masker.password_words()
   def secret_here(start, end):

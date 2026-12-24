@@ -122,7 +122,7 @@ _RISK_RE = re.compile(
 # In advice, neither is preventing one. "Further" presupposes one, and "failed to prevent" states one.
 _PREVENTION_RE = re.compile(
   r"(?<!\bfail to )(?<!\bfails to )(?<!\bfailed to )\b(?:prevent|avoid)(?:ing)?\s+"
-  rf"(?:(?:a|an|the|full|system|host|account|{'|'.join(_SERVICE_NAMES)})\s+){{0,3}}(?:compromis|bypass)\w*", re.I)
+  rf"(?:(?:a|an|the|full|system|host|account|authentication|auth|{'|'.join(_SERVICE_NAMES)})\s+){{0,3}}(?:compromis|bypass)\w*", re.I)
 # In a recommendation, what could happen is the reason for the advice. Only a possible compromise or bypass counts: in
 # "could retry, and they bypassed it" the second part states one.
 _POSSIBLE_CLAIM = (r"(?:(?:be|been|get|have)\s+(?:\w+ly\s+)?(?:compromised|bypassed)|compromis(?:e|es|ing)"
@@ -752,7 +752,7 @@ _PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (
 # A sentence that opens like this speaks of the one before it, so it goes when that one goes.
 _POINTS_BACK_RE = re.compile(
   # "It is worth noting that SMB ..." opens a remark of its own.
-  r"\W*(?!it is (?:also )?(?:worth (?:noting|mentioning)|important to note) that (?!(?:this|these|those|it|they)\b))"
+  r"\W*(?!it is (?:also )?(?:worth (?:noting|mentioning)|important to note) that (?!(?:this|these|those|it|they)\b))(?!it is possible to\b)"
   r"(?:as a result|as such|consequently|therefore|thus|hence|"
   r"(?:this|these|that|those|it)\s+(?:also\b|(?:\w+\s+)?(?:is|are|was|were|means|indicates|suggests|allows|makes|"
   r"increases|compounds|poses|represents|highlights|exposes|leaves|enables|creates|could|can|may|might|would|will|"
