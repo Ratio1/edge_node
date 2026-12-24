@@ -683,8 +683,7 @@ _PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"':
 _UNMASKED_PAIR_RE = re.compile(_UNMASKED_PAIR)
 # A clock time, a ratio, IP:port or a dotted or local host:port. None of them is a user name and its password.
 _NO_PASSWORD_RE = re.compile(
-  r"\W*(?:[\d.-]+(?:T\d\d)?:[\d:.-]+Z?[.!?…]*|(?:(?:[\w-]+\.)+[a-z]{2,}|localhost):\d{1,5})(?:/\S*)?\W*", re.I)
-_GLUED_MASK_RE = re.compile(r":\*\*\*(?![.,;:!?…*_`\"'”’)\]}]*(?:\s|$))")  # "***Spring2026" is not all mask
+  r"\W*(?:[\d.-]+(?:T\d\d)?:[\d:.-]+(?:Z|\+\d\d(?::?\d\d)?)?[.!?…]*|(?:(?:[\w-]+\.)+[a-z]{2,}|localhost):\d{1,5})(?:/\S*)?\W*", re.I)
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
 
 
@@ -820,8 +819,8 @@ def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
 
 
 def _quotable(sentence: str) -> str:
-  """The text a warning stores for a removed sentence: none when a pair in it is not proven masked."""
-  if _UNMASKED_PAIR_RE.search(sentence) or _GLUED_MASK_RE.search(sentence):
+  """The text a warning stores for a removed sentence: none when it holds a mask or a pair shape."""
+  if "***" in sentence or _UNMASKED_PAIR_RE.search(sentence):
     return "Not quoted: the sentence may hold a credential."
   return sentence
 

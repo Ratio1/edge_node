@@ -299,6 +299,9 @@ def _emptied(result):
   return [i.field for i in result.validation.warnings if i.code == "section_emptied_by_removal"]
 
 
+NOT_QUOTED = "Not quoted: the sentence may hold a credential."
+
+
 class TestUnsupportedClaimRemoval(unittest.TestCase):
   """The local path removes the sentences the claim check rejects and keeps the rest of the report."""
 
@@ -460,7 +463,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
   def test_credentials_in_a_removed_sentence_are_masked_over_the_whole_sentence(self):
     for claim, stored in (
       ("Login works with admin:admin; root:toor allows full compromise.",
-       "Login works with admin:***; root:*** allows full compromise."),
+       NOT_QUOTED),
       # Known limit: the masker recognises credential pairs, not this wording.
       ("An attacker can bypass login using password toor.", "An attacker can bypass login using password toor."),
     ):
@@ -469,19 +472,19 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
                          [("overall_posture", stored)])
     # The wording that marks the pair as a credential is in the item that stays.
     result = self._kept(attack_chain_narratives=["Login works with admin:admin;", "root:toor allows full compromise."])
-    self.assertEqual(_removed(result), [("attack_chain_narratives", "root:*** allows full compromise.")])
+    self.assertEqual(_removed(result), [("attack_chain_narratives", NOT_QUOTED)])
 
   def test_a_credential_is_masked_when_its_lead_wording_is_in_another_sentence(self):
     result = self._kept(overall_posture="Default credentials:\nroot:toor allows full compromise.")
-    self.assertEqual(_removed(result), [("overall_posture", "root:*** allows full compromise.")])
+    self.assertEqual(_removed(result), [("overall_posture", NOT_QUOTED)])
     # The first pass removes the lead wording. Only then does the pair's sentence join a port nothing backs.
     result = self._kept(recommendation_summary=[
       "Close port 3306", "The host is compromised by weak credentials\n", "root:toor allows full SSH compromise."])
     self.assertEqual([message for _, message in _removed(result)], [
-      "The host is compromised by weak credentials", "root:*** allows full SSH compromise."])
+      "The host is compromised by weak credentials", NOT_QUOTED])
     # A blank password is recognised only at the end of a text, here the end of the item.
     result = self._kept(recommendation_summary=["Attackers bypass login with root:", "Restrict access."])
-    self.assertEqual(_removed(result), [("recommendation_summary", "Attackers bypass login with root:***")])
+    self.assertEqual(_removed(result), [("recommendation_summary", NOT_QUOTED)])
 
   def test_a_short_form_does_not_end_a_removed_sentence(self):
     for claim in (
@@ -594,11 +597,11 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         with self.subTest(claim=claim):
           result = self._kept(executive_headline=f"Default credentials: root:{secret}", conclusion=f"Act now. {claim}")
           stored = [message for field, message in _removed(result) if field == "conclusion"]
-          self.assertEqual(stored, [claim.replace(secret, "***")])
+          self.assertEqual(stored, [NOT_QUOTED])
           self.assertNotIn(secret, result.sections.executive_headline)
     # Nothing marks this pair as a credential, so it cannot be masked and the sentence is not quoted.
     result = self._kept(conclusion="Act now. Attackers bypass login using root:invented9.")
-    self.assertEqual(_removed(result), [("conclusion", "Not quoted: the sentence may hold a credential.")])
+    self.assertEqual(_removed(result), [("conclusion", NOT_QUOTED)])
 
   def test_a_password_ending_in_a_stop_stays_with_its_claim(self):
     for claim in ("Attackers using root:Zq7! bypass the login.", "Attackers using root:!?! bypass the login.",
@@ -610,7 +613,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         self.assertEqual(result.sections.conclusion, "Act now.")
 
   def test_a_time_address_or_count_before_a_removed_claim_stays(self):
-    for text in ("Testing began at 09:30 UTC", "The run ended at 2026-12-23T09:30:00Z", "SSH is open on 10.0.0.5:22",
+    for text in ("Testing began at 09:30 UTC", "The run ended at 2026-12-23T09:30:00Z",
+                 "The run ended at 2026-12-23T09:30:00+00:00", "It began at 2026-12-23 09:30:00.125+0200", "SSH is open on 10.0.0.5:22",
                  "The site is https://app.example.com:8443/login", "Open ports: 3.", "Hosts scanned: **12**.",
                  "The window was 09:30-17:45", "The database listens on localhost:5432"):
       with self.subTest(text=text):
@@ -620,8 +624,10 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
                      "Open ports: 3.")
 
   def test_a_mask_with_text_glued_to_it_is_not_quoted(self):
-    result = self._kept(conclusion="Act now. Login works with admin:admin; root:***Spring2026 allows full compromise.")
-    self.assertEqual(_removed(result), [("conclusion", "Not quoted: the sentence may hold a credential.")])
+    for tail in ("Spring2026 allows", "!, allowing"):
+      with self.subTest(tail=tail):
+        result = self._kept(conclusion=f"Act now. Login works with admin:admin; root:***{tail} full compromise.")
+        self.assertEqual(_removed(result), [("conclusion", NOT_QUOTED)])
 
   def test_random_mixes_publish_only_sentences_without_a_claim(self):
     claims = (
