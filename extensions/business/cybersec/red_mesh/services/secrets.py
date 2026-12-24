@@ -1,7 +1,7 @@
 from copy import deepcopy
 import os
 
-from ..llm_secret_mask import KnownSecrets, collect_secrets
+from ..llm_secret_mask import KnownSecrets, config_secrets
 from ..models import JobConfig
 from ..repositories import ArtifactRepository
 from ..graybox.models.target_config import (
@@ -16,6 +16,8 @@ from ..graybox.models.target_config import (
 # absent that, the default key is used and the resulting metadata records
 # `unsafe_fallback=True` for auditability.
 _DEFAULT_SECRET_STORE_KEY = "redmesh-default-plugin-key-v1"
+# The analysis reads the job's secrets on the plugin loop, so that read must end.
+_LLM_SECRET_READ_SECONDS = 10
 
 
 def _artifact_repo(owner):
@@ -180,31 +182,34 @@ class R1fsSecretStore:
     }
     return _artifact_repo(self.owner).put_json(secret_doc, show_logs=False, secret=secret_key)
 
-  def load_graybox_credentials(self, secret_ref: str, *, expected_job_id: str = "") -> dict | None:
+  def load_graybox_credentials(
+      self, secret_ref: str, *, expected_job_id: str = "", timeout: int | None = None) -> dict | None:
     if not secret_ref:
       return None
     repo = _artifact_repo(self.owner)
     secret_key, key_metadata = self._resolve_secret_store_key()
     self.last_key_metadata = dict(key_metadata or {})
-    secret_doc = repo.get_json(secret_ref, secret=secret_key)
+    # A bounded read also keeps R1FS from logging the reference.
+    bounded = {} if timeout is None else {"timeout": timeout, "show_logs": False}
+    secret_doc = repo.get_json(secret_ref, secret=secret_key, **bounded)
     if not isinstance(secret_doc, dict):
-      self.owner.P(f"Failed to fetch graybox secret payload from R1FS (CID: {secret_ref})", color='r')
+      self.owner.P("Failed to fetch graybox secret payload from R1FS", color='r')
       return None
     if secret_doc.get("kind") != "redmesh_graybox_credentials":
-      self.owner.P(f"Invalid graybox secret kind for ref {secret_ref}", color='r')
+      self.owner.P("Invalid graybox secret kind", color='r')
       return None
     if secret_doc.get("storage_mode") != "encrypted_r1fs_json_v1":
-      self.owner.P(f"Invalid graybox secret storage mode for ref {secret_ref}", color='r')
+      self.owner.P("Invalid graybox secret storage mode", color='r')
       return None
     if expected_job_id and secret_doc.get("job_id") != expected_job_id:
       self.owner.P(
-        f"Graybox secret ref {secret_ref} belongs to job_id={secret_doc.get('job_id')}, expected {expected_job_id}",
+        f"Graybox secret belongs to job_id={secret_doc.get('job_id')}, expected {expected_job_id}",
         color='r',
       )
       return None
     payload = secret_doc.get("payload")
     if not isinstance(payload, dict):
-      self.owner.P(f"Invalid graybox secret payload for ref {secret_ref}", color='r')
+      self.owner.P("Invalid graybox secret payload", color='r')
       return None
     return payload
 
@@ -406,20 +411,29 @@ def persist_job_config_with_secrets(
   return persisted_config, job_config_cid
 
 
-def job_llm_secrets(owner, job_id: str, job_config) -> KnownSecrets:
+def job_llm_secrets(owner, job_id: str, job_specs, job_config) -> KnownSecrets | None:
   """The credentials this job was configured with, to be masked in model requests and replies.
 
-  The values stay in this process. A secret that cannot be read must not cost the analysis: the masks
-  then rest on what the report itself names.
+  None means that the job has, or may have, credentials that could not be read: its data must then not be
+  sent to a model. The values stay in this process.
   """
-  if not isinstance(job_config, dict):
-    return KnownSecrets()
-  try:
-    return collect_secrets(job_config, resolve_job_config_secrets(
-      owner, job_config, include_secret_metadata=False, expected_job_id=job_id))
-  except Exception as exc:
-    owner.P(f"[LLM-MASK] configured secrets of job {job_id} unavailable: {type(exc).__name__}", color='y')
-    return collect_secrets(job_config)
+  if not isinstance(job_config, dict) or not job_config:
+    # A job that has a configuration which could not be fetched may well have credentials.
+    return None if (job_specs or {}).get("job_config_cid") else KnownSecrets()
+  secret_ref = job_config.get("secret_ref")
+  if not secret_ref:
+    return config_secrets(job_config)
+  for _attempt in range(2):
+    try:
+      payload = R1fsSecretStore(owner).load_graybox_credentials(
+        secret_ref, expected_job_id=job_id, timeout=_LLM_SECRET_READ_SECONDS)
+    except Exception as exc:
+      owner.P(f"[LLM-MASK] secret read failed for job {job_id}: {type(exc).__name__}", color='y')
+      continue
+    if payload:
+      return config_secrets(job_config, payload)
+  owner.P(f"[LLM-MASK] configured secrets of job {job_id} unavailable; no analysis", color='y')
+  return None
 
 
 def resolve_job_config_secrets(

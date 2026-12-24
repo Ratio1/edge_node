@@ -1,35 +1,44 @@
 """Keep the passwords of a scan job out of model requests and model replies.
 
-Secrets are learnt from structured credential fields and from recognised text patterns, then replaced
-by exact match. Nothing here changes stored data: every function returns a copy.
+Only two sources name a secret: the job's configuration (with its stored secret payload) and the lists
+where our probes write the credentials a service accepted. Those are replaced by exact match. Scanned
+text never names one, so a target cannot choose what is blanked elsewhere: what reads as a password in
+that text (`password=...`, `user:password@host`) is blanked in that place only, and never when it is a
+CVE/CWE id or a version number. Nothing here changes stored data: every function returns a copy.
 
-A value is masked wherever it stands only when it cannot be mistaken for ordinary text (`_distinct`).
+A secret is masked wherever it stands only when it cannot be mistaken for ordinary text (`_distinct`).
 A short or common one (`admin`, `1234`, `toor`) is masked only beside its user (`user:value`,
 `user / value`) or after a word such as "password", so ports, versions and prose stay readable.
+Instructions are never rewritten: the callers mask data before it is put into a prompt.
 
-Not covered: a secret that no field and no pattern identifies, and one the model invents or knows.
+Not covered: a secret that no source names and no pattern shows, and one the model invents or knows.
 """
 from __future__ import annotations
 
+import base64
+import html
 import json
 import re
 from dataclasses import dataclass
+from functools import cached_property
+from urllib.parse import quote, quote_plus
 
-from .credential_redaction import _CONTINUATION_RE, ACCEPTED_PAIR_KEYS, CREDENTIAL_CONTEXT_RE
+from .credential_redaction import ACCEPTED_PAIR_KEYS
 
 MASK = "***"
 _NOT_SECRETS = {"", MASK, "****", "(empty)", "<redacted>"}
-_PAIR_LIST_KEYS = ACCEPTED_PAIR_KEYS + ("weak_candidates", "arbitrary_credentials_accepted")
+_PROBE_PAIR_KEYS = ACCEPTED_PAIR_KEYS + ("arbitrary_credentials_accepted",)
+_CONFIG_LIST_KEYS = ("weak_candidates", "weak_secret_candidates")
 _SECRET_KEY_RE = re.compile(r"(?i)(?:^|_)(?:password|passwd|pwd|token|api_key|secret)$")
 _LABEL = r"(?:password|passwd|pwd|passphrase|secret|token|api[_ -]?key)"
-_QUOTES = "\"'`“‘"
-# Where a string ends in the compact JSON a prompt carries: no pattern may read on into the next field.
-_JSON_STRING_END_RE = re.compile(r'(?<!\\)"(?=\s*[,:}\]])')
+# Quotes and brackets that may open a value, plain or JSON-escaped.
+_OPENING = r"(?:\\?[\"'`“‘„«‹(\[{<*]){0,3}"
 
-# A pair called credentials, in any wording of the phrase: "the credentials `u:p` against ...".
+# Scanned text that shows a password. Every run of spaces is matched by one quantifier only, so a long
+# one cannot make the search quadratic.
 _NAMED_PAIR_RE = re.compile(
-  r"(?i)\b(?:credentials?|creds|log[- ]?in|logged in|authenticated?)\b(?:\s+(?:pair|of|with|as|using))?"
-  r"\s*[:=]?\s*[\"'`“‘(*]*(?P<user>[^\s:\"'`“‘(*/]{1,64}):(?![/\s])(?P<secret>[^\s\"'`”’<>]{1,128})")
+  r"(?i)\b(?:credentials?|creds|log[- ]?in|logged in|authenticated?)\b(?:\s+(?:pair|of|with|as|using|accepted))?"
+  r"\s*(?:[:=]\s*)?[\"'`“‘(*]{0,4}(?P<user>[^\s:\"'`“‘(*/]{1,64}):(?![/\s])(?P<secret>[^\s\"'`”’<>]{1,128})")
 _URL_PAIR_RE = re.compile(r"://(?P<user>[^/@\s:\"']{0,64}):(?P<secret>[^/@\s\"']{1,128})@")
 # `name=value` is a value. `name: value` is often prose, so there the value must be quoted or distinct.
 _ASSIGNED_RE = re.compile(
@@ -38,6 +47,9 @@ _TOKEN_RES = (
   re.compile(r"\b(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b"),
   re.compile(r"(?i)\bauthorization[\"']?\s*:\s*[\"']?(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"),
 )
+# A finding reference or a version is never a password just because scanned text calls it one.
+_NEVER_MASKED_RE = re.compile(
+  r"(?i)(?:CVE|CWE)-\d+(?:-\d+)?|GHSA(?:-[0-9a-z]{4}){3}|v?\d+(?:\.\d+)+(?:[-+~]?[a-z0-9]+)*")
 
 
 def _distinct(value: str) -> bool:
@@ -45,9 +57,33 @@ def _distinct(value: str) -> bool:
   return len(value) >= 20 or (len(value) >= 8 and mixed)
 
 
-def _forms(value: str) -> set[str]:
-  """The value as it stands and as JSON text writes it, which is how a prompt carries it."""
-  return {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+def _spellings(value: str) -> set[str]:
+  """The value as it stands and as JSON, XML or HTML text writes it."""
+  xml = html.escape(value, quote=False)
+  return {
+    value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], xml, html.escape(value),
+    xml.replace('"', "&quot;").replace("'", "&apos;"),
+  }
+
+
+def _encodings(user: str, secret: str) -> set[str]:
+  """URL-encoded and base64 forms. None reads as ordinary text, so they are masked wherever they stand."""
+  forms = set()
+  for encoded in (quote(secret, safe=""), quote(secret), quote_plus(secret)):
+    forms |= {encoded, re.sub(r"%[0-9A-F]{2}", lambda m: m[0].lower(), encoded)}
+  raw = secret.encode("utf-8", "replace")
+  if len(raw) >= 4:
+    forms.add(base64.b64encode(raw).decode("ascii"))
+  if user:  # HTTP Basic
+    pair = base64.b64encode(f"{user}:{secret}".encode("utf-8", "replace")).decode("ascii")
+    forms |= {pair, pair.rstrip("=")}
+  # Inside a longer encoded value the characters depend on where the secret starts: one form per
+  # alignment, without the characters that also carry a neighbour's bits.
+  for offset, start in enumerate((0, 2, 3)):
+    part = base64.b64encode(bytes(offset) + raw).decode("ascii")[start:(offset + len(raw)) * 8 // 6]
+    if len(part) >= 10:
+      forms.add(part)
+  return forms - _spellings(secret)
 
 
 @dataclass(frozen=True, repr=False)
@@ -64,104 +100,133 @@ class KnownSecrets:
   def __repr__(self):
     return f"KnownSecrets({len(self.pairs)})"
 
-  def mask(self, text: str) -> str:
-    # Longest first, so that a secret holding another one is not cut in two.
-    for user, secret in sorted(self.pairs, key=lambda p: (-len(p[1]), p)):
-      for form in _forms(secret):
-        if _distinct(form):
-          # `\n` in JSON text ends in a letter, which must not read as part of a longer word.
-          text = re.sub(rf"(?:(?<!\w)|(?<=\\[nrt])){re.escape(form)}(?!\w)", lambda m: MASK, text)
-          if "..." in text:  # a length limit cut the secret
-            for size in range(len(form) - 1, 3, -1):
-              text = text.replace(form[:size] + "...", MASK + "...")
-          continue
-        end = r"(?![\w-]|\.\w)"
-        lead = rf"{_LABEL}(?:\\?[\"'])?(?:\s+(?:is|of))?\s*[:=]?\s*(?:\\?[{_QUOTES}])?"
+  @cached_property
+  def _rules(self) -> tuple:
+    """(form, user, masked wherever it stands), longest first so that no secret is cut in two."""
+    rules = set()
+    for user, secret in self.pairs:
+      rules |= {(form, user, _distinct(secret)) for form in _spellings(secret)}
+      rules |= {(form, user, True) for form in _encodings(user, secret)}
+    return tuple(sorted(rules, key=lambda rule: (-len(rule[0]), rule)))
+
+  def mask(self, text: str, distinct_only: bool = False) -> str:
+    for form, user, anywhere in self._rules:
+      if anywhere:
+        text = text.replace(form, MASK)
+        if "..." in text:  # a length limit cut the secret
+          for size in range(len(form) - 1, 3, -1):
+            text = text.replace(form[:size] + "...", MASK + "...")
+      elif not distinct_only and form in text:
+        lead = rf"{_LABEL}(?:\\?[\"'])?(?:\s+(?:is|of))?\s*(?:[:=]\s*)?"
         if user:
           lead += rf"|(?<![\w.-]){re.escape(user)}(?::| ?/ ?)"
-        text = re.sub(rf"(?P<lead>(?i:{lead})){re.escape(form)}{end}", lambda m: m["lead"] + MASK, text)
+        text = re.sub(
+          rf"(?P<lead>(?i:{lead}){_OPENING}){re.escape(form)}(?![\w-]|\.\w)", lambda m: m["lead"] + MASK, text)
     return text
 
 
-def _pairs_in_text(text: str):
-  for part in _JSON_STRING_END_RE.split(text):
-    yield from _pairs_in_prose(part)
-
-
-def _pairs_in_prose(text: str):
-  for pattern in (CREDENTIAL_CONTEXT_RE, _NAMED_PAIR_RE, _URL_PAIR_RE):
-    for match in pattern.finditer(text):
-      yield match["user"], match["secret"]
-  # A list after the first pair ("u:a, v:b") has no phrase of its own: the shared rules find it once
-  # the pair before it is masked.
-  masked = CREDENTIAL_CONTEXT_RE.sub(r"\g<lead>\g<user>:***", text)
-  while True:
-    for match in _CONTINUATION_RE.finditer(masked):
-      yield match["user"], match["secret"]
-    following = _CONTINUATION_RE.sub(r"\g<lead>\g<user>:***", masked)
-    if following == masked:
-      break
-    masked = following
-  for match in _ASSIGNED_RE.finditer(text):
-    if match["sep"] == "=" or match["quote"] or _distinct(match["secret"].rstrip(".)")):
-      yield "", match["secret"]
-  for pattern in _TOKEN_RES:
-    for match in pattern.finditer(text):
-      yield "", match["secret"]
-
-
-def _pairs_in(value, key: str = ""):
+def _config_pairs(value, key: str = ""):
   if isinstance(value, dict):
     for name, child in value.items():
       name = str(name)
+      field = _SECRET_KEY_RE.search(name)
       if name == "target_config_secrets" and isinstance(child, dict):
         yield from (("", v) for v in child.values() if isinstance(v, str))
-      elif _SECRET_KEY_RE.search(name) and isinstance(child, str):
-        prefix = name[:_SECRET_KEY_RE.search(name).start()]
+      elif field and isinstance(child, str):
+        prefix = name[:field.start()]
         user = value.get(f"{prefix}_username" if prefix else "username")
         yield user if isinstance(user, str) else "", child
       else:
-        yield from _pairs_in(child, name)
+        yield from _config_pairs(child, name)
   elif isinstance(value, (list, tuple)):
     for child in value:
-      yield from _pairs_in(child, key)
-  elif isinstance(value, str):
-    if key in _PAIR_LIST_KEYS and ":" in value:
-      yield tuple(value.split(":", 1))
-    yield from _pairs_in_text(value)
+      yield from _config_pairs(child, key)
+  elif isinstance(value, str) and key in _CONFIG_LIST_KEYS:
+    user, colon, secret = value.partition(":")
+    yield (user, secret) if colon and key == "weak_candidates" else ("", value)
 
 
-def collect_secrets(*sources) -> KnownSecrets:
-  """The secrets named by structured fields and recognised patterns anywhere in `sources`."""
-  pairs = set()
-  for source in sources:
-    for user, secret in _pairs_in(source):
-      # Also without the stop or bracket that may belong to the sentence.
-      for form in (secret, secret.rstrip(".,;:!?)]}\"'`”’")):
-        if form not in _NOT_SECRETS and not form.startswith(MASK):
-          pairs.add((user, form))
-  return KnownSecrets(frozenset(pairs))
+def _probe_pairs(value, key: str = ""):
+  if isinstance(value, dict):
+    for name, child in value.items():
+      yield from _probe_pairs(child, str(name))
+  elif isinstance(value, (list, tuple)):
+    for child in value:
+      yield from _probe_pairs(child, key)
+  elif isinstance(value, str) and key in _PROBE_PAIR_KEYS and ":" in value:
+    yield tuple(value.split(":", 1))
 
 
-def mask_secrets(value, secrets: KnownSecrets):
-  """A copy of `value` with the known secrets replaced in every string. Also the mask for model output."""
+def _known(pairs) -> KnownSecrets:
+  return KnownSecrets(frozenset(
+    (user, secret) for user, secret in pairs if secret not in _NOT_SECRETS and not secret.startswith(MASK)))
+
+
+def config_secrets(*configs) -> KnownSecrets:
+  """The credentials named by the fields of a job configuration or its stored secret payload."""
+  return _known(pair for config in configs for pair in _config_pairs(config))
+
+
+def probe_secrets(*scan_data) -> KnownSecrets:
+  """The credentials our probes recorded as accepted. Nothing else in scan data names a secret."""
+  return _known(pair for data in scan_data for pair in _probe_pairs(data))
+
+
+def _blank_in_place(match) -> str:
+  text = match[0]
+  secret = match["secret"].rstrip(".,;:)]}\"'`”’")
+  if not secret or secret in _NOT_SECRETS or secret.startswith(MASK) or _NEVER_MASKED_RE.fullmatch(secret):
+    return text
+  groups = match.groupdict()
+  if groups.get("sep") == ":" and not groups["quote"] and not _distinct(secret):
+    return text
+  start = match.start("secret") - match.start()
+  return text[:start] + MASK + text[start + len(secret):]
+
+
+def _mask_strings(value, mask):
   if isinstance(value, str):
-    return secrets.mask(value)
+    return mask(value)
   if isinstance(value, dict):
     return {
       key: MASK if _SECRET_KEY_RE.search(str(key)) and isinstance(child, str) and child not in _NOT_SECRETS
-      else mask_secrets(child, secrets)
+      else _mask_strings(child, mask)
       for key, child in value.items()
     }
   if isinstance(value, (list, tuple)):
-    return type(value)(mask_secrets(child, secrets) for child in value)
+    return type(value)(_mask_strings(child, mask) for child in value)
   return value
 
 
+def mask_secrets(value, secrets: KnownSecrets):
+  """A copy of `value` with the known secrets replaced in every string. The mask for model output."""
+  return _mask_strings(value, secrets.mask)
+
+
+def mask_scan_data(value, secrets: KnownSecrets):
+  """A copy of scan data that may be put into a prompt: the known secrets, and in place whatever else
+  the text itself shows as a password."""
+  def mask(text):
+    text = secrets.mask(text)
+    for pattern in (_NAMED_PAIR_RE, _URL_PAIR_RE, _ASSIGNED_RE, *_TOKEN_RES):
+      text = pattern.sub(_blank_in_place, text)
+    return text
+  return _mask_strings(value, mask)
+
+
 def mask_llm_request(payload: dict | None, secrets: KnownSecrets | None) -> dict | None:
-  """The last step before a request leaves for the model. Secrets recognisable in the request itself are
-  masked even when the caller passes none. Only scan data is touched, not settings or the reply schema."""
+  """The last step before a request leaves for the model. `scan_results` is still data here. Messages were
+  built from masked data, so only a secret that cannot be ordinary text is looked for in them."""
   if not isinstance(payload, dict):
     return payload
-  data = {key: payload[key] for key in ("messages", "scan_results") if key in payload}
-  return {**payload, **mask_secrets(data, collect_secrets(data) | secrets)}
+  secrets = secrets or KnownSecrets()
+  out = dict(payload)
+  if "scan_results" in out:
+    out["scan_results"] = mask_scan_data(out["scan_results"], secrets)
+  if secrets and isinstance(out.get("messages"), list):
+    out["messages"] = [
+      {**message, "content": secrets.mask(message["content"], distinct_only=True)}
+      if isinstance(message, dict) and isinstance(message.get("content"), str) else message
+      for message in out["messages"]
+    ]
+  return out

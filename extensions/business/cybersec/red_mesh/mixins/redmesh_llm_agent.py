@@ -15,7 +15,7 @@ from typing import Optional
 
 from ..constants import RUN_MODE_SINGLEPASS, port_key_order
 from ..credential_redaction import redact_credential_text
-from ..llm_secret_mask import collect_secrets, mask_llm_request, mask_secrets
+from ..llm_secret_mask import config_secrets, mask_llm_request, mask_scan_data, mask_secrets, probe_secrets
 from ..cve_view import apply_triage, build_cve_view, drop_closed, filter_listed, summarize_view
 from ..models.finding_schema import is_coverage_result as _is_coverage_result
 from ..models.llm_output import removal_validation
@@ -1279,7 +1279,7 @@ class _RedMeshLlmAgentMixin(object):
     )
 
     # Call LLM analysis
-    secrets = collect_secrets(aggregated_report, job_config)
+    secrets = probe_secrets(aggregated_report) | config_secrets(job_config)
     llm_analysis = self._auto_analyze_report(
       job_id, report_with_meta, target, scan_type=scan_type, **({"secrets": secrets} if secrets else {}))
     self._last_llm_analysis_status = llm_analysis.get("status") if isinstance(llm_analysis, dict) else None
@@ -1332,8 +1332,8 @@ class _RedMeshLlmAgentMixin(object):
     if not llm_cfg.get("ENABLED"):
       return None
 
-    # From the unshortened data; `job_secrets` adds what only the job's configuration holds.
-    secrets = collect_secrets(findings, aggregated_report) | job_secrets
+    # `job_secrets` holds what only the job's configuration names.
+    secrets = probe_secrets(findings, aggregated_report) | job_secrets
     model_name = llm_cfg.get("MODEL", "CyberSecQwen-4B.Q4_K_M.gguf")
     provider_path = llm_cfg.get("PROVIDER", "local")
     requested_profile = llm_cfg.get("PROMPT_PROFILE", PROMPT_PROFILE_AUTO)
@@ -1404,9 +1404,10 @@ class _RedMeshLlmAgentMixin(object):
     try:
       result = generate_exec_summary(
         llm_call=raw_chat_call,
-        findings=findings or [],
-        aggregated_report=aggregated_report,
-        engagement=engagement,
+        # Masked as data, before anything is shortened or written into the prompt.
+        findings=mask_scan_data(findings or [], secrets),
+        aggregated_report=mask_scan_data(aggregated_report, secrets),
+        engagement=mask_scan_data(engagement, secrets),
         model_name=model_name,
         provider_path=provider_path,
         prompt_profile=profile.id,
@@ -1555,7 +1556,7 @@ class _RedMeshLlmAgentMixin(object):
     self._record_llm_payload_stats(job_id, "quick_summary", aggregated_report, report_with_meta)
 
     # Call LLM analysis with quick_summary type
-    secrets = collect_secrets(aggregated_report, job_config)
+    secrets = probe_secrets(aggregated_report) | config_secrets(job_config)
     analysis_result = self._call_llm_agent_api(
       endpoint="/analyze_scan",
       method="POST",

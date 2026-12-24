@@ -984,6 +984,10 @@ def maybe_finalize_pass(owner):
           llm_report_sections = automatic_completion["sections"]
           structured_llm_failed = automatic_completion["failed"]
           llm_failure_reason = automatic_completion.get("reason") or "provider_error"
+        elif (job_secrets := job_llm_secrets(owner, job_id, job_specs, job_config)) is None:
+          # Unmasked passwords must not reach the model. The scan report is stored without the analysis.
+          structured_llm_failed = True
+          llm_failure_reason = "job_secrets_unavailable"
         else:
           set_job_status(job_specs, JOB_STATUS_ANALYZING)
           job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_analyzing")
@@ -995,7 +999,6 @@ def maybe_finalize_pass(owner):
             ) is not None:
               raise _AnalysisDenied(_ANALYSIS_DENIED_MESSAGE)
             executor = owner._get_manual_analysis_executor()
-            job_secrets = job_llm_secrets(owner, job_id, job_config)
             # RM-108 phase 5: _execution_operation_allowed above already required a binding.
             provider_options = {
               "before_provider_call": partial(
