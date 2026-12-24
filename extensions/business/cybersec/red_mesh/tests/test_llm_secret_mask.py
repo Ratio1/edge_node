@@ -608,5 +608,21 @@ class TestLongAndShortSecrets(unittest.TestCase):
                           secrets=_config(official_password=password))
     self.assertEqual(out.findings[0]["title"], "Login with *** works")
 
+  def test_a_password_the_text_shows_is_masked_whole_across_a_separator_control(self):
+    for control in ("\x0b", "\x0c", "\x1c", "\x1f"):
+      for text, expected in (
+        (f"password=Blue{control}harbor9", "password=***"),
+        # the second pair is found only when the control is read as a space
+        (f"password=Blue{control}harbor9 and password is{control}Qx7!pa",
+         "password=*** andpassword is ***"),
+      ):
+        with self.subTest(text=text):
+          out = build_llm_input(findings=[{"severity": "HIGH", "title": text}], secrets=config_secrets({}))
+          title = out.findings[0]["title"]
+          self.assertNotIn("harbor9", title)
+          self.assertNotIn("Qx7", title)
+          if "Qx7" not in text:
+            self.assertEqual(title, expected)
+
 if __name__ == "__main__":
   unittest.main()

@@ -73,6 +73,9 @@ from .credential_redaction import mask_report_credentials
 from .llm_input_builder import MAX_FINDINGS_INCLUDED, build_llm_input
 from .llm_secret_mask import mask_secrets, probe_secrets
 from .services.config import configured_layers, setting_source
+from .services.llm_structured import (
+  LlmCallError, build_sized_local_input, estimate_prompt_tokens, local_prompt_context,
+)
 
 __VER__ = '0.1.0'
 
@@ -89,7 +92,6 @@ MAX_REPLY_BYTES = 16 * 1024 * 1024
 
 LOCAL_COMPLETION_PATH = "/create_chat_completion"
 LOCAL_API_TOKEN_ENV = "LLM_API_TOKEN"
-LOCAL_MAX_FINDINGS = 24
 # Same default and minimum as the inference engine applies to MODEL_N_CTX.
 DEFAULT_MODEL_N_CTX = 4096
 MIN_MODEL_N_CTX = 512
@@ -519,8 +521,9 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if provider == "remote":
       card_model = str(self.cfg_remote_llm_model or "").strip()
       api_key = self._remote_api_key()
-      if api_key and api_key in card_model:  # the model name is shown, logged and sent
-        self._warn_once("REMOTE_LLM_MODEL holds the API key. Using the default model.")
+      # The model name is shown, logged and sent. A key starts with `sk-`; no model name does.
+      if card_model.startswith("sk-") or api_key and api_key in card_model:
+        self._warn_once("REMOTE_LLM_MODEL holds an API key. Using the default model.")
         card_model = ""
       model = card_model or DEFAULT_REMOTE_MODEL
       model_source = self._source("REMOTE_LLM_MODEL") if card_model else "default"
@@ -708,15 +711,19 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     visit(scan_results)
     return findings
 
-  def _build_llm_scan_context(self, scan_results: Dict[str, Any], provider: str) -> Dict[str, Any]:
-    max_findings = LOCAL_MAX_FINDINGS if provider == "local" else MAX_FINDINGS_INCLUDED
-    llm_input = build_llm_input(
-      findings=self._collect_findings_for_llm(scan_results),
-      aggregated_report=scan_results,
-      max_findings=max_findings,
-      secrets=probe_secrets(scan_results),  # no job config here: what the probes recorded and the text shows
-    )
-    return llm_input.to_dict()
+  def _build_llm_scan_context(
+      self, scan_results: Dict[str, Any], model_n_ctx: Optional[int], spare_tokens,
+  ) -> Dict[str, Any]:
+    """The findings to send. A local window, `model_n_ctx`, limits them as in the automatic analysis."""
+    context = {
+      "findings": self._collect_findings_for_llm(scan_results),
+      "aggregated_report": scan_results,
+      "secrets": probe_secrets(scan_results),  # no job config here: what the probes recorded and the text shows
+    }
+    if model_n_ctx is None:
+      return build_llm_input(**context, max_findings=MAX_FINDINGS_INCLUDED).to_dict()
+    return local_prompt_context(
+      build_sized_local_input(**context, model_n_ctx=model_n_ctx, spare_tokens=spare_tokens))
 
   def P(self, s, *args, **kwargs):
     """Prefixed logger for RedMesh LLM messages."""
@@ -1395,24 +1402,6 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       focus_str = ", ".join(focus_areas)
       system_prompt += f"\n\nFocus your analysis on these areas: {focus_str}"
 
-    # Format scan results for LLM through the RedMesh trust boundary. This
-    # keeps raw target-controlled blobs out of the prompt and keeps local GGUF
-    # prompts inside the CPU context budget.
-    try:
-      llm_context = self._build_llm_scan_context(scan_results=scan_results, provider=provider)
-      scan_json = json.dumps(llm_context, indent=2, default=str)
-    except Exception as e:
-      return {
-        "error": "failed_serialize_scan_results", "detail": f"Failed to serialize scan_results: {e}",
-        "status": LLM_API_STATUS_ERROR,
-      }
-
-    # Build messages
-    messages = [
-      {"role": "system", "content": system_prompt},
-      {"role": "user", "content": f"Analyze the following scan results:\n\n```json\n{scan_json}\n```"},
-    ]
-
     # Build and send request
     # Use higher max_tokens for analysis by default
     if max_tokens is not None:
@@ -1421,6 +1410,36 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       effective_max_tokens = 256
     else:
       effective_max_tokens = 2048
+
+    local = provider == "local"
+    model_n_ctx = settings["model_n_ctx"]
+
+    def build_messages(llm_context: Dict[str, Any]) -> List[Dict]:
+      # Indentation costs tokens that a local window does not have.
+      layout = {} if local else {"indent": 2}
+      scan_json = json.dumps(llm_context, default=str, **layout)
+      return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": f"Analyze the following scan results:\n\n```json\n{scan_json}\n```"},
+      ]
+
+    def spare_tokens(llm_input) -> int:
+      reply = self._bounded_local_max_tokens(effective_max_tokens, model_n_ctx)
+      return model_n_ctx - reply - estimate_prompt_tokens(build_messages(local_prompt_context(llm_input)))
+
+    # Format scan results for LLM through the RedMesh trust boundary. This
+    # keeps raw target-controlled blobs out of the prompt and keeps local GGUF
+    # prompts inside the CPU context budget.
+    try:
+      messages = build_messages(self._build_llm_scan_context(
+        scan_results, model_n_ctx if local else None, spare_tokens))
+    except LlmCallError as e:
+      return {"error": e.code, "detail": str(e), "status": LLM_API_STATUS_ERROR}
+    except Exception as e:
+      return {
+        "error": "failed_serialize_scan_results", "detail": f"Failed to serialize scan_results: {e}",
+        "status": LLM_API_STATUS_ERROR,
+      }
 
     if provider == "remote":
       payload = self._build_deepseek_request(

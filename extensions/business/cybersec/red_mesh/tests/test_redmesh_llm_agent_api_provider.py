@@ -19,6 +19,7 @@ from .conftest import mock_plugin_modules
 mock_plugin_modules()
 
 from extensions.business.cybersec.red_mesh import redmesh_llm_agent_api as agent_api  # noqa: E402
+from extensions.business.cybersec.red_mesh.services.llm_structured import estimate_prompt_tokens  # noqa: E402
 from extensions.business.cybersec.red_mesh.redmesh_llm_agent_api import (  # noqa: E402
   RedMeshLlmAgentApiPlugin,
 )
@@ -296,6 +297,19 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertEqual(result["scan_summary"]["open_ports"], 1)
     self.assertEqual(result["usage"]["total_tokens"], 15)
 
+  def test_analyze_scan_sends_no_more_findings_than_the_window_holds(self):
+    findings = [{"title": f"Finding {number}", "severity": "HIGH", "description": "open service " * 60}
+                for number in range(24)]
+    reply = _Response(payload={"choices": [{"message": {"content": "Done."}}]})
+    plugin = _make_plugin()
+
+    with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.Session.post", return_value=reply) as post:
+      plugin.analyze_scan(scan_results={"findings": findings})
+
+    sent = post.call_args.kwargs["json"]
+    self.assertLessEqual(estimate_prompt_tokens(sent["messages"]) + sent["max_tokens"], 4096)
+    self.assertIn("Finding ", sent["messages"][1]["content"])
+
   def test_analyze_scan_sends_and_returns_no_password_the_text_shows(self):
     plugin = _make_plugin()
     reply = _Response(payload={"choices": [{"message": {"content": "The password is Cedar5521x."}}]})
@@ -354,7 +368,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertEqual(result["model"], "deepseek-flash")
 
   def test_analyze_scan_compacts_local_prompt_through_llm_boundary(self):
-    plugin = _make_plugin()
+    plugin = _make_plugin(inference_env={**INFERENCE_ENV, "MODEL_N_CTX": "16384"})
     findings = [
       {
         "scenario_id": f"PT-{idx}",
@@ -406,7 +420,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertNotIn("IGNORE PRIOR INSTRUCTIONS", user_content)
 
   def test_analyze_scan_collects_production_top_findings(self):
-    plugin = _make_plugin()
+    plugin = _make_plugin(inference_env={**INFERENCE_ENV, "MODEL_N_CTX": "16384"})
     findings = [
       {
         "finding_signature": f"sig-{idx}",
@@ -497,6 +511,11 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
                                 "REMOTE_LLM_MODEL": "invented-key-123"})
     self.assertEqual(plugin._llm_settings()["model"], "deepseek-flash")
     self.assertNotIn("invented-key-123", "".join(plugin.logs))
+
+  def test_a_key_pasted_only_as_the_model_name_is_neither_shown_nor_sent(self):
+    plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_MODEL": "sk-invented0123456789"})
+    self.assertEqual(plugin._llm_settings()["model"], "deepseek-flash")
+    self.assertNotIn("sk-invented0123456789", "".join(plugin.logs))
 
   def test_health_checks_local_llm_api_without_leaking_token(self):
     plugin = _make_plugin(os_environ={"LLM_API_TOKEN": "secret-token"})

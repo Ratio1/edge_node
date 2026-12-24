@@ -114,16 +114,30 @@ def _space_and_strip_hidden(text: str) -> str:
   return _strip_hidden(_SEPARATORS.sub(" ", text))
 
 
+def _hides_as_much(reading: str, floor: str) -> bool:
+  """Whether `reading` shows nothing that `floor` hides. Spacing does not count."""
+  squashed, floor = "".join(reading.split()), "".join(floor.split())
+  pieces = squashed.removesuffix("...").split(MASK)  # a reading that was cut may end early
+  at = 0
+  for piece in pieces:
+    at = floor.find(piece, at)
+    if at < 0:
+      return False
+    at += len(piece)
+  return squashed.endswith("...") or floor.endswith(pieces[-1])
+
+
 def _mask_known(text: str, secrets: KnownSecrets, max_chars: int) -> str:
   """`mask_prompt_text` on the text as it will be sent. A hidden character can split a secret, and a separator
-  one is then read as a space, as nothing and as itself (a password can hold one): the reading that shows more
-  to mask wins."""
-  masked = mask_prompt_text(text, secrets, max_chars, _space_and_strip_hidden)
-  if not _SEPARATORS.search(text):
-    return masked
+  one is then read as a space, as nothing and as itself (a password can hold one). Of the readings that hide
+  all that the plain one hides, the one with the most masks wins."""
+  spaced = mask_prompt_text(text, secrets, max_chars, _space_and_strip_hidden)
+  if not _BAD_CHARS.search(text):
+    return spaced
   joined = mask_prompt_text(text, secrets, max_chars, _strip_hidden)
-  as_is = mask_prompt_text(text, secrets, max_chars)
-  return max((masked, joined, as_is), key=lambda reading: reading.count(MASK))  # the first of equals
+  plain = mask_prompt_text(text, secrets, max_chars)
+  readings = [reading for reading in (spaced, joined) if _hides_as_much(reading, plain)]
+  return max((*readings, plain), key=lambda reading: reading.count(MASK))  # the first of equals
 
 
 def _sanitize(value: Any, max_chars: int = 0) -> str:

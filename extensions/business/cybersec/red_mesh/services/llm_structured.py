@@ -707,8 +707,10 @@ def build_sized_local_input(
   triage: dict | None = None,
   model_n_ctx: int = DEFAULT_MODEL_N_CTX,
   secrets: KnownSecrets | None = None,
+  spare_tokens: Callable[[LlmInput], int] | None = None,
 ) -> LlmInput:
   """The input with the most findings, most severe first, that fits the window in every local chunk.
+  A caller with its own prompt passes `spare_tokens`: what an input leaves free there, negative on overflow.
 
   One set serves the whole report, so the chunks and the claim check read the same findings. When not
   everything fits, the CVE summary is shortened to its share of the room and takes more only if every
@@ -723,8 +725,7 @@ def build_sized_local_input(
       secrets=secrets,
     )
 
-  def spare(prepared: LlmInput) -> int:
-    return _spare_local_tokens(prepared, model_n_ctx)
+  spare = spare_tokens or (lambda prepared: _spare_local_tokens(prepared, model_n_ctx))
 
   prepared = build(LOCAL_MAX_FINDINGS)
   if spare(prepared) >= 0:
@@ -765,6 +766,11 @@ def failed_llm_result(
 # ---------------------------------------------------------------------
 # Internals
 # ---------------------------------------------------------------------
+
+
+def local_prompt_context(llm_input: LlmInput) -> dict:
+  """The input as a prompt for a local window carries it: findings without their bulk."""
+  return _local_context(llm_input, _compact_findings_for_structured_prompt(llm_input.findings))
 
 
 def _local_context(llm_input: LlmInput, compact_findings: list[dict]) -> dict:
