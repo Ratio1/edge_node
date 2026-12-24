@@ -13,6 +13,11 @@ egress event and a rotation event for the customer, not a rendering defect.
 
 import re
 
+# Control + zero-width characters. The prompt builder strips them, so the mask compares text without them.
+BAD_CHARS = re.compile(
+  r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​‌‍⁠﻿]"
+)
+
 # One credential pair. The user half runs to the colon; the secret runs to
 # whitespace or a closing bracket, and stops at a `.` or `,` only when that
 # character ends the sentence. Treating every `.` as a terminator truncated the

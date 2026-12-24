@@ -17,7 +17,7 @@ from ..graybox.models.target_config import (
 # `unsafe_fallback=True` for auditability.
 _DEFAULT_SECRET_STORE_KEY = "redmesh-default-plugin-key-v1"
 # The analysis reads the job's secrets on the plugin loop, so that read must end.
-_LLM_SECRET_READ_SECONDS = 10
+_LLM_SECRET_READ_SECONDS = 5  # per attempt, two attempts
 
 
 def _artifact_repo(owner):
@@ -189,7 +189,7 @@ class R1fsSecretStore:
     repo = _artifact_repo(self.owner)
     secret_key, key_metadata = self._resolve_secret_store_key()
     self.last_key_metadata = dict(key_metadata or {})
-    # A bounded read also keeps R1FS from logging the reference.
+    # show_logs=False quiets the routine R1FS lines; a failed fetch still logs the CID (the SDK ignores it).
     bounded = {} if timeout is None else {"timeout": timeout, "show_logs": False}
     secret_doc = repo.get_json(secret_ref, secret=secret_key, **bounded)
     if not isinstance(secret_doc, dict):

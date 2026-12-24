@@ -48,7 +48,7 @@ from typing import Any
 
 from .constants import GRAYBOX_ANON_CUT_PATHS_KEPT
 from .cvss_entries import cvss_entries, is_cvss_vector
-from .credential_redaction import redact_credential_text
+from .credential_redaction import BAD_CHARS, redact_credential_text
 from .cve_view import apply_triage, build_cve_view, drop_closed, effective_kev, filter_listed, summarize_view
 from .models.finding_schema import is_coverage_result as _is_coverage_result
 
@@ -72,11 +72,6 @@ MAX_TAGS_PER_FINDING = 8
 # ---------------------------------------------------------------------
 # Guard patterns
 # ---------------------------------------------------------------------
-
-# Control + zero-width characters — strip outright.
-_BAD_CHARS = re.compile(
-  r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​‌‍⁠﻿]"
-)
 
 # Prompt-injection sentinels. We escape the boundaries so the model
 # treats them as text rather than control. These patterns are case-
@@ -110,7 +105,7 @@ def _sanitize(value: Any, max_chars: int = 0) -> str:
   if value is None:
     return ""
   s = redact_credential_text(str(value))
-  s = _BAD_CHARS.sub("", s)
+  s = BAD_CHARS.sub("", s)
   for pat in _INJECTION_PATTERNS:
     # Replace the matched pattern with a textual escape so the model
     # sees it but doesn't treat it as a directive.

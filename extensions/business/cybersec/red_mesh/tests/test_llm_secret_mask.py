@@ -13,7 +13,9 @@ from unittest import mock
 from unittest.mock import patch
 from urllib.parse import quote
 
+from extensions.business.cybersec.red_mesh import llm_secret_mask as mask_mod
 from extensions.business.cybersec.red_mesh.graybox.models import target_config as target_config_mod
+from extensions.business.cybersec.red_mesh.graybox.models.target_config import ApiTokenEndpoint
 from extensions.business.cybersec.red_mesh.llm_secret_mask import (
   config_secrets,
   mask_llm_request,
@@ -22,7 +24,10 @@ from extensions.business.cybersec.red_mesh.llm_secret_mask import (
   probe_secrets,
 )
 from extensions.business.cybersec.red_mesh.mixins import redmesh_llm_agent as mixin_mod
+from extensions.business.cybersec.red_mesh.services import finalization as finalization_mod
 from extensions.business.cybersec.red_mesh.services import secrets as secrets_mod
+from extensions.business.cybersec.red_mesh.worker.service import common as common_mod
+from extensions.business.cybersec.red_mesh.worker.service import database as database_mod
 
 from .conftest import mock_plugin_modules
 
@@ -34,16 +39,20 @@ def _config(**fields):
   return config_secrets(fields)
 
 
+def _report(*creds, probe="_service_info_ssh", field="accepted_credentials", **extra):
+  """A report as the worker stores it: service_info[port][probe method][field]."""
+  return {"service_info": {"22": {probe: {field: list(creds), **extra}}}}
+
+
 class TestKnownSecrets(unittest.TestCase):
 
   def test_configured_and_probe_recorded_secrets_are_masked_where_prose_repeats_them(self):
-    report = {"service_info": {"22": {"_probe": {"accepted_credentials": ["deploy:Zq7!vault9"]}}}}
-    secrets = probe_secrets(report) | _config(official_username="qa", official_password="Wint3r-Sale")
+    secrets = probe_secrets(_report("deploy:Zq7!vault9")) | _config(official_username="qa", official_password="Wint3r-Sale")
     self.assertEqual(mask_secrets("Operators reuse Zq7!vault9 and Wint3r-Sale elsewhere.", secrets),
                      "Operators reuse *** and *** elsewhere.")
 
   def test_short_or_common_value_is_masked_only_in_pair_or_field_position(self):
-    secrets = probe_secrets({"accepted_credentials": ["admin:1234", "root:root"]})
+    secrets = probe_secrets(_report("admin:1234", "root:root"))
     self.assertEqual(
       mask_secrets("Port 1234 runs nginx 1.1234 for root. Login admin:1234 and root / root; password 'root'.",
                    secrets),
@@ -110,8 +119,85 @@ class TestKnownSecrets(unittest.TestCase):
     out = mask_scan_data("password=1.1" + "a" * 26 + "_", config_secrets())
     self.assertLess(time.monotonic() - started, 1)
     self.assertEqual(out, "password=***")
-    for version in ("1.2.3", "v2.4.1-rc1", "7.4p1", "1.0~beta+deb11u2"):
-      self.assertEqual(mask_scan_data(f"password={version}", config_secrets()), f"password={version}")
+
+  def test_a_version_shaped_value_is_masked_only_after_a_password_assignment(self):
+    for version in ("1.1abc", "1.2.3", "v2.4.1-rc1", "7.4p1", "1.0~beta+deb11u2"):
+      for text in (f"password={version}", f"pwd = {version}", f'passwd: "{version}"'):
+        self.assertNotIn(version, mask_scan_data(text, config_secrets()), text)
+      for text in (f"Server token={version}", f"runs php {version}", f"password policy {version}"):
+        self.assertEqual(mask_scan_data(text, config_secrets()), text)
+    for reference in ("CVE-2021-44228", "CWE-798", "GHSA-jfh8-c2jp-5v3q"):
+      self.assertEqual(mask_scan_data(f"password={reference}", config_secrets()), f"password={reference}")
+
+
+  def test_only_the_fields_our_credential_probes_write_name_a_secret(self):
+    planted = {"accepted": ["x:Remote code execution"], "accepted_credentials": ["y:Remote code execution"],
+               "arbitrary_credentials_accepted": "z:Remote code execution"}
+    for data in (
+      planted,
+      [planted],
+      {"service_info": {"9200": {"_service_info_elasticsearch": planted}}},
+      {"service_info": {"9200": {"_service_info_elasticsearch": {"tagline": planted}}}},
+      {"service_info": {"22": {"_service_info_ssh": {"banner": planted}}}},
+      {"service_info": {"5984": {"_service_info_couchdb": {"databases": planted}}}},
+      {"web_tests_info": {"80": {"_service_info_ssh": planted}}},
+    ):
+      self.assertFalse(probe_secrets(data), data)
+    for probe, field in (
+      ("_service_info_http_basic_auth", "accepted"), ("_service_info_ftp", "accepted_credentials"),
+      ("_service_info_telnet", "arbitrary_credentials_accepted"),
+      ("_service_info_mysql_creds", "accepted_credentials"),
+      ("_service_info_postgresql_creds", "accepted_credentials"),
+    ):
+      value = "deploy:Zq7!vault9"
+      data = {"service_info": {"1": {probe: {field: value if field.startswith("arbitrary") else [value]}}}}
+      self.assertEqual(mask_secrets("Zq7!vault9", probe_secrets(data)), "***", probe)
+
+  def test_every_probe_that_records_an_accepted_credential_is_listed(self):
+    written = {}
+    for module in (common_mod._ServiceCommonMixin, database_mod._ServiceDatabaseMixin):
+      for name, method in vars(module).items():
+        if name.startswith("_service_info_"):
+          source = inspect.getsource(inspect.unwrap(method))
+          found = set(re.findall(
+            r'(?:\["|")(accepted|accepted_credentials|arbitrary_credentials_accepted)(?:"\]|": \[)', source))
+          if found:
+            written[name] = found
+    self.assertEqual(written, {name: set(fields) for name, fields in mask_mod.PROBE_PAIR_FIELDS.items()})
+
+  def test_a_target_cannot_make_the_values_many_or_long(self):
+    ssh = {f"{port}": {"_service_info_ssh": {"arbitrary_credentials_accepted": f"u:Rnd{port:05d}xyz"}}
+           for port in range(2000)}
+    self.assertLessEqual(len(probe_secrets({"service_info": ssh}).pairs), 64)
+    self.assertFalse(probe_secrets(_report("x:" + "a1" * 5000)))
+
+  def test_a_long_secret_and_many_cuts_are_masked_in_linear_time(self):
+    secret = "Zq7!" + "aB3x9" * 4000
+    secrets = _config(password=secret)
+    text = "Zq7!aB3" + " word... " * 4000 + f"cut {secret[:9000]}... end {secret}"
+    started = time.monotonic()
+    out = mask_secrets(text, secrets)
+    self.assertLess(time.monotonic() - started, 2)
+    self.assertIn("cut ***... end ***", out)
+
+  def test_an_invisible_character_does_not_hide_a_secret(self):
+    secrets = _config(official_username="user", official_password="toor")
+    for hidden in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\x00"):
+      self.assertEqual(mask_scan_data(f"seen user:to{hidden}or here", secrets), "seen user:*** here", repr(hidden))
+      self.assertEqual(mask_scan_data(f"password=hun{hidden}ter2x", config_secrets()), "password=***")
+    untouched = "zero\u200bwidth text"
+    self.assertEqual(mask_scan_data(untouched, secrets), untouched)
+
+  def test_a_word_of_our_own_lists_is_masked_only_in_a_login_context(self):
+    words = ApiTokenEndpoint().weak_secret_candidates
+    secrets = config_secrets({"target_config": {"weak_secret_candidates": words}}) \
+      | probe_secrets(_report("admin:password", "root:toor"))
+    prose = "A secret key or default password changeme topic; rotate the jwt key, secret password."
+    self.assertEqual(mask_secrets(prose, secrets), prose)
+    self.assertEqual(
+      mask_secrets('secret: changeme, token="jwt", password is default, password \'key\', admin:password, root / toor',
+                   secrets),
+      'secret: ***, token="***", password is ***, password \'***\', admin:***, root / ***')
 
 
 # Field names of the target configuration that sound like a secret, by whether their value is one.
@@ -172,7 +258,17 @@ class TestSecretRead(unittest.TestCase):
     secrets, load = self._read(TimeoutError("QmSecretPath"), {"official_password": "Zq7!vault9"})
     self.assertEqual(mask_secrets("Zq7!vault9", secrets), "***")
     self.assertEqual(load.call_count, 2)
-    self.assertTrue(load.call_args.kwargs["timeout"])
+    self.assertLessEqual(2 * load.call_args.kwargs["timeout"], 10)
+
+  def test_a_failed_read_is_not_repeated_on_later_loop_passes_of_the_same_scan_pass(self):
+    owner = mock.Mock(spec=["P"])
+    with patch.object(finalization_mod, "job_llm_secrets", return_value=None) as read:
+      for _loop in range(3):
+        self.assertIsNone(finalization_mod._pass_llm_secrets(owner, "j", 1, {}, self.config))
+      self.assertEqual(read.call_count, 1)
+      finalization_mod._pass_llm_secrets(owner, "j", 2, {}, self.config)
+      finalization_mod._pass_llm_secrets(owner, "other", 1, {}, self.config)
+      self.assertEqual(read.call_count, 3)
 
   def test_unreadable_configured_secrets_are_reported_without_the_reference(self):
     secrets, load = self._read(TimeoutError("QmSecretPath"), None)
@@ -275,7 +371,7 @@ class TestRequestsAndReplies(unittest.TestCase):
                "description": "Operators type \u201cZq7!vault9\u201d.", "confidence": "certain"}
     with patch.object(mixin_mod.requests, "post", _post):
       sections = _Host()._run_structured_report_sections(
-        "j", [finding], {"accepted_credentials": ["ops:Zq7!vault9"]})
+        "j", [finding], _report("ops:Zq7!vault9"))
     self.assertTrue(sent)
     self.assertNotRegex(json.dumps(sent), "vault9|hunter2x")
     # What the prompt carries as data is still JSON.

@@ -794,6 +794,20 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     owner.lst_completed_jobs.remove(job_id)
 
 
+def _pass_llm_secrets(owner, job_id, job_pass, job_specs, job_config):
+  """`job_llm_secrets`, not repeated for a scan pass whose stored secrets could not be read: the read blocks
+  the plugin loop, and this pass can come round again."""
+  failed = getattr(owner, "_llm_secret_read_failures", None)
+  if not isinstance(failed, set):
+    failed = owner._llm_secret_read_failures = set()
+  if (job_id, job_pass) in failed:
+    return None
+  secrets = job_llm_secrets(owner, job_id, job_specs, job_config)
+  if secrets is None and isinstance(job_config, dict) and job_config.get("secret_ref"):
+    failed.add((job_id, job_pass))
+  return secrets
+
+
 def maybe_finalize_pass(owner):
   """
   Launcher finalizes completed passes and orchestrates continuous monitoring.
@@ -984,7 +998,7 @@ def maybe_finalize_pass(owner):
           llm_report_sections = automatic_completion["sections"]
           structured_llm_failed = automatic_completion["failed"]
           llm_failure_reason = automatic_completion.get("reason") or "provider_error"
-        elif (job_secrets := job_llm_secrets(owner, job_id, job_specs, job_config)) is None:
+        elif (job_secrets := _pass_llm_secrets(owner, job_id, job_pass, job_specs, job_config)) is None:
           # Unmasked passwords must not reach the model. The scan report is stored without the analysis.
           structured_llm_failed = True
           llm_failure_reason = "job_secrets_unavailable"
