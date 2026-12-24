@@ -264,19 +264,46 @@ class TestRetryOnValidationFailure(unittest.TestCase):
 
 
 class TestCompromiseClaimRejection(unittest.TestCase):
-  """An unsupported "compromised" claim: the remote path retries, the local path removes the sentence."""
+  """An unsupported "compromised" claim is removed from the report, on the remote and the local path."""
 
   FINDINGS = [{"severity": "MEDIUM", "confidence": "tentative", "confidence_reason": "banner_only",
                "title": "FTP accepts arbitrary credentials (possible deceptive responder)",
                "affected_assets": [{"host": "h", "port": 21}]}]
 
-  def test_provider_path_retries_then_falls_back(self):
+  def _provider(self, *replies):
+    llm = _MockLlm([reply if isinstance(reply, str) else json.dumps(reply) for reply in replies])
+    return llm, generate_exec_summary(llm_call=llm, findings=self.FINDINGS, model_name="x", provider_path="remote")
+
+  def test_provider_path_removes_the_claim_and_keeps_the_report_without_a_retry(self):
+    bad = _make_valid_response_dict()
+    bad["overall_posture"] = "FTP is exposed. The FTP service on port 21 is compromised. Restrict access."
+    bad["conclusion"] = "The FTP service on port 21 is compromised."
+    llm, result = self._provider(bad)
+    self.assertFalse(result.error)
+    self.assertEqual(len(llm.calls), 1)
+    self.assertEqual(result.sections.overall_posture, "FTP is exposed. Restrict access.")
+    self.assertEqual(result.sections.conclusion, FIXED["conclusion"])
+    self.assertEqual(_removed(result), [(name, "The FTP service on port 21 is compromised.")
+                                        for name in ("overall_posture", "conclusion")])
+    self.assertEqual(_emptied(result), ["conclusion"])
+
+  def test_provider_path_removes_the_claim_from_the_retry_reply(self):
     bad = _make_valid_response_dict()
     bad["conclusion"] = "The FTP service on port 21 is compromised."
-    llm = _MockLlm([json.dumps(bad), json.dumps(bad)])
-    result = generate_exec_summary(llm_call=llm, findings=self.FINDINGS, model_name="x", provider_path="remote")
+    for first in ("not JSON", dict(bad, coverage_gaps=["CVE-2099-0001 was not tested."])):
+      with self.subTest(first=str(first)[:8]):
+        llm, result = self._provider(first, bad)
+        self.assertFalse(result.error, result.validation.errors)
+        self.assertEqual(result.attempts, 2)
+        self.assertEqual(result.sections.conclusion, FIXED["conclusion"])
+        self.assertEqual(_removed(result), [("conclusion", "The FTP service on port 21 is compromised.")])
+
+  def test_provider_path_retries_a_reply_that_also_fails_another_check(self):
+    bad = _make_valid_response_dict()
+    bad["conclusion"] = "The FTP service on port 21 is compromised. CVE-2099-0001 applies."
+    llm, result = self._provider(bad, bad)
     self.assertTrue(result.error)
-    self.assertEqual(result.attempts, 2)
+    self.assertEqual(len(llm.calls), 2)
     self.assertIn("unsupported_compromise_claim", llm.calls[1][-1]["content"])
     self.assertIn("AI generation failed", result.sections.conclusion)
 
@@ -345,6 +372,36 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     _, result = _run_local(findings or self.FINDINGS, **sections)
     self.assertFalse(result.error, result.validation.errors)
     return result
+
+  def test_advice_keeps_a_possible_bypass_or_compromise_as_its_reason(self):
+    advice = (
+      "Require MFA because attackers could bypass password-only login",
+      "Patch now, as an attacker might use this flaw to bypass authentication.",
+      "Segment the network: a stolen key may lead to full system compromise.",
+      "Rotate the keys, which may have been compromised.",
+      "Enforce lockout, since attackers could bypass the login and compromise accounts.",
+    )
+    for text in advice:
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(recommendation_summary=[text]).sections.recommendation_summary, (text,))
+
+  def test_advice_still_loses_a_stated_or_present_bypass(self):
+    for text in (
+      "Attackers bypassed the login.",
+      "The login can be bypassed on port 443.",
+      "Attackers could retry, and they bypassed the login.",
+      "Since it could happen again, note that attackers bypass the login.",
+      "Restrict what may be reached after the scanner bypassed the login.",
+    ):
+      with self.subTest(text=text):
+        result = self._kept(recommendation_summary=["Require MFA.", text])
+        self.assertEqual(result.sections.recommendation_summary, ("Require MFA.",))
+
+  def test_a_possible_bypass_is_still_a_claim_outside_advice(self):
+    text = "Attackers could bypass password-only login."
+    result = self._kept(overall_posture=f"Risk is high. {text}", attack_chain_narratives=[text], conclusion=text)
+    self.assertEqual([field for field, _ in _removed(result)],
+                     ["overall_posture", "conclusion", "attack_chain_narratives"])
 
   def _failed_codes(self, **sections):
     _, result = _run_local(self.FINDINGS, **sections)
@@ -1226,6 +1283,20 @@ class TestMaskedReplyInTheClaimCheck(unittest.TestCase):
         self.assertTrue(result.error)
         for part in ("Zq7#", "kV9kV9", "Jb4!", "mR2mR2"):
           self.assertNotIn(part, stored)
+
+
+class TestMaskedReplyKeys(unittest.TestCase):
+
+  def test_a_password_that_reads_as_a_section_name_is_masked_in_the_values_only(self):
+    secrets = config_secrets({"password": "overall_posture"})
+    reply = dict(_make_valid_response_dict(), conclusion="Change the password overall_posture today.")
+    llm = _MockLlm([json.dumps(reply)])
+    result = generate_exec_summary(llm_call=llm, findings=SAMPLE_FINDINGS, secrets=secrets, model_name="x",
+                                   provider_path="remote")
+    self.assertFalse(result.error, result.validation.errors)
+    self.assertEqual(len(llm.calls), 1)
+    self.assertEqual(result.sections.overall_posture, reply["overall_posture"])
+    self.assertEqual(result.sections.conclusion, "Change the password *** today.")
 
 
 class TestFallbackSkeleton(unittest.TestCase):

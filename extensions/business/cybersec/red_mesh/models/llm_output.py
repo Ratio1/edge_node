@@ -123,6 +123,13 @@ _RISK_RE = re.compile(
 _PREVENTION_RE = re.compile(
   r"(?<!\bfail to )(?<!\bfails to )(?<!\bfailed to )\b(?:prevent|avoid)(?:ing)?\s+"
   r"(?:(?:a|an|the|full|system|host|account)\s+){0,3}(?:compromis|bypass)\w*", re.I)
+# In a recommendation, what could happen is the reason for the advice. Only a possible compromise or bypass counts: in
+# "could retry, and they bypassed it" the second part states one.
+_POSSIBLE_CLAIM = (r"(?:(?:be|been|get|have)\s+(?:\w+ly\s+)?(?:compromised|bypassed)|compromis(?:e|es|ing)"
+                   r"|bypass(?:es|ing)?)\b")
+_POSSIBLE_RE = re.compile(
+  rf"\b(?:could|might|may)\b(?:(?:\s+(?!(?:was|were|is|are|has|had|did|not)\b)[\w'-]+){{0,8}}?"
+  rf"\s+(?:\w+-)?{_POSSIBLE_CLAIM})+", re.I)
 # These speak of what to do, test or leave untested, so only a plain statement that it happened counts there: "was
 # compromised" (not after "that" or "which", which describe the hosts to act on), "attackers bypassed",
 # "bypass confirmed", "confirmed a bypass", or "Confirmed compromise" opening the text.
@@ -672,6 +679,8 @@ def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | N
       claimed = _RISK_RE.sub("risk", clause)
       if field_name in _BULLET_FIELDS:
         claimed = _PREVENTION_RE.sub("prevention", claimed)
+      if field_name == "recommendation_summary":
+        claimed = _POSSIBLE_RE.sub("possibility", claimed)
       if not _COMPROMISE_RE.search(claimed) or _is_negated(clause):
         continue
       if field_name in _STATED_ONLY_FIELDS and not _plainly_stated(clause):

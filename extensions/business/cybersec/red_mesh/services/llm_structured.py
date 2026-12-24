@@ -8,8 +8,9 @@ Single-purpose helper that:
      NO code path here that accepts raw aggregated_report blobs.
   3. Asks the LLM (via an injected callable) for JSON conforming
      to LlmReportSections.
-  4. Parses + validates the JSON. On error-severity validation
-     issues, retries ONCE with a corrective prompt.
+  4. Parses + validates the JSON. Unsupported compromise claims are
+     removed from it. On any other error-severity validation issue,
+     retries ONCE with a corrective prompt.
   5. On second failure, returns the documented fallback skeleton
      with error=True so the PDF generator renders an explicit
      "[AI generation failed validation]" placeholder rather than
@@ -632,7 +633,11 @@ def generate_exec_summary(
     call = llm_call
 
     def llm_call(*args):
-      return mask_secrets(call(*args), secrets)
+      raw = call(*args)
+      parsed = _parse_json_payload(raw)
+      if parsed is None:
+        return mask_secrets(raw, secrets)
+      return _compact_json(mask_secrets(parsed, secrets))  # values only: a key may read like a password
 
   messages = _build_messages_for_profile(
     profile,
@@ -1084,6 +1089,8 @@ def _attempt_once(
 
   parsed = LlmReportSections.from_dict(parsed_dict)
   validation = validate_llm_output(parsed, findings=findings_for_validation)
+  # A reply whose only errors are unsupported claims is kept without them, and needs no retry.
+  parsed, validation = _drop_unsupported_claims(parsed, validation, findings_for_validation)
   return raw, parsed, validation, elapsed
 
 
