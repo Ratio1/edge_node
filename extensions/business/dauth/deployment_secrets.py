@@ -1834,7 +1834,17 @@ class _DauthDeploymentSecretsMixin:
     """
     if not isinstance(pointer, dict):
       raise ValueError("A signed deployment publication pointer is required.")
-    expected = dict(job_id=job_id, revision=operation["target_revision"],
+    replacing = operation.get("mutation") in STATELESS_MUTATIONS
+    placement_predecessor = operation.get("predecessor_pointer_signature") if not replacing else None
+    guarded = placement_predecessor or operation.get("current_placement_edit") is True
+    restoring = operation["phase"] == "finalizing_recovery"
+    deploy_pointer = operation.get("deploy_publication")
+    generation = operation["target_revision"]
+    if (guarded and restoring and pointer.get("revision") == generation + 1
+        and matches_placement_publication(self, operation, deploy_pointer, "deploy")
+        and matches_placement_publication(self, operation, pointer, "restore")):
+      generation += 1  # ChainStore enforces strictly newer generations for different contents.
+    expected = dict(job_id=job_id, revision=generation,
                     operation_id=operation["operation_id"], coordinator=operation["coordinator"],
                     deleted=deleted, pipeline_cid=None if deleted else pointer.get("pipeline_cid"))
     if not deleted:
@@ -1850,13 +1860,9 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("Invalid deployment publication pointer.")
     current = self.chainstore_hget(hkey=POINTERS, key=job_id)
     current_fields = {key: value for key, value in current.items() if key not in AUTH_FIELDS} if isinstance(current, dict) else current
-    replacing = operation.get("mutation") in STATELESS_MUTATIONS
     if replacing and pointer != operation.get("replacement_publication"):
       raise ValueError("The replacement pointer must match the persisted publication intent.")
     already_published = current_fields == expected
-    placement_predecessor = operation.get("predecessor_pointer_signature") if not replacing else None
-    guarded = placement_predecessor or operation.get("current_placement_edit") is True
-    restoring = operation["phase"] == "finalizing_recovery"
     if guarded:
       attempt = "restore" if restoring else "deploy"
       if operation.get(attempt + "_publication") is not None and not matches_placement_publication(self, operation, pointer, attempt):
@@ -1885,10 +1891,12 @@ class _DauthDeploymentSecretsMixin:
     partial_restore = False
     if isinstance(previous_write, dict) and previous_write.get("operation_id") == operation["operation_id"]:
       # Authenticate the stored custodian and exact operation metadata before trusting either publication attempt.
+      prior_cid = previous_write.get("pipeline_cid")
+      prior_generation = generation if prior_cid == pointer["pipeline_cid"] else operation["target_revision"]
       bundle_matches = all(
         previous_write.get(key) == value for key, value in (
           ("job_id", job_id), ("operation_id", operation["operation_id"]), ("coordinator", operation["coordinator"]),
-          ("deployment_revision", operation["target_revision"]), ("deleted", False),
+          ("deployment_revision", prior_generation), ("deleted", False),
         )
       )
       if bundle_matches:
@@ -1896,15 +1904,11 @@ class _DauthDeploymentSecretsMixin:
         bundle_matches = signature.valid and self.bc.is_dauth_oracle(
           node_address_eth=self.bc.node_address_to_eth_address(signature.sender),
         )
-      prior_cid = previous_write.get("pipeline_cid")
       if prior_cid == pointer["pipeline_cid"]:
         started = started or bundle_matches
       elif not already_published:
-        deploy_pointer = operation.get("deploy_publication")
         # A restore has already stopped every failed target and observed the predecessor ready again.
-        partial_restore = (bool(guarded) and restoring and bundle_matches and not restoring_deploy
-                           and matches_placement_publication(self, operation, deploy_pointer, "deploy")
-                           and matches_placement_publication(self, operation, pointer, "restore")
+        partial_restore = (generation > operation["target_revision"] and bundle_matches and not restoring_deploy
                            and prior_cid == deploy_pointer["pipeline_cid"])
         if not (partial_restore or (restoring_deploy and bundle_matches and prior_cid == current["pipeline_cid"])):
           raise RuntimeError("Another custody publication of this operation is pending.")
@@ -1978,7 +1982,7 @@ class _DauthDeploymentSecretsMixin:
       bundle = {key: copy.deepcopy(value) for key, value in record.items()
                 if key not in (placements, "repair_plan_cid", "repair_grant", "replacement_licenses", "replacement_owner",
                                "failed_create_source", "stateless_fallback_grant", "r1db_rotation_plan_cid")}
-    bundle.update(job_id=job_id, deployment_revision=operation["target_revision"],
+    bundle.update(job_id=job_id, deployment_revision=generation,
                   operation_id=operation["operation_id"], coordinator=operation["coordinator"],
                   deleted=deleted, pipeline_cid=pointer["pipeline_cid"])
     self.bc.sign(bundle, add_data=True, use_digest=True)
@@ -2080,7 +2084,8 @@ class _DauthDeploymentSecretsMixin:
       canonical = self._recursively_sort_pipeline_data(self.extract_invariable_data_from_pipeline(representative))
       if (not isinstance(pointer, dict) or pointer.get("deleted")
           or pointer.get("operation_id") != operation["operation_id"]
-          or pointer.get("revision") != operation["target_revision"]
+          or (pointer.get("revision") != operation["target_revision"] and not (
+            active_attempt == "restore" and matches_placement_publication(self, operation, pointer, "restore")))
           or not pointer.get("pipeline_cid")):
         raise RuntimeError("Active deployment publication is pending.")
       # Read the published configuration within the 10 s timeout and without pinning: this node

@@ -192,15 +192,17 @@ class _DeeployJobMixin:
     replacing = operation.get("mutation") in STATELESS_MUTATIONS
     guarded = operation.get("mutation") in (None, "scale_up") and (
       operation.get("predecessor_pointer_signature") or operation.get("current_placement_edit") is True)
-    # Keep deploy and restore publications distinct even though both use the same operation generation.
+    # The restored worker still uses its saved revision. A prior publication attempt needs a newer custody generation.
     restoring = guarded and deployment_operation_phase(operation) == "finalizing_recovery"
+    superseding_deploy = restoring and matches_placement_publication(self, operation, operation.get("deploy_publication"), "deploy")
     field = ("replacement_publication" if replacing else ("restore_publication" if restoring else "deploy_publication"))
     pointer = operation.get(field) if replacing or guarded else None
     # Only the first send can report a pre-write refusal that proves no prior request was in flight.
     first_send = replacing and pointer is None and not operation.get("replacement_publication_started")
     if resume_only and pointer is None:
       raise RuntimeError("The exact replacement publication pointer is unavailable.")
-    expected = dict(job_id=str(operation["job_id"]), revision=operation["target_revision"],
+    generation = operation["target_revision"] + int(superseding_deploy)
+    expected = dict(job_id=str(operation["job_id"]), revision=generation,
                     operation_id=operation["operation_id"], coordinator=operation["coordinator"],
                     deleted=False, plan_cid=operation["plan_cid"])
 
@@ -250,6 +252,13 @@ class _DeeployJobMixin:
         # Recovery may see this pointer only after a restart or delayed replication.
         operation[field] = pointer
         self._save_operation(operation)
+    elif (superseding_deploy and pointer.get("revision") == operation["target_revision"]
+          and matches_placement_publication(self, operation, pointer, "restore")):
+      # Upgrade a persisted restore that could not replace the same-generation deploy without changing its artifact.
+      pointer = dict(pointer, revision=generation)
+      self.bc.sign(pointer, add_data=True, use_digest=True)
+      operation[field] = pointer
+      self._save_operation(operation)
     retry_upload = {"report_unreadable_publication": True} if (replacing or guarded) and not resume_only else {}
     if first_send:
       # Only the first dispatch can prove that a signed pre-write refusal leaves no earlier send in doubt.

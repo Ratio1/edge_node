@@ -2048,6 +2048,12 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
           with self.assertRaises(DeploymentCustodyError):
             primary._advance_deployment_operation(move)
           self.assertEqual(self.state.public[key], predecessor)
+      saved_restore = move["restore_publication"]
+      old_restore = dict(saved_restore, revision=move["target_revision"])
+      primary.bc.sign(old_restore)  # Simulate the same artifact persisted by the older coordinator.
+      move["restore_publication"] = old_restore
+      primary._save_operation(move)
+      uploads = self.state.blobs.uploads
     with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
       with self.assertRaises(DeploymentCustodyError):
         primary._advance_deployment_operation(move)  # The exact restore pointer can arrive before the restored bundle replica.
@@ -2057,15 +2063,22 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual((move["outcome"], move["recovery"]), ("failed", "completed"))
     self.assertEqual(self.state.public[key], restored_pointer)
     self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
+    self.assertEqual(restored_pointer["revision"], deployed["revision"] + 1)
+    self.assertEqual(self.state.secrets[bundle_key]["deployment_revision"], restored_pointer["revision"])
+    if bundle_only:
+      self.assertEqual((restored_pointer["pipeline_cid"], self.state.blobs.uploads), (saved_restore["pipeline_cid"], uploads))
     self.assertEqual(self.active()["DEEPLOY_SPECS"]["current_target_nodes"], ["A"])
     with patch.dict(self.state.public):
       for slot in tuple(self.state.public):
         if slot[0] == OPERATIONS_HKEY and self.state.public[slot]["operation_id"] == move["operation_id"]:
-          del self.state.public[slot]  # The visible same-generation restore publication must also fence stale requests by itself.
+          del self.state.public[slot]  # The newer signed restore publication must also fence stale requests by itself.
       with self.assertRaises(DeploymentCustodyError):
         primary._deployment_secret_request("commit", stale_move, pointer=deployed)
     self.assertEqual(self.state.public[key], restored_pointer)  # A late deploy request cannot overwrite the restoration.
     self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
+    self.running(move, "previous_configs")
+    successor = self.move(["B"], "after-restore-publication")
+    self.assertGreater(successor["target_revision"], restored_pointer["revision"])  # Future edits allocate from the visible pointer.
 
   def test_upgraded_finalization_recovers_legacy_publication_without_reupload(self):
     self.admit()

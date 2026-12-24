@@ -243,7 +243,11 @@ def _matches_history_publication(row, pointer):
           and type(pointer.get("revision")) is int and pointer["revision"] > 0 and type(row.get("target_revision")) is int
           and isinstance(pointer.get("plan_cid"), str) and bool(pointer["plan_cid"])
           and pointer["operation_id"] == row["operation_id"] and pointer["coordinator"] == row["coordinator"]
-          and pointer["revision"] == row["target_revision"] and pointer["plan_cid"] == row.get("plan_cid")
+          and pointer["plan_cid"] == row.get("plan_cid")
+          and (pointer["revision"] == row["target_revision"] or (
+            pointer["revision"] == row["target_revision"] + 1 and pointer == row.get("restore_publication")
+            and isinstance(deploy := row.get("deploy_publication"), dict) and deploy.get("revision") == row["target_revision"]
+            and _matches_history_publication(row, deploy)))  # A persisted restore may fence its own earlier deploy generation.
           and (row.get("stateless_fallback") is not True or row.get("replacement_publication") == pointer))
 
 
