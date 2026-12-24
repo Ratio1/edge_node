@@ -1,11 +1,15 @@
 """`mask_report_credentials`: the last masking layer over model-written report text. All values are invented."""
 
+import json
 import time
 import unittest
 
 from extensions.business.cybersec.red_mesh.credential_redaction import (
+  mask_log_excerpt,
   mask_report_credentials as mask,
   mask_report_object,
+  mask_stored_report,
+  redact_credential_text,
 )
 
 # (text, expected). `{}` marks where the invented password stands.
@@ -157,6 +161,111 @@ PUNCTUATION = (
 )
 
 
+# (text, expected): the whole result, so that nothing of a password may remain.
+EXACT = (
+  # a mask inside or around a value does not turn masking off
+  ("admin:Velvet99x***", "admin:***"),
+  ("The password is Velvet99x***.", "The password is ***."),
+  ("password: Vel***99x", "password: ***"),
+  # account wording before the password word
+  ("The user root has password toor.", "The user root has password ***."),
+  ("username admin, password letmein", "username admin, password ***"),
+  ("The account john and password zebra were accepted.", "The account john and password *** were accepted."),
+  ("Root has the password toor on SSH.", "Root has the password *** on SSH."),
+  ("The user root has password root.", "The user root has password ***."),
+  ("The default password is password.", "The default password is ***."),
+  ("Using the credentials zebrafish against the service works.", "Using the credentials *** against the service works."),
+  ("Utilizatorul root are parola toor.", "Utilizatorul root are parola ***."),
+  # slash pairs near a login word
+  ("Username/password: cisco / cisco", "Username/password: cisco / ***"),
+  ("Username/password: cisco/cisco", "Username/password: ***"),
+  ("The login john / Velvet99x works.", "The login john / *** works."),
+  ("Log in with the account john/wonderland.", "Log in with the account john/***."),
+  ("The login succeeded for service accounts: mallory / s3cretpw.", "The login succeeded for service accounts: mallory / ***."),
+  # emphasis around or before a value
+  ("Login as **root**:**toor** works.", "Login as **root**:******* works."),
+  ("The account **admin** / **Velvet99x** logs in.", "The account **admin** / ******* logs in."),
+  ("The password is ** Velvet99x **.", "The password is ** *** **."),
+  # pairs without a credential word
+  ("root:toor gives full access.", "root:*** gives full access."),
+  ("The shell opened for mallory:Vel!vet99 at once.", "The shell opened for mallory:*** at once."),
+  # command-line options
+  ("curl -u mallory:wonder https://host/x", "curl -u mallory:*** https://host/x"),
+  ("Run it with --user mallory:wonder now.", "Run it with --user mallory:*** now."),
+  ("mysql -u root -pwonderland", "mysql -u root -p***"),
+  ("sshpass -p wonderland ssh root@10.0.0.5", "sshpass -p *** ssh root@10.0.0.5"),
+  ("tool --password wonderland --verbose", "tool --password *** --verbose"),
+  ("tool --pass=wonderland", "tool --pass=***"),
+  ("curl -uroot:toor http://h", "curl -uroot:*** http://h"),
+  ("The credential 'admin:password' works.", "The credential 'admin:***' works."),
+  # URLs
+  ("redis://mallory:Ve@lvet99x@db01:6379/0", "redis://mallory:***@db01:6379/0"),
+  ("GET /api?user=bob&token=abc123def&x=1", "GET /api?user=bob&token=***&x=1"),
+  ("See http://h/x?password=wonderland.", "See http://h/x?password=***."),
+  # ended by a semicolon
+  ("Valid: admin:toor; guest:guest;", "Valid: admin:***; guest:***;"),
+  ("The login admin / Velvet99x; then stop.", "The login admin / ***; then stop."),
+  # colons inside the password
+  ("admin:Vel:vet:99", "admin:***"),
+  ("admin:Velvet:***", "admin:***"),
+  ("The password is Velvet:***.", "The password is ***."),
+  ("Accepted random creds mallory:ab:cd for the login.", "Accepted random creds mallory:*** for the login."),
+  # a lone `&` belongs to the password
+  ("password=ab&cd", "password=***"),
+  ("password=ab&cd&user=bob", "password=***&user=bob"),
+  # a warning that quotes a sentence
+  ('Removed: "The user root has password toor."', 'Removed: "The user root has password ***."'),
+)
+
+FACTS = (
+  "tomcat:8080", "jenkins:8080 answers the login page.", "elastic:9200 needs no password.",
+  "tomcat:CVE-2024-50379 affects the login.", "The password: CVE-2024-50379",
+  "The password 'bypass in CVE-2024-6387 on db01:22' was noted.",
+  "The accounts use TCP/UDP and HTTP/1.1 for login.", "Login and/or account review is needed.",
+  "The login network 10.0.0.0/24 was tested on 2026/12/23.", "Accounts negotiate IPv4/IPv6 and TLSv1.2/TLSv1.3.",
+  "The login endpoint /api/v2/users needs an account.", "The login uses the api/v2 route.",
+  "The account has read/write and request/response logging.", "The login software is OpenSSL/3.0.2.",
+  "Check the user interface/experience of the login.", "The admin account and password management are weak.",
+  "The user account has password authentication enabled.", "The root account has password expiry disabled.",
+  "The admin account and password policies need review.", "The credentials endpoint against brute force is weak.",
+  "nmap -p 80,443 --open 10.0.0.5", "docker run -p 8080:80 nginx", "ssh -u root -p 22 host",
+  "Use the --password-file option.", "The path /reset/password is exposed to anonymous accounts.",
+  "step: 1. Open port ssh:22 and redis:7.2 with SHA256:abc123def.", "The meeting about access is at 10:30.",
+  "The user guide is at https://host/x?page=2&sort=name.", "MAC 00:1a:2b:3c:4d:5e logged in as admin.", "Default credentials (SSH/Telnet) were tried.",
+  '{"password":{"algorithm":"argon2id"}}', "docker run -v $PWD:/edge_node -w /edge_node img for the login",
+  '<a href="/forgot">Password:</a>', 'tag mitre-attack:pattern="T1595" and npm:left-pad@^1.0.0 here',
+  "hover:bg-[#fff] in the theme", "The login x86/x64 build.",
+  "The server uses redis:7.2 and SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWG3hFuFU for login.",
+  "Accounts are stored with password hashing.", "The user root has no password protection.", "docker run -u 1000:1000 img",
+)
+
+
+class TestLogAndStoredReport(unittest.TestCase):
+
+  def test_a_password_glued_in_a_raw_reply_is_masked(self):
+    for raw in ('{"overall_posture":"Password: Velvet99x', '{"a":"x\\nPassword: Velvet99x"}',
+                '{"a":["admin:Velvet99x","b"]}', '{\\"password\\":\\"Velvet99x\\"}',
+                '{"a":"The password is\\nVelvet99x"}'):
+      with self.subTest(raw=raw):
+        self.assertNotIn("Velvet99x", mask_log_excerpt(raw))
+
+  def test_only_model_text_is_masked_and_the_stored_object_is_left_alone(self):
+    stored = {"passes": [{"llm_analysis": "The password is Velvet99x.", "quick_summary": "pwd=Velvet99x",
+                          "llm_report_sections": {"conclusion": "root:Velvet99x works"},
+                          "findings": [{"title": "Default credentials accepted: admin:Velvet99x"}],
+                          "report_cid": "Qm:Velvet99x"}],
+              "ui_aggregate": {"latest_quick_summary": "The password is Velvet99x."}}
+    before = json.dumps(stored, sort_keys=True)
+    out = mask_stored_report(stored)
+    self.assertEqual(json.dumps(stored, sort_keys=True), before)
+    kept = out["passes"][0]
+    self.assertEqual((kept["findings"], kept["report_cid"]),
+                     (stored["passes"][0]["findings"], "Qm:Velvet99x"))
+    for field in ("llm_analysis", "quick_summary", "llm_report_sections"):
+      self.assertNotIn("Velvet99x", str(kept[field]))
+    self.assertNotIn("Velvet99x", out["ui_aggregate"]["latest_quick_summary"])
+
+
 class TestMaskReportCredentials(unittest.TestCase):
 
   def test_passwords_are_replaced(self):
@@ -167,8 +276,14 @@ class TestMaskReportCredentials(unittest.TestCase):
         self.assertIn("***", out)
         self.assertEqual(mask(out), out)
 
+  def test_the_result_is_exact(self):
+    for text, expected in EXACT:
+      with self.subTest(text=text):
+        self.assertEqual(mask(text), expected)
+        self.assertEqual(mask(expected), expected)
+
   def test_harmless_text_is_unchanged(self):
-    for text in HARMLESS:
+    for text in HARMLESS + FACTS:
       with self.subTest(text=text):
         self.assertEqual(mask(text), text)
 
@@ -184,7 +299,8 @@ class TestMaskReportCredentials(unittest.TestCase):
 
   def test_long_hostile_text_takes_linear_time(self):
     units = ("password ", "password is ", "a:", "admin / ", "(", ")", "!", "'", "password '", "://a:", "pwd=",
-             "x.1", "1.1.", "admin:x1 ", "for admin ", "A1, ", "*", " ", "\t\n", '"', "user:", "user: ", "-")
+             "x.1", "1.1.", "admin:x1 ", "for admin ", "A1, ", "*", " ", "\t\n", '"', "user:", "user: ", "-",
+             "***", "-p ", "-u x ", "?pwd=", "login a/b1 ")
     for unit in units:
       for text in (unit * (40000 // len(unit)), "password " + unit * (40000 // len(unit)) + "§"):
         with self.subTest(unit=unit):
@@ -192,6 +308,15 @@ class TestMaskReportCredentials(unittest.TestCase):
           once = mask(text)
           self.assertLess(time.monotonic() - start, 2.0)
           self.assertEqual(mask(once), once)
+
+  def test_growth_is_linear_on_unbroken_runs(self):
+    for build in (lambda n: "(" * n + ")" * n, lambda n: "admin:1." + "1" * (2 * n) + "!"):
+      start = time.monotonic()
+      mask(build(32000))
+      self.assertLess(time.monotonic() - start, 0.5)
+    start = time.monotonic()
+    redact_credential_text("default credential" + " " * 64000 + "x")
+    self.assertLess(time.monotonic() - start, 0.5)
 
   def test_a_report_object_is_masked_without_changing_its_names(self):
     report = {"conclusion": "The password is Velvet99x.", "coverage_gaps": ("root:Velvet99x works",),

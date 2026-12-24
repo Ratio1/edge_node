@@ -14,7 +14,9 @@ import json
 from typing import Optional
 
 from ..constants import RUN_MODE_SINGLEPASS, port_key_order
-from ..credential_redaction import mask_report_credentials, mask_report_object, redact_credential_text
+from ..credential_redaction import (
+  mask_log_excerpt, mask_report_credentials, mask_report_object, redact_credential_text,
+)
 from ..cve_view import apply_triage, build_cve_view, drop_closed, filter_listed, summarize_view
 from ..models.finding_schema import is_coverage_result as _is_coverage_result
 from ..models.llm_output import removal_validation
@@ -1129,7 +1131,7 @@ class _RedMeshLlmAgentMixin(object):
         suffix = f" (provider_status={provider_status})" if provider_status else ""
         self.P(f"LLM Agent API request rejected{suffix}: {result.get('error')}", color='y')
         if detail:
-          self.Pd(f"LLM Agent API rejection details: {detail}")
+          self.Pd(f"LLM Agent API rejection details: {mask_log_excerpt(str(detail))}")
       else:
         self.P(f"LLM Agent API call failed: {result.get('error')}", color='y')
       return result

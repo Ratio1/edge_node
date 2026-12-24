@@ -3,7 +3,7 @@ import hashlib
 from copy import deepcopy
 from collections import deque
 
-from ..credential_redaction import mask_report_credentials, mask_report_object
+from ..credential_redaction import mask_report_credentials, mask_report_object, mask_stored_report
 from ..models import JobArchive, render_legacy_llm_fields
 from ..model_test_sanitization import (
   MODEL_TEST_JOB_TYPE,
@@ -266,7 +266,7 @@ def get_job_data(owner, job_id: str, *, checked_job=_UNSET, snapshot_mode="tenan
     return {
       "job_id": job_id,
       "found": True,
-      "job": job_specs,
+      "job": mask_stored_report(job_specs),
     }
 
   pass_reports = job_specs.get("pass_reports", [])
@@ -294,7 +294,7 @@ def get_job_data(owner, job_id: str, *, checked_job=_UNSET, snapshot_mode="tenan
   return {
     "job_id": job_id,
     "found": True,
-    "job": job_specs,
+    "job": mask_stored_report(job_specs),
   }
 
 
@@ -342,7 +342,7 @@ def get_job_archive(owner, job_id: str, summary_only: bool = False, pass_offset:
       pass_offset=pass_offset,
       pass_limit=pass_limit,
     )
-  return result
+  return {**result, "archive": mask_stored_report(result["archive"])}
 
 
 def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None,
@@ -646,7 +646,7 @@ def list_network_jobs(owner, *, checked_jobs=_UNSET, snapshot_mode="tenant_bound
         normalized_jobs[normalized_key]["execution_binding"] = normalized_spec["execution_binding"]
   for job_id, summary in review_summaries(owner, review_specs).items():
     normalized_jobs[job_id]["review"] = summary
-  return normalized_jobs
+  return mask_stored_report(normalized_jobs)
 
 
 def get_job_status(owner, job_id: str, *, checked_job, snapshot_mode="tenant_bound"):
@@ -667,7 +667,7 @@ def get_job_report(owner, job_id: str, cid: str, *, checked_job, snapshot_mode="
     raise AdministrationDenied(400, "invalid_request")
   artifacts = TenantJobArtifacts(job, lambda reference: owner.r1fs.get_json(reference, pin=False),
                                  snapshot_mode=snapshot_mode)
-  result = {"job_id": job_id, "cid": cid, "report": artifacts.report(cid)}
+  result = {"job_id": job_id, "cid": cid, "report": mask_stored_report(artifacts.report(cid))}
   if snapshot_mode == "tenant_bound":
     result["execution_binding"] = job["execution_binding"]
   return result
