@@ -656,6 +656,15 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     self.assertEqual({key: self.state.secrets[key] for key in historical_grants}, historical_grants)
     self.assertEqual([row["operation_id"] for row in outstanding_handoffs(rows)[SAVED]],
                      [row["operation_id"] for row in rows])
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs([*rows, force])[SAVED]],
+                     [row["operation_id"] for row in rows])  # A signed publication alone leaves execution unresolved.
+    force.update(phase="completed", outcome="succeeded", sequence=force["sequence"] + 1)
+    self._save_row(self.new, force)
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs([*rows, force])[SAVED]],
+                     [force["operation_id"]])  # Only the replacement's exact predecessor remains pending.
+    unrelated = dict(rows[0], previous_pipeline_cid="another-deployment")
+    self.assertEqual([row["operation_id"] for row in outstanding_handoffs([unrelated, rows[1], force])[SAVED]],
+                     [unrelated["operation_id"], force["operation_id"]])  # Preserve an unrelated stop on the same worker.
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.

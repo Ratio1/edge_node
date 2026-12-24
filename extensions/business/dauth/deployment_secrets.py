@@ -10,7 +10,7 @@ from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
   fallback_prior_publication, force_edit_replica_layout, _matches_history_publication, permits_current_placement_edit,
   conflicts_with_ordinary_placement, matches_placement_publication, only_previous_placement_stops,
-  placement_restore_can_pass, restored_placement_settlements,
+  ended_ordinary_retirement, placement_restore_can_pass, restored_placement_settlements,
   CURRENT_PLACEMENT_EDIT_PHASE,
   INDEPENDENT_PLACEMENT_PHASE,
   SIGNATURE_KEYS, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, STATELESS_MUTATIONS, REVIEWED_HANDOFF_MUTATIONS, FAILED_CREATE_REPLACEMENT, RESOURCE_REDISTRIBUTION,
@@ -809,11 +809,14 @@ class _DauthDeploymentSecretsMixin:
     if restoring:
       # Use the same signed competing-attempt evidence as the restoring coordinator before custody writes.
       for source, row in latest.items():
-        if source not in settled and source not in settled_placement and conflicts_with_ordinary_placement(
-            operation, row, pointer if isinstance(pointer, dict) else {}, include_preparation=False):
-          if not placement_restore_can_pass(self, operation, row):
+        if source == operation["operation_id"] or source in settled or source in settled_placement:
+          continue
+        if (ended_ordinary_retirement(row) or conflicts_with_ordinary_placement(
+            operation, row, pointer if isinstance(pointer, dict) else {}, include_preparation=False)):
+          if placement_restore_can_pass(self, operation, row):
+            settled_placement.add(source)
+          elif not ended_ordinary_retirement(row):
             raise RuntimeError("Another deployment may still own the placement.")
-          settled_placement.add(source)
     for source, writer in known.items():
       if source == operation["operation_id"] or (source in latest and latest[source]["coordinator"] == writer and latest[source]["phase"] == "completed"):
         continue
@@ -830,7 +833,8 @@ class _DauthDeploymentSecretsMixin:
       # The current pointer can publish before the final snapshot exposes its previous worker bindings.
       raise RuntimeError("The previous signed handoff history is pending.")
     established = {source: parent for source, (parent, child) in settled.items() if child["operation_id"] in lineage}
-    handoff_history = {source: row for source, row in latest.items() if source not in settled}
+    handoff_history = {source: row for source, row in latest.items()
+                       if source not in settled and not (restoring and source in settled_placement and ended_ordinary_retirement(row))}
     if offline_delete or fallback:
       for source, parent in established.items():
         observed = latest.get(source) or {}
@@ -1878,20 +1882,37 @@ class _DauthDeploymentSecretsMixin:
       raise ValueError("Deployment publication has been superseded.")
     started = already_published
     previous_write = self._load_dauth_job_secret_bundle(job_id) if replacing or guarded else None
+    partial_restore = False
     if isinstance(previous_write, dict) and previous_write.get("operation_id") == operation["operation_id"]:
-      # dAuth writes the protected bundle first. A different CID must not overwrite an in-flight publication.
-      if all(
+      # Authenticate the stored custodian and exact operation metadata before trusting either publication attempt.
+      bundle_matches = all(
         previous_write.get(key) == value for key, value in (
           ("job_id", job_id), ("operation_id", operation["operation_id"]), ("coordinator", operation["coordinator"]),
-          ("deployment_revision", operation["target_revision"]), ("pipeline_cid", pointer["pipeline_cid"]), ("deleted", False),
+          ("deployment_revision", operation["target_revision"]), ("deleted", False),
         )
-      ):
+      )
+      if bundle_matches:
         signature = self.bc.verify(previous_write, return_full_info=True, log_hash_sign_fails=False)
-        started = started or (signature.valid and self.bc.is_dauth_oracle(
+        bundle_matches = signature.valid and self.bc.is_dauth_oracle(
           node_address_eth=self.bc.node_address_to_eth_address(signature.sender),
-        ))
-      elif not already_published and (not restoring_deploy or previous_write.get("pipeline_cid") != current["pipeline_cid"]):
-        raise RuntimeError("Another custody publication of this operation is pending.")
+        )
+      prior_cid = previous_write.get("pipeline_cid")
+      if prior_cid == pointer["pipeline_cid"]:
+        started = started or bundle_matches
+      elif not already_published:
+        deploy_pointer = operation.get("deploy_publication")
+        # A restore has already stopped every failed target and observed the predecessor ready again.
+        partial_restore = (bool(guarded) and restoring and bundle_matches and not restoring_deploy
+                           and matches_placement_publication(self, operation, deploy_pointer, "deploy")
+                           and matches_placement_publication(self, operation, pointer, "restore")
+                           and prior_cid == deploy_pointer["pipeline_cid"])
+        if not (partial_restore or (restoring_deploy and bundle_matches and prior_cid == current["pipeline_cid"])):
+          raise RuntimeError("Another custody publication of this operation is pending.")
+    elif (guarded and restoring and isinstance(previous_write, dict) and isinstance(current, dict)
+          and type(previous_write.get("deployment_revision")) is int
+          and previous_write["deployment_revision"] >= operation["target_revision"]):
+      # A deployed copy recorded for another operation cannot justify replacing its credentials.
+      raise RuntimeError("Another custody publication of this operation is pending.")
     if resume_only and not started:
       return False
     if deleted:
@@ -1967,6 +1988,8 @@ class _DauthDeploymentSecretsMixin:
     bound_predecessor = operation.get("stateless_fallback") is True or placement_predecessor or operation.get("current_placement_edit") is True
     if bound_predecessor and self.chainstore_hget(hkey=POINTERS, key=job_id) != current:
       raise ValueError("The previous publication changed.")  # Recheck after validating the artifacts and before either custody write.
+    if partial_restore and self._load_dauth_job_secret_bundle(job_id) != previous_write:
+      raise RuntimeError("The pending deploy bundle changed before restoration.")
     if not self._write_dauth_job_secret_bundle(job_id, bundle):
       raise RuntimeError("Deployment secret publication is pending.")
     if not self._write_job_pipeline_cid(job_id, pointer):

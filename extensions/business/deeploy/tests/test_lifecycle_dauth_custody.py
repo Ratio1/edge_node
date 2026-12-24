@@ -1963,7 +1963,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     primary._advance_deployment_operation(move)
     self.assertEqual([node for node, _ in primary.commands], ["A", "B"])
 
-  def test_recovery_restores_after_own_publication_reaches_replica(self):
+  def test_recovery_restores_after_own_bundle_write_without_pointer(self):
+    self.test_recovery_restores_after_own_publication_reaches_replica(bundle_only=True)
+
+  def test_recovery_restores_after_own_publication_reaches_replica(self, bundle_only=False):
     self.admit()
     self.finalize(self.operation())
     original = self.coordinator
@@ -1987,13 +1990,16 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       request(action, operation, **kwargs)  # dAuth publishes before the transport drops the authenticated reply.
       raise DeploymentCustodyError("fixture lost reply")
 
-    with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
+    with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply) if not bundle_only else patch.object(
+        self.dauth, "_write_job_pipeline_cid", return_value=False):
       with self.assertRaises(DeploymentCustodyError):
         primary._advance_deployment_operation(move)
-    deployed = self.state.public[key]
+    deployed = move["deploy_publication"]
+    stale_move = copy.deepcopy(move)  # Keep the older deploy request for replay after the restore.
     bundle_key = "DAUTH_JOB_SECRETS", "7"
     deployed_custody = self.state.secrets[bundle_key]
-    self.assertEqual(deployed["operation_id"], move["operation_id"])
+    self.assertEqual(deployed_custody["pipeline_cid"], deployed["pipeline_cid"])
+    self.assertEqual(self.state.public[key], predecessor if bundle_only else deployed)
 
     # A restarted coordinator must load the exact issued publication from the durable operation.
     restarted = Coordinator(self.state)
@@ -2031,6 +2037,16 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
       with self.assertRaises(DeploymentCustodyError):
         primary._advance_deployment_operation(move)
       self.assertEqual(self.state.public[key], superseding)
+    if bundle_only:
+      for invalid in (dict(deployed_custody, EE_SIGN="invalid"),
+                      dict(deployed_custody, pipeline_cid="another-cid"),
+                      dict(deployed_custody, coordinator="other")):
+        if invalid["EE_SIGN"] != "invalid":
+          self.dauth.bc.sign(invalid)  # Authentic custody metadata still needs the exact intent.
+        with patch.dict(self.state.secrets, {bundle_key: invalid}):
+          with self.assertRaises(DeploymentCustodyError):
+            primary._advance_deployment_operation(move)
+          self.assertEqual(self.state.public[key], predecessor)
     with patch.object(primary, "_deployment_secret_request", side_effect=lose_reply):
       with self.assertRaises(DeploymentCustodyError):
         primary._advance_deployment_operation(move)  # The exact restore pointer can arrive before the restored bundle replica.
@@ -2041,6 +2057,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(self.state.public[key], restored_pointer)
     self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
     self.assertEqual(self.active()["DEEPLOY_SPECS"]["current_target_nodes"], ["A"])
+    with self.assertRaises(DeploymentCustodyError):
+      primary._deployment_secret_request("commit", stale_move, pointer=deployed)
+    self.assertEqual(self.state.public[key], restored_pointer)  # A late deploy request cannot overwrite the restoration.
+    self.assertEqual(self.state.secrets[bundle_key]["pipeline_cid"], restored_pointer["pipeline_cid"])
 
   def test_upgraded_finalization_recovers_legacy_publication_without_reupload(self):
     self.admit()
@@ -2121,7 +2141,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     self.assertEqual(self.state.public[pointer_key], recovered_intent)
     self.assertEqual(move["outcome"], "succeeded")
 
-  def test_restore_clears_expired_competing_reservation_without_target_intent(self):
+  def test_restore_clears_terminal_competing_retirement_without_target_intent(self):
+    self.test_restore_clears_expired_competing_reservation_without_target_intent(terminal=True)
+
+  def test_restore_clears_expired_competing_reservation_without_target_intent(self, terminal=False):
     self.admit()
     self.finalize(self.operation())
     original = self.coordinator
@@ -2157,6 +2180,10 @@ class LifecycleDauthCustodyTests(unittest.TestCase):
     primary._advance_deployment_operation(move)
     self.state.now = stalled["deadline"] + 5
     self.assertEqual(deployment_operation_phase(move), "restoring_previous")
+    if terminal:
+      contender._save_operation(stalled, "retiring_previous")
+      contender._end_blocked_operation(stalled, ["A"])  # The earlier STOP never got a receipt at its coordinator.
+      self.assertEqual(stalled["blocked_phase"], "retiring_previous")
 
     with patch.dict(self.state.public):
       report(self.state, stalled, "deploy", "ready")  # The worker can report before the dispatch snapshot reaches the oracle.
