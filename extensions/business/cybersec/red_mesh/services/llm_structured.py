@@ -841,9 +841,9 @@ def _drop_unsupported_claims(
   validation: ValidationResult,
   findings: list[dict],
 ) -> tuple[LlmReportSections, ValidationResult]:
-  """Remove the sentences the claim check rejects, so that one of them does not cost the whole report.
+  """Remove the text the claim check rejects, so that one claim does not cost the whole report.
 
-  Applies only when unsupported claims are the sole errors: a removed sentence could otherwise hide what
+  Applies only when unsupported claims are the sole errors: removed text could otherwise hide what
   another check found in it. A required section that ends up empty gets a fixed sentence. When removal does not
   give a valid report, the input comes back unchanged and the stored cause stays the claim.
   """

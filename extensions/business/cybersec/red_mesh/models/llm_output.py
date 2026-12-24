@@ -46,7 +46,6 @@ What's NOT here
 from __future__ import annotations
 
 import re
-from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -594,6 +593,7 @@ def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dic
   """Errors for a "compromised"/"bypass" sentence no certain finding on the same port or service backs.
 
   A sentence naming neither a port nor a service cannot be backed. Negated wording ("not compromised") passes.
+  Each unit of `_field_units` is read alone, so text in one of them does not back a claim in another.
   """
   certain = _certain_findings(findings)
   return [
@@ -605,7 +605,8 @@ def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dic
     )
     for field_name in _CLAIM_CHECKED_FIELDS
     for text in [" ".join(_section_items(output, field_name))]
-    for _, clause in _unsupported_claims(text, certain)
+    for _, _, unit in _field_units(output, field_name)
+    for clause in [_rejected_clause(unit, certain)] if clause is not None
   ]
 
 
@@ -620,23 +621,20 @@ def _section_items(output: LlmReportSections, field_name: str) -> tuple[str, ...
   return tuple(value or ())
 
 
-def _sentence_spans(text: str):
-  """Yield `(start, end, next_start)` per sentence; `next_start` is past the separator that follows it."""
-  start = 0
-  for separator in _SENTENCE_SPLIT_RE.finditer(text):
-    yield start, separator.start(), separator.end()
-    start = separator.end()
-  yield start, len(text), len(text)
+def _rejected_clause(unit: str, certain: list[dict]) -> str | None:
+  """The first clause of `unit` the check rejects, or None.
 
-
-def _unsupported_claims(text: str, certain: list[dict]):
-  """Yield `(sentence_span, clause)` for each clause the claim check rejects."""
-  for span in _sentence_spans(text):
-    for clause in _CLAUSE_SPLIT_RE.split(text[span[0]:span[1]]):
+  Each sentence and unwrapped line is read alone, so a neighbour cannot back or negate a claim. The whole unit is
+  read as well, so a wrong split cannot hide a port the unit names.
+  """
+  sentences = _SENTENCE_SPLIT_RE.split(_WRAP_RE.sub(lambda m: (m.group(1) or "") + " ", unit))
+  for piece in (*sentences, " ".join(unit.split())):
+    for clause in _CLAUSE_SPLIT_RE.split(piece):
       if not _COMPROMISE_RE.search(clause) or _NEGATED_COMPROMISE_RE.search(_AFFIRMING_RE.sub(",", clause)):
         continue
       if not _claim_is_backed(clause, certain):
-        yield span, clause
+        return clause
+  return None
 
 
 def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
@@ -660,24 +658,31 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
 # Removal of unsupported claims
 # ---------------------------------------------------------------------
 
-# Removal drops whole units: a line, a list item, a table row. A plain paragraph is also cut into sentences, but
-# at the stops that are unambiguous (`_sentences`). A doubtful stop is not cut, so more is removed with a claim.
+# Removal drops whole units: a list item (with its indented lines), a table row, a heading, or a sentence of a plain
+# paragraph. A paragraph is cut only at a certain full stop (`_sentences`), so at any other stop or line break more is
+# removed with a claim. The check reads the same units, each on its own.
+_STRUCTURED_LINE_RE = re.compile(r"\s*(?:[-*+–—]\s|[•‣◦]|\||#{1,6}\s|[*_]{0,2}\(?(?:\d{1,3}|[a-z])[.)][*_]{0,2}\s)")
+_ONE_LINE_RE = re.compile(r"\s*(?:\||#{1,6}\s)")  # a table row and a heading do not go on in the next line
 _CLOSERS = "[\"'”’»)\\]*_`]*"
-# A full stop after a word of two characters or more (or a number), then a space and a capital letter or a number.
-_SENTENCE_CUT_RE = re.compile(rf"(?<![.!?…])(?<!(?<![\w-])[A-Za-z])\.{_CLOSERS}[ \t]+(?=[\"'“‘(\[*_`]*[A-Z0-9])")
-# simplicity: a fixed list; an unlisted short form before a capital letter is cut as a sentence end. Revisit when a
-# report shows one.
-_NOT_A_SENTENCE_END_RE = re.compile(
-  r"(?:\b(?:nr|nos?|vs|vers?|approx|appr|ca|cf|incl|excl|esp|resp|figs?|sec|art|ch|vol|ed|al|etc|mgmt|srv|env|pp|ref|min|"
-  r"max|auth|admin|config|mrs?|ms|dr|prof|st|jr|sr|inc|ltd|corp|co|dept|est|jan|feb|mar|apr|jun|jul|aug|sept?|oct|nov|dec)"
-  r"|(?:^|\.\s)\W*\d+|:\s\W*1)$", re.I)  # or a list number
+# A full stop, then a space and a word that can open a sentence. An opening quote or bracket is not one.
+_STOP_RE = re.compile(rf"\.{_CLOSERS}\s+(?=[*_`]*(\w))")
+_LONG_WORD_RE = re.compile(rf"[^\W\d_]{{4}}{_CLOSERS}$")
+# Words of four letters or more that a stop shortens, so that stop may not end a sentence.
+# simplicity: a fixed list; an unlisted one before a capital letter is cut there. Revisit when a report shows one.
+_SHORT_FORMS = frozenset(
+  ("admin", "appr", "approx", "auth", "config", "corp", "dept", "excl", "figs", "incl", "mgmt", "resp", "sept", "vers"))
 _PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (r"(?<!\w)['‘](?=[\w\"“(\[*_`])", r"(?<=[^\s(\[])['’](?!\w)"))
-# A list item, table row or heading: always removed whole, and never continues the line before it.
-_STRUCTURED_LINE_RE = re.compile(r"\s*(?:[-*+•–—]\s|\||#|\(?(?:\d{1,3}|[a-z])[.)]\s)")
-# A line that ends like this goes on in the next one.
-_UNFINISHED_RE = re.compile(
-  r"(?:,|\b(?:e\.g|i\.e)\.|\b(?:a|an|the|of|to|and|or|via|with|by|on|in|for|from|is|are|was|were|be|been|has|have|had|"
-  r"its|their|as|at|into|fully))$", re.I)
+# A sentence that opens like this speaks of the one before it, so it goes when that one goes.
+_POINTS_BACK_RE = re.compile(
+  r"\W*(?:as a result|as such|consequently|therefore|thus|hence|"
+  r"(?:this|these|that|those|it)\s+(?:also\b|(?:\w+\s+)?(?:is|are|was|were|means|indicates|suggests|allows|makes|"
+  r"increases|compounds|poses|represents|highlights|exposes|leaves|enables|creates|could|can|may|might|would|will|"
+  r"remains?)\b))", re.I)
+# A line break is a wrap when the next line starts in lower case, or this one ends in a comma or a joining word.
+# Any other break ends a sentence, so one line does not back a claim on the next.
+_WRAP_RE = re.compile(
+  r"(,|\b(?i:a|an|the|of|to|and|or|via|with|by|on|in|for|from|through|is|are|was|were|be|been|has|have|had|its|their|as|at|into))"
+  r"[ \t]*\n\s*|(?<![.!?…:;])[ \t]*\n[ \t]*(?=[a-z])")
 # Across items only a joining word shows that a sentence goes on.
 _NEXT_ITEM_RE = re.compile(r"\s*(?:and|or|but|to|by|which|that|with|via|of)\b")
 _STOPPED_RE = re.compile(rf"[.!?…:;]{_CLOSERS}$")
@@ -733,77 +738,96 @@ def _has_content(text: str) -> bool:
   return bool(re.search(r"[^\W_]", re.sub(r"(?<!\S)\(?\d+[.)](?!\S)", " ", re.sub(r"[*_`]", "", text))))
 
 
-def _sentences(line: str) -> list[str]:
-  """`line` cut at its unambiguous sentence ends, never inside an open bracket or quote."""
-  pieces, start = [], 0
-  for cut in () if '""' in line else _SENTENCE_CUT_RE.finditer(line):
-    piece = line[start:cut.end()].rstrip()
-    if (_NOT_A_SENTENCE_END_RE.search(line[start:cut.start()])
-        # a quote after a digit may be an inch mark, so the count must be even both with and without it
-        or piece.count('"') % 2 or len(re.findall(r'(?<!\d)"', piece)) % 2
+def _continues(unit: str, line: str) -> bool:
+  """True when `line` is a wrapped part of `unit`: any plain line of a paragraph, only an indented one of a list
+  item, and none of a table row or heading."""
+  if _STRUCTURED_LINE_RE.match(line) or _ONE_LINE_RE.match(unit):
+    return False
+  return line[:1].isspace() or not _STRUCTURED_LINE_RE.match(unit)
+
+
+def _blocks(item: str) -> list[list[str]]:
+  """`[separator_before, text]` for each paragraph, list item, table row and heading of one item."""
+  blocks: list[list[str]] = []
+  gap = ""
+  for line in item.split("\n"):
+    if not line.strip():
+      gap += "\n"
+    elif blocks and not gap and _continues(blocks[-1][1], line):
+      blocks[-1][1] += "\n" + line
+    else:
+      blocks.append([gap + "\n" if blocks else "", line])
+      gap = ""
+  return blocks
+
+
+def _sentences(paragraph: str):
+  """Yield `(separator_before, text)` per sentence, cut only at certain full stops.
+
+  A stop is certain after a word of four letters or more with no dot in it, before a capital letter, and outside
+  quotes, brackets, code and bold. So a number, a short word and a dotted name never end a sentence.
+  """
+  start, gap = 0, ""
+  for cut in () if '""' in paragraph else _STOP_RE.finditer(paragraph):
+    word = re.search(r"\S*$", paragraph[:cut.start()]).group()
+    if (not cut.group(1).isupper() or "." in word or not _LONG_WORD_RE.search(word)
+        or word.strip("\"'“‘(\\[*_`”’)]").lower() in _SHORT_FORMS):
+      continue
+    piece = paragraph[start:cut.end()].rstrip()
+    # a quote after a digit may be an inch mark, so the count must be even both with and without it
+    if (piece.count('"') % 2 or len(re.findall(r'(?<!\d)"', piece)) % 2
+        or piece.count("`") % 2 or piece.replace("***", "").count("**") % 2  # inside code or bold, `***` is a mask
         or any(len(re.findall(a, piece)) != len(re.findall(b, piece)) for a, b in _PAIRED_MARKS)):
       continue
-    pieces.append(piece)
+    yield gap, piece
+    gap = paragraph[start + len(piece):cut.end()]
     start = cut.end()
-  pieces.append(line[start:])
-  return pieces
+  yield gap, paragraph[start:]
 
 
 def _units(item: str, cut_sentences: bool):
-  """Yield `(separator_before, text)` for each removable unit of one item. A wrapped sentence stays one line."""
-  lines: list[list[str]] = []
-  separator = ""
-  for line in item.split("\n"):
-    if not line.strip():
-      separator += "\n"
-      continue
-    before = lines[-1][1] if lines else ""
-    if lines and "\n\n" not in separator and (
-        _lowercase_rest(before, line) or _UNFINISHED_RE.search(before.rstrip()) and not _STRUCTURED_LINE_RE.match(line)):
-      lines[-1][1] += "\n" + line
+  """Yield `(separator_before, text)` for each removable unit of one item."""
+  for separator, block in _blocks(item):
+    if cut_sentences and not _STRUCTURED_LINE_RE.match(block):
+      for gap, text in _sentences(block):
+        yield gap or separator, text
     else:
-      lines.append([separator, line])
-    separator = "\n"
-  for separator, line in lines:
-    plain = cut_sentences and not _STRUCTURED_LINE_RE.match(line)
-    for text in _sentences(line) if plain else [line]:
-      yield separator, text
-      separator = " "
+      yield separator, block
 
 
-def _lowercase_rest(before: str, after: str) -> bool:
-  """True when `after` reads as the rest of an unfinished `before`: it starts in lower case, also as a list item
-  under a plain line."""
-  if _STOPPED_RE.search(before.rstrip().replace(":***", "")) or before.lstrip().startswith("|"):
-    return False
-  marker = _STRUCTURED_LINE_RE.match(after)
-  if marker and _STRUCTURED_LINE_RE.match(before):
-    return False
-  return after[marker.end() if marker else 0:].lstrip()[:1].islower()
+def _field_units(output: LlmReportSections, field_name: str) -> list[tuple[int, str, str]]:
+  """`(item_index, separator_before, text)` for each unit of one section. Recommendations are bullets and are not
+  cut into sentences."""
+  return [(index, separator, text)
+          for index, item in enumerate(_section_items(output, field_name))
+          for separator, text in _units(item, field_name != "recommendation_summary")]
 
 
 def _spread_cuts(units: list[tuple[int, str, str]], cut: list[bool]) -> None:
-  """Extend the cuts to the items that share a sentence with a cut one, and to the list under a cut lead-in."""
+  """Extend the cuts to the units that share a sentence with a cut one, to the list under a cut lead-in, and to a
+  sentence that points back at a cut one."""
   for i in (*range(1, len(units)), *range(len(units) - 1, 0, -1)):
-    (item, _, text), (previous_item, _, previous) = units[i], units[i - 1]
-    if item != previous_item and _NEXT_ITEM_RE.match(text) and _lowercase_rest(previous, text):
+    (item, separator, text), (previous_item, _, previous) = units[i], units[i - 1]
+    if item != previous_item:
+      runs_on = _NEXT_ITEM_RE.match(text)
+    else:  # a lower-case line may be the rest of the one above it, also when it opens like a list item
+      marker = _STRUCTURED_LINE_RE.match(text)
+      runs_on = (separator == "\n" and not (marker and _STRUCTURED_LINE_RE.match(previous))
+                 and not _ONE_LINE_RE.match(previous) and text[marker.end() if marker else 0:].lstrip()[:1].islower())
+    if runs_on and not _STOPPED_RE.search(previous.rstrip().replace(":***", "")):
       cut[i] = cut[i - 1] = cut[i] or cut[i - 1]
   lead = False
-  for i, (_, _, text) in enumerate(units):
+  for i, (item, separator, text) in enumerate(units):
     lead = lead and bool(_STRUCTURED_LINE_RE.match(text))
     cut[i] = cut[i] or lead
+    if i and cut[i - 1] and not cut[i]:
+      previous_item, _, previous = units[i - 1]
+      # An unmarked line under an unfinished list item may be the rest of it.
+      lazy = (item == previous_item and separator == "\n" and _STRUCTURED_LINE_RE.match(previous)
+              and not _STRUCTURED_LINE_RE.match(text) and not _ONE_LINE_RE.match(previous)
+              and not _STOPPED_RE.search(previous.rstrip()))
+      cut[i] = bool(lazy or _POINTS_BACK_RE.match(re.sub(r"[*_`]", "", text)))
     lead = lead or cut[i] and text.rstrip(" *_`").endswith(":")
-
-
-def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
-  """The positions, counted in words, of the claim wording the check rejects in `text`."""
-  word_starts = [word.start() for word in re.finditer(r"\S+", text)]
-  positions, done = set(), 0
-  for span, clause in _unsupported_claims(text, certain):
-    at = text.index(clause, max(span[0], done))
-    done = at + len(clause)
-    positions.update(bisect_right(word_starts, at + m.start()) - 1 for m in _COMPROMISE_RE.finditer(clause))
-  return positions
 
 
 def remove_unsupported_compromise_claims(
@@ -811,25 +835,18 @@ def remove_unsupported_compromise_claims(
 ) -> tuple[LlmReportSections, tuple[ValidationIssue, ...]]:
   """Drop every unit holding a rejected claim, and return the warnings that record the cuts.
 
-  A unit is dropped when it holds the wording of a rejected clause. Recommendations are bullets and go whole. One
-  pass: dropping text can form a new rejected sentence, so the caller validates again and repeats.
+  One pass: units that become neighbours can form one unit the check rejects, so the caller validates again and
+  repeats.
   """
   certain = _certain_findings(findings)
   changes: dict[str, Any] = {}
   warnings: list[ValidationIssue] = []
   for field_name in _CLAIM_CHECKED_FIELDS:
     items = _section_items(output, field_name)
-    claimed = _claim_word_positions(" ".join(items), certain)
-    if not claimed:
+    units = _field_units(output, field_name)
+    cut = [_rejected_clause(text, certain) is not None for _, _, text in units]
+    if not any(cut):
       continue
-    units = [(index, separator, text)
-             for index, item in enumerate(items)
-             for separator, text in _units(item, field_name != "recommendation_summary")]
-    cut, seen = [], 0  # `seen` counts the words before the unit
-    for _, _, text in units:
-      words = text.split()
-      cut.append(any(seen + i in claimed and _COMPROMISE_RE.search(word) for i, word in enumerate(words)))
-      seen += len(words)
     _spread_cuts(units, cut)
 
     kept = []
@@ -839,7 +856,12 @@ def remove_unsupported_compromise_claims(
         ValidationIssue(SEVERITY_WARNING, UNSUPPORTED_CLAIM_REMOVED, _quotable(" ".join(text.split())), field=field_name)
         for _, text, dropped in mine if dropped)
       if any(dropped for _, _, dropped in mine):
-        item = "".join(sep + text for sep, text, dropped in mine if not dropped and _has_content(text)).strip()
+        item, gap = "", ""
+        for separator, text, dropped in mine:
+          gap = max(separator, gap, key=lambda s: s.count("\n"))  # a paragraph break outlives a removed sentence
+          if not dropped and _has_content(text):
+            item, gap = item + gap + text, ""
+        item = item.strip()
       if _has_content(item):
         kept.append(item)
     if not kept:
