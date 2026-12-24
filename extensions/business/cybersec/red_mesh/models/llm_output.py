@@ -109,11 +109,19 @@ _CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*(?:yet|a
 _NEW_SUBJECT_RE = re.compile(r"(?:\band\b|,)\s*(?=(?:(?!and\b)[\w-]+\s+){1,4}?(?:was|were|is|are|has|have)\b)", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
 _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
-                  "vnc", "snmp", "ldap", "imap", "pop3", "dns")
+                  "vnc", "snmp", "ldap", "imap", "pop3", "dns", "couchdb", "elasticsearch", "memcached", "influxdb", "rsync")
 # What a finding must say to back an access or compromise claim; "FTP without TLS" does not.
 _ACCESS_CLAIM_SUPPORT_RE = re.compile(
   r"default credential|arbitrary credential|anonymous|unauthenticated|authentication bypass|auth bypass|"
   r"remote code execution|command execution|\brce\b|\bshell\b|compromis|takeover|full control|backdoor", re.I)
+# Findings that say a service asks for no authentication. They back a statement that authentication is bypassed, and
+# no statement that something was compromised.
+_MISSING_AUTH_RE = re.compile(
+  r"open relay|without auth|no authentication|null session|security type none|no password|trust authentication|"
+  r"default community", re.I)
+_AUTH_BYPASS_RE = re.compile(
+  r"\bbypass\w*\s+(?:(?:the|any|its|all)\s+)?(?:\w+\s+)?(?:auth(?:entication)?|login)\b"
+  r"|\b(?:auth(?:entication)?|login)\s+(?:can\s+be\s+|is\s+)?bypass", re.I)
 # The sections the claim check reads, and so the only ones a claim is removed from.
 _CLAIM_CHECKED_FIELDS = (
   "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
@@ -161,6 +169,7 @@ _EMPTY_SECTION_TEXT = {
 UNSUPPORTED_COMPROMISE_CLAIM = "unsupported_compromise_claim"
 UNSUPPORTED_CLAIM_REMOVED = "unsupported_claim_removed"
 SECTION_EMPTIED_BY_REMOVAL = "section_emptied_by_removal"
+SECTION_VALUE_DROPPED = "section_value_dropped"
 
 
 # ---------------------------------------------------------------------
@@ -217,6 +226,9 @@ class LlmReportSections:
   generated_at: str = ""        # ISO 8601 UTC
   prompt_version: str = ""
 
+  # Sections the model sent in a shape that could not be read; not part of the report.
+  dropped_values: tuple[str, ...] = field(default=(), compare=False)
+
   def to_dict(self) -> dict:
     return {
       "executive_headline": self.executive_headline,
@@ -241,30 +253,37 @@ class LlmReportSections:
     if not isinstance(d, dict):
       return cls()
     raw_roadmap = d.get("strategic_roadmap") or {}
+    dropped = []
     if not isinstance(raw_roadmap, dict):
-      raw_roadmap = {}
+      raw_roadmap, dropped = {}, ["strategic_roadmap"]
     def text(value):  # an invisible character must not split a claim or a password word
       return BAD_CHARS.sub("", str(value))
 
-    def texts(value):
-      return tuple(text(item) for item in _str_list(value))
+    def texts(value, field_name):
+      if isinstance(value, str):  # a local model often writes a list section as one string
+        return _string_items(mask_report_object(text(value)))  # masked whole: a split could part a password word
+      items = _str_list(value)
+      if value is not None and (not isinstance(value, (list, tuple)) or len(items) != len(value)):
+        dropped.append(field_name)
+      return tuple(text(item) for item in items)
 
-    roadmap = {bucket: texts(raw_roadmap.get(bucket)) for bucket in ROADMAP_BUCKETS}
+    roadmap = {bucket: texts(raw_roadmap.get(bucket), "strategic_roadmap") for bucket in ROADMAP_BUCKETS}
     # Masked before anything reads it, so that no check, quote or cut ever holds a password.
-    return cls(**mask_report_object(dict(
+    sections = cls(**mask_report_object(dict(
       executive_headline=text(d.get("executive_headline", "")),
       background_draft=text(d.get("background_draft", "")),
       overall_posture=text(d.get("overall_posture", "")),
-      recommendation_summary=texts(d.get("recommendation_summary")),
+      recommendation_summary=texts(d.get("recommendation_summary"), "recommendation_summary"),
       strategic_roadmap=roadmap,
-      attack_chain_narratives=texts(d.get("attack_chain_narratives")),
-      coverage_gaps=texts(d.get("coverage_gaps")),
-      out_of_scope=texts(d.get("out_of_scope")),
+      attack_chain_narratives=texts(d.get("attack_chain_narratives"), "attack_chain_narratives"),
+      coverage_gaps=texts(d.get("coverage_gaps"), "coverage_gaps"),
+      out_of_scope=texts(d.get("out_of_scope"), "out_of_scope"),
       conclusion=text(d.get("conclusion", "")),
       model=str(d.get("model", "")),
       generated_at=str(d.get("generated_at", "")),
       prompt_version=str(d.get("prompt_version", "")),
     )))
+    return replace(sections, dropped_values=tuple(dict.fromkeys(dropped)))
 
 
 def render_legacy_llm_fields(sections: dict | LlmReportSections | None) -> tuple[str | None, str | None]:
@@ -354,6 +373,26 @@ def _append_legacy_roadmap(blocks: list[str], roadmap: dict[str, tuple[str, ...]
     lines.extend(f"- {item}" for item in items)
   if lines:
     blocks.append("## Strategic Roadmap\n" + "\n".join(lines))
+
+
+_LIST_MARKER_RE = re.compile(r"\s*(?:[-*•‣◦]|\(?\d{1,2}[.)])\s+")
+# A marker after a stop or a colon starts an item inside a line.
+_INLINE_ITEM_RE = re.compile(r"(?<=[.;:!?])[ \t]+(?=(?:[-•‣◦]|\d{1,2}[.)])[ \t])")
+
+
+def _string_items(value: str) -> tuple[str, ...]:
+  """A string as list items: split on line breaks and list markers. A wrapped line stays with its item."""
+  lines = [line for line in _INLINE_ITEM_RE.sub("\n", value).split("\n") if line.strip()]
+  marked = any(_LIST_MARKER_RE.match(line) for line in lines)
+  items: list[str] = []
+  for line in lines:
+    marker = _LIST_MARKER_RE.match(line)
+    body = line[marker.end() if marker else 0:].strip()
+    if items and not marker and (marked or body[:1].islower()):
+      items[-1] = f"{items[-1]} {body}"
+    else:
+      items.append(body)
+  return tuple(items)
 
 
 def _str_list(value: Any) -> list[str]:
@@ -452,7 +491,11 @@ def validate_llm_output(
   -------
   ValidationResult
   """
-  issues: list[ValidationIssue] = []
+  issues: list[ValidationIssue] = [
+    ValidationIssue(SEVERITY_WARNING, SECTION_VALUE_DROPPED,
+                    "The model sent a value that is not text; it was left out.", field=name)
+    for name in output.dropped_values
+  ]
 
   # 1. Required-but-empty checks (errors)
   for section in required_sections:
@@ -707,15 +750,19 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
   ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(clause)}
   lowered = clause.lower()
   services = {n for n in _SERVICE_NAMES if re.search(rf"\b{n}\b", lowered)}
+  if "postgresql" in lowered:
+    services.add("postgres")
+  auth_only = bool(_AUTH_BYPASS_RE.search(clause)) and "compromis" not in lowered
 
   def backs(f):
     title = str(f.get("title", "")).lower()
-    if not _ACCESS_CLAIM_SUPPORT_RE.search(f"{title} {f.get('description', '')}"):
+    said = f"{title} {f.get('description', '')}"
+    if not (_ACCESS_CLAIM_SUPPORT_RE.search(said) or auth_only and _MISSING_AUTH_RE.search(said)):
       return False
     asset_ports = {str(a.get("port")) for a in f.get("affected_assets") or [] if isinstance(a, dict)}
     if ports:  # a named port must match; the service name alone cannot back another port
       return bool(ports & asset_ports)
-    return any(re.search(rf"\b{n}\b", title) for n in services)
+    return any(re.search(rf"\b{n}{'(?:ql)?' if n == 'postgres' else ''}\b", title) for n in services)
 
   return any(backs(f) for f in certain)
 
@@ -1068,5 +1115,6 @@ def remove_unsupported_compromise_claims(
 
 def removal_validation(validation: ValidationResult) -> dict | None:
   """The `validation` object stored with a kept report: its removal warnings only, None when nothing was removed."""
-  removals = tuple(i for i in validation.warnings if i.code in (UNSUPPORTED_CLAIM_REMOVED, SECTION_EMPTIED_BY_REMOVAL))
+  removals = tuple(i for i in validation.warnings if i.code in (UNSUPPORTED_CLAIM_REMOVED, SECTION_EMPTIED_BY_REMOVAL,
+                                                               SECTION_VALUE_DROPPED))
   return ValidationResult(issues=removals).to_dict() if removals else None

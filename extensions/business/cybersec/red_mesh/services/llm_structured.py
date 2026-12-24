@@ -966,7 +966,7 @@ def _attempt_chunk_once(
       )
     else:
       for bucket in ROADMAP_BUCKETS:
-        if not isinstance(roadmap.get(bucket), list):
+        if not isinstance(roadmap.get(bucket), (list, str)):
           issues.append(
             _issue(
               "error",

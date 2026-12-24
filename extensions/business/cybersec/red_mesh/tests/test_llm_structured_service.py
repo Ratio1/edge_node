@@ -425,6 +425,48 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     text = "Authentication bypass was not observed."
     self.assertEqual(self._kept(conclusion=text).sections.conclusion, text)
 
+  def test_a_section_the_model_wrote_as_one_string_is_kept_as_items(self):
+    for text, items in (
+      ("Open ports let an attacker reach SSH.", ("Open ports let an attacker reach SSH.",)),
+      ("- Probe the web server.\n- Reach the database\n  through it.",
+       ("Probe the web server.", "Reach the database through it.")),
+      ("Two paths: 1. Probe the web server. 2. Reach the database.",
+       ("Two paths:", "Probe the web server.", "Reach the database.")),
+      ("Telnet was compromised.\nRestrict access.", ("Restrict access.",)),
+      ("The password is Velvet99x.", ("The password is ***.",)),
+    ):
+      with self.subTest(text=text):
+        roadmap = {"near_term": text, "mid_term": [], "long_term": []}
+        result = self._kept(attack_chain_narratives=text, strategic_roadmap=roadmap)
+        self.assertEqual(result.sections.attack_chain_narratives, items)
+
+  def test_a_section_value_of_another_type_is_dropped_with_a_warning(self):
+    result = self._kept(attack_chain_narratives={"step": "Probe."}, coverage_gaps=["Phishing.", 7])
+    self.assertEqual(result.sections.attack_chain_narratives, ())
+    self.assertEqual(result.sections.coverage_gaps, ("Phishing.",))
+    self.assertEqual([i.field for i in result.validation.warnings if i.code == "section_value_dropped"],
+                     ["attack_chain_narratives", "coverage_gaps"])
+
+  def test_a_finding_of_missing_authentication_backs_a_bypass_of_it_on_its_service(self):
+    for title, port, claim in (
+      ("SMTP open relay detected (accepts mail to external domains without auth).", 25,
+       "SMTP open relay bypasses authentication, enabling unauthorized mail relaying."),
+      ("SMB null session share enumeration", 445, "The SMB null session bypasses authentication."),
+      ("VNC unauthenticated access (security type None)", 5900, "VNC allows an authentication bypass."),
+      ("CouchDB configuration exposed without authentication", 5984, "CouchDB lets anyone bypass the login."),
+      ("PostgreSQL trust authentication (no password)", 5432, "Postgres trust mode bypasses authentication."),
+    ):
+      findings = [{"severity": "HIGH", "confidence": "certain", "title": title, "affected_assets": [{"port": port}]}]
+      with self.subTest(title=title):
+        result = self._kept(findings, conclusion=claim)
+        self.assertEqual(result.sections.conclusion, claim)
+        for other in ("SSH authentication can be bypassed.", "Authentication is bypassed on port 8443.",
+                      claim.replace(".", " and the host is compromised.")):
+          if "unauthenticated" in title and "compromised" in other:
+            continue  # unauthenticated access backs a compromise too
+          result = self._kept(findings, conclusion=f"Restrict access. {other}")
+          self.assertEqual(result.sections.conclusion, "Restrict access.", other)
+
   def _failed_codes(self, **sections):
     _, result = _run_local(self.FINDINGS, **sections)
     self.assertTrue(result.error)

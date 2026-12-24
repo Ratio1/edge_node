@@ -30,7 +30,7 @@ class TestOutOfScope(unittest.TestCase):
     self.assertEqual(sections.out_of_scope, ("Environment-variable secret storage on the host.",))
     self.assertEqual(sections.to_dict()["out_of_scope"], ["Environment-variable secret storage on the host."])
     self.assertEqual(LlmReportSections.from_dict({"coverage_gaps": ["x"]}).out_of_scope, ())
-    self.assertEqual(LlmReportSections.from_dict({"out_of_scope": "not a list"}).out_of_scope, ())
+    self.assertEqual(LlmReportSections.from_dict({"out_of_scope": {"host": "h"}}).out_of_scope, ())
 
   def test_legacy_markdown_renders_the_second_list_under_its_own_heading(self):
     markdown, _summary = render_legacy_llm_fields({

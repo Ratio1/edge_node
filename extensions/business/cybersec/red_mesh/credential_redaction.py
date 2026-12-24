@@ -519,6 +519,17 @@ class _Masker:
       self.sign_pair(i)
       self.separated_pair(i)
 
+  def accepted_pair(self, i, name, secret):
+    """`the host accepted name / secret`: what was accepted reads as a login, not as `GET / POST` or `TLS 1.2`."""
+    j = i - 1
+    while j >= 0 and self.word(j) in _ARTICLES:
+      j -= 1
+    other = _PRODUCTS | _GROUPS
+    return (j >= 0 and self.word(j) in ("accepted", "accepts") and bool(_USER_RE.fullmatch(name))
+            and not name.isdigit() and name.lower() not in other and secret.lower() not in other
+            and not (name.isupper() and secret.isupper()) and not _prose_like(secret) and not secret.isdigit()
+            and not (_PRODUCT_ID_RE.fullmatch(secret) or _TECHNICAL_RE.fullmatch(secret)))
+
   def sign_pair(self, i):
     """`root:!?!`: a password of signs only, which reads as the punctuation after the name."""
     token = self.tokens[i]
@@ -540,7 +551,7 @@ class _Masker:
       return
     option = (glued or self.word(i - 1) in _OPTION_USERS) and not (user.isdigit() and bare.isdigit())
     if not option:
-      if not (self.cue or user.lower() in _ACCOUNTS or _strong_secret(bare.rstrip(_MARK_CHARS))
+      if not (self.cue or self.accepted_pair(i, user, bare.rstrip(_MARK_CHARS + ".,;")) or user.lower() in _ACCOUNTS or _strong_secret(bare.rstrip(_MARK_CHARS))
               or _HANDLE_RE.fullmatch(user) and _SHAPED_RE.fullmatch(bare.rstrip(_MARK_CHARS))):
         return
       value = bare.rstrip(_MARK_CHARS + ".,;")
@@ -623,6 +634,7 @@ class _Masker:
         and not (_prose_like(secret) or secret.lower() in _PRODUCTS | _GROUPS | _ACCOUNTS or secret.isdigit())
         and (self.introduced(i) or _looks_secret(secret) or any(c.isdigit() or c == "_" for c in name))
         and (_SHAPED_RE.fullmatch(secret) and _HANDLE_RE.fullmatch(name) or _CUE_RE.search(self.sentence(i))))
+      wanted = wanted or self.accepted_pair(i, token.core.strip(_MARK_CHARS), secret.rstrip(".,;"))
       if secret.lower() in _GROUPS or name not in _ACCOUNTS and secret.lower() in _PRODUCTS | {"password", "parola"}:
         wanted = False
       if wanted and not _TECHNICAL_RE.fullmatch(secret):
