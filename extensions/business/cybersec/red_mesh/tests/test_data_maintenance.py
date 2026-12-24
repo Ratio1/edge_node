@@ -1108,21 +1108,22 @@ class TestDataMaintenance(unittest.TestCase):
     self.assertIsNone(self.storage.data[(TENANCY, settled)])
     self.assertNotIn(cid(72), self.files.deleted)
 
-  def test_an_orphan_verdict_that_turns_readable_after_the_guard_keeps_its_row_until_its_anchor_is_written(self):
-    from extensions.business.cybersec.red_mesh.attestation_v2 import scan_events
+  def test_an_orphan_signed_row_that_turns_readable_after_the_guard_keeps_its_row_until_its_anchor_is_written(self):
+    from extensions.business.cybersec.red_mesh.services import control
     self.plugin.cfg_attestation = self.KEY
-    review = f"{JOBS}:report_review"
-    self.put(review, "gone1:1", {"job_id": "gone1", "pass_nr": 1, "state": "approved", "attest_owed": True,
-                                 "tenant_id": self.tenant, "launcher": "node-a"})
-    row = self.scan()[(review, "gone1:1")]
+    signed = f"{JOBS}:report_signed"
+    self.put(signed, "gone1:1:1", {"job_id": "gone1", "pass_nr": 1, "revision": 1, "cid": cid(30),
+                                   "tenant_id": self.tenant, "launcher": "node-a"})
+    row = self.scan()[(signed, "gone1:1:1")]
     self.assertEqual(row["class"], "orphan")
     hgetall = self.plugin.chainstore_hgetall
-    # the guard's listing reads the verdict as None (a failed getter); the cleanup's point read sees it
+    # the guard's listing reads the row as None (a failed getter); the cleanup's point read sees it
     self.plugin.chainstore_hgetall = lambda hkey, **kw: {
-      key: (None if (hkey, key) == (review, "gone1:1") else value) for key, value in (hgetall(hkey=hkey, **kw) or {}).items()}
-    with patch.object(scan_events, "anchor_verdict", return_value=None):
+      key: (None if (hkey, key) == (signed, "gone1:1:1") else value) for key, value in (hgetall(hkey=hkey, **kw) or {}).items()}
+    with patch.object(control, "_anchor_row", side_effect=lambda owner, value: value), \
+         patch.object(control, "known_anchor", return_value=None):  # the anchor cannot be written
       self.assertEqual(self.clean(row)[0]["outcome"], "anchors_owed")
-    self.assertIsNotNone(self.storage.data[(review, "gone1:1")])
+    self.assertIsNotNone(self.storage.data[(signed, "gone1:1:1")])
 
   def test_restore_refuses_an_outbox_row_that_erasure_could_have_removed(self):
     """A pre-erasure backup never brings a person's unsent anchor or owed record back (owner Q7)."""

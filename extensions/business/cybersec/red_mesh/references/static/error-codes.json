@@ -197,10 +197,6 @@
       "params": []
     },
     {
-      "code": "attestation_unavailable",
-      "params": []
-    },
-    {
       "code": "audit_persist_failed",
       "params": [
         "documents_deleted",
@@ -950,6 +946,10 @@
       "params": [
         "current_review_revision"
       ]
+    },
+    {
+      "code": "review_state_unavailable",
+      "params": []
     },
     {
       "code": "reviewer_profile_incomplete",

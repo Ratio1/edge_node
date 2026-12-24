@@ -898,9 +898,9 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
   Each target is exactly one row: a job's other rows are targets of their own, each with the hash
   the operator saw. `delete_file(cid)` returns True when the file is gone; `job_lock(job_id)` is
   `control.deleting_job_sources` (PURGE-1), held for every row of a job: a job owing an anchor that cannot be
-  written keeps its rows (`partial`).
+  written, or whose review rows cannot be listed, keeps its rows (`partial`).
   """
-  from .control import AnchorsOwed  # lazy: control imports the services package
+  from .control import AnchorsOwed, ReviewRowsUnlisted  # lazy: control imports the services package
   targets = _checked_targets(targets)
   outcomes = []
   for target in targets:
@@ -916,7 +916,7 @@ def cleanup(owner, inventory, targets, delete_file, job_lock):
       try:
         with job_lock(job_id):
           outcomes.append(_clean_row(owner, inventory, target, delete_file, job_id=job_id))
-      except AnchorsOwed:
+      except (AnchorsOwed, ReviewRowsUnlisted):
         outcomes.append({"hkey": hkey, "field": field, "outcome": "partial",
                          "files_deleted": 0, "files_kept": 0, "files_unverified": 0})
   return {"outcomes": outcomes}
@@ -1014,7 +1014,7 @@ def _write_back(owner, inventory, hkey, field, value):
 
 
 def _restore_job_row(owner, inventory, listed, hkey, field, value, scope):
-  """RM-335 A4 (R5c): a verdict or signed-report row is written back on any node, under the lock its writer and the
+  """RM-335 A4 (R5c): a review decision or signed-report row is written back on any node, under the lock its writer and the
   purge hold, and never over a purge's tombstone."""
   from .rulebook_assessment import _submission_lock
   job_id = inventory.job_of(hkey, field)

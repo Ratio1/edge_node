@@ -263,19 +263,19 @@ class TestOutbox(unittest.TestCase):
     self.assertEqual(json.loads(read_body(owner, "t1", "k"))["salt"], event_salt("salt-secret", "t1", "k"))
 
   def test_an_event_the_sink_has_no_kind_for_stays_queued_and_is_never_sent(self):
-    event(self.owner, event_key="verdict", event_type="verdict", category="review")
+    event(self.owner, event_key="revoked", event_type="revoked", category="agreement", item_type="contract")
     launched = event(self.owner)
 
     class CatalogSink(FakeAnchorSink):
       def send(self, hash_hex, category, event_type, item_type):
-        if category == 4:
+        if category == 1:
           raise SinkUnmapped(hash_hex)
         return super().send(hash_hex, category, event_type, item_type)
     sink = CatalogSink()
-    before = dict(self.rows()["t1\x1fverdict"])
+    before = dict(self.rows()["t1\x1frevoked"])
     drain(self.owner, sink)
     drain(self.owner, sink)
-    self.assertEqual(self.rows()["t1\x1fverdict"], before)  # queued, no attempt counted, no error
+    self.assertEqual(self.rows()["t1\x1frevoked"], before)  # queued, no attempt counted, no error
     self.assertEqual(sink.sends, [launched["hash"]])
 
   def test_a_sent_row_never_confirmed_is_queued_again_and_confirmed_without_a_second_send(self):
@@ -647,7 +647,7 @@ class TestOutbox(unittest.TestCase):
 
   def test_event_key_retry_with_other_args_returns_original_anchor(self):
     first = event(self.owner)
-    again = event(self.owner, subject_id="job-2", category="review", event_type="stopped", item_type="greybox")
+    again = event(self.owner, subject_id="job-2", category="signed_report", event_type="stopped", item_type="greybox")
     self.assertEqual(again["hash"], first["hash"])
     row = list_anchors(self.owner, "t1", "job-1")[0]
     body = json.loads(read_body(self.owner, "t1", "k"))

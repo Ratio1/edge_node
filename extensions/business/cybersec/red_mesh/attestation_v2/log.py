@@ -3,7 +3,7 @@
 Wire of `list_attestation_log` (docs/resources/redmesh/contracts/attestation-v2.md): names instead of numeric codes,
 and never the salt, body, cid or account id. A row is only what the outbox row already holds (no R1FS read); the
 engagement of a job's row comes from the tenant's checked job list the caller read. A row that names a file is checked
-against the file its item holds now (the caller's `files`), as every other anchor read is. Rows outside the five
+against the file its item holds now (the caller's `files`), as every other anchor read is. Rows outside the four
 public categories (cra, phishops) and the erased markers are left out; an owed agreement event is listed `pending`.
 The deployment-level certificate rows live under the pseudo-tenant `deployment`, not under a tenant, so no tenant's log
 lists them.
@@ -20,13 +20,13 @@ MAX_LIMIT = 100
 PENDING = "pending"  # an event recorded whose anchor row is not written yet: no hash, no tx hash
 # the display keys each event shows, by (category, kind): what Navigator renders (`parseDisplay`), nothing else
 _DISPLAY_KEYS = {("signed_report", "uploaded"): ("pass", "revision"), ("scan", "stopped"): ("pass", "stopType"),
-                 ("scan", "completed"): ("pass",), ("review", "verdict"): ("pass", "revision", "verdict")}
-_DISPLAY_ENUMS = {"stopType": ("SOFT", "HARD", "UNKNOWN"), "verdict": ("approved", "rejected")}
+                 ("scan", "completed"): ("pass",)}
+_DISPLAY_ENUMS = {"stopType": ("SOFT", "HARD", "UNKNOWN")}
 _NAMES = {kind: {code: name for name, code in table.items()}
           for kind, table in (("category", codes.CATEGORY), ("event", codes.EVENT_TYPE), ("item", codes.ITEM_TYPE))}
-_PUBLIC_CATEGORIES = ("agreement", "signed_report", "scan", "review", "qualification")
+_PUBLIC_CATEGORIES = ("agreement", "signed_report", "scan", "qualification")
 _PUBLIC_ITEMS = {code for name, code in codes.ITEM_TYPE.items() if code < 100}
-_JOB_CATEGORIES = ("signed_report", "scan", "review")
+_JOB_CATEGORIES = ("signed_report", "scan")
 
 
 def valid_category(value):
@@ -70,7 +70,7 @@ def _public_row(owner, event_key, row, rows, jobs, files):
   if (category not in _PUBLIC_CATEGORIES or event is None or item not in _PUBLIC_ITEMS or dto is None
       or not isinstance(subject, str) or not subject or type(created) is not int):
     return None
-  # a signed report's subject is its report id `<job>:<pass>:<revision>` (contract §5); scan and review rows name the job
+  # a signed report's subject is its report id `<job>:<pass>:<revision>` (contract §5); scan rows name the job
   job_id = subject.rsplit(":", 2)[0] if category == "signed_report" else subject
   engagement = None
   if category == "agreement":
@@ -97,7 +97,9 @@ def attestation_log(owner, tenant_id, jobs, *, offset, limit, engagement_id=None
   `files()` answers `{event key: sha256}`, the file each item holds now; called only when a row names a file, and
   an anchor built from another file is listed as `mismatch`."""
   rows = JobStateRepository(owner).list_attest(tenant_id)
-  named = files is not None and any(isinstance(row, dict) and row.get("content_sha256") for row in rows.values())
+  named = files is not None and any(isinstance(row, dict) and row.get("content_sha256")
+                                    and _NAMES["category"].get(row.get("category")) in _PUBLIC_CATEGORIES
+                                    for row in rows.values())
   held = files() if named else {}
   shown = [public for key, row in rows.items() if isinstance(row, dict) and isinstance(key, str)
            for public in (_public_row(owner, key, row, rows, jobs, held),)
