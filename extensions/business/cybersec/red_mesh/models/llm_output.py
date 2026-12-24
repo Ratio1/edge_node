@@ -117,7 +117,7 @@ _RISK_RE = re.compile(
   r"\brisks?\s+of\s+(?:(?:a|an|the|being|further|full|system|host|account)\s+){0,2}(?:compromis|bypass)\w*", re.I)
 # These speak of what to do, test or leave untested, so only a plain statement that it happened counts there: "was
 # compromised" (not after "that" or "which", which describe the hosts to act on), "attackers bypassed",
-# "bypass confirmed", or "Confirmed compromise" opening the text.
+# "bypass confirmed", "confirmed a bypass", or "Confirmed compromise" opening the text.
 # simplicity: fixed wordings, so an unlisted statement stays in these sections. Revisit when a report shows one.
 _STATEMENT_RE = re.compile(
   r"(?<!\bthat )(?<!\bwhich )(?<!\bwho )\b(?:was|were|is|are|has been|have been|had been|got|remains?)\s+"
@@ -125,7 +125,7 @@ _STATEMENT_RE = re.compile(
   r"|\b(?:attackers?|we|scanner|tester|team)\s+(?:\w+ly\s+)?(?:compromised|bypassed)\b"
   r"|\b(?:compromise|bypass)(?:\s+(?:of|on)(?:\s+(?!(?:should|must|can|could|may|might|will|would|to|be)\b)[\w-]+){1,4})?"
   r"\s+(?:(?:was|has been|is)\s+)?(?:confirmed|achieved|observed|demonstrated|succeeded)\b"
-  r"|^\W*confirmed\s+(?:\w+\s+)?(?:compromise|bypass)\b", re.I)
+  r"|(?:^\W*confirmed|\bconfirmed\s+(?:a|an|the))\s+(?:\w+\s+)?(?:compromise|bypass)\b", re.I)
 # What makes the statement after it a question, a condition or a possibility.
 _SUPPOSED_RE = re.compile(r"\b(?:if|whether|how|when|once|unless|in case|assuming|may|might|could|would|should|must)\b", re.I)
 _STATED_ONLY_FIELDS = ("strategic_roadmap", "coverage_gaps", "out_of_scope")

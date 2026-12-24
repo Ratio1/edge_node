@@ -540,6 +540,11 @@ class TestPasswordWordingsInScanText(unittest.TestCase):
 
 class TestLongAndShortSecrets(unittest.TestCase):
 
+  def test_a_quoted_password_holding_spaces_is_masked_whole(self):
+    for text, expected in (('password="Spring2026 blue-harbor" end', 'password="***" end'),
+                           ("pwd='correct horse 9' end", "pwd='***' end")):
+      self.assertEqual(mask_scan_data(text, config_secrets({})), expected)
+
   def test_a_long_token_in_scanned_text_is_masked_whole(self):
     token = "a1B2" * 50
     out = mask_scan_data(f"token={token} end", config_secrets({}))

@@ -72,8 +72,11 @@ _NAMED_PAIR_RE = re.compile(
   r"\s*(?:[:=]\s*)?[\"'`“‘(*]{0,4}(?P<user>[^\s:\"'`“‘(*/]{1,64}):(?![/\s])(?P<secret>[^\s\"'`”’<>]+)")
 _URL_PAIR_RE = re.compile(r"://(?P<user>[^/@\s:\"']{0,64}):(?P<secret>[^/@\s\"']{1,128})@")
 # `name=value` is a value. `name: value` is often prose, so there the value must be quoted or distinct.
+# A quoted value runs to the same quote, spaces included.
 _ASSIGNED_RE = re.compile(
-  rf"(?i)(?P<label>{_LABEL})[\"']?\s*(?P<sep>[=:])\s*(?P<quote>[\"'`]?)(?P<secret>[^\s\"'`&;,<>]+)")
+  rf"(?i)(?P<label>{_LABEL})[\"']?\s*(?P<sep>[=:])\s*(?P<quote>[\"'`]?)"
+  r"""(?P<secret>(?<=")[^"\r\n]{1,128}(?=")|(?<=')[^'\r\n]{1,128}(?=')|(?<=`)[^`\r\n]{1,128}(?=`)"""
+  r"""|[^\s"'`&;,<>]+)""")
 _TOKEN_RES = (
   re.compile(r"\b(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b"),
   re.compile(r"(?i)\bauthorization[\"']?\s*:\s*[\"']?(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"),

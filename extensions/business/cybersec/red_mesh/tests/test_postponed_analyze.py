@@ -393,6 +393,21 @@ class TestPostponedAnalyze(unittest.TestCase):
         self.assertNotIn("llm_failure_reason", stored)
         self.assertEqual(stored.get("llm_failed"), True if failed else None)
 
+  def test_a_failed_rerun_stores_no_password_of_the_older_report_text(self):
+    plugin = MagicMock()
+    plugin._get_job_from_cstore.return_value = {
+      "job_id": "job-1", "job_revision": 7, "pass_reports": [{"pass_nr": 1, "report_cid": "QmExpected"}],
+    }
+    plugin.r1fs.get_json.return_value = {
+      "pass_nr": 1, "llm_analysis": "The password is Velvet99x.", "quick_summary": "pwd=Velvet99x",
+    }
+    plugin.r1fs.add_json.return_value = None
+    state = {"job_id": "job-1", "job_revision": 7, "pass_nr": 1, "report_cid": "QmExpected",
+             "target": "example.test", "num_workers": 1}
+    PentesterApi01Plugin._finalize_manual_analysis(
+      plugin, state, _ManualAnalysisOutcome(sections=_valid_remote_sections(), failed=True))
+    self.assertNotIn("Velvet99x", str(plugin.r1fs.add_json.call_args.args[0]))
+
   def test_manual_finalization_rejects_detected_prewrite_race(self):
     current_job = {
       "job_id": "job-1",

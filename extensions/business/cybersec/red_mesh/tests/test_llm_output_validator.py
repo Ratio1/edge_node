@@ -516,7 +516,8 @@ class TestClaimWording(unittest.TestCase):
   def test_a_plain_statement_of_compromise_or_bypass_is_a_claim_in_every_section(self):
     for text in ("The host was fully compromised.", "Authentication bypass confirmed on port 443.",
                  "Attackers bypassed the VPN gateway.", "The login filter has been bypassed.",
-                 "Confirmed compromise of the mail server."):
+                 "Confirmed compromise of the mail server.",
+                 "The scan confirmed an authentication bypass on port 443."):
       with self.subTest(text=text):
         self.assertEqual({i.field for i in self._claims(**self._sections(text))}, set(self.STATED_ONLY))
 
