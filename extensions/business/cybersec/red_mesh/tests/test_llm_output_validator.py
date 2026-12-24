@@ -14,8 +14,10 @@ Coverage:
 """
 from __future__ import annotations
 
+import time
 import unittest
 
+from extensions.business.cybersec.red_mesh.models import llm_output
 from extensions.business.cybersec.red_mesh.models.llm_output import (
   MAX_BACKGROUND_DRAFT_CHARS,
   MAX_OVERALL_POSTURE_CHARS,
@@ -67,6 +69,26 @@ def _round_trip_dict(base: LlmReportSections, **overrides) -> dict:
 # ---------------------------------------------------------------------
 # Schema construction + round-trip
 # ---------------------------------------------------------------------
+
+
+class TestCredentialChecksOnHostileReplies(unittest.TestCase):
+
+  def test_a_long_run_of_dots_is_judged_in_linear_time(self):
+    started = time.monotonic()
+    for filler in (".", "!", "1.", ":"):
+      self.assertIsNone(llm_output._NO_PASSWORD_RE.fullmatch("1:" + filler * 1500 + "x"))
+    self.assertLess(time.monotonic() - started, 1)
+    for not_a_password in ("10:30:00...", "2026-01-02T03:04:05Z.", "1:2!", "10.0.0.5:22/path", "db.local:5432"):
+      self.assertIsNotNone(llm_output._NO_PASSWORD_RE.fullmatch(not_a_password), not_a_password)
+
+  def test_a_reply_that_lists_thousands_of_pairs_is_masked_quickly(self):
+    pairs = 4_500
+    text = " ".join(f"with u{i}:p{i}x." for i in range(pairs)) + " Again u7:p7x, not au7:p7x."
+    started = time.monotonic()
+    out = llm_output._mask_credentials(llm_output.LlmReportSections(overall_posture=text))
+    self.assertLess(time.monotonic() - started, 2)
+    self.assertEqual(out.overall_posture,
+                     " ".join(f"with u{i}:***." for i in range(pairs)) + " Again u7:***, not au7:p7x.")
 
 
 class TestSchemaConstruction(unittest.TestCase):

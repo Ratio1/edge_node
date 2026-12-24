@@ -47,9 +47,10 @@ _TOKEN_RES = (
   re.compile(r"\b(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b"),
   re.compile(r"(?i)\bauthorization[\"']?\s*:\s*[\"']?(?:bearer|basic|token)\s+(?P<secret>[A-Za-z0-9._~+/=-]{8,})"),
 )
-# A finding reference or a version is never a password just because scanned text calls it one.
+# A finding reference or a version is never a password just because scanned text calls it one. The tail of a
+# version takes one letter or digit per step: a repeated run inside a repeat backtracks exponentially.
 _NEVER_MASKED_RE = re.compile(
-  r"(?i)(?:CVE|CWE)-\d+(?:-\d+)?|GHSA(?:-[0-9a-z]{4}){3}|v?\d+(?:\.\d+)+(?:[-+~]?[a-z0-9]+)*")
+  r"(?i)(?:CVE|CWE)-\d+(?:-\d+)?|GHSA(?:-[0-9a-z]{4}){3}|v?\d+(?:\.\d+)+(?:[-+~]?[a-z0-9])*")
 
 
 def _distinct(value: str) -> bool:

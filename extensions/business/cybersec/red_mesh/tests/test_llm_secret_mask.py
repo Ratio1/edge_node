@@ -6,6 +6,7 @@ import dataclasses
 import inspect
 import json
 import re
+import threading
 import time
 import unittest
 from unittest import mock
@@ -104,6 +105,14 @@ class TestKnownSecrets(unittest.TestCase):
       mask_scan_data(f"{lead}{spaces}x toor", secrets)
     self.assertLess(time.monotonic() - started, 5)
 
+  def test_a_version_like_value_is_checked_without_backtracking(self):
+    started = time.monotonic()
+    out = mask_scan_data("password=1.1" + "a" * 26 + "_", config_secrets())
+    self.assertLess(time.monotonic() - started, 1)
+    self.assertEqual(out, "password=***")
+    for version in ("1.2.3", "v2.4.1-rc1", "7.4p1", "1.0~beta+deb11u2"):
+      self.assertEqual(mask_scan_data(f"password={version}", config_secrets()), f"password={version}")
+
 
 # Field names of the target configuration that sound like a secret, by whether their value is one.
 _SECRET_FIELDS = {"password", "weak_secret_candidates"}
@@ -170,6 +179,33 @@ class TestSecretRead(unittest.TestCase):
     self.assertIsNone(secrets)
     self.assertEqual(load.call_count, 2)
     self.assertNotIn("QmSecretPath", str(self.owner.P.call_args_list))
+
+  def test_a_hanging_secret_store_ends_at_the_time_limit_twice_and_sends_nothing(self):
+    waits = []
+
+    class _HangingR1fs:
+      def get_json(self, cid, secret=None, timeout=None, show_logs=True):
+        waits.append(timeout)
+        threading.Event().wait(timeout or 30)  # nothing ever arrives
+        return None
+
+    plugin = mock.MagicMock(cfg_llm_agent_api_port=1, cfg_request_timeout=120, r1fs=_HangingR1fs(),
+                            cfg_redmesh_secret_store_key="")
+    plugin._get_artifact_repository = None
+    plugin._collect_bounded_manual_analysis_reports.return_value = ({"w": {}}, None)
+    plugin._get_job_config.return_value = self.config
+    job = {"job_config_cid": "c", "workers": {"w": {"finished": True}}, "pass_reports": [{"report_cid": "c"}]}
+    started = time.monotonic()
+    with patch.object(secrets_mod, "_LLM_SECRET_READ_SECONDS", 0.05), \
+         patch.object(api_mod, "get_llm_agent_config", return_value={"ENABLED": True}), \
+         patch.object(api_mod, "get_host_aggregated_report", return_value={"open_ports": [1]}), \
+         patch.object(api_mod, "build_llm_input") as build:
+      state, error = api_mod.PentesterApi01Plugin._prepare_manual_analysis(plugin, "j", checked_job=job)
+    self.assertLess(time.monotonic() - started, 5)
+    self.assertEqual(waits, [0.05, 0.05])
+    self.assertIsNone(state)
+    self.assertEqual(error["error"], "job_secrets_unavailable")
+    build.assert_not_called()
 
   def test_a_job_without_stored_secrets_reads_nothing(self):
     self.config = {"target": "example.com"}

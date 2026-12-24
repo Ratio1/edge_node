@@ -682,8 +682,9 @@ _PAIR_MARK_RE = re.compile(r"[()\[\]“”‘«»\"]|’(?!\w)")
 _PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"': '"'}
 _UNMASKED_PAIR_RE = re.compile(_UNMASKED_PAIR)
 # A clock time, a ratio, IP:port or a dotted or local host:port. None of them is a user name and its password.
+# The counts are limited because neighbouring runs share characters, which made a long run of dots cubic.
 _NO_PASSWORD_RE = re.compile(
-  r"\W*(?:[\d.-]+(?:T\d\d)?:[\d:.-]+(?:Z|\+\d\d(?::?\d\d)?)?[.!?…]*|(?:(?:[\w-]+\.)+[a-z]{2,}|localhost):\d{1,5})(?:/\S*)?\W*", re.I)
+  r"\W*(?:[\d.-]{1,40}(?:T\d\d)?:[\d:.-]{1,40}(?:Z|\+\d\d(?::?\d\d)?)?[.!?…]{0,8}|(?:(?:[\w-]+\.)+[a-z]{2,}|localhost):\d{1,5})(?:/\S*)?\W*", re.I)
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
 
 
@@ -712,7 +713,8 @@ def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
 
   for pair in sorted(pairs, key=len, reverse=True):
     masked = pair.split(":", 1)[0] + ":***"
-    found = re.compile(rf"(?<!\w){re.escape(pair)}(?!\w)")
+    # The literal comes first so that the search skips to it; a reply can list thousands of pairs.
+    found = re.compile(rf"{re.escape(pair)}(?<!\w{re.escape(pair)})(?!\w)")
     for name, text in texts.items():
       texts[name] = found.sub(lambda m: masked, text)
 
