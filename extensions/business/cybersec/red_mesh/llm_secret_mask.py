@@ -11,7 +11,10 @@ A secret is masked wherever it stands only when it cannot be mistaken for ordina
 A short or common one (`admin`, `1234`, `toor`) is masked only beside its user (`user:value`,
 `user / value`) or after a word such as "password", so ports, versions and prose stay readable. A word of
 our own lists (what a probe tried, the default weak candidates) needs an explicit login context:
-`user:value`, `password: value`, `password is value` or a quoted value.
+`user:value`, `password: value`, `password is value` or a quoted value. The user of such a context may be
+any user of the job that has a secret of the same kind.
+All forms of all secrets are searched together, and every occurrence is blanked whole, also where two
+overlap. Text on its way into a length-limited prompt field is cut first (`mask_prompt_text`).
 Instructions are never rewritten: the callers mask data before it is put into a prompt.
 
 Not covered: a secret that no source names and no pattern shows, and one the model invents or knows.
@@ -21,9 +24,12 @@ from __future__ import annotations
 import base64
 import html
 import json
+import os
 import re
+from bisect import bisect_left
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import groupby
 from urllib.parse import quote, quote_plus
 
 from .credential_redaction import BAD_CHARS
@@ -47,7 +53,13 @@ _MAX_PROBE_PAIRS = 64
 _MAX_PROBE_PAIR_CHARS = 128
 _DEFAULT_WEAK_CANDIDATES = frozenset(ApiTokenEndpoint().weak_secret_candidates)
 _CONFIG_LIST_KEYS = ("weak_candidates", "weak_secret_candidates")
-_SECRET_KEY_RE = re.compile(r"(?i)(?:^|_)(?:password|passwd|pwd|token|api_key|secret)$")
+_SECRET_KEY_RE = re.compile(r"(?i)(?:^|_)(?:password|passwd|pwd|token|api_key|secret|private_key)$")
+# A private key is also learnt by its body lines; shorter ones are too little of it to matter.
+_MIN_KEY_LINE_CHARS = 16
+# `mask_prompt_text` reads this far past a field's limit, so that what masking shortens is still filled, and then
+# drops this much of the end: more than the longest pair a pattern below needs to see whole.
+_CUT_SLACK_CHARS = 1024
+_CUT_TAIL_CHARS = 256
 _PASSWORD_LABELS = ("password", "passwd", "pwd", "passphrase")
 _LABEL = rf"(?:{'|'.join(_PASSWORD_LABELS)}|secret|token|api[_ -]?key)"
 # Quotes and brackets that may open a value, plain or JSON-escaped.
@@ -107,20 +119,94 @@ def _encodings(user: str, secret: str) -> set[str]:
   return forms - _spellings(secret)
 
 
-def _mask_cuts(text: str, form: str) -> str:
-  """Mask what a length limit left of the form: its beginning, then `...`. Only the text before each `...`
-  is compared, so the cost does not grow with the square of the form."""
-  head, parts, done = form[:4], [], 0
-  cut = text.find("...")
-  while cut >= 0:
-    start = text.find(head, max(done, cut - len(form) + 1), cut)
-    while start >= 0 and not form.startswith(text[start:cut]):
-      start = text.find(head, start + 1, cut)
-    if start >= 0:
-      parts += (text[done:start], MASK)
-      done = cut
-    cut = text.find("...", cut + 3)
+def _trie(forms: list) -> str:
+  """A pattern that matches the longest of the sorted `forms` standing at a position."""
+  prefix = os.path.commonprefix(forms)
+  rest = [form[len(prefix):] for form in forms]
+  ends_here = "" in rest
+  branches = [_trie(list(group)) for _, group in groupby(filter(None, rest), key=lambda form: form[0])]
+  if not branches:
+    return re.escape(prefix)
+  return f"{re.escape(prefix)}(?:{'|'.join(branches)}){'?' if ends_here else ''}"
+
+
+class _Forms:
+  """Many literal forms, searched in one pass."""
+
+  def __init__(self, forms):
+    self.sorted = sorted(forms)
+    self.longest = max(map(len, self.sorted))
+    self.first = {form[0] for form in self.sorted}
+    self.full = re.compile(_trie(self.sorted))
+    self.heads = re.compile(f"(?=(?:{_trie(sorted({form[:4] for form in self.sorted}))}))")
+
+  def _begins(self, piece: str) -> bool:
+    """Whether one of the forms begins with `piece`."""
+    index = bisect_left(self.sorted, piece)
+    return index < len(self.sorted) and self.sorted[index].startswith(piece)
+
+  def spans(self, text: str) -> list:
+    """Where a form stands, overlapping ones included."""
+    spans, position = [], 0
+    while match := self.full.search(text, position):
+      spans.append(match.span())
+      position = match.start() + 1
+    return spans
+
+  def cut_spans(self, text: str) -> list:
+    """What a length limit left of a form: its beginning, then `...`."""
+    cut = text.find("...")
+    if cut < 0:
+      return []
+    starts = [match.start() for match in self.heads.finditer(text)]
+    spans, done = [], 0
+    while starts and cut >= 0:
+      index = bisect_left(starts, max(done, cut - self.longest + 1))
+      while index < len(starts) and starts[index] <= cut - 4:
+        if self._begins(text[starts[index]:cut]):
+          spans.append((starts[index], cut))
+          done = cut
+          break
+        index += 1
+      cut = text.find("...", cut + 3)
+    return spans
+
+  def whole_prefix(self, text: str) -> str:
+    """`text`, which was cut at its end, without what the cut may have left of a form there."""
+    end = next((at for at in range(max(0, len(text) - self.longest + 1), len(text))
+                if text[at] in self.first and self._begins(text[at:])), len(text))
+    for start, stop in sorted(self.spans(text), reverse=True):
+      if start < end < stop:  # never cut through a whole occurrence
+        end = start
+    return text[:end]
+
+
+def _blank_spans(text: str, spans: list) -> str:
+  """Mask the spans; overlapping ones become one mask."""
+  merged = []
+  for start, stop in sorted(spans):
+    if merged and start < merged[-1][1]:
+      merged[-1][1] = max(merged[-1][1], stop)
+    else:
+      merged.append([start, stop])
+  parts, done = [], 0
+  for start, stop in merged:
+    parts += (text[done:start], MASK)
+    done = stop
   return "".join(parts) + text[done:]
+
+
+def _context_rule(listed: bool, forms: set, users: set) -> tuple:
+  """A search for any of the forms, and the pattern of the places where they read as a credential."""
+  if listed:  # an ordinary word, unless it is plainly given as a credential
+    lead = (rf"{_LABEL}(?:\\?[\"'])?(?:\s+(?:is|of))?\s*[:=]\s*|{_LABEL}\s+is\s+"
+            rf"|{_LABEL}\s*(?=\\?[\"'`“‘«(])")
+  else:
+    lead = rf"{_LABEL}(?:\\?[\"'])?(?:\s+(?:is|of))?\s*(?:[:=]\s*)?"
+  if users:
+    lead += rf"|(?<![\w.-])(?:{'|'.join(map(re.escape, sorted(users, key=lambda u: (-len(u), u))))})(?::| ?/ ?)"
+  search = _Forms(forms)
+  return search, re.compile(rf"(?P<lead>(?i:{lead}){_OPENING}){_trie(search.sorted)}(?![\w-]|\.\w)")
 
 
 def _on_visible(text: str, mask) -> str:
@@ -147,33 +233,48 @@ class KnownSecrets:
 
   @cached_property
   def _rules(self) -> tuple:
-    """(form, user, masked wherever it stands, listed), longest first so that no secret is cut in two."""
-    rules = set()
+    """(every form, those masked wherever they stand, the rules of those masked only in a credential context).
+    A secret holding invisible characters is learnt with and without them."""
+    anywhere, contextual = set(), {}
     for user, secret, listed in self.pairs:
-      rules |= {(form, user, not listed and _distinct(secret), listed) for form in _spellings(secret)}
-      rules |= {(form, user, True, listed) for form in _encodings(user, secret)}
-    return tuple(sorted(rules, key=lambda rule: (-len(rule[0]), rule)))
+      visible = BAD_CHARS.sub("", secret)
+      for value in {secret, visible} - {""}:
+        if "\n" not in value:  # a whole private key is looked for as written; its lines have encodings
+          anywhere |= _encodings(user, value)
+        if not listed and _distinct(visible):
+          anywhere |= _spellings(value)
+        else:
+          forms, users = contextual.setdefault(listed, (set(), set()))
+          forms |= _spellings(value)
+          users |= {user} - {""}
+    every = anywhere.union(*(forms for forms, _ in contextual.values()))
+    return (
+      _Forms(every) if every else None,
+      _Forms(anywhere) if anywhere else None,
+      [_context_rule(listed, *contextual[listed]) for listed in sorted(contextual)],
+    )
 
   def mask(self, text: str, distinct_only: bool = False) -> str:
     return _on_visible(text, lambda visible: self._replace(visible, distinct_only))
 
   def _replace(self, text: str, distinct_only: bool) -> str:
-    for form, user, anywhere, listed in self._rules:
-      if anywhere:
-        text = text.replace(form, MASK)
-        if "..." in text:
-          text = _mask_cuts(text, form)
-      elif not distinct_only and form in text:
-        if listed:  # an ordinary word, unless it is plainly given as a credential
-          lead = (rf"{_LABEL}(?:\\?[\"'])?(?:\s+(?:is|of))?\s*[:=]\s*|{_LABEL}\s+is\s+"
-                  rf"|{_LABEL}\s*(?=\\?[\"'`“‘«(])")
-        else:
-          lead = rf"{_LABEL}(?:\\?[\"'])?(?:\s+(?:is|of))?\s*(?:[:=]\s*)?"
-        if user:
-          lead += rf"|(?<![\w.-]){re.escape(user)}(?::| ?/ ?)"
-        text = re.sub(
-          rf"(?P<lead>(?i:{lead}){_OPENING}){re.escape(form)}(?![\w-]|\.\w)", lambda m: m["lead"] + MASK, text)
+    _, anywhere, contextual = self._rules
+    if anywhere:
+      text = _blank_spans(text, anywhere.spans(text) + anywhere.cut_spans(text))
+    for search, pattern in () if distinct_only else contextual:
+      if search.full.search(text):
+        text = pattern.sub(lambda m: m["lead"] + MASK, text)
     return text
+
+  def whole_prefix(self, text: str) -> str:
+    every = self._rules[0]
+    return every.whole_prefix(text) if every else text
+
+
+def _private_key_parts(key: str):
+  """The key body as one piece and line by line: a host may repeat any of it without the frame."""
+  body = [line.strip() for line in key.splitlines() if ":" not in line and not line.startswith("-----")]
+  return (part for part in ("".join(body), *body) if len(part) >= _MIN_KEY_LINE_CHARS)
 
 
 def _config_pairs(value, key: str = ""):
@@ -187,6 +288,8 @@ def _config_pairs(value, key: str = ""):
         prefix = name[:field.start()]
         user = value.get(f"{prefix}_username" if prefix else "username")
         yield user if isinstance(user, str) else "", child, False
+        if name.lower().endswith("private_key"):
+          yield from (("", part, False) for part in _private_key_parts(child))
       else:
         yield from _config_pairs(child, name)
   elif isinstance(value, (list, tuple)):
@@ -264,15 +367,34 @@ def mask_secrets(value, secrets: KnownSecrets):
   return _mask_strings(value, secrets.mask)
 
 
+def _mask_scan_text(text: str, secrets: KnownSecrets) -> str:
+  text = secrets.mask(text)
+  # Every pattern needs one of these, and a long text without them is not worth four passes.
+  if ":" in text or "=" in text or "AKIA" in text or "ASIA" in text:
+    for pattern in (_NAMED_PAIR_RE, _URL_PAIR_RE, _ASSIGNED_RE, *_TOKEN_RES):
+      text = pattern.sub(_blank_in_place, text)
+  return text
+
+
 def mask_scan_data(value, secrets: KnownSecrets):
   """A copy of scan data that may be put into a prompt: the known secrets, and in place whatever else
   the text itself shows as a password."""
-  def mask(text):
-    text = secrets.mask(text)
-    for pattern in (_NAMED_PAIR_RE, _URL_PAIR_RE, _ASSIGNED_RE, *_TOKEN_RES):
-      text = pattern.sub(_blank_in_place, text)
-    return text
-  return _mask_strings(value, lambda text: _on_visible(text, mask))
+  return _mask_strings(value, lambda text: _on_visible(text, lambda visible: _mask_scan_text(visible, secrets)))
+
+
+def mask_prompt_text(text: str, secrets: KnownSecrets, max_chars: int = 0) -> str:
+  """`mask_scan_data` for one string that the caller then cuts to `max_chars`, without invisible characters.
+  A long string is cut before it is masked, so the cost follows the limit and not the string; no part of a
+  secret is left at that cut. The result of a cut string ends in `...`."""
+  window = max_chars + _CUT_SLACK_CHARS + _CUT_TAIL_CHARS
+  visible, at = "", 0
+  while at < len(text) and (not max_chars or len(visible) <= window):
+    step = 4 * window if max_chars else len(text)
+    visible += BAD_CHARS.sub("", text[at:at + step])
+    at += step
+  if not max_chars or len(visible) <= window:
+    return _mask_scan_text(visible, secrets)
+  return _mask_scan_text(secrets.whole_prefix(visible[:window]), secrets)[:-_CUT_TAIL_CHARS] + "..."
 
 
 def mask_llm_request(payload: dict | None, secrets: KnownSecrets | None) -> dict | None:

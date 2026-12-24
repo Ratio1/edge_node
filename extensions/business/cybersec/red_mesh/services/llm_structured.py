@@ -37,6 +37,7 @@ from typing import Any, Callable
 from ..constants import LLM_PROMPT_VERSION_EXEC_SUMMARY
 from ..cve_view import effective_kev
 from ..llm_input_builder import LlmInput, build_llm_input
+from ..llm_secret_mask import KnownSecrets
 from ..models.llm_output import (
   LlmReportSections,
   ROADMAP_BUCKETS,
@@ -561,6 +562,7 @@ def generate_exec_summary(
   temperature: float | None = None,
   now_fn: Callable[[], str] | None = None,
   triage: dict | None = None,
+  secrets: KnownSecrets | None = None,
 ) -> StructuredLlmResult:
   """Generate an executive-summary package conforming to LlmReportSections.
 
@@ -590,6 +592,7 @@ def generate_exec_summary(
       applied.
   max_tokens, temperature : passed through to llm_call.
   now_fn : injectable for tests.
+  secrets : the job's secrets, masked in everything build_llm_input takes (unused with prepared_input).
   triage : the live host triage map, passed to build_llm_input (None closes nothing).
   """
   if now_fn is None:
@@ -615,6 +618,7 @@ def generate_exec_summary(
       engagement=engagement,
       max_findings=max_findings,
       triage=triage,
+      secrets=secrets,
     )
   elif isinstance(prepared_input, LlmInput):
     llm_input = prepared_input

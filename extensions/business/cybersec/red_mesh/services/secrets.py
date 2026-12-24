@@ -2,6 +2,7 @@ from copy import deepcopy
 import os
 
 from ..llm_secret_mask import KnownSecrets, config_secrets
+from ..tenancy.engagements import HOST_CREDENTIALS
 from ..models import JobConfig
 from ..repositories import ArtifactRepository
 from ..graybox.models.target_config import (
@@ -132,12 +133,15 @@ class R1fsSecretStore:
       raise ValueError("host_credential_store_failed")
     return ref
 
-  def load_host_credentials(self, secret_ref: str, *, tenant_id: str, engagement_id: str, asset_id: str) -> dict | None:
+  def load_host_credentials(
+      self, secret_ref: str, *, tenant_id: str, engagement_id: str, asset_id: str,
+      timeout: int | None = None) -> dict | None:
     if not secret_ref or not self._valid_host_scope(tenant_id, engagement_id, asset_id):
       return None
     key, _ = self.resolve_secret_store_key()
+    bounded = {} if timeout is None else {"timeout": timeout, "show_logs": False}
     try:
-      doc = _artifact_repo(self.owner).get_json(secret_ref, secret=key)
+      doc = _artifact_repo(self.owner).get_json(secret_ref, secret=key, **bounded)
     except Exception:
       return None
     if not isinstance(doc, dict):
@@ -411,8 +415,21 @@ def persist_job_config_with_secrets(
   return persisted_config, job_config_cid
 
 
+def _host_audit_credential(owner, job_config) -> dict | None:
+  """The host credential that the audit of this job's asset logs in with, as its engagement holds it now, or
+  None when there is none. Raises when the engagement cannot be read."""
+  binding = job_config.get("execution_binding")
+  if not isinstance(binding, dict) or job_config.get("scan_type") == "webapp":
+    return None
+  row = owner._execution_service().store.get("engagement", binding.get("tenant_id"), binding.get("engagement_id"))
+  if not isinstance(row, dict):
+    raise ValueError("engagement_unavailable")
+  return (row.get(HOST_CREDENTIALS) or {}).get(binding.get("engagement_asset_id"))
+
+
 def job_llm_secrets(owner, job_id: str, job_specs, job_config) -> KnownSecrets | None:
-  """The credentials this job was configured with, to be masked in model requests and replies.
+  """The credentials this job was configured with, and the host credential of its audit, to be masked in model
+  requests and replies.
 
   None means that the job has, or may have, credentials that could not be read: its data must then not be
   sent to a model. The values stay in this process.
@@ -420,18 +437,37 @@ def job_llm_secrets(owner, job_id: str, job_specs, job_config) -> KnownSecrets |
   if not isinstance(job_config, dict) or not job_config:
     # A job that has a configuration which could not be fetched may well have credentials.
     return None if (job_specs or {}).get("job_config_cid") else KnownSecrets()
+  # A job has at most one of the two: a web application's stored secrets, or a network asset's host credential.
   secret_ref = job_config.get("secret_ref")
-  if not secret_ref:
-    return config_secrets(job_config)
+  public = {}
+  if secret_ref:
+    def read():
+      return R1fsSecretStore(owner).load_graybox_credentials(
+        secret_ref, expected_job_id=job_id, timeout=_LLM_SECRET_READ_SECONDS)
+  else:
+    try:
+      host = _host_audit_credential(owner, job_config)
+      if host is None:
+        return config_secrets(job_config)
+      public = {"username": host.get("username")}
+      binding = job_config["execution_binding"]
+    except Exception as exc:
+      owner.P(f"[LLM-MASK] host credential of job {job_id} unknown ({type(exc).__name__}); no analysis", color='y')
+      return None
+
+    def read():
+      return R1fsSecretStore(owner).load_host_credentials(
+        host.get("secret_ref"), tenant_id=binding.get("tenant_id"), engagement_id=binding.get("engagement_id"),
+        asset_id=binding.get("engagement_asset_id"), timeout=_LLM_SECRET_READ_SECONDS)
+
   for _attempt in range(2):
     try:
-      payload = R1fsSecretStore(owner).load_graybox_credentials(
-        secret_ref, expected_job_id=job_id, timeout=_LLM_SECRET_READ_SECONDS)
+      payload = read()
     except Exception as exc:
       owner.P(f"[LLM-MASK] secret read failed for job {job_id}: {type(exc).__name__}", color='y')
       continue
     if payload:
-      return config_secrets(job_config, payload)
+      return config_secrets(job_config, {**public, **payload})
   owner.P(f"[LLM-MASK] configured secrets of job {job_id} unavailable; no analysis", color='y')
   return None
 

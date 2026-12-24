@@ -12,11 +12,15 @@ egress event and a rotation event for the customer, not a rendering defect.
 """
 
 import re
+import unicodedata
 
-# Control + zero-width characters. The prompt builder strips them, so the mask compares text without them.
-BAD_CHARS = re.compile(
-  r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f​‌‍⁠﻿]"
-)
+# Control characters and every format character (category Cf: zero-width, soft hyphen, direction marks, tags).
+# The prompt builder strips them, so the mask compares text without them. Those above U+FFFF are listed only in
+# the look-behind: in the first class they make the search some sixty times slower.
+_FORMAT = "".join(
+  c for c in map(chr, (*range(0x20000), *range(0xE0000, 0xE0080))) if unicodedata.category(c) == "Cf")
+_BMP = r"\x00-\x08\x0b\x0c\x0e-\x1f\x7f" + "".join(c for c in _FORMAT if c <= "\uffff")
+BAD_CHARS = re.compile(f"[{_BMP}\U00010000-\U0010FFFF](?<=[{_BMP}{_FORMAT}])")
 
 # One credential pair. The user half runs to the colon; the secret runs to
 # whitespace or a closing bracket, and stops at a `.` or `,` only when that

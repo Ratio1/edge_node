@@ -23,9 +23,11 @@ from extensions.business.cybersec.red_mesh.llm_secret_mask import (
   mask_secrets,
   probe_secrets,
 )
+from extensions.business.cybersec.red_mesh.llm_input_builder import build_llm_input
 from extensions.business.cybersec.red_mesh.mixins import redmesh_llm_agent as mixin_mod
 from extensions.business.cybersec.red_mesh.services import finalization as finalization_mod
 from extensions.business.cybersec.red_mesh.services import secrets as secrets_mod
+from extensions.business.cybersec.red_mesh.tenancy import engagements as engagements_mod
 from extensions.business.cybersec.red_mesh.worker.service import common as common_mod
 from extensions.business.cybersec.red_mesh.worker.service import database as database_mod
 
@@ -188,6 +190,58 @@ class TestKnownSecrets(unittest.TestCase):
     untouched = "zero\u200bwidth text"
     self.assertEqual(mask_scan_data(untouched, secrets), untouched)
 
+  def test_an_invisible_character_inside_a_configured_secret_does_not_stop_the_match(self):
+    secrets = _config(official_password="Zq7!vau\u200blt9")
+    for text in ("seen Zq7!vault9 here", "seen Zq7!vau\u200blt9 here"):
+      self.assertEqual(mask_secrets(text, secrets), "seen *** here", repr(text))
+    # JSON text spells the invisible character out, and HTTP Basic encodes it.
+    for form in (json.dumps("Zq7!vau\u200blt9")[1:-1], base64.b64encode("Zq7!vau\u200blt9".encode()).decode()):
+      self.assertEqual(mask_secrets(f"seen {form} here", secrets), "seen *** here", form)
+
+  def test_every_format_character_is_seen_through(self):
+    secrets = _config(official_password="Zq7!vault9")
+    for hidden in ("\u00ad", "\u200e", "\u200f", "\u202a", "\u202e", "\u2061", "\u2069", "\U000e0041"):
+      self.assertEqual(mask_secrets(f"seen Zq7!va{hidden}ult9 here", secrets), "seen *** here", repr(hidden))
+
+  def test_overlapping_secrets_are_both_masked_whole(self):
+    secrets = config_secrets({"password": "Head-1-shared9"}, {"password": "shared9-Tail-2"})
+    self.assertEqual(mask_secrets("seen Head-1-shared9-Tail-2 here", secrets), "seen *** here")
+
+  def test_the_worst_text_a_job_can_produce_is_masked_quickly(self):
+    ports = {str(port): {"_service_info_ftp": {
+      "arbitrary_credentials_accepted": f"usr{port:05d}:Rnd{port:05d}xYz9"}} for port in range(64)}
+    ports["9200"] = {"_service_info_elasticsearch": {"cluster_name": "." * 2_000_000}}
+    report = {"service_info": ports}
+    secrets = probe_secrets(report)
+    finding = {"severity": "HIGH", "title": "Cluster " + "." * 2_000_000, "description": "Rnd00007" + "..." * 500_000}
+    started = time.monotonic()
+    mask_scan_data(report, secrets)
+    build_llm_input(findings=[finding] * 6, aggregated_report=report, secrets=secrets)
+    self.assertLess(time.monotonic() - started, 0.5)
+
+  def test_cutting_a_long_field_never_lets_a_part_of_a_secret_through(self):
+    secret = "Zq7!vault9-Kp4-Wm8-long"
+    secrets = _config(official_username="qa", official_password=secret, regular_password="toor")
+    # The secret stands at every offset around the field limit and around the masking window behind it.
+    for lead in (*range(560, 610), *range(1800, 1960)):
+      for text in ("." * lead + secret + "x" * 4000,
+                   f"{secret} " * 20 + "y" * lead + secret + "z" * 4000):
+        sent = json.dumps(build_llm_input(findings=[{"description": text}], secrets=secrets).to_dict())
+        self.assertNotIn("Zq7", sent, lead)
+    for lead in range(500, 1900, 1):
+      text = "y " * (lead // 2) + "ftp://bob:S3cretpw99@host/ " + "z" * 4000
+      sent = json.dumps(build_llm_input(findings=[{"description": text}], secrets=secrets).to_dict())
+      self.assertNotIn("S3cr", sent, lead)
+
+  def test_the_builder_masks_what_it_takes_before_it_cuts_it(self):
+    secrets = _config(official_password="Zq7!vault9")
+    built = build_llm_input(
+      findings=[{"title": "Uses Zq7!vault9", "tags": ["Zq7!vault9"],
+                 "affected_assets": [{"url": "http://h/?password=hunter2x"}]}],
+      aggregated_report={"service_info": {"80": {"_graybox_auth": {"admin_context": "Zq7!vault9"}}}},
+      engagement={"client_name": "Zq7!vault9"}, secrets=secrets).to_dict()
+    self.assertNotRegex(json.dumps(built), "vault9|hunter2x")
+
   def test_a_word_of_our_own_lists_is_masked_only_in_a_login_context(self):
     words = ApiTokenEndpoint().weak_secret_candidates
     secrets = config_secrets({"target_config": {"weak_secret_candidates": words}}) \
@@ -244,6 +298,22 @@ class TestConfiguredSecrets(unittest.TestCase):
         self.assertEqual(mask_secrets(value, secrets), "***", name)
 
 
+  def test_every_field_of_a_host_credential_secret_is_learnt(self):
+    for name in engagements_mod.HOST_SECRET_FIELDS:
+      secrets = config_secrets({"username": "root", name: "Zq7!vault9"})
+      self.assertEqual(mask_secrets("Zq7!vault9", secrets), "***", name)
+
+  def test_the_body_of_a_private_key_is_masked_as_one_piece_and_line_by_line(self):
+    body = ["b3BlbnNzaC1rZXktdjEAAAAAB" + "Q" * 45, "AAAAMwAAAAtzc2gtZWQyNTUxOQ" + "r" * 44, "Zm9vYmFyYmF6cXV4MTIz"]
+    key = "\n".join(["-----BEGIN OPENSSH PRIVATE KEY-----", *body, "-----END OPENSSH PRIVATE KEY-----"])
+    secrets = config_secrets({"username": "root", "private_key": key})
+    for text in (key, key.replace("\n", "\r\n"), "".join(body), *body, json.dumps(key)):
+      masked = mask_secrets(f"seen {text} here", secrets)
+      for line in body:
+        self.assertNotIn(line, masked)
+    self.assertEqual(mask_secrets("an OPENSSH PRIVATE KEY was found", secrets), "an OPENSSH PRIVATE KEY was found")
+
+
 class TestSecretRead(unittest.TestCase):
 
   def setUp(self):
@@ -269,6 +339,48 @@ class TestSecretRead(unittest.TestCase):
       finalization_mod._pass_llm_secrets(owner, "j", 2, {}, self.config)
       finalization_mod._pass_llm_secrets(owner, "other", 1, {}, self.config)
       self.assertEqual(read.call_count, 3)
+
+  def test_a_failed_read_is_tried_again_after_a_short_time(self):
+    owner = mock.Mock(spec=["P"])
+    clock = [1000.0]
+    with patch.object(finalization_mod, "job_llm_secrets", return_value=None) as read, \
+         patch.object(finalization_mod.time, "monotonic", lambda: clock[0]):
+      finalization_mod._pass_llm_secrets(owner, "j", 1, {}, self.config)
+      clock[0] += 5
+      finalization_mod._pass_llm_secrets(owner, "j", 1, {}, self.config)
+      self.assertEqual(read.call_count, 1)
+      clock[0] += 120
+      read.return_value = config_secrets({"password": "Zq7!vault9"})
+      self.assertTrue(finalization_mod._pass_llm_secrets(owner, "j", 1, {}, self.config))
+      self.assertEqual(read.call_count, 2)
+
+  def _host_job(self, row):
+    self.config = {"scan_type": "network", "execution_binding": {
+      "tenant_id": "t", "engagement_id": "e", "engagement_asset_id": "a"}}
+    self.owner._execution_service.return_value.store.get.return_value = row
+
+  def test_the_host_audit_password_of_the_engagement_is_learnt(self):
+    self._host_job({"host_credentials": {"a": {"kind": "ssh", "username": "root", "secret_ref": "QmHost"}}})
+    with patch.object(secrets_mod.R1fsSecretStore, "load_host_credentials",
+                      side_effect=[None, {"password": "Zq7!vault9"}]) as load:
+      secrets = secrets_mod.job_llm_secrets(self.owner, "j", {}, self.config)
+    self.assertEqual(mask_secrets("Zq7!vault9", secrets), "***")
+    self.assertEqual(load.call_args.args, ("QmHost",))
+    self.assertLessEqual(2 * load.call_args.kwargs.pop("timeout"), 10)
+    self.assertEqual(load.call_args.kwargs, {"tenant_id": "t", "engagement_id": "e", "asset_id": "a"})
+
+  def test_an_unreadable_host_credential_or_engagement_counts_as_unreadable(self):
+    for row in ({"host_credentials": {"a": {"kind": "ssh", "username": "root", "secret_ref": "QmHost"}}}, None):
+      self._host_job(row)
+      with patch.object(secrets_mod.R1fsSecretStore, "load_host_credentials", return_value=None):
+        self.assertIsNone(secrets_mod.job_llm_secrets(self.owner, "j", {}, self.config), row)
+    self.assertNotIn("QmHost", str(self.owner.P.call_args_list))
+
+  def test_an_asset_without_a_host_credential_needs_no_read(self):
+    self._host_job({})
+    secrets = secrets_mod.job_llm_secrets(self.owner, "j", {}, self.config)
+    self.assertIsNotNone(secrets)
+    self.assertFalse(secrets)
 
   def test_unreadable_configured_secrets_are_reported_without_the_reference(self):
     secrets, load = self._read(TimeoutError("QmSecretPath"), None)
