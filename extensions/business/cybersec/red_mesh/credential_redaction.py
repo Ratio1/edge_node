@@ -896,8 +896,10 @@ def _mask_tables(text, found):
       columns = tuple(i for i, cell in enumerate(cells) if _PASSWORD_COLUMN_RE.search(cell)) or (0,)
       continue
     for i in columns:
+      cell = cells[i].strip().strip("*_") if 0 < i < len(cells) else ""
+      quoted = len(cell) > 1 and _QUOTES.get(cell[0]) == cell[-1]  # a quoted value may hold spaces
       value = cells[i].strip().strip("*_`\"'") if 0 < i < len(cells) else ""
-      if (not value or " " in value or "*" in value or not value.strip("-:") or value.startswith("(")
+      if (not value or " " in value and not quoted or "*" in value or not value.strip("-:") or value.startswith("(")
           or _is_ordinary(value) or _TECHNICAL_RE.fullmatch(value)):
         continue
       found.add(value)

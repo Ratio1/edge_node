@@ -99,7 +99,8 @@ _AFFIRMING_RE = re.compile(
   r"\b(?:(?:no|without|beyond)\s+(?:(?:a|any|the\s+slightest)\s+)?doubt|(?:without|beyond)\s+(?:a\s+|any\s+)?question|"
   r"no\s+question\s+(?:that|but)|not\s+(?:only|just|merely|simply)|no\s+denying)\b", re.I)
 # A contrast conjunction starts a new claim: "SSH is not compromised, but FTP is compromised".
-_CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b", re.I)
+# So does "and" before a subject of its own: "SSH was not compromised, and FTP was compromised".
+_CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*and\s+(?=[\w-]+\s+(?:was|were|is|are|has|have)\b)", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
 _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
                   "vnc", "snmp", "ldap", "imap", "pop3", "dns")
@@ -125,7 +126,7 @@ _STATEMENT_RE = re.compile(
   r"|\b(?:attackers?|we|scanner|tester|team)\s+(?:\w+ly\s+)?(?:compromised|bypassed)\b"
   r"|\b(?:compromise|bypass)(?:\s+(?:of|on)(?:\s+(?!(?:should|must|can|could|may|might|will|would|to|be)\b)[\w-]+){1,4})?"
   r"\s+(?:(?:was|has been|is)\s+)?(?:confirmed|achieved|observed|demonstrated|succeeded)\b"
-  r"|(?:^\W*confirmed|\bconfirmed\s+(?:a|an|the))\s+(?:\w+\s+)?(?:compromise|bypass)\b", re.I)
+  r"|(?:^\W*confirmed|\bconfirmed\s+(?:a|an|the)|\b(?:scan|scanner|testing|tester|assessment|team|we)\s+confirmed)\s+(?:\w+\s+)?(?:compromise|bypass)\b", re.I)
 # What makes the statement after it a question, a condition or a possibility.
 _SUPPOSED_RE = re.compile(r"\b(?:if|whether|how|when|once|unless|in case|assuming|may|might|could|would|should|must)\b", re.I)
 _STATED_ONLY_FIELDS = ("strategic_roadmap", "coverage_gaps", "out_of_scope")

@@ -248,13 +248,14 @@ class TestRetryOnValidationFailure(unittest.TestCase):
     bad = _make_valid_response_dict()
     bad["overall_posture"] = "The password is Velvet99x."
     del bad["conclusion"]
-    for reply in (json.dumps(bad), "Not JSON. The password is Velvet99x."):
+    nested = dict(bad, credentials={"username": "admin", "password": "Cedar5521x"})
+    for reply in (json.dumps(bad), "Not JSON. The password is Velvet99x.", json.dumps(nested)):
       with self.subTest(reply=reply[:8]):
         llm = _MockLlm([reply, json.dumps(_make_valid_response_dict())])
         generate_exec_summary(llm_call=llm, findings=SAMPLE_FINDINGS, model_name="x", provider_path="remote")
         (sent,) = [m["content"] for m in llm.calls[1] if m["role"] == "assistant"]
         self.assertIn("The password is ***", sent)
-        self.assertNotIn("Velvet99x", json.dumps(llm.calls[1]))
+        self.assertNotRegex(json.dumps(llm.calls[1]), "Velvet99x|Cedar5521x")
 
 
 # ---------------------------------------------------------------------

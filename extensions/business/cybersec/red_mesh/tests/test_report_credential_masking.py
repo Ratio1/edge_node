@@ -389,6 +389,10 @@ class TestWordings(unittest.TestCase):
   def test_a_password_that_only_opens_like_a_clock_time_is_masked(self):
     self.assertEqual(mask("The password is 12:30:Vex9q for the account."), "The password is *** for the account.")
 
+  def test_a_quoted_passphrase_in_a_password_column_is_masked(self):
+    table = "| User | Password |\n| --- | --- |\n| admin | `Silver fern 2026!` |"
+    self.assertEqual(mask(table), "| User | Password |\n| --- | --- |\n| admin | `***` |")
+
   def test_a_url_password_holding_a_quote_is_masked(self):
     out = mask('The URL ftp://guest:Ab"cd12x@10.0.0.5/ is scripted.')
     self.assertEqual(out, "The URL ftp://guest:***@10.0.0.5/ is scripted.")

@@ -517,7 +517,8 @@ class TestClaimWording(unittest.TestCase):
     for text in ("The host was fully compromised.", "Authentication bypass confirmed on port 443.",
                  "Attackers bypassed the VPN gateway.", "The login filter has been bypassed.",
                  "Confirmed compromise of the mail server.",
-                 "The scan confirmed an authentication bypass on port 443."):
+                 "The scan confirmed an authentication bypass on port 443.",
+                 "The scan confirmed authentication bypass on port 443.", "SSH was not compromised, and FTP was compromised."):
       with self.subTest(text=text):
         self.assertEqual({i.field for i in self._claims(**self._sections(text))}, set(self.STATED_ONLY))
 
