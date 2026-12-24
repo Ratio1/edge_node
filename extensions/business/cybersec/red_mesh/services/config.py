@@ -1,3 +1,4 @@
+from copy import deepcopy
 from math import isfinite
 from urllib.parse import urlsplit
 
@@ -335,6 +336,38 @@ def get_llm_agent_config(owner):
     DEFAULT_LLM_AGENT_CONFIG,
     normalizer=_normalize,
   )
+
+
+def configured_layers(owner):
+  """
+  The settings set on the plugin instance: (card, node), with upper-case keys.
+
+  `card` holds the instance configuration. `node` holds it over the node environment
+  (`PLUGINS_ENVIRONMENT`), in the order the framework merges them. PER_NODE_CONFIG is applied to both.
+  """
+  card = owner.get_upstream_config() or {}
+  cached = owner.__dict__.get("_configured_layers_cache")
+  # Only after an edit: the framework logs each time it applies PER_NODE_CONFIG.
+  if cached is None or cached[0] != card:
+    own = {str(key).upper(): value for key, value in card.items()}
+    env = {str(key).upper(): value for key, value in (getattr(owner, "_environment_variables", None) or {}).items()}
+    merged = {**env, **own}
+    materialized = owner._materialize_per_node_config(own)
+    node = owner._materialize_per_node_config(merged) if env else materialized
+    cached = owner._configured_layers_cache = (deepcopy(card), materialized, node)
+  return cached[1], cached[2]
+
+
+def setting_source(owner, key, active, default):
+  """Name where the active value of a setting comes from: `card`, `node` or `default`."""
+  card, node = configured_layers(owner)
+  if key in card and card[key] == active:
+    return "card"
+  if key in node and node[key] == active:
+    return "node"
+  # The framework merges an edit over the current configuration, so a key removed from the card
+  # keeps its value until a restart.
+  return "default" if active == default else "card"
 
 
 def ignored_llm_keys(upstream):

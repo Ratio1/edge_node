@@ -13,13 +13,17 @@ import requests
 import json
 import time
 
-from copy import deepcopy
-
 from urllib3.exceptions import ReadTimeoutError
 
 from ..llm_input_builder import build_llm_input
 from ..models.llm_output import removal_validation
-from ..services.config import get_llm_agent_config, ignored_llm_keys
+from ..services.config import (
+  DEFAULT_LLM_AGENT_CONFIG,
+  configured_layers,
+  get_llm_agent_config,
+  ignored_llm_keys,
+  setting_source,
+)
 from ..services.resilience import run_bounded_retry
 from ..services.llm_structured import (
   FINAL_LLM_CODES,
@@ -79,19 +83,9 @@ class _RedMeshLlmAgentMixin(object):
   def _get_llm_agent_config(self) -> dict:
     return get_llm_agent_config(self)
 
-  def _llm_card(self) -> dict:
-    """The plugin's own card, with the keys set only for this node in PER_NODE_CONFIG."""
-    card = self.get_upstream_config() or {}
-    source, merged = self.__dict__.get("_llm_card_cache", (None, {}))
-    # Only after an edit: the framework logs each time it applies PER_NODE_CONFIG.
-    if card != source:
-      merged = self._materialize_per_node_config({str(key).upper(): value for key, value in card.items()})
-      self._llm_card_cache = (deepcopy(card), merged)
-    return merged
-
   def _check_llm_card(self) -> list[str]:
     """Log each problem of the card's LLM settings once, without values. Return the names of the ignored keys."""
-    card = self._llm_card()
+    card, _node = configured_layers(self)
     ignored = ignored_llm_keys(card)
     problems = [f"Configuration key {key} is ignored. Delete it from the plugin configuration." for key in ignored]
     if card.get("LLM_AGENT") is not None and not isinstance(card["LLM_AGENT"], dict):
@@ -361,7 +355,10 @@ class _RedMeshLlmAgentMixin(object):
 
   def _log_llm_effective_config(self, job_id, *, agent, model, output_limits, scan_summary, ignored):
     """One line with every active LLM value and its source. Named fields only, so no secret can reach the log."""
-    block = self._llm_card().get("LLM_AGENT")
+    block = self.cfg_llm_agent
+    enabled_source = "default"
+    if isinstance(block, dict) and block.get("ENABLED") is not None:
+      enabled_source = setting_source(self, "LLM_AGENT", block, DEFAULT_LLM_AGENT_CONFIG)
     sources = agent.get("value_sources")
     sources = sources if isinstance(sources, dict) else {}
     derived = "window" if agent.get("provider") == PROVIDER_PATH_LOCAL else "constant"
@@ -377,8 +374,11 @@ class _RedMeshLlmAgentMixin(object):
       "findings_sent": scan_summary.get("included_findings"),
       "findings_total": scan_summary.get("total_findings"),
       "sources": {
-        "enabled": "card" if isinstance(block, dict) and "ENABLED" in block else "default",
+        "enabled": enabled_source,
         **{key: sources.get(key) for key in ("provider", "model", "timeout_seconds", "model_n_ctx")},
+        # A local model name, and a name other than the one in the status, come from a reply.
+        **({"model": "reply"} if model and (
+          agent.get("provider") == PROVIDER_PATH_LOCAL or model != agent.get("model")) else {}),
         **({"output_limits": derived, "findings": derived} if output_limits else {}),
       },
       "ignored_keys": {

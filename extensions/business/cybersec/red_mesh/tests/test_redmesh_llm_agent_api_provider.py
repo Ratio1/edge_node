@@ -54,13 +54,14 @@ def _with_node_overlay(plugin, config):
 
 
 def _set_card(plugin, card):
-  """Apply an instance configuration as the framework does: `cfg_*` also holds the defaults."""
+  """Apply an instance configuration as the framework does: defaults, node environment, then card."""
   plugin._upstream_config = dict(card)
-  for key, value in {"SEMAPHORED_KEYS": [], **RedMeshLlmAgentApiPlugin.CONFIG, **_with_node_overlay(plugin, card)}.items():
+  merged = _with_node_overlay(plugin, {**plugin._environment_variables, **card})
+  for key, value in {"SEMAPHORED_KEYS": [], **RedMeshLlmAgentApiPlugin.CONFIG, **merged}.items():
     setattr(plugin, f"cfg_{key.lower()}", value)
 
 
-def _make_plugin(card=None, inference_env=INFERENCE_ENV, os_environ=None):
+def _make_plugin(card=None, inference_env=INFERENCE_ENV, os_environ=None, node_env=None):
   plugin = RedMeshLlmAgentApiPlugin.__new__(RedMeshLlmAgentApiPlugin)
   plugin.logs = []
   plugin.P = lambda message, *_args, **_kwargs: plugin.logs.append(str(message))
@@ -71,6 +72,7 @@ def _make_plugin(card=None, inference_env=INFERENCE_ENV, os_environ=None):
   plugin.inference_env = dict(inference_env or {})
   plugin.semaphore_get_env = lambda: plugin.inference_env
   plugin.os_environ = dict(os_environ or {})
+  plugin._environment_variables = dict(node_env or {})
   plugin.start_time = 900
   plugin.time = lambda: 1000
   _set_card(plugin, card or {})
@@ -523,6 +525,44 @@ class LlmSettingsTests(unittest.TestCase):
                      ("deepseek-reasoner", None, "remote_rich_v1"))
     self.assertEqual(remote["value_sources"], {
       "provider": "card", "model": "card", "timeout_seconds": "default", "model_n_ctx": "default"})
+
+  def test_a_value_is_labelled_with_the_place_it_comes_from(self):
+    env = {"LLM_PROVIDER": "remote", "LLM_TIMEOUT_SECONDS": 900, "REMOTE_LLM_MODEL": "node-model"}
+    keys = ("provider", "timeout_seconds_effective", "model")
+    for card, node_env, values, sources in (
+      ({}, env, ("remote", 900, "node-model"), ("node", "node", "node")),
+      # The card wins over the node environment, also with the same value.
+      ({"LLM_TIMEOUT_SECONDS": 600, "REMOTE_LLM_MODEL": "node-model"}, env,
+       ("remote", 600, "node-model"), ("node", "card", "card")),
+      ({"PER_NODE_CONFIG": {"byNode": {"0xai_this-node": {"LLM_TIMEOUT_SECONDS": 700}}}}, env,
+       ("remote", 700, "node-model"), ("node", "card", "node")),
+      ({}, {"llm_provider": "remote", "PER_NODE_CONFIG": {"byNode": {"0xai_this-node": {"LLM_TIMEOUT_SECONDS": 800}}}},
+       ("remote", 800, "deepseek-flash"), ("node", "node", "default")),
+    ):
+      with self.subTest(card=card, node_env=node_env):
+        env_upper = {key.upper(): value for key, value in node_env.items()}
+        config = _make_plugin(card, node_env=env_upper).status()["config"]
+
+        self.assertEqual(tuple(config[key] for key in keys), values)
+        self.assertEqual(tuple(config["value_sources"][key] for key in ("provider", "timeout_seconds", "model")),
+                         sources)
+
+  def test_a_value_kept_from_an_earlier_card_is_not_labelled_default(self):
+    plugin = _make_plugin({"LLM_TIMEOUT_SECONDS": 600})
+    # The framework merges an edit over the current config: a removed key keeps its value until a restart.
+    plugin._upstream_config = {}
+
+    config = plugin.status()["config"]
+
+    self.assertEqual((config["timeout_seconds"], config["value_sources"]["timeout_seconds"]), (600, "card"))
+
+  def test_a_local_model_name_is_labelled_as_coming_from_a_reply(self):
+    plugin = _make_plugin()
+    plugin._local_model = "engine-model"
+
+    config = plugin.status()["config"]
+
+    self.assertEqual((config["model"], config["value_sources"]["model"]), ("engine-model", "reply"))
 
   def test_prompt_profiles_are_the_ones_the_report_writer_defines(self):
     from extensions.business.cybersec.red_mesh.services import llm_structured

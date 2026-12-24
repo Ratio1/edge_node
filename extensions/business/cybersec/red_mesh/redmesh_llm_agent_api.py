@@ -52,7 +52,6 @@ import re
 import requests
 
 from concurrent.futures import Future
-from copy import deepcopy
 from functools import wraps
 from threading import Thread
 from time import monotonic
@@ -71,6 +70,7 @@ from .constants import (
   LLM_ANALYSIS_QUICK_SUMMARY,
 )
 from .llm_input_builder import MAX_FINDINGS_INCLUDED, build_llm_input
+from .services.config import configured_layers, setting_source
 
 __VER__ = '0.1.0'
 
@@ -389,10 +389,6 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     Model name in the last local completion.
   _config_warnings : set of str
     Configuration warnings already logged.
-  _card : dict or None
-    Instance configuration that `_card_key_names` was read from.
-  _card_key_names : set of str
-    Names of the keys set for this node.
   _request_count : int
     Total number of API requests made.
   _error_count : int
@@ -405,8 +401,6 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     super(RedMeshLlmAgentApiPlugin, self).on_init()
     self._local_model = None
     self._config_warnings = set()
-    self._card = None
-    self._card_key_names = set()
     self._request_count = 0
     self._error_count = 0
     self._last_request_time = None
@@ -455,31 +449,20 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self.P(f"WARNING: {message}", color='y')
     return
 
-  def _card_keys(self) -> set:
-    """
-    Names of the keys set on this instance, including those set only for this node in
-    PER_NODE_CONFIG.
-
-    They come from the upstream configuration, because `cfg_*` also holds inherited
-    defaults such as REQUEST_TIMEOUT.
-    """
-    card = self.get_upstream_config() or {}
-    # Only after an edit: the framework logs each time it applies PER_NODE_CONFIG.
-    if card != self._card:
-      merged = self._materialize_per_node_config({str(key).upper(): value for key, value in card.items()})
-      self._card, self._card_key_names = deepcopy(card), set(merged)
-    return self._card_key_names
-
   def _ignored_keys(self) -> List[str]:
     """Return the LLM keys on the card that have no effect, and warn once about each."""
     ignored = sorted(
-      key for key in self._card_keys()
+      key for key in configured_layers(self)[0]
       if key in OTHER_IGNORED_KEYS or ("LLM" in key and key not in LLM_CONFIG_KEYS)
     )
     for key in ignored:
       # The name only: the value can be a credential.
       self._warn_once(f"Configuration key {key} is ignored. Delete it from the agent configuration.")
     return ignored
+
+  def _source(self, key: str) -> str:
+    """Name where the active value of a setting comes from."""
+    return setting_source(self, key, getattr(self, f"cfg_{key.lower()}"), _CONFIG[key])
 
   def _provider_setting(self) -> Tuple[str, str]:
     """Return the active provider and the source of that value."""
@@ -488,7 +471,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       if provider:
         self._warn_once(f"LLM_PROVIDER must be 'local' or 'remote'. Using '{DEFAULT_LLM_PROVIDER}'.")
       return DEFAULT_LLM_PROVIDER, "default"
-    return provider, "card" if "LLM_PROVIDER" in self._card_keys() else "default"
+    return provider, self._source("LLM_PROVIDER")
 
   def _timeout_setting(self) -> Tuple[float, int, str]:
     """Return the requested and the effective model-call limit, and the source of the value."""
@@ -510,7 +493,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         f"LLM_TIMEOUT_SECONDS {requested} is outside {MIN_LLM_TIMEOUT_SECONDS} to "
         f"{MAX_LLM_TIMEOUT_SECONDS}. Using {effective}."
       )
-    return requested, effective, "card" if "LLM_TIMEOUT_SECONDS" in self._card_keys() else "default"
+    return requested, effective, self._source("LLM_TIMEOUT_SECONDS")
 
   def _model_n_ctx_setting(self) -> Tuple[int, str]:
     """Return the context window published by the inference plugin, or the engine default."""
@@ -534,10 +517,10 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     if provider == "remote":
       card_model = str(self.cfg_remote_llm_model or "").strip()
       model = card_model or DEFAULT_REMOTE_MODEL
-      model_source = "card" if card_model and "REMOTE_LLM_MODEL" in self._card_keys() else "default"
+      model_source = self._source("REMOTE_LLM_MODEL") if card_model else "default"
       model_n_ctx, window_source = None, "default"
     else:
-      model, model_source = self._local_model, "default"
+      model, model_source = self._local_model, "reply" if self._local_model else "default"
       model_n_ctx, window_source = self._model_n_ctx_setting()
     return {
       "provider": provider,

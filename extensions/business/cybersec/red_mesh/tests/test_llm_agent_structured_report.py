@@ -583,11 +583,27 @@ class AgentHttpTests(unittest.TestCase):
       "enabled": True, "provider": "local", "model": "engine-model",
       "timeout_seconds_requested": 2000, "timeout_seconds_effective": 900, "model_n_ctx": 4096,
       "output_limits": [512, 768, 768], "findings_total": 24,
-      "sources": {"enabled": "card", "provider": "default", "model": "default", "timeout_seconds": "card",
+      "sources": {"enabled": "card", "provider": "default", "model": "reply", "timeout_seconds": "card",
                   "model_n_ctx": "semaphore", "output_limits": "window", "findings": "window"},
       "ignored_keys": {"pentester": ["LLM_AGENT.TIMEOUT", "LLM_API_TOKEN"], "llm_agent": ["REQUEST_TIMEOUT"]},
     })
     self.assertNotIn("secret-value", " ".join(owner.logs))
+
+  def test_the_enabled_switch_is_labelled_with_the_place_it_comes_from(self):
+    node_env = {"LLM_AGENT": {"ENABLED": True}}
+    for card, block, source in (
+      ({}, {"ENABLED": True}, "node"),
+      ({"LLM_AGENT": {"ENABLED": True}}, {"ENABLED": True}, "card"),
+      ({"LLM_AGENT": {}}, {}, "default"),
+    ):
+      with self.subTest(card=card):
+        owner = _HttpOwner(card={"LLM_AGENT": {}, **card})
+        owner._card, owner.cfg_llm_agent, owner._environment_variables = card, block, node_env
+
+        owner._log_llm_effective_config(
+          "job-1", agent={}, model="", output_limits=(), scan_summary={}, ignored=[])
+
+        self.assertEqual(owner.effective_configs()[0]["sources"]["enabled"], source)
 
   def test_an_ignored_key_is_warned_about_once(self):
     owner = _HttpOwner(card={"LLM_AGENT": {"ENABLED": True, "MODEL": "x"}, "LLM_API_RETRIES": 5})
