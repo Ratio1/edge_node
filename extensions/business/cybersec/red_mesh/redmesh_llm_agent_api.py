@@ -1070,6 +1070,11 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       used["requested_model"] = payload["model"]
     if isinstance(reply["error"], dict):
       return {**reply, "error": {**reply["error"], **used}}
+    return self._name_the_call(reply, used)
+
+  @staticmethod
+  def _name_the_call(reply: Dict, used: Dict[str, Any]) -> Dict:
+    """Add what a failed call used to an error reply."""
     # The HTTP front passes on only `result` of a reply with a status, and only the code of one without.
     return {"status_code": 500, **reply, "result": {"detail": reply["error"], **used}}
 
@@ -1265,10 +1270,13 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     # Validate messages
     err = self._validate_messages(messages)
     if err is not None:
-      return {
+      refused = {
         "error": "invalid_messages", "detail": err,
         "status": LLM_API_STATUS_ERROR,
       }
+      # No model was called, so no model is named.
+      return self._name_the_call(
+        refused, {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]})
 
     if settings["provider"] == "remote":
       payload = self._build_deepseek_request(

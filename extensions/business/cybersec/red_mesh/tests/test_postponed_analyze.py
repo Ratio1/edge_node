@@ -21,6 +21,8 @@ from extensions.business.cybersec.red_mesh.pentester_api_01 import (
   _bounded_provider_post,
 )
 
+from .test_llm_agent_structured_report import _HttpOwner
+
 
 SECRET_SENTINEL = "credential-sentinel-private-value"
 
@@ -522,6 +524,31 @@ class TestPostponedAnalyze(unittest.TestCase):
     self.assertIsNone(plugin._manual_analysis_state)
     self.assertIsNone(plugin._automatic_analysis_state)
     self.assertTrue(plugin._base_closed)
+
+  def test_a_manual_analysis_logs_the_node_setting_and_what_the_reply_used(self):
+    reply = {"model": "stub-model", "timeout_seconds": 300, "choices": [{"message": {"content": "not json"}}]}
+    work = _ManualAnalysisWork(
+      llm_input=build_llm_input(findings=[]), api_host="h", api_port=1,
+      deadline_monotonic=time.monotonic() + 30)
+    with patch(
+      "extensions.business.cybersec.red_mesh.pentester_api_01._bounded_provider_post",
+      return_value=json.dumps(reply).encode(),
+    ):
+      outcome = _ManualAnalysisWorker(work).run()
+    owner = _HttpOwner()
+    owner._card, owner._environment_variables = {}, {"LLM_AGENT": {"ENABLED": True}}
+    plugin = MagicMock()
+    plugin._check_llm_card = owner._check_llm_card
+    plugin._log_llm_effective_config = owner._log_llm_effective_config
+
+    PentesterApi01Plugin._finalize_manual_analysis(plugin, {"job_id": "job-1", "scan_summary": work.llm_input.scan_summary}, outcome)
+
+    line = owner.effective_config()
+    self.assertEqual(
+      (line["provider"], line["model"], line["timeout_seconds_effective"]), ("local", "stub-model", 300))
+    self.assertEqual(
+      {key: line["sources"][key] for key in ("enabled", "provider", "model", "timeout_seconds")},
+      {"enabled": "node", "provider": "constant", "model": "reply", "timeout_seconds": "reply"})
 
   def test_worker_uses_prepared_input_without_plugin_or_secret_state(self):
     prepared = build_llm_input(
