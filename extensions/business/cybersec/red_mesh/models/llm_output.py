@@ -682,6 +682,8 @@ _LAST_WORD_RE = re.compile(r"(?:^|[-/])([^\W\d_]{2,})$")
 _SHORT_FORMS = frozenset((
   "appr", "approx", "aprox", "auth", "corp", "dept", "excl", "figs", "incl", "mgmt", "misc", "prof", "resp", "sect",
   "sept", "univ", "vers", "alin"))
+# Also words that paths and account names use: before a capital letter their stop may not end a sentence.
+_BEFORE_CAPITAL_SHORT_FORM_RE = re.compile(rf"(?<![\w./-])(?:admin|config|assoc){_CLOSERS}$", re.I)
 # The short ones, which also keep a sentence open across a blank line. Other short words may end a paragraph.
 _TINY_SHORT_FORMS = frozenset(("al", "ca", "cf", "no", "nr", "str", "vs"))
 _PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (r"(?<!\w)['‘](?=[\w\"“(\[*_`])", r"(?<=[^\s(\[])['’](?!\w)"))
@@ -756,11 +758,14 @@ def _has_content(text: str) -> bool:
 def _continues(unit: str, line: str) -> bool:
   """True when `line` is a wrapped part of `unit`: any plain line of a paragraph, only an indented one of a list
   item, and none of a table row or heading. A line opening with a dash or a number is wrapped only when the line
-  before it is unfinished, and is neither an item nor a title."""
-  if _ONE_LINE_RE.match(unit):
+  before it is unfinished, and is neither an item nor a title. A title in bold is a heading: it starts after a
+  finished line, and only a lower-case line goes on from it."""
+  before = unit.rsplit("\n", 1)[-1].rstrip()
+  if _ONE_LINE_RE.match(unit) or _TITLE_RE.match(unit) and not line.lstrip()[:1].islower():
+    return False
+  if _TITLE_RE.match(line) and _STOPPED_RE.search(before):
     return False
   if _STRUCTURED_LINE_RE.match(line):
-    before = unit.rsplit("\n", 1)[-1].rstrip()
     return bool(_WRAPPABLE_RE.match(line)) and not (
       _STRUCTURED_LINE_RE.match(before) or _TITLE_RE.match(before) or _STOPPED_RE.search(before))
   return line[:1].isspace() or not _STRUCTURED_LINE_RE.match(unit)
@@ -832,6 +837,8 @@ def _sentences(paragraph: str):
     piece = paragraph[start:end]
     if not (stop.group(1).isupper() or stop.group(1).isdigit()) or not _sure_end(paragraph[:stop.start()]):
       continue
+    if stop.group(1).isupper() and _BEFORE_CAPITAL_SHORT_FORM_RE.search(paragraph[:stop.start()]):
+      continue
     # a quote after a digit may be an inch mark, so the count must be even both with and without it
     if (piece.count('"') % 2 or len(re.findall(r'(?<!\d)"', piece)) % 2
         or piece.count("`") % 2 or piece.replace("***", "").count("**") % 2  # inside code or bold, `***` is a mask
@@ -878,20 +885,23 @@ def _open_before_blank_line(text: str) -> bool:
 
 
 def _under(lead: str, text: str) -> bool:
-  """True when the list line `text` belongs to `lead`. A list item takes deeper items and items of another kind, not
-  its siblings; a heading ends every list."""
+  """True when the list line `text` belongs to `lead`. A list item takes deeper items, and one that introduces a
+  list also items of another kind, not its siblings; a heading ends every list."""
   marker, lead_marker = _STRUCTURED_LINE_RE.match(text), _STRUCTURED_LINE_RE.match(lead)
   if not marker or _TITLE_RE.match(text):
     return False
   if not lead_marker or _TITLE_RE.match(lead):
     return True
+  if len(text) - len(text.lstrip()) > len(lead) - len(lead.lstrip()):
+    return True
   kind, lead_kind = (re.sub(r"\d+|\b[a-z]\b", "1", m.group()).strip() for m in (marker, lead_marker))
-  return kind != lead_kind or len(text) - len(text.lstrip()) > len(lead) - len(lead.lstrip())
+  return kind != lead_kind and _introduces(lead)
 
 
 def _spread_cuts(units: list[tuple[int, str, str]], cut: list[bool]) -> None:
   """Extend the cuts to the units that share a sentence with a cut one, to what a cut lead-in or heading introduces,
-  to a sentence that points back at a cut one, and to a lead-in left with nothing to introduce."""
+  to the items nested under a cut one, to a sentence that points back at a cut one, and to a lead-in left with
+  nothing to introduce."""
   for i in (*range(1, len(units)), *range(len(units) - 1, 0, -1)):
     (item, separator, text), (previous_item, _, previous) = units[i], units[i - 1]
     if item != previous_item:
@@ -925,7 +935,7 @@ def _spread_cuts(units: list[tuple[int, str, str]], cut: list[bool]) -> None:
         unfinished and ("\n\n" in separator or separator == "\n" and _STRUCTURED_LINE_RE.match(previous))
         or same and not structured and _introduces(previous)  # the line a title or lead-in introduces
         or _POINTS_BACK_RE.match(re.sub(r"[*_`]", "", text)))
-    if cut[i] and _introduces(text):
+    if cut[i] and (_introduces(text) or _STRUCTURED_LINE_RE.match(text)):
       lead = lead or text
   for i in range(len(units) - 1, -1, -1):
     item, _, text = units[i]
@@ -934,7 +944,7 @@ def _spread_cuts(units: list[tuple[int, str, str]], cut: list[bool]) -> None:
     below = []
     for j in range(i + 1, len(units)):
       other, _, line = units[j]
-      if other != item or line.lstrip().startswith("#"):
+      if other != item or line.lstrip().startswith("#") or _TITLE_RE.match(line) and not text.lstrip().startswith("#"):
         break
       if not (_TITLE_RE.match(text) or j == i + 1 or _under(text, line)):
         break

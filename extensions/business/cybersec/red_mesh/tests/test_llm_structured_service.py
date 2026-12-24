@@ -26,6 +26,8 @@ from typing import Any
 from extensions.business.cybersec.red_mesh.constants import (
   LLM_PROMPT_VERSION_EXEC_SUMMARY,
 )
+from extensions.business.cybersec.red_mesh.llm_input_builder import build_llm_input
+from extensions.business.cybersec.red_mesh.llm_secret_mask import config_secrets
 from extensions.business.cybersec.red_mesh.services.llm_structured import (
   PROMPT_PROFILE_LOCAL_CYBERSECQWEN_V1,
   PROMPT_PROFILE_REMOTE_RICH_V1,
@@ -618,6 +620,40 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         self.assertEqual(result.sections.recommendation_summary, (next_item, "Restrict access."))
         self.assertEqual(_removed(result), [("recommendation_summary", claim.strip())])
 
+  def test_a_short_form_like_admin_does_not_end_a_sentence_before_a_capital(self):
+    for short in ("admin.", "config.", "assoc.", "Config.", "**admin**."):
+      with self.subTest(short=short):
+        got = self._kept(overall_posture=f"Restrict access. Attackers bypass the login on {short} Nginx hosts.")
+        self.assertEqual(got.sections.overall_posture, "Restrict access.")
+    got = self._kept(overall_posture="Attackers bypass the login in /etc/config. Restrict access.")
+    self.assertEqual(got.sections.overall_posture, "Restrict access.")
+
+  def test_a_rejected_bullet_takes_its_nested_bullets_and_a_nested_one_goes_alone(self):
+    claim = "Attackers bypass the login"
+    for text, kept in (
+      (f"- {claim}\n  - read the database\n    - copy the files\n- Restrict access.", "- Restrict access."),
+      (f"1. {claim}\n   - read the database\n\n   - copy the files\n2. Restrict access.", "2. Restrict access."),
+      (f"- Patch SSH\n  - {claim}\n  - Rotate keys\n- Restrict access.",
+       "- Patch SSH\n  - Rotate keys\n- Restrict access."),
+      (f"- Patch SSH\n  - {claim}\n    - read the database\n  - Rotate keys", "- Patch SSH\n  - Rotate keys"),
+      (f"- {claim}\n- Restrict access.", "- Restrict access."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
+
+  def test_a_bold_title_line_before_a_paragraph_is_treated_like_a_heading(self):
+    claim = "Attackers bypass the login."
+    for text, kept in (
+      (f"**The host is compromised**\nAll files were read.", FIXED["overall_posture"]),
+      (f"**Telnet**\n{claim}\n**Actions**\nRestrict access.", "**Actions**\nRestrict access."),
+      (f"Risk is high.\n**Telnet**\n{claim}", "Risk is high."),
+      (f"**Actions**\nRestrict access. {claim}", "**Actions**\nRestrict access."),
+      (f"**Actions**\n{claim} Restrict access.", "**Actions**\nRestrict access."),
+      (f"Risk is high.\n**Actions**\n{claim} Restrict access.", "Risk is high.\n**Actions**\nRestrict access."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
+
   def test_an_emptied_optional_section_is_recorded(self):
     claim = "The host is exposed to full compromise."
     result = self._kept(executive_headline=claim, overall_posture="Risk is high.\nAct now.",
@@ -1067,6 +1103,72 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
           rest = rest.replace(sentence, "")
         self.assertEqual(rest.strip(), "")
     self.assertGreater(emptied, 50)
+
+
+class TestMaskSignsInTheClaimCheck(unittest.TestCase):
+  """The model sees findings with the job's passwords masked, and repeats the mask signs in its reply."""
+
+  PASSWORD = "Winter-Shell-2026"
+  FINDINGS = [
+    {"severity": "CRITICAL", "confidence": "certain", "finding_signature": "9f2c4b7a1d0e",
+     "title": f"SSH default credential accepted: root:{PASSWORD}",
+     "description": f"Login with password={PASSWORD} gives a shell.",
+     "affected_assets": [{"host": "h", "port": 22}]},
+    {"severity": "HIGH", "confidence": "certain", "title": "FTP allows anonymous login.",
+     "affected_assets": [{"host": "h", "port": 21}]},
+  ]
+
+  def _run(self, **sections):
+    chunks = [json.loads(c) for c in _make_valid_local_chunk_responses()]
+    for name, value in sections.items():
+      next(c for c in chunks if name in c)[name] = value
+    llm = _MockLlm([json.dumps(c) for c in chunks])
+    # "anonymous" is this job's password too: it must not blank the word that backs the FTP claim.
+    secrets = config_secrets({"username": "root", "password": self.PASSWORD},
+                             {"username": "ftp", "password": "anonymous"})
+    result = generate_exec_summary(
+      llm_call=llm, findings=self.FINDINGS, secrets=secrets, model_name="CyberSecQwen-4B.Q4_K_M.gguf",
+      provider_path="local", prompt_profile="auto",
+    )
+    self.assertFalse(result.error, result.validation.errors)
+    prompt = json.dumps(llm.calls)
+    self.assertNotIn(self.PASSWORD, prompt)
+    self.assertIn("root:***", prompt)
+    self.assertIn("FTP allows anonymous login.", prompt)
+    return result
+
+  def test_claims_that_repeat_mask_signs_are_judged_by_port_and_service(self):
+    for backed in (
+      "SSH on port 22 was compromised using root:*** as the login.",
+      "The SSH server was compromised with password ***.",
+      "Attackers bypass the FTP login with anonymous:*** today.",
+      "Port 22/tcp is compromised (password=***).",
+    ):
+      unbacked = "Telnet on port 23 is compromised using root:*** as the login."
+      with self.subTest(backed=backed):
+        result = self._run(recommendation_summary=[backed, unbacked])
+        self.assertEqual(result.sections.recommendation_summary, (backed,))
+        self.assertEqual(_removed(result), [("recommendation_summary", NOT_QUOTED)])
+
+  def test_a_mask_sign_never_leaves_a_piece_of_a_rejected_claim(self):
+    claim = "Telnet on port 23 is compromised"
+    for text in (
+      f"Restrict access. {claim} with password ***. Rotate keys.",
+      f"Restrict access. The password is ***. {claim}.",
+      f"Restrict access. **{claim}** with root:***. Rotate keys.",
+      f"Restrict access.\n\n{claim} with ***\n\nRotate keys.",
+    ):
+      with self.subTest(text=text):
+        got = self._run(overall_posture=text).sections.overall_posture
+        self.assertNotIn("23", got)
+        self.assertIn("Restrict access.", got)
+
+  def test_the_finding_reference_and_port_reach_the_model_unmasked(self):
+    secrets = config_secrets({"username": "root", "password": self.PASSWORD})
+    finding = build_llm_input(findings=self.FINDINGS, secrets=secrets).findings[0]
+    self.assertEqual(finding["finding_signature"], "9f2c4b7a1d0e")
+    self.assertEqual(finding["affected_assets"][0]["port"], 22)
+    self.assertNotIn(self.PASSWORD, json.dumps(finding))
 
 
 class TestFallbackSkeleton(unittest.TestCase):
