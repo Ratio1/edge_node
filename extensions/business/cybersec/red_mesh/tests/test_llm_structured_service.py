@@ -31,6 +31,7 @@ from extensions.business.cybersec.red_mesh.llm_secret_mask import config_secrets
 from extensions.business.cybersec.red_mesh.services.llm_structured import (
   PROMPT_PROFILE_LOCAL_CYBERSECQWEN_V1,
   PROMPT_PROFILE_REMOTE_RICH_V1,
+  PROVIDER_PATH_LOCAL,
   StructuredLlmResult,
   generate_exec_summary,
 )
@@ -38,6 +39,7 @@ from extensions.business.cybersec.red_mesh.models.llm_output import (
   ROADMAP_LONG_TERM,
   ROADMAP_MID_TERM,
   ROADMAP_NEAR_TERM,
+  LlmReportSections,
   render_legacy_llm_fields,
   validate_llm_output,
 )
@@ -409,7 +411,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     certain = ("port 8081.", "nginx 1.18.0.", "over SNMP.", "on web.local.", "in config.php.", "the server.", "the server!",
                "the server?", "TLSv1.0.", "(SHA-256).", "\u201cthe login page\u201d.", "serverul expus.", "portul 443.")
     uncertain = ("Acme Corp.", "the Dept.", "see Dr.", "e.g.", "the U.S.", "approx.", "vs.", "aprox.", "str.",
-                 "using root:invented1!", "the server\u2026", 'the "server.', "the (server.")
+                 "the server\u2026", 'the "server.', "the (server.")
     openers = ("Restrict access.", '"Retry" is shown.', "(Port 22) is open.", "`Nginx` is exposed.",
                "**Note:** logs are kept.", "3 ports are open.", "\u0218eful prime\u0219te raportul.")
     claim = "Attackers bypass the login"
@@ -822,7 +824,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'conclusion', 'Act now.',
      ('Login failed',), ()),
     ('backticked pair', {'overall_posture': 'Default credentials: `root:invented1`. Attackers bypass login using root:invented1. Act now.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', 'Default credentials: `root:***`. Act now.',
      (), ('invented1',)),
     ('quoted prompt claim', {'conclusion': '"Sign in." prompts let attackers bypass the login. Act now.'},
      'conclusion', 'Act now.',
@@ -837,10 +839,10 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'We tried the credentials user:*** against the service.',
      (), ('invented7',)),
     ('credentials wording in backticks', {'overall_posture': 'We tried the credentials `user:invented7` against the service. The host is compromised.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', 'We tried the credentials `user:***` against the service.',
      ('compromised',), ('invented7',)),
     ('credentials wording, other section', {'background_draft': 'The credentials admin:pa)ss!! were used.', 'overall_posture': 'Risk is high.'},
-     'background_draft', 'The credentials admin:***! were used.',
+     'background_draft', 'The credentials admin:*** were used.',
      (), ('pa)ss',)),
     ('password wording', {'overall_posture': 'Login with password root:;;; worked.'},
      'overall_posture', 'Login with password root:*** worked.',
@@ -849,8 +851,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'conclusion', 'Refer to the results in this report when planning the next steps.',
      ('compromised',), ()),
     ('unmarked pair, no lead', {'conclusion': 'admin:Password! works. The host is compromised. Act now.'},
-     'conclusion', 'admin:Password! works. Act now.',
-     ('compromised',), ()),  # known limit: no wording marks the pair
+     'conclusion', 'admin:*** works. Act now.',
+     ('compromised',), ('Password!',)),
     ('using password X', {'conclusion': 'Act now. An attacker can bypass login using password toor.'},
      'conclusion', 'Refer to the results in this report when planning the next steps.',
      (), ('toor',)),
@@ -921,13 +923,13 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'The results of this assessment are set out in this report.',
      ('compromised',), ()),  # loses more: a doubtful stop is not cut
     ('sentence after removal 61', {'overall_posture': 'Login accepts root:toor. The host is compromised. HSTS is missing.'},
-     'overall_posture', 'HSTS is missing.',
+     'overall_posture', 'Login accepts root:***. HSTS is missing.',
      ('compromised',), ()),
     ('sentence after removal 62', {'overall_posture': 'SSH accepts root:toor. Telnet is open. The host is compromised.'},
      'overall_posture', 'SSH accepts root:***. Telnet is open.',
      ('compromised',), ()),
     ('sentence after removal 63', {'overall_posture': 'SSH accepts root:toor! The host is compromised. HSTS is missing.'},
-     'overall_posture', 'HSTS is missing.',
+     'overall_posture', 'SSH accepts root:***. HSTS is missing.',
      ('compromised',), ()),
     ('sentence after removal 64', {'overall_posture': 'Port 443 is open! 3 hosts affected. The host is compromised.'},
      'overall_posture', 'Port 443 is open! 3 hosts affected.',
@@ -936,7 +938,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'SSH is open on 10.0.0.5:22.',
      ('compromised',), ()),
     ('sentence after removal 66', {'overall_posture': 'Login accepts root:to.or. The host is compromised.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', 'Login accepts root:***.',
      ('compromised',), ()),
     ('sentence after removal 67', {'overall_posture': 'The host is compromised… HSTS is missing.'},
      'overall_posture', 'The results of this assessment are set out in this report.',
@@ -1031,9 +1033,9 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     result = self._kept(overall_posture="Default credentials: root:invented1. Risk is high.",
                         conclusion="Act now. Attackers bypass login using root:invented1, then read files.")
     self.assertNotIn("invented1", json.dumps(result.sections.to_dict()) + str(_removed(result)))
-    # A stop after a masked value is not certain, so the sentence before the claim goes with it.
+    # A stop after a masked value ends its sentence, so the sentence before the claim stays.
     result = self._kept(overall_posture="Login works with root:invented1. Bypass of login is possible. Act now.")
-    self.assertEqual(result.sections.overall_posture, "Act now.")
+    self.assertEqual(result.sections.overall_posture, "Login works with root:***. Act now.")
 
   def test_a_removed_sentence_is_never_stored_with_an_unmasked_password(self):
     for secret in ("!?!", "##!", "invented9!", "invented9?!"):
@@ -1050,7 +1052,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
   def test_a_password_ending_in_a_stop_stays_with_its_claim(self):
     for claim in ("Attackers using root:Zq7! bypass the login.", "Attackers using root:!?! bypass the login.",
                   "Attackers using root:Zq7? 2 times bypass the login.", "Attackers use 'root:Zq7\u2026' to bypass it.",
-                  "Attackers using root:Zq7! Then bypass it.", "Attackers using root:Zq7\n- bypass the login.",
+                  "Attackers using root:Zq7\n- bypass the login.",
                   "Attackers bypass the login with:\n- root:Zq7"):
       with self.subTest(claim=claim):
         result = self._kept(conclusion=f"Rotate keys. Default credentials: {claim}")
@@ -1093,9 +1095,8 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       with self.subTest(posture=posture):
         result = self._kept(overall_posture=posture, recommendation_summary=sentences)
         self.assertTrue(validate_llm_output(result.sections, findings=self.FINDINGS).ok)
-        if claims[-1] in posture:  # its wording marks the pair, so the pair is masked everywhere
-          self.assertNotIn("invented1", str(result.sections) + str(_removed(result)))
-          kept = [text.replace("invented1", "***") for text in kept]
+        self.assertNotIn("invented1", str(result.sections) + str(_removed(result)))
+        kept = [text.replace("invented1", "***") for text in kept]  # `root` is a known account
         emptied += not kept
         self.assertEqual(result.sections.recommendation_summary, tuple(kept) or (FIXED["recommendation_summary"],))
         rest = result.sections.overall_posture
@@ -1169,6 +1170,49 @@ class TestMaskSignsInTheClaimCheck(unittest.TestCase):
     self.assertEqual(finding["finding_signature"], "9f2c4b7a1d0e")
     self.assertEqual(finding["affected_assets"][0]["port"], 22)
     self.assertNotIn(self.PASSWORD, json.dumps(finding))
+
+
+class TestMaskedReplyInTheClaimCheck(unittest.TestCase):
+
+  def test_a_sentence_that_ends_in_a_hidden_password_is_kept_when_the_next_claim_is_removed(self):
+    _, result = _run_local([], overall_posture="The password is Velvet99x. Telnet on port 23 is compromised.")
+    self.assertEqual(result.sections.overall_posture, "The password is ***.")
+
+  def test_masking_does_not_change_which_claims_are_found(self):
+    for text in ("The password is Velvet99x. Telnet on port 23 is compromised.",
+                 "Login works with admin / Velvet99x! SSH is not compromised, but FTP is compromised.",
+                 "Attackers bypass the login of port 22 with root:Velvet99x.",
+                 "The password was not compromised. Accounts: root:Velvet99x, guest:guest. HTTP is compromised.",
+                 "pwd=Velvet99x\n- Attackers bypass login\nvia redis://a:Vel/vet99@db01:6379 on port 6379."):
+      found = [
+        [issue.field for issue in validate_llm_output(sections, findings=[]).errors
+         if issue.code == "unsupported_compromise_claim"]
+        for sections in (LlmReportSections(overall_posture=text), LlmReportSections.from_dict({"overall_posture": text}))
+      ]
+      with self.subTest(text=text):
+        self.assertTrue(found[0])
+        self.assertEqual(found[0], found[1])
+
+  def test_no_part_of_a_password_reaches_a_failed_report_or_its_logs(self):
+    pattern_secret = "Zq7#" + "kV9" * 60
+    job_secret = "Jb4!" + "mR2" * 60
+    for claim in (f"Attackers bypass the login where the password is {pattern_secret} on port 22.",
+                  f"Attackers bypass the login of port 22 knowing {job_secret} well."):
+      # a second error keeps the report failed, so the claim is quoted or withheld in the validation
+      reply = f"{claim} CVE-2099-0001 applies."
+      responses = _make_valid_local_chunk_responses()
+      responses = [json.dumps({**json.loads(r), **({"overall_posture": reply} if "overall_posture" in r else {})})
+                   for r in responses]
+      result = generate_exec_summary(
+        findings=[], llm_call=_MockLlm(responses), provider_path=PROVIDER_PATH_LOCAL,
+        secrets=config_secrets({"official_password": job_secret}),
+      )
+      stored = json.dumps([result.sections.to_dict(), result.validation.to_dict(), list(result.attempt_logs),
+                           result.raw_response])
+      with self.subTest(claim=claim[:40]):
+        self.assertTrue(result.error)
+        for part in ("Zq7#", "kV9kV9", "Jb4!", "mR2mR2"):
+          self.assertNotIn(part, stored)
 
 
 class TestFallbackSkeleton(unittest.TestCase):

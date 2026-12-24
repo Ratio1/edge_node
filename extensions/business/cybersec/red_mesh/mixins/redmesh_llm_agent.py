@@ -14,7 +14,9 @@ import json
 from typing import Optional
 
 from ..constants import RUN_MODE_SINGLEPASS, port_key_order
-from ..credential_redaction import redact_credential_text
+from ..credential_redaction import (
+  mask_log_excerpt, mask_report_credentials, mask_report_object, redact_credential_text,
+)
 from ..llm_secret_mask import config_secrets, mask_llm_request, mask_secrets, probe_secrets
 from ..cve_view import apply_triage, build_cve_view, drop_closed, filter_listed, summarize_view
 from ..models.finding_schema import is_coverage_result as _is_coverage_result
@@ -1134,7 +1136,7 @@ class _RedMeshLlmAgentMixin(object):
         suffix = f" (provider_status={provider_status})" if provider_status else ""
         self.P(f"LLM Agent API request rejected{suffix}: {result.get('error')}", color='y')
         if detail:
-          self.Pd(f"LLM Agent API rejection details: {detail}")
+          self.Pd(f"LLM Agent API rejection details: {mask_log_excerpt(str(detail))}")
       else:
         self.P(f"LLM Agent API call failed: {result.get('error')}", color='y')
       return result
@@ -1418,7 +1420,7 @@ class _RedMeshLlmAgentMixin(object):
       )
     except Exception as exc:
       self.P(
-        f"Structured LLM call failed for job {job_id}: {mask_secrets(str(exc), secrets)}",
+        f"Structured LLM call failed for job {job_id}: {mask_report_credentials(mask_secrets(str(exc), secrets))}",
         color='y',
       )
       self._last_structured_llm_failed = True
@@ -1454,7 +1456,9 @@ class _RedMeshLlmAgentMixin(object):
       # Names the sections only: the removed text belongs in the stored report, not in the node's log.
       fields = ", ".join(sorted({w["field"] for w in removals["warnings"]}))
       self.P(f"Unsupported claims removed from the LLM report of job {job_id}: {fields}", color='y')
-    return mask_secrets(sections, secrets)  # report, warnings and failure text
+    # Everything stored or served from this report (sections, warnings, errors) passes both masks here: the job's
+    # secrets by exact match, then whatever the text itself shows as a password.
+    return mask_report_object(mask_secrets(sections, secrets))
 
   @staticmethod
   def _public_structured_llm_attempt_logs(result):

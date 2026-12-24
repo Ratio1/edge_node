@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from ..credential_redaction import mask_report_credentials
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.administration import AdministrationDenied
 from ..tenancy.job_artifacts import checked_job_snapshot, validate_snapshot_mode
@@ -474,7 +475,7 @@ def build_stix_bundle(owner, job_id, pass_nr=None, *, checked_job=_UNSET):
     "published": created,
     "name": f"RedMesh assessment {job_id} pass {actual_pass_nr}",
     "description": _safe_text(
-      pass_data.get("quick_summary") or "RedMesh security assessment results.",
+      mask_report_credentials(pass_data.get("quick_summary")) or "RedMesh security assessment results.",
       hmac_secret=hmac_secret,
       redaction_values=redaction_values,
     ),

@@ -35,8 +35,10 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from ..constants import LLM_PROMPT_VERSION_EXEC_SUMMARY
+from ..credential_redaction import mask_log_excerpt
 from ..cve_view import effective_kev
 from ..llm_input_builder import LlmInput, build_llm_input
+from ..llm_secret_mask import mask_secrets
 from ..llm_secret_mask import KnownSecrets
 from ..models.llm_output import (
   LlmReportSections,
@@ -592,7 +594,7 @@ def generate_exec_summary(
       applied.
   max_tokens, temperature : passed through to llm_call.
   now_fn : injectable for tests.
-  secrets : the job's secrets, masked in everything build_llm_input takes (unused with prepared_input).
+  secrets : the job's secrets, masked in everything build_llm_input takes and in every reply.
   triage : the live host triage map, passed to build_llm_input (None closes nothing).
   """
   if now_fn is None:
@@ -625,6 +627,12 @@ def generate_exec_summary(
   else:
     raise TypeError("prepared_input must be an LlmInput")
   compact_findings = _compact_findings_for_structured_prompt(llm_input.findings)
+  if secrets:
+    # Masked before anything parses, quotes or cuts the reply: a cut secret is no longer found by exact match.
+    call = llm_call
+
+    def llm_call(*args):
+      return mask_secrets(call(*args), secrets)
 
   messages = _build_messages_for_profile(
     profile,
@@ -1095,8 +1103,9 @@ def _build_attempt_log(
   """
   raw = raw or ""
   raw_len = len(raw)
-  head = raw[:_DIAG_RAW_HEAD_CHARS]
-  tail = raw[-_DIAG_RAW_TAIL_CHARS:] if raw_len > _DIAG_RAW_HEAD_CHARS else ""
+  shown = mask_log_excerpt(raw)  # before the cut, which would leave a password without its context
+  head = shown[:_DIAG_RAW_HEAD_CHARS]
+  tail = shown[-_DIAG_RAW_TAIL_CHARS:] if raw_len > _DIAG_RAW_HEAD_CHARS else ""
   stripped = raw.strip()
   has_open_brace = "{" in stripped
   has_close_brace = "}" in stripped

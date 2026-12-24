@@ -49,7 +49,7 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from ..credential_redaction import _UNMASKED_PAIR, masked_pair, redact_report_text
+from ..credential_redaction import _UNMASKED_PAIR, mask_report_object
 
 
 # ---------------------------------------------------------------------
@@ -205,7 +205,8 @@ class LlmReportSections:
       bucket: tuple(_str_list(raw_roadmap.get(bucket)))
       for bucket in ROADMAP_BUCKETS
     }
-    return _mask_credentials(cls(
+    # Masked before anything reads it, so that no check, quote or cut ever holds a password.
+    return cls(**mask_report_object(dict(
       executive_headline=str(d.get("executive_headline", "")),
       background_draft=str(d.get("background_draft", "")),
       overall_posture=str(d.get("overall_posture", "")),
@@ -218,7 +219,7 @@ class LlmReportSections:
       model=str(d.get("model", "")),
       generated_at=str(d.get("generated_at", "")),
       prompt_version=str(d.get("prompt_version", "")),
-    ))
+    )))
 
 
 def render_legacy_llm_fields(sections: dict | LlmReportSections | None) -> tuple[str | None, str | None]:
@@ -599,12 +600,13 @@ def _unsupported_compromise_claims(output: LlmReportSections, findings: list[dic
   return [
     ValidationIssue(
       SEVERITY_ERROR, UNSUPPORTED_COMPROMISE_CLAIM,
-      f"{field_name} claims compromise or bypass ({_quotable(clause.strip(), text)[:120]!r}) but no certain "
+      f"{field_name} claims compromise or bypass ({_quotable(clause.strip(), withheld)[:120]!r}) but no certain "
       "finding on the same port or service supports it",
       field=field_name,
     )
     for field_name in _CLAIM_CHECKED_FIELDS
-    for text in [" ".join(_section_items(output, field_name))]
+    # read once per section: once per claim would be quadratic
+    for withheld in [_may_hold_credential(" ".join(_section_items(output, field_name)))]
     for _, _, unit in _field_units(output, field_name)
     for clause in [_rejected_clause(unit, certain)] if clause is not None
   ]
@@ -703,51 +705,20 @@ _OPEN_END_RE = re.compile(rf"{_JOINING}\s*$")
 _NEXT_ITEM_RE = re.compile(r"\s*(?:and|or|but|to|by|which|that|with|via|of)\b")
 _STOPPED_RE = re.compile(rf"[.!?…:;]{_CLOSERS}$")
 _PAIR_SHAPE_RE = re.compile(_UNMASKED_PAIR)
+_STOP_CONTEXT_CHARS = 256
+_ENDS_IN_MASK_RE = re.compile(r"\*\*\*[\"'”’»)\]*_`]{0,4}$")
 _PASSWORD_WORD_RE = re.compile(r"\b(?:passw(?:or)?d|pwd|passphrase)\b", re.I)
-_ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
-_TEXT_FIELDS = ("executive_headline", "background_draft", "overall_posture", "conclusion")
-_LIST_FIELDS = ("recommendation_summary", "attack_chain_narratives", "coverage_gaps", "out_of_scope")
 
 
-def _mask_credentials(output: LlmReportSections) -> LlmReportSections:
-  """Mask every credential the masker recognises, in every section.
-
-  The strings are masked joined, because the wording that marks a pair as a credential can sit in another item, and
-  then line by line, because a blank password shows only at the end of a text. A marked pair is masked wherever
-  else it occurs.
-  """
-  strings = [getattr(output, name) for name in _TEXT_FIELDS]
-  for name in _LIST_FIELDS:
-    strings.extend(getattr(output, name))
-  for bucket in ROADMAP_BUCKETS:
-    strings.extend(output.strategic_roadmap.get(bucket, ()))
-  pairs: set[str] = set()
-  joined = redact_report_text(_ITEM_JOINT.join(s.replace(_ITEM_JOINT, " ") for s in strings), pairs)
-  masked = ["\n".join(redact_report_text(line, pairs) for line in s.split("\n"))
-            for s in joined.split(_ITEM_JOINT)]
-  for pair in sorted(pairs, key=len, reverse=True):
-    # The literal comes first so that the search skips to it; a reply can list thousands of pairs.
-    found = re.compile(rf"{re.escape(pair)}(?<!\w{re.escape(pair)})(?!\w)")
-    masked = [found.sub(lambda m: masked_pair(*pair.split(":", 1)), s) for s in masked]
-
-  values = iter(masked)
-  changes: dict[str, Any] = {name: next(values) for name in _TEXT_FIELDS}
-  for name in _LIST_FIELDS:
-    changes[name] = tuple(next(values) for _ in getattr(output, name))
-  changes["strategic_roadmap"] = {
-    **output.strategic_roadmap,
-    **{b: tuple(next(values) for _ in output.strategic_roadmap.get(b, ())) for b in ROADMAP_BUCKETS},
-  }
-  return replace(output, **changes)
-
-
-def _quotable(sentence: str, context: str | None = None) -> str:
-  """The text a warning or an error stores: none when `context` may hold a credential."""
-  context = sentence if context is None else context
-  if ("***" in context or redact_report_text(context) != context
-      or _PAIR_SHAPE_RE.search(context) or _PASSWORD_WORD_RE.search(context)):
+def _quotable(sentence: str, withheld: bool = False) -> str:
+  """The text a warning or an error stores: none when it, or what `withheld` was read from, may hold a credential."""
+  if withheld or _may_hold_credential(sentence):
     return "Not quoted: the sentence may hold a credential."
   return sentence
+
+
+def _may_hold_credential(text: str) -> bool:
+  return bool("***" in text or _PAIR_SHAPE_RE.search(text) or _PASSWORD_WORD_RE.search(text))
 
 
 def _has_content(text: str) -> bool:
@@ -812,9 +783,13 @@ def _entry_cuts(block: str) -> list[tuple[int, int]]:
 def _sure_end(before: str) -> bool:
   """True when the word that ends `before` shows that the stop after it ends a sentence.
 
+  A hidden password does: the masker keeps the stop that ended its sentence.
+
   A short capitalised word, single letters with dots and a listed short form may be an abbreviation. A number that
   opens a line or follows punctuation is a list marker.
   """
+  if _ENDS_IN_MASK_RE.search(before):
+    return True
   last = re.search(r"\S*$", before)
   token = last.group().rstrip("\"'”’»)]*_`").lstrip(_OPENERS)
   if _SURE_TOKEN_RE.fullmatch(token):
@@ -831,22 +806,34 @@ def _sure_end(before: str) -> bool:
 def _sentences(paragraph: str):
   """Yield `(separator_before, text)` per sentence, cut only at certain ends, outside quotes, brackets, code and
   bold."""
-  cuts, start = [], 0
+  cuts, counted, counts = [], 0, [0] * (4 + 2 * len(_PAIRED_MARKS))
   for stop in () if '""' in paragraph else _STOP_RE.finditer(paragraph):
+    if not (stop.group(1).isupper() or stop.group(1).isdigit()):
+      continue
+    # The words before the stop: reading the whole paragraph at every stop is quadratic.
+    before = paragraph[max(0, stop.start() - _STOP_CONTEXT_CHARS):stop.start()]
+    if not _sure_end(before) or stop.group(1).isupper() and _BEFORE_CAPITAL_SHORT_FORM_RE.search(before):
+      continue
     end = len(paragraph[:stop.end()].rstrip())
-    piece = paragraph[start:end]
-    if not (stop.group(1).isupper() or stop.group(1).isdigit()) or not _sure_end(paragraph[:stop.start()]):
-      continue
-    if stop.group(1).isupper() and _BEFORE_CAPITAL_SHORT_FORM_RE.search(paragraph[:stop.start()]):
-      continue
+    # The marks of the sentence so far, counted over what is new since the last stop, for the same reason.
+    counts = [total + new for total, new in zip(counts, _mark_counts(paragraph[counted:end]))]
+    counted = end
+    quotes, plain_quotes, ticks, bold, *paired = counts
     # a quote after a digit may be an inch mark, so the count must be even both with and without it
-    if (piece.count('"') % 2 or len(re.findall(r'(?<!\d)"', piece)) % 2
-        or piece.count("`") % 2 or piece.replace("***", "").count("**") % 2  # inside code or bold, `***` is a mask
-        or any(len(re.findall(a, piece)) != len(re.findall(b, piece)) for a, b in _PAIRED_MARKS)):
+    if quotes % 2 or plain_quotes % 2 or ticks % 2 or bold % 2 or paired[::2] != paired[1::2]:
       continue
     cuts.append((end, stop.end()))
-    start = stop.end()
+    counted, counts = stop.end(), [0] * len(counts)
   return _split_at(paragraph, cuts)
+
+
+def _mark_counts(text: str) -> list[int]:
+  """Quotes, code and bold marks, then each opening and closing mark of `_PAIRED_MARKS`."""
+  return [
+    text.count('"'), len(re.findall(r'(?<!\d)"', text)), text.count("`"),
+    text.replace("***", "").count("**"),  # inside code or bold, `***` is a mask
+    *(len(re.findall(mark, text)) for pair in _PAIRED_MARKS for mark in pair),
+  ]
 
 
 def _units(item: str, cut_sentences: bool):

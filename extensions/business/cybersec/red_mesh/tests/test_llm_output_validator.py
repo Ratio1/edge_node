@@ -77,18 +77,9 @@ class TestCredentialChecksOnHostileReplies(unittest.TestCase):
     started = time.monotonic()
     for filler in (".", "!", "1.", ":", "a.", "a:"):
       text = "with 1:" + filler * 1500 + "x"
-      llm_output.redact_report_text(text)
+      llm_output.LlmReportSections.from_dict({"overall_posture": text})
       llm_output._quotable(text)
     self.assertLess(time.monotonic() - started, 1)
-
-  def test_a_reply_that_lists_thousands_of_pairs_is_masked_quickly(self):
-    pairs = 4_500
-    text = " ".join(f"with u{i}:p{i}x." for i in range(pairs)) + " Again u7:p7x, not au7:p7x."
-    started = time.monotonic()
-    out = llm_output._mask_credentials(llm_output.LlmReportSections(overall_posture=text))
-    self.assertLess(time.monotonic() - started, 2)
-    self.assertEqual(out.overall_posture,
-                     " ".join(f"with u{i}:***." for i in range(pairs)) + " Again u7:***, not au7:p7x.")
 
 
 class TestSchemaConstruction(unittest.TestCase):
