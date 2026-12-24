@@ -609,6 +609,20 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         result = self._kept(conclusion=f"Act now. Default credentials: {claim}")
         self.assertEqual(result.sections.conclusion, "Act now.")
 
+  def test_a_time_address_or_count_before_a_removed_claim_stays(self):
+    for text in ("Testing began at 09:30 UTC", "The run ended at 2026-12-23T09:30:00Z", "SSH is open on 10.0.0.5:22",
+                 "The site is https://app.example.com:8443/login", "Open ports: 3.", "Hosts scanned: **12**.",
+                 "The window was 09:30-17:45", "The database listens on localhost:5432"):
+      with self.subTest(text=text):
+        result = self._kept(conclusion=f"{text}\nThe host is compromised.")
+        self.assertEqual(result.sections.conclusion, text)
+    self.assertEqual(self._kept(conclusion="Open ports: 3. The host is compromised.").sections.conclusion,
+                     "Open ports: 3.")
+
+  def test_a_mask_with_text_glued_to_it_is_not_quoted(self):
+    result = self._kept(conclusion="Act now. Login works with admin:admin; root:***Spring2026 allows full compromise.")
+    self.assertEqual(_removed(result), [("conclusion", "Not quoted: the sentence may hold a credential.")])
+
   def test_random_mixes_publish_only_sentences_without_a_claim(self):
     claims = (
       "Attackers compromised host no. 4 and took all files.", "The daemon (v. 8.0) lets anyone bypass login.",

@@ -663,7 +663,10 @@ _MID_SENTENCE_END_RE = re.compile(rf"\b(?:etc|mgmt|srv|env|pp|ref|min|max)\.{_CL
 _LIST_NUMBER_RE = re.compile(r"(?<!\S)\(?\d+[.)](?!\S)")
 # Markdown and wrapper marks, skipped by every look at a number or at what follows a stop.
 _MARKS = r"\"'“”‘’«»()\[\]*_`~#"
-_LIST_NUMBER_END_RE = re.compile(rf"(?:^|[:;,]\s+)[{_MARKS}]*\d+[.)][{_MARKS}]*$")
+# A number that opens a line or follows a stop. After "label:" a list starts at a wrapped number or at 1; any other
+# bare number there is a count.
+_LIST_NUMBER_END_RE = re.compile(
+  rf"(?:(?:^[\s\-+•–—{_MARKS}]*|[.!?…]{_CLOSERS}\s+[{_MARKS}]*|[:;,]\s+[{_MARKS}]+)\d+|[:;,]\s+1)[.)][{_MARKS}]*$", re.M)
 _NUMBER_START_RE = re.compile(rf"[\s{_MARKS}]*\d")
 _TOKEN_RE = re.compile(r"\S*")
 _MINUTES_END_RE = re.compile(rf"\d[{_MARKS}]*\s+[{_MARKS}]*min\.[{_MARKS}]*$", re.I)  # "5 min.", a unit
@@ -678,6 +681,10 @@ _PARTNER = {"“": "”", "‘": "’", "«": "»", "(": ")", "[": "]"}  # any o
 _PAIR_MARK_RE = re.compile(r"[()\[\]“”‘«»\"]|’(?!\w)")
 _PAIR_OPENER = {")": "(", "]": "[", "”": "“", "’": "‘", "»": "«", '"': '"'}
 _UNMASKED_PAIR_RE = re.compile(_UNMASKED_PAIR)
+# A clock time, a ratio, IP:port or a dotted or local host:port. None of them is a user name and its password.
+_NO_PASSWORD_RE = re.compile(
+  r"\W*(?:[\d.-]+(?:T\d\d)?:[\d:.-]+Z?[.!?…]*|(?:(?:[\w-]+\.)+[a-z]{2,}|localhost):\d{1,5})(?:/\S*)?\W*", re.I)
+_GLUED_MASK_RE = re.compile(r":\*\*\*(?![.,;:!?…*_`\"'”’)\]}]*(?:\s|$))")  # "***Spring2026" is not all mask
 _ITEM_JOINT = "\x1f"  # whitespace to the masker, and not part of a report text
 
 
@@ -780,7 +787,7 @@ def _removable_spans(item: str):
         group += 1
       if group < len(enclosed) and enclosed[group][0] < gap.start():
         continue
-      if _SHORT_FORM_END_RE.search(before) or _LIST_NUMBER_END_RE.search(before):
+      if _SHORT_FORM_END_RE.search(before) or _LIST_NUMBER_END_RE.search(item, max(0, gap.start() - 40), gap.start()):
         continue
       next_start = _SENTENCE_START_RE.match(item, after)
       marker = _LIST_MARKER_RE.match(item, after)
@@ -814,7 +821,7 @@ def _claim_word_positions(text: str, certain: list[dict]) -> set[int]:
 
 def _quotable(sentence: str) -> str:
   """The text a warning stores for a removed sentence: none when a pair in it is not proven masked."""
-  if _UNMASKED_PAIR_RE.search(sentence):
+  if _UNMASKED_PAIR_RE.search(sentence) or _GLUED_MASK_RE.search(sentence):
     return "Not quoted: the sentence may hold a credential."
   return sentence
 
@@ -828,7 +835,9 @@ def _cut_open_pairs(pieces: list[str], cut: list[bool]) -> None:
   def holds_pair(piece):
     if piece.lstrip().startswith("|"):
       return False
-    return any(pair["secret"] for pair in _UNMASKED_PAIR_RE.finditer(piece))  # "credentials:" alone is not one
+    return any(  # "credentials:" alone is not one
+      pair["secret"] and not _NO_PASSWORD_RE.fullmatch(f"{pair['user']}:{pair['secret']}")
+      for pair in _UNMASKED_PAIR_RE.finditer(piece))
 
   for i in reversed(range(len(pieces) - 1)):
     if cut[i + 1] and holds_pair(pieces[i]) and not pieces[i].rstrip().endswith("."):
