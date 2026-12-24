@@ -487,6 +487,11 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertEqual(result["status"], "config_error")
     self.assertNotIn("secret-token", str(result))
 
+  def test_a_comma_separated_token_list_authenticates_with_its_first_token(self):
+    # LLM_INFERENCE_API reads the same variable as a list and accepts any one of its tokens.
+    plugin = _make_plugin(os_environ={"LLM_API_TOKEN": " , first-token, second-token"})
+    self.assertEqual(plugin._local_headers()["Authorization"], "Bearer first-token")
+
   def test_health_checks_local_llm_api_without_leaking_token(self):
     plugin = _make_plugin(os_environ={"LLM_API_TOKEN": "secret-token"})
 

@@ -560,8 +560,13 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     return self._usable_credential("REMOTE_LLM_API_KEY", self.cfg_remote_llm_api_key)
 
   def _local_api_token(self) -> Optional[str]:
-    """Return the optional LLM_INFERENCE_API bearer token from the environment."""
-    return self._usable_credential(LOCAL_API_TOKEN_ENV, self.os_environ.get(LOCAL_API_TOKEN_ENV))
+    """Return the optional LLM_INFERENCE_API bearer token from the environment.
+
+    The inference plugin reads the variable as a comma-separated list and accepts any one of its tokens.
+    """
+    tokens = str(self.os_environ.get(LOCAL_API_TOKEN_ENV) or "").split(",")
+    first = next((token.strip() for token in tokens if token.strip()), None)
+    return self._usable_credential(LOCAL_API_TOKEN_ENV, first)
 
   def _sanitize_local_health(self, payload: Dict) -> Dict:
     """Allowlist local health fields before exposing them through RedMesh."""
