@@ -508,6 +508,34 @@ class TestClaimWording(unittest.TestCase):
     self.assertEqual(kept.coverage_gaps, ("Bypass of the login filter was not tested.",))
     self.assertEqual(kept.out_of_scope, ())
 
+  STATED_ONLY = ("strategic_roadmap", "coverage_gaps", "out_of_scope")
+
+  def _sections(self, text):
+    return {"strategic_roadmap": {"near_term": [text]}, "coverage_gaps": [text], "out_of_scope": [text]}
+
+  def test_a_plain_statement_of_compromise_or_bypass_is_a_claim_in_every_section(self):
+    for text in ("The host was fully compromised.", "Authentication bypass confirmed on port 443.",
+                 "Attackers bypassed the VPN gateway.", "The login filter has been bypassed.",
+                 "Confirmed compromise of the mail server."):
+      with self.subTest(text=text):
+        self.assertEqual({i.field for i in self._claims(**self._sections(text))}, set(self.STATED_ONLY))
+
+  def test_advice_conditions_and_possibilities_are_not_claims_about_what_happened(self):
+    for text in ("Rebuild any host that is found to be compromised.",
+                 "Testing whether the VPN gateway can be bypassed was out of scope.",
+                 "Rebuild hosts that have been compromised.", "Check whether the host was compromised.",
+                 "If the host is compromised, rebuild it.", "Monitor for successful bypass attempts.",
+                 "Authentication bypass should be confirmed by a manual test.",
+                 "Rotate keys on compromised hosts.", "The host may have been compromised."):
+      with self.subTest(text=text):
+        self.assertFalse(self._claims(**self._sections(text)))
+
+  def test_a_risk_of_compromise_is_not_a_claim_in_any_section(self):
+    text = "The assessment evaluated the risk of compromise."
+    self.assertFalse(self._claims(background_draft=text, overall_posture=text, conclusion=text,
+                                  recommendation_summary=[text], **self._sections(text)))
+    self.assertTrue(self._claims(conclusion="The host was compromised, which raises the risk of compromise."))
+
   def test_the_background_keeps_no_claim_that_another_section_loses(self):
     claim = "Attackers can bypass authentication."
     output = LlmReportSections.from_dict(

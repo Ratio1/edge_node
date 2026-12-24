@@ -237,7 +237,7 @@ _NUMERIC_USER_RE = re.compile(r"[\d.-]+(?:[Tt]\d\d)?|\d+[smhd]")
 _NUMERIC_VALUE_RE = re.compile(r"[\d:.,+-]+[Zz]?|\d+[smhd]")
 _VERSION_VALUE_RE = re.compile(r"(?i)v?\d+\.\d[\w.+-]*|latest|alpine")
 # A value that is all mask. A query string or the rest of a compact JSON object may follow it.
-# Never a password: a clock time, an IPv6 address.
+# Never a password: a value that is a clock time, an IPv6 address.
 _CLOCK_RE = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:[.,]\d+)?)?[Zz]?(?![\w!@#$%^&*])")
 _IPV6_RE = re.compile(r"[\da-fA-F]{0,4}(?::[\da-fA-F]{0,4}){2,}(?:%\w+)?(?![\w!@#$%^&*])")
 # `Walnut_9833` beside an account such as `svc_backup` or `john.doe` needs no other sign of a login.
@@ -458,7 +458,8 @@ class _Masker:
     token = self.tokens[i]
     if self.done(i) or _settled(token.core[offset:]) or _ID_RE.fullmatch(token.core[offset:]) or _is_key(token):
       return
-    if _CLOCK_RE.match(token.core) or _IPV6_RE.match(token.text.lstrip(_LEADING)):
+    # a clock time is the whole value: `12:30:Vex9q` only opens like one
+    if _CLOCK_RE.fullmatch(token.core.rstrip(_MARK_CHARS + ".,;:…")) or _IPV6_RE.match(token.text.lstrip(_LEADING)):
       return
     start = token.start + len(token.head)
     core, tail = token.core, token.tail
@@ -956,6 +957,34 @@ def _repeats_of(found):
   # simplicity: the 64 longest values, so the search stays linear; revisit when a report hides more
   picked = sorted(values, key=lambda v: (-len(v), v))[:64]
   return re.compile(rf"(?<![^\W_])(?:{'|'.join(map(re.escape, picked))})(?![^\W_])")
+
+
+# Every wording `password_words` reads holds one of these; without one, scan text is not worth the tokens.
+_PASSWORD_HINT_RE = re.compile(r"(?i)pass|pwd|parol|secret")
+
+
+# What directly hands over a value of any shape: `the password is X`, `password 'X'`.
+_DIRECTLY_NAMED_RE = re.compile(
+  r"(?i)(?:password|passwd|\bpwd|passphrase|parol[aă])(?:\s+(?:is|was|este)\s+|(?:\s+(?:is|was|este))?\s*[\"'`“‘]+)$")
+
+
+def mask_password_wording(text):
+  """Mask what a password word points at, for scanned text before a model reads it. The same recogniser as for
+  model prose, without its pair and table rules, as scanned text is full of `name:value` that is no login. It is
+  full of setting and plugin names too (`PermitEmptyPasswords yes`), so a value is hidden only when it has the shape
+  of a secret or is named directly."""
+  if not _PASSWORD_HINT_RE.search(text):
+    return text
+  masker = _Masker(text, False)
+  masker.password_words()
+  def secret_here(start, end):
+    value = text[start:end]
+    setting = value.isalpha() and "password" in value.lower()  # `PermitEmptyPasswords`
+    # the words right before the value: reading all of them at every cut is quadratic
+    return _looks_secret(value) and not setting or bool(_DIRECTLY_NAMED_RE.search(text[max(0, start - 32):start]))
+
+  masker.cuts = {start: cut for start, cut in masker.cuts.items() if secret_here(start, cut[0])}
+  return masker.result()
 
 
 def mask_report_credentials(text, *, about_access=False):

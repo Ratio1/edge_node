@@ -4,8 +4,8 @@ Only two sources name a secret: the job's configuration (with its stored secret 
 where our credential probes write what a service accepted, each read at its one fixed place
 (`PROBE_PAIR_FIELDS`). Those are replaced by exact match. Scanned text never names one, so a target cannot
 choose what is blanked elsewhere: what reads as a password in that text (`password=...`,
-`user:password@host`) is blanked in that place only, and never when it is a CVE/CWE id, or a version number
-that no password assignment introduces. Nothing here changes stored data: every function returns a copy.
+`user:password@host`, "the password is ...") is blanked in that place only. A pattern never blanks a CVE/CWE id,
+or a version number that no password assignment introduces. Nothing here changes stored data: every function returns a copy.
 
 A secret is masked wherever it stands only when it cannot be mistaken for ordinary text (`_distinct`).
 A short or common one (`admin`, `1234`, `toor`) is masked only beside its user (`user:value`,
@@ -32,7 +32,7 @@ from functools import cached_property
 from itertools import groupby
 from urllib.parse import quote, quote_plus
 
-from .credential_redaction import BAD_CHARS
+from .credential_redaction import BAD_CHARS, mask_password_wording
 from .graybox.models.target_config import ApiTokenEndpoint
 
 MASK = "***"
@@ -374,7 +374,7 @@ def _mask_scan_text(text: str, secrets: KnownSecrets) -> str:
   if ":" in text or "=" in text or "AKIA" in text or "ASIA" in text:
     for pattern in (_NAMED_PAIR_RE, _URL_PAIR_RE, _ASSIGNED_RE, *_TOKEN_RES):
       text = pattern.sub(_blank_in_place, text)
-  return text
+  return mask_password_wording(text)
 
 
 def mask_scan_data(value, secrets: KnownSecrets):

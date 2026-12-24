@@ -244,6 +244,18 @@ class TestRetryOnValidationFailure(unittest.TestCase):
     retry_msgs = llm.calls[1]
     self.assertIn("json_parse_failed", retry_msgs[-1]["content"])
 
+  def test_the_retry_sends_the_previous_reply_back_with_its_passwords_masked(self):
+    bad = _make_valid_response_dict()
+    bad["overall_posture"] = "The password is Velvet99x."
+    del bad["conclusion"]
+    for reply in (json.dumps(bad), "Not JSON. The password is Velvet99x."):
+      with self.subTest(reply=reply[:8]):
+        llm = _MockLlm([reply, json.dumps(_make_valid_response_dict())])
+        generate_exec_summary(llm_call=llm, findings=SAMPLE_FINDINGS, model_name="x", provider_path="remote")
+        (sent,) = [m["content"] for m in llm.calls[1] if m["role"] == "assistant"]
+        self.assertIn("The password is ***", sent)
+        self.assertNotIn("Velvet99x", json.dumps(llm.calls[1]))
+
 
 # ---------------------------------------------------------------------
 # Fallback path

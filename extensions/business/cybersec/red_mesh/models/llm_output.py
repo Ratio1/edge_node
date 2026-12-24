@@ -112,9 +112,23 @@ _CLAIM_CHECKED_FIELDS = (
   "executive_headline", "overall_posture", "conclusion", "recommendation_summary", "attack_chain_narratives",
   "background_draft", "strategic_roadmap", "coverage_gaps", "out_of_scope",
 )
-# These speak of what to test or what was not tested, so only a claim stated as done counts there.
+# A risk is no claim that anything happened.
+_RISK_RE = re.compile(
+  r"\brisks?\s+of\s+(?:(?:a|an|the|being|further|full|system|host|account)\s+){0,2}(?:compromis|bypass)\w*", re.I)
+# These speak of what to do, test or leave untested, so only a plain statement that it happened counts there: "was
+# compromised" (not after "that" or "which", which describe the hosts to act on), "attackers bypassed",
+# "bypass confirmed", or "Confirmed compromise" opening the text.
+# simplicity: fixed wordings, so an unlisted statement stays in these sections. Revisit when a report shows one.
+_STATEMENT_RE = re.compile(
+  r"(?<!\bthat )(?<!\bwhich )(?<!\bwho )\b(?:was|were|is|are|has been|have been|had been|got|remains?)\s+"
+  r"(?:(?:\w+ly|fully|already)\s+){0,2}(?:compromised|bypassed)\b"
+  r"|\b(?:attackers?|we|scanner|tester|team)\s+(?:\w+ly\s+)?(?:compromised|bypassed)\b"
+  r"|\b(?:compromise|bypass)(?:\s+(?:of|on)(?:\s+(?!(?:should|must|can|could|may|might|will|would|to|be)\b)[\w-]+){1,4})?"
+  r"\s+(?:(?:was|has been|is)\s+)?(?:confirmed|achieved|observed|demonstrated|succeeded)\b"
+  r"|^\W*confirmed\s+(?:\w+\s+)?(?:compromise|bypass)\b", re.I)
+# What makes the statement after it a question, a condition or a possibility.
+_SUPPOSED_RE = re.compile(r"\b(?:if|whether|how|when|once|unless|in case|assuming|may|might|could|would|should|must)\b", re.I)
 _STATED_ONLY_FIELDS = ("strategic_roadmap", "coverage_gaps", "out_of_scope")
-_STATED_CLAIM_RE = re.compile(r"\b(?:compromised|bypassed)\b", re.I)
 _BULLET_FIELDS = ("recommendation_summary", "strategic_roadmap")
 
 # What a required section says when removal empties it: true of any report, with no finding facts.
@@ -645,13 +659,19 @@ def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | N
   sentences = _SENTENCE_SPLIT_RE.split(_WRAP_RE.sub(lambda m: (m.group(1) or "") + " ", unit))
   for piece in (*sentences, " ".join(unit.split())):
     for clause in _CLAUSE_SPLIT_RE.split(piece):
-      if not _COMPROMISE_RE.search(clause) or _NEGATED_COMPROMISE_RE.search(_AFFIRMING_RE.sub(",", clause)):
+      if (not _COMPROMISE_RE.search(_RISK_RE.sub("risk", clause))
+          or _NEGATED_COMPROMISE_RE.search(_AFFIRMING_RE.sub(",", clause))):
         continue
-      if field_name in _STATED_ONLY_FIELDS and not _STATED_CLAIM_RE.search(clause):
+      if field_name in _STATED_ONLY_FIELDS and not _plainly_stated(clause):
         continue
       if not _claim_is_backed(clause, certain):
         return clause
   return None
+
+
+def _plainly_stated(clause: str) -> bool:
+  statement = _STATEMENT_RE.search(clause.strip())
+  return bool(statement) and not _SUPPOSED_RE.search(clause.strip()[:statement.start()])
 
 
 def _claim_is_backed(clause: str, certain: list[dict]) -> bool:

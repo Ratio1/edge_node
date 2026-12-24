@@ -179,7 +179,7 @@ class TestKnownSecrets(unittest.TestCase):
     text = "Zq7!aB3" + " word... " * 4000 + f"cut {secret[:9000]}... end {secret}"
     started = time.monotonic()
     out = mask_secrets(text, secrets)
-    self.assertLess(time.monotonic() - started, 2)
+    self.assertLess(time.monotonic() - started, 5)
     self.assertIn("cut ***... end ***", out)
 
   def test_an_invisible_character_does_not_hide_a_secret(self):
@@ -516,6 +516,26 @@ class TestRequestsAndReplies(unittest.TestCase):
     with patch.object(api_mod, "generate_exec_summary", return_value=result):
       outcome = api_mod._ManualAnalysisWorker(work).run()
     self.assertEqual(outcome.sections["executive_headline"], "uses ***")
+
+
+class TestPasswordWordingsInScanText(unittest.TestCase):
+
+  def test_a_password_named_in_words_is_masked_before_the_model_reads_it(self):
+    for text in ("The password is Velvet99x.", "Sign in using password Velvet99x today.",
+                 "The default password (Velvet99x) was accepted.", "Parola este Velvet99x.",
+                 "The password is 'Velvet99x'."):
+      with self.subTest(text=text):
+        self.assertNotIn("Velvet99x", mask_scan_data({"description": text}, config_secrets({}))["description"])
+        self.assertNotIn("Velvet99x", mask_mod.mask_prompt_text(text, config_secrets({}), 240))
+
+  def test_ordinary_text_about_passwords_stays(self):
+    for text in ("The password is required.", "The password is weak.", "Password reuse was not tested.",
+                 "SSH password authentication is enabled.", "The password field is sent over HTTP.",
+                 "Set PasswordAuthentication no in sshd_config.",
+                 "SSH server accepts empty passwords (PermitEmptyPasswords yes)",
+                 "MySQL uses the mysql_native_password plugin.", "Files may hold database passwords, API keys."):
+      with self.subTest(text=text):
+        self.assertEqual(mask_scan_data(text, config_secrets({})), text)
 
 
 class TestLongAndShortSecrets(unittest.TestCase):

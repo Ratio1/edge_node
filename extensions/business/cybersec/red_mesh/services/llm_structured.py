@@ -35,7 +35,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from ..constants import LLM_PROMPT_VERSION_EXEC_SUMMARY
-from ..credential_redaction import mask_log_excerpt
+from ..credential_redaction import mask_log_excerpt, mask_report_object
 from ..cve_view import effective_kev
 from ..llm_input_builder import LlmInput, build_llm_input
 from ..llm_secret_mask import mask_secrets
@@ -676,8 +676,11 @@ def generate_exec_summary(
     errors="\n".join(f"  - {i.code} ({i.field}): {i.message}"
                      for i in validation.errors)
   )
+  # The reply goes back to the provider, so it goes with the passwords the model wrote masked.
+  previous = _parse_json_payload(raw)
   messages_retry = messages + [
-    {"role": "assistant", "content": raw},
+    {"role": "assistant",
+     "content": mask_log_excerpt(raw) if previous is None else _compact_json(mask_report_object(previous))},
     {"role": "user", "content": correction},
   ]
   raw2, sections2, validation2, elapsed2 = _attempt_once(
