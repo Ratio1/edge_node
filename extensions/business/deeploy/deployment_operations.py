@@ -2947,7 +2947,7 @@ class _DeploymentOperationsMixin:
             raise StaleReplacementReviewError("The previous placement changed during replacement review.")
           if fallback:
             mode = "Force edit" if operation.get("replacement_mode") == FORCE_EDIT_MODE else "stateless replacement"
-            self._save_operation(operation, message=f"Preparing {mode} while its previous coordinator is unavailable.")
+            self._save_operation(operation, message=f"Preparing {mode} with independent custody checks.")
           elif parent:
             existing = self._hold_repair_parent(operation, replacement)
             if existing:

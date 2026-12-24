@@ -9,7 +9,7 @@ from .repair_tunnel import reconcile_restore_tunnel
 from extensions.business.deeploy.deployment_operations import (
   BLOCKED_OPERATION_ENDED, check_replacement_placement, check_unconfirmed_stateless_worker, deployment_operation_phase, handoff_retirement, outstanding_handoffs, tracks_placement_handoff, required_instances, ReplacementPlacementMismatch,
   fallback_prior_publication, force_edit_replica_layout, _matches_history_publication, permits_current_placement_edit,
-  conflicts_with_ordinary_placement, matches_placement_publication,
+  conflicts_with_ordinary_placement, matches_placement_publication, only_published_replacement_stops,
   placement_restore_can_pass, restored_placement_settlements,
   CURRENT_PLACEMENT_EDIT_PHASE,
   INDEPENDENT_PLACEMENT_PHASE,
@@ -905,10 +905,19 @@ class _DauthDeploymentSecretsMixin:
             or specs.get("secret_revision") != operation["previous_secret_revision"]):
           raise ValueError("The previous published configuration does not match the placement edit.")
     elif pending:
+      independent_force = (fallback and operation.get("replacement_mode") == FORCE_EDIT_MODE
+                           and operation.get("mutation") == STATELESS_REPLACEMENT and not operation.get("repair_parent")
+                           and isinstance(plan.get("stateless_prior_pointer"), dict)
+                           and only_published_replacement_stops(pending)
+                           and all(row.get("app_id") == operation["app_id"] for rows in pending.values() for row in rows))
+      # Fresh Force edit already proves the current publication and grant through _require_stateless_fallback.
+      affected = set(operation["nodes"]) | set(operation.get("handoff_previous_nodes", ())) if independent_force else set()
       historical_plans = {}  # One verified source plan can cover more than one missing worker.
       for node, rows in pending.items():
+        if independent_force and node not in affected:
+          continue  # Keep off-placement worker obligations in pending so the protected scope still records them.
         foreign = [row for row in rows if row["coordinator"] != operation["coordinator"]]
-        if foreign and (not (offline_delete or fallback) or any(
+        if foreign and not independent_force and (not (offline_delete or fallback) or any(
             not ((row["operation_id"] in established and row.get("blocked_phase") == "retiring_previous")
                  or (row["operation_id"] in lineage and row.get("blocked_phase") == "published_previous"))
             for row in foreign)):

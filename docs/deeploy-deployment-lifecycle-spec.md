@@ -868,6 +868,12 @@ source or changed reviewed placement also requires another review. The
 executor checks the same source and reviewed fields before saving the first
 operation record.
 
+A fresh Force edit can use either eligible executor after a published rollback.
+Both use guarded custody to bind the new edit to the current signed publication,
+its credential grant and the affected workers. Outstanding stops from completed
+replacements remain recorded. A blocked retirement or failed rollout can still
+require its existing recovery route.
+
 A preview remains usable while its signed fields still match, including after
 an oracle restart or other jobs' reviews. Preview and submit each use a fresh
 wallet envelope with the existing 12-hour nonce limit. The dashboard generates

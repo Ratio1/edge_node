@@ -14,6 +14,7 @@ from extensions.business.deeploy.deployment_operations import (
   DeploymentConflictError, DeploymentCustodyError, NODE_OPERATIONS_HKEY, OPERATIONS_HKEY, STOP_GRACE_SECONDS,
   outstanding_handoffs, required_instances,
 )
+from extensions.business.deeploy.job_repair import _JobRepairMixin
 from extensions.business.deeploy.tests.lifecycle_custody_support import Coordinator, Custodian, Engine, State, connect, pipeline, report
 
 
@@ -484,6 +485,90 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         report(self.state, deletion, "retire", "stopped")
         self.new._advance_delete_operation(deletion)
         self.assertTrue(self.state.public[POINTERS, "7"]["deleted"])
+
+  def test_force_edit_inherits_a_published_rollback(self):
+    """Keep earlier stops recorded when a fresh Force edit follows a rollback.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      An eligible oracle can use the current publication after a modern or legacy restore.
+
+    Examples
+    --------
+    >>> case.test_force_edit_inherits_a_published_rollback()  # doctest: +SKIP
+    """
+    class ReviewingCoordinator(Coordinator, _JobRepairMixin):
+      pass
+
+    _, _, initial, plan = self._scenario(linked=False)
+    initial["replacement_mode"] = "force_edit_v1"
+    self._save_row(self.new, initial)
+    self._custody("prepare", initial)
+    previous_pointer = self._publication(initial, plan)
+    self._custody("commit", initial, pointer=previous_pointer)
+    initial.update(phase="completed", outcome="succeeded", sequence=3)
+    self._save_row(self.new, initial)
+
+    reviewer = ReviewingCoordinator(self.state)
+    reviewer.configure(self.state, "settings-writer")
+    self.registered.append("0xsettings-writer")
+    reviewer.engine.web3_get_oracles = lambda: self.registered
+    reviewer.engine.web3_get_job_details = self.dauth.engine.web3_get_job_details
+    published = self.state.blobs.get_json(previous_pointer["pipeline_cid"])
+    reviewer.known = {TARGET: [published]}
+    settings = copy.deepcopy(published)
+    settings["PLUGINS"][0]["INSTANCES"][0]["RESTART_POLICY"] = "always"
+    request = dict(job_id=7, expected_revision=3, request_id="failed-settings")
+    accepted = reviewer._admit_prepared_deployment(request, {"escrow_owner": "owner"}, "app", {TARGET: settings}, published, False)
+    edit = reviewer._operation_records(operation_id=accepted["operation_id"])[accepted["operation_id"]]
+    reviewer._advance_deployment_operation(edit)
+    # Finish a real stop, failed deployment and successful restore through signed reports.
+    report(self.state, edit, "retire", "stopped")
+    reviewer._advance_deployment_operation(edit)
+    reviewer._advance_deployment_operation(edit)
+    report(self.state, edit, "deploy", "failed")
+    reviewer._advance_deployment_operation(edit)
+    report(self.state, edit, "deploy", "stopped")
+    reviewer._advance_deployment_operation(edit)
+    report(self.state, edit, "restore", "ready")
+    reviewer._advance_deployment_operation(edit)
+    reviewer._advance_deployment_operation(edit)
+    pointer = self.state.public[POINTERS, "7"]
+    restored = self.state.blobs.get_json(pointer["pipeline_cid"])
+    self.assertEqual((edit["phase"], edit["outcome"], edit["recovery"]), ("completed", "failed", "completed"))
+    self.assertEqual((pointer["revision"], restored["DEEPLOY_SPECS"]["revision"]), (4, 3))
+
+    proposal = dict(job_id=7, app_id="app", pipeline_cid=pointer["pipeline_cid"], parent=None)
+    fresh = dict(edit, operation_id="fresh-force", coordinator=reviewer.bc.address, target_revision=5,
+                 phase="preparing", mutation=initial["mutation"], replacement_mode="force_edit_v1", stateless_fallback=True,
+                 previous_pipeline_cid=pointer["pipeline_cid"], predecessor_pointer_signature=pointer["EE_SIGN"],
+                 reviewed_previous_nodes=[SAVED, TARGET])
+    fresh.pop("current_placement_edit", None)
+    for variant in ("modern", "legacy"):
+      with self.subTest(variant=variant), patch.dict(self.state.public):
+        terminal = dict(edit, sequence=edit["sequence"] + 1)
+        if variant == "legacy":
+          terminal.pop("restore_publication")
+          terminal.pop("previous_operation_id")
+          terminal.pop("previous_secret_revision")
+        self._save_row(reviewer, terminal)
+        stored = reviewer._operation_records(job_id=7)
+        self.assertIn(SAVED, outstanding_handoffs(stored.values()))  # Authentication preserves the earlier worker obligation.
+        self.assertFalse(reviewer._force_edit_requires_origin(proposal, "owner"))
+        d_records = self.dauth.chainstore_hgetall(OPERATIONS_HKEY).values()
+        fallback_plan = {"stateless_prior_pointer": pointer, "previous_configs": {}}
+        self.dauth._check_handoff_scope("7", fresh, fallback_plan, d_records, "status")
+        ordinary = dict(fresh, replacement_mode=None)
+        with self.assertRaisesRegex(ValueError, "original coordinator"):
+          self.dauth._check_handoff_scope("7", ordinary, fallback_plan, d_records, "status")
+        stale = dict(fresh, predecessor_pointer_signature=previous_pointer["EE_SIGN"])
+        with self.assertRaisesRegex(ValueError, "previous publication changed"):
+          self.dauth._require_stateless_fallback("7", stale, fallback_plan, d_records, "status", {})
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.
