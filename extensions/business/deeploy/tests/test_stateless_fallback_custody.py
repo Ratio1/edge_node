@@ -547,7 +547,8 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
     fresh = dict(edit, operation_id="fresh-force", coordinator=reviewer.bc.address, target_revision=5,
                  phase="preparing", mutation=initial["mutation"], replacement_mode="force_edit_v1", stateless_fallback=True,
                  previous_pipeline_cid=pointer["pipeline_cid"], predecessor_pointer_signature=pointer["EE_SIGN"],
-                 reviewed_previous_nodes=[SAVED, TARGET])
+                 previous_secret_revision=restored["DEEPLOY_SPECS"]["secret_revision"],
+                 handoff_previous_nodes=[TARGET], reviewed_previous_nodes=[TARGET])
     fresh.pop("current_placement_edit", None)
     for variant in ("modern", "legacy"):
       with self.subTest(variant=variant), patch.dict(self.state.public):
@@ -562,13 +563,22 @@ class StatelessFallbackCustodyTests(unittest.TestCase):
         self.assertFalse(reviewer._force_edit_requires_origin(proposal, "owner"))
         d_records = self.dauth.chainstore_hgetall(OPERATIONS_HKEY).values()
         fallback_plan = {"stateless_prior_pointer": pointer, "previous_configs": {}}
+        # A purely historical worker remains recorded even when the current request never names it.
         self.dauth._check_handoff_scope("7", fresh, fallback_plan, d_records, "status")
+        selected_pending = dict(fresh, nodes=[SAVED])
+        with self.assertRaisesRegex(ValueError, "omits an unresolved worker"):
+          self.dauth._check_handoff_scope("7", selected_pending, fallback_plan, d_records, "status")
         ordinary = dict(fresh, replacement_mode=None)
         with self.assertRaisesRegex(ValueError, "original coordinator"):
           self.dauth._check_handoff_scope("7", ordinary, fallback_plan, d_records, "status")
         stale = dict(fresh, predecessor_pointer_signature=previous_pointer["EE_SIGN"])
         with self.assertRaisesRegex(ValueError, "previous publication changed"):
           self.dauth._require_stateless_fallback("7", stale, fallback_plan, d_records, "status", {})
+        with patch.dict(self.state.secrets):
+          # A current restore grant is essential even when earlier historical links were reclaimed.
+          del self.state.secrets[REVISIONS, f"7|{fresh['previous_secret_revision']}"]
+          with self.assertRaisesRegex(RuntimeError, "previous secret revision is unavailable"):
+            self.dauth._prepare_deployment_secret_revisions("7", fresh, fallback_plan, {})
 
   def test_settings_after_fallback_still_allow_whole_job_delete(self):
     """Keep normal edit and delete available after a fallback settles every worker.
