@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
 from . import codes
-from .outbox import anchor_event, attestation_dto, attestation_secret, known_anchor, read_body
+from .outbox import anchor_event, attestation_dto, attestation_secret, known_anchor, read_body, row_file_sha256
 
 WEBAPP_SCAN_TYPE = "webapp"
 SWEEP_SECONDS = 10
@@ -50,7 +50,7 @@ SWEEP_WAIT_SECONDS = 0.25  # the longest one sweep pass waits on its anchor thre
 RETRY_SECONDS, MAX_RETRY_SECONDS = 30, 600  # a failed sweep call waits 30 s, doubled per failure, at most 10 min
 
 _EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
-_ORDER = ("launched", "stopped", "completed", "verdict")
+_ORDER = ("launched", "stopped", "completed", "verdict", "signed_report")
 # wire field -> body payload field, per event type (launched has none: its body is the engagement context)
 _BODY_FIELDS = {"stopped": {"stopType": "stop_type", "pass": "pass"},
                 "completed": {"pass": "pass", "reportSha256": "report_sha256", "reportCid": "report_cid"},
@@ -229,10 +229,12 @@ def stop_view(job_id, event_key):
 
 
 def job_anchors(owner, tenant_id, job_id):
-  """The scan anchors of one job (launched, stopped, completed, verdict) as wire dicts, in lifecycle order
-  (event type, then pass, then revision). One read of the tenant's outbox, filtered by the job's event-key prefix
-  and subject; no R1FS read: the display fields are on the row. An owed anchor (no row yet) is not listed.
-  An outbox that cannot be read raises.
+  """The anchors of one job (launched, stopped, completed, verdict, signed report uploads) as wire dicts, in
+  lifecycle order (event type, then pass, then revision). One read of the tenant's outbox, filtered by the job's
+  event-key prefix and subject (a signed report: the exact key `<job>:<pass>:<revision>`, its own subject); no R1FS
+  read: the display fields are on the row. A signed report is checked against its stored revision's file, as the
+  Attestation log does. An owed anchor (no row yet) is not listed. An outbox or revision list that cannot be read
+  raises.
   """
   rows = JobStateRepository(owner).list_attest(tenant_id)
   prefix = _event_key(job_id, "")
@@ -254,7 +256,36 @@ def job_anchors(owner, tenant_id, job_id):
       display = {"stopType": stop["stopType"], "pass": stop["pass"]}
     found.append({"eventType": name, "eventKey": event_key, **dto,
                   **({"createdAt": _iso(created)} if isinstance(created, int) else {}), **display})
+  found += _signed_report_anchors(owner, tenant_id, job_id, rows)
   found.sort(key=lambda a: (_ORDER.index(a["eventType"]), a.get("pass") or 0, a.get("revision") or 0, a["eventKey"]))
+  return found
+
+
+def _signed_report_anchors(owner, tenant_id, job_id, rows):
+  """The job's signed report upload rows as wire dicts, unordered; pass and revision come from the key."""
+  report_key = re.compile(re.escape(job_id) + r":([1-9][0-9]*):([1-9][0-9]*)")  # both start at 1
+  mine = [(match, row) for event_key, row in rows.items()
+          if (match := report_key.fullmatch(event_key)) and isinstance(row, dict) and row.get("subject_id") == event_key
+          and row.get("category") == codes.CATEGORY["signed_report"] and row.get("event_type") == codes.EVENT_TYPE["uploaded"]]
+  held = {}
+  if any(row.get("content_sha256") for _, row in mine):
+    from ..services.report_upload import signed_report_files  # lazy: the services package imports this module
+    held = signed_report_files(owner, tenant_id)
+  found = []
+  for match, row in mine:
+    event_key, created = match.string, row.get("created_at")
+    dto = attestation_dto(rows, event_key, held.get(event_key), owner)
+    if dto is None or type(created) is not int:
+      continue
+    file_sha256 = row_file_sha256(row)
+    if row.get("content_sha256") and event_key not in held:
+      # Revision not read (ChainStore answers None for a failed getter, a tombstone or a row not replicated here):
+      # nothing was compared, so no file hash and no chain link, but no `mismatch` either.
+      dto.pop("txHash", None)
+    elif file_sha256 and file_sha256 == row.get("hash"):  # as the Attestation log: a file row attested by the file hash
+      dto["fileSha256"] = file_sha256
+    found.append({"eventType": "signed_report", "eventKey": event_key, **dto, "createdAt": _iso(created),
+                  "pass": int(match[1]), "revision": int(match[2])})
   return found
 
 
