@@ -302,7 +302,7 @@ class StructuredReportAdapterTests(unittest.TestCase):
     content = json.loads(_valid_llm_response_content())
     claim = "The host is compromised."
     # The long headline adds a length warning, which a kept report does not store.
-    content.update(executive_headline="Exposed service. " * 20, conclusion=f"Act now. {claim}")
+    content.update(executive_headline="Exposed service. " * 20, conclusion=f"Act now.\n\n{claim}")
     owner = _FakeOwner(chat_response={"choices": [{"message": {"content": json.dumps(content)}}]})
     out = _run(owner, job_id="j1", findings=[{"severity": "HIGH", "title": "x", "cve": ["CVE-2021-41773"]}],
                aggregated_report={})

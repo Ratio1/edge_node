@@ -136,7 +136,7 @@ def test_the_checked_snapshot_reaches_the_preparation_step():
 
 @pytest.mark.parametrize("conclusion,kept,validation", (
   ("Act now.", "Act now.", None),
-  ("Act now. Login works with admin:admin; the host is compromised.", "Act now.",
+  ("Act now.\n\nLogin works with admin:admin; the host is compromised.", "Act now.",
    {"ok": True, "errors": [], "warnings": [
      {"code": "unsupported_claim_removed", "field": "conclusion",
       "message": "Not quoted: the sentence may hold a credential."}]}),
