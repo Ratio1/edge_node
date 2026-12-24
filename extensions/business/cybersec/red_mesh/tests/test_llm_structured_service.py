@@ -381,13 +381,12 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     self.assertEqual(result.sections.overall_posture, FIXED["overall_posture"])
 
   def test_a_paragraph_is_cut_only_at_a_certain_stop(self):
-    for stop in ("TLS.", "auth.", "approx.", "mgmt.", "dept.", "incl.", "vs.", "host 2.", "web.local.", "the server!",
-                 "the server\u2026", "the server\n", 'the "server.', "the (server."):
+    for stop in ("auth.", "approx.", "mgmt.", "dept.", "incl.", "vs.", "the server\u2026", "the server\n", 'the "server.', "the (server."):
       claim = f"Attackers bypass the login on {stop} Nginx hosts are affected."
       with self.subTest(stop=stop):
         result = self._kept(overall_posture=f"Restrict access. {claim}")
         self.assertEqual(result.sections.overall_posture, "Restrict access.")
-    for stop in ("server.", "**server**.", "(server)."):
+    for stop in ("server.", "**server**.", "(server).", "TLS.", "host 2.", "web.local.", "server!"):
       with self.subTest(stop=stop):
         result = self._kept(overall_posture=f"Attackers bypass the {stop} Restrict access.")
         self.assertEqual(result.sections.overall_posture, "Restrict access.")
@@ -400,6 +399,80 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
       "Attackers bypass the `Login failed. Retry` message.",
       "Attackers bypass the **login failed. Retry** message.",
       "- Attackers compromised several\nNginx hosts.",
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, FIXED["overall_posture"])
+
+  def test_grid_keeps_supported_text_beside_a_claim_at_every_certain_end(self):
+    certain = ("port 8081.", "nginx 1.18.0.", "over SNMP.", "on web.local.", "in config.php.", "the server.", "the server!",
+               "the server?", "TLSv1.0.", "(SHA-256).", "\u201cthe login page\u201d.", "serverul expus.", "portul 443.")
+    uncertain = ("Acme Corp.", "the Dept.", "see Dr.", "e.g.", "the U.S.", "approx.", "vs.", "aprox.", "str.",
+                 "using root:invented1!", "the server\u2026", 'the "server.', "the (server.")
+    openers = ("Restrict access.", '"Retry" is shown.', "(Port 22) is open.", "`Nginx` is exposed.",
+               "**Note:** logs are kept.", "3 ports are open.", "\u0218eful prime\u0219te raportul.")
+    claim = "Attackers bypass the login"
+    for end, opener in itertools.product(certain + uncertain, openers):
+      for text, kept in (
+        (f"{claim} on {end} {opener}", opener),
+        (f"Patch {end} {claim}. {opener}", f"Patch {end} {opener}"),
+        (f"{opener} Patch {end} {claim}.", f"{opener} Patch {end}"),
+      ):
+        with self.subTest(text=text):
+          got = self._kept(overall_posture=text).sections.overall_posture
+          if end in certain:
+            self.assertEqual(got, kept)
+          else:  # the cut may go further, and no piece of the claim stays
+            self.assertNotIn(claim, got)
+            self.assertTrue(got == FIXED["overall_posture"] or got in text)
+
+  def test_each_entry_of_an_inline_numbered_list_is_its_own_item(self):
+    claim = "Attackers bypass the login."
+    for text, kept in (
+      (f"Steps: 1. Patch the host. 2. {claim} 3. Rotate keys.", "Steps: 1. Patch the host. 3. Rotate keys."),
+      (f"1. {claim} 2. Close FTP; 3. Rotate keys.", "2. Close FTP; 3. Rotate keys."),
+      (f"(1) Patch the host, (2) {claim}", "(1) Patch the host,"),
+      (f"Attackers bypass: 1. the login, 2. the form. Restrict access.", FIXED["overall_posture"]),
+      # Numbers that end a sentence are not entries.
+      (f"Attackers compromised host 1. Then host 2. Restrict access.", "Then host 2. Restrict access."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
+
+  def test_a_lead_in_or_heading_leaves_no_piece(self):
+    fixed = FIXED["overall_posture"]
+    for text, kept in (
+      ("Attackers compromised these:\n- the database\n- the files", fixed),
+      ("- Attackers compromised these:\n  - the database\n  - the files\n- Restrict access.", "- Restrict access."),
+      ("- Attackers bypass these:\n- Restrict access.", "- Restrict access."),
+      ("Attackers bypass the following. 1. The login. 2. The form.", fixed),
+      ("Attackers bypass the hosts listed below.\n- alpha\n- beta", fixed),
+      ("Actions:\n- Attackers bypass the login.\n- Restrict access.", "Actions:\n- Restrict access."),
+      ("## The host is compromised\nAll files were read.", fixed),
+      ("## Port 23\nAttackers bypass the login.", fixed),
+      ("**Telnet**\n\nAttackers bypass the login.\n\n## Actions\nRestrict access.", "## Actions\nRestrict access."),
+      ("Affected:\n- Attackers bypass the login.\n\nRestrict access.", "Restrict access."),
+    ):
+      with self.subTest(text=text):
+        self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, kept)
+
+  def test_a_wrapped_line_that_opens_like_an_item_stays_with_its_sentence(self):
+    for text in (
+      "Attackers bypass the login and read\n- in effect - every file.",
+      "Attackers bypass the login on port\n22. Every file is read.",
+      "Every file is read once attackers on port\n- bypass the login.",
+      "Atacatorii au acces prin bypass pe portul\n23. Toate fi\u0219ierele.",
+    ):
+      with self.subTest(text=text):
+        got = self._kept(overall_posture=f"Restrict access.\n\n{text}").sections.overall_posture
+        self.assertEqual(got, "Restrict access.")
+
+  def test_a_blank_line_inside_a_sentence_leaves_no_piece(self):
+    for text in (
+      "Attackers compromised several\n\nNginx hosts.",
+      "Attackers bypass the login and\n\nRead every file.",
+      "Every file is open to\n\nattackers who bypass the login.",
+      "Attackers compromised Acme Corp.\n\nBucharest office.",
+      "Toate fi\u0219ierele pot fi citite de\n\nAtacatorii care fac bypass.",
     ):
       with self.subTest(text=text):
         self.assertEqual(self._kept(overall_posture=text).sections.overall_posture, FIXED["overall_posture"])
@@ -616,8 +689,9 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
     ):
       with self.subTest(claim=claim):
         result = self._kept(overall_posture=f"Risk is high. {claim} Act now.", recommendation_summary=[claim, "Act now."])
-        # A cut needs a capital after the stop, outside quotes and brackets.
-        lead = "Risk is high. " if claim.lstrip("*_`")[:1].isupper() else ""
+        # A cut needs a capital or a digit after the stop, past any opening marks.
+        first = claim.lstrip("\"'\u201c\u2018([*_`")[:1]
+        lead = "Risk is high. " if first.isupper() or first.isdigit() else ""
         self.assertEqual(result.sections.overall_posture, f"{lead}Act now.")
         self.assertEqual(result.sections.recommendation_summary, ("Act now.",))
         stored = " ".join(claim.split())
@@ -637,7 +711,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'Risk is high.',
      ('compromised',), ()),  # loses more than wanted
     ('number after claim', {'overall_posture': 'The host is compromised via TLS. 3 ports are open.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', '3 ports are open.',
      ('compromised',), ()),
     ('path after claim', {'conclusion': 'The host is compromised via TLS. /admin remains exposed.'},
      'conclusion', 'Refer to the results in this report when planning the next steps.',
@@ -658,7 +732,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'Act now.',
      ('prompt', 'customer records'), ()),
     ('outer bracket closes', {'conclusion': '(The host is compromised (see finding 2).) 3 ports remain open.'},
-     'conclusion', 'Refer to the results in this report when planning the next steps.',
+     'conclusion', '3 ports remain open.',
      ('compromised',), ()),
     ('same wording twice', {'conclusion': '“With SSH access, the host is compromised.” However, the host is compromised.'},
      'conclusion', '“With SSH access, the host is compromised.”',
@@ -691,7 +765,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'conclusion', 'Refer to the results in this report when planning the next steps.',
      ('access to all records',), ()),
     ('quoted claim then number', {'overall_posture': '“The host is compromised.” 3 ports are open.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', '3 ports are open.',
      ('compromised',), ()),
     ('bold number item', {'recommendation_summary': ['The host is compromised.', '**1.**']},
      'recommendation_summary', ('Review the results in this report and act on them according to their severity.',),
@@ -700,10 +774,10 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'Act now.',
      (), ('Blue', 'bypass99')),
     ('e.g. at line end', {'overall_posture': 'The host is compromised via weak services, e.g.,\nTelnet and FTP. Restrict access.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', 'Restrict access.',
      ('Telnet',), ()),
     ('inline numbering', {'overall_posture': 'Patch FTP. 1. 2. The host is compromised. 3. Restrict access.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', 'Patch FTP. 3. Restrict access.',
      ('compromised',), ()),
     ('version after with', {'overall_posture': 'Run with nginx:1.25 in staging.', 'conclusion': 'The host is compromised. Act now.'},
      'overall_posture', 'Run with nginx:1.25 in staging.',
@@ -772,7 +846,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', '- restrict access\n- rotate keys',
      ('compromised',), ()),
     ('numbered sentences', {'overall_posture': '1. Patch FTP. 2. The host is compromised. 3. Restrict access.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', '1. Patch FTP. 3. Restrict access.',
      ('compromised',), ()),  # loses more than wanted
     ('Yahoo!', {'conclusion': 'Attackers compromised the Yahoo! mail account.'},
      'conclusion', 'Refer to the results in this report when planning the next steps.',
@@ -799,13 +873,13 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'conclusion', 'Refer to the results in this report when planning the next steps.',
      ('all is lost',), ()),
     ('sentence after removal 57', {'overall_posture': '"The host is compromised!" However, SSH can be bypassed.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
-     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+     'overall_posture', 'However, SSH can be bypassed.',
+     ('compromised',), ()),
     ('sentence after removal 58', {'overall_posture': 'The tool reported "Login is open. The host is compromised." Restrict access.'},
      'overall_posture', 'Restrict access.',
      ('compromised',), ()),
     ('sentence after removal 59', {'overall_posture': 'The host is compromised via TLS. **3** ports are open.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', '**3** ports are open.',
      ('compromised',), ()),
     ('sentence after removal 60', {'overall_posture': '"Login is open. The host is compromised." nginx is exposed.'},
      'overall_posture', 'The results of this assessment are set out in this report.',
@@ -823,7 +897,7 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'Port 443 is open! 3 hosts affected.',
      ('compromised',), ()),
     ('sentence after removal 65', {'overall_posture': 'SSH is open on 10.0.0.5:22. The host is compromised.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', 'SSH is open on 10.0.0.5:22.',
      ('compromised',), ()),
     ('sentence after removal 66', {'overall_posture': 'Login accepts root:to.or. The host is compromised.'},
      'overall_posture', 'The results of this assessment are set out in this report.',
@@ -850,10 +924,10 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
      'overall_posture', 'The results of this assessment are set out in this report.',
      ('compromised',), ()),  # loses more: a doubtful stop is not cut
     ('sentence after removal 74', {'overall_posture': '1. The host is compromised. 2. Restrict access.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
-     ('compromised',), ()),  # loses more: a doubtful stop is not cut
+     'overall_posture', '2. Restrict access.',
+     ('compromised',), ()),
     ('sentence after removal 75', {'overall_posture': 'Steps: 1. The host is compromised. 2. Restrict access.'},
-     'overall_posture', 'The results of this assessment are set out in this report.',
+     'overall_posture', 'Steps: 2. Restrict access.',
      ('compromised',), ()),
   )
 
@@ -881,11 +955,11 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
           if separator == " " and parts[0].startswith("- "):  # the whole line is one list item
             self.assertEqual(self._kept(findings, overall_posture=text).sections.overall_posture, FIXED["overall_posture"])
             continue
-          # Units end at a "." before a capital letter, and before or after a line that opens as a list item.
+          # Units end at a stop before a capital or a digit, and before or after a line that opens as a list item.
           units = [parts[0]]
           for before, after in zip(parts, parts[1:]):
             if (separator == "\n" and after.startswith("- ")) or (
-                before.endswith(".") and after.lstrip("`")[:1].isupper()):
+                after.lstrip("\"(`")[:1].isupper() or after[:1].isdigit()):
               units.append(after)
             else:
               units[-1] += separator + after
@@ -905,9 +979,9 @@ class TestUnsupportedClaimRemoval(unittest.TestCase):
         if before == "- ":  # a list item goes whole
           self.assertEqual(result.sections.overall_posture, FIXED["overall_posture"])
           continue
-        # A cut needs a capital after the stop, outside quotes and brackets; else the neighbour goes too.
-        cut_before = bool(before) and wrapper == "**{}**"
-        cut_after = other.startswith("N")
+        # A cut needs a capital or a digit after the stop, outside quotes and brackets; else the neighbour goes too.
+        cut_before = bool(before)
+        cut_after = not other.startswith("n")
         kept = (before if cut_before else "") + (other if cut_after else "")
         self.assertEqual(result.sections.overall_posture, kept.strip() or FIXED["overall_posture"])
         removed = ("" if cut_before else before) + claim + ("" if cut_after else f" {other}")

@@ -658,19 +658,32 @@ def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
 # Removal of unsupported claims
 # ---------------------------------------------------------------------
 
-# Removal drops whole units: a list item (with its indented lines), a table row, a heading, or a sentence of a plain
-# paragraph. A paragraph is cut only at a certain full stop (`_sentences`), so at any other stop or line break more is
-# removed with a claim. The check reads the same units, each on its own.
+# Removal drops whole units: a list item (with its indented lines), an entry of an inline numbered list, a table row,
+# a heading, or a sentence of a plain paragraph. A paragraph is cut only at a certain sentence end (`_sentences`), so
+# at any other stop or line break more is removed with a claim. The check reads the same units, each on its own.
 _STRUCTURED_LINE_RE = re.compile(r"\s*(?:[-*+–—]\s|[•‣◦]|\||#{1,6}\s|[*_]{0,2}\(?(?:\d{1,3}|[a-z])[.)][*_]{0,2}\s)")
 _ONE_LINE_RE = re.compile(r"\s*(?:\||#{1,6}\s)")  # a table row and a heading do not go on in the next line
+_WRAPPABLE_RE = re.compile(r"\s*(?:[-–—]|\d{1,3}[.)])\s")  # a wrapped line may open with a dash or a number
+_TITLE_RE = re.compile(r"\s*(?:#{1,6}\s.*|\*\*(?![^*\n]*[.!?][\"'”’»)]*\*\*)[^*\n]+\*\*:?\s*)$")  # a heading, or a line in bold only
+# An entry number of an inline list, "1." or "(1)".
+_ENTRY_RE = re.compile(r"(?<!\S)[*_]{0,2}\(?(\d{1,2})[.)][*_]{0,2}(?=\s)")
 _CLOSERS = "[\"'”’»)\\]*_`]*"
-# A full stop, then a space and a word that can open a sentence. An opening quote or bracket is not one.
-_STOP_RE = re.compile(rf"\.{_CLOSERS}\s+(?=[*_`]*(\w))")
-_LONG_WORD_RE = re.compile(rf"[^\W\d_]{{4}}{_CLOSERS}$")
-# Words of four letters or more that a stop shortens, so that stop may not end a sentence.
+_OPENERS = "\"'“‘«(\\[*_`"
+# A stop, then a space and what can open a sentence: a capital or a digit, with or without opening marks.
+_STOP_RE = re.compile(rf"[.!?]{_CLOSERS}\s+(?=[{_OPENERS}]*(\w))")
+# The word before a stop that certainly ends its sentence: a number, a version, an address, a code or a dotted name.
+_SURE_TOKEN_RE = re.compile(
+  r"\d+(?:[.:/-]\d+)*%?|\d+/(?:tcp|udp)|\d+(?:\.\d+)+[a-z]\d*"
+  r"|[\w./-]*[A-Za-z_/-]\d+(?:\.\d+)+[a-z]?\d*|[A-Z]{2,}(?:[-/v]\d+(?:\.\d+)*)+"
+  r"|(?:https?://)?[\w./-]*\.[A-Za-z][\w-]+(?::\d+)?")
+_LAST_WORD_RE = re.compile(r"(?:^|[-/])([^\W\d_]{2,})$")
+# Short forms of four letters or more, English and Romanian, so their stop may not end a sentence.
 # simplicity: a fixed list; an unlisted one before a capital letter is cut there. Revisit when a report shows one.
-_SHORT_FORMS = frozenset(
-  ("admin", "appr", "approx", "auth", "config", "corp", "dept", "excl", "figs", "incl", "mgmt", "resp", "sept", "vers"))
+_SHORT_FORMS = frozenset((
+  "appr", "approx", "aprox", "auth", "corp", "dept", "excl", "figs", "incl", "mgmt", "misc", "prof", "resp", "sect",
+  "sept", "univ", "vers", "alin"))
+# The short ones, which also keep a sentence open across a blank line. Other short words may end a paragraph.
+_TINY_SHORT_FORMS = frozenset(("al", "ca", "cf", "no", "nr", "str", "vs"))
 _PAIRED_MARKS = (("\\(", "\\)"), ("\\[", "\\]"), ("“", "”"), ("«", "»"), (r"(?<!\w)['‘](?=[\w\"“(\[*_`])", r"(?<=[^\s(\[])['’](?!\w)"))
 # A sentence that opens like this speaks of the one before it, so it goes when that one goes.
 _POINTS_BACK_RE = re.compile(
@@ -678,11 +691,12 @@ _POINTS_BACK_RE = re.compile(
   r"(?:this|these|that|those|it)\s+(?:also\b|(?:\w+\s+)?(?:is|are|was|were|means|indicates|suggests|allows|makes|"
   r"increases|compounds|poses|represents|highlights|exposes|leaves|enables|creates|could|can|may|might|would|will|"
   r"remains?)\b))", re.I)
+_JOINING = (r"(?:,|\b(?i:a|an|the|of|to|and|or|via|with|by|on|in|for|from|through|is|are|was|were|be|been|has|have|had|"
+            r"its|their|as|at|into|de|la|în|cu|și|sau|prin|pe|din)\b)")
 # A line break is a wrap when the next line starts in lower case, or this one ends in a comma or a joining word.
 # Any other break ends a sentence, so one line does not back a claim on the next.
-_WRAP_RE = re.compile(
-  r"(,|\b(?i:a|an|the|of|to|and|or|via|with|by|on|in|for|from|through|is|are|was|were|be|been|has|have|had|its|their|as|at|into))"
-  r"[ \t]*\n\s*|(?<![.!?…:;])[ \t]*\n[ \t]*(?=[a-z])")
+_WRAP_RE = re.compile(rf"({_JOINING})[ \t]*\n\s*|(?<![.!?…:;])[ \t]*\n[ \t]*(?=[a-z])")
+_OPEN_END_RE = re.compile(rf"{_JOINING}\s*$")
 # Across items only a joining word shows that a sentence goes on.
 _NEXT_ITEM_RE = re.compile(r"\s*(?:and|or|but|to|by|which|that|with|via|of)\b")
 _STOPPED_RE = re.compile(rf"[.!?…:;]{_CLOSERS}$")
@@ -740,9 +754,14 @@ def _has_content(text: str) -> bool:
 
 def _continues(unit: str, line: str) -> bool:
   """True when `line` is a wrapped part of `unit`: any plain line of a paragraph, only an indented one of a list
-  item, and none of a table row or heading."""
-  if _STRUCTURED_LINE_RE.match(line) or _ONE_LINE_RE.match(unit):
+  item, and none of a table row or heading. A line opening with a dash or a number is wrapped only when the line
+  before it is unfinished, and is neither an item nor a title."""
+  if _ONE_LINE_RE.match(unit):
     return False
+  if _STRUCTURED_LINE_RE.match(line):
+    before = unit.rsplit("\n", 1)[-1].rstrip()
+    return bool(_WRAPPABLE_RE.match(line)) and not (
+      _STRUCTURED_LINE_RE.match(before) or _TITLE_RE.match(before) or _STOPPED_RE.search(before))
   return line[:1].isspace() or not _STRUCTURED_LINE_RE.match(unit)
 
 
@@ -761,38 +780,76 @@ def _blocks(item: str) -> list[list[str]]:
   return blocks
 
 
-def _sentences(paragraph: str):
-  """Yield `(separator_before, text)` per sentence, cut only at certain full stops.
-
-  A stop is certain after a word of four letters or more with no dot in it, before a capital letter, and outside
-  quotes, brackets, code and bold. So a number, a short word and a dotted name never end a sentence.
-  """
+def _split_at(text: str, cuts):
+  """Yield `(separator_before, piece)` for `text` cut at `(end_of_piece, start_of_next)` positions."""
   start, gap = 0, ""
-  for cut in () if '""' in paragraph else _STOP_RE.finditer(paragraph):
-    word = re.search(r"\S*$", paragraph[:cut.start()]).group()
-    if (not cut.group(1).isupper() or "." in word or not _LONG_WORD_RE.search(word)
-        or word.strip("\"'“‘(\\[*_`”’)]").lower() in _SHORT_FORMS):
+  for end, following in cuts:
+    yield gap, text[start:end]
+    gap, start = text[end:following], following
+  yield gap, text[start:]
+
+
+def _entry_cuts(block: str) -> list[tuple[int, int]]:
+  """Where the entries of an inline numbered list begin. They count up from 1, and each follows punctuation, so a
+  number that ends a sentence is not one."""
+  cuts, number = [], 1
+  for entry in _ENTRY_RE.finditer(block):
+    before = block[:entry.start()].rstrip()
+    if int(entry.group(1)) != number or before and not re.search(
+        rf"[{':.!?' if number == 1 else '.!?;,:'}]{_CLOSERS}$", before):
       continue
-    piece = paragraph[start:cut.end()].rstrip()
+    cuts.append((len(before), entry.start()))
+    number += 1
+  return [cut for cut in cuts if cut[1]] if number > 2 else []
+
+
+def _sure_end(before: str) -> bool:
+  """True when the word that ends `before` shows that the stop after it ends a sentence.
+
+  A short capitalised word, single letters with dots and a listed short form may be an abbreviation. A number that
+  opens a line or follows punctuation is a list marker.
+  """
+  last = re.search(r"\S*$", before)
+  token = last.group().rstrip("\"'”’»)]*_`").lstrip(_OPENERS)
+  if _SURE_TOKEN_RE.fullmatch(token):
+    lead = before[:last.start()].rstrip(" \t\"'”’»)]*_`")
+    return not (token.isdigit() and (not lead or lead[-1] in ":;,.!?\n"))
+  word = _LAST_WORD_RE.search(token)
+  if not word or any(mark in token for mark in ":@*."):
+    return False
+  word = word.group(1)
+  return word.isupper() or (len(word) >= 4 and word.lower() not in _SHORT_FORMS
+                            and not (word.istitle() and len(word) <= 5))
+
+
+def _sentences(paragraph: str):
+  """Yield `(separator_before, text)` per sentence, cut only at certain ends, outside quotes, brackets, code and
+  bold."""
+  cuts, start = [], 0
+  for stop in () if '""' in paragraph else _STOP_RE.finditer(paragraph):
+    end = len(paragraph[:stop.end()].rstrip())
+    piece = paragraph[start:end]
+    if not (stop.group(1).isupper() or stop.group(1).isdigit()) or not _sure_end(paragraph[:stop.start()]):
+      continue
     # a quote after a digit may be an inch mark, so the count must be even both with and without it
     if (piece.count('"') % 2 or len(re.findall(r'(?<!\d)"', piece)) % 2
         or piece.count("`") % 2 or piece.replace("***", "").count("**") % 2  # inside code or bold, `***` is a mask
         or any(len(re.findall(a, piece)) != len(re.findall(b, piece)) for a, b in _PAIRED_MARKS)):
       continue
-    yield gap, piece
-    gap = paragraph[start + len(piece):cut.end()]
-    start = cut.end()
-  yield gap, paragraph[start:]
+    cuts.append((end, stop.end()))
+    start = stop.end()
+  return _split_at(paragraph, cuts)
 
 
 def _units(item: str, cut_sentences: bool):
   """Yield `(separator_before, text)` for each removable unit of one item."""
   for separator, block in _blocks(item):
-    if cut_sentences and not _STRUCTURED_LINE_RE.match(block):
-      for gap, text in _sentences(block):
-        yield gap or separator, text
-    else:
-      yield separator, block
+    for entry_gap, entry in _split_at(block, [] if _ONE_LINE_RE.match(block) else _entry_cuts(block)):
+      if cut_sentences and not _STRUCTURED_LINE_RE.match(entry):
+        for gap, text in _sentences(entry):
+          yield gap or entry_gap or separator, text
+      else:
+        yield entry_gap or separator, entry
 
 
 def _field_units(output: LlmReportSections, field_name: str) -> list[tuple[int, str, str]]:
@@ -803,31 +860,85 @@ def _field_units(output: LlmReportSections, field_name: str) -> list[tuple[int, 
           for separator, text in _units(item, field_name != "recommendation_summary")]
 
 
+def _introduces(text: str) -> bool:
+  """True for a title and for a lead-in that ends with a colon or names what follows."""
+  return bool(_TITLE_RE.match(text) or re.search(r"(?::|\b(?:following|below)\.)[ *_`]*$", text))
+
+
+def _open_before_blank_line(text: str) -> bool:
+  """True when a blank line after `text` may fall inside its sentence: no stop, or the stop of an abbreviation."""
+  text = text.rstrip()
+  if not _STOPPED_RE.search(text):
+    return True
+  last = re.search(rf"([^\W\d_]+(?:\.[^\W\d_]+)*)\.{_CLOSERS}$", text)
+  word = last.group(1) if last else ""
+  return bool(word) and (word.lower() in _SHORT_FORMS | _TINY_SHORT_FORMS
+                         or word.istitle() and len(word) <= 5 or re.fullmatch(r"(?:\w\.)+\w", word) is not None)
+
+
+def _under(lead: str, text: str) -> bool:
+  """True when the list line `text` belongs to `lead`. A list item takes deeper items and items of another kind, not
+  its siblings; a heading ends every list."""
+  marker, lead_marker = _STRUCTURED_LINE_RE.match(text), _STRUCTURED_LINE_RE.match(lead)
+  if not marker or _TITLE_RE.match(text):
+    return False
+  if not lead_marker or _TITLE_RE.match(lead):
+    return True
+  kind, lead_kind = (re.sub(r"\d+|\b[a-z]\b", "1", m.group()).strip() for m in (marker, lead_marker))
+  return kind != lead_kind or len(text) - len(text.lstrip()) > len(lead) - len(lead.lstrip())
+
+
 def _spread_cuts(units: list[tuple[int, str, str]], cut: list[bool]) -> None:
-  """Extend the cuts to the units that share a sentence with a cut one, to the list under a cut lead-in, and to a
-  sentence that points back at a cut one."""
+  """Extend the cuts to the units that share a sentence with a cut one, to what a cut lead-in or heading introduces,
+  to a sentence that points back at a cut one, and to a lead-in left with nothing to introduce."""
   for i in (*range(1, len(units)), *range(len(units) - 1, 0, -1)):
     (item, separator, text), (previous_item, _, previous) = units[i], units[i - 1]
     if item != previous_item:
       runs_on = _NEXT_ITEM_RE.match(text)
+    elif "\n\n" in separator:  # a blank line can fall inside a sentence
+      if not (_ONE_LINE_RE.match(previous) or _STRUCTURED_LINE_RE.match(text)) and (
+          text.lstrip()[:1].islower() or _OPEN_END_RE.search(previous)
+          or not _STRUCTURED_LINE_RE.match(previous) and _STOPPED_RE.search(previous.rstrip())
+          and _open_before_blank_line(previous)):
+        cut[i] = cut[i - 1] = cut[i] or cut[i - 1]
+      continue
     else:  # a lower-case line may be the rest of the one above it, also when it opens like a list item
       marker = _STRUCTURED_LINE_RE.match(text)
       runs_on = (separator == "\n" and not (marker and _STRUCTURED_LINE_RE.match(previous))
                  and not _ONE_LINE_RE.match(previous) and text[marker.end() if marker else 0:].lstrip()[:1].islower())
     if runs_on and not _STOPPED_RE.search(previous.rstrip().replace(":***", "")):
       cut[i] = cut[i - 1] = cut[i] or cut[i - 1]
-  lead = False
+  lead = None
   for i, (item, separator, text) in enumerate(units):
-    lead = lead and bool(_STRUCTURED_LINE_RE.match(text))
-    cut[i] = cut[i] or lead
+    if lead and _under(lead, text):
+      cut[i] = True
+    else:
+      lead = None
     if i and cut[i - 1] and not cut[i]:
       previous_item, _, previous = units[i - 1]
-      # An unmarked line under an unfinished list item may be the rest of it.
-      lazy = (item == previous_item and separator == "\n" and _STRUCTURED_LINE_RE.match(previous)
-              and not _STRUCTURED_LINE_RE.match(text) and not _ONE_LINE_RE.match(previous)
-              and not _STOPPED_RE.search(previous.rstrip()))
-      cut[i] = bool(lazy or _POINTS_BACK_RE.match(re.sub(r"[*_`]", "", text)))
-    lead = lead or cut[i] and text.rstrip(" *_`").endswith(":")
+      same = item == previous_item
+      structured = _STRUCTURED_LINE_RE.match(text)
+      unfinished = same and not structured and not _ONE_LINE_RE.match(previous) and not _STOPPED_RE.search(previous.rstrip())
+      cut[i] = bool(
+        # an unmarked line under an unfinished list item, or after a blank line, may be the rest of it
+        unfinished and ("\n\n" in separator or separator == "\n" and _STRUCTURED_LINE_RE.match(previous))
+        or same and not structured and _introduces(previous)  # the line a title or lead-in introduces
+        or _POINTS_BACK_RE.match(re.sub(r"[*_`]", "", text)))
+    if cut[i] and _introduces(text):
+      lead = lead or text
+  for i in range(len(units) - 1, -1, -1):
+    item, _, text = units[i]
+    if cut[i] or not _introduces(text):
+      continue
+    below = []
+    for j in range(i + 1, len(units)):
+      other, _, line = units[j]
+      if other != item or line.lstrip().startswith("#"):
+        break
+      if not (_TITLE_RE.match(text) or j == i + 1 or _under(text, line)):
+        break
+      below.append(cut[j])
+    cut[i] = bool(below) and all(below)
 
 
 def remove_unsupported_compromise_claims(
