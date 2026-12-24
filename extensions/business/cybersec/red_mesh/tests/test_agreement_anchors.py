@@ -1181,6 +1181,13 @@ class TestAnyNodeAnchors(_AnchorCase):
       cls.process(self.plugin)
 
 
+  def test_the_plugin_loop_ticks_the_signed_report_sweep(self):
+    ticked = []
+    with patch(PLUGIN + ".signed_sweep", ticked.append):
+      self.run_process_tick()
+    self.assertEqual(ticked, [self.plugin])
+
+
 class TestAnchorInputsAndScope(_AnchorCase):
   def test_a_draft_whose_engagement_is_live_cannot_drop_or_replace_its_signed_pack(self):
     tenant_id = self.plain_tenant()

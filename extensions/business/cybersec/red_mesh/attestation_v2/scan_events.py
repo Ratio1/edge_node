@@ -1,4 +1,4 @@
-"""RM-341: scan lifecycle anchors (launched, stopped, completed, reviewer verdict) through the RM-337 outbox.
+"""RM-341: scan lifecycle anchors (launched, stopped, completed) through the RM-337 outbox.
 
 Owner decision 2026-12-20: every launch and lifecycle step is anchored, no per-launch flag, and the step
 never waits for its anchor. A step only records a cheap INTENT (`record_intent`: no IO, no raise). `sweep` runs
@@ -8,23 +8,18 @@ R1FS, relay or CStore peer outage never holds the tick (diag G20): the tick wait
 a later pass applies what ended.
 
 Each anchor is a pure function of its event (`outbox.anchor_event`): the event key is `scan:<job id>:<intent key>`
-and the event time is the one the intent recorded (a verdict: the time its decision was stored), so a retry, a
-restart or a second writer lands on the same row with the same hash.
+and the event time is the one the intent recorded, so a retry, a restart or a second writer lands on the same row with
+the same hash.
 
 Durability: launched, stopped and completed intents ride in the job record (`anchor_intents`) the step
 already writes, so a restart loses none; the sweep drops an intent from the record once its row exists.
-Verdicts are rooted in their review row (R1 kind 13): the decision copies its launch evidence (`attest_owed`), tenant,
-launcher and item type onto the row, and the launcher's row sweep (`verdict_sweep`) anchors every owed row from that
-copy alone, so a verdict recovered after the job is gone has the same body. A row is overwritten by the next revision
-only after its anchor is written (`report_review._decide`). A job launched without a key has no launch evidence, so
-its later decisions are not anchored either (no backfill).
 A completed intent keeps its pass report pinned: the archive step skips that CID, and the report stays pinned after its
 anchor is written, so the exact bytes whose SHA-256 is on chain stay downloadable (`get_report_raw`, owner ruling
 2026-12-21). Only a purge unpins it.
 A deployment without an attestation key anchors nothing: the intents wait in the record.
 
 The sweep touches at most `MAX_JOBS_PER_SWEEP` jobs a tick and a cursor walks the rest, so a long job history
-cannot stall the plugin tick.
+cannot stall the plugin tick. `signed_sweep`, on the same tick, retries the pending signed report anchors.
 """
 import hashlib
 import json
@@ -40,21 +35,19 @@ from .outbox import anchor_event, attestation_dto, attestation_secret, known_anc
 
 WEBAPP_SCAN_TYPE = "webapp"
 SWEEP_SECONDS = 10
-VERDICT_SWEEP_SECONDS = 15
+SIGNED_SWEEP_SECONDS = 15
 MAX_DISPLAY_CHARS = 64  # longest displayed text (a sha256 hex is 64)
 MAX_JOBS_PER_SWEEP = 50  # jobs examined per tick; the cursor resumes after them on the next tick
-MAX_VERDICTS_PER_SWEEP = 20  # due verdicts offered per tick (R8); the cursor resumes after them on the next tick
 ANCHOR_THREADS = 4  # anchor work (R1FS reads and writes) of requests and sweeps running at once on this node
 MAX_SWEEP_THREADS = 2  # of them, held by sweeps: the others stay free for requests
 SWEEP_WAIT_SECONDS = 0.25  # the longest one sweep pass waits on its anchor threads; a later pass applies the rest
 RETRY_SECONDS, MAX_RETRY_SECONDS = 30, 600  # a failed sweep call waits 30 s, doubled per failure, at most 10 min
 
 _EVENT_NAMES = {code: name for name, code in codes.EVENT_TYPE.items()}
-_ORDER = ("launched", "stopped", "completed", "verdict", "signed_report")
+_ORDER = ("launched", "stopped", "completed", "signed_report")
 # wire field -> body payload field, per event type (launched has none: its body is the engagement context)
 _BODY_FIELDS = {"stopped": {"stopType": "stop_type", "pass": "pass"},
-                "completed": {"pass": "pass", "reportSha256": "report_sha256", "reportCid": "report_cid"},
-                "verdict": {"pass": "pass", "verdict": "verdict", "revision": "revision"}}
+                "completed": {"pass": "pass", "reportSha256": "report_sha256", "reportCid": "report_cid"}}
 
 
 def _event_key(job_id, key):
@@ -76,7 +69,7 @@ def anchor_slots(owner):
 
 
 def _scheduler(owner):
-  """Every key a sweep (scan, verdict, signed) owes, in memory: `owed[key]` = its due time, failures, work and success
+  """Every key a sweep (scan, signed) owes, in memory: `owed[key]` = its due time, failures, work and success
   test. A restart rediscovers each owed key as new."""
   return owner.__dict__.setdefault("_sweep_calls", {"lock": threading.Condition(), "owed": {}, "running": {}, "ended": {}})
 
@@ -229,7 +222,7 @@ def stop_view(job_id, event_key):
 
 
 def job_anchors(owner, tenant_id, job_id):
-  """The anchors of one job (launched, stopped, completed, verdict, signed report uploads) as wire dicts, in
+  """The anchors of one job (launched, stopped, completed, signed report uploads) as wire dicts, in
   lifecycle order (event type, then pass, then revision). One read of the tenant's outbox, filtered by the job's
   event-key prefix and subject (a signed report: the exact key `<job>:<pass>:<revision>`, its own subject); no R1FS
   read: the display fields are on the row. A signed report is checked against its stored revision's file, as the
@@ -357,20 +350,15 @@ def anchor_scan_event(owner, job_specs, event_type, payload, *, key, occurred_at
   The tenant is the job's bound tenant; `key` (with the job id) is the event key and `occurred_at` the event time,
   both from the event's own record, so a retry returns the first anchor.
   """
-  return _anchor(owner, job_specs.get("job_id"), _tenant_id(job_specs), item_type(job_specs), event_type, payload,
-                 key=key, occurred_at=occurred_at)
-
-
-def _anchor(owner, job_id, tenant_id, item, event_type, payload, *, key, occurred_at):
   try:
+    job_id, tenant_id = job_specs.get("job_id"), _tenant_id(job_specs)
     if not job_id or tenant_id is None:
       raise ValueError("job has no tenant binding")
-    verdict = event_type == "verdict"
     display = {wire: _bounded(payload[field]) for wire, field in _BODY_FIELDS.get(event_type, {}).items() if field in payload}
     return anchor_event(
-      owner, tenant_id=tenant_id, event_key=_event_key(job_id, key), subject_id=job_id,
-      category="review" if verdict else "scan", event_type=event_type, item_type=item,
-      payload={"job_id": job_id, **payload}, occurred_at=occurred_at, display=display)
+      owner, tenant_id=tenant_id, event_key=_event_key(job_id, key), subject_id=job_id, category="scan",
+      event_type=event_type, item_type=item_type(job_specs), payload={"job_id": job_id, **payload},
+      occurred_at=occurred_at, display=display)
   except Exception as exc:  # the sweep retries; the class name only (messages can carry keys)
     owner.P(f"[ATTESTATION] scan anchor {event_type} not queued: {type(exc).__name__}", color='y')
     return None
@@ -418,114 +406,28 @@ def unpin_report(owner, report_cid, *, artifacts=None, purge=False):
     return False
 
 
-def verdict_owed(row):
-  """R1 kind 13: a decision row owes its verdict anchor iff the decision saw launch evidence (its `attest_owed` copy)."""
-  return row.state in ("approved", "rejected") and row.attest_owed is True and bool(row.tenant_id)
-
-
-def _verdict_key(row):
-  return f"verdict:{row.pass_nr}:{row.review_revision}"
-
-
-def anchor_verdict(owner, row):
-  """Write the verdict anchor of one owed decision row from the row's own copy; its row, or None (logged).
-
-  The body names the job, pass, revision and verdict only: a completed anchor may never exist for that pass (a
-  monitor completes on its last pass), so the verdict points at none."""
-  file = {"file_sha256": row.reviewed_sha256} if row.reviewed_sha256 and row.reviewed_on_verdict else {}  # a PDF filed with the decision: the anchor names it
-  return _anchor(owner, row.job_id, row.tenant_id, row.state, "verdict",  # the contract's item is the verdict
-                 {"pass": row.pass_nr, "verdict": row.state, "revision": row.review_revision, **file},
-                 key=_verdict_key(row), occurred_at=row.decided_at)
-
-
-def reviewed_owed(row):
-  """RM-345: a decision's reviewer PDF uploaded after the verdict owes its own anchor, one per file."""
-  return verdict_owed(row) and bool(row.reviewed_sha256) and not row.reviewed_on_verdict
-
-
-def _reviewed_key(row):
-  return f"reviewed:{row.pass_nr}:{row.review_revision}:{row.reviewed_sha256[:16]}"
-
-
-def anchor_reviewed(owner, row):
-  """The anchor of an uploaded reviewer PDF: the verdict's item, `recordHash` the file's SHA-256; its row, or None."""
-  return _anchor(owner, row.job_id, row.tenant_id, row.state, "verdict",
-                 {"pass": row.pass_nr, "verdict": row.state, "revision": row.review_revision,
-                  "file_sha256": row.reviewed_sha256},
-                 key=_reviewed_key(row), occurred_at=row.reviewed_at)
-
-
-def _owed_anchors(row):
-  """`(event key suffix, anchor function)` of each anchor the decision row owes."""
-  owed = [(_verdict_key(row), anchor_verdict)] if verdict_owed(row) else []
-  return owed + ([(_reviewed_key(row), anchor_reviewed)] if reviewed_owed(row) else [])
-
-
-def settle_verdicts(owner, rows):
-  """Write the anchor of each owed decision row that has none yet (R3 per row); returns the number still owed."""
-  repo = JobStateRepository(owner)
-  left = 0
-  for row in rows:
-    for key, anchor in _owed_anchors(row):
-      event_key = _event_key(row.job_id, key)
-      if known_anchor(owner, row.tenant_id, event_key, repo.get_attest(row.tenant_id, event_key)) is None:
-        left += anchor(owner, row) is None
-  return left
-
-
 def settle(owner, job_specs):
-  """Write every scan intent the job owes now, for a purge about to delete their sources (PURGE-1); verdicts settle
-  from their rows (`settle_verdicts`). Returns the number still owed; raises when a source cannot be read. Never
-  changes the job record."""
+  """Write every scan intent the job owes now, for a purge about to delete their sources (PURGE-1). Returns the number
+  still owed; raises when a source cannot be read. Never changes the job record."""
   return sum(_anchor_intent(owner, job_specs, intent) is None for intent in job_specs.get("anchor_intents") or [])
 
 
-def verdict_sweep(owner):
-  """The launcher's row sweep (plugin tick, throttled): anchor every owed decision row this node launched, the job
-  record present or not, then the pending signed revisions it launched (`report_upload.sweep_pending`). Returns the
-  number of verdicts written; never raises. A decision is due when the one outbox listing lacks its row: a listed row
-  is not re-put here (R8 cheap; R3 at release confirms it). At most `MAX_VERDICTS_PER_SWEEP` due verdicts are offered
-  per tick and one run of `report_upload.SWEEP_LIMIT` calls serves both kinds by due time; a cursor resumes after the
-  last one offered (R8).
-  simplicity: lists the whole review hash each pass; revisit when it outgrows one tick."""
-  from ..models.report_review import ReportReviewState  # lazy: models import order
+def signed_sweep(owner):
+  """The launcher's signed report retries (plugin tick, throttled): `report_upload.sweep_pending` over the pending
+  revisions this node launched. Returns the number settled; never raises."""
   now = owner.time()
-  if now - getattr(owner, "_verdict_sweep_at", 0) < VERDICT_SWEEP_SECONDS:
+  if now - getattr(owner, "_signed_sweep_at", 0) < SIGNED_SWEEP_SECONDS:
     return 0
-  owner._verdict_sweep_at = now
+  owner._signed_sweep_at = now
   until = time.monotonic() + SWEEP_WAIT_SECONDS
-  written = 0
   try:
     if attestation_secret(owner) is None:
       return 0
-    repo = JobStateRepository(owner)
-    rows = owner.chainstore_hgetall(hkey=repo._report_review_hkey) or {}
-    owed = []
-    for key, value in rows.items():
-      if not isinstance(value, dict) or value.get("launcher") != owner.ee_addr:
-        continue
-      try:  # R8: one malformed row never stops the next
-        row = ReportReviewState.from_dict(value)
-        for owed_key, anchor in _owed_anchors(row):
-          owed.append((row, repo.attest_field(row.tenant_id, _event_key(row.job_id, owed_key)), anchor))
-      except Exception as exc:
-        owner.P(f"[ATTESTATION] verdict row {key} skipped: {type(exc).__name__}", color='y')
-    outbox = repo.list_all_attest() if owed else {}
-    due = sorted(((field, row, anchor) for row, field, anchor in owed if outbox.get(field) is None), key=lambda item: str(item[0]))
-    cursor = getattr(owner, "_verdict_sweep_cursor", "")
-    due.sort(key=lambda item: str(item[0]) <= cursor)  # R8: the fields after the cursor first, then from the start
-    batch = due[:MAX_VERDICTS_PER_SWEEP]
-    if batch:
-      owner._verdict_sweep_cursor = str(batch[-1][0])
-    owed_keys = {("verdict", str(field)) for field, _row, _anchor in due}
-    _drop_unowed(owner, lambda key: key[0] == "verdict" and key not in owed_keys)
-    for field, row, anchor in batch:
-      _owe(owner, ("verdict", str(field)), lambda row=row, anchor=anchor: anchor(owner, row), now=now)
     from ..services.report_upload import sweep_pending  # lazy: the services package imports this module
-    written = sum(key[0] == "verdict" for key, _row in sweep_pending(owner, now=now, until=until))  # runs both kinds
+    return sum(key[0] == "signed" for key, _row in sweep_pending(owner, now=now, until=until))
   except Exception as exc:  # CStore read failed: the next sweep retries
-    owner.P(f"[ATTESTATION] row sweep failed: {type(exc).__name__}", color='y')
-  return written
+    owner.P(f"[ATTESTATION] signed report sweep failed: {type(exc).__name__}", color='y')
+    return 0
 
 
 def sweep(owner):
