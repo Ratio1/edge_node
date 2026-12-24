@@ -545,6 +545,22 @@ class TestPasswordWordingsInScanText(unittest.TestCase):
       with self.subTest(text=text):
         self.assertEqual(mask_scan_data(text, config_secrets({})), text)
 
+  def test_a_password_glued_or_spaced_after_a_tool_option_is_masked(self):
+    for text, expected in (("Ran mysql -u root -pWalnut9833x against the host.",
+                            "Ran mysql -u root -p*** against the host."),
+                           ("mysql -u root -pwonderland", "mysql -u root -p***"),
+                           ("sshpass -p wonderland ssh root@10.0.0.5", "sshpass -p *** ssh root@10.0.0.5")):
+      with self.subTest(text=text):
+        self.assertEqual(mask_scan_data(text, config_secrets({})), expected)
+        self.assertEqual(mask_mod.mask_prompt_text(text, config_secrets({}), 240), expected)
+
+  def test_ordinary_tool_flags_in_scanned_text_stay(self):
+    for text in ("mysql -u root -p 3306", "mysql -h db -port 3306", "nmap -p 22,80,3306 db (mysql)",
+                 "nmap -sV -p 1-1024 mysql.example.com", "psql -h db -U app -p 6543", "docker run -u 1000 -p 8080:80 web",
+                 "mysql client found; start it with -protocol tcp"):
+      with self.subTest(text=text):
+        self.assertEqual(mask_scan_data(text, config_secrets({})), text)
+
 
 class TestLongAndShortSecrets(unittest.TestCase):
 

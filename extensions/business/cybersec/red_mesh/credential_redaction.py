@@ -266,6 +266,10 @@ _WEAK_PASSWORDS = _words("password root test manager")  # ordinary words that ar
 _PAIR_LEADS = _words("account login credentials creds as pair user acces cont contul")
 _OPTION_USERS = _words("-u --user --username")
 _PASSWORD_TOOLS = _words("sshpass mysql mysqldump mariadb psql mongo mongosh smbclient rdesktop ldapsearch hydra medusa")
+# To these `-p` names a port.
+_PORT_OPTION_TOOLS = _words("psql smbclient ldapsearch nmap")
+# Never a password after `-p`: `-port`, `-protocol`, and a list or range of ports or a port mapping.
+_PORT_FLAG_RE = re.compile(r"-p(?:ort|rotocol)\b|\d{1,5}(?:[-,:]\d{1,5})+(?:/(?:tcp|udp))?")
 
 
 def _plain(word):
@@ -442,6 +446,7 @@ class _Masker:
     # Found once: a search from each password word to the end of its line would be quadratic.
     self.titles = [m.span() for m in _TABLE_HEAD_RE.finditer(text)]
     self.hidden = set()  # tokens already replaced
+    self.option_cuts = set()  # where `-p` hands over a value: a password of any shape
 
   def token(self, i):
     return self.tokens[i] if 0 <= i < len(self.tokens) else None
@@ -681,15 +686,20 @@ class _Masker:
     user = any(t.text.startswith("-u") and len(t.text) > 2
                or t.text in _OPTION_USERS and k + 1 < len(around) and not around[k + 1].text.startswith("-")
                for k, t in enumerate(around))
-    tool = any(t.word.strip(_MARK_CHARS) in _PASSWORD_TOOLS for t in around)
+    names = {t.word.strip(_MARK_CHARS) for t in around}
+    tool = bool(names & _PASSWORD_TOOLS)
     if text == "-p":
       value = self.token(i + 1)
-      port = value and len(value.core) <= 5 and value.core.isdecimal() and int(value.core) in _SERVICE_PORTS
+      port = value and (_PORT_FLAG_RE.fullmatch(value.core) or value.core.isdecimal() and len(value.core) <= 5
+                        and (int(value.core) in _SERVICE_PORTS or names & _PORT_OPTION_TOOLS and not names & (_PASSWORD_TOOLS - _PORT_OPTION_TOOLS)))
       if value and (user or tool) and not port and not value.core.startswith("-"):
+        self.option_cuts.add(value.start + len(value.head))
         if not self.hide_quoted(i + 1):
           self.hide(i + 1)
       return True
-    if text.startswith("-p") and tool and not text.startswith("-p-") and not text[2:3].isdigit():
+    if (text.startswith("-p") and tool and not text.startswith("-p-") and not text[2:3].isdigit()
+        and not _PORT_FLAG_RE.match(text)):
+      self.option_cuts.add(self.tokens[i].start + 2)
       self.hide(i, 2 - len(self.tokens[i].head))
       return True
     return False
@@ -974,7 +984,7 @@ def _repeats_of(found):
 
 
 # Every wording `password_words` reads holds one of these; without one, scan text is not worth the tokens.
-_PASSWORD_HINT_RE = re.compile(r"(?i)pass|pwd|parol|secret")
+_PASSWORD_HINT_RE = re.compile(r"(?i)pass|pwd|parol|secret|(?<![\w-])-p")
 
 
 # What directly hands over a value of any shape: `the password is X`, `password 'X'`.
@@ -986,7 +996,7 @@ def mask_password_wording(text):
   """Mask what a password word points at, for scanned text before a model reads it. The same recogniser as for
   model prose, without its pair rules, as scanned text is full of `name:value` that is no login. It is
   full of setting and plugin names too (`PermitEmptyPasswords yes`), so a value is hidden only when it has the shape
-  of a secret or is named directly."""
+  of a secret, is named directly, or follows a tool's `-p` option."""
   if not _PASSWORD_HINT_RE.search(text):
     return text
   text = _mask_tables(text, set())
@@ -998,7 +1008,8 @@ def mask_password_wording(text):
     # the words right before the value: reading all of them at every cut is quadratic
     return _looks_secret(value) and not setting or bool(_DIRECTLY_NAMED_RE.search(text[max(0, start - 32):start]))
 
-  masker.cuts = {start: cut for start, cut in masker.cuts.items() if secret_here(start, cut[0])}
+  masker.cuts = {start: cut for start, cut in masker.cuts.items()
+                 if start in masker.option_cuts or secret_here(start, cut[0])}
   return masker.result()
 
 

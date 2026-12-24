@@ -107,6 +107,7 @@ _CLAUSE_SPLIT_RE = re.compile(r";|\b(?:but|while|whereas|however)\b|,\s*(?:yet|a
 # compromised".
 # Only there, or "it accepts default credentials and the host was compromised" would lose what backs it.
 _NEW_SUBJECT_RE = re.compile(r"(?:\band\b|,)\s*(?=(?:(?!and\b)[\w-]+\s+){1,4}?(?:was|were|is|are|has|have)\b)", re.I)
+_COORDINATE_RE = re.compile(r",|\band\b", re.I)
 _PORT_RE = re.compile(r"\bport\s*(\d{1,5})\b|\b(\d{1,5})/(?:tcp|udp)\b", re.I)
 _SERVICE_NAMES = ("ftp", "ssh", "telnet", "http", "https", "smtp", "smb", "rdp", "mysql", "postgres", "redis", "mongodb",
                   "vnc", "snmp", "ldap", "imap", "pop3", "dns", "couchdb", "elasticsearch", "memcached", "influxdb", "rsync")
@@ -732,7 +733,7 @@ def _rejected_clause(unit: str, certain: list[dict], field_name: str) -> str | N
         continue
       if field_name in _STATED_ONLY_FIELDS and not _plainly_stated(clause):
         continue
-      if not _claim_is_backed(clause, certain):
+      if not all(_claim_is_backed(part, certain) for part in (clause, *_claim_parts(clause, claimed))):
         return clause
   return None
 
@@ -746,12 +747,25 @@ def _plainly_stated(clause: str) -> bool:
   return bool(statement) and not _SUPPOSED_RE.search(clause.strip()[:statement.start()])
 
 
-def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
-  ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(clause)}
-  lowered = clause.lower()
+def _named_services(text: str) -> set[str]:
+  lowered = text.lower()
   services = {n for n in _SERVICE_NAMES if re.search(rf"\b{n}\b", lowered)}
   if "postgresql" in lowered:
     services.add("postgres")
+  return services
+
+
+def _claim_parts(clause: str, claimed: str) -> list[str]:
+  """The parts of `clause` between commas and "and" that claim something and name their own port or service. Each
+  needs its own backing besides the clause's, so a finding on one service does not back a claim about another."""
+  return [part for part in _COORDINATE_RE.split(claimed)
+          if _COMPROMISE_RE.search(part) and (_PORT_RE.search(part) or _named_services(part))]
+
+
+def _claim_is_backed(clause: str, certain: list[dict]) -> bool:
+  ports = {m.group(1) or m.group(2) for m in _PORT_RE.finditer(clause)}
+  lowered = clause.lower()
+  services = _named_services(clause)
   auth_only = bool(_AUTH_BYPASS_RE.search(clause)) and "compromis" not in lowered
 
   def backs(f):

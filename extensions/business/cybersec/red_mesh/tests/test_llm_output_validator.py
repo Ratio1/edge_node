@@ -480,6 +480,21 @@ class TestUnsupportedCompromiseClaim(unittest.TestCase):
   def test_a_service_name_does_not_back_a_claim_about_another_port(self):
     self.assertIn("unsupported_compromise_claim", self._codes("SSH on port 2222 was compromised.", self.SSH_DEFAULT))
 
+  def test_a_finding_on_one_service_does_not_back_a_claim_about_another_in_the_same_clause(self):
+    ftp = {"severity": "HIGH", "confidence": "certain", "title": "FTP allows anonymous access",
+           "affected_assets": [{"host": "h", "port": 21}]}
+    for text in ("FTP allows anonymous access, and HTTPS authentication was bypassed.",
+                 "FTP allows anonymous access and attackers compromised the HTTPS service.",
+                 "FTP was compromised and port 443 was compromised."):
+      with self.subTest(text=text):
+        self.assertIn("unsupported_compromise_claim", self._codes(text, ftp))
+    for text in ("FTP allows anonymous access, and HTTPS is exposed, so the host was compromised.",
+                 "FTP allows anonymous access and was compromised.",
+                 "The server was compromised through anonymous FTP, and HTTPS is also exposed.",
+                 "Anonymous access on port 21 and HTTPS exposure mean FTP was compromised."):
+      with self.subTest(text=text):
+        self.assertNotIn("unsupported_compromise_claim", self._codes(text, ftp))
+
   def test_portless_compromise_claim_is_rejected(self):
     self.assertIn("unsupported_compromise_claim", self._codes("The host is compromised.", self.SSH_DEFAULT))
 
