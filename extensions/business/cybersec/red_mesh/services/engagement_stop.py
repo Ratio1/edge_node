@@ -19,6 +19,9 @@ from .reconciliation import _matched_live_progress, _safe_int
 STOP_ALL_REASON = "engagement_stop_all"
 STOP_ALL_READ_SECONDS = 15
 STOP_ALL_OVERDUE_SECONDS = 60
+# How long an engagement row must stay missing before it counts as ended. As long as the grace a real end gets
+# (`ENGAGEMENT_END_GRACE_SECONDS`): a halt cannot be undone, and replication after an activation may be slow.
+ENGAGEMENT_MISSING_CONFIRM_SECONDS = 300
 
 
 def _job_repo(owner):
@@ -31,6 +34,25 @@ def _engagement_ref(job_specs):
   if not isinstance(binding, dict) or not binding.get("tenant_id") or not binding.get("engagement_id"):
     return None
   return binding["tenant_id"], binding["engagement_id"]
+
+
+def confirmed_end(owner, ref, reason):
+  """`reason`, except that `engagement_not_found` stays unknown (None) until reads of this node have found the row
+  missing for `ENGAGEMENT_MISSING_CONFIRM_SECONDS`: ChainStore also answers None for a failed read and for a row
+  not replicated here yet. A read that finds the row, or a silence as long as the window, starts it over.
+  """
+  missing = getattr(owner, "_engagement_missing", None)
+  if not isinstance(missing, dict):
+    missing = owner._engagement_missing = {}
+  if reason != "engagement_not_found":
+    missing.pop(ref, None)
+    return reason
+  now = owner.time()
+  since, last = missing.get(ref, (now, now))
+  if now - last > ENGAGEMENT_MISSING_CONFIRM_SECONDS:
+    since = now
+  missing[ref] = (since, now)
+  return reason if now - since >= ENGAGEMENT_MISSING_CONFIRM_SECONDS else None
 
 
 def engagement_stop_state(owner, job_specs, *, fresh=False):
@@ -68,6 +90,7 @@ def engagement_stop_state(owner, job_specs, *, fresh=False):
       owner.P(f"[STOP-ALL] Engagement read for job {job_specs.get('job_id')} unavailable: {type(exc).__name__}",
               color='y')
     return entry["state"] if entry is not None else None
+  state = {**state, "ended": confirmed_end(owner, ref, state["ended"])}
   if entry is not None and entry["state"]["generation"] > state["generation"]:
     # A stale row replicated after a newer one does not undo a halt this node saw.
     state = {**state, "generation": entry["state"]["generation"], "stop_all_at": entry["state"]["stop_all_at"]}

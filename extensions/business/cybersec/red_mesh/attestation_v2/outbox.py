@@ -16,6 +16,7 @@ from .sink import SinkDuplicate, SinkReverted, SinkUnmapped
 
 QUEUED, SENT, ANCHORED, FAILED = "queued", "sent", "anchored", "failed"
 ERASABLE = (QUEUED, SENT, FAILED)  # statuses whose row an account erasure removes: not on chain as far as we know
+BACKFILLED = "backfilled"  # row metadata: the backfill action wrote it, so it is sent in the previewed order
 MISMATCH = "mismatch"  # read-only: an anchor whose body names another file than the item shown with it
 _HASH_HEX = re.compile(r"[0-9a-f]{64}")
 # Owner ruling 2026-12-21: an event that names a stored file is attested by that file's SHA-256, so anyone checks it
@@ -250,6 +251,7 @@ def anchor_event(owner, *, tenant_id, event_key, subject_id, category, event_typ
       "category": codes_[0], "event_type": codes_[1], "item_type": codes_[2],
       "account_id": account_id, "created_at": int(_utc(occurred_at).timestamp()),
       "stored_at": stored, **({ANCHORED_LATER: True} if later or time.time() - stored > LATE_SECONDS else {}),
+      **({BACKFILLED: True} if later else {}),
       **({"display": display} if display is not None else {}),
       **({"content_sha256": content} if content else {})})
   except Exception:
@@ -366,14 +368,22 @@ def read_body(owner, tenant_id, event_key):
 def drain(owner, sink, keep_going=None):
   """One drain tick over every row of the deployment; returns the rows it changed. Any node may run it: a row sent
   twice is a `SinkDuplicate`, confirmed, never sent again. `keep_going()`, asked before each row, stops the drain
-  when it returns False (the sender lost its lease). A queued row inside its retry wait is skipped."""
+  when it returns False (the sender lost its lease). Rows go oldest first (the backfill preview's order). A queued
+  row inside its retry wait is skipped; when the backfill wrote it, so is every queued backfill row after it, until it
+  is sent or fails for good."""
   store = JobStateRepository(owner)
   changed, logged, unlogged = [], 0, 0
   lookups = [TX_LOOKUPS_PER_DRAIN]
-  listed = [row for row in store.list_all_attest().values() if _is_row(row)]
+  listed = sorted((row for row in store.list_all_attest().values() if _is_row(row)),
+                  key=lambda row: (row.get("created_at") or 0, row["tenant_id"], row["event_key"]))
+  held = False
   for row in listed:
     if row["status"] in (QUEUED, SENT) or _needs_file_hash(row) or (_lacks_tx(row) and lookups[0] > 0):
+      backfilled = row["status"] == QUEUED and row.get(BACKFILLED)
+      if backfilled and held:
+        continue
       if row["status"] == QUEUED and (row.get("retry_at") or 0) > time.time():
+        held = held or bool(backfilled)
         continue
       if keep_going is not None and not keep_going():
         break
@@ -382,7 +392,10 @@ def drain(owner, sink, keep_going=None):
         if _advance(store, sink, row, lookups, listed):
           changed.append(row)
       except Exception:  # CStore write timed out: the row stays as stored; a resend returns SinkDuplicate
+        held = held or bool(backfilled)
         continue
+      if backfilled and row["status"] == QUEUED and (row.get("retry_at") or 0) > time.time():  # this send failed
+        held = True
       if row.get("last_error") and (row["status"], row["last_error"]) != seen:
         if logged < LOG_LINES_PER_DRAIN:  # class name and public hash prefix only: never an RPC text or key
           owner.P(f"[ATTEST] anchor {row['hash'][:10]} (event type {row['event_type']}) {row['status']}: "

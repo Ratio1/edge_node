@@ -240,21 +240,58 @@ class TestPreviewAndRun(_BackfillCase):
 
       self.assertEqual(self.preview()["events"], [])
 
-  def test_a_write_that_fails_is_counted_the_rest_go_on_and_the_next_run_finishes(self):
+  def test_rows_are_sent_oldest_first_and_a_failed_send_holds_the_ones_after_it(self):
+    with before_anchoring():
+      tenant_id = self.plain_tenant()
+      for job, day in (("job-3", "22"), ("job-1", "20"), ("job-2", "21")):
+        self.signed_row(tenant_id, "%s:1:1" % job, uploaded_at="2026-12-%sT10:00:00+00:00" % day,
+                        sha256=job[-1] * 64)
+      keys = self.listed()
+      self.run_backfill()
+    rows = self.outbox(tenant_id)
+    hashes = [rows[key]["hash"] for key in keys]
+    stored = dict(self.store.data)
+    for field in sorted(stored, reverse=True):  # the listing comes in no useful order
+      self.store.data.pop(field)
+    self.store.data.update({field: stored[field] for field in sorted(stored, reverse=True)})
+
+    class Flaky(FakeAnchorSink):
+      tried, down = [], hashes[1]
+
+      def send(self, hash_hex, *codes):
+        self.tried.append(hash_hex)
+        if hash_hex == self.down:
+          raise ConnectionError("rpc")
+        return super().send(hash_hex, *codes)
+
+    sink = Flaky()
+    drain(self.plugin, sink)
+    drain(self.plugin, sink)  # the failed row waits for its retry: nothing overtakes it
+    self.assertEqual(sink.tried, hashes[:2])
+    self.assertEqual([self.outbox(tenant_id)[key]["status"] for key in keys[2:]], ["queued"] * len(keys[2:]))
+
+    sink.down = None
+    with patch.object(time, "time", lambda: 4_000_000_000):
+      drain(self.plugin, sink)
+    self.assertEqual(sink.tried, [hashes[0], hashes[1]] + hashes[1:])
+
+  def test_a_write_that_fails_stops_the_run_and_the_next_run_finishes(self):
     with before_anchoring():
       tenant_id = self.slots_tenant()
-      total = len(self.listed())
-      real = backfill.anchor_event
+      keys = self.listed()
+      real, failed = backfill.anchor_event, keys[1]
 
       def failing(owner, **kwargs):
-        if kwargs["item_type"] == "contract":
+        if kwargs["event_key"] == failed:
           raise AttestationStoreError("unconfirmed")
         return real(owner, **kwargs)
 
       with patch.object(backfill, "anchor_event", failing):
-        self.assertEqual(self.run_backfill(), {"total": total, "created": total - 1, "failed": 1, "running": False})
-      self.assertEqual(self.listed(), ["%s:c_1:activated:1" % tenant_id])
-      self.assertEqual(self.run_backfill()["created"], 1)
+        self.assertEqual(self.run_backfill(), {"total": len(keys), "created": 1, "failed": 1, "running": False,
+                                               "stoppedOnFailure": True})
+      self.assertEqual(self.listed(), keys[1:])  # nothing after the failed event was written
+      self.assertEqual(self.run_backfill(), {"total": len(keys) - 1, "created": len(keys) - 1, "failed": 0,
+                                             "running": False})
 
   def test_a_run_past_the_request_deadline_answers_running_and_refuses_another(self):
     release = threading.Event()
@@ -278,8 +315,8 @@ class TestPreviewAndRun(_BackfillCase):
       self.signed_row(tenant_id)
       before = self.preview()
       with self.unconfirmed_writes():
-        self.assertEqual(self.run_backfill()["failed"], before["total"])
-      self.assertEqual(len(self.outbox(tenant_id)), before["total"])  # every row landed on this node
+        self.assertEqual(self.run_backfill()["failed"], 1)
+      self.assertEqual(len(self.outbox(tenant_id)), 1)  # the row landed on this node
 
       self.assertEqual(self.preview(), before)
       self.assertEqual(self.run_backfill(), {"total": before["total"], "created": before["total"], "failed": 0,
