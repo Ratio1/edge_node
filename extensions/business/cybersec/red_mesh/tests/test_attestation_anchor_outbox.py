@@ -538,14 +538,19 @@ class TestOutbox(unittest.TestCase):
     self.assertFalse(any(row.get("duplicate") for row in self.rows().values()))
 
   def test_an_activation_whose_file_bytes_another_row_attested_is_anchored_as_a_duplicate(self):
-    self.sink.chain["ab" * 32] = ("agreement", "activated", "framework_agreement")
-    event(self.owner, category="agreement", event_type="activated", item_type="contract",
-          payload={"version": 1, "nodes": [], "document_sha256": "ab" * 32})
+    event(self.owner, event_key="fw", category="agreement", event_type="activated", item_type="framework_agreement",
+          payload={"parent_id": "c_1", "file_sha256": "ab" * 32})
     drain(self.owner, self.sink)
     self.sink.mine()
     drain(self.owner, self.sink)
+    first = self.rows()["t1\x1ffw"]
+    event(self.owner, category="agreement", event_type="activated", item_type="contract",
+          payload={"version": 1, "nodes": [], "document_sha256": "ab" * 32})
+    drain(self.owner, self.sink)
     row = self.rows()["t1\x1fk"]
-    self.assertEqual((row["status"], row["hash"], self.sink.sends), ("anchored", "ab" * 32, []))
+    self.assertEqual((row["status"], row["hash"], row["tx_hash"], row.get("duplicate"), len(self.sink.sends)),
+                     ("anchored", "ab" * 32, first["tx_hash"], True, 1))
+    self.assertNotIn("duplicate", first)
 
   def legacy_activation(self, key, **fields):
     """A contract activation as written when it was attested by its body hash."""

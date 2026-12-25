@@ -44,7 +44,7 @@ from .asset_fixture import pick
 from .signed_pdf_fixture import signed_variant
 from .test_engagement_drafts import SCHEDULE_PDF
 from .test_supporting_documents import PNG_A, PNG_B, PNG_C, _SupportingCase, b64
-from .test_tenant_contracts import SHARED_A, SHARED_C
+from .test_tenant_contracts import SHARED_A, SHARED_C, SIGNED_2
 from .test_tenant_drafts import TENANCY_HKEY, ok, refused
 
 PLUGIN = "extensions.business.cybersec.red_mesh.pentester_api_01"
@@ -259,7 +259,9 @@ class TestActivationAnchors(_AnchorCase):
     new_id = next(row["engagement_id"] for row in self.repo.list_engagements(tenant_id) if row["engagement_id"] != old_id)
     self.assertEqual(self.delta(tenant_id, before), sorted([
       (ACTIVATED, CONTRACT, "c_2"), (ACTIVATED, ENGAGEMENT, new_id), (REVOKED, ENGAGEMENT, old_id)]))
-    self.assertEqual(self.body(tenant_id, "%s:c_2:activated:2" % tenant_id)["payload"]["version"], 2)
+    amendment = self.body(tenant_id, "%s:c_2:activated:2" % tenant_id)["payload"]
+    self.assertEqual(amendment["version"], 2)
+    self.assertEqual(self.hash_of(tenant_id, "%s:c_2:activated:2" % tenant_id), hashlib.sha256(SIGNED_2).hexdigest())
     self.assertEqual(self.body(tenant_id, "%s:%s:revoked:1" % (tenant_id, old_id))["payload"],
                      {"depends_on": self.hash_of(tenant_id, old_key)})
     again = self.anchored(tenant_id)
