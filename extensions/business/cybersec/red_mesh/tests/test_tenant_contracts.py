@@ -16,6 +16,7 @@ from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick
+from .engagement_fixture import legacy_plugin_engagement
 from .contract_fixture import FakeDocumentStore, envelope
 from .test_engagement_drafts import COMPLETE
 from .test_tenant_draft_setup import OWN_NODE, _SetupCase
@@ -78,10 +79,11 @@ class _ContractSetCase(_SetupCase):
     return sorted((row["node_address"], row["mode"], row["active"]) for row in self.repo.list_node_assignments(tenant_id))
 
   def engagement(self, tenant_id, request_id=None, actor=None, **extra):
+    """An engagement from before RM-361: no signed pack. Where the creation matters, activate a draft."""
     asset = self.asset_in(tenant_id)
-    return self.plugin.create_engagement(actor or self.actor, tenant_id, request_id or str(uuid4()),
-                                         COMPLETE["display_name"], COMPLETE["valid_from"], COMPLETE["valid_until"],
-                                         COMPLETE["context"], [pick(asset)], **extra)
+    return legacy_plugin_engagement(self.plugin, actor or self.actor, tenant_id, request_id or str(uuid4()),
+                                    COMPLETE["display_name"], COMPLETE["valid_from"], COMPLETE["valid_until"],
+                                    COMPLETE["context"], [pick(asset)], **extra)
 
   def admission_service(self):
     """The launch gate's service with its clock pinned inside the `COMPLETE` engagement window."""
@@ -418,21 +420,12 @@ class TestInUseAndDelete(_ContractSetCase):
 
 
 class TestEngagementsPickAContract(_ContractSetCase):
-  def test_an_engagement_binds_to_the_picked_contract_and_replays(self):
+  def test_an_engagement_names_its_contract_and_one_outside_the_set_is_a_damaged_record(self):
     tenant_id, contract_id = self.second_contract_tenant()
     tenant = self.tenant_row(tenant_id)
-    request_id = str(uuid4())
-    second = ok(self, self.engagement(tenant_id, request_id, contract_id=contract_id))
+    second = ok(self, self.engagement(tenant_id, contract_id=contract_id))
     self.assertEqual(second["contractSha256"], tenant["contracts"][contract_id]["contract"]["sha256"])
     self.assertEqual(second["contractId"], contract_id)  # RM-248: the read names the contract
-    # Replays: the intent carries the pick only when it was sent.
-    self.assertEqual(ok(self, self.engagement(tenant_id, request_id, contract_id=contract_id))["replayed"], True)
-    refused(self, self.engagement(tenant_id, request_id), 409, "contract_superseded")
-    for label, bad in {"unknown": "c_9", "malformed": "two", "first id spelled": "c_01"}.items():
-      with self.subTest(label):
-        refused(self, self.engagement(tenant_id, contract_id=bad), 400, "contract_unknown")
-    # `c_1` spelled out is the default, and archived.
-    refused(self, self.engagement(tenant_id, contract_id="c_1"), 409, "contract_superseded")
     service = self.admission_service()
     self.store.grant("acme.admin", tenant_id)
     service.resolve_execution_admission(self.actor, tenant_id, second["engagementId"], "ea_1")
@@ -522,10 +515,8 @@ class TestRevisions(_ContractSetCase):
     self.assertEqual([(entry["contractId"], entry["supersedes"], entry["supersededBy"], entry["state"]) for entry in contracts],
                      [("c_1", None, second, "archived"), (second, "c_1", third, "archived"), (third, second, None, "active")])
     self.assertEqual(ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id))["superseded_by"], second)
-    # RM-249: the engagement on the replaced contract is flagged and cannot launch; a new one on it is refused.
+    # RM-249: the engagement on the replaced contract is flagged and cannot launch.
     self.assertIs(ok(self, self.plugin.get_engagement(self.actor, tenant_id, picked["engagementId"]))["engagement"]["contractArchived"], True)
-    refused(self, self.engagement(tenant_id), 409, "contract_superseded")
-    refused(self, self.engagement(tenant_id, contract_id=second), 409, "contract_superseded")
     on_third = ok(self, self.engagement(tenant_id, contract_id=third))
     self.assertEqual(on_third["contractSha256"], tenant["contracts"][third]["contract"]["sha256"])
     self.assertIs(on_third["contractArchived"], False)

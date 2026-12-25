@@ -3,7 +3,6 @@ in force; every other contract is archived and authorizes nothing (launch, a new
 end-stop), while the running pass itself is never refused. Real plugin endpoints, service and adapters."""
 import copy
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.tenancy.administration import AdministrationDenied
 
@@ -61,18 +60,10 @@ class TestContractInForce(_ContractSetCase):
     self.assertEqual([(entry["contractId"], entry["state"], entry["supersededBy"]) for entry in contracts],
                      [("c_1", "archived", second), (second, "archived", None), ("c_3", "active", None)])
     self.assertIs(ok(self, self.plugin.get_engagement(self.actor, tenant_id, on_second["engagementId"]))["engagement"]["contractArchived"], True)
-    refused(self, self.engagement(tenant_id, contract_id=second), 409, "contract_superseded")
     self.assertEqual(ok(self, self.engagement(tenant_id, contract_id="c_3"))["contractSha256"], "e" * 64)
     child = self.child(tenant_id)["engagement_draft_id"]
     refused(self, self.update_child(child, {"contract_id": second}), 409, "contract_superseded")
     ok(self, self.update_child(child, {"contract_id": "c_3"}))
-
-  def test_a_pick_is_part_of_the_intent_on_a_tenant_with_only_the_first_contract(self):
-    _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
-    request_id = str(uuid4())
-    ok(self, self.engagement(tenant_id, request_id))
-    self.assertIs(ok(self, self.engagement(tenant_id, request_id))["replayed"], True)
-    refused(self, self.engagement(tenant_id, request_id, contract_id="c_1"), 409, "conflict")
 
   def test_a_node_only_the_archived_contract_lists_reads_retired_and_is_released_by_hand(self):
     _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)

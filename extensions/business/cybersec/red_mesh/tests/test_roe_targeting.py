@@ -16,6 +16,7 @@ from extensions.business.cybersec.red_mesh.worker import transport_guard
 from extensions.business.cybersec.red_mesh.tenancy.administration import AdministrationDenied
 from . import test_tenant_engagements as engagements
 from .asset_fixture import pick
+from .engagement_fixture import legacy_plugin_engagement
 from .test_engagement_drafts import COMPLETE, _EngagementDraftCase, ok, refused
 from .test_engagement_record import ENGAGEMENT, SHA_A, TENANT, document, record
 
@@ -392,17 +393,6 @@ class TestEngagementRoeService(unittest.TestCase):
     defaults = self.roe(exclusions={"hosts": []}, window_tz="UTC", declared_source_ips=[])["data"]
     self.assertFalse({"exclusions", "windowTz", "declaredSourceIps"} & set(defaults))
 
-  def test_refusals(self):
-    for changes, error in (({"exclusions": {"hosts": ["bad host"]}}, "exclusions_invalid"),
-                           ({"window_tz": "Etc/UTC"}, "window_tz_invalid"),
-                           ({"window_tz": "Europe/Bucharest", "valid_from": "2026-03-29T03:30:00",
-                             "valid_until": "2026-10-31T00:00:00Z"}, "window_local_time_invalid"),
-                           ({"declared_source_ips": ["10.0.0.1"]}, "declared_source_ips_invalid"),
-                           # The fixture's network asset is 192.0.2.10.
-                           ({"exclusions": {"cidrs": ["192.0.2.0/24"]}}, "asset_excluded")):
-      with self.subTest(error=error):
-        self.refused(self.roe(**changes), 400, error)
-
   def test_a_conditional_asset_is_listed_and_refused_at_launch_while_the_others_launch(self):
     created = self.roe(assets=[pick(self.net, conditional=True), pick(self.web), pick(self.model)])["data"]
     self.assertEqual([entry.get("conditional", False) for entry in created["assets"]], [True, False, False])
@@ -677,8 +667,8 @@ class TestConditionalReplacement(_EngagementDraftCase):
     super().setUp()
     _, self.tenant_id = self.active_tenant()
     self.asset = self.asset_in(self.tenant_id)
-    self.old_id = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
+    self.old_id = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
       COMPLETE["context"], [pick(self.asset, conditional=True)], []))["engagementId"]
 
   def replacement(self, entry):

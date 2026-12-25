@@ -7,6 +7,7 @@ from extensions.business.cybersec.red_mesh.tenancy.administration import Adminis
 
 from .asset_fixture import pick, register_asset
 from .contract_fixture import CONTRACT_PDF, CONTRACT_SHA256, LEGAL
+from .engagement_fixture import legacy_engagement
 
 from . import test_tenant_engagements as engagements
 
@@ -76,7 +77,8 @@ class TestTenantEngagementLaunch(unittest.TestCase):
     facts = lambda asset: self.admit(asset=asset, engagement_id=created["engagementId"]).to_dict()["engagement"]
     self.assertEqual([facts(asset)["allow_unauthenticated"] for asset in ("ea_1", "ea_2", "ea_3")], [False, True, False])
 
-  def test_an_engagement_without_consents_names_none(self):
+  def test_an_engagement_stored_without_a_signed_pack_launches_on_the_contract_and_names_no_consent(self):
+    # RM-361: only creation asks for a pack; an engagement from before the rule is not refused.
     self.request = str(uuid4())
     bare = self.create(documents=[])["data"]
     authorization = self.admit(engagement_id=bare["engagementId"]).to_dict()["engagement"]["authorization"]
@@ -256,7 +258,7 @@ class TestTenantEngagementLaunch(unittest.TestCase):
   def test_an_engagement_of_another_tenant_is_not_found(self):
     other = self.new_tenant("other", contract=True)
     self.request = str(uuid4())
-    foreign = self.service.create_engagement(**self.fields(tenant_id=other))
+    foreign = legacy_engagement(self.service, **self.fields(tenant_id=other))
     self.assertTrue(foreign["success"], foreign)
     self.denied(404, "engagement_not_found", engagement_id=foreign["data"]["engagementId"])
 

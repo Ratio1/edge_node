@@ -22,6 +22,7 @@ from extensions.business.cybersec.red_mesh.services.engagement_ledger_store impo
 from extensions.business.cybersec.red_mesh.services.finalization import maybe_finalize_pass
 
 from .asset_fixture import pick, register_asset
+from .engagement_fixture import legacy_plugin_engagement
 from .contract_fixture import install_contract
 from .signed_pdf_fixture import signed_variant
 from .test_tenant_execution_finalization import FinalizationOwner, MemoryArtifacts, execution_binding
@@ -761,9 +762,9 @@ class _EngagementPlugin(unittest.TestCase):
     self.storage.grant("initial2", other)
     self.assertTrue(self.plugin.activate_tenant(self.actor, request)["success"])
     asset = register_asset(self.plugin, self.actor, other, {"kind": "network", "address": "192.0.2.10"})
-    created = self.plugin.create_engagement(self.actor, other, request_id or str(uuid4()), "Other",
-                                            "2026-10-01T00:00:00Z", "2027-10-01T00:00:00Z",
-                                            {"client_name": "Other"}, [pick(asset)], [])
+    created = legacy_plugin_engagement(self.plugin, self.actor, other, request_id or str(uuid4()), "Other",
+                                       "2026-10-01T00:00:00Z", "2027-10-01T00:00:00Z",
+                                       {"client_name": "Other"}, [pick(asset)], [])
     self.assertTrue(created["success"], created)
     return other, created["data"]["engagementId"]
 
@@ -911,10 +912,10 @@ class TestListEngagementFindings(_EngagementPlugin):
     self.record(net("J", 1, 1, [F]))
     before = self.fields()
     asset = self.plugin.get_engagement(self.actor, self.tenant, self.engagement)["data"]["engagement"]["assets"][0]
-    successor = self.plugin.create_engagement(
-      self.actor, self.tenant, str(uuid4()), "Q4 bis", "2026-10-01T00:00:00Z", "2027-10-01T00:00:00Z",
+    successor = legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant, str(uuid4()), "Q4 bis", "2026-10-01T00:00:00Z", "2027-10-01T00:00:00Z",
       {"client_name": "Example"}, [pick(asset["assetId"])], [self.upload("Rules v2", raw=signed_variant("v2"))])
-    # RM-248: a replacement goes through an engagement draft; a new engagement plus the revoke stands in here.
+    # RM-248: a replacement goes through an engagement draft; a second engagement plus the revoke stands in here.
     self.assertTrue(successor["success"], successor)
     self.assertTrue(self.plugin.revoke_engagement(self.actor, self.tenant, self.engagement, "replaced")["success"])
     self.assertEqual(self.fields(), before)

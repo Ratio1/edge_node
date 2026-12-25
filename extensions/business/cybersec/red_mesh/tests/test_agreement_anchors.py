@@ -8,7 +8,7 @@ Transition matrix (new anchors per path; event / item codes, `p` parent, `d` doc
 | path                                              | anchors                                              |
 |---------------------------------------------------|------------------------------------------------------|
 | activate_tenant, first contract                   | 1/1 c_1 (p); 1/3 and 1/4 for its two slots (d)       |
-| create_engagement, direct                         | 1/2 (p); 1/7 other, 1/6 consent, 1/7 agreement (d)   |
+| engagement stored before RM-361, no signed pack   | 1/2 (p); 1/7 other, 1/6 consent, 1/7 agreement (d)   |
 | activate_engagement_draft (signed + generated)    | 1/2 (p, sent as the signed pack's SHA-256)           |
 | activate_tenant_contract, amendment + one move    | 1/1 c_2 (p); 1/2 new engagement; 3/2 old (revoke)    |
 | amendment refused (engagements_to_move)           | none                                                 |
@@ -189,7 +189,7 @@ class TestActivationAnchors(_AnchorCase):
     self.assertEqual(self.anchored(tenant_id), sorted([
       (ACTIVATED, CONTRACT, "c_1"), (ACTIVATED, ENGAGEMENT, engagement_id), (REVOKED, ENGAGEMENT, engagement_id)]))
 
-  def test_first_contract_its_slots_and_a_direct_engagement_anchor_once_with_the_contract_payloads(self):
+  def test_first_contract_its_slots_and_an_engagement_without_a_pack_anchor_once_with_the_contract_payloads(self):
     tenant_id = self.slots_tenant()
     contract = self.tenant_row(tenant_id)["contract"]
     self.assertEqual(self.anchored(tenant_id), sorted([
@@ -220,16 +220,16 @@ class TestActivationAnchors(_AnchorCase):
     tenant_id, _, _ = self.tenant_with_engagement()
     before = self.anchored(tenant_id)
     self.ready_contract(tenant_id, [SHARED_C])  # create, plan, generate, sign
-    self.signed_draft(tenant_id, [PNG_A])
+    draft_id = self.signed_draft(tenant_id, [PNG_A])
     self.assertEqual(self.anchored(tenant_id), before)
-    request_id, created = str(uuid4()), None
-    created = ok(self, self.engagement(tenant_id, request_id=request_id))
+    created = ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
     after = self.anchored(tenant_id)
     bodies = len(self.r1fs.bodies)
     for _ in range(2):
-      self.assertTrue(ok(self, self.engagement(tenant_id, request_id=request_id))["replayed"])
+      self.assertTrue(ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))["replayed"])
     self.assertEqual((self.anchored(tenant_id), len(self.r1fs.bodies)), (after, bodies))
-    self.assertEqual(self.delta(tenant_id, before), [(ACTIVATED, ENGAGEMENT, created["engagementId"])])
+    self.assertEqual(self.delta(tenant_id, before), sorted([
+      (ACTIVATED, ENGAGEMENT, created["engagementId"]), (ACTIVATED, OTHER, "ed_2")]))
 
   def test_an_engagement_draft_anchors_its_signed_pack_inside_the_engagement_and_never_the_generated_one(self):
     tenant_id = self.plain_tenant()
@@ -278,14 +278,13 @@ class TestActivationAnchors(_AnchorCase):
     self.assertEqual(len(payload["signer"]), 2)
 
 
-  def test_a_signed_document_whose_envelope_cannot_be_read_answers_503_never_success_until_a_retry_can_read_it(self):
+  def test_a_signed_document_whose_envelope_cannot_be_read_answers_503_never_success_until_a_later_pass_can_read_it(self):
     tenant_id = self.plain_tenant()
     ref = self.upload_document(tenant_id, "agreement", "Letter", signed_variant("letter"))
-    request_id = str(uuid4())
     real_get, reads = self.documents.get, []
     unreadable = lambda key: None if key == ref and reads.append(key) is None and len(reads) > 1 else real_get(key)
     self.documents.get = unreadable  # read once to bind it, then R1FS cannot read it
-    refused(self, self.engagement(tenant_id, request_id=request_id, document_refs=[ref]), 503, "unavailable")
+    refused(self, self.engagement(tenant_id, document_refs=[ref]), 503, "unavailable")
     engagement_id = self.repo.list_engagements(tenant_id)[0]["engagement_id"]  # committed before the anchors
     key = "%s:ed_1:activated:1" % engagement_id
     self.assertNotIn(key, self.keys(tenant_id))  # not anchored as unsigned
@@ -293,7 +292,7 @@ class TestActivationAnchors(_AnchorCase):
     self.plugin._anchor_all_agreements()  # the loop cannot either
     self.assertNotIn(key, self.keys(tenant_id))
     self.documents.get = real_get
-    self.assertTrue(ok(self, self.engagement(tenant_id, request_id=request_id, document_refs=[ref]))["replayed"])
+    self.plugin._anchor_all_agreements()
     self.assertTrue(self.body(tenant_id, key)["payload"]["signer"])
 
   def test_a_user_document_cannot_take_the_title_of_the_signed_or_the_generated_pack(self):
@@ -308,23 +307,6 @@ class TestActivationAnchors(_AnchorCase):
         refused(self, self.add_to_draft(open_draft, raw, kind, title), 400, "document_invalid")
         refused(self, self.add(tenant_id, engagement_id, raw, kind=kind, title=title), 400, "document_invalid")
     self.assertEqual(len(self.documents.puts), puts)  # nothing was stored
-
-
-  def test_a_stored_envelope_with_a_reserved_title_cannot_be_bound_to_a_new_engagement_but_a_replay_is_unchanged(self):
-    tenant_id = self.plain_tenant()
-    ref = self.upload_document(tenant_id, "other", "Scope letter")
-    self.documents.envelopes[ref] = {**self.documents.envelopes[ref], "title": "Engagement pack"}  # stored before the title was reserved
-    request_id = str(uuid4())
-    with patch.object(engagement_drafts, "RESERVED_TITLES", ()):  # the engagement as it was created before the upgrade
-      created = ok(self, self.engagement(tenant_id, request_id=request_id, document_refs=[ref]))
-    for title in engagement_drafts.RESERVED_TITLES:
-      self.documents.envelopes[ref] = {**self.documents.envelopes[ref], "title": title}
-      before = (self.outbox(tenant_id), len(self.repo.list_engagements(tenant_id)))
-      refused(self, self.engagement(tenant_id, document_refs=[ref]), 400, "document_invalid")
-      self.assertEqual((self.outbox(tenant_id), len(self.repo.list_engagements(tenant_id))), before)
-    self.documents.envelopes[ref] = {**self.documents.envelopes[ref], "title": "Engagement pack"}
-    replayed = ok(self, self.engagement(tenant_id, request_id=request_id, document_refs=[ref]))
-    self.assertEqual((replayed["replayed"], replayed["engagementId"]), (True, created["engagementId"]))
 
 
 class TestLifecycleGuards(_AnchorCase):
@@ -626,9 +608,6 @@ class TestLifecycleAnchors(_AnchorCase):
       tenant_id = self.plain_tenant()
       draft_id = self.ready_child(tenant_id)
       return tenant_id, lambda: self.plugin.activate_engagement_draft(self.actor, draft_id)
-    def create_engagement():
-      tenant_id, request_id = self.plain_tenant(), str(uuid4())
-      return tenant_id, lambda: self.engagement(tenant_id, request_id=request_id)
     def supporting(withdraw):
       def setup():
         tenant_id, engagement_id, _ = self.tenant_with_engagement()
@@ -639,7 +618,7 @@ class TestLifecycleAnchors(_AnchorCase):
         return tenant_id, lambda: self.add(tenant_id, engagement_id, PNG_A, request_id=request_id)
       return setup
     return {"activate_tenant": activate_tenant, "activate_tenant_contract": activate_contract,
-            "activate_engagement_draft": activate_engagement_draft, "create_engagement": create_engagement,
+            "activate_engagement_draft": activate_engagement_draft,
             "revoke_engagement": lifecycle("revoke_engagement"), "suspend_engagement": lifecycle("suspend_engagement"),
             "resume_engagement": lifecycle("resume_engagement"), "stop_engagement_jobs": stop_all,
             "add_supporting_document": supporting(False), "withdraw_supporting_document": supporting(True)}
@@ -806,21 +785,21 @@ class TestLifecycleAnchors(_AnchorCase):
 
   def test_a_crash_after_the_first_of_several_anchors_is_finished_by_a_replay_without_doubling(self):
     tenant_id = self.plain_tenant()
-    before, request_id = self.anchored(tenant_id), str(uuid4())
-    refs = [self.upload_document(tenant_id, "other", "A", PNG_A), self.upload_document(tenant_id, "other", "B", PNG_B)]
+    before = self.anchored(tenant_id)
+    draft_id = self.signed_draft(tenant_id, [PNG_A, PNG_B])
     bodies = len(self.r1fs.bodies)
 
     def crash_on_second(owner, **kwargs):
-      if kwargs["event_key"].endswith(":ed_1:activated:1"):
+      if kwargs["event_key"].endswith(":ed_2:activated:1"):
         raise _Crash()  # not an `Exception`: the node dies here, nothing can catch it and continue
       return anchor_event(owner, **kwargs)
     with patch(PLUGIN + ".anchor_event", crash_on_second), self.assertRaises(_Crash):
-      self.engagement(tenant_id, request_id=request_id, document_refs=refs)
+      self.plugin.activate_engagement_draft(self.actor, draft_id)
     self.assertEqual(len(self.delta(tenant_id, before)), 1)  # the engagement row is committed, one of three anchors exists
-    replayed = ok(self, self.engagement(tenant_id, request_id=request_id, document_refs=refs))
+    replayed = ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
     self.assertTrue(replayed["replayed"])
     self.assertEqual(self.delta(tenant_id, before), sorted([
-      (ACTIVATED, ENGAGEMENT, replayed["engagementId"]), (ACTIVATED, OTHER, "ed_1"), (ACTIVATED, OTHER, "ed_2")]))
+      (ACTIVATED, ENGAGEMENT, replayed["engagementId"]), (ACTIVATED, OTHER, "ed_2"), (ACTIVATED, OTHER, "ed_3")]))
     self.assertEqual(len(self.r1fs.bodies), bodies + 3)  # nothing re-anchored: one body per event
     self.assertEqual({row["status"] for row in self.outbox(tenant_id).values()}, {"queued"})  # phase 1 hands nothing to the sender
 
@@ -1275,12 +1254,12 @@ class TestAnchorInputsAndScope(_AnchorCase):
     other = activated["data"]["tenantId"]
     amended = self.plain_tenant()
     replies = [activated, self.plugin.activate_engagement_draft(self.actor, self.ready_child(other)),
-               self.engagement(other), self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"),
+               self.plugin.revoke_engagement(self.actor, tenant_id, engagement_id, "done"),
                self.activate_contract(amended, self.ready_contract(amended, [SHARED_C]))]
-    replies += [self.plugin.suspend_engagement(self.actor, other, ok(self, replies[2])["engagementId"], "why"),
+    replies += [self.plugin.suspend_engagement(self.actor, other, replies[1]["data"]["engagementId"], "why"),
                 self.plugin.get_engagement(self.actor, tenant_id, engagement_id),
                 self.plugin.list_engagements(self.actor, tenant_id)]
-    self.assertEqual([(reply["success"], reply.get("anchorStatus")) for reply in replies], [(True, "disabled")] * 8)
+    self.assertEqual([(reply["success"], reply.get("anchorStatus")) for reply in replies], [(True, "disabled")] * 7)
     shown = [view["anchor"]["status"] for reply in replies for view in
              [reply["data"].get("engagement", reply["data"])] + reply["data"].get("engagements", []) if "anchor" in view]
     self.assertTrue(shown and set(shown) == {"disabled"})  # no engagement view promises an anchor, whatever its row

@@ -1402,7 +1402,7 @@ class TenantAdministrationService:
 
   @staticmethod
   def _tenant_contract_sha256(tenant, contract_id=None):
-    """RM-107: the tenant contract is the permission an engagement extends, so it must exist.
+    """RM-107: the tenant contract is the basis of an engagement, so it must exist.
     Tenants created before contracts were required keep `contract: null` and create no engagement.
     RM-133: with `contract_id`, that contract of the tenant (`c_1` or a `contracts[*]` block); an id
     the tenant does not hold, or a malformed one, is `contract_unknown`."""
@@ -1459,27 +1459,18 @@ class TenantAdministrationService:
     return entries
 
   @_endpoint
-  def authorize_engagement_create(self, actor, tenant_id, contract_id=None, pick=False):
-    """The plugin reads the documents outside this lock, and only after this check. Refusing a
-    tenant without a contract here spares the uploads and the document reads. RM-133: with `pick`,
-    the contract the creation names (`contract_id`, `c_1` when absent) must be one the tenant holds
-    and nobody replaced; an upload, made before the pick is known, needs only a contract."""
+  def authorize_engagement_create(self, actor, tenant_id):
+    """The plugin stores an uploaded document outside this lock, and only after this check."""
     tenant, account = self._authorized_tenant(actor, tenant_id, "engagements:create")
-    if pick:
-      if self._pending_pick(tenant_id, None if contract_id in (None, "") else contract_id):
-        raise AdministrationDenied(409, "contract_not_active")
-      self._tenant_contract_sha256(tenant, None if contract_id in (None, "") else contract_id)
-    elif tenant.get("contract") is None:
+    if tenant.get("contract") is None:
       raise AdministrationDenied(400, "contract_required")
     return {"accountId": account.account_id}
 
   @staticmethod
   def _engagement_request(display_name, valid_from, valid_until, context, assets,
-                          documents, supersedes, creator, contract_id=None, roe=None):
-    """The request as sent, normalized without any store read: the replay intent. RM-109 phase 4:
-    `creator` None skips the uploader rule (an engagement draft's packs are checked for the platform
-    role instead, by `activate_engagement_draft`). RM-133: `contract_id` enters the intent only when
-    it was sent, so a request made before the pick existed replays unchanged. RM-165: `roe` holds the
+                          documents, supersedes, roe=None):
+    """The draft's content, normalized without any store read: the creation intent. The documents' uploaders
+    are checked for the platform role by `activate_engagement_draft`. RM-165: `roe` holds the
     engagement-level `exclusions`, `window_tz` and `declared_source_ips` as sent; each enters the intent only
     when not its default, and the window may be local time in `window_tz` (the intent holds the UTC instants)."""
     try:
@@ -1495,19 +1486,16 @@ class TenantAdministrationService:
               "declared_source_ips": normalize_declared_source_ips(roe.get("declared_source_ips"))}
     except EngagementInvalid as exc:
       raise AdministrationDenied(400, exc.code) from None
-    # The plugin verified every document; the uploader rule is re-checked here (phase-1 precedent).
+    # The plugin verified every document.
     # The same file twice under one kind is refused: its hash says nothing the first entry did not.
     # RM-128: across kinds it is allowed, so the generated pack (`other`) may be the signed copy.
     if (not isinstance(documents, list) or len(documents) > MAX_ENGAGEMENT_DOCUMENTS
-        or any(not valid_doc_ref(document, labels=True)
-               or (creator is not None and document["uploaded_by"] != creator)
-               for document in documents)
+        or any(not valid_doc_ref(document, labels=True) for document in documents)
         or len({(document["kind"], document["sha256"]) for document in documents}) != len(documents)):
       raise AdministrationDenied(400, "document_invalid")
     if supersedes is not None and not valid_engagement_id(supersedes):
       raise AdministrationDenied(400, "supersedes_invalid")
-    # RM-125 phase 2b: only the request form `{asset_id}`, so the replay intent
-    # needs no store read; `_engagement_assets` copies the asset rows at write time, after the replay.
+    # RM-125 phase 2b: only the request form `{asset_id}`, so the intent needs no store read.
     try:
       # RM-277: each entry's scope is the shape only; the ids are checked against its kind once the assets are copied.
       assets = normalize_asset_requests(assets)
@@ -1518,49 +1506,14 @@ class TenantAdministrationService:
             "documents": [[document[key] for key in ("kind", "sha256", "title", "comment")]
                           for document in documents],
             "supersedes": supersedes, "assets": assets,
-            **({"contract_id": contract_id} if contract_id is not None else {}),
             **{key: value for key, value in keys.items() if value is not None}}
 
   @_endpoint
-  def create_engagement(self, actor, tenant_id, request_id, display_name, valid_from,
-                        valid_until, context, assets, documents=None, supersedes=None, contract_id=None,
-                        exclusions=None, window_tz=None, declared_source_ips=None):
-    """`documents` are the references `services.engagement_documents.resolve_engagement_document`
-    verified outside this lock, in the order they are numbered (`ed_1`, `ed_2`, ...). RM-133:
-    `contract_id` picks one of the tenant's contracts; absent, `c_1` as before. RM-248: a replacement
-    (`supersedes`) goes through an engagement draft and its signed pack, never this call."""
-    tenant, account = self._authorized_tenant(actor, tenant_id, "engagements:create")
-    if supersedes is not None:
-      raise AdministrationDenied(400, "supersedes_via_draft")
-    contract_id = None if contract_id in (None, "") else contract_id
-    if self._pending_pick(tenant_id, contract_id):
-      raise AdministrationDenied(409, "contract_not_active")
-    contract_sha256 = self._tenant_contract_sha256(tenant, contract_id)
-    request_id = _request_id(request_id)
-    engagement_id = engagement_id_for(request_id)
-    documents = [] if documents is None else documents
-    request = self._engagement_request(
-      display_name, valid_from, valid_until, context, assets, documents,
-      supersedes, account.account_id, contract_id,
-      roe={"exclusions": exclusions, "window_tz": window_tz, "declared_source_ips": declared_source_ips})
-    record = self._engagement_record(account, tenant_id, request_id, request, contract_sha256, documents, supersedes)
-    # Replay is decided on the request alone.
-    existing = self.store.get("engagement", tenant_id, engagement_id)
-    if existing is not None:
-      if (existing["create_intent_digest"] != record["create_intent_digest"]
-          or existing["created_by"] != account.account_id):
-        raise AdministrationDenied(409, "conflict")
-      return {**self._engagement_row(existing, tenant), "replayed": True}
-    if any(engagement_drafts.reserved_title(document.get("title")) for document in documents):
-      raise AdministrationDenied(400, "document_invalid")  # a user document never takes a pack title; an existing engagement replays above
-    stored = self._engagement_assets(request["assets"], {"tenant_id": tenant_id})
-    self._roe_checked(assets, stored)
-    self._exclusions_checked(stored, request.get("exclusions"))
-    record = self._with_assets(record, stored)
-    self.store.put("engagement", tenant_id, engagement_id, record=record)
-    # `replayed` says whether this call wrote, decided under the lock (the plugin audits on it).
-    return {**self._engagement_row(self.store.get("engagement", tenant_id, engagement_id), tenant),
-            "replayed": False}
+  def create_engagement(self, actor, tenant_id):
+    """RM-361: always refused. The tenant contract is the basis and the signed pack is the permission, so only
+    `activate_engagement_draft` writes an engagement. A caller who may not create one keeps that refusal."""
+    self._authorized_tenant(actor, tenant_id, "engagements:create")
+    raise AdministrationDenied(400, "engagement_via_draft")
 
   def _engagement_assets(self, requests, parent, kept=()):
     """RM-125 phase 2b: the stored entries for normalized request entries, each copied from the
@@ -1600,12 +1553,12 @@ class TenantAdministrationService:
     return {**record, "assets": assets, "engagement_hash": engagement_hash({**record, "assets": assets})}
 
   def _engagement_record(self, account, tenant_id, request_id, request, contract_sha256, documents, supersedes,
-                         created_at=None):
+                         created_at):
     """The stored row of a new engagement, hashed; `request` is `_engagement_request`'s answer and
-    `documents` the verified references in the order they are numbered. `created_at` is a stored time the
-    event fixes (a draft's), so two writers of one activation write one row; None: this writer's clock. With
-    `created_at`, `committed_at` (outside the hash) is this writer's clock: it decides whether the activation is
-    anchored (RM-339), the draft's time stays the anchor's time."""
+    `documents` the verified references in the order they are numbered. `created_at` is the
+    draft's stored time, so two writers of one activation write one row. `committed_at` (outside the hash) is
+    this writer's clock: it decides whether the activation is anchored (RM-339), the draft's time stays the
+    anchor's time."""
     engagement_id = engagement_id_for(request_id)
     intent = {"namespace": self.store.namespace, "tenant_id": tenant_id, "engagement_id": engagement_id,
               "request_id": request_id, "created_by": account.account_id, "request": request}
@@ -1621,8 +1574,7 @@ class TenantAdministrationService:
       "assets": request["assets"],
       **{key: request[key] for key in ROE_RECORD_KEYS if key in request},
       "active": True, "created_by": account.account_id,
-      "created_at": created_at or datetime.now(timezone.utc).isoformat(),
-      **({"committed_at": datetime.now(timezone.utc).isoformat()} if created_at is not None else {}),
+      "created_at": created_at, "committed_at": datetime.now(timezone.utc).isoformat(),
       "create_intent_digest": canonical_digest(intent),
     }
     record["engagement_hash"] = engagement_hash(record)
@@ -3081,8 +3033,8 @@ class TenantAdministrationService:
 
   @staticmethod
   def _activated(engagement):
-    """True for an engagement row an activation wrote: only an activation binds the signed pack (a direct create
-    refuses its title), so a direct engagement whose request id is a draft's UUID is never that draft's."""
+    """True for an engagement row an activation wrote: only an activation binds the signed pack (a direct create,
+    before RM-361, refused its title), so a direct engagement whose request id is a draft's UUID is never that draft's."""
     return engagement is not None and any(document["kind"] == "agreement"
                                           and document["title"] == engagement_drafts.SIGNED_PACK_TITLE
                                           for document in engagement["documents"])
@@ -3770,7 +3722,7 @@ class TenantAdministrationService:
     pack slot; this method never reads the document store.
 
     In the contract's order: the parent must be a tenant (`parent_not_active`); an engagement
-    `en_<uuid>` already under it means an earlier call crashed after `create_engagement`, so the row
+    `en_<uuid>` already under it means an earlier call crashed after it wrote the engagement, so the row
     is deleted and the call answers `replayed`, whoever calls; otherwise the refs must still be the
     draft's, the draft complete, then the engagement is created from the draft alone with the signed
     pack as its `agreement` document and the generated pack, when there is one, as a second `other`
@@ -3862,7 +3814,7 @@ class TenantAdministrationService:
     packs += engagement_drafts.carried_refs(row)
     request = self._engagement_request(
       row["display_name"], row["valid_from"], row["valid_until"],
-      row["context"], engagement_drafts.asset_requests(row["assets"]), packs, supersedes, None,
+      row["context"], engagement_drafts.asset_requests(row["assets"]), packs, supersedes,
       roe=engagement_drafts.roe(row))
     if supersedes is not None:
       # RM-165: clearing a conditional flag needs a new `agreement` added to the draft; the signed pack is not one.
