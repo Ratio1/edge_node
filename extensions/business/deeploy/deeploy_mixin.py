@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from math import isfinite
+from secrets import token_urlsafe
 
 from naeural_core.constants import BASE_CT
 from naeural_core.main.net_mon import NetMonCt
@@ -38,18 +39,37 @@ from extensions.business.deeploy.selected_secrets import (
   materialized_selections,
   restore_per_node_response_shape,
   same_dynamic_structure,
+  saved_instance_identity,
   selected_leaf_paths,
   selected_value_paths,
 )
 
-from extensions.utils.memory_formatter import parse_memory_to_mb
-from extensions.business.container_apps.container_utils import validate_exposed_ports_origin_tls_options
+from extensions.business.deeploy.container_allocations import allocated_resources, legacy_stack_ram_witness, validate_native_limits
+from extensions.utils.memory_formatter import parse_memory_to_mb, size_bytes
+from extensions.business.container_apps.container_utils import (
+  CSTORE_AUTH_ENV_KEYS,
+  CSTORE_AUTH_SECRET_ENV_KEYS,
+  validate_exposed_ports_origin_tls_options,
+)
+from extensions.business.container_apps.runner_security import (
+  DEEPLOY_GENERATED_SEMAPHORE_WAITS as GENERATED_SEMAPHORE_WAITS,
+  RUNNER_SECURITY_FLAGS,
+  RUNNER_SECURITY_LEGACY_KEY,
+  RUNNER_SECURITY_VERSION,
+  RUNNER_SECURITY_VERSION_KEY,
+  edge_networking_enabled,
+  explicit_semaphore_wait_keys,
+  runner_uses_legacy_security,
+  semaphore_network_participants,
+  semaphore_wait_keys,
+)
 from extensions.utils.per_node_config import (
   CANONICAL_PER_NODE_CONFIG_KEY,
   PER_NODE_CONFIG_KEYS,
   PER_NODE_CONFIG_STRUCTURED_KEYS,
   deep_merge_config,
   iter_overlays as iter_per_node_overlays,
+  lookup_keys,
   normalize_config as normalize_per_node_config,
   overlay_for_node as per_node_overlay_for_node,
   validate_selectors as validate_per_node_selectors,
@@ -92,8 +112,8 @@ DEEPLOY_DAUTH_SECRET_PATH_SUFFIXES = (
   ("EXPOSED_PORTS", "*", "tunnel", "token"),
   ("VCS_DATA", "TOKEN"),
   ("CR_DATA", "PASSWORD"),
-  ("ENV", "R1EN_CSTORE_AUTH_SECRET"),
-  ("ENV", "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD"),
+  # A volume-sync set's secret: kept out of the stored pipeline even when a client sends no secret_paths for it.
+  ("ENV", "R1EN_SYNC_SECRET"),
   ("ENV", "CF_TUNNEL_TOKEN"),
   ("ENV", "CRDB_PASSWORD"),
   ("ENV", "CRDB_CA_CRT"),
@@ -149,6 +169,9 @@ COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS = (
   "CRDB_CLIENT_ROOT_CRT",
   "CRDB_CLIENT_ROOT_KEY",
 )
+COCKROACHDB_SLOT_SECRET_KEYS = ("CF_TUNNEL_TOKEN", *COCKROACHDB_CERT_ENV_KEYS, *COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS)
+COCKROACHDB_SLOT_ENV_KEYS = ("CRDB_NODE_ID", *COCKROACHDB_SLOT_SECRET_KEYS)
+COCKROACHDB_TOPOLOGY_ENV_KEYS = ("CRDB_NODE_COUNT", "CRDB_NUM_REPLICAS", "CRDB_NUM_VOTERS", "CRDB_HOSTNAMES", "CRDB_SECURE")
 COCKROACHDB_REQUIRED_AUTH_ENV_KEYS = (
   "CRDB_DATABASE",
   "CRDB_USER",
@@ -712,14 +735,31 @@ class _DeeployMixin:
 
 
   def _deeploy_wrapper_message(self, request_type, payload, hash_value):
-    """
-    Build the exact v3 Deeploy message signed by the dApp wallet flow.
+    """Build the exact v3 message shown and signed by the dApp wallet.
+
+    Parameters
+    ----------
+    request_type, payload, hash_value
+      Wallet domain, original request body and verified body digest.
+
+    Returns
+    -------
+    str
+      EIP-191 wallet message including the Force edit consequences when applicable.
+
+    Examples
+    --------
+    >>> oracle._deeploy_wrapper_message("force edit pipeline", {"job_id": 31}, digest)  # doctest: +SKIP
     """
     lines = [
       DEEPLOY_WRAPPER_HEADER,
       "",
       f"Request type: {request_type}",
     ]
+    if request_type == "force edit pipeline":
+      # Domain and plain language both distinguish Force edit from legacy repair signatures.
+      lines.append(f"Force edit for job {payload['job_id']}: A previous copy may still be running.")
+      lines.append("Local data may be lost. I am responsible for backup, migration, and recovery.")
 
     plugins = payload.get(DEEPLOY_KEYS.PLUGINS)
     if isinstance(plugins, list):
@@ -841,6 +881,7 @@ class _DeeployMixin:
     service_kind=None,
     cockroachdb_legacy_compat_contexts=None,
     full_target_nodes=None,
+    force_edit=False,
   ):
     """
     Build the exact create payload that will be sent to target nodes.
@@ -857,18 +898,16 @@ class _DeeployMixin:
       expected_service_kind=service_kind,
     )
     secure_config_nodes = full_target_nodes or nodes
-    self._prepare_managed_service_secure_config(
-      service_kind,
-      inputs,
-      secure_config_nodes,
-      cockroachdb_legacy_compat_contexts=cockroachdb_legacy_compat_contexts,
-    )
+    if not force_edit:
+      # Force edit already projected the authenticated slot bundles, including dAuth placeholders.
+      self._prepare_managed_service_secure_config(
+        service_kind,
+        inputs,
+        secure_config_nodes,
+        cockroachdb_legacy_compat_contexts=cockroachdb_legacy_compat_contexts,
+      )
     plugins = self.deeploy_prepare_plugins(inputs, app_id=app_id)
     self._validate_dependency_tree(inputs)
-    plugins = self._ensure_runner_cstore_auth_env(
-      app_id=app_id,
-      prepared_plugins=plugins,
-    )
     job_id = inputs.get(DEEPLOY_KEYS.JOB_ID, None)
     project_id = inputs.get(DEEPLOY_KEYS.PROJECT_ID, None)
     job_tags = inputs.get(DEEPLOY_KEYS.JOB_TAGS, [])
@@ -917,6 +956,9 @@ class _DeeployMixin:
     )
 
     detected_job_app_type = job_app_type or self.deeploy_detect_job_app_type(plugins)
+    if detected_job_app_type in (JOB_APP_TYPES.NATIVE, JOB_APP_TYPES.STACK) and inputs.get("node_res_req"):
+      # Keep the signed worker tier for lossless edits and recovery on subsequent revisions.
+      dct_deeploy_specs["node_res_req"] = self.deepcopy(inputs.get("node_res_req"))
     if detected_job_app_type in JOB_APP_TYPES_ALL:
       dct_deeploy_specs[DEEPLOY_KEYS.JOB_APP_TYPE] = detected_job_app_type
 
@@ -938,14 +980,7 @@ class _DeeployMixin:
         node_index = fallback_index
       # Nodes to peer with for CHAINSTORE
       nodes_to_peer = nodes
-      node_plugins = self.deepcopy(plugins)
-      if self._has_shmem_dynamic_env(node_plugins):
-        node_plugins = self._resolve_shmem_in_plugins(node_plugins, app_id)
-      node_plugins = self._autowire_native_container_semaphore(
-        app_id=app_id,
-        plugins=node_plugins,
-        job_app_type=detected_job_app_type,
-      )
+      node_plugins = self._resolve_deployment_semaphore_wiring(self.deepcopy(plugins), app_id, detected_job_app_type)
       self._validate_final_emitted_semaphore_keys(node_plugins)
       validation_plugins = self._materialize_plugins_for_node(
         plugins=node_plugins,
@@ -1034,12 +1069,6 @@ class _DeeployMixin:
     pipeline_kwargs = self.deepcopy(prepared_deploy_plan.get("pipeline_kwargs", {}))
     node_plugins_by_addr = prepared_deploy_plan.get("node_plugins_by_addr", {})
 
-    if enable_chainstore_response and not skip_response_key_reset:
-      self._reset_chainstore_response_keys(
-        prepared_response_keys,
-        context=f"create pipeline '{app_alias}'",
-      )
-
     if prepared_pipeline_configs is None:
       prepared_pipeline_configs = self._build_create_pipeline_configs(
         inputs=inputs,
@@ -1048,6 +1077,13 @@ class _DeeployMixin:
         app_type=app_type,
         owner=owner,
         prepared_deploy_plan=prepared_deploy_plan,
+      )
+      prepared_pipeline_configs = self._prepare_runner_storage_configs(prepared_pipeline_configs)
+
+    if enable_chainstore_response and not skip_response_key_reset:
+      self._reset_chainstore_response_keys(
+        prepared_response_keys,
+        context=f"create pipeline '{app_alias}'",
       )
 
     saved_pipeline = None
@@ -1106,15 +1142,50 @@ class _DeeployMixin:
     prior_bundle,
     prior_pipeline=None,
     current_identity_aliases=None,
+    allow_network_reset=False,
+    issue_cstore_auth=True,
   ):
-    """Redact exact command metadata and reconstruct its complete bundle."""
+    """Redact command metadata and reconstruct its complete secret bundle.
+
+    Parameters
+    ----------
+    job_id : str or int
+        Job whose configs will be sent to workers.
+    pipeline_configs : dict
+        Desired configs keyed by target worker address.
+    prior_bundle, prior_pipeline : dict or None
+        Previously authorized secret values and their saved configuration.
+    current_identity_aliases : dict or None
+        Approved mappings between a current replica and its previous identity.
+    allow_network_reset : bool
+        Treat an explicit null networking choice as Automatic on a settings edit.
+    issue_cstore_auth : bool
+        Permit fresh owner consent to establish a previously missing binding.
+
+    Returns
+    -------
+    tuple[dict, dict]
+        Redacted worker configs and a complete secret bundle.
+
+    Examples
+    --------
+    >>> coordinator._redact_pipeline_configs_and_build_secret_bundle(1, configs, bundle)  # doctest: +SKIP
+    """
     redacted_configs = {}
     merged_new_secrets = None
+    managed_secret_relocations = {}  # Only trusted preparation can record the source of a moved credential.
+    pipeline_configs = self._prepare_runner_storage_configs(
+      pipeline_configs, prior_pipeline, identity_aliases=current_identity_aliases,
+      allow_network_reset=allow_network_reset,
+      issue_cstore_auth=issue_cstore_auth, trusted_inputs=not issue_cstore_auth,
+      managed_secret_relocations=managed_secret_relocations,
+    )
     for node, pipeline in pipeline_configs.items():
       pipeline = self.deepcopy(pipeline)
       inherit_selections(
         pipeline, prior_pipeline, DEEPLOY_DAUTH_SECRET_PLACEHOLDER,
         identity_aliases=current_identity_aliases,
+        managed_secret_relocations=managed_secret_relocations.get(node),
       )
       redacted, new_secrets = self._extract_and_redact_deeploy_dauth_secrets(pipeline)
       redacted_configs[node] = redacted
@@ -1124,15 +1195,20 @@ class _DeeployMixin:
       )
     if not redacted_configs:
       raise ValueError("Cannot stage Deeploy metadata without target pipeline configs.")
-    representative = next(iter(redacted_configs.values()))
-    bundle = self._build_complete_dauth_job_secret_bundle(
-      job_id=job_id,
-      redacted_pipeline=representative,
-      new_job_secrets=merged_new_secrets,
-      prior_bundle=prior_bundle,
-      prior_pipeline=prior_pipeline,
-      current_identity_aliases=current_identity_aliases,
-    )
+    bundle = {"job_id": str(job_id), "job_secrets": {}}
+    for pipeline in redacted_configs.values():
+      # A credential needed only on one opt-in target may be absent from the representative config.
+      target_bundle = self._build_complete_dauth_job_secret_bundle(
+        job_id=job_id,
+        redacted_pipeline=pipeline,
+        new_job_secrets=merged_new_secrets,
+        prior_bundle=prior_bundle,
+        prior_pipeline=prior_pipeline,
+        current_identity_aliases=current_identity_aliases,
+      )
+      bundle["job_secrets"] = self._merge_deeploy_dauth_secret_fragments(
+        bundle["job_secrets"], target_bundle["job_secrets"], reject_conflicts=True,
+      )
     return redacted_configs, bundle
 
   def _reconcile_dauth_job_secrets(self, job_id, pipeline_configs, current_identity_aliases=None):
@@ -1336,13 +1412,7 @@ class _DeeployMixin:
         node_index = unique_nodes.index(addr)
       except ValueError:
         node_index = 0
-      if self._has_shmem_dynamic_env(node_plugins):
-        node_plugins = self._resolve_shmem_in_plugins(node_plugins, app_id)
-      node_plugins = self._autowire_native_container_semaphore(
-        app_id=app_id,
-        plugins=node_plugins,
-        job_app_type=detected_job_app_type,
-      )
+      node_plugins = self._resolve_deployment_semaphore_wiring(node_plugins, app_id, detected_job_app_type)
       self._validate_final_emitted_semaphore_keys(node_plugins)
       validation_plugins = self._materialize_plugins_for_node(
         plugins=node_plugins,
@@ -1386,6 +1456,7 @@ class _DeeployMixin:
         # endfor each plugin instance
       # endfor each plugin
 
+      self._prepare_node_runner_semaphore_waits({"PLUGINS": node_plugins}, addr)
       node_plugins_ready[addr] = node_plugins
     prepared_response_keys = self._normalize_chainstore_response_mapping(response_keys)
     if enable_chainstore_response:
@@ -1911,6 +1982,7 @@ class _DeeployMixin:
             pipeline_configs=prepared_pipeline_configs,
             prior_bundle=prior_bundle,
             prior_pipeline=pipeline,
+            issue_cstore_auth=False,  # Ownership reconciliation replays saved bindings or their absence.
           )
         )
         node_plugins_by_addr = prepared_deploy_plan.get("node_plugins_by_addr", {})
@@ -2013,11 +2085,18 @@ class _DeeployMixin:
       "response_keys": response_keys,
     }
 
-  def _gather_running_pipeline_context(self, owner, app_id=None, job_id=None):
+  def _gather_running_pipeline_context(self, owner, app_id=None, job_id=None, *, published_targets=None):
     """
     Collect information about currently running pipeline instances for a job/app.
 
     Ensures follow-up operations keep parity with the active deployment state.
+
+    Parameters
+    ----------
+    owner, app_id, job_id
+      Job scope for live instance discovery.
+    published_targets : list of str or None, optional
+      Exact signed placement used when an ordinary edit omits its targets after a reviewed handoff.
 
     Returns
     -------
@@ -2027,8 +2106,15 @@ class _DeeployMixin:
         'nodes': list[str],
         'deeploy_specs': dict | None,
       }
+
+    Examples
+    --------
+    >>> oracle._gather_running_pipeline_context(owner, 'app', 31)  # doctest: +SKIP
     """
-    discovered_instances = self._discover_plugin_instances(app_id=app_id, job_id=job_id, owner=owner)
+    discovered_instances = self._discover_plugin_instances(
+      app_id=app_id, job_id=job_id, owner=owner,
+      **({"target_nodes": published_targets} if published_targets is not None else {}),
+    )
     nodes = []
     for instance in discovered_instances:
       node_addr = instance.get(DEEPLOY_PLUGIN_DATA.NODE)
@@ -2047,7 +2133,8 @@ class _DeeployMixin:
       discovered_plugin_instances=discovered_instances,
     )
     configured_nodes = (deeploy_specs or {}).get(DEEPLOY_KEYS.CURRENT_TARGET_NODES) or []
-    durable_nodes = self._ordered_nodes_for_per_node_config(configured_nodes + nodes)
+    durable_nodes = (list(published_targets) if published_targets is not None
+                     else self._ordered_nodes_for_per_node_config(configured_nodes + nodes))
 
     return {
       "discovered_instances": discovered_instances,
@@ -2241,7 +2328,8 @@ class _DeeployMixin:
     if require_sender_is_oracle:
       self.__check_is_oracle(inputs)
     else:
-      requires_job_edit = request_type in ("get job repair preview", "repair update pipeline")
+      requires_job_edit = request_type in ("get job repair preview", "repair update pipeline", "force edit pipeline",
+                                           "get failed create recovery preview", "recover failed create")
       self.__check_allowed_wallet(inputs, require_job_edit=requires_job_edit)
 
     return sender, inputs
@@ -2260,6 +2348,10 @@ class _DeeployMixin:
         ValueError: If required fields are missing
     """
     index_str = f" at index {index}" if index is not None else ""
+
+    if str(signature).upper() in CONTAINERIZED_APPS_SIGNATURES:
+      # The signed boundary separately gates update-only clears before materialization.
+      self._validate_runner_security_fields(plugin_instance, f"plugin{index_str}", allow_network_reset=True)
 
     # Type-specific validation
     if signature in CONTAINERIZED_APPS_SIGNATURES:
@@ -2464,75 +2556,465 @@ class _DeeployMixin:
           pass
     return inputs
 
-
-  def _ensure_runner_cstore_auth_env(self, app_id, prepared_plugins):
-    """
-    Ensure container/worker runners get default CSTORE auth env vars when missing.
+  def _validate_runner_security_fields(self, instance, label, *, allow_network_reset=False, allow_saved_null=False):
+    """Validate all requested security fields, including superseded target overlays.
 
     Parameters
     ----------
-    app_id : str
-      Pipeline identifier used to build deterministic auth keys.
-    prepared_plugins : list
-      Prepared plugins payload (list of plugin dicts).
+    instance : dict
+        Signed or persisted runner configuration.
+    label : str
+        Instance path to include in a validation error.
+    allow_network_reset : bool, optional
+        Permit the temporary update instruction before consuming it.
+    allow_saved_null : bool, optional
+        Keep legacy null values that were already stored.
 
     Returns
     -------
-    list | None
-      Plugins list with injected defaults when applicable.
+    None
+        Raise ValueError with the submitted path if a value is invalid.
+
+    Examples
+    --------
+    >>> coordinator._validate_runner_security_fields({"EDGE_NODE_NETWORKING": True}, "plugins[0]")  # doctest: +SKIP
     """
-    try:
-      if not app_id or not isinstance(prepared_plugins, list):
-        return prepared_plugins
-
-      target_signatures = set(CONTAINERIZED_APPS_SIGNATURES)
-      hkey_name = "R1EN_CSTORE_AUTH_HKEY"
-      secret_name = "R1EN_CSTORE_AUTH_SECRET"
-      admin_pwd_name = "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD"
-      admin_user_name = "REDMESH_BOOTSTRAP_ADMIN_USERNAME"
-
-      for plugin in prepared_plugins:
-        signature = plugin.get(self.ct.CONFIG_PLUGIN.K_SIGNATURE)
-        normalized_signature = str(signature).upper() if signature else None
-        if normalized_signature not in target_signatures:
+    raw_key = next((key for key in PER_NODE_CONFIG_KEYS if key in instance), CANONICAL_PER_NODE_CONFIG_KEY)
+    raw = instance.get(raw_key)
+    if raw is not None:
+      self._normalize_per_node_config(raw)  # Check selector shape and reject duplicate aliases first.
+    overlays = self._runner_storage_overlays({CANONICAL_PER_NODE_CONFIG_KEY: raw})
+    for path, settings in [((), instance), *overlays.values()]:
+      prefix = ".".join([label, raw_key, *map(str, path)]) if path else label
+      seen = set()
+      for key, value in settings.items():
+        flag = key.upper()  # Core uses the same case-insensitive spelling for overlays.
+        if flag not in RUNNER_SECURITY_FLAGS:
           continue
-        # endif signature check
+        if flag in seen:
+          raise ValueError(f"{prefix}.{flag} has duplicate spellings.")
+        seen.add(flag)
+        if value is None and (allow_saved_null or (flag == "EDGE_NODE_NETWORKING" and allow_network_reset)):
+          continue  # A signed reset or an exact value copied from storage.
+        if type(value) is not bool:
+          raise ValueError(f"{prefix}.{flag}, when present, must be a JSON boolean.")
 
-        instances = plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []
-        if not isinstance(instances, list) or not instances:
+  def _normalize_signed_runner_security(self, request, *, allow_network_reset=False):
+    """Validate the signed runner fields and initialize clean semaphore provenance.
+
+    Parameters
+    ----------
+    request : dict
+        Normalized copy of the signed request used to prepare the deployment.
+    allow_network_reset : bool, optional
+        The request is a signed update that can clear a saved preference.
+
+    Returns
+    -------
+    None
+        Update the copied rows in place.
+
+    Examples
+    --------
+    >>> coordinator._normalize_signed_runner_security({"plugins": []})  # doctest: +SKIP
+    """
+    if any(key.upper() in (RUNNER_SECURITY_VERSION_KEY, RUNNER_SECURITY_LEGACY_KEY) for key in request):
+      raise ValueError("Runner security provenance is assigned by the Deeploy coordinator.")
+    rows = request.get(DEEPLOY_KEYS.PLUGINS)
+    if not isinstance(rows, list):
+      return  # The existing plugin validator reports a malformed array.
+    for index, row in enumerate(rows):
+      if not isinstance(row, dict):
+        continue
+      raw = next((row[key] for key in PER_NODE_CONFIG_KEYS if key in row), None)
+      for settings in (row, *iter_per_node_overlays(raw)):
+        if any(key.upper() in (RUNNER_SECURITY_VERSION_KEY, RUNNER_SECURITY_LEGACY_KEY) for key in settings):
+          raise ValueError(f"plugins[{index}]: Runner security provenance is assigned by the Deeploy coordinator.")
+      signature = row.get(DEEPLOY_KEYS.PLUGIN_SIGNATURE)
+      if str(signature).upper() in CONTAINERIZED_APPS_SIGNATURES:
+        self._validate_runner_security_fields(row, f"plugins[{index}]", allow_network_reset=allow_network_reset)
+        for key in list(row):
+          if key.upper() in RUNNER_SECURITY_FLAGS and key != key.upper():
+            row[key.upper()] = row.pop(key)  # Dispatch the one canonical spelling.
+      # A caller's wait list is authored input. Only the coordinator writes provenance.
+      for key in list(row):
+        if key.upper() == GENERATED_SEMAPHORE_WAITS:
+          row.pop(key)
+      if any(GENERATED_SEMAPHORE_WAITS in overlay for overlay in iter_per_node_overlays(raw)):
+        raise ValueError(f"plugins[{index}].PER_NODE_CONFIG cannot override coordinator-generated semaphore waits.")
+      if DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS in row:
+        row[GENERATED_SEMAPHORE_WAITS] = []  # Distinguish authored keys from old saved unions.
+
+
+  @staticmethod
+  def _runner_storage_overlays(instance):
+    """
+    Index a runner's per-node settings by selector.
+
+    The returned values refer to the original dictionaries so credential paths
+    preserve their submitted spelling through secret extraction.
+
+    Parameters
+    ----------
+    instance : dict
+        Runner configuration containing an optional canonical PER_NODE_CONFIG.
+
+    Returns
+    -------
+    dict
+        Raw relative paths and overlay dictionaries indexed by selector.
+
+    Examples
+    --------
+    >>> _DeeployMixin._runner_storage_overlays({})
+    {}
+    """
+    raw = instance.get(CANONICAL_PER_NODE_CONFIG_KEY) or {}
+    if not any(key in raw for key in PER_NODE_CONFIG_STRUCTURED_KEYS):
+      return {("node", str(node)): ((node,), overlay) for node, overlay in raw.items()}
+    overlays = {}
+    for section, entries in raw.items():
+      kind = section.replace("_", "").lower()  # Treat API section aliases as the same selector.
+      if kind == "default":
+        if entries:
+          overlays[("default", None)] = ((section,), entries)
+      elif entries:
+        for key, overlay in entries.items():
+          selector = ("index", int(key)) if kind == "byindex" else ("node", str(key))
+          overlays[selector] = ((section, key), overlay)
+    return overlays
+
+  @staticmethod
+  def _match_runner_storage_overlay(overlays, selector):
+    """Find a saved storage overlay using the runtime's address spellings.
+
+    Parameters
+    ----------
+    overlays : dict
+        Saved raw paths and settings indexed by selector.
+    selector : tuple
+        Desired selector kind and address or index.
+
+    Returns
+    -------
+    tuple
+        Saved path and settings, preferring the exact submitted selector.
+
+    Examples
+    --------
+    >>> _DeeployMixin._match_runner_storage_overlay({}, ("node", "0xai_node"))
+    ((), {})
+    """
+    kind, key = selector
+    keys = lookup_keys(key) if kind == "node" else (key,)
+    # Keep a separately authored exact overlay even when it omits a managed key.
+    return next((overlays[(kind, address)] for address in keys if (kind, address) in overlays), ((), {}))
+
+  @staticmethod
+  def _runner_storage_targets(instance):
+    """Read the ordered targets used for a runner's per-node storage settings.
+
+    Parameters
+    ----------
+    instance : dict
+        Desired or saved runner configuration.
+
+    Returns
+    -------
+    list
+        Explicit target order or the legacy ChainStore peer order.
+
+    Examples
+    --------
+    >>> _DeeployMixin._runner_storage_targets({"CHAINSTORE_PEERS": ["node"]})
+    ['node']
+    """
+    targets = instance.get("PER_NODE_TARGET_NODES")
+    if not isinstance(targets, list) or not targets:
+      targets = instance.get("CHAINSTORE_PEERS")  # Mirror the overlay order selected by a legacy worker.
+    return targets if isinstance(targets, list) else []
+
+  @staticmethod
+  def _materialize_saved_runner_security(pipeline):
+    """Make the policy of a proven saved revision explicit in its restore copy.
+
+    Parameters
+    ----------
+    pipeline : dict
+        Copy of the exact prior published config for an authorized target.
+
+    Returns
+    -------
+    dict
+        The updated copy, keeping all existing permissions and auth paths.
+
+    Examples
+    --------
+    >>> _DeeployMixin._materialize_saved_runner_security({"PLUGINS": []})
+    {'PLUGINS': []}
+    """
+    for (signature, _), row in iter_instances(pipeline):
+      if signature not in CONTAINERIZED_APPS_SIGNATURES:
+        continue
+      if runner_uses_legacy_security(row):
+        row.update(dict.fromkeys(RUNNER_SECURITY_FLAGS, True))  # Keep the old Docker and endpoint behavior.
+        row[RUNNER_SECURITY_LEGACY_KEY] = True  # Expose compatibility only on the authenticated saved row.
+      row.setdefault(RUNNER_SECURITY_VERSION_KEY, RUNNER_SECURITY_VERSION)
+    return pipeline
+
+  def _prepare_runner_storage_configs(
+    self, pipeline_configs, prior_pipeline=None, prior_configs=None, identity_aliases=None, allow_network_reset=False,
+    inherit_cstore_auth=True, issue_cstore_auth=True, trusted_inputs=False, managed_secret_relocations=None,
+  ):
+    """
+    Preserve owner runner settings, validate the effective target and prepare CStore auth.
+
+    Parameters
+    ----------
+    pipeline_configs : dict
+        Desired pipeline configurations by target node.
+    prior_pipeline : dict, optional
+        Published configuration used for legacy or newly added targets.
+    prior_configs : dict, optional
+        Exact previous configurations of retained targets.
+    identity_aliases : dict, optional
+        Approved mappings from a new replica identity to its source.
+    allow_network_reset : bool, optional
+        Consume null from an authenticated update to clear its network preference.
+    inherit_cstore_auth : bool, optional
+        Carry existing CStore bindings only when the previous custody remains valid.
+    issue_cstore_auth : bool, optional
+        Allow only settings from a signed create or settings edit to issue missing values.
+    trusted_inputs : bool, optional
+        The desired configs are copies of previously saved rows for an internal mutation.
+    managed_secret_relocations : dict, optional
+        Receives changed credential paths by node and runner, with any authorized source and whether Edge copied the value.
+
+    Returns
+    -------
+    dict
+        Copies with retained owner values and any new credentials, ready for dAuth redaction.
+
+    Examples
+    --------
+    >>> coordinator._prepare_runner_storage_configs({})  # doctest: +SKIP
+    {}
+    """
+    def inherit(current, previous, overlay=False):
+      # The per-node contract accepts any casing for configuration keys; ENV variable names stay exact.
+      current_keys = {key.upper(): key for key in current}
+      previous_keys = {key.upper(): key for key in previous}
+      for flag in RUNNER_SECURITY_FLAGS:
+        if flag in previous_keys and flag not in current_keys:
+          current[flag] = previous[previous_keys[flag]]  # Omitted fields keep their saved setting.
+      env_key = current_keys.get("ENV", "ENV") if overlay else "ENV"
+      prior_env = previous.get(previous_keys.get("ENV", "ENV") if overlay else "ENV")
+      if inherit_cstore_auth and isinstance(prior_env, dict):
+        for key in CSTORE_AUTH_ENV_KEYS:
+          if key in prior_env and isinstance(current.get(env_key, {}), dict):
+            current.setdefault(env_key, {}).setdefault(key, prior_env[key])
+
+    def retain_omitted_overlays(instance, previous, previous_overlays, targets):
+      retained = {}
+      by_address = {}
+      old_targets = self._runner_storage_targets(previous)
+      for (kind, selector), (raw_path, overlay) in previous_overlays.items():
+        storage = {}
+        inherit(storage, overlay, overlay=True)  # Keep storage settings only.
+        if not storage:
           continue
-        # endif instances list
-
-        for instance in instances:
-          if not isinstance(instance, dict):
+        if kind == "node" and targets and not any(address in targets for address in lookup_keys(selector)):
+          continue  # A removed target cannot retain an address-specific binding.
+        if kind == "index" and old_targets and targets:
+          if selector >= len(old_targets):
             continue
-          # endif instance is dict
-          env_cfg = instance.get("ENV")
-          env_cfg = env_cfg if isinstance(env_cfg, dict) else {}
-          instance_id = instance.get(self.ct.CONFIG_INSTANCE.K_INSTANCE_ID)
-          if not instance_id:
+          address = old_targets[selector]
+          new_index = next((targets.index(key) for key in lookup_keys(address) if key in targets), None)
+          if new_index is None:
             continue
-          # endif instance id
-          plugin_id = self.sanitize_name(str(instance_id))
-          env_cfg.setdefault(hkey_name, f"{app_id}_{plugin_id}:auth")
-          # RM-084 P6: the auth secret is the argon2 pepper and the session-signing key, and the
-          # Navigator now refuses anything under 32 bytes rather than deriving a weak key from it.
-          # This generated 8 characters, which that rule would reject outright -- a deployment
-          # provisioned here would have come up with authentication unavailable.
-          env_cfg.setdefault(secret_name, self.uuid(48))
-          # The first Super-Tenant Admin is created from these two, once, into an empty store. The
-          # password must satisfy the Navigator's 12-256 character rule.
-          env_cfg.setdefault(admin_pwd_name, self.uuid(24))
-          env_cfg.setdefault(admin_user_name, "redmesh-admin")
-          # endif set missing creds
-          instance["ENV"] = env_cfg
-        # endfor each instance
-      # endfor each plugin
+          if new_index != selector:
+            # Keep the prior authorized target when the owner omitted the map during a placement edit.
+            by_address[targets[new_index]] = storage
+            continue
+        if len(raw_path) == 1:
+          retained[raw_path[0]] = storage
+        else:
+          retained.setdefault(raw_path[0], {})[raw_path[1]] = storage
 
-      return prepared_plugins
-    except Exception as exc:
-      self.Pd(f"Failed to inject CSTORE auth env vars: {exc}", color='y')
-      return prepared_plugins
+      if by_address:
+        # A previous byNode overlay already had precedence over byIndex for its target.
+        section = next((key for key in ("byNode", "BY_NODE") if key in retained), "byNode")
+        for node, storage in by_address.items():
+          nodes = retained.setdefault(section, {})
+          key = next((address for address in lookup_keys(node) if address in nodes), node)
+          nodes[key] = deep_merge_config(storage, nodes.get(key, {}))
+      if retained:
+        instance[CANONICAL_PER_NODE_CONFIG_KEY] = retained
+
+    def retain_restored_selections(instance, authored, previous, relocations):
+      current, previous_paths = instance.get("SECRET_PATHS"), previous.get("SECRET_PATHS", [])
+      authored_overlays = self._runner_storage_overlays(authored)
+      scopes = [(None, (), instance, authored)]  # The base ENV has no selector prefix.
+      for selector, (raw, overlay) in self._runner_storage_overlays(instance).items():
+        scopes.append((selector, raw, overlay, authored_overlays.get(selector, ((), {}))[1]))
+      for selector, raw, settings, sent in scopes:
+        env_key = next((name for name in settings if name.upper() == "ENV"), "ENV") if selector else "ENV"
+        restored_env = settings.get(env_key)
+        if not isinstance(restored_env, dict):
+          continue
+        authored_env = next((env for name, env in sent.items() if name.upper() == "ENV"), {}) if selector else sent.get("ENV", {})
+        for key in CSTORE_AUTH_ENV_KEYS:  # Both optional identifiers can carry an owner selection.
+          if key not in restored_env:
+            continue
+          copied = not isinstance(authored_env, dict) or key not in authored_env
+          path = ["ENV", key]
+          found, _ = self._get_dauth_secret_fragment_value(previous, path)
+          prior_path = path if found else None  # Check the base row before consulting an overlay's authorized source.
+          if selector:
+            # Use the same authorized source selector that custody will use for a relocated placeholder.
+            raw_path = [CANONICAL_PER_NODE_CONFIG_KEY, *raw, env_key, key]
+            prior_path = self._prior_runner_storage_overlay_path(instance, previous, raw_path)
+            kind, target = selector
+            section = {"default": ["default"], "index": ["byIndex", str(target)], "node": ["byNode", target]}[kind]
+            path = [CANONICAL_PER_NODE_CONFIG_KEY, *section, *path]
+          if not copied and restored_env[key] == DEEPLOY_DAUTH_SECRET_PLACEHOLDER and prior_path is None:
+            raise ValueError(f"{key} has no saved value for this target. Supply a value or remove the masked entry.")
+          if not isinstance(previous_paths, list) or not previous_paths:
+            continue  # The selection validator still owns malformed metadata.
+          if prior_path != path:
+            source = tuple(prior_path) if prior_path is not None else None
+            # A new target can reuse a previously selected index without having an authorized source.
+            relocations[tuple(path)] = (source, source is not None and copied)
+          if copied and isinstance(current, list) and prior_path in previous_paths and path not in current:
+            current.append(path)  # Only an automatically restored value inherits an explicit selection.
+
+    prepared = {node: copy.deepcopy(pipeline) for node, pipeline in pipeline_configs.items()}
+    canonical = list(iter_instances(prior_pipeline))
+    logical_sources = {}
+    prior_auth = {}
+    for prior_config in [prior_pipeline, *(prior_configs or {}).values()]:
+      instances = list(iter_instances(prior_config))
+      # Authorized scale-up copies have the same slots and names but can carry distinct replica IDs.
+      if [(identity[0], row.get("plugin_name")) for identity, row in instances] == [
+        (identity[0], row.get("plugin_name")) for identity, row in canonical
+      ]:
+        for (identity, _), (logical, _) in zip(instances, canonical):
+          if identity[0] in CONTAINERIZED_APPS_SIGNATURES and logical_sources.setdefault(identity, logical) != logical:
+            raise ValueError("A runner replica has an ambiguous saved configuration identity.")
+      for identity, previous in instances:
+        env = previous.get("ENV", {})
+        if inherit_cstore_auth and identity[0] in CONTAINERIZED_APPS_SIGNATURES and isinstance(env, dict):
+          for key in CSTORE_AUTH_ENV_KEYS:
+            if key in env:
+              logical = logical_sources.get(identity, identity)
+              prior_auth.setdefault(logical, {}).setdefault(key, env[key])
+
+    cstore_requests = {}
+    for node, pipeline in prepared.items():
+      prior = dict(iter_instances((prior_configs or {}).get(node, prior_pipeline)))
+      for identity, instance in iter_instances(pipeline):
+        signature, instance_id = identity
+        if signature not in CONTAINERIZED_APPS_SIGNATURES:
+          continue
+        source = saved_instance_identity(identity, prior, identity_aliases)
+        previous = prior.get(source, {})
+        label = f"{signature}/{instance_id}"
+        saved_input = trusted_inputs or RUNNER_SECURITY_VERSION_KEY in instance
+        self._validate_runner_security_fields(
+          instance, label, allow_network_reset=allow_network_reset, allow_saved_null=saved_input,
+        )
+        authored = copy.deepcopy(instance)
+        if previous and runner_uses_legacy_security(previous):
+          previous = {**previous, **dict.fromkeys(RUNNER_SECURITY_FLAGS, True), RUNNER_SECURITY_LEGACY_KEY: True}
+        # A saved row's explicit policy survives omissions, including a previously cleared preference.
+        inherit(instance, previous)
+        previous_overlays = self._runner_storage_overlays(previous)
+        targets = self._runner_storage_targets(instance)
+        if CANONICAL_PER_NODE_CONFIG_KEY not in instance:
+          retain_omitted_overlays(instance, previous, previous_overlays, targets)
+        else:
+          for selector, (_, overlay) in self._runner_storage_overlays(instance).items():
+            prior_selector = selector
+            old_targets = self._runner_storage_targets(previous)
+            kind, index = selector
+            if kind == "index" and old_targets and index < len(targets):
+              # An index is authorized for its previous target address, independent of order.
+              index = next((old_targets.index(address) for address in lookup_keys(targets[index])
+                            if address in old_targets), None)
+              prior_selector = ("index", index)
+            _, previous_overlay = self._match_runner_storage_overlay(previous_overlays, prior_selector)
+            inherit(overlay, previous_overlay, overlay=True)
+        if inherit_cstore_auth:
+          # Classify the copied values before opt-in can provision or reuse a logical runner's default binding.
+          relocations = {}
+          retain_restored_selections(instance, authored, previous, relocations)
+          if relocations and managed_secret_relocations is not None:
+            managed_secret_relocations.setdefault(node, {})[identity] = relocations
+        authored_overlays = self._runner_storage_overlays(authored)
+        if allow_network_reset and not saved_input and authored.get("EDGE_NODE_NETWORKING", False) is None:
+          instance.pop("EDGE_NODE_NETWORKING")  # Clearing the base leaves Automatic as its fallback.
+        # A null overlay is retained so Automatic takes precedence over a lower manual preference.
+        instance[RUNNER_SECURITY_VERSION_KEY] = RUNNER_SECURITY_VERSION
+        legacy = previous.get(RUNNER_SECURITY_LEGACY_KEY) is True
+        if legacy and (saved_input or not set(RUNNER_SECURITY_FLAGS).issubset(authored)):
+          instance[RUNNER_SECURITY_LEGACY_KEY] = True
+        else:
+          instance.pop(RUNNER_SECURITY_LEGACY_KEY, None)
+
+        # A complete coordinator-generated row can be replayed as configuration, not as fresh owner consent.
+        if issue_cstore_auth and not saved_input:
+          # Discover the winning signed setting at this target without mistaking an inherited opt-in for consent.
+          flag = "CSTORE_ENABLED"
+          node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
+          raw = copy.deepcopy(instance.get(CANONICAL_PER_NODE_CONFIG_KEY))
+          for selector, (_, settings) in self._runner_storage_overlays({CANONICAL_PER_NODE_CONFIG_KEY: raw}).items():
+            sent = {key.upper(): value for key, value in authored_overlays.get(selector, ((), {}))[1].items()}
+            for key in list(settings):
+              if key.upper() == flag:
+                settings[key] = sent.get(flag) is True  # False marks a saved flag that wins over a signed lower layer.
+          permission = self._overlay_for_node(raw, node, node_index)
+          if permission.get(flag, authored.get(flag)) is True:
+            if identity in prior and (identity_aliases or {}).get(identity, identity) != identity:
+              # Missing fields on an exact replica are provisioned locally. Its approved alias only applies to a clone.
+              cstore_requests[node, identity] = ((None, identity), {})
+            else:
+              logical = logical_sources.get(source, source)
+              cstore_requests[node, identity] = (logical, prior_auth.get(logical, {}))
+      self._prepare_node_runner_semaphore_waits(pipeline, node)
+
+    # Validate each target before generating CStore auth or handing the plan to custody.
+    defaults = {}
+    for node, pipeline in prepared.items():
+      for identity, instance in iter_instances(pipeline):
+        signature, instance_id = identity
+        if (node, identity) not in cstore_requests:
+          continue
+        targets = self._runner_storage_targets(instance)
+        node_index = next((targets.index(address) for address in lookup_keys(node) if address in targets), None)
+        raw_overlay = instance.get(CANONICAL_PER_NODE_CONFIG_KEY)
+        overlay = self._overlay_for_node(raw_overlay, node, node_index)
+        if overlay.get("CSTORE_ENABLED", instance.get("CSTORE_ENABLED")) is not True:
+          continue
+        base_env, overlay_env = instance.get("ENV", {}), overlay.get("ENV", {})
+        if not isinstance(base_env, dict) or not isinstance(overlay_env, dict):
+          raise ValueError("A runner with CSTORE_ENABLED must configure ENV as a dictionary.")
+        # A newly opted-in replica can reuse the same logical instance's established, authorized binding.
+        binding, previous_values = cstore_requests[node, identity]
+        values = defaults.setdefault(binding, dict(previous_values))
+        hkey, secret, password, username = CSTORE_AUTH_ENV_KEYS
+        # Generate only missing effective values. Secrets must satisfy Navigator's minimum lengths.
+        if hkey not in base_env and hkey not in overlay_env and hkey not in values:
+          values[hkey] = f"{pipeline['NAME']}_{self.sanitize_name(instance_id)}:auth"
+        if secret not in base_env and secret not in overlay_env and secret not in values:
+          values[secret] = token_urlsafe(36)
+        if password not in base_env and password not in overlay_env and password not in values:
+          values[password] = token_urlsafe(18)
+        if username not in base_env and username not in overlay_env and username not in values:
+          values[username] = "redmesh-admin"
+        for key in CSTORE_AUTH_ENV_KEYS:
+          if key not in base_env and key not in overlay_env:
+            instance.setdefault("ENV", {})[key] = values[key]
+    return prepared
 
 
   def _ensure_deeploy_specs_job_config(self, deeploy_specs, pipeline_params=None):
@@ -2859,28 +3341,6 @@ class _DeeployMixin:
         raise ValueError(f"{ctx} missing required 'MOUNTING_POINT' field")
 
 
-  def _validate_stack_fixed_volume_storage_cap(self, resources, params, context=""):
-    """
-    Stack storage is selected Volume Storage. Fixed-size volumes reserve that
-    selected budget; they are not additional storage on top of it.
-    """
-    fixed_volume_storage_mb = self._aggregate_fixed_size_volumes_storage_mb(params)
-    if fixed_volume_storage_mb <= 0:
-      return
-
-    selected_storage = resources.get(DEEPLOY_RESOURCES.STORAGE) if isinstance(resources, dict) else None
-    try:
-      selected_storage_mb = self._parse_stack_storage_mb(selected_storage, context=context)
-    except ValueError:
-      raise
-
-    if fixed_volume_storage_mb > selected_storage_mb:
-      raise ValueError(
-        f"{DEEPLOY_ERRORS.JOB_RESOURCES3}: FIXED_SIZE_VOLUMES reserve {fixed_volume_storage_mb}m "
-        f"but selected Volume Storage is {selected_storage_mb}m{' in ' + context if context else ''}."
-      )
-
-
   def _aggregate_container_resources(self, inputs):
     """
     Aggregate container resources across all CONTAINER_APP_RUNNER plugin instances.
@@ -2904,6 +3364,13 @@ class _DeeployMixin:
     job_app_type = inputs.get(DEEPLOY_KEYS.JOB_APP_TYPE)
     is_stack_app = isinstance(job_app_type, str) and job_app_type.lower() == JOB_APP_TYPES.STACK
 
+    is_native_app = isinstance(job_app_type, str) and job_app_type.lower() == JOB_APP_TYPES.NATIVE
+
+    if is_stack_app and not plugins_array and inputs.get(DEEPLOY_KEYS.APP_PARAMS):
+      # Legacy single-row input uses the same allocation parser as the normalized endpoint.
+      plugins_array = [{**inputs[DEEPLOY_KEYS.APP_PARAMS], DEEPLOY_KEYS.PLUGIN_SIGNATURE:
+                        inputs.get(DEEPLOY_KEYS.PLUGIN_SIGNATURE) or "CONTAINER_APP_RUNNER"}]
+
     # For legacy format, use existing app_params
     if not plugins_array:
       self.Pd("Using legacy format (app_params) for resource aggregation")
@@ -2921,7 +3388,7 @@ class _DeeployMixin:
         if DEEPLOY_RESOURCES.STORAGE in legacy_resources:
           has_storage_resource = True
           storage_mb = self._parse_stack_storage_mb(container_storage)
-      if not is_stack_app:
+      if not is_stack_app and not (is_native_app and has_storage_resource):
         fixed_storage_mb = self._aggregate_fixed_size_volumes_storage_mb(app_params)
         if fixed_storage_mb > 0:
           storage_mb += fixed_storage_mb
@@ -2957,15 +3424,21 @@ class _DeeployMixin:
         container_storage = resources.get(DEEPLOY_RESOURCES.STORAGE)
 
         self.Pd(f"  Container resources: cpu={cpu}, memory={memory}")
-        memory_mb = parse_memory_to_mb(memory)
-        self.Pd(f"  Parsed memory: {memory_mb}MB")
-        storage_mb = 0
-        has_storage_resource = False
-        if DEEPLOY_RESOURCES.STORAGE in resources:
-          has_storage_resource = True
-          storage_mb = self._parse_stack_storage_mb(container_storage, context=f"plugin {idx}")
-          self.Pd(f"  Container storage: {storage_mb}MB")
-        if not is_stack_app:
+        has_storage_resource = DEEPLOY_RESOURCES.STORAGE in resources
+        if is_native_app or is_stack_app:
+          # Price and place the same byte quantities that redistribution compares.
+          try:
+            allocation = allocated_resources(plugin_instance, native=is_native_app)
+          except ValueError as exc:
+            raise ValueError(f"{DEEPLOY_ERRORS.JOB_RESOURCES3}: plugin {idx}: {exc}") from exc
+          cpu = allocation.cpu
+          memory_mb = allocation.memory / 1024 ** 2
+          storage_mb = allocation.storage / 1024 ** 2
+          has_storage_resource = has_storage_resource or storage_mb > 0
+        else:
+          memory_mb = parse_memory_to_mb(memory)
+          storage_mb = self._parse_stack_storage_mb(container_storage, context=f"plugin {idx}") if has_storage_resource else 0
+        if not is_stack_app and not is_native_app:
           fixed_storage_mb = self._aggregate_fixed_size_volumes_storage_mb(plugin_instance)
           if fixed_storage_mb > 0:
             self.Pd(f"  FIXED_SIZE_VOLUMES storage: {fixed_storage_mb}MB")
@@ -3004,13 +3477,19 @@ class _DeeployMixin:
       total_storage_mb += storage_mb
       has_storage_resource = has_storage_resource or footprint_has_storage_resource
 
-    # Return aggregated resources in standard format
+    if is_native_app or is_stack_app:
+      # Preserve the public numeric representation when possible, including finer-than-centicore limits.
+      cpu_value = float(total_cpu)
+      if Decimal(str(cpu_value)) != total_cpu:
+        cpu_value = str(total_cpu)  # An exact signed decimal can exceed binary float precision.
+    else:
+      cpu_value = self._format_cpu_decimal(total_cpu)  # Historical Generic pricing uses centicores.
     aggregated = {
-      DEEPLOY_RESOURCES.CPU: self._format_cpu_decimal(total_cpu),
-      DEEPLOY_RESOURCES.MEMORY: f"{total_memory_mb}m",
+      DEEPLOY_RESOURCES.CPU: cpu_value,
+      DEEPLOY_RESOURCES.MEMORY: f"{total_memory_mb.normalize():f}m" if isinstance(total_memory_mb, Decimal) else f"{total_memory_mb}m",
     }
     if has_storage_resource:
-      aggregated[DEEPLOY_RESOURCES.STORAGE] = f"{total_storage_mb}m"
+      aggregated[DEEPLOY_RESOURCES.STORAGE] = f"{total_storage_mb.normalize():f}m" if isinstance(total_storage_mb, Decimal) else f"{total_storage_mb}m"
     self.Pd(f"Aggregated resources: {aggregated}")
     return aggregated
 
@@ -3283,7 +3762,8 @@ class _DeeployMixin:
       )
     return warned_groups
 
-  def deeploy_check_payment_and_job_owner(self, inputs, owner, is_create, debug=False):
+  def deeploy_check_payment_and_job_owner(self, inputs, owner, is_create, debug=False, reuse_paid_create=False,
+                                         allow_saved_stack_ram=False):
     """
     Check if the payment is valid for the given job.
     """
@@ -3292,11 +3772,15 @@ class _DeeployMixin:
     self.Pd(f"  is_create: {is_create}")
     self.Pd(f"  debug: {debug}")
 
+    inputs["_verified_resource_tier"] = {}  # Clear caller data before writing the server-verified chain ceiling.
     allow_unpaid = inputs.get("allow_unpaid_job", False)
     network = self.bc.get_evm_network()
     self.Pd(f"  allow_unpaid: {allow_unpaid}, network: {network}")
 
     if allow_unpaid and network == 'devnet':
+      if inputs.get(DEEPLOY_KEYS.JOB_APP_TYPE) == JOB_APP_TYPES.NATIVE:
+        # Local unpaid development still uses the same resource contract.
+        validate_native_limits(inputs, {}, is_create)
       self.Pd("  Bypassing payment check: unpaid job allowed on devnet")
       return True
 
@@ -3330,7 +3814,7 @@ class _DeeployMixin:
     is_valid = (owner == job_owner) if owner and job_owner else False
     self.Pd(f"  Owner match: {is_valid} (owner={owner}, job_owner={job_owner})")
 
-    if is_create and start_timestamp:
+    if is_create and start_timestamp and not reuse_paid_create:
       self.Pd(f"  Job already started (timestamp={start_timestamp}) but is_create=True - invalidating")
       is_valid = False
 
@@ -3371,9 +3855,13 @@ class _DeeployMixin:
           self.Pd(f"  Failed to detect job app type: {exc}")
           job_app_type = None
 
+      if job_app_type in (JOB_APP_TYPES.NATIVE, JOB_APP_TYPES.STACK):
+        inputs["_verified_resource_tier"] = expected_resources  # Recover legacy paid tiers absent from stored plans.
       if job_app_type == JOB_APP_TYPES.NATIVE:
-        # TODO: Re-enable resource validation for native apps once specs are defined.
-        self.Pd(f"Skipping resource validation for native job {job_id}.")
+        # The paid worker limits each new CAR/WAR individually, including legacy full-tier defaults.
+        validate_native_limits(inputs, expected_resources, is_create)
+        for idx, row in enumerate(inputs.get(DEEPLOY_KEYS.PLUGINS) or []):
+          self._validate_fixed_size_volumes(row, context=f"plugin {idx}")
       else:
         self.Pd(f"  Validating resources for non-native job (type={job_app_type})...")
 
@@ -3395,20 +3883,6 @@ class _DeeployMixin:
               )
               self.P(msg)
               raise ValueError(msg)
-            if job_app_type == JOB_APP_TYPES.STACK and signature in CONTAINERIZED_APPS_SIGNATURES:
-              try:
-                storage_mb = self._parse_stack_storage_mb(resources.get(DEEPLOY_RESOURCES.STORAGE), context=f"plugin {idx}")
-              except ValueError as exc:
-                self.P(str(exc))
-                raise
-              if storage_mb < 0:
-                msg = (
-                  f"{DEEPLOY_ERRORS.JOB_RESOURCES3}: Stack container Volume Storage cannot be negative "
-                  f"for plugin {idx}."
-                )
-                self.P(msg)
-                raise ValueError(msg)
-              self._validate_stack_fixed_volume_storage_cap(resources, pi, context=f"plugin {idx}")
         else:
           app_params = inputs.get(DEEPLOY_KEYS.APP_PARAMS, {})
           self._validate_fixed_size_volumes(app_params, context="app_params")
@@ -3434,18 +3908,15 @@ class _DeeployMixin:
           self.P(msg)
           raise ValueError(msg)
         if requested_storage and expected_storage:
-          requested_storage_mb = parse_memory_to_mb(requested_storage)
-          expected_storage_mb = parse_memory_to_mb(expected_storage)
-          self.Pd(f"  Storage: requested={requested_storage_mb}MB, allowed={expected_storage_mb}MB")
-          if requested_storage_mb > expected_storage_mb:
+          # Stack aggregates and chain ceilings carry explicit units; preserve fractional MiB at the boundary.
+          storage_quantity = size_bytes if job_app_type == JOB_APP_TYPES.STACK else parse_memory_to_mb
+          if storage_quantity(requested_storage) > storage_quantity(expected_storage):
             msg = (
               f"{DEEPLOY_ERRORS.JOB_RESOURCES3}: Requested storage {requested_storage} "
               f"exceeds allowed storage {expected_storage} for job type {job_type}."
             )
             self.P(msg)
             raise ValueError(msg)
-          else:
-            self.Pd(f"  Storage validation passed ({requested_storage_mb}MB <= {expected_storage_mb}MB)")
 
         #TODO should also check gpu as soon as it is supported and sent in the request
         # Normalize numeric values before comparison
@@ -3461,42 +3932,41 @@ class _DeeployMixin:
           self.Pd(f"  Failed to parse expected CPU: {e}")
           expected_cpu_val = None
 
-        requested_memory_mb = (
-          None if requested_memory is None else parse_memory_to_mb(requested_memory)
-        )
-        expected_memory_mb = (
-          None if expected_memory is None else parse_memory_to_mb(expected_memory)
-        )
+        # Stack memory is priced at Docker byte precision. Generic keeps its legacy whole-MiB comparison.
+        memory_quantity = size_bytes if job_app_type == JOB_APP_TYPES.STACK else parse_memory_to_mb
+        requested_ram = None if requested_memory is None else memory_quantity(requested_memory)
+        expected_ram = None if expected_memory is None else memory_quantity(expected_memory)
 
         self.Pd(f"  Normalized: requested_cpu={requested_cpu_val}, expected_cpu={expected_cpu_val}")
-        self.Pd(f"  Normalized: requested_memory={requested_memory_mb}MB, expected_memory={expected_memory_mb}MB")
+        self.Pd(f"  Normalized: requested_memory={requested_ram}, expected_memory={expected_ram}")
 
         if job_app_type == JOB_APP_TYPES.STACK:
-          requested_storage_mb = (
-            None if requested_storage is None else parse_memory_to_mb(requested_storage)
-          )
-          expected_storage_mb = (
-            None if expected_storage is None else parse_memory_to_mb(expected_storage)
-          )
+          # Only ordinary running edits may continue to the per-worker canonical-plan check.
+          saved_ram = False
+          if allow_saved_stack_ram and not is_create and expected_ram is not None and requested_ram is not None and requested_ram > expected_ram:
+            saved = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False) or {}
+            specs = saved.get("DEEPLOY_SPECS", {})
+            if (str(specs.get("job_id")) == str(job_id) and saved.get("NAME") == inputs.get("app_id")
+                and str(saved.get("OWNER", "")).lower() == owner.lower()
+                and specs.get("current_target_nodes") == inputs.get("target_nodes")):
+              saved_ram = bool(legacy_stack_ram_witness(saved, expected_ram, requested_ram))
+          # The storage ceiling and its required presence were checked above.
           resources_match = (
             requested_cpu_val is not None and
             expected_cpu_val is not None and
-            requested_memory_mb is not None and
-            expected_memory_mb is not None and
-            requested_storage_mb is not None and
-            expected_storage_mb is not None and
+            requested_ram is not None and
+            expected_ram is not None and
             requested_cpu_val <= expected_cpu_val and
-            requested_memory_mb <= expected_memory_mb and
-            requested_storage_mb <= expected_storage_mb
+            (requested_ram <= expected_ram or saved_ram)
           )
         else:
           resources_match = (
             requested_cpu_val is not None and
             expected_cpu_val is not None and
-            requested_memory_mb is not None and
-            expected_memory_mb is not None and
+            requested_ram is not None and
+            expected_ram is not None and
             requested_cpu_val == expected_cpu_val and
-            requested_memory_mb == expected_memory_mb
+            requested_ram == expected_ram
           )
 
         self.Pd(f"  Resources match: {resources_match}")
@@ -3639,7 +4109,7 @@ class _DeeployMixin:
   def _validate_dynamic_env_container(self, container):
     if not isinstance(container, dict):
       return
-    dynamic_env = container.get(DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV)
+    dynamic_env = next((value for key, value in container.items() if key.upper() == DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV), None)
     if dynamic_env is None:
       return
     if not isinstance(dynamic_env, dict):
@@ -4113,6 +4583,208 @@ class _DeeployMixin:
         discovered_plugin_instances=discovered_plugin_instances,
       )
     return True
+
+  def _saved_r1db_allocation(self, pipeline):
+    """Find the persisted R1DB allocation in current and early job layouts.
+
+    Parameters
+    ----------
+    pipeline : dict
+      Authenticated published job configuration.
+
+    Returns
+    -------
+    dict or None
+      The saved managed-service allocation.
+
+    Examples
+    --------
+    >>> oracle._saved_r1db_allocation({})  # doctest: +SKIP
+    """
+    stored = self._get_cockroachdb_allocation_from_specs(pipeline.get("DEEPLOY_SPECS") or {})
+    if stored is None:
+      stored = (pipeline.get("pipeline_params") or {}).get(COCKROACHDB_ALLOCATION_PARAM)
+    if stored is None:
+      stored = pipeline.get(COCKROACHDB_ALLOCATION_PARAM, pipeline.get(COCKROACHDB_ALLOCATION_PARAM.upper()))
+    return stored if isinstance(stored, dict) else None
+
+  def _force_edit_cockroachdb_allocation(self, pipeline, targets):
+    """Project a saved CockroachDB allocation onto the signed ordered target slots.
+
+    Parameters
+    ----------
+    pipeline, targets
+      Authenticated published config and the requested replacement worker order.
+
+    Returns
+    -------
+    dict
+      The same cluster allocation with only vacated worker addresses replaced.
+
+    Examples
+    --------
+    >>> allocation = oracle._force_edit_cockroachdb_allocation(prior, new_nodes)  # doctest: +SKIP
+    """
+    specs = pipeline["DEEPLOY_SPECS"]
+    previous = specs.get("current_target_nodes", [])
+    targets = self._require_cockroachdb_min_target_nodes(targets)
+    stored = self._saved_r1db_allocation(pipeline)
+    tunnels = stored.get("internalTunnels") if isinstance(stored, dict) else None
+    if (not isinstance(tunnels, list) or len(tunnels) != len(previous) or stored.get("service") not in (None, "cockroachdb")
+        or stored.get("nodeOrder") != previous or len(set(previous)) != len(previous) or len(targets) != len(previous)):
+      raise ValueError("Force edit requires the saved R1DB allocation and the same number of cluster slots.")
+    indices = set()
+    for tunnel in tunnels:
+      index = tunnel.get("index") if isinstance(tunnel, dict) else None
+      if (type(index) is not int or not 1 <= index <= len(previous) or index in indices
+          or tunnel.get("nodeAddress") != previous[index - 1] or not tunnel.get("originHostname")):
+        raise ValueError("The saved R1DB tunnel allocation does not match its cluster slots.")
+      indices.add(index)
+    if any(old != new and new in previous for old, new in zip(previous, targets)):
+      raise ValueError("Retained R1DB workers must stay in their saved cluster slots.")
+    allocation = self.deepcopy(stored)
+    allocation["nodeOrder"] = list(targets)
+    for tunnel in allocation["internalTunnels"]:
+      tunnel["nodeAddress"] = targets[tunnel["index"] - 1]  # Preserve endpoint, index, and tunnel ownership.
+      tunnel.pop("token", None)  # Runtime credentials stay in dAuth, including for historical allocation formats.
+    for key in ("clientTunnel", "dashboardTunnel"):
+      endpoint = allocation.get(key)
+      if endpoint is not None:
+        if not isinstance(endpoint, dict):
+          raise ValueError("The saved R1DB client or dashboard tunnel is malformed.")
+        endpoint.pop("token", None)
+    return allocation
+
+  def _cockroachdb_slot_env_sources(self, instance, node, index):
+    """Read the authenticated config paths supplying a CockroachDB slot's settings.
+
+    Parameters
+    ----------
+    instance, node, index
+      Saved runner row, original address and zero-based cluster slot.
+
+    Returns
+    -------
+    dict
+      Managed environment names mapped to their saved values and raw paths.
+
+    Examples
+    --------
+    >>> oracle._cockroachdb_slot_env_sources({}, "node", 0)  # doctest: +SKIP
+    {}
+    """
+    overlay_key = next((key for key in PER_NODE_CONFIG_KEYS if key in instance), CANONICAL_PER_NODE_CONFIG_KEY)
+    overlays = self._runner_storage_overlays({CANONICAL_PER_NODE_CONFIG_KEY: instance.get(overlay_key)})
+    settings = [((), instance)]  # Base settings precede default, indexed, and address-specific overlays.
+    for selector in (("default", None), ("index", index), ("node", node)):
+      path, overlay = self._match_runner_storage_overlay(overlays, selector)
+      if path:
+        settings.append(((overlay_key, *path), overlay))
+    sources = {}
+    for prefix, section in settings:
+      env_key = next((key for key in section if key.upper() == "ENV"), "ENV")
+      for key, value in (section.get(env_key) or {}).items():
+        if key in COCKROACHDB_SLOT_ENV_KEYS:
+          sources[key] = (value, [*prefix, env_key, key])  # Last effective overlay wins, like the worker.
+    return sources
+
+  def _prepare_force_edit_service(self, inputs, pipeline, targets):
+    """Preserve managed R1DB topology and credential slots during a Force edit.
+
+    Parameters
+    ----------
+    inputs, pipeline, targets
+      Normalized signed input, published service config and ordered destinations.
+
+    Returns
+    -------
+    None
+      Updates only the normalized request used to prepare the deployment plan.
+
+    Examples
+    --------
+    >>> oracle._prepare_force_edit_service(inputs, prior, new_nodes)  # doctest: +SKIP
+    """
+    if self._get_cockroachdb_regeneration_id(inputs) is not None:
+      raise ValueError("Run R1DB certificate regeneration independently of Force edit.")
+    allocation = self._force_edit_cockroachdb_allocation(pipeline, targets)
+    previous = pipeline["DEEPLOY_SPECS"]["current_target_nodes"]
+    params = self._extract_pipeline_params(inputs)
+    supplied = params.get(COCKROACHDB_ALLOCATION_PARAM)
+    if supplied is not None and (not isinstance(supplied, dict) or supplied.get("nodeOrder") not in (previous, targets)):
+      raise ValueError("The reviewed R1DB node order does not match the selected workers.")
+    if supplied is not None:
+      # Compare cluster identity while allowing redacted tokens and the reviewed slot addresses.
+      tunnel_fields = ("id", "tunnelId", "originHostname", "publicEndpoint", "alias")
+      supplied_tunnels = supplied.get("internalTunnels")
+      if not isinstance(supplied_tunnels, list) or any(
+          not isinstance(tunnel, dict) or type(tunnel.get("index")) is not int or not 1 <= tunnel["index"] <= len(targets)
+          or tunnel.get("nodeAddress") != supplied["nodeOrder"][tunnel["index"] - 1] for tunnel in supplied_tunnels
+      ):
+        raise ValueError("The reviewed R1DB tunnel allocation is invalid.")
+      expected = {tunnel["index"]: tuple(tunnel.get(field) for field in tunnel_fields) for tunnel in allocation["internalTunnels"]}
+      reviewed = {tunnel.get("index"): tuple(tunnel.get(field) for field in tunnel_fields) for tunnel in supplied_tunnels}
+      if (len(supplied_tunnels) != len(expected) or reviewed != expected
+          or any(not isinstance(supplied.get(name) or {}, dict)
+                 or (supplied.get(name) or {}).get("url") != (allocation.get(name) or {}).get("url")
+                 for name in ("clientTunnel", "dashboardTunnel"))):
+        raise ValueError("Force edit must keep the saved R1DB tunnel allocation.")
+    params[COCKROACHDB_ALLOCATION_PARAM] = allocation  # Endpoint and tunnel metadata come from the published config.
+    inputs[DEEPLOY_KEYS.PIPELINE_PARAMS] = params
+    saved = {identity[1]: instance for identity, instance in iter_instances(pipeline) if self._is_cockroachdb_plugin_instance(instance)}
+    for plugin in inputs[DEEPLOY_KEYS.PLUGINS]:
+      if not self._is_cockroachdb_plugin_instance(plugin):
+        continue
+      source = saved.get(self._cockroachdb_request_instance_id(plugin))
+      if source is None:
+        raise ValueError("Force edit requires the saved R1DB component identity.")
+      env = plugin.setdefault("ENV", {})
+      allowed_legacy = self._cockroachdb_config_uses_legacy_compat_credentials(source)
+      source_env = source.get("ENV", {})
+      for key in COCKROACHDB_REQUIRED_AUTH_ENV_KEYS:
+        env.setdefault(key, source_env.get(key))  # Keep omitted SQL settings; explicitly signed edits still validate.
+      self._validate_cockroachdb_auth_env(env, allow_legacy_reserved_user=allowed_legacy)
+      if env["CRDB_USER"] != source_env.get("CRDB_USER") and env["CRDB_USER"].strip().lower() in COCKROACHDB_RESERVED_USERS:
+        raise ValueError("Force edit cannot assign a different reserved SQL user.")
+      for key in COCKROACHDB_TOPOLOGY_ENV_KEYS:
+        if key in source_env:
+          env[key] = source_env[key]
+      env["CRDB_SECURE"] = "true"
+      for key in COCKROACHDB_SLOT_ENV_KEYS:
+        env.pop(key, None)  # Node and bootstrap material must exist only in the associated slot overlay.
+      for key in ("VOLUMES", "FILE_VOLUMES", "FIXED_SIZE_VOLUMES"):
+        if key in source:
+          plugin[key] = self.deepcopy(source[key])  # Keep the managed database's on-disk identity.
+        else:
+          plugin.pop(key, None)
+      self._canonicalize_per_node_config_key(plugin)
+      self._validate_cockroachdb_per_node_auth_overlays(plugin)
+      default, by_index, by_node = self._normalize_per_node_config(plugin.get(CANONICAL_PER_NODE_CONFIG_KEY))
+      protected_env = (*COCKROACHDB_SLOT_ENV_KEYS, *COCKROACHDB_TOPOLOGY_ENV_KEYS)
+      for settings in (plugin, default, *by_index.values(), *by_node.values()):
+        if set(settings.get("DYNAMIC_ENV") or {}) & set(protected_env):
+          raise ValueError("Force edit cannot override managed R1DB settings through dynamic environment variables.")
+        if settings is not plugin:
+          overlay_env = settings.get("ENV") or {}
+          for key in protected_env:
+            overlay_env.pop(key, None)  # Keep the existing selector and unrelated settings in their original scopes.
+          if not overlay_env:
+            settings.pop("ENV", None)
+      by_node = {node: settings for node, settings in by_node.items() if settings}
+      for index, node in enumerate(targets):
+        slot = self._cockroachdb_slot_env_sources(source, previous[index], index)
+        required = ("CF_TUNNEL_TOKEN", *COCKROACHDB_CERT_ENV_KEYS)
+        if index == 0:
+          required += COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS
+        if any(not isinstance(slot.get(key, (None,))[0], str) or not slot[key][0] for key in required):
+          raise ValueError("The saved R1DB slot has incomplete tunnel or certificate material.")
+        selector = next((address for address in lookup_keys(node) if address in by_node), node)
+        # Core selects one by-node spelling, so consolidate that spelling without moving another worker's settings.
+        by_node[node] = by_node.pop(selector, {})
+        overlay_env = by_node[node].setdefault("ENV", {})
+        overlay_env.update({key: slot[key][0] for key in required})
+        overlay_env["CRDB_NODE_ID"] = str(index + 1)
+      plugin[CANONICAL_PER_NODE_CONFIG_KEY] = {"default": default, "byIndex": {str(i): v for i, v in by_index.items()}, "byNode": by_node}
 
   def _prepare_managed_service_secure_config(
     self,
@@ -4830,6 +5502,8 @@ class _DeeployMixin:
 
   def _matches_deeploy_dauth_secret_path(self, path):
     path = [str(part) for part in path]
+    if len(path) >= 2 and path[-2].upper() == "ENV" and path[-1] in CSTORE_AUTH_SECRET_ENV_KEYS:
+      return True  # Per-node config accepts a case-insensitive ENV field.
     for suffix in DEEPLOY_DAUTH_SECRET_PATH_SUFFIXES:
       if len(path) < len(suffix):
         continue
@@ -5018,6 +5692,55 @@ class _DeeployMixin:
           yield from walk(item, path + [idx])
     yield from walk(payload, [])
 
+  def _prior_runner_storage_overlay_path(self, current, previous, relative_path):
+    """Find a saved CStore ENV value at the same authorized overlay selector.
+
+    Parameters
+    ----------
+    current, previous : dict
+        Desired and authenticated saved configs of the same logical runner.
+    relative_path : list
+        Managed CStore placeholder path relative to the runner instance.
+
+    Returns
+    -------
+    list
+        The stored equivalent path, or the unchanged path when no match is available.
+
+    Examples
+    --------
+    >>> coordinator._prior_runner_storage_overlay_path({}, {}, ["ENV", "R1EN_CSTORE_AUTH_SECRET"])  # doctest: +SKIP
+    ['ENV', 'R1EN_CSTORE_AUTH_SECRET']
+    """
+    if relative_path[:1] != [CANONICAL_PER_NODE_CONFIG_KEY]:
+      return relative_path
+    raw_selector = tuple(relative_path[1:-2])
+    selector = next((key for key, (path, _) in self._runner_storage_overlays(current).items()
+                     if path == raw_selector), None)
+    if selector is None:
+      return relative_path
+    previous_overlays = self._runner_storage_overlays(previous)
+    candidates = [selector]
+    new_targets = self._runner_storage_targets(current)
+    old_targets = self._runner_storage_targets(previous)
+    if selector[0] == "index" and old_targets and selector[1] < len(new_targets):
+      addresses = lookup_keys(new_targets[selector[1]])
+      old_index = next((old_targets.index(address) for address in addresses if address in old_targets), None)
+      candidates = [("index", old_index)] if old_index is not None else []
+    elif selector[0] == "node":
+      # An omitted index overlay can become address-bound when its target moves in the order.
+      addresses = lookup_keys(selector[1])
+      new_index = next((new_targets.index(address) for address in addresses if address in new_targets), None)
+      old_index = next((old_targets.index(address) for address in addresses if address in old_targets), None)
+      if old_index is not None and new_index is not None and old_index != new_index:
+        candidates.append(("index", old_index))
+    for candidate in candidates:
+      raw, overlay = self._match_runner_storage_overlay(previous_overlays, candidate)
+      for env_key, env in overlay.items():
+        if env_key.upper() == "ENV" and isinstance(env, dict) and relative_path[-1] in env:
+          return [CANONICAL_PER_NODE_CONFIG_KEY, *raw, env_key, relative_path[-1]]
+    return None  # The same raw index can now belong to another target.
+
   def _build_complete_dauth_job_secret_bundle(
     self,
     job_id,
@@ -5026,8 +5749,32 @@ class _DeeployMixin:
     prior_bundle=None,
     prior_pipeline=None,
     current_identity_aliases=None,
+    match_prior_instance=False,
+    force_edit=False,
+    cockroach_slots=None,
   ):
-    """Reconstruct the complete current bundle from exact placeholder paths."""
+    """Reconstruct the current secret bundle from exact placeholder paths.
+
+    Parameters
+    ----------
+    job_id, redacted_pipeline, new_job_secrets, prior_bundle, prior_pipeline
+      Job scope, desired masked config, new values, and authenticated previous bundle and config.
+    current_identity_aliases, match_prior_instance
+      Previously verified component mappings or a requirement to use the exact prior row.
+    force_edit : bool, optional
+      Require fresh unrelated credentials for any per-index selector that changes recipients.
+    cockroach_slots : dict, optional
+      Verified target address to previous address and index mapping for the managed credentials alone.
+
+    Returns
+    -------
+    dict
+      The complete protected bundle for this deployment.
+
+    Examples
+    --------
+    >>> custodian._build_complete_dauth_job_secret_bundle(1, config, new_values)  # doctest: +SKIP
+    """
     prior_job_secrets = {}
     if isinstance(prior_bundle, dict):
       candidate = prior_bundle.get("job_secrets")
@@ -5036,17 +5783,79 @@ class _DeeployMixin:
     if not isinstance(new_job_secrets, (dict, list)):
       new_job_secrets = {}
 
+    prior_nodes = (prior_pipeline or {}).get("DEEPLOY_SPECS", {}).get("current_target_nodes", [])
+    new_nodes = redacted_pipeline.get("DEEPLOY_SPECS", {}).get("current_target_nodes", [])
+
+    saved_positions = {}  # Index the authenticated source rows once for identity-aware reconciliation.
+    source = prior_pipeline if isinstance(prior_pipeline, dict) else {}
+    for pi, group in enumerate(source.get("PLUGINS", source.get("plugins", []))):
+      for ii, instance in enumerate(group.get("INSTANCES", group.get("instances", []))):
+        identity = self._dauth_secret_path_identity(source, ["PLUGINS", pi, "INSTANCES", ii])
+        saved_positions.setdefault(identity, []).append((pi, ii, instance))  # Keep ambiguous identities detectable.
     complete = {}
     unresolved = []
     for path in self._iter_deeploy_dauth_placeholder_paths(redacted_pipeline):
       found, value = self._get_dauth_secret_fragment_value(new_job_secrets, path)
+      if (cockroach_slots and len(path) == 9 and path[0] == "PLUGINS" and path[2] == "INSTANCES"
+          and path[4:6] == [CANONICAL_PER_NODE_CONFIG_KEY, "byNode"] and path[6] in cockroach_slots
+          and path[7] == "ENV" and path[8] in COCKROACHDB_SLOT_SECRET_KEYS
+          and self._is_cockroachdb_plugin_instance(redacted_pipeline["PLUGINS"][path[1]]["INSTANCES"][path[3]])):
+        saved = saved_positions.get(self._dauth_secret_path_identity(redacted_pipeline, path), ())
+        found, value = False, None  # The incoming secret fragment cannot reassign credentials between slots.
+        if len(saved) == 1:
+          pi, ii, instance = saved[0]
+          node, index = cockroach_slots[path[6]]
+          slot = self._cockroachdb_slot_env_sources(instance, node, index)
+          if path[-1] in slot and (index == 0 or path[-1] not in COCKROACHDB_BOOTSTRAP_CERT_ENV_KEYS):
+            found, value = self._get_dauth_secret_fragment_value(prior_job_secrets, ["PLUGINS", pi, "INSTANCES", ii, *slot[path[-1]][1]])
+        if not found or not value or value == DEEPLOY_DAUTH_SECRET_PLACEHOLDER:
+          unresolved.append("/".join(str(part) for part in path))
+        else:
+          self._set_dauth_secret_fragment_value(complete, path, value)
+        continue  # No generic positional fallback for an unresolved managed slot.
       if not found:
-        found, value = self._get_dauth_secret_fragment_value(prior_job_secrets, path)
-        if found and not self._same_dauth_secret_path_identity(
-          path,
-          redacted_pipeline,
-          prior_pipeline,
-          current_identity_aliases=current_identity_aliases,
+        if (force_edit and len(path) >= 7 and path[4] in PER_NODE_CONFIG_KEYS and path[5] in ("byIndex", "BY_INDEX")):
+          index = int(path[6])  # Selector validation established a nonnegative slot before preparation.
+          if index >= min(len(prior_nodes), len(new_nodes)) or prior_nodes[index] != new_nodes[index]:
+            unresolved.append("/".join(str(part) for part in path))
+            continue  # Only managed slot credentials can be inherited through a changed selector.
+        identity = self._dauth_secret_path_identity(redacted_pipeline, path)
+        saved_identity = saved_instance_identity(identity, saved_positions, current_identity_aliases)
+        prior_path = path
+        if identity and len(path) >= 4 and path[0] == "PLUGINS" and path[2] == "INSTANCES":
+          current_instance = redacted_pipeline["PLUGINS"][path[1]]["INSTANCES"][path[3]]
+          relative_path = path[4:]
+          cstore_env = (
+            len(relative_path) >= 2 and str(path[-2]).upper() == "ENV" and path[-1] in CSTORE_AUTH_ENV_KEYS
+          )
+          mandatory_cstore = cstore_env and path[-1] in CSTORE_AUTH_SECRET_ENV_KEYS
+          selected_cstore_identifier = (
+            cstore_env and not mandatory_cstore and identity[0] in CONTAINERIZED_APPS_SIGNATURES
+            and relative_path in current_instance.get("SECRET_PATHS", [])
+          )
+          has_alias = (current_identity_aliases or {}).get(identity, identity) != identity
+          if match_prior_instance or mandatory_cstore or selected_cstore_identifier or has_alias:
+            # Use the same exact or alias row as storage preparation and selection inheritance.
+            matches = saved_positions.get(saved_identity, [])
+            if len(matches) != 1:
+              unresolved.append("/".join(str(part) for part in path))
+              continue
+            pi, ii, prior_instance = matches[0]
+            if (mandatory_cstore or selected_cstore_identifier) and identity[0] in CONTAINERIZED_APPS_SIGNATURES:
+              relative_path = self._prior_runner_storage_overlay_path(current_instance, prior_instance, relative_path)
+            # Identifiers that were public cannot supply a selected placeholder from another saved field.
+            if relative_path is None or (
+              selected_cstore_identifier and relative_path not in prior_instance.get("SECRET_PATHS", [])
+            ) or (
+              has_alias and not self._get_dauth_secret_fragment_value(prior_instance, relative_path)[0]
+            ):
+              unresolved.append("/".join(str(part) for part in path))
+              continue
+            prior_path = ["PLUGINS", pi, "INSTANCES", ii, *relative_path]
+        found, value = self._get_dauth_secret_fragment_value(prior_job_secrets, prior_path)
+        if found and (
+          saved_identity is None or saved_identity != self._dauth_secret_path_identity(prior_pipeline, prior_path)
+          or not same_dynamic_structure(path, redacted_pipeline, prior_pipeline, prior_path=prior_path)
         ):
           found = False
       if (
@@ -5113,25 +5922,6 @@ class _DeeployMixin:
         return None
     return signature.upper(), None if instance_id is None else str(instance_id)
 
-  def _same_dauth_secret_path_identity(
-    self,
-    path,
-    pipeline,
-    prior_pipeline,
-    current_identity_aliases=None,
-  ):
-    current_identity = self._dauth_secret_path_identity(pipeline, path)
-    prior_identity = self._dauth_secret_path_identity(prior_pipeline, path)
-    if isinstance(current_identity_aliases, dict):
-      current_identity = current_identity_aliases.get(
-        current_identity,
-        current_identity,
-      )
-    return (
-      current_identity is not None and current_identity == prior_identity
-      and same_dynamic_structure(path, pipeline, prior_pipeline)
-    )
-
   def _store_deeploy_dauth_job_secrets(self, job_id, job_secrets):
     if not job_secrets:
       return False
@@ -5168,19 +5958,23 @@ class _DeeployMixin:
   def _overlay_for_node(self, raw_config, node_addr, node_index):
     return per_node_overlay_for_node(raw_config, node_addr, node_index, copy_fn=self.deepcopy)
 
-  def _materialize_plugins_for_node(self, plugins, node_addr, node_index):
+  def _materialize_plugins_for_node(self, plugins, node_addr, node_index=None):
     materialized = self.deepcopy(plugins)
     for plugin in materialized:
-      instances = plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []
+      instances = plugin.get(ct.CONFIG_PLUGIN.K_INSTANCES) or []
       for instance in instances:
         if not isinstance(instance, dict):
           continue
+        targets = self._runner_storage_targets(instance)
+        index = node_index if node_index is not None else next(
+          (targets.index(address) for address in lookup_keys(node_addr) if address in targets), None,
+        )
         secret_paths = (
-          materialized_selections(instance, node_addr, node_index)
+          materialized_selections(instance, node_addr, index)
           if "SECRET_PATHS" in instance else None
         )
         raw_config = self._pop_per_node_config(instance)
-        overlay = self._overlay_for_node(raw_config, node_addr, node_index)
+        overlay = self._overlay_for_node(raw_config, node_addr, index)
         if overlay:
           merged = deep_merge_config(instance, overlay, copy_fn=self.deepcopy)
           instance.clear()
@@ -5188,6 +5982,60 @@ class _DeeployMixin:
         if secret_paths is not None:
           instance["SECRET_PATHS"] = secret_paths
     return materialized
+
+  def _prepare_node_runner_semaphore_waits(self, pipeline, node):
+    """Validate the actual target graph and replace synthetic waits with local waits.
+
+    Parameters
+    ----------
+    pipeline : dict
+        Desired target config with inherited owner settings and canonical plugin identities.
+    node : str
+        Target address, as recorded by the deployment planner.
+
+    Returns
+    -------
+    None
+        Update only generated wait metadata and reject incompatible runner preferences.
+
+    Examples
+    --------
+    >>> coordinator._prepare_node_runner_semaphore_waits({"PLUGINS": []}, "node")  # doctest: +SKIP
+    """
+    rows = dict(iter_instances(pipeline))
+    if not any(signature in CONTAINERIZED_APPS_SIGNATURES for signature, _ in rows):
+      return  # The security contract leaves native-only pipelines on their existing wait behavior.
+    for row in rows.values():
+      if DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS in row:
+        # Separate real authored waits from an older coordinator's generated union.
+        explicit = explicit_semaphore_wait_keys(row)
+        row[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = explicit
+        # Native fallback remains an actual wait when no shmem reference drives that row.
+        row[GENERATED_SEMAPHORE_WAITS] = [
+          key for key in row.get(GENERATED_SEMAPHORE_WAITS, []) if key in explicit
+        ]
+    plugins = pipeline.get("PLUGINS", pipeline.get("plugins", [])) or []
+    materialized = self._materialize_plugins_for_node(plugins, node_addr=node)
+    effective_rows = dict(iter_instances({"PLUGINS": materialized}))
+    participants = semaphore_network_participants(materialized)
+    provider_keys = [row[DEEPLOY_RUNTIME_KEYS.SEMAPHORE] for row in effective_rows.values()
+                     if row.get(DEEPLOY_RUNTIME_KEYS.SEMAPHORE)]
+    for identity, effective in effective_rows.items():
+      signature, instance_id = identity
+      if signature in CONTAINERIZED_APPS_SIGNATURES:
+        try:
+          edge_networking_enabled(effective, semaphore_required=identity in participants)
+        except ValueError as exc:
+          raise ValueError(f"{signature}/{instance_id} on target '{node}': {exc}") from exc
+      raw = rows[identity]
+      authored = raw.get(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, [])
+      waits = semaphore_wait_keys(effective, provider_keys)
+      if waits or DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS in raw:
+        # Native plugins still consume ordinary Core wait keys. Label only synthetic additions.
+        raw[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = waits
+        raw[GENERATED_SEMAPHORE_WAITS] = sorted(
+          (set(waits) - set(authored)) | set(raw.get(GENERATED_SEMAPHORE_WAITS, [])),
+        )
 
   def _validate_materialized_plugins_for_node(self, plugins, node_addr=None):
     self._validate_dynamic_env_config(plugins)
@@ -5475,98 +6323,91 @@ class _DeeployMixin:
             )
           explicit_key_to_provider[sem] = provider_id
 
-    if not name_to_key:
-      # Still allow semaphored references when only direct SEMAPHORE references exist.
-      # Known limitation: this fallback scans only top-level DYNAMIC_ENV. Per-node
-      # DYNAMIC_ENV overlays are resolved in the plugin_name provider path below.
-      known_keys = sorted(explicit_key_to_provider.keys())
-      for plugin in plugins:
-        for instance in plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []:
-          if not isinstance(instance, dict):
-            continue
-          instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
-          dynamic_env = instance.get(DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV)
-          if not isinstance(dynamic_env, dict):
-            continue
-
-          consumer_sem_keys = set()
-          for var_name, entries in dynamic_env.items():
-            if not isinstance(entries, list):
-              continue
-            for entry in entries:
-              if (
-                not self._is_shmem_dynamic_env_entry(entry)
-              ):
-                continue
-              path = entry.get(DEEPLOY_DYNAMIC_ENV_KEYS.PATH)
-              provider_name, target_key = self._validate_dynamic_env_shmem_path(path, var_name)
-              if provider_name not in explicit_key_to_provider:
-                raise ValueError(
-                  "DYNAMIC_ENV shmem references unknown plugin '{}'. "
-                  "Available providers: {}".format(provider_name, known_keys)
-                )
-              sem_key = provider_name
-              entry["path"] = [sem_key, target_key]
-              consumer_sem_keys.add(sem_key)
-
-          instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(consumer_sem_keys)
-      return plugins
-
-    def resolve_dynamic_env(container, update_container_keys=True):
-      if update_container_keys:
-        container.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
-      dynamic_env = container.get(DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV)
+    def resolve_dynamic_env(container):
+      # Overlay config keys are normalized before worker materialization.
+      dynamic_env = next((value for key, value in container.items() if key.upper() == DEEPLOY_RUNTIME_KEYS.DYNAMIC_ENV), None)
       if not isinstance(dynamic_env, dict):
-        return set()
+        return []
 
-      consumer_sem_keys = set()
+      providers = []
       for var_name, entries in dynamic_env.items():
-        if not isinstance(entries, list):
-          continue
         for entry in entries:
-          if (
-            not self._is_shmem_dynamic_env_entry(entry)
-          ):
+          if not self._is_shmem_dynamic_env_entry(entry):
             continue
           path = entry.get(DEEPLOY_DYNAMIC_ENV_KEYS.PATH)
           provider_name, target_key = self._validate_dynamic_env_shmem_path(path, var_name)
           sem_key = resolve_provider_key(provider_name)
           if sem_key is None:
+            available = sorted(
+              set(name_to_key) | set(canonical_key_to_name) | set(stale_alias_to_names) | set(explicit_key_to_provider)
+            )
             raise ValueError(
-              "DYNAMIC_ENV shmem references unknown plugin '{}'. "
-              "Available providers: {}".format(
-                provider_name,
-                sorted(
-                  set(name_to_key.keys())
-                  | set(canonical_key_to_name.keys())
-                  | set(stale_alias_to_names.keys())
-                  | set(explicit_key_to_provider.keys())
-                ),
-              )
+              f"DYNAMIC_ENV shmem references unknown plugin '{provider_name}'. Available providers: {available}"
             )
           entry[DEEPLOY_DYNAMIC_ENV_KEYS.PATH] = [sem_key, target_key]
-          consumer_sem_keys.add(sem_key)
+          providers.append(sem_key)
+      return providers
 
-      if update_container_keys:
-        container[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(consumer_sem_keys)
-      return consumer_sem_keys
-
-    # Resolve shmem paths and collect consumer dependencies.
-    # Per-node overlays are resolved in place but not otherwise materialized.
-    for plugin in plugins:
-      for instance in plugin.get(self.ct.CONFIG_PLUGIN.K_INSTANCES) or []:
-        if not isinstance(instance, dict):
-          continue
-        consumer_sem_keys = resolve_dynamic_env(instance)
-        for key in PER_NODE_CONFIG_KEYS:
-          if key not in instance:
-            continue
-          for overlay in iter_per_node_overlays(instance[key]):
-            consumer_sem_keys.update(resolve_dynamic_env(overlay, update_container_keys=False))
-        if consumer_sem_keys:
-          instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(consumer_sem_keys)
+    provider_keys = [*name_to_key.values(), *explicit_key_to_provider]
+    has_shmem = self._has_shmem_dynamic_env(plugins)
+    mixed_with_runners = any(str(group["SIGNATURE"]).upper() in CONTAINERIZED_APPS_SIGNATURES for group in plugins)
+    for _, instance in iter_instances({"PLUGINS": plugins}):
+      # Read saved wait provenance before rewriting aliases or shmem paths.
+      authored = set()
+      for key in explicit_semaphore_wait_keys(instance):
+        resolved = resolve_provider_key(key)
+        if resolved or not has_shmem or GENERATED_SEMAPHORE_WAITS in instance:
+          authored.add(resolved or key)
+      resolve_dynamic_env(instance)
+      overlay_waits = []
+      for overlay in self._iter_per_node_dynamic_env_containers(
+        next((instance[key] for key in PER_NODE_CONFIG_KEYS if key in instance), None),
+      ):
+        overlay_waits.extend(resolve_dynamic_env(overlay))  # Resolve in the original selector map.
+      instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
+      if authored:
+        instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = sorted(authored)
+      instance[GENERATED_SEMAPHORE_WAITS] = []  # Coarser legacy overlay waits must never become explicit.
+      # Base waits still work for consumers of this pure preparation path. Final planning refreshes them per target.
+      waits = semaphore_wait_keys(instance, provider_keys)
+      if not mixed_with_runners:
+        waits = sorted(set(waits) | set(overlay_waits))  # Preserve the existing native-only wait list.
+      if waits:
+        instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = waits
+        instance[GENERATED_SEMAPHORE_WAITS] = sorted(set(waits) - authored)
+      elif not authored:
+        instance.pop(GENERATED_SEMAPHORE_WAITS, None)
 
     return plugins
+
+  def _resolve_deployment_semaphore_wiring(self, plugins, app_id, job_app_type):
+    """Canonicalize explicit dependencies before applying the ordinary Native fallback.
+
+    Parameters
+    ----------
+    plugins : list
+        Desired plugin groups with unmaterialized selector maps.
+    app_id : str
+        Pipeline identifier used by derived semaphore names.
+    job_app_type : str
+        Validated deployment type used to decide whether to autowire.
+
+    Returns
+    -------
+    list
+        Plugin groups with resolvable aliases and legacy fallback waits.
+
+    Examples
+    --------
+    >>> coordinator._resolve_deployment_semaphore_wiring([], "app", "native")  # doctest: +SKIP
+    []
+    """
+    rows = (row for _, row in iter_instances({"PLUGINS": plugins}))
+    if self._has_shmem_dynamic_env(plugins) or any(row.get(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS) for row in rows):
+      plugins = self._resolve_shmem_in_plugins(plugins, app_id)
+      if semaphore_network_participants(plugins):
+        return plugins  # A real authored relationship supersedes the default pairing.
+    return self._autowire_native_container_semaphore(app_id, plugins, job_app_type)
 
   def _validate_dependency_tree(self, inputs):
     """
@@ -5698,6 +6539,7 @@ class _DeeployMixin:
           # end if
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORE, None)
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
+          instance.pop(GENERATED_SEMAPHORE_WAITS, None)
           instance_id = instance.get(self.ct.CONFIG_INSTANCE.K_INSTANCE_ID)
           if not instance_id:
             continue
@@ -5728,6 +6570,7 @@ class _DeeployMixin:
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORE, None)
           instance.pop(DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS, None)
           instance[DEEPLOY_RUNTIME_KEYS.SEMAPHORED_KEYS] = list(semaphore_keys)
+          instance[GENERATED_SEMAPHORE_WAITS] = list(semaphore_keys)  # Recompute fallback after a signed edit.
         # end for instance
       # end for container_plugin
 

@@ -22,6 +22,7 @@ _install_pymisp_stub()
 
 from extensions.business.cybersec.red_mesh.services.control import purge_job
 from extensions.business.cybersec.red_mesh.models import (
+  RULEBOOK_ASSESSMENT_SCHEMA,
   RULEBOOK_ASSESSMENT_SCHEMA_VERSION,
   RULEBOOK_SUBMISSION_CONTRACT_VERSION,
   RulebookPendingSubmission,
@@ -31,6 +32,9 @@ from extensions.business.cybersec.red_mesh.models import (
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services.rulebook_assessment import (
   DEFAULT_RULEBOOK_PROFILE_ID,
+  _checked_last_error,
+  _sanitize_error,
+  _submission_error,
   build_rulebook_assessment,
   ensure_rulebook_assessment,
   generate_rulebook_assessment,
@@ -210,11 +214,6 @@ class _FakeArtifactRepo:
 
 class _Owner:
   cfg_instance_id = "tenant-a"
-  # Must match `_sample_job_specs()["launcher"]`. Purge and stop_and_delete are
-  # fail-closed on ownership: `_foreign_launcher_error` compares
-  # `job_specs["launcher"]` against the owner's `ee_addr` and refuses when they
-  # differ. This double never set `ee_addr`, so it was None, so every purge test
-  # silently took the refusal path and got back a dict with no "status" key.
   ee_addr = "operator"
 
   def __init__(self, job_specs=None, archive=None):
@@ -272,6 +271,30 @@ class _Owner:
 
 
 class TestRulebookAssessment(unittest.TestCase):
+
+  def test_submission_error_uses_code_and_detail(self):
+    result = _submission_error("submission_persist_failed", "job-1", DEFAULT_RULEBOOK_PROFILE_ID,
+                               "Unable to persist the review submission artifact.", retryable=True)
+    self.assertEqual(result["error"], "submission_persist_failed")
+    self.assertEqual(result["detail"], "Unable to persist the review submission artifact.")
+    self.assertNotIn("message", result)
+    self.assertEqual(result["profile_id"], DEFAULT_RULEBOOK_PROFILE_ID)
+
+  def test_historical_error_message_remains_readable(self):
+    owner = _Owner()
+    old_error = {"error": "artifact_write_failed", "message": "Artifact write failed.",
+                 "retryable": True, "at": "2026-01-01T00:00:00Z"}
+    owner.job_specs["rulebook_assessments"] = {DEFAULT_RULEBOOK_PROFILE_ID: {
+      "schema": RULEBOOK_ASSESSMENT_SCHEMA,
+      "schema_version": RULEBOOK_ASSESSMENT_SCHEMA_VERSION,
+      "profile_id": DEFAULT_RULEBOOK_PROFILE_ID,
+      "run_state": "failed",
+      "last_error": old_error,
+    }}
+    status = get_rulebook_assessment_status(owner, "job-1")
+    self.assertEqual(status["last_error"], old_error)
+    _checked_last_error(old_error, "job-1", DEFAULT_RULEBOOK_PROFILE_ID)
+    self.assertEqual(_sanitize_error(owner, old_error)["message"], old_error["message"])
 
   def test_generate_persists_artifact_metadata_and_redacts_sensitive_values(self):
     owner = _Owner()
@@ -1156,29 +1179,6 @@ class TestRulebookAssessment(unittest.TestCase):
     self.assertIsNone(owner.records[(f"{owner.cfg_instance_id}:rulebook_review", review_key)])
     self.assertIsNone(owner.records[(f"{owner.cfg_instance_id}:rulebook_review:audit", review_key)])
     self.assertIsNone(owner.records[(f"{owner.cfg_instance_id}:rulebook_review:submissions", review_key)])
-
-  def test_purge_is_refused_on_a_node_that_did_not_launch_the_job(self):
-    """Purge is fail-closed on ownership. Until the `ee_addr` fixture drift was
-    fixed, every purge test hit this path by accident and asserted against a
-    dict that has no "status" key — so the refusal was the only behaviour
-    covered, and covered by tests that meant to exercise the opposite."""
-    owner = _Owner(job_specs=_sample_job_specs(job_cid=""))
-    owner.ee_addr = "some-other-node"
-    owner.records[(owner.cfg_instance_id, "job-1")] = owner.job_specs
-    owner.records[(f"{owner.cfg_instance_id}:rulebook_review", f"job-1:{DEFAULT_RULEBOOK_PROFILE_ID}")] = {
-      "job_id": "job-1",
-    }
-
-    result = purge_job(owner, "job-1")
-
-    self.assertEqual(result["error"], "job_launcher_mismatch")
-    self.assertEqual(result["status_code"], 409)
-    self.assertNotIn("status", result)
-    # Nothing was deleted on the foreign node.
-    self.assertEqual(owner.artifact_repo.deleted, [])
-    self.assertIsNotNone(
-      owner.records[(f"{owner.cfg_instance_id}:rulebook_review", f"job-1:{DEFAULT_RULEBOOK_PROFILE_ID}")],
-    )
 
   def test_purge_fails_closed_for_submission_cid_shared_with_another_job(self):
     owner = _Owner(job_specs=_sample_job_specs(job_cid=""))

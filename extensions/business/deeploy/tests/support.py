@@ -6,9 +6,14 @@ import sys
 import types
 from types import SimpleNamespace
 
-# Stub heavy optional dependencies so naeural_core can be imported in lightweight test environments
-for _mod_name in ("torch", "torch.nn", "torch.nn.functional"):
-  sys.modules.setdefault(_mod_name, types.ModuleType(_mod_name))
+# Stub heavy optional dependencies so naeural_core can be imported in lightweight test environments. Only where torch
+# is not installed: a bare stub breaks every later import in the same process that reads torch's attributes (scipy
+# reads torch.Tensor), as the doc-embedding serving test does after a Deeploy test. Not looked up once stubbed.
+if "torch" not in sys.modules and importlib.util.find_spec("torch") is None:
+  # Each torch module that naeural_core imports.
+  for _mod_name in ("torch", "torch.nn", "torch.nn.functional"):
+    # A bare stub of it.
+    sys.modules.setdefault(_mod_name, types.ModuleType(_mod_name))
 
 from naeural_core import constants as ct
 
@@ -262,6 +267,7 @@ def capture_deployment_admission(plugin, captured, counters=None):
     configs, bundle = plugin._redact_pipeline_configs_and_build_secret_bundle(
       request['job_id'], configs, prior_bundle, prior_pipeline=prior_pipeline,
       current_identity_aliases=kwargs.get('identity_aliases'),
+      allow_network_reset=not is_create,
     )
     captured.update(
       inputs=copy.deepcopy(dict(pending['inputs'])),
@@ -353,6 +359,8 @@ class LifecycleCustodyDouble:
           self._revision(job_id, revision, bundle or self.target_bundle, configs)
       result['prepared'] = True
     elif action == 'status':
+      if payload.get('check_delete_scope') and operation['kind'] == 'delete':
+        return dict(result, prepared=True, delete_scope_confirmed=True)
       prepared = []
       for configs in (plan['previous_configs'], plan['configs']):
         if not configs:

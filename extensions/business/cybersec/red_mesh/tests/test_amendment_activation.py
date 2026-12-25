@@ -11,6 +11,7 @@ from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administratio
 from extensions.business.cybersec.red_mesh.tenancy.administration import AdministrationDenied
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
 
+from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick
 from .test_engagement_drafts import COMPLETE, PACK_PDF
 from .test_tenant_contracts import PRIVATE_B, SHARED_A, SHARED_C, _ContractSetCase
@@ -104,7 +105,7 @@ class TestPlannedNodes(_AmendmentCase):
     result = self.update_contract(tenant_id, contract_id, {"nodes": [PRIVATE_B]})
     refused(self, result, 409, "node_draining")
     self.assertEqual(result["nodeAddress"], "Node-B")
-    ready = self.ready_contract(tenant_id, [SHARED_C], signed=b"%PDF-1.7\n%another\n%%EOF\n", generated=b"%PDF-1.7\n%gen\n%%EOF\n")
+    ready = self.ready_contract(tenant_id, [SHARED_C], signed=signed_variant("another"), generated=b"%PDF-1.7\n%gen\n%%EOF\n")
     self.repo.put("tenant_contract_draft", tenant_id, ready, record={
       **self.stored_contract(tenant_id, ready), "nodes": [PRIVATE_B],
       "generated": {**self.stored_contract(tenant_id, ready)["generated"], "nodes": [PRIVATE_B]}})
@@ -226,7 +227,7 @@ class TestPendingPick(_AmendmentCase):
     refused(self, self.plugin.delete_tenant_contract_draft(self.actor, tenant_id, unsigned), 409, "contract_draft_in_use")
     second = self.ready_contract(tenant_id, [SHARED_C])
     self.copy(tenant_id, old_id, second, sign=False)
-    refused(self, self.upload_contract(tenant_id, second, raw=b"%PDF-1.7\n%other\n%%EOF\n"), 409, "contract_draft_in_use")
+    refused(self, self.upload_contract(tenant_id, second, raw=signed_variant("other")), 409, "contract_draft_in_use")
     refused(self, self.update_contract(tenant_id, second, {"state": "missing"}), 409, "contract_draft_in_use")
     self.assertEqual(self.stored_contract(tenant_id, second)["state"], "signed")
 
@@ -262,7 +263,7 @@ class TestIncompleteActivation(_AmendmentCase):
     ref = self.tenant_row(tenant_id)["contracts"][second]["contract"]["ref"]
     for label, call in {
       "update": lambda: self.update_contract(tenant_id, second, {"effective_until": "2028-01-01"}),
-      "upload": lambda: self.upload_contract(tenant_id, second, raw=b"%PDF-1.7\n%other\n%%EOF\n"),
+      "upload": lambda: self.upload_contract(tenant_id, second, raw=signed_variant("other")),
       "generate": lambda: self.generate_contract(tenant_id, second),
       "delete": lambda: self.plugin.delete_tenant_contract_draft(self.actor, tenant_id, second),
       "finish delete": lambda: self.service.finish_tenant_contract_draft_delete(self.actor, tenant_id, second, [ref]),
@@ -291,7 +292,8 @@ class TestIncompleteActivation(_AmendmentCase):
     row = self.stored_contract(tenant_id, second)
     for ref in (row["document"]["ref"], row["generated"]["ref"]):
       self.documents.envelopes.pop(ref)
-    ok(self, self.activate_contract(tenant_id, second))
+    # the writes finish without the files; only the contract's anchor needs its signed file's signer (503, retryable)
+    refused(self, self.activate_contract(tenant_id, second), 503, "unavailable")
     self.assertIsNone(self.stored_contract(tenant_id, second))
 
   def test_a_copy_pack_is_still_resolved_on_the_resume(self):

@@ -4,6 +4,7 @@ import re
 
 import requests
 
+from ..evidence_mask import bounded
 from .base import ProbeBase
 from ... import cvss_vectors as V
 
@@ -84,7 +85,7 @@ class ApiAccessProbes(ProbeBase):
     found_any = False
     for ep in endpoints:
       for test_id in ep.test_ids:
-        if not self.budget():
+        if not self.budget_available():
           self.emit_inconclusive(
             "PT-OAPI1-01",
             "API object-level authorization bypass (BOLA)",
@@ -93,7 +94,6 @@ class ApiAccessProbes(ProbeBase):
           )
           return
         url = self._render_object_url(ep, test_id)
-        self.safety.throttle()
         try:
           resp = session.get(url, timeout=10, allow_redirects=False)
         except requests.RequestException as exc:
@@ -176,6 +176,9 @@ class ApiAccessProbes(ProbeBase):
 
     owner_value = str(data.get(ep.owner_field)) if owner_present else ""
     tenant_value = str(data.get(tenant_field)) if tenant_present else ""
+    # Response-derived text kept in evidence: masked and cut (RM-273 3e).
+    shown_owner = bounded(owner_value, 80, self._scrub_for_emission)
+    shown_tenant = bounded(tenant_value, 80, self._scrub_for_emission)
     owner_mismatch = bool(owner_present and expected_owner
                             and owner_value != expected_owner)
     tenant_mismatch = bool(
@@ -197,25 +200,26 @@ class ApiAccessProbes(ProbeBase):
         "response_status=200",
         "content_type=application/json",
         f"owner_field={ep.owner_field}",
-        f"owner_value={owner_value}",
+        f"owner_value={shown_owner}",
         f"expected_owner={expected_owner}",
         f"test_id={test_id}",
       ]
       if tenant_mismatch:
         evidence.append(f"tenant_field={tenant_field}")
-        evidence.append(f"tenant_value={tenant_value}")
+        evidence.append(f"tenant_value={shown_tenant}")
         evidence.append(f"expected_tenant={expected_tenant}")
       if sensitive_fields:
         evidence.append("pii_fields=" + ",".join(sorted(sensitive_fields)))
       replay = [
         "Authenticate as the regular (low-privileged) user.",
         f"GET {url}",
-        f"Observe the response carries {ep.owner_field}={owner_value!r} "
+        f"Observe the response carries {ep.owner_field}={shown_owner!r} "
         "even though the requester is not the owner.",
       ]
       self.emit_vulnerable(
         "PT-OAPI1-01", title, "MEDIUM", owasp, cwe, evidence,
         replay_steps=replay,
+        response=resp,
         remediation=(
           "Enforce per-object authorization on the endpoint: verify that "
           "the requester owns the object (or shares its tenant) before "
@@ -229,7 +233,7 @@ class ApiAccessProbes(ProbeBase):
       "PT-OAPI1-01", title, owasp,
       [f"endpoint={url}", "response_status=200",
        f"owner_field={ep.owner_field}",
-       f"owner_value={owner_value}",
+       f"owner_value={shown_owner}",
        f"expected_owner={expected_owner}"],
     )
     return "clean"
@@ -343,14 +347,13 @@ class ApiAccessProbes(ProbeBase):
       if (ep.method or "GET").upper() not in ("GET", "HEAD"):
         continue
 
-      if not self.budget():
+      if not self.budget_available():
         self.emit_inconclusive(
           scenario_id, title, owasp, "budget_exhausted",
         )
         return found_any
 
       url = self.target_url + ep.path
-      self.safety.throttle()
       try:
         resp = session.get(url, timeout=10, allow_redirects=False)
       except requests.RequestException:
@@ -472,11 +475,12 @@ class ApiAccessProbes(ProbeBase):
 
       def mutate(base, _ep=ep, _url=url, _method_fn=method_fn,
                  _evidence=evidence):
-        if not self.budget():
-          return False
-        self.safety.throttle()
+        # Plain request plus the override request: all or nothing.
+        if not self.budget_available(2):
+          raise RuntimeError("budget_exhausted")
         try:
-          plain_resp = _method_fn(_url, timeout=10, allow_redirects=False)
+          plain_resp = _method_fn(_url, timeout=10, allow_redirects=False,
+                                      throttle_retry=False)
         except requests.RequestException:
           return self.MUTATION_ATTEMPTED_UNKNOWN
         base["plain_status"] = plain_resp.status_code
@@ -488,9 +492,6 @@ class ApiAccessProbes(ProbeBase):
           base["plain_mutating_method_unexpected_status"] = plain_resp.status_code
           return False
 
-        if not self.budget():
-          return False
-        self.safety.throttle()
         try:
           resp = session.post(
             _url, headers={"X-HTTP-Method-Override": "GET"},
@@ -580,11 +581,10 @@ class ApiAccessProbes(ProbeBase):
         return {"method": method, "ep_path": _ep.path}
 
       def mutate(base, _url=url, _method_fn=method_fn):
-        if not self.budget():
-          return False
-        self.safety.throttle()
+        if not self.budget_available():
+          raise RuntimeError("budget_exhausted")
         try:
-          resp = _method_fn(_url, timeout=10)
+          resp = _method_fn(_url, timeout=10, throttle_retry=False)
         except requests.RequestException:
           return self.MUTATION_ATTEMPTED_UNKNOWN
         base["mutate_status"] = resp.status_code
@@ -617,11 +617,9 @@ class ApiAccessProbes(ProbeBase):
       )
 
   def _revert_function_endpoint(self, session, revert_url, ep) -> bool:
-    if not self.cleanup_budget():
-      return False
-    self.safety.throttle()
     try:
-      resp = session.post(revert_url, json=ep.revert_body or {}, timeout=10)
+      resp = session.post(revert_url, json=ep.revert_body or {}, timeout=10,
+                          budget_exempt=True)
     except requests.RequestException:
       return False
     return resp.status_code < 400

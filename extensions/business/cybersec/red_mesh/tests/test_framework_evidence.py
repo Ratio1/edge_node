@@ -290,5 +290,14 @@ class TestFrameworkEvidenceSuggestions(FrameworkAssessmentFixture):
                      ["save"] * 4)
 
 
+  def test_a_field_patch_refusal_names_the_controls_holding_the_refused_job_refs(self):
+    self.job("job-1", findings=[self.HIGH_AUTH])
+    controls = [c["ref_id"] for c in self.pack["controls"][:2]]
+    body = {"scores": {controls[0]: {"evidence_add": [{"ref": "job:missing:1", "review_state": "linked"}]},
+                       controls[1]: {"evidence_add": [{"ref": "job:job-1:2", "review_state": "linked"}]}}}
+    result = self.plugin.save_framework_assessment_draft(self.admin, self.tenant, PACK, body, None, base={}, field_patch=True)
+    self.refused(result, 400, "assessment_invalid")
+    self.assertEqual(result["errors"], [{"code": "evidence_ref_invalid", "ids": [controls[0]]}])
+
 if __name__ == "__main__":
   unittest.main()

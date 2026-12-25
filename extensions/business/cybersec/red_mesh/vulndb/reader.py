@@ -16,6 +16,8 @@ from functools import cmp_to_key
 from pathlib import Path
 
 from ..cve_db import _compare_debian_revision, _compare_versions, _parse_version
+from ..cvss_entries import cvss_v4_nomenclature
+from ..exposure_catalog import ExposureRow, row_problems
 from .models import SUPPORTED_MODELS
 
 DB_PATH = Path(__file__).resolve().parent / "vulndb.sqlite"
@@ -113,24 +115,32 @@ def _holds(op, cmp):
 
 
 class VulndbReader:
-  def __init__(self, vulns, rows, build_id, schema, cvss=None, eol=None, built_at=None, distro=None):
+  def __init__(self, vulns, rows, build_id, schema, cvss=None, eol=None, built_at=None, distro=None, exposure=None):
     """`vulns`: cve_id -> vuln fields (title .. cvss_source); `rows`: affected rows in `Match` order.
 
     `cvss`: cve_id -> tuple of `{version, vector, score, source}` sorted by `(version, source, vector)`;
     `eol`: product -> oldest supported version; `built_at`: pin `built_at`, None for a local build.
     `distro`: `distro_fix` rows `(distro, release, product, package, cve_id, status, fixed_version, source)`; None or empty
     means the file has no distribution data, which is not the same as "no fixes" (see `distro_status`).
+    `exposure`: `exposure` table rows `(id, product, title, severity, cwe, remediation)`; a row that breaks the builder's
+    row rules is dropped, so `cve_db.exposure` falls back to the code's definition for its id.
     """
     self.build_id = build_id
     self.schema = schema
     self.built_at = built_at
     self.eol = dict(eol or {})
+    self._exposure = {}
+    for r in exposure or ():
+      row = ExposureRow(*r)
+      if not row_problems(row):
+        self._exposure[row.id] = row
     self._cvss = cvss or {}
     self.dropped = 0
     self.row_count = 0
     self._vulns = vulns
     self._exact = {}   # (product, normalised numbers, tail) -> [affected row]
     self._ranges = {}  # product -> [(clauses, affected row)]
+    self._products = None  # cve_id -> {product}, built on first `probe_record`
     self._exact_sorted = {}  # product -> [(key, affected row)] sorted by key, built on the first span query
     self._distro = {}  # (distro, product) -> {cve_id: [(release, package, status, fixed_version, source)]}
     self._distro_releases = {}  # (distro, product) -> {upstream: {release}}, from the rows that name a fixed version
@@ -176,6 +186,38 @@ class VulndbReader:
     """KEV flag of `cve_id` in this build; None when the build has no `vuln` row for it."""
     vuln = self._vulns.get(cve_id)
     return None if vuln is None else bool(vuln[Match._fields.index("kev") - Match._fields.index("title")])
+
+  def title(self, cve_id):
+    """Title of `cve_id` in this build, or None when the build has no `vuln` row for it."""
+    vuln = self._vulns.get(cve_id)
+    return None if vuln is None else vuln[0]
+
+  def exposure_rows(self):
+    """`{id: ExposureRow}` of the valid `exposure` rows of this build; empty for a build without the table."""
+    return dict(self._exposure)
+
+  def exposure_row(self, exposure_id):
+    """The valid `exposure` row for `exposure_id` in this build, or None."""
+    return self._exposure.get(exposure_id)
+
+  def probe_record(self, cve_id):
+    """`(epss, cvss, products)` of `cve_id` in this build, for a finding a probe confirmed itself; None when the build
+    has no `vuln` row for it. `cvss` is the `{version, vector, score, source}` list; `products` the sorted products
+    the build's affected rows name for the CVE (rows that do not parse are not counted, as in `query`)."""
+    vuln = self._vulns.get(cve_id)
+    if vuln is None:
+      return None
+    if self._products is None:
+      products = {}
+      for rows in self._exact.values():
+        for row in rows:
+          products.setdefault(row[0], set()).add(row[1])
+      for rows in self._ranges.values():
+        for _, row in rows:
+          products.setdefault(row[0], set()).add(row[1])
+      self._products = products  # one assignment: probes run on worker threads
+    return vuln[Match._fields.index("epss") - Match._fields.index("title")], self._cvss.get(cve_id, ()), \
+      tuple(sorted(self._products.get(cve_id, ())))
 
   def _release(self, package, product):
     """The release a node's package belongs to, or None (unknown, or more than one candidate)."""
@@ -245,6 +287,10 @@ class VulndbReader:
     if any(r[2] == "not_affected" for r in rows):
       return "not_affected", "", rows[0][4]
     return None
+
+  def has_product(self, product):
+    """True when the build holds at least one parsed `affected` row for `product`."""
+    return product in self._ranges or any(key[0] == product for key in self._exact)
 
   def unsupported(self, product, version):
     """The `oldest_supported` text when `version` is older than it, else None (no `eol` row: None)."""
@@ -337,12 +383,13 @@ _AFFECTED = (
 )
 _CVSS = "SELECT cve_id, version, vector, score, source FROM cvss ORDER BY cve_id, version, source, vector"
 _EOL = "SELECT product, oldest_supported FROM eol"
+_EXPOSURE = "SELECT id, product, title, severity, cwe, remediation FROM exposure ORDER BY id"
 _DISTRO_FIX = ("SELECT distro, release, product, package, cve_id, status, fixed_version, source FROM distro_fix "
                "ORDER BY distro, release, product, cve_id, package")
 
 
 def _optional(conn, sql):
-  """Rows of a table the file may not have: an older ADDITION lacks `eol`, a tiny test file lacks `cvss`."""
+  """Rows of a table the file may not have: an older ADDITION lacks `eol` or `exposure`, a tiny test file lacks `cvss`."""
   try:
     return conn.execute(sql).fetchall()
   except sqlite3.OperationalError:
@@ -389,15 +436,19 @@ def load_reader(db_path=DB_PATH, pin_path=PIN_PATH):
       rows = (row for row in conn.execute(_AFFECTED) if row[0] in vulns)
       cvss = {}
       for cve_id, version, vector, score, source in _optional(conn, _CVSS):
-        cvss.setdefault(cve_id, []).append(
-          {"version": version, "vector": vector, "score": score, "source": source})
+        entry = {"version": version, "vector": vector, "score": score, "source": source}
+        if version == "4.0" and isinstance(vector, str):
+          entry["nomenclature"] = cvss_v4_nomenclature(vector)  # RM-170: findings carry the v4.0 nomenclature
+        cvss.setdefault(cve_id, []).append(entry)
       cvss = {k: tuple(v) for k, v in cvss.items()}
       eol = dict(_optional(conn, _EOL))
       # A file without the snapshot key of a distribution, or without the table (schema 1.0.0), has no data for it.
       distro = [r for r in _optional(conn, _DISTRO_FIX) if _DISTRO_SNAPSHOT.get(r[0]) in meta]
+      # Schema 1.0.2; an older file, or a table whose columns do not read, gives no rows: the code's definitions stand.
+      exposure = _optional(conn, _EXPOSURE)
       origin = pin.get("origin")
       reader = VulndbReader(vulns, rows, build_id, schema, cvss, eol, None if origin == "local" else pin.get("built_at"),
-                            distro)
+                            distro, exposure)
     finally:
       conn.close()
   except VulndbError:

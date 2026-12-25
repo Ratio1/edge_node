@@ -1,0 +1,1224 @@
+{
+ "source": "https://raw.githubusercontent.com/usnistgov/oscal-content/5006f18c8047643eaa70e35dd0d20a58bcc41856/nist.gov/CSF/v2.0/json/NIST_CSF_v2.0_catalog.json",
+ "version": "CSF 2.0",
+ "last_refreshed": "2026-11-16",
+ "pack_id": "us.nist.csf-2.0",
+ "language": "ro",
+ "provenance": {
+  "generated_by": "project-red-mesh:workbooks/redmesh-framework-pack/scripts/build_framework_pack.py",
+  "generated_on": "2026-11-16",
+  "sources": {
+   "core": {
+    "file": "NIST_CSF_v2.0_catalog.json",
+    "sha256": "0ac12904a4bcd877ec91be8e7ddc27278c88b0088c7db77d60ee24918e2563e2",
+    "pinned": true
+   }
+  },
+  "parser": "csf-oscal.v1",
+  "source_commit": "5006f18c8047643eaa70e35dd0d20a58bcc41856",
+  "content_version": "1.2.1",
+  "source_retrieved_on": "2026-11-16",
+  "attribution": "Courtesy of the National Institute of Standards and Technology (NIST), The NIST Cybersecurity Framework (CSF) 2.0, https://doi.org/10.6028/NIST.CSWP.29. Extracted and reformatted from the official OSCAL Core. NIST public-domain text; OSCAL repository CC0. No NIST endorsement implied.",
+  "licence": "Public domain NIST text; OSCAL repository CC0-1.0",
+  "transformation": "Active Core only; withdrawn parents/children omitted; full outcome/example prose and source order retained; no informative references.",
+  "tier_source": "https://doi.org/10.6028/NIST.CSWP.29, final Appendix B (pages 24–25)",
+  "translation": {
+   "official": false,
+   "status": "draft",
+   "label": "Traducere neoficială",
+   "source": "https://raw.githubusercontent.com/usnistgov/oscal-content/5006f18c8047643eaa70e35dd0d20a58bcc41856/nist.gov/CSF/v2.0/json/NIST_CSF_v2.0_catalog.json",
+   "source_text_sha256": "9d40c0cf5a3c849c97b41666d65d82f835555f8e3ae3068d23f0017f4a57e71d",
+   "translated_on": "2026-12-02",
+   "translator": "agent draft (Codex), pending owner review"
+  }
+ },
+ "hierarchy": [
+  {
+   "id": "GV",
+   "parent": null,
+   "label": "GUVERNARE",
+   "text": "Strategia, așteptările și politica organizației privind managementul riscului de securitate cibernetică sunt stabilite, comunicate și monitorizate"
+  },
+  {
+   "id": "GV.OC",
+   "parent": "GV",
+   "label": "Context organizațional",
+   "text": "Sunt înțelese circumstanțele - misiunea, așteptările părților interesate, dependențele și cerințele legale, de reglementare și contractuale - aferente deciziilor organizației privind managementul riscului de securitate cibernetică."
+  },
+  {
+   "id": "GV.OV",
+   "parent": "GV",
+   "label": "Supraveghere",
+   "text": "Rezultatele activităților și performanțelor de management al riscului de securitate cibernetică la nivelul întregii organizații sunt utilizate pentru a informa, îmbunătăți și ajusta strategia de management al riscului."
+  },
+  {
+   "id": "GV.PO",
+   "parent": "GV",
+   "label": "Politici",
+   "text": "Politica organizației privind securitatea cibernetică este stabilită, comunicată și pusă în aplicare."
+  },
+  {
+   "id": "GV.RM",
+   "parent": "GV",
+   "label": "Strategia de management al riscului",
+   "text": "Prioritățile, constrângerile, declarațiile privind toleranța și apetitul pentru risc ale organizației, precum și ipotezele sunt stabilite, comunicate și utilizate pentru sprijinirea deciziilor privind riscurile operaționale."
+  },
+  {
+   "id": "GV.RR",
+   "parent": "GV",
+   "label": "Roluri, responsabilități și atribuții de autoritate",
+   "text": "Rolurile, responsabilitățile și atribuțiile de autoritate în materie de securitate cibernetică pentru a promova răspunderea, evaluarea performanței și îmbunătățirea continuă sunt stabilite și comunicate."
+  },
+  {
+   "id": "GV.SC",
+   "parent": "GV",
+   "label": "C-scrm",
+   "text": "Procesele C-SCRM sunt identificate, stabilite, gestionate, monitorizate și îmbunătățite de către părțile interesate ale organizației."
+  },
+  {
+   "id": "ID",
+   "parent": null,
+   "label": "IDENTIFICARE",
+   "text": "Riscurile actuale de securitate cibernetică ale organizației sunt înțelese"
+  },
+  {
+   "id": "ID.AM",
+   "parent": "ID",
+   "label": "Managementul activelor",
+   "text": "Activele (de exemplu, date, hardware, software, sisteme, incinte, servicii, persoane) care permit organizației să își atingă scopurile activității sunt identificate și gestionate în concordanță cu importanța lor relativă pentru obiectivele organizației și strategia de management al riscului a organizației."
+  },
+  {
+   "id": "ID.IM",
+   "parent": "ID",
+   "label": "Îmbunătățire",
+   "text": "Îmbunătățirile aduse proceselor, procedurilor și activităților organizaționale de management al riscului de securitate cibernetică sunt identificate în toate funcțiile CSF."
+  },
+  {
+   "id": "ID.RA",
+   "parent": "ID",
+   "label": "Evaluarea riscurilor",
+   "text": "Înțelegerea riscului de securitate cibernetică pentru organizație, active și persoane fizice de către organizație."
+  },
+  {
+   "id": "PR",
+   "parent": null,
+   "label": "PROTECȚIE",
+   "text": "Sunt utilizate măsuri de protecție pentru gestionarea riscurilor de securitate cibernetică ale organizației"
+  },
+  {
+   "id": "PR.AA",
+   "parent": "PR",
+   "label": "Managementul identității, autentificarea și controlul accesului",
+   "text": "Accesul la activele fizice și logice este limitat la utilizatorii, serviciile și hardware-ul autorizate și este gestionat proporțional cu riscul evaluat de acces neautorizat."
+  },
+  {
+   "id": "PR.AT",
+   "parent": "PR",
+   "label": "Conștientizare și instruire",
+   "text": "Personalul organizației beneficiază de conștientizare și instruire în domeniul securității cibernetice, astfel încât să își poată îndeplini sarcinile legate de securitatea cibernetică."
+  },
+  {
+   "id": "PR.DS",
+   "parent": "PR",
+   "label": "Securitatea datelor",
+   "text": "Datele sunt gestionate în conformitate cu strategia de management al riscului a organizației pentru protejarea confidențialității, integrității și disponibilității informațiilor."
+  },
+  {
+   "id": "PR.IR",
+   "parent": "PR",
+   "label": "Reziliența infrastructurii tehnologice",
+   "text": "Arhitecturile de securitate sunt gestionate în conformitate cu strategia de management al riscului al organizației, pentru protejarea confidențialității, integrității și disponibilității activelor, precum și reziliența organizațională."
+  },
+  {
+   "id": "PR.PS",
+   "parent": "PR",
+   "label": "Securitatea platformei",
+   "text": "Hardware-ul, software-ul (de exemplu, firmware, sisteme de operare, aplicații) și serviciile platformelor fizice și virtuale sunt gestionate în conformitate cu strategia de management al riscului a organizației pentru protejarea confidențialității, integrității și disponibilității."
+  },
+  {
+   "id": "DE",
+   "parent": null,
+   "label": "DETECȚIE",
+   "text": "Posibilele atacuri și compromiteri de securitate cibernetică sunt identificate și analizate"
+  },
+  {
+   "id": "DE.AE",
+   "parent": "DE",
+   "label": "Analiza evenimentelor adverse",
+   "text": "Anomaliile, IoC-urile și alte evenimente potențial adverse sunt analizate pentru caracterizarea evenimentelor și detecția incidentelor de securitate cibernetică."
+  },
+  {
+   "id": "DE.CM",
+   "parent": "DE",
+   "label": "Monitorizare continuă",
+   "text": "Activele sunt monitorizate pentru identificarea anomaliilor, indicatorilor de compromitere (IoC) și alte evenimente potențial adverse."
+  },
+  {
+   "id": "RS",
+   "parent": null,
+   "label": "RĂSPUNS",
+   "text": "Sunt întreprinse acțiuni privind incidentele de securitate cibernetică detectate"
+  },
+  {
+   "id": "RS.AN",
+   "parent": "RS",
+   "label": "Analiza incidentelor",
+   "text": "Sunt efectuate investigații pentru asigurarea unui răspuns eficace și pentru sprijinirea activităților de analiză criminalistică și recuperare."
+  },
+  {
+   "id": "RS.CO",
+   "parent": "RS",
+   "label": "Raportarea și comunicarea răspunsului la incidente",
+   "text": "Activitățile de răspuns sunt coordonate cu părțile interesate interne și externe, conform cerințelor legilor, reglementărilor sau politicilor."
+  },
+  {
+   "id": "RS.MA",
+   "parent": "RS",
+   "label": "Managementul incidentelor",
+   "text": "Răspunsurile la incidentele de securitate cibernetică detectate sunt gestionate."
+  },
+  {
+   "id": "RS.MI",
+   "parent": "RS",
+   "label": "Atenuarea incidentelor",
+   "text": "Sunt desfășurate activități pentru prevenirea extinderii unui eveniment și pentru a-i atenua efectele."
+  },
+  {
+   "id": "RC",
+   "parent": null,
+   "label": "RECUPERARE",
+   "text": "Activele și operațiunile afectate de un incident de securitate cibernetică sunt restaurate"
+  },
+  {
+   "id": "RC.CO",
+   "parent": "RC",
+   "label": "Comunicarea privind recuperarea incidentului",
+   "text": "Activitățile de restaurare sunt coordonate cu părțile interne și externe."
+  },
+  {
+   "id": "RC.RP",
+   "parent": "RC",
+   "label": "Executarea planului de recuperare în caz de incident",
+   "text": "Activitățile de restaurare sunt efectuate pentru asigurarea disponibilității operaționale a sistemelor și serviciilor afectate de incidente de securitate cibernetică."
+  }
+ ],
+ "controls": {
+  "GV.OC-01": {
+   "requirement": "Misiunea organizației este înțeleasă și se află la baza managementului riscului de securitate cibernetică.",
+   "implementation_examples": [
+    "Partajați misiunea organizației (de exemplu, prin declarații de viziune și misiuni, strategii de marketing și servicii) pentru a oferi o bază pentru identificarea riscurilor care ar putea împiedica această misiune"
+   ],
+   "guidance": "Partajați misiunea organizației (de exemplu, prin declarații de viziune și misiuni, strategii de marketing și servicii) pentru a oferi o bază pentru identificarea riscurilor care ar putea împiedica această misiune"
+  },
+  "GV.OC-02": {
+   "requirement": "Părțile interesate interne și externe sunt înțelese, iar nevoile și așteptările acestora în ceea ce privește managementul riscului de securitate cibernetică sunt înțelese și luate în considerare.",
+   "implementation_examples": [
+    "Identificarea părților interesate interne relevante și așteptările legate de securitatea cibernetică ale acestora (de exemplu, performanțele și așteptările de risc ale ofițerilor, directorilor și consilierilor; așteptările culturale ale angajaților)",
+    "Identificarea părților interesate externe relevante și a așteptărilor lor legate de securitatea cibernetică (de exemplu, așteptările clienților în materie de confidențialitate, așteptările întreprinderilor în materie de parteneriate, așteptările autorităților de reglementare în materie de conformitate, așteptările în materie de etică ale societății)"
+   ],
+   "guidance": "Identificarea părților interesate interne relevante și așteptările legate de securitatea cibernetică ale acestora (de exemplu, performanțele și așteptările de risc ale ofițerilor, directorilor și consilierilor; așteptările culturale ale angajaților)\nIdentificarea părților interesate externe relevante și a așteptărilor lor legate de securitatea cibernetică (de exemplu, așteptările clienților în materie de confidențialitate, așteptările întreprinderilor în materie de parteneriate, așteptările autorităților de reglementare în materie de conformitate, așteptările în materie de etică ale societății)"
+  },
+  "GV.OC-03": {
+   "requirement": "Cerințele legale, de reglementare și contractuale privind securitatea cibernetică, inclusiv obligațiile privind viața privată și libertățile civile, sunt înțelese și gestionate.",
+   "implementation_examples": [
+    "Determină un proces de urmărire și gestionare a cerințelor legale și de reglementare privind protecția informațiilor persoanelor fizice (de exemplu, Legea privind portabilitatea și responsabilitatea asigurărilor de sănătate, Legea privind confidențialitatea consumatorilor din California, Regulamentul general privind protecția datelor)",
+    "Stabiliți un proces de urmărire și gestionare a cerințelor contractuale privind securitatea cibernetică a informațiilor furnizorilor, clienților și partenerilor.",
+    "Alinierea strategiei de securitate cibernetică a organizației cu cerințele legale, de reglementare și contractuale"
+   ],
+   "guidance": "Determină un proces de urmărire și gestionare a cerințelor legale și de reglementare privind protecția informațiilor persoanelor fizice (de exemplu, Legea privind portabilitatea și responsabilitatea asigurărilor de sănătate, Legea privind confidențialitatea consumatorilor din California, Regulamentul general privind protecția datelor)\nStabiliți un proces de urmărire și gestionare a cerințelor contractuale privind securitatea cibernetică a informațiilor furnizorilor, clienților și partenerilor.\nAlinierea strategiei de securitate cibernetică a organizației cu cerințele legale, de reglementare și contractuale"
+  },
+  "GV.OC-04": {
+   "requirement": "Obiectivele, capabilitățile și serviciile critice de care depind sau pe care le așteaptă părțile interesate externe de la organizație sunt înțelese și comunicate.",
+   "implementation_examples": [
+    "Stabilirea unor criterii de determinare a caracterului critic al capacităților și serviciilor, astfel cum sunt considerate de părțile interesate interne și externe",
+    "Determină (de exemplu, dintr-o analiză a impactului asupra întreprinderilor) activele și operațiunile comerciale care sunt vitale pentru atingerea obiectivelor misiunii și impactul potențial al pierderii (sau pierderii parțiale) acestor operațiuni",
+    "Stabiliți și comunicați obiective de reziliență (de exemplu, timpul de recuperare urmărit) pentru furnizarea capabilităților și serviciilor critice în diferite condiții de funcționare (de exemplu, în timpul unui atac, în timpul recuperării sau în regim normal)."
+   ],
+   "guidance": "Stabilirea unor criterii de determinare a caracterului critic al capacităților și serviciilor, astfel cum sunt considerate de părțile interesate interne și externe\nDetermină (de exemplu, dintr-o analiză a impactului asupra întreprinderilor) activele și operațiunile comerciale care sunt vitale pentru atingerea obiectivelor misiunii și impactul potențial al pierderii (sau pierderii parțiale) acestor operațiuni\nStabiliți și comunicați obiective de reziliență (de exemplu, timpul de recuperare urmărit) pentru furnizarea capabilităților și serviciilor critice în diferite condiții de funcționare (de exemplu, în timpul unui atac, în timpul recuperării sau în regim normal)."
+  },
+  "GV.OC-05": {
+   "requirement": "Rezultatele, capabilitățile și serviciile de care depinde organizația sunt înțelese și comunicate.",
+   "implementation_examples": [
+    "Creați un inventar al dependențelor organizației cu privire la resursele externe (de exemplu, facilități, furnizori de găzduire bazate pe cloud) și relațiile lor cu activele organizaționale și funcțiile de afaceri",
+    "Identificarea și documentarea dependențelor externe care sunt puncte potențiale de eșec pentru capacitățile și serviciile critice ale organizației și partajarea acestor informații cu personalul adecvat"
+   ],
+   "guidance": "Creați un inventar al dependențelor organizației cu privire la resursele externe (de exemplu, facilități, furnizori de găzduire bazate pe cloud) și relațiile lor cu activele organizaționale și funcțiile de afaceri\nIdentificarea și documentarea dependențelor externe care sunt puncte potențiale de eșec pentru capacitățile și serviciile critice ale organizației și partajarea acestor informații cu personalul adecvat"
+  },
+  "GV.OV-01": {
+   "requirement": "Rezultatele strategiei de management al riscului de securitate cibernetică sunt revizuite pentru a fundamenta și ajusta strategia și direcția de acțiune.",
+   "implementation_examples": [
+    "Măsurați cât de bine strategia de management al riscurilor și rezultatele riscului au ajutat liderii să ia decizii și să atingă obiectivele organizatorice",
+    "Analizați dacă strategiile de risc de securitate cibernetică care împiedică operațiunile sau inovarea ar trebui ajustate"
+   ],
+   "guidance": "Măsurați cât de bine strategia de management al riscurilor și rezultatele riscului au ajutat liderii să ia decizii și să atingă obiectivele organizatorice\nAnalizați dacă strategiile de risc de securitate cibernetică care împiedică operațiunile sau inovarea ar trebui ajustate"
+  },
+  "GV.OV-02": {
+   "requirement": "Strategia de management al riscului de securitate cibernetică este revizuită și ajustată pentru a asigura acoperirea cerințelor și riscurilor organizației.",
+   "implementation_examples": [
+    "Revizuirea constatărilor auditului pentru a confirma dacă strategia de securitate cibernetică existentă a asigurat respectarea cerințelor interne și externe",
+    "Revizuirea supravegherii performanței celor din rolurile legate de securitatea cibernetică pentru a stabili dacă sunt necesare modificări ale politicilor",
+    "Revizuiți strategia în lumina incidentelor de securitate cibernetică."
+   ],
+   "guidance": "Revizuirea constatărilor auditului pentru a confirma dacă strategia de securitate cibernetică existentă a asigurat respectarea cerințelor interne și externe\nRevizuirea supravegherii performanței celor din rolurile legate de securitatea cibernetică pentru a stabili dacă sunt necesare modificări ale politicilor\nRevizuiți strategia în lumina incidentelor de securitate cibernetică."
+  },
+  "GV.OV-03": {
+   "requirement": "Performanța organizației în materie de management al riscului de securitate cibernetică este evaluată și revizuită pentru identificarea ajustărilor necesare.",
+   "implementation_examples": [
+    "Revizuirea indicatorilor-cheie de performanță (KPI) pentru a se asigura că politicile și procedurile la nivelul organizației ating obiectivele",
+    "Revizuirea principalilor indicatori de risc (KRI) pentru identificarea riscurilor cu care se confruntă organizația, inclusiv probabilitatea și impactul potențial",
+    "Colectarea și comunicarea indicatorilor privind gestionarea riscurilor în materie de securitate cibernetică cu conducerea superioară"
+   ],
+   "guidance": "Revizuirea indicatorilor-cheie de performanță (KPI) pentru a se asigura că politicile și procedurile la nivelul organizației ating obiectivele\nRevizuirea principalilor indicatori de risc (KRI) pentru identificarea riscurilor cu care se confruntă organizația, inclusiv probabilitatea și impactul potențial\nColectarea și comunicarea indicatorilor privind gestionarea riscurilor în materie de securitate cibernetică cu conducerea superioară"
+  },
+  "GV.PO-01": {
+   "requirement": "Politica de gestionare a riscurilor de securitate cibernetică este stabilită pe baza contextului organizațional, a strategiei de securitate cibernetică și a priorităților și este comunicată și pusă în aplicare.",
+   "implementation_examples": [
+    "Crearea, difuzarea și menținerea unei politici de gestionare a riscurilor ușor de înțeles și utilizabil cu declarații de intenție, așteptări și direcție de gestionare",
+    "Revizuirea periodică a politicilor și a proceselor și procedurilor de sprijin pentru a asigura alinierea acestora la obiectivele și prioritățile strategiei de gestionare a riscurilor, precum și direcția la nivel înalt a politicii de securitate cibernetică",
+    "Solicitați aprobarea politicii de către conducerea superioară.",
+    "Comunicați în întreaga organizație politica de management al riscului de securitate cibernetică, precum și procesele și procedurile care o susțin.",
+    "Necesită personalului să confirme primirea politicii atunci când este angajat pentru prima dată, anual, și ori de câte ori politica este actualizată"
+   ],
+   "guidance": "Crearea, difuzarea și menținerea unei politici de gestionare a riscurilor ușor de înțeles și utilizabil cu declarații de intenție, așteptări și direcție de gestionare\nRevizuirea periodică a politicilor și a proceselor și procedurilor de sprijin pentru a asigura alinierea acestora la obiectivele și prioritățile strategiei de gestionare a riscurilor, precum și direcția la nivel înalt a politicii de securitate cibernetică\nSolicitați aprobarea politicii de către conducerea superioară.\nComunicați în întreaga organizație politica de management al riscului de securitate cibernetică, precum și procesele și procedurile care o susțin.\nNecesită personalului să confirme primirea politicii atunci când este angajat pentru prima dată, anual, și ori de câte ori politica este actualizată"
+  },
+  "GV.PO-02": {
+   "requirement": "Politica de gestionare a riscurilor de securitate cibernetică este revizuită, actualizată, comunicată și pusă în aplicare astfel încât să reflecte schimbările privind cerințele, amenințările, tehnologia și misiunea organizației.",
+   "implementation_examples": [
+    "Actualizarea politicii bazate pe revizuiri periodice ale rezultatelor gestionării riscurilor de securitate cibernetică pentru a garanta că politicile și procesele și procedurile de sprijin mențin în mod adecvat riscurile la un nivel acceptabil",
+    "Oferă un calendar pentru revizuirea modificărilor mediului de risc al organizației (de exemplu, modificări ale riscurilor sau în obiectivele misiunii organizației) și comunică actualizările de politică recomandate",
+    "Actualizarea politicii pentru a reflecta modificările cerințelor legale și de reglementare",
+    "Actualizarea politicii de reflectare a schimbărilor tehnologice (de exemplu, adoptarea inteligenței artificiale) și a modificărilor aduse activității (de exemplu, achiziționarea unei noi întreprinderi, noi cerințe contractuale)"
+   ],
+   "guidance": "Actualizarea politicii bazate pe revizuiri periodice ale rezultatelor gestionării riscurilor de securitate cibernetică pentru a garanta că politicile și procesele și procedurile de sprijin mențin în mod adecvat riscurile la un nivel acceptabil\nOferă un calendar pentru revizuirea modificărilor mediului de risc al organizației (de exemplu, modificări ale riscurilor sau în obiectivele misiunii organizației) și comunică actualizările de politică recomandate\nActualizarea politicii pentru a reflecta modificările cerințelor legale și de reglementare\nActualizarea politicii de reflectare a schimbărilor tehnologice (de exemplu, adoptarea inteligenței artificiale) și a modificărilor aduse activității (de exemplu, achiziționarea unei noi întreprinderi, noi cerințe contractuale)"
+  },
+  "GV.RM-01": {
+   "requirement": "Obiectivele de management al riscului sunt stabilite și convenite de părțile interesate ale organizației.",
+   "implementation_examples": [
+    "Actualizarea obiectivelor de gestionare a riscurilor pe termen scurt și lung în materie de securitate cibernetică ca parte a planificării strategice anuale și atunci când au loc schimbări majore",
+    "Stabilirea unor obiective măsurabile pentru gestionarea riscurilor de securitate cibernetică (de exemplu, gestionarea calității formării utilizatorilor, asigurarea unei protecții adecvate a riscurilor pentru sistemele de control industrial)",
+    "Liderii principali sunt de acord cu obiectivele de securitate cibernetică și le utilizează pentru măsurarea și gestionarea riscurilor și a performanțelor"
+   ],
+   "guidance": "Actualizarea obiectivelor de gestionare a riscurilor pe termen scurt și lung în materie de securitate cibernetică ca parte a planificării strategice anuale și atunci când au loc schimbări majore\nStabilirea unor obiective măsurabile pentru gestionarea riscurilor de securitate cibernetică (de exemplu, gestionarea calității formării utilizatorilor, asigurarea unei protecții adecvate a riscurilor pentru sistemele de control industrial)\nLiderii principali sunt de acord cu obiectivele de securitate cibernetică și le utilizează pentru măsurarea și gestionarea riscurilor și a performanțelor"
+  },
+  "GV.RM-02": {
+   "requirement": "Declarațiile privind apetitul pentru risc și toleranța la risc sunt stabilite, comunicate și menținute.",
+   "implementation_examples": [
+    "Stabiliți și comunicați declarații privind apetitul pentru risc, care să precizeze nivelul de risc considerat adecvat pentru organizație.",
+    "Transpuneți declarațiile privind apetitul pentru risc în declarații specifice, măsurabile și ușor de înțeles privind toleranța la risc.",
+    "Redefinirea periodică a obiectivelor de organizare și a apetitului pentru risc pe baza expunerii la risc cunoscute și a riscului rezidual"
+   ],
+   "guidance": "Stabiliți și comunicați declarații privind apetitul pentru risc, care să precizeze nivelul de risc considerat adecvat pentru organizație.\nTranspuneți declarațiile privind apetitul pentru risc în declarații specifice, măsurabile și ușor de înțeles privind toleranța la risc.\nRedefinirea periodică a obiectivelor de organizare și a apetitului pentru risc pe baza expunerii la risc cunoscute și a riscului rezidual"
+  },
+  "GV.RM-03": {
+   "requirement": "Activitățile și rezultatele managementului riscului de securitate cibernetică sunt incluse în procesele de management al riscului la nivel de organizație (ERM).",
+   "implementation_examples": [
+    "Agregarea și gestionarea riscurilor de securitate cibernetică în paralel cu alte riscuri ale întreprinderilor (de exemplu, conformitatea, financiară, operațională, reglementare, reputație, siguranță)",
+    "Include administratorii de risc de securitate cibernetică în planificarea gestionării riscurilor în întreprinderi",
+    "Stabilirea unor criterii pentru escaladarea riscurilor de securitate cibernetică în cadrul gestionării riscurilor întreprinderilor"
+   ],
+   "guidance": "Agregarea și gestionarea riscurilor de securitate cibernetică în paralel cu alte riscuri ale întreprinderilor (de exemplu, conformitatea, financiară, operațională, reglementare, reputație, siguranță)\nInclude administratorii de risc de securitate cibernetică în planificarea gestionării riscurilor în întreprinderi\nStabilirea unor criterii pentru escaladarea riscurilor de securitate cibernetică în cadrul gestionării riscurilor întreprinderilor"
+  },
+  "GV.RM-04": {
+   "requirement": "Direcția strategică care descrie opțiunile adecvate de răspuns la riscuri este stabilită și comunicată.",
+   "implementation_examples": [
+    "A se preciza criteriile de acceptare și de evitare a riscului de securitate cibernetică pentru diferite clasificări ale datelor",
+    "Decideți dacă este cazul să încheiați o asigurare pentru riscuri cibernetice.",
+    "Documentați condițiile în care sunt acceptabile modelele de responsabilitate partajată (de exemplu, externalizarea anumitor funcții de securitate cibernetică, efectuarea de tranzacții financiare de către un terț în numele organizației sau utilizarea serviciilor de cloud public)."
+   ],
+   "guidance": "A se preciza criteriile de acceptare și de evitare a riscului de securitate cibernetică pentru diferite clasificări ale datelor\nDecideți dacă este cazul să încheiați o asigurare pentru riscuri cibernetice.\nDocumentați condițiile în care sunt acceptabile modelele de responsabilitate partajată (de exemplu, externalizarea anumitor funcții de securitate cibernetică, efectuarea de tranzacții financiare de către un terț în numele organizației sau utilizarea serviciilor de cloud public)."
+  },
+  "GV.RM-05": {
+   "requirement": "Liniile de comunicare în cadrul organizației sunt stabilite pentru riscurile de securitate cibernetică, inclusiv riscurile provenite de la furnizori și alte părți terțe.",
+   "implementation_examples": [
+    "Stabiliți cum vor fi informați, la intervalele convenite, directorii executivi, membrii consiliului de administrație și conducerea despre starea securității cibernetice a organizației.",
+    "Identificați modul în care toate departamentele din cadrul organizației - cum ar fi managementul, operațiunile, auditorii interni, legal, achiziționarea, securitatea fizică și HR - vor comunica între ele despre riscurile de securitate cibernetică"
+   ],
+   "guidance": "Stabiliți cum vor fi informați, la intervalele convenite, directorii executivi, membrii consiliului de administrație și conducerea despre starea securității cibernetice a organizației.\nIdentificați modul în care toate departamentele din cadrul organizației - cum ar fi managementul, operațiunile, auditorii interni, legal, achiziționarea, securitatea fizică și HR - vor comunica între ele despre riscurile de securitate cibernetică"
+  },
+  "GV.RM-06": {
+   "requirement": "Este stabilită și comunicată o metodă standardizată de calculare, documentare, clasificare și prioritizare a riscurilor de securitate cibernetică.",
+   "implementation_examples": [
+    "Stabilirea criteriilor de utilizare a unei abordări cantitative a analizei riscurilor de securitate cibernetică și specificarea formulelor de probabilitate și expunere",
+    "Crearea și utilizarea de modele (de exemplu, un registru de risc) pentru a documenta informații privind riscul de securitate cibernetică (de exemplu, descrierea riscului, expunerea, tratamentul și proprietatea)",
+    "Stabilirea criteriilor de prioritizare a riscurilor la nivelurile corespunzătoare în cadrul întreprinderii",
+    "Utilizarea unei liste coerente de categorii de risc pentru a sprijini integrarea, agregarea și compararea riscurilor de securitate cibernetică"
+   ],
+   "guidance": "Stabilirea criteriilor de utilizare a unei abordări cantitative a analizei riscurilor de securitate cibernetică și specificarea formulelor de probabilitate și expunere\nCrearea și utilizarea de modele (de exemplu, un registru de risc) pentru a documenta informații privind riscul de securitate cibernetică (de exemplu, descrierea riscului, expunerea, tratamentul și proprietatea)\nStabilirea criteriilor de prioritizare a riscurilor la nivelurile corespunzătoare în cadrul întreprinderii\nUtilizarea unei liste coerente de categorii de risc pentru a sprijini integrarea, agregarea și compararea riscurilor de securitate cibernetică"
+  },
+  "GV.RM-07": {
+   "requirement": "Oportunitățile strategice (riscurile pozitive) sunt caracterizate și incluse în discuțiile organizației privind riscurile de securitate cibernetică.",
+   "implementation_examples": [
+    "Definirea și comunicarea de orientări și metode pentru identificarea oportunităților și includerea acestora în discuțiile privind riscurile (de exemplu, punctele forte, punctele slabe, oportunitățile și amenințările (SWOT))",
+    "Identificați obiective ambițioase și documentați-le.",
+    "Calculează, documentează și prioritizează riscurile pozitive alături de riscurile negative"
+   ],
+   "guidance": "Definirea și comunicarea de orientări și metode pentru identificarea oportunităților și includerea acestora în discuțiile privind riscurile (de exemplu, punctele forte, punctele slabe, oportunitățile și amenințările (SWOT))\nIdentificați obiective ambițioase și documentați-le.\nCalculează, documentează și prioritizează riscurile pozitive alături de riscurile negative"
+  },
+  "GV.RR-01": {
+   "requirement": "Conducerea organizației este responsabilă și răspunzătoare pentru riscul de securitate cibernetică și promovează o cultură conștientă de riscuri, etică și în continuă îmbunătățire.",
+   "implementation_examples": [
+    "Liderii (de exemplu, directorii) sunt de acord cu rolurile și responsabilitățile lor în elaborarea, implementarea și evaluarea strategiei de securitate cibernetică a organizației",
+    "Împărtășiți așteptările liderilor cu privire la o cultură sigură și etică, în special atunci când evenimentele actuale prezintă oportunitatea de a evidenția exemple pozitive sau negative de gestionare a riscurilor de securitate cibernetică",
+    "Liderii direcționează CISO să mențină o strategie cuprinzătoare privind riscul de securitate cibernetică și să o revizuiască și să o actualizeze cel puțin o dată pe an și după evenimente majore",
+    "Efectuarea de analize pentru a asigura o autoritate și o coordonare adecvate între persoanele responsabile cu gestionarea riscului de securitate cibernetică"
+   ],
+   "guidance": "Liderii (de exemplu, directorii) sunt de acord cu rolurile și responsabilitățile lor în elaborarea, implementarea și evaluarea strategiei de securitate cibernetică a organizației\nÎmpărtășiți așteptările liderilor cu privire la o cultură sigură și etică, în special atunci când evenimentele actuale prezintă oportunitatea de a evidenția exemple pozitive sau negative de gestionare a riscurilor de securitate cibernetică\nLiderii direcționează CISO să mențină o strategie cuprinzătoare privind riscul de securitate cibernetică și să o revizuiască și să o actualizeze cel puțin o dată pe an și după evenimente majore\nEfectuarea de analize pentru a asigura o autoritate și o coordonare adecvate între persoanele responsabile cu gestionarea riscului de securitate cibernetică"
+  },
+  "GV.RR-02": {
+   "requirement": "Rolurile, responsabilitățile și atribuțiile de autoritate legate de managementul riscului de securitate cibernetică sunt stabilite, comunicate, înțelese și puse în aplicare.",
+   "implementation_examples": [
+    "Documentați în politică rolurile și responsabilitățile privind managementul riscului.",
+    "Documentați cine desfășoară activitățile de management al riscului de securitate cibernetică, cine răspunde pentru rezultatele lor și cum trebuie consultate și informate echipele și persoanele respective.",
+    "Include responsabilitățile în materie de securitate cibernetică și cerințele de performanță în descrierile personalului",
+    "Documentați obiectivele de performanță ale personalului cu responsabilități de management al riscului de securitate cibernetică și măsurați periodic performanța pentru a identifica posibilități de îmbunătățire.",
+    "Articulează în mod clar responsabilitățile în materie de securitate cibernetică în cadrul operațiunilor, funcțiilor de risc și funcțiilor de audit intern"
+   ],
+   "guidance": "Documentați în politică rolurile și responsabilitățile privind managementul riscului.\nDocumentați cine desfășoară activitățile de management al riscului de securitate cibernetică, cine răspunde pentru rezultatele lor și cum trebuie consultate și informate echipele și persoanele respective.\nInclude responsabilitățile în materie de securitate cibernetică și cerințele de performanță în descrierile personalului\nDocumentați obiectivele de performanță ale personalului cu responsabilități de management al riscului de securitate cibernetică și măsurați periodic performanța pentru a identifica posibilități de îmbunătățire.\nArticulează în mod clar responsabilitățile în materie de securitate cibernetică în cadrul operațiunilor, funcțiilor de risc și funcțiilor de audit intern"
+  },
+  "GV.RR-03": {
+   "requirement": "Resursele adecvate sunt alocate proporțional cu strategia, rolurile, responsabilitățile și politicile de management al riscului de securitate cibernetică.",
+   "implementation_examples": [
+    "Efectuarea de evaluări periodice ale gestionării pentru a se asigura că acele responsabilități de gestionare a riscurilor de securitate cibernetică au autoritatea necesară",
+    "Identificarea alocării resurselor și a investițiilor în conformitate cu toleranța la risc și răspunsul la acestea",
+    "Furnizarea de resurse adecvate și suficiente pentru a sprijini strategia de securitate cibernetică"
+   ],
+   "guidance": "Efectuarea de evaluări periodice ale gestionării pentru a se asigura că acele responsabilități de gestionare a riscurilor de securitate cibernetică au autoritatea necesară\nIdentificarea alocării resurselor și a investițiilor în conformitate cu toleranța la risc și răspunsul la acestea\nFurnizarea de resurse adecvate și suficiente pentru a sprijini strategia de securitate cibernetică"
+  },
+  "GV.RR-04": {
+   "requirement": "Securitatea cibernetică este inclusă în practicile de resurse umane.",
+   "implementation_examples": [
+    "Integrarea considerentelor de gestionare a riscurilor în materie de securitate cibernetică în procesele de resurse umane (de exemplu, controlul de securitate al personalului, la bord, notificarea schimbării, offboarding)",
+    "Consideră că cunoștințele privind securitatea cibernetică sunt un factor pozitiv în deciziile privind angajarea, formarea și reținerea",
+    "Efectuarea de controale de fond înainte de îmbarcarea unui nou personal pentru roluri sensibile și repetarea periodică a controalelor de fond pentru personalul cu astfel de roluri",
+    "Definirea și asigurarea respectării obligațiilor personalului de a cunoaște, de a respecta și de a respecta politicile de securitate, în măsura în care acestea se referă la rolurile lor"
+   ],
+   "guidance": "Integrarea considerentelor de gestionare a riscurilor în materie de securitate cibernetică în procesele de resurse umane (de exemplu, controlul de securitate al personalului, la bord, notificarea schimbării, offboarding)\nConsideră că cunoștințele privind securitatea cibernetică sunt un factor pozitiv în deciziile privind angajarea, formarea și reținerea\nEfectuarea de controale de fond înainte de îmbarcarea unui nou personal pentru roluri sensibile și repetarea periodică a controalelor de fond pentru personalul cu astfel de roluri\nDefinirea și asigurarea respectării obligațiilor personalului de a cunoaște, de a respecta și de a respecta politicile de securitate, în măsura în care acestea se referă la rolurile lor"
+  },
+  "GV.SC-01": {
+   "requirement": "Părțile interesate ale organizației stabilesc și convin asupra unui program, unei strategii, unor obiective, politici și procese de management al riscului de securitate cibernetică în lanțul de aprovizionare.",
+   "implementation_examples": [
+    "Stabilirea unei strategii care să exprime obiectivele programului de gestionare a riscurilor în cadrul securității cibernetice a lanțului de aprovizionare",
+    "Dezvoltarea programului de gestionare a riscurilor în lanțul de aprovizionare cu securitate cibernetică, inclusiv un plan (cu etape), politici și proceduri care să ghideze implementarea și îmbunătățirea programului și să împărtășească politicile și procedurile cu părțile interesate organizaționale",
+    "Dezvoltarea și implementarea proceselor de program bazate pe strategie, obiective, politici și proceduri care sunt convenite și efectuate de părțile interesate organizaționale",
+    "Să instituie un mecanism de organizare încrucișată care să asigure alinierea între funcțiile care contribuie la gestionarea riscurilor securității cibernetice a lanțului de aprovizionare, cum ar fi securitatea cibernetică, IT, operațiuni, resurse juridice, umane și inginerie"
+   ],
+   "guidance": "Stabilirea unei strategii care să exprime obiectivele programului de gestionare a riscurilor în cadrul securității cibernetice a lanțului de aprovizionare\nDezvoltarea programului de gestionare a riscurilor în lanțul de aprovizionare cu securitate cibernetică, inclusiv un plan (cu etape), politici și proceduri care să ghideze implementarea și îmbunătățirea programului și să împărtășească politicile și procedurile cu părțile interesate organizaționale\nDezvoltarea și implementarea proceselor de program bazate pe strategie, obiective, politici și proceduri care sunt convenite și efectuate de părțile interesate organizaționale\nSă instituie un mecanism de organizare încrucișată care să asigure alinierea între funcțiile care contribuie la gestionarea riscurilor securității cibernetice a lanțului de aprovizionare, cum ar fi securitatea cibernetică, IT, operațiuni, resurse juridice, umane și inginerie"
+  },
+  "GV.SC-02": {
+   "requirement": "Rolurile și responsabilitățile în materie de securitate cibernetică pentru furnizori, clienți și parteneri sunt stabilite, comunicate și coordonate la nivel intern și extern.",
+   "implementation_examples": [
+    "Identificați unul sau mai multe roluri sau posturi care au atât sarcina, cât și răspunderea de a planifica, de a asigura resursele și de a desfășura activitățile de management al riscului de securitate cibernetică în lanțul de aprovizionare.",
+    "Documentați în politică rolurile și responsabilitățile privind managementul riscului de securitate cibernetică în lanțul de aprovizionare.",
+    "Întocmiți matrice de responsabilități care să documenteze cine desfășoară activitățile de management al riscului de securitate cibernetică în lanțul de aprovizionare, cine răspunde pentru rezultatele lor și cum vor fi consultate și informate echipele și persoanele respective.",
+    "Includerea responsabilităților de gestionare a riscurilor în lanțul de securitate cibernetică și a cerințelor de performanță în descrierea personalului pentru a asigura claritatea și îmbunătățirea responsabilității",
+    "Documentați obiectivele de performanță ale personalului cu responsabilități specifice privind managementul riscului de securitate cibernetică și măsurați periodic gradul de îndeplinire a acestora pentru a demonstra și a îmbunătăți performanța.",
+    "Dezvoltarea de roluri și responsabilități pentru furnizori, clienți și parteneri de afaceri pentru a aborda responsabilitățile comune în ceea ce privește riscurile de securitate cibernetică aplicabile și integrarea acestora în politicile organizaționale și în acordurile aplicabile ale părților terțe",
+    "Comunicarea internă a rolurilor și responsabilităților pentru terți în gestionarea riscurilor în cadrul securității cibernetice a lanțului de aprovizionare",
+    "Stabilirea de reguli și protocoale pentru schimbul de informații și procesele de raportare între organizație și furnizorii săi"
+   ],
+   "guidance": "Identificați unul sau mai multe roluri sau posturi care au atât sarcina, cât și răspunderea de a planifica, de a asigura resursele și de a desfășura activitățile de management al riscului de securitate cibernetică în lanțul de aprovizionare.\nDocumentați în politică rolurile și responsabilitățile privind managementul riscului de securitate cibernetică în lanțul de aprovizionare.\nÎntocmiți matrice de responsabilități care să documenteze cine desfășoară activitățile de management al riscului de securitate cibernetică în lanțul de aprovizionare, cine răspunde pentru rezultatele lor și cum vor fi consultate și informate echipele și persoanele respective.\nIncluderea responsabilităților de gestionare a riscurilor în lanțul de securitate cibernetică și a cerințelor de performanță în descrierea personalului pentru a asigura claritatea și îmbunătățirea responsabilității\nDocumentați obiectivele de performanță ale personalului cu responsabilități specifice privind managementul riscului de securitate cibernetică și măsurați periodic gradul de îndeplinire a acestora pentru a demonstra și a îmbunătăți performanța.\nDezvoltarea de roluri și responsabilități pentru furnizori, clienți și parteneri de afaceri pentru a aborda responsabilitățile comune în ceea ce privește riscurile de securitate cibernetică aplicabile și integrarea acestora în politicile organizaționale și în acordurile aplicabile ale părților terțe\nComunicarea internă a rolurilor și responsabilităților pentru terți în gestionarea riscurilor în cadrul securității cibernetice a lanțului de aprovizionare\nStabilirea de reguli și protocoale pentru schimbul de informații și procesele de raportare între organizație și furnizorii săi"
+  },
+  "GV.SC-03": {
+   "requirement": "Managementul riscului de securitate cibernetică în lanțul de aprovizionare este integrat în managementul riscului de securitate cibernetică și al riscurilor la nivelul organizației, precum și în procesele de evaluare a riscului și de îmbunătățire.",
+   "implementation_examples": [
+    "Identificarea domeniilor de aliniere și suprapunere cu securitatea cibernetică și gestionarea riscurilor întreprinderilor",
+    "Crearea unor seturi integrate de control pentru gestionarea riscurilor în materie de securitate cibernetică și pentru gestionarea securității cibernetice a lanțului de aprovizionare",
+    "Integrarea gestionării riscurilor în lanțul de aprovizionare cu securitate cibernetică în procesele de îmbunătățire",
+    "Escaladarea riscurilor materiale de securitate cibernetică în lanțurile de aprovizionare pentru conducerea superioară și abordarea acestora la nivelul gestionării riscurilor întreprinderilor"
+   ],
+   "guidance": "Identificarea domeniilor de aliniere și suprapunere cu securitatea cibernetică și gestionarea riscurilor întreprinderilor\nCrearea unor seturi integrate de control pentru gestionarea riscurilor în materie de securitate cibernetică și pentru gestionarea securității cibernetice a lanțului de aprovizionare\nIntegrarea gestionării riscurilor în lanțul de aprovizionare cu securitate cibernetică în procesele de îmbunătățire\nEscaladarea riscurilor materiale de securitate cibernetică în lanțurile de aprovizionare pentru conducerea superioară și abordarea acestora la nivelul gestionării riscurilor întreprinderilor"
+  },
+  "GV.SC-04": {
+   "requirement": "Furnizorii sunt cunoscuți și prioritizați în funcție de caracterul lor critic.",
+   "implementation_examples": [
+    "Elaborarea de criterii pentru stabilirea caracterului critic al furnizorului, bazate, de exemplu, pe sensibilitatea datelor prelucrate sau posedate de furnizori, gradul de acces la sistemele organizației, precum și importanța produselor sau serviciilor pentru misiunea organizației",
+    "Păstrați o evidență a tuturor furnizorilor, și prioritizarea furnizorilor pe baza criteriilor de criticitate"
+   ],
+   "guidance": "Elaborarea de criterii pentru stabilirea caracterului critic al furnizorului, bazate, de exemplu, pe sensibilitatea datelor prelucrate sau posedate de furnizori, gradul de acces la sistemele organizației, precum și importanța produselor sau serviciilor pentru misiunea organizației\nPăstrați o evidență a tuturor furnizorilor, și prioritizarea furnizorilor pe baza criteriilor de criticitate"
+  },
+  "GV.SC-05": {
+   "requirement": "Cerințele privind abordarea riscurilor de securitate cibernetică în lanțurile de aprovizionare sunt stabilite, prioritizate și integrate în contracte și alte tipuri de acorduri cu furnizorii și alte părți terțe relevante.",
+   "implementation_examples": [
+    "Stabilirea unor cerințe de securitate pentru furnizori, produse și servicii proporționale cu caracterul lor critic și cu impactul potențial dacă sunt compromise",
+    "Includeți în clauzele contractuale standard toate cerințele de securitate cibernetică și de securitate a lanțului de aprovizionare pe care trebuie să le respecte terții și modalitățile de verificare a conformității.",
+    "Definiți în acorduri regulile și protocoalele privind schimbul de informații între organizație, furnizorii săi direcți și furnizorii de la nivelurile inferioare ale lanțului de aprovizionare.",
+    "Gestionarea riscului prin includerea cerințelor de securitate în acorduri bazate pe criticitatea și impactul potențial al acestora, dacă acestea sunt compromise",
+    "Definirea cerințelor de securitate în acordurile la nivelul serviciilor (SLA) pentru monitorizarea furnizorilor pentru performanța de securitate acceptabilă pe parcursul întregului ciclu de viață al relației cu furnizorul",
+    "În mod contractual, furnizorii trebuie să divulge caracteristicile, funcțiile și vulnerabilitățile produselor și serviciilor lor pe durata de viață a produsului sau pe durata serviciului.",
+    "Impuneți prin contract furnizorilor să furnizeze și să actualizeze un inventar al componentelor produselor critice (de exemplu, lista componentelor software sau hardware).",
+    "Impuneți prin contract furnizorilor să își verifice angajații și să ia măsuri de protecție împotriva amenințărilor interne.",
+    "În mod contractual, furnizorii trebuie să prezinte dovezi privind efectuarea unor practici de securitate acceptabile, de exemplu prin autoatestare, conformare cu standardele cunoscute, certificări sau inspecții",
+    "A se preciza în contracte și alte acorduri drepturile și responsabilitățile organizației, ale furnizorilor și ale lanțurilor de aprovizionare ale acestora, în ceea ce privește riscurile potențiale de securitate cibernetică"
+   ],
+   "guidance": "Stabilirea unor cerințe de securitate pentru furnizori, produse și servicii proporționale cu caracterul lor critic și cu impactul potențial dacă sunt compromise\nIncludeți în clauzele contractuale standard toate cerințele de securitate cibernetică și de securitate a lanțului de aprovizionare pe care trebuie să le respecte terții și modalitățile de verificare a conformității.\nDefiniți în acorduri regulile și protocoalele privind schimbul de informații între organizație, furnizorii săi direcți și furnizorii de la nivelurile inferioare ale lanțului de aprovizionare.\nGestionarea riscului prin includerea cerințelor de securitate în acorduri bazate pe criticitatea și impactul potențial al acestora, dacă acestea sunt compromise\nDefinirea cerințelor de securitate în acordurile la nivelul serviciilor (SLA) pentru monitorizarea furnizorilor pentru performanța de securitate acceptabilă pe parcursul întregului ciclu de viață al relației cu furnizorul\nÎn mod contractual, furnizorii trebuie să divulge caracteristicile, funcțiile și vulnerabilitățile produselor și serviciilor lor pe durata de viață a produsului sau pe durata serviciului.\nImpuneți prin contract furnizorilor să furnizeze și să actualizeze un inventar al componentelor produselor critice (de exemplu, lista componentelor software sau hardware).\nImpuneți prin contract furnizorilor să își verifice angajații și să ia măsuri de protecție împotriva amenințărilor interne.\nÎn mod contractual, furnizorii trebuie să prezinte dovezi privind efectuarea unor practici de securitate acceptabile, de exemplu prin autoatestare, conformare cu standardele cunoscute, certificări sau inspecții\nA se preciza în contracte și alte acorduri drepturile și responsabilitățile organizației, ale furnizorilor și ale lanțurilor de aprovizionare ale acestora, în ceea ce privește riscurile potențiale de securitate cibernetică"
+  },
+  "GV.SC-06": {
+   "requirement": "Se efectuează planificarea și verificările prealabile pentru a reduce riscurile înainte de stabilirea unor relații formale cu furnizorii sau cu alte părți terțe.",
+   "implementation_examples": [
+    "Efectuați o verificare atentă a furnizorilor potențiali care sunt în concordanță cu planificarea achizițiilor publice și care sunt proporționale cu nivelul de risc, criticitatea și complexitatea fiecărei relații dintre furnizori",
+    "Evaluarea adecvării capacităților tehnologice și de securitate cibernetică și a practicilor de gestionare a riscurilor ale potențialilor furnizori",
+    "Efectuarea de evaluări ale riscurilor furnizorului în raport cu cerințele în materie de securitate cibernetică aplicabile și în funcție de întreprinderi",
+    "Evaluarea autenticității, integrității și securității produselor critice înainte de achiziție și utilizare"
+   ],
+   "guidance": "Efectuați o verificare atentă a furnizorilor potențiali care sunt în concordanță cu planificarea achizițiilor publice și care sunt proporționale cu nivelul de risc, criticitatea și complexitatea fiecărei relații dintre furnizori\nEvaluarea adecvării capacităților tehnologice și de securitate cibernetică și a practicilor de gestionare a riscurilor ale potențialilor furnizori\nEfectuarea de evaluări ale riscurilor furnizorului în raport cu cerințele în materie de securitate cibernetică aplicabile și în funcție de întreprinderi\nEvaluarea autenticității, integrității și securității produselor critice înainte de achiziție și utilizare"
+  },
+  "GV.SC-07": {
+   "requirement": "Riscurile prezentate de un furnizor, produsele și serviciile acestuia și alte părți terțe sunt înțelese, înregistrate, prioritizate, evaluate, gestionate și monitorizate pe parcursul relației.",
+   "implementation_examples": [
+    "Ajustează formatele și frecvențele de evaluare pe baza reputației părții terțe și a caracterului critic al produselor sau serviciilor pe care le furnizează",
+    "Evaluarea dovezilor părților terțe privind respectarea cerințelor contractuale în materie de securitate cibernetică, cum ar fi autoatestările, garanțiile, certificările și alte artefacte",
+    "Monitorizarea furnizorilor critici pentru a se asigura că își îndeplinesc obligațiile de securitate pe tot parcursul ciclului de viață al relației cu furnizorul, utilizând o varietate de metode și tehnici, cum ar fi inspecțiile, auditurile, testele sau alte forme de evaluare",
+    "Monitorizarea furnizorilor critici, a serviciilor și a produselor pentru modificarea profilurilor lor de risc și reevaluarea caracterului critic al furnizorului și a impactului riscului în consecință",
+    "Planul pentru întreruperi neașteptate ale furnizorilor și ale lanțului de aprovizionare în vederea asigurării continuității activității"
+   ],
+   "guidance": "Ajustează formatele și frecvențele de evaluare pe baza reputației părții terțe și a caracterului critic al produselor sau serviciilor pe care le furnizează\nEvaluarea dovezilor părților terțe privind respectarea cerințelor contractuale în materie de securitate cibernetică, cum ar fi autoatestările, garanțiile, certificările și alte artefacte\nMonitorizarea furnizorilor critici pentru a se asigura că își îndeplinesc obligațiile de securitate pe tot parcursul ciclului de viață al relației cu furnizorul, utilizând o varietate de metode și tehnici, cum ar fi inspecțiile, auditurile, testele sau alte forme de evaluare\nMonitorizarea furnizorilor critici, a serviciilor și a produselor pentru modificarea profilurilor lor de risc și reevaluarea caracterului critic al furnizorului și a impactului riscului în consecință\nPlanul pentru întreruperi neașteptate ale furnizorilor și ale lanțului de aprovizionare în vederea asigurării continuității activității"
+  },
+  "GV.SC-08": {
+   "requirement": "Furnizorii relevanți și alte părți terțe sunt incluși în activitățile de planificare, răspuns și recuperare în caz de incidente.",
+   "implementation_examples": [
+    "Definirea și utilizarea normelor și protocoalelor pentru raportarea activităților de răspuns și recuperare a incidentelor și a statutului dintre organizație și furnizorii săi",
+    "Identificarea și documentarea rolurilor și responsabilităților organizației și ale furnizorilor acesteia pentru răspunsul incidentului",
+    "Includerea furnizorilor critici în exercițiile de răspuns la incidente și simulări",
+    "Definirea și coordonarea metodelor și protocoalelor de comunicare în situații de criză între organizație și furnizorii săi critici",
+    "Organizați împreună cu furnizorii critici sesiuni de analiză a lecțiilor învățate."
+   ],
+   "guidance": "Definirea și utilizarea normelor și protocoalelor pentru raportarea activităților de răspuns și recuperare a incidentelor și a statutului dintre organizație și furnizorii săi\nIdentificarea și documentarea rolurilor și responsabilităților organizației și ale furnizorilor acesteia pentru răspunsul incidentului\nIncluderea furnizorilor critici în exercițiile de răspuns la incidente și simulări\nDefinirea și coordonarea metodelor și protocoalelor de comunicare în situații de criză între organizație și furnizorii săi critici\nOrganizați împreună cu furnizorii critici sesiuni de analiză a lecțiilor învățate."
+  },
+  "GV.SC-09": {
+   "requirement": "Practicile de securitate a lanțului de aprovizionare sunt integrate în programele de management al riscului de securitate cibernetică și al riscurilor la nivelul organizației. Performanța acestor practici este monitorizată pe tot parcursul ciclului de viață al produselor și serviciilor tehnologice.",
+   "implementation_examples": [
+    "Politicile și procedurile necesită înregistrări de proveniență pentru toate produsele și serviciile tehnologice dobândite",
+    "Prezentați periodic conducerii rapoarte de risc privind modul în care sunt verificate autenticitatea și absența modificărilor neautorizate ale componentelor achiziționate.",
+    "Managerii riscului de securitate cibernetică și personalul operațional comunică periodic despre necesitatea obținerii corecțiilor, actualizărilor și versiunilor software îmbunătățite exclusiv de la furnizori autentificați și de încredere.",
+    "Revizuiți politicile pentru a vă asigura că acestea impun ca întreținerea produselor furnizorului să fie efectuată de personal aprobat al furnizorului.",
+    "Politicile și procedura necesită verificarea actualizărilor hardware-ului critic pentru modificări neautorizate"
+   ],
+   "guidance": "Politicile și procedurile necesită înregistrări de proveniență pentru toate produsele și serviciile tehnologice dobândite\nPrezentați periodic conducerii rapoarte de risc privind modul în care sunt verificate autenticitatea și absența modificărilor neautorizate ale componentelor achiziționate.\nManagerii riscului de securitate cibernetică și personalul operațional comunică periodic despre necesitatea obținerii corecțiilor, actualizărilor și versiunilor software îmbunătățite exclusiv de la furnizori autentificați și de încredere.\nRevizuiți politicile pentru a vă asigura că acestea impun ca întreținerea produselor furnizorului să fie efectuată de personal aprobat al furnizorului.\nPoliticile și procedura necesită verificarea actualizărilor hardware-ului critic pentru modificări neautorizate"
+  },
+  "GV.SC-10": {
+   "requirement": "Planurile de management al riscului de securitate cibernetică în lanțul de aprovizionare prevăd activitățile care au loc după încetarea unui parteneriat sau contract de servicii.",
+   "implementation_examples": [
+    "Stabilirea proceselor de încheiere a relațiilor critice atât în condiții normale, cât și în situații nefavorabile",
+    "Definirea și punerea în aplicare a planurilor de sprijin pentru întreținerea și obsolescența componentelor de sfârșit de viață",
+    "Verificați dacă accesul furnizorului la resursele organizației este dezactivat imediat atunci când nu mai este necesar",
+    "Verificați dacă activele care conțin datele organizației sunt returnate sau eliminate în mod corespunzător în timp util, controlat și în condiții de siguranță",
+    "Elaborarea și executarea unui plan de încetare sau tranziție a relațiilor de furnizor care ia în considerare riscul de securitate a lanțului de aprovizionare și reziliența",
+    "Reduceți riscurile pentru date și sisteme care apar la încetarea relației cu furnizorul.",
+    "Gestionarea riscurilor de scurgere a datelor asociate cu încetarea relației cu furnizorul"
+   ],
+   "guidance": "Stabilirea proceselor de încheiere a relațiilor critice atât în condiții normale, cât și în situații nefavorabile\nDefinirea și punerea în aplicare a planurilor de sprijin pentru întreținerea și obsolescența componentelor de sfârșit de viață\nVerificați dacă accesul furnizorului la resursele organizației este dezactivat imediat atunci când nu mai este necesar\nVerificați dacă activele care conțin datele organizației sunt returnate sau eliminate în mod corespunzător în timp util, controlat și în condiții de siguranță\nElaborarea și executarea unui plan de încetare sau tranziție a relațiilor de furnizor care ia în considerare riscul de securitate a lanțului de aprovizionare și reziliența\nReduceți riscurile pentru date și sisteme care apar la încetarea relației cu furnizorul.\nGestionarea riscurilor de scurgere a datelor asociate cu încetarea relației cu furnizorul"
+  },
+  "ID.AM-01": {
+   "requirement": "Menținerea inventarelor echipamentelor hardware gestionate de organizație.",
+   "implementation_examples": [
+    "Menținerea inventarelor pentru toate tipurile de hardware, inclusiv IT, IoT, OT și dispozitive mobile",
+    "Monitorizează constant rețelele pentru a detecta noile hardware și a actualiza automat inventarele"
+   ],
+   "guidance": "Menținerea inventarelor pentru toate tipurile de hardware, inclusiv IT, IoT, OT și dispozitive mobile\nMonitorizează constant rețelele pentru a detecta noile hardware și a actualiza automat inventarele"
+  },
+  "ID.AM-02": {
+   "requirement": "Inventarele software-ului, serviciilor și sistemelor gestionate de organizație sunt menținute.",
+   "implementation_examples": [
+    "Menținerea inventarelor pentru toate tipurile de software și servicii, inclusiv aplicații și servicii comerciale-off-the-shelf, open-source, aplicații personalizate, servicii API și cloud-based",
+    "Monitorizează constant toate platformele, inclusiv containerele și mașinile virtuale, pentru modificarea inventarului software-ului și al serviciului",
+    "Mențineți un inventar al sistemelor organizației"
+   ],
+   "guidance": "Menținerea inventarelor pentru toate tipurile de software și servicii, inclusiv aplicații și servicii comerciale-off-the-shelf, open-source, aplicații personalizate, servicii API și cloud-based\nMonitorizează constant toate platformele, inclusiv containerele și mașinile virtuale, pentru modificarea inventarului software-ului și al serviciului\nMențineți un inventar al sistemelor organizației"
+  },
+  "ID.AM-03": {
+   "requirement": "Menținerea reprezentărilor comunicațiilor de rețea autorizate ale organizației și ale fluxurilor de date de rețea interne și externe.",
+   "implementation_examples": [
+    "Menținerea valorilor de referință ale fluxurilor de date și de comunicare în cadrul rețelelor cu fir și fără fir ale organizației",
+    "Menținerea valorilor de referință ale fluxurilor de date și de comunicare între organizație și terți",
+    "Menținerea valorilor de referință ale fluxurilor de date și de comunicare pentru utilizarea infrastructurii organizației ca serviciu (IaaS)",
+    "Menținerea documentației privind porturile, protocoalele și serviciile de rețea preconizate care sunt utilizate în mod obișnuit în sistemele autorizate"
+   ],
+   "guidance": "Menținerea valorilor de referință ale fluxurilor de date și de comunicare în cadrul rețelelor cu fir și fără fir ale organizației\nMenținerea valorilor de referință ale fluxurilor de date și de comunicare între organizație și terți\nMenținerea valorilor de referință ale fluxurilor de date și de comunicare pentru utilizarea infrastructurii organizației ca serviciu (IaaS)\nMenținerea documentației privind porturile, protocoalele și serviciile de rețea preconizate care sunt utilizate în mod obișnuit în sistemele autorizate"
+  },
+  "ID.AM-04": {
+   "requirement": "Inventarele serviciilor furnizate de furnizori sunt menținute.",
+   "implementation_examples": [
+    "Inventarierea tuturor serviciilor externe utilizate de organizație, inclusiv a ofertelor de infrastructură-ca-service ale terților (IaaS), platforme-ca-service (PaaS) și software-ca-service (SaaS); API-uri; și alte servicii de aplicare extern găzduite",
+    "Actualizarea inventarului atunci când un nou serviciu extern va fi utilizat pentru a asigura o monitorizare adecvată a gestionării riscurilor de securitate cibernetică a utilizării acestui serviciu de către organizație"
+   ],
+   "guidance": "Inventarierea tuturor serviciilor externe utilizate de organizație, inclusiv a ofertelor de infrastructură-ca-service ale terților (IaaS), platforme-ca-service (PaaS) și software-ca-service (SaaS); API-uri; și alte servicii de aplicare extern găzduite\nActualizarea inventarului atunci când un nou serviciu extern va fi utilizat pentru a asigura o monitorizare adecvată a gestionării riscurilor de securitate cibernetică a utilizării acestui serviciu de către organizație"
+  },
+  "ID.AM-05": {
+   "requirement": "Activele sunt prioritizate pe baza clasificării, criticității, resurselor și impactului asupra misiunii.",
+   "implementation_examples": [
+    "Definirea criteriilor de prioritizare a fiecărei clase de active",
+    "Aplică criteriile de prioritizare activelor",
+    "Urmăriți prioritățile de active și actualizați-le periodic sau atunci când au loc modificări semnificative ale organizației"
+   ],
+   "guidance": "Definirea criteriilor de prioritizare a fiecărei clase de active\nAplică criteriile de prioritizare activelor\nUrmăriți prioritățile de active și actualizați-le periodic sau atunci când au loc modificări semnificative ale organizației"
+  },
+  "ID.AM-07": {
+   "requirement": "Inventarele datelor și metadatelor corespunzătoare pentru tipurile de date desemnate sunt menținute.",
+   "implementation_examples": [
+    "Mențineți o listă a tipurilor de date de interes desemnate (de exemplu, informații identificabile personal, informații privind sănătatea protejate, numere de cont financiar, proprietate intelectuală a organizației, date privind tehnologia operațională)",
+    "Descoperiți și analizați continuu date ad hoc pentru a identifica noi cazuri de tipuri de date desemnate",
+    "Atribuiți clasificări de date tipurilor de date desemnate prin etichete sau etichete",
+    "Urmăriți proveniența, proprietarul de date și geolocația fiecărui caz de tipuri de date desemnate"
+   ],
+   "guidance": "Mențineți o listă a tipurilor de date de interes desemnate (de exemplu, informații identificabile personal, informații privind sănătatea protejate, numere de cont financiar, proprietate intelectuală a organizației, date privind tehnologia operațională)\nDescoperiți și analizați continuu date ad hoc pentru a identifica noi cazuri de tipuri de date desemnate\nAtribuiți clasificări de date tipurilor de date desemnate prin etichete sau etichete\nUrmăriți proveniența, proprietarul de date și geolocația fiecărui caz de tipuri de date desemnate"
+  },
+  "ID.AM-08": {
+   "requirement": "Sistemele, hardware-ul, software-ul, serviciile și datele sunt gestionate pe tot parcursul ciclului lor de viață.",
+   "implementation_examples": [
+    "Integrarea considerentelor de securitate cibernetică pe tot parcursul ciclului de viață al sistemelor, hardware-ului, software-ului și serviciilor",
+    "Integrarea considerentelor de securitate cibernetică în ciclurile de viață ale produselor",
+    "Identificați utilizările neoficiale ale tehnologiei pentru a îndeplini obiectivele misiunii (și anume, IT în umbră)",
+    "Identificarea periodică a sistemelor redundante, hardware-ului, software-ului și serviciilor care cresc inutil suprafața de atac a organizației",
+    "Configurați și asigurați în mod corespunzător sistemele, hardware-ul, software-ul și serviciile înainte de implementarea lor în producție",
+    "Actualizarea inventarelor atunci când sistemele, hardware-ul, software-ul și serviciile sunt mutate sau transferate în cadrul organizației",
+    "Distrugeți în siguranță datele stocate pe baza politicii organizației de păstrare a datelor folosind metoda de distrugere prescrisă, și țineți și gestionați o înregistrare a distrugerilor",
+    "igienizarea în mod sigur stocarea datelor atunci când hardware-ul este retras, dezafectat, realocat, sau trimis pentru reparații sau înlocuire",
+    "Metode de ofertă pentru distrugerea hârtiei, a suporturilor de stocare și a altor forme fizice de stocare a datelor"
+   ],
+   "guidance": "Integrarea considerentelor de securitate cibernetică pe tot parcursul ciclului de viață al sistemelor, hardware-ului, software-ului și serviciilor\nIntegrarea considerentelor de securitate cibernetică în ciclurile de viață ale produselor\nIdentificați utilizările neoficiale ale tehnologiei pentru a îndeplini obiectivele misiunii (și anume, IT în umbră)\nIdentificarea periodică a sistemelor redundante, hardware-ului, software-ului și serviciilor care cresc inutil suprafața de atac a organizației\nConfigurați și asigurați în mod corespunzător sistemele, hardware-ul, software-ul și serviciile înainte de implementarea lor în producție\nActualizarea inventarelor atunci când sistemele, hardware-ul, software-ul și serviciile sunt mutate sau transferate în cadrul organizației\nDistrugeți în siguranță datele stocate pe baza politicii organizației de păstrare a datelor folosind metoda de distrugere prescrisă, și țineți și gestionați o înregistrare a distrugerilor\nigienizarea în mod sigur stocarea datelor atunci când hardware-ul este retras, dezafectat, realocat, sau trimis pentru reparații sau înlocuire\nMetode de ofertă pentru distrugerea hârtiei, a suporturilor de stocare și a altor forme fizice de stocare a datelor"
+  },
+  "ID.IM-01": {
+   "requirement": "Evaluările permit identificarea îmbunătățirilor.",
+   "implementation_examples": [
+    "Efectuarea de autoevaluare a serviciilor critice care iau în considerare amenințările actuale și TTP",
+    "Investiți în evaluări ale terților sau audituri independente ale eficacității programului de securitate cibernetică al organizației pentru a identifica domeniile care necesită îmbunătățiri",
+    "Evaluarea constantă a conformității cu cerințele de securitate cibernetică selectate prin mijloace automatizate"
+   ],
+   "guidance": "Efectuarea de autoevaluare a serviciilor critice care iau în considerare amenințările actuale și TTP\nInvestiți în evaluări ale terților sau audituri independente ale eficacității programului de securitate cibernetică al organizației pentru a identifica domeniile care necesită îmbunătățiri\nEvaluarea constantă a conformității cu cerințele de securitate cibernetică selectate prin mijloace automatizate"
+  },
+  "ID.IM-02": {
+   "requirement": "Îmbunătățirile sunt identificate pe baza testelor și exercițiilor de securitate, inclusiv a celor efectuate în coordonare cu furnizorii și părțile terțe relevante.",
+   "implementation_examples": [
+    "Identificați îmbunătățiri pentru activitățile viitoare de răspuns la incidente pe baza constatărilor din evaluările răspunsului la incidente (de exemplu, exerciții de simulare pe bază de scenarii, simulări, teste, revizuiri interne și audituri independente).",
+    "Identificarea îmbunătățirilor în ceea ce privește viitoarea continuitate a activității, redresarea în caz de dezastre și activitățile de răspuns în caz de incidente pe baza exercițiilor efectuate în coordonare cu furnizorii de servicii critici și furnizorii de produse",
+    "Implicarea părților interesate interne (de exemplu, directori de rang înalt, departament juridic, HR) în testele și exercițiile de securitate, după caz",
+    "Efectuarea testelor de penetrare pentru identificarea oportunităților de îmbunătățire a poziției de securitate a sistemelor selectate cu risc ridicat, astfel cum au fost aprobate de conducere",
+    "Exercițiu planuri de urgență pentru a răspunde și a recupera de la descoperirea că produsele sau serviciile nu provin de la furnizorul sau partenerul contractat sau au fost modificate înainte de primire",
+    "Colectează și analizează indicatorii de performanță folosind instrumente și servicii de securitate pentru a informa îmbunătățirile programului de securitate cibernetică"
+   ],
+   "guidance": "Identificați îmbunătățiri pentru activitățile viitoare de răspuns la incidente pe baza constatărilor din evaluările răspunsului la incidente (de exemplu, exerciții de simulare pe bază de scenarii, simulări, teste, revizuiri interne și audituri independente).\nIdentificarea îmbunătățirilor în ceea ce privește viitoarea continuitate a activității, redresarea în caz de dezastre și activitățile de răspuns în caz de incidente pe baza exercițiilor efectuate în coordonare cu furnizorii de servicii critici și furnizorii de produse\nImplicarea părților interesate interne (de exemplu, directori de rang înalt, departament juridic, HR) în testele și exercițiile de securitate, după caz\nEfectuarea testelor de penetrare pentru identificarea oportunităților de îmbunătățire a poziției de securitate a sistemelor selectate cu risc ridicat, astfel cum au fost aprobate de conducere\nExercițiu planuri de urgență pentru a răspunde și a recupera de la descoperirea că produsele sau serviciile nu provin de la furnizorul sau partenerul contractat sau au fost modificate înainte de primire\nColectează și analizează indicatorii de performanță folosind instrumente și servicii de securitate pentru a informa îmbunătățirile programului de securitate cibernetică"
+  },
+  "ID.IM-03": {
+   "requirement": "Îmbunătățirile sunt identificate în urma executării proceselor, procedurilor și activităților operaționale.",
+   "implementation_examples": [
+    "Desfășurarea de lecții de colaborare învățate sesiuni cu furnizorii",
+    "Revizuirea anuală a politicilor, proceselor și procedurilor de securitate cibernetică pentru a ține seama de lecțiile învățate",
+    "Utilizați indicatorii pentru a evalua performanța operațională în materie de securitate cibernetică în timp"
+   ],
+   "guidance": "Desfășurarea de lecții de colaborare învățate sesiuni cu furnizorii\nRevizuirea anuală a politicilor, proceselor și procedurilor de securitate cibernetică pentru a ține seama de lecțiile învățate\nUtilizați indicatorii pentru a evalua performanța operațională în materie de securitate cibernetică în timp"
+  },
+  "ID.IM-04": {
+   "requirement": "Planurile de răspuns la incidente și celelalte planuri de securitate cibernetică ce afectează operațiunile sunt stabilite, comunicate, menținute și îmbunătățite.",
+   "implementation_examples": [
+    "Stabilirea planurilor de urgență (de exemplu, răspunsul la incidente, continuitatea activității, recuperarea în caz de dezastre) pentru a răspunde și recupera de la evenimente adverse care pot interfera cu operațiunile, pot expune informații confidențiale sau pot pune în pericol misiunea și viabilitatea organizației",
+    "Include informații de contact și comunicare, procese de manipulare scenarii comune, și criterii de prioritizare, escaladare, și elevație în toate planurile de urgență",
+    "Crearea unui plan de management al vulnerabilității pentru identificarea și evaluarea tuturor tipurilor de vulnerabilități și pentru prioritizarea, testarea și implementarea răspunsurilor la risc",
+    "Comunicarea planurilor de securitate cibernetică (inclusiv a actualizărilor) către persoanele responsabile cu realizarea acestora și către părțile afectate",
+    "Revizuirea și actualizarea anuală a tuturor planurilor de securitate cibernetică sau atunci când se identifică necesitatea unor îmbunătățiri semnificative"
+   ],
+   "guidance": "Stabilirea planurilor de urgență (de exemplu, răspunsul la incidente, continuitatea activității, recuperarea în caz de dezastre) pentru a răspunde și recupera de la evenimente adverse care pot interfera cu operațiunile, pot expune informații confidențiale sau pot pune în pericol misiunea și viabilitatea organizației\nInclude informații de contact și comunicare, procese de manipulare scenarii comune, și criterii de prioritizare, escaladare, și elevație în toate planurile de urgență\nCrearea unui plan de management al vulnerabilității pentru identificarea și evaluarea tuturor tipurilor de vulnerabilități și pentru prioritizarea, testarea și implementarea răspunsurilor la risc\nComunicarea planurilor de securitate cibernetică (inclusiv a actualizărilor) către persoanele responsabile cu realizarea acestora și către părțile afectate\nRevizuirea și actualizarea anuală a tuturor planurilor de securitate cibernetică sau atunci când se identifică necesitatea unor îmbunătățiri semnificative"
+  },
+  "ID.RA-01": {
+   "requirement": "Vulnerabilitățile activelor sunt identificate, validate și înregistrate.",
+   "implementation_examples": [
+    "Utilizați tehnologii de management al vulnerabilității pentru a identifica software-ul nepatched și configurat greșit",
+    "Evaluarea arhitecturilor de rețea și de sistem pentru proiectarea și punerea în aplicare a deficiențelor care afectează securitatea cibernetică",
+    "Revizuire, analiza, sau software-ul de organizare de testare-dezvoltat pentru a identifica design, codificare, și vulnerabilitățile implicite de configurare",
+    "Evaluarea instalațiilor care adăpostesc active critice de calcul pentru vulnerabilități fizice și probleme de reziliență",
+    "Monitorizarea surselor de informații privind amenințările cibernetice pentru informații privind noi vulnerabilități în produse și servicii",
+    "Procesele și procedurile de revizuire a deficiențelor care ar putea fi exploatate pentru a afecta securitatea cibernetică"
+   ],
+   "guidance": "Utilizați tehnologii de management al vulnerabilității pentru a identifica software-ul nepatched și configurat greșit\nEvaluarea arhitecturilor de rețea și de sistem pentru proiectarea și punerea în aplicare a deficiențelor care afectează securitatea cibernetică\nRevizuire, analiza, sau software-ul de organizare de testare-dezvoltat pentru a identifica design, codificare, și vulnerabilitățile implicite de configurare\nEvaluarea instalațiilor care adăpostesc active critice de calcul pentru vulnerabilități fizice și probleme de reziliență\nMonitorizarea surselor de informații privind amenințările cibernetice pentru informații privind noi vulnerabilități în produse și servicii\nProcesele și procedurile de revizuire a deficiențelor care ar putea fi exploatate pentru a afecta securitatea cibernetică"
+  },
+  "ID.RA-02": {
+   "requirement": "Informațiile privind amenințările cibernetice sunt obținute din forumuri și surse de schimb de informații.",
+   "implementation_examples": [
+    "Configurați instrumente și tehnologii de securitate cibernetică cu capacități de detectare sau de reacție pentru a ingera în mod sigur informații privind amenințările cibernetice",
+    "Primiți și revizuiți buletinele de securitate emise de terți de încredere privind actorii amenințărilor actuale și tacticile, tehnicile și procedurile acestora (TTP).",
+    "Monitorizarea surselor de informații privind amenințările cibernetice pentru informații privind tipurile de vulnerabilități pe care tehnologiile emergente le pot avea"
+   ],
+   "guidance": "Configurați instrumente și tehnologii de securitate cibernetică cu capacități de detectare sau de reacție pentru a ingera în mod sigur informații privind amenințările cibernetice\nPrimiți și revizuiți buletinele de securitate emise de terți de încredere privind actorii amenințărilor actuale și tacticile, tehnicile și procedurile acestora (TTP).\nMonitorizarea surselor de informații privind amenințările cibernetice pentru informații privind tipurile de vulnerabilități pe care tehnologiile emergente le pot avea"
+  },
+  "ID.RA-03": {
+   "requirement": "Amenințările interne și externe la adresa organizației sunt identificate și înregistrate.",
+   "implementation_examples": [
+    "Utilizați informații despre amenințările cibernetice pentru a cunoaște tipurile de actori ai amenințărilor care ar putea viza organizația și tacticile, tehnicile și procedurile pe care le-ar putea folosi.",
+    "Căutați proactiv în mediul organizației indicii ale prezenței actorilor amenințărilor.",
+    "Implementați procese de identificare a actorilor amenințărilor interne."
+   ],
+   "guidance": "Utilizați informații despre amenințările cibernetice pentru a cunoaște tipurile de actori ai amenințărilor care ar putea viza organizația și tacticile, tehnicile și procedurile pe care le-ar putea folosi.\nCăutați proactiv în mediul organizației indicii ale prezenței actorilor amenințărilor.\nImplementați procese de identificare a actorilor amenințărilor interne."
+  },
+  "ID.RA-04": {
+   "requirement": "Sunt identificate și înregistrate impacturile potențiale și probabilitățile ca amenințările să exploateze vulnerabilități.",
+   "implementation_examples": [
+    "Liderii întreprinderilor și practicienii în gestionarea securității cibernetice lucrează împreună pentru a estima probabilitatea și impactul scenariilor de risc și a le înregistra în registrele de risc",
+    "Enumeră impactul potențial al accesului neautorizat la comunicațiile, sistemele și datele organizației prelucrate în sau de către aceste sisteme",
+    "Contul pentru impactul potențial al defecțiunilor de cascadă pentru sistemele de sisteme"
+   ],
+   "guidance": "Liderii întreprinderilor și practicienii în gestionarea securității cibernetice lucrează împreună pentru a estima probabilitatea și impactul scenariilor de risc și a le înregistra în registrele de risc\nEnumeră impactul potențial al accesului neautorizat la comunicațiile, sistemele și datele organizației prelucrate în sau de către aceste sisteme\nContul pentru impactul potențial al defecțiunilor de cascadă pentru sistemele de sisteme"
+  },
+  "ID.RA-05": {
+   "requirement": "Amenințările, vulnerabilitățile, probabilitățile și impacturile sunt utilizate pentru înțelegerea riscului inerent și pentru stabilirea priorităților în ceea ce privește răspunsul la riscuri.",
+   "implementation_examples": [
+    "Dezvoltarea de modele de amenințări pentru a înțelege mai bine riscurile la adresa datelor și pentru a identifica răspunsurile adecvate la risc",
+    "Prioritizarea alocărilor de resurse în materie de securitate cibernetică și a investițiilor bazate pe probabilitatea și impactul estimate"
+   ],
+   "guidance": "Dezvoltarea de modele de amenințări pentru a înțelege mai bine riscurile la adresa datelor și pentru a identifica răspunsurile adecvate la risc\nPrioritizarea alocărilor de resurse în materie de securitate cibernetică și a investițiilor bazate pe probabilitatea și impactul estimate"
+  },
+  "ID.RA-06": {
+   "requirement": "Răspunsurile la riscuri sunt selectate, prioritizate, planificate, urmărite și comunicate.",
+   "implementation_examples": [
+    "Se aplică criteriile planului de management al vulnerabilității pentru a decide dacă să accepte, să transfere, să atenueze sau să evite riscul",
+    "Aplică criteriile planului de management al vulnerabilității pentru selectarea controalelor compensatorii în vederea reducerii riscului",
+    "Urmăriți progresele înregistrate în punerea în aplicare a răspunsului la risc (de exemplu, planul de acțiune și etapele de referință (POA&M), registrul de risc, raportul de detaliu al riscurilor)",
+    "Utilizarea rezultatelor evaluării riscurilor pentru a informa deciziile și acțiunile de răspuns la risc",
+    "Comunicarea răspunsurilor planificate la riscuri către părțile interesate afectate în ordinea priorității"
+   ],
+   "guidance": "Se aplică criteriile planului de management al vulnerabilității pentru a decide dacă să accepte, să transfere, să atenueze sau să evite riscul\nAplică criteriile planului de management al vulnerabilității pentru selectarea controalelor compensatorii în vederea reducerii riscului\nUrmăriți progresele înregistrate în punerea în aplicare a răspunsului la risc (de exemplu, planul de acțiune și etapele de referință (POA&M), registrul de risc, raportul de detaliu al riscurilor)\nUtilizarea rezultatelor evaluării riscurilor pentru a informa deciziile și acțiunile de răspuns la risc\nComunicarea răspunsurilor planificate la riscuri către părțile interesate afectate în ordinea priorității"
+  },
+  "ID.RA-07": {
+   "requirement": "Modificările și excepțiile sunt gestionate, evaluate din perspectiva impactului asupra riscului, înregistrate și urmărite.",
+   "implementation_examples": [
+    "Punerea în aplicare și continuarea procedurilor pentru documentația oficială, revizuirea, testarea și aprobarea modificărilor propuse și a excepțiilor solicitate",
+    "Documentați riscurile posibile atât ale aplicării, cât și ale neaplicării fiecărei modificări propuse și oferiți îndrumări pentru revenirea la starea anterioară modificării.",
+    "Documentați riscurile legate de fiecare excepție solicitată și planul de reacție la aceste riscuri",
+    "Revizuirea periodică a riscurilor care au fost acceptate pe baza acțiunilor viitoare planificate sau a obiectivelor de etapă"
+   ],
+   "guidance": "Punerea în aplicare și continuarea procedurilor pentru documentația oficială, revizuirea, testarea și aprobarea modificărilor propuse și a excepțiilor solicitate\nDocumentați riscurile posibile atât ale aplicării, cât și ale neaplicării fiecărei modificări propuse și oferiți îndrumări pentru revenirea la starea anterioară modificării.\nDocumentați riscurile legate de fiecare excepție solicitată și planul de reacție la aceste riscuri\nRevizuirea periodică a riscurilor care au fost acceptate pe baza acțiunilor viitoare planificate sau a obiectivelor de etapă"
+  },
+  "ID.RA-08": {
+   "requirement": "Procesele pentru primirea, analizarea și răspunsul la divulgarea vulnerabilităților sunt stabilite.",
+   "implementation_examples": [
+    "Efectuarea schimbului de informații privind vulnerabilitatea între organizație și furnizorii săi în conformitate cu normele și protocoalele definite în contracte",
+    "Atribuiți responsabilități și verificați executarea procedurilor de prelucrare, analiză a impactului și reacției la amenințările la adresa securității cibernetice, vulnerabilitatea sau divulgarea incidentelor de către furnizori, clienți, parteneri și organizații guvernamentale de securitate cibernetică"
+   ],
+   "guidance": "Efectuarea schimbului de informații privind vulnerabilitatea între organizație și furnizorii săi în conformitate cu normele și protocoalele definite în contracte\nAtribuiți responsabilități și verificați executarea procedurilor de prelucrare, analiză a impactului și reacției la amenințările la adresa securității cibernetice, vulnerabilitatea sau divulgarea incidentelor de către furnizori, clienți, parteneri și organizații guvernamentale de securitate cibernetică"
+  },
+  "ID.RA-09": {
+   "requirement": "Autenticitatea și integritatea echipamentelor hardware și ale software-ului sunt evaluate înainte de achiziție și utilizare.",
+   "implementation_examples": [
+    "Evaluarea autenticității și securității cibernetice a produselor și serviciilor tehnologice critice înainte de achiziție și utilizare"
+   ],
+   "guidance": "Evaluarea autenticității și securității cibernetice a produselor și serviciilor tehnologice critice înainte de achiziție și utilizare"
+  },
+  "ID.RA-10": {
+   "requirement": "Furnizorii critici sunt evaluați înainte de achiziție.",
+   "implementation_examples": [
+    "Efectuarea de evaluări ale riscurilor furnizorului în raport cu cerințele de securitate cibernetică aplicabile întreprinderilor, inclusiv lanțul de aprovizionare"
+   ],
+   "guidance": "Efectuarea de evaluări ale riscurilor furnizorului în raport cu cerințele de securitate cibernetică aplicabile întreprinderilor, inclusiv lanțul de aprovizionare"
+  },
+  "PR.AA-01": {
+   "requirement": "Identitățile și datele de acces ale utilizatorilor, serviciilor și echipamentelor autorizate sunt gestionate de către organizație.",
+   "implementation_examples": [
+    "Inițiați cererile de acces nou sau de acces suplimentar pentru angajați, contractori și alții, și urmăriți, revizuiți și îndepliniți cererile, cu permisiunea proprietarilor de sisteme sau de date, atunci când este necesar",
+    "Emiteți, gestionați și revocați certificate criptografice, tokenuri de identitate, chei criptografice (managementul cheilor) și alte date de autentificare.",
+    "Alegeți un identificator unic pentru fiecare dispozitiv din caracteristicile hardware imuabile sau un identificator furnizat în siguranță dispozitivului",
+    "Etichetă fizică hardware autorizat cu un identificator pentru inventar și scopuri de service"
+   ],
+   "guidance": "Inițiați cererile de acces nou sau de acces suplimentar pentru angajați, contractori și alții, și urmăriți, revizuiți și îndepliniți cererile, cu permisiunea proprietarilor de sisteme sau de date, atunci când este necesar\nEmiteți, gestionați și revocați certificate criptografice, tokenuri de identitate, chei criptografice (managementul cheilor) și alte date de autentificare.\nAlegeți un identificator unic pentru fiecare dispozitiv din caracteristicile hardware imuabile sau un identificator furnizat în siguranță dispozitivului\nEtichetă fizică hardware autorizat cu un identificator pentru inventar și scopuri de service"
+  },
+  "PR.AA-02": {
+   "requirement": "Identitățile sunt verificate și legate de date de acces pe baza contextului interacțiunilor.",
+   "implementation_examples": [
+    "Verificați identitatea revendicată a unei persoane la momentul înscrierii folosind acreditări de identitate emise de guvern (de exemplu, pașaport, viză, permis de conducere)",
+    "Atribuiți fiecărei persoane date de autentificare distincte, fără a permite utilizarea în comun a acelorași date."
+   ],
+   "guidance": "Verificați identitatea revendicată a unei persoane la momentul înscrierii folosind acreditări de identitate emise de guvern (de exemplu, pașaport, viză, permis de conducere)\nAtribuiți fiecărei persoane date de autentificare distincte, fără a permite utilizarea în comun a acelorași date."
+  },
+  "PR.AA-03": {
+   "requirement": "Utilizatorii, serviciile și hardware-ul sunt autentificate.",
+   "implementation_examples": [
+    "Impuneți autentificarea multifactor.",
+    "Impuneți respectarea politicilor privind robustețea minimă a parolelor, a codurilor PIN și a altor mijloace similare de autentificare.",
+    "Reautentificați periodic utilizatorii, serviciile și echipamentele hardware în funcție de risc (de exemplu, în arhitecturi bazate pe încredere zero).",
+    "Asigurarea accesului personalului autorizat la conturi esențiale pentru protejarea siguranței în condiții de urgență"
+   ],
+   "guidance": "Impuneți autentificarea multifactor.\nImpuneți respectarea politicilor privind robustețea minimă a parolelor, a codurilor PIN și a altor mijloace similare de autentificare.\nReautentificați periodic utilizatorii, serviciile și echipamentele hardware în funcție de risc (de exemplu, în arhitecturi bazate pe încredere zero).\nAsigurarea accesului personalului autorizat la conturi esențiale pentru protejarea siguranței în condiții de urgență"
+  },
+  "PR.AA-04": {
+   "requirement": "Afirmațiile de identitate sunt protejate, transmise și verificate.",
+   "implementation_examples": [
+    "Protejarea afirmațiilor de identitate care sunt utilizate pentru a transmite autentificarea și informațiile utilizatorilor prin intermediul unor sisteme unice de sign-on",
+    "Protejează declarațiile de identitate care sunt utilizate pentru a transmite autentificarea și informațiile utilizatorilor între sistemele federale",
+    "Punerea în aplicare a abordărilor bazate pe standarde pentru declarațiile de identitate în toate contextele și respectarea tuturor orientărilor pentru generarea (de exemplu, modele de date, metadate), protecția (de exemplu, semnarea digitală, criptarea) și verificarea (de exemplu, validarea semnăturii) afirmațiilor privind identitatea"
+   ],
+   "guidance": "Protejarea afirmațiilor de identitate care sunt utilizate pentru a transmite autentificarea și informațiile utilizatorilor prin intermediul unor sisteme unice de sign-on\nProtejează declarațiile de identitate care sunt utilizate pentru a transmite autentificarea și informațiile utilizatorilor între sistemele federale\nPunerea în aplicare a abordărilor bazate pe standarde pentru declarațiile de identitate în toate contextele și respectarea tuturor orientărilor pentru generarea (de exemplu, modele de date, metadate), protecția (de exemplu, semnarea digitală, criptarea) și verificarea (de exemplu, validarea semnăturii) afirmațiilor privind identitatea"
+  },
+  "PR.AA-05": {
+   "requirement": "Permisiunile de acces, drepturile și autorizațiile sunt definite într-o politică, gestionate, puse în aplicare și revizuite și încorporează principiile privilegiului minim și ale separării atribuțiilor (SoD).",
+   "implementation_examples": [
+    "Revizuiți privilegiile de acces logic și fizic periodic și ori de câte ori cineva își schimbă rolurile sau părăsește organizația și anulează imediat privilegiile care nu mai sunt necesare",
+    "Luați în considerare atributele solicitantului și ale resursei solicitate pentru deciziile de autorizare (de exemplu, geolocalizarea, ziua/ora, criteriul de evaluare a cererii privind sănătatea cibernetică)",
+    "Restricționarea accesului și a privilegiilor la minimul necesar (de exemplu, arhitectura de încredere zero)",
+    "Revizuirea periodică a privilegiilor asociate cu funcții critice de afaceri pentru a confirma separarea corespunzătoare a sarcinilor"
+   ],
+   "guidance": "Revizuiți privilegiile de acces logic și fizic periodic și ori de câte ori cineva își schimbă rolurile sau părăsește organizația și anulează imediat privilegiile care nu mai sunt necesare\nLuați în considerare atributele solicitantului și ale resursei solicitate pentru deciziile de autorizare (de exemplu, geolocalizarea, ziua/ora, criteriul de evaluare a cererii privind sănătatea cibernetică)\nRestricționarea accesului și a privilegiilor la minimul necesar (de exemplu, arhitectura de încredere zero)\nRevizuirea periodică a privilegiilor asociate cu funcții critice de afaceri pentru a confirma separarea corespunzătoare a sarcinilor"
+  },
+  "PR.AA-06": {
+   "requirement": "Accesul fizic la activele organizației este gestionat, monitorizat și pus în aplicare în mod proporțional cu riscul.",
+   "implementation_examples": [
+    "Utilizați agenți de pază, camere de securitate, intrări blocate, sisteme de alarmă și alte controale fizice pentru a monitoriza instalațiile și a restricționa accesul",
+    "Angajarea de controale fizice suplimentare de securitate pentru zonele care conțin active cu risc ridicat",
+    "Oaspeții de escortă, vânzătorii și alte părți terțe din domeniile care conțin active esențiale pentru afaceri"
+   ],
+   "guidance": "Utilizați agenți de pază, camere de securitate, intrări blocate, sisteme de alarmă și alte controale fizice pentru a monitoriza instalațiile și a restricționa accesul\nAngajarea de controale fizice suplimentare de securitate pentru zonele care conțin active cu risc ridicat\nOaspeții de escortă, vânzătorii și alte părți terțe din domeniile care conțin active esențiale pentru afaceri"
+  },
+  "PR.AT-01": {
+   "requirement": "Personalul beneficiază de activități de conștientizare și instruire, astfel încât să dețină cunoștințele și abilitățile necesare pentru îndeplinirea sarcinilor generale, ținând cont de riscurile de securitate cibernetică.",
+   "implementation_examples": [
+    "Furnizarea de conștientizare și formare de bază în materie de securitate cibernetică angajaților, contractanților, partenerilor, furnizorilor și tuturor celorlalți utilizatori ai resurselor non-publice ale organizației",
+    "Instruiți personalul să recunoască tentativele de inginerie socială și alte atacuri frecvente, să raporteze atacurile și activitățile suspecte, să respecte politicile de utilizare acceptabilă și să aplice reguli elementare de igienă cibernetică (de exemplu, instalarea corecțiilor software, alegerea parolelor și protejarea datelor de autentificare).",
+    "Explicați consecințele încălcărilor politicii de securitate cibernetică, atât utilizatorilor individuali, cât și organizației în ansamblu",
+    "Evaluarea periodică sau testarea utilizatorilor cu privire la înțelegerea practicilor de bază în materie de securitate cibernetică",
+    "Necesită reîmprospătări anuale pentru a consolida practicile existente și pentru a introduce noi practici"
+   ],
+   "guidance": "Furnizarea de conștientizare și formare de bază în materie de securitate cibernetică angajaților, contractanților, partenerilor, furnizorilor și tuturor celorlalți utilizatori ai resurselor non-publice ale organizației\nInstruiți personalul să recunoască tentativele de inginerie socială și alte atacuri frecvente, să raporteze atacurile și activitățile suspecte, să respecte politicile de utilizare acceptabilă și să aplice reguli elementare de igienă cibernetică (de exemplu, instalarea corecțiilor software, alegerea parolelor și protejarea datelor de autentificare).\nExplicați consecințele încălcărilor politicii de securitate cibernetică, atât utilizatorilor individuali, cât și organizației în ansamblu\nEvaluarea periodică sau testarea utilizatorilor cu privire la înțelegerea practicilor de bază în materie de securitate cibernetică\nNecesită reîmprospătări anuale pentru a consolida practicile existente și pentru a introduce noi practici"
+  },
+  "PR.AT-02": {
+   "requirement": "Persoanele fizice care ocupă funcții specializate beneficiază de conștientizare și instruire, astfel încât să dețină cunoștințele și competențele necesare pentru îndeplinirea sarcinilor relevante, ținând seama de riscurile de securitate cibernetică.",
+   "implementation_examples": [
+    "Identificarea rolurilor specializate în cadrul organizației care necesită formare suplimentară în materie de securitate cibernetică, cum ar fi personalul fizic și de securitate cibernetică, personalul financiar, conducerea superioară, și oricine are acces la date critice de afaceri",
+    "Furnizarea de conștientizare și formare în materie de securitate cibernetică pe bază de rol pentru toți cei în roluri specializate, inclusiv contractanți, parteneri, furnizori și alte părți terțe",
+    "Evaluarea periodică sau testarea utilizatorilor cu privire la înțelegerea practicilor de securitate cibernetică pentru rolurile lor specializate",
+    "Necesită reîmprospătări anuale pentru a consolida practicile existente și pentru a introduce noi practici"
+   ],
+   "guidance": "Identificarea rolurilor specializate în cadrul organizației care necesită formare suplimentară în materie de securitate cibernetică, cum ar fi personalul fizic și de securitate cibernetică, personalul financiar, conducerea superioară, și oricine are acces la date critice de afaceri\nFurnizarea de conștientizare și formare în materie de securitate cibernetică pe bază de rol pentru toți cei în roluri specializate, inclusiv contractanți, parteneri, furnizori și alte părți terțe\nEvaluarea periodică sau testarea utilizatorilor cu privire la înțelegerea practicilor de securitate cibernetică pentru rolurile lor specializate\nNecesită reîmprospătări anuale pentru a consolida practicile existente și pentru a introduce noi practici"
+  },
+  "PR.DS-01": {
+   "requirement": "Confidențialitatea, integritatea și disponibilitatea datelor stocate sunt protejate.",
+   "implementation_examples": [
+    "Folosiți criptarea, semnăturile digitale și hașișurile semiconductoare pentru a proteja confidențialitatea și integritatea datelor stocate în fișiere, baze de date, imagini virtuale pe discuri, imagini în containere și alte resurse",
+    "Utilizați criptarea completă a discului pentru a proteja datele stocate pe obiectivele de utilizare",
+    "Confirmă integritatea software-ului prin validarea semnăturilor",
+    "Restricționați utilizarea mediilor detașabile pentru a preveni exfiltrarea datelor",
+    "Medii detașabile securizate din punct de vedere fizic care conțin informații sensibile necriptate, cum ar fi birourile încuiate sau dulapurile de fișiere"
+   ],
+   "guidance": "Folosiți criptarea, semnăturile digitale și hașișurile semiconductoare pentru a proteja confidențialitatea și integritatea datelor stocate în fișiere, baze de date, imagini virtuale pe discuri, imagini în containere și alte resurse\nUtilizați criptarea completă a discului pentru a proteja datele stocate pe obiectivele de utilizare\nConfirmă integritatea software-ului prin validarea semnăturilor\nRestricționați utilizarea mediilor detașabile pentru a preveni exfiltrarea datelor\nMedii detașabile securizate din punct de vedere fizic care conțin informații sensibile necriptate, cum ar fi birourile încuiate sau dulapurile de fișiere"
+  },
+  "PR.DS-02": {
+   "requirement": "Confidențialitatea, integritatea și disponibilitatea datelor în tranzit sunt protejate.",
+   "implementation_examples": [
+    "Utilizați criptarea, semnăturile digitale și hașile semiconductoare pentru a proteja confidențialitatea și integritatea comunicațiilor în rețea",
+    "Criptează automat sau blochează e-mailurile de ieșire și alte comunicări care conțin date sensibile, în funcție de clasificarea datelor",
+    "Blocarea accesului la e-mailuri personale, partajarea fișierelor, servicii de stocare a fișierelor și alte aplicații și servicii de comunicații personale din sisteme și rețele organizaționale",
+    "Prevenirea reutilizării datelor sensibile din mediile de producție (de exemplu, înregistrări ale clienților) în dezvoltarea, testarea și alte medii neproductive"
+   ],
+   "guidance": "Utilizați criptarea, semnăturile digitale și hașile semiconductoare pentru a proteja confidențialitatea și integritatea comunicațiilor în rețea\nCriptează automat sau blochează e-mailurile de ieșire și alte comunicări care conțin date sensibile, în funcție de clasificarea datelor\nBlocarea accesului la e-mailuri personale, partajarea fișierelor, servicii de stocare a fișierelor și alte aplicații și servicii de comunicații personale din sisteme și rețele organizaționale\nPrevenirea reutilizării datelor sensibile din mediile de producție (de exemplu, înregistrări ale clienților) în dezvoltarea, testarea și alte medii neproductive"
+  },
+  "PR.DS-10": {
+   "requirement": "Confidențialitatea, integritatea și disponibilitatea datelor utilizate sunt protejate.",
+   "implementation_examples": [
+    "Eliminați datele care trebuie să rămână confidențiale (de exemplu, de la procesoare și memorie) de îndată ce acestea nu mai sunt necesare",
+    "Protecția datelor utilizate de alți utilizatori și procese ale aceleiași platforme"
+   ],
+   "guidance": "Eliminați datele care trebuie să rămână confidențiale (de exemplu, de la procesoare și memorie) de îndată ce acestea nu mai sunt necesare\nProtecția datelor utilizate de alți utilizatori și procese ale aceleiași platforme"
+  },
+  "PR.DS-11": {
+   "requirement": "Copiile de rezervă ale datelor sunt create, protejate, menținute și testate.",
+   "implementation_examples": [
+    "Efectuați continuu copii de rezervă ale datelor critice, aproape în timp real. Pentru celelalte date, efectuați frecvent copii de rezervă, conform calendarelor convenite.",
+    "Testați cel puțin anual realizarea copiilor de rezervă și restaurarea datelor pentru toate tipurile de surse de date.",
+    "Păstrați în siguranță o parte din copiile de rezervă offline, în alt amplasament, astfel încât un incident sau un dezastru să nu le deterioreze.",
+    "Impuneți separarea geografică și restricții de localizare pentru stocarea copiilor de rezervă ale datelor."
+   ],
+   "guidance": "Efectuați continuu copii de rezervă ale datelor critice, aproape în timp real. Pentru celelalte date, efectuați frecvent copii de rezervă, conform calendarelor convenite.\nTestați cel puțin anual realizarea copiilor de rezervă și restaurarea datelor pentru toate tipurile de surse de date.\nPăstrați în siguranță o parte din copiile de rezervă offline, în alt amplasament, astfel încât un incident sau un dezastru să nu le deterioreze.\nImpuneți separarea geografică și restricții de localizare pentru stocarea copiilor de rezervă ale datelor."
+  },
+  "PR.IR-01": {
+   "requirement": "Rețelele și mediile sunt protejate împotriva accesului și utilizării logice neautorizate.",
+   "implementation_examples": [
+    "Rețele de organizare a segmentelor logice și platforme bazate pe cloud în funcție de limitele încrederii și tipurile de platforme (de exemplu, IT, IoT, OT, mobil, oaspeți) și permit comunicațiile necesare numai între segmente",
+    "Retele de organizare de segmentare logica din retelele externe si permit doar comunicatiile necesare pentru a intra in retelele organizatiei din retelele externe",
+    "Punerea în aplicare a unor arhitecturi de încredere zero pentru a restrânge accesul la rețea la fiecare resursă la minimul necesar",
+    "Verificați starea de sănătate cibernetică a criteriilor finale înainte de a le permite să acceseze și să utilizeze resursele de producție"
+   ],
+   "guidance": "Rețele de organizare a segmentelor logice și platforme bazate pe cloud în funcție de limitele încrederii și tipurile de platforme (de exemplu, IT, IoT, OT, mobil, oaspeți) și permit comunicațiile necesare numai între segmente\nRetele de organizare de segmentare logica din retelele externe si permit doar comunicatiile necesare pentru a intra in retelele organizatiei din retelele externe\nPunerea în aplicare a unor arhitecturi de încredere zero pentru a restrânge accesul la rețea la fiecare resursă la minimul necesar\nVerificați starea de sănătate cibernetică a criteriilor finale înainte de a le permite să acceseze și să utilizeze resursele de producție"
+  },
+  "PR.IR-02": {
+   "requirement": "Activele tehnologice ale organizației sunt protejate împotriva amenințărilor de mediu.",
+   "implementation_examples": [
+    "Protejați echipamentele organizatorice de amenințările ecologice cunoscute, cum ar fi inundațiile, incendiile, vântul și căldura excesivă și umiditatea.",
+    "Include protecția împotriva amenințărilor de mediu și dispoziții privind infrastructura de operare adecvată în ceea ce privește cerințele pentru furnizorii de servicii care operează sisteme în numele organizației"
+   ],
+   "guidance": "Protejați echipamentele organizatorice de amenințările ecologice cunoscute, cum ar fi inundațiile, incendiile, vântul și căldura excesivă și umiditatea.\nInclude protecția împotriva amenințărilor de mediu și dispoziții privind infrastructura de operare adecvată în ceea ce privește cerințele pentru furnizorii de servicii care operează sisteme în numele organizației"
+  },
+  "PR.IR-03": {
+   "requirement": "Mecanismele pentru îndeplinirea cerințelor de reziliență în situații normale și adverse sunt implementate.",
+   "implementation_examples": [
+    "Evitați punctele unice de eșec în sisteme și infrastructură",
+    "Utilizați echilibrarea sarcinii pentru a crește capacitatea și a îmbunătăți fiabilitatea",
+    "Utilizați componente de înaltă disponibilitate, cum ar fi stocarea redundantă și alimentarea cu energie pentru a îmbunătăți fiabilitatea sistemului"
+   ],
+   "guidance": "Evitați punctele unice de eșec în sisteme și infrastructură\nUtilizați echilibrarea sarcinii pentru a crește capacitatea și a îmbunătăți fiabilitatea\nUtilizați componente de înaltă disponibilitate, cum ar fi stocarea redundantă și alimentarea cu energie pentru a îmbunătăți fiabilitatea sistemului"
+  },
+  "PR.IR-04": {
+   "requirement": "Capacitatea adecvată a resurselor pentru asigurarea disponibilității este menținută.",
+   "implementation_examples": [
+    "Monitorizează utilizarea stocării, a energiei electrice, a calculului, a benzii de bandă a rețelei și a altor resurse",
+    "Prognoza nevoilor viitoare și creșterea resurselor în consecință"
+   ],
+   "guidance": "Monitorizează utilizarea stocării, a energiei electrice, a calculului, a benzii de bandă a rețelei și a altor resurse\nPrognoza nevoilor viitoare și creșterea resurselor în consecință"
+  },
+  "PR.PS-01": {
+   "requirement": "Practicile de management al configurației sunt stabilite și aplicate.",
+   "implementation_examples": [
+    "Stabilirea, testarea, implementarea și menținerea unor linii de referință întărite care să pună în aplicare politicile de securitate cibernetică ale organizației și care să ofere doar capacități esențiale (adică principiul funcționalității minime)",
+    "Revizuirea tuturor setărilor implicite de configurare care ar putea avea un impact potențial asupra securității cibernetice atunci când se instalează sau se actualizează software-ul",
+    "Monitorizează software-ul implementat pentru abateri de la valorile de referință aprobate"
+   ],
+   "guidance": "Stabilirea, testarea, implementarea și menținerea unor linii de referință întărite care să pună în aplicare politicile de securitate cibernetică ale organizației și care să ofere doar capacități esențiale (adică principiul funcționalității minime)\nRevizuirea tuturor setărilor implicite de configurare care ar putea avea un impact potențial asupra securității cibernetice atunci când se instalează sau se actualizează software-ul\nMonitorizează software-ul implementat pentru abateri de la valorile de referință aprobate"
+  },
+  "PR.PS-02": {
+   "requirement": "Software-ul este menținut, înlocuit și eliminat în funcție de risc.",
+   "implementation_examples": [
+    "Aplicați corecțiile software de rutină și de urgență în termenele prevăzute în planul de management al vulnerabilităților.",
+    "Actualizează imaginile containerelor și detașează noi cazuri de containere pentru a le înlocui și nu pentru a actualiza cazurile existente",
+    "Înlocuirea versiunilor software și service pentru sfârșitul vieții cu versiuni susținute și întreținute",
+    "Dezinstalați și eliminați software-ul și serviciile neautorizate care prezintă riscuri nejustificate",
+    "Dezinstalați și eliminați orice componente software inutile (de exemplu, utilități ale sistemului de operare) pe care atacatorii le-ar putea folosi în mod abuziv",
+    "Definirea și punerea în aplicare a planurilor de sprijin pentru întreținerea și obsolescența software-ului și a serviciilor de sfârșit de viață"
+   ],
+   "guidance": "Aplicați corecțiile software de rutină și de urgență în termenele prevăzute în planul de management al vulnerabilităților.\nActualizează imaginile containerelor și detașează noi cazuri de containere pentru a le înlocui și nu pentru a actualiza cazurile existente\nÎnlocuirea versiunilor software și service pentru sfârșitul vieții cu versiuni susținute și întreținute\nDezinstalați și eliminați software-ul și serviciile neautorizate care prezintă riscuri nejustificate\nDezinstalați și eliminați orice componente software inutile (de exemplu, utilități ale sistemului de operare) pe care atacatorii le-ar putea folosi în mod abuziv\nDefinirea și punerea în aplicare a planurilor de sprijin pentru întreținerea și obsolescența software-ului și a serviciilor de sfârșit de viață"
+  },
+  "PR.PS-03": {
+   "requirement": "Hardware-ul este menținut, înlocuit și eliminat în funcție de risc.",
+   "implementation_examples": [
+    "Înlocuiți hardware-ul atunci când îi lipsesc capacitățile de securitate necesare sau când nu poate sprijini software-ul cu capacitățile de securitate necesare",
+    "Definirea și punerea în aplicare a planurilor de sprijin pentru întreținerea și obsolescența hardware-ului la sfârșitul vieții",
+    "Efectuați eliminarea hardware-ului într-un mod sigur, responsabil și auditabil"
+   ],
+   "guidance": "Înlocuiți hardware-ul atunci când îi lipsesc capacitățile de securitate necesare sau când nu poate sprijini software-ul cu capacitățile de securitate necesare\nDefinirea și punerea în aplicare a planurilor de sprijin pentru întreținerea și obsolescența hardware-ului la sfârșitul vieții\nEfectuați eliminarea hardware-ului într-un mod sigur, responsabil și auditabil"
+  },
+  "PR.PS-04": {
+   "requirement": "Înregistrările din jurnal sunt generate și puse la dispoziție pentru monitorizarea continuă.",
+   "implementation_examples": [
+    "Configurează toate sistemele de operare, aplicațiile și serviciile (inclusiv serviciile bazate pe cloud) pentru a genera înregistrări jurnal",
+    "Configurați sursele de jurnale să transmită în siguranță jurnalele către sistemele și serviciile din infrastructura de jurnalizare a organizației.",
+    "Configurați generatoarele de jurnal pentru a înregistra datele necesare de arhitectura zero-trust"
+   ],
+   "guidance": "Configurează toate sistemele de operare, aplicațiile și serviciile (inclusiv serviciile bazate pe cloud) pentru a genera înregistrări jurnal\nConfigurați sursele de jurnale să transmită în siguranță jurnalele către sistemele și serviciile din infrastructura de jurnalizare a organizației.\nConfigurați generatoarele de jurnal pentru a înregistra datele necesare de arhitectura zero-trust"
+  },
+  "PR.PS-05": {
+   "requirement": "Instalarea și executarea software-ului neautorizat sunt prevenite.",
+   "implementation_examples": [
+    "Atunci când riscul o justifică, restricționează execuția software numai la produsele permise sau neagă executarea software-ului interzis și neautorizat",
+    "Verificați sursa de software nou și integritatea software-ului înainte de instalarea acestuia",
+    "Configurează platforme pentru a utiliza numai servicii DNS aprobate care blochează accesul la domenii rău intenționate cunoscute",
+    "Configurează platforme pentru a permite instalarea doar a software-ului aprobat de organizație"
+   ],
+   "guidance": "Atunci când riscul o justifică, restricționează execuția software numai la produsele permise sau neagă executarea software-ului interzis și neautorizat\nVerificați sursa de software nou și integritatea software-ului înainte de instalarea acestuia\nConfigurează platforme pentru a utiliza numai servicii DNS aprobate care blochează accesul la domenii rău intenționate cunoscute\nConfigurează platforme pentru a permite instalarea doar a software-ului aprobat de organizație"
+  },
+  "PR.PS-06": {
+   "requirement": "Practicile securizate de dezvoltare a software-ului sunt integrate, iar performanța acestora este monitorizată pe tot parcursul ciclului de viață al dezvoltării software (SDLC).",
+   "implementation_examples": [
+    "Protejați toate componentele software-ului dezvoltat de organizație de la manipularea și accesul neautorizat",
+    "Secure toate software-ul produs de organizație, cu vulnerabilități minime în eliberarea lor",
+    "Mențineți software-ul utilizat în mediile de producție și eliminați în siguranță software-ul odată ce acesta nu mai este necesar"
+   ],
+   "guidance": "Protejați toate componentele software-ului dezvoltat de organizație de la manipularea și accesul neautorizat\nSecure toate software-ul produs de organizație, cu vulnerabilități minime în eliberarea lor\nMențineți software-ul utilizat în mediile de producție și eliminați în siguranță software-ul odată ce acesta nu mai este necesar"
+  },
+  "DE.AE-02": {
+   "requirement": "Evenimentele potențial adverse sunt analizate pentru a înțelege mai bine activitățile asociate.",
+   "implementation_examples": [
+    "Utilizați un sistem de management al informațiilor și evenimentelor de securitate (SIEM) sau alte instrumente pentru monitorizarea continuă a evenimentelor din jurnale în vederea identificării activităților rău intenționate sau suspecte cunoscute",
+    "Utilizați informații actualizate despre amenințările cibernetice în instrumentele de analiză a jurnalelor pentru a îmbunătăți precizia detecției și a caracteriza actorii amenințărilor, metodele acestora și indicatorii de compromitere",
+    "Revizuiți periodic, manual, evenimentele din jurnalele tehnologiilor care nu pot fi monitorizate suficient prin automatizare",
+    "Utilizați instrumente de analiză a jurnalelor pentru a genera rapoarte despre constatările lor"
+   ],
+   "guidance": "Utilizați un sistem de management al informațiilor și evenimentelor de securitate (SIEM) sau alte instrumente pentru monitorizarea continuă a evenimentelor din jurnale în vederea identificării activităților rău intenționate sau suspecte cunoscute\nUtilizați informații actualizate despre amenințările cibernetice în instrumentele de analiză a jurnalelor pentru a îmbunătăți precizia detecției și a caracteriza actorii amenințărilor, metodele acestora și indicatorii de compromitere\nRevizuiți periodic, manual, evenimentele din jurnalele tehnologiilor care nu pot fi monitorizate suficient prin automatizare\nUtilizați instrumente de analiză a jurnalelor pentru a genera rapoarte despre constatările lor"
+  },
+  "DE.AE-03": {
+   "requirement": "Informațiile sunt corelate din surse multiple.",
+   "implementation_examples": [
+    "Transferați permanent datele din jurnalele generate de alte surse către un număr relativ mic de servere de jurnalizare",
+    "Utilizați tehnologii de corelare a evenimentelor (de exemplu, SIEM) pentru a colecta informațiile captate din surse multiple",
+    "Utilizați informații despre amenințările cibernetice pentru a facilita corelarea evenimentelor între sursele de jurnale"
+   ],
+   "guidance": "Transferați permanent datele din jurnalele generate de alte surse către un număr relativ mic de servere de jurnalizare\nUtilizați tehnologii de corelare a evenimentelor (de exemplu, SIEM) pentru a colecta informațiile captate din surse multiple\nUtilizați informații despre amenințările cibernetice pentru a facilita corelarea evenimentelor între sursele de jurnale"
+  },
+  "DE.AE-04": {
+   "requirement": "Impactul și amploarea estimate ale evenimentelor adverse sunt înțelese.",
+   "implementation_examples": [
+    "Utilizați sisteme SIEM sau alte instrumente pentru estimarea impactului și amplorii, apoi revizuiți și perfecționați estimările",
+    "O persoană realizează propriile estimări ale impactului și amplorii"
+   ],
+   "guidance": "Utilizați sisteme SIEM sau alte instrumente pentru estimarea impactului și amplorii, apoi revizuiți și perfecționați estimările\nO persoană realizează propriile estimări ale impactului și amplorii"
+  },
+  "DE.AE-06": {
+   "requirement": "Informațiile privind evenimentele adverse sunt furnizate personalului autorizat și instrumentelor.",
+   "implementation_examples": [
+    "Utilizați software de securitate cibernetică pentru a genera alerte și a le transmite centrului de operațiuni de securitate (SOC), echipelor de răspuns la incidente și instrumentelor de răspuns la incidente",
+    "Echipele de răspuns la incidente și alte persoane autorizate pot accesa oricând constatările analizei jurnalelor",
+    "Creați și atribuiți automat tichete în sistemul de gestionare a tichetelor al organizației când apar anumite tipuri de alerte",
+    "Creați și atribuiți manual tichete în sistemul de gestionare a tichetelor al organizației când personalul tehnic descoperă indicatori de compromitere"
+   ],
+   "guidance": "Utilizați software de securitate cibernetică pentru a genera alerte și a le transmite centrului de operațiuni de securitate (SOC), echipelor de răspuns la incidente și instrumentelor de răspuns la incidente\nEchipele de răspuns la incidente și alte persoane autorizate pot accesa oricând constatările analizei jurnalelor\nCreați și atribuiți automat tichete în sistemul de gestionare a tichetelor al organizației când apar anumite tipuri de alerte\nCreați și atribuiți manual tichete în sistemul de gestionare a tichetelor al organizației când personalul tehnic descoperă indicatori de compromitere"
+  },
+  "DE.AE-07": {
+   "requirement": "Informațiile despre amenințările cibernetice și alte informații contextuale sunt integrate în analiză",
+   "implementation_examples": [
+    "Furnizați în mod securizat fluxuri de informații despre amenințările cibernetice către tehnologiile, procesele și personalul de detecție",
+    "Furnizați în mod securizat informații din inventarele activelor către tehnologiile, procesele și personalul de detecție",
+    "Obțineți și analizați rapid comunicările privind vulnerabilitățile tehnologiilor organizației, provenite de la furnizori, distribuitori și avizele de securitate ale terților"
+   ],
+   "guidance": "Furnizați în mod securizat fluxuri de informații despre amenințările cibernetice către tehnologiile, procesele și personalul de detecție\nFurnizați în mod securizat informații din inventarele activelor către tehnologiile, procesele și personalul de detecție\nObțineți și analizați rapid comunicările privind vulnerabilitățile tehnologiilor organizației, provenite de la furnizori, distribuitori și avizele de securitate ale terților"
+  },
+  "DE.AE-08": {
+   "requirement": "Incidentele sunt declarate atunci când evenimentele adverse îndeplinesc criteriile definite pentru incidente.",
+   "implementation_examples": [
+    "Aplicați criteriile pentru incidente caracteristicilor cunoscute și presupuse ale activității pentru a stabili dacă trebuie declarat un incident",
+    "Luați în considerare alertele fals pozitive cunoscute când aplicați criteriile pentru incidente"
+   ],
+   "guidance": "Aplicați criteriile pentru incidente caracteristicilor cunoscute și presupuse ale activității pentru a stabili dacă trebuie declarat un incident\nLuați în considerare alertele fals pozitive cunoscute când aplicați criteriile pentru incidente"
+  },
+  "DE.CM-01": {
+   "requirement": "Rețelele și serviciile de rețea sunt monitorizate pentru identificarea evenimentelor potențial adverse.",
+   "implementation_examples": [
+    "Monitorizați DNS, BGP și alte servicii de rețea pentru evenimente adverse",
+    "Monitorizați rețelele cu fir și fără fir pentru conexiuni provenite de la puncte terminale neautorizate",
+    "Monitorizați incintele pentru a identifica rețele fără fir neautorizate sau nelegitime",
+    "Comparați fluxurile reale de rețea cu valorile de referință pentru a detecta abaterile",
+    "Monitorizați comunicațiile de rețea pentru a identifica modificările stării de securitate în scopul aplicării modelului de încredere zero"
+   ],
+   "guidance": "Monitorizați DNS, BGP și alte servicii de rețea pentru evenimente adverse\nMonitorizați rețelele cu fir și fără fir pentru conexiuni provenite de la puncte terminale neautorizate\nMonitorizați incintele pentru a identifica rețele fără fir neautorizate sau nelegitime\nComparați fluxurile reale de rețea cu valorile de referință pentru a detecta abaterile\nMonitorizați comunicațiile de rețea pentru a identifica modificările stării de securitate în scopul aplicării modelului de încredere zero"
+  },
+  "DE.CM-02": {
+   "requirement": "Mediul fizic este monitorizat pentru identificarea evenimentelor potențial adverse.",
+   "implementation_examples": [
+    "Monitorizați jurnalele sistemelor de control al accesului fizic (de exemplu, cititoare de ecusoane) pentru a identifica tipare neobișnuite de acces (de exemplu, abateri de la normal) și încercări eșuate de acces",
+    "Revizuiți și monitorizați evidențele accesului fizic (de exemplu, registrele de vizitatori și foile de prezență)",
+    "Monitorizați măsurile de control al accesului fizic (de exemplu, încuietori, zăvoare, bolțuri ale balamalelor și alarme) pentru semne de manipulare",
+    "Monitorizați mediul fizic utilizând sisteme de alarmă, camere și agenți de pază"
+   ],
+   "guidance": "Monitorizați jurnalele sistemelor de control al accesului fizic (de exemplu, cititoare de ecusoane) pentru a identifica tipare neobișnuite de acces (de exemplu, abateri de la normal) și încercări eșuate de acces\nRevizuiți și monitorizați evidențele accesului fizic (de exemplu, registrele de vizitatori și foile de prezență)\nMonitorizați măsurile de control al accesului fizic (de exemplu, încuietori, zăvoare, bolțuri ale balamalelor și alarme) pentru semne de manipulare\nMonitorizați mediul fizic utilizând sisteme de alarmă, camere și agenți de pază"
+  },
+  "DE.CM-03": {
+   "requirement": "Activitatea personalului și utilizarea tehnologiei sunt monitorizate pentru identificarea evenimentelor potențial adverse.",
+   "implementation_examples": [
+    "Utilizați software de analiză a comportamentului pentru a detecta activitatea anormală a utilizatorilor și a reduce amenințările din interiorul organizației",
+    "Monitorizați jurnalele sistemelor de control al accesului logic pentru a identifica tipare neobișnuite de acces și încercări eșuate de acces",
+    "Monitorizați continuu tehnologiile de inducere în eroare a atacatorilor, inclusiv conturile de utilizator, pentru orice utilizare"
+   ],
+   "guidance": "Utilizați software de analiză a comportamentului pentru a detecta activitatea anormală a utilizatorilor și a reduce amenințările din interiorul organizației\nMonitorizați jurnalele sistemelor de control al accesului logic pentru a identifica tipare neobișnuite de acces și încercări eșuate de acces\nMonitorizați continuu tehnologiile de inducere în eroare a atacatorilor, inclusiv conturile de utilizator, pentru orice utilizare"
+  },
+  "DE.CM-06": {
+   "requirement": "Activitățile și serviciile furnizorilor externi de servicii sunt monitorizate pentru identificarea evenimentelor potențial adverse.",
+   "implementation_examples": [
+    "Monitorizați activitățile de administrare și întreținere la distanță și la fața locului efectuate de furnizorii externi pe sistemele organizației",
+    "Monitorizați activitatea serviciilor cloud, a furnizorilor de servicii de internet și a altor furnizori de servicii pentru abateri de la comportamentul așteptat"
+   ],
+   "guidance": "Monitorizați activitățile de administrare și întreținere la distanță și la fața locului efectuate de furnizorii externi pe sistemele organizației\nMonitorizați activitatea serviciilor cloud, a furnizorilor de servicii de internet și a altor furnizori de servicii pentru abateri de la comportamentul așteptat"
+  },
+  "DE.CM-09": {
+   "requirement": "Hardware-ul și software-ul de calcul, mediile de rulare și datele acestora sunt monitorizate pentru identificarea evenimentelor potențial adverse.",
+   "implementation_examples": [
+    "Monitorizați poșta electronică, serviciile web, partajarea fișierelor, serviciile de colaborare și alte căi obișnuite de atac pentru a detecta programe rău intenționate, phishing, scurgeri și exfiltrări de date și alte evenimente adverse",
+    "Monitorizați încercările de autentificare pentru a identifica atacurile asupra datelor de autentificare și reutilizarea neautorizată a acestora",
+    "Monitorizați configurațiile software pentru abateri de la valorile de referință de securitate",
+    "Monitorizați hardware-ul și software-ul pentru semne de manipulare",
+    "Utilizați tehnologii instalate pe punctele terminale pentru a detecta probleme de securitate cibernetică (de exemplu, corecții lipsă, infectări cu programe rău intenționate, software neautorizat) și redirecționați punctele terminale către un mediu de remediere înainte de autorizarea accesului"
+   ],
+   "guidance": "Monitorizați poșta electronică, serviciile web, partajarea fișierelor, serviciile de colaborare și alte căi obișnuite de atac pentru a detecta programe rău intenționate, phishing, scurgeri și exfiltrări de date și alte evenimente adverse\nMonitorizați încercările de autentificare pentru a identifica atacurile asupra datelor de autentificare și reutilizarea neautorizată a acestora\nMonitorizați configurațiile software pentru abateri de la valorile de referință de securitate\nMonitorizați hardware-ul și software-ul pentru semne de manipulare\nUtilizați tehnologii instalate pe punctele terminale pentru a detecta probleme de securitate cibernetică (de exemplu, corecții lipsă, infectări cu programe rău intenționate, software neautorizat) și redirecționați punctele terminale către un mediu de remediere înainte de autorizarea accesului"
+  },
+  "RS.AN-03": {
+   "requirement": "Se efectuează analize pentru a stabili ce s-a întâmplat în timpul unui incident și cauza principală a incidentului.",
+   "implementation_examples": [
+    "Stabiliți succesiunea evenimentelor din timpul incidentului și activele și resursele implicate în fiecare eveniment",
+    "Încercați să stabiliți vulnerabilitățile, amenințările și actorii rău intenționați implicați direct sau indirect în incident",
+    "Analizați incidentul pentru a identifica acele cauze principale care țin de sistem",
+    "Verificați tehnologiile de inducere în eroare a atacatorilor pentru informații suplimentare despre comportamentul acestora"
+   ],
+   "guidance": "Stabiliți succesiunea evenimentelor din timpul incidentului și activele și resursele implicate în fiecare eveniment\nÎncercați să stabiliți vulnerabilitățile, amenințările și actorii rău intenționați implicați direct sau indirect în incident\nAnalizați incidentul pentru a identifica acele cauze principale care țin de sistem\nVerificați tehnologiile de inducere în eroare a atacatorilor pentru informații suplimentare despre comportamentul acestora"
+  },
+  "RS.AN-06": {
+   "requirement": "Acțiunile întreprinse în timpul unei investigații sunt înregistrate, iar integritatea și proveniența înregistrărilor sunt păstrate.",
+   "implementation_examples": [
+    "Solicitați fiecărui membru al echipei de răspuns la incidente și celorlalte persoane care îndeplinesc sarcini de răspuns (de exemplu, administratori de sistem și ingineri de securitate cibernetică) să își înregistreze acțiunile și să facă înregistrările imuabile",
+    "Solicitați responsabilului de incident să documenteze incidentul în detaliu și să răspundă de păstrarea integrității documentației și a surselor tuturor informațiilor raportate"
+   ],
+   "guidance": "Solicitați fiecărui membru al echipei de răspuns la incidente și celorlalte persoane care îndeplinesc sarcini de răspuns (de exemplu, administratori de sistem și ingineri de securitate cibernetică) să își înregistreze acțiunile și să facă înregistrările imuabile\nSolicitați responsabilului de incident să documenteze incidentul în detaliu și să răspundă de păstrarea integrității documentației și a surselor tuturor informațiilor raportate"
+  },
+  "RS.AN-07": {
+   "requirement": "Datele și metadatele incidentului sunt colectate, iar integritatea și proveniența acestora sunt păstrate.",
+   "implementation_examples": [
+    "Colectați și păstrați toate datele și metadatele relevante ale incidentului (de exemplu, sursa datelor, data și ora colectării) și protejați integritatea acestora conform procedurilor de conservare a dovezilor și de asigurare a lanțului de custodie"
+   ],
+   "guidance": "Colectați și păstrați toate datele și metadatele relevante ale incidentului (de exemplu, sursa datelor, data și ora colectării) și protejați integritatea acestora conform procedurilor de conservare a dovezilor și de asigurare a lanțului de custodie"
+  },
+  "RS.AN-08": {
+   "requirement": "Amploarea unui incident este estimată și validată.",
+   "implementation_examples": [
+    "Revizuiți alte ținte potențiale ale incidentului pentru a căuta indicatori de compromitere și dovezi ale persistenței",
+    "Rulați automat instrumente pe ținte pentru a căuta indicatori de compromitere și dovezi ale persistenței"
+   ],
+   "guidance": "Revizuiți alte ținte potențiale ale incidentului pentru a căuta indicatori de compromitere și dovezi ale persistenței\nRulați automat instrumente pe ținte pentru a căuta indicatori de compromitere și dovezi ale persistenței"
+  },
+  "RS.CO-02": {
+   "requirement": "Părțile interesate interne și externe sunt informate cu privire la incidente.",
+   "implementation_examples": [
+    "Urmați procedurile organizației de notificare privind încălcarea securității datelor după descoperirea unui astfel de incident, inclusiv notificarea clienților afectați",
+    "Notificați partenerii de afaceri și clienții cu privire la incidente, conform cerințelor contractuale",
+    "Notificați autoritățile de aplicare a legii și organismele de reglementare cu privire la incidente, pe baza criteriilor din planul de răspuns la incidente și a aprobării conducerii"
+   ],
+   "guidance": "Urmați procedurile organizației de notificare privind încălcarea securității datelor după descoperirea unui astfel de incident, inclusiv notificarea clienților afectați\nNotificați partenerii de afaceri și clienții cu privire la incidente, conform cerințelor contractuale\nNotificați autoritățile de aplicare a legii și organismele de reglementare cu privire la incidente, pe baza criteriilor din planul de răspuns la incidente și a aprobării conducerii"
+  },
+  "RS.CO-03": {
+   "requirement": "Informațiile sunt partajate cu părțile interesate interne și externe desemnate",
+   "implementation_examples": [
+    "Partajați informații în mod securizat, conform planurilor de răspuns și acordurilor de partajare a informațiilor",
+    "Partajați voluntar cu un centru de partajare și analiză a informațiilor (ISAC) informații despre tacticile, tehnicile și procedurile observate ale unui atacator, după eliminarea tuturor datelor sensibile",
+    "Notificați departamentul de resurse umane când apare o activitate rău intenționată din interiorul organizației",
+    "Informați periodic conducerea superioară despre stadiul incidentelor majore",
+    "Urmați regulile și protocoalele contractuale pentru partajarea informațiilor despre incidente între organizație și furnizorii săi",
+    "Coordonați metodele de comunicare în situații de criză între organizație și furnizorii săi critici"
+   ],
+   "guidance": "Partajați informații în mod securizat, conform planurilor de răspuns și acordurilor de partajare a informațiilor\nPartajați voluntar cu un centru de partajare și analiză a informațiilor (ISAC) informații despre tacticile, tehnicile și procedurile observate ale unui atacator, după eliminarea tuturor datelor sensibile\nNotificați departamentul de resurse umane când apare o activitate rău intenționată din interiorul organizației\nInformați periodic conducerea superioară despre stadiul incidentelor majore\nUrmați regulile și protocoalele contractuale pentru partajarea informațiilor despre incidente între organizație și furnizorii săi\nCoordonați metodele de comunicare în situații de criză între organizație și furnizorii săi critici"
+  },
+  "RS.MA-01": {
+   "requirement": "Planul de răspuns la incidente este executat în coordonare cu părțile terțe relevante după declararea unui incident",
+   "implementation_examples": [
+    "Tehnologiile de detecție raportează automat incidentele confirmate",
+    "Solicitați asistență pentru răspunsul la incidente de la furnizorul extern de servicii de răspuns la incidente al organizației",
+    "Desemnați un responsabil pentru fiecare incident",
+    "Inițiați, după caz, executarea altor planuri de securitate cibernetică pentru sprijinirea răspunsului la incidente (de exemplu, continuitatea activității și recuperarea în caz de dezastru)"
+   ],
+   "guidance": "Tehnologiile de detecție raportează automat incidentele confirmate\nSolicitați asistență pentru răspunsul la incidente de la furnizorul extern de servicii de răspuns la incidente al organizației\nDesemnați un responsabil pentru fiecare incident\nInițiați, după caz, executarea altor planuri de securitate cibernetică pentru sprijinirea răspunsului la incidente (de exemplu, continuitatea activității și recuperarea în caz de dezastru)"
+  },
+  "RS.MA-02": {
+   "requirement": "Rapoartele privind incidentele sunt triate și validate.",
+   "implementation_examples": [
+    "Revizuiți preliminar rapoartele privind incidentele pentru a confirma că privesc securitatea cibernetică și necesită activități de răspuns la incidente",
+    "Aplicați criterii pentru a estima severitatea unui incident"
+   ],
+   "guidance": "Revizuiți preliminar rapoartele privind incidentele pentru a confirma că privesc securitatea cibernetică și necesită activități de răspuns la incidente\nAplicați criterii pentru a estima severitatea unui incident"
+  },
+  "RS.MA-03": {
+   "requirement": "Incidentele sunt clasificate și prioritizate.",
+   "implementation_examples": [
+    "Revizuiți și clasificați în detaliu incidentele după tip (de exemplu, încălcarea securității datelor, ransomware, DDoS, compromiterea unui cont)",
+    "Prioritizați incidentele după amploare, impact probabil și urgență",
+    "Alegeți strategiile de răspuns la incidentele active, echilibrând nevoia de recuperare rapidă cu nevoia de a observa atacatorul sau de a efectua o investigație mai amănunțită"
+   ],
+   "guidance": "Revizuiți și clasificați în detaliu incidentele după tip (de exemplu, încălcarea securității datelor, ransomware, DDoS, compromiterea unui cont)\nPrioritizați incidentele după amploare, impact probabil și urgență\nAlegeți strategiile de răspuns la incidentele active, echilibrând nevoia de recuperare rapidă cu nevoia de a observa atacatorul sau de a efectua o investigație mai amănunțită"
+  },
+  "RS.MA-04": {
+   "requirement": "Incidentele sunt escaladate la nivelurile necesare",
+   "implementation_examples": [
+    "Urmăriți și validați starea tuturor incidentelor în curs",
+    "Coordonați escaladarea incidentelor către nivelurile necesare împreună cu părțile interesate interne și externe desemnate"
+   ],
+   "guidance": "Urmăriți și validați starea tuturor incidentelor în curs\nCoordonați escaladarea incidentelor către nivelurile necesare împreună cu părțile interesate interne și externe desemnate"
+  },
+  "RS.MA-05": {
+   "requirement": "Se aplică criterii pentru inițierea activităților de recuperare în urma unui incident de securitate cibernetică.",
+   "implementation_examples": [
+    "Aplicați criteriile de recuperare în cazul unui incident la caracteristicile cunoscute și presupuse ale acestuia pentru a stabili dacă trebuie inițiate procesele de recuperare",
+    "Luați în considerare posibilele perturbări operaționale cauzate de activitățile de recuperare în urma incidentului"
+   ],
+   "guidance": "Aplicați criteriile de recuperare în cazul unui incident la caracteristicile cunoscute și presupuse ale acestuia pentru a stabili dacă trebuie inițiate procesele de recuperare\nLuați în considerare posibilele perturbări operaționale cauzate de activitățile de recuperare în urma incidentului"
+  },
+  "RS.MI-01": {
+   "requirement": "Incidentele sunt limitate.",
+   "implementation_examples": [
+    "Tehnologiile de securitate cibernetică (de exemplu, programele antivirus) și funcțiile de securitate cibernetică ale altor tehnologii (de exemplu, sistemele de operare și dispozitivele de infrastructură de rețea) efectuează automat acțiuni de limitare",
+    "Permiteți echipelor de răspuns la incidente să selecteze și să efectueze manual acțiuni de limitare",
+    "Permiteți unei părți terțe (de exemplu, un furnizor de servicii de internet sau un furnizor de servicii de securitate gestionate) să efectueze acțiuni de limitare în numele organizației",
+    "Transferați automat punctele terminale compromise într-o rețea locală virtuală (VLAN) destinată remedierii"
+   ],
+   "guidance": "Tehnologiile de securitate cibernetică (de exemplu, programele antivirus) și funcțiile de securitate cibernetică ale altor tehnologii (de exemplu, sistemele de operare și dispozitivele de infrastructură de rețea) efectuează automat acțiuni de limitare\nPermiteți echipelor de răspuns la incidente să selecteze și să efectueze manual acțiuni de limitare\nPermiteți unei părți terțe (de exemplu, un furnizor de servicii de internet sau un furnizor de servicii de securitate gestionate) să efectueze acțiuni de limitare în numele organizației\nTransferați automat punctele terminale compromise într-o rețea locală virtuală (VLAN) destinată remedierii"
+  },
+  "RS.MI-02": {
+   "requirement": "Incidentele sunt eliminate",
+   "implementation_examples": [
+    "Tehnologiile de securitate cibernetică și funcțiile de securitate cibernetică ale altor tehnologii (de exemplu, sistemele de operare și dispozitivele de infrastructură de rețea) efectuează automat acțiuni de eliminare a incidentului",
+    "Permiteți echipelor de răspuns la incidente să selecteze și să efectueze manual acțiuni de eliminare a incidentului",
+    "Permiteți unei părți terțe (de exemplu, un furnizor de servicii de securitate gestionate) să efectueze acțiuni de eliminare a incidentului în numele organizației"
+   ],
+   "guidance": "Tehnologiile de securitate cibernetică și funcțiile de securitate cibernetică ale altor tehnologii (de exemplu, sistemele de operare și dispozitivele de infrastructură de rețea) efectuează automat acțiuni de eliminare a incidentului\nPermiteți echipelor de răspuns la incidente să selecteze și să efectueze manual acțiuni de eliminare a incidentului\nPermiteți unei părți terțe (de exemplu, un furnizor de servicii de securitate gestionate) să efectueze acțiuni de eliminare a incidentului în numele organizației"
+  },
+  "RC.CO-03": {
+   "requirement": "Activitățile de recuperare și progresul înregistrat în restabilirea capabilităților operaționale sunt comunicate părților interesate interne și externe desemnate.",
+   "implementation_examples": [
+    "Partajați în mod securizat informații despre recuperare, inclusiv progresul restaurării, conform planurilor de răspuns și acordurilor de partajare a informațiilor",
+    "Informați periodic conducerea superioară despre stadiul recuperării și progresul restaurării în cazul incidentelor majore",
+    "Urmați regulile și protocoalele contractuale pentru partajarea informațiilor despre incidente între organizație și furnizorii săi",
+    "Coordonați comunicarea în situații de criză între organizație și furnizorii săi critici"
+   ],
+   "guidance": "Partajați în mod securizat informații despre recuperare, inclusiv progresul restaurării, conform planurilor de răspuns și acordurilor de partajare a informațiilor\nInformați periodic conducerea superioară despre stadiul recuperării și progresul restaurării în cazul incidentelor majore\nUrmați regulile și protocoalele contractuale pentru partajarea informațiilor despre incidente între organizație și furnizorii săi\nCoordonați comunicarea în situații de criză între organizație și furnizorii săi critici"
+  },
+  "RC.CO-04": {
+   "requirement": "Actualizările publice privind recuperarea în urma incidentelor sunt comunicate utilizând metode și mesaje aprobate.",
+   "implementation_examples": [
+    "Urmați procedurile organizației de notificare privind încălcarea securității datelor pe parcursul recuperării în urma unui astfel de incident",
+    "Explicați măsurile luate pentru recuperarea în urma incidentului și prevenirea repetării acestuia"
+   ],
+   "guidance": "Urmați procedurile organizației de notificare privind încălcarea securității datelor pe parcursul recuperării în urma unui astfel de incident\nExplicați măsurile luate pentru recuperarea în urma incidentului și prevenirea repetării acestuia"
+  },
+  "RC.RP-01": {
+   "requirement": "Partea de recuperare a planului de răspuns la incidente este executată după inițierea ei din procesul de răspuns la incidente",
+   "implementation_examples": [
+    "Începeți procedurile de recuperare în timpul sau după procesele de răspuns la incidente",
+    "Informați toate persoanele cu responsabilități de recuperare despre planurile de recuperare și autorizările necesare pentru implementarea fiecărui aspect al acestora"
+   ],
+   "guidance": "Începeți procedurile de recuperare în timpul sau după procesele de răspuns la incidente\nInformați toate persoanele cu responsabilități de recuperare despre planurile de recuperare și autorizările necesare pentru implementarea fiecărui aspect al acestora"
+  },
+  "RC.RP-02": {
+   "requirement": "Acțiunile de recuperare sunt selectate, delimitate, prioritizate și efectuate.",
+   "implementation_examples": [
+    "Selectați acțiunile de recuperare pe baza criteriilor definite în planul de răspuns la incidente și a resurselor disponibile",
+    "Modificați acțiunile de recuperare planificate pe baza unei reevaluări a nevoilor și resurselor organizației"
+   ],
+   "guidance": "Selectați acțiunile de recuperare pe baza criteriilor definite în planul de răspuns la incidente și a resurselor disponibile\nModificați acțiunile de recuperare planificate pe baza unei reevaluări a nevoilor și resurselor organizației"
+  },
+  "RC.RP-03": {
+   "requirement": "Integritatea copiilor de rezervă și a altor active destinate restaurării este verificată înainte de utilizarea lor",
+   "implementation_examples": [
+    "Verificați înainte de utilizare dacă activele destinate restaurării prezintă indicatori de compromitere, fișiere corupte sau alte probleme de integritate"
+   ],
+   "guidance": "Verificați înainte de utilizare dacă activele destinate restaurării prezintă indicatori de compromitere, fișiere corupte sau alte probleme de integritate"
+  },
+  "RC.RP-04": {
+   "requirement": "Funcțiile critice pentru misiune și managementul riscului de securitate cibernetică sunt luate în considerare pentru stabilirea normelor operaționale după incident",
+   "implementation_examples": [
+    "Utilizați evidențele privind impactul asupra activității și clasificarea sistemelor (inclusiv obiectivele de furnizare a serviciilor) pentru a valida că serviciile esențiale sunt restaurate în ordinea adecvată",
+    "Colaborați cu proprietarii sistemelor pentru a confirma restaurarea reușită a sistemelor și revenirea la operațiunile normale",
+    "Monitorizați performanța sistemelor restaurate pentru a verifica dacă restaurarea este adecvată"
+   ],
+   "guidance": "Utilizați evidențele privind impactul asupra activității și clasificarea sistemelor (inclusiv obiectivele de furnizare a serviciilor) pentru a valida că serviciile esențiale sunt restaurate în ordinea adecvată\nColaborați cu proprietarii sistemelor pentru a confirma restaurarea reușită a sistemelor și revenirea la operațiunile normale\nMonitorizați performanța sistemelor restaurate pentru a verifica dacă restaurarea este adecvată"
+  },
+  "RC.RP-05": {
+   "requirement": "Se verifică integritatea activelor restaurate, sunt restaurate sistemele și serviciile și se confirmă starea normală de funcționare.",
+   "implementation_examples": [
+    "Verificați, înainte de utilizarea în producție, dacă activele restaurate prezintă indicatori de compromitere și dacă au fost remediate cauzele principale ale incidentului",
+    "Verificați corectitudinea și caracterul adecvat al acțiunilor de restaurare înainte de a repune online un sistem restaurat"
+   ],
+   "guidance": "Verificați, înainte de utilizarea în producție, dacă activele restaurate prezintă indicatori de compromitere și dacă au fost remediate cauzele principale ale incidentului\nVerificați corectitudinea și caracterul adecvat al acțiunilor de restaurare înainte de a repune online un sistem restaurat"
+  },
+  "RC.RP-06": {
+   "requirement": "Finalizarea recuperării incidentului este declarată pe baza unor criterii, iar documentația referitoare la incident este completată.",
+   "implementation_examples": [
+    "Pregătiți un raport ulterior acțiunilor care documentează incidentul, acțiunile de răspuns și recuperare întreprinse și lecțiile învățate",
+    "Declarați încheierea recuperării în urma incidentului după îndeplinirea criteriilor"
+   ],
+   "guidance": "Pregătiți un raport ulterior acțiunilor care documentează incidentul, acțiunile de răspuns și recuperare întreprinse și lecțiile învățate\nDeclarați încheierea recuperării în urma incidentului după îndeplinirea criteriilor"
+  }
+ },
+ "tiers": [
+  {
+   "value": 1,
+   "label": "Parțial"
+  },
+  {
+   "value": 2,
+   "label": "Informat de risc"
+  },
+  {
+   "value": 3,
+   "label": "Repetabil"
+  },
+  {
+   "value": 4,
+   "label": "Adaptiv"
+  }
+ ]
+}

@@ -59,6 +59,6 @@ tests). From the edge_node repo root:
 ```bash
 uv run --no-project --with pytest --with pymisp --with requests --with numpy --with paramiko \
   --with cryptography --with pyyaml --with scapy --with beautifulsoup4 --with jinja2 --with pydantic \
-  --with fastapi --with httpx --with aiofiles --with uvicorn \
+  --with fastapi --with httpx --with aiofiles --with uvicorn --with pyhanko==0.38.2 \
   python -m pytest extensions/business/cybersec/red_mesh/tests -q -p no:cacheprovider
 ```

@@ -72,11 +72,15 @@ class LlmTokenizerMixin(object):
       role = message.get(LlmCT.ROLE_KEY, None)
       content = message.get(LlmCT.DATA_KEY, None)
       if role is None or content is None:
-        msg = f"Each message in `messages` must have a `role` and `content`. Invalid message:\n{message}"
+        msg = "Each message in `messages` must have a `role` and `content`."
+        if not self.cfg_redact_content_logs:
+          msg += f" Invalid message:\n{message}"
         self.maybe_exception(msg)
 
       if not isinstance(content, str):
-        msg = f"The `content` of each message must be a string. Invalid message:\n{message}"
+        msg = "The `content` of each message must be a string."
+        if not self.cfg_redact_content_logs:
+          msg += f" Invalid message:\n{message}"
         self.maybe_exception(msg)
 
       # endif role/content check
@@ -133,7 +137,10 @@ class LlmTokenizerMixin(object):
         _description_
     """
     chat = self.preprocess_messages(messages, context)
-    self.P(f"Processing chat:\n{chat}")
+    if self.cfg_redact_content_logs:
+      self.P(f"Processing chat with {len(chat)} message(s).")
+    else:
+      self.P(f"Processing chat:\n{chat}")
 
     date_string = self.datetime.now(self.timezone.utc).date().isoformat()
     from_template = self.tokenizer.apply_chat_template(

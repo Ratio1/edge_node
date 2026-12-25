@@ -1,0 +1,397 @@
+{
+  "source": "https://www.aicpa-cima.com/resources/landing/system-and-organization-controls-soc-suite-of-services",
+  "version": "TSC 2017 (revised points of focus, 2022)",
+  "last_refreshed": "2026-12-07",
+  "pack_id": "us.aicpa.tsc-2017-r2022",
+  "language": "en",
+  "provenance": {
+    "generated_by": "hand-authored; criterion ids only",
+    "generated_on": "2026-12-07",
+    "attribution": "Criterion ids from the AICPA 2017 Trust Services Criteria (revised points of focus, 2022), © AICPA. Labels by RedMesh. Only a licensed CPA firm issues a SOC 2 report. Labels are topic names, not the criteria: assess each criterion against the full AICPA text.",
+    "transformation": "Criterion ids and order only; no AICPA criteria text or points of focus."
+  },
+  "catalogue": "AICPA Trust Services Criteria for Security, Availability, Processing Integrity, Confidentiality and Privacy",
+  "scoring": "compliance_status.v1",
+  "levels": [],
+  "acts": [
+    "AICPA Trust Services Criteria (2017), revised points of focus (2022)"
+  ],
+  "counts": {
+    "controls": 61,
+    "by_category": {
+      "CC": 33,
+      "A": 3,
+      "C": 2,
+      "PI": 5,
+      "P": 18
+    }
+  },
+  "controls": [
+    {
+      "ref_id": "CC1.1",
+      "order": 1,
+      "category": "CC",
+      "subcategory": "CC1"
+    },
+    {
+      "ref_id": "CC1.2",
+      "order": 2,
+      "category": "CC",
+      "subcategory": "CC1"
+    },
+    {
+      "ref_id": "CC1.3",
+      "order": 3,
+      "category": "CC",
+      "subcategory": "CC1"
+    },
+    {
+      "ref_id": "CC1.4",
+      "order": 4,
+      "category": "CC",
+      "subcategory": "CC1"
+    },
+    {
+      "ref_id": "CC1.5",
+      "order": 5,
+      "category": "CC",
+      "subcategory": "CC1"
+    },
+    {
+      "ref_id": "CC2.1",
+      "order": 6,
+      "category": "CC",
+      "subcategory": "CC2"
+    },
+    {
+      "ref_id": "CC2.2",
+      "order": 7,
+      "category": "CC",
+      "subcategory": "CC2"
+    },
+    {
+      "ref_id": "CC2.3",
+      "order": 8,
+      "category": "CC",
+      "subcategory": "CC2"
+    },
+    {
+      "ref_id": "CC3.1",
+      "order": 9,
+      "category": "CC",
+      "subcategory": "CC3"
+    },
+    {
+      "ref_id": "CC3.2",
+      "order": 10,
+      "category": "CC",
+      "subcategory": "CC3"
+    },
+    {
+      "ref_id": "CC3.3",
+      "order": 11,
+      "category": "CC",
+      "subcategory": "CC3"
+    },
+    {
+      "ref_id": "CC3.4",
+      "order": 12,
+      "category": "CC",
+      "subcategory": "CC3"
+    },
+    {
+      "ref_id": "CC4.1",
+      "order": 13,
+      "category": "CC",
+      "subcategory": "CC4"
+    },
+    {
+      "ref_id": "CC4.2",
+      "order": 14,
+      "category": "CC",
+      "subcategory": "CC4"
+    },
+    {
+      "ref_id": "CC5.1",
+      "order": 15,
+      "category": "CC",
+      "subcategory": "CC5"
+    },
+    {
+      "ref_id": "CC5.2",
+      "order": 16,
+      "category": "CC",
+      "subcategory": "CC5"
+    },
+    {
+      "ref_id": "CC5.3",
+      "order": 17,
+      "category": "CC",
+      "subcategory": "CC5"
+    },
+    {
+      "ref_id": "CC6.1",
+      "order": 18,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC6.2",
+      "order": 19,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC6.3",
+      "order": 20,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC6.4",
+      "order": 21,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC6.5",
+      "order": 22,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC6.6",
+      "order": 23,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC6.7",
+      "order": 24,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC6.8",
+      "order": 25,
+      "category": "CC",
+      "subcategory": "CC6"
+    },
+    {
+      "ref_id": "CC7.1",
+      "order": 26,
+      "category": "CC",
+      "subcategory": "CC7"
+    },
+    {
+      "ref_id": "CC7.2",
+      "order": 27,
+      "category": "CC",
+      "subcategory": "CC7"
+    },
+    {
+      "ref_id": "CC7.3",
+      "order": 28,
+      "category": "CC",
+      "subcategory": "CC7"
+    },
+    {
+      "ref_id": "CC7.4",
+      "order": 29,
+      "category": "CC",
+      "subcategory": "CC7"
+    },
+    {
+      "ref_id": "CC7.5",
+      "order": 30,
+      "category": "CC",
+      "subcategory": "CC7"
+    },
+    {
+      "ref_id": "CC8.1",
+      "order": 31,
+      "category": "CC",
+      "subcategory": "CC8"
+    },
+    {
+      "ref_id": "CC9.1",
+      "order": 32,
+      "category": "CC",
+      "subcategory": "CC9"
+    },
+    {
+      "ref_id": "CC9.2",
+      "order": 33,
+      "category": "CC",
+      "subcategory": "CC9"
+    },
+    {
+      "ref_id": "A1.1",
+      "order": 34,
+      "category": "A",
+      "subcategory": "A1"
+    },
+    {
+      "ref_id": "A1.2",
+      "order": 35,
+      "category": "A",
+      "subcategory": "A1"
+    },
+    {
+      "ref_id": "A1.3",
+      "order": 36,
+      "category": "A",
+      "subcategory": "A1"
+    },
+    {
+      "ref_id": "C1.1",
+      "order": 37,
+      "category": "C",
+      "subcategory": "C1"
+    },
+    {
+      "ref_id": "C1.2",
+      "order": 38,
+      "category": "C",
+      "subcategory": "C1"
+    },
+    {
+      "ref_id": "PI1.1",
+      "order": 39,
+      "category": "PI",
+      "subcategory": "PI1"
+    },
+    {
+      "ref_id": "PI1.2",
+      "order": 40,
+      "category": "PI",
+      "subcategory": "PI1"
+    },
+    {
+      "ref_id": "PI1.3",
+      "order": 41,
+      "category": "PI",
+      "subcategory": "PI1"
+    },
+    {
+      "ref_id": "PI1.4",
+      "order": 42,
+      "category": "PI",
+      "subcategory": "PI1"
+    },
+    {
+      "ref_id": "PI1.5",
+      "order": 43,
+      "category": "PI",
+      "subcategory": "PI1"
+    },
+    {
+      "ref_id": "P1.1",
+      "order": 44,
+      "category": "P",
+      "subcategory": "P1"
+    },
+    {
+      "ref_id": "P2.1",
+      "order": 45,
+      "category": "P",
+      "subcategory": "P2"
+    },
+    {
+      "ref_id": "P3.1",
+      "order": 46,
+      "category": "P",
+      "subcategory": "P3"
+    },
+    {
+      "ref_id": "P3.2",
+      "order": 47,
+      "category": "P",
+      "subcategory": "P3"
+    },
+    {
+      "ref_id": "P4.1",
+      "order": 48,
+      "category": "P",
+      "subcategory": "P4"
+    },
+    {
+      "ref_id": "P4.2",
+      "order": 49,
+      "category": "P",
+      "subcategory": "P4"
+    },
+    {
+      "ref_id": "P4.3",
+      "order": 50,
+      "category": "P",
+      "subcategory": "P4"
+    },
+    {
+      "ref_id": "P5.1",
+      "order": 51,
+      "category": "P",
+      "subcategory": "P5"
+    },
+    {
+      "ref_id": "P5.2",
+      "order": 52,
+      "category": "P",
+      "subcategory": "P5"
+    },
+    {
+      "ref_id": "P6.1",
+      "order": 53,
+      "category": "P",
+      "subcategory": "P6"
+    },
+    {
+      "ref_id": "P6.2",
+      "order": 54,
+      "category": "P",
+      "subcategory": "P6"
+    },
+    {
+      "ref_id": "P6.3",
+      "order": 55,
+      "category": "P",
+      "subcategory": "P6"
+    },
+    {
+      "ref_id": "P6.4",
+      "order": 56,
+      "category": "P",
+      "subcategory": "P6"
+    },
+    {
+      "ref_id": "P6.5",
+      "order": 57,
+      "category": "P",
+      "subcategory": "P6"
+    },
+    {
+      "ref_id": "P6.6",
+      "order": 58,
+      "category": "P",
+      "subcategory": "P6"
+    },
+    {
+      "ref_id": "P6.7",
+      "order": 59,
+      "category": "P",
+      "subcategory": "P6"
+    },
+    {
+      "ref_id": "P7.1",
+      "order": 60,
+      "category": "P",
+      "subcategory": "P7"
+    },
+    {
+      "ref_id": "P8.1",
+      "order": 61,
+      "category": "P",
+      "subcategory": "P8"
+    }
+  ]
+}

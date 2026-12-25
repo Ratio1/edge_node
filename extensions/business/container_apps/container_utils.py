@@ -8,11 +8,25 @@ import os
 import socket
 
 from extensions.business.container_apps.fixed_volume import safe_path_component
+from extensions.business.container_apps.runner_security import runner_uses_legacy_security
 
 # Path for container volumes
 CONTAINER_VOLUMES_PATH = "/edge_node/_local_cache/_data/container_volumes"
 
 ALLOWED_TUNNEL_PROTOCOLS = ("http", "https", "tcp", "ssh", "rdp", "smb")
+
+# Exact workload names owned by the runner. Other names under the same prefixes are application inputs.
+R1FS_ENV_KEYS = ("EE_R1FS_API_URL", "R1EN_R1FS_API_URL")
+EDGE_HOST_IP_ENV_KEYS = ("EE_HOST_IP", "R1EN_HOST_IP")
+CSTORE_ENDPOINT_ENV_KEYS = ("EE_CHAINSTORE_API_URL", "R1EN_CHAINSTORE_API_URL")
+CSTORE_PEER_ENV_KEYS = ("EE_CHAINSTORE_PEERS", "R1EN_CHAINSTORE_PEERS")
+CSTORE_AUTH_SECRET_ENV_KEYS = ("R1EN_CSTORE_AUTH_SECRET", "R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD")
+CSTORE_AUTH_ENV_KEYS = (
+  "R1EN_CSTORE_AUTH_HKEY",
+  *CSTORE_AUTH_SECRET_ENV_KEYS,
+  "REDMESH_BOOTSTRAP_ADMIN_USERNAME",
+)
+STORAGE_ENV_FLAGS = ("R1FS_ENABLED", "CSTORE_ENABLED")
 
 
 def configured_image_ref(image, registry):
@@ -126,6 +140,8 @@ def validate_exposed_ports_origin_tls_options(exposed_ports, main_port=None):
 
 
 class _ContainerUtilsMixin:
+  # The admin runner preserves the historical, unconditional storage defaults.
+  _storage_env_opt_in = True
 
   ### START CONTAINER MIXIN METHODS ###
   
@@ -196,16 +212,12 @@ class _ContainerUtilsMixin:
         dict: Default environment variables.
     """
     localhost_ip = self.log.get_localhost_ip()
-    chainstore_peers = getattr(self, 'cfg_chainstore_peers', [])
-    str_chainstore_peers = self.json_dumps(chainstore_peers)
     dct_env = {
       "CONTAINER_NAME": self.container_name,
       "EE_CONTAINER_NAME": self.container_name,
       "R1EN_CONTAINER_NAME": self.container_name,
       "R1EN_APP_ID": self._stream_id,
       "R1EN_INSTANCE_ID": self.cfg_instance_id,
-      "EE_HOST_IP": localhost_ip,
-      "R1EN_HOST_IP": localhost_ip,
       "EE_HOST_ID": self.ee_id,
       "R1EN_HOST_ID": self.ee_id,
       "EE_HOST_ADDR": self.ee_addr,
@@ -214,13 +226,6 @@ class _ContainerUtilsMixin:
       "R1EN_HOST_ETH_ADDR": self.bc.eth_address,
       "EE_EVM_NET": self.bc.get_evm_network(),
       "R1EN_EVM_NET": self.bc.get_evm_network(),
-      "EE_CHAINSTORE_API_URL": f"http://{localhost_ip}:31234",
-      "R1EN_CHAINSTORE_API_URL": f"http://{localhost_ip}:31234",
-      "EE_R1FS_API_URL": f"http://{localhost_ip}:31235",
-      "R1EN_R1FS_API_URL": f"http://{localhost_ip}:31235",
-      "EE_CHAINSTORE_PEERS": str_chainstore_peers,
-      "R1EN_CHAINSTORE_PEERS": str_chainstore_peers,
-
       # NOTE: R1EN_CONTAINER_IP is set to empty string here as a placeholder.
       # The actual IP is only known after the container starts. The container
       # app should use _update_container_ip_file() which writes the IP to
@@ -232,14 +237,68 @@ class _ContainerUtilsMixin:
       #              are legacy from the Edge Node environment itself.
     }
 
+    if self._workload_gets_edge_networking():
+      dct_env.update(dict.fromkeys(EDGE_HOST_IP_ENV_KEYS, localhost_ip))
+
+    if not self._storage_env_opt_in or self._runner_permission_enabled("R1FS_ENABLED"):
+      dct_env.update(dict.fromkeys(R1FS_ENV_KEYS, f"http://{localhost_ip}:31235"))
+    if not self._storage_env_opt_in or self._runner_permission_enabled("CSTORE_ENABLED"):
+      peers = self.json_dumps(getattr(self, "cfg_chainstore_peers", []))  # Keep the existing JSON peer encoding.
+      dct_env.update(dict.fromkeys(CSTORE_ENDPOINT_ENV_KEYS, f"http://{localhost_ip}:31234"))
+      dct_env.update(dict.fromkeys(CSTORE_PEER_ENV_KEYS, peers))
+
     # Add semaphore keys if present
-    semaphored_keys = getattr(self, 'cfg_semaphored_keys', None)
+    get_semaphores = getattr(self, "_semaphore_get_keys", None)
+    semaphored_keys = get_semaphores() if get_semaphores else getattr(self, "cfg_semaphored_keys", None)
     if semaphored_keys:
       dct_env["R1EN_SEMAPHORED_KEYS"] = self.json_dumps(
         self._sanitize_final_semaphored_keys(semaphored_keys)
       )
 
     return dct_env
+
+  def _workload_gets_edge_networking(self):
+    return getattr(self, "_edge_networking_enabled", lambda: not self._storage_env_opt_in)()
+
+  def _disabled_workload_env_keys(self):
+    disabled = self._disabled_storage_env_keys()
+    if not self._workload_gets_edge_networking():
+      disabled.update(EDGE_HOST_IP_ENV_KEYS)
+    return disabled
+
+  def _uses_legacy_runner_security(self):
+    # Core keeps the authoritative wire row before defaults and local overlay materialization.
+    raw = getattr(self, "_upstream_config", None)
+    return isinstance(raw, dict) and runner_uses_legacy_security(raw)
+
+  def _runner_permission_enabled(self, key):
+    # Only a true boolean enables a current permission, including after a per-node override.
+    return self._uses_legacy_runner_security() or getattr(self, f"cfg_{key.lower()}", False) is True
+
+  def _disabled_storage_env_keys(self):
+    """Return exact storage names suppressed for this workload.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    set[str]
+        Names excluded from managed environment layers when a service is off.
+
+    Examples
+    --------
+    >>> "EE_R1FS_API_URL" in runner._disabled_storage_env_keys()  # doctest: +SKIP
+    True
+    """
+    disabled = set()
+    if self._storage_env_opt_in:
+      if not self._runner_permission_enabled("R1FS_ENABLED"):
+        disabled.update(R1FS_ENV_KEYS)
+      if not self._runner_permission_enabled("CSTORE_ENABLED"):
+        disabled.update(CSTORE_ENDPOINT_ENV_KEYS + CSTORE_PEER_ENV_KEYS + CSTORE_AUTH_ENV_KEYS)
+    return disabled
 
   def _get_chainstore_response_data(self):
     """
@@ -794,7 +853,7 @@ class _ContainerUtilsMixin:
     str
         The localhost IP address
     """
-    return self.log.get_localhost_ip()
+    return self.log.get_localhost_ip() if self._workload_gets_edge_networking() else ""
 
 
   def _setup_dynamic_env_var_shmem(self, path, **kwargs):
@@ -884,6 +943,10 @@ class _ContainerUtilsMixin:
     """
     if len(self.cfg_dynamic_env):
       for variable_name, variable_value_list  in self.cfg_dynamic_env.items():
+        if (variable_value_list and not self._workload_gets_edge_networking()
+            and all(part["type"] == "host_ip" for part in variable_value_list)):
+          self.dynamic_env.pop(variable_name, None)  # A standalone host address has no value while restricted.
+          continue
         variable_value = ''
         for variable_part in variable_value_list:
           part_type = variable_part['type']
@@ -1259,7 +1322,8 @@ class _ContainerUtilsMixin:
     """
     # Environment variables
     default_env = self._get_default_env_vars()
-    protected_env_keys = frozenset(default_env)
+    disabled_env_keys = self._disabled_workload_env_keys()
+    protected_env_keys = default_env.keys() | disabled_env_keys  # Disabled names are reserved as well.
 
     def filter_runner_owned_env_vars(source, env_vars):
       accepted = {}
@@ -1316,6 +1380,8 @@ class _ContainerUtilsMixin:
 
     if hasattr(self, "_apply_env_overrides_to_env"):
       self._apply_env_overrides_to_env()
+    for key in disabled_env_keys:
+      self.env.pop(key, None)  # The final local layer must also honor the service flags.
 
     # Format ports for Docker API
     # Docker expects: {"container_port/tcp": "host_port"}

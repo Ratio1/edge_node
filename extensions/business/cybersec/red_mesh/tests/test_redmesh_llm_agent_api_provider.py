@@ -428,6 +428,26 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertNotIn("raw prompt", str(result))
     self.assertNotIn("hidden", str(result))
 
+  def test_local_health_http_failure_has_error_and_upstream_status(self):
+    plugin = _make_plugin()
+    with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.get",
+               return_value=_Response(status_code=503)):
+      result = plugin.health()
+    self.assertEqual(result["error"], "local_llm_api_returned_status")
+    self.assertEqual(result["upstream_status"], 503)
+    self.assertNotIn("error_code", result)
+    self.assertIn("503", result["detail"])
+
+  def test_local_health_request_exception_has_error(self):
+    import requests
+    plugin = _make_plugin()
+    with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.get",
+               side_effect=requests.exceptions.ConnectionError("offline")):
+      result = plugin.health()
+    self.assertEqual(result["error"], "llm_request_failed")
+    self.assertNotIn("error_code", result)
+    self.assertIn("offline", result["detail"])
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -30,8 +30,9 @@ from ..graybox.models.target_config import (
   validate_target_config_secret_ref_positions,
 )
 from ..graybox.http_client import validate_target_config_paths
+from ..graybox.safety import SafetyControls
 from ..repositories import JobStateRepository
-from ..tenancy.effective_targets import resolve_launch_target, validate_effective_config
+from ..tenancy.effective_targets import resolve_launch_target, target_snapshot, validate_effective_config
 from ..graybox.scenario_runtime import (
   GRAYBOX_ASSIGNMENT_MIRROR,
   GRAYBOX_ASSIGNMENT_SLICE,
@@ -39,10 +40,12 @@ from ..graybox.scenario_runtime import (
   build_graybox_worker_assignments,
   summarize_graybox_worker_assignments,
 )
-from .config import get_attestation_config, get_graybox_budgets_config
-from .event_hooks import emit_attestation_status_event, emit_lifecycle_event
+from .config import get_graybox_budgets_config
+from .event_hooks import emit_lifecycle_event
 from .secrets import persist_job_config_with_secrets
-from ..tenancy.engagements import SCAN_MODES, feature_ids_for_kind, ports_outside
+from ..tenancy.engagements import (ROE_ENFORCEMENT_UNAVAILABLE, ROE_STRICT, SAFETY_PROFILES, SCAN_MODES,
+                                   effective_credential_attempts, feature_ids_for_kind, ports_outside)
+from ..attestation_v2.scan_events import record_launched
 from ..tenancy.tenant_assets import ENVIRONMENT_POLICY, launch_environment
 from .soc_export_policy import required_soc_launch_error
 
@@ -105,7 +108,7 @@ def _job_repo(owner):
 
 def validation_error(message: str):
   """Return a consistent validation error payload."""
-  return {"error": "validation_error", "message": message}
+  return {"error": "validation_error", "detail": message}
 
 
 def _raw_socket_available():
@@ -140,7 +143,7 @@ def resolve_network_scan_mode(value):
     return None, error
   if mode == "syn" and not _raw_socket_available():
     return None, {"error": "scan_mode_unavailable",
-                  "message": "SYN scan mode requires a raw socket (CAP_NET_RAW) on the node"}
+                  "detail": "SYN scan mode requires a raw socket (CAP_NET_RAW) on the node"}
   return mode, None
 
 
@@ -331,13 +334,13 @@ def _validate_graybox_numeric_fields(canonical: dict | None):
 
 def _validate_api_auth_descriptor(auth_desc):
   auth_type = getattr(auth_desc, "auth_type", "form") or "form"
-  if auth_type not in ("bearer", "api_key"):
+  if auth_type not in ("bearer", "api_key", "basic"):
     return None
   probe_path = (getattr(auth_desc, "authenticated_probe_path", "") or "").strip()
   allow_unverified = bool(getattr(auth_desc, "allow_unverified_auth", False))
   if not probe_path and not allow_unverified:
     return validation_error(
-      "api_security.auth.authenticated_probe_path is required for bearer/api_key "
+      "api_security.auth.authenticated_probe_path is required for bearer/api_key/basic "
       "auth unless allow_unverified_auth=true"
     )
   if not probe_path:
@@ -365,6 +368,8 @@ def _auth_descriptor_carrier(auth_desc, *, default_auth_type="form"):
   if auth_type == "bearer":
     header_name = getattr(auth_desc, "bearer_token_header_name", "Authorization")
     return ("header", _normalize_carrier_name(header_name), header_name or "Authorization")
+  if auth_type == "basic":
+    return ("header", "authorization", "Authorization")
   if auth_type == "api_key":
     location = _normalize_carrier_name(getattr(auth_desc, "api_key_location", "header")) or "header"
     if location == "query":
@@ -457,6 +462,9 @@ def _host_in_allowlist(hostname: str, entries) -> bool:
   if not hostname:
     return False
   hosts, _ = _split_allowlist_entries(entries)
+  if "/" in hostname:
+    # RM-165: a CIDR is listed as that exact string; a suffix or an empty host list can never admit a range.
+    return hostname in hosts
   if not hosts:
     return True
   return any(hostname == entry or hostname.endswith("." + entry) for entry in hosts)
@@ -553,6 +561,12 @@ def normalize_graybox_target_config(target_config, target_config_secrets=None):
   return typed_config, canonical, None
 
 
+def _pinned_hosts(execution_context):
+  """RM-165: the pin and the vhosts of the bound target, which the allowlist checks beside its address."""
+  target = execution_context.to_dict()["asset_target"] if execution_context is not None else {}
+  return tuple(([target["pinIp"]] if "pinIp" in target else []) + list(target.get("vhosts", ())))
+
+
 def _validate_authorization_context(
   owner,
   *,
@@ -561,8 +575,10 @@ def _validate_authorization_context(
   authorized: bool,
   target_confirmation: str,
   target_config,
+  extra_hosts=(),
 ):
-  """The launch confirmation and the node's configured target allowlist.
+  """The launch confirmation and the node's configured target allowlist. RM-165: `extra_hosts` (a pinned
+  target's IP and its vhosts) are checked beside the target host.
 
   RM-095 removed the request-fed context (`scope_id`, `authorization_ref`,
   `engagement_metadata`, `target_allowlist`): the engagement carries it now.
@@ -578,10 +594,12 @@ def _validate_authorization_context(
     )
 
   normalized_allowlist = _normalize_allowlist(getattr(owner, "cfg_scan_target_allowlist", []))
-  if normalized_allowlist and not _host_in_allowlist(normalized_host, normalized_allowlist):
-    return None, validation_error(
-      f"Target {normalized_host} is outside the configured allowlist."
-    )
+  if normalized_allowlist:
+    for host in (normalized_host, *extra_hosts):
+      if not _host_in_allowlist(host, normalized_allowlist):
+        return None, validation_error(
+          f"Target {(host or '').strip().lower()} is outside the configured allowlist."
+        )
 
   scope_prefix = _extract_scope_prefix(target_config)
   if scan_type == ScanType.WEBAPP.value and scope_prefix and normalized_allowlist:
@@ -604,7 +622,7 @@ def require_engagement(execution_context):
   if engagement is None:
     return None, {
       "error": "engagement_required", "status_code": 400,
-      "message": "A tenant launch requires an engagement_id.",
+      "detail": "A tenant launch requires an engagement_id.",
     }
   return engagement, None
 
@@ -624,7 +642,7 @@ def environment_floor_error(execution_context, scan_type, options):
     return None
   return {
     "error": "environment_dune_floor", "status_code": 400,
-    "message": (f"A {environment} asset keeps Dune sand walking on, with probe delays of at least "
+    "detail": (f"A {environment} asset keeps Dune sand walking on, with probe delays of at least "
                 f"{profile['min_seconds']:g}s (min) and {profile['max_seconds']:g}s (max)."),
     "environment": environment,
     "min_seconds": profile["min_seconds"],
@@ -742,7 +760,7 @@ def unknown_feature_error(owner, requested):
   unknown = unknown[:20]  # a bounded echo of the request
   return {
     "error": "unknown_feature", "status_code": 400,
-    "message": f"Unknown excluded feature(s): {', '.join(unknown)}.",
+    "detail": f"Unknown excluded feature(s): {', '.join(unknown)}.",
     "features": unknown,
   }
 
@@ -1086,7 +1104,7 @@ def scope_exceeded(owner, execution_context, scan_type, target, *, ports=(), tes
   named = [", ".join(f"{start}-{end}" for start, end in ports), ", ".join(tests)]
   return {
     "error": "scope_exceeded", "status_code": 400,
-    "message": "The launch is outside the engagement's authorized scope: " + "; ".join(n for n in named if n) + ".",
+    "detail": "The launch is outside the engagement's authorized scope: " + "; ".join(n for n in named if n) + ".",
     "ports": ports, "tests": tests,
   }
 
@@ -1113,6 +1131,64 @@ def _launch_scope_error(owner, execution_context, engagement, *, scan_type, targ
     if not set(authorized_tests) & set(kind_ids):
       stray_tests = sorted(set(stray_tests) | set(kind_ids))
   return scope_exceeded(owner, execution_context, scan_type, target, ports=stray_ports, tests=stray_tests)
+
+
+def _roe_unavailable(owner, execution_context, effective, scan_type, target):
+  """RM-281 launcher refusal, kept by RM-164 for the rollout: a launch whose effective `credential_attempts` is
+  `auth_only` is refused (400), audited as `launch_refused`, until the node config sets
+  `ROE_ENFORCEMENT_ROLLED_OUT` (an older worker would run the job lax)."""
+  if effective != "auth_only" or getattr(owner, "cfg_roe_enforcement_rolled_out", False) is True:
+    return None
+  facts = execution_context.to_dict() if execution_context is not None else {}
+  log_launch_refusal(owner, reason=ROE_ENFORCEMENT_UNAVAILABLE, scan_type=scan_type, target=target,
+    tenant_id=facts.get("tenant_id"), engagement_id=facts.get("engagement_id"),
+    engagement_asset_id=facts.get("engagement_asset_id"), actor=facts.get("actor_id"))
+  return {"error": ROE_ENFORCEMENT_UNAVAILABLE, "status_code": 400,
+          "detail": "The asset allows credential attempts only with authentication, which this network cannot "
+                     "enforce yet."}
+
+
+# RM-273 Phase 3 activation gate: a `none` launch is refused `anonymous_mode_unavailable` while this is False. On since
+# RM-276 lab step 7 (worker, client rules and evidence masking landed; the RM-268 regression ran on the final tree).
+ANONYMOUS_MODE_ENABLED = True
+
+
+def _anonymous_refusal(owner, execution_context, reason, message, target):
+  """RM-273 Phase 3: refuse an `auth_mode none` launch (400), audited as `launch_refused` like `_roe_unavailable`."""
+  facts = execution_context.to_dict() if execution_context is not None else {}   # none: empty selectors
+  log_launch_refusal(owner, reason=reason, scan_type=ScanType.WEBAPP.value, target=target,
+    tenant_id=facts.get("tenant_id"), engagement_id=facts.get("engagement_id"),
+    engagement_asset_id=facts.get("engagement_asset_id"), actor=facts.get("actor_id"))
+  return {"error": reason, "status_code": 400, "detail": message}
+
+
+def anonymous_admission_error(auth_mode):
+  """RM-273 Phase 3: a `none` launch that names no engagement is `anonymous_not_allowed` (the gate answers first)."""
+  if auth_mode != "none":
+    return None
+  return {"error": "anonymous_not_allowed" if ANONYMOUS_MODE_ENABLED else "anonymous_mode_unavailable",
+          "status_code": 400, "success": False}
+
+
+_ANONYMOUS_CREDENTIALS_MESSAGE = "An unauthenticated scan takes no application credentials."
+
+
+def _anonymous_launch_error(owner, execution_context, engagement, target, credentials):
+  """RM-273 Phase 3: the refusals of an `auth_mode none` launch, in order: an engagement asset that does not allow
+  it, then any app credential parameter (gateway secrets are not one)."""
+  if engagement is None or engagement.get("allow_unauthenticated") is not True:
+    return _anonymous_refusal(owner, execution_context, "anonymous_not_allowed",
+      "The engagement asset does not allow an unauthenticated scan.", target)
+  if any(credentials):
+    return _anonymous_refusal(owner, execution_context, "anonymous_credentials_refused",
+      _ANONYMOUS_CREDENTIALS_MESSAGE, target)
+  return None
+
+
+def _typed_config_has_credentials(typed_config):
+  """RM-273 Phase 3: whether a target_config carries token-issuance credentials (jwt_endpoints, token_request_body)."""
+  jwt = typed_config.misconfig.jwt_endpoints
+  return bool(jwt.username or jwt.password or typed_config.api_security.token_endpoints.token_request_body)
 
 
 def _redmesh_release(console_version, report_pipeline_version):
@@ -1192,11 +1268,18 @@ def announce_launch(
   timeout_profile=TIMEOUT_PROFILE_STANDARD,
   console_version="",
   report_pipeline_version="",
+  auth_mode="required",
+  safety_profile=None,
 ):
   """Persist immutable config, announce job in CStore, and return launch response."""
   redmesh_release, release_error = _redmesh_release(console_version, report_pipeline_version)
   if release_error:
     return release_error
+  safety_profile = safety_profile or None
+  if (safety_profile or "") not in SAFETY_PROFILES:
+    return validation_error("safety_profile must be 'roe_strict' or absent")
+  if safety_profile == ROE_STRICT:
+    allow_stateful_probes = False  # RM-164: stateful graybox probes are hard-off under roe_strict
   comparison_mode = bool(comparison_mode)
   feature_error = unknown_feature_error(owner, excluded_features)
   if feature_error:
@@ -1252,20 +1335,15 @@ def announce_launch(
       binding = execution_context.build_binding(owner.ee_addr, list(workers))
     except ValueError:
       return validation_error("Invalid execution assignment")
-
-  if blockchain_attestation_enabled and not get_attestation_config(owner)["ENABLED"]:
-    # Refuse before any side effect: no R1FS config, no event, no job record (RM-210).
-    # A blank key on an enabled node is not refused here: it keeps the `attestation_failed` path.
-    return {
-      "error": "attestation_disabled",
-      "status_code": 409,
-      "message": (
-        "Blockchain attestation is required for this launch but is disabled on this node. "
-        "Nothing was launched."
-      ),
-    }
+  credential_attempts = effective_credential_attempts(
+    safety_profile, auth_mode, engagement.get("credential_attempts") if engagement is not None else None)
+  roe_error = _roe_unavailable(owner, execution_context, credential_attempts, scan_type, target or target_url)
+  if roe_error:
+    return roe_error
 
   job_id = owner.uuid(8)
+  if safety_profile == ROE_STRICT:
+    scanner_user_agent = f"RedMesh/{REDMESH_BACKEND_VERSION} (job {job_id})"  # RM-164: names RedMesh and the job
   owner.P(f"Launching {job_id=} {target=} with {exceptions=}")
   owner.P(f"Announcing pentest to workers (instance_id {owner.cfg_instance_id})...")
 
@@ -1317,13 +1395,29 @@ def announce_launch(
     target_config=target_config,
     allow_stateful_probes=allow_stateful_probes,
     graybox_assignment_strategy=graybox_assignment_strategy,
+    auth_mode=auth_mode,
+    safety_profile=safety_profile,
     # The engagement snapshot (RM-095): reports and exports keep reading these fields.
     **({"engagement": engagement["context"],
         "authorization": engagement["authorization"], "engagement_id": engagement["engagement_id"],
         "engagement_hash": engagement["engagement_hash"],
         "contract_sha256": engagement["contract_sha256"],
         "engagement_authorized_ports": engagement["authorized_ports"],
-        "engagement_authorized_tests": engagement["authorized_tests"]} if engagement is not None else {}),
+        "engagement_authorized_tests": engagement["authorized_tests"],
+        "engagement_allow_unauthenticated": engagement.get("allow_unauthenticated", False),
+        # RM-165: the exclusions and declared source IPs, each only when the engagement has them.
+        **{"engagement_" + key: engagement[key] for key in ("exclusions", "declared_source_ips") if key in engagement},
+        # RM-165 stop-all: the generation this launch runs under (absent when the engagement was never stopped).
+        "engagement_stop_generation": engagement.get("stop_all_generation")} if engagement is not None else {}),
+    # RM-165: the bound target's pin, vhosts and CIDR expansion (after the exclusions) for the workers.
+    **(target_snapshot(execution_context.to_dict()["asset_target"], (engagement or {}).get("exclusions"))
+       if execution_context is not None else {}),
+    # RM-281: beside the scope. RM-164: under roe_strict the effective value (`auth_only`), with or without an
+    # engagement, so an RM-281 Phase 1 worker aborts the job; under `none` the asset value (the worker derives
+    # `auth_only`).
+    **({"engagement_credential_attempts": "auth_only" if safety_profile == ROE_STRICT
+        else engagement.get("credential_attempts", "allowed")} if engagement is not None or safety_profile == ROE_STRICT
+       else {}),
     # OWASP API Top 10 (Subphase 1.5 commit #8): runtime-only secret
     # fields. Blanked by `_blank_graybox_secret_fields` before persistence;
     # `has_bearer_token` / `has_api_key` capability flags are set on the
@@ -1342,7 +1436,8 @@ def announce_launch(
     end_attestation_required=bool(blockchain_attestation_enabled),
   )
 
-  validate_effective_config(job_config.to_dict(), target=target)
+  validate_effective_config(job_config.to_dict(), target=target,
+                            engagement=engagement if execution_context is not None else None)
   persisted_config, job_config_cid = persist_job_config_with_secrets(
     owner,
     job_id=job_id,
@@ -1353,7 +1448,7 @@ def announce_launch(
   )
   if not job_config_cid:
     owner.P("Failed to store job config in R1FS — aborting launch", color='r')
-    return {"error": "Failed to store job config in R1FS"}
+    return {"error": "job_config_store_failed", "detail": "Failed to store job config in R1FS"}
 
   assignment_summary = summarize_graybox_worker_assignments(workers) if scan_type == ScanType.WEBAPP.value else {}
   job_specs = CStoreJobRunning(
@@ -1381,6 +1476,8 @@ def announce_launch(
     blockchain_attestation_enabled=bool(blockchain_attestation_enabled),
     start_attestation_required=bool(blockchain_attestation_enabled),
     end_attestation_required=bool(blockchain_attestation_enabled),
+    safety_profile=safety_profile,
+    engagement_stop_generation=engagement.get("stop_all_generation") if engagement is not None else None,
   ).to_dict()
   owner._emit_timeline_event(
     job_specs, "created",
@@ -1398,58 +1495,7 @@ def announce_launch(
     pass_nr=1,
   )
 
-  if blockchain_attestation_enabled:
-    try:
-      redmesh_job_start_attestation = owner._submit_redmesh_job_start_attestation(
-        job_id=job_id,
-        job_specs=job_specs,
-        workers=workers,
-      )
-      if not (
-        isinstance(redmesh_job_start_attestation, dict)
-        and redmesh_job_start_attestation.get("tx_hash")
-      ):
-        return {
-          "error": "attestation_failed",
-          "status_code": 409,
-          "message": "Required job-start blockchain attestation was not submitted. No job was launched.",
-        }
-      job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
-      owner._emit_timeline_event(
-        job_specs, "blockchain_submit",
-        "Job-start attestation submitted",
-        actor_type="system",
-        meta={**redmesh_job_start_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
-      )
-      emit_attestation_status_event(
-        owner,
-        job_specs,
-        state="submitted",
-        network=owner.REDMESH_ATTESTATION_NETWORK,
-        tx_hash=redmesh_job_start_attestation.get("tx_hash"),
-        pass_nr=1,
-      )
-    except Exception as exc:
-      import traceback
-      owner.P(
-        f"[ATTESTATION] Failed to submit required job-start attestation for job {job_id}: {exc}\n"
-        f"  Type: {type(exc).__name__}\n"
-        f"  Args: {exc.args}\n"
-        f"  Traceback:\n{traceback.format_exc()}",
-        color='r'
-      )
-      emit_attestation_status_event(
-        owner,
-        job_specs,
-        state="failed",
-        network=owner.REDMESH_ATTESTATION_NETWORK,
-        pass_nr=1,
-      )
-      return {
-        "error": "attestation_failed",
-        "status_code": 409,
-        "message": "Required job-start blockchain attestation failed. No job was launched.",
-      }
+  record_launched(owner, job_specs, workers=workers, engagement=engagement)  # RM-341: intent only, persisted with the record below; the tick anchors it
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
   if callable(write_job_record):
@@ -1513,6 +1559,7 @@ def launch_network_scan(
   scan_mode="connect",
   console_version="",
   report_pipeline_version="",
+  safety_profile=None,
 ):
   """Launch a network scan using network-specific validation and worker slicing."""
   try:
@@ -1596,6 +1643,7 @@ def launch_network_scan(
     authorized=authorized,
     target_confirmation=target_confirmation,
     target_config=None,
+    extra_hosts=_pinned_hosts(execution_context),
   )
   if auth_error:
     return auth_error
@@ -1674,6 +1722,7 @@ def launch_network_scan(
     timeout_profile=timeout_profile,
     console_version=console_version,
     report_pipeline_version=report_pipeline_version,
+    safety_profile=safety_profile,
   )
 
 
@@ -1733,6 +1782,8 @@ def launch_webapp_scan(
   comparison_mode=False,
   console_version="",
   report_pipeline_version="",
+  auth_mode="required",
+  safety_profile=None,
 ):
   """Launch a graybox webapp scan using webapp-specific validation and mirrored worker assignment.
 
@@ -1747,6 +1798,15 @@ def launch_webapp_scan(
   through the same R1FS secret payload as ``official_password`` and are
   blanked from the persisted JobConfig before archive write.
   """
+  # RM-273 Phase 3: `none` is refused outright while the activation gate is off, before anything else is checked.
+  if auth_mode not in ("required", "none"):
+    return validation_error("auth_mode must be 'required' or 'none'")
+  if auth_mode == "none" and not ANONYMOUS_MODE_ENABLED:
+    return _anonymous_refusal(owner, execution_context, "anonymous_mode_unavailable",
+      "Unauthenticated scans are not available on this node.", target_url)
+  if auth_mode == "none" and execution_context is None:   # no engagement to authorize it: refused before the target
+    return _anonymous_refusal(owner, None, "anonymous_not_allowed",
+      "Unauthenticated scans need an engagement asset that allows them.", target_url)
   try:
     requested_target = target_url
     target_url = resolve_launch_target(execution_context, "webapp", target_url)
@@ -1758,6 +1818,13 @@ def launch_webapp_scan(
   engagement, engagement_error = require_engagement(execution_context)
   if engagement_error:
     return engagement_error
+  if auth_mode == "none":
+    anonymous_error = _anonymous_launch_error(owner, execution_context, engagement, target_url, (
+      official_username, official_password, regular_username, regular_password, bearer_token, api_key,
+      bearer_refresh_token, regular_bearer_token, regular_api_key, regular_bearer_refresh_token,
+      weak_candidates, target_config_secrets))
+    if anonymous_error:
+      return anonymous_error
   max_weak_attempts, numeric_error = _parse_positive_int(
     max_weak_attempts, "max_weak_attempts", default=5,
   )
@@ -1776,6 +1843,9 @@ def launch_webapp_scan(
   )
   if config_error:
     return config_error
+  if auth_mode == "none" and _typed_config_has_credentials(typed_target_config):
+    return _anonymous_refusal(owner, execution_context, "anonymous_credentials_refused",
+      _ANONYMOUS_CREDENTIALS_MESSAGE, target_url)
 
   confirmation_ids, confirmation_error = _parse_confirmation_ids(unsafe_launch_confirmations)
   if confirmation_error:
@@ -1785,7 +1855,9 @@ def launch_webapp_scan(
   # auth mode. Admin/privileged credentials are optional comparison context.
   auth_desc = typed_target_config.api_security.auth
   auth_type = auth_desc.auth_type
-  if auth_type == "form":
+  if auth_mode == "none":
+    pass  # `auth_type` is ignored: nothing logs in
+  elif auth_type in ("form", "basic"):
     if not regular_username or not regular_password:
       return validation_error("regular credentials required for webapp form auth")
     if bool(official_username) != bool(official_password):
@@ -1798,7 +1870,7 @@ def launch_webapp_scan(
       return validation_error("regular_api_key required when auth_type='api_key'")
   else:
     return validation_error(f"unknown auth_type: {auth_type!r}")
-  auth_validation_error = _validate_api_auth_descriptor(auth_desc)
+  auth_validation_error = None if auth_mode == "none" else _validate_api_auth_descriptor(auth_desc)
   if auth_validation_error:
     return auth_validation_error
   gateway_auth_desc = typed_target_config.api_security.gateway_auth
@@ -1815,7 +1887,7 @@ def launch_webapp_scan(
       return validation_error(
         "gateway_bearer_token required when api_security.gateway_auth.auth_type='bearer'"
       )
-  carrier_error = _validate_layered_auth_carriers(gateway_auth_desc, auth_desc)
+  carrier_error = None if auth_mode == "none" else _validate_layered_auth_carriers(gateway_auth_desc, auth_desc)
   if carrier_error:
     return carrier_error
 
@@ -1833,9 +1905,18 @@ def launch_webapp_scan(
     authorized=authorized,
     target_confirmation=target_confirmation,
     target_config=target_config,
+    extra_hosts=_pinned_hosts(execution_context),
   )
   if auth_error:
     return auth_error
+  # RM-273 (D30): a private-range target needs the engagement's allow_private_targets.
+  allow_private = ((engagement or {}).get("context") or {}).get("allow_private_targets") is True
+  # RM-165: a pinned URL host is checked on its pin, never resolved through DNS.
+  pin = execution_context.to_dict()["asset_target"].get("pinIp") if execution_context is not None else None
+  private_reason = None if allow_private else SafetyControls.private_target_reason(
+    target, resolver=(lambda host, port: [(None, None, None, "", (pin, 0))]) if pin else None)
+  if private_reason:
+    return validation_error(private_reason)
   path_scope_errors = validate_target_config_paths(
     target_url,
     raw_target_config,
@@ -1872,7 +1953,7 @@ def launch_webapp_scan(
     verify_tls=verify_tls,
     allow_stateful_probes=allow_stateful_probes,
     allow_mirror_stateful=allow_mirror_stateful,
-    auth_desc=auth_desc,
+    auth_desc=None if auth_mode == "none" else auth_desc,   # ignored under none
   )
   confirmation_error = _validate_unsafe_confirmations(
     required_ids=required_confirmation_ids,
@@ -1992,6 +2073,8 @@ def launch_webapp_scan(
     comparison_mode=comparison_mode,
     console_version=console_version,
     report_pipeline_version=report_pipeline_version,
+    auth_mode=auth_mode,
+    safety_profile=safety_profile,
   )
 
 
@@ -2054,6 +2137,8 @@ def launch_test(
   timeout_profile=TIMEOUT_PROFILE_STANDARD,
   console_version="",
   report_pipeline_version="",
+  auth_mode="required",
+  safety_profile=None,
 ):
   """Compatibility shim that routes to scan-type-specific launch endpoints."""
   try:
@@ -2061,6 +2146,8 @@ def launch_test(
   except ValueError:
     return validation_error(f"Invalid scan_type: {scan_type}. Valid: {[e.value for e in ScanType]}")
 
+  if scan_type_enum != ScanType.WEBAPP and auth_mode != "required":
+    return validation_error("auth_mode applies to webapp scans only")
   if execution_context is not None:
     unused_target = target if scan_type_enum == ScanType.WEBAPP else target_url
     if unused_target not in (None, ""):
@@ -2119,6 +2206,8 @@ def launch_test(
       comparison_mode=comparison_mode,
       console_version=console_version,
       report_pipeline_version=report_pipeline_version,
+      auth_mode=auth_mode,
+      safety_profile=safety_profile,
     )
 
   return launch_network_scan(
@@ -2153,4 +2242,5 @@ def launch_test(
     timeout_profile=timeout_profile,
     console_version=console_version,
     report_pipeline_version=report_pipeline_version,
+    safety_profile=safety_profile,
   )

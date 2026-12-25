@@ -406,5 +406,59 @@ class TestValidationResult(unittest.TestCase):
     self.assertEqual(d["errors"][0]["code"], "empty_required_section")
 
 
+class TestUnsupportedCompromiseClaim(unittest.TestCase):
+  """RM-269 B: "compromised"/"bypass" needs a certain finding on the same port or service.
+
+  Findings go through the structured writer's own compaction, the input the validator sees in production.
+  """
+
+  @staticmethod
+  def _compact(*findings):
+    from extensions.business.cybersec.red_mesh.services.llm_structured import _compact_findings_for_structured_prompt
+    return _compact_findings_for_structured_prompt(list(findings))
+
+  FTP_NO_TLS = {"severity": "MEDIUM", "confidence": "certain", "title": "FTP service without TLS",
+                "description": "FTP sends credentials in clear text.", "affected_assets": [{"host": "h", "port": 21}]}
+  FTP_ARBITRARY = {"severity": "MEDIUM", "confidence": "tentative",
+                   "title": "FTP accepts arbitrary credentials (possible deceptive responder)",
+                   "confidence_reason": "banner_only", "affected_assets": [{"host": "h", "port": 21}]}
+  SSH_DEFAULT = {"severity": "CRITICAL", "confidence": "certain", "title": "SSH default credential accepted: root:root",
+                 "affected_assets": [{"host": "h", "port": 22}]}
+
+  def _codes(self, text, *findings):
+    o = _full_output(conclusion=text)
+    return {i.code for i in validate_llm_output(o, findings=self._compact(*findings)).errors}
+
+  def test_unrelated_certain_finding_on_the_same_port_does_not_support_it(self):
+    self.assertIn("unsupported_compromise_claim",
+                  self._codes("The FTP service on port 21 is compromised.", self.FTP_NO_TLS, self.FTP_ARBITRARY))
+
+  def test_certain_access_finding_on_the_same_service_supports_it(self):
+    self.assertNotIn("unsupported_compromise_claim",
+                     self._codes("SSH on port 22 is compromised through a default credential.", self.SSH_DEFAULT))
+
+  def test_negated_wording_passes(self):
+    self.assertNotIn("unsupported_compromise_claim",
+                     self._codes("FTP is not compromised; the finding is unconfirmed.", self.FTP_ARBITRARY))
+
+  def test_certain_finding_on_another_port_does_not_support_it(self):
+    self.assertIn("unsupported_compromise_claim",
+                  self._codes("FTP on port 21 is compromised.", self.SSH_DEFAULT))
+
+  def test_a_negated_clause_does_not_cover_a_later_claim_in_the_same_sentence(self):
+    self.assertIn("unsupported_compromise_claim", self._codes(
+      "SSH is not compromised, but FTP on port 21 is compromised.", self.SSH_DEFAULT))
+
+  def test_a_service_name_does_not_back_a_claim_about_another_port(self):
+    self.assertIn("unsupported_compromise_claim", self._codes("SSH on port 2222 was compromised.", self.SSH_DEFAULT))
+
+  def test_portless_compromise_claim_is_rejected(self):
+    self.assertIn("unsupported_compromise_claim", self._codes("The host is compromised.", self.SSH_DEFAULT))
+
+  def test_confidence_reason_survives_the_writer_compaction(self):
+    (compact,) = self._compact(self.FTP_ARBITRARY)
+    self.assertEqual(compact["confidence_reason"], "banner_only")
+
+
 if __name__ == "__main__":
   unittest.main()

@@ -1,7 +1,8 @@
 """Sanitized Model Testing capability status."""
 
 from ..constants import COMMON_PORTS, COMPARISON_GRAYBOX_BUNDLE_FEATURE_IDS
-from ..services.config import get_attestation_config, get_model_testing_config
+from ..services import launch_api
+from ..services.config import get_model_testing_config
 from .catalog import sanitized_model_test_catalog
 from .evaluators import default_evaluator_id, evaluator_options_for_status
 
@@ -22,7 +23,6 @@ def get_capability_status(owner):
     None,
   )
   default_label = default_option.get("label") if isinstance(default_option, dict) else None
-  attestation = get_attestation_config(owner)
   return {
     # RM-084 P6: tenant execution is no longer a staged rollout that a deployment opts into, so this
     # reports the only state there is. The key stays because the capability payload is a contract.
@@ -46,11 +46,8 @@ def get_capability_status(owner):
       "disabled_reason": None,
       "policy_source": "pentester_config",
       "comparison_bundle_feature_ids": list(COMPARISON_GRAYBOX_BUNDLE_FEATURE_IDS),
-    },
-    # RM-210: whether this node can submit a job-start attestation (enabled and a non-blank key), so
-    # the launch form can warn before a launch requiring it is refused. Never carries the key itself.
-    "blockchain_attestation": {
-      "available": bool(attestation["ENABLED"] and attestation["PRIVATE_KEY"].strip()),
+      # RM-273 Phase 3: this backend has the unauthenticated mode (the activation gate), not one asset's permission.
+      "anonymous_auth_enabled": launch_api.ANONYMOUS_MODE_ENABLED,
     },
     "model_testing": {
       "enabled": bool(cfg["ENABLED"]),

@@ -37,6 +37,58 @@ the effective variables using the same default/index/node precedence as values.
 dAuth retains its existing scalar same-path bundle format; no Core protocol change
 is required.
 
+## Runner security settings
+
+Set these independent JSON booleans on each standard `CONTAINER_APP_RUNNER`
+or `WORKER_APP_RUNNER` instance. Use the plugin entry in `plugins[]` or
+`app_params` for a legacy single-plugin request.
+
+| Field | Behavior when enabled |
+| --- | --- |
+| `WRITABLE_ROOT` | Allow writes to the container root filesystem. |
+| `FULL_CONTAINER_CAPABILITIES` | Use Docker's default capability set. |
+| `ALLOW_NEW_PRIVILEGES` | Allow Docker's normal behavior for new privileges. |
+| `R1FS_ENABLED` | Supply workload R1FS settings. |
+| `CSTORE_ENABLED` | Supply workload CStore settings. |
+| `EDGE_NODE_NETWORKING` | Permit new connections from the workload to locally delivered services in the Edge network namespace and expose the managed Edge host aliases. |
+
+New runners use the current restrictive defaults, including new rows in an
+existing job. Deeploy writes `RUNNER_SECURITY_V: 1` to each admitted runner
+config. Security provenance fields are coordinator-owned.
+An omitted networking preference enables access only where effective R1FS,
+CStore, or a semaphore relationship requires it. Deeploy computes those
+requirements independently for each worker and involved standard runner.
+An explicit networking denial that conflicts with a dependency fails admission.
+
+An existing flagless runner retains its old Docker settings and workload
+endpoints on restart, edit and rollback. Deeploy records those permissions
+on the saved row and `RUNNER_SECURITY_LEGACY: true` while it carries that
+compatibility profile. An existing partial policy keeps its authored settings.
+To adopt the current profile, set the five booleans to `false` and choose
+Automatic for networking. The saved choices then apply to subsequent edits.
+
+An update that omits a field keeps the saved preference for the retained
+instance or matching selector. In a signed update, set `EDGE_NODE_NETWORKING`
+to `null` to choose Automatic at that layer, even when a lower layer has a
+manual choice. The selector precedence is base, default, by-index, then by-node.
+An omitted `PER_NODE_CONFIG`
+keeps saved security choices and managed auth bindings for retained targets.
+Submit a replacement map to remove selectors from it.
+
+An explicit signed CStore enable can request missing auth defaults for its
+effective target. A compatibility edit keeps each existing auth value or its
+absence. CStore off excludes those values from the workload and keeps the
+existing binding in dAuth custody for re-enable. Owners can supply explicit
+auth values in `ENV`. dAuth protects the auth secret and bootstrap password,
+and reports a restoration error when prior required material is missing.
+Job status publication and the pipeline's `CHAINSTORE_PEERS` configuration
+are independent of workload CStore injection.
+
+Roll out the coordinator change before relying on provenance for new jobs.
+Older workers accept current fields and continue to use their prior Docker
+and environment behavior. Use policy-capable workers for jobs that require
+these settings, including during restore and rollback. [Runner configuration](../container_apps/README.md)
+
 ## Updates and Hidden Values
 
 - Omitted `secret_paths` preserves existing valid selection metadata for retained
@@ -214,3 +266,42 @@ are fixtures. Its synthetic keys must never be used for live systems. Fixture
 storage is a JSON file (`ALIAS_TEST_STORE`, default `/tmp/delegate-aliases.json`),
 allowing independent browser sessions to share metadata. This proves the API/UI
 boundary, not live-chain or multi-oracle replication behavior.
+
+### Native per-container limits
+
+The signed create and update endpoints accept CPU and memory in each Native
+CAR/WAR plugin's `CONTAINER_RESOURCES`. The purchased worker tier continues to
+set the price. On create each container's positive finite CPU and RAM caps
+must fit that worker. Two containers may each inherit the entire tier. Native
+in-process plugins share the worker. Docker applies CPU and memory limits.
+
+Optional `CONTAINER_RESOURCES.storage` sets a Volume Storage budget that
+includes the container's fixed-size volumes. An omitted Native budget accounts
+for the existing fixed-volume reservations. Explicit zero is valid with no
+reservations. The storage allocation does not resize existing volume files.
+
+### Editing a running Stack or Native container set
+
+Submit a complete signed `update_pipeline` request with the current
+`expected_revision` and a stable `request_id`. Keep the workers and purchased
+tier fixed. Send the stable `instance_id` and signature for every survivor,
+omit the retired rows, and leave the ID absent on a new named container.
+Resolve any dependent plugin references before removal.
+
+The coordinator compares CPU, RAM and Volume Storage on each worker with the
+saved plan for that revision. Both an increase and a decrease in any total
+are refused, including below the paid tier. A historical Native container
+with an omitted CPU or RAM key inherits its actual runner defaults of one
+core and 512 MiB. An explicitly saved full-tier cap stays intact. The saved
+resource dictionary on an identified old container can retain its omitted
+fields. An unknown baseline requires recovery before editing.
+
+Balanced membership and resource changes use whole-placement retirement.
+Every signed receipt must identify all stopped instances. During
+`waiting_for_capacity`, Edge waits for two successive direct heartbeats from every worker
+after its stop. The second sample must have sufficient free CPU, RAM and disk. The
+previous caps and persistent volumes supply no capacity credit. If the
+barrier expires, the existing revision, membership and credentials are
+restored. On a deploy failure all attempted starts must stop before restore.
+Use the original request ID on an uncertain response and poll the returned
+operation. A legacy coordinator cannot advance the versioned capacity gate.

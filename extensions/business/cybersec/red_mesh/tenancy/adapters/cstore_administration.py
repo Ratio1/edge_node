@@ -35,9 +35,26 @@ _KINDS = frozenset({"tenant", "receipt", "domain", "tenant_node", "integration",
 
 
 class CstoreTenantAdministrationStore:
-  def __init__(self, owner, namespace):
+  """`lenient` (RM-335 R8, the background anchor pass only): `list_tenants`, `list_engagements` and
+  `list_supporting_documents` skip and log a row they refuse instead of failing the read, and `list_tenants` also
+  lists the tenants marked `deleting`. Every other reader, a delete included, fails closed."""
+
+  def __init__(self, owner, namespace, lenient=False):
     self._owner = owner
     self._namespace = namespace
+    self._lenient = lenient
+
+  def _rows(self, kind, fields, decode):
+    for ids, raw in fields:
+      try:
+        row = decode(raw, kind, ids)
+      except TenantStoreError as exc:
+        if not self._lenient:
+          raise
+        self._owner.P(f"[TENANT] refused {kind} row skipped by the anchor pass: {exc}", color='y')
+        continue
+      if row is not None:
+        yield row
 
   @property
   def namespace(self):
@@ -254,13 +271,13 @@ class CstoreTenantAdministrationStore:
 
   def list_engagements(self, tenant_id):
     self._location("engagement", (tenant_id,))
-    return [self._validate(raw, "engagement", ids) for ids, raw in self._fields("engagement", tenant_id)]
+    return list(self._rows("engagement", self._fields("engagement", tenant_id), self._validate))
 
   def list_supporting_documents(self, tenant_id, owner_id):
     """RM-261. One owner's supporting documents, oldest first; a malformed one fails the read closed."""
     self._location("supporting_document", (tenant_id, owner_id))
-    rows = [self._validate(raw, "supporting_document", ids)
-            for ids, raw in self._fields("supporting_document", tenant_id) if ids[0:2] == [tenant_id, owner_id]]
+    rows = list(self._rows("supporting_document", ((ids, raw) for ids, raw in self._fields("supporting_document", tenant_id)
+                                                   if ids[0:2] == [tenant_id, owner_id]), self._validate))
     return sorted(rows, key=lambda row: (row["uploaded_at"], row["document_id"]))
 
   def list_tenant_drafts(self):
@@ -298,24 +315,25 @@ class CstoreTenantAdministrationStore:
     return found
 
   def list_tenants(self):
-    rows = []
-    for ids, raw in self._fields("tenant"):
-      try:
-        decoded = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
-      except (ValueError, UnicodeError, RecursionError) as exc:
-        raise TenantStoreError("Invalid tenant storage record") from exc
-      # Foundation projections have no administration DTO fields and were never published here.
-      if isinstance(decoded, dict) and "kind" not in decoded and "ids" not in decoded:
-        if (len(ids) == 1 and type(decoded.get("schemaVersion")) is int
-            and decoded["schemaVersion"] == 1 and decoded.get("namespace") == self._namespace
-            and decoded.get("tenant_id") == ids[0] and type(decoded.get("active")) is bool
-            and type(decoded.get("allow_pentester")) is bool):
-          continue
-        raise TenantStoreError("Invalid tenant storage record")
-      row = self._validate(decoded, "tenant", ids)
-      if type(row.get("active")) is not bool or type(row.get("allow_pentester")) is not bool:
-        raise TenantStoreError("Invalid tenant storage record")
-      if row["active"]:
-        rows.append(row)
-    return rows
+    """The active tenants; lenient (the anchor pass), those marked `deleting` too."""
+    return [row for row in self._rows("tenant", self._fields("tenant"), self._tenant_row)
+            if row["active"] or (self._lenient and isinstance(row.get("deleting"), dict))]
+
+  def _tenant_row(self, raw, kind, ids):
+    try:
+      decoded = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, UnicodeError, RecursionError) as exc:
+      raise TenantStoreError("Invalid tenant storage record") from exc
+    # Foundation projections have no administration DTO fields and were never published here.
+    if isinstance(decoded, dict) and "kind" not in decoded and "ids" not in decoded:
+      if (len(ids) == 1 and type(decoded.get("schemaVersion")) is int
+          and decoded["schemaVersion"] == 1 and decoded.get("namespace") == self._namespace
+          and decoded.get("tenant_id") == ids[0] and type(decoded.get("active")) is bool
+          and type(decoded.get("allow_pentester")) is bool):
+        return None
+      raise TenantStoreError("Invalid tenant storage record")
+    row = self._validate(decoded, kind, ids)
+    if type(row.get("active")) is not bool or type(row.get("allow_pentester")) is not bool:
+      raise TenantStoreError("Invalid tenant storage record")
+    return row
 

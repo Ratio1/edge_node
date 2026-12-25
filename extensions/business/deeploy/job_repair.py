@@ -12,15 +12,38 @@ from urllib.parse import urlsplit
 from extensions.utils.per_node_config import PER_NODE_TARGET_NODES_KEY
 
 from .deeploy_const import WORKER_APP_RUNNER_SIGNATURE
+from .r1db_tunnel_rotation import R1DB_TUNNEL_ROTATION, R1DB_TUNNEL_ROTATIONS, moved_r1db_tunnels
 from .deployment_operations import (
-  DeploymentConflictError, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT,
-  replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
+  DeploymentConflictError, FORCE_EDIT_MODE, StaleReplacementReviewError, NODE_OPERATIONS_HKEY, STATELESS_REPLACEMENT, STATELESS_MUTATIONS,
+  foreign_stateless_child, force_edit_replica_layout,
+  REVIEWED_HANDOFF_MUTATIONS, check_unconfirmed_stateless_worker, outstanding_handoffs, STOP_GRACE_SECONDS, OPEN_REPAIR_SECONDS, replacement_paid_slots, replacement_license_binding, required_instances, with_observed_legacy_metadata_order,
 )
 
 MUTATION = "same_host_repair_v1"
 # The original coordinator owns its parent. Serialize reservation against that coordinator's relink dispatch.
 HANDOFF_LOCK = threading.RLock()
 COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def force_edit_runtime_supported():
+  """Check whether the installed runtime implements the dedicated worker action.
+
+  Parameters
+  ----------
+  None
+
+  Returns
+  -------
+  bool
+    Whether the local Core build supports the Force edit protocol.
+
+  Examples
+  --------
+  >>> force_edit_runtime_supported()  # doctest: +SKIP
+  True
+  """
+  from naeural_core.business import deployment_lifecycle
+  return getattr(deployment_lifecycle, "FORCE_EDIT_START", None) == "start_force_edit_v1"
 
 
 def worker(config):
@@ -489,7 +512,7 @@ class _JobRepairMixin:
                 licenses=licenses,
                 rotate_main_tunnel=approval["rotate_main_tunnel"])
 
-  def _stateless_replacement_proposal(self, job_id, owner):
+  def _stateless_replacement_proposal(self, job_id, owner, *, force_edit=False):
     """Read the published job and determine which oracle can serialize a replacement.
 
     Parameters
@@ -498,6 +521,8 @@ class _JobRepairMixin:
       Job identified by the signed wallet request.
     owner : str
       Authorized escrow owner.
+    force_edit : bool, optional
+      Preview the separate mode that can accept local data loss on submission.
 
     Returns
     -------
@@ -509,6 +534,9 @@ class _JobRepairMixin:
     >>> review, pipeline = plugin._stateless_replacement_proposal(31, owner)  # doctest: +SKIP
     """
     from naeural_core.business.deployment_lifecycle import stateless_worker_identities
+    if force_edit and not force_edit_runtime_supported():
+      raise ValueError("Force edit requires an updated Deeploy runtime.")
+    validation = {"force_edit": True} if force_edit else {}
 
     if type(job_id) is not int or job_id < 1:
       raise ValueError("A positive job ID is required.")
@@ -523,15 +551,23 @@ class _JobRepairMixin:
         or not isinstance(nodes, list) or not nodes or any(not isinstance(node, str) or not node for node in nodes)
         or type(specs.get("revision", 0)) is not int):
       raise ValueError("The published job and its previous placement could not be verified.")
-    if specs.get("service_kind"):
+    if specs.get("service_kind") and not force_edit:
       raise ValueError("Managed services cannot use stateless replacement.")
     # Use the immutable plan for tracked jobs. Do not compare execution order against live observations.
-    identities = stateless_worker_identities(pipeline)
-    if any(stateless_worker_identities(config) != identities
-           for config in self._previous_deployment_configs(pipeline, reports={}).values()):
-      raise ValueError("The saved workers have different component IDs. This replacement cannot match them to new targets.")
-    pending = [op for op in self._operation_records(job_id=job_id).values()
-               if str(op["job_id"]) == str(job_id) and op["phase"] != "completed"]
+    identities = stateless_worker_identities(pipeline, **validation)
+    for config in self._previous_deployment_configs(pipeline, reports={}).values():
+      saved_ids = stateless_worker_identities(config, **validation)
+      if saved_ids != identities and (not force_edit or force_edit_replica_layout(config) != force_edit_replica_layout(pipeline)):
+        raise ValueError("The saved workers have different component IDs. This replacement cannot match them to new targets.")
+    records = self._stateless_replacement_history(job_id, cid, app_id, owner)
+    pending = [op for op in records.values() if op["phase"] != "completed"
+               and not foreign_stateless_child(op, records.values(), terminal=True)]
+    outstanding = outstanding_handoffs(records.values())
+    for node, rows in outstanding.items():
+      for row in rows:
+        if row.get("mutation") not in REVIEWED_HANDOFF_MUTATIONS:
+          # A failed ordinary edit may have given the missing worker persistent state absent from the published job.
+          check_unconfirmed_stateless_worker(row, node, self._load_operation_plan(row), **validation)
     parent = None
     if pending:
       if len(pending) != 1:
@@ -544,6 +580,12 @@ class _JobRepairMixin:
         raise DeploymentConflictError("The active operation cannot be replaced.")
       coordinator = previous["coordinator"]
       parent = {key: previous[key] for key in ("operation_id", "sequence", "plan_cid")}
+    elif outstanding:
+      # Route further handoffs to the writer which can authoritatively recheck the failed attempt.
+      latest = max((op for rows in outstanding.values() for op in rows), key=lambda op: (op["target_revision"], op["operation_id"]))
+      coordinator = latest["coordinator"]
+    elif writer := self._published_placement_writer(job_id, self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))):
+      coordinator = writer  # A cold preview routes approval to the coordinator retaining earlier ordinary moves.
     else:
       # Elect before looking up an internal address, using the same registered roster on every ingress.
       registered = {address.lower() for address in self.bc.get_eth_oracles()}
@@ -553,13 +595,70 @@ class _JobRepairMixin:
       coordinator = (self.bc.address if self.bc.node_address_to_eth_address(self.bc.address).lower() == selected
                      else self.bc.eth_addr_to_internal_addr(self.bc.eth_addr_to_checksum_address(selected)))
       if not coordinator:
-        raise DeploymentConflictError("The selected replacement coordinator is not reachable from this oracle.")
+        if self.bc.node_address_to_eth_address(self.bc.address).lower() not in registered:
+          raise DeploymentConflictError("The selected replacement coordinator is not reachable from this oracle.")
+        coordinator = selected  # Keep the unmapped preferred signer distinct until the trusted ingress offers a fallback.
     # The wallet binds the published configuration and parent, separately from live worker sightings.
-    previous_nodes = sorted(set(nodes) | (set(previous["previous_nodes"]) if parent else set()))
+    previous_nodes = sorted(set(nodes) | set(outstanding) | (set(previous["previous_nodes"]) if parent else set()))
     proposal = dict(job_id=job_id, app_id=app_id, coordinator=coordinator, pipeline_cid=cid,
                     network=self.evm_network, expected_revision=specs.get("revision", 0), parent=parent,
                     previous_nodes=previous_nodes, paid_nodes=count)
+    if force_edit:
+      proposal["mode"] = FORCE_EDIT_MODE  # A released stateless preview has no authority over local data.
+      if self._plugins_have_cockroachdb_instance(pipeline.get("PLUGINS")):
+        proposal[R1DB_TUNNEL_ROTATION] = True  # A wallet review can require this behavior on a moved slot.
     return proposal, pipeline
+
+  def _replacement_fallback_preview(self, response):
+    """Offer this trusted receiver after the preferred oracle could not answer.
+
+    Parameters
+    ----------
+    response : dict
+      Authorized preview containing only public job and placement fields.
+
+    Returns
+    -------
+    dict
+      The preview for this executor or a blocked response.
+
+    Examples
+    --------
+    >>> plugin._replacement_fallback_preview(review)  # doctest: +SKIP
+    """
+    if not self._is_repair_relay_oracle(self.bc.address):
+      blocked = dict(status="blocked", reason="No trusted replacement coordinator answered.")
+      if response.get("replacement_mode") == FORCE_EDIT_MODE:
+        blocked["replacement_mode"] = FORCE_EDIT_MODE
+      return self._get_response(blocked)
+    proposal = dict(response["proposal"], coordinator=self.bc.address)  # Submission recomputes the original route.
+    return self._get_response(dict(response, proposal=proposal))
+
+  def _matches_stateless_replacement_review(self, current, reviewed):
+    """Match the exact wallet review against the current preferred route or local fallback.
+
+    Parameters
+    ----------
+    current, reviewed : dict
+      Current validated proposal and the proposal approved by the wallet.
+
+    Returns
+    -------
+    bool
+      Whether the compared proposal names this authorized executor.
+
+    Examples
+    --------
+    >>> plugin._matches_stateless_replacement_review(current, approved)  # doctest: +SKIP
+    """
+    if not isinstance(reviewed, dict) or reviewed.get("coordinator") != self.bc.address:
+      return False
+    # Compare every wallet-reviewed field with its canonical value, including JSON value types.
+    expected = dict(current, coordinator=self.bc.address)  # The only permitted substitution is this executor.
+    if R1DB_TUNNEL_ROTATION not in reviewed:
+      expected.pop(R1DB_TUNNEL_ROTATION, None)  # Admission below rejects legacy approvals that move an R1DB slot.
+    return (self._is_repair_relay_oracle(self.bc.address)
+            and json.dumps(expected, sort_keys=True) == json.dumps(reviewed, sort_keys=True))
 
   def _stateless_replacement_observations(self, pipeline):
     """Collect current sightings and earlier unresolved workers for review and progress.
@@ -581,7 +680,7 @@ class _JobRepairMixin:
     observed = {node for node, reports in self._job_reports(pipeline).items() if reports}
     job_id = pipeline["DEEPLOY_SPECS"]["job_id"]
     older = (record for record in self._operation_records(job_id=job_id).values()
-             if record.get("mutation") == STATELESS_REPLACEMENT and record["phase"] == "completed")
+             if record.get("mutation") in STATELESS_MUTATIONS and record["phase"] == "completed")
     latest = max(older, key=lambda record: (record["target_revision"], record["operation_id"]), default=None)
     if latest:
       # Keep unresolved workers visible even when the current config and NetMon no longer name them.
@@ -589,17 +688,17 @@ class _JobRepairMixin:
       observed.update(set(latest.get("unconfirmed_previous_nodes", ())) - resolved)
     return sorted(observed)
 
-  def _prepare_stateless_replacement(self, request, owner, configs):
-    """Bind explicit stateless recovery approval to the desired update and current job.
+  def _prepare_stateless_replacement(self, request, configs, proposal, pipeline):
+    """Validate the requested worker configs against the revalidated stateless review.
 
     Parameters
     ----------
     request : dict
       Verified signed update.
-    owner : str
-      Wallet's authorized escrow owner.
     configs : dict
       Complete prepared configs for the explicitly selected paid targets.
+    proposal, pipeline : dict
+      Canonical review and saved pipeline verified after wallet and escrow authorization.
 
     Returns
     -------
@@ -608,20 +707,15 @@ class _JobRepairMixin:
 
     Examples
     --------
-    >>> recovery = plugin._prepare_stateless_replacement(request, owner, configs)  # doctest: +SKIP
+    >>> recovery = plugin._prepare_stateless_replacement(request, configs, proposal, saved_pipeline)  # doctest: +SKIP
     """
     from naeural_core.business.deployment_lifecycle import stateless_worker_identities
 
-    approval = request["repair"]
-    if approval.get("accept_unconfirmed_stop") is not True:
-      raise ValueError("Confirm that a previous copy may still be running.")
-    proposal, pipeline = self._stateless_replacement_proposal(request["job_id"], owner)
-    if proposal != approval.get("proposal") or proposal["coordinator"] != self.bc.address:
-      raise StaleReplacementReviewError("The reviewed job or its operation changed. Review replacement again.")
+    validation = {"force_edit": True} if proposal.get("mode") == FORCE_EDIT_MODE else {}
     if len(configs) != proposal["paid_nodes"] or not request.get("target_nodes"):
       raise ValueError("Select exactly the number of targets paid for by the job.")
-    # Preview validated every paid slot against this exact published representative.
-    expected_ids = stateless_worker_identities(pipeline)
+    # The canonical review checks every paid slot against this exact published representative.
+    expected_ids = stateless_worker_identities(pipeline, **validation)
     licenses = {}
     license_ids = set()
     for node, config in configs.items():
@@ -631,10 +725,30 @@ class _JobRepairMixin:
         raise ValueError("Each replacement target needs a distinct active node license.")
       licenses[node] = license_binding
       license_ids.add(license_binding[0])
-      if config.get("NAME") != proposal["app_id"] or stateless_worker_identities(config) != expected_ids:
+      if config.get("NAME") != proposal["app_id"] or stateless_worker_identities(config, **validation) != expected_ids:
         raise ValueError("Replacement must preserve the job and its component instance IDs.")
+    if validation:
+      prior_configs = self._previous_deployment_configs(pipeline, reports={})
+      retained, _ = self._retain_storage_runner_replica_ids(configs, pipeline, prior_configs)
+      for node in set(configs) & set(prior_configs):
+        # Backing volumes and credentials use the worker's saved instance ID even after an earlier scale-up.
+        if stateless_worker_identities(retained[node], **validation) != stateless_worker_identities(prior_configs[node], **validation):
+          raise ValueError("Force edit cannot match the retained worker's saved component IDs.")
+      configs.update(retained)
+    rotations = {}
+    if validation and self._plugins_have_cockroachdb_instance(pipeline.get("PLUGINS")):
+      previous = pipeline["DEEPLOY_SPECS"]["current_target_nodes"]
+      if list(configs) != previous:
+        allocation = self._force_edit_cockroachdb_allocation(pipeline, list(configs))
+        rotations = moved_r1db_tunnels(allocation, previous)
+        if request["repair"]["proposal"].get(R1DB_TUNNEL_ROTATION) is not True:
+          raise ValueError("Review this R1DB worker move with a Deeploy coordinator that supports tunnel rotation.")
     observed = self._stateless_replacement_observations(pipeline)
-    return {"proposal": proposal, "prior": pipeline, "licenses": licenses,
+    # Keep the canonical source only in this admission's context so the pre-save check can detect a route change.
+    return {"proposal": request["repair"]["proposal"], "prior": pipeline, "licenses": licenses,
+            R1DB_TUNNEL_ROTATIONS: rotations,
+            "preferred_coordinator": proposal["coordinator"],
+            "stateless_fallback": proposal["coordinator"] != self.bc.address,
             "unconfirmed_previous_nodes": sorted(set(proposal["previous_nodes"]).union(observed))}
 
   def _hold_repair_parent(self, operation, repair):
@@ -699,6 +813,24 @@ class _JobRepairMixin:
     if parent["phase"] != "holding_for_repair" and (parent["phase"] != "retiring_previous"
         or (parent.get("error") or {}).get("code") != "PREVIOUS_STOP_UNCONFIRMED"):
       return False  # Only the blocked relink can acquire a repair child.
+    history = self._operation_records(job_id=parent["job_id"])
+    foreign = foreign_stateless_child(parent, history.values())
+    if foreign:
+      if foreign["phase"] == "completed":
+        reports = self._node_operation_reports(parent, "retire")
+        stopped = {node for node, report in reports.items() if report.get("status") == "stopped"}
+        parent.update(outcome="superseded", recovery="completed", foreign_stateless_child=foreign["operation_id"],
+                      blocked_phase="retiring_previous", unconfirmed_nodes=sorted(set(parent["previous_nodes"]) - stopped),
+                      late_handoff_stops=sorted(stopped))
+        mode = "Force edit" if foreign.get("replacement_mode") == FORCE_EDIT_MODE else "stateless fallback"
+        self._save_operation(parent, "completed", f"A signed {mode} superseded this retirement.")
+      return True  # A visible fallback holds the original side effects without requiring the original's participation.
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(parent["job_id"]))
+    if (parent["phase"] == "retiring_previous" and isinstance(pointer, dict)
+        and pointer.get("coordinator") != self.bc.address and pointer.get("pipeline_cid") != parent["previous_pipeline_cid"]
+        and str(pointer.get("job_id")) == str(parent["job_id"])
+        and self._verify_operation_record(pointer, "coordinator")):
+      return True  # A newer signed foreign pointer can reach the old owner before its operation history does.
     children = [op for op in self._operation_records(job_id=parent["job_id"], own_only=True).values()
                 if op.get("mutation") in (MUTATION, STATELESS_REPLACEMENT)
                 and op["coordinator"] == self.bc.address and op["job_id"] == parent["job_id"]
@@ -714,7 +846,7 @@ class _JobRepairMixin:
             parent.pop("repair_child", None)  # No replacement command could have reached a worker.
             self._save_operation(parent, "retiring_previous", "Recovery ended before changing workers.")
           else:
-            parent.update(outcome="superseded", recovery="completed")
+            parent.update(outcome="superseded", recovery="blocked" if child.get("recovery") == "blocked" else "completed")
             self._save_operation(parent, "completed", "A signed recovery superseded this retirement.")
         return True
       if (parent["phase"] == "retiring_previous" and child["phase"] != "completed"
@@ -774,7 +906,9 @@ class _JobRepairMixin:
     evidence = plan["repair_evidence"]
     reports = self._node_operation_reports(child, "retire")
     runtime = {}
-    if self._get_pipeline_from_cstore(child["job_id"]) != child["previous_pipeline_cid"]:
+    stop_expired = self.time() >= child["deadline"] + STOP_GRACE_SECONDS
+    pointer_changed = self._get_pipeline_from_cstore(child["job_id"]) != child["previous_pipeline_cid"]
+    if pointer_changed and not stop_expired:
       self._record_repair_block(child, "REPAIR_PLACEMENT_UNCONFIRMED", "The published job changed during repair.")
       raise DeploymentConflictError("The published job changed before recovery retirement.")
     for node, config in plan["previous_configs"].items():
@@ -800,6 +934,8 @@ class _JobRepairMixin:
           and report["instances"][0].get("runtime_artifacts", {}).get("git_commit") == pin):
         runtime[node] = {identity: report["instances"][0]["runtime_artifacts"]}
         continue
+      if stop_expired:
+        continue  # Collect every outstanding worker before ending the operation; send no further commands.
       if report.get("status") in ("failed", "stopped") or self.time() >= child["deadline"]:
         child["recovery"] = "blocked"
         child["error"] = dict(code="PREVIOUS_STOP_UNCONFIRMED", message="Exact worker retirement has not been confirmed.", retryable=True)
@@ -807,13 +943,17 @@ class _JobRepairMixin:
         # Never convert a contradictory durable receipt into permission for another stop.
         if report.get("status") in ("failed", "stopped"):
           continue
+      interval = OPEN_REPAIR_SECONDS if child.get("recovery") == "blocked" else 10
       key = child["operation_id"] + "|retire|" + node
-      if 0 <= self.time() - self._operations_sent_at.get(key, 0) < 10:
+      if key in self._operations_sent_at and 0 <= self.time() - self._operations_sent_at[key] < interval:
         continue
-      self._operations_sent_at[key] = self.time()
       if observation["expires_at"] <= self.time() + 3:
         renewal = child.get("pending_inspections", {}).get(node)
         if not renewal or renewal["expires_at"] <= self.time() + 3:
+          inspect_key = child["operation_id"] + "|inspect|" + node
+          if inspect_key in self._operations_sent_at and 0 <= self.time() - self._operations_sent_at[inspect_key] < interval:
+            continue
+          self._operations_sent_at[inspect_key] = self.time()
           renewal = self._request_worker_inspection(parent, node, config, seal)
           child.setdefault("pending_inspections", {})[node] = renewal
           self._save_operation(child)  # Lost probes are harmless; after expiry the worker receives a new challenge.
@@ -826,6 +966,7 @@ class _JobRepairMixin:
           raise DeploymentConflictError("The worker changed since the CSP approved recovery.")
         child.setdefault("repair_observations", {})[node] = observation
         del child["pending_inspections"][node]
+      self._operations_sent_at[key] = self.time()  # A fresh inspection and its conditional stop are distinct commands.
       meta = self._operation_metadata(child, "retire", "retire_worker_v1")
       meta.update(parent_operation_id=parent["operation_id"], node_addr=node, instance_id=source["instance_id"],
                   challenge=observation["challenge"], expires_at=observation["expires_at"],
@@ -840,6 +981,11 @@ class _JobRepairMixin:
       self._save_operation(child)  # Crash recovery must recognize the challenge before the stop leaves the coordinator.
       self.cmdapi_start_pipeline(config={"NAME": child["app_id"], "TYPE": config["TYPE"], "DEEPLOY_OPERATION": meta},
                                  node_address=node)
+    if stop_expired and set(runtime) != set(plan["previous_configs"]):
+      return self._end_blocked_operation(child, set(plan["previous_configs"]) - set(runtime))
+    if pointer_changed:
+      self._record_repair_block(child, "REPAIR_PLACEMENT_UNCONFIRMED", "The published job changed during repair.")
+      raise DeploymentConflictError("The published job changed before recovery retirement.")
     if set(runtime) == set(plan["previous_configs"]):
       self._recheck_repair_placement(child)
       child["retired_runtime"] = runtime

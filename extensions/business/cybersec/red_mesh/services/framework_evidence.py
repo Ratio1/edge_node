@@ -54,18 +54,28 @@ def mapped_controls(pack_id, controls, level=None):
   return resolve(pack_id, selected)
 
 
-def job_refs(patch):
-  """The `job:` evidence refs a draft patch carries, as `(ref, job_id)` pairs, in order."""
+def job_refs(patch, field_patch=False):
+  """The `job:` evidence refs a draft patch carries, as `(ref, job_id)` pairs, in order.
+  `evidence_add` is read only for a field-level save; a legacy save has `evidence_refs` alone."""
   scores = patch.get("scores") if isinstance(patch, dict) else None
   found = []
   for entry in (scores or {}).values() if isinstance(scores, dict) else []:
-    refs = entry.get("evidence_refs") if isinstance(entry, dict) else None
-    for item in refs if isinstance(refs, list) else []:
-      ref = item.get("ref") if isinstance(item, dict) else item
-      match = _JOB_REF.match(ref) if isinstance(ref, str) else None
-      if match:
-        found.append((ref, match.group(1)))
+    for key in (("evidence_refs", "evidence_add") if field_patch else ("evidence_refs",)):
+      refs = entry.get(key) if isinstance(entry, dict) else None
+      for item in refs if isinstance(refs, list) else []:
+        ref = item.get("ref") if isinstance(item, dict) else item
+        match = _JOB_REF.match(ref) if isinstance(ref, str) else None
+        if match:
+          found.append((ref, match.group(1)))
   return found
+
+
+def controls_with(patch, refs):
+  """The controls of a field patch whose `evidence_add` holds one of `refs`, sorted: a field-patch refusal names
+  controls, as the service's own `evidence_ref_invalid` does, so the caller can hold those links back and retry."""
+  scores = patch.get("scores") if isinstance(patch, dict) else None
+  return sorted(ref_id for ref_id, entry in (scores.items() if isinstance(scores, dict) else ())
+                if {ref for ref, _job in job_refs({"scores": {ref_id: entry}}, field_patch=True)} & set(refs))
 
 
 def invalid_job_refs(refs, jobs):

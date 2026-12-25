@@ -8,7 +8,7 @@ from uuid import uuid4
 from extensions.business.cybersec.red_mesh.tenancy.administration import TenantAdministrationService, TenantStoreError
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administration import CstoreTenantAdministrationStore
 from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_identity import CstoreAuthAccountReader
-from .contract_fixture import LEGAL, contract_terms, install_contract, legal_dto
+from .contract_fixture import LEGAL, contract_terms, install_attestation, install_contract, legal_dto
 
 
 class FakeAdministrationStore:
@@ -670,6 +670,7 @@ class TestAdministrationPluginBoundary(unittest.TestCase):
     plugin._stream_id = "deployment"
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(plugin, name, getattr(store, name))
+    install_attestation(plugin)  # RM-339: an activation queues its anchor
     # The core's FastAPI template copies these real signature fields into a Pydantic model.
     fields = {param.name: (param.annotation, param.default) for param in
               inspect.signature(plugin.update_tenant_allow_pentester).parameters.values()}
@@ -720,6 +721,7 @@ class TestAdministrationPluginBoundary(unittest.TestCase):
     plugin._stream_id = "deployment"
     for name in ("chainstore_hget", "chainstore_hgetall", "chainstore_hset"):
       setattr(plugin, name, getattr(store, name))
+    install_attestation(plugin)  # RM-339: an activation queues its anchor
     actor = {"account_id": "creator", "namespace": "browser-ignored"}
     request = str(uuid4())
     prepared = plugin.prepare_tenant(actor, request, "Tenant", "tenant", "initial", **install_contract(plugin))
@@ -734,7 +736,8 @@ class TestAdministrationPluginBoundary(unittest.TestCase):
     self.assertEqual(plugin.authorize_tenant_membership(actor, tenant_id, "initial", "tenant_admin")["data"]["accountId"], "initial")
     state = plugin.authorize_account_state_change(actor, "initial", "deactivated", tenant_id)
     self.assertEqual((state["status_code"], state["error"]), (409, "last_tenant_admin"))
-    self.assertTrue(all(json.loads(hkey)[3] == "deployment" for hkey, _ in store.writes))
+    self.assertTrue(all(json.loads(hkey)[3] == "deployment" for hkey, _ in store.writes
+                        if not hkey.startswith("jobs:attest:")))  # RM-339: anchors live in the jobs hash
 
 
 class TestTenantRootAdministrator(TestTenantAdministration):

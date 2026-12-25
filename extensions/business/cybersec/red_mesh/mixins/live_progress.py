@@ -295,6 +295,8 @@ class _LiveProgressMixin:
 
       # Look up pass number from CStore
       job_specs = self.chainstore_hget(hkey=self.cfg_instance_id, key=job_id)
+      if job_specs is None:  # deleted, or unreadable this time: a row now could outlive the job
+        continue
       pass_nr = 1
       assignment_revision = 1
       if isinstance(job_specs, dict):

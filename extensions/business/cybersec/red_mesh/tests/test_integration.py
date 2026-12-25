@@ -575,18 +575,6 @@ class TestPhase12LiveProgress(unittest.TestCase):
     self.assertEqual(Plugin._get_progress_publish_interval(plugin), 30.0)
     plugin.chainstore_hset.assert_not_called()
 
-  def test_job_write_guarantees_are_launcher_guarded_without_cas(self):
-    """Mutable lifecycle writes advertise ownership guards, not atomic CAS."""
-    Plugin = self._get_plugin_class()
-    plugin = MagicMock()
-
-    self.assertTrue(Plugin._supports_guarded_job_writes(plugin))
-    guarantees = Plugin._get_job_write_guarantees(plugin)
-    self.assertEqual(guarantees["mode"], "launcher_single_writer")
-    self.assertTrue(guarantees["guarded_writes"])
-    self.assertFalse(guarantees["atomic_compare_and_swap"])
-    self.assertFalse(guarantees["distributed_lease"])
-
   def test_live_hsync_due_uses_fixed_config_interval(self):
     """Launcher live-hsync schedule uses the normalized fixed interval."""
     Plugin = self._get_plugin_class()
@@ -1089,7 +1077,7 @@ class TestPhase12LiveProgress(unittest.TestCase):
     plugin._normalize_job_record.side_effect = lambda job_id, payload: (job_id, payload)
     plugin.P = MagicMock()
     plugin._log_audit_event = MagicMock()
-    plugin.time.side_effect = [100.0, 100.0, 100.0]
+    plugin.time.return_value = 100.0
 
     job_specs = {
       "job_id": "job-3",
@@ -1134,6 +1122,11 @@ class TestPhase12LiveProgress(unittest.TestCase):
     self.assertEqual(persisted["workers"]["worker-C"]["terminal_reason"], "unreachable")
     self.assertEqual(persisted["workers"]["worker-C"]["retry_reason"], "startup_timeout")
     self.assertIn("worker-C", persisted["workers"]["worker-C"]["error"])
+    # RM-269 K: a system stop with a known cause, so the report cover is not the neutral line.
+    self.assertEqual(
+      (persisted["stop_info"]["reason"], persisted["stop_info"]["actor"]),
+      ("worker_unreachable", "system"),
+    )
 
   def test_maybe_reannounce_skips_when_local_live_has_terminal_row(self):
     """Defensive guard: a matching terminal :live row repairs the durable record
@@ -1660,6 +1653,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin = MagicMock()
     plugin.cfg_instance_id = "test-instance"
     plugin.ee_addr = "node-A"
+    plugin.chainstore_hset.return_value = True  # a confirmed write, as the store answers
     return plugin
 
   def test_purge_finalized_collects_all_cids(self):
@@ -1808,6 +1802,7 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.side_effect = [True, Exception("disk error")]
 
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+    plugin.chainstore_hgetall.return_value = {}  # no signed-report rows: an unreadable store would keep the job instead
 
     result = _purge_job_service(plugin, "job-1")
     self.assertEqual(result["status"], "partial")
@@ -1836,11 +1831,18 @@ class TestPhase14Purge(unittest.TestCase):
     plugin.r1fs.delete_file.return_value = True
 
     # Live hset has keys for this job and another
-    plugin.chainstore_hgetall.return_value = {
+    rows = {
       "job-1:node-A": {"progress": 100},
       "job-1:node-B": {"progress": 50},
       "job-2:node-C": {"progress": 30},
     }
+    plugin.chainstore_hgetall.side_effect = lambda *, hkey: {} if "report_" in hkey else dict(rows)  # the report stores hold no rows of this job
+
+    def confirmed_hset(*, hkey, key, value):  # a confirmed tombstone, and the row reads back gone
+      if value is None:
+        rows.pop(key, None)
+      return True
+    plugin.chainstore_hset.side_effect = confirmed_hset
     plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
 
     result = _purge_job_service(plugin, "job-1")
@@ -1938,7 +1940,7 @@ class TestPhase14Purge(unittest.TestCase):
       c for c in plugin.chainstore_hset.call_args_list
       if c.kwargs.get("hkey") == "test-instance" and c.kwargs.get("key") == "job-1"
     ]
-    self.assertEqual(len(hset_calls), 1)
+    self.assertEqual(len(hset_calls), 2)  # the stop, then the SOC delivery status of the stop event
     saved_specs = hset_calls[0].kwargs["value"]
     self.assertEqual(saved_specs["job_status"], "STOPPED")
     self.assertTrue(saved_specs["workers"]["node-A"]["finished"])
@@ -1974,7 +1976,7 @@ class TestPhase14Purge(unittest.TestCase):
     with patch.object(control_module, "purge_job", purge_mock):
       result = _stop_and_delete_service(plugin, "job-1")
 
-    self.assertEqual(result.get("error"), "Job not found")
+    self.assertEqual(result.get("error"), "job_not_found")
     # No worker was stopped, no record written, no purge attempted, no false-success audit.
     for worker in plugin.scan_jobs["job-1"].values():
       worker.stop.assert_not_called()
@@ -2030,6 +2032,7 @@ class TestPurgeAllJobs(unittest.TestCase):
         bucket.pop(key, None)
       else:
         bucket[key] = value
+      return True
 
     plugin.chainstore_hgetall.side_effect = _hgetall
     plugin.chainstore_hset.side_effect = _hset
@@ -2061,6 +2064,7 @@ class TestPurgeAllJobs(unittest.TestCase):
       integrations=integrations,
     )
     plugin._hashes["test-instance:auth"] = {"user-1": {"role": "admin"}}
+    plugin._hashes["test-instance:purge_progress"] = {"orphan-job": {"cids": ["cid-x"], "deleted": []}}
 
     def _fake_purge(job_id):
       plugin._hashes["test-instance"].pop(job_id, None)
@@ -2087,6 +2091,7 @@ class TestPurgeAllJobs(unittest.TestCase):
     self.assertEqual(plugin._hashes["test-instance:triage"], {})
     self.assertEqual(plugin._hashes["test-instance:triage:audit"], {})
     self.assertEqual(plugin._hashes["test-instance:integrations"], {})
+    self.assertEqual(plugin._hashes["test-instance:purge_progress"], {})
     self.assertEqual(plugin._hashes["test-instance:auth"], {"user-1": {"role": "admin"}})
 
     plugin._log_audit_event.assert_called_once()
@@ -2199,7 +2204,8 @@ class TestPurgeAllJobs(unittest.TestCase):
     self.assertEqual(result["cids_deleted"], 3)
     self.assertGreaterEqual(len(result["errors"]), 1)
     self.assertEqual(result["errors"][0]["job_id"], "job-explode")
-    self.assertIn("RuntimeError", result["errors"][0]["message"])
+    self.assertEqual(result["errors"][0]["error"], "purge_item_failed")
+    self.assertIn("RuntimeError", result["errors"][0]["detail"])
     # job-explode force-purged: cstore + secondary rows tombstoned
     self.assertNotIn("job-explode", plugin._hashes["test-instance"])
     self.assertNotIn("job-explode:node-X", plugin._hashes["test-instance:live"])
@@ -2264,28 +2270,25 @@ class TestPurgeAllJobs(unittest.TestCase):
     deleted_cids = {c.args[0] for c in plugin.r1fs.delete_file.call_args_list}
     self.assertEqual(deleted_cids, {"cid-x"})
 
-  def test_bulk_purge_preserves_foreign_launcher_jobs_without_force_fallback(self):
-    Plugin = self._get_plugin_class()
-    jobs = {
-      "job-foreign": {
-        "job_id": "job-foreign",
-        "job_status": "FINALIZED",
-        "job_cid": "cid-foreign",
-        "launcher": "node-B",
-      },
-    }
-    plugin = self._make_plugin(jobs)
-    plugin.r1fs = MagicMock()
+  def test_purge_all_never_force_purges_a_job_that_may_still_run(self):
+    for case, answer in (
+        ("still running", {"return_value": {"status": "error", "error_code": "job_running", "detail": "Stop it first."}}),
+        ("stop not stored", {"return_value": {"error": "unavailable", "detail": "Not stored.", "status_code": 503}}),
+        ("stop raised", {"side_effect": RuntimeError("store down")})):
+      with self.subTest(case=case):
+        jobs = {"job-running": {"job_id": "job-running", "job_status": "RUNNING", "job_config_cid": "cid-config",
+                                "launcher": "node-B"}}
+        plugin = self._make_plugin(jobs, live={"job-running:node-B": {"progress": 40}})
+        plugin.r1fs = MagicMock()
+        plugin.stop_and_delete_job.configure_mock(**answer)
 
-    result = _purge_all_service(plugin)
+        result = _purge_all_service(plugin)
 
-    self.assertEqual(result["status"], "partial")
-    self.assertEqual(result["jobs_failed"], 1)
-    self.assertEqual(result["jobs_force_purged"], 0)
-    self.assertIn("job-foreign", plugin._hashes["test-instance"])
-    plugin.purge_job.assert_not_called()
-    plugin.stop_and_delete_job.assert_not_called()
-    plugin.r1fs.delete_file.assert_not_called()
+        self.assertEqual((result["status"], result["jobs_force_purged"]), ("partial", 0))
+        self.assertEqual(result["outcomes"][0]["outcome"], "refused")
+        self.assertEqual(plugin._hashes["test-instance"], jobs)
+        self.assertIn("job-running:node-B", plugin._hashes["test-instance:live"])
+        plugin.r1fs.delete_file.assert_not_called()
 
   def test_partial_status_preserves_state_no_force_purge(self):
     """status='partial' is the retry contract — state preserved, no force-purge."""
@@ -2442,6 +2445,36 @@ class TestPurgeAllJobs(unittest.TestCase):
     self.assertIn(submission_key, plugin._hashes[submission_hkey])
     plugin.r1fs.delete_file.assert_not_called()
 
+  def test_force_purge_deletes_recorded_children_and_clears_purge_progress(self):
+    from extensions.business.cybersec.red_mesh.services.control import _force_purge_job
+
+    jobs = {"job-bad": {"job_id": "job-bad", "job_status": "legacy"}}
+    plugin = self._make_plugin(jobs)
+    progress = {"job-bad": {"cids": ["cid-archive", "cid-child"], "deleted": ["cid-archive"]}}
+    plugin._hashes["test-instance:purge_progress"] = progress
+    plugin.chainstore_hget.side_effect = lambda *, hkey, key: plugin._hashes.get(hkey, {}).get(key)
+    plugin.r1fs = MagicMock()
+    plugin.r1fs.delete_file.return_value = True
+
+    _force_purge_job(plugin, "job-bad", jobs["job-bad"], [])
+
+    self.assertEqual({call.args[0] for call in plugin.r1fs.delete_file.call_args_list}, {"cid-child"})
+    self.assertEqual(progress, {})
+
+  def test_force_purge_keeps_purge_progress_when_a_recorded_child_fails(self):
+    from extensions.business.cybersec.red_mesh.services.control import _force_purge_job
+
+    jobs = {"job-bad": {"job_id": "job-bad", "job_status": "legacy"}}
+    plugin = self._make_plugin(jobs)
+    plugin._hashes["test-instance:purge_progress"] = {"job-bad": {"cids": ["cid-child"], "deleted": []}}
+    plugin.chainstore_hget.side_effect = lambda *, hkey, key: plugin._hashes.get(hkey, {}).get(key)
+    plugin.r1fs = MagicMock()
+    plugin.r1fs.delete_file.return_value = False
+
+    _force_purge_job(plugin, "job-bad", jobs["job-bad"], [])
+
+    self.assertIn("job-bad", plugin._hashes["test-instance:purge_progress"])
+
   def test_force_purge_clears_rows_after_relay_acknowledges_formal_cid_delete(self):
     Plugin = self._get_plugin_class()
     jobs = {"job-bad": {"job_id": "job-bad", "job_status": "legacy"}}
@@ -2482,7 +2515,7 @@ class TestPurgeAllJobs(unittest.TestCase):
       result = Plugin.purge_all_redmesh_data(plugin, request_actor={"account_id": "reader"},
                                              tenant_id="tn_7bd2f70d-0000-4000-8000-000000000002")
     self.assertEqual(result["status"], "error")
-    self.assertIn("confirm", result["message"].lower())
+    self.assertIn("confirm", result["detail"].lower())
     plugin.stop_and_delete_job.assert_not_called()
     # cstore untouched
     self.assertIn("job-1", plugin._hashes["test-instance"])
@@ -2993,6 +3026,37 @@ class TestPhase16ScanMetrics(unittest.TestCase):
     self.assertEqual(live_writes[-1]["report_cid"], "QmReport123")
     self.assertEqual(live_writes[-1]["finished"], True)
 
+  def test_close_job_stores_a_report_with_an_open_udp_port(self):
+    """I-286: R1FS writes JSON with sorted keys, so an integer TCP port key beside `161/udp` must still store."""
+    import json
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+
+    plugin = MagicMock()
+    plugin.cfg_instance_id = "test-instance"
+    plugin.ee_addr = "node-A"
+    plugin.global_shmem = {"location_data": {"ip": "203.0.113.5", "country_code": "ro"}}
+    worker = MagicMock()
+    worker.get_status.return_value = {"open_ports": [80], "service_info": {}, "scan_metrics": {}}
+    plugin.scan_jobs = {"job-1": {"t1": worker}}
+    plugin._get_aggregated_report = MagicMock(return_value={
+      "open_ports": [80], "service_info": {80: {"_service_info_http": {}}, "161/udp": {"_service_info_snmp": {}}},
+    })
+    plugin._merge_worker_metrics = PentesterApi01Plugin._merge_worker_metrics
+    stored = []
+    plugin.r1fs.add_json.side_effect = lambda data, show_logs=False: stored.append(
+      json.loads(json.dumps(data, sort_keys=True))) or "QmReport123"
+    job_specs = {"job_id": "job-1", "target": "10.0.0.1", "workers": {}}
+    plugin.chainstore_hget.return_value = job_specs
+    plugin._normalize_job_record = MagicMock(return_value=("job-1", job_specs))
+    plugin._get_job_config = MagicMock(return_value={"redact_credentials": False})
+    plugin._redact_report = MagicMock(side_effect=lambda r: r)
+
+    PentesterApi01Plugin._close_job(plugin, "job-1")
+
+    self.assertEqual(set(stored[0]["service_info"]), {"80", "161/udp"})
+    self.assertEqual(job_specs["workers"]["node-A"]["report_cid"], "QmReport123")
+
   def test_finalize_pass_attaches_pass_metrics(self):
     """16c: _maybe_finalize_pass merges node metrics into PassReport.scan_metrics."""
     mock_plugin_modules()
@@ -3069,7 +3133,6 @@ class TestPhase16ScanMetrics(unittest.TestCase):
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
     plugin._summarize_worker_findings = MagicMock(return_value=(0, {}, []))
     plugin._get_job_config = MagicMock(return_value={})
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._build_job_archive = MagicMock()
     plugin._clear_live_progress = MagicMock()
     plugin._emit_timeline_event = MagicMock()

@@ -6,6 +6,7 @@ from ratio1 import Session, Pipeline, Instance
 from naeural_core.business.base import BasePluginExecutor as BaseClass
 from extensions.business.mixins.chain_dist_merge_mixin import _ChainDistMergeMixin
 from extensions.business.mixins.chain_dist_split_mixin import _ChainDistSplitMixin
+from extensions.utils.runtime_dauth import runtime_dauth_credentials
 
 _CONFIG = {
   **BaseClass.CONFIG,
@@ -63,12 +64,21 @@ class BaseChainDistPlugin(BaseClass, _ChainDistSplitMixin, _ChainDistMergeMixin)
 
   def startup(self):
     super().startup()
-    
+
+    # Use the node's communication configuration without changing the shared snapshot.
+    shmem = self.global_shmem
+    config = shmem['config_communication']['PARAMS']
+    session_options = {}
+    if runtime_dauth_credentials is not None and runtime_dauth_credentials.get_dauth_credentials(shmem) is not None:
+      config = runtime_dauth_credentials.node_mqtt_parameters(shmem, config)  # Resolve just the stock password reference.
+      session_options = {"auto_configuration": False, "run_dauth": False}  # The node already authenticated its account.
+
     self._session = Session(
       name=f'{self.str_unique_identification}',
-      config=self.global_shmem['config_communication']['PARAMS'],
+      config=config,
       log=self.log,
-      bc_engine=self.global_shmem[self.ct.BLOCKCHAIN_MANAGER],
+      bc_engine=shmem[self.ct.BLOCKCHAIN_MANAGER],
+      **session_options,
     )
 
     self.__state_machine_name = "Chain Dist"

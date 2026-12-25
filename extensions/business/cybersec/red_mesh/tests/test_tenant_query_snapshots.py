@@ -200,7 +200,8 @@ class TestTenantQuerySnapshots(unittest.TestCase):
     job = {**self.job, "job_status": "FINALIZED", "job_cid": "archive", "pass_count": 2}
     result = query.list_network_jobs(self.owner, checked_jobs={"job-1": job})
     self.assertEqual(result["job-1"]["review"],
-                     {"review_status": "pending", "pass_nr": 2, "reviewer": "", "decided_at": ""})
+                     {"review_status": "pending", "pass_nr": 2, "reviewer": "", "decided_at": "",
+                      "reviewed": False, "reviewedAt": ""})
     self.assertEqual(self.owner.reads, [("jobs:report_review", "job-1:2")])
 
   def test_malformed_listing_projection_is_unavailable_not_partial(self):

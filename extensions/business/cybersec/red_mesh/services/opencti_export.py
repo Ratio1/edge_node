@@ -115,7 +115,7 @@ def _prepare_opencti_export(owner, job_id, pass_nr=None, *, checked_job=_UNSET):
   cfg = get_opencti_export_config(owner)
   config_error = _config_error(cfg)
   if config_error == "disabled":
-    return None, None, {"status": "disabled", "error": "OpenCTI export is disabled", "job_id": job_id}
+    return None, None, {"status": "disabled", "error": "opencti_export_disabled", "detail": "OpenCTI export is disabled", "job_id": job_id}
   if config_error:
     # When reached through _effect_operation the caller is already authorized, so recording the
     # failure is operator visibility. NOT yet true of push_to_opencti/publish_to_taxii, which still

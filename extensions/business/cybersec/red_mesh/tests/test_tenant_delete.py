@@ -5,11 +5,12 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .test_tenant_administration import FakeAdministrationStore
 from .contract_fixture import install_contract
 
-PDF = b"%PDF-1.7\n%fixture engagement agreement\n%%EOF\n"
+PDF = signed_variant("fixture engagement agreement")
 TENANCY_HKEY = '["redmesh","tenancy",1,"deployment"]'
 
 

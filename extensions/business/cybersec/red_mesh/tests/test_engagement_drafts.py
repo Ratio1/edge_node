@@ -11,14 +11,19 @@ from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administratio
   CstoreTenantAdministrationStore,
 )
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
+from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.tenancy.engagements import scope_of
+from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
+from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
+from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .contract_fixture import envelope
 from .test_tenant_drafts import (GENERATED_AT, PLAN, PNG, SCHEDULE_PDF, TENANCY_HKEY, _ActivationCase, ok, refused,
                                  snapshot_of)
 
-PACK_PDF = b"%PDF-1.7\n%fixture signed engagement pack\n%%EOF\n"
-GENERATED_PDF = b"%PDF-1.7\n%fixture generated engagement pack\n%%EOF\n"
+PACK_PDF = signed_variant("fixture signed engagement pack")
+# Signed bytes: the generated file is re-uploaded unchanged as the signed copy in some tests (same sha256).
+GENERATED_PDF = signed_variant("fixture generated engagement pack")
 NETWORK = {"kind": "network", "address": "192.0.2.10"}
 WEBAPP = {"kind": "webapp", "url": "https://app.example.com/", "allowedPathPrefix": "/"}
 MODEL = {"kind": "model", "adapter": "openai_compatible",
@@ -29,7 +34,7 @@ COMPLETE = {"display_name": " Q4 external ",
 LIST_KEYS = {"engagement_draft_id", "parent", "display_name", "assets_count", "document_state", "created_at",
              "updated_at", "contract_id", "supersedes"}
 # RM-252: an engagement pack's snapshot also names the contract it was printed for (`c_1` for a tenant draft's child).
-PACK_SNAPSHOT = snapshot_of(PLAN, contractId="c_1")
+PACK_SNAPSHOT = snapshot_of(PLAN, contractId="c_1", assets=[])
 SNAPSHOT_SHA256 = hashlib.sha256(PACK_SNAPSHOT.encode("utf-8")).hexdigest()
 
 
@@ -73,6 +78,17 @@ class _EngagementDraftCase(_ActivationCase):
   def pack_snapshot(self, engagement_draft_id, **extra):
     """The snapshot the Navigator sends: the draft's binding (`c_1` for none) and the nodes it holds now."""
     row = self.stored_child(engagement_draft_id)
+    # RM-277: the console names every held asset with its scope ("all" left out).
+    extra.setdefault("assets", [{"assetId": entry["asset_id"], **{
+      name: entry[key] for key, name in (("authorized_ports", "authorizedPorts"), ("authorized_tests", "authorizedTests"))
+      if entry.get(key, "all") != "all"},
+      # RM-281: the pack prints the value for every network or webapp asset, `allowed` included.
+      **({"credentialAttempts": entry.get("credential_attempts", "allowed")} if entry["kind"] != "model" else {}),
+      # RM-281 Phase 2: a webapp asset prints the flag, false when absent.
+      **({"allowUnauthenticated": entry.get("allow_unauthenticated", False)} if entry["kind"] == "webapp" else {})}
+      for entry in row.get("assets", [])])
+    if extra["assets"] is None:
+      del extra["assets"]  # a snapshot with no list at all
     parent = row["parent"]
     if "draft_id" in parent:
       return snapshot_of(self.stored(parent["draft_id"])["nodes"], contractId="c_1", **extra)
@@ -385,9 +401,10 @@ class TestEngagementDraftDocuments(_EngagementDraftCase):
 
   def test_a_wrong_file_is_document_invalid_and_an_empty_slot_is_not_found(self):
     engagement_draft_id = self.child(self.create()["draft_id"])["engagement_draft_id"]
-    for raw in (PNG, b""):
+    # RM-338: the signed pack must be a PDF, named as such; an empty file keeps `document_invalid`.
+    for raw, code in ((PNG, "document_type_not_pdf"), (b"", "document_invalid")):
       with self.subTest(raw=raw):
-        refused(self, self.upload_pack(engagement_draft_id, raw), 400, "document_invalid")
+        refused(self, self.upload_pack(engagement_draft_id, raw), 400, code)
     refused(self, self.plugin.upload_engagement_draft_document(self.actor, engagement_draft_id, "p.pdf", "not base64!"),
             400, "document_invalid")
     self.assertEqual(self.documents.puts, [])
@@ -628,6 +645,7 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     engagement_draft_id = self.ready_child(tenant_id)
     row = self.stored_child(engagement_draft_id)
     signed, generated = row["document"]["document"], row["document"]["generated"]
+    printed = self.pack_snapshot(engagement_draft_id)
     self.events.clear()
     result = ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id))
     engagement_id = "en_" + engagement_draft_id[4:]
@@ -640,13 +658,16 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     self.assertEqual((engagement["display_name"], engagement["valid_until"]),
                      ("Q4 external", "2026-10-31T00:00:00Z"))
     self.assertNotIn("allowed_run_modes", engagement)
+    # RM-338: the signed pack carries its signer into the engagement; the generated pack has none.
+    self.assertEqual(document_signer(self.documents, signed), verify_signed_pdf(PACK_PDF))
+    self.assertIsNone(document_signer(self.documents, generated))
     self.assertEqual(engagement["assets"], row["assets"])
     self.assertEqual(engagement["context"], row["context"])
     self.assertEqual(engagement["documents"], [
       {"document_id": "ed_1", **signed, "kind": "agreement", "title": "Engagement pack",
        "comment": "baseline sha256 " + generated["sha256"]},
       {"document_id": "ed_2", **{key: generated[key] for key in signed}, "kind": "other",
-       "title": "Generated engagement pack (unsigned)", "comment": "snapshot sha256 " + SNAPSHOT_SHA256}])
+       "title": "Generated engagement pack (unsigned)", "comment": "snapshot sha256 " + generated["snapshot_sha256"]}])
     self.assertEqual(self.events, [("engagement_created", {
       "tenant_id": tenant_id, "engagement_id": engagement_id, "engagement_hash": engagement["engagement_hash"],
       "actor": "creator"})])
@@ -661,8 +682,8 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
     # The baseline readers (RM-111, RM-068) find the snapshot in the second document's envelope.
     baseline = self.documents.get(engagement["documents"][1]["ref"])
     self.assertEqual((baseline["role"], baseline["snapshot"], baseline["engagement_draft_id"]),
-                     ("generated", PACK_SNAPSHOT, engagement_draft_id))
-    self.assertEqual(hashlib.sha256(baseline["snapshot"].encode("utf-8")).hexdigest(), SNAPSHOT_SHA256)
+                     ("generated", printed, engagement_draft_id))
+    self.assertEqual(hashlib.sha256(baseline["snapshot"].encode("utf-8")).hexdigest(), generated["snapshot_sha256"])
     self.assertEqual([item["engagement_draft_id"] for item in ok(self, self.plugin.list_engagement_drafts(self.actor, tenant_id))], [])
 
   def test_go_live_with_the_generated_file_as_the_signed_copy_binds_both(self):
@@ -714,16 +735,39 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
       refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 503, "unavailable")
     self.assertEqual(len(self.engagement_rows()), 1)
     self.assertIsNotNone(self.stored_child(engagement_draft_id))
-    self.assertEqual(self.events, [])
+    self.assertEqual([event for event, _ in self.events], ["engagement_created"])  # audited before the delete
     writes = len(self.store.writes)
     result = ok(self, self.plugin.activate_engagement_draft({"account_id": "other-sta"}, engagement_draft_id))
     self.assertEqual(result, {"engagementId": "en_" + engagement_draft_id[4:], "replayed": True})
     self.assertIsNone(self.stored_child(engagement_draft_id))
     self.assertEqual(len(self.engagement_rows()), 1)
-    # The replay only removed the row: one tombstone, no event.
+    # The replay removed the row (one tombstone); the anchors were written before the crash. Nothing audited again.
     self.assertEqual(len(self.store.writes), writes + 1)
-    self.assertEqual(self.events, [])
-    refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 404, "not_found")
+    self.assertIn(result["engagementId"], json.dumps(list(JobStateRepository(self.plugin).list_attest(tenant_id).values())))
+    self.assertEqual([event for event, _ in self.events], ["engagement_created"])
+    # a retry after the row is gone answers the same engagement, not 404, and still audits nothing
+    self.assertEqual(ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id)), result)
+    self.assertEqual([event for event, _ in self.events], ["engagement_created"])
+
+  def test_a_draft_id_that_never_existed_does_not_replay_a_direct_engagement_with_the_same_uuid(self):
+    _, tenant_id = self.active_tenant()
+    request_id = str(uuid4())
+    ok(self, self.plugin.create_engagement(self.actor, tenant_id, request_id, COMPLETE["display_name"],
+                                           COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+                                           [pick(self.asset_in(tenant_id))]))
+    refused(self, self.plugin.activate_engagement_draft(self.actor, "ted_" + request_id), 404, "not_found")
+
+  def test_a_direct_engagement_with_a_drafts_uuid_neither_locks_nor_replays_that_draft(self):
+    _, tenant_id = self.active_tenant()
+    engagement_draft_id = self.ready_child(tenant_id)
+    ok(self, self.plugin.create_engagement(self.actor, tenant_id, engagement_draft_id[4:], COMPLETE["display_name"],
+                                           COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+                                           [pick(self.asset_in(tenant_id))]))
+    ok(self, self.update_child(engagement_draft_id, {"display_name": "Still editable"}))
+    refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 409, "conflict")
+    self.assertIsNotNone(self.stored_child(engagement_draft_id))
+    engagement, = self.engagement_rows()
+    self.assertEqual(engagement["documents"], [])  # the direct engagement, not overwritten by the draft's
 
   def test_a_pack_uploader_must_hold_the_platform_role(self):
     _, tenant_id = self.active_tenant()
@@ -961,18 +1005,20 @@ class TestEngagementReplacement(_EngagementDraftCase):
                      [("third_party_consent", "Hosting consent"), ("other", "Scope notes")])
 
   def test_an_operator_file_titled_like_the_generated_pack_is_carried(self):
-    ref = ok(self, self.plugin.upload_engagement_document(
-      self.actor, self.tenant_id, "doc.pdf", base64.b64encode(NOTES_PDF).decode("ascii"), "other",
-      "Generated engagement pack (unsigned)", ""))["ref"]
-    signed = ok(self, self.plugin.upload_engagement_document(
-      self.actor, self.tenant_id, "doc.pdf", base64.b64encode(PACK_PDF).decode("ascii"), "agreement", "Signed", ""))["ref"]
-    old_id = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Look-alike", COMPLETE["valid_from"], COMPLETE["valid_until"],
-      COMPLETE["context"], [pick(self.asset_in(self.tenant_id))], [signed, ref]))["engagementId"]
+    from extensions.business.cybersec.red_mesh.tenancy.engagements import engagement_hash
+    # Titles are reserved on upload now, so the look-alike is a stored legacy engagement: no signed pack names
+    # its hash as a baseline, so the file is the operator's and is carried.
+    request_id = str(uuid4())
+    legacy = "en_" + request_id
+    documents = [dict(doc, title="Generated engagement pack (unsigned)") if doc["kind"] == "other" else dict(doc)
+                 for doc in self.old["documents"]]
+    row = {**{key: value for key, value in self.old.items() if key not in ("schemaVersion", "namespace", "kind", "ids")},
+           "engagement_id": legacy, "request_id": request_id, "documents": documents}
+    self.repo.put("engagement", self.tenant_id, legacy, record={**row, "engagement_hash": engagement_hash(row)})
     draft = ok(self, self.plugin.create_engagement_draft(self.actor, self.tenant_id, str(uuid4()), "Again",
-                                                         supersedes=old_id))
+                                                         supersedes=legacy))
     self.assertEqual([(doc["kind"], doc["title"]) for doc in draft["carried_documents"]],
-                     [("other", "Generated engagement pack (unsigned)")])
+                     [("third_party_consent", "Hosting consent"), ("other", "Generated engagement pack (unsigned)")])
 
   def test_carried_documents_can_be_removed_before_signing_and_their_files_stay(self):
     engagement_draft_id = self.replacement(sign=False)
@@ -1025,7 +1071,9 @@ class TestEngagementReplacement(_EngagementDraftCase):
     draft_id = self.child(parent)["engagement_draft_id"]
     self.fill(draft_id, assets=[pick(self.asset_in(parent)), pick(self.asset_in(parent, WEBAPP))])
     row = self.stored_child(draft_id)
-    row["assets"] = [{key: value for key, value in entry.items() if not key.startswith("authorized_")} for entry in row["assets"]]
+    # RM-300: an RM-251 row predates `allow_unauthenticated` too, so the copy drops the write-time default.
+    row["assets"] = [{key: value for key, value in entry.items() if not key.startswith("authorized_") and key != "allow_unauthenticated"}
+                     for entry in row["assets"]]
     row.update(authorized_ports=[[1, 1024]], authorized_tests=["web_discovery"])
     self.repo.put("engagement_draft", draft_id, record=row)
     read = ok(self, self.plugin.get_engagement_draft(self.actor, draft_id))
@@ -1101,7 +1149,7 @@ class TestEngagementReplacement(_EngagementDraftCase):
     stale = lambda: "item:engagement_pack_stale" in ok(
       self, self.plugin.get_engagement_draft(self.actor, draft_id))["completeness"]["missing"]
     for printed in (narrowed, [{"assetId": net, "authorizedTests": ["web_discovery"]}],
-                    [{"assetId": "ta_" + str(uuid4())}], []):
+                    [{"assetId": "ta_" + str(uuid4())}], [], None):
       refused(self, self.generate_pack_raw(draft_id, self.pack_snapshot(draft_id, assets=printed)), 409, "draft_changed")
     self.assertIsNone(self.stored_child(draft_id)["document"]["generated"])
     # The authorization refuses on its own, before any file is stored.
@@ -1146,6 +1194,176 @@ class TestEngagementReplacement(_EngagementDraftCase):
       row.pop(key, None)
     self.repo.put("engagement_draft", draft_id, record=row)
     self.assertTrue(stale())
+
+  def test_a_draft_names_credential_attempts_on_a_new_asset_and_keeps_a_held_value_unless_it_is_reset(self):
+    # RM-281.
+    parent = self.tenant_id
+    web = self.asset_in(parent, WEBAPP)
+    held = ok(self, self.update_child(self.child(parent)["engagement_draft_id"], {"assets": [
+      dict(pick(self.asset_in(parent)), credential_attempts="auth_only")]}))
+    draft_id = held["engagement_draft_id"]
+    self.assertEqual([entry.get("credential_attempts") for entry in held["assets"]], ["auth_only"])
+    # A new asset must name it (the held one need not); a model asset must not.
+    refused(self, self.update_child(draft_id, {"assets": [{"asset_id": self.asset_in(parent)}, {"asset_id": web}]}),
+            400, "credential_attempts_required")
+    refused(self, self.update_child(draft_id, {"assets": [
+      {"asset_id": self.asset_in(parent)}, dict(pick(self.asset_in(parent, MODEL)), credential_attempts="allowed")]}),
+            400, "credential_attempts_invalid")
+    kept = ok(self, self.update_child(draft_id, {"assets": [
+      {"asset_id": self.asset_in(parent)}, {"asset_id": web, "credential_attempts": "allowed"},
+      {"asset_id": self.asset_in(parent, MODEL)}]}))
+    self.assertEqual([entry.get("credential_attempts") for entry in kept["assets"]], ["auth_only", None, None])
+    # An explicit `allowed` resets a held `auth_only`; the stored form drops it.
+    reset = ok(self, self.update_child(draft_id, {"assets": [pick(self.asset_in(parent))]}))
+    self.assertNotIn("credential_attempts", reset["assets"][0])
+
+  def test_a_draft_with_an_allowed_asset_and_a_replace_copy_of_a_row_without_the_key_activate_and_print_allowed(self):
+    # RM-281: the Replace copy keeps the old row as it is (no key) and the activation never asks for one.
+    draft_id = self.replacement(sign=False)
+    copy = ok(self, self.plugin.get_engagement_draft(self.actor, draft_id))
+    self.assertNotIn("credential_attempts", copy["assets"][0])
+    self.fill(draft_id, assets=[{"asset_id": self.asset_in(self.tenant_id)}])
+    self.generate_pack(draft_id)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"], {self.asset_in(self.tenant_id): ["all", "all"]})
+    self.assertNotIn("item:engagement_pack_stale", ok(
+      self, self.plugin.get_engagement_draft(self.actor, draft_id))["completeness"]["missing"])
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertNotIn("credential_attempts", self.engagement("en_" + draft_id[4:])["assets"][0])
+    # A Replace copy of a row that holds `auth_only` keeps it, and the activation stores it.
+    keyed = ok(self, self.plugin.create_engagement(
+      self.actor, self.tenant_id, str(uuid4()), "Keyed", COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+      [dict(pick(self.asset_in(self.tenant_id, WEBAPP)), credential_attempts="auth_only")], []))["engagementId"]
+    again = ok(self, self.plugin.create_engagement_draft(
+      self.actor, self.tenant_id, str(uuid4()), "Keyed again", supersedes=keyed))["engagement_draft_id"]
+    self.assertEqual(ok(self, self.plugin.get_engagement_draft(self.actor, again))["assets"][0]["credential_attempts"], "auth_only")
+    self.fill(again, assets=[{"asset_id": self.asset_in(self.tenant_id, WEBAPP)}])
+    ok(self, self.upload_pack(again))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, again))
+    self.assertEqual(self.engagement("en_" + again[4:])["assets"][0]["credential_attempts"], "auth_only")
+
+  def test_rm300_a_replace_copy_of_a_webapp_row_without_allow_unauthenticated_keeps_it_absent(self):
+    # RM-300: the write-time default reaches a newly picked asset only; a re-issue keeps the held entry as it is.
+    web = self.asset_in(self.tenant_id, WEBAPP)
+    old = ok(self, self.plugin.create_engagement(
+      self.actor, self.tenant_id, str(uuid4()), "Unmarked", COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+      [dict(pick(web), allow_unauthenticated=False)], []))["engagementId"]
+    self.assertNotIn("allow_unauthenticated", self.engagement(old)["assets"][0])
+    draft_id = ok(self, self.plugin.create_engagement_draft(
+      self.actor, self.tenant_id, str(uuid4()), "Unmarked again", supersedes=old))["engagement_draft_id"]
+    self.assertNotIn("allow_unauthenticated", ok(self, self.plugin.get_engagement_draft(self.actor, draft_id))["assets"][0])
+    self.fill(draft_id, assets=[{"asset_id": web}])
+    self.assertNotIn("allow_unauthenticated", self.stored_child(draft_id)["assets"][0])
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertNotIn("allow_unauthenticated", self.engagement("en_" + draft_id[4:])["assets"][0])
+
+  def test_rm300_a_webapp_newly_picked_in_a_draft_allows_unauthenticated_through_the_pack_and_activation(self):
+    # RM-300: the write-time default reaches a draft pick too; an explicit false on the pick stores nothing.
+    web = self.asset_in(self.tenant_id, WEBAPP)
+    opted_out = self.child(self.tenant_id)["engagement_draft_id"]
+    self.fill(opted_out, assets=[dict(pick(web), allow_unauthenticated=False)])
+    self.assertNotIn("allow_unauthenticated", self.stored_child(opted_out)["assets"][0])
+    draft_id = self.child(self.tenant_id)["engagement_draft_id"]
+    self.fill(draft_id, assets=[pick(web)])
+    self.assertIs(self.stored_child(draft_id)["assets"][0]["allow_unauthenticated"], True)
+    # The pack must print `allowUnauthenticated: true`; one that prints false is `draft_changed`.
+    refused(self, self.generate_pack_raw(draft_id, self.pack_snapshot(draft_id, assets=[
+      {"assetId": web, "credentialAttempts": "allowed", "allowUnauthenticated": False}])), 409, "draft_changed")
+    snapshot = self.pack_snapshot(draft_id)
+    self.assertIn('"allowUnauthenticated":true', snapshot.replace(" ", ""))
+    self.generate_pack(draft_id, snapshot=snapshot)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"], {web: ["all", "all", {"allow_unauthenticated": True}]})
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertIs(self.engagement("en_" + draft_id[4:])["assets"][0]["allow_unauthenticated"], True)
+
+  def test_the_pack_scope_carries_the_key_as_a_third_element_and_a_pack_from_before_it_stays_valid(self):
+    # RM-281: `[ports, tests]` stays the shape for an asset without a non-default key.
+    parent = self.tenant_id
+    draft_id = self.child(parent)["engagement_draft_id"]
+    net = self.asset_in(parent)
+    self.fill(draft_id, assets=[pick(net)])
+    stale = lambda: "item:engagement_pack_stale" in ok(
+      self, self.plugin.get_engagement_draft(self.actor, draft_id))["completeness"]["missing"]
+    # A pack generated at 448b9fe: scope `[ports, tests]`, no key printed.
+    self.generate_pack(draft_id, snapshot=self.pack_snapshot(draft_id, assets=[{"assetId": net}]))
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"], {net: ["all", "all"]})
+    self.assertFalse(stale())
+    # A printed `allowed` reads as absent, and a changed key makes the pack stale.
+    self.generate_pack(draft_id, snapshot=self.pack_snapshot(draft_id, assets=[{"assetId": net, "credentialAttempts": "allowed"}]))
+    self.assertFalse(stale())
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(net), credential_attempts="auth_only")]}))
+    self.assertTrue(stale())
+    # An `auth_only` asset whose pack omits the key, or prints another, is `draft_changed`.
+    for printed in ({"assetId": net}, {"assetId": net, "credentialAttempts": "allowed"}):
+      refused(self, self.generate_pack_raw(draft_id, self.pack_snapshot(draft_id, assets=[printed])), 409, "draft_changed")
+    self.generate_pack(draft_id)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"], {net: ["all", "all", {"credential_attempts": "auth_only"}]})
+    self.assertFalse(stale())
+
+  def test_the_pack_scope_holds_allow_unauthenticated_beside_the_other_key_and_a_pack_at_the_phase_1_version_is_not_stale(self):
+    # RM-281 Phase 2: the key joins the third element only when true; a webapp pack that prints false reads as absent.
+    parent = self.tenant_id
+    draft_id = self.child(parent)["engagement_draft_id"]
+    web = self.asset_in(parent, WEBAPP)
+    self.fill(draft_id, assets=[dict(pick(web), allow_unauthenticated=False)])  # RM-300: opt out of the default
+    stale = lambda: "item:engagement_pack_stale" in ok(
+      self, self.plugin.get_engagement_draft(self.actor, draft_id))["completeness"]["missing"]
+    # A pack from Phase 1 prints no `allowUnauthenticated`; one from this phase prints false.
+    for printed in ({"assetId": web, "credentialAttempts": "allowed"},
+                    {"assetId": web, "credentialAttempts": "allowed", "allowUnauthenticated": False}):
+      self.generate_pack(draft_id, snapshot=self.pack_snapshot(draft_id, assets=[printed]))
+      self.assertEqual(self.stored_child(draft_id)["pack_scope"], {web: ["all", "all"]})
+      self.assertFalse(stale())
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), allow_unauthenticated=True)]}))
+    self.assertTrue(stale())
+    refused(self, self.generate_pack_raw(draft_id, self.pack_snapshot(draft_id, assets=[
+      {"assetId": web, "credentialAttempts": "allowed"}])), 409, "draft_changed")
+    self.generate_pack(draft_id)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"], {web: ["all", "all", {"allow_unauthenticated": True}]})
+    self.assertFalse(stale())
+    # A held `true` stays when the request does not name it, and `false` clears it.
+    held = ok(self, self.update_child(draft_id, {"assets": [{"asset_id": web}]}))
+    self.assertIs(held["assets"][0]["allow_unauthenticated"], True)
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), allow_unauthenticated=False)]}))
+    self.assertNotIn("allow_unauthenticated", self.stored_child(draft_id)["assets"][0])
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), allow_unauthenticated=True)]}))
+    ok(self, self.update_child(draft_id, {"assets": [dict(pick(web), credential_attempts="auth_only")]}))
+    self.generate_pack(draft_id)
+    self.assertEqual(self.stored_child(draft_id)["pack_scope"],
+                     {web: ["all", "all", {"credential_attempts": "auth_only", "allow_unauthenticated": True}]})
+    ok(self, self.upload_pack(draft_id))
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    self.assertIs(self.engagement("en_" + draft_id[4:])["assets"][0]["allow_unauthenticated"], True)
+
+  def test_a_draft_refuses_allow_unauthenticated_on_a_network_or_model_asset(self):
+    # RM-281 Phase 2.
+    parent = self.tenant_id
+    draft_id = self.child(parent)["engagement_draft_id"]
+    for kind in (NETWORK, MODEL):
+      refused(self, self.update_child(draft_id, {"assets": [
+        dict(pick(self.asset_in(parent, kind)), allow_unauthenticated=True)]}), 400, "allow_unauthenticated_invalid")
+
+  def test_a_draft_with_a_pack_generated_or_signed_at_448b9fe_is_not_stale_and_activates(self):
+    # RM-281: the old pack scope (`[ports, tests]`, no key) is what an unchanged `allowed` asset prints.
+    for signed in (False, True):
+      with self.subTest(signed=signed):
+        parent = self.tenant_id
+        draft_id = self.child(parent)["engagement_draft_id"]
+        net = self.asset_in(parent)
+        self.fill(draft_id, assets=[pick(net)])
+        self.generate_pack(draft_id, snapshot=self.pack_snapshot(draft_id, assets=[{"assetId": net}]))
+        if signed:
+          ok(self, self.upload_pack(draft_id))
+        completeness = ok(self, self.plugin.get_engagement_draft(self.actor, draft_id))["completeness"]
+        self.assertNotIn("item:engagement_pack_stale", completeness["missing"])
+        # A generated pack still needs the signed copy; a signed one is complete.
+        self.assertEqual(completeness["complete"], signed)
+        if not signed:
+          ok(self, self.upload_pack(draft_id))
+        ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+        self.assertNotIn("credential_attempts", self.engagement("en_" + draft_id[4:])["assets"][0])
 
   def test_a_replacement_whose_documents_would_exceed_the_limit_is_refused_at_create(self):
     from extensions.business.cybersec.red_mesh.tenancy import administration
@@ -1223,7 +1441,15 @@ class TestEngagementReplacement(_EngagementDraftCase):
     self.assertEqual([(event, details["engagement_id"]) for event, details in self.events],
                      [("engagement_revoked", self.old_id)])
 
-  def test_a_crash_before_the_draft_delete_is_audited_by_the_replay(self):
+  def test_an_activation_takes_its_times_from_the_draft_row_so_every_writer_stamps_the_same(self):
+    engagement_draft_id = self.replacement()
+    stamped = self.stored_child(engagement_draft_id)["updated_at"]
+    ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id, revoke_superseded=True))
+    new = self.engagement("en_" + engagement_draft_id[4:])
+    # the anchored times (activation, the revoke of the replaced one) come from stored rows, not a writer's clock
+    self.assertEqual((new["created_at"], self.engagement(self.old_id)["revoked_at"]), (stamped, stamped))
+
+  def test_a_crash_before_the_draft_delete_is_audited_by_the_call_that_crashed(self):
     engagement_draft_id = self.replacement()
     new_id = "en_" + engagement_draft_id[4:]
     real_delete = CstoreTenantAdministrationStore.delete
@@ -1236,10 +1462,12 @@ class TestEngagementReplacement(_EngagementDraftCase):
     with patch.object(CstoreTenantAdministrationStore, "delete", delete):
       refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id, revoke_superseded=True),
               503, "unavailable")
-    self.assertEqual((self.read(self.old_id)["active"], self.events), (False, []))
+    audited = [(event, details["engagement_id"], details.get("reason")) for event, details in self.events]
+    # The change is audited before the draft delete; the replay that finishes it audits nothing again.
+    self.assertEqual((self.read(self.old_id)["active"], audited), (False, [
+      ("engagement_created", new_id, None), ("engagement_revoked", self.old_id, "Replaced by " + new_id)]))
     ok(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id))
-    self.assertEqual([(event, details["engagement_id"], details.get("reason")) for event, details in self.events],
-                     [("engagement_revoked", self.old_id, "Replaced by " + new_id)])
+    self.assertEqual([event for event, _ in self.events[len(audited):]], [])
 
   def test_a_revoke_that_lands_before_the_link_write_is_kept(self):
     engagement_draft_id = self.replacement()

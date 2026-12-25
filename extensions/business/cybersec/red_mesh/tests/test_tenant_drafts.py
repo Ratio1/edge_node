@@ -11,12 +11,15 @@ from extensions.business.cybersec.red_mesh.tenancy.adapters.cstore_administratio
   CstoreTenantAdministrationStore,
 )
 from extensions.business.cybersec.red_mesh.tenancy.ports import TenantStoreError
-from .contract_fixture import CONTRACT_PDF, CONTRACT_SHA256, FakeDocumentStore, contract_b64, legal_dto
+from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
+from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
+from .signed_pdf_fixture import signed_variant
+from .contract_fixture import CONTRACT_PDF, CONTRACT_SHA256, FakeDocumentStore, contract_b64, install_attestation, legal_dto
 from .test_tenant_administration import FakeAdministrationStore
 
 TENANCY_HKEY = '["redmesh","tenancy",1,"deployment"]'
 PNG = b"\x89PNG\r\n\x1a\nnot a contract"
-SCHEDULE_PDF = b"%PDF-1.7\n%fixture data handling schedule\n%%EOF\n"
+SCHEDULE_PDF = signed_variant("fixture data handling schedule")
 GENERATED_PDF = b"%PDF-1.7\n%fixture generated tenant pack\n%%EOF\n"
 LEGAL = {"name": "Example Holdings SRL", "registration_id": "RO12345678",
          "signer_name": "Ana Pop", "signer_role": "Director"}
@@ -80,6 +83,7 @@ class _DraftCase(unittest.TestCase):
     self.actor = {"account_id": "creator"}
     # RM-127: activation assigns the contract's nodes, which must be configured peers.
     self.plugin.cfg_chainstore_peers = ["Node-A", "Node-B", "Node-C"]
+    install_attestation(self.plugin)  # RM-339: activations and lifecycle calls queue their anchors
 
   # -- helpers ----------------------------------------------------------------------------------
 
@@ -461,14 +465,14 @@ class TestDraftDocuments(_DraftCase):
       seen.append((ref, self.stored(draft_id)["items"]["contract"]["document"]["ref"]))
       delete(ref)
     self.documents.delete = observed_delete
-    item = ok(self, self.upload(draft_id, raw=b"%PDF-1.7\n%second copy\n%%EOF\n"))["items"]["contract"]
+    item = ok(self, self.upload(draft_id, raw=signed_variant("second copy")))["items"]["contract"]
     self.assertEqual(item["document"]["ref"], "doc-2")
     self.assertEqual((item["state"], item["effective_from"]), ("signed", "2026-11-01"))
     self.assertEqual(seen, [(first, "doc-2")])
     self.assertNotIn(first, self.documents.envelopes)
 
   def test_the_generated_bytes_may_be_uploaded_as_the_signed_copy(self):
-    # RM-128: the generated file may be signed and re-uploaded unchanged; the slot binds it.
+    # RM-128: the generated file, once signed, may be re-uploaded; the slot binds it (the fixture stands in with signed bytes).
     draft_id = self.create()["draft_id"]
     row = self.stored(draft_id)
     row["items"]["contract"]["generated"] = {
@@ -488,9 +492,11 @@ class TestDraftDocuments(_DraftCase):
     draft_id = self.create()["draft_id"]
     for kind, code in (("contract", "contract_invalid"), ("framework_agreement", "document_invalid"),
                        ("data_handling", "document_invalid")):
-      for raw in (PNG, b""):
+      # RM-338: an agreement slot names an image as such; an empty file keeps the slot code.
+      image_code = "document_type_not_pdf" if kind != "data_handling" else code
+      for raw, expected in ((PNG, image_code), (b"", code)):
         with self.subTest(kind=kind, raw=raw):
-          refused(self, self.upload(draft_id, kind, raw), 400, code)
+          refused(self, self.upload(draft_id, kind, raw), 400, expected)
       refused(self, self.plugin.upload_tenant_draft_document(self.actor, draft_id, kind, "c.pdf", "not base64!"),
               400, code)
     self.assertEqual(self.documents.puts, [])
@@ -643,7 +649,7 @@ class TestDraftLockAndMissingFiles(_DraftCase):
     logged = []
     self.plugin.P = lambda message, **kwargs: logged.append((message, kwargs.get("color")))
     self.documents.fail_delete = {"doc-1"}
-    item = ok(self, self.upload(draft_id, raw=b"%PDF-1.7\n%second copy\n%%EOF\n"))["items"]["contract"]
+    item = ok(self, self.upload(draft_id, raw=signed_variant("second copy")))["items"]["contract"]
     self.assertEqual(item["document"]["ref"], "doc-2")
     self.assertEqual(len(logged), 1)
     message, color = logged[0]
@@ -803,7 +809,7 @@ class _ActivationCase(_DraftCase):
     ok(self, self.upload(draft_id, actor=uploader))
     if not combined:
       ok(self, self.update(draft_id, {"items": {"framework_agreement": {"effective_from": "2026-11-01"}}}))
-      ok(self, self.upload(draft_id, "framework_agreement", b"%PDF-1.7\n%agreement\n%%EOF\n", actor=uploader))
+      ok(self, self.upload(draft_id, "framework_agreement", signed_variant("agreement"), actor=uploader))
       ok(self, self.upload(draft_id, "data_handling", SCHEDULE_PDF, actor=uploader))
     return draft_id
 
@@ -858,7 +864,8 @@ class TestDraftActivation(_ActivationCase):
                      "active")
     contract = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id))
     self.assertEqual(contract["compliance_types"], ["cra", "nis2"])
-    self.assertEqual(contract["framework_agreement"], draft["items"]["framework_agreement"]["document"])
+    self.assertEqual({k: v for k, v in contract["framework_agreement"].items() if k != "attestation"},  # RM-339
+                     draft["items"]["framework_agreement"]["document"])
     downloaded = ok(self, self.plugin.download_tenant_document(self.actor, tenant_id, "data_handling"))
     self.assertEqual(downloaded["sha256"], hashlib.sha256(SCHEDULE_PDF).hexdigest())
     refused(self, self.plugin.download_tenant_document(self.actor, tenant_id, "other"), 400, "invalid_request")
@@ -1187,6 +1194,8 @@ class TestPartyBlockAndBaseline(_ActivationCase):
     receipt, = self.rows("receipt")
     tenant, = self.rows("tenant")
     self.assertEqual((receipt["legal"], tenant["legal"]), ({**LEGAL, **PARTY}, {**LEGAL, **PARTY}))
+    # RM-338: the signer recorded at upload is read back from the bound contract's envelope after activation.
+    self.assertEqual(document_signer(self.documents, tenant["contract"]), verify_signed_pdf(CONTRACT_PDF))
     tenant_id = self.finish(draft_id, request_id)
     self.assertEqual(ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id))["legal"], {**LEGAL, **PARTY})
     # Bound as the four fields: a tenant whose party block differs from its receipt's fails closed.

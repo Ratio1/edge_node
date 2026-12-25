@@ -19,7 +19,7 @@ OPENAI_COMPATIBLE_EVALUATOR_METHODS = {
 
 
 def _validation_error(message: str, *, error_class=None):
-  result = {"error": "validation_error", "message": message}
+  result = {"error": "validation_error", "detail": message}
   if error_class:
     result["error_class"] = error_class
   return result

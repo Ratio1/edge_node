@@ -7,21 +7,26 @@ import ftplib
 import requests
 import ssl
 from datetime import datetime
+from urllib.parse import urlparse
 
 import paramiko
 
 from ...constants import AUTH_SKIPPED
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import (
-  BANNER_NOT_ASSESSABLE, NOT_APPLICABLE_BEHAVIOUR_CLEARED, check_cves, clear_cve, confirm_cve, parse_distro_package, probe_cve_fields,
+  BANNER_NOT_ASSESSABLE, NOT_APPLICABLE_BEHAVIOUR_CLEARED, check_cves, clear_cve, confirm_cve, parse_distro_package, probe_cve_fields, product_cves,
   withdraw_not_applicable,
 )
 from ...models.finding_schema import (
   AUTHENTICATED_ACTION_ATTEMPTED, AUTHENTICATED_ACTION_PERFORMED,
 )
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
-from ._base import _ServiceProbeBase
+from ._base import AUTH_ONLY_SKIPPED, _ServiceProbeBase
+from ..web.discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
+
+SSH_AUTH_METHODS_SKIPPED = AUTH_ONLY_SKIPPED  # raw `auth_methods_skipped` value when no USERAUTH request is sent
 
 
 CONTROL_REJECTED = "rejected"
@@ -362,6 +367,16 @@ def _ssh_terrapin(kexinit):
   return False, "KEXINIT offers neither chacha20-poly1305 nor a CBC cipher with an -etm MAC"
 
 
+def _auth_before_tls_finding(title, protocol, command, evidence):
+  """The finding for a mail service that lists a cleartext login in its plain-text capability reply while it offers TLS."""
+  return Finding(
+    severity=Severity.MEDIUM, cvss_vector=V.WEAK_TRANSPORT, title=title,
+    description=f"A {protocol} client can log in before the connection is encrypted: the server offers {command} but "
+                "does not require it before authentication, so credentials can cross the network in cleartext.",
+    evidence=evidence, remediation=f"Hide the authentication mechanisms until {command} has completed (disable plaintext auth).",
+    owasp_id="A02:2021", cwe_id="CWE-319", confidence="certain")
+
+
 def _smtp_banner_verdict(mta, ehlo_features):
   """`(verified, why)` for an SMTP banner from the EHLO reply lines. Only judged when an EHLO 250 reply was read.
 
@@ -377,8 +392,50 @@ def _smtp_banner_verdict(mta, ehlo_features):
   return True, ""
 
 
+def _location_origin(location):
+  """RM-266: `scheme://host:port` of a Location header, or None; userinfo, path, query and fragment are dropped."""
+  try:
+    parsed = urlparse(location)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+      return None
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    return f"{parsed.scheme}://{host}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}"
+  except ValueError:
+    return None
+
+
 class _ServiceCommonMixin(_ServiceProbeBase):
   """HTTP, FTP, SSH, SMTP, Telnet and Rsync service probes."""
+
+  def _record_web_root(self, port, url, resp, first=None):
+    """RM-265: facts for the host-level "HTTP without redirect to HTTPS" rule, from a GET already sent.
+
+    `location_scheme` is read only from a 3xx first answer (a Location on a 200 redirects nothing);
+    `same_host` is False when the redirect chain ended on another host. `first` is the first hop captured by a
+    response hook, for a GET that raised after the redirect (`resp` None). RM-266: `location` keeps only
+    `scheme://host:port` of the Location. Never raises: a bad response leaves the probe as it was.
+    """
+    try:
+      meta = (getattr(self, "state", None) or {}).get("scan_metadata")
+      if meta is None:
+        return
+      history = resp.history if resp is not None and isinstance(resp.history, (list, tuple)) else ()
+      first = first or (history[0] if history else resp)
+      location = str(first.headers.get("Location") or "") if 300 <= first.status_code < 400 else ""
+      final_url = urlparse(str(resp.url)) if resp is not None else None
+      meta.setdefault("web_root", {}).setdefault(port, {}).update({
+        "url": url,
+        "status": first.status_code,
+        "location_scheme": (urlparse(location).scheme.lower() or None) if location else None,
+        "location": _location_origin(location),  # RM-266: names the https port a redirect points to
+        "final_status": resp.status_code if resp is not None else None,
+        "final_scheme": (final_url.scheme.lower() or None) if final_url else None,
+        "same_host": final_url.hostname == urlparse(url).hostname if final_url else None,
+        "empty": not bytes(resp.content or b"").strip() if resp is not None else None,
+        "catch_all": None,
+      })
+    except Exception as exc:
+      self.P(f"web_root facts not recorded for port {port}: {type(exc).__name__}", color='y')
 
   @register_probe(
     display_name="HTTP service detection",
@@ -411,8 +468,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     import re as _re
 
     findings = []
-    scheme = "https" if port in (443, 8443) else "http"
-    url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    url = web_base_url(target, port, scheme)
 
     result = {
       "banner": None,
@@ -423,11 +480,16 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     }
 
     # --- 1. GET request — banner, server, title, tech fingerprint ---
+    resp, first_hop = None, []
     try:
       self.P(f"Fetching {url} for banner...")
       ua = getattr(self, 'scanner_user_agent', '')
       headers = {'User-Agent': ua} if ua else {}
-      resp = requests.get(url, timeout=self._target_timeout(5), verify=False, allow_redirects=True, headers=headers)
+      resp = requests.get(url, timeout=self._target_timeout(5), verify=False, allow_redirects=True, headers=headers,
+                          hooks={"response": [lambda r, *a, **kw: first_hop.append(r) if not first_hop else None]})  # RM-266: first answer survives a failing redirect target
+
+      if scheme == "http":
+        self._record_web_root(port, url, resp)
 
       result["banner"] = f"HTTP {resp.status_code} {resp.reason}"
       result["server"] = resp.headers.get("Server")
@@ -479,6 +541,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       result["technologies"] = techs
 
     except Exception as e:
+      if scheme == "http" and first_hop and resp is None:
+        self._record_web_root(port, url, None, first=first_hop[0])
       # HTTP library failed (e.g. empty reply, connection reset).
       # Fall back to raw socket probe — try HTTP/1.0 without Host header
       # (some servers like nginx drop requests with unrecognized Host values).
@@ -562,11 +626,17 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     # that 200s a random path they prove nothing and are withheld like the web
     # phase's bare-200 checks. The canary is memoised, so the web phase reuses
     # this verdict (job 6d342bab had PUT/DELETE HIGH and "certain" on port 80).
-    methods = ("TRACE", "PUT", "DELETE")
+    # RM-164: PUT and DELETE are off under roe_strict (intrusive); TRACE stays.
+    methods = ("TRACE",) if getattr(self, "roe_strict", False) else ("TRACE", "PUT", "DELETE")
     dangerous = []
     statuses = {}
+    attempted = {}
     host_is_catch_all = getattr(self, "_host_is_catch_all", None)
-    if host_is_catch_all is not None and host_is_catch_all(url):
+    catch_all = host_is_catch_all(url) if host_is_catch_all is not None else None
+    _root = (((getattr(self, "state", None) or {}).get("scan_metadata") or {}).get("web_root") or {}).get(port)
+    if _root is not None:
+      _root["catch_all"] = None if catch_all is None else bool(catch_all)
+    if catch_all:
       for method in methods:
         self._withhold_on_catch_all(url, "_service_info_http", f"{method} /")
       result["dangerous_methods_withheld"] = "catch_all"
@@ -574,6 +644,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       for method in methods:
         try:
           r = requests.request(method, url, timeout=self._target_timeout(3), verify=False)
+          attempted[method] = r.status_code
           if r.status_code < 400:
             dangerous.append(method)
             statuses[method] = r.status_code
@@ -598,30 +669,39 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         cwe_id="CWE-693",
         confidence="tentative",
       ))
-    if "PUT" in dangerous:
-      findings.append(Finding(
-        severity=Severity.HIGH,
-        cvss_vector=V.UNAUTHENTICATED_WRITE,
-        title="HTTP PUT method enabled (potential unauthorized file upload).",
-        description="The server accepted a PUT request below status 400. Corroborate with the OPTIONS Allow header (_web_test_http_methods) or a manual upload test before treating it as writable.",
-        evidence=_status_only("PUT"),
-        remediation="Disable the PUT method or restrict it to authenticated users.",
-        owasp_id="A01:2021",
-        cwe_id="CWE-749",
-        confidence="tentative",
-      ))
-    if "DELETE" in dangerous:
-      findings.append(Finding(
-        severity=Severity.HIGH,
-        cvss_vector=V.UNAUTHENTICATED_WRITE,
-        title="HTTP DELETE method enabled (potential unauthorized file deletion).",
-        description="The server accepted a DELETE request below status 400. Corroborate with the OPTIONS Allow header (_web_test_http_methods) or a manual test before treating it as destructive.",
-        evidence=_status_only("DELETE"),
-        remediation="Disable the DELETE method or restrict it to authenticated users.",
-        owasp_id="A01:2021",
-        cwe_id="CWE-749",
-        confidence="tentative",
-      ))
+    # RM-269: no probe sends a body, so a write is never verified and PUT/DELETE
+    # are never HIGH. A verb is raised only when OPTIONS `Allow` lists it and a
+    # bogus-verb canary is refused; a bare status proves nothing and is withheld.
+    if any(m in attempted for m in ("PUT", "DELETE")):
+      allow = self._http_allow_probe(url)
+      withheld = {}
+      for method in ("PUT", "DELETE"):
+        if method not in attempted:
+          continue
+        if method not in allow["allow"] or not allow["canary_refused"]:
+          if attempted[method] < 400:
+            withheld[method] = "allow_not_listed" if method not in allow["allow"] else "canary_accepted"
+          continue
+        accepted = attempted[method] < 400
+        what = "file upload" if method == "PUT" else "file deletion"
+        findings.append(Finding(
+          severity=Severity.MEDIUM,
+          title=f"HTTP {method} method advertised" + (" and accepted" if accepted else ""),
+          description=(
+            f"Server advertises and accepts {method}; no write was verified. "
+            if accepted else f"Server advertises {method} in OPTIONS Allow but the {method} request was refused. "
+          ) + f"Corroborate manually before treating it as {what}.",
+          evidence=(
+            f"OPTIONS Allow lists {method}; {method} {url} returned HTTP {attempted[method]}; "
+            "a bogus-verb canary was refused; no body sent, no write verified."
+          ),
+          remediation=f"Disable the {method} method or restrict it to authenticated users.",
+          owasp_id="A05:2021",
+          cwe_id="CWE-749",
+          confidence="firm",
+        ))
+      if withheld:
+        result["dangerous_methods_withheld"] = withheld
 
     return probe_result(raw_data=result, findings=findings)
 
@@ -737,7 +817,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
           findings += check_cves("openssl", _ssl_m.group(1))
       findings.append(Finding(
         severity=Severity.INFO,
-        title=f"HTTPS service detected ({resp.status_code} {resp.reason})",
+        title=f"HTTPS service detected ({resp.status_code} {title_value(self, resp.reason)})",
         description=f"HTTPS service on {target}:{port}.",
         evidence=f"Server: {raw['server'] or 'not disclosed'}",
         confidence="certain",
@@ -785,10 +865,12 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     dict or None
       Structured findings, or None if no Basic Auth detected.
     """
+    if getattr(self, "credential_attempts", "allowed") == "auth_only":  # RM-164: also when called directly
+      return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)}, findings=[])
     findings = []
     raw = {"basic_auth_detected": False, "tested": 0, "accepted": []}
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # Probe / and /admin for 401 + Basic auth
     auth_url = None
@@ -942,6 +1024,8 @@ class _ServiceCommonMixin(_ServiceProbeBase):
 
     # --- 2. Anonymous login ---
     try:
+      if not getattr(self, "_guest_sessions_allowed", lambda: True)():
+        raise PermissionError("RM-164: no anonymous login under credential_attempts auth_only")
       resp = ftp.login()
       result["anonymous_access"] = True
       findings.append(Finding(
@@ -998,7 +1082,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
                 self._emit_metadata("internal_ips", {"ip": pasv_ip, "source": f"ftp_pasv:{port}"})
                 findings.append(Finding(
                   severity=Severity.MEDIUM,
-                  title=f"FTP PASV leaks internal IP: {pasv_ip}",
+                  title=f"FTP PASV leaks internal IP: {title_value(self, pasv_ip)}",
                   description=f"PASV response reveals RFC1918 address {pasv_ip}, different from target {target}.",
                   evidence=f"PASV response: {pasv_resp}",
                   remediation="Configure FTP passive address masquerading to use the public IP.",
@@ -1114,15 +1198,14 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       result["arbitrary_credentials_accepted"] = f"{ruser}:{rpass}"
       control = CONTROL_ACCEPTED
       findings.append(Finding(
-        severity=Severity.CRITICAL,
-        cvss_vector=V.UNAUTHENTICATED_READ_WRITE,
-        title="FTP accepts arbitrary credentials",
-        description="Random credentials were accepted, indicating a dangerous misconfiguration or deceptive service.",
+        severity=Severity.MEDIUM,
+        title="FTP accepts arbitrary credentials (possible deceptive responder)",
+        description="Random credentials were accepted. This is consistent with a deceptive responder (honeypot) as well as a broken authentication check; no read, write or control was verified.",
         evidence="Randomly generated credentials were accepted by the FTP service.",
-        remediation="Investigate immediately — authentication is non-functional.",
+        remediation="Investigate why the service accepts any credentials; confirm whether it is a honeypot or a misconfiguration.",
         owasp_id="A07:2021",
         cwe_id="CWE-287",
-        confidence="certain",
+        confidence="tentative",
       ))
       try:
         ftp_rand.quit()
@@ -1197,19 +1280,23 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       return probe_error(target, port, "SSH", e)
 
     # --- 2. Auth method enumeration via paramiko Transport ---
-    try:
-      transport = paramiko.Transport((target, port))
-      transport.connect()
+    # `auth_none` is a USERAUTH request that sshd logs as a failed login: none under `auth_only` (I-283).
+    if not self._auth_exchange_allowed():
+      result["auth_methods_skipped"] = SSH_AUTH_METHODS_SKIPPED  # list stays empty: no method finding without a list
+    else:
       try:
-        transport.auth_none("")
-      except paramiko.BadAuthenticationType as e:
-        result["auth_methods"] = list(e.allowed_types)
-      except paramiko.AuthenticationException:
-        result["auth_methods"] = ["unknown"]
-      finally:
-        transport.close()
-    except Exception as e:
-      self.P(f"SSH auth enumeration failed on {target}:{port}: {e}", color='y')
+        transport = paramiko.Transport((target, port))
+        transport.connect()
+        try:
+          transport.auth_none("")
+        except paramiko.BadAuthenticationType as e:
+          result["auth_methods"] = list(e.allowed_types)
+        except paramiko.AuthenticationException:
+          result["auth_methods"] = ["unknown"]
+        finally:
+          transport.close()
+      except Exception as e:
+        self.P(f"SSH auth enumeration failed on {target}:{port}: {e}", color='y')
 
     if "password" in result["auth_methods"]:
       findings.append(Finding(
@@ -1274,15 +1361,14 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         result["arbitrary_credentials_accepted"] = f"{random_user}:{random_pass}"
         control = CONTROL_ACCEPTED
         findings.append(Finding(
-          severity=Severity.CRITICAL,
-          cvss_vector=V.UNAUTHENTICATED_FULL_CONTROL,
-          title="SSH accepts arbitrary credentials",
-          description="Random credentials were accepted, indicating a dangerous misconfiguration or deceptive service.",
+          severity=Severity.MEDIUM,
+          title="SSH accepts arbitrary credentials (possible deceptive responder)",
+          description="Random credentials were accepted. This is consistent with a deceptive responder (honeypot) as well as a broken authentication check; no read, write or control was verified.",
           evidence="Randomly generated credentials were accepted by the SSH service.",
-          remediation="Investigate immediately — authentication is non-functional.",
+          remediation="Investigate why the service accepts any credentials; confirm whether it is a honeypot or a misconfiguration.",
           owasp_id="A07:2021",
           cwe_id="CWE-287",
-          confidence="certain",
+          confidence="tentative",
         ))
         client.close()
       except paramiko.AuthenticationException:
@@ -1299,7 +1385,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
 
     # --- 5. Cipher/KEX audit, from the server's own KEXINIT ---
     kexinit = _ssh_read_kexinit(target, port, self._target_timeout(3))
-    cipher_findings, weak_labels = self._ssh_check_ciphers(target, port, kexinit)
+    cipher_findings, weak_labels = self._ssh_check_ciphers(target, port, kexinit, seen=result)
     findings += cipher_findings
     result["weak_algorithms"] = weak_labels
 
@@ -1408,11 +1494,12 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         return product, m.group(1)
     return None, None
 
-  def _ssh_check_ciphers(self, target, port, kexinit=None):
+  def _ssh_check_ciphers(self, target, port, kexinit=None, seen=None):
     """Audit SSH ciphers, KEX and host-key types from the server's KEXINIT; the RSA key size via paramiko.
 
     ``kexinit`` is `_ssh_read_kexinit`'s result. None: no cipher, KEX or DSA finding (paramiko's own preference
-    list is never a fallback: it describes the client).
+    list is never a fallback: it describes the client). RM-167: ``seen`` (a dict) receives the host key's
+    ``host_key_sha256``, the key the credentialed host audit of the same job trusts.
 
     Returns
     -------
@@ -1474,6 +1561,12 @@ class _ServiceCommonMixin(_ServiceProbeBase):
             weak_labels.append(f"rsa_key: {key_bits}-bit")
       except Exception:
         pass
+      if seen is not None and transport is not None:
+        try:
+          from ..host_audit.ssh import host_key_sha256
+          seen["host_key_sha256"] = host_key_sha256(transport.get_remote_server_key())
+        except Exception:
+          pass
 
       if transport is not None:
         transport.close()
@@ -1721,7 +1814,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"SMTP hostname leaks container ID: {hostname} (infrastructure disclosure).",
+          title=f"SMTP hostname leaks container ID: {title_value(self, hostname)} (infrastructure disclosure).",
           description="The EHLO response reveals a container ID or internal hostname.",
           evidence=f"Hostname: {hostname}",
           remediation="Configure the SMTP server to use a proper FQDN instead of the container ID.",
@@ -1734,7 +1827,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"SMTP hostname matches Kubernetes pod name pattern: {hostname}",
+          title=f"SMTP hostname matches Kubernetes pod name pattern: {title_value(self, hostname)}",
           description="The EHLO hostname resembles a Kubernetes pod name (deployment-replicaset-podid).",
           evidence=f"Hostname: {hostname}",
           remediation="Configure the SMTP server to use a proper FQDN instead of the pod name.",
@@ -1747,7 +1840,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"SMTP hostname uses cloud-internal DNS suffix: {hostname}",
+          title=f"SMTP hostname uses cloud-internal DNS suffix: {title_value(self, hostname)}",
           description="The EHLO hostname ends with '.internal', indicating AWS/GCP internal DNS.",
           evidence=f"Hostname: {hostname}",
           remediation="Configure the SMTP server to use a public FQDN instead of internal DNS.",
@@ -1778,8 +1871,12 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         confidence="certain",
       ))
 
-    # --- 4. AUTH without credentials ---
-    if result["auth_methods"]:
+    if starttls_supported and {m.upper() for m in result["auth_methods"]} & {"PLAIN", "LOGIN"}:  # plain EHLO reply only: no AUTH sent
+      findings.append(_auth_before_tls_finding("SMTP offers authentication before STARTTLS", "SMTP", "STARTTLS",
+                                               "The EHLO reply sent before STARTTLS lists a cleartext AUTH mechanism (PLAIN or LOGIN)."))
+
+    # --- 4. AUTH without credentials (RM-164: an auth exchange, never sent under `auth_only`) ---
+    if result["auth_methods"] and getattr(self, "credential_attempts", "allowed") != "auth_only":
       try:
         code, msg = smtp.docmd("AUTH LOGIN")
         if code == 235:
@@ -1797,7 +1894,13 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       except Exception:
         pass
 
-    # --- 5. Open relay test ---
+    # --- 5. Open relay test (RM-164: off under roe_strict, with step 6) ---
+    if getattr(self, "roe_strict", False):
+      try:
+        smtp.quit()
+      except Exception:
+        pass
+      return probe_result(raw_data=result, findings=findings)
     try:
       smtp.rset()
     except Exception:
@@ -1811,7 +1914,11 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       except Exception:
         smtp = None
 
-    if smtp:
+    # Mailpit is a mail catcher: it accepts every recipient and keeps the mail, so an accepted RCPT TO is no relay.
+    sink = "mailpit" if _re.match(r"220\s+\S+\s+Mailpit\b[^\r\n]*\bESMTP\b", banner_text) else None  # "220 <host> Mailpit ESMTP Service ready"
+    if sink:
+      result["smtp_sink"] = sink
+    if smtp and not sink:
       try:
         code_from, _ = smtp.docmd(f"MAIL FROM:<probe@{identity}>")
         if code_from == 250:
@@ -1859,6 +1966,102 @@ class _ServiceCommonMixin(_ServiceProbeBase):
 
     return probe_result(raw_data=result, findings=findings)
 
+  _MAIL_READ_CAP = 4096
+  # The only capability names kept in raw data; any other token (a vendor extension, a host name) is dropped.
+  _MAIL_KNOWN_CAPS = ("AUTH=LOGIN", "AUTH=PLAIN", "AUTH-RESP-CODE", "ENABLE", "ID", "IDLE", "IMAP4rev1", "IMAP4rev2",
+                      "LITERAL+", "LOGINDISABLED", "PIPELINING", "RESP-CODES", "SASL", "SASL-IR", "STARTTLS", "STLS",
+                      "TOP", "UIDL", "USER")
+  _DOVECOT_VERSION = _re.compile(r"Dovecot[^0-9\]\r\n]{0,24}?(\d+\.\d+(?:\.\d+)*)")
+  _IMAP_TAG_LINE = _re.compile(rb"(?:^|\r\n)a1 (?:OK|NO|BAD)")
+
+  def _mail_read(self, sock, deadline, finished):
+    """Bytes read until `finished(data)`, `_MAIL_READ_CAP` bytes or the deadline; a timeout or reset ends the read."""
+    data = b""
+    try:
+      while len(data) < self._MAIL_READ_CAP and not finished(data):
+        chunk = self._recv_by(sock, self._MAIL_READ_CAP - len(data), deadline)
+        if not chunk:
+          break
+        data += chunk
+    except OSError:
+      pass
+    return data
+
+  @register_probe(
+    display_name="IMAP / POP3 service detection",
+    description=(
+      "Reads the IMAP or POP3 greeting and sends one CAPABILITY (IMAP) or CAPA (POP3) command, never a login. "
+      "Names Dovecot only when the greeting and the capability reply agree; flags a cleartext login offered "
+      "before STARTTLS."
+    ),
+    category=CATEGORY_SERVICE_INFO,
+    default_cwe=(200, 319),
+    default_owasp=("A02:2021", "A05:2021"),
+    cvss_template="CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+  )
+  def _service_info_mail(self, target, port):  # default ports: 143 (IMAP), 110 (POP3)
+    """
+    Detect Dovecot and a cleartext login before STARTTLS on an IMAP or POP3 port.
+
+    Sends only `a1 CAPABILITY` and `a2 LOGOUT` (IMAP) or `CAPA` and `QUIT` (POP3): no LOGIN, USER, PASS, AUTHENTICATE
+    or STARTTLS. Each read is capped at 4096 bytes and bounded by one deadline.
+    """
+    raw, findings = {"banner": None}, []
+    deadline = self._deadline_in(self._target_timeout(8))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+      sock.settimeout(self._target_timeout(3))
+      sock.connect((target, port))
+      greeting = self._mail_read(sock, deadline, lambda data: b"\n" in data).decode("utf-8", errors="replace")
+      imap, pop3 = greeting.startswith("* OK"), greeting.startswith("+OK")
+      if not (imap or pop3):
+        return probe_result(raw_data=raw, findings=[])
+      raw["banner"] = "IMAP service" if imap else "POP3 service"  # constant: the greeting text is never kept
+      if imap:
+        sock.sendall(b"a1 CAPABILITY\r\n")
+        reply = self._mail_read(sock, deadline, lambda data: bool(self._IMAP_TAG_LINE.search(data)))
+        lines = reply.decode("utf-8", errors="replace").splitlines()
+        caps = next((line.split()[2:] for line in lines if line.upper().startswith("* CAPABILITY ")), [])
+        well_formed = any(line.startswith("a1 OK") for line in lines) and bool(caps)
+        sock.sendall(b"a2 LOGOUT\r\n")
+      else:
+        sock.sendall(b"CAPA\r\n")
+        reply = self._mail_read(sock, deadline, lambda data: data.endswith(b"\r\n.\r\n") or data.startswith(b"-ERR"))
+        lines = reply.decode("utf-8", errors="replace").splitlines()
+        well_formed = bool(lines) and lines[0].startswith("+OK") and lines[-1] == "."
+        caps = [line for line in lines[1:-1] if line] if well_formed else []
+        sock.sendall(b"QUIT\r\n")
+    except Exception as e:
+      return probe_error(target, port, "IMAP/POP3", e)
+    finally:
+      sock.close()
+    name, starttls = ("IMAP", "STARTTLS") if imap else ("POP3", "STLS")
+    upper = [cap.upper() for cap in caps]
+    seen = {token.upper() for cap in caps for token in cap.split()[:1 if pop3 else None]}
+    raw["capabilities"] = [name for name in self._MAIL_KNOWN_CAPS if name.upper() in seen]
+    if well_formed and "dovecot" in greeting.lower() and (
+        {"IMAP4REV1"} & set(upper) or {"RESP-CODES", "PIPELINING"} <= set(upper)):
+      match = self._DOVECOT_VERSION.search(greeting)
+      version = match.group(1) if match else ""
+      cve_data, cve_findings = product_cves("dovecot", version)
+      findings.append(Finding(
+        severity=Severity.LOW, cvss_vector=V.INFO_DISCLOSURE_LOW,
+        title=f"Dovecot {name} {title_value(self, version, 'version')} detected" if version else f"Dovecot {name} detected",
+        description=f"Dovecot answers as an {name} server on {target}:{port}.",
+        evidence=f"The {name} greeting names Dovecot and the capability reply is well formed.",
+        remediation="Keep Dovecot updated and do not expose it to untrusted networks.",
+        cwe_id="CWE-200", confidence="certain", product="dovecot", version=version, cve_data=cve_data))
+      findings += cve_findings
+    if imap:  # LOGIN works unless LOGINDISABLED is listed; AUTH=PLAIN and AUTH=LOGIN are cleartext too
+      cleartext = bool({"AUTH=PLAIN", "AUTH=LOGIN"} & set(upper)) or "LOGINDISABLED" not in upper
+    else:
+      cleartext = "USER" in upper or any(cap.startswith("SASL") and {"PLAIN", "LOGIN"} & set(cap.split()[1:]) for cap in upper)
+    if well_formed and starttls in upper and cleartext:
+      findings.append(_auth_before_tls_finding(
+        f"{name} offers authentication before {starttls}", name, starttls,
+        f"The {name} capability reply sent before {starttls} lists a cleartext login."))
+    return probe_result(raw_data=raw, findings=findings)
+
   @register_probe(
     display_name="Telnet service detection",
     description=(
@@ -1905,18 +2108,6 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       "system_info": None,
     }
 
-    findings.append(Finding(
-      severity=Severity.MEDIUM,
-      cvss_vector=V.WEAK_TRANSPORT,
-      title="Telnet service is running (unencrypted remote access).",
-      description="Telnet transmits all data including credentials in cleartext.",
-      evidence=f"Telnet port {port} is open on {target}.",
-      remediation="Replace Telnet with SSH for encrypted remote access.",
-      owasp_id="A02:2021",
-      cwe_id="CWE-319",
-      confidence="certain",
-    ))
-
     # --- 1. Banner grab + IAC negotiation parsing ---
     try:
       sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1938,7 +2129,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     i = 0
     text_parts = []
     while i < len(raw):
-      if raw[i] == 0xFF and i + 2 < len(raw):
+      if raw[i] == 0xFF and i + 2 < len(raw) and 250 <= raw[i + 1] <= 254:  # IAC SB/WILL/WONT/DO/DONT <option>
         cmd = cmd_names.get(raw[i + 1], f"CMD_{raw[i+1]}")
         opt = opt_names.get(raw[i + 2], f"OPT_{raw[i+2]}")
         iac_options.append(f"{cmd} {opt}")
@@ -1956,6 +2147,29 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     else:
       result["banner"] = "(no banner)"
     result["negotiation_options"] = iac_options
+
+    if banner_text or iac_options:
+      findings.append(Finding(
+        severity=Severity.MEDIUM,
+        cvss_vector=V.WEAK_TRANSPORT,
+        title="Telnet service is running (unencrypted remote access).",
+        description="Telnet transmits all data including credentials in cleartext.",
+        evidence=f"Telnet port {port} is open on {target}.",
+        remediation="Replace Telnet with SSH for encrypted remote access.",
+        owasp_id="A02:2021",
+        cwe_id="CWE-319",
+        confidence="certain",
+      ))
+    else:
+      findings.append(Finding(
+        severity=Severity.INFO,
+        title="Telnet port accepted a connection, no banner or negotiation",
+        description="The port accepted a TCP connection but sent no Telnet negotiation or banner.",
+        evidence=(f"Telnet port {port} on {target} sent {len(raw)} byte(s), no Telnet negotiation or text banner."
+                  if raw else f"Telnet port {port} on {target} sent no bytes."),
+        remediation="Verify the service on this port manually.",
+        confidence="tentative",
+      ))
 
     # --- 2–4. Default credential check with system fingerprint ---
     def _try_telnet_login(user, passwd, act=False):
@@ -2124,14 +2338,15 @@ class _ServiceCommonMixin(_ServiceProbeBase):
       result["arbitrary_credentials_accepted"] = f"{ruser}:{rpass}"
       control = CONTROL_ACCEPTED
       findings.append(Finding(
-        severity=Severity.CRITICAL,
-        title="Telnet accepts arbitrary credentials",
-        description="Random credentials were accepted, indicating a dangerous misconfiguration or deceptive service.",
+        severity=Severity.MEDIUM,
+        cvss_vector=V.INFO_DISCLOSURE_MEDIUM,  # exposed service; no read/write/control vector (RM-269)
+        title="Telnet accepts arbitrary credentials (possible deceptive responder)",
+        description="Random credentials were accepted. This is consistent with a deceptive responder (honeypot) as well as a broken authentication check; no read, write or control was verified.",
         evidence="Randomly generated credentials were accepted by the Telnet service.",
-        remediation="Investigate immediately — authentication is non-functional.",
+        remediation="Investigate why the service accepts any credentials; confirm whether it is a honeypot or a misconfiguration.",
         owasp_id="A07:2021",
         cwe_id="CWE-287",
-        confidence="certain",
+        confidence="tentative",
       ))
     result["auth_control"] = {"random_credentials": control}
     findings += _default_credential_findings(
@@ -2211,7 +2426,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
     findings.append(Finding(
       severity=Severity.LOW,
       cvss_vector=V.INFO_DISCLOSURE_LOW,
-      title=f"Rsync service detected (protocol {proto_version})",
+      title=f"Rsync service detected (protocol {title_value(self, proto_version, 'version')})",
       description=f"Rsync daemon is running on {target}:{port}.",
       evidence="The rsync daemon greeting advertises its protocol version.",
       remediation="Restrict rsync access to trusted networks; require authentication for all modules.",
@@ -2254,7 +2469,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.MEDIUM,
           cvss_vector=V.INFO_DISCLOSURE_MEDIUM,
-          title=f"Rsync module enumeration successful: {mod_names}",
+          title=f"Rsync module enumeration successful: {title_value(self, mod_names)}",
           description=f"Rsync on {target}:{port} exposes {len(modules)} module(s). "
                       "Exposed modules may allow file read/write.",
           evidence=f"Modules: {mod_names}",
@@ -2286,7 +2501,7 @@ class _ServiceCommonMixin(_ServiceProbeBase):
           findings.append(Finding(
             severity=Severity.CRITICAL,
             cvss_vector=V.UNAUTHENTICATED_READ_WRITE,
-            title=f"Rsync module '{mod['name']}' accessible without authentication",
+            title=f"Rsync module '{title_value(self, mod['name'])}' accessible without authentication",
             description=f"Module '{mod['name']}' on {target}:{port} allows unauthenticated access. "
                         "An attacker can read or write arbitrary files within this module.",
             evidence=f"Connected to module '{mod['name']}', received @RSYNCD: OK",

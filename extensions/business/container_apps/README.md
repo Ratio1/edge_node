@@ -13,6 +13,7 @@ Container application plugins for running Docker containers with Cloudflare tunn
   - [Local Env Overrides](#local-env-overrides)
   - [Reset](#reset)
   - [Volume Sync](#volume-sync)
+  - [The Node's Docker Store](#the-nodes-docker-store)
 - [Future Enhancements](#future-enhancements)
   - [Continuous Health Monitoring](#continuous-health-monitoring)
   - [Per-Port Health Checks](#per-port-health-checks)
@@ -220,6 +221,99 @@ When a container app acts as the provider, new consumers should prefer these exp
 
 Legacy `HOST`, `PORT`, and `URL` remain available for backward compatibility.
 
+### Storage environment
+
+`R1FS_ENABLED` and `CSTORE_ENABLED` default to `false` in the current Container
+App Runner and Worker App Runner profile. The boolean `true` enables the
+corresponding settings.
+
+| Flag | Workload environment supplied when enabled |
+| --- | --- |
+| `R1FS_ENABLED` | `EE_R1FS_API_URL`, `R1EN_R1FS_API_URL` |
+| `CSTORE_ENABLED` | `EE_CHAINSTORE_API_URL`, `R1EN_CHAINSTORE_API_URL`, `EE_CHAINSTORE_PEERS`, `R1EN_CHAINSTORE_PEERS` |
+| `CSTORE_ENABLED` (Deeploy auth) | `R1EN_CSTORE_AUTH_HKEY`, `R1EN_CSTORE_AUTH_SECRET`, `R1EN_CSTORE_AUTH_BOOTSTRAP_ADMIN_PWD`, `REDMESH_BOOTSTRAP_ADMIN_USERNAME` |
+
+When a service is off, the runner excludes its listed names from the
+environment it passes to Docker. This includes configured, dynamic, semaphore,
+and local override values. Other application variables such as
+`R1EN_CSTORE_AUTH_TOKEN` continue through the usual environment merge. A Docker
+image can still define its own environment or set variables in its entrypoint.
+
+### Container security settings
+
+Container App Runner and Worker App Runner use four additional per-instance
+settings. They take effect when the workload container is created.
+
+| Setting | Default | Effect when enabled |
+| --- | --- | --- |
+| `WRITABLE_ROOT` | `false` | Allows writes to the image filesystem. |
+| `FULL_CONTAINER_CAPABILITIES` | `false` | Uses Docker's default capability set. |
+| `ALLOW_NEW_PRIVILEGES` | `false` | Allows processes to acquire privileges through exec if the image and Docker settings permit it. |
+| `EDGE_NODE_NETWORKING` | Automatic | Allows new connections from the workload to Edge. |
+
+With a read-only root, the runner supplies writable temporary storage at
+`/tmp` unless the application already mounts that destination. A worker
+that clones its repository also uses a writable temporary `/app` when the
+application supplies no mount there. Use an image with Git for that mode,
+or enable `WRITABLE_ROOT` so the worker can install Git. Set `SETUP_REPO` to
+`false` to use a prebuilt or mounted checkout. Git setup requires an empty
+clone destination and preserves explicitly mounted files.
+
+An unset networking preference allows connectivity when R1FS, CStore, or an
+active local semaphore relationship needs it on that target. An explicit
+`false` conflicts with those dependencies. A standalone `host_ip` dynamic
+value leaves the workload restricted and supplies no host address.
+Automatic semaphore networking applies within one pipeline. For a directly
+configured cross-pipeline wait, set `EDGE_NODE_NETWORKING` to `true` on each
+runner that needs to reach Edge.
+
+Restricted workloads use the node-managed Linux Docker daemon and a dedicated
+inner bridge. Its INPUT policy limits new connections from that bridge to
+locally delivered services in the Edge network namespace and allows replies to
+Edge-initiated health and upstream connections. The runner withholds the two
+managed host-IP aliases. Docker forwarding, published ports and operator-host
+services have their own listening and forwarding policies. Operators should
+scope their published services at those boundaries. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+The policy requires a private Linux namespace and a local daemon with the
+iptables backend and matching `iptables-restore` executable. The node verifies
+the managed bridge, applicable address families and INPUT rules before each
+restricted launch. While restricted workloads are active it performs one
+shared check every 30 seconds. The check repairs missing owned rules when it
+can verify their ownership and ordering. The node logs unresolved drift, blocks
+new restricted launches until verification succeeds and reports recovery.
+Already-running workloads remain active during recovery and may lose the
+restriction until repaired. If the warning persists, inspect the node-managed
+bridge and firewall and stop any affected workload that requires isolation.
+
+The private Docker qualification used Engine 29.5.1 on x86_64 Linux
+`5.15.167.4-microsoft-standard-WSL2`, build `#1 SMP Tue Nov 5 00:21:55 UTC 2024`.
+`NS_GET_ID` returned `ENOTTY` and the real daemon passed the
+`SO_NETNS_COOKIE` fallback. Unit tests simulate initial-namespace rejection
+by inode, cookie and namespace ID. A successful `NS_GET_ID` check on an
+actual kernel remains to be qualified.
+
+### Upgrading existing runners
+
+The old flagless CAR/WAR format retains a writable root, Docker's usual
+capabilities and exec behavior, ordinary Docker networking, and the node's
+R1FS/CStore endpoint and peer settings. The direct SDK never issues CStore
+credentials. An existing direct SDK workload keeps only its configured
+credentials. A partial saved policy honors its supplied settings with the
+current defaults for omitted fields.
+
+Current Deeploy coordinators and supported new SDK runner creations send
+`RUNNER_SECURITY_V: 1` or explicit current permissions. For hand-authored
+new SDK configurations, set `RUNNER_SECURITY_V: 1` in the runner instance
+config, or send explicit permission flags. Leave `EDGE_NODE_NETWORKING`
+unset for Automatic. To upgrade an existing direct SDK runner, set all five
+boolean permissions explicitly and use a null networking preference for
+Automatic. Use an instance update so saved fields and other settings are kept.
+If you replace the pipeline's full plugin list, include the desired policy
+on each existing runner. Older workers accept the fields and keep using
+their prior runtime behavior. Deploy onto a worker build that supports the
+policy before relying on enforcement.
+
 ### Local Env Overrides
 
 `ENV_OVERRIDES` lets an app add or override its own container environment
@@ -379,6 +473,98 @@ downloaded files and does not remote-unpin provider content.
 Restored files and directories are owned by the target consumer volume root
 owner/group, with unsafe special mode bits stripped. This keeps replicated state
 modifiable for non-root app images whose fixed-size data volume is app-owned.
+
+#### Per-set sync secret
+
+A set can have its own secret: `ENV.R1EN_SYNC_SECRET`, exactly 64 lowercase hex characters (32 random
+bytes), the same value on every job of the set. Without the variable (or with a JSON null) the set uses the
+shared R1FS key and the record described above, unchanged. Any other value (a passphrase, uppercase hex, an
+empty string) disables SYNC on that job with a red log line; there is no fallback to the shared key.
+
+- **What it adds.** The provider encrypts the archive under the secret, tags the manifest
+  `encryption: "r1fs-set-v1"` and adds `mac` to the record: an HMAC-SHA256, keyed from the secret, over the
+  set's `KEY` and every other field of the record. A consumer checks the tag, then the `mac`, before any download.
+- **What stays readable in the network store.** `KEY`, `cid`, `version`, `timestamp`, `node_id`, the request
+  `metadata`, `runtime`, `archive_paths` and `archive_size_bytes`.
+- **Hidden from the app.** CAR removes `R1EN_SYNC_SECRET` from the container environment after every env
+  build, whether it came from `ENV` or `DYNAMIC_ENV`. `R1_SYNC_KEY` is still exported.
+- **The two formats do not mix.** A consumer with a secret refuses a record made without one, and a consumer
+  without a secret refuses a set's record: `unsupported encryption: 'r1fs-default' (expected: 'r1fs-set-v1')`
+  or the reverse. Another secret gives `record mac does not match this node's sync secret`. Refused records
+  are quarantined and never downloaded.
+- **Replay rule.** A record whose CID this consumer applied before is refused unless its
+  `(version, timestamp)` is newer than the last applied record's. The rule guarantees only that a consumer
+  ends on the current record once that record returns: a record applied before can be applied once more when
+  it is newer than the last applied one, and a valid record the consumer never applied, an older one included,
+  is accepted once. Both values are the publisher's clock, so when a publisher's clock steps back, or differs
+  from the previous publisher's, a stale answer can hold a consumer on older data until the next publish.
+  The last applied record is the one this consumer wrote last by its own clock, so the same holds when the
+  consumer's clock steps back between two applies by more than the time between them: an older record applied
+  after the step does not count as the last one, the current record is refused when it returns, and the
+  consumer stays on the older data until the next publish.
+- **After a secret is corrected.** A record refused under the wrong secret stays quarantined with the usual
+  back-off: it can stay held for up to 1920 s (32 minutes), or until the next publish.
+
+### The Node's Docker Store
+
+Container apps run in the node's own Docker daemon, which the base image entrypoint starts. The node images
+install `docker/daemon.json`, so that daemon keeps its store (images, containers, volumes) in
+`/edge_node/_local_cache/_bin/docker/<Docker major>`, on the folder the host mounts into the node. The store
+survives a node restart: an app starts from the stored image without a pull. On a node started without that
+mount the directory is on the node container's own layer and is lost with that container, as before.
+
+The store holds the environment every app was started with, its layers and its logs. It is under `_bin`
+because the disk API of plugin code refuses that folder (the core's `RESTRICTED_LOCATIONS`), as it refused
+`/var/lib/docker`, the place the store had before. Do not move it to a folder plugins can read or delete.
+
+- **First start on such an image:** the store is empty and every app image is pulled once.
+- **AUTOUPDATE:** an app starts from the stored image. The first update check (`AUTOUPDATE_INTERVAL` after
+  the start) compares the registry's image with the one the container runs and restarts the app when the tag
+  moved while the node was down, so such an app starts twice.
+- **Leftover container:** a container with the app's name that an earlier run left is removed before every
+  start. A container removed at that point, at a stop, a restart or an update goes with its anonymous
+  volumes: the volumes Docker creates for a `VOLUME` of the image that no app volume covers. Data an app
+  must keep belongs in a configured app volume. (The clean-up of a deleted deployment removes the container
+  without them; they stay until the next sweep.)
+- **Sweep:** one hour into each node run, one app removes from the store the stopped containers of earlier
+  runs, the anonymous volumes no container holds and every image no container uses, each image with all its
+  tags. An image a container uses, running or stopped, keeps all its tags, so an app configured by any of
+  them finds it at its next start. One log line gives the bytes the container and volume removals freed and
+  the number of images removed. An app without a container at that moment (stopped by hand, waiting for
+  another app) pulls its image at its next start. An image loaded by hand that no container uses at that
+  moment is removed too. The sweep is the first step of every app's lap, whatever state the app is in: apps
+  that cannot start because the store filled the disk still free it, one hour into the node run after a
+  restart. A node without any container app does not sweep and keeps what its last apps left, without
+  adding to it.
+- **Disk:** the images of the apps that have a container, plus what a run adds after its sweep (the previous
+  image of each updated app, images and containers of apps removed since).
+- **Docker major:** the directory is named after the Docker major that writes it, and each image build stops
+  when the base image has another major. The directory name in `docker/daemon.json` and that build check
+  change together; the store of the earlier major is then left on the host until it is removed.
+- **Rollback:** an image without `docker/daemon.json` does not see this store. It pulls every app image
+  into the node container's own layer, as before, while the store stays on the host: for that time the host
+  needs free space for the app images a second time.
+- **A daemon that does not start:** the node images start through `cmds/node_entrypoint`. Before the first try
+  it removes `/var/run/docker/containerd/containerd.pid`, the file in which dockerd keeps the process number of
+  its containerd: a node container restarted in place (`docker stop` and `start`, `docker restart`, a restart
+  policy) keeps its `/var/run`, and in the new run that number often belongs to a live process, so dockerd
+  would refuse to start on a healthy store. (A failed first try leaves at most a number of a process that has
+  ended, which dockerd passes over.) It then runs the base image entrypoint. When that fails it logs
+  "The inner Docker daemon did not start: trying once more." and tries once more. If the second try also
+  fails, it preserves the store, directs the operator to the preceding daemon errors and stops the container
+  with exit code 1. Correcting a startup setting or host problem lets the next start reopen the same store.
+  For a confirmed unusable store, see [Inner Docker startup fails](../../../README.md#inner-docker-startup-fails)
+  for offline recovery. A start with `EE_DD=0` skips daemon startup and still clears the stale PID file.
+- **One node per cache folder:** before it starts the daemon, `cmds/node_entrypoint` locks
+  `_bin/docker/29.lock` (beside the store, not in it), and the node container holds that lock until it ends,
+  also after a kill; nothing has to remove it. A second container of a node image started on the
+  `_local_cache` of a running node, with or without `EE_DD=0`, logs "The kept Docker store is locked by
+  another container on this cache folder, or could not be locked: not starting." and stops with exit code 1:
+  it starts no daemon, removes nothing, and the running node goes on. The same line, after the shell's own
+  error, stops a start when `flock` is missing. To run a command in a running node, use `docker exec`. A
+  container started with another entrypoint takes no lock and removes nothing.
+- **Copying a node's `_local_cache`** to another host: leave `_bin/docker` out; it holds only what can be
+  pulled again.
 
 ---
 

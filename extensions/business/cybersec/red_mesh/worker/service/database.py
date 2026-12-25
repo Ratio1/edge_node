@@ -8,11 +8,14 @@ import requests
 
 from ...constants import AUTH_SKIPPED
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields
 from ...models.finding_schema import AUTHENTICATED_ACTION_NOT_APPLICABLE
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
-from ._base import _ServiceProbeBase
+from ._base import AUTH_ONLY_SKIPPED, _ServiceProbeBase
+
+PG_AUTH_TYPE_SKIPPED = AUTH_ONLY_SKIPPED  # raw `auth_type` value when no StartupMessage is sent
 
 
 # Common per-probe metadata reused below (kept as module-level for
@@ -74,7 +77,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
           findings.append(Finding(
             severity=Severity.LOW,
             cvss_vector=V.INFO_DISCLOSURE_LOW,
-            title=f"MySQL version disclosed: {version}",
+            title=f"MySQL version disclosed: {title_value(self, version, 'version')}",
             description=f"MySQL {version} handshake received on {target}:{port}.",
             evidence=f"version={version}, auth_plugin={raw['auth_plugin']}",
             remediation="Restrict MySQL to trusted networks; consider disabling version disclosure.",
@@ -127,6 +130,31 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
           # leads with `5.5.5-`; route it to its own product key.
           cve_product, cve_version = self._mysql_cve_target(version)
           findings += check_cves(cve_product, cve_version)
+
+          # Transport: CLIENT_SSL clear in the greeting means no TLS upgrade.
+          # Only the bytes the packet header declares belong to the greeting.
+          capabilities = self._mysql_lower_capabilities(pkt_payload[:int.from_bytes(data[0:3], 'little')])
+          if capabilities is not None:
+            raw["capabilities"] = capabilities
+            raw["tls_offered"] = bool(capabilities & self._MYSQL_CLIENT_SSL)
+            if not raw["tls_offered"]:
+              product = "MariaDB" if cve_product == "mariadb" else "MySQL"
+              findings.append(Finding(
+                severity=Severity.MEDIUM,
+                cvss_vector=V.WEAK_TRANSPORT,
+                title=f"{product} does not offer TLS (cleartext connections)",
+                description=f"The {product} server on {target}:{port} does not advertise "
+                            "CLIENT_SSL in its handshake, so it cannot upgrade a client "
+                            "session to TLS.",
+                evidence=f"Initial handshake capability flags 0x{capabilities:04x}: "
+                         "CLIENT_SSL (0x0800) clear.",
+                remediation="Enable TLS on the server (ssl_cert/ssl_key, require_secure_transport) "
+                            "and require it for remote accounts.",
+                owasp_id="A02:2021",
+                cwe_id="CWE-319",
+                # A low-entropy scramble marks a deceptive service: its flags are not the word of a real server.
+                confidence="firm" if raw.get("salt_entropy", 8.0) < 2.0 else "certain",
+              ))
         else:
           raw["protocol_byte"] = pkt_payload[0] if pkt_payload else None
           findings.append(Finding(
@@ -179,6 +207,8 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
     """
     import hashlib
 
+    if getattr(self, "credential_attempts", "allowed") == "auth_only":  # RM-164: also when called directly
+      return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)}, findings=[])
     findings = []
     raw = {"tested_credentials": 0, "accepted_credentials": []}
     creds = [("root", ""), ("root", "root"), ("root", "password")]
@@ -296,6 +326,24 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
     if 'mariadb' in stripped.lower():
       return "mariadb", stripped
     return "mysql", stripped
+
+  _MYSQL_CLIENT_SSL = 0x0800
+
+  @staticmethod
+  def _mysql_lower_capabilities(pkt_payload):
+    """Return the lower capability flags of a Handshake v10 payload, or None.
+
+    After the version's NUL: thread id (4), auth data part 1 (8), filler
+    (1, always 0x00), then the flags as a little-endian uint16. A payload
+    that ends before the flags or has a non-zero filler gives None.
+    """
+    parts = pkt_payload[1:].split(b'\x00', 1)
+    if len(parts) < 2:
+      return None
+    after_version = parts[1]
+    if len(after_version) < 15 or after_version[12] != 0:
+      return None
+    return struct.unpack('<H', after_version[13:15])[0]
 
   # Affected version ranges for CVE-2012-2122
   _MYSQL_CVE_2012_2122_RANGES = [
@@ -615,7 +663,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"Redis version disclosed: {raw['version']}",
+        title=f"Redis version disclosed: {title_value(self, raw['version'], 'version')}",
         description=f"Redis {raw['version']} on {raw['os'] or 'unknown OS'}.",
         evidence=f"version={raw['version']}, os={raw['os']}",
         remediation="Restrict INFO command access or rename it.",
@@ -830,6 +878,10 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
     """
     findings = []
     raw = {"auth_type": None, "version": None}
+    if not self._auth_exchange_allowed():
+      # A StartupMessage names a user and starts authentication (trust logs in): none under `auth_only`, so no version either (I-283).
+      raw["auth_type"] = PG_AUTH_TYPE_SKIPPED
+      return probe_result(raw_data=raw, findings=findings)
     try:
       sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
       sock.settimeout(self._target_timeout(3))
@@ -953,7 +1005,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"PostgreSQL version disclosed: {pg_version}",
+          title=f"PostgreSQL version disclosed: {title_value(self, pg_version, 'version')}",
           description=f"PostgreSQL on {target}:{port} reports version {pg_version}.",
           evidence=f"server_version parameter: {pg_version}",
           remediation="Restrict network access to the PostgreSQL port.",
@@ -965,6 +1017,34 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
         if ver_match:
           for f in check_cves("postgresql", ver_match.group(1)):
             findings.append(f)
+
+      # --- Transport encryption offered on this listener ---
+      # Only a PostgreSQL-shaped answer (auth request or error) to the StartupMessage earns the check:
+      # a server-first service whose first byte happens to be 'N' is not a PostgreSQL listener.
+      tls_offered = gss_offered = None
+      if data[0:1] in (b'R', b'E'):
+        tls_offered, gss_offered = self._pg_transport_offer(target, port)
+      if tls_offered is not None:
+        raw["tls_offered"] = tls_offered
+      if gss_offered is not None:
+        raw["gss_offered"] = gss_offered
+      if tls_offered == "N":
+        gss = gss_offered == "G"
+        findings.append(Finding(
+          severity=Severity.LOW if gss else Severity.MEDIUM,
+          cvss_vector=V.WEAK_CRYPTO_MARGINAL if gss else V.WEAK_TRANSPORT,
+          title="PostgreSQL does not offer TLS (cleartext connections)",
+          description=f"PostgreSQL on {target}:{port} answers an SSLRequest with 'N': "
+                      "the listener offers no TLS"
+                      + (", only GSSAPI encryption, which needs a Kerberos client." if gss
+                         else ", so every client session on it is cleartext."),
+          evidence="SSLRequest reply 'N'; GSSENCRequest reply "
+                   + (f"'{gss_offered}'" if gss_offered else "not N or G") + ".",
+          remediation="Set ssl = on with a server certificate and use hostssl entries in pg_hba.conf.",
+          owasp_id="A02:2021",
+          cwe_id="CWE-319",
+          confidence="certain",
+        ))
 
       if not findings:
         findings.append(Finding(Severity.INFO, "PostgreSQL probe completed", "No auth weakness detected."))
@@ -999,6 +1079,8 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
     dict
       Structured findings.
     """
+    if getattr(self, "credential_attempts", "allowed") == "auth_only":  # RM-164: also when called directly
+      return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)}, findings=[])
     findings = []
     raw = {"tested_credentials": 0, "accepted_credentials": []}
     creds = [("postgres", ""), ("postgres", "postgres"), ("postgres", "password")]
@@ -1135,6 +1217,47 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
             return field[1:].decode('utf-8', errors='replace')
     return None
 
+  _PG_SSL_REQUEST = struct.pack('!II', 8, 80877103)
+  _PG_GSSENC_REQUEST = struct.pack('!II', 8, 80877104)
+
+  def _pg_transport_offer(self, target, port):
+    """Ask one PostgreSQL connection which transport encryption it offers.
+
+    Sends an SSLRequest; the server answers one byte, 'S' (TLS follows) or
+    'N'. On 'S' the socket is closed without a handshake. On 'N' a
+    GSSENCRequest goes on the same connection ('G' or 'N'; servers before
+    12 answer an error). No credential is sent.
+
+    Returns ``(tls_offered, gss_offered)``: each 'S'/'N' resp. 'G'/'N', or
+    None when the reply is empty or another value. Only one byte is read: a
+    server that sends more is read as its first byte (real servers send one).
+    """
+    def _one_byte(sock, request, allowed):
+      sock.sendall(request)
+      reply = sock.recv(1)
+      if len(reply) == 1 and reply.decode('latin-1') in allowed:
+        return reply.decode('latin-1')
+      return None
+
+    tls_offered = gss_offered = None
+    sock = None
+    try:
+      sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+      sock.settimeout(self._target_timeout(3))
+      sock.connect((target, port))
+      tls_offered = _one_byte(sock, self._PG_SSL_REQUEST, ('S', 'N'))
+      if tls_offered == 'N':
+        gss_offered = _one_byte(sock, self._PG_GSSENC_REQUEST, ('G', 'N'))
+    except Exception:
+      pass
+    finally:
+      if sock is not None:
+        try:
+          sock.close()
+        except Exception:
+          pass
+    return tls_offered, gss_offered
+
   def _pg_privilege_findings(self, sock, auth_reply, username, raw):
     """CVE-2019-9193: read whether the accepted role may run server programs. Never runs COPY ... PROGRAM.
 
@@ -1207,7 +1330,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
             findings.append(Finding(
               severity=Severity.LOW,
               cvss_vector=V.INFO_DISCLOSURE_LOW,
-              title=f"PostgreSQL version disclosed: {val}",
+              title=f"PostgreSQL version disclosed: {title_value(self, val, 'version')}",
               description=f"PostgreSQL reports version {val} (via authenticated session).",
               evidence=f"server_version parameter: {val}",
               remediation="Restrict network access to the PostgreSQL port.",
@@ -1266,7 +1389,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.LOW,
           cvss_vector=V.INFO_DISCLOSURE_LOW,
-          title=f"Memcached version disclosed: {raw['version']}",
+          title=f"Memcached version disclosed: {title_value(self, raw['version'], 'version')}",
           description=f"Memcached on {target}:{port} reveals version via VERSION command.",
           evidence=f"VERSION {raw['version']}",
           remediation="Restrict access to memcached to trusted networks.",
@@ -1369,7 +1492,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
           findings.append(Finding(
             severity=Severity.LOW,
             cvss_vector=V.INFO_DISCLOSURE_LOW,
-            title=f"MongoDB version disclosed: {mongo_version}",
+            title=f"MongoDB version disclosed: {title_value(self, mongo_version, 'version')}",
             description=f"MongoDB on {target}:{port} reports version {mongo_version}.",
             evidence=f"buildInfo version: {mongo_version}",
             remediation="Restrict network access to the MongoDB port.",
@@ -1467,7 +1590,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"CouchDB version disclosed: {raw['version']}",
+        title=f"CouchDB version disclosed: {title_value(self, raw['version'], 'version')}",
         description=f"CouchDB on {target}:{port} reports version {raw['version']}.",
         evidence=f"GET / → version={raw['version']}",
         remediation="Restrict network access to the CouchDB port.",
@@ -1572,7 +1695,7 @@ class _ServiceDatabaseMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.INFO_DISCLOSURE_LOW,
-        title=f"InfluxDB version disclosed: {version}",
+        title=f"InfluxDB version disclosed: {title_value(self, version, 'version')}",
         description=f"InfluxDB on {target}:{port} reports version {version}.",
         evidence=f"X-Influxdb-Version: {version}",
         remediation="Restrict network access to the InfluxDB port.",

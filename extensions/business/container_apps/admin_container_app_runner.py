@@ -37,6 +37,7 @@ class AdminContainerAppRunnerPlugin(
   """
 
   CONFIG = _CONFIG
+  _storage_env_opt_in = False  # Admin workloads keep their existing storage environment.
 
 
   def on_init(self):

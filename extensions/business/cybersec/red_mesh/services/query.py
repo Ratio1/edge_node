@@ -1,3 +1,5 @@
+import base64
+import hashlib
 from copy import deepcopy
 from collections import deque
 
@@ -9,6 +11,7 @@ from ..model_test_sanitization import (
   sanitize_model_test_summary,
   sanitize_raw_evidence_metadata,
 )
+from ..attestation_v2.scan_events import anchored_report_cids, stored_report_bytes
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.job_artifacts import (
   MAX_ARTIFACT_REFERENCES, TenantJobArtifacts, checked_job_snapshot, validate_snapshot_mode,
@@ -245,7 +248,8 @@ def get_job_data(owner, job_id: str, *, checked_job=_UNSET, snapshot_mode="tenan
     return {
       "job_id": job_id,
       "found": False,
-      "message": "Job not found in network store.",
+      "error_code": "job_not_found",
+      "detail": "Job not found in network store.",
     }
 
   job_specs = _sanitize_model_test_job_specs(job_specs)
@@ -375,17 +379,17 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
     try:
       analysis = owner.r1fs.get_json(cid)
       if analysis is None:
-        return {"error": "Analysis not found", "cid": cid}
+        return {"error": "analysis_not_found", "detail": "Analysis not found", "cid": cid}
       return {"cid": cid, "analysis": analysis}
     except Exception as e:
-      return {"error": str(e), "cid": cid}
+      return {"error": "query_failed", "detail": str(e), "cid": cid}
 
   if not job_id:
-    return {"error": "Either job_id or cid must be provided"}
+    return {"error": "job_id_or_cid_required", "detail": "Either job_id or cid must be provided"}
 
   job_specs = owner._get_job_from_cstore(job_id)
   if not job_specs:
-    return {"error": "Job not found", "job_id": job_id}
+    return {"error": "job_not_found", "detail": "Job not found", "job_id": job_id}
 
   job_status = job_specs.get("job_status")
 
@@ -394,7 +398,7 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
     if "archive" not in archive_result:
       return {
         "error": archive_result.get("error", "archive_unavailable"),
-        "message": archive_result.get("message"),
+        "detail": archive_result.get("detail"),
         "job_id": job_id,
         "job_status": job_status,
       }
@@ -402,13 +406,13 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
     archive = archive_result["archive"]
     passes = archive.get("passes", []) or []
     if not passes:
-      return {"error": "No pass reports available for this job", "job_id": job_id, "job_status": job_status}
+      return {"error": "pass_reports_unavailable", "detail": "No pass reports available for this job", "job_id": job_id, "job_status": job_status}
 
     if pass_nr is not None:
       target_pass = next((entry for entry in passes if entry.get("pass_nr") == pass_nr), None)
       if not target_pass:
         return {
-          "error": f"Pass {pass_nr} not found in history",
+          "error": "pass_not_found", "pass_nr": pass_nr, "detail": f"Pass {pass_nr} not found in history",
           "job_id": job_id,
           "available_passes": [entry.get("pass_nr") for entry in passes],
           "job_status": job_status,
@@ -423,7 +427,7 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
       quick_summary = quick_summary or derived_summary
     if not llm_analysis:
       return {
-        "error": "No LLM analysis available for this pass",
+        "error": "llm_analysis_unavailable", "detail": "No LLM analysis available for this pass",
         "job_id": job_id,
         "pass_nr": target_pass.get("pass_nr"),
         "llm_failed": target_pass.get("llm_failed", False),
@@ -464,14 +468,14 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
   pass_reports = job_specs.get("pass_reports", [])
   if not pass_reports:
     if job_status == "RUNNING":
-      return {"error": "Job still running, no passes completed yet", "job_id": job_id, "job_status": job_status}
-    return {"error": "No pass reports available for this job", "job_id": job_id, "job_status": job_status}
+      return {"error": "job_passes_pending", "detail": "Job still running, no passes completed yet", "job_id": job_id, "job_status": job_status}
+    return {"error": "pass_reports_unavailable", "detail": "No pass reports available for this job", "job_id": job_id, "job_status": job_status}
 
   if pass_nr is not None:
     target_pass = next((entry for entry in pass_reports if entry.get("pass_nr") == pass_nr), None)
     if not target_pass:
       return {
-        "error": f"Pass {pass_nr} not found in history",
+        "error": "pass_not_found", "pass_nr": pass_nr, "detail": f"Pass {pass_nr} not found in history",
         "job_id": job_id,
         "available_passes": [entry.get("pass_nr") for entry in pass_reports],
       }
@@ -481,7 +485,7 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
   report_cid = target_pass.get("report_cid")
   if not report_cid:
     return {
-      "error": "No pass report CID available for this pass",
+      "error": "pass_report_cid_missing", "detail": "No pass report CID available for this pass",
       "job_id": job_id,
       "pass_nr": target_pass.get("pass_nr"),
       "job_status": job_status,
@@ -490,7 +494,7 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
   try:
     pass_data = owner.r1fs.get_json(report_cid)
     if pass_data is None:
-      return {"error": "Pass report not found in R1FS", "cid": report_cid, "job_id": job_id}
+      return {"error": "pass_report_not_found", "detail": "Pass report not found in R1FS", "cid": report_cid, "job_id": job_id}
 
     llm_analysis = pass_data.get("llm_analysis")
     quick_summary = pass_data.get("quick_summary")
@@ -499,7 +503,7 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
       quick_summary = quick_summary or derived_summary
     if not llm_analysis:
       return {
-        "error": "No LLM analysis available for this pass",
+        "error": "llm_analysis_unavailable", "detail": "No LLM analysis available for this pass",
         "job_id": job_id,
         "pass_nr": target_pass.get("pass_nr"),
         "llm_failed": pass_data.get("llm_failed", False),
@@ -518,7 +522,7 @@ def get_job_analysis(owner, job_id: str = "", cid: str = "", pass_nr: int = None
       "quick_summary": quick_summary,
     }
   except Exception as e:
-    return {"error": str(e), "cid": report_cid, "job_id": job_id}
+    return {"error": "query_failed", "detail": str(e), "cid": report_cid, "job_id": job_id}
 
 
 def get_job_progress(owner, job_id: str, *, checked_job=_UNSET, snapshot_mode="tenant_bound"):
@@ -662,6 +666,28 @@ def get_job_report(owner, job_id: str, cid: str, *, checked_job, snapshot_mode="
   artifacts = TenantJobArtifacts(job, lambda reference: owner.r1fs.get_json(reference, pin=False),
                                  snapshot_mode=snapshot_mode)
   result = {"job_id": job_id, "cid": cid, "report": artifacts.report(cid)}
+  if snapshot_mode == "tenant_bound":
+    result["execution_binding"] = job["execution_binding"]
+  return result
+
+
+def get_job_report_raw(owner, job_id: str, report_cid: str, *, checked_job, snapshot_mode="tenant_bound"):
+  """The exact stored bytes of one of the job's pass reports, so a caller can check the SHA-256 anchored on chain."""
+  job = checked_job_snapshot(checked_job, job_id, snapshot_mode=snapshot_mode)
+  if not isinstance(report_cid, str) or not report_cid.strip():
+    raise AdministrationDenied(400, "invalid_request")
+  passes = [ref for ref in job.get("pass_reports") or []
+            if isinstance(ref, dict) and ref.get("report_cid") == report_cid]
+  if not passes:  # an archived job's stub has no pass reports: its completed anchors name the ones kept pinned
+    anchored = anchored_report_cids(owner, job)
+    if report_cid not in anchored:
+      raise AdministrationDenied(404, "not_found")
+    passes = [{"report_cid": report_cid, "pass_nr": anchored[report_cid]}]
+  data = stored_report_bytes(owner, report_cid)
+  result = {"job_id": job_id, "report_cid": report_cid,
+            "content_b64": base64.b64encode(data).decode("ascii"),
+            "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+            "filename": f"redmesh-{job_id}-pass{passes[0].get('pass_nr')}-report.json"}
   if snapshot_mode == "tenant_bound":
     result["execution_binding"] = job["execution_binding"]
   return result

@@ -138,7 +138,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
         result = launch_test(owner, execution_context=context(saved), scan_type=scan_type,
                             start_port=1, end_port=4, authorized=True, **alias)
         self.assertEqual(result.get("error"), "validation_error")
-        self.assertEqual(result.get("message"), "Execution target mismatch")
+        self.assertEqual(result.get("detail"), "Execution target mismatch")
         owner.r1fs.add_json.assert_not_called()
         owner.chainstore_hset.assert_not_called()
 
@@ -246,8 +246,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = MagicMock()
     plugin.ee_addr = "node-1"
     plugin.ee_id = "node-alias-1"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
     plugin.cfg_instance_id = "test-instance"
+    plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}  # keyless deployments record no scan anchor intents
     plugin.cfg_redmesh_secret_store_key = "unit-test-redmesh-secret-key"
     plugin.cfg_port_order = "SEQUENTIAL"
     plugin.cfg_excluded_features = []
@@ -256,6 +256,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin.cfg_monitor_interval = 60
     plugin.cfg_scanner_identity = ""
     plugin.cfg_scanner_user_agent = ""
+    plugin.cfg_roe_enforcement_rolled_out = False
     plugin.cfg_nr_local_workers = 2
     plugin.cfg_scan_target_allowlist = []
     plugin.cfg_network_concurrency_warning_threshold = 16
@@ -510,7 +511,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="scope-ports")
     result = self._launch_network(plugin, engagement=engagement, end_port=2000, exceptions=[1500])
     self._refused(plugin, result, "scope_exceeded", ports=[[1025, 1499], [1501, 2000]], tests=[])
-    self.assertIn("1025-1499", result["message"])
+    self.assertIn("1025-1499", result["detail"])
     self.assertEqual(plugin._log_audit_event.call_args.args[0], "launch_refused")
     audited = plugin._log_audit_event.call_args.args[1]
     self.assertEqual((audited["reason"], audited["ports"], audited["tests"]),
@@ -611,6 +612,221 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertEqual((config["engagement_authorized_ports"], config["engagement_authorized_tests"]),
                      ([[1, 1024]], "all"))
 
+  def test_until_rollout_an_auth_only_or_roe_strict_launch_is_refused_and_audited_with_no_job_persisted(self):
+    # RM-281 launcher refusal, kept by RM-164 behind `ROE_ENFORCEMENT_ROLLED_OUT` (False here; RM-300: default True): an old worker in
+    # a mixed-version network would run the job lax. Before `persist_job_config_with_secrets`.
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      for engagement, profile in ((self._scoped(credential_attempts="auth_only"), None), (self._scoped(), "roe_strict"),
+                                  (self._scoped(credential_attempts="bogus"), None)):
+        with self.subTest(name, profile=profile):
+          plugin = self._build_mock_plugin(job_id="roe-guard")
+          self._refused(plugin, launch(plugin, engagement=engagement, safety_profile=profile),
+                        "roe_enforcement_unavailable")
+          plugin.chainstore_hset.assert_not_called()
+          self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+    plugin = self._build_mock_plugin(job_id="lax")
+    self.assertNotIn("error", self._launch_network(plugin, engagement=self._scoped()))  # a lax launch: as today
+
+  def test_a_launch_on_an_auth_only_asset_runs_and_snapshots_the_asset_value(self):
+    # With the rollout flag on, the workers enforce the key.
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      with self.subTest(name):
+        plugin = self._build_mock_plugin(job_id="roe-enforced")
+        plugin.cfg_roe_enforcement_rolled_out = True
+        self.assertNotIn("error", launch(plugin, engagement=self._scoped(credential_attempts="auth_only")))
+        config = self._latest_job_config(plugin)
+        self.assertEqual((config["engagement_credential_attempts"], config.get("safety_profile")), ("auth_only", None))
+
+  def test_a_roe_strict_launch_snapshots_the_effective_value_stateful_off_and_an_identifying_user_agent(self):
+    # RM-164: the launcher writes `auth_only` (so an RM-281 Phase 1 worker aborts the job too), whatever the asset says.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
+      with self.subTest(name):
+        plugin = self._build_mock_plugin(job_id="roe-strict")
+        plugin.cfg_roe_enforcement_rolled_out = True
+        result = launch(plugin, engagement=self._scoped(), safety_profile="roe_strict")
+        self.assertNotIn("error", result, result)
+        config = self._latest_job_config(plugin)
+        self.assertEqual((config["safety_profile"], config["engagement_credential_attempts"]), ("roe_strict", "auth_only"))
+        self.assertIs(config.get("allow_stateful_probes", False), False)
+        self.assertRegex(config["scanner_user_agent"], r"^RedMesh/\S+ \(job \S+\)$")
+        self.assertEqual(JobConfig.from_dict(config).safety_profile, "roe_strict")
+    plugin = self._build_mock_plugin(job_id="roe-bogus")
+    self.assertEqual(self._launch_network(plugin, engagement=self._scoped(), safety_profile="lax")["error"],
+                     "validation_error")
+    with self.assertRaises(ValueError):  # a node that does not know a profile does not run it lax
+      JobConfig.from_dict({**config, "safety_profile": "lax"})
+
+  def test_the_job_config_snapshots_the_credential_attempts_beside_the_scope_and_it_survives_from_dict(self):
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for engagement, expected in ((self._scoped(), "allowed"), (self._scoped(credential_attempts="allowed"), "allowed")):
+      plugin = self._build_mock_plugin(job_id="roe-snapshot")
+      self.assertNotIn("error", self._launch_network(plugin, engagement=engagement))
+      config = self._latest_job_config(plugin)
+      self.assertEqual(config["engagement_credential_attempts"], expected)
+      self.assertEqual(JobConfig.from_dict(config).engagement_credential_attempts, expected)
+    self.assertEqual(JobConfig.from_dict({**config, "engagement_credential_attempts": "auth_only"}).to_dict()[
+      "engagement_credential_attempts"], "auth_only")
+
+  def test_the_job_config_snapshots_allow_unauthenticated_and_it_survives_from_dict(self):
+    # RM-281 Phase 2: false for an engagement without the key, true when the targeted asset holds it.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    for engagement, expected in ((self._scoped(), False), (self._scoped(allow_unauthenticated=True), True)):
+      plugin = self._build_mock_plugin(job_id="unauth-snapshot")
+      self.assertNotIn("error", self._launch_network(plugin, engagement=engagement))
+      config = self._latest_job_config(plugin)
+      self.assertIs(config["engagement_allow_unauthenticated"], expected)
+      self.assertIs(JobConfig.from_dict(config).engagement_allow_unauthenticated, expected)
+    # An archive from before the key reads false.
+    old = {key: value for key, value in config.items() if key != "engagement_allow_unauthenticated"}
+    self.assertIs(JobConfig.from_dict(old).engagement_allow_unauthenticated, False)
+    # Only a real true widens a scan: a truthy non-bool reads false.
+    for value in ("false", "true", 1, {}):
+      self.assertIs(JobConfig.from_dict(dict(config, engagement_allow_unauthenticated=value)).engagement_allow_unauthenticated, False)
+
+  # RM-273 Phase 3a: `auth_mode`.
+  def _anonymous_launch(self, gate=True, roe=True, allow=True, **kwargs):
+    """A webapp launch with `auth_mode none` and no credentials; `gate` patches the activation constant, `roe` keeps
+    the `auth_only` launcher refusal (effective under `none`) on, as `ROE_ENFORCEMENT_ROLLED_OUT` False does."""
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    plugin = self._build_mock_plugin(job_id="anon")
+    plugin.cfg_roe_enforcement_rolled_out = not roe
+    kwargs = {"official_username": "", "official_password": "", "regular_username": "", "regular_password": "",
+              "auth_mode": "none", **kwargs}
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate):
+      result = self._launch_webapp(plugin, engagement=self._scoped(allow_unauthenticated=True) if allow else self._scoped(),
+                                   **kwargs)
+    return plugin, result
+
+  def _audited_reason(self, plugin):
+    self.assertEqual(plugin._log_audit_event.call_args.args[0], "launch_refused")
+    return plugin._log_audit_event.call_args.args[1]["reason"]
+
+  def test_a_none_launch_is_refused_while_the_activation_gate_is_off_before_anything_else_is_checked(self):
+    # The constant ships True (RM-276 lab step 7); off, credentials, a missing asset key and a bad target are all behind it.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    self.assertIs(launch_api.ANONYMOUS_MODE_ENABLED, True)
+    for kwargs in ({}, {"allow": False}, {"regular_username": "u", "regular_password": "p"}, {"target_url": "ftp://x"}):
+      with self.subTest(kwargs):
+        plugin, result = self._anonymous_launch(gate=False, **kwargs)
+        self._refused(plugin, result, "anonymous_mode_unavailable")
+        self.assertEqual(self._audited_reason(plugin), "anonymous_mode_unavailable")
+
+  def test_a_none_launch_needs_an_engagement_asset_that_allows_it_and_no_app_credentials(self):
+    plugin, result = self._anonymous_launch(allow=False)
+    self._refused(plugin, result, "anonymous_not_allowed")
+    self.assertEqual(self._audited_reason(plugin), "anonymous_not_allowed")
+    for name, value in (("official_username", "a"), ("official_password", "a"), ("regular_username", "a"),
+                        ("regular_password", "a"), ("bearer_token", "a"), ("api_key", "a"),
+                        ("bearer_refresh_token", "a"), ("regular_bearer_token", "a"), ("regular_api_key", "a"),
+                        ("regular_bearer_refresh_token", "a"), ("weak_candidates", ["a"]),
+                        ("target_config_secrets", {"ref": "a"}),
+                        ("target_config", {"misconfig": {"jwt_endpoints": {"username": "a"}}}),
+                        ("target_config", {"misconfig": {"jwt_endpoints": {"password": "a"}}}),
+                        ("target_config", {"api_security": {"token_endpoints": {"token_request_body": {"k": "v"}}}})):
+      with self.subTest(name, value=value):
+        plugin, result = self._anonymous_launch(**{name: value})
+        self._refused(plugin, result, "anonymous_credentials_refused")
+        self.assertEqual(self._audited_reason(plugin), "anonymous_credentials_refused")
+
+  def test_a_non_tenant_none_launch_is_refused_and_audited(self):
+    # No execution context (so no engagement): `anonymous_not_allowed` behind the gate, audited with empty selectors.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    for gate, reason in ((False, "anonymous_mode_unavailable"), (True, "anonymous_not_allowed")):
+      plugin = self._build_mock_plugin(job_id="anon-none-ctx")
+      with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", gate):
+        for target in ("https://example.com/app", ""):   # refused before the target is checked
+          result = launch_api.launch_webapp_scan(plugin, execution_context=None, target_url=target,
+                                                 authorized=True, auth_mode="none")
+          self.assertEqual((result["error"], result["status_code"]), (reason, 400))
+          self.assertEqual(self._audited_reason(plugin), reason)
+      plugin.r1fs.add_json.assert_not_called()
+
+  def test_a_none_launch_does_not_need_the_unverified_auth_confirmation(self):
+    # `auth_type` and its descriptor are ignored under none, so `allow_unverified_auth` adds no unsafe confirmation.
+    target_config = {"api_security": {"auth": {"auth_type": "bearer", "allow_unverified_auth": True}}}
+    plugin, result = self._anonymous_launch(roe=False, target_config=target_config)
+    self.assertNotIn("error", result, result)
+    plugin = self._build_mock_plugin(job_id="anon-required")
+    result = self._launch_webapp(plugin, regular_bearer_token="t", regular_username="", regular_password="",
+                                 target_config=target_config)
+    self.assertIn("confirmation", result["detail"])
+
+  def test_a_none_launch_is_refused_roe_enforcement_unavailable_until_the_rollout_flag_is_on(self):
+    plugin, result = self._anonymous_launch()
+    self._refused(plugin, result, "roe_enforcement_unavailable")
+    self.assertEqual(self._audited_reason(plugin), "roe_enforcement_unavailable")
+
+  def test_rm300_the_rollout_flag_defaults_to_true_and_an_unmarked_asset_still_refuses_a_none_launch(self):
+    # RM-300: the node config default flips (a node that sets False is the test above); an asset stored without
+    # `allow_unauthenticated` (every pre-release row) still refuses, with the RoE refusal off.
+    self._mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import _CONFIG
+    self.assertIs(_CONFIG["ROE_ENFORCEMENT_ROLLED_OUT"], True)
+    plugin, result = self._anonymous_launch(roe=False, allow=False)
+    self._refused(plugin, result, "anonymous_not_allowed")
+    self.assertEqual(self._audited_reason(plugin), "anonymous_not_allowed")
+
+  def test_a_roe_strict_launch_with_no_engagement_snapshots_auth_only(self):
+    # A launch with no execution context fails the binding check today; the snapshot rule still must not depend on it.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    self._mock_plugin_modules()
+    for rolled_out in (False, True):
+      plugin = self._build_mock_plugin(job_id="roe-no-engagement")
+      self._bind_launch_helpers(plugin)
+      plugin.cfg_roe_enforcement_rolled_out = rolled_out
+      with patch.object(launch_api, "validate_effective_config"):
+        result = launch_api.launch_network_scan(plugin, execution_context=None, target="192.0.2.10", start_port=1,
+                                                end_port=10, authorized=True, safety_profile="roe_strict")
+      if not rolled_out:
+        self._refused(plugin, result, "roe_enforcement_unavailable")
+        continue
+      self.assertNotIn("error", result, result)
+      self.assertEqual(self._latest_job_config(plugin)["engagement_credential_attempts"], "auth_only")
+
+  def test_a_none_launch_ignores_auth_type_allows_gateway_secrets_and_snapshots_auth_mode(self):
+    # With the RoE refusal off: no credential-required block, `auth_type` bearer with no token is fine.
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    plugin, result = self._anonymous_launch(
+      roe=False, gateway_api_key="GW", target_config={"api_security": {
+        "auth": {"auth_type": "bearer"},
+        "gateway_auth": {"auth_type": "api_key", "api_key_location": "header", "api_key_header_name": "X-Gw"}}})
+    self.assertNotIn("error", result, result)
+    config = self._latest_job_config(plugin)
+    self.assertEqual(config["auth_mode"], "none")
+    self.assertEqual(JobConfig.from_dict(config).auth_mode, "none")
+    self.assertIs(config["engagement_allow_unauthenticated"], True)
+
+  def test_the_auth_mode_parameter_reads_none_or_required_only_and_defaults_to_required(self):
+    plugin = self._build_mock_plugin(job_id="anon-default")
+    self.assertNotIn("error", self._launch_webapp(plugin))
+    self.assertEqual(self._latest_job_config(plugin)["auth_mode"], "required")
+    for value in ("bogus", "None", "optional", 1):
+      plugin = self._build_mock_plugin(job_id="anon-bad")
+      self.assertEqual(self._launch_webapp(plugin, auth_mode=value)["error"], "validation_error")
+      plugin.r1fs.add_json.assert_not_called()
+    # A non-webapp launch_test refuses any value but `required`: nothing there reads it.
+    for value in ("none", "bogus"):
+      plugin = self._build_mock_plugin(job_id="anon-net")
+      self.assertEqual(self._launch(plugin, auth_mode=value)["error"], "validation_error")
+      plugin.r1fs.add_json.assert_not_called()
+    # The compatibility shim forwards it: with the gate off, the gate's refusal shows `none` arrived.
+    from extensions.business.cybersec.red_mesh.services import launch_api
+    plugin = self._build_mock_plugin(job_id="anon-shim")
+    with patch.object(launch_api, "ANONYMOUS_MODE_ENABLED", False):
+      result = self._launch(plugin, scan_type="webapp", target="", target_url="https://example.com/app",
+                            regular_username="user", regular_password="pass", auth_mode="none")
+    self._refused(plugin, result, "anonymous_mode_unavailable")
+
+  def test_job_config_auth_mode_absent_reads_required_and_anything_but_the_two_values_fails(self):
+    from extensions.business.cybersec.red_mesh.models.archive import JobConfig
+    config = {"target": "192.0.2.10", "start_port": 80, "end_port": 80}
+    self.assertEqual(JobConfig.from_dict(config).auth_mode, "required")
+    self.assertEqual(JobConfig.from_dict(dict(config, auth_mode="none")).to_dict()["auth_mode"], "none")
+    for value in ("bogus", "", None, 0, "None"):
+      with self.assertRaises(ValueError, msg=repr(value)):
+        JobConfig.from_dict(dict(config, auth_mode=value))
+
   def test_an_unknown_request_exclusion_is_refused_by_name_on_every_launch_path(self):
     # I-185: catalogue ids such as `graybox` are not feature names; no alias, no silent drop.
     for name, launch in (("network", self._launch_network), ("webapp", self._launch_webapp)):
@@ -618,7 +834,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
         plugin = self._build_mock_plugin(job_id="unknown-feature")
         result = launch(plugin, excluded_features=["graybox", "no_such_test"])
         self._refused(plugin, result, "unknown_feature", features=["graybox", "no_such_test"])
-        self.assertIn("graybox", result["message"])
+        self.assertIn("graybox", result["detail"])
 
   def test_another_scan_types_method_is_a_known_exclusion(self):
     # The console sends exclusions from the all-types catalog, so a webapp method on a network launch
@@ -705,7 +921,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     invalid_plugin = self._build_mock_plugin(job_id="test-job-invalid-timeout")
     invalid = self._launch_network(invalid_plugin, timeout_profile="patient")
     self.assertEqual(invalid["error"], "validation_error")
-    self.assertIn("STANDARD or THOROUGH", invalid["message"])
+    self.assertIn("STANDARD or THOROUGH", invalid["detail"])
     invalid_plugin.r1fs.add_json.assert_not_called()
 
   def test_cstore_has_no_static_config(self):
@@ -780,6 +996,18 @@ class TestPhase1ConfigCID(unittest.TestCase):
     self.assertEqual(workers["node-2"]["graybox_assignment_strategy"], "SLICE")
     self.assertEqual({workers[node]["budget_scope"] for node in workers}, {"per_scan"})
     self.assertTrue(workers["node-1"]["assignment_hash"])
+
+  def test_launch_webapp_scan_private_target_needs_the_engagement_flag(self):
+    """RM-273 (D30): a private-range webapp target is refused unless the engagement allows it."""
+    plugin = self._build_mock_plugin(job_id="test-job-private")
+    result = self._launch_webapp(plugin, target_url="https://10.0.0.5/app")
+    self.assertEqual(result.get("error"), "validation_error")
+    self.assertIn("allow_private_targets", result.get("detail", ""))
+
+    plugin = self._build_mock_plugin(job_id="test-job-private")
+    allowed = {**_engagement("webapp"), "context": {"client_name": "Example", "allow_private_targets": True}}
+    result = self._launch_webapp(plugin, engagement=allowed, target_url="https://10.0.0.5/app")
+    self.assertNotIn("error", result)
 
   def test_launch_webapp_scan_explicit_mirror_divides_budget_without_opt_in(self):
     """Multi-worker MIRROR without per-worker opt-in must divide the budget."""
@@ -880,7 +1108,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("MIRROR with stateful", result["message"])
+    self.assertIn("MIRROR with stateful", result["detail"])
 
   def test_launch_webapp_scan_neutralizes_network_only_fields(self):
     """Webapp config does not persist bogus network defaults like exceptions='64297'."""
@@ -1011,10 +1239,10 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("dune-delay-below-production", result["message"])
-    self.assertIn("redact-credentials-off", result["message"])
-    self.assertIn("ics-safe-mode-off", result["message"])
-    self.assertIn("threads-per-node-raised", result["message"])
+    self.assertIn("dune-delay-below-production", result["detail"])
+    self.assertIn("redact-credentials-off", result["detail"])
+    self.assertIn("ics-safe-mode-off", result["detail"])
+    self.assertIn("threads-per-node-raised", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_rejects_dune_delay_below_webapp_threshold(self):
@@ -1027,7 +1255,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("dune-delay-below-production", result["message"])
+    self.assertIn("dune-delay-below-production", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_accepts_confirmed_unsafe_network_settings(self):
@@ -1055,7 +1283,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     result = self._launch_webapp(plugin, regular_username="", regular_password="")
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("regular credentials", result["message"])
+    self.assertIn("regular credentials", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
     plugin = self._build_mock_plugin(job_id="test-job-form-admin-optional")
@@ -1092,7 +1320,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("regular_bearer_token", result["message"])
+    self.assertIn("regular_bearer_token", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
     plugin = self._build_mock_plugin(job_id="test-job-api-key-regular-required")
@@ -1113,8 +1341,27 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("regular_api_key", result["message"])
+    self.assertIn("regular_api_key", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
+
+  def test_launch_webapp_basic_auth_rules(self):
+    from extensions.business.cybersec.red_mesh.services.launch_api import (
+      _auth_descriptor_carrier, _validate_api_auth_descriptor,
+    )
+    from extensions.business.cybersec.red_mesh.graybox.models.target_config import AuthDescriptor
+    basic = AuthDescriptor(auth_type="basic")
+    self.assertIn("authenticated_probe_path", _validate_api_auth_descriptor(basic)["detail"])
+    self.assertIsNone(_validate_api_auth_descriptor(
+      AuthDescriptor(auth_type="basic", authenticated_probe_path="/me")))
+    self.assertEqual(_auth_descriptor_carrier(basic)[:2], ("header", "authorization"))
+
+    plugin = self._build_mock_plugin(job_id="test-job-basic-regular-required")
+    result = self._launch_webapp(
+      plugin, regular_username="", regular_password="",
+      target_config={"api_security": {"auth": {
+        "auth_type": "basic", "authenticated_probe_path": "/me"}}})
+    self.assertEqual(result["error"], "validation_error")
+    self.assertIn("regular credentials", result["detail"])
 
   def test_launch_webapp_rejects_unconfirmed_security_downgrades(self):
     plugin = self._build_mock_plugin(job_id="test-job-webapp-unsafe")
@@ -1135,47 +1382,29 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("tls-verification-off", result["message"])
-    self.assertIn("stateful-probes-on", result["message"])
-    self.assertIn("unverified-auth-on", result["message"])
+    self.assertIn("tls-verification-off", result["detail"])
+    self.assertIn("stateful-probes-on", result["detail"])
+    self.assertIn("unverified-auth-on", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_attestation_disabled_does_not_submit_start_attestation(self):
     plugin = self._build_mock_plugin(job_id="test-job-attestation-disabled")
-    plugin._submit_redmesh_job_start_attestation = MagicMock()
 
     result = self._launch_network(plugin, blockchain_attestation_enabled=False)
 
     self.assertNotIn("error", result)
-    plugin._submit_redmesh_job_start_attestation.assert_not_called()
     job_specs = self._extract_job_specs(plugin, "test-job-attestation-disabled")
     self.assertFalse(job_specs["blockchain_attestation_enabled"])
 
-  def test_launch_requires_start_attestation_when_enabled(self):
-    plugin = self._build_mock_plugin(job_id="test-job-attestation-required")
-    plugin._submit_redmesh_job_start_attestation = MagicMock(return_value=None)
-
-    result = self._launch_network(plugin, blockchain_attestation_enabled=True)
-
-    self.assertEqual(result["error"], "attestation_failed")
-    plugin._submit_redmesh_job_start_attestation.assert_called_once()
-    self.assertFalse(plugin.chainstore_hset.called)
-
-  def test_launch_persists_start_attestation_when_enabled(self):
+  def test_launch_with_the_attestation_flag_sends_nothing_to_ratio1_and_launches(self):
+    """RM-345: the Ratio1 job-start call is gone; the launch anchor is queued in the v2 outbox instead."""
     plugin = self._build_mock_plugin(job_id="test-job-attestation-start")
-    plugin._submit_redmesh_job_start_attestation = MagicMock(
-      return_value={"tx_hash": "0xstart", "job_id": "test-job-attestation-start"}
-    )
 
     result = self._launch_network(plugin, blockchain_attestation_enabled=True)
 
     self.assertNotIn("error", result)
     job_specs = self._extract_job_specs(plugin, "test-job-attestation-start")
-    config_dict = plugin.r1fs.add_json.call_args_list[0][0][0]
-    self.assertTrue(config_dict["blockchain_attestation_enabled"])
-    self.assertTrue(config_dict["start_attestation_required"])
-    self.assertTrue(config_dict["end_attestation_required"])
-    self.assertEqual(job_specs["redmesh_job_start_attestation"]["tx_hash"], "0xstart")
+    self.assertNotIn("redmesh_job_start_attestation", job_specs)
     self.assertTrue(job_specs["blockchain_attestation_enabled"])
 
   def test_launch_webapp_scan_persists_secret_ref_not_inline_passwords(self):
@@ -1320,7 +1549,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("gateway_api_key", result["message"])
+    self.assertIn("gateway_api_key", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_rejects_same_authorization_carrier(self):
@@ -1347,8 +1576,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("same carrier", result["message"])
-    self.assertIn("Authorization", result["message"])
+    self.assertIn("same carrier", result["detail"])
+    self.assertIn("Authorization", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_rejects_same_query_carrier(self):
@@ -1380,8 +1609,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("same carrier", result["message"])
-    self.assertIn("shared_key", result["message"])
+    self.assertIn("same carrier", result["detail"])
+    self.assertIn("shared_key", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_allows_gateway_query_key_plus_app_bearer(self):
@@ -1457,7 +1686,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("authenticated_probe_path", result["message"])
+    self.assertIn("authenticated_probe_path", result["detail"])
     self.assertFalse(plugin.r1fs.add_json.called)
 
   def test_launch_webapp_scan_allows_explicit_unverified_bearer(self):
@@ -1509,7 +1738,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("authenticated_probe_method", result["message"])
+    self.assertIn("authenticated_probe_method", result["detail"])
 
   def test_launch_webapp_scan_allows_explicit_non_readonly_validation(self):
     plugin = self._build_mock_plugin(job_id="test-job-bearer-post-override")
@@ -1558,7 +1787,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("target_config", result["message"])
+    self.assertIn("target_config", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_rejects_unknown_target_config_key(self):
@@ -1577,7 +1806,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("unknown field", result["message"])
+    self.assertIn("unknown field", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_persists_target_config_secret_ref_value_only_in_secret_payload(self):
@@ -1632,7 +1861,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("missing", result["message"])
+    self.assertIn("missing", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_rejects_unknown_target_config_secret_value(self):
@@ -1645,7 +1874,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("unknown secret_ref", result["message"])
+    self.assertIn("unknown secret_ref", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_rejects_secret_ref_outside_approved_body(self):
@@ -1664,7 +1893,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("outside an approved request body", result["message"])
+    self.assertIn("outside an approved request body", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_records_default_plugin_key_metadata(self):
@@ -1709,7 +1938,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-webbadurl")
     result = self._launch_webapp(plugin, target_url="ftp://example.com/app")
     self.assertEqual(result["error"], "validation_error")
-    self.assertEqual(result["message"], "Execution target mismatch")
+    self.assertEqual(result["detail"], "Execution target mismatch")
     plugin.r1fs.add_json.assert_not_called()
 
   def test_launch_network_scan_requires_authorization_with_structured_error(self):
@@ -1717,7 +1946,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-noauth")
     result = self._launch_network(plugin, authorized=False)
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("authorization", result["message"].lower())
+    self.assertIn("authorization", result["detail"].lower())
 
   def test_required_soc_rejects_network_launch_before_persistence(self):
     plugin = self._build_mock_plugin(job_id="soc-required-network")
@@ -1787,7 +2016,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-confirm")
     result = self._launch_network(plugin, target="192.0.2.10", target_confirmation="192.0.2.11", authorized=True)
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("target_confirmation", result["message"])
+    self.assertIn("target_confirmation", result["detail"])
 
   def test_launch_webapp_scan_enforces_target_allowlist(self):
     """Webapp targets outside the allowlist are rejected before launch."""
@@ -1798,7 +2027,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       target_url="https://example.com/app",
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("allowlist", result["message"])
+    self.assertIn("allowlist", result["detail"])
 
   def test_launch_webapp_scan_rejects_out_of_scope_api_paths(self):
     """Path-scoped authorization applies to configured API probe paths."""
@@ -1819,7 +2048,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     )
 
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("outside authorized scope", result["message"])
+    self.assertIn("outside authorized scope", result["detail"])
     self.assertEqual(plugin.r1fs.add_json.call_count, 0)
 
   def test_launch_webapp_scan_accepts_in_scope_templated_api_paths(self):
@@ -1962,12 +2191,12 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-bad-request-budget")
     result = self._launch_webapp(plugin, request_budget="abc")
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("request_budget", result["message"])
+    self.assertIn("request_budget", result["detail"])
 
     plugin = self._build_mock_plugin(job_id="test-job-bad-weak-attempts")
     result = self._launch_webapp(plugin, max_weak_attempts=0)
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("max_weak_attempts", result["message"])
+    self.assertIn("max_weak_attempts", result["detail"])
 
   def test_launch_webapp_scan_rejects_invalid_target_config_numeric_values(self):
     plugin = self._build_mock_plugin(job_id="test-job-bad-max-requests")
@@ -1976,7 +2205,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       target_config={"api_security": {"max_total_requests": "abc"}},
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("api_security.max_total_requests", result["message"])
+    self.assertIn("api_security.max_total_requests", result["detail"])
 
     plugin = self._build_mock_plugin(job_id="test-job-bad-discovery")
     result = self._launch_webapp(
@@ -1984,7 +2213,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       target_config={"discovery": {"scope_prefix": "/api/", "max_pages": -1}},
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("discovery.max_pages", result["message"])
+    self.assertIn("discovery.max_pages", result["detail"])
 
     plugin = self._build_mock_plugin(job_id="test-job-bad-payload-size")
     result = self._launch_webapp(
@@ -2002,7 +2231,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
       },
     )
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("oversized_payload_bytes", result["message"])
+    self.assertIn("oversized_payload_bytes", result["detail"])
 
   def test_launch_webapp_scan_normalizes_numeric_strings(self):
     plugin = self._build_mock_plugin(job_id="test-job-numeric-strings")
@@ -2038,7 +2267,7 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin = self._build_mock_plugin(job_id="test-job-badtype")
     result = self._launch(plugin, scan_type="invalid-scan-type")
     self.assertEqual(result["error"], "validation_error")
-    self.assertIn("Invalid scan_type", result["message"])
+    self.assertIn("Invalid scan_type", result["detail"])
 
   def test_launch_test_routes_to_scan_type_specific_endpoint(self):
     """Compatibility launch_test routes to network/webapp launch methods."""
@@ -2242,7 +2471,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._execution_operation_allowed = MagicMock(return_value=True)
     plugin.ee_addr = "launcher-node"
     plugin.ee_id = "launcher-alias"
-    plugin.REDMESH_ATTESTATION_NETWORK = "unit-test"
     plugin.cfg_instance_id = "test-instance"
     plugin.cfg_llm_agent = {
       "ENABLED": llm_enabled,
@@ -2253,7 +2481,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin.cfg_llm_agent_api_port = 8080
     plugin.cfg_monitor_interval = 60
     plugin.cfg_monitor_jitter = 0
-    plugin.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "", "MIN_SECONDS_BETWEEN_SUBMITS": 300, "RETRIES": 2}
+    plugin.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0x" + "11" * 32, "MIN_SECONDS_BETWEEN_SUBMITS": 300, "RETRIES": 2}
     plugin.time.return_value = 1000100.0
     plugin.json_dumps.return_value = "{}"
     plugin._automatic_analysis_state = None
@@ -2392,7 +2620,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -2416,7 +2643,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 25, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2440,7 +2666,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {"findings_score": 5}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2494,7 +2719,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "scan_type": "webapp"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {"findings_score": 5}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2521,7 +2745,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2536,6 +2759,26 @@ class TestPhase2PassFinalization(unittest.TestCase):
 
     # Aggregated data should have open_ports (from AggregatedScanData)
     self.assertIn("open_ports", agg_dict)
+
+  def test_a_pass_whose_job_was_purged_meanwhile_ends_quietly(self):
+    """A refused record write (the job is gone) ends the pass at that write: no error, no later write."""
+    Plugin = self._get_plugin_class()
+    for refused in ("finalize_collecting", "finalize_analyzing", "finalize_finalizing"):
+      with self.subTest(refused=refused):
+        plugin, job_specs = self._build_finalize_plugin(llm_enabled=True)
+        self._configure_successful_pass_finalization(plugin, job_specs)
+        plugin._run_structured_report_sections = MagicMock(return_value=None)
+        plugin._last_structured_llm_failed = False
+        contexts = []
+
+        def write(owner, job_key, specs, context):
+          contexts.append(context)
+          return None if context == refused else specs
+
+        with patch("extensions.business.cybersec.red_mesh.services.finalization._write_job_record", write):
+          Plugin._maybe_finalize_pass(plugin)
+          Plugin._maybe_finalize_pass(plugin)  # the analysis result, when one was submitted
+        self.assertEqual(contexts[-1], refused)
 
   def test_continuous_pass_returns_job_status_to_running(self):
     """Continuous monitoring jobs re-enter RUNNING after pass finalization."""
@@ -2552,7 +2795,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2579,7 +2821,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -2619,7 +2860,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "monitor_interval": 60})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -2787,7 +3027,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -2834,7 +3073,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     def _structured_success(*_args, **_kwargs):
@@ -2949,7 +3187,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
 
     result = stop_monitoring(plugin, job_specs["job_id"], stop_type="HARD")
 
-    self.assertEqual(result.get("error"), "Job not found")
+    self.assertEqual(result.get("error"), "job_not_found")
     plugin._emit_timeline_event.assert_not_called()
     plugin._log_audit_event.assert_not_called()
 
@@ -3046,7 +3284,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com", "scan_type": "network"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 10, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -3123,7 +3360,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -3154,7 +3390,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -3273,6 +3508,197 @@ class TestPhase2PassFinalization(unittest.TestCase):
       },
     )
 
+  @staticmethod
+  def _serve_stored_r1fs(plugin):
+    """R1FS reads return what the run stored (by CID); anything else is the job config."""
+    config = plugin.r1fs.get_json.return_value
+    def stored(cid, *args, **kwargs):
+      cids = {f"QmCID{i + 1}": c.args[0] for i, c in enumerate(plugin.r1fs.add_json.call_args_list)}
+      value = cids.get(cid, config)
+      return json.loads(value) if isinstance(value, str) else value
+    plugin.r1fs.get_json.side_effect = stored
+
+  def _crash_after_finalizing_write(self, plugin):
+    class _Exit(BaseException):
+      pass
+    target = "extensions.business.cybersec.red_mesh.services.finalization._ensure_rulebook_assessment_after_pass"
+    with patch(target, side_effect=_Exit), self.assertRaises(_Exit):
+      self._get_plugin_class()._maybe_finalize_pass(plugin)
+    self._serve_stored_r1fs(plugin)
+
+  def test_crash_after_finalizing_write_resumes_the_tail_without_rerunning_the_pass(self):
+    """I-268: a launcher that exits between the FINALIZING write and the archive leaves a job that
+    the next loop finishes from its stored artifacts: no second report, score or attestation."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin()
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    self._crash_after_finalizing_write(plugin)
+    self.assertEqual((job_specs["job_status"], len(job_specs["pass_reports"])), ("FINALIZING", 1))
+    plugin._build_job_archive.assert_not_called()
+    stores = plugin.r1fs.add_json.call_count
+
+    ledger = "extensions.business.cybersec.red_mesh.services.finalization._record_engagement_ledger_after_pass"
+    with patch(ledger, side_effect=lambda owner, key, specs, *a, **kw: specs) as hook:
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual(job_specs["job_status"], "FINALIZED")
+    self.assertEqual(len(job_specs["pass_reports"]), 1)
+    self.assertEqual(plugin.r1fs.add_json.call_count, stores)  # nothing stored again
+    plugin._compute_risk_and_findings.assert_called_once()
+    plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
+    self.assertEqual(hook.call_args.kwargs["pass_report_cid"], job_specs["pass_reports"][0]["report_cid"])
+    events = [c.args[1] for c in plugin._emit_timeline_event.call_args_list]
+    self.assertEqual(events.count("scan_completed"), 1)  # the crashed run never reached it
+    plugin._log_audit_event.assert_called_once_with(
+      "stale_finalizing_recovery",
+      {"job_id": job_specs["job_id"], "launcher": "launcher-node", "run_mode": "SINGLEPASS", "pass_nr": 1},
+    )
+
+  def test_resume_waits_while_the_stored_artifacts_are_unreadable_and_retries_once_a_minute(self):
+    """I-268: no end state is picked on a guess; the retry is throttled and audited once."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin()
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    self._crash_after_finalizing_write(plugin)
+    plugin.r1fs.get_json.side_effect = lambda *a, **kw: None
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)  # same minute: skipped
+
+    self.assertEqual(job_specs["job_status"], "FINALIZING")
+    plugin._build_job_archive.assert_not_called()
+    self.assertEqual(plugin.r1fs.get_json.call_count, 1)
+    self._serve_stored_r1fs(plugin)
+    plugin.time.return_value += 61
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+    self.assertEqual(job_specs["job_status"], "FINALIZED")
+    self.assertEqual(plugin._log_audit_event.call_count, 1)
+
+  def test_resume_waits_while_one_worker_report_is_unreadable(self):
+    """I-268: a partial worker-report read is not enough to finish the pass."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin()
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    self._crash_after_finalizing_write(plugin)
+    reports = plugin._collect_node_reports.return_value
+    plugin._collect_node_reports.return_value = {"worker-A": reports["worker-A"]}
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual(job_specs["job_status"], "FINALIZING")
+    plugin._build_job_archive.assert_not_called()
+
+  def test_finalizing_wedge_after_an_empty_abort_fails_the_job(self):
+    """I-268: the resumed tail keeps the uninterrupted outcome of a first pass that tested nothing."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin()
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    plugin._get_aggregated_report.return_value = {
+      **plugin._get_aggregated_report.return_value, "aborted": True, "abort_phase": "authentication",
+      "abort_reason": "login failed", "abort_reason_class": "auth_failed"}
+    self._crash_after_finalizing_write(plugin)
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual((job_specs["job_status"], job_specs["failure_class"]), ("FAILED", "scan_aborted"))
+    plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
+
+  def test_continuous_finalizing_wedge_schedules_the_next_pass(self):
+    """I-268: a continuous job stuck in FINALIZING with its pass report goes back to RUNNING."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    self._crash_after_finalizing_write(plugin)
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual(job_specs["job_status"], "RUNNING")
+    self.assertEqual(job_specs["next_pass_at"], 1000100.0 + 60)
+    self.assertEqual(len(job_specs["pass_reports"]), 1)
+    plugin._build_job_archive.assert_not_called()
+
+  def test_continuous_finalizing_wedge_keeps_a_soft_stop(self):
+    """I-268: a soft stop scheduled before the crash stops the job instead of starting a new pass."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    job_specs["job_status"] = "SCHEDULED_FOR_STOP"
+    job_specs["timeline"].append({"type": "scheduled_for_stop", "label": "Stop scheduled", "date": 1000050.0})
+    self._crash_after_finalizing_write(plugin)
+    self.assertEqual(job_specs["job_status"], "FINALIZING")
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual(job_specs["job_status"], "STOPPED")
+    plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
+
+  def test_resume_whose_archive_fails_keeps_the_end_state_for_the_archive_retry(self):
+    """I-268: the end state is written before the archive, so a failed archive leaves STOPPED, not
+    FINALIZING, and the stop is not re-sent."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    job_specs["job_status"] = "SCHEDULED_FOR_STOP"
+    job_specs["timeline"].append({"type": "scheduled_for_stop", "label": "Stop scheduled", "date": 1000050.0})
+    self._crash_after_finalizing_write(plugin)
+    stored = {**job_specs, "job_status": "FINALIZING"}  # CStore; the archive build (a mock) writes nothing
+    plugin.chainstore_hget.side_effect = lambda *a, **kw: dict(stored)
+
+    target = "extensions.business.cybersec.red_mesh.services.finalization._write_job_record"
+    with patch(target, side_effect=lambda owner, key, specs, context: specs) as write:
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    kept = [c.args[2]["job_status"] for c in write.call_args_list
+            if c.kwargs.get("context") == "finalize_terminal"]
+    self.assertEqual(kept, ["STOPPED"])
+
+  def test_soft_stop_writes_the_end_state_before_the_archive(self):
+    """I-268: on the uninterrupted path too, a failed archive leaves STOPPED for the archive retry,
+    so the next tick does not resume the tail and send the stop event again."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(run_mode="CONTINUOUS_MONITORING")
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    job_specs["job_status"] = "SCHEDULED_FOR_STOP"
+    order = []
+    plugin._build_job_archive.side_effect = lambda *a, **kw: order.append("archive")
+
+    target = "extensions.business.cybersec.red_mesh.services.finalization._write_job_record"
+    def write(owner, key, specs, context):
+      order.append((context, specs["job_status"]))
+      return specs
+    with patch(target, side_effect=write):
+      PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertLess(order.index(("finalize_terminal", "STOPPED")), order.index("archive"))
+
+  def test_continuous_finalizing_wedge_at_the_pass_cap_stops_with_its_events(self):
+    """I-268: the resumed pass-cap tail is the uninterrupted one, events included."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(job_pass=MAX_CONTINUOUS_PASSES, run_mode="CONTINUOUS_MONITORING")
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    self._crash_after_finalizing_write(plugin)
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual(job_specs["job_status"], "STOPPED")
+    events = [c.args[1] for c in plugin._emit_timeline_event.call_args_list]
+    self.assertIn("pass_cap_reached", events)
+    self.assertIn("stopped", events)
+
+  def test_continuous_stale_collecting_on_a_later_pass_is_recovered(self):
+    """I-268: an earlier pass's report does not block recovery of the current pass."""
+    PentesterApi01Plugin = self._get_plugin_class()
+    plugin, job_specs = self._build_finalize_plugin(job_pass=2, run_mode="CONTINUOUS_MONITORING")
+    self._configure_successful_pass_finalization(plugin, job_specs)
+    job_specs["job_status"] = "COLLECTING"
+    job_specs["pass_reports"] = [{"pass_nr": 1, "report_cid": "QmPass1", "risk_score": 10}]
+
+    PentesterApi01Plugin._maybe_finalize_pass(plugin)
+
+    self.assertEqual([ref["pass_nr"] for ref in job_specs["pass_reports"]], [1, 2])
+    self.assertEqual(job_specs["job_status"], "RUNNING")
+    plugin._collect_node_reports.assert_called_once()
+
   def test_cstore_risk_score_updated(self):
     """After pass, risk_score on CStore matches pass result."""
     PentesterApi01Plugin = self._get_plugin_class()
@@ -3288,7 +3714,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
     plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 42, "breakdown": {"findings_score": 30}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
 
@@ -3304,30 +3729,7 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertIn("report_cid", ref)
     self.assertEqual(ref["pass_nr"], 1)
 
-  def test_finalization_attestation_disabled_does_not_submit_end_attestation(self):
-    PentesterApi01Plugin = self._get_plugin_class()
-    plugin, job_specs = self._build_finalize_plugin()
-
-    report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
-    plugin._get_aggregated_report = MagicMock(return_value={
-      "open_ports": [80], "service_info": {}, "web_tests_info": {},
-      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
-      "port_protocols": {},
-    })
-    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
-    plugin._get_job_config = MagicMock(return_value={"target": "example.com"})
-    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 0, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xunexpected"})
-    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
-    plugin._emit_timeline_event = MagicMock()
-
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
-
-    plugin._submit_redmesh_test_attestation.assert_not_called()
-    self.assertEqual(job_specs["job_status"], "FINALIZED")
-
-  def test_finalization_required_end_attestation_success_allows_finalize(self):
+  def test_finalization_of_an_attestation_flagged_job_neither_submits_nor_fails_an_attestation(self):
     PentesterApi01Plugin = self._get_plugin_class()
     plugin, job_specs = self._build_finalize_plugin()
     job_specs["blockchain_attestation_enabled"] = True
@@ -3346,7 +3748,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
       "blockchain_attestation_enabled": True,
     })
     plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xend"})
     plugin._get_timeline_date = MagicMock(return_value=1000000.0)
     plugin._emit_timeline_event = MagicMock()
     plugin._build_job_archive = MagicMock()
@@ -3354,48 +3755,14 @@ class TestPhase2PassFinalization(unittest.TestCase):
 
     PentesterApi01Plugin._maybe_finalize_pass(plugin)
 
+    # RM-345: no Ratio1 end attestation; the completed anchor goes through the v2 outbox.
     self.assertEqual(job_specs["job_status"], "FINALIZED")
-    plugin._submit_redmesh_test_attestation.assert_called_once()
-    pass_report_dict = plugin.r1fs.add_json.call_args_list[1][0][0]
-    self.assertEqual(pass_report_dict["redmesh_test_attestation"]["tx_hash"], "0xend")
-    plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
-
-  def test_finalization_required_end_attestation_failure_keeps_job_finalized(self):
-    PentesterApi01Plugin = self._get_plugin_class()
-    plugin, job_specs = self._build_finalize_plugin()
-    job_specs["blockchain_attestation_enabled"] = True
-    job_specs["end_attestation_required"] = True
-
-    report_a = self._sample_node_report(1, 512, [80])
-    plugin._collect_node_reports = MagicMock(return_value={"worker-A": report_a, "worker-B": report_a})
-    plugin._get_aggregated_report = MagicMock(return_value={
-      "open_ports": [80], "service_info": {}, "web_tests_info": {},
-      "completed_tests": [], "ports_scanned": 512, "nr_open_ports": 1,
-      "port_protocols": {},
-    })
-    plugin._normalize_job_record = MagicMock(return_value=(job_specs["job_id"], job_specs))
-    plugin._get_job_config = MagicMock(return_value={
-      "target": "example.com",
-      "blockchain_attestation_enabled": True,
-    })
-    plugin._compute_risk_and_findings = MagicMock(return_value=({"score": 12, "breakdown": {}}, []))
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value=None)
-    plugin._get_timeline_date = MagicMock(return_value=1000000.0)
-    plugin._emit_timeline_event = MagicMock()
-    plugin._build_job_archive = MagicMock()
-    plugin._clear_live_progress = MagicMock()
-
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
-
-    # RM-221: the scan finished; only the attestation is failed, and the results stay.
-    self.assertEqual(job_specs["job_status"], "FINALIZED")
-    self.assertEqual(job_specs["attestation_status"], "failed")
-    self.assertIn(job_specs["attestation_failure_reason"], {"attestation_disabled", "no_tenant_key", "submit_failed"})
+    self.assertNotIn("attestation_status", job_specs)
     self.assertFalse(job_specs.get("failure_class"))
     self.assertEqual(len(job_specs["pass_reports"]), 1)
     plugin._build_job_archive.assert_called_once_with(job_specs["job_id"], job_specs)
     event_types = [c.args[1] for c in plugin._emit_timeline_event.call_args_list]
-    self.assertIn("attestation_failed", event_types)
+    self.assertNotIn("attestation_failed", event_types)
 
   def _build_aborted_graybox_plugin(self, *, probes_attempted, job_pass=1, run_mode="SINGLEPASS",
                                     llm_enabled=True):
@@ -3461,21 +3828,6 @@ class TestPhase2PassFinalization(unittest.TestCase):
     self.assertEqual(pass_report["abort_reason_class"], "auth_failed")
     # The FATAL finding stays: it is the evidence of why nothing ran.
     self.assertEqual(pass_report["findings"][0]["title"], "Scan aborted")
-
-  def test_finalization_graybox_empty_abort_submits_no_attestation(self):
-    """An on-chain "0 vulnerabilities" record for a scan that never logged in is
-    worse than no record; the terminal attestation is not submitted."""
-    PentesterApi01Plugin, plugin, job_specs = self._build_aborted_graybox_plugin(probes_attempted=0,
-                                                                                 llm_enabled=False)
-    job_specs["blockchain_attestation_enabled"] = True
-    job_specs["end_attestation_required"] = True
-    plugin._submit_redmesh_test_attestation = MagicMock(return_value={"tx_hash": "0xend"})
-
-    PentesterApi01Plugin._maybe_finalize_pass(plugin)
-
-    plugin._submit_redmesh_test_attestation.assert_not_called()
-    self.assertEqual(job_specs["job_status"], "FAILED")
-    self.assertEqual(job_specs["failure_class"], "scan_aborted")
 
   def test_finalization_abort_reason_is_bounded_and_printable(self):
     """The reason can embed an exception or the operator's URL; the failure
@@ -3546,8 +3898,8 @@ class TestPhase4UiAggregate(unittest.TestCase):
     Plugin = self._get_plugin_class()
     plugin._count_services = lambda si: Plugin._count_services(plugin, si)
     plugin._dedupe_items = lambda items: Plugin._dedupe_items(items)
-    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None: Plugin._extract_graybox_ui_stats(
-      plugin, aggregated, latest_pass
+    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None, job_config=None: Plugin._extract_graybox_ui_stats(
+      plugin, aggregated, latest_pass, job_config
     )
     plugin._compute_ui_aggregate = lambda passes, agg, job_config=None, triage=None: Plugin._compute_ui_aggregate(
       plugin, passes, agg, job_config=job_config, triage=triage
@@ -3745,8 +4097,10 @@ class TestPhase4UiAggregate(unittest.TestCase):
       "scenarios_vulnerable": 1,
     }
     agg = self._make_webapp_aggregated()
+    agg["detected_app"] = {"product": "odoo", "version": None, "framework": None, "evidence": {"markers": ["web/login"]}}
 
     result = plugin._compute_ui_aggregate([p], agg, job_config={"scan_type": "webapp"}).to_dict()
+    self.assertEqual(result["graybox_detected_app"], agg["detected_app"])
     self.assertEqual(result["scan_type"], "webapp")
     self.assertEqual(result["total_routes_discovered"], 2)
     self.assertEqual(result["total_forms_discovered"], 2)
@@ -3782,6 +4136,12 @@ class TestPhase4UiAggregate(unittest.TestCase):
     self.assertEqual(result["graybox_coverage_note"], "")
     self.assertEqual(result["graybox_admin_context"], "provided")
 
+
+
+def _job_writes(plugin):
+  """The job records written; the pass-report prune also lists its CIDs for the other nodes (I-503)."""
+  return [c.kwargs["value"] for c in plugin.chainstore_hset.call_args_list
+          if not c.kwargs["hkey"].endswith(":r1fs_released")]
 
 
 class TestPhase3Archive(unittest.TestCase):
@@ -3962,8 +4322,8 @@ class TestPhase3Archive(unittest.TestCase):
     )
     plugin._count_services = lambda si: Plugin._count_services(plugin, si)
     plugin._dedupe_items = lambda items: Plugin._dedupe_items(items)
-    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None: Plugin._extract_graybox_ui_stats(
-      plugin, aggregated, latest_pass
+    plugin._extract_graybox_ui_stats = lambda aggregated, latest_pass=None, job_config=None: Plugin._extract_graybox_ui_stats(
+      plugin, aggregated, latest_pass, job_config
     )
     plugin.SEVERITY_ORDER = Plugin.SEVERITY_ORDER
     plugin.CONFIDENCE_ORDER = Plugin.CONFIDENCE_ORDER
@@ -4103,8 +4463,7 @@ class TestPhase3Archive(unittest.TestCase):
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
     # Extract the stub written to CStore
-    hset_call = plugin.chainstore_hset.call_args
-    stub = hset_call[1]["value"]
+    stub = _job_writes(plugin)[-1]
     self.assertEqual(stub["job_cid"], "QmArchiveCID")
     self.assertEqual(stub["job_config_cid"], "QmConfigCID")
     self.assertEqual(stub["scan_type"], "webapp")
@@ -4142,7 +4501,7 @@ class TestPhase3Archive(unittest.TestCase):
 
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
-    stub = plugin.chainstore_hset.call_args[1]["value"]
+    stub = _job_writes(plugin)[-1]
     # Verify it can be loaded into CStoreJobFinalized
     finalized = CStoreJobFinalized.from_dict(stub)
     self.assertEqual(finalized.job_id, "test-job")
@@ -4229,7 +4588,7 @@ class TestPhase3Archive(unittest.TestCase):
     Plugin._build_job_archive(plugin, "test-job", job_specs)
 
     self.assertEqual(verify_attempts["count"], 3)
-    plugin.chainstore_hset.assert_called_once()
+    self.assertEqual(len(_job_writes(plugin)), 1)
 
   def test_stuck_recovery(self):
     """FINALIZED without job_cid -> _build_job_archive retried via _maybe_finalize_pass."""
@@ -4253,7 +4612,7 @@ class TestPhase3Archive(unittest.TestCase):
     plugin, job_specs, _, _ = self._build_archive_plugin()
 
     Plugin._build_job_archive(plugin, "test-job", job_specs)
-    first_stub = plugin.chainstore_hset.call_args[1]["value"]
+    first_stub = _job_writes(plugin)[-1]
     self.assertEqual(first_stub["job_id"], "test-job")
 
     # Reset and call again (simulating a retry): the pruned stub now has this CID, so the retry
@@ -4278,7 +4637,7 @@ class TestPhase3Archive(unittest.TestCase):
     self.assertEqual(len(archive_dict["passes"]), 3)
     self.assertEqual(archive_dict["passes"][0]["pass_nr"], 1)
     self.assertEqual(archive_dict["passes"][2]["pass_nr"], 3)
-    stub = plugin.chainstore_hset.call_args[1]["value"]
+    stub = _job_writes(plugin)[-1]
     self.assertEqual(stub["pass_count"], 3)
     self.assertEqual(stub["job_status"], "STOPPED")
 
@@ -4703,14 +5062,14 @@ class TestPhase5Endpoints(unittest.TestCase):
     self.assertEqual(running.job_revision, 3)
     plugin._log_audit_event.assert_not_called()
 
-  def test_job_write_guarantees_report_launcher_guard_mode(self):
+  def test_job_write_guarantees_report_the_any_node_guard_mode(self):
     """Lifecycle guards are explicit without claiming chainstore CAS."""
     Plugin = self._get_plugin_class()
     plugin = self._build_plugin({})
 
     self.assertTrue(Plugin._supports_guarded_job_writes(plugin))
     self.assertEqual(Plugin._get_job_write_guarantees(plugin), {
-      "mode": "launcher_single_writer",
+      "mode": "any_node_revision_guarded",
       "guarded_writes": True,
       "stale_write_detection": True,
       "terminal_monotonicity": True,
@@ -4738,30 +5097,46 @@ class TestPhase5Endpoints(unittest.TestCase):
       "expected_revision": 3,
       "current_revision": 5,
       "context": "close_job",
-      "write_mode": "launcher_single_writer",
+      "write_mode": "any_node_revision_guarded",
     })
 
-  def test_shared_job_write_rejects_non_launcher(self):
+  def test_a_node_that_did_not_launch_the_job_writes_its_record(self):
     Plugin = self._get_plugin_class()
-    current = {
-      "job_id": "job-1",
-      "job_status": "RUNNING",
-      "launcher": "launcher-node",
-      "job_revision": 2,
-    }
+    current = {"job_id": "job-1", "job_status": "RUNNING", "launcher": "launcher-node", "job_revision": 2}
+    exported = {**current, "stix_export": {"status": "completed"}}
     plugin = self._build_plugin({"job-1": current})
     plugin.ee_addr = "worker-node"
     plugin.chainstore_hset = MagicMock()
     plugin._log_audit_event = MagicMock()
     plugin.P = MagicMock()
 
-    result = Plugin._write_job_record(
-      plugin, "job-1", dict(current), context="stix_export",
-    )
+    Plugin._write_job_record(plugin, "job-1", exported, context="stix_export")
 
-    self.assertIsNone(result)
-    plugin.chainstore_hset.assert_not_called()
-    plugin._log_audit_event.assert_called_once()
+    plugin.chainstore_hset.assert_called_once()
+    self.assertEqual(plugin.chainstore_hset.call_args.kwargs["value"], {**exported, "job_revision": 3})
+    plugin._log_audit_event.assert_not_called()
+
+  def test_triage_on_a_node_that_did_not_launch_the_job_stores_the_triage_and_the_soc_status(self):
+    Plugin = self._get_plugin_class()
+    from extensions.business.cybersec.red_mesh.services import event_hooks, triage
+    from .test_triage_write import HOST, TENANT_A, _Owner
+
+    class _OtherNode(_Owner):
+      ee_addr = "worker-node"
+      cfg_event_export = cfg_wazuh_export = {"ENABLED": True}
+      _write_job_record = Plugin._write_job_record
+
+      def _get_job_from_cstore(self, job_id):
+        return deepcopy(super()._get_job_from_cstore(job_id))  # only a write reaches the stored record
+
+    owner = _OtherNode()
+    owner.add_job("job-1", launcher="launcher-node")
+    with patch.object(event_hooks, "deliver_redmesh_event", return_value={"status": "sent", "integration_id": "wazuh"}):
+      result = triage.update_finding_triage(owner, "job-1", "f1", "false_positive", actor="analyst")
+
+    self.assertTrue(result["complete"], result)
+    self.assertEqual(owner.hashes[f"inst:triage:t:{TENANT_A}"][f"{HOST}\x1ff1"]["status"], "false_positive")
+    self.assertEqual(owner.hashes["inst"]["job-1"]["soc_event_status"]["last_status"], "sent")
 
   def test_terminal_write_cannot_regress(self):
     Plugin = self._get_plugin_class()

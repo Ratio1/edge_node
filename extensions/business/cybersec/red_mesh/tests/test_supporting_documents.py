@@ -23,7 +23,8 @@ from .test_tenant_drafts import ok, refused
 PNG_A = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 PNG_B = b"\x89PNG\r\n\x1a\n" + b"\x01" * 16
 PNG_C = b"\x89PNG\r\n\x1a\n" + b"\x02" * 16
-SUPPORTING_KEYS = {"documentId", "ownerId", "kind", "title", "sha256", "uploadedAt", "addedAfterSigning", "withdrawn"}
+SUPPORTING_KEYS = {"documentId", "ownerId", "kind", "title", "sha256", "uploadedAt", "addedAfterSigning", "withdrawn",
+                   "attestation"}  # RM-339: a v2 document carries its anchor
 
 
 def b64(raw):

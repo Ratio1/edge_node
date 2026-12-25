@@ -125,6 +125,8 @@ def _make_worker(*, assigned_scenario_ids=None):
   owner = MagicMock()
   cfg = MagicMock()
   cfg.execution_binding = None
+  cfg.auth_mode = "required"
+  cfg.engagement_credential_attempts = None
   cfg.scan_type = "webapp"
   cfg.target_url = "http://testapp.local:8000"
   cfg.target_config = None
@@ -389,6 +391,13 @@ class TestScenarioAssignmentGates(unittest.TestCase):
     probe.auth.official_session.post.assert_not_called()
     probe.auth.make_anonymous_session.assert_not_called()
 
+  def test_a_none_job_ignores_auth_type_in_the_unverified_check(self):
+    # RM-273 Phase 3a: `auth_type` is ignored under `auth_mode none`, so results are not turned into auth_unverified.
+    probe = _make_api_auth_probe(unverified_api_auth=True)
+    self.assertTrue(probe._api_auth_unverified())
+    probe.auth_mode = "none"
+    self.assertFalse(probe._api_auth_unverified())
+
   def test_worker_context_carries_launcher_assignment(self):
     worker = _make_worker(assigned_scenario_ids=["PT-OAPI2-02"])
     context = worker._build_probe_kwargs(DiscoveryResult())
@@ -414,3 +423,40 @@ class TestScenarioAssignmentGates(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class TestLegacyFamiliesPinnedUnderSlice(unittest.TestCase):
+  """RM-060 P2.6: legacy families run on the slice-index-0 worker only."""
+
+  def _runs_legacy(self, assigned):
+    from extensions.business.cybersec.red_mesh.graybox.probes.base import ProbeBase
+    probe = ProbeBase(
+      target_url="http://t", auth_manager=MagicMock(), target_config=MagicMock(),
+      safety=MagicMock(), allowed_scenario_ids=assigned,
+    )
+    ran = []
+    probe.run_safe("legacy", lambda: ran.append(1))
+    return bool(ran)
+
+  def test_slice_runs_legacy_on_first_worker_only(self):
+    assignments, _ = build_graybox_worker_assignments(
+      ["a", "b", "c"], strategy=GRAYBOX_ASSIGNMENT_SLICE,
+    )
+    ran = [self._runs_legacy(assignments[n]["assigned_scenario_ids"]) for n in "abc"]
+    self.assertEqual(ran, [True, False, False])
+
+  def test_mirror_runs_legacy_on_every_worker(self):
+    assignments, _ = build_graybox_worker_assignments(
+      ["a", "b"], strategy=GRAYBOX_ASSIGNMENT_MIRROR,
+      allow_mirror_per_worker_budget=True,
+    )
+    self.assertTrue(all(
+      self._runs_legacy(assignments[n]["assigned_scenario_ids"]) for n in "ab"
+    ))
+
+  def test_single_worker_and_no_assignment_run_legacy(self):
+    assignments, _ = build_graybox_worker_assignments(
+      ["a"], strategy=GRAYBOX_ASSIGNMENT_SLICE,
+    )
+    self.assertTrue(self._runs_legacy(assignments["a"]["assigned_scenario_ids"]))
+    self.assertTrue(self._runs_legacy(None))

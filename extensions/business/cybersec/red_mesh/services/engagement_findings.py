@@ -67,7 +67,7 @@ def _host(target):
   if not isinstance(target, dict):
     return None
   if target.get("kind") == "network":
-    return target.get("address")
+    return target.get("address", target.get("cidr"))  # RM-165: a CIDR asset, as `triage_scope` keys it
   if target.get("kind") == "webapp":
     match = _URL_AUTHORITY.match(target.get("url") or "")
     return match[1].lower() if match else None

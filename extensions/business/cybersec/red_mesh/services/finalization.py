@@ -17,6 +17,7 @@ from ..constants import (
   RUN_MODE_SINGLEPASS,
 )
 from ..credential_redaction import redact_credential_text
+from ..mixins.report import get_host_aggregated_report
 from ..models import (
   AggregatedScanData,
   PassReport,
@@ -24,21 +25,23 @@ from ..models import (
   WorkerReportMeta,
   render_legacy_llm_fields,
 )
+from ..attestation_v2.scan_events import record_completed
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
+from ..tenancy.engagements import ROE_STRICT
 from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
-from .config import get_attestation_config
 from .control import stop_monitoring
+from .engagement_stop import STOP_ALL_REASON, engagement_stop_state, halt_reason, overdue_nodes
 from .engagement_ledger import port_ranges
 from .engagement_ledger_store import EngagementLedgerRecorder
 from .config import get_llm_agent_config
 from .event_hooks import (
-  emit_attestation_status_event as _emit_attestation_status_event,
   emit_finding_event as _emit_finding_event,
   emit_lifecycle_event as _emit_lifecycle_event,
 )
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
+from .reconciliation import build_stop_info
 from .rulebook_assessment import ensure_rulebook_assessment
 from .scan_strategy import coerce_scan_type, get_scan_strategy
 from .state_machine import is_intermediate_job_status, is_terminal_job_status, set_job_status
@@ -58,10 +61,10 @@ def _artifact_repo(owner):
   return ArtifactRepository(owner)
 
 
-def _write_job_record(owner, job_key, job_specs, context, **kwargs):
+def _write_job_record(owner, job_key, job_specs, context):
   write_job_record = getattr(type(owner), "_write_job_record", None)
   if callable(write_job_record):
-    return write_job_record(owner, job_key, job_specs, context=context, **kwargs)
+    return write_job_record(owner, job_key, job_specs, context=context)
   return job_specs
 
 
@@ -153,18 +156,6 @@ def _check_execution(owner, job_specs, *, operation, pass_nr, config=None):
   return reason
 
 
-def attestation_unsubmitted_reason(owner):
-  """Why a submit that returned nothing (not raised) submitted nothing: its own early returns."""
-  try:
-    if not get_attestation_config(owner)["ENABLED"]:
-      return "attestation_disabled"
-    if owner._attestation_get_tenant_private_key() is None:
-      return "no_tenant_key"
-  except Exception:
-    pass
-  return "submit_failed"
-
-
 def _execution_identity(job_specs):
   for field, default, minimum in (("job_pass", 1, 1), ("job_revision", 0, 0)):
     value = job_specs.get(field, default)
@@ -179,11 +170,6 @@ def _execution_identity(job_specs):
 def _check_automatic_analysis_authority(owner, job_specs):
   if not _execution_operation_allowed(owner, job_specs):
     raise RuntimeError(_ANALYSIS_DENIED_MESSAGE)
-
-
-def emit_attestation_status_event(owner, job_specs, **kwargs):
-  if _execution_operation_allowed(owner, job_specs):
-    return _emit_attestation_status_event(owner, job_specs, **kwargs)
 
 
 def emit_finding_event(owner, job_specs, **kwargs):
@@ -243,7 +229,7 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
     job_specs, "engagement_ended", f"Engagement ended ({reason}): job stopped",
     actor_type="system", meta={"engagement_id": engagement_id, "reason": reason},
   )
-  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs)
+  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs, stop_info=(reason, "system"))
   if not isinstance(result, dict) or result.get("error"):
     return False
   checks.pop(job_id, None)
@@ -253,6 +239,58 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
   })
   owner.P(f"[CONTINUOUS] Job {job_id} stopped: its engagement ended ({reason})", color='y')
   return True
+
+
+def _stop_for_node_ip_drift(owner, job_specs, reason):
+  """RM-343 (owner, 2026-12-20): a continuous job whose node's IP left its contract finishes the current pass and is
+  hard-stopped before the next; the `stopped` event's meta carries `reason`. True when it was stopped."""
+  job_id = job_specs.get("job_id")
+  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs, system_meta={"reason": reason})
+  if not isinstance(result, dict) or result.get("error"):
+    return False
+  (getattr(owner, "_pass_holds", None) or {}).pop(job_id, None)
+  owner._log_audit_event("continuous_stopped_node_ip_changed", {
+    "job_id": job_id, "reason": reason, "pass_nr": job_specs.get("job_pass", 1)})
+  owner.P(f"[CONTINUOUS] Job {job_id} stopped before its next pass: a node's IP changed", color='y')
+  return True
+
+
+def stop_for_stop_all(owner, job_specs, state):
+  """RM-165 stop-all, launcher side: hard-stop the job as an operator's HARD stop does, with the `stopped`
+  event's reason `engagement_stop_all`. True when it was stopped."""
+  job_id = job_specs.get("job_id")
+  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs,
+                           system_meta={"reason": STOP_ALL_REASON, "stop_all_at": state["stop_all_at"]},
+                           stop_info=(STOP_ALL_REASON, "system"))
+  if not isinstance(result, dict) or result.get("error"):
+    return False
+  binding = job_specs.get("execution_binding") or {}
+  owner._log_audit_event("job_stopped_engagement_stop_all", {
+    "job_id": job_id, "engagement_id": binding.get("engagement_id"), "generation": state["generation"]})
+  owner.P(f"[STOP-ALL] Job {job_id} stopped: its engagement was stopped", color='y')
+  return True
+
+
+def _stop_if_engagement_halted(owner, job_specs, *, fresh):
+  """The launcher's reading of the per-node engagement state (`engagement_stop.halt_reason`): a newer stop-all
+  hard-stops any job; an ended engagement hard-stops a `roe_strict` single-pass job (RM-164, I-116), on the
+  stop-all read cadence instead of waiting for the running-pass check."""
+  state = engagement_stop_state(owner, job_specs, fresh=fresh)
+  reason = halt_reason(job_specs, state)
+  if reason == STOP_ALL_REASON:
+    return stop_for_stop_all(owner, job_specs, state)
+  return reason is not None and _stop_if_engagement_ended(owner, job_specs, due=True)
+
+
+def _record_stop_all_overdue(owner, job_key, job_specs):
+  """RM-165: one `stop_all_overdue` event naming the participants still open 60 s after the stop-all."""
+  if job_specs.get("job_cid"):
+    return
+  nodes = overdue_nodes(owner, job_specs)
+  if nodes:
+    owner._emit_timeline_event(job_specs, "stop_all_overdue", "Stop-all not acknowledged by every node",
+                               meta={"nodes": nodes})
+    _write_job_record(owner, job_key, job_specs, context="stop_all_overdue")
 
 
 def _all_workers_finished_with_reports(workers):
@@ -266,12 +304,21 @@ def _all_workers_finished_with_reports(workers):
   return True
 
 
+def _current_pass_ref(job_specs):
+  """The stored `PassReportRef` dict of the current pass, or None."""
+  job_pass = job_specs.get("job_pass", 1)
+  return next((ref for ref in job_specs.get("pass_reports") or []
+               if isinstance(ref, dict) and ref.get("pass_nr") == job_pass), None)
+
+
 def _is_stale_intermediate_recovery_candidate(job_specs, workers, job_status, next_pass_at):
   if not is_intermediate_job_status(job_status):
     return False
   if job_specs.get("job_cid"):
     return False
-  if job_specs.get("pass_reports"):
+  # A current pass that already has its report is not re-run (it would store a second report);
+  # an earlier pass's report does not block the current pass (I-268).
+  if _current_pass_ref(job_specs) is not None:
     return False
   if next_pass_at is not None:
     return False
@@ -297,6 +344,66 @@ def _record_stale_intermediate_recovery(owner, job_specs, previous_status, worke
       "pass_nr": pass_nr,
       "worker_count": worker_count,
     })
+
+
+def _stop_scheduled(job_specs, job_status):
+  """A soft stop is due: the status says so, or its timeline entry is pending. The entry survives the
+  COLLECTING and FINALIZING writes that replace the status, and a job is stopped once it acts on it."""
+  return job_status == JOB_STATUS_SCHEDULED_FOR_STOP or any(
+    isinstance(event, dict) and event.get("type") == "scheduled_for_stop"
+    for event in job_specs.get("timeline") or [])
+
+
+def _resume_finalizing_tail(owner, job_key, job_specs, workers, ref):
+  """I-268: finish a pass whose launcher exited after the FINALIZING write (pass report stored, no
+  archive). The steps after that write run from the stored artifacts: the pass is not scored, stored,
+  attested or announced again. Retried at most once a minute; audited once per job."""
+  job_id = job_specs.get("job_id")
+  job_pass = job_specs.get("job_pass", 1)
+  retries = getattr(owner, "_finalizing_recovery", None)
+  if not isinstance(retries, dict):
+    retries = owner._finalizing_recovery = {}
+  last = retries.get(job_id)
+  if last is not None and owner.time() - last < ENGAGEMENT_RECHECK_SECONDS:
+    return
+  retries[job_id] = owner.time()
+  if last is None:
+    owner.P(f"[STUCK RECOVERY] {job_id} is FINALIZING with pass {job_pass} stored — resuming finalization",
+            color='y')
+    log_audit_event = getattr(owner, "_log_audit_event", None)
+    if callable(log_audit_event):
+      log_audit_event("stale_finalizing_recovery", {
+        "job_id": job_id, "launcher": job_specs.get("launcher"),
+        "run_mode": job_specs.get("run_mode", RUN_MODE_SINGLEPASS), "pass_nr": job_pass})
+  artifacts = _artifact_repo(owner)
+  stored = artifacts.get_pass_report(ref.get("report_cid"))
+  aggregated_cid = stored.get("aggregated_report_cid") if isinstance(stored, dict) else None
+  aggregated = artifacts.get_json(aggregated_cid) if aggregated_cid else None
+  node_reports = owner._collect_node_reports(workers) if isinstance(aggregated, dict) else None
+  if not isinstance(aggregated, dict) or not isinstance(node_reports, dict) or set(node_reports) != set(workers):
+    # Not finished on a guess: an unreadable report (one worker's is enough) could hide an aborted
+    # pass or a ledger range. Retried next minute.
+    owner.P(f"[STUCK RECOVERY] {job_id} pass {job_pass} artifacts unreadable — retrying later", color='y')
+    return
+  job_config = owner._get_job_config(job_specs, resolve_secrets=False) or {}
+  abort_state = _pass_abort_state(aggregated, node_reports)
+  date_completed = stored.get("date_completed") or owner.time()
+  job_specs = _ensure_rulebook_assessment_after_pass(owner, job_specs, job_id=job_id, pass_nr=job_pass)
+  if not ref.get("pass_changes_cid"):
+    job_specs = _record_engagement_ledger_after_pass(
+      owner, job_key, job_specs, artifacts, job_id=job_id, pass_nr=job_pass,
+      pass_report_cid=ref.get("report_cid"), node_reports=node_reports, workers=workers,
+      date_completed=date_completed, flat_findings=stored.get("findings") or [], aggregated=aggregated,
+      pass_metrics=stored.get("scan_metrics"), abort_state=abort_state, job_config=job_config,
+    )
+  _finish_pass(
+    owner, job_key, job_specs, workers=workers, job_config=job_config, abort_state=abort_state,
+    pass_date_started=stored.get("date_started"), pass_date_completed=date_completed,
+    pass_window_egress_ips=[meta.get("node_ip") for meta in (stored.get("worker_reports") or {}).values()
+                            if isinstance(meta, dict) and meta.get("node_ip")],
+    pass_window_report_refs={"pass_report_cid": ref.get("report_cid"), "aggregated_report_cid": aggregated_cid},
+    stop_scheduled=_stop_scheduled(job_specs, job_specs.get("job_status")),
+  )
 
 
 def _automatic_analysis_report_identity(workers):
@@ -383,20 +490,6 @@ def _poll_automatic_analysis(owner, all_jobs):
     "failed": failed,
     "reason": reason,
   }, False
-
-
-def _attestation_required(job_specs, job_config) -> bool:
-  if isinstance(job_specs, dict) and "blockchain_attestation_enabled" in job_specs:
-    return bool(job_specs.get("blockchain_attestation_enabled"))
-  if isinstance(job_config, dict):
-    return bool(job_config.get("blockchain_attestation_enabled", False))
-  return False
-
-
-def _enqueue_misp_auto_push(owner, job_specs, pass_nr):
-  # RM-221 (owner): no automatic push while the end attestation is failed; a manual push stays possible.
-  if job_specs.get("attestation_status") != "failed":
-    enqueue_misp_auto_push(owner, job_specs, pass_nr)
 
 
 def _mark_job_failed(owner, job_key, job_specs, *, job_id, pass_nr, failure_class, message, meta=None):
@@ -576,6 +669,147 @@ def _record_engagement_ledger_after_pass(owner, job_key, job_specs, artifacts, *
   return job_specs
 
 
+def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
+                 pass_date_started, pass_date_completed, pass_window_egress_ips, pass_window_report_refs,
+                 stop_scheduled):
+  """The steps after a pass's FINALIZING write and its ledger hook: the run-mode end state (FINALIZED,
+  STOPPED, FAILED scan_aborted, or RUNNING with the next pass due), its events and the archive. Shared by
+  the uninterrupted pass and the resume of a pass whose launcher exited after that write (I-268)."""
+  job_id = job_specs.get("job_id")
+  job_pass = job_specs.get("job_pass", 1)
+  run_mode = job_specs.get("run_mode", RUN_MODE_SINGLEPASS)
+  empty_abort = bool(abort_state and abort_state["empty"])
+  # RM-165: a partial abort (a CIDR host that failed) finishes the job; the event says the scan was not clean.
+  partial_meta = ({"meta": {"aborted": True, "abort_phase": abort_state["abort_phase"],
+                            "abort_reason_class": abort_state["abort_reason_class"]}}
+                  if abort_state and not empty_abort else {})
+  if empty_abort and job_pass <= 1:
+    phase = abort_state["abort_phase"] or "unknown"
+    _mark_job_failed(
+      owner, job_key, job_specs, job_id=job_id, pass_nr=job_pass,
+      failure_class="scan_aborted",
+      message=f"Scan aborted during {phase}: {_abort_reason_text(abort_state['abort_reason'])}",
+      meta={"abort_phase": phase, "abort_reason_class": abort_state["abort_reason_class"]},
+    )
+    return
+  if empty_abort:
+    # A monitor whose target was unreachable for one pass is not a failed
+    # job; the pass says so and the schedule continues.
+    owner._emit_timeline_event(
+      job_specs,
+      "pass_aborted",
+      f"Pass {job_pass} aborted during {abort_state['abort_phase'] or 'unknown'}: "
+      f"{_abort_reason_text(abort_state['abort_reason'])}",
+      actor_type="system",
+      meta={
+        "pass_nr": job_pass,
+        "abort_phase": abort_state["abort_phase"],
+        "abort_reason_class": abort_state["abort_reason_class"],
+      },
+    )
+
+  if run_mode == RUN_MODE_SINGLEPASS or stop_scheduled or job_pass >= MAX_CONTINUOUS_PASSES:
+    record_completed(owner, job_specs, pass_nr=job_pass, report_cid=pass_window_report_refs["pass_report_cid"])  # RM-341: last pass; intent only, the tick anchors it
+
+  if run_mode == RUN_MODE_SINGLEPASS:
+    set_job_status(job_specs, JOB_STATUS_FINALIZED)
+    owner._emit_timeline_event(job_specs, "scan_completed", "Scan completed", **partial_meta)
+    owner.P(f"[SINGLEPASS] Job {job_id} complete. Status set to FINALIZED.")
+    owner._emit_timeline_event(job_specs, "finalized", "Job finalized")
+    # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
+    # retry takes over and this tail (and its stop events) does not run again (I-268).
+    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    owner._build_job_archive(job_key, job_specs)
+    enqueue_misp_auto_push(owner, job_specs, job_pass)
+    owner._clear_live_progress(job_id, list(workers.keys()))
+    return
+
+  if stop_scheduled:
+    job_specs["stop_info"] = build_stop_info(owner, job_specs, "soft_stop", "user", completed_pass=True)
+    if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
+      job_specs["stop_info"]["progress"] = None
+    set_job_status(job_specs, JOB_STATUS_STOPPED)
+    owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
+    emit_lifecycle_event(
+      owner,
+      job_specs,
+      event_type="redmesh.job.stopped",
+      event_action="stopped",
+      event_outcome="success",
+      pass_nr=job_pass,
+      started_at=pass_date_started,
+      actual_end_at=pass_date_completed,
+      expected_egress_ips=pass_window_egress_ips,
+      report_refs=pass_window_report_refs,
+    )
+    owner.P(f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. Status set to STOPPED (soft stop was scheduled)")
+    owner._emit_timeline_event(job_specs, "stopped", "Job stopped")
+    # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
+    # retry takes over and this tail (and its stop events) does not run again (I-268).
+    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    owner._build_job_archive(job_key, job_specs)
+    enqueue_misp_auto_push(owner, job_specs, job_pass)
+    owner._clear_live_progress(job_id, list(workers.keys()))
+    return
+
+  if job_pass >= MAX_CONTINUOUS_PASSES:
+    job_specs["stop_info"] = build_stop_info(owner, job_specs, "max_passes", "system", completed_pass=True)
+    if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
+      job_specs["stop_info"]["progress"] = None
+    set_job_status(job_specs, JOB_STATUS_STOPPED)
+    owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
+    emit_lifecycle_event(
+      owner,
+      job_specs,
+      event_type="redmesh.job.stopped",
+      event_action="stopped",
+      event_outcome="success",
+      pass_nr=job_pass,
+      started_at=pass_date_started,
+      actual_end_at=pass_date_completed,
+      expected_egress_ips=pass_window_egress_ips,
+      report_refs=pass_window_report_refs,
+    )
+    owner._emit_timeline_event(
+      job_specs,
+      "pass_cap_reached",
+      f"Maximum continuous passes reached ({MAX_CONTINUOUS_PASSES})",
+      meta={"pass_nr": job_pass, "max_continuous_passes": MAX_CONTINUOUS_PASSES},
+    )
+    owner._log_audit_event("continuous_pass_cap_reached", {
+      "job_id": job_id,
+      "pass_nr": job_pass,
+      "max_continuous_passes": MAX_CONTINUOUS_PASSES,
+    })
+    owner.P(
+      f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. "
+      f"Status set to STOPPED (max {MAX_CONTINUOUS_PASSES} passes reached)"
+    )
+    owner._emit_timeline_event(job_specs, "stopped", "Job stopped")
+    # End state first: a failed archive build leaves it, not FINALIZING, so the terminal archive
+    # retry takes over and this tail (and its stop events) does not run again (I-268).
+    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    owner._build_job_archive(job_key, job_specs)
+    enqueue_misp_auto_push(owner, job_specs, job_pass)
+    owner._clear_live_progress(job_id, list(workers.keys()))
+    return
+
+  set_job_status(job_specs, JOB_STATUS_RUNNING)
+  interval = job_config.get("monitor_interval", owner.cfg_monitor_interval)
+  jitter = random.uniform(0, owner.cfg_monitor_jitter)
+  job_specs["next_pass_at"] = owner.time() + interval + jitter
+  owner._emit_timeline_event(job_specs, "pass_completed", f"Pass {job_pass} completed")
+
+  owner.P(f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. Next pass in {interval}s (+{jitter:.1f}s jitter)")
+  _write_job_record(owner, job_key, job_specs, context="continuous_next_pass")
+  enqueue_misp_auto_push(owner, job_specs, job_pass)
+  owner._clear_live_progress(job_id, list(workers.keys()))
+
+  owner.completed_jobs_reports.pop(job_id, None)
+  if job_id in owner.lst_completed_jobs:
+    owner.lst_completed_jobs.remove(job_id)
+
+
 def maybe_finalize_pass(owner):
   """
   Launcher finalizes completed passes and orchestrates continuous monitoring.
@@ -626,11 +860,17 @@ def maybe_finalize_pass(owner):
     elif isinstance(automatic_completion, dict):
       continue
     if is_terminal_job_status(job_status):
+      _record_stop_all_overdue(owner, job_key, job_specs)
       if not job_specs.get("job_cid") and job_specs.get("pass_reports"):
         owner.P(f"[STUCK RECOVERY] {job_id} is {job_status} but has no job_cid — retrying archive build", color='y')
         owner._build_job_archive(job_id, job_specs)
       continue
     if is_intermediate_job_status(job_status) and not resumed_automatic_analysis:
+      ref = _current_pass_ref(job_specs)
+      if (job_status == JOB_STATUS_FINALIZING and ref is not None and not job_specs.get("job_cid")
+          and next_pass_at is None and _all_workers_finished_with_reports(workers)):
+        _resume_finalizing_tail(owner, job_key, job_specs, workers, ref)
+        continue
       if not _is_stale_intermediate_recovery_candidate(job_specs, workers, job_status, next_pass_at):
         continue
       _record_stale_intermediate_recovery(owner, job_specs, job_status, len(workers))
@@ -638,10 +878,22 @@ def maybe_finalize_pass(owner):
       job_status = job_specs.get("job_status", JOB_STATUS_COLLECTING)
 
     new_pass_due = bool(all_finished and next_pass_at and owner.time() >= next_pass_at)
+    # RM-165 stop-all (any run mode) and RM-164 (a roe_strict single-pass job's end): read fresh before a pass would
+    # finalize, so a pass whose nodes halted before this node's cached read saw why ends STOPPED, not completed.
+    # A pass whose workers all finished normally is never halted: it finalizes and keeps its report.
+    finished_clean = (all_finished and next_pass_at is None
+                      and not any(worker.get("canceled") for worker in workers.values()))
+    if not finished_clean and _stop_if_engagement_halted(owner, job_specs, fresh=all_finished and next_pass_at is None):
+      continue
     if (run_mode == RUN_MODE_CONTINUOUS_MONITORING and not (all_finished and next_pass_at is None)
         # RM-248: a held pass is checked on the running-pass cadence, not on every tick.
         and _stop_if_engagement_ended(owner, job_specs, due=new_pass_due and job_id not in (
           getattr(owner, "_pass_holds", None) or {}))):
+      continue
+    # RM-164 (closes I-116 for the profile): a running `roe_strict` single-pass job re-checks its engagement's
+    # window and revocation on the running-pass cadence, and hard-stops when it ended.
+    if (run_mode != RUN_MODE_CONTINUOUS_MONITORING and job_specs.get("safety_profile") == ROE_STRICT
+        and not all_finished and _stop_if_engagement_ended(owner, job_specs, due=False)):
       continue
 
     if all_finished and next_pass_at is None:
@@ -650,10 +902,11 @@ def maybe_finalize_pass(owner):
         automatic_completion["state"]["pass_date_completed"]
         if resumed_automatic_analysis else owner.time()
       )
-      now_ts = pass_date_completed
 
       set_job_status(job_specs, JOB_STATUS_COLLECTING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_collecting")
+      if job_specs is None:  # refused: the job was purged meanwhile
+        continue
 
       # Retain completed/partial reports even when new execution is denied.
       # Provider work and external emissions each require their own fresh check.
@@ -686,7 +939,7 @@ def maybe_finalize_pass(owner):
         )
         continue
       aggregated = (
-        owner._get_aggregated_report(node_reports, worker_cls=worker_cls)
+        get_host_aggregated_report(owner, node_reports, worker_cls=worker_cls)
         if node_reports else {}
       )
       if node_reports:
@@ -762,6 +1015,8 @@ def maybe_finalize_pass(owner):
         else:
           set_job_status(job_specs, JOB_STATUS_ANALYZING)
           job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_analyzing")
+          if job_specs is None:  # refused: the job was purged meanwhile
+            continue
           try:
             if _check_execution(
               owner, job_specs, operation="llm_analysis", pass_nr=job_pass, config=job_config,
@@ -848,145 +1103,7 @@ def maybe_finalize_pass(owner):
             owner, job_specs, job_id=job_id, pass_nr=job_pass, date_completed=pass_date_completed)
           continue
 
-      redmesh_test_attestation = None
-      required_attestation = _attestation_required(job_specs, job_config)
-      terminal_after_pass = (
-        run_mode == RUN_MODE_SINGLEPASS
-        or job_status == JOB_STATUS_SCHEDULED_FOR_STOP
-        or job_pass >= MAX_CONTINUOUS_PASSES
-      )
-      # A scan that tested nothing gets no on-chain "0 vulnerabilities" record;
-      # the job fails below instead.
-      should_submit_attestation = bool(required_attestation and terminal_after_pass and not empty_abort)
-      if not should_submit_attestation:
-        pass
-      elif run_mode == RUN_MODE_CONTINUOUS_MONITORING and not terminal_after_pass:
-        last_attestation_at = job_specs.get("last_attestation_at")
-        min_interval = get_attestation_config(owner)["MIN_SECONDS_BETWEEN_SUBMITS"]
-        if last_attestation_at is not None and now_ts - last_attestation_at < min_interval:
-          elapsed = round(now_ts - last_attestation_at)
-          owner.P(
-            f"[ATTESTATION] Skipping test attestation for job {job_id}: "
-            f"last submitted {elapsed}s ago, min interval is {min_interval}s",
-            color='y'
-          )
-          should_submit_attestation = False
-
-      attestation_failure_reason = None
-      # RM-231: the end attestation is a paid transaction and the registry accepts duplicates. The record is
-      # marked `submitting` with this pass before the submit and gets the outcome right after it, so this pass
-      # run again (report store failed, node restarted) reuses its transaction, terminal or not (a recovered soft
-      # stop), and never submits again. A marker without an outcome may have landed: a terminal pass ends failed
-      # for the operator retry. The marker of another pass is ignored and overwritten.
-      recorded = job_specs.get("redmesh_test_attestation")
-      ours = isinstance(recorded, dict) and recorded.get("pass_nr") == job_pass
-      if ours and required_attestation and job_specs.get("attestation_status") == "submitted" and recorded.get("tx_hash"):
-        redmesh_test_attestation = recorded
-        should_submit_attestation = False
-      elif ours and should_submit_attestation:
-        should_submit_attestation = False
-        attestation_failure_reason = "submit_unconfirmed"
-      if should_submit_attestation:
-        attestation_failure_reason = _check_execution(
-          owner, job_specs, operation="attestation", pass_nr=job_pass)
-      if should_submit_attestation and attestation_failure_reason is None:
-        # Nothing can be sent with attestation off or no key: no marker, so no false `submit_unconfirmed`.
-        unsendable = attestation_unsubmitted_reason(owner)
-        if unsendable in ("attestation_disabled", "no_tenant_key"):
-          attestation_failure_reason = unsendable
-        else:
-          job_specs["attestation_status"] = "submitting"
-          job_specs["redmesh_test_attestation"] = {"pass_nr": job_pass}
-          # The store must confirm the marker: an unstored marker would let a recovered pass submit again.
-          marked = _write_job_record(
-            owner, job_key, job_specs, context="finalize_attestation_submitting", require_confirmed=True)
-          if isinstance(marked, dict) and marked.get("attestation_status") == "submitting":
-            job_specs = marked
-          else:
-            attestation_failure_reason = "submit_failed"
-      if should_submit_attestation and attestation_failure_reason is None:
-        try:
-          attestation_node_ips = [
-            r.get("node_ip") for r in node_reports.values()
-            if r.get("node_ip")
-          ]
-          redmesh_test_attestation = owner._submit_redmesh_test_attestation(
-            job_id=job_id,
-            job_specs=job_specs,
-            workers=workers,
-            vulnerability_score=risk_score,
-            node_ips=attestation_node_ips,
-            report_cid=aggregated_report_cid,
-          )
-          if isinstance(redmesh_test_attestation, dict):
-            job_specs["last_attestation_at"] = now_ts
-            emit_attestation_status_event(
-              owner,
-              job_specs,
-              state="submitted",
-              network=owner.REDMESH_ATTESTATION_NETWORK,
-              tx_hash=redmesh_test_attestation.get("tx_hash"),
-              pass_nr=job_pass,
-            )
-          elif redmesh_test_attestation is None:
-            emit_attestation_status_event(
-              owner,
-              job_specs,
-              state="skipped",
-              network=owner.REDMESH_ATTESTATION_NETWORK,
-              pass_nr=job_pass,
-            )
-        except Exception as exc:
-          attestation_failure_reason = "submit_failed"
-          import traceback
-          owner.P(
-            f"[ATTESTATION] Failed to submit test attestation for job {job_id}: {exc}\n"
-            f"  Type: {type(exc).__name__}\n"
-            f"  Args: {exc.args}\n"
-            f"  Traceback:\n{traceback.format_exc()}",
-            color='r'
-          )
-          emit_attestation_status_event(
-            owner,
-            job_specs,
-            state="failed",
-            network=owner.REDMESH_ATTESTATION_NETWORK,
-            pass_nr=job_pass,
-          )
-        if isinstance(redmesh_test_attestation, dict):
-          # The same dict, with its pass, goes on the record and in the pass report; a recovered pass reuses it.
-          redmesh_test_attestation = {**redmesh_test_attestation, "pass_nr": job_pass}
-          job_specs["attestation_status"] = "submitted"
-          job_specs["redmesh_test_attestation"] = redmesh_test_attestation
-          settled = _write_job_record(owner, job_key, job_specs, context="finalize_attestation_submitted")
-          if isinstance(settled, dict):
-            job_specs = settled
-          else:
-            # The submit landed: keep the evidence for manual reconciliation of the `submitting` record.
-            tx_hash = redmesh_test_attestation.get("tx_hash")
-            owner.P(f"[ATTESTATION] Outcome write failed for job {job_id} (tx: {tx_hash})", color='r')
-            log_audit_event = getattr(owner, "_log_audit_event", None)
-            if callable(log_audit_event):
-              log_audit_event("attestation_outcome_write_failed", {"job_id": job_id, "tx_hash": tx_hash})
-      if required_attestation and terminal_after_pass and not empty_abort and not (
-        isinstance(redmesh_test_attestation, dict) and redmesh_test_attestation.get("tx_hash")
-      ):
-        emit_attestation_status_event(
-          owner,
-          job_specs,
-          state="failed",
-          network=owner.REDMESH_ATTESTATION_NETWORK,
-          pass_nr=job_pass,
-        )
-        # RM-221: the scan finished, so the job keeps its normal terminal status and its results;
-        # only the attestation is marked failed (retry_job_attestation can submit it later).
-        attestation_failure_reason = attestation_failure_reason or attestation_unsubmitted_reason(owner)
-        job_specs["attestation_status"] = "failed"
-        job_specs["attestation_failure_reason"] = attestation_failure_reason
-        owner._emit_timeline_event(
-          job_specs, "attestation_failed", "End attestation was not submitted",
-          actor_type="system", meta={"pass_nr": job_pass, "reason": attestation_failure_reason},
-        )
+      stop_scheduled = _stop_scheduled(job_specs, job_status)
 
       worker_scan_metrics = {}
       for addr, report in node_reports.items():
@@ -1024,7 +1141,6 @@ def maybe_finalize_pass(owner):
         findings=flat_findings if flat_findings else None,
         scan_metrics=pass_metrics,
         worker_scan_metrics=worker_scan_metrics if worker_scan_metrics else None,
-        redmesh_test_attestation=redmesh_test_attestation,
         **({k: abort_state[k] for k in ("aborted", "abort_reason", "abort_phase", "abort_reason_class")}
            if abort_state else {}),
       )
@@ -1069,6 +1185,8 @@ def maybe_finalize_pass(owner):
 
       set_job_status(job_specs, JOB_STATUS_FINALIZING)
       job_specs = _write_job_record(owner, job_key, job_specs, context="finalize_finalizing")
+      if job_specs is None:  # refused: the job was purged meanwhile
+        continue
       job_specs = _ensure_rulebook_assessment_after_pass(owner, job_specs, job_id=job_id, pass_nr=job_pass)
       job_specs = _record_engagement_ledger_after_pass(
         owner, job_key, job_specs, artifacts, job_id=job_id, pass_nr=job_pass,
@@ -1078,141 +1196,12 @@ def maybe_finalize_pass(owner):
         abort_state=abort_state, job_config=job_config,
       )
 
-      if empty_abort and job_pass <= 1:
-        phase = abort_state["abort_phase"] or "unknown"
-        _mark_job_failed(
-          owner, job_key, job_specs, job_id=job_id, pass_nr=job_pass,
-          failure_class="scan_aborted",
-          message=f"Scan aborted during {phase}: {_abort_reason_text(abort_state['abort_reason'])}",
-          meta={"abort_phase": phase, "abort_reason_class": abort_state["abort_reason_class"]},
-        )
-        continue
-      if empty_abort:
-        # A monitor whose target was unreachable for one pass is not a failed
-        # job; the pass says so and the schedule continues.
-        owner._emit_timeline_event(
-          job_specs,
-          "pass_aborted",
-          f"Pass {job_pass} aborted during {abort_state['abort_phase'] or 'unknown'}: "
-          f"{_abort_reason_text(abort_state['abort_reason'])}",
-          actor_type="system",
-          meta={
-            "pass_nr": job_pass,
-            "abort_phase": abort_state["abort_phase"],
-            "abort_reason_class": abort_state["abort_reason_class"],
-          },
-        )
-
-      if run_mode == RUN_MODE_SINGLEPASS:
-        set_job_status(job_specs, JOB_STATUS_FINALIZED)
-        owner._emit_timeline_event(job_specs, "scan_completed", "Scan completed")
-        if redmesh_test_attestation is not None:
-          owner._emit_timeline_event(
-            job_specs, "blockchain_submit",
-            "Job-finished attestation submitted",
-            actor_type="system",
-            meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
-          )
-        owner.P(f"[SINGLEPASS] Job {job_id} complete. Status set to FINALIZED.")
-        owner._emit_timeline_event(job_specs, "finalized", "Job finalized")
-        owner._build_job_archive(job_key, job_specs)
-        _enqueue_misp_auto_push(owner, job_specs, job_pass)
-        owner._clear_live_progress(job_id, list(workers.keys()))
-        continue
-
-      if job_status == JOB_STATUS_SCHEDULED_FOR_STOP:
-        set_job_status(job_specs, JOB_STATUS_STOPPED)
-        owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})")
-        emit_lifecycle_event(
-          owner,
-          job_specs,
-          event_type="redmesh.job.stopped",
-          event_action="stopped",
-          event_outcome="success",
-          pass_nr=job_pass,
-          started_at=pass_date_started,
-          actual_end_at=pass_date_completed,
-          expected_egress_ips=pass_window_egress_ips,
-          report_refs=pass_window_report_refs,
-        )
-        if redmesh_test_attestation is not None:
-          owner._emit_timeline_event(
-            job_specs, "blockchain_submit",
-            f"Test attestation submitted (pass {job_pass})",
-            actor_type="system",
-            meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
-          )
-        owner.P(f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. Status set to STOPPED (soft stop was scheduled)")
-        owner._emit_timeline_event(job_specs, "stopped", "Job stopped")
-        owner._build_job_archive(job_key, job_specs)
-        _enqueue_misp_auto_push(owner, job_specs, job_pass)
-        owner._clear_live_progress(job_id, list(workers.keys()))
-        continue
-
-      if job_pass >= MAX_CONTINUOUS_PASSES:
-        set_job_status(job_specs, JOB_STATUS_STOPPED)
-        owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})")
-        emit_lifecycle_event(
-          owner,
-          job_specs,
-          event_type="redmesh.job.stopped",
-          event_action="stopped",
-          event_outcome="success",
-          pass_nr=job_pass,
-          started_at=pass_date_started,
-          actual_end_at=pass_date_completed,
-          expected_egress_ips=pass_window_egress_ips,
-          report_refs=pass_window_report_refs,
-        )
-        owner._emit_timeline_event(
-          job_specs,
-          "pass_cap_reached",
-          f"Maximum continuous passes reached ({MAX_CONTINUOUS_PASSES})",
-          meta={"pass_nr": job_pass, "max_continuous_passes": MAX_CONTINUOUS_PASSES},
-        )
-        owner._log_audit_event("continuous_pass_cap_reached", {
-          "job_id": job_id,
-          "pass_nr": job_pass,
-          "max_continuous_passes": MAX_CONTINUOUS_PASSES,
-        })
-        if redmesh_test_attestation is not None:
-          owner._emit_timeline_event(
-            job_specs, "blockchain_submit",
-            f"Test attestation submitted (pass {job_pass})",
-            actor_type="system",
-            meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
-          )
-        owner.P(
-          f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. "
-          f"Status set to STOPPED (max {MAX_CONTINUOUS_PASSES} passes reached)"
-        )
-        owner._emit_timeline_event(job_specs, "stopped", "Job stopped")
-        owner._build_job_archive(job_key, job_specs)
-        _enqueue_misp_auto_push(owner, job_specs, job_pass)
-        owner._clear_live_progress(job_id, list(workers.keys()))
-        continue
-
-      if redmesh_test_attestation is not None:
-        owner._emit_timeline_event(
-          job_specs, "blockchain_submit",
-          f"Test attestation submitted (pass {job_pass})",
-          actor_type="system",
-          meta={**redmesh_test_attestation, "network": owner.REDMESH_ATTESTATION_NETWORK}
-        )
-      set_job_status(job_specs, JOB_STATUS_RUNNING)
-      interval = job_config.get("monitor_interval", owner.cfg_monitor_interval)
-      jitter = random.uniform(0, owner.cfg_monitor_jitter)
-      job_specs["next_pass_at"] = owner.time() + interval + jitter
-      owner._emit_timeline_event(job_specs, "pass_completed", f"Pass {job_pass} completed")
-
-      owner.P(f"[CONTINUOUS] Pass {job_pass} complete for job {job_id}. Next pass in {interval}s (+{jitter:.1f}s jitter)")
-      _write_job_record(owner, job_key, job_specs, context="continuous_next_pass")
-      enqueue_misp_auto_push(owner, job_specs, job_pass)
-      owner._clear_live_progress(job_id, list(workers.keys()))
-
-      owner.completed_jobs_reports.pop(job_id, None)
-      if job_id in owner.lst_completed_jobs:
-        owner.lst_completed_jobs.remove(job_id)
+      _finish_pass(
+        owner, job_key, job_specs, workers=workers, job_config=job_config, abort_state=abort_state,
+        pass_date_started=pass_date_started,
+        pass_date_completed=pass_date_completed, pass_window_egress_ips=pass_window_egress_ips,
+        pass_window_report_refs=pass_window_report_refs, stop_scheduled=stop_scheduled,
+      )
 
     elif run_mode == RUN_MODE_CONTINUOUS_MONITORING and all_finished and next_pass_at and owner.time() >= next_pass_at:
       job_config = owner._get_job_config(job_specs, resolve_secrets=False)
@@ -1233,6 +1222,8 @@ def maybe_finalize_pass(owner):
           _record_execution_denied(owner, job_specs, operation="new_pass", reason=denial, pass_nr=job_pass)
           if len(job_specs["timeline"]) > held:
             _write_job_record(owner, job_key, job_specs, context="continuous_hold")
+        elif denial == "ip_changed":
+          _stop_for_node_ip_drift(owner, job_specs, denial)  # owner Q2: the pass just ended; no further pass
         continue
       job_specs["job_pass"] = job_pass + 1
       job_specs["next_pass_at"] = None

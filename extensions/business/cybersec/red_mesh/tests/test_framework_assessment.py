@@ -6,6 +6,7 @@ while pending), reopen, the artifact read, the role rows, refusal audits, that n
 a document reference, and tenant delete with assessment rows.
 """
 import base64
+from copy import deepcopy
 import json
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from uuid import uuid4
 from extensions.business.cybersec.red_mesh.references.framework_packs import controls_for_level, load_framework_pack
 from extensions.business.cybersec.red_mesh.tenancy import compliance
 
+from .test_framework_manifest import static_dir
 from .contract_fixture import install_contract
 from .test_tenant_administration import FakeAdministrationStore
 
@@ -217,6 +219,68 @@ class TestFrameworkAssessment(FrameworkAssessmentFixture):
 
   def test_unknown_pack_is_not_found(self):
     self.refused(self.plugin.get_framework_assessment(self.admin, self.tenant, "cyfun.2025"), 404, "assessment_not_found")
+
+  def test_invalid_language_is_refused_and_a_missing_language_falls_back(self):
+    for language in ("fr", 3, [], {}):
+      with self.subTest(language=language):
+        self.refused(self.plugin.get_framework_assessment(self.admin, self.tenant, PACK, language=language),
+                     400, "language_invalid")
+    view = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, PACK, language="en"))["pack"]
+    self.assertEqual((view["languageServed"], view["fallback"], view["language"]), ("en", False, "en"))
+    entry = dict(compliance.manifest_pack(PACK), languages=["ro"])
+    with patch.object(compliance, "manifest_pack", return_value=entry):
+      fallback = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, PACK, language="en"))["pack"]
+    self.assertEqual((fallback["languageServed"], fallback["fallback"], fallback["language"]), ("ro", True, "ro"))
+
+  def test_pack_list_carries_official_and_an_unofficial_text_carries_its_translation(self):
+    listed = {p["packId"]: p for p in self.ok(self.plugin.list_framework_packs(self.admin, self.tenant))["packs"]}
+    self.assertEqual(listed[PACK]["official"], ["ro"])
+    self.assertEqual(listed["us.nist.csf-2.0"]["official"], ["en"])
+    en = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, PACK, language="en"))["pack"]
+    self.assertEqual(set(en["translation"]), {"source", "translatedOn"})
+    self.assertTrue(en["translation"]["source"] and en["translation"]["translatedOn"])
+    nist_ro = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, "us.nist.csf-2.0", language="ro"))["pack"]
+    self.assertEqual(nist_ro["translation"]["translatedOn"], "2026-12-02")
+    # official text, a fallback to the frozen language and a plain read carry none
+    for pack_id, language in ((PACK, "ro"), (PACK, None), ("us.nist.csf-2.0", "en")):
+      with self.subTest(pack=pack_id, language=language):
+        view = self.ok(self.plugin.get_framework_assessment(self.admin, self.tenant, pack_id, language=language))["pack"]
+        self.assertNotIn("translation", view)
+    entry = dict(compliance.manifest_pack(PACK), languages=["ro"])
+    with patch.object(compliance, "manifest_pack", return_value=entry):
+      self.assertNotIn("translation", self.ok(self.plugin.get_framework_assessment(
+        self.admin, self.tenant, PACK, language="en"))["pack"])
+
+  def test_nist_tier_labels_follow_the_requested_language(self):
+    pack_id = "us.nist.csf-2.0"
+    made = self.ok(self.plugin.create_framework_assessment(
+      self.admin, self.tenant, pack_id, str(uuid4()), "Language test"))
+    stored = deepcopy(self.stored_row())
+    for language in ("ro", "en"):
+      with self.subTest(language=language):
+        view = self.ok(self.plugin.get_framework_assessment(
+          self.admin, self.tenant, pack_id, made["assessmentId"], language=language))["pack"]
+        self.assertEqual(view["extras"]["tiers"], compliance.load_framework_text(pack_id, language)["tiers"])
+        self.assertEqual(self.stored_row(), stored)
+
+  def test_listed_but_missing_translation_respects_pack_licence(self):
+    for ship_text in (True, False):
+      with self.subTest(ship_text=ship_text):
+        def set_licence(manifest):
+          entry = next(entry for entry in manifest["packs"] if entry["pack_id"] == PACK)
+          entry["licence"]["ship_text"] = ship_text
+
+        tmp = static_dir(self, with_fixtures=False, edit=set_licence)
+        (tmp / f"framework-text.{PACK}.en.json").unlink()
+        response = self.plugin.get_framework_assessment(self.admin, self.tenant, PACK, language="en")
+        if ship_text:
+          self.refused(response, 503, "unavailable")
+        else:
+          view = self.ok(response)["pack"]
+          frozen_hash = compliance.manifest_pack(PACK)["text_sha256"]["ro"]
+          self.assertEqual((view["languageServed"], view["fallback"], view["textSha256"]),
+                           ("ro", True, frozen_hash))
+          self.assertTrue(view["controls"][0]["requirement"].startswith("Misiunea organizației"))
 
   # -- draft ------------------------------------------------------------------------------------
 

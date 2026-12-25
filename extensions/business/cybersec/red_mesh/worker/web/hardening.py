@@ -7,8 +7,10 @@ from urllib.parse import quote, urlsplit
 
 from ...constants import AUTH_SKIPPED
 from ...findings import AffectedAsset, Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ..probe_registry import register_probe, CATEGORY_WEB_TEST
+from .discovery import web_base_url, web_scheme  # RM-165: https wherever the fingerprint saw TLS
 
 
 class _WebHardeningMixin:
@@ -16,6 +18,34 @@ class _WebHardeningMixin:
   Audit cookie flags, security headers, CORS policy, redirect handling,
   and HTTP methods (OWASP WSTG-CONF).
   """
+
+  def _http_allow_probe(self, base_url):
+    """OPTIONS `Allow` verbs of `base_url` plus whether a bogus verb is refused.
+
+    One OPTIONS request and one bogus-verb canary per endpoint (scheme, host,
+    port: virtual hosts share a port), memoised in `state["http_allow"]` so the
+    service and web phases agree. `canary_refused` is True when the bogus verb
+    answers 4xx or 501; a server that accepts it makes `Allow` and verb statuses
+    prove nothing. RM-269.
+    """
+    memo = self.state.setdefault("http_allow", {})
+    if base_url in memo:
+      return memo[base_url]
+    allow, canary_refused = [], False
+    try:
+      resp = requests.request("OPTIONS", base_url, timeout=self._target_timeout(3), verify=False)
+      allow = [v.strip().upper() for v in (resp.headers.get("Allow") or "").split(",") if v.strip()]
+    except Exception:
+      pass
+    try:
+      if getattr(self, "roe_strict", False):  # no extra verbs under roe_strict, as in the service phase
+        raise RuntimeError("canary off under roe_strict")
+      canary = requests.request("XRMCANARY", base_url, timeout=self._target_timeout(3), verify=False)
+      canary_refused = 400 <= canary.status_code < 500 or canary.status_code == 501  # a 500 is a fault, not a refusal
+    except Exception:
+      pass
+    memo[base_url] = {"allow": allow, "canary_refused": canary_refused}
+    return memo[base_url]
 
   @register_probe(
     display_name="Cookie security flags",
@@ -42,10 +72,8 @@ class _WebHardeningMixin:
       Structured findings on cookie flags and directory listing.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp_main = requests.get(base_url, timeout=self._target_timeout(3), verify=False)
@@ -70,7 +98,7 @@ class _WebHardeningMixin:
           if "Secure" not in cookie:
             findings_list.append(Finding(
               severity=Severity.MEDIUM,
-              title=f"Cookie missing Secure flag: {cookie_name}",
+              title=f"Cookie missing Secure flag: {title_value(self, cookie_name, 'key')}",
               description=f"Cookie will be sent over unencrypted HTTP connections.",
               # The raw Set-Cookie value is a live session token: archiving it is
               # a credential leak, and a per-request value in `evidence` breaks
@@ -84,7 +112,7 @@ class _WebHardeningMixin:
           if "HttpOnly" not in cookie:
             findings_list.append(Finding(
               severity=Severity.MEDIUM,
-              title=f"Cookie missing HttpOnly flag: {cookie_name}",
+              title=f"Cookie missing HttpOnly flag: {title_value(self, cookie_name, 'key')}",
               description=f"Cookie is accessible to JavaScript, enabling theft via XSS.",
               # The raw Set-Cookie value is a live session token: archiving it is
               # a credential leak, and a per-request value in `evidence` breaks
@@ -98,7 +126,7 @@ class _WebHardeningMixin:
           if "SameSite" not in cookie:
             findings_list.append(Finding(
               severity=Severity.MEDIUM,
-              title=f"Cookie missing SameSite flag: {cookie_name}",
+              title=f"Cookie missing SameSite flag: {title_value(self, cookie_name, 'key')}",
               description=f"Cookie may be sent with cross-site requests, enabling CSRF.",
               # The raw Set-Cookie value is a live session token: archiving it is
               # a credential leak, and a per-request value in `evidence` breaks
@@ -156,10 +184,8 @@ class _WebHardeningMixin:
       Structured findings about security headers presence.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     _HEADER_META = {
       "Content-Security-Policy": (Severity.MEDIUM, "CWE-693", "A05:2021",
@@ -225,10 +251,8 @@ class _WebHardeningMixin:
       Structured findings related to CORS policy.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     try:
       malicious_origin = "https://attacker.example"
       resp = requests.get(
@@ -319,10 +343,8 @@ class _WebHardeningMixin:
       Structured findings about open redirects.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     try:
       payload = "https://attacker.example"
       redirect_url = base_url.rstrip("/") + f"/login?next={quote(payload, safe=':/')}"
@@ -384,21 +406,25 @@ class _WebHardeningMixin:
       Structured findings related to allowed HTTP methods.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
     try:
-      resp = requests.options(base_url, timeout=self._target_timeout(3), verify=False)
-      allow = resp.headers.get("Allow", "")
+      # PUT/DELETE are rated by `_service_info_http` once it has probed this endpoint; otherwise they
+      # count only when the shared OPTIONS helper saw a bogus verb refused (RM-269). One OPTIONS per endpoint.
+      # A catch-all host is withheld by the service phase without an OPTIONS probe; it stays withheld here.
+      handled = base_url in self.state.get("http_allow", {}) or bool(self._host_is_catch_all(base_url))
+      probe = self._http_allow_probe(base_url)
+      allow = ", ".join(probe["allow"])
       if allow:
-        risky = [method for method in ("PUT", "DELETE", "TRACE", "CONNECT") if method in allow.upper()]
+        verbs = ("PUT", "DELETE", "TRACE", "CONNECT") if probe["canary_refused"] and not handled else ("TRACE", "CONNECT")
+        listed = {v.strip() for v in allow.upper().split(",")}
+        risky = [method for method in verbs if method in listed]
         if risky:
           risky_str = ", ".join(risky)
           findings_list.append(Finding(
             severity=Severity.MEDIUM,
             title=f"Risky HTTP methods enabled: {risky_str}",
-            description=f"OPTIONS response lists dangerous methods on {base_url}.",
+            description=f"OPTIONS response lists dangerous methods on {base_url}; no request using them was verified.",
             evidence=f"Allow: {allow}",
             remediation="Disable risky HTTP methods in the web server configuration.",
             owasp_id="A05:2021",
@@ -464,10 +490,8 @@ class _WebHardeningMixin:
       Structured findings about missing CSRF protection.
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}"
-    if port not in (80, 443):
-      base_url = f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     # One finding per page + normalised action: two forms whose actions differ
     # only in a query or fragment would otherwise print two findings under one
@@ -591,8 +615,8 @@ class _WebHardeningMixin:
     if not self._login_attempts_allowed():
       return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)})
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     login_paths = ["/login", "/api/login", "/auth/login"]
     fake_user = f"nonexistent_user_{_secrets.token_hex(6)}"
@@ -689,8 +713,8 @@ class _WebHardeningMixin:
     if not self._login_attempts_allowed():
       return probe_result(raw_data={"auth_control": dict(AUTH_SKIPPED)})
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     login_paths = ["/login", "/api/login", "/auth/login"]
     password = "WrongPassword123!"
@@ -791,8 +815,8 @@ class _WebHardeningMixin:
     dict
     """
     findings_list = []
-    scheme = "https" if port in (443, 8443) else "http"
-    base_url = f"{scheme}://{target}" if port in (80, 443) else f"{scheme}://{target}:{port}"
+    scheme = web_scheme(self, port)
+    base_url = web_base_url(target, port, scheme)
 
     try:
       resp = requests.get(base_url, timeout=self._target_timeout(4), verify=False)
@@ -867,7 +891,7 @@ class _WebHardeningMixin:
     """
     Detect HTTPS pages loading resources over plain HTTP.
 
-    Only runs on HTTPS ports (443, 8443). Active mixed content (scripts) is
+    Only runs on HTTPS ports (443, 8443, or TLS seen by the fingerprint). Active mixed content (scripts) is
     HIGH; passive (images, stylesheets, iframes) is MEDIUM.
 
     Parameters
@@ -880,7 +904,7 @@ class _WebHardeningMixin:
     dict
     """
     findings_list = []
-    if port not in (443, 8443):
+    if web_scheme(self, port) != "https":
       return probe_result(findings=findings_list)
 
     base_url = f"https://{target}" if port == 443 else f"https://{target}:{port}"

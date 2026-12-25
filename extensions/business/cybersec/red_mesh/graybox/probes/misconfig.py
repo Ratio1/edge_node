@@ -5,6 +5,7 @@ Security misconfiguration probes — A02 debug/CORS/headers/cookies/CSRF/session
 from .base import ProbeBase
 from ... import cvss_vectors as V
 from ..findings import GrayboxFinding
+from ..evidence_mask import bounded, is_debug_marker
 
 
 class MisconfigProbes(ProbeBase):
@@ -46,15 +47,18 @@ class MisconfigProbes(ProbeBase):
 
     debug_paths = self.target_config.misconfig.debug_paths
     exposed = []
+    exposed_response = None
     for path in debug_paths:
-      self.safety.throttle()
       url = self.target_url + path
       try:
         resp = session.get(url, timeout=10)
       except Exception:
         continue
-      if resp.status_code == 200 and len(resp.text) > 50:
+      # Marker in the kept (capped) body: a secret or debug key name; a soft-404 or SPA page has none (RM-273 3e).
+      if resp.status_code == 200 and is_debug_marker(resp.text or ""):
         exposed.append(path)
+        if exposed_response is None:
+          exposed_response = resp
 
     if exposed:
       self.findings.append(GrayboxFinding(
@@ -62,10 +66,11 @@ class MisconfigProbes(ProbeBase):
         title="Debug/config endpoint exposed",
         status="vulnerable",
         severity="MEDIUM",
-        owasp="A02:2021",
+        owasp="A05:2021",
         cwe=["CWE-200"],
         evidence=[f"exposed_paths={', '.join(exposed)}"],
         remediation="Disable debug endpoints in production. Restrict access by IP or authentication.",
+        evidence_artifacts=self.evidence_from(exposed_response),
       ))
     else:
       self.findings.append(GrayboxFinding(
@@ -73,7 +78,7 @@ class MisconfigProbes(ProbeBase):
         title="Debug endpoints — not exposed",
         status="not_vulnerable",
         severity="INFO",
-        owasp="A02:2021",
+        owasp="A05:2021",
         evidence=[f"paths_tested={len(debug_paths)}"],
       ))
 
@@ -91,12 +96,13 @@ class MisconfigProbes(ProbeBase):
     # Many apps only set CORS headers on API routes, so we must test those too.
     test_paths = ["/"]
     # Add configured endpoints (IDOR, admin, workflow) — these are known API paths
-    for ep in self.target_config.access_control.idor_endpoints:
-      test_paths.append(ep.path.replace("{id}", "1"))
-    for ep in self.target_config.access_control.admin_endpoints:
-      test_paths.append(ep.path)
-    for ep in self.target_config.business_logic.workflow_endpoints:
-      test_paths.append(ep.path.replace("{id}", "1"))
+    # Under auth_mode none only "/" and discovered API routes (RM-273 3d1): no configured endpoint.
+    configured = [] if self.auth_mode == "none" else [
+      *(ep.path.replace("{id}", "1") for ep in self.target_config.access_control.idor_endpoints),
+      *(ep.path for ep in self.target_config.access_control.admin_endpoints),
+      *(ep.path.replace("{id}", "1") for ep in self.target_config.business_logic.workflow_endpoints),
+    ]
+    test_paths.extend(configured)
     # Add discovered API-like routes
     for route in self.discovered_routes:
       if "/api/" in route.lower():
@@ -111,7 +117,6 @@ class MisconfigProbes(ProbeBase):
 
     worst_finding = None
     for path in unique_paths:
-      self.safety.throttle()
       try:
         resp = session.get(
           self.target_url + path,
@@ -132,7 +137,7 @@ class MisconfigProbes(ProbeBase):
           status="vulnerable",
           severity="HIGH" if acac == "true" else "LOW",
           cvss_vector=V.CORS_CREDENTIALED if acac == "true" else V.CORS_UNCREDENTIALED,
-          owasp="A02:2021",
+          owasp="A05:2021",
           cwe=["CWE-942"],
           evidence=[
             f"path={path}",
@@ -140,6 +145,7 @@ class MisconfigProbes(ProbeBase):
             f"allow_credentials={acac}",
           ],
           remediation="Restrict Access-Control-Allow-Origin to trusted domains. Never use * with credentials.",
+          evidence_artifacts=self.evidence_from(resp),
         )
         if not worst_finding or finding.severity == "HIGH":
           worst_finding = finding
@@ -150,7 +156,7 @@ class MisconfigProbes(ProbeBase):
           status="vulnerable",
           severity="HIGH" if acac == "true" else "LOW",
           cvss_vector=V.CORS_CREDENTIALED if acac == "true" else V.CORS_UNCREDENTIALED,
-          owasp="A02:2021",
+          owasp="A05:2021",
           cwe=["CWE-942"],
           evidence=[
             f"path={path}",
@@ -158,8 +164,9 @@ class MisconfigProbes(ProbeBase):
             f"allow_credentials={acac}",
           ],
           remediation="Validate the Origin header against an allowlist. Do not reflect arbitrary origins.",
+          evidence_artifacts=self.evidence_from(resp),
         )
-        if not worst_finding or severity == "HIGH":
+        if not worst_finding or finding.severity == "HIGH":
           worst_finding = finding
 
     if worst_finding:
@@ -170,7 +177,7 @@ class MisconfigProbes(ProbeBase):
         title="CORS configuration — no misconfiguration detected",
         status="not_vulnerable",
         severity="INFO",
-        owasp="A02:2021",
+        owasp="A05:2021",
         evidence=[f"paths_tested={len(unique_paths)}"],
       ))
 
@@ -180,7 +187,6 @@ class MisconfigProbes(ProbeBase):
     if not session:
       return
 
-    self.safety.throttle()
     try:
       resp = session.get(self.target_url + "/", timeout=10)
     except Exception:
@@ -205,10 +211,11 @@ class MisconfigProbes(ProbeBase):
         title="Missing security headers",
         status="vulnerable",
         severity="LOW",
-        owasp="A02:2021",
+        owasp="A05:2021",
         cwe=["CWE-693"],
         evidence=[f"missing_headers={', '.join(missing)}"],
         remediation="Add security headers: " + ", ".join(missing),
+        evidence_artifacts=self.evidence_from(resp),
       ))
     else:
       self.findings.append(GrayboxFinding(
@@ -216,7 +223,7 @@ class MisconfigProbes(ProbeBase):
         title="Security headers — all present",
         status="not_vulnerable",
         severity="INFO",
-        owasp="A02:2021",
+        owasp="A05:2021",
         evidence=[f"headers_checked={len(checked)}"],
       ))
 
@@ -242,7 +249,7 @@ class MisconfigProbes(ProbeBase):
         title="Insecure cookie attributes",
         status="vulnerable",
         severity="LOW",
-        owasp="A02:2021",
+        owasp="A05:2021",
         cwe=["CWE-614"],
         evidence=issues,
         remediation="Set Secure, HttpOnly, and SameSite=Strict on all session cookies.",
@@ -253,7 +260,7 @@ class MisconfigProbes(ProbeBase):
         title="Cookie attributes — all secure",
         status="not_vulnerable",
         severity="INFO",
-        owasp="A02:2021",
+        owasp="A05:2021",
         evidence=["all_cookies_have_secure_attributes"],
       ))
 
@@ -282,12 +289,12 @@ class MisconfigProbes(ProbeBase):
     tested = 0
     denied = 0
     vulnerable_endpoints = []
+    vulnerable_response = None
     csrf_field = self.auth.detected_csrf_field
     for path in csrf_test_endpoints[:5]:
       # A POST to the logout URL ends the scan session.
       if self.is_logout_path(path):
         continue
-      self.safety.throttle()
       url = self.target_url + path
       # Baseline: the principal must be allowed to use this endpoint, else a
       # tokenless 403 proves nothing about CSRF. With allow_stateful the
@@ -354,6 +361,8 @@ class MisconfigProbes(ProbeBase):
       if (not csrf_rejected and resp.status_code < 400
           and self.response_reached(resp)):
         vulnerable_endpoints.append(path)
+        if vulnerable_response is None:
+          vulnerable_response = resp
 
     if vulnerable_endpoints:
       self.findings.append(GrayboxFinding(
@@ -361,7 +370,7 @@ class MisconfigProbes(ProbeBase):
         title="CSRF protection bypass",
         status="vulnerable",
         severity="HIGH",
-        owasp="A02:2021",
+        owasp="A01:2021",
         cwe=["CWE-352"],
         attack=["T1185"],
         evidence=[
@@ -375,6 +384,7 @@ class MisconfigProbes(ProbeBase):
         ],
         remediation="Enforce CSRF tokens on all state-changing endpoints. "
                     "Use SameSite=Strict cookies as defense-in-depth.",
+        evidence_artifacts=self.evidence_from(vulnerable_response),
       ))
     elif tested > 0:
       self.findings.append(GrayboxFinding(
@@ -382,7 +392,7 @@ class MisconfigProbes(ProbeBase):
         title="CSRF protection — no bypass detected",
         status="not_vulnerable",
         severity="INFO",
-        owasp="A02:2021",
+        owasp="A01:2021",
         evidence=[f"endpoints_tested={tested}"],
       ))
     elif denied > 0:
@@ -421,7 +431,7 @@ class MisconfigProbes(ProbeBase):
           pass
 
       if len(value) < 16 and any(c.isalnum() for c in value):
-        evidence.append(f"short_session_token={name}; length={len(value)}")
+        evidence.append(f"short_session_cookie={name}; length={len(value)}")
         if status == "not_vulnerable":
           status = "inconclusive"
 
@@ -434,7 +444,7 @@ class MisconfigProbes(ProbeBase):
       status=status,
       severity=severity,
       cvss_vector=V.AUTH_DEFEATABLE,
-      owasp="A02:2021",
+      owasp="A07:2021",
       cwe=["CWE-331", "CWE-345"] if evidence else [],
       evidence=evidence or ["all_tokens_appear_adequate"],
       remediation="Use cryptographically random session IDs (128+ bits). "
@@ -448,8 +458,19 @@ class MisconfigProbes(ProbeBase):
     Sends a bounded burst of failed login attempts and checks whether the
     server blocks, throttles, or continues to accept them unchanged.
     """
-    session = self.auth.make_anonymous_session()
     login_url = self.target_url + self.target_config.login_path
+    csrf_field = self.auth.detected_csrf_field
+    attempts = 8
+    # Worst case: the page, every POST, and a CSRF refetch before each later POST.
+    # "Not enforced" is a verdict from absence, so a burst the budget cannot cover
+    # in full is not sent: half a burst proves nothing.
+    if not self.budget_available(1 + attempts + (attempts - 1 if csrf_field else 0)):
+      self.emit_inconclusive(
+        "PT-A02-07", "Login rate limiting could not be evaluated",
+        "A07:2021", "budget_exhausted",
+      )
+      return
+    session = self.auth.make_anonymous_session()
 
     try:
       page = session.get(login_url, timeout=10)
@@ -457,27 +478,25 @@ class MisconfigProbes(ProbeBase):
       session.close()
       return
 
-    csrf_field = self.auth.detected_csrf_field
     csrf_token = None
     if csrf_field:
       csrf_token = self.auth.extract_csrf_value(page.text, csrf_field)
 
     # Use a non-existent username to avoid locking a real account
     test_username = "ratelimit_probe_user_nonexist"
-    attempts = 8
     blocked = False
+    last_response = None
     lockout_markers = [
       "account locked", "too many attempts", "temporarily blocked",
       "account suspended", "try again later", "rate limit",
     ]
 
     for i in range(attempts):
-      self.safety.throttle(min_delay=0.1)
-
       # Re-extract CSRF token each time (some frameworks rotate it)
       if csrf_field and i > 0:
         try:
-          page = session.get(login_url, timeout=10)
+          page = session.get(login_url, timeout=10, throttle_min_delay=0.1,
+                             throttle_retry=False)
           csrf_token = self.auth.extract_csrf_value(page.text, csrf_field)
         except Exception:
           pass
@@ -493,10 +512,11 @@ class MisconfigProbes(ProbeBase):
         resp = session.post(
           login_url, data=payload,
           headers={"Referer": login_url},
-          timeout=10,
+          timeout=10, throttle_min_delay=0.1,
         )
       except Exception:
         continue
+      last_response = resp
 
       if resp.status_code == 429:
         blocked = True
@@ -508,13 +528,19 @@ class MisconfigProbes(ProbeBase):
 
     session.close()
 
-    if not blocked:
+    if not blocked and last_response is None:
+      # Every login POST raised: nothing was observed, so "not enforced" is unproven.
+      self.emit_inconclusive(
+        "PT-A02-07", "Login rate limiting could not be evaluated",
+        "A07:2021", "no_login_response",
+      )
+    elif not blocked:
       self.findings.append(GrayboxFinding(
         scenario_id="PT-A02-07",
         title="Login rate limiting not enforced",
         status="vulnerable",
         severity="MEDIUM",
-        owasp="A02:2021",
+        owasp="A07:2021",
         cwe=["CWE-307"],
         attack=["T1110"],
         evidence=[
@@ -529,6 +555,7 @@ class MisconfigProbes(ProbeBase):
         ],
         remediation="Implement account lockout after repeated failures. "
                     "Add rate limiting (e.g. 429 responses) on login endpoints.",
+        evidence_artifacts=self.evidence_from(last_response),
       ))
     else:
       self.findings.append(GrayboxFinding(
@@ -536,7 +563,7 @@ class MisconfigProbes(ProbeBase):
         title="Login rate limiting — enforced",
         status="not_vulnerable",
         severity="INFO",
-        owasp="A02:2021",
+        owasp="A07:2021",
         evidence=[
           f"endpoint={login_url}",
           f"lockout_triggered_after={attempts}_or_fewer_attempts",
@@ -582,7 +609,6 @@ class MisconfigProbes(ProbeBase):
     import re
     tokens = []
     for i in range(2):
-      self.safety.throttle()
       if i > 0:
         try:
           page = session.get(reset_url, timeout=10)
@@ -697,19 +723,14 @@ class MisconfigProbes(ProbeBase):
     """
     PT-A02-18: detect password reset tokens that aren't invalidated on use.
 
-    Two requests for the same user produce the same token string when the
-    reset table never marks rows ``is_used=True`` after consumption — the
-    canonical "token not invalidated" bug. Issuing a fresh token twice and
-    observing identity is a non-destructive proxy that still flags the
-    underlying server-side issue.
-
-    Conservative: emits ``inconclusive`` INFO when the reset endpoint is
-    configured but tokens couldn't be extracted (probe couldn't observe
-    the bug); ``vulnerable`` HIGH when both issued tokens are identical;
-    ``not_vulnerable`` INFO when the issued tokens differ.
-
-    Stays read-only — does NOT consume tokens or mutate user passwords.
-    Destructive verification (true two-consume test) is tracked separately.
+    Reuse means one issued token is accepted twice. Two issuance requests
+    returning the same string, or different strings, say nothing about that
+    (the token column is unique, so a second issuance collides or rotates),
+    so neither is a verdict. Proving reuse needs a confirm POST, and a
+    confirm sets a new password: the probe has no current password to set,
+    and it must never change the scan account's password. So this check
+    issues one token, proves the flow is reachable, and stays ``inconclusive``
+    with a reason code until a safe consume (current password supplied) exists.
     """
     reset_path = self.target_config.password_reset_path
     if not reset_path:
@@ -744,94 +765,59 @@ class MisconfigProbes(ProbeBase):
       re.compile(r'(reset-\w+)', re.I),
     ]
 
-    issued = []
-    for _ in range(2):
-      self.safety.throttle()
-      csrf_token = None
-      try:
-        page = session.get(reset_url, timeout=10)
-        csrf_token = self.auth.extract_csrf_value(page.text, csrf_field)
-      except Exception:
-        pass
+    csrf_token = None
+    try:
+      page = session.get(reset_url, timeout=10)
+      csrf_token = self.auth.extract_csrf_value(page.text, csrf_field)
+    except Exception:
+      pass
 
-      payload = {"username": test_username}
-      headers = {"Referer": reset_url}
-      if csrf_token and csrf_field:
-        payload[csrf_field] = csrf_token
-        # Django checks the X-CSRFToken header against the cookie too —
-        # send both so the form-protected POST is accepted.
-        headers["X-CSRFToken"] = csrf_token
+    payload = {"username": test_username}
+    headers = {"Referer": reset_url}
+    if csrf_token and csrf_field:
+      payload[csrf_field] = csrf_token
+      # Django checks the X-CSRFToken header against the cookie too —
+      # send both so the form-protected POST is accepted.
+      headers["X-CSRFToken"] = csrf_token
 
-      try:
-        resp = session.post(
-          reset_url, data=payload, headers=headers,
-          timeout=10, allow_redirects=True,
-        )
-      except Exception:
-        continue
-
-      for pat in token_patterns:
-        m = pat.search(resp.text)
-        if m:
-          issued.append(m.group(1))
-          break
-
+    body = ""
+    try:
+      body = session.post(
+        reset_url, data=payload, headers=headers,
+        timeout=10, allow_redirects=True,
+      ).text
+    except Exception:
+      pass
     session.close()
 
-    if len(issued) < 2:
+    token_seen = any(pat.search(body) for pat in token_patterns)
+    if not token_seen:
       self.findings.append(GrayboxFinding(
         scenario_id="PT-A02-18",
-        title="Password reset token reuse — could not extract two tokens",
+        title="Password reset token reuse — could not extract a token",
         status="inconclusive",
         severity="INFO",
         owasp="A07:2021",
         evidence=[
-          f"tokens_extracted={len(issued)}",
+          "tokens_extracted=0",
           f"reset_endpoint={reset_path}",
           "reason=insufficient_response_visibility",
         ],
       ))
       return
 
-    if issued[0] == issued[1]:
-      self.findings.append(GrayboxFinding(
-        scenario_id="PT-A02-18",
-        title="Password reset token not invalidated between requests",
-        status="vulnerable",
-        severity="HIGH",
-        owasp="A07:2021",
-        cwe=["CWE-640", "CWE-294"],
-        attack=["T1110"],
-        evidence=[
-          f"reset_endpoint={reset_path}",
-          f"tokens_observed={len(issued)}",
-          f"first_token={issued[0]}",
-          "tokens_identical=True",
-        ],
-        replay_steps=[
-          f"POST {reset_path} for {test_username} (request #1).",
-          f"POST {reset_path} for {test_username} (request #2).",
-          "Compare tokens in the response bodies — observe identity.",
-          "Confirms the issued token persists across requests, "
-          "implying it is not invalidated on consumption either.",
-        ],
-        remediation="Issue a fresh, single-use token on every reset request. "
-                    "Mark the prior token consumed AND invalidated when a new "
-                    "one is issued. Treat reset tokens like one-time bearer "
-                    "credentials with short TTL.",
-      ))
-    else:
-      self.findings.append(GrayboxFinding(
-        scenario_id="PT-A02-18",
-        title="Password reset token rotates between requests",
-        status="not_vulnerable",
-        severity="INFO",
-        owasp="A07:2021",
-        evidence=[
-          f"reset_endpoint={reset_path}",
-          "tokens_identical=False",
-        ],
-      ))
+    self.findings.append(GrayboxFinding(
+      scenario_id="PT-A02-18",
+      title="Password reset token reuse — not verified (no safe consume)",
+      status="inconclusive",
+      severity="INFO",
+      owasp="A07:2021",
+      evidence=[
+        "tokens_extracted=1",
+        f"reset_endpoint={reset_path}",
+        "reason=reset_consume_needs_current_password",
+      ],
+    ))
 
   def _test_account_enumeration_timing(self):
     """
@@ -879,10 +865,13 @@ class MisconfigProbes(ProbeBase):
       headers = {"Referer": login_url}
       if csrf_token:
         headers["X-CSRFToken"] = csrf_token
+      # Pace before the clock: the timed request must not include the client's sleep.
+      self.safety.throttle()
       t0 = _time.monotonic()
       try:
-        session.post(login_url, data=payload, headers=headers,
-                     timeout=10, allow_redirects=False)
+        with self.safety.prepaid():
+          session.post(login_url, data=payload, headers=headers,
+                       timeout=10, allow_redirects=False)
       except Exception:
         session.close()
         return None
@@ -893,12 +882,10 @@ class MisconfigProbes(ProbeBase):
     known_timings = []
     unknown_timings = []
     for _ in range(sample_size):
-      self.safety.throttle()
       v = _measure(known_user)
       if v is not None:
         known_timings.append(v)
     for _ in range(sample_size):
-      self.safety.throttle()
       v = _measure("nx-" + secrets.token_hex(4))
       if v is not None:
         unknown_timings.append(v)
@@ -1028,7 +1015,8 @@ class MisconfigProbes(ProbeBase):
 
     # Step 1 — issue a baseline token.
     try:
-      resp = session.post(token_url, json=issue_creds, timeout=10)
+      with self.issuer_login(jwt_cfg.token_path):  # RM-164: one POST, the supplied issuer's authentication
+        resp = session.post(token_url, json=issue_creds, timeout=10)
     except Exception:
       session.close()
       return
@@ -1114,7 +1102,7 @@ class MisconfigProbes(ProbeBase):
             f"protected_path={jwt_cfg.protected_path}",
             f"forged_alg=none",
             f"forged_claim_is_admin=True",
-            f"server_returned={me_body!r}"[:500],
+            "server_returned=" + bounded(repr(me_body), 500 - 16, self._scrub_for_emission),
           ],
           replay_steps=[
             f"POST {jwt_cfg.token_path} with valid credentials.",
@@ -1127,6 +1115,7 @@ class MisconfigProbes(ProbeBase):
                       "(or any algorithm not in an explicit allowlist). "
                       "Pin the verification algorithm server-side rather "
                       "than reading it from the untrusted header.",
+          evidence_artifacts=self.evidence_from(me),
         ))
         return
 
@@ -1164,7 +1153,7 @@ class MisconfigProbes(ProbeBase):
     # Step 1: GET login page with a fresh session, capture pre-auth cookies
     pre_session = self.auth.make_anonymous_session()
     try:
-      pre_session.get(login_url, timeout=10, allow_redirects=True)
+      pre_response = pre_session.get(login_url, timeout=10, allow_redirects=True)
     except Exception:
       pre_session.close()
       return
@@ -1228,6 +1217,7 @@ class MisconfigProbes(ProbeBase):
         remediation="Regenerate session ID after successful authentication. "
                     "Django: this is automatic. Flask: call session.regenerate(). "
                     "Rails: call reset_session in the login action.",
+        evidence_artifacts=self.evidence_from(pre_response),
       ))
     else:
       self.findings.append(GrayboxFinding(
@@ -1272,7 +1262,7 @@ class MisconfigProbes(ProbeBase):
     session = self.auth.make_anonymous_session()
 
     def _submit_login(username):
-      """Submit a failed login and return (status_code, body, content_length)."""
+      """Submit a failed login and return (status_code, body, content_length, response)."""
       try:
         page = session.get(login_url, timeout=10)
       except Exception:
@@ -1299,11 +1289,9 @@ class MisconfigProbes(ProbeBase):
       except Exception:
         return None
 
-      return (resp.status_code, resp.text, len(resp.text))
+      return (resp.status_code, resp.text, len(resp.text), resp)
 
-    self.safety.throttle()
     result_valid = _submit_login(valid_username)
-    self.safety.throttle()
     result_invalid = _submit_login(invalid_username)
 
     session.close()
@@ -1311,8 +1299,8 @@ class MisconfigProbes(ProbeBase):
     if not result_valid or not result_invalid:
       return
 
-    status_valid, body_valid, len_valid = result_valid
-    status_invalid, body_invalid, len_invalid = result_invalid
+    status_valid, body_valid, len_valid, resp_valid = result_valid
+    status_invalid, body_invalid, len_invalid, _ = result_invalid
 
     differences = []
 
@@ -1368,6 +1356,7 @@ class MisconfigProbes(ProbeBase):
         remediation="Return identical error messages for all failed login attempts. "
                     "Use generic text like 'Invalid credentials' regardless of "
                     "whether the username exists.",
+        evidence_artifacts=self.evidence_from(resp_valid),
       ))
     else:
       self.findings.append(GrayboxFinding(

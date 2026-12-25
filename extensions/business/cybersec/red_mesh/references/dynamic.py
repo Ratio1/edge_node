@@ -59,6 +59,7 @@ import os
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import closing
 from dataclasses import dataclass, asdict, field
@@ -81,6 +82,17 @@ DEFAULT_HTTP_TIMEOUT = 10.0  # seconds
 NVD_CVSS_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 FIRST_EPSS_URL = "https://api.first.org/data/v1/epss"
+
+REFERENCE_HOSTS = frozenset(urllib.parse.urlsplit(url).hostname for url in (NVD_CVSS_URL, CISA_KEV_URL, FIRST_EPSS_URL))
+
+
+class _ReferenceHostsOnly(urllib.request.HTTPRedirectHandler):
+  """RM-164: follow a redirect only to one of the fixed reference hosts."""
+
+  def redirect_request(self, req, fp, code, msg, headers, newurl):
+    if urllib.parse.urlsplit(newurl).hostname not in REFERENCE_HOSTS:
+      raise urllib.error.HTTPError(newurl, code, "redirect off the reference hosts", headers, fp)
+    return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 # ---------------------------------------------------------------------
@@ -470,7 +482,12 @@ class DynamicReferenceCache:
     req = urllib.request.Request(
       url, headers={"User-Agent": self._user_agent},
     )
-    with urllib.request.urlopen(req, timeout=self._http_timeout) as resp:
+    # RM-164: a reference lookup (NVD, CISA, FIRST) is not scan traffic; it runs outside the roe_strict guard,
+    # so under a policy a redirect may not leave the fixed reference hosts.
+    from ..worker.transport_guard import current, exempt
+    opener = urllib.request.build_opener(_ReferenceHostsOnly()).open if current() is not None \
+      else urllib.request.urlopen
+    with exempt(), opener(req, timeout=self._http_timeout) as resp:
       raw = resp.read()
     return json.loads(raw)
 

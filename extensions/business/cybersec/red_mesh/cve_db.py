@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from .cve_catalog_expansion import EXPANDED_CVE_ROWS
 from .cve_cvss_vectors import CVE_CVSS_VECTORS
 from .cvss import cvss31_base_score
+from .exposure_catalog import CODE_EXPOSURE_BY_ID
 from .findings import Finding, Remediation, Severity, _template_band_agrees, current_probe_port
 from .references import cwe_to_owasp
 
@@ -572,6 +573,14 @@ NOT_APPLICABLE_BACKPORT_FIXED = "backport_fixed"
 NOT_APPLICABLE_DISTRO_NOT_AFFECTED = "distro_not_affected"
 # A probe read the service's own protocol behaviour and it clears the CVE (RM-200: Terrapin, from the KEXINIT).
 NOT_APPLICABLE_BEHAVIOUR_CLEARED = "behaviour_cleared"
+# The CVE is a flaw of a different implementation of the same protocol (RM-269: OpenSSH's, not Dropbear's).
+NOT_APPLICABLE_DIFFERENT_IMPLEMENTATION = "different_implementation"
+
+# CVEs a detected product is cleared of because they belong to another product. Owner scope (RM-269): one CVE,
+# CVE-2025-26465 on Dropbear; no general cross-product matching. Keys are the detected product, values the product
+# whose CVE list is searched.
+DIFFERENT_IMPLEMENTATION_CVES = ("CVE-2025-26465",)
+DIFFERENT_IMPLEMENTATION_PRODUCT = {"dropbear": "openssh"}
 
 
 def _record_not_applicable(entry, product: str, version: str, package, reason: str, verdict=None) -> None:
@@ -604,6 +613,29 @@ def _record_not_applicable(entry, product: str, version: str, package, reason: s
     "advisory": row[2] if row else "",
     "fixed_revision": row[1] if row else "",
   }
+
+
+def _record_different_implementation(product: str, version: str, package, reader) -> None:
+  """Record the listed other-implementation CVEs as `different_implementation` for `product`.
+
+  Runs before the matcher branches: under `generated` the reader returns for the detected product only, so
+  the other product's CVE is looked up by id (title from the reader's `vuln` row, or the static entry).
+  """
+  other = DIFFERENT_IMPLEMENTATION_PRODUCT.get(product)
+  if other is None:
+    return
+  for cve_id in DIFFERENT_IMPLEMENTATION_CVES:
+    if reader is not None:
+      title = reader.title(cve_id)
+      if title is None or other not in ((reader.probe_record(cve_id) or (None, None, ()))[2]):
+        continue
+    else:
+      entry = next((e for e in CVE_DATABASE if e.product == other and e.cve_id == cve_id), None)
+      if entry is None:
+        continue
+      title = entry.title
+    _record_not_applicable(SimpleNamespace(cve_id=cve_id, title=title), product, version, package,
+                           NOT_APPLICABLE_DIFFERENT_IMPLEMENTATION)
 
 
 def clear_cve(findings: list, cve_id: str, product: str, version: str, package, reason: str) -> list:
@@ -696,9 +728,14 @@ def check_cves(
   findings = []
   seen_cves = set()
   reader = _VULNDB_READER
+  if banner_verified is not False:  # a banner the KEXINIT contradicts names no implementation to clear
+    _record_different_implementation(product, version, package, reader)
+  lookup = norm_cpanel(version, product)  # the form the rows are in; findings keep the banner's `version`
+  if inferred_span:
+    inferred_span = tuple(norm_cpanel(v, product) for v in inferred_span)
   if reader is not None:
     # `generated`: the reader returns one row per CVE, strongest first, so no `seen_cves` here.
-    for match in reader.query(product, version, inferred_span):
+    for match in reader.query(product, lookup, inferred_span):
       if applicability and (CLIENT_APPLICABILITY if match.client_side else SERVER_APPLICABILITY) != applicability:
         if match.client_side:
           _record_not_applicable(match, product, version, package, NOT_APPLICABLE_CLIENT_SIDE)
@@ -714,7 +751,7 @@ def check_cves(
         continue
       findings.append(_build_finding(match, product, version, dynamic_cache, backport_status=status, reader=reader,
                                      banner_verified=banner_verified, distro=verdict))
-    oldest = reader.unsupported(product, version) if applicability in ("", SERVER_APPLICABILITY) else None
+    oldest = reader.unsupported(product, lookup) if applicability in ("", SERVER_APPLICABILITY) else None
     if oldest:
       findings.append(_unsupported_finding(product, version, oldest, reader))
     return findings
@@ -723,7 +760,7 @@ def check_cves(
       continue
     # Range first, so an entry skipped below is one the version did match and
     # the skip can be recorded as a judgement rather than a non-match.
-    if not _matches_constraint(version, entry.constraint, product):
+    if not _matches_constraint(lookup, entry.constraint, product):
       continue
     if applicability and entry_applicability(entry) != applicability:
       if entry_applicability(entry) == CLIENT_APPLICABILITY:
@@ -742,6 +779,32 @@ def check_cves(
   return findings
 
 
+# RM-282: the `cve_data` state of a product finding, so "no CVE data" never reads as "no known vulnerability".
+CVE_DATA_ROWS = "rows"                        # the version was looked up against the key's rows
+CVE_DATA_VERSION_UNKNOWN = "version_unknown"  # no version visible, or a rolling-series key: not looked up
+CVE_DATA_NO_FEED_DATA = "no_feed_data"        # the product is ruled a feed gap, or this node holds no row for the key
+# Keys ruled `no_feed_data`, one `Ruling:` line each in RM-282. Phase 0 (2026-11-26) ruled none.
+NO_FEED_DATA_PRODUCTS = frozenset()
+# Rolling series (RM-282 ruling R1): the version is a series plus a build date the matcher drops, so no row is matched.
+ROLLING_SERIES_PRODUCTS = frozenset({"odoo"})
+
+
+def product_cves(product: str, version, **check_kwargs) -> tuple:
+  """`(cve_data, findings)` of a product a probe identified: the state for its product finding, and the CVE findings.
+
+  Only `rows` calls `check_cves`, with `check_kwargs` (the arguments the probe passes). A key ruled `no_feed_data`, a key
+  the node's data (the loaded build, or `CVE_DATABASE` under `static`) has no row for, a rolling-series key or an empty
+  version is not looked up: a version the probe cannot see is never guessed.
+  """
+  reader = _VULNDB_READER
+  held = reader.has_product(product) if reader is not None else any(e.product == product for e in CVE_DATABASE)
+  if product in NO_FEED_DATA_PRODUCTS or not held:
+    return CVE_DATA_NO_FEED_DATA, []
+  if not version or product in ROLLING_SERIES_PRODUCTS:
+    return CVE_DATA_VERSION_UNKNOWN, []
+  return CVE_DATA_ROWS, check_cves(product, version, **check_kwargs)
+
+
 def set_vulndb_reader(reader) -> None:
   """Select the source for `check_cves`: a `VulndbReader` (`generated`) or None (`static`).
 
@@ -751,15 +814,54 @@ def set_vulndb_reader(reader) -> None:
   _VULNDB_READER = reader
 
 
-def probe_cve_fields(cve_id: str) -> dict:
-  """KEV and build for a CVE a probe confirmed itself (Heartbleed), not matched by `check_cves`.
+def exposure(exposure_id: str):
+  """`(ExposureRow, catalog_source)` of an exposure finding (RM-283): the generated database row, else the code's definition.
 
-  `static`: KEV not evaluated. `generated`: the build is named; KEV is None when the build has no row for the CVE.
+  `generated` when the loaded build holds a valid `exposure` row for the id. `code` when the node runs `static`, the file is
+  missing or did not load, the build has no `exposure` table or it does not read, or it holds no valid row for the id.
+  Raises KeyError for an id with no code definition: every exposure a probe reports must have one.
+  """
+  code = CODE_EXPOSURE_BY_ID[exposure_id]
+  lookup = getattr(_VULNDB_READER, "exposure_row", None)
+  row = lookup(exposure_id) if lookup else None
+  return (row, "generated") if row is not None else (code, "code")
+
+
+def exposure_finding(exposure_id: str, *, description: str, evidence: str = "", **fields) -> Finding:
+  """A Finding whose title, severity, CWE and remediation come from the exposure catalog; the probe gives the rest."""
+  row, source = exposure(exposure_id)
+  return Finding(severity=Severity(row.severity), title=row.title, description=description, evidence=evidence,
+                 remediation=row.remediation, cwe_id=row.cwe or "", catalog_source=source, **fields)
+
+
+# Database product keys a probe passes as `product_hint` for a CVE the build lists under several products (RM-263).
+# Kept here, beside the database code: no probe matches these products by version.
+HINT_STRUTS2 = "struts2"
+HINT_SPRING_FRAMEWORK = "spring_framework"
+
+
+def probe_cve_fields(cve_id: str, product_hint: str = "") -> dict:
+  """Database fields for a CVE a probe confirmed itself (Heartbleed), not matched by `check_cves`.
+
+  `static`: KEV not evaluated, nothing else. `generated`: the build is named; KEV is None when the build has no row
+  for the CVE. With a row, the finding also gets the row's EPSS and `cvss[]` list, and the CVE view's subject
+  `product`: the one product the build's rows name for the CVE; when it names several, the probe's `product_hint` if the
+  build names that product, else none. Never `cvss_score`, vector or severity: those stay the probe's call (RM-263).
   """
   reader = _VULNDB_READER
   if reader is None:
     return {"kev": None}
-  return {"kev": reader.kev(cve_id), "vulndb_build_id": reader.build_id}
+  fields = {"kev": reader.kev(cve_id), "vulndb_build_id": reader.build_id}
+  record = reader.probe_record(cve_id)
+  if record is None:
+    return fields
+  epss, cvss, products = record
+  fields.update(epss_score=epss, cvss=tuple(dict(c) for c in cvss))
+  if len(products) == 1:
+    fields["product"] = products[0]
+  elif product_hint and product_hint in products:
+    fields["product"] = product_hint
+  return fields
 
 
 def set_dynamic_reference_cache(dynamic_cache):
@@ -846,6 +948,17 @@ def _confidence_reason(backport_status: str, match, product: str, banner_verifie
   if backport_status == BACKPORT_UPSTREAM_BUILD:
     return match.confidence, "upstream_build"
   return match.confidence, match.reason
+
+
+def _shown_version(version):
+  """The version a CVE or end-of-life finding prints. Under roe_strict (a rate-capped transport policy) a
+  banner that is not a bare version token is `[withheld]` (RM-164 data minimisation); lax prints it as given."""
+  from .worker import transport_guard
+  policy = transport_guard.current()
+  if policy is None or policy.rate is None:
+    return version
+  from .data_minimisation import _VERSION, WITHHELD
+  return version if isinstance(version, str) and _VERSION.fullmatch(version) else WITHHELD
 
 
 def _build_finding(entry, product: str, version: str, dynamic_cache, backport_status: str = "", reader=None,
@@ -967,9 +1080,9 @@ def _build_finding(entry, product: str, version: str, dynamic_cache, backport_st
 
   finding = Finding(
     severity=severity,
-    title=f"{entry.cve_id}: {entry.title} ({product} {version})",
-    description=f"{product} {version} is vulnerable to {entry.cve_id}.{backport_note}",
-    evidence=f"Detected version: {version}, affected: {entry.constraint}",
+    title=f"{entry.cve_id}: {entry.title} ({product} {_shown_version(version)})",
+    description=f"{product} {_shown_version(version)} is vulnerable to {entry.cve_id}.{backport_note}",
+    evidence=f"Detected version: {_shown_version(version)}, affected: {entry.constraint}",
     remediation=f"Upgrade {product} to a patched version, or verify backport status with the OS vendor.",
     cwe_id=_static_cwe_id(entry.cve_id) if generated else entry.cwe_id,
     confidence=confidence,
@@ -1013,9 +1126,9 @@ def _unsupported_finding(product: str, version: str, oldest: str, reader):
   """
   finding = Finding(
     severity=Severity.HIGH,
-    title=f"Unsupported version: {product} {version} (oldest supported {oldest})",
-    description=f"{product} {version} is older than the oldest supported branch ({oldest}); it no longer receives security fixes.",
-    evidence=f"Detected version: {version}, oldest supported: {oldest}",
+    title=f"Unsupported version: {product} {_shown_version(version)} (oldest supported {oldest})",
+    description=f"{product} {_shown_version(version)} is older than the oldest supported branch ({oldest}); it no longer receives security fixes.",
+    evidence=f"Detected version: {_shown_version(version)}, oldest supported: {oldest}",
     remediation=f"Upgrade {product} to a supported release (>= {oldest}).",
     confidence="firm",
     confidence_reason="eol",
@@ -1024,6 +1137,17 @@ def _unsupported_finding(product: str, version: str, oldest: str, reader):
     kev=False,
   )
   return _stamp_identity(finding, product, version, "eol")
+
+
+def eol_finding(product: str, version):
+  """The unsupported-series finding for `version`, or None (`static`, no `eol` row, or a supported series).
+
+  For a rolling-series product (Odoo) `product_cves` looks no row up, but the series' end of life still holds. This asks the
+  reader's `unsupported` lookup only: no CVE query, no not-applicable entry.
+  """
+  reader = _VULNDB_READER
+  oldest = reader.unsupported(product, norm_cpanel(version, product)) if reader is not None else None
+  return _unsupported_finding(product, version, oldest, reader) if oldest else None
 
 
 def _parse_cwe_int(cwe_str: str) -> int:
@@ -1151,3 +1275,25 @@ def _check_single(parsed, expr: str, product: str = "") -> bool:
   elif op == "==":
     return c == 0
   return False
+
+
+_CPANEL_PARENT = re.compile(r"11\.(\d+)((?:\.\d+)*)$")
+
+
+def norm_cpanel(version: str, product: str = "") -> str:
+  """The one lookup form of a cPanel & WHM version, for row bounds (``nvd.norm_ver``) and banners alike.
+
+  A version is ``parent.major.minor.build`` or ``major.minor.build``; the parent value ``11`` was deprecated
+  in 11.52 (https://docs.cpanel.net/knowledge-base/cpanel-product/product-versions-and-the-release-process/,
+  fetched 2026-11-26), so ``11.110.0.143`` and ``110.0.143`` are one release. ``11.N`` with N >= 52 drops the
+  parent; older ``11.N`` stays, and sorts below every major from 52 on. Like ``_parse_version`` it reads the first
+  number run of the string, so a banner such as ``cPanel 11.110.0.5`` is normalised too. Other products pass unchanged.
+  Copy of redmesh-vulndb ``versions.norm_cpanel`` (74e294c), which the builder applies to row bounds (RM-282).
+  """
+  if product != "cpanel" or not isinstance(version, str):
+    return version
+  run = re.search(r"\d+(?:\.\d+)*", version[:128])
+  m = _CPANEL_PARENT.match(run.group(0)) if run else None
+  if not m or int(m.group(1)) < 52:
+    return version
+  return version[:run.start()] + m.group(1) + m.group(2) + version[run.end():]

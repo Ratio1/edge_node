@@ -2,6 +2,7 @@ import json
 import re as _re
 import sys
 import struct
+import socket
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -112,18 +113,6 @@ class RedMeshOWASPTests(unittest.TestCase):
     self._assert_has_finding(result, "Cookie missing Secure flag")
     self._assert_has_finding(result, "Cookie missing HttpOnly flag")
     self._assert_has_finding(result, "Cookie missing SameSite flag")
-
-  def test_injection_sql_detected(self):
-    owner, worker = self._build_worker()
-    resp = MagicMock()
-    resp.text = "sql syntax error near line"
-    resp.status_code = 200
-    with patch(
-      "extensions.business.cybersec.red_mesh.worker.web.injection.requests.get",
-      return_value=resp,
-    ):
-      result = worker._web_test_sql_injection("example.com", 80)
-    self._assert_has_finding(result, "SQL injection")
 
   def test_insecure_design_path_traversal(self):
     owner, worker = self._build_worker()
@@ -401,19 +390,6 @@ class RedMeshOWASPTests(unittest.TestCase):
     self.assertNotIn(9000, worker.state["ports_to_scan"])
     self.assertIn(9000, worker.exceptions)
 
-  def test_cross_site_scripting_detection(self):
-    owner, worker = self._build_worker()
-    payload = "<script>alert(1)</script>"
-    resp = MagicMock()
-    resp.text = f"Response with {payload} inside"
-    resp.status_code = 200
-    with patch(
-      "extensions.business.cybersec.red_mesh.worker.web.injection.requests.get",
-      return_value=resp,
-    ):
-      result = worker._web_test_xss("example.com", 80)
-    self._assert_has_finding(result, "XSS")
-
   def test_tls_certificate_expiration_reporting(self):
     owner, worker = self._build_worker(ports=[443])
 
@@ -465,6 +441,9 @@ class RedMeshOWASPTests(unittest.TestCase):
       check_hostname = True
       verify_mode = None
 
+      def set_ciphers(self, ciphers):  # the legacy-version handshakes lower the security level (I-288)
+        pass
+
       def wrap_socket(self, sock, server_hostname=None):
         return DummySSLUnverified()
 
@@ -476,6 +455,9 @@ class RedMeshOWASPTests(unittest.TestCase):
       return DummyContextUnverified()
 
     with patch(
+      "socket.getaddrinfo",  # RM-067: the dial resolves first; keep these tests offline
+      return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    ), patch(
       "extensions.business.cybersec.red_mesh.worker.service.tls.socket.create_connection",
       return_value=DummyConn(),
     ), patch(
@@ -525,6 +507,9 @@ class RedMeshOWASPTests(unittest.TestCase):
       check_hostname = True
       verify_mode = None
 
+      def set_ciphers(self, ciphers):  # the legacy-version handshakes lower the security level (I-288)
+        pass
+
       def wrap_socket(self, sock, server_hostname=None):
         return DummySSLUnverified()
 
@@ -535,6 +520,9 @@ class RedMeshOWASPTests(unittest.TestCase):
     import ssl
 
     with patch(
+      "socket.getaddrinfo",  # RM-067: the dial resolves first; keep these tests offline
+      return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    ), patch(
       "extensions.business.cybersec.red_mesh.worker.service.tls.socket.create_connection",
       return_value=DummyConn(),
     ), patch(
@@ -740,7 +728,12 @@ class RedMeshOWASPTests(unittest.TestCase):
         self.sent = data
 
       def recvfrom(self, size):
-        response = bytes.fromhex("302e020103300702010304067075626c6963a0190400")
+        # RM-165: only an SNMP GetResponse with the request id sent is a reply.
+        from extensions.business.cybersec.red_mesh.worker import udp_discovery as udp
+        request_id = udp.parse_snmp_response(self.sent)["request_id"]
+        varbind = udp.ber_tlv(0x30, udp.ber_tlv(0x06, udp.ber_oid(udp.SNMP_SYS_DESCR)) + udp.ber_tlv(0x04, b"Linux"))
+        pdu = udp.ber_tlv(0xA2, udp.ber_int(request_id) + udp.ber_int(0) + udp.ber_int(0) + udp.ber_tlv(0x30, varbind))
+        response = udp.ber_tlv(0x30, udp.ber_int(1) + udp.ber_tlv(0x04, b"public") + pdu)
         return response, ("example.com", 161)
 
       def close(self):
@@ -1146,12 +1139,35 @@ class RedMeshOWASPTests(unittest.TestCase):
     resp = MagicMock()
     resp.headers = {"Allow": "GET, POST, PUT"}
     resp.status_code = 200
+    canary = MagicMock(status_code=405)
     with patch(
-      "extensions.business.cybersec.red_mesh.worker.web.hardening.requests.options",
-      return_value=resp,
+      "extensions.business.cybersec.red_mesh.worker.web.hardening.requests.request",
+      side_effect=lambda method, *a, **k: canary if method == "XRMCANARY" else resp,
     ):
       result = worker._web_test_http_methods("example.com", 80)
     self._assert_has_finding(result, "Risky HTTP methods")
+
+  def test_http_methods_allow_header_matches_whole_verbs(self):
+    owner, worker = self._build_worker()
+    resp = MagicMock(status_code=200, headers={"Allow": "GET, INPUT, UNDELETE"})
+    canary = MagicMock(status_code=405)
+    with patch(
+      "extensions.business.cybersec.red_mesh.worker.web.hardening.requests.request",
+      side_effect=lambda method, *a, **k: canary if method == "XRMCANARY" else resp,
+    ):
+      result = worker._web_test_http_methods("example.com", 80)
+    self.assertEqual(result["findings"], [])
+
+  def test_http_methods_probe_sends_no_canary_under_roe_strict(self):
+    owner, worker = self._build_worker()
+    worker.roe_strict = True
+    resp = MagicMock(status_code=200, headers={"Allow": "GET, PUT, TRACE"})
+    with patch(
+      "extensions.business.cybersec.red_mesh.worker.web.hardening.requests.request", return_value=resp,
+    ) as req:
+      result = worker._web_test_http_methods("example.com", 80)
+    self.assertNotIn("XRMCANARY", [c.args[0] for c in req.call_args_list])
+    self.assertEqual([f["title"] for f in result["findings"]], ["Risky HTTP methods enabled: TRACE"])
 
   # ===== NEW TESTS — findings.py =====
 
@@ -1381,6 +1397,30 @@ class RedMeshOWASPTests(unittest.TestCase):
       worker._active_fingerprint_ports()
 
     self.assertEqual(worker.state["port_protocols"][1024], "modbus")
+
+  def test_fingerprint_modbus_exception_reply_halts_in_ics_safe_mode(self):
+    """RM-061 R2: a Modbus exception reply (function 0xAB) also proves Modbus and halts in ICS Safe Mode."""
+    owner, worker = self._build_worker(ports=[1024])
+    worker.state["open_ports"] = [1024]
+    worker.state["port_protocols"] = {1024: "unknown"}
+    worker.state["port_banners"] = {1024: ""}
+    worker.state["port_banner_confirmed"] = {1024: False}
+    worker.target = "10.0.0.1"
+    worker.ics_safe_mode = True
+    exception_reply = b'\x00\x01\x00\x00\x00\x03\x01\xab\x01'
+    call_index = [0]
+
+    def fake_socket_factory(*args, **kwargs):
+      mock_sock = MagicMock()
+      mock_sock.recv.return_value = exception_reply if call_index[0] == 2 else b""
+      call_index[0] += 1
+      return mock_sock
+
+    with patch("extensions.business.cybersec.red_mesh.worker.pentest_worker.socket.socket", side_effect=fake_socket_factory):
+      worker._active_fingerprint_ports()
+
+    self.assertEqual(worker.state["port_protocols"][1024], "modbus")
+    self.assertTrue(worker._ics_detected)
 
   def test_fingerprint_non_modbus_stays_unknown(self):
     """Port with no recognizable response should remain unknown after active probes."""
@@ -1747,6 +1787,8 @@ class TestCorrelationEngine(unittest.TestCase):
     self.assertEqual(finding["cwe"], [345])
     self.assertEqual(finding["owasp_top10"], ["A05:2021"])
     self.assertEqual(len(finding["finding_signature"]), 64)
+    # RM-269 B2: a honeypot indicator describes the target, not a vulnerability.
+    self.assertIn(finding["severity"], ("INFO", "LOW"))
     self.assertEqual(finding["remediation_structured"]["primary"], finding["remediation"])
 
   def test_port_ratio_normal(self):
@@ -2849,53 +2891,6 @@ class TestPhase17bMediumFeatures(unittest.TestCase):
     self.assertEqual(len(csrf_findings), 0)
 
   # ---- 17b-4: SNMP MIB walk ----
-
-  def test_snmp_getnext_packet_valid(self):
-    """GETNEXT packet is well-formed ASN.1."""
-    _, worker = self._build_worker()
-    pkt = worker._snmp_build_getnext("public", "1.3.6.1.2.1.1.0")
-    # First byte is 0x30 (SEQUENCE)
-    self.assertEqual(pkt[0], 0x30)
-    # Community string "public" should be embedded
-    self.assertIn(b"public", pkt)
-
-  def test_snmp_encode_oid_basic(self):
-    """OID encoding for well-known system MIB OID."""
-    _, worker2 = self._build_worker()
-    encoded = worker2._snmp_encode_oid("1.3.6.1.2.1.1.1.0")
-    # First byte: 40*1 + 3 = 43 = 0x2B
-    self.assertEqual(encoded[0], 0x2B)
-
-  def test_snmp_encode_oid_large_value(self):
-    """OID encoding handles values >= 128."""
-    _, worker = self._build_worker()
-    encoded = worker._snmp_encode_oid("1.3.6.1.2.1.4.20.1.1")
-    self.assertEqual(encoded[0], 0x2B)  # 40*1 + 3
-
-  def test_snmp_parse_response_valid(self):
-    """Parse a well-formed SNMP response."""
-    # Build a valid SNMP response manually
-    _, worker = self._build_worker()
-    # Construct minimal SNMP response with OID 1.3.6.1.2.1.1.1.0 and value "Linux"
-    oid_body = worker._snmp_encode_oid("1.3.6.1.2.1.1.1.0")
-    oid_tlv = bytes([0x06, len(oid_body)]) + oid_body
-    value = b"Linux"
-    val_tlv = bytes([0x04, len(value)]) + value
-    varbind = bytes([0x30, len(oid_tlv) + len(val_tlv)]) + oid_tlv + val_tlv
-    varbind_seq = bytes([0x30, len(varbind)]) + varbind
-    req_id = b"\x02\x01\x01"
-    err_status = b"\x02\x01\x00"
-    err_index = b"\x02\x01\x00"
-    pdu_body = req_id + err_status + err_index + varbind_seq
-    pdu = bytes([0xA2, len(pdu_body)]) + pdu_body
-    version = b"\x02\x01\x00"
-    comm = bytes([0x04, 0x06]) + b"public"
-    inner = version + comm + pdu
-    packet = bytes([0x30, len(inner)]) + inner
-
-    oid_str, val_str = worker._snmp_parse_response(packet)
-    self.assertEqual(oid_str, "1.3.6.1.2.1.1.1.0")
-    self.assertEqual(val_str, "Linux")
 
   def test_snmp_ics_detection(self):
     """ICS keywords in sysDescr trigger detection."""
@@ -4927,8 +4922,10 @@ class TestBatch4JavaGapFixes(unittest.TestCase):
       resp = MagicMock()
       resp.ok = False
       resp.status_code = 404
-      resp.text = ""
-      resp.headers = {"Content-Type": "text/html"}
+      # RM-166 I-276: the Spring Boot JSON 404 the vulhub app answers; the SpEL POST needs a Spring marker
+      resp.text = json.dumps({"timestamp": "2026-11-30T19:00:00.000+00:00", "status": 404, "error": "Not Found",
+                              "path": url.split("7109", 1)[1]})
+      resp.headers = {"Content-Type": "application/json"}
       return resp
 
     def fake_post(url, **kwargs):
@@ -5509,32 +5506,108 @@ class RedMeshCatchAllGatingTests(unittest.TestCase):
     self.assertEqual(worker.state["catch_all_hosts"], {"http://example.com": True})
 
   _COMMON_REQUEST = "extensions.business.cybersec.red_mesh.worker.service.common.requests.request"
+  _HARDENING_REQUEST = "extensions.business.cybersec.red_mesh.worker.web.hardening.requests.request"
   _METHOD_TITLES = {
     "TRACE": "HTTP TRACE method enabled (cross-site tracing / XST attack vector).",
     "PUT": "HTTP PUT method enabled (potential unauthorized file upload).",
     "DELETE": "HTTP DELETE method enabled (potential unauthorized file deletion).",
   }
 
-  def test_dangerous_methods_are_status_only_and_tentative(self):
-    # Job 6d342bab: PUT/DELETE on port 80 were HIGH and "certain" on nothing
-    # but "returned status < 400"; stateful probes were off, so no write was
-    # ever verified.
-    worker = self._build_worker()
+  def _methods_request(self, allow=None, canary=405, verbs=None, allow_by_host=None):
+    """A `requests.request` fake: OPTIONS answers `Allow`, the bogus verb `canary`, each verb `verbs[verb]` (default 200)."""
+    verbs = verbs or {}
+
+    def fake(method, url, **_kw):
+      if method == "OPTIONS":
+        listed = (allow_by_host or {}).get(url, allow)
+        return self._response(200, headers={"Allow": listed} if listed else {})
+      if method == "XRMCANARY":
+        return self._response(canary)
+      return self._response(verbs.get(method, 200))
+    return fake
+
+  def _http_probe(self, request, target="example.com", worker=None):
+    worker = worker or self._build_worker()
 
     def get(url, **_kwargs):
       return self._response(404 if self._UUID_PATH.search(url) else 200)
 
-    with patch(_DISCOVERY_GET, side_effect=get), \
-         patch(self._COMMON_REQUEST, side_effect=lambda method, url, **_kw: self._response(200)):
-      result = worker._service_info_http("example.com", 80)
-    by_title = {f["title"]: f for f in result["findings"]}
-    for method, title in self._METHOD_TITLES.items():
-      with self.subTest(method=method):
-        finding = by_title[title]
-        self.assertEqual(finding["confidence"], "tentative")
-        self.assertIn(f"{method} http://example.com returned HTTP 200", finding["evidence"])
-        self.assertIn("status-only", finding["evidence"])
+    with patch(_DISCOVERY_GET, side_effect=get), patch(self._COMMON_REQUEST, side_effect=request):
+      return worker, worker._service_info_http(target, 80)
+
+  def _write_verb_findings(self, result):
+    return [f for f in result["findings"] if f["title"].startswith(("HTTP PUT", "HTTP DELETE"))]
+
+  def test_put_and_delete_are_never_high_and_trace_stays_status_only(self):
+    # Job 6d342bab: PUT/DELETE on port 80 were HIGH and "certain" on nothing
+    # but "returned status < 400"; no write was ever verified.
+    _, result = self._http_probe(self._methods_request(allow="GET, PUT, DELETE"))
+    findings = self._write_verb_findings(result)
+    self.assertEqual(len(findings), 2)
+    for f in findings:
+      self.assertEqual((f["severity"], f["confidence"]), ("MEDIUM", "firm"))
+      self.assertNotIn("I:H", f.get("cvss_vector") or "")
+      self.assertIn("advertises and accepts", f["description"])
+      self.assertIn("no write was verified", f["description"])
+    trace = [f for f in result["findings"] if f["title"] == self._METHOD_TITLES["TRACE"]][0]
+    self.assertEqual(trace["confidence"], "tentative")
     self.assertEqual(result["dangerous_methods"], ["TRACE", "PUT", "DELETE"])
+
+  def test_a_status_alone_without_allow_support_is_withheld(self):
+    _, result = self._http_probe(self._methods_request(allow="GET, POST"))
+    self.assertEqual(self._write_verb_findings(result), [])
+    self.assertEqual(result["dangerous_methods"], ["TRACE", "PUT", "DELETE"])
+    self.assertEqual(result["dangerous_methods_withheld"], {"PUT": "allow_not_listed", "DELETE": "allow_not_listed"})
+
+  def test_a_canary_the_server_accepts_withholds_even_when_allow_lists_the_verb(self):
+    worker, result = self._http_probe(self._methods_request(allow="GET, PUT, DELETE", canary=200))
+    self.assertEqual(self._write_verb_findings(result), [])
+    self.assertEqual(result["dangerous_methods_withheld"], {"PUT": "canary_accepted", "DELETE": "canary_accepted"})
+    # The web phase adds no second MEDIUM for a verb the service phase withheld.
+    with patch(self._HARDENING_REQUEST, side_effect=self._methods_request(allow="GET, PUT, DELETE", canary=200)):
+      web = worker._web_test_http_methods("example.com", 80)
+    self.assertEqual(web["findings"], [])
+
+  def test_a_server_error_on_the_bogus_verb_is_not_a_refusal(self):
+    _, result = self._http_probe(self._methods_request(allow="GET, PUT", canary=500))
+    self.assertEqual(self._write_verb_findings(result), [])
+    self.assertEqual(result["dangerous_methods_withheld"]["PUT"], "canary_accepted")
+
+  def test_an_advertised_verb_the_server_refused_says_advertises_only(self):
+    _, result = self._http_probe(self._methods_request(allow="GET, PUT", verbs={"PUT": 405, "DELETE": 405}))
+    (finding,) = self._write_verb_findings(result)
+    self.assertEqual(finding["title"], "HTTP PUT method advertised")
+    self.assertNotIn("accepts", finding["description"].split("no write")[0])
+    self.assertEqual((finding["severity"], finding["confidence"]), ("MEDIUM", "firm"))
+
+  def test_allow_support_is_judged_per_endpoint_not_per_port(self):
+    worker = self._build_worker()
+    request = self._methods_request(allow_by_host={"http://example.com": "GET, PUT", "http://other.test": "GET"})
+    _, first = self._http_probe(request, "example.com", worker)
+    _, second = self._http_probe(request, "other.test", worker)
+    self.assertEqual([f["title"] for f in self._write_verb_findings(first)], ["HTTP PUT method advertised and accepted"])
+    self.assertEqual(self._write_verb_findings(second), [])
+    self.assertEqual(second["dangerous_methods_withheld"], {"PUT": "allow_not_listed", "DELETE": "allow_not_listed"})
+    self.assertEqual(set(worker.state["http_allow"]), {"http://example.com", "http://other.test"})
+
+  def test_the_web_phase_still_rates_put_when_the_service_phase_did_not_probe_it(self):
+    worker = self._build_worker()
+    with patch(self._HARDENING_REQUEST, side_effect=self._methods_request(allow="GET, PUT, TRACE")):
+      web = worker._web_test_http_methods("example.com", 80)
+    self.assertEqual([f["title"] for f in web["findings"]], ["Risky HTTP methods enabled: PUT, TRACE"])
+
+  def test_the_web_phase_withholds_put_when_the_bogus_verb_is_accepted(self):
+    worker = self._build_worker()
+    with patch(self._HARDENING_REQUEST, side_effect=self._methods_request(allow="GET, PUT, TRACE", canary=200)):
+      web = worker._web_test_http_methods("example.com", 80)
+    self.assertEqual([f["title"] for f in web["findings"]], ["Risky HTTP methods enabled: TRACE"])
+
+  def test_the_web_phase_withholds_put_on_a_catch_all_host_the_service_phase_skipped(self):
+    worker = self._build_worker()
+    with patch(_DISCOVERY_GET, side_effect=self._all(200)), \
+         patch(self._HARDENING_REQUEST, side_effect=self._methods_request(allow="GET, PUT, TRACE")):
+      web = worker._web_test_http_methods("example.com", 80)
+    self.assertEqual([f["title"] for f in web["findings"]], ["Risky HTTP methods enabled: TRACE"])
 
   def test_dangerous_methods_are_withheld_on_a_catch_all_host(self):
     worker = self._build_worker()

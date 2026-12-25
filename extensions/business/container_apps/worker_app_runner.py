@@ -16,6 +16,7 @@ import subprocess
 
 import requests
 from urllib.parse import quote, urlsplit
+from posixpath import normpath
 
 from extensions.business.container_apps.container_app_runner import (
   ContainerAppRunnerPlugin,
@@ -63,6 +64,32 @@ _CONFIG = {
 class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
 
   CONFIG = _CONFIG
+  _runner_signature = "WORKER_APP_RUNNER"
+
+  def _read_only_tmpfs(self, explicit_mounts):
+    tmpfs = super()._read_only_tmpfs(explicit_mounts)
+    if getattr(self, "cfg_setup_repo", True) and REPO_CLONE_PATH not in explicit_mounts:
+      tmpfs[REPO_CLONE_PATH] = "rw,exec,nosuid,nodev,mode=1777"
+    return tmpfs
+
+  def _apply_runner_security_options(self, run_kwargs):
+    super()._apply_runner_security_options(run_kwargs)
+    if not run_kwargs.get("read_only"):
+      return
+    environment = run_kwargs["environment"]
+    if "npm_config_cache" not in environment and "NPM_CONFIG_CACHE" not in environment:
+      environment["npm_config_cache"] = "/tmp/r1en-npm-cache"  # Package installation needs a writable cache.
+    if REPO_CLONE_PATH in run_kwargs.get("tmpfs", {}):
+      # The private tmpfs mount root is root-owned. The configured user still owns this runner's checkout files.
+      try:
+        count = int(environment.get("GIT_CONFIG_COUNT", 0))
+      except (TypeError, ValueError):
+        raise ValueError("GIT_CONFIG_COUNT must be a non-negative integer for a temporary checkout.") from None
+      if count < 0:
+        raise ValueError("GIT_CONFIG_COUNT must be a non-negative integer for a temporary checkout.")
+      environment[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
+      environment[f"GIT_CONFIG_VALUE_{count}"] = REPO_CLONE_PATH
+      environment["GIT_CONFIG_COUNT"] = str(count + 1)
 
   def Pd(self, s, *args, score=-1, **kwargs):
     """
@@ -195,6 +222,14 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
     Supports package managers: apk, apt-get, apt, yum, dnf, microdnf,
     pacman, and zypper.
     """
+    if not self._runner_permission_enabled("WRITABLE_ROOT"):
+      if not getattr(self, "cfg_setup_repo", True) and self._deployment_source_mode != "pinned":
+        return "true"  # Prebuilt or mounted workloads can run without a Git checkout.
+      return (
+        "command -v git >/dev/null 2>&1 || { "
+        "echo 'Git is required for this worker. Use an image that includes Git or enable WRITABLE_ROOT.' >&2; exit 1; }"
+      )
+
     installers = [
       ("apk", "apk add --no-cache git openssh-client"),
       ("apt-get", "apt-get update && apt-get install -y git openssh-client"),
@@ -302,6 +337,40 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
       return None  # No executable observation can be made while Docker or the checkout is unavailable.
 
   def _capture_checkout(self):
+    """
+    Record the container's source before the worker confirms readiness.
+
+    Until the check has passed (once after each restart from scratch, which resets it), each call
+    reads the clone's HEAD inside the container (`git rev-parse HEAD`), checks it against the bound
+    Git commit, and records it with the runtime artifacts. A clone that is not there yet keeps the
+    worker waiting. A HEAD that differs from the bound commit is reported as "failed"
+    (WORKLOAD_START_FAILED): that container never runs the bound source. Any other error of the check
+    (the Docker exec, a HEAD that is not a commit id, the save of the artifacts) is logged in red and
+    not reported: the next lap checks again, so a worker whose check passes later is reported ready
+    and not left "failed".
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      Whether the source check passed.
+
+    Notes
+    -----
+    A following worker with SETUP_REPO disabled may use prebuilt or mounted
+    source. A nonzero Git command exit then passes the check without reporting a
+    commit. A pinned worker still needs a matching Git checkout.
+
+    Examples
+    --------
+    >>> worker._capture_checkout()   # the clone runs the bound commit
+    True
+    >>> worker._capture_checkout()   # the Docker exec raised: logged, tried again on the next lap
+    False
+    """
     if getattr(self, "_deployment_git_captured", False):
       return True
     try:
@@ -324,6 +393,8 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
       artifacts = self._get_pinned_deployment_artifacts()
       requested = self._deployment_git_pin()
       if requested and requested != commit:
+        # A confirmed wrong revision cannot become ready on a subsequent check.
+        self.report_deployment_status("failed", error_code="WORKLOAD_START_FAILED")
         raise RuntimeError("The running source does not match its immutable binding")
       artifacts.update(self.get_deployment_runtime_artifacts())
       artifacts["git_commit"] = commit
@@ -331,11 +402,12 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
       self.current_commit = commit  # Subsequent checks compare with the actual checkout.
       self._deployment_git_captured = True
       return True
-    except Exception:
+    except Exception as exc:
       self._app_ready = False
       self.set_plugin_ready(False)
-      if self._deployment_tracks_runtime():
-        self.report_deployment_status("failed", error_code="WORKLOAD_START_FAILED")
+      # Only the proven mismatch above is reported as failed; any other error is not, and the next lap checks again,
+      # as for a clone not there yet. Before, every error was, and that failure stayed although the worker later ran.
+      self.P("Could not confirm the running source revision: {}. Checked again on the next lap.".format(exc), color='r')
       return False
 
   def _stream_deployment_exec(self, execution_id, output, stop_event):
@@ -409,7 +481,11 @@ class WorkerAppRunnerPlugin(ContainerAppRunnerPlugin):
     commands = [self._build_git_bootstrap_command()]
     # With an externally prepared checkout, the bootstrap still enables HEAD validation.
     if self.cfg_setup_repo:
-      commands.append(f"rm -rf {repo_path}")
+      explicit_mounts = {normpath(spec["bind"]) for spec in self.volumes.values()}
+      managed_workspace = not any(path == repo_path or path.startswith(repo_path + "/") for path in explicit_mounts)
+      if managed_workspace and self._runner_permission_enabled("WRITABLE_ROOT"):
+        commands.append(f"rm -rf {repo_path}")
+      # Never erase user-managed mount contents. Git requires an empty destination when cloning.
       commands.append(self._build_git_clone_command(repo_path))
     if source_mode not in ("following", "pinned"):
       commands.extend(build)  # Catalogue and legacy workers retain their existing single exec.

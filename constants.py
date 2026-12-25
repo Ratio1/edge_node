@@ -1,7 +1,16 @@
 # The node can advertise source policy as soon as it admits a pipeline, before plugin construction.
 DEPLOYMENT_SOURCE_MODES = True
 
+# Core calls this Edge-owned resolver only for authenticated probes of an already stopped operation.
+from extensions.business.container_apps.volume_capacity import measure_layout as DEPLOYMENT_VOLUME_PROBE
+
+# This is the same integer hard/reservation serializer used by the container runner.
+from extensions.utils.memory_formatter import docker_memory_limits as DEPLOYMENT_MEMORY_LIMITS
+
 from naeural_core.constants import ADMIN_PIPELINE, ADMIN_PIPELINE_FILTER, ADMIN_PIPELINE_EXCLUSIONS
+
+# Core uses this Edge-owned mapping to authorize private token lookup at launch.
+from extensions.business.dauth.dauth_grants import DAUTH_CLOUDFLARE_KEYS
 
 
 ADMIN_PIPELINE_FILTER = [
@@ -19,6 +28,7 @@ ADMIN_PIPELINE_EXCLUSIONS = [
 
 ADMIN_PIPELINE = {
   **ADMIN_PIPELINE,
+  "DOCKER_STORE_MONITOR": {},  # The retained inner store also needs maintenance on an idle worker.
 
   "UPDATE_MONITOR_01": {
     **ADMIN_PIPELINE.get("UPDATE_MONITOR_01", {}),
@@ -30,27 +40,27 @@ ADMIN_PIPELINE = {
   
   "DEEPLOY_MANAGER_API": {
     "NGROK_EDGE_LABEL": "$EE_NGROK_EDGE_LABEL_DEEPLOY_MANAGER",
-    "CLOUDFLARE_TOKEN": "$EE_CLOUDFLARE_TOKEN_DEEPLOY_MANAGER",
+    "CLOUDFLARE_TOKEN": "$" + DAUTH_CLOUDFLARE_KEYS["DEEPLOY_MANAGER_API"],
     "TUNNEL_ENGINE": "$EE_TUNNEL_ENGINE",
   },
 
   'ORACLE_API': {
     "NGROK_EDGE_LABEL": "$EE_NGROK_EDGE_LABEL_EPOCH_MANAGER",
-    "CLOUDFLARE_TOKEN": "$EE_CLOUDFLARE_TOKEN_EPOCH_MANAGER",
+    "CLOUDFLARE_TOKEN": "$" + DAUTH_CLOUDFLARE_KEYS["ORACLE_API"],
     "TUNNEL_ENGINE": "$EE_TUNNEL_ENGINE",
     "PROCESS_DELAY": 0,
   },
 
   "NAEURAL_RELEASE_APP": {
     "NGROK_EDGE_LABEL": "$EE_NGROK_EDGE_LABEL_RELEASE_APP",
-    "CLOUDFLARE_TOKEN": "$EE_CLOUDFLARE_TOKEN_RELEASE_APP",
+    "CLOUDFLARE_TOKEN": "$" + DAUTH_CLOUDFLARE_KEYS["NAEURAL_RELEASE_APP"],
     "TUNNEL_ENGINE": "$EE_TUNNEL_ENGINE",
     "PROCESS_DELAY": 0,
   },
   
   "DAUTH_MANAGER" : {
     "NGROK_EDGE_LABEL": "$EE_NGROK_EDGE_LABEL_DAUTH_MANAGER",
-    "CLOUDFLARE_TOKEN": "$EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER",
+    "CLOUDFLARE_TOKEN": "$" + DAUTH_CLOUDFLARE_KEYS["DAUTH_MANAGER"],
     "TUNNEL_ENGINE": "$EE_TUNNEL_ENGINE",
     "PROCESS_DELAY": 0,
     
@@ -61,19 +71,7 @@ ADMIN_PIPELINE = {
       "EE_MQTT", 
       "EE_MQTT_SUBTOPIC",
       "EE_MQTT_CERT",
-      
-      "EE_GITVER",
-      
-      "EE_MINIO_ENDPOINT",
-      "EE_MINIO_ACCESS_KEY",
-      "EE_MINIO_SECRET_KEY",
-      "EE_MINIO_SECURE",
-      
-      "EE_MINIO_MODEL_BUCKET",
-      "EE_MINIO_UPLOAD_BUCKET",
-      
-      "EE_NGROK_AUTH_TOKEN",
-      
+      "EE_GITVER",  # Optional private update credential for admitted workers, oracles and SDK clients.
     ],
     
     "AUTH_NODE_ENV_KEYS" : [
@@ -100,13 +98,13 @@ ADMIN_PIPELINE = {
 
   "TUNNELS_MANAGER": {
     "NGROK_EDGE_LABEL": "$EE_NGROK_EDGE_LABEL_TUNNELS_MANAGER",
-    "CLOUDFLARE_TOKEN": "$EE_CLOUDFLARE_TOKEN_TUNNELS_MANAGER",
+    "CLOUDFLARE_TOKEN": "$" + DAUTH_CLOUDFLARE_KEYS["TUNNELS_MANAGER"],
     "TUNNEL_ENGINE": "$EE_TUNNEL_ENGINE",
   },
 
   "LIVENESS_API": {
     "NGROK_EDGE_LABEL": "$EE_NGROK_EDGE_LABEL_LIVENESS_API",
-    "CLOUDFLARE_TOKEN": "$EE_CLOUDFLARE_TOKEN_LIVENESS_API",
+    "CLOUDFLARE_TOKEN": "$" + DAUTH_CLOUDFLARE_KEYS["LIVENESS_API"],
     "TUNNEL_ENGINE": "$EE_TUNNEL_ENGINE",
   },
 

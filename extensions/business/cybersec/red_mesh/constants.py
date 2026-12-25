@@ -30,9 +30,40 @@ GRAYBOX_PROBE_REGISTRY = [
 
 # Graybox timing and limits
 GRAYBOX_DEFAULT_DELAY = 0.2
+# RM-273 Phase F: bounded 429/503 backoff, circuit breaker, per-call deadline. The breaker
+# resets per phase and per registry entry (one probe class), not per scenario.
+GRAYBOX_RETRY_MAX = 2
+GRAYBOX_RETRY_AFTER_MAX = 30
+GRAYBOX_BACKOFF_DEADLINE = 60
+GRAYBOX_BREAKER_THRESHOLD = 5
 GRAYBOX_WEAK_AUTH_DELAY = 1.0
 GRAYBOX_MAX_WEAK_ATTEMPTS = 20
 GRAYBOX_SESSION_MAX_AGE = 1800
+# RM-273 Phase 2b: (connect, read) seconds for a graybox request whose caller passes no timeout;
+# requests would otherwise wait forever on a target that accepts and never answers.
+GRAYBOX_HTTP_TIMEOUT = (10, 30)
+# RM-273 G: seconds for one scan connect (lookup plus every address) when the caller set no connect timeout;
+# the graybox connect default, so an unbounded request costs no more than a graybox one. No scan call omits it today.
+SCAN_CONNECT_TIMEOUT = GRAYBOX_HTTP_TIMEOUT[0]
+# RM-164: `roe_strict` connects per second to one target address, across every node of the job (each node takes
+# cap / nodes). The engagement record has no rate field yet; this default is the whole rule. 20/s is 40% of the
+# 50 SYN/s roe-lab peak (lab 12): even every second of that 595 s run at the peak is under 25 min at the cap.
+ROE_STRICT_TARGET_RATE = 20
+GRAYBOX_REAUTH_MAX = 3  # mid-family re-logins per principal; every login counts toward lockout
+# RM-273 Phase 3c, client rules under auth_mode `none` (design graybox-unauthenticated-mode.md 5.3).
+# Read caps per row; the 1 MiB cap is for robots, sitemap, OpenAPI fetches and PT-OAPI9-01 rows.
+GRAYBOX_ANON_DEFAULT_CAP = 64 * 1024
+GRAYBOX_ANON_LIST_CAP = 1024 * 1024
+GRAYBOX_ANON_JOB_BYTES = 16 * 1024 * 1024
+GRAYBOX_ANON_METHODS = ("GET", "HEAD", "OPTIONS")
+GRAYBOX_ANON_CUT_PATHS_KEPT = 20  # I-287: cut discovery paths a worker publishes for the coverage note
+GRAYBOX_ANON_CUT_PATH_CHARS = 200  # each of those paths, cut to this length
+# Substring match on a path segment lowercased with `- _ .` removed; over-refusal is accepted.
+GRAYBOX_ANON_ACTION_PATTERNS = (
+  "logout", "signout", "delete", "remove", "destroy", "unsubscribe", "cancel",
+  "confirm", "activate", "approve", "reset",
+)
+GRAYBOX_ANON_ACTION_KEYS = ("action", "do")  # exact, lowercase query keys
 
 
 FEATURE_CATALOG = [
@@ -49,6 +80,7 @@ FEATURE_CATALOG = [
       "_service_info_ssh",
       "_service_info_telnet",
       "_service_info_smtp",
+      "_service_info_mail",
       "_service_info_dns",
       "_service_info_snmp",
       "_service_info_smb",
@@ -67,6 +99,9 @@ FEATURE_CATALOG = [
       "_service_info_mssql",
       "_service_info_mysql",
       "_service_info_rdp",
+      "_service_info_winrm",
+      "_service_info_msrpc",
+      "_service_info_h2c",
       "_service_info_postgresql",
       "_service_info_vnc",
       "_service_info_redis",
@@ -85,7 +120,7 @@ FEATURE_CATALOG = [
     "label": "Discovery",
     "description": "Enumerate exposed files, admin panels, homepage secrets, tech fingerprinting, and VPN endpoints (OWASP WSTG-INFO).",
     "category": "web",
-    "methods": ["_web_test_common", "_web_test_homepage", "_web_test_tech_fingerprint", "_web_test_vpn_endpoints", "_web_test_cms_fingerprint", "_web_test_verbose_errors", "_web_test_java_servers"]
+    "methods": ["_web_test_common", "_web_test_homepage", "_web_test_tech_fingerprint", "_web_test_vpn_endpoints", "_web_test_cms_fingerprint", "_web_test_verbose_errors", "_web_test_java_servers", "_web_test_app_detection"]
   },
   {
     "id": "web_hardening",
@@ -246,13 +281,22 @@ FINGERPRINT_MAX_BANNER = 512   # bytes — max banner stored per port
 FINGERPRINT_HTTP_TIMEOUT = 4   # seconds — active HTTP probe timeout (honeypots may be slow)
 FINGERPRINT_NUDGE_TIMEOUT = 3  # seconds — generic \r\n nudge probe timeout
 
+# Blackbox web injection caps (RM-275). Workers may override any key through a
+# `web_injection_caps` dict attribute; the candidate, request, page and time caps are named in the probe's coverage note.
+WEB_INJECTION_CAPS = {
+  "crawl_max_pages": 30,           # routes fetched by the shared crawl, per base URL
+  "crawl_max_depth": 2,            # link depth from the root
+  "candidates_per_probe": 20,      # (path, parameter) pairs tested by one injection probe
+  "sqli_requests_per_port": 240,   # SQLi requests per port (20 candidates x ~12), controls not counted
+}
+
 # Well-known TCP port → protocol (fallback when banner is unrecognized)
 WELL_KNOWN_PORTS = {
     21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 42: "wins",
-    53: "dns", 80: "http", 81: "http", 110: "pop3", 137: "nbns", 139: "smb", 143: "imap",
+    53: "dns", 80: "http", 81: "http", 110: "pop3", 135: "msrpc", 137: "nbns", 139: "smb", 143: "imap",
     873: "rsync",
-    161: "snmp", 443: "https", 445: "smb", 465: "smtp",  # SMTPS
-    502: "modbus", 587: "smtp", 993: "imap", 995: "pop3",  # TLS-wrapped mail
+    161: "snmp", 443: "https", 445: "smb", 465: "smtps",  # implicit TLS: the TLS probe, not the plain SMTP probe
+    502: "modbus", 587: "smtp", 993: "imaps", 995: "pop3s",
     1433: "mssql", 3306: "mysql", 3389: "rdp", 5432: "postgresql",
     5900: "vnc", 6379: "redis", 8000: "http", 8008: "http",
     8080: "http", 8081: "http", 8443: "https", 8888: "http",
@@ -269,14 +313,18 @@ PROBE_PROTOCOL_MAP = {
     "_service_info_ssh":      frozenset({"ssh"}),
     "_service_info_telnet":      frozenset({"telnet"}),
     "_service_info_smtp":      frozenset({"smtp"}),
+    "_service_info_mail":      frozenset({"imap", "pop3"}),
     "_service_info_dns":      frozenset({"dns"}),
     "_service_info_http":      frozenset({"http"}),
     "_service_info_https":     frozenset({"https"}),
     "_service_info_http_alt":    frozenset({"http"}),
-    "_service_info_tls":     frozenset({"https", "unknown"}),
+    "_service_info_tls":     frozenset({"https", "unknown", "smtps", "imaps", "pop3s"}),
     "_service_info_mssql":    frozenset({"mssql"}),
     "_service_info_mysql":    frozenset({"mysql"}),
-    "_service_info_rdp":    frozenset({"rdp"}),
+    "_service_info_rdp":    frozenset({"rdp", "unknown"}),
+    "_service_info_winrm":  frozenset({"http", "https"}),
+    "_service_info_msrpc":  frozenset({"msrpc"}),
+    "_service_info_h2c":    frozenset({"unknown"}),
     "_service_info_postgresql":    frozenset({"postgresql"}),
     "_service_info_vnc":    frozenset({"vnc"}),
     "_service_info_redis":    frozenset({"redis"}),
@@ -364,20 +412,16 @@ REDMESH_BACKEND_VERSION = "0.14.3"
 
 RISK_SEVERITY_WEIGHTS = {"CRITICAL": 40, "HIGH": 25, "MEDIUM": 10, "LOW": 2, "INFO": 0}
 RISK_CONFIDENCE_MULTIPLIERS = {"certain": 1.0, "firm": 0.8, "tentative": 0.5}
-RISK_SIGMOID_K = 0.02  # retained: legacy logistic constant, no longer used for scoring
-# Raw total that maps to 100. The score is log-compressed rather than logistic,
-# because raw_total grows linearly with finding count and the logistic curve
-# pinned at 100 once it passed ~300 — about eight CRITICAL findings. Three real
-# archived runs spanning 46 to 600 findings all scored exactly 100, so the
-# number could not move across a remediation cycle. See normalize_risk_score.
-RISK_RAW_TOTAL_CEILING = 20000.0
-RISK_CRED_PENALTY_PER = 15
-RISK_CRED_PENALTY_CAP = 30
-# An accepted default credential is direct access. The additive penalty alone,
-# log-compressed, moved a real report one point (59 -> 60); any accepted
-# credential now lifts the score to at least the CRITICAL tier (owner decision,
-# RM-090).
-RISK_CRED_SCORE_FLOOR = 80
+# RM-317, scoring version 2: the worst confirmed issue sets the band, the other
+# confirmed issues fill it by top-decay. Weights sorted high to low, the first
+# dropped, the i-th of the rest counted RISK_DECAY^i into S; the band fills by
+# S / (S + RISK_FILL_HALF_POINT). The bands are the console tier table, so the
+# tier equals the worst confirmed severity. Chosen on 297 replayed lab passes
+# (RM-316). Archives without `scoring_version` are version 1 and keep their score.
+RISK_SCORING_VERSION = 2
+RISK_DECAY = 0.95
+RISK_FILL_HALF_POINT = 100
+RISK_BANDS = {"CRITICAL": (80, 100), "HIGH": (60, 80), "MEDIUM": (40, 60), "LOW": (20, 40)}
 
 # =====================================================================
 # Job archive
@@ -400,3 +444,14 @@ GRAYBOX_PHASE_ORDER = [
   "preflight", "authentication", "discovery", "graybox_probes",
   "weak_auth",
 ]
+
+
+# RM-279 §12.2: the framework hints a `custom` application record can carry. A hint, never a product key: it is
+# never used for CVE matching.
+FRAMEWORK_HINTS = ("flask", "express", "django", "laravel")
+
+
+def port_key_order(key):
+  """RM-165: sort key of a report port key (`443`, `443/<vhost>`, `443/<host>`, `53/udp`): the port, then the suffix."""
+  head, _, tail = str(key).partition("/")
+  return (int(head), tail) if head.isdigit() else (1 << 20, str(key))

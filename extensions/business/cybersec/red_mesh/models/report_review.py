@@ -56,6 +56,13 @@ class ReportReviewState:
   reviewer_signature: str | None = None
   reviewer_org: str | None = None
   self_approved: bool | None = None
+  # RM-345: the reviewer's signed PDF of this decision (optional). The file is in R1FS; the row keeps its pointer and
+  # fingerprint.
+  reviewed_cid: str | None = None
+  reviewed_sha256: str | None = None
+  reviewed_filename: str | None = None
+  reviewed_size: int | None = None
+  reviewed_at: str | None = None
 
   def to_dict(self) -> dict:
     return _strip_none(asdict(self))
@@ -85,6 +92,11 @@ class ReportReviewState:
       reviewer_signature=_optional_text(payload.get("reviewer_signature")),
       reviewer_org=_optional_text(payload.get("reviewer_org")),
       self_approved=payload["self_approved"] if type(payload.get("self_approved")) is bool else None,
+      reviewed_cid=_optional_text(payload.get("reviewed_cid")),
+      reviewed_sha256=_optional_text(payload.get("reviewed_sha256")),
+      reviewed_filename=_optional_text(payload.get("reviewed_filename")),
+      reviewed_size=_int_at_least_zero(payload["reviewed_size"]) if type(payload.get("reviewed_size")) is int else None,
+      reviewed_at=_optional_text(payload.get("reviewed_at")),
     )
 
 

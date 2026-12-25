@@ -52,7 +52,7 @@ EFFECT_ROUTES = ("dry_run_opencti_export", "dry_run_taxii_export", "export_stix_
 #   analyze_job (B6): analysis_busy 409, analysis_state_changed 409 retryable,
 #     analysis_request_unavailable 410, analysis_input_too_large 413, analysis_input_invalid 422,
 #     analysis_timeout 504.
-#   delete_job_engagement (B8): job_launcher_mismatch, unsupported_finalized_job, config_not_found,
+#   delete_job_engagement (B8): unsupported_finalized_job, config_not_found,
 #     state_persist_failed, audit_persist_failed -- each carrying the per-stage counts of a partial
 #     GDPR redaction, which a rebuilt body would discard.
 #   get_raw_model_test_evidence (B7): unsupported_job_type, raw_evidence_unavailable,
@@ -67,7 +67,7 @@ EFFECT_ROUTES = ("dry_run_opencti_export", "dry_run_taxii_export", "export_stix_
 UNGUARDED_ROUTES = ("analyze_job", "get_raw_model_test_evidence", "delete_job_engagement")
 LEGACY_READ_ROUTES = ACTOR_ONLY_READ_ROUTES
 JOB_READ_ROUTES = (
-  "get_job_status", "get_job_data", "get_job_archive", "get_job_triage", "get_job_progress",
+  "get_job_status", "get_job_anchors", "get_job_data", "get_job_archive", "get_job_triage", "get_job_progress",
   "list_network_jobs", "list_local_jobs", "get_report", "get_audit_log", "get_analysis",
 )
 # Reads that refuse a missing tenant with 400: RM-084 P1 moved the export reads here, and P6 the job

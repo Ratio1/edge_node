@@ -10,16 +10,19 @@ from naeural_core.main.net_mon import NetMonCt
 from naeural_core import constants as ct
 from .deeploy_job_mixin import _DeeployJobMixin
 from .deployment_operations import (
-  STATELESS_REPLACEMENT,
-  _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, StaleReplacementReviewError,
+  FAILED_CREATE_REPLACEMENT, FORCE_EDIT_MODE, STATELESS_REPLACEMENT, deployment_operation_phase,
+  _DeploymentOperationsMixin, DeploymentAuthenticationError, DeploymentConflictError, DeploymentCustodyError, StaleReplacementReviewError,
+  only_published_replacement_stops, outstanding_handoffs,
 )
 
-from .deployment_mutations import _DeploymentMutationsMixin
+from .deployment_mutations import _DeploymentMutationsMixin, DeleteScopeUnavailable
+from .failed_create_recovery import failed_create_proposal
 from .job_repair import _JobRepairMixin, MUTATION as SAME_HOST_REPAIR
 from .repair_relay import _RepairRelayMixin
 from .deeploy_mixin import _DeeployMixin
 from .delegate_aliases import _DelegateAliasesMixin  # Optional metadata stays separate from deployment behavior.
 from .selected_secrets import compile_request_selections
+from .container_allocations import prepare_native_omissions, restore_native_omissions
 from .deeploy_chainstore_response_mixin import _DeeployChainstoreResponseMixin
 from .deeploy_target_nodes_mixin import _DeeployTargetNodesMixin
 from extensions.business.mixins.node_tags_mixin import _NodeTagsMixin
@@ -41,12 +44,17 @@ __VER__ = '0.6.0'
 _CONFIG = {
   **BasePlugin.CONFIG,
 
-  'PORT': None,
+  # A fixed port instead of a drawn one. With the generator seeded the same way on every node, this
+  # app drew 31653 everywhere; the value is kept, so whatever reaches the app on that local port (a
+  # tunnel ingress set to it) still does once the draws differ per node. A fixed port that is taken
+  # is retried every 5 s; it is not drawn again.
+  'PORT': 31653,
   'NETWORK_ROUTE_BY_HANDLER': True,  # Queue only Deeploy peer payloads from the shared admin listener.
   
   'ASSETS' : 'nothing', # TODO: this should not be required in future
   'REQUEST_TIMEOUT': 600,
   'DEPLOYMENT_READINESS_TIMEOUT': 900,
+  'BASE_CLOUDFLARE_URL': 'https://api.cloudflare.com',  # Same trusted provider endpoint used by Tunnel Manager.
 
   'DEEPLOY_VERBOSE' : 10,
   'LOG_REQUESTS': True,
@@ -63,8 +71,9 @@ _CONFIG = {
   # stored and saved again by every oracle.
   'REQUESTS_TRACKED_ENDPOINTS': ['create_pipeline', 'update_pipeline', 'scale_up_job_workers', 'delete_pipeline', 'send_instance_command', 'send_app_command', 'reconcile_csp_escrow_jobs', 'save_preferred_nodes'],
   # At most one write of the record every 30 s (two a minute), however often the endpoints above are called.
-  # A change after a quiet period is written by the next process() call that runs past WARMUP_DELAY; process()
-  # runs at the end of the plugin lap, after the queued requests.
+  # A change after a quiet period is written at the request monitor's next turn (within about 0.25 s), also
+  # while an endpoint holds the plugin thread and during WARMUP_DELAY; the write does not wait for the other
+  # oracles. Before, process() wrote it at the end of the plugin lap, past WARMUP_DELAY, and waited for them.
   'REQUESTS_SAVE_INTERVAL': 30,
   'REQUESTS_LOG_INTERVAL' : 5 * 60,
   'REQUESTS_MAX_RECORDS' : 2,
@@ -110,6 +119,31 @@ class DeeployManagerApiPlugin(
     return {"DEEPLOY_MANAGER_API"}
 
   def on_init(self):
+    """
+    Start the Deeploy API: the request trace's state, the web app, the balance check and the operations worker.
+
+    The trace state is created first. The base ``on_init`` starts the web app's request monitor thread, which
+    calls ``on_request`` and ``on_request_monitor_tick`` from its first turn on; both use the trace state. The
+    rest runs as before: the ETH balance check (the tunnel engine is stopped when the balance is too low), the
+    managed-update bookkeeping and the deployment operations worker.
+
+    Returns
+    -------
+    None
+
+    Notes
+    -----
+    Until this method returns, the request monitor already admits requests and writes the trace, while the
+    fields created after the base ``on_init`` do not exist yet.
+
+    Examples
+    --------
+    >>> plugin.on_init()   # called once by the plugin runtime, after the configuration was loaded
+    """
+    # The trace state before the base on_init: that call starts the request monitor thread, which records
+    # requests and writes the trace at once. Before, the state was created after it and after the web3
+    # balance check below, so a request that arrived in between raised AttributeError in on_request.
+    self._init_request_tracking()
     super(DeeployManagerApiPlugin, self).on_init()
     my_address = self.bc.address
     my_eth_address = self.bc.eth_address
@@ -126,7 +160,6 @@ class DeeployManagerApiPlugin(
         color='r', boxed=True
       )
       self.maybe_stop_tunnel_engine()
-    self._init_request_tracking()
     self._pending_managed_update_actions = {}
     self._applied_managed_update_actions = {}
     self._managed_update_action_lock = threading.Lock()
@@ -139,6 +172,9 @@ class DeeployManagerApiPlugin(
     self._deployment_operations_stop.set()
     self._deployment_operations_event.set()
     self._deployment_operations_thread.join()
+    attempt = getattr(self, "_r1db_provider_attempt", None)
+    if attempt is not None:
+      attempt[2].join()  # A replacement plugin cannot start while a previous provider request still has authority.
     super(DeeployManagerApiPlugin, self).on_close()
 
   def _claim_managed_update_action(self, owner, app_id, action):
@@ -265,6 +301,33 @@ class DeeployManagerApiPlugin(
     self._track_response(method, response)
     return
 
+  def on_request_monitor_tick(self):
+    """
+    Write the request trace from the request monitor thread.
+
+    The web-app base calls this hook at each turn of its request monitor: about every 0.25 s while no request
+    comes and right after each request was queued or refused. The trace (which tracked requests this oracle
+    received, and whether it answered them) is written here when it changed, at most once per
+    ``REQUESTS_SAVE_INTERVAL``, with a chain-store write that does not wait for the other oracles.
+
+    Returns
+    -------
+    None
+
+    Notes
+    -----
+    The monitor thread is not held by an endpoint. A request whose endpoint hangs holds the plugin thread, and
+    with it ``process()``, where the trace was written before: the other oracles then never learned that this
+    oracle held the request. The monitor admits no request while this runs, so the work here stays short.
+
+    Examples
+    --------
+    >>> plugin.on_request_monitor_tick()   # nothing changed since the last write: nothing is written
+    """
+    # The trace's write, moved here from process(): this thread still turns while an endpoint hangs.
+    self._maybe_publish_tracked_requests()
+    return
+
 
   def __check_eth_balance(self):
     """
@@ -382,6 +445,42 @@ class DeeployManagerApiPlugin(
       "deeploy_specs": deeploy_specs,
       "from_persisted_pipeline": True,
     }
+
+  def _implicit_current_placement(self, owner, app_id, job_id):
+    """Resolve omitted update targets after a successful reviewed placement change.
+
+    Parameters
+    ----------
+    owner, app_id, job_id
+      Authenticated request scope.
+
+    Returns
+    -------
+    dict or None
+      Verified published configuration when previous reviewed workers are still unresolved.
+
+    Examples
+    --------
+    >>> oracle._implicit_current_placement(owner, 'app', 31)  # doctest: +SKIP
+    """
+    pending = outstanding_handoffs(row for row in self._operation_records(job_id=job_id).values()
+                                  if row.get("owner", "").lower() == owner.lower())
+    if not pending or not only_published_replacement_stops(pending):
+      return None  # The ordinary discovery path still applies outside acknowledged replacement history.
+    pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+    if not isinstance(pointer, dict) or not self._history_pointer(pointer, job_id, pointer.get("pipeline_cid")):
+      raise DeploymentConflictError("The published placement could not be verified. Refresh before updating.")
+    pipeline = self.get_pipeline_from_r1fs(pointer["pipeline_cid"], timeout=30, pin=False, raise_on_error=False, show_logs=False)
+    specs = pipeline.get("DEEPLOY_SPECS") if isinstance(pipeline, dict) else None
+    specs = specs if isinstance(specs, dict) else {}
+    targets = specs.get("current_target_nodes")
+    if (not isinstance(pipeline, dict) or pipeline.get("NAME") != app_id
+        or str(pipeline.get("OWNER", "")).lower() != owner.lower() or str(specs.get("job_id")) != str(job_id)
+        or not isinstance(targets, list) or not targets
+        or any(not isinstance(node, str) or not node for node in targets) or len(targets) != len(set(targets))
+        or self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id)) != pointer):
+      raise DeploymentConflictError("The published placement could not be verified. Refresh before updating.")
+    return pipeline
 
   def __handle_error(self, exc, request, extra_error_code=DEEPLOY_ERRORS.GENERIC):
     """
@@ -786,22 +885,36 @@ class DeeployManagerApiPlugin(
     request: dict,
     is_create: bool = True,
     repair_update: bool = False,
+    recover_create: bool = False,
+    relayed_placement: bool = False,
+    stateless_presence: tuple | None = None,
   ):
-    """
-    Common logic for processing pipeline create/update requests.
+    """Authorize and admit a pipeline create or update request.
+
+    Validate the wallet, job scope and placement before saving an operation.
     
     Parameters
     ----------
     request : dict
-        The request dictionary. Updates must include a valid `job_app_type`;
-        service updates must also include `instance_id` for every plugin.
-    is_create : bool
-        True for create operations, False for update operations
+        Signed payload. Updates require a valid ``job_app_type`` and service
+        updates also require ``instance_id`` for every plugin.
+    is_create : bool, optional
+        Choose create or update admission.
+    repair_update, recover_create : bool, optional
+        Choose the signed domain for an update repair or a paid-create recovery.
+    relayed_placement : bool, optional
+        Continue a placement update relayed by another oracle.
+    stateless_presence : tuple or None
+        Original coordinator and probe ID supplied by this admission's live continuation.
 
     Returns
     -------
-    dict
-        The response dictionary
+    dict or PostponedRequest
+        Admission response or continuation for a peer reply.
+
+    Examples
+    --------
+    >>> response = oracle._process_pipeline_request(request, is_create=False)  # doctest: +SKIP
     """
     managed_action_claim_key = None
     managed_action = None
@@ -809,23 +922,40 @@ class DeeployManagerApiPlugin(
     cockroachdb_legacy_compat_contexts = None
     create_job_claim_key = None
     replacing = False
+    force_edit = False
     try:
       self.__ensure_eth_balance()
       request_type = "create pipeline" if is_create else "update pipeline"
-      if repair_update:
+      if recover_create:
+        approval = request.get("repair")
+        if (not request.get("EE_HASH") or not isinstance(approval, dict) or approval.get("recover_failed_create") is not True
+            or approval.get("accept_unconfirmed_stop") is not True or not isinstance(approval.get("proposal"), dict)
+            or not isinstance(approval["proposal"].get("parent"), dict) or request.get("allow_unpaid_job")):
+          raise ValueError("Confirm the reviewed stateless recovery and the possibility that the old copy is running.")
+        proposal = approval["proposal"]  # The wallet signs the entire source, placement and fresh create configuration.
+        request_type = "recover failed create"
+      elif repair_update:
         if not request.get("EE_HASH") or not isinstance(request.get("repair"), dict):
           raise ValueError("The repair requires a versioned signed wallet update.")
         if not isinstance(request["repair"].get("proposal"), dict):
           raise ValueError("A reviewed repair proposal is required.")
-        replacing = request["repair"].get("replace_stateless") is True
-        request_type = "repair update pipeline"  # The signed repair object distinguishes the two operations.
+        approval = request["repair"]
+        force_edit = approval.get("force_edit") is True
+        if ("force_edit" in approval or "accept_data_loss" in approval or approval["proposal"].get("mode") is not None):
+          if (not force_edit or "replace_stateless" in approval or approval.get("accept_data_loss") is not True
+              or approval.get("accept_unconfirmed_stop") is not True or approval["proposal"].get("mode") != FORCE_EDIT_MODE
+              or type(request.get("job_id")) is not int or request["job_id"] < 1):
+            raise ValueError("Force edit requires the reviewed proposal and explicit acceptance of data loss and unconfirmed stops.")
+        replacing = force_edit or approval.get("replace_stateless") is True
+        request_type = "force edit pipeline" if force_edit else "repair update pipeline"
       elif "repair" in request:
         raise ValueError("Send a reviewed recovery only to the signed repair endpoint.")
       sender, inputs = self.deeploy_verify_and_get_inputs(request, request_type=request_type)
       normalized_request = self._normalize_plugins_input(
         self.deepcopy(request),
-        preserve_legacy_instance_id=not is_create,
+        preserve_legacy_instance_id=not is_create or recover_create,
       )
+      self._normalize_signed_runner_security(normalized_request, allow_network_reset=not is_create)
       compile_request_selections(request, normalized_request)
       self._sync_normalized_plugins_input(inputs, normalized_request)
       submitted_job_app_type = inputs.get(DEEPLOY_KEYS.JOB_APP_TYPE, None)
@@ -845,7 +975,27 @@ class DeeployManagerApiPlugin(
       auth_result = self.deeploy_get_auth_result(inputs)
       job_id = inputs.get(DEEPLOY_KEYS.JOB_ID, None)
       repair = None
-      if repair_update:
+      if is_create:
+        owner = auth_result[DEEPLOY_KEYS.ESCROW_OWNER]
+        history = self._operation_records(job_id=job_id)  # Only verified snapshots for this paid job may select an authority.
+        previous = max((op for op in history.values() if str(op.get("job_id")) == str(job_id)
+                        and op.get("owner", "").lower() == owner.lower()),
+                       key=lambda op: op["target_revision"], default={})
+        held_parent = previous.get("paid_create_successor")
+        paid_successor = previous.get("mutation") == FAILED_CREATE_REPLACEMENT
+        if not recover_create and (held_parent or paid_successor) and previous.get("request_id") != request.get("request_id"):
+          if previous["coordinator"] != self.bc.address:
+            # Even a completed source still names its successor when the child and pointer have not arrived.
+            return self._forward_failed_create(request, owner, previous, previous["operation_id"], "paid_retry")
+          if held_parent:
+            # The signed hold references a higher revision. Seeing only the parent cannot authorize payment reuse.
+            return self._repair_relay_unavailable("paid_retry")
+      if recover_create:
+        source_id = proposal["parent"].get("operation_id")
+        if proposal.get("coordinator") != self.bc.address:
+          return self._forward_failed_create(request, owner, proposal, source_id, "paid_recover")
+        existing_operation = self._find_request_operation(request, owner, "create", repair_parent=source_id)
+      elif repair_update:
         proposal = request["repair"].get("proposal") or {}
         if proposal.get("coordinator") != self.bc.address:
           forwarded = self._forward_job_repair(request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "update")
@@ -855,17 +1005,58 @@ class DeeployManagerApiPlugin(
         # The authenticated editor can be a delegate. The saved operation is scoped to the escrow owner.
         existing_operation = self._find_request_operation(
           request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "update",
-          repair_parent=(proposal.get("parent") or {}).get("operation_id"),
+          repair_parent=(proposal.get("parent") or {}).get("operation_id"), stateless_handoff=replacing,
         )
       else:
         existing_operation = self._find_request_operation(
-          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "create" if is_create else "update")
-      if existing_operation:
+          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], "create" if is_create else "update",
+          **({"check_current_placement": True} if not is_create else {}))
+      resume_paid = (recover_create and existing_operation and existing_operation.get("mutation") == FAILED_CREATE_REPLACEMENT
+                     and deployment_operation_phase(existing_operation) == "preparing")
+      if existing_operation and not resume_paid:
         return self._accepted_operation_response(existing_operation)
       if replacing:
-        refusal = self._refused_replacement_request(request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER])
+        owner = auth_result[DEEPLOY_KEYS.ESCROW_OWNER]  # The verified active editor may be an escrow delegate.
+        if request["repair"].get("accept_unconfirmed_stop") is not True:
+          raise ValueError("Confirm that a previous copy may still be running.")
+        refusal = self._refused_replacement_request(request, owner)
         if refusal:
           return self._replacement_refusal_response(refusal)
+        current_review, replacement_pipeline = self._stateless_replacement_proposal(
+          job_id, owner, **({"force_edit": True} if force_edit else {}),
+        )
+        preferred = current_review["coordinator"]  # Derive the original from current trusted history, not the wallet's route.
+        if not self._matches_stateless_replacement_review(current_review, proposal):
+          raise StaleReplacementReviewError("The reviewed job or its operation changed. Review replacement again.")
+        original, probe_id = stateless_presence or (None, None)
+        if original is not None and original != preferred:
+          raise StaleReplacementReviewError("The previous coordinator changed. Review replacement again.")
+        if preferred != self.bc.address:
+          waiting = self._check_stateless_fallback_presence(request, preferred, probe_id)
+          if waiting is not None:
+            return waiting  # The live continuation rechecks the wallet and canonical job before custody.
+      prior_pipeline = None
+      if not is_create and not repair_update and inputs.get(DEEPLOY_KEYS.TARGET_NODES):
+        pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
+        if isinstance(pointer, dict):
+          # Route before local discovery, capacity checks or managed actions. The writer authenticates the wallet again.
+          prior_pipeline = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False)
+          old_nodes = ((prior_pipeline or {}).get("DEEPLOY_SPECS") or {}).get("current_target_nodes")
+          requested = {self._check_and_maybe_convert_address(node) for node in inputs[DEEPLOY_KEYS.TARGET_NODES]}
+          if old_nodes and requested != set(old_nodes):
+            writer = self._published_placement_writer(job_id, pointer)
+            if writer != self.bc.address:
+              if relayed_placement or not self._is_repair_relay_oracle(writer):
+                return self._repair_relay_unavailable("placement")
+              return self._queue_job_repair_request(request, writer, "placement")
+          elif relayed_placement:
+            return self._repair_relay_unavailable("placement")
+        elif relayed_placement:
+          return self._repair_relay_unavailable("placement")  # A stale receiver cannot forward the same request again.
+      if recover_create and not resume_paid:
+        current = failed_create_proposal(self, owner, job_id, source_id, request.get("target_nodes"))
+        if current != proposal:
+          raise DeploymentConflictError("The reviewed source, placement or licenses changed. Review recovery again.")
       # Readiness is always reported by the node lifecycle service.
       inputs[DEEPLOY_KEYS.CHAINSTORE_RESPONSE] = False
       inputs.chainstore_response = False
@@ -875,7 +1066,10 @@ class DeeployManagerApiPlugin(
 
       # Validate plugins array structure and required fields for each plugin
       plugins_array = inputs.get(DEEPLOY_KEYS.PLUGINS)
+      omissions = {}
       if plugins_array:
+        if not is_create and not repair_update and not replacing and job_app_type == JOB_APP_TYPES.NATIVE:
+          omissions = prepare_native_omissions(plugins_array)  # Work on normalized input, never the signed request.
         self._validate_plugins_array(plugins_array)
       else:
         # This shouldn't happen after normalization, but handle as fallback
@@ -902,7 +1096,7 @@ class DeeployManagerApiPlugin(
       
       # Generate or get app_id based on operation type
       if is_create:
-        app_id = (app_alias.lower()[:13] + "_" + self.uuid(7)).lower()
+        app_id = proposal["app_id"] if recover_create else (app_alias.lower()[:13] + "_" + self.uuid(7)).lower()
       else:
         app_id = inputs.get(DEEPLOY_KEYS.APP_ID, None)
         if not app_id:
@@ -917,29 +1111,40 @@ class DeeployManagerApiPlugin(
       prepared_create_deploy_plan = None
       prepared_pipeline_configs = None
       update_context_from_persisted_pipeline = False
+      deferred_capacity = False
       if is_create:
         canonical = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(job_id))
         reusing_deleted_job = isinstance(canonical, dict) and canonical.get("deleted") is True
         # Independent monitoring may mark a partially started create on chain.
         # Confirmed lifecycle cleanup still permits reuse of that paid job.
-        previous = max(
-          (record for record in self._operation_records().values()
-           if str(record.get("job_id")) == str(job_id)
-           and record.get("owner", "").lower() == auth_result[DEEPLOY_KEYS.ESCROW_OWNER].lower()),
-          key=lambda record: record["target_revision"], default=None,
-        )
-        reusing_failed_create = previous is not None and (
-          previous["kind"] == "create" and previous["phase"] == "completed"
-          and previous.get("outcome") == "failed" and previous.get("recovery") == "completed"
-        )
+        reusing_failed_create = (previous.get("kind") == "create" and previous["phase"] == "completed"
+                                 and previous.get("outcome") == "failed" and previous.get("recovery") == "completed")
+        if not recover_create and paid_successor:
+          if previous.get("outcome") == "succeeded" and not reusing_deleted_job:
+            raise DeploymentConflictError("The recovered deployment already owns this paid job.")
+          if reusing_failed_create:
+            # A failed child and a failed original must each have independently confirmed their own cleanup.
+            parent_id = previous["failed_create_review"]["parent"]["operation_id"]
+            source = history.get(parent_id) or {}
+            if (source.get("coordinator") != self.bc.address or source.get("owner", "").lower() != owner.lower()
+                or (source.get("paid_create_successor") or {}).get("operation_id") != previous["operation_id"]):
+              return self._repair_relay_unavailable("paid_retry")
+            if source.get("recovery") != "completed":
+              raise DeploymentConflictError("The original deployment still has unconfirmed cleanup for this paid job.")
         is_valid = self.deeploy_check_payment_and_job_owner(
           inputs, auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
           is_create=not (reusing_deleted_job or reusing_failed_create), debug=self.cfg_deeploy_verbose > 1,
+          **({"reuse_paid_create": True} if recover_create else {}),
         )
         if not is_valid:
           msg = f"{DEEPLOY_ERRORS.PAYMENT1}: The request job is not paid, or the job is not sent by the job owner."
           raise ValueError(msg)
-        create_job_claim_key = self._claim_create_job(job_id)
+        try:
+          create_job_claim_key = self._claim_create_job(job_id)
+        except ValueError:
+          if recover_create:
+            raise RuntimeError("A concurrent paid admission is pending. Retry the same signed request.")
+          raise
         if self._get_pipeline_from_cstore(job_id):
           raise ValueError(
             f"A previous create for job {job_id} may still be running. "
@@ -956,6 +1161,11 @@ class DeeployManagerApiPlugin(
         )
       else:
         # Discover the live deployment so we can validate node affinity and reuse existing specs.
+        implicit_pipeline = None
+        if not repair_update and not inputs.get(DEEPLOY_KEYS.TARGET_NODES):
+          implicit_pipeline = self._implicit_current_placement(auth_result[DEEPLOY_KEYS.ESCROW_OWNER], app_id, job_id)
+          if implicit_pipeline is not None:
+            prior_pipeline = implicit_pipeline  # Preserve the signed publication alongside its exact ordered workers.
         try:
           pipeline_context = (self._gather_persisted_pipeline_update_context(
             owner=auth_result[DEEPLOY_KEYS.ESCROW_OWNER], app_id=app_id, job_id=job_id,
@@ -964,6 +1174,8 @@ class DeeployManagerApiPlugin(
             owner=auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
             app_id=app_id,
             job_id=job_id,
+            **({"published_targets": implicit_pipeline["DEEPLOY_SPECS"]["current_target_nodes"]}
+               if implicit_pipeline is not None else {}),
           ))
         except ValueError as exc:
           if replacing or DEEPLOY_ERRORS.NODES3 not in str(exc):
@@ -976,14 +1188,18 @@ class DeeployManagerApiPlugin(
           )
           update_context_from_persisted_pipeline = True
         discovered_plugin_instances = pipeline_context["discovered_instances"]
-        current_nodes = pipeline_context["nodes"]
-        deeploy_specs_for_update = pipeline_context["deeploy_specs"]
+        if implicit_pipeline is not None:
+          deeploy_specs_for_update = self.deepcopy(implicit_pipeline["DEEPLOY_SPECS"])
+          current_nodes = deeploy_specs_for_update["current_target_nodes"]
+        else:
+          current_nodes = pipeline_context["nodes"]
+          deeploy_specs_for_update = pipeline_context["deeploy_specs"]
         service_kind = self._resolve_deeploy_service_kind(
           inputs=inputs,
           deeploy_specs=deeploy_specs_for_update,
           discovered_plugin_instances=discovered_plugin_instances,
         )
-        if replacing and service_kind:
+        if replacing and service_kind and not force_edit:
           raise ValueError("Managed services cannot use stateless replacement.")
         cockroachdb_legacy_compat_contexts = (
           self._get_cockroachdb_legacy_compat_contexts_from_discovered(
@@ -1004,6 +1220,8 @@ class DeeployManagerApiPlugin(
         normalized_requested_nodes = [
           self._check_and_maybe_convert_address(node) for node in requested_nodes or []
         ] if requested_nodes else []
+        if force_edit and len(set(normalized_requested_nodes)) != len(normalized_requested_nodes):
+          raise ValueError("Force edit requires distinct, explicitly selected workers.")
         if normalized_requested_nodes:
           # preserve order while removing duplicates
           seen = set()
@@ -1033,13 +1251,16 @@ class DeeployManagerApiPlugin(
         if not deployment_targets:
           msg = f"{DEEPLOY_ERRORS.NODES2}: Update request must include at least one target node."
           raise ValueError(msg)
-        self._validate_managed_service_target_change(
-          service_kind=service_kind,
-          current_nodes=current_nodes,
-          requested_nodes=deployment_targets,
-          inputs=inputs,
-          discovered_plugin_instances=discovered_plugin_instances,
-        )
+        if force_edit and service_kind:
+          self._prepare_force_edit_service(inputs, replacement_pipeline, deployment_targets)
+        else:
+          self._validate_managed_service_target_change(
+            service_kind=service_kind,
+            current_nodes=current_nodes,
+            requested_nodes=deployment_targets,
+            inputs=inputs,
+            discovered_plugin_instances=discovered_plugin_instances,
+          )
         inputs[DEEPLOY_KEYS.TARGET_NODES] = deployment_targets
         inputs.target_nodes = deployment_targets
         inputs[DEEPLOY_KEYS.TARGET_NODES_COUNT] = len(deployment_targets)
@@ -1099,7 +1320,10 @@ class DeeployManagerApiPlugin(
           app_id=app_id,
         )
 
-        is_valid = self.deeploy_check_payment_and_job_owner(inputs, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], is_create=is_create, debug=self.cfg_deeploy_verbose > 1)
+        is_valid = self.deeploy_check_payment_and_job_owner(
+          inputs, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], is_create=is_create, debug=self.cfg_deeploy_verbose > 1,
+          **({"allow_saved_stack_ram": True} if job_app_type == JOB_APP_TYPES.STACK and not repair_update and not replacing else {}),
+        )
         if not is_valid:
           msg = f"{DEEPLOY_ERRORS.PAYMENT1}: The request job is not paid, or the job is not sent by the job owner."
           raise ValueError(msg)
@@ -1134,14 +1358,18 @@ class DeeployManagerApiPlugin(
           app_id,
           managed_action,
         )
-        self._inherit_managed_service_runtime_config(
-          service_kind,
-          inputs,
-          discovered_plugin_instances,
-          deployment_targets,
-        )
+        if not (force_edit and service_kind):
+          self._inherit_managed_service_runtime_config(service_kind, inputs, discovered_plugin_instances, deployment_targets)
 
-        validated_nodes = self._check_nodes_availability(inputs)
+        try:
+          validated_nodes = self._check_nodes_availability(inputs)
+        except ValueError as exc:
+          # Only resource pressure on the retained placement is eligible for a post-stop check.
+          if (replacing or repair_update or job_app_type not in (JOB_APP_TYPES.STACK, JOB_APP_TYPES.NATIVE)
+              or set(current_nodes) != set(deployment_targets) or DEEPLOY_ERRORS.NODERES1 not in str(exc)):
+            raise
+          deferred_capacity = True
+          validated_nodes = self._check_nodes_availability(inputs, skip_resource_check=True)
         if set(validated_nodes) != set(deployment_targets):
           msg = (
             f"{DEEPLOY_ERRORS.NODES2}: Failed to validate requested target nodes. "
@@ -1158,6 +1386,7 @@ class DeeployManagerApiPlugin(
           dct_deeploy_specs=deeploy_specs_payload,
           service_kind=service_kind,
           cockroachdb_legacy_compat_contexts=cockroachdb_legacy_compat_contexts,
+          **({"force_edit": True} if force_edit and service_kind else {}),
         )
         deployment_nodes = list(validated_nodes)
 
@@ -1199,12 +1428,29 @@ class DeeployManagerApiPlugin(
         owner=auth_result[DEEPLOY_KEYS.ESCROW_OWNER],
         prepared_deploy_plan=prepared_create_deploy_plan,
       )
-      prior_pipeline = None if is_create or replacing else self.get_job_pipeline_from_cstore(
-        job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False,
-      )
+      if omissions:
+        restore_native_omissions(prepared_pipeline_configs, omissions)
+      if prior_pipeline is None and not is_create and not replacing:
+        prior_pipeline = self.get_job_pipeline_from_cstore(job_id, timeout=30, pin=False, raise_on_error=False, show_logs=False)
+      if recover_create:
+        from naeural_core.business.deployment_lifecycle import stateless_worker_identities
+        expected = {tuple(pair) for pair in proposal["components"]}
+        if (service_kind or set(prepared_pipeline_configs) != set(proposal["target_nodes"])
+            or any(stateless_worker_identities(config) != expected or config["NAME"] != proposal["app_id"]
+                   or config.get("DEEPLOY_SPECS", {}).get("service_kind") for config in prepared_pipeline_configs.values())):
+          raise ValueError("Recovery must preserve the reviewed stateless components and selected workers.")
+        if resume_paid:
+          return self._resume_failed_create_preparation(existing_operation, prepared_pipeline_configs)
+        # The reviewed source plan preserves owner settings even though its custody was erased.
+        recovery_runner_configs = self._load_operation_plan(history[source_id])["configs"]
+        return self._admit_prepared_deployment(
+          request=request, auth_result=auth_result, app_id=app_id, configs=prepared_pipeline_configs,
+          prior_pipeline=None, is_create=True, mutation=FAILED_CREATE_REPLACEMENT, replacement={"proposal": proposal},
+          recovery_runner_configs=recovery_runner_configs,
+        )
       if replacing:
         replacement = self._prepare_stateless_replacement(
-          request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], prepared_pipeline_configs,
+          request, prepared_pipeline_configs, current_review, replacement_pipeline,
         )
         return self._admit_prepared_deployment(
           request=request, auth_result=auth_result, app_id=app_id, configs=prepared_pipeline_configs,
@@ -1217,8 +1463,13 @@ class DeeployManagerApiPlugin(
         request=request, auth_result=auth_result, app_id=app_id,
         configs=prepared_pipeline_configs, prior_pipeline=prior_pipeline,
         is_create=is_create, **({"repair": repair, "mutation": SAME_HOST_REPAIR} if repair_update else {}),
+        **({"deferred_capacity": True} if deferred_capacity else {}),
+        **({"resource_tier": inputs.get("_verified_resource_tier", {})}
+           if not is_create and not repair_update and job_app_type in (JOB_APP_TYPES.STACK, JOB_APP_TYPES.NATIVE) else {}),
       )
-    except StaleReplacementReviewError:
+    except StaleReplacementReviewError as exc:
+      if recover_create:
+        return self._deployment_admission_error(exc)
       try:
         return self._refuse_replacement_request(
           request, auth_result[DEEPLOY_KEYS.ESCROW_OWNER], (proposal.get("parent") or {}).get("operation_id"),
@@ -1247,7 +1498,7 @@ class DeeployManagerApiPlugin(
     })
     return response
 
-  @BasePlugin.endpoint(method="post")
+  @BasePlugin.endpoint(method="post", forward_accepted_status=True)
   # /create_pipeline
   def create_pipeline(
     self,
@@ -1273,6 +1524,9 @@ class DeeployManagerApiPlugin(
 
       job_id : int
           The job ID from blockchain
+
+      request_id : str
+          Stable request identifier included in the signature.
 
       target_nodes : list[str] or target_nodes_count : int
           Either specific nodes or count of nodes to deploy on
@@ -1345,15 +1599,15 @@ class DeeployManagerApiPlugin(
     Returns
     -------
     dict
-        Response containing:
-        - status : str
-        - app_id : str
-        - status_details : dict
-        - request : dict
-        - auth : dict
+        Signed HTTP 202 acceptance with operation, request, job, app and
+        target revision identifiers. Invalid requests, conflicts and
+        uncertain acceptance use HTTP 400, 409 and 503 respectively.
 
     Notes
     -----
+    Poll get_deployment_status for execution and recovery. For uncertain
+    acceptance, retry with the same request ID and input.
+
     - Multi-plugin pipelines are automatically classified as JOB_APP_TYPE.NATIVE
     - Single CONTAINER_APP_RUNNER is classified as GENERIC or SERVICE
     - Resource requirements are aggregated across all container plugins
@@ -1361,15 +1615,14 @@ class DeeployManagerApiPlugin(
     - Example: [{"plugin_signature": "PLUGIN_A", ...}, {"plugin_signature": "PLUGIN_A", ...}] creates 2 instances
     - For multi-plugin templates, see DEEPLOY_CREATE_REQUEST_MULTI_PLUGIN in deeploy_const.py
 
-    TODO: (Vitalii)
-      - Add support to get the ngrok url if NO edge/endpoint is provided but ngrok is STILL used
-    Requires a signed stable request_id. Returns HTTP 202 after durable
-    acceptance; get_deployment_status reports execution and recovery.
+    Examples
+    --------
+    >>> operation_id = oracle.create_pipeline(signed_request)["operation_id"]  # doctest: +SKIP
     """
     self.Pd(f"Called Deeploy create_pipeline endpoint")
     return self._process_pipeline_request(request, is_create=True)
 
-  @BasePlugin.endpoint(method="post")
+  @BasePlugin.endpoint(method="post", forward_accepted_status=True)
   # /update_pipeline
   def update_pipeline(
     self,
@@ -1433,7 +1686,7 @@ class DeeployManagerApiPlugin(
             - instance_id : str (required when updating an existing plugin instance)
               - Required on every submitted service plugin and never inferred by the backend
             - **instance-specific parameters** (payload merged into the instance configuration)
-              - Omit instance_id to attach a brand new plugin instance; supported for native apps only
+              - Omit instance_id to attach a brand new plugin instance; supported for ordinary running Native and Stack container membership edits
             - Omit a live plugin from this array to remove it from the replacement deployment
 
       **Legacy format:**
@@ -1447,7 +1700,9 @@ class DeeployManagerApiPlugin(
     Returns
     -------
     dict
-        Response containing update status and details
+        Signed HTTP 202 acceptance with operation, request, job, app and
+        target revision identifiers. Invalid requests, conflicts and
+        uncertain acceptance use HTTP 400, 409 and 503 respectively.
 
     Notes
     -----
@@ -1459,6 +1714,9 @@ class DeeployManagerApiPlugin(
     - New plugin instances can be introduced by omitting `instance_id` (native job type only)
     - See create_pipeline endpoint for detailed parameter documentation and examples
 
+    Examples
+    --------
+    >>> operation_id = oracle.update_pipeline(signed_request)["operation_id"]  # doctest: +SKIP
     """
     self.P(
       "Received an update_pipeline request with body: {}".format(
@@ -1466,6 +1724,60 @@ class DeeployManagerApiPlugin(
       )
     )
     return self._process_pipeline_request(request, is_create=False)
+
+  @BasePlugin.endpoint(method="post")
+  def get_failed_create_recovery_preview(self, request: dict):
+    """Review an unpublished paid create and the owner's selected stateless placement.
+
+    Parameters
+    ----------
+    request : dict
+      Versioned wallet envelope binding network, original coordinator, paid job, source and target nodes.
+
+    Returns
+    -------
+    dict
+      Signed reviewable proposal or a blocked reason.
+
+    Examples
+    --------
+    >>> preview = api.get_failed_create_recovery_preview(signed)  # doctest: +SKIP
+    """
+    try:
+      if (not request.get("EE_HASH") or request.get("network") != self.evm_network
+          or not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", str(request.get("nonce", "")))):
+        raise ValueError("A fresh signed preview for this network is required.")
+      _, inputs = self.deeploy_verify_and_get_inputs(request, request_type="get failed create recovery preview")
+      owner = self.deeploy_get_auth_result(inputs)[DEEPLOY_KEYS.ESCROW_OWNER]
+      if request.get("coordinator") != self.bc.address:
+        return self._forward_failed_create(request, owner, request, request.get("source_operation_id"), "paid_preview")
+      proposal = failed_create_proposal(self, owner, request.get("job_id"), request.get("source_operation_id"),
+                                        request.get("target_nodes"))
+      return self._get_response(dict(status="reviewable", proposal=proposal))
+    except (ValueError, DeploymentCustodyError) as exc:
+      return self._get_response(dict(status="blocked", reason=str(exc)))
+    except Exception:
+      return self._get_response(dict(status="blocked", reason="The original job, worker or custody evidence is unavailable."))
+
+  @BasePlugin.endpoint(method="post", forward_accepted_status=True)
+  def recover_failed_create(self, request: dict):
+    """Admit one reviewed stateless create successor on the original payment.
+
+    Parameters
+    ----------
+    request : dict
+      Fresh signed create configuration and explicit failed-create recovery approval.
+
+    Returns
+    -------
+    dict
+      Signed deployment admission or error using the ordinary asynchronous create contract.
+
+    Examples
+    --------
+    >>> response = api.recover_failed_create(signed)  # doctest: +SKIP
+    """
+    return self._process_pipeline_request(request, is_create=True, recover_create=True)
 
   @BasePlugin.endpoint(method="post")
   def get_job_repair_preview(self, request: dict):
@@ -1486,14 +1798,21 @@ class DeeployManagerApiPlugin(
     --------
     >>> preview = oracle.get_job_repair_preview(request)  # doctest: +SKIP
     """
+    response_mode = {}
     try:
       job_id, coordinator = request.get("job_id"), request.get("coordinator")
+      replacing = request.get("replace_stateless") is True
+      mode = request.get("replacement_mode")
+      force_edit = mode == FORCE_EDIT_MODE and replacing
+      if force_edit:
+        response_mode["replacement_mode"] = FORCE_EDIT_MODE  # A released oracle omits this capability response.
+      elif mode is not None:
+        raise ValueError("Unsupported replacement preview mode.")
       nonce = request.get("nonce")
       if not isinstance(nonce, str) or not nonce.strip():
         raise ValueError("A nonce is required for the repair preview.")
       if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", nonce):
         raise ValueError("The repair preview nonce must be a hexadecimal timestamp.")
-      replacing = request.get("replace_stateless") is True
       if replacing and request.get("network") != self.evm_network:
         raise ValueError("The signed replacement preview must name this network.")
       if (not request.get("EE_HASH") or type(job_id) is not int or job_id <= 0
@@ -1502,9 +1821,23 @@ class DeeployManagerApiPlugin(
       _, inputs = self.deeploy_verify_and_get_inputs(request, request_type="get job repair preview")
       owner = self.deeploy_get_auth_result(inputs)[DEEPLOY_KEYS.ESCROW_OWNER]
       if replacing:
-        proposal, pipeline = self._stateless_replacement_proposal(job_id, owner)
+        proposal, pipeline = self._stateless_replacement_proposal(
+          job_id, owner, **({"force_edit": True} if force_edit else {}),
+        )
         observed = self._stateless_replacement_observations(pipeline)
-        return self._get_response(dict(status="reviewable", proposal=proposal, observed_previous_nodes=observed))
+        review = dict(status="reviewable", proposal=proposal, observed_previous_nodes=observed, **response_mode)
+        preferred = proposal["coordinator"]
+        if preferred == self.bc.address:
+          return self._get_response(review)
+        if not self._is_repair_relay_oracle(self.bc.address):
+          if force_edit:
+            raise ValueError("Force edit requires a trusted Deeploy coordinator to confirm support.")
+          return self._get_response(review)  # This ingress can route the review but cannot become its executor.
+        if not self._is_repair_relay_oracle(preferred):
+          return self._replacement_fallback_preview(review)  # A departed historical writer cannot accept a new request.
+        # A harmless authenticated reply keeps the original route. Only absence permits a new signed route.
+        probe = dict(coordinator=preferred, **response_mode)  # No job or wallet data crosses the presence check.
+        return self._queue_job_repair_request(probe, preferred, "stateless_presence", presence=review)
       if coordinator != self.bc.address:
         forwarded = self._forward_job_repair(request, owner, "preview")
         if forwarded is not None:
@@ -1513,13 +1846,17 @@ class DeeployManagerApiPlugin(
       proposal = self._assess_job_repair(job_id, owner, coordinator)[0]
       return self._get_response(dict(status="reviewable", proposal=proposal))
     except ValueError as exc:
-      return self._get_response(dict(status="blocked", reason=str(exc)))
+      return self._get_response(dict(status="blocked", reason=str(exc), **response_mode))
     except Exception:
-      return self._get_response(dict(status="blocked", reason="The current job, license or worker evidence is unavailable."))
+      return self._get_response(dict(status="blocked", reason="The current job, license or worker evidence is unavailable.", **response_mode))
 
-  @BasePlugin.endpoint(method="post")
+  @BasePlugin.endpoint(method="post", forward_accepted_status=True)
   def repair_update_pipeline(self, request: dict):
-    """Accept a CSP-signed legacy correction and update on its original coordinator.
+    """Accept a signed deployment repair using its reviewed coordinator.
+
+    Use the reviewed proposal to admit a same-host repair or
+    replace a stateless workload through the coordinator named in that
+    proposal.
 
     Parameters
     ----------
@@ -1529,7 +1866,13 @@ class DeeployManagerApiPlugin(
     Returns
     -------
     dict
-      Existing deployment acceptance or structured admission error.
+      Signed HTTP 202 acceptance with an operation ID, or a structured
+      admission error. A stale replacement review returns HTTP 409.
+
+    Notes
+    -----
+    Acceptance is separate from worker readiness and recovery. Poll
+    get_deployment_status for the accepted operation's outcome.
 
     Examples
     --------
@@ -1559,7 +1902,9 @@ class DeeployManagerApiPlugin(
 
   def _deployment_admission_error(self, exc):
     """Return stable mutation errors without exposing protected request data."""
-    if isinstance(exc, DeploymentConflictError):
+    if isinstance(exc, DeleteScopeUnavailable):
+      code, name, message, retryable = 503, "ADMISSION_UNAVAILABLE", str(exc), True
+    elif isinstance(exc, DeploymentConflictError):
       code, name, message, retryable = 409, "DEPLOYMENT_CONFLICT", str(exc), False
     elif isinstance(exc, ValueError):
       code, name, message, retryable = 400, "INVALID_DEPLOYMENT_REQUEST", str(exc), False
@@ -1568,13 +1913,52 @@ class DeeployManagerApiPlugin(
     return self._get_response(dict(status_code=code, status="error",
                                   error=dict(code=name, message=message, retryable=retryable)))
 
-  @BasePlugin.endpoint(method="post")
+  @BasePlugin.endpoint(method="post", forward_accepted_status=True)
   def scale_up_job_workers(self, request: dict = DEEPLOY_SCALE_UP_JOB_WORKERS_REQUEST):
-    """Accept a full revision rollout to a larger placement with automatic rollback.
+    """Accept a full revision rollout to a larger job placement.
 
-    The signed request requires job_id, request_id, expected_revision, and the
-    existing node-selection/resource fields. Poll get_deployment_status for the
-    accepted operation; HTTP202 does not assert readiness.
+    Validate the paid placement change and keep the prior configuration
+    available for restoration if the rollout fails.
+
+    Parameters
+    ----------
+    request : dict
+      Signed request with job_id, request_id, expected_revision and the
+      existing node-selection and resource fields for the additional nodes.
+
+    Returns
+    -------
+    dict
+      Signed HTTP 202 acceptance with an operation ID. Invalid requests,
+      conflicts and uncertain acceptance use HTTP 400, 409 and 503 respectively.
+
+    Notes
+    -----
+    Poll get_deployment_status for rollout and recovery. Retry uncertain
+    acceptance with the same request ID and input.
+
+    Examples
+    --------
+    >>> operation_id = oracle.scale_up_job_workers(signed_request)["operation_id"]  # doctest: +SKIP
+    """
+    return self._process_scale_up_request(request)
+
+  def _process_scale_up_request(self, request, relayed=False):
+    """Run an owner-signed scale-up on the coordinator that retains the job's placement history.
+
+    Parameters
+    ----------
+    request, relayed
+      Original wallet request and whether it has already crossed the authenticated peer relay.
+
+    Returns
+    -------
+    dict or PostponedRequest
+      Accepted operation, admission result or pending reply from the signed writer.
+
+    Examples
+    --------
+    >>> oracle._process_scale_up_request(wallet_request)  # doctest: +SKIP
     """
     try:
       self.__ensure_eth_balance()
@@ -1584,6 +1968,15 @@ class DeeployManagerApiPlugin(
       existing = self._find_request_operation(request, owner, "update")
       if existing:
         return self._accepted_operation_response(existing)
+      pointer = self.chainstore_hget("DEEPLOY_DEPLOYED_JOBS", str(inputs.get(DEEPLOY_KEYS.JOB_ID)))
+      if isinstance(pointer, dict):
+        writer = self._published_placement_writer(inputs.get(DEEPLOY_KEYS.JOB_ID), pointer)
+        if writer != self.bc.address:
+          if relayed or not self._is_repair_relay_oracle(writer):
+            return self._repair_relay_unavailable("scale")
+          return self._queue_job_repair_request(request, writer, "scale")
+      elif relayed:
+        return self._repair_relay_unavailable("scale")
       if not self.deeploy_check_payment_and_job_owner(inputs, owner, is_create=False, debug=False):
         raise ValueError("The job is not paid or the request is not from its owner.")
       new_nodes = self._check_nodes_availability(inputs)
@@ -1591,13 +1984,39 @@ class DeeployManagerApiPlugin(
     except Exception as exc:
       return self._deployment_admission_error(exc)
 
-  @BasePlugin.endpoint(method="post")
+  @BasePlugin.endpoint(method="post", forward_accepted_status=True)
   def delete_pipeline(self, request: dict = DEEPLOY_DELETE_REQUEST):
-    """Accept whole-job deletion; retain credentials until all nodes prove stop.
+    """Accept an authenticated request to stop and delete one complete job.
 
-    The signed request requires job_id, request_id and expected_revision.
-    Partial placement deletion is unsupported. Completion is reported through
-    the same deployment polling endpoint, independently of the HTTP connection.
+    The coordinator runs retirement independently of the HTTP request.
+    It removes published configuration and credentials only after every
+    worker in the saved placement confirms shutdown.
+
+    Parameters
+    ----------
+    request : dict
+      Signed request with job_id, request_id and expected_revision. An
+      optional app_id must match the job. If supplied, target_nodes must
+      contain the full saved placement.
+
+    Returns
+    -------
+    dict
+      A signed accepted result with HTTP 202 and an operation ID to poll
+      through get_deployment_status. The HTTP error path returns 400 for
+      invalid input, 409 for conflicting work or request ID reuse, and 503
+      if acceptance is uncertain. For a 503, retry with the same request ID
+      and input.
+
+    Notes
+    -----
+    The accepted response describes admission. Terminal success or failure
+    is available through the status lookup.
+
+    Examples
+    --------
+    >>> plugin.delete_pipeline(signed_delete_request)["status"]  # doctest: +SKIP
+    'accepted'
     """
     try:
       _, inputs = self.deeploy_verify_and_get_inputs(request, request_type="delete pipeline")
@@ -1901,6 +2320,26 @@ class DeeployManagerApiPlugin(
     return (self.time() - self.__warmup_start_time) > self.cfg_warmup_delay
 
   def process(self):
+    """
+    The end of each plugin lap: admit the jobs of relinked nodes and log every oracle's request trace.
+
+    Nothing runs before ``WARMUP_DELAY`` seconds have passed since ``on_init``. After that each lap moves the
+    jobs of relinked nodes (an error there is logged in red and the lap goes on) and, every
+    ``REQUESTS_LOG_INTERVAL`` seconds, logs the request traces of all oracles from the local replica.
+
+    Returns
+    -------
+    None
+
+    Notes
+    -----
+    The trace itself is not written here any more: ``on_request_monitor_tick`` writes it, also before
+    ``WARMUP_DELAY`` has passed.
+
+    Examples
+    --------
+    >>> plugin.process()   # called by the plugin loop after the lap's queued requests
+    """
     self._process_job_repair_relay()  # Process peer replies before ordinary warmup-gated maintenance.
     if not self.is_deeploy_warmed_up():
       return
@@ -1910,5 +2349,7 @@ class DeeployManagerApiPlugin(
     except Exception as e:
       self.P(f"Error moving jobs from relinked nodes: {e}", color='r')
 
-    self._maybe_log_and_save_tracked_requests()
+    # Only the periodic log of every oracle's trace is left on the plugin thread: the trace is written from
+    # on_request_monitor_tick, where an endpoint that hangs cannot hold it back.
+    self._maybe_log_tracked_requests()
     return

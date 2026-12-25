@@ -142,13 +142,16 @@ def read_endpoint_fixture(*, bound=True, archived=True, role="tenant_admin"):
       raise value
     return value
   owner = SimpleNamespace(cfg_instance_id=store.cfg_instance_id, _stream_id="deployment",
-    cfg_chainstore_peers=[],
+    cfg_chainstore_peers=[], ee_addr=job["launcher"],  # this node launched job-1 (R10 launcher-only writes)
     chainstore_hget=store.chainstore_hget, chainstore_hgetall=store.chainstore_hgetall,
     chainstore_hkeys=store.chainstore_hkeys, chainstore_hset=store.chainstore_hset,
     r1fs=SimpleNamespace(get_json=get_json),
-    scan_jobs={"job-1": {}}, model_test_jobs={}, time=lambda: 100.0,
+    scan_jobs={"job-1": {}}, model_test_jobs={}, time=lambda: 100.0, P=lambda *args, **kwargs: None,
     _audit_log=deque([{"job_id": "foreign", "event": "private"}, {"job_id": "job-1", "event": "visible"}]))
   owner._normalize_job_record = lambda key, record, **kwargs: Plugin._normalize_job_record(owner, key, record, **kwargs)
+  # The review mutations re-read the job under their lock (a purge may have deleted it meanwhile).
+  owner._get_all_network_jobs = lambda: owner.chainstore_hgetall(hkey=owner.cfg_instance_id) or {}
+  owner._get_job_from_cstore = lambda job_id: Plugin._get_job_from_cstore(owner, job_id)
   store.reads.clear()
   yield SimpleNamespace(Plugin=Plugin, owner=owner, store=store, actor={"account_id": "reader"},
     tenant_id=tenant_id if bound else None, job=job, artifacts=artifacts, artifact_reads=artifact_reads,

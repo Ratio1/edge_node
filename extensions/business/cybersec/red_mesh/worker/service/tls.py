@@ -1,15 +1,19 @@
 import random
 import re as _re
+import ipaddress
 import socket
 import struct
 import ssl
 from dataclasses import replace
+from urllib.parse import urlparse
 
 import requests
 
 from ...findings import Finding, Severity, probe_result, probe_error
+from ...data_minimisation import title_value  # RM-164: target values in titles, minimised under roe_strict
 from ... import cvss_vectors as V
 from ...cve_db import check_cves, probe_cve_fields, _stamp_identity
+from ..response_fingerprint import dial_within_budget
 from ..probe_registry import register_probe, CATEGORY_SERVICE_INFO
 from ._base import _ServiceProbeBase
 
@@ -57,11 +61,20 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     raw = {"protocol": None, "cipher": None, "cert_subject": None, "cert_issuer": None}
 
     # Pass 1: Unverified — always get protocol/cipher
-    proto, cipher, cert_der = self._tls_unverified_connect(target, port)
+    failure = {}
+    proto, cipher, cert_der = self._tls_unverified_connect(target, port, failure=failure)
     if proto is None:
-      return probe_error(target, port, "TLS", Exception("unverified connect failed"))
+      return self._tls_handshake_failure(target, port, failure)
 
     raw["protocol"], raw["cipher"] = proto, cipher
+    # RM-265: a completed handshake on a web TLS port is the HTTPS counterpart of the host-level redirect rule.
+    # Without fingerprinting (no protocol recorded) the well-known web TLS ports count.
+    state = getattr(self, "state", None) or {}
+    protocol = (state.get("port_protocols") or {}).get(port)
+    if protocol == "https" or (protocol is None and port in (443, 8443)):
+      meta = state.get("scan_metadata")
+      if meta is not None:
+        meta.setdefault("web_root", {}).setdefault(port, {})["tls"] = True
     findings += self._tls_check_protocol(proto, cipher)
 
     # Pass 1b: SAN parsing and signature check from DER cert
@@ -86,8 +99,8 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     findings += self._tls_check_expiry(raw)
     findings += self._tls_check_default_cn(raw)
 
-    # Pass 4: Heartbleed (CVE-2014-0160)
-    heartbleed = self._tls_check_heartbleed(target, port, raw=raw)
+    # Pass 4: Heartbleed (CVE-2014-0160). RM-164: a memory read, off under roe_strict (version-only).
+    heartbleed = None if getattr(self, "roe_strict", False) else self._tls_check_heartbleed(target, port, raw=raw)
     if heartbleed:
       findings.append(heartbleed)
       # Behavioral version inference: a positive Heartbleed leak proves the
@@ -110,20 +123,44 @@ class _ServiceTlsMixin(_ServiceProbeBase):
         findings.append(_stamp_identity(relabelled, "openssl", "1.0.1f", inferred.cve[0] if inferred.cve else "eol"))
 
     # Pass 5: Downgrade attacks (POODLE / BEAST)
-    findings += self._tls_check_downgrade(target, port)
+    findings += self._tls_check_downgrade(target, port, negotiated=proto)
 
     if not findings:
-      findings.append(Finding(Severity.INFO, f"TLS {proto} {cipher}", "TLS configuration adequate."))
+      findings.append(Finding(Severity.INFO, f"TLS {proto} {title_value(self, cipher)}", "TLS configuration adequate."))
 
     return probe_result(raw_data=raw, findings=findings)
 
-  def _tls_unverified_connect(self, target, port):
-    """Unverified TLS connect to get protocol, cipher, and DER cert."""
+  @staticmethod
+  def _tls_failure_of(exc):
+    """RM-266: a handshake error as {"kind": reset | alert | timeout | other, "detail"}."""
+    detail = f"{type(exc).__name__}: {exc}"[:200]
+    if isinstance(exc, (socket.timeout, TimeoutError)) or "timed out" in str(exc).lower():
+      kind = "timeout"
+    elif isinstance(exc, (ssl.SSLEOFError, ConnectionResetError, BrokenPipeError)):
+      kind = "reset"
+    elif isinstance(exc, ssl.SSLError) and "ALERT" in str(exc).upper():
+      kind = "alert"
+    else:
+      kind = "other"
+    return {"kind": kind, "detail": detail}
+
+  def _tls_unverified_connect(self, target, port, dial_host=None, failure=None):
+    """Unverified TLS connect to get protocol, cipher, and DER cert.
+
+    `dial_host` pins the connection to one address while `target` stays the SNI name.
+    RM-266: a dict passed as `failure` receives the failure kind and detail when no handshake completes; a
+    failure before the handshake (no route, refused, no resolution) is always "other".
+    """
+    handshake = False
     try:
       ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
       ctx.check_hostname = False
       ctx.verify_mode = ssl.CERT_NONE
-      with socket.create_connection((target, port), timeout=self._target_timeout(3)) as sock:
+      # I-288: offer TLS 1.0 and 1.1 too, so a server that accepts nothing newer is still read (OpenSSL 3 needs level 0)
+      ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+      ctx.minimum_version = ssl.TLSVersion.TLSv1
+      with dial_within_budget(dial_host or target, port, self._target_timeout(3)) as sock:
+        handshake = True
         with ctx.wrap_socket(sock, server_hostname=target) as ssock:
           proto = ssock.version()
           cipher_info = ssock.cipher()
@@ -132,7 +169,70 @@ class _ServiceTlsMixin(_ServiceProbeBase):
           return proto, cipher_name, cert_der
     except Exception as e:
       self.P(f"TLS unverified connect failed on {target}:{port}: {e}", color='y')
+      if failure is not None:
+        failure.update(self._tls_failure_of(e) if handshake else {"kind": "other", "detail": f"{type(e).__name__}: {e}"[:200]})
       return None, None, None
+
+  def _tls_https_redirect_to(self, target, port):
+    """RM-266: (http_port, origin) of a probed HTTP port whose first answer redirected to https on `port` at the
+    scanned target or one of its authorized vhosts or the worker's scanned address. Origin is the stored `scheme://host:port` only."""
+    web_root = ((getattr(self, "state", None) or {}).get("scan_metadata") or {}).get("web_root") or {}
+    hosts = {str(h).lower() for h in [target, getattr(self, "target", None), *(getattr(self, "target_vhosts", None) or [])] if h}
+    for http_port, facts in web_root.items():
+      try:
+        parsed = urlparse((facts or {}).get("location") or "")
+        if parsed.scheme == "https" and parsed.hostname in hosts and (parsed.port or 443) == port:
+          return http_port, facts["location"]
+      except ValueError:
+        continue
+    return None
+
+  def _tls_handshake_failure(self, target, port, failure):
+    """RM-266: pass 1 completed no handshake. A port that is HTTPS by evidence (it answers on 443/8443 or as https,
+    or an HTTP port of this worker redirects to it) and fails with a reset, an alert or a timeout gets one INFO
+    finding; anything else, including any failure before the handshake, stays a probe error.
+
+    Owner of the finding: when an IP target has vhosts (RM-165), the vhost TLS pass owns it, because it already
+    sends the vhost as SNI and reports that name in full; the IP probe emits nothing then. Without vhosts the IP
+    probe emits, tentative, with no SNI. One attempt, no retry. Confidence is `firm` only when a real hostname was
+    the SNI and the failure is a reset or timeout on a port with https evidence (protocol or redirect): an alert may
+    be a client-certificate (mTLS) demand, and an unfingerprinted 443/8443 may be anything.
+    """
+    kind = failure.get("kind")
+    redirect = self._tls_https_redirect_to(target, port)
+    protocol = ((getattr(self, "state", None) or {}).get("port_protocols") or {}).get(port)
+    if kind not in ("reset", "alert", "timeout") or not (redirect or protocol == "https" or port in (443, 8443)):
+      return None
+    try:
+      ipaddress.ip_address(target)
+      if getattr(self, "target_vhosts", None):
+        return None
+      sni = None
+    except ValueError:
+      sni = target
+    firm = bool(sni) and kind in ("reset", "timeout") and bool(redirect or protocol == "https")
+    evidence = f"failure: {kind} ({failure['detail']}); SNI hostname: {sni or 'none'}"
+    if redirect:
+      evidence += f"; HTTP port {redirect[0]} redirects to {redirect[1][:200]}"
+    return probe_result(
+      raw_data={"tls_failure": {"kind": kind, "detail": failure["detail"], "sni_hostname": sni}},
+      findings=[Finding(
+        severity=Severity.INFO,
+        title="HTTPS port does not complete a TLS handshake",
+        description=(
+          f"Port {port} looks like HTTPS but no TLS handshake completed: {kind}. "
+          + ("The hostname was sent as SNI. " if sni else
+             "No hostname was available, so no SNI was sent: a server that needs SNI fails the same way. ")
+          + "A server that requires a client certificate (mTLS) also refuses this probe. "
+          "If not, visitors cannot use the site over HTTPS."
+        ),
+        evidence=evidence,
+        remediation="Fix the TLS binding or certificate on this port, or close it and stop redirecting to it.",
+        owasp_id="A05:2021",
+        cwe_id="CWE-16",  # configuration, not the probe's default weakness classes
+        confidence="firm" if firm else "tentative",
+      )],
+    )
 
   def _tls_check_protocol(self, proto, cipher):
     """Flag obsolete TLS/SSL protocols and weak ciphers."""
@@ -154,7 +254,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.HIGH,
         cvss_vector=V.WEAK_CRYPTO_BREAKABLE,
-        title=f"Weak TLS cipher: {cipher}",
+        title=f"Weak TLS cipher: {title_value(self, cipher, 'version')}",
         description=f"Cipher {cipher} is considered cryptographically weak.",
         evidence=f"cipher={cipher}",
         remediation="Disable weak ciphers (RC4, DES, NULL, EXPORT).",
@@ -171,7 +271,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
     findings = []
     try:
       ctx = ssl.create_default_context()
-      with socket.create_connection((target, port), timeout=self._target_timeout(3)) as sock:
+      with dial_within_budget(target, port, self._target_timeout(3)) as sock:
         with ctx.wrap_socket(sock, server_hostname=target) as ssock:
           cert = ssock.getpeercert()
           subj = dict(x[0] for x in cert.get("subject", ()))
@@ -273,7 +373,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       findings.append(Finding(
         severity=Severity.LOW,
         cvss_vector=V.CERT_HYGIENE,
-        title=f"TLS certificate placeholder CN: {cn}",
+        title=f"TLS certificate placeholder CN: {title_value(self, cn)}",
         description="Certificate uses a default/placeholder common name.",
         evidence=f"CN={cn}",
         remediation="Replace with a certificate bearing the correct hostname.",
@@ -316,7 +416,7 @@ class _ServiceTlsMixin(_ServiceProbeBase):
         findings.append(Finding(
           severity=Severity.MEDIUM,
           cvss_vector=V.WEAK_TRANSPORT,
-          title=f"TLS certificate signed with weak algorithm: {algo_name}",
+          title=f"TLS certificate signed with weak algorithm: {title_value(self, algo_name, 'version')}",
           description=f"The certificate uses {algo_name} for its signature, which is cryptographically weak.",
           evidence=f"signature_algorithm={algo_name}",
           remediation="Replace with a certificate using SHA-256 or stronger.",
@@ -590,77 +690,81 @@ class _ServiceTlsMixin(_ServiceProbeBase):
       pass
     return None
 
-  def _tls_check_downgrade(self, target, port):
-    """Test for TLS downgrade vulnerabilities (POODLE, BEAST).
+  def _tls_legacy_handshake(self, target, port, version):
+    """One handshake pinned to `version` (I-288). Returns (negotiated, cipher), or None when the server refuses it or
+    this client cannot offer it. Security level 0: OpenSSL 3 forbids TLS 1.0/1.1 at its default level, so a context
+    without it raises NO_PROTOCOLS_AVAILABLE before any ClientHello is sent."""
+    try:
+      ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+      ctx.check_hostname = False
+      ctx.verify_mode = ssl.CERT_NONE
+      ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+      ctx.minimum_version = ctx.maximum_version = version
+    except (ssl.SSLError, ValueError) as exc:
+      self.P(f"TLS {version.name} not tested on {target}:{port}: this client cannot offer it ({exc})", color='y')
+      return None
+    try:
+      with dial_within_budget(target, port, self._target_timeout(3)) as sock:
+        with ctx.wrap_socket(sock, server_hostname=target) as tls_sock:
+          cipher_info = tls_sock.cipher()
+          return tls_sock.version(), (cipher_info[0] if cipher_info else "")
+    except ssl.SSLError as exc:
+      if "NO_PROTOCOLS_AVAILABLE" in str(exc):
+        self.P(f"TLS {version.name} not tested on {target}:{port}: this client cannot offer it", color='y')
+      return None
+    except OSError:
+      return None
 
+  def _tls_check_downgrade(self, target, port, negotiated=None):
+    """Legacy protocol versions the server still accepts (SSLv3 POODLE, TLS 1.0 BEAST, TLS 1.0/1.1 obsolete).
+
+    `negotiated`: the version the default handshake reached; `_tls_check_protocol` already reported it.
     Returns list of findings.
     """
     findings = []
 
     # --- POODLE: Test SSLv3 acceptance ---
-    try:
-      ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-      ctx.check_hostname = False
-      ctx.verify_mode = ssl.CERT_NONE
-      ctx.maximum_version = ssl.TLSVersion.SSLv3
-      ctx.minimum_version = ssl.TLSVersion.SSLv3
-      sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-      sock.settimeout(self._target_timeout(3))
-      sock.connect((target, port))
-      tls_sock = ctx.wrap_socket(sock, server_hostname=target)
-      negotiated = tls_sock.version()
-      tls_sock.close()
-      if negotiated and "SSL" in negotiated:
+    accepted = ssl.HAS_SSLv3 and self._tls_legacy_handshake(target, port, ssl.TLSVersion.SSLv3)
+    if accepted and accepted[0] and "SSL" in accepted[0]:
+      findings.append(Finding(
+        severity=Severity.LOW,
+        cvss_vector=V.SSLV3_POODLE,
+        title="Server accepts SSLv3 — vulnerable to POODLE (CVE-2014-3566)",
+        cve=("CVE-2014-3566",),
+        **probe_cve_fields("CVE-2014-3566"),
+        description=f"TLS on {target}:{port} accepts SSLv3 connections. "
+                    "The POODLE attack allows decrypting SSLv3 traffic using CBC cipher padding oracles.",
+        evidence=f"Negotiated {accepted[0]} when SSLv3 was forced.",
+        remediation="Disable SSLv3 entirely on the server.",
+        owasp_id="A02:2021",
+        cwe_id="CWE-757",
+        confidence="certain",
+      ))
+
+    # --- TLS 1.0 and 1.1 accepted (VT-PFA F-04: per SNI name); TLS 1.0 with a CBC cipher is BEAST ---
+    for version, label in ((ssl.TLSVersion.TLSv1, "TLSv1"), (ssl.TLSVersion.TLSv1_1, "TLSv1.1")):
+      accepted = self._tls_legacy_handshake(target, port, version)
+      if not accepted or accepted[0] != label:
+        continue
+      cipher_name = accepted[1]
+      if negotiated != label:
+        findings += [f for f in self._tls_check_protocol(label, cipher_name) if f.title.startswith("Obsolete")]
+      # TLS 1.0 has no AEAD suites: every suite but RC4 and NULL is CBC (OpenSSL names omit "CBC").
+      if label == "TLSv1" and cipher_name and not any(w in cipher_name.upper() for w in ("RC4", "NULL")):
         findings.append(Finding(
-          severity=Severity.LOW,
-          cvss_vector=V.SSLV3_POODLE,
-          title="Server accepts SSLv3 — vulnerable to POODLE (CVE-2014-3566)",
-          cve=("CVE-2014-3566",),
-          **probe_cve_fields("CVE-2014-3566"),
-          description=f"TLS on {target}:{port} accepts SSLv3 connections. "
-                      "The POODLE attack allows decrypting SSLv3 traffic using CBC cipher padding oracles.",
-          evidence=f"Negotiated {negotiated} when SSLv3 was forced.",
-          remediation="Disable SSLv3 entirely on the server.",
+          severity=Severity.MEDIUM,
+          cvss_vector=V.WEAK_TRANSPORT,
+          title="TLS 1.0 with CBC cipher — BEAST risk (CVE-2011-3389)",
+          cve=("CVE-2011-3389",),
+          **probe_cve_fields("CVE-2011-3389"),
+          description=f"TLS on {target}:{port} accepts TLS 1.0 with CBC-mode cipher '{cipher_name}'. "
+                      "The BEAST attack exploits predictable IVs in TLS 1.0 CBC mode.",
+          evidence=f"Negotiated {label} with cipher {cipher_name}.",
+          remediation="Disable TLS 1.0 or ensure only non-CBC ciphers are used with TLS 1.0.",
           owasp_id="A02:2021",
-          cwe_id="CWE-757",
+          cwe_id="CWE-327",
           confidence="certain",
         ))
-    except (ssl.SSLError, OSError):
-      pass  # SSLv3 rejected or not available in runtime — good
-
-    # --- BEAST: Test TLS 1.0 with CBC cipher ---
-    try:
-      ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-      ctx.check_hostname = False
-      ctx.verify_mode = ssl.CERT_NONE
-      ctx.maximum_version = ssl.TLSVersion.TLSv1
-      ctx.minimum_version = ssl.TLSVersion.TLSv1
-      sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-      sock.settimeout(self._target_timeout(3))
-      sock.connect((target, port))
-      tls_sock = ctx.wrap_socket(sock, server_hostname=target)
-      negotiated = tls_sock.version()
-      cipher_info = tls_sock.cipher()
-      tls_sock.close()
-      if negotiated and cipher_info:
-        cipher_name = cipher_info[0] if cipher_info else ""
-        if "CBC" in cipher_name.upper():
-          findings.append(Finding(
-            severity=Severity.MEDIUM,
-            cvss_vector=V.WEAK_TRANSPORT,
-            title="TLS 1.0 with CBC cipher — BEAST risk (CVE-2011-3389)",
-            cve=("CVE-2011-3389",),
-            **probe_cve_fields("CVE-2011-3389"),
-            description=f"TLS on {target}:{port} accepts TLS 1.0 with CBC-mode cipher '{cipher_name}'. "
-                        "The BEAST attack exploits predictable IVs in TLS 1.0 CBC mode.",
-            evidence=f"Negotiated {negotiated} with cipher {cipher_name}.",
-            remediation="Disable TLS 1.0 or ensure only non-CBC ciphers are used with TLS 1.0.",
-            owasp_id="A02:2021",
-            cwe_id="CWE-327",
-            confidence="certain",
-          ))
-    except (ssl.SSLError, OSError):
-      pass  # TLS 1.0 rejected — good
 
     return findings
 

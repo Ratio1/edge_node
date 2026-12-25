@@ -1,7 +1,11 @@
 import copy
 import unittest
 from collections import defaultdict
+from unittest.mock import Mock, patch
 
+from extensions.business.container_apps.container_utils import CSTORE_AUTH_ENV_KEYS
+from extensions.business.container_apps.runner_security import edge_networking_enabled
+from extensions.business.deeploy import deeploy_mixin
 from extensions.business.deeploy.deeploy_const import DEEPLOY_KEYS
 from extensions.business.deeploy.tests.support import InputsStub, make_deeploy_plugin
 
@@ -167,6 +171,43 @@ class DeeployCspEscrowReconciliationTests(unittest.TestCase):
     self.assertLess(self.events.index("stage"), self.events.index("delete"))
     self.assertLess(self.events.index("stage"), self.events.index("deploy"))
     self.assertTrue(any(call["owner"] is None for call in online_calls))
+
+  def test_csp_replay_keeps_cstore_enabled_and_preserves_exact_auth_presence(self):
+    auth_key = "R1EN_CSTORE_AUTH_SECRET"
+    synthetic = "synthetic-saved-value"
+    self.plugin._get_online_apps = lambda **kwargs: {"node1": {"app1": {"owner": "0xOld"}}}
+    deploy = Mock(return_value=({}, "pending", {}, None))
+    self.plugin.check_and_deploy_pipelines = deploy
+    for existing in ({}, {auth_key: synthetic}):
+      with self.subTest(saved_binding=bool(existing)):
+        pipeline = self._pipeline()
+        saved = pipeline["PLUGINS"][0]["INSTANCES"][0]
+        # A partial pre-version policy already exposed CStore with precisely these auth fields.
+        saved.update(CSTORE_ENABLED=True, ENV=existing)
+        self._install_pipeline(pipeline)
+        self.plugin._discover_plugin_instances = lambda **kwargs: [{
+          "app_id": "app1", "instance_id": "inst1", "plugin_signature": "CONTAINER_APP_RUNNER",
+          "plugin_instance": {"instance_conf": copy.deepcopy(saved)}, "NODE": "node1",
+        }]
+        with patch.object(deeploy_mixin, "token_urlsafe", return_value="synthetic-fresh-value") as generate:
+          result = self.plugin._reconcile_csp_escrow_job_owner(10, "0xOld", "0xNew")
+
+        self.assertEqual(result[DEEPLOY_KEYS.STATUS], "node_update_delivered")
+        generate.assert_not_called()  # An owner transfer is a replay of saved permissions.
+        staged = self.staged[-1]
+        public = staged["pipeline"]["PLUGINS"][0]["INSTANCES"][0]
+        delivered = deploy.call_args.kwargs["prepared_pipeline_configs"]["node1"]["PLUGINS"][0]["INSTANCES"][0]
+        self.assertIs(public["CSTORE_ENABLED"], True)
+        self.assertTrue(edge_networking_enabled(public))
+        self.assertEqual(set(public.get("ENV", {})).intersection(CSTORE_AUTH_ENV_KEYS), set(existing))
+        self.assertEqual(delivered, public)
+        self.assertIs(self.committed[-1], staged)
+        if existing:
+          self.assertEqual(public["ENV"][auth_key], deeploy_mixin.DEEPLOY_DAUTH_SECRET_PLACEHOLDER)
+          grant = staged["secret_bundle"]["job_secrets"]["PLUGINS"][0]["INSTANCES"][0]["ENV"]
+          self.assertEqual(grant, existing)
+        else:
+          self.assertEqual(staged["secret_bundle"]["job_secrets"], {})
 
   def test_reconcile_is_idempotent_when_pipeline_and_live_owner_are_current(self):
     """

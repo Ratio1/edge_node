@@ -63,7 +63,7 @@ class ApiAuthProbes(ProbeBase):
 
   # ── helpers ────────────────────────────────────────────────────────
 
-  def _obtain_token(self, *, consume_budget: bool = True):
+  def _obtain_token(self, *, rollback: bool = False):
     """Return (token, raw_payload) from token_path or configured bearer session."""
     tok = self.target_config.api_security.token_endpoints
     session = self.auth.primary_session
@@ -72,18 +72,24 @@ class ApiAuthProbes(ProbeBase):
     if not tok.token_path:
       token = self._configured_session_bearer_token(session)
       return (token, {"source": "configured_bearer_token"}) if token else (None, None)
-    if consume_budget and not self.budget():
-      return None, None
     url = self.target_url + tok.token_path
     method = (getattr(tok, "token_request_method", "POST") or "POST").upper()
     body = dict(getattr(tok, "token_request_body", {}) or {})
-    self.safety.throttle()
+    if self.credential_attempts == "auth_only":
+      # RM-164: the supplied issuer's authentication, at most once per scan per worker and by POST only.
+      cached = getattr(self, "_issued_token", None)
+      if cached is not None or method != "POST":
+        return cached or (None, None)
+      self._issued_token = (None, None)
     try:
       req = getattr(session, method.lower(), session.post)
-      if method in ("GET", "DELETE"):
-        resp = req(url, params=body, timeout=10)
-      else:
-        resp = req(url, json=body if body else None, timeout=10)
+      # A rollback re-issues the token even on an exhausted budget.
+      extra = {"budget_exempt": True} if rollback else {}
+      with self.issuer_login(tok.token_path):
+        if method in ("GET", "DELETE"):
+          resp = req(url, params=body, timeout=10, **extra)
+        else:
+          resp = req(url, json=body if body else None, timeout=10, **extra)
     except requests.RequestException:
       return None, None
     if resp.status_code >= 400:
@@ -95,6 +101,8 @@ class ApiAuthProbes(ProbeBase):
     field = (getattr(tok, "token_response_field", "") or "").strip()
     token = data.get(field) if field else None
     token = token or data.get("token") or data.get("access_token") or data.get("jwt") or ""
+    if self.credential_attempts == "auth_only":
+      self._issued_token = (token, data)
     return token, data
 
   def _auth_descriptor(self):
@@ -150,9 +158,9 @@ class ApiAuthProbes(ProbeBase):
     forged = _forge_jwt({"alg": "none", "typ": "JWT"}, forged_payload)
 
     url = self.target_url + tok.protected_path
-    if not self.budget():
+    if not self.budget_available(2):
+      self.emit_inconclusive("PT-OAPI2-01", title, owasp, "budget_exhausted")
       return
-    self.safety.throttle()
     session = self.auth.make_anonymous_session()
     try:
       # Baseline: the real token must reach the protected path first, else a
@@ -165,9 +173,6 @@ class ApiAuthProbes(ProbeBase):
       if not self.response_reached(baseline):
         self.emit_endpoint_denied("PT-OAPI2-01")
         return
-      if not self.budget():
-        return
-      self.safety.throttle()
       resp = session.get(
         url, headers=self._auth_headers_for_token(forged),
         timeout=10,
@@ -254,7 +259,7 @@ class ApiAuthProbes(ProbeBase):
           "PT-OAPI2-02", title,
           "HIGH", owasp, ["CWE-327", "CWE-521"],
           [f"weak_secret_was=<redacted:len={len(secret)}>",
-           f"token_prefix={real_token[:8]}",
+           f"token_len={len(real_token)}",
            "verification=local_HS256_compare"],
           remediation=(
             "Rotate the JWT signing secret to a high-entropy value (≥32 "
@@ -266,7 +271,7 @@ class ApiAuthProbes(ProbeBase):
     self.emit_clean(
       "PT-OAPI2-02", title, owasp,
       [f"candidates_tested={len(candidates)}",
-       f"token_prefix={real_token[:8]}"],
+       f"token_len={len(real_token)}"],
     )
 
   # ── PT-OAPI2-03 — Logout doesn't invalidate (STATEFUL) ───────────
@@ -304,11 +309,10 @@ class ApiAuthProbes(ProbeBase):
       return t
 
     def mutate(base):
-      if not self.budget():
+      if not self.budget_available():
         no_mutation_reason[0] = "budget_exhausted"
         return False
       url = self.target_url + tok.logout_path
-      self.safety.throttle()
       session = self.auth.make_anonymous_session()
       try:
         resp = session.post(
@@ -325,8 +329,6 @@ class ApiAuthProbes(ProbeBase):
       return accepted
 
     def verify(base):
-      if not self.budget():
-        raise RuntimeError("budget_exhausted")
       url = self.target_url + tok.protected_path
       session = self.auth.make_anonymous_session()
       try:
@@ -342,7 +344,7 @@ class ApiAuthProbes(ProbeBase):
       return resp.status_code < 400
 
     def revert(base):
-      fresh_token, _ = self._obtain_token(consume_budget=False)
+      fresh_token, _ = self._obtain_token(rollback=True)
       return bool(fresh_token)
 
     self.run_stateful(

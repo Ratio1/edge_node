@@ -5,7 +5,7 @@ protobuf
 ngrok
 openai
 sqlfluff
-pypdf
+pypdf>=7
 python-docx
 pdfplumber
 docker
@@ -13,8 +13,14 @@ aiofiles
 paramiko
 datasets
 
-# urllib3 2.x caps decoded output at the requested read size, which is what
-# bounds a compressed response to a small factor of RESPONSE_BODY_MAX_BYTES in
-# the response-fingerprint path. 1.x has no such buffer, so a downgrade would
-# silently reopen decompression amplification with no test failing (RM-065).
-urllib3>=2.0
+# Floor 2.6.0 (RM-273 3c): from 2.0 a streamed read(amt) caps decoded output at the requested size, but only 2.6.0
+# stops a read(amt) from decompressing a whole chunk. The graybox capped read and the response-fingerprint path
+# need it; 1.x has no such buffer, so a downgrade would silently reopen decompression amplification (RM-065).
+urllib3>=2.6.0
+# RM-338: PDF digital-signature check on agreement and report uploads (integrity only, no trust chain).
+# 0.25.1 is the newest pyHanko that takes cryptography==42.0.7, which naeural-core pins; 0.26 and later need 43.0.3
+# or newer and make these requirements unsolvable. Raise it (0.38.2 was tested) only when naeural-core lifts that pin.
+pyhanko==0.25.1
+# RM-335: keccak256 for the attestation v2 body hash (attestation_v2/body.py); eth-hash needs a backend, pycryptodome here.
+eth-utils
+eth-hash[pycryptodome]

@@ -15,18 +15,42 @@ plugin to provide a complete decentralized authentication solution.
 """
 
 import hashlib
+import json
+import re
+from base64 import urlsafe_b64encode
 # A private download folder for the helper-thread read of an old-style document (see _load_legacy_pipeline).
 import tempfile
 # Old-style pipeline documents are read on a helper thread (see _load_legacy_pipeline), so a
 # slow or missing R1FS document no longer holds the single dAuth request thread.
 import threading
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from naeural_core.constants import CONST_ADMIN_PIPELINE_NAME
+from .dauth_grants import (
+  DAUTH_TUNNEL_KEY,
+  MQTT_JWT_SIGNING_KEY,
+  MQTT_JWT_TTL,
+  NODE_CREDENTIAL_KEYS,
+  ORACLE_CREDENTIAL_KEYS,
+  SHARED_CREDENTIAL_KEYS,
+  STOCK_CREDENTIAL_KEYS,
+)
 from .dauth_registry import (
   DAUTH_SECRET_PIPELINE_CID_KEY,
   dauth_registry_write_kwargs,
 )
-from ratio1.const.base import dAuth
+# BCctbase names the sender fields of a signed request, which a refusal line reports.
+from ratio1.const.base import BCct, BCctbase, dAuth
+# The SDK engine class holds this process's oracle-only secret in memory; dAuth hands it to oracles.
+from ratio1.bc.base import BaseBlockEngine
 from extensions.business.deeploy.deployment_operations import replacement_license_binding, replacement_paid_slots
+from extensions.business.deeploy.r1db_tunnel_rotation import R1DB_SCOPED_PIPELINES, saved_r1db_tunnel_slots
+from extensions.utils.per_node_config import PER_NODE_CONFIG_KEYS
+# dAuth reads both deployment-copy formats without multiple downloads.
+from extensions.business.deeploy.r1fs_documents import read_r1fs_document
+from extensions.utils.runtime_dauth import runtime_dauth_credentials
 
 
 DAUTH_JOB_SECRETS_CSTORE_HKEY = "DAUTH_JOB_SECRETS"
@@ -36,6 +60,20 @@ DAUTH_SECRET_REQUEST_MAX_AGE_SECONDS = 120
 DAUTH_SECRET_REVEAL_ACTION = "reveal_job_secrets"
 DAUTH_VIEW_SECRETS_PERMISSION = 1 << 4
 DEEPLOY_WALLET_MESSAGE_PREFIX = "Please sign this message for Deeploy: "
+# The P-256 group order. Some crypto backends accept larger integers than the configured scalar format allows.
+_P256_ORDER = int("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16)
+_MQTT_JWT_DEFAULT_TTL = 60
+_MQTT_JWT_HEADER = urlsafe_b64encode(b'{"alg":"ES256","typ":"JWT"}').rstrip(b"=")
+_MQTT_JWT_KEY_CAPABILITY = getattr(dAuth, "DAUTH_SENDER_MQTT_JWT_KEY", "sender_mqtt_jwt_key")
+_MQTT_RENEWAL = getattr(dAuth, "DAUTH_MQTT_RENEWAL", "mqtt_renewal")  # Older SDKs lack this wire constant.
+# A metadata override must not redirect the broker account or change its transport trust settings.
+DAUTH_BROKER_PROFILE_KEYS = frozenset({
+  "EE_MQTT_HOST", "EE_MQTT_HOSTS", "EE_MQTT_HOST_SEED", "EE_MQTT_USER", "EE_MQTT_PORT",
+  "EE_MQTT_CERT", "EE_MQTT_SECURED", "EE_MQTT_SUBTOPIC",
+  # Standalone SDK sessions also read these operator-provisioned aliases.
+  "EE_HOSTNAME", "EE_HOST", "EE_USERNAME", "EE_USER", "EE_PASSWORD", "EE_PASS", "EE_PWD", "EE_PORT",
+  "EE_CERT_PATH", "EE_SECURED", "EE_SUBTOPIC",
+})
 
 
 def version_to_int(version):
@@ -51,6 +89,60 @@ def version_to_int(version):
     except:
       pass
   return val
+
+def dauth_request_label(body):
+  """
+  Say who a dAuth request names as its sender and which job it is about, for a log line.
+
+  A refusal line of a secrets endpoint carries this label, so the log shows which node asked
+  for which job. Before, the line had only the source address and the reason, and a refused
+  node behind a shared address could not be told from another.
+
+  Parameters
+  ----------
+  body : dict
+    The request body. Anything else, and a body without the fields, gives ``None`` values.
+
+  Returns
+  -------
+  str
+    ``sender <node address> ETH <ETH address> job <job id>``, each value as its ``repr`` cut
+    to 60, 50 and 40 characters.
+
+  Notes
+  -----
+  The values are what the request says, read before or after its signature is checked: for a
+  request refused over its signature they are a claim, not a verified identity. They are
+  written as ``repr``, so a line break in a value cannot start a log line of its own, and
+  cut, so a value cannot grow the line. Only these three fields are read: never a secret
+  value, a configuration or an error text.
+
+  Examples
+  --------
+  >>> dauth_request_label({"EE_SENDER": "0xai_Node", "EE_ETH_SENDER": "0xE7h", "job_id": 7})
+  "sender '0xai_Node' ETH '0xE7h' job 7"
+  >>> dauth_request_label(None)
+  'sender None ETH None job None'
+  """
+  # A body that is not a dictionary names nothing: the label then says None three times.
+  fields = body if isinstance(body, dict) else {}
+  # repr() escapes line breaks and the precision cuts each value: the request controls this text.
+  return "sender {!r:.60} ETH {!r:.50} job {!r:.40}".format(
+    fields.get(BCctbase.SENDER), fields.get(BCctbase.ETH_SENDER), fields.get("job_id"),
+  )
+
+
+class DauthRefused(ValueError):
+  """
+  A request dAuth refuses as its verdict on the requester.
+
+  Raised where a correctly signed request is refused because of who asks: a revoked key, a node
+  that is not in the job's placement or in the revision's plan, a revoked secret revision. It
+  is a ``ValueError``, so every handler that treats a ``ValueError`` as a final answer still
+  does; the type only lets the endpoint log such a refusal in yellow and keep red for what it
+  could not judge (a bad signature, a missing or inconsistent record, a failed dependency).
+  """
+
 
 class _DotDict(dict):
   __getattr__ = dict.__getitem__
@@ -71,6 +163,11 @@ class VersionCheckData(_DotDict):
 ### START OF MIXIN ###
 
 class _DauthMixin(object):
+
+  # A non-issuing plugin has no signing key. Only the admin issuer initializes this state.
+  _mqtt_jwt_private_key = None
+  _mqtt_jwt_key_invalid = False
+  _mqtt_jwt_ttl_minutes = _MQTT_JWT_DEFAULT_TTL
 
   def __init__(self):
     super(_DauthMixin, self).__init__()    
@@ -103,11 +200,39 @@ class _DauthMixin(object):
     sender_sdk_version : str
   ):
     """
-    Check the version of the node that is sending the request.
-    Returns `None` if all ok and a message if there is a problem.
-    
-    
-    """    
+    Check the versions a dAuth requester declares.
+
+    Classify the request using the declared components. An Edge sender can lag
+    this seed by up to nine builds. Standalone SDK clients declare only the SDK version.
+
+    Parameters
+    ----------
+    sender_app_version : str
+      The app (edge node) version the requester declares; None for an SDK client.
+    sender_core_version : str
+      The core version the requester declares; None for an SDK client.
+    sender_sdk_version : str
+      The SDK version the requester declares.
+
+    Returns
+    -------
+    VersionCheckData
+      `result` (False when the request must be refused), `message` (notes and warnings; for a
+      refusal it starts with the reason) and `requester_type`.
+
+    Notes
+    -----
+    Version comparisons use the existing weighted major, minor and build numbers.
+    Identity verification and authorization take place on the regular request path.
+
+    Examples
+    --------
+    >>> self.ee_ver, self.ee_core_ver, self.ee_sdk_ver = "2.10.861", "7.7.365", "3.5.74"
+    >>> self.version_check("2.10.852", "7.7.365", "3.5.74").result
+    True
+    >>> self.version_check("2.10.851", "7.7.365", "3.5.74").result
+    False
+    """
     #
     output = VersionCheckData(result=True, message="")
     dAuthCt = self.const.BASE_CT.dAuth
@@ -164,9 +289,44 @@ class _DauthMixin(object):
     dauth_data : dict = None,
   ):
     """
-    Check if the node address is allowed to request authentication data. A revoked
-    requester is also named in `dauth_data[dAuth.DAUTH_REVOKED]`, which tells the node
-    to replace its key.
+    Check if the node address is allowed to request authentication data.
+
+    A requester is allowed when its version check passed, its key is not revoked and the
+    chain says it holds a license. A revoked requester is also named in
+    `dauth_data[dAuth.DAUTH_REVOKED]`, which tells the node to replace its key. The license
+    answer comes through `_is_dauth_requester_licensed`, which reuses a recent "not
+    licensed" verdict instead of making one on-chain call per refused request.
+
+    Parameters
+    ----------
+    node_address : str
+      The requester's internal node address (the key that signed the request).
+    node_address_eth : str
+      The ETH address derived from that key.
+    version_check_data : VersionCheckData
+      The verdict of `version_check` for this request.
+    body : dict, optional
+      The request body; a revoked requester's declared versions and alias are recorded from it.
+    dauth_data : dict, optional
+      The `auth` part of the answer; receives `dAuth.DAUTH_REVOKED` for a revoked requester.
+
+    Returns
+    -------
+    tuple
+      `(allowed, message)`: `allowed` is True, False for a verdict (version, revoked key, no
+      license) or None when the check itself failed; `message` says why, as text for the
+      answer's error field.
+
+    Notes
+    -----
+    An exception in the revocation check or in the license lookup refuses the request with
+    the exception text in `message`; it is never treated as "allowed". None and False are
+    both falsy, so a caller that tests `not allowed` refuses in both cases.
+
+    Examples
+    --------
+    >>> self.check_if_node_allowed("0xai_A...", "0xUnlinked", version_check_data)
+    (False, 'node 0xUnlinked not allowed on mainnet')
     """
     self.Pd(f"Checking if node {node_address} (ETH: {node_address_eth}) is allowed")
     msg = ""
@@ -182,17 +342,56 @@ class _DauthMixin(object):
         )
         if revoked and dauth_data is not None:
           dauth_data[self.const.BASE_CT.dAuth.DAUTH_REVOKED] = node_address
-        result = not revoked and self.bc.is_node_licensed(node_address_eth=node_address_eth)
+        # The license answer of a requester that is not revoked comes through the short memo of
+        # "not licensed" verdicts: a node that keeps asking costs one on-chain call per 300 s.
+        result = not revoked and self._is_dauth_requester_licensed(node_address_eth)
         str_allowed = "allowed" if result else "not allowed"
         msg = f"{version_check_data.requester_type} {node_address_eth} {str_allowed} on {self.evm_network}"
       except Exception as e:
-        result = False
+        # None, not False: the request is refused all the same, but this is a check that failed
+        # on this server and not a verdict on the node, so its refusal line stays red.
+        result = None
         msg = "Error checking if node is allowed ({} on {}): {} ".format(
           node_address_eth, self.evm_network, e
         )
     return result, msg
 
   def _verify_signed_dauth_body(self, body, endpoint, log_hash_sign_fails=True):
+    """
+    Check who signed a dAuth request and that the signer is not revoked.
+
+    The sender's ETH address in the body must be the one derived from its node address, the
+    signature must be valid, and the signing key must not be on the denylist of revoked keys.
+
+    Parameters
+    ----------
+    body : dict
+      The request body, with the sender's node address, its ETH address and the signature.
+    endpoint : str
+      The endpoint name, recorded with a revoked sender's try.
+    log_hash_sign_fails : bool
+      Passed to the signature check: whether it logs a hash or signature failure itself.
+
+    Returns
+    -------
+    tuple
+      `(requester, requester_eth)`: the verified node address and its ETH address.
+
+    Raises
+    ------
+    ValueError
+      When the body is not a dict, a sender field is missing, the ETH address does not match
+      the node address, or the signature is invalid.
+    DauthRefused
+      When the signer's key is revoked: a verdict on the requester, also a ``ValueError``.
+    RuntimeError
+      When the denylist of revoked keys is not loaded.
+
+    Examples
+    --------
+    >>> self._verify_signed_dauth_body(body, endpoint="get_secrets")
+    ('0xai_A...', '0x37379B80c7657620E5631832c4437B51D67A88cB')
+    """
     if not isinstance(body, dict):
       raise ValueError("Invalid request body.")
 
@@ -217,7 +416,8 @@ class _DauthMixin(object):
     if self._is_dauth_node_revoked(
       endpoint=endpoint, node_address=requester, body=body,
     ):
-      raise ValueError(f"Sender {requester_eth} not allowed on {self.evm_network}.")
+      # A verdict on the requester (its key is revoked): typed, so the endpoint logs it in yellow.
+      raise DauthRefused(f"Sender {requester_eth} not allowed on {self.evm_network}.")
     return requester, requester_eth
 
   def _is_protocol_oracle_eth(self, node_address_eth):
@@ -320,7 +520,8 @@ class _DauthMixin(object):
       return None, None
     # Read within the 10 s timeout and without pinning: this node does not need its own pin of
     # the document, because the writer and the relays keep theirs.
-    return cid, self.r1fs.get_json(cid, timeout=10, pin=False, show_logs=False)
+    # Try the locally held key and the historical default in the same fetch.
+    return cid, read_r1fs_document(self.r1fs, cid, timeout=10, pin=False)
 
   def _load_dauth_job_pipeline(self, job_id):
     _, pipeline = self._load_dauth_job_pipeline_record(job_id)
@@ -412,11 +613,20 @@ class _DauthMixin(object):
         reader on the node. Any read error, or a result that is not a dict, is recorded as
         unavailable; either way the next read is allowed 30 s after this one ended.
 
+        Parameters
+        ----------
+        None
+
         Returns
         -------
         None
           The result is stored in ``cache[cid]`` as ``(retry_at, document)``, where
           ``document`` is the dict that was read or None.
+
+        Notes
+        -----
+        The private download supports both legacy and protected copies by
+        trying the applicable passphrases locally. Pinning is disabled.
 
         Examples
         --------
@@ -431,7 +641,8 @@ class _DauthMixin(object):
           with tempfile.TemporaryDirectory() as folder:
             # Bounded like the other dAuth reads by the 10 s timeout, and without pinning: this node
             # does not need its own pin of the document, because the writer and the relays keep theirs.
-            doc = self.r1fs.get_json(cid, local_folder=folder, timeout=10, pin=False, show_logs=False)
+            # Both formats work with the same private download and local key attempts.
+            doc = read_r1fs_document(self.r1fs, cid, local_folder=folder, timeout=10, pin=False)
         except Exception:
           # Any read error means "not available"; it is retried after the delay below.
           doc = None
@@ -693,6 +904,13 @@ class _DauthMixin(object):
       raise ValueError("Persisted pipeline changed or is unavailable.")
     if prior_pipeline.get("DEEPLOY_SPECS", {}).get("secret_revision"):
       raise ValueError("Versioned jobs require lifecycle secret reconciliation.")
+    if self._plugins_have_cockroachdb_instance(prior_pipeline.get("PLUGINS")):
+      slots = saved_r1db_tunnel_slots(self._saved_r1db_allocation(prior_pipeline))
+      if slots:
+        scope = dict(job_id=job_id, app_id=prior_pipeline.get("NAME"), owner=prior_pipeline.get("OWNER"),
+                     network=self.evm_network, previous_pipeline_cid=pipeline_cid, coordinator=requester,
+                     previous_revision=prior_pipeline.get("DEEPLOY_SPECS", {}).get("revision", 0))
+        self._failed_r1db_tunnel_fences(scope, slots, {})  # A legacy writer cannot republish an already-fenced slot.
     configs = body.get("pipeline_configs")
     if not isinstance(configs, dict) or not configs:
       raise ValueError("Target pipeline configs are required.")
@@ -714,7 +932,7 @@ class _DauthMixin(object):
       prior_bundle = self._load_current_dauth_secret_bundle(job_id, pipeline_cid, prior_pipeline)
     configs, bundle = self._redact_pipeline_configs_and_build_secret_bundle(
       job_id, configs, prior_bundle, prior_pipeline=prior_pipeline,
-      current_identity_aliases=aliases,
+      current_identity_aliases=aliases, issue_cstore_auth=False,  # Custody accepts already-authorized runner values.
     )
     if self._get_pipeline_from_cstore(job_id) != pipeline_cid:
       raise ValueError("Persisted pipeline changed during secret reconciliation.")
@@ -765,9 +983,12 @@ class _DauthMixin(object):
 
     Raises
     ------
+    DauthRefused
+      When the requester is not one of the nodes that run the pipeline: a verdict on the
+      requester, also a ``ValueError``.
     ValueError
       When the job has no raw-CID pointer, the pipeline is versioned or belongs to
-      another job, the requester does not run it, the stored bundle is missing,
+      another job, the stored bundle is missing,
       versioned, deleted or revoked, or does not match the job or the CID, a
       pre-CID bundle cannot be bound to the current placeholders or stored, or the
       pointer changed while the bundle was being bound.
@@ -793,7 +1014,8 @@ class _DauthMixin(object):
       raise ValueError("Secret revision is required for this pipeline.")
     nodes = [self._normalize_node_address_for_compare(node) for node in self._pipeline_runner_nodes(pipeline)]
     if self._normalize_node_address_for_compare(requester) not in nodes:
-      raise ValueError("Sender is not running the existing job.")
+      # A verdict on the requester (not in the job's placement), not a fault of this server.
+      raise DauthRefused("Sender is not running the existing job.")
     bundle = self._load_current_dauth_secret_bundle(
       job_id, pipeline_cid, pipeline, require_unversioned=True,
     )
@@ -833,19 +1055,57 @@ class _DauthMixin(object):
     return result
 
   def _load_revision_runner_secret_bundle(self, job_id, revision, requester):
-    """Authorize one exact immutable revision without a current-bundle fallback."""
+    """
+    Authorize one exact immutable revision without a current-bundle fallback.
+
+    Reads the stored record of the job's secret revision and returns it to a requester that
+    the revision's plan names. Nothing else is tried when the record is missing: the job's
+    current bundle is never served in its place.
+
+    Parameters
+    ----------
+    job_id : str
+      The normalized Deeploy job ID.
+    revision : str
+      The secret revision the request names.
+    requester : str
+      The verified node address that signed the request.
+
+    Returns
+    -------
+    dict
+      The revision record without its `pipelines` plan.
+
+    Raises
+    ------
+    DauthRefused
+      When the revision was revoked, or the requester is not in the revision's plan: verdicts
+      on the request, also ``ValueError``.
+    ValueError
+      When no revision is given, or the stored record is not a dict, names another job or
+      revision, or has no plan.
+    RuntimeError
+      When this server holds no record for the revision (the requester may retry).
+
+    Examples
+    --------
+    >>> self._load_revision_runner_secret_bundle("7", "op:deploy", "0xai_RunnerNodeAddress")
+    {'job_id': '7', 'revision': 'op:deploy', 'job_secrets': {...}, 'pipeline_cid': 'Qm...'}
+    """
     if not isinstance(revision, str) or not revision.strip():
       raise ValueError("Secret revision is required.")
     revision = revision.strip()
     key = "{}|{}".format(job_id, revision)
     revoked_key = key + "|revoked"
     if self.chainstore_hget(hkey=DAUTH_JOB_SECRET_REVISIONS_CSTORE_HKEY, key=revoked_key):
-      raise ValueError("dAuth secret revision has been revoked.")
+      # A verdict on the request (the revision was revoked on purpose), not a fault of this server.
+      raise DauthRefused("dAuth secret revision has been revoked.")
     secret_bundle = self.chainstore_hget(
       hkey=DAUTH_JOB_SECRET_REVISIONS_CSTORE_HKEY, key=key,
     )
     if isinstance(secret_bundle, dict) and secret_bundle.get("revoked"):
-      raise ValueError("dAuth secret revision has been revoked.")
+      # The same verdict, read from the revoked record itself.
+      raise DauthRefused("dAuth secret revision has been revoked.")
     if secret_bundle is None:
       raise RuntimeError("No dAuth secret bundle found for the requested revision.")
     if not isinstance(secret_bundle, dict):
@@ -854,16 +1114,32 @@ class _DauthMixin(object):
       raise ValueError("dAuth secret bundle revision identity mismatch.")
     repair = ":repair_v1:" in revision
     placements = "repair_pipelines" if repair else "pipelines"
-    replacing = "replacement_pipelines" in secret_bundle
+    paid_create = "failed_create_pipelines" in secret_bundle
+    r1db_scoped = R1DB_SCOPED_PIPELINES in secret_bundle
+    replacing = paid_create or "replacement_pipelines" in secret_bundle or (
+      r1db_scoped and "replacement_licenses" in secret_bundle
+    )
     if replacing:
-      placements = "replacement_pipelines"  # This grant is valid only while the exact worker owns its license.
+      placements = "failed_create_pipelines" if paid_create else "replacement_pipelines"
+    if r1db_scoped:
+      placements = R1DB_SCOPED_PIPELINES  # An older custodian cannot treat this grant as a whole-job bundle.
+    if paid_create:
+      source_id = secret_bundle.get("failed_create_source")
+      if not isinstance(source_id, str) or not source_id:
+        raise ValueError("The recovered grant has no failed source.")
+      abandoned = source_id + ":deploy"
+      key = job_id + "|" + abandoned
+      marker = dict(job_id=job_id, revision=abandoned)
+      if (self.chainstore_hget(hkey=DAUTH_JOB_SECRET_REVISIONS_CSTORE_HKEY, key=key + "|revoked") != marker
+          or self.chainstore_hget(hkey=DAUTH_JOB_SECRET_REVISIONS_CSTORE_HKEY, key=key) != dict(marker, revoked=True)):
+        raise ValueError("The recovered grant is awaiting verified source revocation.")
     pipelines = secret_bundle.get(placements)
     if not isinstance(pipelines, dict):
       raise ValueError("dAuth secret revision has no authorized pipeline plan.")
     normalized_requester = self._normalize_node_address_for_compare(requester)
     recipient = next((node for node in pipelines if self._normalize_node_address_for_compare(node) == normalized_requester), None)
     if recipient is None:
-      raise ValueError("Sender is not authorized for the requested job revision.")
+      raise DauthRefused("Sender is not authorized for the requested job revision.")
     if repair:
       # A previously staged replica must not release a renewed credential after another license or job transfer.
       grant = secret_bundle.get("repair_grant") or {}
@@ -879,7 +1155,7 @@ class _DauthMixin(object):
       if not binding or replacement_license_binding(self.bc, recipient) != binding:
         raise ValueError("The recipient no longer owns the reviewed replacement license.")
       owner = secret_bundle.get("replacement_owner")
-      paid = replacement_paid_slots(self, job_id, owner) if isinstance(owner, str) and owner else 0
+      paid = replacement_paid_slots(self, job_id, owner, require_started=paid_create) if isinstance(owner, str) and owner else 0
       if paid < len(licenses):
         raise ValueError("The reviewed replacement no longer has its paid placement.")
       if paid > len(licenses):
@@ -894,8 +1170,46 @@ class _DauthMixin(object):
             or pointer.get("revision") != specs.get("revision")
             or not self.bc.verify(pointer, return_full_info=True, log_hash_sign_fails=False).valid):
           raise ValueError("The reviewed replacement no longer has its paid placement.")
-    return {key: value for key, value in secret_bundle.items()
-            if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner")}
+    result = {key: value for key, value in secret_bundle.items()
+              if key not in (placements, "repair_grant", "repair_plan_cid", "replacement_licenses", "replacement_owner",
+                             "failed_create_source", "r1db_rotation_plan_cid")}
+    if r1db_scoped:
+      result["job_secrets"] = self._r1db_recipient_secrets(pipelines[recipient], recipient, result["job_secrets"])
+    return result
+
+  def _r1db_recipient_secrets(self, config, recipient, secrets):
+    """Keep another managed R1DB slot's connector out of this worker's response.
+
+    Parameters
+    ----------
+    config, recipient, secrets
+      The recipient's authenticated canonical config, exact address and custodied secret tree.
+
+    Returns
+    -------
+    dict
+      A detached response with all placeholder paths intact for runtime hydration.
+
+    Examples
+    --------
+    >>> scoped = dauth._r1db_recipient_secrets(config, worker, bundle)  # doctest: +SKIP
+    """
+    scoped = self.deepcopy(secrets)  # Keep the canonical stored bundle intact for edits and other recipients.
+    nodes = config["DEEPLOY_SPECS"]["current_target_nodes"]
+    for path in self._iter_deeploy_dauth_placeholder_paths(config):
+      if (len(path) != 9 or path[0] != "PLUGINS" or path[2] != "INSTANCES" or path[4] not in PER_NODE_CONFIG_KEYS
+          or path[-2:] != ["ENV", "CF_TUNNEL_TOKEN"]
+          or not self._is_cockroachdb_plugin_instance(config["PLUGINS"][path[1]]["INSTANCES"][path[3]])):
+        continue
+      if path[5] in ("byNode", "BY_NODE"):
+        peer = self._normalize_node_address_for_compare(path[6])
+      elif path[5] in ("byIndex", "BY_INDEX") and str(path[6]).isdigit() and int(path[6]) < len(nodes):
+        peer = self._normalize_node_address_for_compare(nodes[int(path[6])])
+      else:
+        continue  # Scoped R1DB connectors use a worker or slot overlay.
+      if peer != self._normalize_node_address_for_compare(recipient):
+        self._set_dauth_secret_fragment_value(scoped, path, "")  # Core resolves the full shape before applying this worker's overlay.
+    return scoped
 
   def process_dauth_reveal_secret_request(self, body):
     requester, requester_eth = self._verify_signed_dauth_body(body, endpoint="reveal_job_secrets")
@@ -980,15 +1294,153 @@ class _DauthMixin(object):
     return comms_seed
 
 
+  def _init_dauth_mqtt_jwt(self):
+    """Load the MQTT signing configuration for this issuer at startup.
+
+    Use the node's scoped holder when available. Keep only the parsed key and
+    refuse credential requests if a configured key cannot be loaded.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    None
+      The issuer retains the signing configuration in memory.
+
+    Examples
+    --------
+    >>> plugin._init_dauth_mqtt_jwt()  # Called before the dAuth HTTP app starts.
+    """
+    if not self._is_admin_dauth_issuer():
+      return  # Workload-local dAuth apps cannot use the signing key.
+    environment = self.os_environ
+    credentials = (runtime_dauth_credentials.get_dauth_credentials(self.global_shmem)
+                   if runtime_dauth_credentials is not None else None)
+    raw_key = credentials.get(MQTT_JWT_SIGNING_KEY) if credentials is not None else environment.get(MQTT_JWT_SIGNING_KEY)
+    # Strip leading zeros before converting so even very long malformed values are bounded.
+    minutes = (environment.get(MQTT_JWT_TTL) or "").strip().lstrip("0")
+    ttl = int(minutes) if len(minutes) <= 2 and minutes.isascii() and minutes.isdecimal() else 0
+    self._mqtt_jwt_ttl_minutes = ttl if 5 <= ttl <= _MQTT_JWT_DEFAULT_TTL else _MQTT_JWT_DEFAULT_TTL
+    self._mqtt_jwt_private_key = None
+    self._mqtt_jwt_key_invalid = False
+    if raw_key not in (None, "", "null"):
+      try:
+        # Refuse the wrong encoding, zero and scalars outside the P-256 group.
+        scalar = int(raw_key, 16) if isinstance(raw_key, str) and re.fullmatch(r"[0-9a-fA-F]{64}", raw_key) else 0
+        if not 0 < scalar < _P256_ORDER:
+          raise ValueError("Invalid P-256 scalar")
+        self._mqtt_jwt_private_key = ec.derive_private_key(scalar, ec.SECP256R1())
+      except ValueError:
+        self._mqtt_jwt_key_invalid = True  # Never fall back to the seed password on a malformed key.
+    if self._mqtt_jwt_key_invalid:
+      status = "not issuing (invalid signing key)"
+    else:
+      status = "issuing" if self._mqtt_jwt_private_key is not None else "not issuing"
+    self.P(f"dAuth MQTT JWT: {status}, TTL {self._mqtt_jwt_ttl_minutes} minutes.")
+
+
+  def _issue_dauth_mqtt_login(self, requester_node_address, private_key):
+    """Issue a broker login for a verified dAuth requester.
+
+    Startups and renewals use the same case-sensitive username, expiry and signing key.
+
+    Parameters
+    ----------
+    requester_node_address : str
+      Verified requester address from a signed and admitted request.
+    private_key : EllipticCurvePrivateKey
+      Issuer's snapshotted P-256 signing key.
+
+    Returns
+    -------
+    dict
+      The broker username and its ES256 JWT password.
+
+    Examples
+    --------
+    >>> # Issue a login only after the normal dAuth admission checks.
+    """
+    username = self.bc.maybe_add_prefix(requester_node_address)  # Keep the verified key's case and canonical prefix.
+    if not re.fullmatch(r"0xai_[A-Za-z0-9_-]{44}", username):
+      raise ValueError("The dAuth requester has no canonical MQTT identity.")
+    expire = int(self.time()) + self._mqtt_jwt_ttl_minutes * 60  # JWT NumericDate is in seconds since the epoch.
+    payload = json.dumps({"username": username, "exp": expire}, separators=(",", ":")).encode("ascii")
+    signing_input = _MQTT_JWT_HEADER + b"." + urlsafe_b64encode(payload).rstrip(b"=")
+    # cryptography emits DER, while JWT ES256 uses fixed-width, concatenated ECDSA components.
+    r, s = decode_dss_signature(private_key.sign(signing_input, ec.ECDSA(hashes.SHA256())))
+    signature = urlsafe_b64encode(r.to_bytes(32, "big") + s.to_bytes(32, "big")).rstrip(b"=")
+    return {"EE_MQTT_USER": username, "EE_MQTT": (signing_input + b"." + signature).decode("ascii")}
+
+
   def fill_dauth_data(
     self,
     dauth_data,
     requester_node_address,
     is_node=False,
-    sender_eth_address=None
+    sender_eth_address=None,
+    requester_memory_secrets=False,
+    requester_mqtt_jwt_key=False,
   ):
     """
-    Fill the data with the authentication data.
+    Fill data: put the settings of a served dAuth answer into its ``auth`` part.
+
+    Adds the broker candidates, the universal env keys and the predefined keys. For a node it also
+    adds the allowed senders (the oracles, then the whitelist), the node-only keys and the node tags.
+    A protocol oracle (a node in the oracle registry that ``bc.get_oracles`` reads) also gets
+    ``EE_SUPERVISOR=True`` and the supervisor keys; the dAuth-only keys go to it only when it is in
+    the dAuth registry. When its request says that its client keeps memory-only secrets, and this node
+    holds one, the oracle also gets the oracle-only secret, encrypted to its node key. Every other
+    requester gets ``EE_SUPERVISOR=False`` and none of these.
+
+    Parameters
+    ----------
+    dauth_data : dict
+      The ``auth`` part of the answer, filled in place.
+    requester_node_address : str
+      The requester's node address.
+    is_node : bool, optional
+      True when the requester declared app, core and SDK versions (an edge node). Default False.
+    sender_eth_address : str, optional
+      The requester's ETH address, used for the dAuth registry check and the node tags.
+    requester_memory_secrets : bool, optional
+      True when the signed request carries ``sender_memory_secrets: true``, which means its client
+      keeps memory-only secrets out of its environment and logs. Default False.
+    requester_mqtt_jwt_key : bool, optional
+      True when the signed startup request supports private intake of an encrypted MQTT signing key.
+
+    Returns
+    -------
+    dict
+      ``dauth_data``, filled.
+
+    Raises
+    ------
+    TypeError
+      When a configured auth key collection cannot be merged with the defaults, including a null value.
+
+    Notes
+    -----
+    The stock issuer reads eligible credentials from one node-private grant snapshot when it is available.
+    Other settings and the released environment-backed path use the configured environment sources.
+
+    The oracle-only secret is read from this node's process memory (``BaseBlockEngine.oracle_secret``),
+    not from its environment. A seed deleted it from its environment at start; any other dAuth server
+    received it in its own start-up dAuth. A server that holds none sends no field at all, not None.
+    The value is encrypted to the requester's node key, the key that signed the request, so only that
+    oracle can read it: a replayed request, the network path and a client that logs the answer see
+    ciphertext only. The field has no ``EE_`` prefix, so no client writes it to its environment. A
+    client of an earlier release does not send the flag and so never receives the field: some earlier
+    clients logged the whole answer.
+
+    Examples
+    --------
+    >>> data = self.fill_dauth_data(
+    ...   {}, "0xai_Oracle", is_node=True, sender_eth_address="0xE7h", requester_memory_secrets=True,
+    ... )
+    >>> data["EE_SUPERVISOR"], "oracle_r1fs_secret" in data   # an oracle, on a server that holds the secret
+    (True, True)
     """
     dAuthCt = self.const.BASE_CT.dAuth
     
@@ -1038,7 +1490,8 @@ class _DauthMixin(object):
     dauth_data[dAuthCt.DAUTH_WHITELIST] = full_whitelist
 
     #####  finally prepare the env auth data #####
-    
+
+    environment = self.os_environ  # Use one snapshot for the ordinary grant settings.
     comm_key = self.cfg_comms_host_key
     comms_hosts = self.get_comms_hosts()
     comm_value = comms_hosts[0] if comms_hosts else None
@@ -1053,33 +1506,38 @@ class _DauthMixin(object):
     # first set is the universal (node, sdk, core) keys
     for key in lst_auth_env_keys:
       if key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX) and key not in lst_auth_node_only_keys:
-        dauth_data[key] = self.os_environ.get(key)
+        dauth_data[key] = environment.get(key)
         
     if is_node:
       # then set the node-only keys
       for key in lst_auth_node_only_keys:
         if key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX):
-          dauth_data[key] = self.os_environ.get(key)
+          dauth_data[key] = environment.get(key)
       # end for
     
     # overwrite the predefined keys
     for key in dct_auth_predefined_keys:
       dauth_data[key] = dct_auth_predefined_keys[key]
 
-    # set node tags
+    omit_git_token = False  # A node override can suppress the optional grant without providing credential material.
     if is_node:
       tags = self.fetch_node_tags(node_address_eth=sender_eth_address)
-      if isinstance(tags, dict) and len(tags) > 0:
+      if isinstance(tags, dict):
+        protected = STOCK_CREDENTIAL_KEYS | DAUTH_BROKER_PROFILE_KEYS | {
+          comm_key, self.cfg_comms_hosts_key, self.cfg_comms_host_seed_key,  # Include configured routing aliases.
+          MQTT_JWT_TTL,  # The issuer's startup setting takes precedence over requester tags.
+        }
         for key, value in tags.items():
-          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX):
+          if key == "EE_GITVER" and (value is None or isinstance(value, str) and not value.strip()):
+            omit_git_token = True  # Preserve explicit per-node withholding after the private read below.
+          if isinstance(key, str) and key.startswith(dAuthCt.DAUTH_ENV_KEYS_PREFIX) and key not in protected:
             dauth_data[key] = value
-    # end if is_node
-    # end set node tags
 
     # set supervisor secrets if this is a protocol oracle; dAuth-only secrets
     # are additionally gated by the dAuth oracle registry.
-    if is_node and requester_node_address in oracles:
-      requester_is_dauth_oracle = False
+    requester_is_protocol_oracle = is_node and requester_node_address in oracles
+    requester_is_dauth_oracle = False
+    if requester_is_protocol_oracle:
       try:
         requester_is_dauth_oracle = self.bc.is_dauth_oracle(node_address_eth=sender_eth_address)
       except Exception as e:
@@ -1092,17 +1550,107 @@ class _DauthMixin(object):
       dauth_data["EE_SUPERVISOR"] = True
       for key in self.cfg_supervisor_keys:
         if isinstance(key, str) and len(key) > 0:
+          if key in (MQTT_JWT_SIGNING_KEY, MQTT_JWT_TTL):
+            continue  # These settings are derived from the issuer's startup state below.
           if key in self.cfg_dauth_oracle_only_supervisor_keys and not requester_is_dauth_oracle:
             continue
-          dauth_data[key] = self.os_environ.get(key)
+          dauth_data[key] = environment.get(key)
         # end if
       # end for
+      # The oracle-only secret, from this node's process memory and not from its environment (a seed deleted
+      # it there at start). Sent only when the requester's client keeps it in memory too and this node holds one.
+      oracle_secret = BaseBlockEngine.oracle_secret()
+      if requester_memory_secrets and oracle_secret is not None:
+        # Encrypted to the key that signed the request, so a replayed request or a copy of the answer gives no one
+        # else the value; under a field without the EE_ prefix, which no client writes to its environment.
+        dauth_data[dAuth.DAUTH_ORACLE_SECRET] = self.bc.encrypt_str(oracle_secret, requester_node_address)
     else:
       dauth_data["EE_SUPERVISOR"] = False
     # end set supervisor flag
+
+    # Apply the fixed stock recipient tiers even when an override mentioned a more privileged key.
+    allowed_credential_keys = SHARED_CREDENTIAL_KEYS
+    if is_node:
+      allowed_credential_keys |= NODE_CREDENTIAL_KEYS
+    if requester_is_protocol_oracle:
+      allowed_credential_keys |= ORACLE_CREDENTIAL_KEYS
+    if requester_is_dauth_oracle:
+      allowed_credential_keys |= {DAUTH_TUNNEL_KEY}
+    for key in STOCK_CREDENTIAL_KEYS - allowed_credential_keys:
+      dauth_data.pop(key, None)  # Keep fields outside the recipient's tier off the signed reply.
+
+    # Registry-enabled dAuth managers on the admin pipeline may re-serve node-private credentials.
+    if runtime_dauth_credentials is not None and self._is_admin_dauth_issuer():
+      credentials = runtime_dauth_credentials.get_dauth_credentials(self.global_shmem)
+      if credentials is not None:
+        # Snapshot one grant generation. An absent value must never fall back to a stale local copy or tag.
+        selected_keys = dauth_data.keys() & allowed_credential_keys
+        values = credentials.snapshot(selected_keys)
+        dauth_data.update({key: values.get(key) for key in selected_keys})
+
+    git_token = dauth_data.get("EE_GITVER")
+    if omit_git_token or not isinstance(git_token, str) or not git_token.strip():
+      dauth_data.pop("EE_GITVER", None)  # Leave a recipient's local update configuration intact.
+    # Stale configuration, predefined keys or node tags must not restore retired reply settings.
+    for key in tuple(dauth_data):
+      if isinstance(key, str) and (key.startswith("EE_MINIO_") or key == "EE_NGROK_AUTH_TOKEN"):
+        # These settings remain available to nodes provisioned through their local environment.
+        del dauth_data[key]
+
+    # Apply the MQTT identity and signing grant after all configurable and private reply settings.
+    dauth_data.pop(MQTT_JWT_TTL, None)
+    if self._mqtt_jwt_key_invalid:
+      raise ValueError("The dAuth MQTT signing key is invalid.")
+    private_key = self._mqtt_jwt_private_key
+    if private_key is not None:
+      dauth_data.update(self._issue_dauth_mqtt_login(requester_node_address, private_key))
+      if requester_is_protocol_oracle and MQTT_JWT_TTL in self.cfg_supervisor_keys:
+        dauth_data[MQTT_JWT_TTL] = str(self._mqtt_jwt_ttl_minutes)
+    else:
+      # A non-seed without its signing grant must never forward its own node-specific password.
+      broker_users = (environment.get("EE_MQTT_USER"), dauth_data.get("EE_MQTT_USER"))
+      if any(isinstance(user, str) and user.startswith(BCct.ADDR_PREFIX) for user in broker_users):
+        raise ValueError("The dAuth MQTT signing key is required for a per-node broker login.")
+    if (requester_is_dauth_oracle and requester_mqtt_jwt_key is True
+        and MQTT_JWT_SIGNING_KEY in self.cfg_supervisor_keys
+        and MQTT_JWT_SIGNING_KEY in self.cfg_dauth_oracle_only_supervisor_keys):
+      # The signed request names the only recipient that can decrypt the signing key.
+      signing_grant = "null"
+      if private_key is not None:
+        raw_key = f"{private_key.private_numbers().private_value:064x}"
+        try:
+          signing_grant = self.bc.encrypt_str(str_data=raw_key, str_recipient=requester_node_address)
+        except Exception:
+          raise ValueError("Could not encrypt the dAuth MQTT signing key.") from None
+        if not isinstance(signing_grant, str) or not signing_grant or signing_grant in (raw_key, "null"):
+          raise ValueError("Could not encrypt the dAuth MQTT signing key.")
+      dauth_data[MQTT_JWT_SIGNING_KEY] = signing_grant
     if self.cfg_dauth_log_response:
       self.P(f"DAuth returning comm server {dauth_data.get(comm_key)}, {str_allocation_log}")
     return dauth_data
+
+
+  def _is_admin_dauth_issuer(self):
+    """Check whether this plugin belongs to the node's administration pipeline.
+
+    An administrator can configure an additional manager instance on the same pipeline.
+    The endpoint also checks the node's dAuth registry membership.
+
+    Parameters
+    ----------
+    None
+
+    Returns
+    -------
+    bool
+      True for a dAuth manager on the administration pipeline.
+
+    Examples
+    --------
+    >>> # An instance of DAUTH_MANAGER in admin_pipeline is eligible.
+    """
+    identity = getattr(self, "unique_identification", None)  # Core supplies the pipeline, signature and instance ID.
+    return identity is not None and identity[:2] == (CONST_ADMIN_PIPELINE_NAME, "DAUTH_MANAGER")  # The instance ID may vary.
 
 
   def fill_extra_info(
@@ -1134,9 +1682,43 @@ class _DauthMixin(object):
   
   def process_dauth_request(self, body):
     """
-    This is the main method that processes the request for authentication.
+    Process a request for authentication data (`get_auth_data`).
+
+    Checks, in this order and stopping at the first failure: the sender address and its ETH
+    address, the signature, the declared versions, then whether the node is allowed (not
+    revoked and licensed). An allowed requester gets the dAuth settings; any other gets an
+    answer with `error` and no settings. A served answer can carry a non-critical note in
+    `error` too, such as a version warning. A protocol oracle whose signed request carries
+    ``sender_memory_secrets: true`` also gets the oracle-only secret this node holds in memory,
+    encrypted to the key that signed the request (see `fill_dauth_data`).
+
+    Parameters
+    ----------
+    body : dict
+      The signed request: sender address and ETH address, nonce, alias and declared versions.
+
+    Returns
+    -------
+    dict
+      The answer: the `auth` part (the settings, or `error`) and the server information.
+
+    Notes
+    -----
+    A refusal writes one line with the nonce, the shortened sender address, the alias, the
+    shortened ETH address, the source address and the reason. The line is yellow when the
+    reason is the server's verdict on the requester (declared versions the gate refuses, no
+    license, revoked key) and red when the request could not be judged (wrong ETH address,
+    bad signature, a check that failed on this server). Red lines are also copied to the
+    error log.
+
+    Examples
+    --------
+    >>> self.process_dauth_request(body)["auth"]["error"]   # a node without a license
+    'Node not allowed to request auth data. node 0xUnlinked not allowed on mainnet'
     """
     error = None
+    # A refusal is logged in red unless it is the server's verdict on the requester (set below).
+    refusal_color = 'r'
     _non_critical_error = None
     requester_eth = None
     version_check_data = VersionCheckData(result=False, message="", requester_type=None)
@@ -1192,6 +1774,9 @@ class _DauthMixin(object):
       if not version_check_data.result:
         # not None means we have a error message
         error = 'Version check failed: {}'.format(version_check_data.message)
+        # Yellow: a verdict on the versions a correctly signed request declares. The gate refuses below
+        # a named minimum (or version data it cannot type), not at a distance from this server's release.
+        refusal_color = 'y'
       elif version_check_data.message not in [None, '']:
         _non_critical_error = version_check_data.message
 
@@ -1205,6 +1790,10 @@ class _DauthMixin(object):
       )
       if not allowed_to_dauth:
         error = 'Node not allowed to request auth data. ' + message
+        # No license or a revoked key is a correct verdict, logged in yellow so that the red
+        # lines, which are copied to the error log, are left to faults. A check that failed
+        # (None) stays red.
+        refusal_color = 'r' if allowed_to_dauth is None else 'y'
     
     if False and hasattr(self, "DEBUG_BYPASS") and self.DEBUG_BYPASS:
       # this is a debug flag that allows us to bypass the node check
@@ -1216,6 +1805,11 @@ class _DauthMixin(object):
         error = None
     # end if DEBUG_BYPASS
     
+    # Only an admitted signed request can select the MQTT-only response.
+    mqtt_renewal = error is None and body.get(_MQTT_RENEWAL) is True
+    if mqtt_renewal and self._mqtt_jwt_private_key is None:
+      error = "MQTT JWT renewal is unavailable."  # A JWT renewal must never return a static password.
+
     ####### now we prepare env variables ########
     short_requester = requester[:8] + '...' + requester[-4:]
     short_eth = requester_eth[:6] + '...' + requester_eth[-4:]
@@ -1223,34 +1817,38 @@ class _DauthMixin(object):
     if error is not None:
       dct_dauth['error'] = error
       self.P("dAuth request '{}' failed for <{}>  '{}' (ETH: {}) from {}: {}".format(
-        sender_nonce, short_requester, requester_alias, short_eth, source_ip, error), color='r'
+        sender_nonce, short_requester, requester_alias, short_eth, source_ip, error), color=refusal_color
       )
     else:
-      if _non_critical_error is not None:
-        dct_dauth['error'] = _non_critical_error
-        self.Pd("Non-critical error on request from {}: {}".format(requester, _non_critical_error))
-      ### Finally we fill the data with the authentication data
-      self.fill_dauth_data(
-        dauth_data=dct_dauth, requester_node_address=requester, is_node=is_requester_a_node,
-        sender_eth_address=requester_eth
-      )
+      if mqtt_renewal:
+        # Renewal uses the existing broker assignment and needs only the newly signed password and its username.
+        data[dAuthConst.DAUTH_SUBKEY] = self._issue_dauth_mqtt_login(requester, self._mqtt_jwt_private_key)
+      else:
+        if _non_critical_error is not None:
+          dct_dauth['error'] = _non_critical_error
+          self.Pd("Non-critical error on request from {}: {}".format(requester, _non_critical_error))
+        self.fill_dauth_data(
+          dauth_data=dct_dauth, requester_node_address=requester, is_node=is_requester_a_node,
+          # Only clients with private memory intake may receive the corresponding protected credential.
+          requester_memory_secrets=body.get(dAuth.DAUTH_SENDER_MEMORY_SECRETS) is True,
+          requester_mqtt_jwt_key=body.get(_MQTT_JWT_KEY_CAPABILITY) is True,
+          sender_eth_address=requester_eth
+        )
       self.P("dAuth req '{}' success for <{}> '{}' (ETH: {}) from {}".format(
         sender_nonce, short_requester, requester_alias, short_eth, source_ip)
       )
-      ### end fill data
-              
-      # record the node_address and the auth data      
-      self.chainstore_store_dauth_request(
-        node_address=requester, node_address_eth=requester_eth, 
-        dauth_data=data, sender_nonce=sender_nonce
+      if not mqtt_renewal:
+        self.chainstore_store_dauth_request(
+          node_address=requester, node_address_eth=requester_eth,
+          dauth_data=data, sender_nonce=sender_nonce
+        )
+
+    if not mqtt_renewal:
+      # Startups and pre-admission refusals retain the existing response metadata.
+      self.fill_extra_info(
+        data=data, body=body, sender_eth_address=requester_eth,
+        version_check_data=version_check_data
       )
-    #end no errors
-    
-    ####### add some extra info to payloads ########
-    self.fill_extra_info(
-      data=data, body=body, sender_eth_address=requester_eth,
-      version_check_data=version_check_data
-    )
     return data
 
 

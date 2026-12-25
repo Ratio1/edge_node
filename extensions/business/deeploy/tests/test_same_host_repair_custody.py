@@ -150,6 +150,10 @@ class SameHostRepairCustodyTests(unittest.TestCase):
                    pipeline_cid=self.state.blobs.add_json(canonical), plan_cid=self.child["plan_cid"])
     self.oracle.bc.sign(pointer)
     self.action("commit", "finalizing", pointer=pointer)
+    self.action("revoke", "finalizing", active_attempt="deploy")
+    # The next settings operation starts after the repair's signed terminal record is visible.
+    completed = dict(self.child, outcome="succeeded", recovery=None)
+    self.oracle._save_operation(completed, "completed", "Deployment completed.")
     following = self.child_id.rsplit("-", 1)[0] + "-" + "f" * 32
     plan = {}
     for name, suffix, rev in (("previous_configs", "restore", 2), ("configs", "deploy", 3)):

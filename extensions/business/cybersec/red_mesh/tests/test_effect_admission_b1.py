@@ -403,3 +403,13 @@ def test_a_disabled_delivery_is_not_recorded_as_sent():
                return_value={"status": "disabled", "error": "disabled"}):
       service.test_event_export(fixture.owner, integration_id="wazuh", ledger=ledger)
   assert ledger.state is EffectState.NONE, "a disabled integration was recorded as delivered"
+
+
+def test_disabled_opencti_and_taxii_exports_publish_their_typed_code():
+  from extensions.business.cybersec.red_mesh.tenancy.effects import public_effect_result
+  for code in ("opencti_export_disabled", "taxii_export_disabled"):
+    projected = public_effect_result({"status": "disabled", "error": code,
+                                      "detail": "export is disabled", "job_id": "job-1"})
+    assert projected == {"status": "disabled", "configuration_error": code}
+  # An unlisted error on a disabled result is still dropped.
+  assert public_effect_result({"status": "disabled", "error": "free text"}) == {"status": "disabled"}

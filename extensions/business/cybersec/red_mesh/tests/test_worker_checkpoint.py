@@ -110,7 +110,7 @@ class TestWorkerCheckpoint(unittest.TestCase):
 
   def test_each_phase_end_saves_and_state_grows(self):
     w = _worker(self.owner)
-    for name in ("_scan_ports_step", "_capture_response_fingerprint", "_active_fingerprint_ports",
+    for name in ("_scan_ports_step", "_capture_response_fingerprint", "_active_fingerprint_ports", "_udp_discovery",
                  "_gather_service_info", "_run_web_tests", "_run_correlation_tests"):
       setattr(w, name, lambda: None)
     seen = []
@@ -123,7 +123,7 @@ class TestWorkerCheckpoint(unittest.TestCase):
     with patch.object(ckpt, "save", side_effect=spy):
       w.execute_job()
     # start save + one per executed phase (comparison phase skipped, no comparison tier)
-    self.assertEqual(len(seen), 1 + 5)
+    self.assertEqual(len(seen), 1 + 6)
     self.assertEqual(seen[0], [])
     self.assertEqual(seen[1], [])
     self.assertIn("fingerprint_completed", seen[2])
@@ -141,6 +141,29 @@ class TestWorkerCheckpoint(unittest.TestCase):
       w._scan_ports_step()
     self.assertEqual(mc.call_count, 2)
     self.assertEqual(w.state["ports_scanned"], [1, 2, 3, 4, 5])
+
+  def test_unanswered_ports_count_as_timeout_and_new_errno_logs_once(self):
+    import errno
+    codes = {1: errno.EAGAIN, 2: errno.ETIMEDOUT, 3: errno.EHOSTUNREACH,
+             4: errno.EHOSTUNREACH, 5: errno.ECONNREFUSED}
+
+    class _Sock:
+      def __init__(self): self.port = None
+      def settimeout(self, t): pass
+      def connect_ex(self, addr): return codes[addr[1]]
+      def close(self): pass
+
+    owner = _Owner(self.tmp)
+    logs = []
+    owner.P = lambda msg, **k: logs.append(msg)
+    w = _worker(owner, ports=[1, 2, 3, 4, 5])
+    w._interruptible_sleep = lambda: False
+    with patch("extensions.business.cybersec.red_mesh.worker.pentest_worker.socket.socket",
+               return_value=_Sock()):
+      w._scan_ports_step()
+    outcomes = w.metrics.build().connection_outcomes
+    self.assertEqual((outcomes["timeout"], outcomes["error"], outcomes["refused"]), (2, 2, 1))
+    self.assertEqual(len([m for m in logs if "errno" in m and str(errno.EHOSTUNREACH) in m]), 1)
 
   def _enabled_methods(self, w, category, names):
     w._get_enabled_feature_methods = lambda category=None: list(names)

@@ -2,11 +2,14 @@
 import base64
 import copy
 import hashlib
+import json
 from uuid import uuid4
 
 from extensions.business.cybersec.red_mesh.tenancy.ports import DocumentStoreError
+from .signed_pdf_fixture import signed_pdf
 
-CONTRACT_PDF = b"%PDF-1.7\n%fixture signed contract\n%%EOF\n"
+# RM-338: a real PDF signed with a self-signed certificate, as the agreement uploads now require.
+CONTRACT_PDF = signed_pdf()
 CONTRACT_SHA256 = hashlib.sha256(CONTRACT_PDF).hexdigest()
 
 
@@ -40,6 +43,32 @@ class FakeDocumentStore:
       raise DocumentStoreError("fake store down")
     self.deleted.append(ref)
     self.envelopes.pop(ref, None)
+
+
+class FakeR1fs:
+  """The R1FS side of an attestation anchor body: `add_json` and `get_json`."""
+
+  def __init__(self):
+    self.bodies = {}
+
+  def add_json(self, payload, **kwargs):
+    cid = "cid%d" % len(self.bodies)
+    self.bodies[cid] = json.loads(json.dumps(payload))
+    return cid
+
+  def get_json(self, cid, **kwargs):
+    return self.bodies.get(cid)
+
+
+def install_attestation(plugin):
+  """What `anchor_event` needs of a plugin built by `object.__new__`: an instance id, the deployment attestation key,
+  a node, its address and R1FS."""
+  plugin.cfg_instance_id = getattr(plugin, "cfg_instance_id", None) or "jobs"
+  plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}
+  plugin.ee_addr = "0xai_node1"
+  plugin.bc = type("BC", (), {"eth_address": "0x" + "ab" * 20})()
+  plugin.r1fs = FakeR1fs()
+  return plugin.r1fs
 
 
 def contract_b64(raw=CONTRACT_PDF):

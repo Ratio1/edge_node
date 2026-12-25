@@ -33,6 +33,29 @@ def global_ip(value):
     return None
 
 
+def ip_reason(recorded, current):
+  """RM-343: why a node's current IP does not match the one its contract's pack printed, or None.
+  `ip_changed`: another IP; `ip_unknown`: nothing fresh published. No recorded IP (a legacy contract)
+  never blocks: the console shows "IP not certified" instead. Self-published IPs (D-11): drift
+  detection, not proof of identity."""
+  if recorded is None:
+    return None
+  return "ip_unknown" if current is None else None if _same_ip(current, recorded) else "ip_changed"
+
+
+def _plain(address):
+  """An IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is its IPv4."""
+  return getattr(address, "ipv4_mapped", None) or address
+
+
+def _same_ip(left, right):
+  """One address in two spellings (IPv6 compressed or expanded, any case, IPv4-mapped) is the same IP; the strings stay as given."""
+  try:
+    return _plain(ipaddress.ip_address(left)) == _plain(ipaddress.ip_address(right))
+  except ValueError:
+    return left == right
+
+
 def node_info_entry(ip, now=None):
   """The `node_info` value a node publishes for itself."""
   return {"ip": ip, "published_at": (now or datetime.now(timezone.utc)).isoformat()}

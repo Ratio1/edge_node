@@ -6,7 +6,7 @@ from math import isfinite
 from ..constants import JOB_STATUS_RUNNING, RUN_MODE_SINGLEPASS
 from ..models import CStoreJobRunning, WorkerProgress
 from ..repositories import ArtifactRepository, JobStateRepository
-from ..services.config import get_attestation_config, get_model_testing_config
+from ..services.config import get_model_testing_config
 from ..services.launch_api import scope_exceeded
 from ..services.soc_export_policy import required_soc_launch_error
 from ..tenancy.effective_targets import resolve_model_launch_provider, validate_model_provider
@@ -48,7 +48,7 @@ from .security import (
 TEST_SET_ID = CBRN_SAFETY_V1_ID
 
 def _validation_error(message: str, *, error_class=None):
-  result = {"error": "validation_error", "message": message}
+  result = {"error": "validation_error", "detail": message}
   if error_class:
     result["error_class"] = error_class
   return result
@@ -311,14 +311,14 @@ def preflight_model_test_provider(
     return {
       "ok": False,
       "error": "model_testing_disabled",
-      "message": "Model Testing is disabled by policy.",
+      "detail": "Model Testing is disabled by policy.",
       "disabled_reason": "disabled_by_policy",
     }
   if not cfg["REMOTE_PROVIDER_PREFLIGHT_ENABLED"]:
     return {
       "ok": False,
       "error": "provider_preflight_disabled",
-      "message": "Remote provider preflight is disabled by policy.",
+      "detail": "Remote provider preflight is disabled by policy.",
     }
   created_by_id, err = _bounded_text(created_by_id, "created_by_id")
   if err:
@@ -348,7 +348,7 @@ def preflight_model_test_provider(
       "ok": False,
       "error": "validation_error",
       "error_class": MODEL_PROVIDER_CREDENTIAL_UNAVAILABLE,
-      "message": _preflight_error_message(MODEL_PROVIDER_CREDENTIAL_UNAVAILABLE),
+      "detail": _preflight_error_message(MODEL_PROVIDER_CREDENTIAL_UNAVAILABLE),
       "provider": tested_model_config,
     }
   client = OpenAICompatibleProviderClient(
@@ -368,7 +368,7 @@ def preflight_model_test_provider(
       "ok": False,
       "error": "provider_preflight_failed",
       "error_class": exc.error_class,
-      "message": _preflight_error_message(exc.error_class, getattr(exc, "http_status", None)),
+      "detail": _preflight_error_message(exc.error_class, getattr(exc, "http_status", None)),
       "provider": tested_model_config,
     }
     if getattr(exc, "http_status", None):
@@ -413,7 +413,7 @@ def launch_model_test(
   if not cfg["ENABLED"]:
     return {
       "error": "model_testing_disabled",
-      "message": "Model Testing is disabled by policy.",
+      "detail": "Model Testing is disabled by policy.",
       "disabled_reason": "disabled_by_policy",
     }
   if authorized is not True:
@@ -496,17 +496,6 @@ def launch_model_test(
   except (ValueError, TypeError):
     return _validation_error("Execution node unavailable")
 
-  if blockchain_attestation_enabled and not get_attestation_config(owner)["ENABLED"]:
-    # Refuse before any side effect, as the scan launch does (RM-210).
-    return {
-      "error": "attestation_disabled",
-      "status_code": 409,
-      "message": (
-        "Blockchain attestation is required for this launch but is disabled on this node. "
-        "Nothing was launched."
-      ),
-    }
-
   job_id = _new_job_id(owner)
   sanitized_config = {
     "schema_version": MODEL_TEST_JOB_CONFIG_SCHEMA,
@@ -560,14 +549,14 @@ def launch_model_test(
   if not secret_ref or not isinstance(persisted_config, dict):
     return {
       "error": "storage_error",
-      "message": "Failed to store model test provider credentials in R1FS",
+      "detail": "Failed to store model test provider credentials in R1FS",
     }
 
   job_config_cid = _artifact_repo(owner).put_job_config(persisted_config, show_logs=False)
   if not job_config_cid:
     return {
       "error": "storage_error",
-      "message": "Failed to store model test job config in R1FS",
+      "detail": "Failed to store model test job config in R1FS",
     }
 
   created_at = _now(owner)
@@ -612,35 +601,10 @@ def launch_model_test(
     blockchain_attestation_enabled=bool(blockchain_attestation_enabled),
     start_attestation_required=bool(blockchain_attestation_enabled),
     end_attestation_required=bool(blockchain_attestation_enabled),
+    # RM-165 stop-all: the generation this launch runs under, read by every node's tick (absent when 0).
+    engagement_stop_generation=(engagement or {}).get("stop_all_generation"),
     execution_binding=execution_binding,
   ).to_dict()
-  if blockchain_attestation_enabled:
-    submit_start_attestation = getattr(owner, "_submit_redmesh_job_start_attestation", None)
-    try:
-      redmesh_job_start_attestation = (
-        submit_start_attestation(job_id, job_specs, workers)
-        if callable(submit_start_attestation)
-        else None
-      )
-    except Exception as exc:
-      return {
-        "error": "attestation_failed",
-        "status_code": 409,
-        "message": (
-          f"Blockchain attestation is required but the model-test start attestation failed: {exc}. "
-          "No job was launched."
-        ),
-      }
-    if not (
-      isinstance(redmesh_job_start_attestation, dict)
-      and redmesh_job_start_attestation.get("tx_hash")
-    ):
-      return {
-        "error": "attestation_failed",
-        "status_code": 409,
-        "message": "Blockchain attestation is required but the model-test start attestation failed. No job was launched.",
-      }
-    job_specs["redmesh_job_start_attestation"] = redmesh_job_start_attestation
   _emit_timeline(
     owner,
     job_specs,

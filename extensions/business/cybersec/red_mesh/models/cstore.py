@@ -162,11 +162,18 @@ class CStoreJobRunning:
   # RM-221: end-attestation outcome of a finished scan: submitted | failed | submitting.
   attestation_status: str = None
   attestation_failure_reason: str = None
-  redmesh_test_attestation: dict = None  # RM-231: the end attestation this job submitted, reused on recovery
   job_type: str = None
   model_test_summary: dict = None
   model_test_node_selection: dict = None
   model_test_raw_evidence: dict = None
+  # RM-164: the job's safety profile, so the tick can re-check a `roe_strict` single-pass job's engagement.
+  safety_profile: str = None
+  # RM-165 stop-all: the snapshot's `engagement_stop_generation`, so every node's tick compares it without a config read.
+  engagement_stop_generation: int = None
+  # RM-269 K: why, by whom, when and how far a STOPPED job was stopped; absent on any other job.
+  stop_info: dict = None
+  # RM-341: scan-event anchors not yet queued (`attestation_v2.scan_events`); the plugin tick drains them.
+  anchor_intents: list = None
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -222,13 +229,16 @@ class CStoreJobRunning:
       failure_message=d.get("failure_message", ""),
       attestation_status=d.get("attestation_status"),
       attestation_failure_reason=d.get("attestation_failure_reason"),
-      redmesh_test_attestation=d.get("redmesh_test_attestation"),
       job_type=d.get("job_type"),
       model_test_summary=d.get("model_test_summary"),
       model_test_node_selection=d.get("model_test_node_selection"),
       model_test_raw_evidence=_sanitize_raw_evidence_if_present(
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata")
       ),
+      safety_profile=d.get("safety_profile"),
+      engagement_stop_generation=d.get("engagement_stop_generation"),
+      stop_info=d.get("stop_info"),
+      anchor_intents=d.get("anchor_intents"),
     )
 
 
@@ -280,6 +290,8 @@ class CStoreJobFinalized:
   model_test_summary: dict = None
   model_test_node_selection: dict = None
   model_test_raw_evidence: dict = None
+  stop_info: dict = None            # RM-269 K: kept from the job record so the stub shows why the job stopped
+  anchor_intents: list = None  # RM-341: see CStoreJobRunning
   execution_binding: ExecutionBinding | None = None
 
   def __post_init__(self):
@@ -340,6 +352,8 @@ class CStoreJobFinalized:
       model_test_raw_evidence=_sanitize_raw_evidence_if_present(
         d.get("model_test_raw_evidence") or d.get("model_test_raw_evidence_metadata")
       ),
+      stop_info=d.get("stop_info"),
+      anchor_intents=d.get("anchor_intents"),
     )
 
 

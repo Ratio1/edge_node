@@ -78,13 +78,11 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
     self.cfg_monitor_jitter = 0
     self.cfg_event_export = {"ENABLED": False}
     self.cfg_wazuh = {"ENABLED": False}
-    self.REDMESH_ATTESTATION_NETWORK = "fixture"
     self.current_allowed = True
     self.new_pass_allowed = True
     self.authority_checks = []
     self.executor = QueuedExecutor()
     self.provider_calls = []
-    self.attestations = []
     self.archives = []
     self.completed_jobs_reports = {}
     self.lst_completed_jobs = []
@@ -157,10 +155,6 @@ class FinalizationOwner(_RedMeshLlmAgentMixin, _ReportMixin, _RiskScoringMixin):
 
   def _get_manual_analysis_executor(self):
     return self.executor
-
-  def _submit_redmesh_test_attestation(self, **kwargs):
-    self.attestations.append(kwargs)
-    return {"tx_hash": "fixture-transaction"}
 
   def _call_llm_agent_api(self, **kwargs):
     self.provider_calls.append(kwargs)
@@ -250,7 +244,7 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     self.assertEqual(owner.provider_calls, [])
     self.assertEqual(len(owner.job["pass_reports"]), 1)
 
-  def test_denied_bound_finalization_sends_neither_attestation_nor_soc_events(self):
+  def test_denied_bound_finalization_sends_no_soc_events(self):
     owner = FinalizationOwner()
     owner.current_allowed = False
     owner.job["blockchain_attestation_enabled"] = True
@@ -258,7 +252,6 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     owner.cfg_wazuh_export = {"ENABLED": True, "MODE": "syslog", "SYSLOG_HOST": "192.0.2.20"}
     with patch("extensions.business.cybersec.red_mesh.services.log_export.socket.socket") as socket:
       maybe_finalize_pass(owner)
-      self.assertEqual(owner.attestations, [])
       socket.return_value.__enter__.return_value.sendto.assert_not_called()
     self.assertEqual(len(owner.job["pass_reports"]), 1)
 
@@ -281,18 +274,6 @@ class TestTenantExecutionFinalization(unittest.TestCase):
     with patch("requests.post", side_effect=revoke_after_response) as post:
       owner.executor.run()
       self.assertEqual(post.call_count, 1)
-
-  def test_finalization_effects_recheck_the_current_owner_after_local_storage(self):
-    owner = FinalizationOwner()
-    owner.cfg_llm_agent["ENABLED"] = False
-    owner.job["blockchain_attestation_enabled"] = True
-    def change_owner():
-      owner.job["launcher"] = "node-b"
-    owner.r1fs.after_write = change_owner
-
-    maybe_finalize_pass(owner)
-
-    self.assertEqual(len(owner.attestations), 0)
 
   def test_completed_analysis_is_rechecked_immediately_before_pass_publication(self):
     owner = FinalizationOwner()

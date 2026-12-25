@@ -15,7 +15,7 @@ DTO_FIELDS = (*FIELDS, "updated_by", "updated_at")
 # values come from `services.config.get_super_tenant_permissions` through the service's reader.
 # Kept in step with `services.config.DEFAULT_SUPER_TENANT_PERMISSIONS` and the plugin `_CONFIG`
 # block (the config layer cannot import tenancy); a new key lands in all three (and the Navigator's).
-PERMISSIONS = {"edit_company_details": True, "edit_branding": True}
+PERMISSIONS = {"edit_company_details": True, "edit_branding": False}
 
 
 def empty_profile():

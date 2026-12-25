@@ -77,7 +77,7 @@ class TestTenantExecutionModel(unittest.TestCase):
 
   def test_an_unknown_question_set_is_still_refused(self):
     result, captured = self.launch(self.context, test_set_id=None, test_sets=[{"id": "no_such_set"}])
-    self.assertEqual((result.get("error"), result.get("message")), ("validation_error", "unknown test set: no_such_set"))
+    self.assertEqual((result.get("error"), result.get("detail")), ("validation_error", "unknown test set: no_such_set"))
     self.assertEqual(captured, [])
 
   def test_requested_question_sets_outside_the_authorized_tests_are_refused(self):

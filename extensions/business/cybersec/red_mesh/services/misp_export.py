@@ -17,6 +17,7 @@ import math
 
 from pymisp import MISPEvent, MISPObject, MISPAttribute, PyMISP
 
+from ..cvss_entries import cvss_entries, is_cvss_vector
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.administration import AdministrationDenied
 from ..tenancy.effects import EffectState
@@ -198,6 +199,21 @@ def _build_misp_event(target, scan_type, task_name, job_id, risk_score,
       vuln.add_attribute("description", description[:4096])
     if cvss is not None:
       vuln.add_attribute("cvss-score", str(cvss))
+    # One cvss-string (the template allows one): the label vector, else the first v3 entry, else v4.
+    # The v4.0 vector and score go in that attribute's comment.
+    entries = cvss_entries(finding)
+    v4 = next((e for e in entries if e["version"] == "4.0"), None)
+    label = finding.get("cvss_vector")
+    if not is_cvss_vector(label):
+      label = next((e["vector"] for e in entries if e["version"] != "4.0"), None)
+    if label is None and v4:
+      label = v4["vector"]
+    if label:
+      comment = ""
+      if v4:  # names the v4.0 entry; its vector is left out when it already is the cvss-string
+        comment = f"CVSS v4.0 ({v4['nomenclature']})" + ("" if v4["vector"] == label else f": {v4['vector']}")
+        comment += f" score {v4['score']}" if "score" in v4 else ""
+      vuln.add_attribute("cvss-string", label, comment=comment) if comment else vuln.add_attribute("cvss-string", label)
 
     # References as individual link attributes
     if cwe_id:
@@ -376,7 +392,7 @@ def _resolve_pass_data(owner, job_id, pass_nr=None, *, checked_job=_UNSET, snaps
     return job_config, pass_data, aggregated, None
   job_specs = owner._get_job_from_cstore(job_id)
   if not job_specs:
-    return None, None, None, {"status": "error", "error": f"Job {job_id} not found"}
+    return None, None, None, {"status": "error", "error": "job_not_found", "job_id": job_id, "detail": f"Job {job_id} not found"}
   unsupported = reject_model_test_for_scan_operation(job_specs, job_id, "misp_export")
   if unsupported:
     return None, None, None, unsupported
@@ -388,7 +404,7 @@ def _resolve_pass_data(owner, job_id, pass_nr=None, *, checked_job=_UNSET, snaps
     if not pass_reports:
       return None, None, None, {
         "status": "error",
-        "error": f"Job {job_id} has no completed passes yet",
+        "error": "job_has_no_completed_passes", "job_id": job_id, "detail": f"Job {job_id} has no completed passes yet",
       }
     # For running jobs, fetch the pass report directly
     if pass_nr is not None:
@@ -398,15 +414,15 @@ def _resolve_pass_data(owner, job_id, pass_nr=None, *, checked_job=_UNSET, snaps
     if not target_ref:
       return None, None, None, {
         "status": "error",
-        "error": f"Pass {pass_nr} not found",
+        "error": "pass_not_found", "pass_nr": pass_nr, "detail": f"Pass {pass_nr} not found",
         "available_passes": [r.get("pass_nr") for r in pass_reports],
       }
     report_cid = target_ref.get("report_cid")
     if not report_cid:
-      return None, None, None, {"status": "error", "error": "No report CID for pass"}
+      return None, None, None, {"status": "error", "error": "pass_report_cid_missing", "detail": "No report CID for pass"}
     pass_data = _artifact_repo(owner).get_json(report_cid)
     if not isinstance(pass_data, dict):
-      return None, None, None, {"status": "error", "error": "Failed to fetch pass report"}
+      return None, None, None, {"status": "error", "error": "pass_report_fetch_failed", "detail": "Failed to fetch pass report"}
     agg_cid = pass_data.get("aggregated_report_cid")
     aggregated = _artifact_repo(owner).get_json(agg_cid) if agg_cid else {}
     job_config = _artifact_repo(owner).get_job_config(job_specs) or {}
@@ -415,12 +431,12 @@ def _resolve_pass_data(owner, job_id, pass_nr=None, *, checked_job=_UNSET, snaps
   # Finalized job — use archive
   archive = _artifact_repo(owner).get_archive(job_specs)
   if not isinstance(archive, dict):
-    return None, None, None, {"status": "error", "error": "Failed to fetch job archive"}
+    return None, None, None, {"status": "error", "error": "job_archive_fetch_failed", "detail": "Failed to fetch job archive"}
 
   job_config = archive.get("job_config", {})
   passes = archive.get("passes", []) or []
   if not passes:
-    return None, None, None, {"status": "error", "error": "No passes in archive"}
+    return None, None, None, {"status": "error", "error": "archive_passes_missing", "detail": "No passes in archive"}
 
   if pass_nr is not None:
     target_pass = next((p for p in passes if p.get("pass_nr") == pass_nr), None)
@@ -430,7 +446,7 @@ def _resolve_pass_data(owner, job_id, pass_nr=None, *, checked_job=_UNSET, snaps
   if not target_pass:
     return None, None, None, {
       "status": "error",
-      "error": f"Pass {pass_nr} not found",
+      "error": "pass_not_found", "pass_nr": pass_nr, "detail": f"Pass {pass_nr} not found",
       "available_passes": [p.get("pass_nr") for p in passes],
     }
 

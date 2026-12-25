@@ -20,6 +20,7 @@ truncating pipe (B7 closeout).
 import asyncio
 import json
 import sys
+import types
 from unittest.mock import Mock, patch
 
 import pytest
@@ -28,10 +29,41 @@ from .read_endpoint_fixtures import as_role, read_endpoint_fixture
 from .test_tenant_read_native import (  # noqa: F401  (read_native is a fixture)
   install, read_native, request, scheduler_comms,
 )
+from . import test_tenant_execution_native as native_fixture
+from . import test_tenant_read_native as read_fixture
 
 SECRET = "mock-only-b8-canary"
 BODY = {"job_id": "job-1", "delete_documents": True}
 OTHER_TENANT = "tn_2f4b7c1e-9a35-4d02-8f61-7c3b5d9e1a4f"
+
+
+@pytest.mark.parametrize("response_format", ("RAW", "WRAPPED"))
+def test_partial_purge_keeps_counts_over_the_wire(response_format):
+  # Render the actual purge route: the shared native fixture covers only read and effect routes.
+  routes = native_fixture.READ_ROUTES + ("purge_job",)
+  with patch.object(native_fixture, "READ_ROUTES", routes), \
+       patch.object(read_fixture, "READ_ROUTES", routes):
+    source, _harness = native_fixture._render_native()
+    module = types.ModuleType("_rm290_purge_native_fixture")
+    comms = types.ModuleType("naeural_core.utils.uvicorn_fast_api_ipc_manager")
+    comms.UvicornPluginComms = native_fixture._Comms
+    with patch.dict(sys.modules, {comms.__name__: comms, module.__name__: module}):
+      exec(compile(source, "<native-purge-server>", "exec"), module.__dict__)
+      install(module)
+      with read_endpoint_fixture(bound=True, archived=False, role="super_tenant_admin") as fixture:
+        module.eng = scheduler_comms(fixture, response_format)
+        plugin_module = sys.modules[fixture.Plugin.__module__]
+        partial = {"status": "partial", "error_code": "purge_artifact_delete_failed",
+                   "job_id": "job-1", "cids_deleted": 1, "cids_failed": 2, "cids_total": 3}
+        with patch.object(plugin_module, "purge_job", return_value=partial):
+          status, _headers, body, _calls = asyncio.run(request(module, "purge_job",
+            {"job_id": "job-1", "request_actor": fixture.actor, "tenant_id": fixture.tenant_id}))
+        assert status == 200, body
+        payload = json.loads(body)
+        payload = payload["result"] if response_format == "WRAPPED" else payload
+        assert payload["error_code"] == "purge_artifact_delete_failed"
+        assert payload["cids_failed"] == 2
+        assert payload["cids_total"] == 3
 
 
 def _no_deletion(fixture):
@@ -89,8 +121,7 @@ def test_a_caller_cannot_supply_the_identity_the_redaction_is_attributed_to():
 def test_the_audit_record_carries_the_resolved_account():
   """Not just that the caller cannot supply it -- that the resolved identity actually lands."""
   with read_endpoint_fixture(bound=True, archived=False, role="super_tenant_admin") as fixture:
-    # The launcher gate runs before the redaction, and the fixture job is launched by node-a.
-    fixture.owner.ee_addr = "node-a"
+    fixture.owner.ee_addr = "node-b"  # not the launcher (node-a)
     module = sys.modules[fixture.Plugin.__module__]
     captured = {}
 
@@ -159,7 +190,7 @@ def test_failures_do_not_publish_exception_prose(branch, code):
       writes.append(1)
       if branch == "state_persist" or (branch == "audit_persist" and len(writes) > 1):
         raise RuntimeError(SECRET)
-      return {"ok": True}
+      return _specs
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(module, "collect_engagement_document_cids", Mock(return_value=["doc-a"])), \
@@ -210,7 +241,7 @@ def test_the_delivered_state_is_recorded_once_a_document_is_gone():
       writes.append(1)
       if len(writes) > 1:
         raise RuntimeError("audit write failed")
-      return {"ok": True}
+      return _specs
 
     def _raising_printer(*_args, **_kwargs):
       raise RuntimeError("printer unavailable")
@@ -252,6 +283,7 @@ def test_the_denial_keeps_its_status_over_the_wire(read_native, response_format,
 @pytest.mark.parametrize("branch,code", (
   ("config", "config_not_found"),
   ("state_persist", "state_persist_failed"),
+  ("state_refused", "state_persist_failed"),
   ("audit_persist", "audit_persist_failed"),
 ))
 def test_failures_do_not_publish_exception_prose(branch, code):
@@ -279,7 +311,9 @@ def test_failures_do_not_publish_exception_prose(branch, code):
       writes.append(1)
       if branch == "state_persist" or (branch == "audit_persist" and len(writes) > 1):
         raise RuntimeError(SECRET)
-      return {"ok": True}
+      if branch == "state_refused":  # the job ended meanwhile: the writer answers the stored record
+        return {"job_config_cid": "cfg-cid"}
+      return _specs
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(module, "collect_engagement_document_cids", Mock(return_value=["doc-a"])), \
@@ -288,6 +322,7 @@ def test_failures_do_not_publish_exception_prose(branch, code):
         fixture.owner, **BODY, request_actor=fixture.actor, tenant_id=fixture.tenant_id)
     assert result.get("error_code") == code, result
     assert SECRET not in repr(result), result
+    assert repo.delete.called == (branch == "audit_persist")
 
 
 @pytest.mark.parametrize("role", ("tenant_user", "tenant_pentester", "tenant_admin",
@@ -343,7 +378,7 @@ def test_the_requester_is_revalidated_before_the_irreversible_delete():
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(module, "collect_engagement_document_cids", _revoke_then_collect), \
-         patch.object(fixture.Plugin, "_write_job_record", Mock(return_value={"ok": True})):
+         patch.object(fixture.Plugin, "_write_job_record", Mock(side_effect=lambda _p, _j, specs, **_k: specs)):
       result = fixture.Plugin.delete_job_engagement(
         fixture.owner, job_id="job-1", delete_documents=True,
         request_actor=fixture.actor, tenant_id=fixture.tenant_id)
@@ -380,7 +415,7 @@ def test_a_partial_redaction_reports_its_counts_over_the_wire(read_native, respo
       writes.append(1)
       if len(writes) > 1:
         raise RuntimeError("audit write failed")
-      return {"ok": True}
+      return _specs
 
     with patch.object(fixture.Plugin, "_get_artifact_repository", return_value=repo), \
          patch.object(plugin_module, "collect_engagement_document_cids",

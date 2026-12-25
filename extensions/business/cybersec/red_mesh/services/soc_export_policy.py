@@ -191,7 +191,7 @@ def required_soc_launch_error(owner):
     # The override may set IS_REQUIRED: unreadable, the requirement cannot be known to be off.
     return {
       "error": "soc_export_required_unavailable",
-      "message": "SOC delivery configuration is unavailable.",
+      "detail": "SOC delivery configuration is unavailable.",
       "integration_id": "wazuh",
       "status": "unavailable",
       "error_class": "integration_config_unavailable",
@@ -207,7 +207,7 @@ def required_soc_launch_error(owner):
     error_class = readiness.get("error_class") or "not_configured"
     return {
       "error": "soc_export_required_unavailable",
-      "message": "Required SOC export is enabled but Wazuh/SOC delivery is not configured.",
+      "detail": "Required SOC export is enabled but Wazuh/SOC delivery is not configured.",
       "integration_id": "wazuh",
       "status": readiness.get("status") or "not_configured",
       "error_class": error_class,
@@ -218,7 +218,7 @@ def required_soc_launch_error(owner):
   if cooldown:
     return {
       "error": "soc_export_required_unavailable",
-      "message": "Required SOC export is cooling down after repeated delivery failures.",
+      "detail": "Required SOC export is cooling down after repeated delivery failures.",
       "integration_id": "wazuh",
       "status": "cooling_down",
       "error_class": cooldown["error_class"],

@@ -228,8 +228,8 @@ def test_the_guard_takes_the_new_fields_with_exact_types_and_nothing_else():
 
 
 def test_typed_triage_refusals_survive_the_guard_and_untyped_codes_do_not():
-  for status, code in ((400, "validation_error"), (409, "submission_in_progress"), (409, "job_launcher_mismatch"),
-                       (409, "triage_contention"), (409, "not_available"), (400, "model_test_not_supported")):
+  assert (409, "job_launcher_mismatch") not in http_runtime._TYPED_READ_PAIRS  # any node serves a triage write
+  for status, code in ((400, "validation_error"), (409, "submission_in_progress"), (409, "triage_contention"), (409, "not_available"), (400, "model_test_not_supported")):
     assert (status, code) in http_runtime._TYPED_READ_PAIRS
     assert (status, code) in http_runtime._TYPED_READ_ERRORS["/update_finding_triage"]
   response = http_runtime._read_error_response(409, code="submission_in_progress")

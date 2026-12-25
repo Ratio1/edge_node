@@ -336,7 +336,7 @@ def _error(code, job_id, **extra):
 
 
 def _error_message(payload):
-  return str(payload.get("message") or payload.get("error") or "Rulebook assessment failed.")
+  return str(payload.get("detail") or payload.get("message") or payload.get("error") or "Rulebook assessment failed.")
 
 
 def _sanitize_error(owner, payload):
@@ -1291,7 +1291,7 @@ def _effective_review_state(pending, latest_reference, review):
 
 
 def current_rulebook_submission(owner, job_id, job_specs, profile_id=DEFAULT_RULEBOOK_PROFILE_ID):
-  """What the report review's approve gate needs to know about the NIS2 review (RM-088).
+  """What the report review's recommendations need to know about the NIS2 review (RM-088, RM-348).
 
   Returns `None` when NIS2 is not in play for the job: no generated assessment
   on the record, no review row and no submission (a review can be drafted and
@@ -1299,7 +1299,7 @@ def current_rulebook_submission(owner, job_id, job_specs, profile_id=DEFAULT_RUL
   `{profile_id, assessment_pass_nr, submission}`, where `submission` is
   `{pass_nr, revision, cid}` of the latest submission while the review is
   effectively submitted, else `None`. Reads CStore only, never an artifact.
-  An unreadable review or registry reads as not submitted: the gate stays shut.
+  An unreadable review or registry reads as not submitted, which the report review recommends but does not require.
   """
   profile = _profile(profile_id)
   if not profile:
@@ -1380,13 +1380,13 @@ def _submission_public_state(owner, job_id, job_specs, profile, review, *, regis
   }
 
 
-def _submission_error(code, job_id, profile_id, message, *, retryable=False, **extra):
+def _submission_error(code, job_id, profile_id, detail, *, retryable=False, **extra):
   return _error(
     code,
     job_id,
     profile_id=profile_id,
     submission_contract_version=RULEBOOK_SUBMISSION_CONTRACT_VERSION,
-    message=message,
+    detail=detail,
     retryable=retryable,
     **extra,
   )
@@ -2428,7 +2428,7 @@ def update_rulebook_review(
   if not profile:
     return _error("invalid_profile", job_id, profile_id=profile_id)
   if review_state not in VALID_RULEBOOK_REVIEW_STATES:
-    return _error("invalid_review_answer", job_id, profile_id=profile_id, message="Unsupported review_state.")
+    return _error("invalid_review_answer", job_id, profile_id=profile_id, detail="Unsupported review_state.")
   try:
     validated_answers = _validate_review_answers(profile, answers)
   except ValueError as exc:

@@ -116,7 +116,7 @@ def _prepare_taxii_export(owner, job_id, pass_nr=None, *, checked_job=_UNSET):
   cfg = get_taxii_export_config(owner)
   config_error = _config_error(cfg)
   if config_error == "disabled":
-    return None, None, {"status": "disabled", "error": "TAXII export is disabled", "job_id": job_id}
+    return None, None, {"status": "disabled", "error": "taxii_export_disabled", "detail": "TAXII export is disabled", "job_id": job_id}
   if config_error:
     # Operator visibility when reached through _effect_operation. publish_to_taxii still calls this
     # with no requester until B2, so do not read this as universally post-admission.

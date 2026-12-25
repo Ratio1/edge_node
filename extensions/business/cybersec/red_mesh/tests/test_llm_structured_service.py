@@ -242,6 +242,38 @@ class TestRetryOnValidationFailure(unittest.TestCase):
 # ---------------------------------------------------------------------
 
 
+class TestCompromiseClaimRejection(unittest.TestCase):
+  """RM-269 B: an unsupported "compromised" claim takes the existing retry-then-fallback paths."""
+
+  FINDINGS = [{"severity": "MEDIUM", "confidence": "tentative", "confidence_reason": "banner_only",
+               "title": "FTP accepts arbitrary credentials (possible deceptive responder)",
+               "affected_assets": [{"host": "h", "port": 21}]}]
+
+  def test_provider_path_retries_then_falls_back(self):
+    bad = _make_valid_response_dict()
+    bad["conclusion"] = "The FTP service on port 21 is compromised."
+    llm = _MockLlm([json.dumps(bad), json.dumps(bad)])
+    result = generate_exec_summary(llm_call=llm, findings=self.FINDINGS, model_name="x", provider_path="remote")
+    self.assertTrue(result.error)
+    self.assertEqual(result.attempts, 2)
+    self.assertIn("unsupported_compromise_claim", llm.calls[1][-1]["content"])
+    self.assertIn("AI generation failed", result.sections.conclusion)
+
+  def test_local_path_returns_the_fallback_directly(self):
+    chunks = _make_valid_local_chunk_responses()
+    posture = json.loads(chunks[0])
+    posture["overall_posture"] = "The FTP service on port 21 is compromised."
+    chunks[0] = json.dumps(posture)
+    llm = _MockLlm(chunks)
+    result = generate_exec_summary(
+      llm_call=llm, findings=self.FINDINGS, model_name="CyberSecQwen-4B.Q4_K_M.gguf",
+      provider_path="local", prompt_profile="auto",
+    )
+    self.assertTrue(result.error)
+    self.assertIn("AI generation failed", result.sections.overall_posture)
+    self.assertEqual(len(llm.calls), 3)  # no retry call
+
+
 class TestFallbackSkeleton(unittest.TestCase):
 
   def test_two_consecutive_failures_yield_fallback(self):
