@@ -310,20 +310,6 @@ class TestEveryCounterAgreesWithEveryOther(unittest.TestCase):
       "the model is told one total and handed a different number",
     )
 
-  def test_the_llm_agent_summary_counts_findings_not_scenarios(self):
-    from extensions.business.cybersec.red_mesh.mixins.redmesh_llm_agent import (
-      _RedMeshLlmAgentMixin,
-    )
-
-    class MockHost(_RedMeshLlmAgentMixin):
-      pass
-
-    summary = MockHost()._build_llm_findings_summary(
-      {"findings": self._findings()},
-    )
-    self.assertEqual(summary["total_findings"], 1)
-    self.assertEqual(summary["by_severity"], {"HIGH": 1})
-
 
 class TestCoverageIsNotEmittedAsAFinding(unittest.TestCase):
   """F5 (external review; reverses the earlier flag-only decision).

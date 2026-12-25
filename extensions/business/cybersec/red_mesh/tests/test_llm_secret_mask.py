@@ -473,21 +473,37 @@ class TestRequestsAndReplies(unittest.TestCase):
     class _Response:
       status_code = 200
 
+      def __init__(self, url):
+        self.url = url
+
       def json(self):
+        if self.url.endswith("/status"):
+          return {"config": {"provider": "local", "model_n_ctx": 8192}}
         reply = {"executive_headline": "HIGH: Zq7!vault9 works.", "background_draft": "Scan.",
                  "overall_posture": "Exposed with Zq7!vault9.", "recommendation_summary": ["Rotate."],
                  "strategic_roadmap": {"near_term": ["a"], "mid_term": ["b"], "long_term": ["c"]},
                  "attack_chain_narratives": ["n"], "coverage_gaps": [], "conclusion": "Fix now."}
         return {"choices": [{"message": {"content": json.dumps(reply)}}]}
 
-    def _post(url, json=None, **kwargs):
-      sent.append(json)
-      return _Response()
+    def _request(session, method, url, json=None, **kwargs):
+      if json is not None:
+        sent.append(json)
+      return _Response(url)
 
     class _Host(mixin_mod._RedMeshLlmAgentMixin):
-      cfg_llm_agent_api_host = "h"
-      cfg_llm_agent_api_port = 1
-      CONFIG = {"LLM_AGENT": {"ENABLED": True}}
+      cfg_llm_agent = {"ENABLED": True}
+
+      def get_upstream_config(self):
+        return {"LLM_AGENT": self.cfg_llm_agent}
+
+      def _materialize_per_node_config(self, config):
+        return config
+
+      def semaphore_get_env(self):
+        return {"API_IP": "h", "API_PORT": "1"}
+
+      def _semaphore_get_keys(self):
+        return ["llm_agent"]
 
       def P(self, *args, **kwargs):
         pass
@@ -496,7 +512,7 @@ class TestRequestsAndReplies(unittest.TestCase):
 
     finding = {"severity": "HIGH", "title": 'Login "password=hunter2x" seen',
                "description": "Operators type \u201cZq7!vault9\u201d.", "confidence": "certain"}
-    with patch.object(mixin_mod.requests, "post", _post):
+    with patch.object(mixin_mod.requests.Session, "request", _request):
       sections = _Host()._run_structured_report_sections(
         "j", [finding], _report("ops:Zq7!vault9"))
     self.assertTrue(sent)
@@ -517,7 +533,7 @@ class TestRequestsAndReplies(unittest.TestCase):
       return json.dumps({"choices": [{"message": {"content": "uses Zq7!vault9"}}]}).encode()
 
     work = api_mod._ManualAnalysisWork(
-      llm_input=None, llm_config={}, api_host="h", api_port=1,
+      llm_input=None, api_host="h", api_port=1,
       deadline_monotonic=api_mod.time.monotonic() + 30,
       secrets=config_secrets({"password": "Zq7!vault9"}))
     with patch.object(api_mod, "_bounded_provider_post", _post):
