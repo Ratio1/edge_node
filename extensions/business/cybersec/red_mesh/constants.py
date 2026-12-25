@@ -251,7 +251,6 @@ def resolve_target_response_timeout(timeout_profile, standard_timeout):
 # LLM Agent API status constants
 LLM_API_STATUS_OK = "ok"
 LLM_API_STATUS_ERROR = "error"
-LLM_API_STATUS_TIMEOUT = "timeout"
 
 # LLM Analysis types
 LLM_ANALYSIS_SECURITY_ASSESSMENT = "security_assessment"
@@ -449,9 +448,3 @@ GRAYBOX_PHASE_ORDER = [
 # RM-279 §12.2: the framework hints a `custom` application record can carry. A hint, never a product key: it is
 # never used for CVE matching.
 FRAMEWORK_HINTS = ("flask", "express", "django", "laravel")
-
-
-def port_key_order(key):
-  """RM-165: sort key of a report port key (`443`, `443/<vhost>`, `443/<host>`, `53/udp`): the port, then the suffix."""
-  head, _, tail = str(key).partition("/")
-  return (int(head), tail) if head.isdigit() else (1 << 20, str(key))

@@ -51,7 +51,7 @@ from .constants import GRAYBOX_ANON_CUT_PATHS_KEPT
 from .cvss_entries import cvss_entries, is_cvss_vector
 from .credential_redaction import BAD_CHARS, redact_credential_text
 from .cve_view import apply_triage, build_cve_view, drop_closed, effective_kev, filter_listed, summarize_view
-from .llm_secret_mask import KnownSecrets, mask_prompt_text, mask_scan_data
+from .llm_secret_mask import MASK, KnownSecrets, mask_prompt_text, mask_scan_data
 from .models.finding_schema import is_coverage_result as _is_coverage_result
 
 
@@ -75,6 +75,16 @@ MAX_TAGS_PER_FINDING = 8
 # Guard patterns
 # ---------------------------------------------------------------------
 
+# Characters a reader does not see that `BAD_CHARS` leaves: C1 controls, line and paragraph separators,
+# surrogates and unassigned format code points are stripped here too.
+_BAD_CHARS = re.compile(
+  "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f"
+  "\ud800-\udfff\ufeff\ufff9-\ufffb\U000e0000-\U000e007f]"
+)
+
+# The characters above that separate words: they become a space, so that the words do not join.
+_SEPARATORS = re.compile("[\x0b\x0c\x1c-\x1f\x85\u2028\u2029]")
+
 # Prompt-injection sentinels. We escape the boundaries so the model
 # treats them as text rather than control. These patterns are case-
 # insensitive substrings, escaped with marker brackets.
@@ -96,6 +106,40 @@ _INJECTION_PATTERNS = (
 _SECRETS: ContextVar[KnownSecrets | None] = ContextVar("llm_input_secrets", default=None)
 
 
+def _strip_hidden(text: str) -> str:
+  return _BAD_CHARS.sub("", BAD_CHARS.sub("", text))
+
+
+def _space_and_strip_hidden(text: str) -> str:
+  return _strip_hidden(_SEPARATORS.sub(" ", text))
+
+
+def _hides_as_much(reading: str, floor: str) -> bool:
+  """Whether `reading` shows nothing that `floor` hides. Spacing does not count."""
+  squashed, floor = "".join(reading.split()), "".join(floor.split())
+  pieces = squashed.removesuffix("...").split(MASK)  # a reading that was cut may end early
+  at = 0
+  for piece in pieces:
+    at = floor.find(piece, at)
+    if at < 0:
+      return False
+    at += len(piece)
+  return squashed.endswith("...") or floor.endswith(pieces[-1])
+
+
+def _mask_known(text: str, secrets: KnownSecrets, max_chars: int) -> str:
+  """`mask_prompt_text` on the text as it will be sent. A hidden character can split a secret, and a separator
+  one is then read as a space, as nothing and as itself (a password can hold one). Of the readings that hide
+  all that the plain one hides, the one with the most masks wins."""
+  spaced = mask_prompt_text(text, secrets, max_chars, _space_and_strip_hidden)
+  if not _BAD_CHARS.search(text):
+    return spaced
+  joined = mask_prompt_text(text, secrets, max_chars, _strip_hidden)
+  plain = mask_prompt_text(text, secrets, max_chars)
+  readings = [reading for reading in (spaced, joined) if _hides_as_much(reading, plain)]
+  return max((*readings, plain), key=lambda reading: reading.count(MASK))  # the first of equals
+
+
 def _sanitize(value: Any, max_chars: int = 0) -> str:
   """Apply the guard transforms to a single string.
 
@@ -104,7 +148,9 @@ def _sanitize(value: Any, max_chars: int = 0) -> str:
     2. Mask credential pairs (RM-064: this builder has three callers and only
        one of them redacted the report first; the narrative the model writes
        is persisted separately, so the rule has to run here).
-    3. Strip control + zero-width chars.
+    3. Turn separator controls into a space and strip the other control and
+       invisible chars. If that changed the text, mask again: such a character
+       can hide a pair from the mask, and its removal can do the same.
     4. Replace prompt-injection sentinels with neutralized markers.
     5. Length-cap (when max_chars > 0).
   """
@@ -113,9 +159,11 @@ def _sanitize(value: Any, max_chars: int = 0) -> str:
   s = str(value)
   secrets = _SECRETS.get()
   if secrets is not None:
-    s = mask_prompt_text(s, secrets, max_chars)
-  s = redact_credential_text(s)
-  s = BAD_CHARS.sub("", s)
+    s = _mask_known(s, secrets, max_chars)
+  masked = redact_credential_text(s)
+  s = _space_and_strip_hidden(masked)
+  if s != masked:
+    s = redact_credential_text(s)
   for pat in _INJECTION_PATTERNS:
     # Replace the matched pattern with a textual escape so the model
     # sees it but doesn't treat it as a directive.
@@ -123,6 +171,16 @@ def _sanitize(value: Any, max_chars: int = 0) -> str:
   if max_chars and len(s) > max_chars:
     s = s[: max_chars - 3].rstrip() + "..."
   return s
+
+
+def _sanitize_strings(value: Any) -> Any:
+  """Apply `_sanitize` to every string value in a nest of dicts and lists. Keys are the field names the code
+  reads, so they stay: a password may equal one."""
+  if isinstance(value, dict):
+    return {key: _sanitize_strings(item) for key, item in value.items()}
+  if isinstance(value, list):
+    return [_sanitize_strings(item) for item in value]
+  return _sanitize(value) if isinstance(value, str) else value
 
 
 def _sanitize_list(values: Any, max_items: int, max_each_chars: int) -> list[str]:
@@ -198,6 +256,8 @@ def _build(
   max_findings: int = MAX_FINDINGS_INCLUDED,
   triage: dict | None = None,
   job_config: dict | None = None,
+  max_text_chars: int | None = None,
+  max_cve_rows: int | None = None,
 ) -> LlmInput:
   """The payload behind `build_llm_input`.
 
@@ -223,6 +283,13 @@ def _build(
   triage : dict | None
       The live host triage map (finding_id -> record): closed findings are left out,
       confirmed tentative ones read certain. None or {} closes nothing.
+  max_text_chars : int | None
+      A lower cap for every free-text field of a finding, of the engagement and of the
+      coverage notes, for a context window that the normal caps would overflow. None
+      keeps the normal caps.
+  max_cve_rows : int | None
+      A lower cap for the rows of each kind in the CVE summary, for the same reason. None sends the
+      whole summary.
   """
   finding_dicts = list(findings or [])
 
@@ -255,12 +322,14 @@ def _build(
   real_findings.sort(key=_key)
   truncated = real_findings[:max_findings]
 
-  out_findings = [_sanitize_finding(f) for f in truncated]
+  cap = lambda limit: min(limit, max_text_chars) if max_text_chars else limit
+  out_findings = [_sanitize_finding(f, cap) for f in truncated]
 
   if isinstance(job_config, dict) and job_config.get("auth_mode"):  # the job's mode wins, as in the report
     aggregated_report = {**(aggregated_report or {}), "auth_mode": job_config["auth_mode"]}
   scan_summary = _summarize_scan(
     aggregated_report,
+    cap=cap,
     # All three from one list, so they cannot disagree. Fixing only
     # `total_findings` told the model there was one finding and handed it ten.
     total_findings=len(real_findings),
@@ -268,11 +337,14 @@ def _build(
     truncated_findings=len(real_findings) - len(out_findings),
   )
   if cve_view:
-    view = summarize_view(cve_view)  # its strings come from finding text and pass no `_sanitize`
+    summary = summarize_view(cve_view)  # its strings come from finding text
     secrets = _SECRETS.get()
-    scan_summary["cve_view"] = view if secrets is None else mask_scan_data(view, secrets)
+    if secrets is not None:
+      summary = mask_scan_data(summary, secrets)
+    summary = _sanitize_strings(summary)
+    scan_summary["cve_view"] = summary if max_cve_rows is None else _shorten_cve_summary(summary, max_cve_rows)
   return LlmInput(
-    engagement_summary=_summarize_engagement(engagement),
+    engagement_summary=_summarize_engagement(engagement, cap),
     scan_summary=scan_summary,
     findings=out_findings,
   )
@@ -283,7 +355,24 @@ def _build(
 # ---------------------------------------------------------------------
 
 
-def _summarize_engagement(engagement: dict | None) -> dict:
+def _shorten_cve_summary(summary: dict, max_rows: int) -> dict:
+  """The first `max_rows` rows of each kind, which `summarize_view` puts most severe first.
+
+  The rows left out are counted, and `omitted_cves` is the number of CVEs that no remaining row covers.
+  """
+  short = dict(summary)
+  omitted_cves = 0
+  for kind, total, row_count in (
+    ("rollups", "rolled_up", "cve_count"), ("possible", "possible", "count"), ("folded", "folded", "count"),
+  ):
+    rows = summary[kind][:max_rows]
+    short[kind] = rows
+    short[f"omitted_{kind}"] = summary[f"omitted_{kind}"] + len(summary[kind]) - len(rows)
+    omitted_cves += summary["counts"][total] - sum(row[row_count] for row in rows)
+  return {**short, "omitted_cves": omitted_cves}
+
+
+def _summarize_engagement(engagement: dict | None, cap=lambda limit: limit) -> dict:
   """Extract the operator-supplied engagement context, sanitized.
 
   We DROP the contact email/phone/role fields — the LLM doesn't
@@ -294,14 +383,14 @@ def _summarize_engagement(engagement: dict | None) -> dict:
   if not isinstance(engagement, dict):
     return {}
   return {
-    "client_name": _sanitize(engagement.get("client_name", ""), 120),
-    "engagement_code": _sanitize(engagement.get("engagement_code", ""), 60),
-    "primary_objective": _sanitize(engagement.get("primary_objective", ""), 240),
-    "secondary_objective": _sanitize(engagement.get("secondary_objective", ""), 240),
-    "scope_rationale": _sanitize(engagement.get("scope_rationale", ""), 600),
-    "data_classification": _sanitize(engagement.get("data_classification", ""), 32),
-    "asset_exposure": _sanitize(engagement.get("asset_exposure", ""), 32),
-    "methodology": _sanitize(engagement.get("methodology", ""), 240),
+    "client_name": _sanitize(engagement.get("client_name", ""), cap(120)),
+    "engagement_code": _sanitize(engagement.get("engagement_code", ""), cap(60)),
+    "primary_objective": _sanitize(engagement.get("primary_objective", ""), cap(240)),
+    "secondary_objective": _sanitize(engagement.get("secondary_objective", ""), cap(240)),
+    "scope_rationale": _sanitize(engagement.get("scope_rationale", ""), cap(600)),
+    "data_classification": _sanitize(engagement.get("data_classification", ""), cap(32)),
+    "asset_exposure": _sanitize(engagement.get("asset_exposure", ""), cap(32)),
+    "methodology": _sanitize(engagement.get("methodology", ""), cap(240)),
     # PoC / emergency contacts intentionally dropped — see docstring.
   }
 
@@ -356,6 +445,7 @@ def _summarize_scan(
   total_findings: int,
   included_findings: int,
   truncated_findings: int,
+  cap=lambda limit: limit,
 ) -> dict:
   """Extract count-style summary from aggregated_report. Raw blobs
   (service_info, web_tests_info, graybox_results) are dropped."""
@@ -394,12 +484,12 @@ def _summarize_scan(
         out["admin_context"] = _sanitize(auth_info.get("admin_context", ""), 32)
       discovery = methods.get("_graybox_discovery")
       if isinstance(discovery, dict) and not out["discovery_coverage_note"]:
-        out["discovery_coverage_note"] = _sanitize(discovery.get("coverage_note", ""), 200)
+        out["discovery_coverage_note"] = _sanitize(discovery.get("coverage_note", ""), cap(200))
 
   out["scan_type"] = _sanitize(aggregated.get("scan_type", ""), 32)
   if aggregated.get("auth_mode") == "none":  # the job's own mode, set by the worker before anything can abort
     out["auth_mode"], out["auth_outcome"] = "none", "anonymous_by_policy"
-    out["anonymous_coverage_note"] = _sanitize(anonymous_coverage_note(aggregated), 400)
+    out["anonymous_coverage_note"] = _sanitize(anonymous_coverage_note(aggregated), cap(400))
 
   # Graybox-specific count fields
   graybox = aggregated.get("graybox_results") or {}
@@ -432,7 +522,7 @@ def _summarize_scan(
   return out
 
 
-def _sanitize_finding(f: dict) -> dict:
+def _sanitize_finding(f: dict, cap=lambda limit: limit) -> dict:
   """Sanitize and strip a finding dict to the LLM-safe subset.
 
   KEEP (operator/probe-controlled fields, sanitized):
@@ -451,12 +541,12 @@ def _sanitize_finding(f: dict) -> dict:
   out: dict[str, Any] = {
     "finding_signature": _sanitize(f.get("finding_signature", ""), 96),
     "severity": _sanitize(f.get("severity", ""), 32).upper(),
-    "title": _sanitize(f.get("title", ""), MAX_FINDING_TITLE_CHARS),
-    "description": _sanitize(f.get("description", ""), MAX_FINDING_DESCRIPTION_CHARS),
-    "impact": _sanitize(f.get("impact", ""), MAX_FINDING_IMPACT_CHARS),
-    "remediation": _sanitize(f.get("remediation", ""), MAX_FINDING_REMEDIATION_CHARS),
+    "title": _sanitize(f.get("title", ""), cap(MAX_FINDING_TITLE_CHARS)),
+    "description": _sanitize(f.get("description", ""), cap(MAX_FINDING_DESCRIPTION_CHARS)),
+    "impact": _sanitize(f.get("impact", ""), cap(MAX_FINDING_IMPACT_CHARS)),
+    "remediation": _sanitize(f.get("remediation", ""), cap(MAX_FINDING_REMEDIATION_CHARS)),
     "confidence": _sanitize(f.get("confidence", ""), 32),
-    "confidence_reason": _sanitize(f.get("confidence_reason", ""), 48),
+    "confidence_reason": _sanitize(f.get("confidence_reason", ""), cap(48)),
     "owasp_id": _sanitize(f.get("owasp_id", ""), 32),
     "cwe_id": _sanitize(f.get("cwe_id", ""), 32),
     "cvss_vector": _sanitize(_cvss_vector_or_empty(f.get("cvss_vector")), 256),
@@ -477,7 +567,7 @@ def _sanitize_finding(f: dict) -> dict:
     "owasp_top10": _sanitize_list(f.get("owasp_top10"), 10, 16),
     "references": _sanitize_list(f.get("references"), MAX_REFERENCES_PER_FINDING, 240),
     "tags": _sanitize_list(f.get("tags"), MAX_TAGS_PER_FINDING, 32),
-    "affected_assets": _sanitize_assets(f.get("affected_assets")),
+    "affected_assets": _sanitize_assets(f.get("affected_assets"), cap),
     "evidence_items": _sanitize_evidence(f.get("evidence_items")),
     # NOTE: the legacy `evidence: str` field is not forwarded *from here*.
     # `mixins/risk.py` promotes it into an `evidence_items` entry at the
@@ -503,7 +593,7 @@ def _safe_float(v: Any) -> float | None:
   return None
 
 
-def _sanitize_assets(assets: Any) -> list[dict]:
+def _sanitize_assets(assets: Any, cap=lambda limit: limit) -> list[dict]:
   if not isinstance(assets, (list, tuple)):
     return []
   out = []
@@ -511,10 +601,10 @@ def _sanitize_assets(assets: Any) -> list[dict]:
     if not isinstance(a, dict):
       continue
     out.append({
-      "host": _sanitize(a.get("host", ""), 240),
+      "host": _sanitize(a.get("host", ""), cap(240)),
       "port": int(a["port"]) if isinstance(a.get("port"), int) else None,
-      "url": _sanitize(a.get("url", "") or "", 240),
-      "parameter": _sanitize(a.get("parameter", "") or "", 120),
+      "url": _sanitize(a.get("url", "") or "", cap(240)),
+      "parameter": _sanitize(a.get("parameter", "") or "", cap(120)),
       "method": _sanitize(a.get("method", "") or "", 16).upper(),
     })
   return out

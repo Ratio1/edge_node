@@ -211,6 +211,13 @@ class TestKnownSecrets(unittest.TestCase):
     for hidden in ("\u00ad", "\u200e", "\u200f", "\u202a", "\u202e", "\u2061", "\u2069", "\U000e0041"):
       self.assertEqual(mask_secrets(f"seen Zq7!va{hidden}ult9 here", secrets), "seen *** here", repr(hidden))
 
+  def test_a_character_the_prompt_strips_does_not_put_a_split_secret_back_together(self):
+    secrets = _config(official_password="Zq7!vault9")
+    for hidden in ("\x80", "\x9f", "\ud800", "\x0c", "\x85", "\u2028"):
+      llm_input = build_llm_input(
+        findings=[{"severity": "HIGH", "title": f"seen Zq7!va{hidden}ult9 here"}], secrets=secrets)
+      self.assertEqual(llm_input.findings[0]["title"], "seen *** here", repr(hidden))
+
   def test_overlapping_secrets_are_both_masked_whole(self):
     secrets = config_secrets({"password": "Head-1-shared9"}, {"password": "shared9-Tail-2"})
     self.assertEqual(mask_secrets("seen Head-1-shared9-Tail-2 here", secrets), "seen *** here")
@@ -466,21 +473,37 @@ class TestRequestsAndReplies(unittest.TestCase):
     class _Response:
       status_code = 200
 
+      def __init__(self, url):
+        self.url = url
+
       def json(self):
+        if self.url.endswith("/status"):
+          return {"config": {"provider": "local", "model_n_ctx": 8192}}
         reply = {"executive_headline": "HIGH: Zq7!vault9 works.", "background_draft": "Scan.",
                  "overall_posture": "Exposed with Zq7!vault9.", "recommendation_summary": ["Rotate."],
                  "strategic_roadmap": {"near_term": ["a"], "mid_term": ["b"], "long_term": ["c"]},
                  "attack_chain_narratives": ["n"], "coverage_gaps": [], "conclusion": "Fix now."}
         return {"choices": [{"message": {"content": json.dumps(reply)}}]}
 
-    def _post(url, json=None, **kwargs):
-      sent.append(json)
-      return _Response()
+    def _request(session, method, url, json=None, **kwargs):
+      if json is not None:
+        sent.append(json)
+      return _Response(url)
 
     class _Host(mixin_mod._RedMeshLlmAgentMixin):
-      cfg_llm_agent_api_host = "h"
-      cfg_llm_agent_api_port = 1
-      CONFIG = {"LLM_AGENT": {"ENABLED": True}}
+      cfg_llm_agent = {"ENABLED": True}
+
+      def get_upstream_config(self):
+        return {"LLM_AGENT": self.cfg_llm_agent}
+
+      def _materialize_per_node_config(self, config):
+        return config
+
+      def semaphore_get_env(self):
+        return {"API_IP": "h", "API_PORT": "1"}
+
+      def _semaphore_get_keys(self):
+        return ["llm_agent"]
 
       def P(self, *args, **kwargs):
         pass
@@ -489,7 +512,7 @@ class TestRequestsAndReplies(unittest.TestCase):
 
     finding = {"severity": "HIGH", "title": 'Login "password=hunter2x" seen',
                "description": "Operators type \u201cZq7!vault9\u201d.", "confidence": "certain"}
-    with patch.object(mixin_mod.requests, "post", _post):
+    with patch.object(mixin_mod.requests.Session, "request", _request):
       sections = _Host()._run_structured_report_sections(
         "j", [finding], _report("ops:Zq7!vault9"))
     self.assertTrue(sent)
@@ -510,7 +533,7 @@ class TestRequestsAndReplies(unittest.TestCase):
       return json.dumps({"choices": [{"message": {"content": "uses Zq7!vault9"}}]}).encode()
 
     work = api_mod._ManualAnalysisWork(
-      llm_input=None, llm_config={}, api_host="h", api_port=1,
+      llm_input=None, api_host="h", api_port=1,
       deadline_monotonic=api_mod.time.monotonic() + 30,
       secrets=config_secrets({"password": "Zq7!vault9"}))
     with patch.object(api_mod, "_bounded_provider_post", _post):
@@ -579,6 +602,27 @@ class TestLongAndShortSecrets(unittest.TestCase):
   def test_a_short_configured_password_with_signs_is_masked_anywhere(self):
     self.assertEqual(mask_scan_data("Welcome Ab3!xy", _config(official_password="Ab3!xy")), "Welcome ***")
 
+  def test_a_password_holding_a_separator_control_is_masked_in_a_finding_title(self):
+    password = "Blue\x85harbor9"
+    out = build_llm_input(findings=[{"severity": "HIGH", "title": f"Login with {password} works"}],
+                          secrets=_config(official_password=password))
+    self.assertEqual(out.findings[0]["title"], "Login with *** works")
+
+  def test_a_password_the_text_shows_is_masked_whole_across_a_separator_control(self):
+    for control in ("\x0b", "\x0c", "\x1c", "\x1f"):
+      for text, expected in (
+        (f"password=Blue{control}harbor9", "password=***"),
+        # the second pair is found only when the control is read as a space
+        (f"password=Blue{control}harbor9 and password is{control}Qx7!pa",
+         "password=*** andpassword is ***"),
+      ):
+        with self.subTest(text=text):
+          out = build_llm_input(findings=[{"severity": "HIGH", "title": text}], secrets=config_secrets({}))
+          title = out.findings[0]["title"]
+          self.assertNotIn("harbor9", title)
+          self.assertNotIn("Qx7", title)
+          if "Qx7" not in text:
+            self.assertEqual(title, expected)
 
 if __name__ == "__main__":
   unittest.main()

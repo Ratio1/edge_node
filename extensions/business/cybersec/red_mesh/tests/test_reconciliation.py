@@ -13,7 +13,6 @@ from extensions.business.cybersec.red_mesh.services import checkpoint as ckpt
 from extensions.business.cybersec.red_mesh.services.config import (
   get_attestation_config,
   get_graybox_budgets_config,
-  get_llm_agent_config,
   resolve_config_block,
 )
 from extensions.business.cybersec.red_mesh.services.reconciliation import (
@@ -113,41 +112,6 @@ class TestWorkerReconciliation(unittest.TestCase):
     config["STARTUP_TIMEOUT"] = 10.0
 
     self.assertEqual(defaults["STARTUP_TIMEOUT"], 45.0)
-
-  def test_llm_agent_config_uses_defaults(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = None
-    owner.CONFIG = {}
-
-    config = get_llm_agent_config(owner)
-
-    self.assertEqual(config["ENABLED"], False)
-    self.assertEqual(config["TIMEOUT"], 120.0)
-    self.assertEqual(config["AUTO_ANALYSIS_TYPE"], "security_assessment")
-
-  def test_llm_agent_config_merges_partial_override(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {"ENABLED": True, "TIMEOUT": 30}
-
-    config = get_llm_agent_config(owner)
-
-    self.assertEqual(config["ENABLED"], True)
-    self.assertEqual(config["TIMEOUT"], 30.0)
-    self.assertEqual(config["AUTO_ANALYSIS_TYPE"], "security_assessment")
-
-  def test_llm_agent_config_normalizes_invalid_values(self):
-    owner = MagicMock()
-    owner.cfg_llm_agent = {
-      "ENABLED": True,
-      "TIMEOUT": 0,
-      "AUTO_ANALYSIS_TYPE": "",
-    }
-
-    config = get_llm_agent_config(owner)
-
-    self.assertEqual(config["ENABLED"], True)
-    self.assertEqual(config["TIMEOUT"], 120.0)
-    self.assertEqual(config["AUTO_ANALYSIS_TYPE"], "security_assessment")
 
   def test_attestation_config_uses_defaults(self):
     owner = MagicMock()
