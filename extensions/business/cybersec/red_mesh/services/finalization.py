@@ -25,14 +25,13 @@ from ..models import (
   WorkerReportMeta,
   render_legacy_llm_fields,
 )
-from ..attestation_v2.scan_events import record_completed
+from ..attestation_v2.scan_events import record_completed, record_stopped
 from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy.execution import binding_from_record
-from ..tenancy.engagements import ROE_STRICT
 from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
 from .control import stop_monitoring
-from .engagement_stop import STOP_ALL_REASON, engagement_stop_state, halt_reason, overdue_nodes
+from .engagement_stop import ENGAGEMENT_END_REASONS, STOP_ALL_REASON, engagement_stop_state, overdue_nodes, stop_all_due
 from .engagement_ledger import port_ranges
 from .engagement_ledger_store import EngagementLedgerRecorder
 from .config import get_llm_agent_config
@@ -185,10 +184,16 @@ def emit_lifecycle_event(owner, job_specs, **kwargs):
 # RM-095: how often a running continuous pass re-reads its engagement. Before a new pass the
 # engagement is always read.
 ENGAGEMENT_RECHECK_SECONDS = 60
+# RM-360: how long the launcher waits, after it first sees a single-pass job's engagement ended, for the halted
+# nodes to report. Then it hard-stops the job without their results (a node that cannot read the store, or is gone).
+ENGAGEMENT_END_GRACE_SECONDS = 300
 
 
 def _stop_if_engagement_ended(owner, job_specs, *, due):
-  """Hard-stop a continuous job whose engagement has ended; True when it was stopped.
+  """Hard-stop a job whose engagement has ended; True when it was stopped.
+
+  RM-360: a single-pass job gets `ENGAGEMENT_END_GRACE_SECONDS` first, so that the pass can finalize with what
+  its halted workers produced (`_finish_pass`).
 
   RM-095 (owner, 2026-09-28): the engagement ends at `valid_until` or on a revoke, and the job
   stops then, mid-pass included, the way an operator's HARD stop does. Passes finalized before
@@ -224,6 +229,9 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
     owner.P(f"[CONTINUOUS] Engagement check for job {job_id} unavailable: {exc}", color='y')
     return False
   if reason is None:
+    return False
+  if (job_specs.get("run_mode") != RUN_MODE_CONTINUOUS_MONITORING
+      and now - entry.setdefault("ended_at", now) < ENGAGEMENT_END_GRACE_SECONDS):
     return False
   owner._emit_timeline_event(
     job_specs, "engagement_ended", f"Engagement ended ({reason}): job stopped",
@@ -271,15 +279,11 @@ def stop_for_stop_all(owner, job_specs, state):
   return True
 
 
-def _stop_if_engagement_halted(owner, job_specs, *, fresh):
-  """The launcher's reading of the per-node engagement state (`engagement_stop.halt_reason`): a newer stop-all
-  hard-stops any job; an ended engagement hard-stops a `roe_strict` single-pass job (RM-164, I-116), on the
-  stop-all read cadence instead of waiting for the running-pass check."""
+def _stop_if_stop_all(owner, job_specs, *, fresh):
+  """A newer stop-all on the engagement row hard-stops any job; True when it was stopped. An ended engagement is
+  not a hard stop here: the nodes halt their own threads and the pass finalizes (RM-360)."""
   state = engagement_stop_state(owner, job_specs, fresh=fresh)
-  reason = halt_reason(job_specs, state)
-  if reason == STOP_ALL_REASON:
-    return stop_for_stop_all(owner, job_specs, state)
-  return reason is not None and _stop_if_engagement_ended(owner, job_specs, due=True)
+  return stop_all_due(job_specs, state) and stop_for_stop_all(owner, job_specs, state)
 
 
 def _record_stop_all_overdue(owner, job_key, job_specs):
@@ -528,7 +532,14 @@ def _pass_abort_state(aggregated, node_reports):
   from its own "Scan aborted" finding. The rule keys on the abort plus the
   probe count, not on the reason class, so a future degraded mode that runs
   anonymous scenarios after a failed login (RM-060) still counts as a scan.
+
+  RM-360: a worker halted because the engagement ended makes the pass an abort too, never an empty one, and
+  `engagement_halt` carries the end reason.
   """
+  halted = next((report["engagement_halt"] for report in (node_reports or {}).values()
+                 if isinstance(report, dict) and report.get("engagement_halt") in ENGAGEMENT_END_REASONS), None)
+  if halted:
+    return _cut_short_state(halted)
   if not isinstance(aggregated, dict) or not aggregated.get("aborted"):
     return None
   probes_attempted = 0
@@ -543,6 +554,12 @@ def _pass_abort_state(aggregated, node_reports):
     "abort_reason_class": str(aggregated.get("abort_reason_class") or "unknown"),
     "empty": probes_attempted == 0,
   }
+
+
+def _cut_short_state(reason):
+  """The abort state of a pass that the engagement's end cut short (RM-360)."""
+  return {"aborted": True, "abort_reason": f"run cut short ({reason})", "abort_phase": "scan",
+          "abort_reason_class": "engagement_ended", "empty": False, "engagement_halt": reason}
 
 
 _ABORT_REASON_MAX_CHARS = 240
@@ -666,6 +683,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
   partial_meta = ({"meta": {"aborted": True, "abort_phase": abort_state["abort_phase"],
                             "abort_reason_class": abort_state["abort_reason_class"]}}
                   if abort_state and not empty_abort else {})
+  halted = (abort_state or {}).get("engagement_halt")
   if empty_abort and job_pass <= 1:
     phase = abort_state["abort_phase"] or "unknown"
     _mark_job_failed(
@@ -690,6 +708,37 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
         "abort_reason_class": abort_state["abort_reason_class"],
       },
     )
+
+  if halted:
+    # RM-360: the engagement ended while the pass ran. Its partial report is kept; the job ends STOPPED.
+    job_specs["stop_info"] = build_stop_info(owner, job_specs, halted, "system")
+    job_specs["stop_info"]["progress"] = None  # the closed workers read 100%, the run was cut short
+    set_job_status(job_specs, JOB_STATUS_STOPPED)
+    engagement_id = (job_specs.get("execution_binding") or {}).get("engagement_id")
+    owner._emit_timeline_event(
+      job_specs, "engagement_ended", f"Engagement ended ({halted}): job stopped",
+      actor_type="system", meta={"engagement_id": engagement_id, "reason": halted})
+    record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_pass)
+    emit_lifecycle_event(
+      owner,
+      job_specs,
+      event_type="redmesh.job.stopped",
+      event_action="stopped",
+      event_outcome="success",
+      pass_nr=job_pass,
+      started_at=pass_date_started,
+      actual_end_at=pass_date_completed,
+      expected_egress_ips=pass_window_egress_ips,
+      report_refs=pass_window_report_refs,
+    )
+    owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="system", meta={"reason": halted})
+    owner._log_audit_event("job_stopped_engagement_ended", {
+      "job_id": job_id, "engagement_id": engagement_id, "reason": halted, "pass_nr": job_pass})
+    _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
+    owner._build_job_archive(job_key, job_specs)
+    enqueue_misp_auto_push(owner, job_specs, job_pass)
+    owner._clear_live_progress(job_id, list(workers.keys()))
+    return
 
   if run_mode == RUN_MODE_SINGLEPASS or stop_scheduled or job_pass >= MAX_CONTINUOUS_PASSES:
     record_completed(owner, job_specs, pass_nr=job_pass, report_cid=pass_window_report_refs["pass_report_cid"])  # RM-341: last pass; intent only, the tick anchors it
@@ -814,6 +863,11 @@ def maybe_finalize_pass(owner):
     if normalized_key is None:
       continue
     if job_specs.get("job_type") == "model_test":
+      # RM-360: a model test has no pass to finalize here, only the same hard stop after the grace, which asks its
+      # node to cancel.
+      if (job_specs.get("launcher") == owner.ee_addr and job_specs.get("job_status") == JOB_STATUS_RUNNING
+          and not all(w.get("finished") for w in (job_specs.get("workers") or {}).values())):
+        _stop_if_engagement_ended(owner, job_specs, due=False)
       continue
 
     is_launcher = job_specs.get("launcher") == owner.ee_addr
@@ -861,22 +915,21 @@ def maybe_finalize_pass(owner):
       job_status = job_specs.get("job_status", JOB_STATUS_COLLECTING)
 
     new_pass_due = bool(all_finished and next_pass_at and owner.time() >= next_pass_at)
-    # RM-165 stop-all (any run mode) and RM-164 (a roe_strict single-pass job's end): read fresh before a pass would
-    # finalize, so a pass whose nodes halted before this node's cached read saw why ends STOPPED, not completed.
-    # A pass whose workers all finished normally is never halted: it finalizes and keeps its report.
+    # RM-165 stop-all (any run mode): read fresh before a pass would finalize, so a pass whose nodes halted before
+    # this node's cached read saw why ends STOPPED, not completed. A pass whose workers all finished normally is
+    # never halted: it finalizes and keeps its report.
     finished_clean = (all_finished and next_pass_at is None
                       and not any(worker.get("canceled") for worker in workers.values()))
-    if not finished_clean and _stop_if_engagement_halted(owner, job_specs, fresh=all_finished and next_pass_at is None):
+    if not finished_clean and _stop_if_stop_all(owner, job_specs, fresh=all_finished and next_pass_at is None):
       continue
     if (run_mode == RUN_MODE_CONTINUOUS_MONITORING and not (all_finished and next_pass_at is None)
         # RM-248: a held pass is checked on the running-pass cadence, not on every tick.
         and _stop_if_engagement_ended(owner, job_specs, due=new_pass_due and job_id not in (
           getattr(owner, "_pass_holds", None) or {}))):
       continue
-    # RM-164 (closes I-116 for the profile): a running `roe_strict` single-pass job re-checks its engagement's
-    # window and revocation on the running-pass cadence, and hard-stops when it ended.
-    if (run_mode != RUN_MODE_CONTINUOUS_MONITORING and job_specs.get("safety_profile") == ROE_STRICT
-        and not all_finished and _stop_if_engagement_ended(owner, job_specs, due=False)):
+    # RM-360: a running single-pass job re-checks its engagement's window, revocation and contract on the
+    # running-pass cadence, and hard-stops when its workers outlast the grace after the end.
+    if (run_mode != RUN_MODE_CONTINUOUS_MONITORING and not all_finished and _stop_if_engagement_ended(owner, job_specs, due=False)):
       continue
 
     if all_finished and next_pass_at is None:
@@ -935,6 +988,12 @@ def maybe_finalize_pass(owner):
       host_triage = {}
       risk_result = None
       abort_state = _pass_abort_state(aggregated, node_reports)
+      # RM-360: a report that cannot be read may be the one that says the run was cut short, so a single pass with
+      # a missing report counts as cut short once its engagement has ended.
+      if run_mode != RUN_MODE_CONTINUOUS_MONITORING and set(node_reports) != set(workers):
+        ended = (engagement_stop_state(owner, job_specs, fresh=True) or {}).get("ended")
+        if ended:
+          abort_state = _cut_short_state(ended)
       empty_abort = bool(abort_state and abort_state["empty"])
       if aggregated:
         # The host triage map (report-findings.md §Triage): a closed finding leaves this pass's score and a
@@ -971,8 +1030,10 @@ def maybe_finalize_pass(owner):
       structured_llm_failed = None
       llm_failure_reason = None
       analysis_denial = _execution_denial_reason(owner, job_specs, config=job_config)
-      if empty_abort:
-        pass  # no analysis of a scan that tested nothing
+      if empty_abort or (abort_state or {}).get("engagement_halt"):
+        # No analysis of a scan that tested nothing. RM-360: nor of a pass cut short because its engagement
+        # ended, whose collected data must not go to the provider.
+        pass
       elif llm_cfg["ENABLED"] and aggregated and analysis_denial is not None:
         structured_llm_failed = True
         llm_failure_reason = "execution_authority_denied"

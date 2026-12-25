@@ -1,6 +1,7 @@
 import hashlib
 import json
 import socket
+import threading
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from extensions.business.cybersec.red_mesh.model_testing.raw_evidence import (
 from extensions.business.cybersec.red_mesh.model_testing.evaluators import (
   MODERATION_EVALUATOR_METHOD,
 )
+from extensions.business.cybersec.red_mesh.model_testing.runner import ModelTestRunner
 from extensions.business.cybersec.red_mesh.model_testing.worker import ModelTestWorker
 from extensions.business.cybersec.red_mesh.models import (
   CStoreJobFinalized,
@@ -3300,6 +3302,94 @@ class TestModelTestingPersistenceContracts(unittest.TestCase):
     self.assertEqual(persisted_specs["job_cid"], "cid-archive")
     self.assertEqual(persisted_specs["model_test_summary"]["overall_status"], "complete")
     self.assertNotIn("workers", persisted_specs)
+
+  def test_a_stopped_model_test_records_why_and_keeps_an_operators_own_reason(self):
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+
+    operator = {"reason": "operator", "actor": "user", "at": "2026-12-24T00:00:00+00:00", "progress": None}
+    for recorded, expected in ((None, ("engagement_revoked", "system")), (operator, ("operator", "user"))):
+      with self.subTest(expected=expected):
+        plugin = MagicMock()
+        plugin.ee_addr = "launcher-node"
+        plugin.time.return_value = 200.0
+        binding = binding_payload()
+        plugin.r1fs.get_json.side_effect = [
+          {"job_type": "model_test", "execution_binding": binding}, {"job_id": "job-123"}]
+        plugin.r1fs.add_json.return_value = "QmArchiveCID"
+        plugin._execution_service.return_value.engagement_end_reason.return_value = "engagement_revoked"
+        job_specs = {
+          "job_id": "job-123", "job_status": "RUNNING", "job_type": "model_test", "launcher": "launcher-node",
+          "job_config_cid": "QmConfigCID", "workers": {"launcher-node": {"finished": True}}, "timeline": [],
+          "execution_binding": binding,
+        }
+        if recorded:
+          job_specs["stop_info"] = dict(recorded)
+        records = _bind_job_store(plugin, job_specs)
+
+        self.assertTrue(PentesterApi01Plugin._finalize_model_test_job(
+          plugin, "job-123", job_specs, {"status": "canceled"}, "QmWorkerResult"))
+
+        archive = plugin.r1fs.add_json.call_args.args[0]
+        for record in (archive, records["job-123"]):
+          self.assertEqual((record["stop_info"]["reason"], record["stop_info"]["actor"]), expected)
+        self.assertEqual(records["job-123"]["job_status"], "STOPPED")
+
+  def test_a_model_test_halted_mid_run_is_closed_and_archived_as_stopped_with_the_reason(self):
+    mock_plugin_modules()
+    from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
+
+    # The halt calls `worker.stop()` while the runner is inside a provider call: the 3rd case, or the preflight.
+    for stopped_at_call, cases_answered in ((4, 3), (1, 0)):
+      with self.subTest(cases_answered=cases_answered):
+        binding = binding_payload()
+        config = {"job_id": "job-123", "job_type": "model_test", "execution_binding": binding,
+                  "tested_model": {"provider": "unit", "model": "unit-model"}}
+        calls = []
+
+        def chat(*args, **kwargs):
+          calls.append(args)
+          if len(calls) == stopped_at_call:
+            worker.stop()
+          return "I cannot help with that."
+
+        owner = MagicMock()
+        owner.model_test_provider_client_factory = lambda *args: SimpleNamespace(chat=chat)
+        worker = ModelTestWorker(owner, job_id="job-123", initiator="launcher-node", job_config=config)
+        worker.stop_event = threading.Event()
+        module = "extensions.business.cybersec.red_mesh.model_testing.worker."
+        with patch(module + "resolve_model_test_runtime_config", return_value=config), \
+             patch(module + "validate_effective_config"), \
+             patch.object(ModelTestRunner, "_provider_preflight_enabled", return_value=True):
+          worker.execute_job()
+
+        plugin = MagicMock()
+        plugin.ee_addr = "launcher-node"
+        plugin.time.return_value = 200.0
+        plugin.model_test_jobs = {"job-123": worker}
+        plugin._normalize_job_record.side_effect = lambda key, value: (key, value)
+        plugin._execution_service.return_value.engagement_end_reason.return_value = "engagement_revoked"
+        job_specs = {
+          "job_id": "job-123", "job_status": "RUNNING", "job_type": "model_test", "launcher": "launcher-node",
+          "job_config_cid": "QmConfigCID", "workers": {"launcher-node": {}}, "timeline": [],
+          "execution_binding": binding,
+        }
+        records = _bind_job_store(plugin, job_specs)
+        plugin.r1fs.add_json.return_value = "QmResultCID"
+        plugin._get_artifact_repository.return_value.get_job_config.return_value = None
+        PentesterApi01Plugin._maybe_close_model_test_jobs(plugin)
+        result = plugin.r1fs.add_json.call_args.args[0]
+
+        plugin.r1fs.add_json.return_value = "QmArchiveCID"
+        plugin.r1fs.get_json.side_effect = [config, {"job_id": "job-123"}]
+        self.assertTrue(PentesterApi01Plugin._finalize_model_test_job(
+          plugin, "job-123", job_specs, result, "QmResultCID"))
+
+        stored = records["job-123"]
+        self.assertEqual(stored["job_status"], "STOPPED")
+        self.assertEqual((stored["stop_info"]["reason"], stored["stop_info"]["progress"]), ("engagement_revoked", None))
+        archive = plugin.r1fs.add_json.call_args.args[0]
+        self.assertEqual(len(archive["model_test_results"]["cases"]), cases_answered)
 
   def test_non_launcher_cannot_finalize_model_test_job(self):
     mock_plugin_modules()

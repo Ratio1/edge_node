@@ -2,13 +2,15 @@
 
 The engagement ends at `valid_until` or when it is revoked. The launcher checks it while a pass
 runs (at most once a minute) and always before it starts the next pass; a job whose engagement
-still covers it and a single-pass job are left alone. RM-107 gives every bound job an engagement
+still covers it is left alone. RM-360: a single-pass job stops too (its own section below). RM-107 gives every bound job an engagement
 (there is no longer a bound job without one).
 """
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+from extensions.business.cybersec.red_mesh.services import finalization
 from extensions.business.cybersec.red_mesh.services.finalization import maybe_finalize_pass
 from extensions.business.cybersec.red_mesh.tenancy.administration import TenantStoreError
 
@@ -204,19 +206,92 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     self.assertEqual(owner.reason_checks, [ENGAGEMENT_ID, ENGAGEMENT_ID])
     self.assertEqual(owner.r1fs.reads.count("config"), 0)
 
-  def test_single_pass_jobs_are_left_alone(self):
-    single = EngagementOwner(continuous=False, reason="engagement_expired").running_pass()
-    maybe_finalize_pass(single)
-    self.assertEqual(single.job["job_status"], "RUNNING")
-    self.assertEqual(single.reason_checks, [])
 
-  def test_a_roe_strict_single_pass_job_is_hard_stopped_when_its_engagement_ends(self):
-    # RM-164 (I-116): the profile re-checks the window and revocation of a running single-pass job.
-    single = EngagementOwner(continuous=False, reason="engagement_revoked").running_pass()
-    single.job["safety_profile"] = "roe_strict"
-    maybe_finalize_pass(single)
-    self.assert_stopped_for(single, "engagement_revoked")
-    self.assertTrue(single.job["workers"]["node-a"]["canceled"])
+class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
+  """RM-360: any profile. The nodes halt their own threads; the launcher finalizes what they produced."""
+
+  def halted(self, reason):
+    owner = EngagementOwner(continuous=False, reason=reason)
+    owner.current_allowed = False  # no queued analysis: the pass is recorded on this tick
+    owner.r1fs.values["worker-report"]["engagement_halt"] = reason
+    owner.job["workers"]["node-a"]["canceled"] = True
+    return owner
+
+  def test_a_halted_pass_ends_stopped_with_the_reason_and_keeps_the_partial_result(self):
+    for reason in ("engagement_revoked", "engagement_expired", "contract_archived"):
+      with self.subTest(reason=reason):
+        owner = self.halted(reason)
+        maybe_finalize_pass(owner)
+        self.assertEqual(owner.job["job_status"], "STOPPED")
+        self.assertEqual((owner.job["stop_info"]["reason"], owner.job["stop_info"]["actor"],
+                          owner.job["stop_info"]["progress"]), (reason, "system", None))
+        [ref] = owner.job["pass_reports"]
+        report = owner.r1fs.values[ref["report_cid"]]
+        self.assertEqual((report["aborted"], report["abort_reason"], report["abort_reason_class"]),
+                         (True, f"run cut short ({reason})", "engagement_ended"))
+        self.assertEqual(owner.r1fs.values[report["aggregated_report_cid"]]["open_ports"], [443])
+        self.assertEqual(owner.archives[-1]["job_status"], "STOPPED")
+        stopped = [event["meta"] for event in owner.job["timeline"] if event["type"] == "stopped"]
+        self.assertEqual(stopped, [{"reason": reason}])
+        self.assertNotIn("scan_completed", [event["type"] for event in owner.job["timeline"]])
+        self.assertIn(("job_stopped_engagement_ended",
+                       {"job_id": "job-1", "engagement_id": ENGAGEMENT_ID, "reason": reason, "pass_nr": 1}), owner.audit)
+
+  def test_a_halted_pass_sends_nothing_to_the_analysis_provider(self):
+    owner = self.halted("engagement_revoked")
+    owner.current_allowed = True
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.executor.submissions, owner.job["job_status"]), ([], "STOPPED"))
+
+  def test_a_halted_pass_is_anchored_as_stopped_not_completed(self):
+    owner = self.halted("engagement_revoked")
+    with patch.object(finalization, "record_stopped") as stopped, patch.object(finalization, "record_completed") as done:
+      maybe_finalize_pass(owner)
+    self.assertEqual(stopped.call_args.kwargs, {"stop_type": "HARD", "pass_nr": 1})
+    done.assert_not_called()
+
+  def test_a_pass_that_finished_normally_just_before_the_revoke_keeps_its_report(self):
+    owner = EngagementOwner(continuous=False, reason="engagement_revoked")
+    owner.current_allowed = False
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_status"], len(owner.job["pass_reports"])), ("FINALIZED", 1))
+    self.assertNotIn("stop_info", owner.job)
+
+  def test_an_unreadable_report_of_an_ended_engagement_still_counts_as_cut_short(self):
+    owner = EngagementOwner(continuous=False, reason="engagement_revoked")
+    owner.job["workers"]["node-b"] = {"finished": True, "report_cid": "gone", "canceled": True}
+    owner._execution_service = lambda: SimpleNamespace(engagement_stop_state=lambda *ref: {
+      "generation": 0, "stop_all_at": None, "ended": "engagement_revoked"})
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "engagement_revoked"))
+    self.assertEqual(owner.executor.submissions, [])
+
+  def test_an_end_reason_a_node_report_makes_up_is_ignored(self):
+    owner = self.halted("<script>")
+    maybe_finalize_pass(owner)
+    self.assertEqual(owner.job["job_status"], "FINALIZED")
+    self.assertNotIn("stop_info", owner.job)
+
+  def test_a_model_test_that_outlasts_the_grace_is_asked_to_cancel(self):
+    owner = EngagementOwner(continuous=False, reason="engagement_revoked")
+    owner.job.update(job_type="model_test", scan_type="model_test",
+                     workers={"node-a": {"worker_type": "model_test", "assignment_revision": 1}})
+    for now, status in ((100, "RUNNING"), (399, "RUNNING"), (460, "SCHEDULED_FOR_STOP")):
+      owner.now = now
+      maybe_finalize_pass(owner)
+      self.assertEqual(owner.job["job_status"], status)
+    self.assertTrue(owner.job["workers"]["node-a"]["cancel_requested"])
+
+  def test_workers_get_a_grace_to_report_before_the_launcher_hard_stops(self):
+    owner = EngagementOwner(continuous=False, reason="engagement_revoked").running_pass()
+    for now in (100, 160, 399):
+      owner.now = now
+      maybe_finalize_pass(owner)
+      self.assertEqual(owner.job["job_status"], "RUNNING")
+    owner.now = 460
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "engagement_revoked"))
+    self.assertTrue(owner.job["workers"]["node-a"]["canceled"])
 
 
 class SuspendedOwner(EngagementOwner):
