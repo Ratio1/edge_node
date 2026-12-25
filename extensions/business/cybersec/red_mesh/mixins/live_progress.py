@@ -439,6 +439,8 @@ class _LiveProgressMixin:
       first_seen_live_at=first_seen_live_at,
       last_seen_at=now,
       finished=True,
+      canceled=any(bool(state.get("canceled")) for state in (
+        getattr(worker, "state", None) for worker in (local_workers or {}).values()) if isinstance(state, dict)),
       report_cid=report_cid,
       live_metrics=live_metrics,
       threads=thread_entries if len(thread_entries) > 1 else None,

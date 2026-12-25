@@ -31,7 +31,9 @@ from ..tenancy.execution import binding_from_record
 from ..tenancy.identity import IdentityStoreError
 from ..tenancy.ports import TenantStoreError
 from .control import stop_monitoring
-from .engagement_stop import ENGAGEMENT_END_REASONS, STOP_ALL_REASON, engagement_stop_state, overdue_nodes, stop_all_due
+from .engagement_stop import (
+  CUT_SHORT_REASONS, ENGAGEMENT_END_REASONS, OPERATOR_STOP_REASON, STOP_ALL_REASON, engagement_stop_state, overdue_nodes, stop_all_due, stop_confirmation,
+)
 from .engagement_ledger import port_ranges
 from .engagement_ledger_store import EngagementLedgerRecorder
 from .config import get_llm_agent_config
@@ -253,7 +255,8 @@ def _stop_for_node_ip_drift(owner, job_specs, reason):
   """RM-343 (owner, 2026-12-20): a continuous job whose node's IP left its contract finishes the current pass and is
   hard-stopped before the next; the `stopped` event's meta carries `reason`. True when it was stopped."""
   job_id = job_specs.get("job_id")
-  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs, system_meta={"reason": reason})
+  result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs, system_meta={"reason": reason},
+                           stop_info=(reason, "system"))
   if not isinstance(result, dict) or result.get("error"):
     return False
   (getattr(owner, "_pass_holds", None) or {}).pop(job_id, None)
@@ -295,6 +298,26 @@ def _record_stop_all_overdue(owner, job_key, job_specs):
     owner._emit_timeline_event(job_specs, "stop_all_overdue", "Stop-all not acknowledged by every node",
                                meta={"nodes": nodes})
     _write_job_record(owner, job_key, job_specs, context="stop_all_overdue")
+
+
+def _stop_settled(owner, job_key, job_specs):
+  """RM-362: True when this job may be archived. An archive drops the workers and their `:live` rows, so a stopped
+  job waits until every node confirmed or the limit passed, and keeps the nodes still unconfirmed in `stop_info`,
+  with the partial reports only those rows name, so that a purge finds them."""
+  if job_specs.get("job_status") != JOB_STATUS_STOPPED:
+    return True
+  live_rows = _job_repo(owner).list_live_progress() or {}
+  state = stop_confirmation(job_specs, live_rows, owner.time())
+  if not state["stop_confirmed"] and not state["stop_unconfirmed_nodes"]:
+    return False
+  stored = job_specs.get("stop_info") or {}
+  partial = [{"report_cid": row["report_cid"]} for key, row in sorted(live_rows.items())
+             if str(key).startswith(f"{job_specs.get('job_id')}:") and isinstance(row, dict) and row.get("report_cid")]
+  settled = {**stored, "unconfirmed_nodes": state["stop_unconfirmed_nodes"], **({"partial_reports": partial} if partial else {})}
+  if settled == stored:
+    return True  # an archive build that is retried does not rewrite the record every tick
+  job_specs["stop_info"] = settled
+  return _write_job_record(owner, job_key, job_specs, context="stop_confirmation") is not None
 
 
 def _all_workers_finished_with_reports(workers):
@@ -533,11 +556,11 @@ def _pass_abort_state(aggregated, node_reports):
   probe count, not on the reason class, so a future degraded mode that runs
   anonymous scenarios after a failed login (RM-060) still counts as a scan.
 
-  RM-360: a worker halted because the engagement ended makes the pass an abort too, never an empty one, and
-  `engagement_halt` carries the end reason.
+  RM-360, RM-362: a worker halted by an engagement end or a stop makes the pass an abort too, never an empty
+  one, and `engagement_halt` carries the reason.
   """
   halted = next((report["engagement_halt"] for report in (node_reports or {}).values()
-                 if isinstance(report, dict) and report.get("engagement_halt") in ENGAGEMENT_END_REASONS), None)
+                 if isinstance(report, dict) and report.get("engagement_halt") in CUT_SHORT_REASONS), None)
   if halted:
     return _cut_short_state(halted)
   if not isinstance(aggregated, dict) or not aggregated.get("aborted"):
@@ -557,9 +580,9 @@ def _pass_abort_state(aggregated, node_reports):
 
 
 def _cut_short_state(reason):
-  """The abort state of a pass that the engagement's end cut short (RM-360)."""
+  """The abort state of a pass that the engagement's end (RM-360) or a stop (RM-362) cut short."""
   return {"aborted": True, "abort_reason": f"run cut short ({reason})", "abort_phase": "scan",
-          "abort_reason_class": "engagement_ended", "empty": False, "engagement_halt": reason}
+          "abort_reason_class": "engagement_ended" if reason in ENGAGEMENT_END_REASONS else "stopped", "empty": False, "engagement_halt": reason}
 
 
 _ABORT_REASON_MAX_CHARS = 240
@@ -711,13 +734,17 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
 
   if halted:
     # RM-360: the engagement ended while the pass ran. Its partial report is kept; the job ends STOPPED.
-    job_specs["stop_info"] = build_stop_info(owner, job_specs, halted, "system")
+    # RM-362: or a stop this launcher has not seen yet halted the nodes; it is recorded as what it was.
+    engagement_ended = halted in ENGAGEMENT_END_REASONS
+    actor = "user" if halted == OPERATOR_STOP_REASON else "system"
+    job_specs["stop_info"] = build_stop_info(owner, job_specs, halted, actor)
     job_specs["stop_info"]["progress"] = None  # the closed workers read 100%, the run was cut short
     set_job_status(job_specs, JOB_STATUS_STOPPED)
     engagement_id = (job_specs.get("execution_binding") or {}).get("engagement_id")
-    owner._emit_timeline_event(
-      job_specs, "engagement_ended", f"Engagement ended ({halted}): job stopped",
-      actor_type="system", meta={"engagement_id": engagement_id, "reason": halted})
+    if engagement_ended:
+      owner._emit_timeline_event(
+        job_specs, "engagement_ended", f"Engagement ended ({halted}): job stopped",
+        actor_type="system", meta={"engagement_id": engagement_id, "reason": halted})
     record_stopped(owner, job_specs, stop_type="HARD", pass_nr=job_pass)
     emit_lifecycle_event(
       owner,
@@ -731,8 +758,10 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
       expected_egress_ips=pass_window_egress_ips,
       report_refs=pass_window_report_refs,
     )
-    owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type="system", meta={"reason": halted})
-    owner._log_audit_event("job_stopped_engagement_ended", {
+    owner._emit_timeline_event(job_specs, "stopped", "Job stopped", actor_type=actor, meta={"reason": halted})
+    audit_event = ("job_stopped_engagement_ended" if engagement_ended
+                   else "job_stopped_engagement_stop_all" if halted == STOP_ALL_REASON else "scan_stopped")
+    owner._log_audit_event(audit_event, {
       "job_id": job_id, "engagement_id": engagement_id, "reason": halted, "pass_nr": job_pass})
     _write_job_record(owner, job_key, job_specs, context="finalize_terminal")
     owner._build_job_archive(job_key, job_specs)
@@ -898,7 +927,8 @@ def maybe_finalize_pass(owner):
       continue
     if is_terminal_job_status(job_status):
       _record_stop_all_overdue(owner, job_key, job_specs)
-      if not job_specs.get("job_cid") and job_specs.get("pass_reports"):
+      if (not job_specs.get("job_cid") and job_specs.get("pass_reports")
+          and _stop_settled(owner, job_key, job_specs)):
         owner.P(f"[STUCK RECOVERY] {job_id} is {job_status} but has no job_cid — retrying archive build", color='y')
         owner._build_job_archive(job_id, job_specs)
       continue
@@ -1264,6 +1294,7 @@ def maybe_finalize_pass(owner):
 
       for addr in workers:
         workers[addr]["finished"] = False
+        workers[addr]["canceled"] = False  # RM-362: a canceled entry is refused at launch and skipped by reconciliation
         workers[addr]["result"] = None
         workers[addr]["report_cid"] = None
 

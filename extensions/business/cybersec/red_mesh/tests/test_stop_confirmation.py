@@ -1,0 +1,231 @@
+"""RM-362: a stopped job is unconfirmed until every assigned node's threads of it exited."""
+import unittest
+from unittest.mock import MagicMock, patch
+
+from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
+from . import test_api
+from . import test_scan_event_anchors as anchors
+from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
+from extensions.business.cybersec.red_mesh.services import control, finalization, query
+from extensions.business.cybersec.red_mesh.services.engagement_stop import overdue_nodes
+from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
+
+AT = 1000.0  # when the stop is served
+
+
+class TestStopConfirmation(unittest.TestCase):
+  """Three nodes share one store: A (the launcher) and C scan the job, B does not."""
+
+  def setUp(self):
+    self.mesh = anchors.TestStopServedByAnotherNode()
+    self.A, self.B, self.C = self.mesh.A, self.mesh.B, self.mesh.C
+    self.now = AT
+    self.a, self.b, self.c = self.mesh._nodes()
+    for owner in (self.a, self.b, self.c):
+      self._clock(owner)
+    self.plugin = test_api.TestPhase2PassFinalization()._get_plugin_class()
+
+  def _clock(self, owner):
+    owner.time = lambda: self.now
+    owner._get_job_from_cstore = lambda job_id, owner=owner: JobStateRepository(owner).get_job(job_id)
+
+  def _close(self, owner):
+    """The stopped thread exits: the node closes its job as its next tick does."""
+    self.mesh._scanning_node(owner)
+    self.plugin._close_job(owner, "job-1", canceled=True)
+
+  def _read(self):
+    job = query.get_job_data(self.b, "job-1")["job"]
+    return job.get("stop_confirmed"), job.get("stop_unconfirmed_nodes")
+
+  def _record(self):
+    return JobStateRepository(self.b).get_job("job-1")
+
+  def test_a_stop_is_confirmed_once_every_node_closed(self):
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self.assertEqual(self._record()["job_status"], "STOPPED")  # what the other nodes halt on
+    self.assertEqual(self._read(), (False, []))
+    self._close(self.a)
+    self.assertEqual(self._read(), (False, []))
+    self._close(self.c)
+    self.assertEqual(self._read(), (True, []))
+
+  def test_a_silent_node_is_named_after_the_limit(self):
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self._close(self.a)
+    self.now = AT + 59
+    self.assertEqual(self._read(), (False, []))
+    self.now = AT + 60
+    self.assertEqual(self._read(), (False, [self.C]))
+
+  def test_a_job_whose_only_node_serves_the_stop_is_confirmed_when_its_thread_exits(self):
+    anchors._store_job(self.a, anchors._job(job_status="RUNNING", run_mode="SINGLEPASS", job_pass=1,
+                            workers={self.A: {"finished": False}}))
+    worker = self.a.scan_jobs["job-1"]["w"]
+    control.stop_monitoring(self.a, "job-1", "HARD")
+    worker.stop.assert_called_once()
+    self.assertIn("job-1", self.a.scan_jobs)  # the close step publishes its partial report
+    self.assertEqual(self._read(), (False, []))
+    self._close(self.a)
+    self.assertEqual(self._read(), (True, []))
+
+  def test_a_serving_node_without_a_thread_of_the_job_is_confirmed_at_once(self):
+    anchors._store_job(self.a, anchors._job(job_status="RUNNING", run_mode="SINGLEPASS", job_pass=1,
+                            workers={self.B: {"finished": False}}))
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self.assertEqual(self._read(), (True, []))
+
+  def test_a_hard_stop_marks_the_serving_and_the_polling_nodes_reports_cut_short(self):
+    for node in (self.a, self.c):
+      node.scan_jobs["job-1"]["w"].state = {"done": False}
+    control.stop_monitoring(self.a, "job-1", "HARD")
+    self.mesh._poll(self.c)
+    for node in (self.a, self.c):
+      self.assertEqual(node.scan_jobs["job-1"]["w"].state["engagement_halt"], "operator")
+
+  def test_a_stop_by_the_system_is_not_blamed_on_the_operator_in_the_report(self):
+    anchors._store_job(self.a, {**self._record(), "job_status": "STOPPED", "stop_info": {"reason": "worker_unreachable"}})
+    self.c.scan_jobs["job-1"]["w"].state = {"done": False}
+    self.mesh._poll(self.c)
+    self.assertEqual(self.c.scan_jobs["job-1"]["w"].state["engagement_halt"], "worker_unreachable")
+
+  def _check_jobs(self, owner):
+    """The node's periodic job check (`_maybe_launch_jobs`)."""
+    owner._PentesterApi01Plugin__last_checked_jobs, owner.cfg_check_jobs_each = 0, 15
+    owner._get_worker_entry = lambda job_id, spec: spec["workers"].get(owner.ee_addr)
+    self.plugin._maybe_launch_jobs(owner)
+
+  def test_a_node_that_never_started_a_stopped_job_confirms_it(self):
+    self.c.scan_jobs = {}
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self._close(self.a)
+    self._check_jobs(self.c)
+    self.assertEqual(self._read(), (True, []))
+
+  def test_a_node_that_restarted_before_it_closed_a_stopped_job_confirms_it(self):
+    row = {"job_id": "job-1", "worker_addr": self.C, "pass_nr": 1, "progress": 40.0, "finished": False}
+    JobStateRepository(self.c).put_live_progress(f"job-1:{self.C}", row)
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self._close(self.a)
+    self._check_jobs(self.c)  # its thread still runs
+    self.assertEqual(self._read(), (False, []))
+    self.c.scan_jobs = {}  # the restart
+    self._check_jobs(self.c)
+    self.assertEqual(self._read(), (True, []))
+    self.assertEqual(self.mesh._live_rows(self.b)[f"job-1:{self.C}"]["progress"], 40.0)
+
+  def test_an_idle_node_keeps_the_report_its_unmatched_row_names(self):
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self._close(self.a)
+    self._close(self.c)
+    self.c.scan_jobs = {}
+    job = self._record()
+    job["workers"][self.C]["assignment_revision"] = 2  # announced again while its thread ran
+    anchors._store_job(self.a, job)
+    self.assertEqual(self._read(), (False, []))
+    report = self.mesh._live_rows(self.b)[f"job-1:{self.C}"]["report_cid"]
+    self._check_jobs(self.c)
+    self.assertEqual(self._read(), (True, []))
+    self.assertEqual(self.mesh._live_rows(self.b)[f"job-1:{self.C}"]["report_cid"], report)
+
+  def test_an_idle_node_does_not_repair_the_stop_time_mark_of_an_older_record(self):
+    self.c.scan_jobs = {}
+    anchors._store_job(self.a, anchors._job(job_status="STOPPED", job_pass=1, workers={
+      self.C: {"finished": True, "canceled": True}}))
+    self._check_jobs(self.c)
+    self.assertEqual(self._read(), (False, [self.C]))
+
+  def test_an_older_record_is_not_read_as_confirmed(self):
+    # A node on the old code marked its own entry when it served the stop, before its threads exited.
+    anchors._store_job(self.a, anchors._job(job_status="STOPPED", job_pass=1, workers={
+      self.A: {"finished": True, "canceled": True}, self.C: {"finished": False}}))
+    self.assertEqual(self._read(), (False, [self.A, self.C]))  # no stop time: the limit counts as passed
+
+  def test_an_archive_stub_answers_the_node_list_it_was_stored_with(self):
+    stub = {"job_id": "job-1", "job_status": "STOPPED", "job_cid": "QmArchive"}
+    for stop_info, expected in (({"unconfirmed_nodes": [self.C]}, (False, [self.C])),
+                                ({"unconfirmed_nodes": []}, (True, [])),
+                                ({"reason": "operator"}, (None, None))):  # stored before this rule: unknown
+      anchors._store_job(self.a, anchors._job(**stub, stop_info=stop_info))
+      self.assertEqual(self._read(), expected)
+
+  def test_the_list_reads_the_same_stop_state_as_the_job(self):
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self._close(self.a)
+    self.now = AT + 60
+    listed = query.list_network_jobs(self.b)["job-1"]
+    self.assertEqual((listed["stop_confirmed"], listed["stop_unconfirmed_nodes"]), (False, [self.C]))
+
+  def _finalize(self, build_archive):
+    self.a._build_job_archive = build_archive
+    self.a._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    with patch.object(finalization, "poll_misp_auto_push"), \
+         patch.object(finalization, "_poll_automatic_analysis", return_value=(None, False)):
+      finalization.maybe_finalize_pass(self.a)
+
+  def test_the_launcher_holds_the_archive_until_confirmed_or_the_limit(self):
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    anchors._store_job(self.a, {**self._record(), "pass_reports": [{"pass_nr": 1, "report_cid": "pass1"}]})
+    archived = []
+    build = lambda key, job: archived.append(dict(job["stop_info"]))
+    self._finalize(build)
+    self.assertEqual(archived, [])
+    self.now = AT + 60
+    self._finalize(build)
+    self.assertEqual(archived[0]["unconfirmed_nodes"], [self.A, self.C])
+    anchors._store_job(self.a, {**self._record(), "stop_info": archived[0]})  # as `_write_job_record` stored it
+    with patch.object(finalization, "_write_job_record") as write:  # the build failed: only the build is retried
+      self._finalize(build)
+    self.assertEqual((len(archived), write.called), (2, False))
+
+  def test_a_purge_after_the_archive_releases_the_partial_reports_of_the_stopped_pass(self):
+    evidence = [self.mesh._scanning_node(node) for node in (self.a, self.c)]
+    control.stop_monitoring(self.a, "job-1", "HARD")
+    for node in (self.a, self.c):
+      self.plugin._close_job(node, "job-1", canceled=True)
+    reports = [row["report_cid"] for row in self.mesh._live_rows(self.b).values()]
+    self.assertEqual(len(set(reports)), 2)
+    anchors._store_job(self.a, {**self._record(), "pass_reports": [{"pass_nr": 1, "report_cid": "pass1"}]})
+
+    def archive(key, job):  # as `_build_job_archive`: the stub drops the workers, then the rows are cleared
+      cid = self.a.add_json({"job_id": "job-1", "passes": []})
+      anchors._store_job(self.a, anchors._job(job_status="STOPPED", job_cid=cid, stop_info=job["stop_info"]))
+      for node in (self.A, self.C):
+        JobStateRepository(self.a).delete_live_progress(f"job-1:{node}")
+
+    self._finalize(archive)
+    self.assertEqual(self._read(), (True, []))
+    self.assertEqual(control.purge_job(self.b, "job-1")["status"], "success")
+    self.assertFalse({*reports, *evidence} & set(self.a.store["r1fs"]))
+
+  def test_a_closed_node_is_not_named_overdue_by_a_stop_all(self):
+    control.stop_monitoring(self.b, "job-1", "HARD")
+    self._close(self.a)
+    job = self._record()
+    job["execution_binding"] = {"participant_order": [self.A, self.C]}
+    job["timeline"] = [{"type": "stopped",
+                        "meta": {"reason": "engagement_stop_all", "stop_all_at": "1970-01-01T00:00:00+00:00"}}]
+    self.assertEqual(overdue_nodes(self.b, job), [self.C])
+
+  def test_a_halted_remote_workers_canceled_flag_reaches_the_launcher(self):
+    worker = self.c.scan_jobs["job-1"]["w"]
+    self.mesh._scanning_node(self.c)
+    worker.state = {"canceled": True}
+    self.plugin._close_job(self.c, "job-1", canceled=True)
+    self.a._job_state_repository = JobStateRepository(self.a)
+    self.assertTrue(reconcile_workers_from_live(self.a, "job-1"))
+    self.assertIs(self._record()["workers"][self.C]["canceled"], True)
+
+  def test_a_node_does_not_start_a_thread_for_a_stopped_job(self):
+    owner = MagicMock(scan_jobs={}, completed_jobs_reports={}, ee_addr=self.A, cfg_check_jobs_each=15,
+                      _PentesterApi01Plugin__last_checked_jobs=0)
+    owner.time.return_value = AT
+    owner.chainstore_hgetall.return_value = {"job-1": anchors._job(job_status="STOPPED", workers={self.A: {}})}
+    owner._normalize_job_record = lambda job_id, raw: (job_id, raw)
+    owner._get_worker_entry = lambda job_id, spec: spec["workers"][self.A]
+    self.plugin._maybe_launch_jobs(owner)
+    owner._execution_operation_allowed.assert_not_called()
+
+
+if __name__ == "__main__":
+  unittest.main()

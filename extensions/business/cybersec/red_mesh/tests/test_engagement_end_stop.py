@@ -10,8 +10,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services import finalization
 from extensions.business.cybersec.red_mesh.services.finalization import maybe_finalize_pass
+from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
 from extensions.business.cybersec.red_mesh.tenancy.administration import TenantStoreError
 
 from . import test_tenant_engagements as engagements
@@ -127,7 +129,7 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     owner = EngagementOwner(reason="engagement_expired").running_pass()
     maybe_finalize_pass(owner)
     self.assert_stopped_for(owner, "engagement_expired")
-    self.assertTrue(owner.job["workers"]["node-a"]["canceled"])
+    self.assertTrue(owner.job["workers"]["node-a"]["finished"])
 
   def test_the_next_pass_is_not_started(self):
     owner = EngagementOwner(reason="engagement_revoked")
@@ -142,6 +144,29 @@ class TestContinuousJobStopsWhenTheEngagementEnds(unittest.TestCase):
     maybe_finalize_pass(owner)
     self.assertEqual(owner.job["job_pass"], 2)
     self.assertEqual(owner.reason_checks, [ENGAGEMENT_ID])
+
+  def test_a_worker_canceled_in_one_pass_reports_again_in_the_next(self):
+    owner = EngagementOwner().running_pass()
+    owner.current_allowed = False  # no queued analysis: each pass is recorded on its tick
+    live = {}
+    jobs = owner.chainstore_hgetall
+    owner.chainstore_hgetall = lambda hkey: dict(live) if hkey.endswith(":live") else jobs(hkey)
+    repo = JobStateRepository(owner)
+    owner._get_job_state_repository = lambda: repo
+
+    def finish(pass_nr, canceled):
+      live["job-1:node-a"] = {"job_id": "job-1", "worker_addr": "node-a", "pass_nr": pass_nr, "finished": True,
+                              "canceled": canceled, "report_cid": "worker-report"}
+      self.assertTrue(reconcile_workers_from_live(owner, "job-1"))
+      maybe_finalize_pass(owner)
+      self.assertEqual(len(owner.job["pass_reports"]), pass_nr)
+
+    finish(1, True)
+    self.assertIs(owner.job["workers"]["node-a"]["canceled"], True)
+    owner.now = owner.job["next_pass_at"] + 1
+    maybe_finalize_pass(owner)
+    self.assertEqual((owner.job["job_pass"], owner.job["workers"]["node-a"]["canceled"]), (2, False))
+    finish(2, False)
 
   def test_a_running_pass_is_checked_at_most_once_a_minute_but_always_before_a_new_pass(self):
     owner = EngagementOwner().running_pass()
@@ -237,6 +262,25 @@ class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
         self.assertIn(("job_stopped_engagement_ended",
                        {"job_id": "job-1", "engagement_id": ENGAGEMENT_ID, "reason": reason, "pass_nr": 1}), owner.audit)
 
+  def test_a_pass_cut_short_by_a_stop_the_launcher_has_not_seen_records_who_stopped_it_and_is_not_analyzed(self):
+    for reason, actor, audit in (("operator", "user", "scan_stopped"),
+                                 ("engagement_stop_all", "system", "job_stopped_engagement_stop_all"),
+                                 ("worker_unreachable", "system", "scan_stopped"),
+                                 ("worker_error", "system", "scan_stopped")):
+      with self.subTest(reason=reason):
+        owner = self.halted(reason)
+        owner.current_allowed = True
+        owner.reason = None  # the launcher's replica shows no end yet
+        maybe_finalize_pass(owner)
+        self.assertEqual((owner.job["job_status"], owner.executor.submissions), ("STOPPED", []))
+        self.assertEqual((owner.job["stop_info"]["reason"], owner.job["stop_info"]["actor"]), (reason, actor))
+        events = {event["type"]: event["actor_type"] for event in owner.job["timeline"]}
+        self.assertEqual(events.get("stopped"), actor)
+        self.assertNotIn("engagement_ended", events)
+        self.assertEqual([event for event, _ in owner.audit], [audit])
+        report = owner.r1fs.values[owner.job["pass_reports"][0]["report_cid"]]
+        self.assertEqual(report["abort_reason_class"], "stopped")
+
   def test_a_halted_pass_sends_nothing_to_the_analysis_provider(self):
     owner = self.halted("engagement_revoked")
     owner.current_allowed = True
@@ -281,6 +325,8 @@ class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
       maybe_finalize_pass(owner)
       self.assertEqual(owner.job["job_status"], status)
     self.assertTrue(owner.job["workers"]["node-a"]["cancel_requested"])
+    self.assertEqual([event["actor_type"] for event in owner.job["timeline"] if event["type"] == "cancel_requested"],
+                     ["system"])
 
   def test_workers_get_a_grace_to_report_before_the_launcher_hard_stops(self):
     owner = EngagementOwner(continuous=False, reason="engagement_revoked").running_pass()
@@ -291,7 +337,7 @@ class TestSinglePassJobStopsWhenTheEngagementEnds(unittest.TestCase):
     owner.now = 460
     maybe_finalize_pass(owner)
     self.assertEqual((owner.job["job_status"], owner.job["stop_info"]["reason"]), ("STOPPED", "engagement_revoked"))
-    self.assertTrue(owner.job["workers"]["node-a"]["canceled"])
+    self.assertTrue(owner.job["workers"]["node-a"]["finished"])
 
 
 class SuspendedOwner(EngagementOwner):
@@ -380,6 +426,7 @@ class TestContinuousJobStopsBeforeTheNextPassOnNodeIpDrift(unittest.TestCase):
     self.assertEqual((owner.job["job_status"], owner.job["job_pass"]), ("STOPPED", 1))
     stopped = [event for event in owner.job["timeline"] if event["type"] == "stopped"]
     self.assertEqual([event["meta"] for event in stopped], [{"reason": "ip_changed"}])
+    self.assertEqual((owner.job["stop_info"]["reason"], owner.job["stop_info"]["actor"]), ("ip_changed", "system"))
     self.assertIn(("continuous_stopped_node_ip_changed", {"job_id": "job-1", "reason": "ip_changed", "pass_nr": 1}),
                   owner.audit)
 

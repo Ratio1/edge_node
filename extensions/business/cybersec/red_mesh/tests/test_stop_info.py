@@ -95,7 +95,7 @@ class TestStopInfoAtEachStopSite(unittest.TestCase):
                  "workers": {"worker-A": {"start_port": 1, "end_port": 10, "assignment_revision": 3}}}
     payloads = _live("job-1", "worker-A", 30.0, pass_nr=2)
     payloads["job-1:worker-A"].update(assignment_revision_seen=3, phase="failed", error_class="launch_failed",
-                                      finished=True)
+                                      finished=True, canceled=True)
     repo = MagicMock()
     repo.get_job.return_value = job_specs
     repo.list_live_progress.return_value = payloads
@@ -105,6 +105,7 @@ class TestStopInfoAtEachStopSite(unittest.TestCase):
     owner.time.return_value = 100.0
     self.assertTrue(reconcile_workers_from_live(owner, "job-1", live_payloads=payloads))
     self.assert_info(job_specs, "worker_error", "system", 30.0)
+    self.assertIs(job_specs["workers"]["worker-A"]["canceled"], True)
 
   def test_a_finalized_job_has_no_stop_info(self):
     owner = EngagementOwner(continuous=False)

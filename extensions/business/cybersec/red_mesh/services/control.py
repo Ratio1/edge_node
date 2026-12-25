@@ -20,6 +20,7 @@ from ..repositories import ArtifactRepository, JobStateRepository
 from ..tenancy import tenancy_namespace
 from ..tenancy.effects import EffectState
 from . import checkpoint
+from .engagement_stop import cut_short
 from .event_hooks import emit_lifecycle_event
 from .secrets import collect_secret_refs_from_job_config
 from .reconciliation import build_stop_info
@@ -376,6 +377,9 @@ def _purge_job_locked(owner, job_id: str, raw, signed_rows, *, ledger=None):
     if str(key).startswith(f"{job_id}:") and isinstance(row, dict):
       _track(row.get("report_cid"), f"live[{key}].report_cid")
       evidence_cids.update(_graybox_evidence_cids(artifacts, row.get("report_cid"), unreadable_reports))
+  for partial in (job_specs.get("stop_info") or {}).get("partial_reports") or []:  # RM-362: the archive cleared the rows
+    _track(partial.get("report_cid"), "stop_info.partial_reports")
+    evidence_cids.update(_graybox_evidence_cids(artifacts, partial.get("report_cid"), unreadable_reports))
   # An archived job keeps its pass report pinned for the completed anchor; the archive stub names it only here.
   for intent in job_specs.get("anchor_intents") or []:
     if isinstance(intent, dict):
@@ -1421,20 +1425,18 @@ def _stop_monitoring_locked(owner, job_id: str, stop_type: str = "SOFT", *, chec
         owner.P(f"Stopping model-test job {job_id} on local worker {selected_worker}.")
         local_model_worker.stop()
       set_job_status(job_specs, JOB_STATUS_SCHEDULED_FOR_STOP)
-      owner._emit_timeline_event(job_specs, "cancel_requested", "Model test cancellation requested", actor_type="user")
+      owner._emit_timeline_event(job_specs, "cancel_requested", "Model test cancellation requested", actor_type=(stop_info or ("operator", "user"))[1])
     else:
+      # RM-362: the threads stay in `scan_jobs`, so this node is confirmed by `_close_job` as every other node is.
       local_workers = owner.scan_jobs.get(job_id)
-      if local_workers:
-        for local_worker_id, job in local_workers.items():
-          owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
-          job.stop()
-        owner.scan_jobs.pop(job_id, None)
+      for local_worker_id, job in (local_workers or {}).items():
+        owner.P(f"Stopping job {job_id} on local worker {local_worker_id}.")
+        cut_short(job, (stop_info or ("operator",))[0])
       _delete_checkpoints(owner, job_id)
 
       worker_entry = (job_specs.get("workers") or {}).get(owner.ee_addr)
-      if worker_entry is not None:  # this node scans the job: `overdue_nodes` reads the other entries
+      if worker_entry is not None and not local_workers:  # no thread of this job here: nothing left to wait for
         worker_entry["finished"] = True
-        worker_entry["canceled"] = True
 
       job_specs["stop_info"] = build_stop_info(owner, job_specs, *(stop_info or ("operator", "user")))
       set_job_status(job_specs, JOB_STATUS_STOPPED)
