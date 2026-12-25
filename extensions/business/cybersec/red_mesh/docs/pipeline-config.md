@@ -99,16 +99,18 @@ hash of the event body for the others.
 
 | Key | Default | Notes |
 |---|---|---|
-| `ENABLED` | `true` | Off: no event is recorded |
+| `ENABLED` | `true` | Only sets `v1Enabled` in the log answer. It does not switch anchoring or the launch check; an empty `PRIVATE_KEY` switches both off |
 | `PRIVATE_KEY` | `""` | The attestation wallet, one per deployment, the same on every node. Empty: anchoring is disabled |
-| `REGISTRY_ADDRESS` | `""` | **Needed to send.** The deployment's registry. Empty: every event stays `queued` and nothing is sent |
+| `REGISTRY_ADDRESS` | `""` | **Needed to send.** The deployment's registry. Empty with `PRIVATE_KEY` set: a launch is refused `attestation_not_recordable`, the next pass of a continuous job is held, and every other event stays `queued`, nothing sent |
 | `CHAIN_ID` | `0` | **Needed with a registry.** `8453` Base, `84532` Base Sepolia. It must be the chain the RPC answers for |
 | `RPC_URL` | `""` | Empty: the public RPC of `CHAIN_ID`. Set your own on a busy deployment: the public ones rate-limit |
 | `FACTORY_ADDRESS` | `""` | Optional. When set, the node refuses a registry this factory did not create |
 | `SALT_SECRET` | `""` | Optional. Keys the salt of the body hashes. Empty: the attestation key keys it. Do not change it once events exist |
 
-A deployment that had only `ENABLED` and `PRIVATE_KEY` keeps starting, but sends nothing until
-`REGISTRY_ADDRESS` and `CHAIN_ID` are set.
+A deployment that had only `ENABLED` and `PRIVATE_KEY` keeps starting, but launches no scan until
+`REGISTRY_ADDRESS` is set, and sends nothing until `CHAIN_ID` is set too. Only a missing registry address or an
+intent that cannot be recorded refuses a launch: a wrong chain id, a wrong attestor or an unreachable RPC never
+does. Stop, stop-all and finalization are never refused.
 
 What must be true on chain, or the node sends nothing and says why in its log (`[ATTEST] ...`):
 

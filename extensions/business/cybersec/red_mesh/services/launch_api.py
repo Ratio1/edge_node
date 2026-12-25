@@ -31,7 +31,8 @@ from ..graybox.models.target_config import (
 )
 from ..graybox.http_client import validate_target_config_paths
 from ..graybox.safety import SafetyControls
-from ..repositories import JobStateRepository
+from ..repositories import ArtifactRepository, JobStateRepository
+from ..repositories.cstore import AttestationStoreError
 from ..tenancy.effective_targets import resolve_launch_target, target_snapshot, validate_effective_config
 from ..graybox.scenario_runtime import (
   GRAYBOX_ASSIGNMENT_MIRROR,
@@ -42,10 +43,13 @@ from ..graybox.scenario_runtime import (
 )
 from .config import get_graybox_budgets_config
 from .event_hooks import emit_lifecycle_event
-from .secrets import persist_job_config_with_secrets
+from .secrets import collect_secret_refs_from_job_config, persist_job_config_with_secrets
 from ..tenancy.engagements import (ROE_ENFORCEMENT_UNAVAILABLE, ROE_STRICT, SAFETY_PROFILES, SCAN_MODES,
                                    effective_credential_attempts, feature_ids_for_kind, ports_outside)
-from ..attestation_v2.scan_events import record_launched
+from ..attestation_v2.body import activation_key
+from ..attestation_v2.outbox import attestation_secret
+from ..attestation_v2.scan_events import ATTESTATION_NOT_RECORDABLE, record_launched, unrecordable_reason
+from ..tenancy.tenant_contracts import contract_no
 from ..tenancy.tenant_assets import ENVIRONMENT_POLICY, launch_environment
 from .soc_export_policy import required_soc_launch_error
 
@@ -1148,6 +1152,72 @@ def _roe_unavailable(owner, execution_context, effective, scan_type, target):
                      "enforce yet."}
 
 
+_ATTESTATION_REFUSALS = {
+  "registry_missing": "Attestation is on and no registry address is configured, so the launch could never be "
+                      "anchored.",
+  "intent_not_recorded": "Attestation is on and the launch anchor could not be recorded.",
+}
+
+
+def _store_launch_soc_status(owner, job_id, job_specs):
+  """Add the SOC delivery status of the launch event to the stored job, read again: only that field is written, and
+  nothing when the job was stopped or announced something else since the launch write."""
+  # simplicity: the whole record is stored again, so an update by another node that has not replicated here yet can be
+  # lost, whatever the field; revisit when the job repository has a compare-and-set.
+  current = _job_repo(owner).get_job(job_id)
+  if ("soc_event_status" not in job_specs or not isinstance(current, dict) or current.get("soc_event_status")
+      or current.get("job_status") != job_specs["job_status"]):
+    return
+  current = {**current, "soc_event_status": job_specs["soc_event_status"]}
+  write_job_record = getattr(type(owner), "_write_job_record", None)
+  if callable(write_job_record):
+    write_job_record(owner, job_id, current, context="launch_soc_status", reject_stale=True)
+  else:
+    _job_repo(owner).put_job(job_id, current)
+
+
+def _attestation_refusal(owner, execution_context, reason, scan_type, target):
+  """RM-367: refuse (409) a launch whose anchor cannot be recorded, audited as `launch_refused`."""
+  facts = execution_context.to_dict() if execution_context is not None else {}
+  log_launch_refusal(owner, reason=ATTESTATION_NOT_RECORDABLE, scan_type=scan_type, target=target,
+    tenant_id=facts.get("tenant_id"), engagement_id=facts.get("engagement_id"),
+    engagement_asset_id=facts.get("engagement_asset_id"), actor=facts.get("actor_id"),
+    outside={"attestation_reason": reason})
+  return {"error": ATTESTATION_NOT_RECORDABLE, "status_code": 409, "reason": reason,
+          "detail": _ATTESTATION_REFUSALS[reason]}
+
+
+def _has_no_anchor(owner, tenant_id, event_key):
+  """True when the event has no anchor row and none owed. ChainStore answers None for a failed getter too, so a None
+  counts only when the listing does not name the field; raises when that cannot be told."""
+  repo = _job_repo(owner)
+  if repo.get_attest(tenant_id, event_key) is not None:
+    return False
+  rows = owner.chainstore_hgetall(hkey=repo.attest_hkey())
+  field = repo.attest_field(tenant_id, event_key)
+  if not isinstance(rows, dict) or (field in rows and rows[field] is None):
+    raise AttestationStoreError("Attestation row not readable")
+  return field not in rows
+
+
+def _unanchored(owner, tenant_id, engagement):
+  """RM-367: what of this launch has no anchor row and none owed (`engagement`, `contract`): stored before
+  anchoring, or while attestation was off. A read that fails answers nothing: the mark never refuses a launch."""
+  try:
+    missing = []
+    if _has_no_anchor(owner, tenant_id, activation_key(tenant_id, engagement["engagement_id"], 1)):
+      missing.append("engagement")
+    service = owner._execution_service()
+    contract_id, _ = service._engagement_contract(
+      service.store.get("tenant", tenant_id) or {}, engagement["contract_sha256"])
+    if contract_id and _has_no_anchor(owner, tenant_id, activation_key(tenant_id, contract_id, contract_no(contract_id))):
+      missing.append("contract")
+    return missing
+  except Exception as exc:
+    owner.P(f"[ATTESTATION] anchor rows of a launch not read: {type(exc).__name__}", color='y')
+    return []
+
+
 # RM-273 Phase 3 activation gate: a `none` launch is refused `anonymous_mode_unavailable` while this is False. On since
 # RM-276 lab step 7 (worker, client rules and evidence masking landed; the RM-268 regression ran on the final tree).
 ANONYMOUS_MODE_ENABLED = True
@@ -1340,6 +1410,17 @@ def announce_launch(
   roe_error = _roe_unavailable(owner, execution_context, credential_attempts, scan_type, target or target_url)
   if roe_error:
     return roe_error
+  # RM-367: with attestation on, nothing is written for a launch whose anchor cannot be recorded. The intent is made
+  # here (RM-341: no IO) and travels in the job record write below.
+  attesting = attestation_secret(owner) is not None
+  refusal_reason = unrecordable_reason(owner)
+  intent_record = {} if binding is None else {"execution_binding": binding.to_dict()}
+  if refusal_reason is None:
+    record_launched(owner, intent_record, workers=workers, engagement=engagement)
+    if attesting and binding is not None and not intent_record.get("anchor_intents"):  # no unbound job can launch
+      refusal_reason = "intent_not_recorded"
+  if refusal_reason:
+    return _attestation_refusal(owner, execution_context, refusal_reason, scan_type, target or target_url)
 
   job_id = owner.uuid(8)
   if safety_profile == ROE_STRICT:
@@ -1486,22 +1567,35 @@ def announce_launch(
     actor_type="user"
   )
   owner._emit_timeline_event(job_specs, "started", "Scan started", actor=owner.ee_id, actor_type="node")
-  emit_lifecycle_event(
-    owner,
-    job_specs,
-    event_type="redmesh.job.started",
-    event_action="started",
-    event_outcome="success",
-    pass_nr=1,
-  )
-
-  record_launched(owner, job_specs, workers=workers, engagement=engagement)  # RM-341: intent only, persisted with the record below; the tick anchors it
+  if "anchor_intents" in intent_record:
+    job_specs["anchor_intents"] = intent_record["anchor_intents"]
 
   write_job_record = getattr(type(owner), "_write_job_record", None)
   if callable(write_job_record):
-    write_job_record(owner, job_id, job_specs, context="launch_test")
+    stored = write_job_record(owner, job_id, job_specs, context="launch_test")
   else:
-    _job_repo(owner).put_job(job_id, job_specs)
+    stored = _job_repo(owner).put_job(job_id, job_specs)
+  if stored is None and attesting:  # RM-367: a refused write stored no intent: nothing was launched
+    # simplicity: an unconfirmed `chainstore_hset` is not visible here (`put_job` drops the answer) and may have
+    # landed, so it is not refused; revisit when the job repository answers it.
+    for cid in [job_config_cid, *collect_secret_refs_from_job_config(persisted_config)]:
+      ArtifactRepository(owner).delete(cid, purge=True)
+    return _attestation_refusal(owner, execution_context, "intent_not_recorded", scan_type, target or target_url)
+
+  # After the write, so a refused launch emits no event; the SOC delivery status is then written again.
+  try:
+    emit_lifecycle_event(
+      owner,
+      job_specs,
+      event_type="redmesh.job.started",
+      event_action="started",
+      event_outcome="success",
+      pass_nr=1,
+    )
+    if stored is not None:
+      _store_launch_soc_status(owner, job_id, job_specs)
+  except Exception as exc:  # the job is stored and will run: an event failure never answers as a failed launch
+    owner.P(f"Launch event of job {job_id} not emitted or its status not stored: {type(exc).__name__}", color='y')
 
   owner._log_audit_event("scan_launched", {
     "job_id": job_id,
@@ -1520,9 +1614,12 @@ def announce_launch(
         "engagement_asset_id": binding.to_dict()["engagement_asset_id"]} if binding is not None else {}),
   })
 
+  marks = (_unanchored(owner, binding.to_dict()["tenant_id"], engagement)
+           if attesting and binding is not None and engagement is not None else [])
   # RM-108 phase 5: admission never yields an unbound launch, so the response never lists the
   # other current jobs a pre-tenancy console once needed to find its own job in.
-  return {"job_specs": job_specs, "worker": owner.ee_addr, "job_config": persisted_config}
+  return {"job_specs": job_specs, "worker": owner.ee_addr, "job_config": persisted_config,
+          **({"unanchored": marks} if marks else {})}
 
 
 def launch_network_scan(

@@ -247,7 +247,8 @@ class TestPhase1ConfigCID(unittest.TestCase):
     plugin.ee_addr = "node-1"
     plugin.ee_id = "node-alias-1"
     plugin.cfg_instance_id = "test-instance"
-    plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32}  # keyless deployments record no scan anchor intents
+    # keyless deployments record no scan anchor intents; with a key, a launch needs the registry address too (RM-367)
+    plugin.cfg_attestation = {"PRIVATE_KEY": "0x" + "11" * 32, "REGISTRY_ADDRESS": "0x" + "22" * 20}
     plugin.cfg_redmesh_secret_store_key = "unit-test-redmesh-secret-key"
     plugin.cfg_port_order = "SEQUENTIAL"
     plugin.cfg_excluded_features = []
@@ -2481,7 +2482,8 @@ class TestPhase2PassFinalization(unittest.TestCase):
     plugin.cfg_llm_agent_api_port = 8080
     plugin.cfg_monitor_interval = 60
     plugin.cfg_monitor_jitter = 0
-    plugin.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0x" + "11" * 32, "MIN_SECONDS_BETWEEN_SUBMITS": 300, "RETRIES": 2}
+    plugin.cfg_attestation = {"ENABLED": True, "PRIVATE_KEY": "0x" + "11" * 32, "REGISTRY_ADDRESS": "0x" + "22" * 20,
+                              "MIN_SECONDS_BETWEEN_SUBMITS": 300, "RETRIES": 2}
     plugin.time.return_value = 1000100.0
     plugin.json_dumps.return_value = "{}"
     plugin._automatic_analysis_state = None
