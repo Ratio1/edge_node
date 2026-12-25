@@ -251,18 +251,25 @@ def _stop_if_engagement_ended(owner, job_specs, *, due):
   return True
 
 
-def _stop_for_node_ip_drift(owner, job_specs, reason):
-  """RM-343 (owner, 2026-12-20): a continuous job whose node's IP left its contract finishes the current pass and is
-  hard-stopped before the next; the `stopped` event's meta carries `reason`. True when it was stopped."""
+_STOPS_BEFORE_NEXT_PASS = {
+  "ip_changed": ("continuous_stopped_node_ip_changed", "a node's IP changed"),
+  "engagement_replaced": ("continuous_stopped_engagement_replaced", "its engagement was replaced"),
+}
+
+
+def _stop_before_next_pass(owner, job_specs, reason):
+  """RM-343 (owner, 2026-12-20), RM-359: a continuous job whose node's IP left its contract, or whose engagement was
+  replaced, finishes the current pass and is hard-stopped before the next; the `stopped` event's meta carries
+  `reason`. True when it was stopped."""
   job_id = job_specs.get("job_id")
   result = stop_monitoring(owner, job_id, "HARD", checked_job=job_specs, system_meta={"reason": reason},
                            stop_info=(reason, "system"))
   if not isinstance(result, dict) or result.get("error"):
     return False
   (getattr(owner, "_pass_holds", None) or {}).pop(job_id, None)
-  owner._log_audit_event("continuous_stopped_node_ip_changed", {
-    "job_id": job_id, "reason": reason, "pass_nr": job_specs.get("job_pass", 1)})
-  owner.P(f"[CONTINUOUS] Job {job_id} stopped before its next pass: a node's IP changed", color='y')
+  event, cause = _STOPS_BEFORE_NEXT_PASS[reason]
+  owner._log_audit_event(event, {"job_id": job_id, "reason": reason, "pass_nr": job_specs.get("job_pass", 1)})
+  owner.P(f"[CONTINUOUS] Job {job_id} stopped before its next pass: {cause}", color='y')
   return True
 
 
@@ -1285,8 +1292,8 @@ def maybe_finalize_pass(owner):
           _record_execution_denied(owner, job_specs, operation="new_pass", reason=denial, pass_nr=job_pass)
           if len(job_specs["timeline"]) > held:
             _write_job_record(owner, job_key, job_specs, context="continuous_hold")
-        elif denial == "ip_changed":
-          _stop_for_node_ip_drift(owner, job_specs, denial)  # owner Q2: the pass just ended; no further pass
+        elif denial in _STOPS_BEFORE_NEXT_PASS:
+          _stop_before_next_pass(owner, job_specs, denial)  # owner Q2: the pass just ended; no further pass
         continue
       job_specs["job_pass"] = job_pass + 1
       job_specs["next_pass_at"] = None
