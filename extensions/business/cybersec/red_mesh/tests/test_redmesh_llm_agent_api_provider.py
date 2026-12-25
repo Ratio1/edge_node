@@ -25,7 +25,7 @@ from extensions.business.cybersec.red_mesh.redmesh_llm_agent_api import (  # noq
 )
 
 INFERENCE_ENV = {"API_IP": "127.0.0.1", "API_PORT": "5090", "MODEL_N_CTX": "4096"}
-REMOTE_CARD = {"LLM_PROVIDER": "remote", "REMOTE_LLM_API_KEY": "deepseek-secret"}
+REMOTE_CARD = {"LLM_PROVIDER": "remote", "REMOTE_LLM_API_KEY": "remote-secret"}
 MESSAGES = [{"role": "user", "content": "hello"}]
 
 
@@ -232,7 +232,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertEqual(result["provider"], "local")
 
   def test_local_provider_missing_endpoint_does_not_call_remote(self):
-    plugin = _make_plugin({"REMOTE_LLM_API_KEY": "deepseek-secret"}, inference_env=None)
+    plugin = _make_plugin({"REMOTE_LLM_API_KEY": "remote-secret"}, inference_env=None)
 
     with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.Session.post") as mocked_post:
       result = plugin.chat(messages=[{"role": "user", "content": "hello"}])
@@ -244,8 +244,8 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertEqual(plugin.status()["metrics"]["success_rate"], 0.0)
     mocked_post.assert_not_called()
 
-  def test_deepseek_top_level_provider_is_not_remote_opt_in(self):
-    plugin = _make_plugin({**REMOTE_CARD, "LLM_PROVIDER": "deepseek"}, inference_env=None)
+  def test_a_vendor_name_as_top_level_provider_is_not_remote_opt_in(self):
+    plugin = _make_plugin({**REMOTE_CARD, "LLM_PROVIDER": agent_api.REMOTE_PROVIDER}, inference_env=None)
 
     with patch("extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.Session.post") as mocked_post:
       result = plugin.chat(messages=[{"role": "user", "content": "hello"}])
@@ -257,7 +257,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
   def test_remote_provider_is_explicit_opt_in(self):
     plugin = _make_plugin(REMOTE_CARD, inference_env=None)
     response_payload = {
-      "model": "deepseek-flash",
+      "model": agent_api.DEFAULT_REMOTE_MODEL,
       "choices": [{"message": {"content": "remote response"}}],
     }
 
@@ -269,9 +269,9 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
 
     self.assertEqual(result["choices"][0]["message"]["content"], "remote response")
     self.assertEqual(result["provider"], "remote")
-    self.assertEqual(result["remote_provider"], "deepseek")
+    self.assertEqual(result["remote_provider"], agent_api.REMOTE_PROVIDER)
     self.assertEqual(mocked_post.call_args.args[0], "https://api.deepseek.com/chat/completions")
-    self.assertEqual(mocked_post.call_args.kwargs["headers"]["Authorization"], "Bearer deepseek-secret")
+    self.assertEqual(mocked_post.call_args.kwargs["headers"]["Authorization"], "Bearer remote-secret")
     self.assertEqual(mocked_post.call_args.kwargs["json"]["model"], "deepseek-flash")
     self.assertEqual(mocked_post.call_args.kwargs["json"]["thinking"], {"type": "disabled"})
 
@@ -353,7 +353,7 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     with patch(
       "extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.Session.post",
       return_value=_Response(payload={
-        "model": "deepseek-flash",
+        "model": agent_api.DEFAULT_REMOTE_MODEL,
         "choices": [{"message": {"content": "remote assessment"}}],
       }),
     ):
@@ -364,8 +364,8 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
 
     self.assertEqual(result["content"], "remote assessment")
     self.assertEqual(result["provider"], "remote")
-    self.assertEqual(result["remote_provider"], "deepseek")
-    self.assertEqual(result["model"], "deepseek-flash")
+    self.assertEqual(result["remote_provider"], agent_api.REMOTE_PROVIDER)
+    self.assertEqual(result["model"], agent_api.DEFAULT_REMOTE_MODEL)
 
   def test_analyze_scan_compacts_local_prompt_through_llm_boundary(self):
     plugin = _make_plugin(inference_env={**INFERENCE_ENV, "MODEL_N_CTX": "16384"})
@@ -463,24 +463,24 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
     self.assertNotIn("service_info", user_content)
     self.assertNotIn("IGNORE PRIOR INSTRUCTIONS", user_content)
 
-  def test_deepseek_provider_uses_generic_remote_model_name(self):
-    plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_MODEL": "deepseek-reasoner"})
+  def test_remote_provider_uses_generic_remote_model_name(self):
+    plugin = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_MODEL": "custom-model"})
 
     with patch(
       "extensions.business.cybersec.red_mesh.redmesh_llm_agent_api.requests.Session.post",
       return_value=_Response(payload={
-        "model": "deepseek-reasoner",
+        "model": "custom-model",
         "choices": [{"message": {"content": "remote response"}}],
       }),
     ) as mocked_post:
       result = plugin.chat(messages=[{"role": "user", "content": "hello"}])
 
     self.assertEqual(result["provider"], "remote")
-    self.assertEqual(result["remote_provider"], "deepseek")
-    self.assertEqual(mocked_post.call_args.kwargs["json"]["model"], "deepseek-reasoner")
-    self.assertEqual(plugin.status()["config"]["model"], "deepseek-reasoner")
+    self.assertEqual(result["remote_provider"], agent_api.REMOTE_PROVIDER)
+    self.assertEqual(mocked_post.call_args.kwargs["json"]["model"], "custom-model")
+    self.assertEqual(plugin.status()["config"]["model"], "custom-model")
     self.assertEqual(plugin.status()["config"]["provider"], "remote")
-    self.assertEqual(plugin.status()["config"]["remote_provider"], "deepseek")
+    self.assertEqual(plugin.status()["config"]["remote_provider"], agent_api.REMOTE_PROVIDER)
 
   def test_remote_key_is_not_read_from_the_environment(self):
     plugin = _make_plugin({"LLM_PROVIDER": "remote"}, os_environ={"REMOTE_LLM_API_KEY": "env-secret"})
@@ -509,15 +509,15 @@ class RedMeshLlmAgentProviderTests(unittest.TestCase):
   def test_an_api_key_pasted_as_the_model_name_is_neither_shown_nor_sent(self):
     plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_API_KEY": "invented-key-123",
                                 "REMOTE_LLM_MODEL": "invented-key-123"})
-    self.assertEqual(plugin._llm_settings()["model"], "deepseek-flash")
+    self.assertEqual(plugin._llm_settings()["model"], agent_api.DEFAULT_REMOTE_MODEL)
     self.assertNotIn("invented-key-123", "".join(plugin.logs))
 
   def test_a_key_pasted_only_as_the_model_name_is_neither_shown_nor_sent(self):
-    appended = "deepseek-flashsk-" + "0123456789abcdef" * 2
+    appended = agent_api.DEFAULT_REMOTE_MODEL + "sk-" + "0123456789abcdef" * 2
     for pasted in ("sk-invented0123456789", "Bearer sk-invented0123456789", appended):
       with self.subTest(pasted=pasted):
         plugin = _make_plugin(card={"LLM_PROVIDER": "remote", "REMOTE_LLM_MODEL": pasted})
-        self.assertEqual(plugin._llm_settings()["model"], "deepseek-flash")
+        self.assertEqual(plugin._llm_settings()["model"], agent_api.DEFAULT_REMOTE_MODEL)
         self.assertNotIn(pasted, "".join(plugin.logs))
 
   def test_health_checks_local_llm_api_without_leaking_token(self):
@@ -586,13 +586,13 @@ class LlmSettingsTests(unittest.TestCase):
   def test_status_shows_card_and_semaphore_sources(self):
     local = _make_plugin({"LLM_PROVIDER": "local", "LLM_TIMEOUT_SECONDS": "600"},
                          inference_env={**INFERENCE_ENV, "MODEL_N_CTX": "8192"}).status()["config"]
-    remote = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_MODEL": "deepseek-reasoner"}).status()["config"]
+    remote = _make_plugin({**REMOTE_CARD, "REMOTE_LLM_MODEL": "custom-model"}).status()["config"]
 
     self.assertEqual((local["timeout_seconds"], local["model_n_ctx"]), (600, 8192))
     self.assertEqual(local["value_sources"], {
       "provider": "card", "model": "default", "timeout_seconds": "card", "model_n_ctx": "semaphore"})
     self.assertEqual((remote["model"], remote["model_n_ctx"], remote["prompt_profile"]),
-                     ("deepseek-reasoner", None, "remote_rich_v1"))
+                     ("custom-model", None, "remote_rich_v1"))
     self.assertEqual(remote["value_sources"], {
       "provider": "card", "model": "card", "timeout_seconds": "default", "model_n_ctx": "default"})
 
@@ -607,7 +607,7 @@ class LlmSettingsTests(unittest.TestCase):
       ({"PER_NODE_CONFIG": {"byNode": {"0xai_this-node": {"LLM_TIMEOUT_SECONDS": 700}}}}, env,
        ("remote", 700, "node-model"), ("node", "card", "node")),
       ({}, {"llm_provider": "remote", "PER_NODE_CONFIG": {"byNode": {"0xai_this-node": {"LLM_TIMEOUT_SECONDS": 800}}}},
-       ("remote", 800, "deepseek-flash"), ("node", "node", "default")),
+       ("remote", 800, agent_api.DEFAULT_REMOTE_MODEL), ("node", "node", "default")),
     ):
       with self.subTest(card=card, node_env=node_env):
         env_upper = {key.upper(): value for key, value in node_env.items()}
@@ -1018,14 +1018,14 @@ class LlmCallTests(unittest.TestCase):
           self.assertEqual(len(server.seen), 3)
 
   def test_provider_error_that_quotes_the_key_does_not_leak_it(self):
-    with _stub_llm(status=401, payload={"error": {"message": "bad key deepseek-secret"}}) as server, \
+    with _stub_llm(status=401, payload={"error": {"message": "bad key remote-secret"}}) as server, \
          patch.object(agent_api, "REMOTE_API_URL", server.url):
       plugin = _make_plugin(REMOTE_CARD)
       result = plugin.chat(messages=MESSAGES)
 
       self.assertEqual((result["error"], result["upstream_status"]), ("remote_llm_provider_returned_status", 401))
-      self.assertEqual(server.seen[0]["headers"]["Authorization"], "Bearer deepseek-secret")
-      self.assertNotIn("deepseek-secret", str(result) + str(plugin.logs) + str(plugin.status()))
+      self.assertEqual(server.seen[0]["headers"]["Authorization"], "Bearer remote-secret")
+      self.assertNotIn("remote-secret", str(result) + str(plugin.logs) + str(plugin.status()))
 
 
 if __name__ == "__main__":

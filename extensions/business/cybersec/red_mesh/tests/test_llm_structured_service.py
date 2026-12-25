@@ -168,7 +168,7 @@ class TestHappyPath(unittest.TestCase):
     llm = _MockLlm([response])
     result = generate_exec_summary(
       llm_call=llm, findings=SAMPLE_FINDINGS,
-      model_name="deepseek-chat",
+      model_name="remote-model",
       provider_path="remote",
       now_fn=lambda: "2026-05-05T22:00:00Z",
     )
@@ -176,7 +176,7 @@ class TestHappyPath(unittest.TestCase):
     self.assertFalse(result.error)
     self.assertEqual(result.attempts, 1)
     self.assertEqual(len(llm.calls), 1)
-    self.assertEqual(result.sections.model, "deepseek-chat")
+    self.assertEqual(result.sections.model, "remote-model")
     self.assertEqual(result.sections.generated_at, "2026-05-05T22:00:00Z")
     self.assertEqual(
       result.sections.prompt_version, LLM_PROMPT_VERSION_EXEC_SUMMARY,
@@ -1741,7 +1741,7 @@ class TestTrustBoundary(unittest.TestCase):
     result = generate_exec_summary(
       llm_call=llm,
       findings=SAMPLE_FINDINGS,
-      model_name="deepseek-chat",
+      model_name="remote-model",
       provider_path="remote",
     )
 

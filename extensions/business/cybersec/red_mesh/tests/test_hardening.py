@@ -221,11 +221,11 @@ class TestLlmRetryHardening(unittest.TestCase):
 
     class Response:
       status_code = 500
-      text = '{"detail":"DeepSeek API returned status 400"}'
+      text = '{"detail":"Third-party API returned status 400"}'
 
       @staticmethod
       def json():
-        return {"detail": "DeepSeek API returned status 400"}
+        return {"detail": "Third-party API returned status 400"}
 
     host = MockHost()
     original_request = requests.Session.request

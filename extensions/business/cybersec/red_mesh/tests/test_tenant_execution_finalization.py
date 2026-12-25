@@ -49,7 +49,7 @@ class MemoryArtifacts:
     return cid
 
 
-AGENT_STATUS = {"status": "ok", "config": {"provider": "remote", "model": "deepseek-flash", "model_n_ctx": None}}
+AGENT_STATUS = {"status": "ok", "config": {"provider": "remote", "model": "remote-model", "model_n_ctx": None}}
 
 
 class QueuedExecutor:

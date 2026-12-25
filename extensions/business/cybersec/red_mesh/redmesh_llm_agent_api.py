@@ -105,8 +105,8 @@ NO_INFERENCE_ADDRESS = (
   "The inference semaphore gives no address: check SEMAPHORED_KEYS and that the inference plugin is ready"
 )
 
-# DeepSeek is the only remote adapter.
-REMOTE_PROVIDER = "deepseek"
+# One third-party API is the only remote adapter.
+REMOTE_PROVIDER = "third-party"
 REMOTE_API_URL = "https://api.deepseek.com/chat/completions"
 DEFAULT_REMOTE_MODEL = "deepseek-flash"
 
@@ -522,7 +522,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       card_model = str(self.cfg_remote_llm_model or "").strip()
       api_key = self._remote_api_key()
       # The model name is shown, logged and sent. No word of a model name starts with `sk-`, as a key does, and a
-      # DeepSeek key is also known by its form where it was pasted onto a name.
+      # key of the third-party API is also known by its form where it was pasted onto a name.
       if re.search(r"(?<![A-Za-z0-9])sk-|sk-[0-9a-f]{32}", card_model) or api_key and api_key in card_model:
         self._warn_once("REMOTE_LLM_MODEL holds an API key. Using the default model.")
         card_model = ""
@@ -738,7 +738,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self.P(s, *args, **kwargs)
     return
 
-  def _build_deepseek_request(
+  def _build_remote_request(
       self,
       messages: List[Dict],
       model: str,
@@ -748,7 +748,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       response_format: Optional[Dict[str, Any]] = None,
   ) -> Dict:
     """
-    Build the payload for DeepSeek API.
+    Build the payload for the third-party API.
 
     Parameters
     ----------
@@ -766,7 +766,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
     Returns
     -------
     dict
-      DeepSeek API request payload.
+      Third-party API request payload.
     """
     payload = {
       "model": model,
@@ -775,7 +775,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       "max_tokens": max_tokens if max_tokens is not None else DEFAULT_MAX_TOKENS,
       "top_p": top_p if top_p is not None else DEFAULT_TOP_P,
       "stream": False,
-      # On by default at DeepSeek, and it would use up the output limit before the answer.
+      # On by default at the third-party API, and it would use up the output limit before the answer.
       "thinking": {"type": "disabled"},
     }
     if response_format is not None:
@@ -999,14 +999,14 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       self.P(f"The {provider} LLM API returned a reply that is not a JSON object", color='r')
     return status_code, body, None
 
-  def _call_deepseek_api(self, payload: Dict, limit_seconds: int) -> Dict:
+  def _call_remote_llm_api(self, payload: Dict, limit_seconds: int) -> Dict:
     """
-    Execute HTTP request to DeepSeek API.
+    Execute HTTP request to the third-party API.
 
     Parameters
     ----------
     payload : dict
-      Request payload for DeepSeek API.
+      Request payload for the third-party API.
     limit_seconds : int
       Limit of the call.
 
@@ -1029,7 +1029,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       "Content-Type": "application/json",
       "Authorization": f"Bearer {api_key}"
     }
-    self.Pd(f"Calling DeepSeek remote adapter: {REMOTE_API_URL}")
+    self.Pd(f"Calling third-party API: {REMOTE_API_URL}")
     status_code, body, error = self._post_model_call("remote", REMOTE_API_URL, headers, payload, limit_seconds)
     if error is not None:
       return error
@@ -1080,7 +1080,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
   def _call_provider_api(self, payload: Dict, settings: Dict[str, Any]) -> Dict:
     self._request_count += 1
     self._last_request_time = self.time()
-    call = self._call_deepseek_api if settings["provider"] == "remote" else self._call_local_llm_api
+    call = self._call_remote_llm_api if settings["provider"] == "remote" else self._call_local_llm_api
     reply = call(payload, settings["timeout_seconds_effective"])
     used = {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]}
     if "error" not in reply:
@@ -1299,7 +1299,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
         refused, {"provider": settings["provider"], "timeout_seconds": settings["timeout_seconds_effective"]})
 
     if settings["provider"] == "remote":
-      payload = self._build_deepseek_request(
+      payload = self._build_remote_request(
         messages=messages,
         model=model or settings["model"],
         temperature=temperature,
@@ -1443,7 +1443,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
       }
 
     if provider == "remote":
-      payload = self._build_deepseek_request(
+      payload = self._build_remote_request(
         messages=messages,
         model=model or settings["model"],
         temperature=temperature,
@@ -1463,7 +1463,7 @@ class RedMeshLlmAgentApiPlugin(BasePlugin):
 
     # Extract only what we need from the response
     if "error" not in response:
-      # Get the analysis content from DeepSeek response
+      # Get the analysis content from the third-party API response
       content = None
       choices = response.get("choices", [])
       if choices:

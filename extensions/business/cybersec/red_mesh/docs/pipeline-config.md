@@ -12,9 +12,9 @@ key has a working default.
 | Key | Plugin | Default | Allowed |
 |---|---|---|---|
 | `LLM_AGENT.ENABLED` | `PENTESTER_API_01` | `false` | `true`, `false` |
-| `LLM_PROVIDER` | `REDMESH_LLM_AGENT_API` | `local` | `local`, `remote` (DeepSeek) |
+| `LLM_PROVIDER` | `REDMESH_LLM_AGENT_API` | `local` | `local`, `remote` (third-party API) |
 | `LLM_TIMEOUT_SECONDS` | `REDMESH_LLM_AGENT_API` | `540` | Limit of one model call, 60 to 900 seconds. Outside the range the nearest limit applies, with a warning |
-| `REMOTE_LLM_MODEL` | `REDMESH_LLM_AGENT_API` | `deepseek-flash` | Remote only: the model id |
+| `REMOTE_LLM_MODEL` | `REDMESH_LLM_AGENT_API` | built-in (`DEFAULT_REMOTE_MODEL`) | Remote only: the model id |
 | `REMOTE_LLM_API_KEY` | `REDMESH_LLM_AGENT_API` | none | Remote only. Secret, set on the card |
 | `MODEL_N_CTX`, in `STARTUP_AI_ENGINE_PARAMS` | `LLM_INFERENCE_API` | `4096` | Context window of the local model, in tokens |
 
@@ -24,7 +24,7 @@ Scan finishes
   -> REDMESH_LLM_AGENT_API   LLM_PROVIDER: local or remote?
                              LLM_TIMEOUT_SECONDS: how long may one model call take?
        local  -> LLM_INFERENCE_API   MODEL_N_CTX: how much fits in one call?
-       remote -> DeepSeek            REMOTE_LLM_MODEL, REMOTE_LLM_API_KEY
+       remote -> third-party API     REMOTE_LLM_MODEL, REMOTE_LLM_API_KEY
   -> report, plus a log line with the values that were used
 ```
 

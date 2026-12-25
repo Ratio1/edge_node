@@ -68,7 +68,7 @@ LOCAL_AGENT = {
   "ignored_keys": [],
 }
 REMOTE_AGENT = {
-  **LOCAL_AGENT, "provider": "remote", "model": "deepseek-flash", "prompt_profile": "remote_rich_v1",
+  **LOCAL_AGENT, "provider": "remote", "model": "remote-model", "prompt_profile": "remote_rich_v1",
   "model_n_ctx": None, "value_sources": {**LOCAL_AGENT["value_sources"], "provider": "card"},
 }
 
@@ -242,7 +242,7 @@ class StructuredReportAdapterTests(unittest.TestCase):
     self.assertEqual(owner._calls[0]["payload"]["temperature"], 0.25)
     self.assertEqual(owner._calls[0]["payload"]["max_tokens"], 3072)
     self.assertEqual(owner._calls[0]["payload"]["provider"], "remote")
-    self.assertEqual(out["model"], "deepseek-flash")
+    self.assertEqual(out["model"], "remote-model")
 
   def test_remote_report_sends_twelve_findings(self):
     owner = _FakeOwner(agent_config=REMOTE_AGENT, chat_response={
@@ -556,7 +556,7 @@ class AgentHttpTests(unittest.TestCase):
     owner = _HttpOwner()
     out = self.run_report(owner, _status(REMOTE_AGENT), [_reply(model="upstream-alias")])
     self.assertNotIn("error", out)
-    self.assertEqual((out["model"], owner.effective_config()["model"]), ("deepseek-flash", "deepseek-flash"))
+    self.assertEqual((out["model"], owner.effective_config()["model"]), ("remote-model", "remote-model"))
 
   def test_an_unusable_agent_status_fails_the_analysis_without_a_model_call(self):
     for name, env, status in (
@@ -603,7 +603,7 @@ class AgentHttpTests(unittest.TestCase):
         self.assertTrue(out["error"])
         line = owner.effective_config()
         self.assertEqual((out["model"], line["model"], line["timeout_seconds_effective"]),
-                         ("deepseek-flash", "deepseek-flash", 540))
+                         ("remote-model", "remote-model", 540))
         self.assertNotIn("timeout None", " ".join(owner.logs))
 
   def test_a_window_without_room_for_one_finding_is_its_own_reason(self):

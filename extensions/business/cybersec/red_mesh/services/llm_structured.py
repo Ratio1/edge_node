@@ -16,8 +16,8 @@ Single-purpose helper that:
      "[AI generation failed validation]" placeholder rather than
      silently dropping the section.
 
-The actual HTTP call to DeepSeek lives in
-``redmesh_llm_agent_api.RedMeshLlmAgentApiPlugin._build_deepseek_request``
+The actual HTTP call to the third-party API lives in
+``redmesh_llm_agent_api.RedMeshLlmAgentApiPlugin._build_remote_request``
 + surrounding code; this module is invoked by callers that already
 hold a chat-style ``llm_call`` callable. The split keeps the LLM
 plugin module thin (HTTP plumbing + chat-completion bridge) while
