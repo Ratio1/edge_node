@@ -48,9 +48,44 @@ start_daemon() {
   # The base image entrypoint launches dockerd in the background, waits until it answers (at most
   # DOCKERD_READY_TIMEOUT, 120 s by default) and then runs the command it is given. That command is `true`, so the
   # entrypoint returns here and dockerd stays behind as a child of process 1. With EE_DD=0 it starts no daemon and
-  # runs `true`. Only the node command below consumes the oracle secret and private update token. Remove them
-  # from the base entrypoint's environment so its long-lived daemon never inherits locally provisioned values.
-  env -u EE_ORACLE_R1FS_SECRET -u EE_GITVER /usr/local/bin/entrypoint.sh true
+  # runs `true`. Only the node command below needs the inherited credentials.
+  # Isolate the helper from site hooks and application imports before replacing it with the base entrypoint.
+  python3 -I -S -c '
+import os
+import sys
+
+# Keep this list aligned with Core STARTUP_CREDENTIAL_ENV_NAMES. The launcher test checks parity.
+blocked = {
+  b"EE_CLOUDFLARE_TOKEN_DAUTH_MANAGER",
+  b"EE_CLOUDFLARE_TOKEN_DEEPLOY_MANAGER",
+  b"EE_CLOUDFLARE_TOKEN_EPOCH_MANAGER",
+  b"EE_CLOUDFLARE_TOKEN_LIVENESS_API",
+  b"EE_CLOUDFLARE_TOKEN_RELEASE_APP",
+  b"EE_CLOUDFLARE_TOKEN_TUNNELS_MANAGER",
+  b"EE_GITVER",
+  b"EE_HF_TOKEN",
+  b"EE_IPFS_API_KEY_BASE64",
+  b"EE_MINIO_ACCESS_KEY",
+  b"EE_MINIO_MONITOR_ACCESS_KEY",
+  b"EE_MINIO_MONITOR_SECRET_KEY",
+  b"EE_MINIO_SECRET_KEY",
+  b"EE_MQTT",
+  b"EE_MQTT_JWT_KEY",
+  b"EE_NGROK_AUTH_TOKEN",
+  b"EE_OPENAI",
+  b"EE_OPENAI_API_KEY",
+  b"EE_ORACLE_R1FS_SECRET",
+  b"EE_SWARM_KEY_CONTENT_BASE64",
+  b"HF_TOKEN",
+  b"INFERENCE_API_TOKEN",
+  b"IPINFO_TOKEN",
+  b"R1EN_SYNC_SECRET",
+  b"REDMESH_SECRET_STORE_KEY",
+}
+# Keep exact ordinary values and match the registered names using ASCII case folding.
+environment = {name: value for name, value in os.environb.items() if name.upper() not in blocked}
+os.execve(sys.argv[1], sys.argv[1:], environment)  # Descriptor 9 stays open across exec.
+' /usr/local/bin/entrypoint.sh true
 }
 # Retry once for a transient failure. The base entrypoint's failure status cannot distinguish store damage from
 # configuration, privilege or readiness failures. Stop after the retry so the node does not run without Docker

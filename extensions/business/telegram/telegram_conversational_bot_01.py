@@ -1,6 +1,7 @@
 import requests
 
 from naeural_core.business.base import BasePluginExecutor as BasePlugin
+from naeural_core.config.runtime_dauth_credentials import get_node_local_credential
 from extensions.business.mixins.telegram_mixin import _TelegramChatbotMixin
 
 _CONFIG = {
@@ -72,7 +73,9 @@ class TelegramConversationalBot01Plugin(
     return
 
   def get_api_token(self):
-    return self.cfg_api_token or self.os_environ.get('EE_OPENAI')
+    if self.cfg_api_token and self.cfg_api_token != '$EE_OPENAI':
+      return self.cfg_api_token  # An explicit API token has priority over the local service input.
+    return get_node_local_credential(self.global_shmem, 'EE_OPENAI')
 
   def get_response_route_api(self):
     return self.cfg_response_route_api or DEFAULT_RESPONSE_ROUTE_API

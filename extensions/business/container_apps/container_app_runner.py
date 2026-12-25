@@ -74,7 +74,8 @@ import time
 import socket
 import subprocess
 from posixpath import normpath
-from naeural_core.utils.process_credentials import child_environment, launch_with_tunnel_token, redact_command
+from naeural_core.utils.process_credentials import CredentialOutputStream, child_environment, launch_with_tunnel_token, redact_command
+from extensions.business.nlp.vllm_launch_credentials import vllm_launch_token
 from extensions.utils.runtime_dauth import dauth_redaction_values
 from enum import Enum
 from dataclasses import dataclass
@@ -3076,6 +3077,15 @@ class ContainerAppRunnerPlugin(
     if self._follows_image() and not self._ensure_image_available():
       # Also resolve the tag for starts performed directly by volume sync or reset.
       return None
+    needs_vllm_agent = getattr(self, "config_data", {}).get("VLLM_AGENT_LOCAL") is True
+    vllm_token = vllm_launch_token(self) if needs_vllm_agent else None
+    if needs_vllm_agent and vllm_token is None:
+      if not getattr(self, "_vllm_launch_refusal_logged", False):
+        self.P("vLLM container start refused. Waiting for the local agent to authorize this runner configuration.",
+               color="y")
+        self._vllm_launch_refusal_logged = True  # A restored or stale runner can retry every process lap.
+      return None  # The runner can start before its agent reconnects after a node restart.
+    self._vllm_launch_refusal_logged = False  # A later refusal is a new incident.
     self._commands_failed = False  # A fresh container gets a fresh build attempt.
     self._workload_failure_counted = False
     self._set_container_state(ContainerState.STARTING)
@@ -3160,11 +3170,14 @@ class ContainerAppRunnerPlugin(
       if self._follows_image():
         self._apply_launch_volume_owners()  # Inspect the immutable id selected after the semaphore wait.
 
+      if needs_vllm_agent:
+        run_kwargs["environment"]["HUGGING_FACE_HUB_TOKEN"] = vllm_token  # Keep it out of cached env and snapshots.
       self.container = self.docker_client.containers.run(
         # Starting by id prevents another deployment's tag pull from racing this launch.
         self._get_full_image_ref(),
         **run_kwargs,
       )
+      self._vllm_log_credentials = (vllm_token,) if vllm_token else ()  # Scope log masking to this launch.
 
       self._active_restricted_network_id = run_kwargs.get("network")  # Record the network actually used by this launch.
       self.container_id = self.container.short_id
@@ -3186,7 +3199,8 @@ class ContainerAppRunnerPlugin(
       return self.container
 
     except Exception as e:
-      self.P(f"Could not start container: {e}", color='r')
+      safe_error = redact_command(str(e), {}, extra_values=(vllm_token,)) if vllm_token else str(e)
+      self.P(f"Could not start container: {safe_error}", color='r')
       self.container = None
       self._set_container_state(ContainerState.FAILED, StopReason.CRASH)
       self._record_restart_failure()
@@ -3290,24 +3304,37 @@ class ContainerAppRunnerPlugin(
     if stop_event is None:
       stop_event = self._stop_event
 
+    credentials = getattr(self, "_vllm_log_credentials", ())
+    credential_stream = CredentialOutputStream() if credentials else None
     try:
       for log_bytes in log_stream:
         if log_bytes is None:
           break
         try:
-          log_str = log_bytes.decode("utf-8", errors="replace")
+          log_str = (credential_stream.redact(log_bytes, credentials) if credential_stream is not None
+                     else log_bytes.decode("utf-8", errors="replace"))
         except Exception as e:
+          if credential_stream is not None:
+            break  # Neither a decode error nor its original input is safe to log.
           self.P(f"Warning: Could not decode log bytes: {e}", color='r')
           log_str = str(log_bytes)
 
-        self.P(f"[CONTAINER] {log_str}", end='')
-        self.container_logs.append(log_str)
+        if log_str:
+          self.P(f"[CONTAINER] {log_str}", end='')
+          self.container_logs.append(log_str)
 
         if stop_event.is_set():
           self.P("Log streaming stopped by stop event")
           break
     except Exception as e:
-      self.P(f"Exception while streaming logs: {e}", color='r')
+      safe_error = redact_command(str(e), {}, extra_values=credentials) if credentials else str(e)
+      self.P(f"Exception while streaming logs: {safe_error}", color='r')
+    finally:
+      if credential_stream is not None:
+        final_log = credential_stream.redact(b"", credentials, final=True)  # Flush only already-masked output.
+        if final_log:
+          self.P(f"[CONTAINER] {final_log}", end='')
+          self.container_logs.append(final_log)
     # end try
     return
 
@@ -3335,7 +3362,9 @@ class ContainerAppRunnerPlugin(
       )
       self.log_thread.start()
     except Exception as exc:
-      self.P(f"Could not start container log stream: {exc}", color='r')
+      credentials = getattr(self, "_vllm_log_credentials", ())
+      safe_error = redact_command(str(exc), {}, extra_values=credentials) if credentials else str(exc)
+      self.P(f"Could not start container log stream: {safe_error}", color='r')
     return
 
 
@@ -5233,7 +5262,8 @@ class ContainerAppRunnerPlugin(
     # end if
 
     try:
-      self.P("Initial container launch...")
+      if not getattr(self, "_vllm_launch_refusal_logged", False):
+        self.P("Initial container launch...")  # Waiting on a vLLM agent already has its own diagnostic.
 
       # Ensure image is available before starting container
       if not self._follows_image() and not self._ensure_image_available():

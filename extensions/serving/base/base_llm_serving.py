@@ -80,6 +80,7 @@ from sqlfluff.core import Linter # TODO: move sql linter to a child serving proc
 from extensions.serving.mixins_llm import LlmTokenizerMixin, LlmModelMixin
 from extensions.serving.mixins_llm.llm_utils import LlmCT
 from extensions.utils.jeeves.jeeves_utils import _JeevesUtilsMixin
+from extensions.utils.hf_credentials import resolve_hf_token
 from extensions.utils.private_inference import PRIVATE_INFERENCE, is_private_inference_input
 
 from naeural_core.serving.base import ModelServingProcess as BaseServingProcess
@@ -175,6 +176,7 @@ class BaseLlmServing(
   LlmModelMixin,
   _JeevesUtilsMixin
 ):
+  STARTUP_CREDENTIAL_NAMES = ('EE_HF_TOKEN', 'HF_TOKEN')
   CONFIG = _CONFIG
 
   def __init__(self, **kwargs):
@@ -201,9 +203,7 @@ class BaseLlmServing(
 
   @property
   def hf_token(self):
-    env_hf_token = self.os_environ.get(LlmCT.EE_HF_TOKEN, None)
-    cfg_hf_token = self.cfg_hf_token
-    return cfg_hf_token or env_hf_token
+    return resolve_hf_token(self.cfg_hf_token or None, self.get_node_local_credential)
 
   def get_model_name(self):
     return self.cfg_model_name
@@ -304,8 +304,7 @@ class BaseLlmServing(
     if self.hf_token is None:
       self.P("  No HuggingFace token found. Please set it in the environment variable '{}'".format(LlmCT.EE_HF_TOKEN), color='r')
     else:
-      obfuscated = self.hf_token[:3] + '*' * (len(self.hf_token) - 6) + self.hf_token[-3:]
-      self.P("  Found HuggingFace token '{}'".format(obfuscated))
+      self.P("  HuggingFace authentication configured.")  # A short token could be exposed in a masked preview.
     #endif no token
 
     if self.get_model_name() is None:
