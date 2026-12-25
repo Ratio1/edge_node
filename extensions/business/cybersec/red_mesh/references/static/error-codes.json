@@ -562,10 +562,6 @@
       "params": []
     },
     {
-      "code": "llm_agent_timeout",
-      "params": []
-    },
-    {
       "code": "llm_agent_unreachable",
       "params": []
     },
@@ -579,10 +575,24 @@
       ]
     },
     {
+      "code": "llm_call_failed",
+      "params": []
+    },
+    {
+      "code": "llm_call_timeout",
+      "params": [
+        "limit_seconds"
+      ]
+    },
+    {
       "code": "llm_empty_response",
       "params": [
         "provider"
       ]
+    },
+    {
+      "code": "llm_provider_changed",
+      "params": []
     },
     {
       "code": "llm_provider_returned_non_object_response",
@@ -596,15 +606,12 @@
       ]
     },
     {
-      "code": "local_llm_api_request_timed_out",
-      "params": [
-        "provider"
-      ]
+      "code": "llm_window_too_small",
+      "params": []
     },
     {
       "code": "local_llm_api_returned_status",
       "params": [
-        "details",
         "provider",
         "upstream_status"
       ]
@@ -841,7 +848,14 @@
       ]
     },
     {
-      "code": "remote_llm_provider_request_timed_out",
+      "code": "remote_llm_api_url_missing",
+      "params": [
+        "provider",
+        "remote_provider"
+      ]
+    },
+    {
+      "code": "remote_llm_model_missing",
       "params": [
         "provider",
         "remote_provider"
@@ -850,7 +864,6 @@
     {
       "code": "remote_llm_provider_returned_status",
       "params": [
-        "details",
         "provider",
         "remote_provider",
         "upstream_status"
@@ -1175,13 +1188,6 @@
     {
       "code": "unsupported_job_type",
       "params": []
-    },
-    {
-      "code": "unsupported_remote_llm_provider",
-      "params": [
-        "provider",
-        "remote_provider"
-      ]
     },
     {
       "code": "validation_error",

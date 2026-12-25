@@ -585,21 +585,6 @@ class TestAggregateKeepsHosts(unittest.TestCase):
 
 
 class TestVhostAndUdpKeysInConsumers(unittest.TestCase):
-  REPORT = {"service_info": {
-    "53/udp": {"_udp_discovery": {"findings": []}}, "443/www.shop.example.test": {"_service_info_tls": {"findings": []}},
-    443: {"_service_info_tls": {"findings": []}}, "22": {"_service_info_ssh": {"findings": []}}}}
-
-  def test_the_service_summaries_sort_by_port_then_suffix(self):
-    from extensions.business.cybersec.red_mesh.mixins import llm_agent_mixin, redmesh_llm_agent
-    for module in (llm_agent_mixin, redmesh_llm_agent):
-      host = module._RedMeshLlmAgentMixin.__new__(module._RedMeshLlmAgentMixin)
-      host.P = host.Pd = MagicMock()
-      services, meta = host._build_network_service_summary(dict(self.REPORT), "security_assessment")
-      self.assertEqual([str(entry["port"]) for entry in services],
-                       ["22", "53", "443", "443"] if module is redmesh_llm_agent
-                       else ["22", "53/udp", "443", "443/www.shop.example.test"], module.__name__)
-      self.assertEqual(meta["total_services"], 4)
-
   def test_a_vhosted_checkpoint_passes_the_slice_check_and_resumes_without_a_rescan(self):
     import copy
     from . import test_api

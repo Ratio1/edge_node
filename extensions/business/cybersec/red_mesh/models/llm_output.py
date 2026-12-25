@@ -477,6 +477,7 @@ def validate_llm_output(
   output: LlmReportSections,
   *,
   findings: list[dict] | None = None,
+  cve_summary: dict | None = None,
   required_sections: tuple[str, ...] = (
     "overall_posture", "recommendation_summary", "conclusion",
   ),
@@ -491,6 +492,9 @@ def validate_llm_output(
       The structured findings list the LLM was given as input.
       When provided, enables narrative/data contradiction checks
       (clean-posture-with-findings, hallucinated-CVE, etc.).
+  cve_summary : dict | None
+      The CVE summary as the LLM was given it. The CVEs its rows name are known to
+      the hallucinated-CVE check; the claim check does not read them.
   required_sections : tuple[str, ...]
       Section names that, if empty, produce an error-severity
       issue (forcing an LLM retry). Defaults to the three sections
@@ -603,7 +607,7 @@ def validate_llm_output(
 
   # 4. Narrative / data contradiction checks (only when findings provided)
   if findings is not None:
-    issues.extend(_validate_narrative_against_findings(output, findings))
+    issues.extend(_validate_narrative_against_findings(output, findings, cve_summary))
 
   return ValidationResult(issues=tuple(issues))
 
@@ -616,6 +620,7 @@ def validate_llm_output(
 def _validate_narrative_against_findings(
   output: LlmReportSections,
   findings: list[dict],
+  cve_summary: dict | None = None,
 ) -> list[ValidationIssue]:
   """Detect cases where the narrative output contradicts the structured
   findings the LLM was given as input."""
@@ -645,7 +650,8 @@ def _validate_narrative_against_findings(
         break  # one finding is enough
 
   # Hallucinated-CVE check: every CVE id mentioned in the LLM
-  # output (excluding background) must exist in the findings list.
+  # output (excluding background) must exist in the findings list
+  # or in a row of the CVE summary.
   finding_cves: set[str] = set()
   for f in findings or []:
     if not isinstance(f, dict):
@@ -659,6 +665,8 @@ def _validate_narrative_against_findings(
     if isinstance(title, str):
       for m in _CVE_RE.finditer(title):
         finding_cves.add(m.group(0).upper())
+  for row in (cve_summary or {}).get("possible") or []:
+    finding_cves.update(str(top["cve_id"]).upper() for top in row["top"])
 
   llm_text_blocks = (
     output.overall_posture,

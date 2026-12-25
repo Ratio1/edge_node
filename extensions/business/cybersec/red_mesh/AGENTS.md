@@ -247,7 +247,7 @@ Only append entries for critical or fundamental RedMesh backend changes, discove
 ### 2026-01-28 to 2026-02-19
 
 - Stage: worker-state fixes, LLM integration, deep probes, structured findings, and web architecture refactor.
-- Change: fixed worker-entry handling from CStore, then added DeepSeek-backed LLM analysis through a dedicated agent path.
+- Change: fixed worker-entry handling from CStore, then added third-party-API LLM analysis through a dedicated agent path.
 - Change: expanded deep service probes across SSH, FTP, Telnet, HTTP, TLS, databases, and infrastructure protocols.
 - Change: split monolithic web logic into OWASP-aligned mixins and completed the migration to structured findings plus CVE matching.
 - Horizontal insight: by 2026-02-19, structured findings became the core backend contract and should be treated as foundational rather than optional formatting.

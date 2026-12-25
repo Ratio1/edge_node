@@ -51,7 +51,7 @@ def _full_output(**overrides) -> LlmReportSections:
     ),
     coverage_gaps=("Phishing not in scope.",),
     conclusion="Continue with quarterly retesting.",
-    model="deepseek-chat",
+    model="remote-model",
     generated_at="2026-05-05T10:00:00Z",
     prompt_version="exec-summary-v1",
   )
@@ -109,7 +109,7 @@ class TestSchemaConstruction(unittest.TestCase):
       attack_chain_narratives=("chain1",),
       coverage_gaps=(),
       conclusion="conclude",
-      model="deepseek-chat",
+      model="remote-model",
       generated_at="2026-05-05T10:00:00Z",
       prompt_version="v1",
     )
@@ -121,7 +121,7 @@ class TestSchemaConstruction(unittest.TestCase):
       restored.strategic_roadmap[ROADMAP_NEAR_TERM],
       src.strategic_roadmap[ROADMAP_NEAR_TERM],
     )
-    self.assertEqual(restored.model, "deepseek-chat")
+    self.assertEqual(restored.model, "remote-model")
 
   def test_from_dict_tolerates_none(self):
     o = LlmReportSections.from_dict(None)

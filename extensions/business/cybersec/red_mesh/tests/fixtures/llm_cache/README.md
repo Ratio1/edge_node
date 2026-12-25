@@ -8,7 +8,7 @@ Cached LLM responses keyed by SHA-256 over (messages, max_tokens, temperature).
 from extensions.business.cybersec.red_mesh.services import cached_llm_call
 
 cached = cached_llm_call(
-  inner_llm_call=my_real_deepseek_caller,
+  inner_llm_call=my_real_llm_caller,
   cache_dir=Path(__file__).parent / "fixtures" / "llm_cache",
 )
 # cached has the same signature as inner_llm_call

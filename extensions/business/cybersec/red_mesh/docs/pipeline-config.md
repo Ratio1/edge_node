@@ -4,6 +4,106 @@ How a node's RedMesh pipeline is laid out, which keys matter, and how to fill it
 truth for every default is `_CONFIG` in `pentester_api_01.py` and the `DEFAULT_*` blocks in
 `services/config.py`; a key left out of the pipeline takes that default.
 
+## AI analysis: the seven keys
+
+These are the only LLM settings. To use the local model, set only `LLM_AGENT.ENABLED` to `true`: every other
+key has a working default.
+
+| Key | Plugin | Default | Allowed |
+|---|---|---|---|
+| `LLM_AGENT.ENABLED` | `PENTESTER_API_01` | `false` | `true`, `false` |
+| `LLM_PROVIDER` | `REDMESH_LLM_AGENT_API` | `local` | `local`, `remote` (third-party API) |
+| `LLM_TIMEOUT_SECONDS` | `REDMESH_LLM_AGENT_API` | `540` | Limit of one model call, 60 to 900 seconds. Outside the range the nearest limit applies, with a warning |
+| `REMOTE_LLM_API_URL` | `REDMESH_LLM_AGENT_API` | none | Remote only, required: the chat completions address, http or https, without user, password, query or fragment |
+| `REMOTE_LLM_MODEL` | `REDMESH_LLM_AGENT_API` | none | Remote only, required: the model id |
+| `REMOTE_LLM_API_KEY` | `REDMESH_LLM_AGENT_API` | none | Remote only. Secret, set on the card |
+| `MODEL_N_CTX`, in `STARTUP_AI_ENGINE_PARAMS` | `LLM_INFERENCE_API` | `4096` | Context window of the local model, in tokens |
+
+```text
+Scan finishes
+  -> PENTESTER_API_01        LLM_AGENT.ENABLED: is AI on?
+  -> REDMESH_LLM_AGENT_API   LLM_PROVIDER: local or remote?
+                             LLM_TIMEOUT_SECONDS: how long may one model call take?
+       local  -> LLM_INFERENCE_API   MODEL_N_CTX: how much fits in one call?
+       remote -> third-party API     REMOTE_LLM_API_URL, REMOTE_LLM_MODEL, REMOTE_LLM_API_KEY
+  -> report, plus a log line with the values that were used
+```
+
+The number of findings and the output length of a local report follow from the window. Hosts and ports come
+from the semaphores below. Each analysis logs a line, `LLM effective config`, with every active value, its
+source and the names of ignored keys. It is written again only when a later reply names another model.
+
+### Wiring
+
+The three plugins find each other through semaphores. The names are free, but must match:
+
+```json
+{ "SIGNATURE": "LLM_INFERENCE_API", "INSTANCES": [ {
+  "INSTANCE_ID": "llm_inference", "SEMAPHORE": "redmesh_llm", "AI_ENGINE": "cybersec_qwen_4b",
+  "REQUEST_TIMEOUT": 960, "STARTUP_AI_ENGINE_PARAMS": { "MODEL_N_CTX": 4096 }
+} ] },
+{ "SIGNATURE": "REDMESH_LLM_AGENT_API", "INSTANCES": [ {
+  "INSTANCE_ID": "llm_agent", "SEMAPHORE": "redmesh_llm_agent", "SEMAPHORED_KEYS": ["redmesh_llm"],
+  "LLM_PROVIDER": "local"
+} ] },
+{ "SIGNATURE": "PENTESTER_API_01", "INSTANCES": [ {
+  "INSTANCE_ID": "redmesh_api", "PORT": 5082, "SEMAPHORED_KEYS": ["redmesh_llm_agent"],
+  "LLM_AGENT": { "ENABLED": true }
+} ] }
+```
+
+- Wire the agent only to its own inference plugin. The variables of all semaphores in `SEMAPHORED_KEYS` are
+  merged and the last plugin that publishes `API_*` wins, so a second semaphore can send the scan data to
+  another plugin.
+- Give the Pentester the agent's semaphore only where an agent is deployed: the Pentester is not ready before
+  its semaphores are.
+- For the remote provider, set `LLM_PROVIDER` to `remote`, `REMOTE_LLM_API_URL`, `REMOTE_LLM_MODEL` and
+  `REMOTE_LLM_API_KEY` on the agent.
+
+### Changing the timeout
+
+- Set the inference `REQUEST_TIMEOUT` to 960 and restart that plugin before `LLM_TIMEOUT_SECONDS` goes above
+  540. Otherwise the inference plugin ends the call first, at its default of 600.
+- A timed-out call is not repeated, but the engine keeps generating, so the next analysis queues behind it.
+- The engine stops the model process after 1000 seconds for a whole batch. That is why 900 is the maximum.
+- A local report makes up to three calls after one status read. No call starts after 3960 seconds (66 minutes);
+  for a remote report, 2970 seconds.
+
+### Changing the window
+
+- Set `MODEL_N_CTX` on the inference card. A window set for the whole node in `SERVING_ENVIRONMENT` is not seen
+  by the card, so the reports would be sized for another window.
+- After a change, restart the engine, the inference card and the agent card together (restart the node), then
+  check `n_ctx` in the load log of the engine. A live edit does not change the window of a running engine, and the
+  card does not publish it again. If the same live edit also adds the `SEMAPHORE`, the card publishes the new
+  window while the engine still runs the old one.
+- Every card that uses the same engine instance must set the same window: the engine starts with the last card
+  it reads.
+
+### Upgrading a card with old keys
+
+Do this in order, on every node:
+
+1. Wire the semaphores of the three cards as above. An old host or port key is not a replacement: without the
+   semaphores AI analysis fails, and the log names `SEMAPHORED_KEYS`.
+2. For the remote provider, move a key that exists only in an environment variable of the node to
+   `REMOTE_LLM_API_KEY` on the agent card. The agent no longer reads that variable. A `REMOTE_LLM_API_KEY` under
+   `PLUGINS_ENVIRONMENT` in the startup configuration of the node still reaches the agent, unless the card sets
+   its own. Set `REMOTE_LLM_API_URL` and `REMOTE_LLM_MODEL` too: they have no default.
+3. Install the new version, then delete the old keys below.
+
+### Keys to delete
+
+These keys no longer have an effect. Each one that is still on a card is ignored with one warning that names it:
+
+- `PENTESTER_API_01`: every key of `LLM_AGENT` other than `ENABLED` (`PROVIDER`, `MODEL`, `TIMEOUT`,
+  `AUTO_ANALYSIS_TYPE`, `STRUCTURED_*`, `LOCAL_STRUCTURED_CHUNK_TIMEOUT`, the prompt profiles),
+  `LLM_AGENT_API_HOST`, `LLM_AGENT_API_PORT`, `LLM_API_RETRIES`.
+- `REDMESH_LLM_AGENT_API`: `LOCAL_LLM_*`, `REMOTE_LLM_PROVIDER`, `REMOTE_LLM_API_KEY_ENV`,
+  `DEFAULT_MAX_TOKENS`, `DEFAULT_TEMPERATURE`, `DEFAULT_TOP_P`, `REQUEST_TIMEOUT`, `REQUEST_TIMEOUT_SECONDS`.
+
+Also remove `PORT` from the inference card: the agent finds the port through the semaphore.
+
 ## Where it lives
 
 A pipeline is one JSON file per node under the node's data volume:
@@ -32,8 +132,8 @@ print it whole.
   "LAST_UPDATE_TIME": "<set by the node>",
   "PLUGINS": [
     { "SIGNATURE": "PENTESTER_API_01", "INSTANCES": [ { "INSTANCE_ID": "<id>", "...": "..." } ] },
-    { "SIGNATURE": "REDMESH_LLM_AGENT_API", "INSTANCES": [ { "INSTANCE_ID": "llm_agent", "PORT": 5083, "LLM_PROVIDER": "local" } ] },
-    { "SIGNATURE": "LLM_INFERENCE_API", "INSTANCES": [ { "INSTANCE_ID": "<id>", "PORT": 5090, "AI_ENGINE": "<engine>" } ] }
+    { "SIGNATURE": "REDMESH_LLM_AGENT_API", "INSTANCES": [ { "INSTANCE_ID": "llm_agent", "...": "..." } ] },
+    { "SIGNATURE": "LLM_INFERENCE_API", "INSTANCES": [ { "INSTANCE_ID": "llm_inference", "...": "..." } ] }
   ]
 }
 ```
@@ -41,7 +141,7 @@ print it whole.
 - `PENTESTER_API_01` is the RedMesh API: scans, jobs, tenancy, reports, integrations, attestation.
   Exactly one instance per node.
 - `REDMESH_LLM_AGENT_API` and `LLM_INFERENCE_API` serve the AI analysis; they are needed only when
-  `LLM_AGENT.ENABLED` is true. `PENTESTER_API_01.LLM_AGENT_API_PORT` points at the agent's `PORT`.
+  `LLM_AGENT.ENABLED` is true. Their keys and wiring are in "AI analysis: the six keys" above.
 - The `INITIATOR_*`, `MODIFIED_*`, `SESSION_ID` and `LAST_UPDATE_TIME` fields are written by the node;
   copy them from an existing pipeline rather than inventing them.
 
@@ -69,8 +169,8 @@ call.
 | `CHECK_JOBS_EACH` | `15` | Seconds between job checks |
 | `WARMUP_DELAY` | `30` | Seconds before the first check |
 | `DISTRIBUTION_STRATEGY` / `PORT_ORDER` | slice / shuffle | How ports are split and ordered |
-| `LLM_AGENT` | disabled | `ENABLED`, `TIMEOUT`, `MODEL`, `STRUCTURED_MAX_FINDINGS`, `STRUCTURED_MAX_TOKENS`, `LOCAL_STRUCTURED_CHUNK_TIMEOUT` (seconds per local narrative chunk, default `270`, max `1800`; keep it below both LLM Agent API timeouts, `REQUEST_TIMEOUT` (HTTP front) and `REQUEST_TIMEOUT_SECONDS` (model call), default `300` each), ... |
-| `LLM_AGENT_API_HOST` / `LLM_AGENT_API_PORT` | `127.0.0.1` / none | Required when `LLM_AGENT.ENABLED` |
+| `LLM_AGENT` | `{"ENABLED": false}` | AI analysis on or off. It has no other key |
+| `SEMAPHORED_KEYS` | `[]` | The semaphore of the LLM agent, when `LLM_AGENT.ENABLED` is true |
 | `GRAYBOX_BUDGETS` | 10 / 100 / 1 | Web app probe budgets |
 | `SCAN_TARGET_ALLOWLIST` | `[]` | Extra allowed targets |
 | `REDMESH_DEMO_ONLY` | `false` | Demo-only deployment: every real launch is refused |

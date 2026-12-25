@@ -46,6 +46,7 @@ from .event_hooks import (
   emit_finding_event as _emit_finding_event,
   emit_lifecycle_event as _emit_lifecycle_event,
 )
+from .llm_structured import FINAL_LLM_CODES
 from .misp_auto_push import enqueue_misp_auto_push, poll_misp_auto_push
 from .reconciliation import build_stop_info
 from .rulebook_assessment import ensure_rulebook_assessment
@@ -147,6 +148,8 @@ def _llm_failure_reason(owner):
   if not errors:
     return "provider_error"  # the call itself raised before any validation ran
   for error in errors:
+    if error.get("code") in FINAL_LLM_CODES:
+      return error["code"]
     if error.get("code") == "llm_call_failed":
       # The authority check runs inside the provider call (before_provider_call); its raise lands here.
       return ("execution_authority_denied"
@@ -669,9 +672,9 @@ def _abort_reason_text(reason):
 
   The worker composes it from strings it controls, but two callers embed an
   exception text or the operator's target URL, and in the mesh it arrives
-  from another node's report. Same treatment as the LLM boundary gives the
-  same field (`_sanitize_untrusted_text`): credential redaction, control
-  bytes stripped, a hard cap.
+  from another node's report. Same treatment as the LLM boundary gives a
+  finding's text (`llm_input_builder._sanitize`): credential redaction,
+  control bytes stripped, a hard cap.
   """
   text = redact_credential_text(str(reason or ""))
   text = " ".join(_CONTROL_CHARS_RE.sub(" ", text).split())
