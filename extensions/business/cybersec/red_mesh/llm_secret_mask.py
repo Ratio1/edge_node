@@ -386,15 +386,20 @@ def mask_scan_data(value, secrets: KnownSecrets):
   return _mask_strings(value, lambda text: _on_visible(text, lambda visible: _mask_scan_text(visible, secrets)))
 
 
-def mask_prompt_text(text: str, secrets: KnownSecrets, max_chars: int = 0) -> str:
+def _strip_invisible(text: str) -> str:
+  return BAD_CHARS.sub("", text)
+
+
+def mask_prompt_text(text: str, secrets: KnownSecrets, max_chars: int = 0, clean=_strip_invisible) -> str:
   """`mask_scan_data` for one string that the caller then cuts to `max_chars`, without invisible characters.
+  `clean` removes them, or also what else the caller strips, piece by piece: it must work one character at a time.
   A long string is cut before it is masked, so the cost follows the limit and not the string; no part of a
   secret is left at that cut. The result of a cut string ends in `...`."""
   window = max_chars + _CUT_SLACK_CHARS + _CUT_TAIL_CHARS
   visible, at = "", 0
   while at < len(text) and (not max_chars or len(visible) <= window):
     step = 4 * window if max_chars else len(text)
-    visible += BAD_CHARS.sub("", text[at:at + step])
+    visible += clean(text[at:at + step])
     at += step
   if not max_chars or len(visible) <= window:
     return _mask_scan_text(visible, secrets)

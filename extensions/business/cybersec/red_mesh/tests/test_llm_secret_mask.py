@@ -211,6 +211,13 @@ class TestKnownSecrets(unittest.TestCase):
     for hidden in ("\u00ad", "\u200e", "\u200f", "\u202a", "\u202e", "\u2061", "\u2069", "\U000e0041"):
       self.assertEqual(mask_secrets(f"seen Zq7!va{hidden}ult9 here", secrets), "seen *** here", repr(hidden))
 
+  def test_a_character_the_prompt_strips_does_not_put_a_split_secret_back_together(self):
+    secrets = _config(official_password="Zq7!vault9")
+    for hidden in ("\x80", "\x9f", "\ud800", "\x0c", "\x85", "\u2028"):
+      llm_input = build_llm_input(
+        findings=[{"severity": "HIGH", "title": f"seen Zq7!va{hidden}ult9 here"}], secrets=secrets)
+      self.assertEqual(llm_input.findings[0]["title"], "seen *** here", repr(hidden))
+
   def test_overlapping_secrets_are_both_masked_whole(self):
     secrets = config_secrets({"password": "Head-1-shared9"}, {"password": "shared9-Tail-2"})
     self.assertEqual(mask_secrets("seen Head-1-shared9-Tail-2 here", secrets), "seen *** here")
@@ -579,6 +586,27 @@ class TestLongAndShortSecrets(unittest.TestCase):
   def test_a_short_configured_password_with_signs_is_masked_anywhere(self):
     self.assertEqual(mask_scan_data("Welcome Ab3!xy", _config(official_password="Ab3!xy")), "Welcome ***")
 
+  def test_a_password_holding_a_separator_control_is_masked_in_a_finding_title(self):
+    password = "Blue\x85harbor9"
+    out = build_llm_input(findings=[{"severity": "HIGH", "title": f"Login with {password} works"}],
+                          secrets=_config(official_password=password))
+    self.assertEqual(out.findings[0]["title"], "Login with *** works")
+
+  def test_a_password_the_text_shows_is_masked_whole_across_a_separator_control(self):
+    for control in ("\x0b", "\x0c", "\x1c", "\x1f"):
+      for text, expected in (
+        (f"password=Blue{control}harbor9", "password=***"),
+        # the second pair is found only when the control is read as a space
+        (f"password=Blue{control}harbor9 and password is{control}Qx7!pa",
+         "password=*** andpassword is ***"),
+      ):
+        with self.subTest(text=text):
+          out = build_llm_input(findings=[{"severity": "HIGH", "title": text}], secrets=config_secrets({}))
+          title = out.findings[0]["title"]
+          self.assertNotIn("harbor9", title)
+          self.assertNotIn("Qx7", title)
+          if "Qx7" not in text:
+            self.assertEqual(title, expected)
 
 if __name__ == "__main__":
   unittest.main()
