@@ -326,13 +326,17 @@ class TestContinuousJobHoldsItsNextPassWhileSuspended(unittest.TestCase):
     self.assertIn("pass_started", [event["type"] for event in owner.job["timeline"]])
 
   def test_one_timeline_entry_while_held(self):
-    owner = self.held()
-    for now in (100, 130, 190):
-      owner.now = now
-      maybe_finalize_pass(owner)
-    entries = [event for event in owner.job["timeline"] if event["type"] == "execution_denied"]
-    self.assertEqual(len(entries), 1)
-    self.assertEqual(entries[0]["meta"], {"operation": "new_pass", "reason": "engagement_suspended", "pass_nr": 1})
+    # RM-358: a pass before the contract's term is held the same way.
+    for reason in ("engagement_suspended", "contract_not_yet_effective"):
+      with self.subTest(reason=reason):
+        owner = self.held()
+        owner.new_pass_denial = reason
+        for now in (100, 130, 190):
+          owner.now = now
+          maybe_finalize_pass(owner)
+        entries = [event for event in owner.job["timeline"] if event["type"] == "execution_denied"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["meta"], {"operation": "new_pass", "reason": reason, "pass_nr": 1})
 
   def test_a_held_pass_is_rechecked_at_most_once_a_minute_and_written_once(self):
     owner = self.held()

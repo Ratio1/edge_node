@@ -157,6 +157,15 @@ def _contract_in_force(tenant):
   return tenant_contracts.in_force(_contract_blocks(tenant))
 
 
+def _contract_term(tenant, contract_id):
+  """`{effective_from, effective_until}` of one contract of the tenant; `c_1` keeps it in the governance block, so a
+  tenant published without one has an empty term."""
+  if contract_id == tenant_contracts.FIRST_CONTRACT_ID:
+    return ((tenant.get("governance") or {}).get("effective") or {}).get("contract") or {}
+  block = _contract_blocks(tenant)[contract_id]
+  return {key: block[key] for key in ("effective_from", "effective_until")}
+
+
 def _contract_nodes(tenant):
   """RM-127: the nodes the tenant's contract printed; empty for a one-step tenant and for one activated
   from a pack generated before RM-127. RM-249: the nodes of the contract in force alone (an
@@ -948,6 +957,10 @@ class TenantAdministrationService:
     contract_id = self._engagement_contract(tenant, row["contract_sha256"])[0]
     if contract_id != _contract_in_force(tenant):
       raise AdministrationDenied(409, "contract_archived")
+    # RM-358: the contract in force authorizes nothing outside its term.
+    outside_term = tenant_contracts.term_refusal(_contract_term(tenant, contract_id), now)
+    if outside_term:
+      raise AdministrationDenied(409, outside_term)
     if contract_id != tenant_contracts.FIRST_CONTRACT_ID:
       contract = _contract_blocks(tenant)[contract_id]["contract"]
     facts = {
@@ -1040,6 +1053,7 @@ class TenantAdministrationService:
     RM-249: with `new_pass`, an engagement bound to an archived contract is refused (`contract_archived`).
     RM-343 (owner, 2026-12-20): with `new_pass`, a job node publishing another IP than its contract printed is refused
     (`ip_changed`); the launcher stops the job. A node with no fresh IP is not drift and does not refuse.
+    RM-358: with `new_pass`, a contract outside its term is refused (`contract_not_yet_effective`, `contract_expired`).
     """
     try:
       saved = (binding if isinstance(binding, ExecutionBinding) else ExecutionBinding(binding)).to_dict()
@@ -1059,9 +1073,15 @@ class TenantAdministrationService:
       raise AdministrationDenied(409, "invalid_execution_binding")
     if new_pass and row.get("suspended") is True:
       raise AdministrationDenied(409, "engagement_suspended")
-    # RM-249: an archived contract authorizes no new pass; the running pass is never refused here.
-    if new_pass and self._engagement_contract(tenant, row["contract_sha256"])[0] not in (None, _contract_in_force(tenant)):
-      raise AdministrationDenied(409, "contract_archived")
+    # RM-249, RM-358: an archived contract, or one outside its term, authorizes no new pass; the running pass is never
+    # refused here.
+    contract_id = self._engagement_contract(tenant, row["contract_sha256"])[0] if new_pass else None
+    if contract_id is not None:
+      if contract_id != _contract_in_force(tenant):
+        raise AdministrationDenied(409, "contract_archived")
+      outside_term = tenant_contracts.term_refusal(_contract_term(tenant, contract_id), self.clock())
+      if outside_term:
+        raise AdministrationDenied(409, outside_term)
     if new_pass:  # owner Q2: a node whose IP left the contract's pack ends the job before its next pass
       self._refuse_ip_changed(tenant, row, saved["participant_order"])
     # RM-102: eligibility here includes a draining row (no job check); a stale job view on this
@@ -1090,9 +1110,9 @@ class TenantAdministrationService:
     """Why an admitted job's engagement no longer covers it, or None while it does.
 
     RM-095 (owner, 2026-09-28): a continuous job hard-stops when its engagement ends, at
-    `valid_until`, on a revoke or when its contract is archived (RM-249). System-internal like `reauthorize_execution`: the launcher asks
-    it for jobs it already admitted. A store it cannot read raises `TenantStoreError`, so a
-    transient outage never reads as an ended engagement.
+    `valid_until`, on a revoke, when its contract is archived (RM-249) or when that contract's term has ended
+    (RM-358). System-internal like `reauthorize_execution`: the launcher asks it for jobs it already admitted.
+    A store it cannot read raises `TenantStoreError`, so a transient outage never reads as an ended engagement.
     """
     if not valid_engagement_id(engagement_id):
       return "engagement_not_found"
@@ -1173,10 +1193,14 @@ class TenantAdministrationService:
       return "engagement_expired"
     # RM-249: an archived contract authorizes nothing; the running job hard-stops, as on a revoke.
     tenant = self.store.get("tenant", tenant_id)
-    if isinstance(tenant, dict) and self._engagement_contract(tenant, row["contract_sha256"])[0] not in (
-        None, _contract_in_force(tenant)):
+    contract_id = self._engagement_contract(tenant, row["contract_sha256"])[0] if isinstance(tenant, dict) else None
+    if contract_id is None:
+      return None
+    if contract_id != _contract_in_force(tenant):
       return "contract_archived"
-    return None
+    # RM-358: only the end of the term ends a job; before its start a next pass is held by `reauthorize_execution`.
+    term = tenant_contracts.term_refusal(_contract_term(tenant, contract_id), self.clock())
+    return term if term == "contract_expired" else None
 
   def _tenant_node_row(self, tenant_id, row):
     """RM-102: the read DTO for one live row, or None for a released or a dead-draining one. The
@@ -1399,16 +1423,16 @@ class TenantAdministrationService:
     contract = tenant.get("contract")
     if contract is None:
       return []
-    effective = ((tenant.get("governance") or {}).get("effective") or {}).get("contract") or {}
     in_force = _contract_in_force(tenant)
     entries = [tenant_contracts.contract_entry(
-      tenant_contracts.FIRST_CONTRACT_ID, contract, tenant.get("contract_generated"), effective,
+      tenant_contracts.FIRST_CONTRACT_ID, contract, tenant.get("contract_generated"),
+      _contract_term(tenant, tenant_contracts.FIRST_CONTRACT_ID),
       (tenant.get("contract_generated") or {}).get("nodes") or [], None, tenant.get("contract_superseded_by"),
       in_force != tenant_contracts.FIRST_CONTRACT_ID)]
     for contract_id, block in _contract_blocks(tenant).items():
       entries.append(tenant_contracts.contract_entry(
         contract_id, block["contract"], block["contract_generated"],
-        {key: block[key] for key in ("effective_from", "effective_until")}, block["nodes"],
+        _contract_term(tenant, contract_id), block["nodes"],
         block["supersedes"], block["superseded_by"], contract_id != in_force))
     return entries
 

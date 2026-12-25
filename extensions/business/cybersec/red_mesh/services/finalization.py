@@ -1248,7 +1248,8 @@ def maybe_finalize_pass(owner):
       if denial is not None:
         # RM-248: a suspended engagement holds the next pass (the job is neither stopped nor failed);
         # the first held tick leaves one timeline entry, and the pass starts after the resume.
-        if denial == "engagement_suspended":
+        # RM-358: a contract whose term has not started holds it the same way, until the start date.
+        if denial in ("engagement_suspended", "contract_not_yet_effective"):
           holds[job_id] = owner.time()
           held = len(job_specs.get("timeline") or [])
           _record_execution_denied(owner, job_specs, operation="new_pass", reason=denial, pass_nr=job_pass)

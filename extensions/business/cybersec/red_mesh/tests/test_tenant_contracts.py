@@ -57,7 +57,7 @@ class _ContractSetCase(_SetupCase):
     return self.plugin.upload_tenant_contract_document(actor or self.actor, tenant_id, contract_id, "signed.pdf",
                                                        base64.b64encode(raw).decode("ascii"))
 
-  def ready_contract(self, tenant_id, nodes, signed=SIGNED_2, generated=GENERATED_2, effective_from="2027-01-01"):
+  def ready_contract(self, tenant_id, nodes, signed=SIGNED_2, generated=GENERATED_2, effective_from="2026-10-01"):
     """A contract draft with its dates, plan, generated pack and signed copy: ready to activate."""
     contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
     ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": effective_from, "nodes": nodes}))
@@ -89,10 +89,10 @@ class _ContractSetCase(_SetupCase):
     service.clock = lambda: datetime(2026, 10, 15, tzinfo=timezone.utc)
     return service
 
-  def second_contract_tenant(self, nodes=(SHARED_A,)):
+  def second_contract_tenant(self, nodes=(SHARED_A,), effective_from="2026-10-01"):
     """An active, contract-fixed tenant with `c_2` activated for `nodes`: (tenant_id, c_2)."""
     _, tenant_id = self.tenant("acme", nodes=[SHARED_A], fixed=True)
-    contract_id = self.ready_contract(tenant_id, list(nodes))
+    contract_id = self.ready_contract(tenant_id, list(nodes), effective_from=effective_from)
     ok(self, self.activate_contract(tenant_id, contract_id))
     return tenant_id, contract_id
 
@@ -221,7 +221,7 @@ class TestLifecycle(_ContractSetCase):
     self.assertIsNone(self.stored_contract(tenant_id, contract_id))
 
   def test_the_tenant_lists_its_contracts_to_every_member_without_file_names(self):
-    tenant_id, contract_id = self.second_contract_tenant(nodes=[SHARED_A, PRIVATE_B])
+    tenant_id, contract_id = self.second_contract_tenant(nodes=[SHARED_A, PRIVATE_B], effective_from="2026-10-02")
     self.store.grant("acme.admin", tenant_id)
     for actor in (self.actor, {"account_id": "acme.admin"}):
       with self.subTest(actor=actor["account_id"]):
@@ -232,10 +232,10 @@ class TestLifecycle(_ContractSetCase):
         # RM-249: the replaced `c_1` is archived, the contract in force active.
         self.assertEqual([entry["state"] for entry in contracts], ["archived", "active"])
         self.assertEqual(contracts[0]["nodes"], [{"nodeAddress": "Node-A", "mode": "shared"}])
-        self.assertEqual(contracts[0]["effectiveFrom"], "2026-11-01")
+        self.assertEqual(contracts[0]["effectiveFrom"], "2026-10-01")
         self.assertEqual(contracts[1]["nodes"], [{"nodeAddress": "Node-A", "mode": "shared"}, {"nodeAddress": "Node-B", "mode": "private"}])
         self.assertEqual((contracts[1]["effectiveFrom"], contracts[1]["sha256"]),
-                         ("2027-01-01", hashlib.sha256(SIGNED_2).hexdigest()))
+                         ("2026-10-02", hashlib.sha256(SIGNED_2).hexdigest()))
         self.assertEqual((contracts[1]["supersedes"], contracts[1]["supersededBy"]), ("c_1", None))
     # The file name and the download stay on the platform-only per-contract read.
     record = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id, contract_id))
