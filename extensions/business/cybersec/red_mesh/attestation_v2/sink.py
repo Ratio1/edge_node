@@ -32,6 +32,10 @@ class AnchorSink:
     """True when the chain head holds the hash, confirmed or not yet: a row that landed is never sent again."""
     return self.confirm(hash_hex)
 
+  def attested_at(self, hash_hex):
+    """The chain's time (epoch seconds) of the record that holds the hash; 0 when unknown."""
+    return 0
+
   def find_tx(self, hash_hex):
     """The tx hash that put `hash_hex` on chain, for a row that reached it by `SinkDuplicate`; None when unknown."""
     return None

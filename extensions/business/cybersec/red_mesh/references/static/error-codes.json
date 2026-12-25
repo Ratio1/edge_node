@@ -189,6 +189,10 @@
       "params": []
     },
     {
+      "code": "attestation_disabled",
+      "params": []
+    },
+    {
       "code": "attestation_failed",
       "params": []
     },
@@ -213,6 +217,10 @@
         "ok",
         "performed_at"
       ]
+    },
+    {
+      "code": "backfill_running",
+      "params": []
     },
     {
       "code": "config_not_found",
