@@ -119,6 +119,19 @@ def test_an_archived_contract_launch_is_audited():
     assert [row["reason"] for row in rows(fixture.owner_plugin)] == ["contract_archived"]
 
 
+def test_launches_outside_the_contract_term_are_audited():
+  # RM-358: the refusals themselves are proven in test_contract_in_force.py.
+  from extensions.business.cybersec.red_mesh.tenancy.administration import AdministrationDenied
+  codes = ["contract_not_yet_effective", "contract_expired"]
+  with launch_fixture() as fixture:
+    for code in codes:
+      def deny(*args, code=code):
+        raise AdministrationDenied(409, code)
+      fixture.service._resolve_execution_admission_for_account = deny
+      assert launch(fixture)["error"] == code
+    assert [row["reason"] for row in rows(fixture.owner_plugin)] == codes
+
+
 def test_target_is_truncated():
   with launch_fixture() as fixture:
     launch(fixture, target="x" * 1000, engagement_asset_id="ea_2")

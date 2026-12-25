@@ -57,7 +57,7 @@ class _ContractSetCase(_SetupCase):
     return self.plugin.upload_tenant_contract_document(actor or self.actor, tenant_id, contract_id, "signed.pdf",
                                                        base64.b64encode(raw).decode("ascii"))
 
-  def ready_contract(self, tenant_id, nodes, signed=SIGNED_2, generated=GENERATED_2, effective_from="2027-01-01"):
+  def ready_contract(self, tenant_id, nodes, signed=SIGNED_2, generated=GENERATED_2, effective_from="2026-10-01"):
     """A contract draft with its dates, plan, generated pack and signed copy: ready to activate."""
     contract_id = ok(self, self.contract_draft(tenant_id))["contract_id"]
     ok(self, self.update_contract(tenant_id, contract_id, {"effective_from": effective_from, "nodes": nodes}))
@@ -232,10 +232,10 @@ class TestLifecycle(_ContractSetCase):
         # RM-249: the replaced `c_1` is archived, the contract in force active.
         self.assertEqual([entry["state"] for entry in contracts], ["archived", "active"])
         self.assertEqual(contracts[0]["nodes"], [{"nodeAddress": "Node-A", "mode": "shared"}])
-        self.assertEqual(contracts[0]["effectiveFrom"], "2026-11-01")
+        self.assertEqual(contracts[0]["effectiveFrom"], "2026-10-01")
         self.assertEqual(contracts[1]["nodes"], [{"nodeAddress": "Node-A", "mode": "shared"}, {"nodeAddress": "Node-B", "mode": "private"}])
         self.assertEqual((contracts[1]["effectiveFrom"], contracts[1]["sha256"]),
-                         ("2027-01-01", hashlib.sha256(SIGNED_2).hexdigest()))
+                         ("2026-10-01", hashlib.sha256(SIGNED_2).hexdigest()))
         self.assertEqual((contracts[1]["supersedes"], contracts[1]["supersededBy"]), ("c_1", None))
     # The file name and the download stay on the platform-only per-contract read.
     record = ok(self, self.plugin.get_tenant_contract(self.actor, tenant_id, contract_id))

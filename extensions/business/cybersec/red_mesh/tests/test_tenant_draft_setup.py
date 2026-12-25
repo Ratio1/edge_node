@@ -28,7 +28,7 @@ class _SetupCase(_EngagementDraftCase):
     """RM-127: the plan (`OWN_NODE` by default) is set and the contract generated from it first."""
     draft_id = self.create(compliance_types=compliance_types)["draft_id"]
     ok(self, self.update(draft_id, {"display_name": display_name, "domain_id": domain_id, "legal": dict(LEGAL),
-                                    "items": {"contract": {"effective_from": "2026-11-01"}},
+                                    "items": {"contract": {"effective_from": "2026-10-01"}},
                                     "nodes": OWN_NODE if nodes is None else nodes}))
     ok(self, self.generate(draft_id, snapshot=snapshot_of(self.stored(draft_id)["nodes"])))
     ok(self, self.upload(draft_id))
@@ -75,7 +75,7 @@ class TestActivationWithoutAdmin(_SetupCase):
     result = self.activate(draft_id, str(uuid4()))
     refused(self, result, 409, "draft_incomplete")
     self.assertEqual(result["missing"], ["field:contract.effective_from"])
-    ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-11-01"}}}))
+    ok(self, self.update(draft_id, {"items": {"contract": {"effective_from": "2026-10-01"}}}))
     self.assertEqual(ok(self, self.activate(draft_id, str(uuid4())))["state"], "pending")
 
   def test_a_draft_created_without_compliance_types_cannot_activate_until_one_is_set(self):
