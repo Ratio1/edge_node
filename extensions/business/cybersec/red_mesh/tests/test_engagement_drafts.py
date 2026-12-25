@@ -17,6 +17,7 @@ from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_
 from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
+from .engagement_fixture import legacy_plugin_engagement
 from .contract_fixture import envelope
 from .test_tenant_drafts import (GENERATED_AT, PLAN, PNG, SCHEDULE_PDF, TENANCY_HKEY, _ActivationCase, ok, refused,
                                  snapshot_of)
@@ -752,17 +753,17 @@ class TestEngagementDraftActivation(_EngagementDraftCase):
   def test_a_draft_id_that_never_existed_does_not_replay_a_direct_engagement_with_the_same_uuid(self):
     _, tenant_id = self.active_tenant()
     request_id = str(uuid4())
-    ok(self, self.plugin.create_engagement(self.actor, tenant_id, request_id, COMPLETE["display_name"],
-                                           COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
-                                           [pick(self.asset_in(tenant_id))]))
+    ok(self, legacy_plugin_engagement(self.plugin, self.actor, tenant_id, request_id, COMPLETE["display_name"],
+                                      COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+                                      [pick(self.asset_in(tenant_id))]))
     refused(self, self.plugin.activate_engagement_draft(self.actor, "ted_" + request_id), 404, "not_found")
 
   def test_a_direct_engagement_with_a_drafts_uuid_neither_locks_nor_replays_that_draft(self):
     _, tenant_id = self.active_tenant()
     engagement_draft_id = self.ready_child(tenant_id)
-    ok(self, self.plugin.create_engagement(self.actor, tenant_id, engagement_draft_id[4:], COMPLETE["display_name"],
-                                           COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
-                                           [pick(self.asset_in(tenant_id))]))
+    ok(self, legacy_plugin_engagement(self.plugin, self.actor, tenant_id, engagement_draft_id[4:], COMPLETE["display_name"],
+                                      COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+                                      [pick(self.asset_in(tenant_id))]))
     ok(self, self.update_child(engagement_draft_id, {"display_name": "Still editable"}))
     refused(self, self.plugin.activate_engagement_draft(self.actor, engagement_draft_id), 409, "conflict")
     self.assertIsNotNone(self.stored_child(engagement_draft_id))
@@ -942,8 +943,8 @@ class TestEngagementReplacement(_EngagementDraftCase):
             for raw, kind, title, comment in ((PACK_PDF, "agreement", "Signed", ""),
                                               (SCHEDULE_PDF, "third_party_consent", "Hosting consent", "ticket 42"),
                                               (NOTES_PDF, "other", "Scope notes", ""))]
-    self.old_id = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
+    self.old_id = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Q4 external", COMPLETE["valid_from"], COMPLETE["valid_until"],
       COMPLETE["context"], [pick(self.asset_in(self.tenant_id))], refs))["engagementId"]
     self.old = self.repo.get("engagement", self.tenant_id, self.old_id)
 
@@ -1042,8 +1043,8 @@ class TestEngagementReplacement(_EngagementDraftCase):
     net, web = self.asset_in(self.tenant_id), self.asset_in(self.tenant_id, WEBAPP)
     scoped = [dict(pick(net), authorized_ports=[[1, 1024]], authorized_tests=["web_discovery"]),
               dict(pick(web), authorized_tests=["graybox_injection"])]
-    restricted = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Restricted", COMPLETE["valid_from"], COMPLETE["valid_until"],
+    restricted = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Restricted", COMPLETE["valid_from"], COMPLETE["valid_until"],
       COMPLETE["context"], scoped, []))["engagementId"]
     engagement_draft_id = ok(self, self.plugin.create_engagement_draft(
       self.actor, self.tenant_id, str(uuid4()), "Replaced", supersedes=restricted))["engagement_draft_id"]
@@ -1100,8 +1101,8 @@ class TestEngagementReplacement(_EngagementDraftCase):
 
   def test_a_held_asset_sent_without_scope_keeps_its_scope_and_only_an_explicit_all_resets_it(self):
     net, web = self.asset_in(self.tenant_id), self.asset_in(self.tenant_id, WEBAPP)
-    restricted = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Restricted", COMPLETE["valid_from"], COMPLETE["valid_until"],
+    restricted = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Restricted", COMPLETE["valid_from"], COMPLETE["valid_until"],
       COMPLETE["context"], [dict(pick(net), authorized_ports=[[1, 1024]])], []))["engagementId"]
     draft_id = ok(self, self.plugin.create_engagement_draft(
       self.actor, self.tenant_id, str(uuid4()), "Replaced", supersedes=restricted))["engagement_draft_id"]
@@ -1231,8 +1232,8 @@ class TestEngagementReplacement(_EngagementDraftCase):
     ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
     self.assertNotIn("credential_attempts", self.engagement("en_" + draft_id[4:])["assets"][0])
     # A Replace copy of a row that holds `auth_only` keeps it, and the activation stores it.
-    keyed = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Keyed", COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+    keyed = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Keyed", COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
       [dict(pick(self.asset_in(self.tenant_id, WEBAPP)), credential_attempts="auth_only")], []))["engagementId"]
     again = ok(self, self.plugin.create_engagement_draft(
       self.actor, self.tenant_id, str(uuid4()), "Keyed again", supersedes=keyed))["engagement_draft_id"]
@@ -1245,8 +1246,8 @@ class TestEngagementReplacement(_EngagementDraftCase):
   def test_rm300_a_replace_copy_of_a_webapp_row_without_allow_unauthenticated_keeps_it_absent(self):
     # RM-300: the write-time default reaches a newly picked asset only; a re-issue keeps the held entry as it is.
     web = self.asset_in(self.tenant_id, WEBAPP)
-    old = ok(self, self.plugin.create_engagement(
-      self.actor, self.tenant_id, str(uuid4()), "Unmarked", COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
+    old = ok(self, legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant_id, str(uuid4()), "Unmarked", COMPLETE["valid_from"], COMPLETE["valid_until"], COMPLETE["context"],
       [dict(pick(web), allow_unauthenticated=False)], []))["engagementId"]
     self.assertNotIn("allow_unauthenticated", self.engagement(old)["assets"][0])
     draft_id = ok(self, self.plugin.create_engagement_draft(

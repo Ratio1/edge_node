@@ -13,6 +13,7 @@ def launch_fixture():
   """A real admission service and the real `_admit_execution`; the launch audit is a recording mock."""
   from .contract_fixture import CONTRACT_SHA256  # noqa: F401
   from .asset_fixture import pick
+  from .engagement_fixture import legacy_engagement
   from .test_api import TestPhase1ConfigCID
   from .test_tenant_execution import TestTenantExecution
   from .test_tenant_engagements import doc
@@ -22,8 +23,8 @@ def launch_fixture():
   try:
     fixture.ready()
     fixture.service.clock = lambda: datetime(2026, 10, 15, tzinfo=timezone.utc)
-    engagement = fixture.service.create_engagement(
-      fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
+    engagement = legacy_engagement(
+      fixture.service, fixture.actor, fixture.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
       "2026-10-31T00:00:00Z", {"client_name": "Example"}, [pick(fixture.net)],
       [doc("1" * 64, "QmEngagementRoeRef"), doc("2" * 64, "QmEngagementAuthRef")])
     assert engagement["success"], engagement

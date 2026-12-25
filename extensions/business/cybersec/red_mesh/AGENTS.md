@@ -627,7 +627,7 @@ Only append entries for critical or fundamental RedMesh backend changes, discove
   `contract` item covers both tenant records, applicability is `required` and no longer decides
   completeness; `items.*.generated` and `document.generated` are validated (written by RM-110).
 - CRITIC/response: activation is one locked call with no marker. An engagement `en_<uuid>` already
-  under the parent tenant means a crash after `create_engagement`, so the row is deleted and the
+  under the parent tenant means a crash after the engagement was written, so the row is deleted and the
   call answers `replayed`, whoever calls; the refs are re-resolved outside the lock
   (`resolve_engagement_pack`) and compared under it (`draft_changed`); pack uploaders need the
   platform role instead of "equals creator"; `contract_in_use` covers engagement `documents[]`.

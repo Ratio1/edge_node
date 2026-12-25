@@ -9,11 +9,12 @@ from uuid import uuid4
 from pydantic import create_model
 
 from extensions.business.cybersec.red_mesh.services.pdf_signature import verify_signed_pdf
-from extensions.business.cybersec.red_mesh.services.tenant_contract import document_signer
+from extensions.business.cybersec.red_mesh.services.tenant_contract import contract_result, document_signer
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
 from .test_tenant_administration import FakeAdministrationStore
 from .contract_fixture import install_attestation, install_contract
+from .engagement_fixture import legacy_plugin_engagement
 
 PDF = signed_variant("fixture signed authorization")
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
@@ -25,8 +26,10 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     from .conftest import mock_plugin_modules
     mock_plugin_modules()
     from extensions.business.cybersec.red_mesh.pentester_api_01 import PentesterApi01Plugin
-    from extensions.business.cybersec.red_mesh.services.engagement_documents import store_engagement_document
+    from extensions.business.cybersec.red_mesh.services.engagement_documents import (resolve_engagement_document,
+                                                                                    store_engagement_document)
     cls.Plugin = PentesterApi01Plugin
+    cls.resolve_engagement_document = staticmethod(resolve_engagement_document)
     cls.store_engagement_document = staticmethod(store_engagement_document)
 
   def setUp(self):
@@ -73,8 +76,8 @@ class TestTenantEngagementPlugin(unittest.TestCase):
       self.documents, filename="permission.pdf", content_b64=base64.b64encode(PDF).decode("ascii"),
       tenant_id=tenant_id or self.tenant, uploaded_by=uploaded_by, kind="agreement", title="Letter")["ref"]
 
-  def create(self, actor=None, **changes):
-    body = {"actor": actor or self.actor, "tenant_id": self.tenant, "request_id": str(uuid4()),
+  def create(self, **changes):
+    body = {"actor": self.actor, "tenant_id": self.tenant, "request_id": str(uuid4()),
             "display_name": "Q4", "valid_from": "2026-10-01T00:00:00Z",
             "valid_until": "2027-10-01T00:00:00Z", "context": {"client_name": "Example"},
             "assets": [pick(self.asset)]}
@@ -83,7 +86,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
       body["document_refs"] = [self.upload(PNG, "roe.png", kind="other", title="Rules of engagement (scan)"),
                                self.upload(kind="third_party_consent", title="Hosting consent",
                                            comment="provider ticket 42")]
-    return self.call_json("create_engagement", **body)
+    return legacy_plugin_engagement(self.plugin, **body)
 
   def refused(self, result, status, error):
     self.assertFalse(result["success"], result)
@@ -102,7 +105,7 @@ class TestTenantEngagementPlugin(unittest.TestCase):
           self.plugin.cfg_tenant_execution_enabled = value
           self.assertIs(self.plugin.get_capability_status()["tenant_execution_enabled"], True)
 
-  def test_upload_create_download_chain(self):
+  def test_the_documents_of_an_engagement_are_downloaded_and_listed(self):
     created = self.create()
     self.assertTrue(created["success"], created)
     engagement = created["data"]
@@ -131,14 +134,14 @@ class TestTenantEngagementPlugin(unittest.TestCase):
       self.refused(self.call_json("upload_engagement_document", actor=actor, tenant_id=self.tenant,
                                   filename="a.pdf", content_b64=content, kind="agreement", title="RoE"),
                    403, "forbidden")
-      self.refused(self.create(actor=actor, document_refs=["x", "y"]), 403, "forbidden")
+      self.refused(self.call_json("create_engagement", actor=actor, tenant_id=self.tenant), 403, "forbidden")
       self.refused(self.call_json("revoke_engagement", actor=actor, tenant_id=self.tenant,
                                   engagement_id=engagement["engagementId"], reason="x"), 403, "forbidden")
     self.assertEqual(len([ref for ref in self.documents.envelopes if ref != "doc-fixture"]), 2)
 
   def test_upload_works_with_pentesting_off_and_refuses_bad_files_and_labels(self):
     self.assertTrue(self.plugin.update_tenant_allow_pentester(self.actor, self.tenant, False)["success"])
-    self.assertTrue(self.create()["success"])
+    self.upload()
     content = base64.b64encode(PDF).decode("ascii")
     self.refused(self.call_json("upload_engagement_document", actor=self.actor, tenant_id=self.tenant,
                                 filename="a.txt", content_b64=base64.b64encode(b"plain").decode("ascii"),
@@ -163,41 +166,47 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     self.documents.envelopes[unlabelled]["schema_version"] = "1.0"
     relabelled = self.upload()
     self.documents.envelopes[relabelled]["document_kind"] = "roe"
-    same = self.upload()
     cases = {
-      "other tenant": {"document_refs": [self.stored(tenant_id="tn_other")]},
-      "other uploader": {"document_refs": [self.stored(uploaded_by="second-admin")]},
-      "job-level authorization upload": {"document_refs": [job_level]},
-      "tampered": {"document_refs": [tampered]},
-      "wrong kind": {"document_refs": [wrong_kind]},
-      "an envelope written before RM-107": {"document_refs": [unlabelled]},
-      "a label edited in the store": {"document_refs": [relabelled]},
-      "missing": {"document_refs": ["no-such-ref"]},
-      "empty": {"document_refs": [""]},
-      "the same reference twice": {"document_refs": [same, same]},
-      "the same bytes twice": {"document_refs": [same, self.upload()]},
-      "not a list": {"document_refs": same},
-      "21 references": {"document_refs": ["ref-%d" % index for index in range(21)]},
+      "other tenant": self.stored(tenant_id="tn_other"),
+      "other uploader": self.stored(uploaded_by="second-admin"),
+      "job-level authorization upload": job_level,
+      "tampered": tampered,
+      "wrong kind": wrong_kind,
+      "an envelope written before RM-107": unlabelled,
+      "a label edited in the store": relabelled,
+      "missing": "no-such-ref",
+      "empty": "",
     }
-    for name, changes in cases.items():
+    resolve = lambda ref: contract_result(lambda: self.resolve_engagement_document(
+      self.documents, ref, tenant_id=self.tenant, uploaded_by="creator"))
+    for name, ref in cases.items():
       with self.subTest(name):
-        self.refused(self.create(**changes), 400, "document_invalid")
-    self.assertEqual(self.events, [])
+        self.refused(resolve(ref), 400, "document_invalid")
+    intact = self.upload()
+    self.assertTrue(resolve(intact)["success"])
+    self.documents.fail = True
+    self.refused(resolve(intact), 503, "unavailable")
 
-  def test_no_document_is_read_before_authorization(self):
-    reads = []
+  def test_a_one_step_creation_is_refused_with_the_draft_path_and_reads_no_document_and_writes_nothing(self):
+    stored = str(uuid4())
+    existing = self.create(request_id=stored)["data"]["engagementId"]
+    request = {"tenant_id": self.tenant, "request_id": str(uuid4()), "display_name": "Q4",
+               "valid_from": "2026-10-01T00:00:00Z", "valid_until": "2027-10-01T00:00:00Z",
+               "context": {"client_name": "Example"}, "assets": [pick(self.asset)], "document_refs": [self.upload()]}
+    writes, reads = len(self.storage.writes), []
     original = self.documents.get
     self.documents.get = lambda ref: reads.append(ref) or original(ref)
-    self.refused(self.create(actor={"account_id": "viewer"}), 403, "forbidden")
-    self.refused(self.create(actor={"account_id": "stranger"}), 404, "not_found")
-    self.assertEqual(reads, [])
+    for name, changes in {"complete request": {}, "no document": {"document_refs": []},
+                          "a repeated request": {"request_id": stored}, "a replacement": {"supersedes": existing},
+                          "a contract nobody holds": {"contract_id": "c_9"}}.items():
+      with self.subTest(name):
+        self.refused(self.call_json("create_engagement", actor=self.actor, **{**request, **changes}),
+                     400, "engagement_via_draft")
+    self.refused(self.call_json("create_engagement", actor={"account_id": "viewer"}, **request), 403, "forbidden")
+    self.refused(self.call_json("create_engagement", actor={"account_id": "stranger"}, **request), 404, "not_found")
+    self.assertEqual((len(self.storage.writes), reads, self.events), (writes, [], []))
 
-  def test_an_engagement_needs_no_document(self):
-    created = self.create(document_refs=[])
-    self.assertTrue(created["success"], created)
-    self.assertEqual(created["data"]["documents"], [])
-
-  def test_a_tenant_without_a_contract_uploads_and_creates_nothing(self):
+  def test_a_tenant_without_a_contract_uploads_nothing(self):
     for key, row in self.storage.data.items():
       if isinstance(row, dict) and row.get("tenant_id") == self.tenant and row.get("kind") in ("tenant", "receipt"):
         row.pop("legal", None), row.pop("contract", None)
@@ -205,21 +214,15 @@ class TestTenantEngagementPlugin(unittest.TestCase):
     self.refused(self.call_json("upload_engagement_document", actor=self.actor, tenant_id=self.tenant,
                                 filename="a.pdf", content_b64=base64.b64encode(PDF).decode("ascii"),
                                 kind="agreement", title="RoE"), 400, "contract_required")
-    self.refused(self.create(document_refs=[]), 400, "contract_required")
     self.assertEqual(len(self.documents.puts), before)
 
   def test_the_signer_recorded_at_upload_is_read_back_from_the_bound_agreement(self):
-    # RM-338: an agreement is a signed PDF; its signer survives create_engagement and a reload.
+    # RM-338: an agreement is a signed PDF; its signer survives the binding and a reload.
     engagement = self.create(document_refs=[self.upload()])["data"]
     ref = json.loads(json.dumps(self.plugin._call_tenant_administration(
       "engagement_document_ref", self.actor, tenant_id=self.tenant,
       engagement_id=engagement["engagementId"], document_id="ed_1")["data"]))
     self.assertEqual(document_signer(self.documents, ref), verify_signed_pdf(PDF))
-
-  def test_store_outage_is_unavailable(self):
-    refs = [self.upload(), self.upload(PNG, "roe.png", kind="other")]
-    self.documents.fail = True
-    self.refused(self.create(document_refs=refs), 503, "unavailable")
 
   def test_download_refuses_a_file_that_no_longer_matches_the_record(self):
     engagement = self.create()["data"]
@@ -231,18 +234,13 @@ class TestTenantEngagementPlugin(unittest.TestCase):
                                 engagement_id=engagement["engagementId"], document_id="ed_1"),
                  409, "document_integrity")
 
-  def test_create_and_revoke_are_audited_once(self):
-    request = str(uuid4())
-    refs = [self.upload(), self.upload(PNG, "roe.png", kind="other")]
-    engagement = self.create(request_id=request, document_refs=refs)["data"]
-    self.assertTrue(self.create(request_id=request, document_refs=refs)["success"])
+  def test_a_revoke_is_audited_once(self):
+    engagement = self.create()["data"]
     for _ in range(2):
       revoked = self.call_json("revoke_engagement", actor=self.actor,
                                tenant_id=self.tenant, engagement_id=engagement["engagementId"], reason="Done")
       self.assertTrue(revoked["success"], revoked)
     self.assertEqual(self.events, [
-      ("engagement_created", {"tenant_id": self.tenant, "engagement_id": engagement["engagementId"],
-                              "engagement_hash": engagement["engagementHash"], "actor": "creator"}),
       ("engagement_revoked", {"tenant_id": self.tenant, "engagement_id": engagement["engagementId"],
                               "engagement_hash": engagement["engagementHash"], "actor": "creator"}),
     ])

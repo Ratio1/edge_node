@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from .signed_pdf_fixture import signed_variant
 from .asset_fixture import pick, register_asset
+from .engagement_fixture import legacy_plugin_engagement
 from .test_tenant_administration import FakeAdministrationStore
 from .contract_fixture import install_contract
 
@@ -44,8 +45,8 @@ class TestTenantDelete(unittest.TestCase):
     self.plugin.configured_peers_reader = None
     refs = [self.upload("Rules of engagement"), self.upload("Scope email", kind="other", raw=PDF + b"2")]
     asset_id = register_asset(self.plugin, self.actor, self.tenant, {"kind": "network", "address": "192.0.2.10"})
-    created = self.plugin.create_engagement(
-      self.actor, self.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
+    created = legacy_plugin_engagement(
+      self.plugin, self.actor, self.tenant, str(uuid4()), "Q4", "2026-10-01T00:00:00Z",
       "2027-10-01T00:00:00Z", {"client_name": "Example"}, [pick(asset_id)], refs)
     self.assertTrue(created["success"], created)
     self.engagement_refs = refs

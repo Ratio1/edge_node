@@ -1,8 +1,8 @@
 """RM-095 phase 2, RM-107: the documents an engagement is created around.
 
-Each is uploaded first through `upload_engagement_document` (Super-Tenant Admin only, owner
-2026-09-28; tenant- and uploader-stamped envelopes of their own kind) with its kind, title and
-comment, and bound here by reference. A job-level `upload_authorization` envelope cannot be bound.
+Each is uploaded first (tenant- and uploader-stamped envelopes of their own kind) with its kind, title and
+comment, and bound by reference when an engagement draft that holds it is activated (RM-261). Since RM-361
+nothing binds a file from `upload_engagement_document`. A job-level `upload_authorization` envelope cannot be bound.
 Storage I/O happens outside the administration lock, as for the tenant contract
 (`tenant_contract.py`, whose `contract_result` shapes these responses too); the administration
 service only sees the verified document references.
