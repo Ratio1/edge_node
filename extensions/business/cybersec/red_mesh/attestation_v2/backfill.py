@@ -44,7 +44,8 @@ def _event(at, tenant_id, key, category, kind, item_type, subject_id, write, sha
   line = {"eventKey": key, "category": category, "kind": kind, "itemType": item_type, "subjectId": subject_id,
           "occurredAt": moment.strftime("%Y-%m-%dT%H:%M:%SZ"), **({"fileSha256": sha256} if sha256 else {}),
           **{name: value for name, value in about.items() if value is not None}}
-  return {"order": (moment, tenant_id, key), "field": (tenant_id, key), "line": line, "sha256": sha256, "write": write}
+  # `order` is the one the sender sends in (`outbox.drain`): whole seconds, as a row stores them
+  return {"order": (moment.replace(microsecond=0), tenant_id, key), "field": (tenant_id, key), "line": line, "sha256": sha256, "write": write}
 
 
 def plan(owner, service, certificate_tenant):
@@ -180,8 +181,9 @@ def _certificates(owner, service, tenant_id, found):
 
 
 def run(owner, plan, counts):
-  """Write the planned rows in order, counting into `counts` as it goes; one that fails is logged and left for the
-  next run. `created` leaves out a row another writer made since the plan."""
+  """Write the planned rows in order, counting into `counts` as it goes. The first write that fails stops the run
+  (`stoppedOnFailure`), so no later event is sent before it; it and the rest are left for the next run. `created`
+  leaves out a row another writer made since the plan."""
   store, unconfirmed = JobStateRepository(owner), _unconfirmed(owner)
   for event in plan["events"]:
     field = event["field"]
@@ -194,4 +196,6 @@ def run(owner, plan, counts):
       counts["failed"] += 1
       unconfirmed.add(field)
       owner._log_audit_event("attestation_anchor_failed", {"event_key": field[1], "error": type(exc).__name__})
+      counts["stoppedOnFailure"] = True
+      break
   owner._log_audit_event("attestation_backfill_finished", dict(counts))
