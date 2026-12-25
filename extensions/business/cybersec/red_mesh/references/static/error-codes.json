@@ -197,6 +197,12 @@
       "params": []
     },
     {
+      "code": "attestation_not_recordable",
+      "params": [
+        "reason"
+      ]
+    },
+    {
       "code": "audit_persist_failed",
       "params": [
         "documents_deleted",
