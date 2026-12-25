@@ -320,6 +320,13 @@ def _stop_settled(owner, job_key, job_specs):
   return _write_job_record(owner, job_key, job_specs, context="stop_confirmation") is not None
 
 
+def _unconfirmed_nodes(owner, job_specs):
+  """RM-362: the nodes that have not confirmed the stop of this STOPPED job. Its pass finalized, so it is archived
+  on this tick and the list is taken now, without the wait of `_stop_settled`."""
+  live_rows = _job_repo(owner).list_live_progress() or {}
+  return stop_confirmation(job_specs, live_rows, float("inf"))["stop_unconfirmed_nodes"]
+
+
 def _all_workers_finished_with_reports(workers):
   if not isinstance(workers, dict) or not workers:
     return False
@@ -740,6 +747,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     job_specs["stop_info"] = build_stop_info(owner, job_specs, halted, actor)
     job_specs["stop_info"]["progress"] = None  # the closed workers read 100%, the run was cut short
     set_job_status(job_specs, JOB_STATUS_STOPPED)
+    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     engagement_id = (job_specs.get("execution_binding") or {}).get("engagement_id")
     if engagement_ended:
       owner._emit_timeline_event(
@@ -790,6 +798,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
+    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(
       owner,
@@ -818,6 +827,7 @@ def _finish_pass(owner, job_key, job_specs, *, workers, job_config, abort_state,
     if abort_state:  # an aborted pass, empty or partial, did not finish: no 100%
       job_specs["stop_info"]["progress"] = None
     set_job_status(job_specs, JOB_STATUS_STOPPED)
+    job_specs["stop_info"]["unconfirmed_nodes"] = _unconfirmed_nodes(owner, job_specs)
     owner._emit_timeline_event(job_specs, "scan_completed", f"Scan completed (pass {job_pass})", **partial_meta)
     emit_lifecycle_event(
       owner,

@@ -5,9 +5,11 @@ from unittest.mock import MagicMock, patch
 from .conftest import mock_plugin_modules  # noqa: F401  (installs the plugin stubs)
 from . import test_api
 from . import test_scan_event_anchors as anchors
+from .test_engagement_end_stop import EngagementOwner
+from extensions.business.cybersec.red_mesh.constants import MAX_CONTINUOUS_PASSES
 from extensions.business.cybersec.red_mesh.repositories import JobStateRepository
 from extensions.business.cybersec.red_mesh.services import control, finalization, query
-from extensions.business.cybersec.red_mesh.services.engagement_stop import overdue_nodes
+from extensions.business.cybersec.red_mesh.services.engagement_stop import overdue_nodes, stop_confirmation
 from extensions.business.cybersec.red_mesh.services.reconciliation import reconcile_workers_from_live
 
 AT = 1000.0  # when the stop is served
@@ -225,6 +227,38 @@ class TestStopConfirmation(unittest.TestCase):
     owner._get_worker_entry = lambda job_id, spec: spec["workers"][self.A]
     self.plugin._maybe_launch_jobs(owner)
     owner._execution_operation_allowed.assert_not_called()
+
+
+class TestStopArchivedWithItsPass(unittest.TestCase):
+  """A job that ends STOPPED when its pass finalizes is archived on that tick, with its stop confirmation."""
+
+  def _archived(self, reason, **node_b):
+    """(stop reason, stop_confirmed, stop_unconfirmed_nodes) the archive stub of the stopped job answers."""
+    owner = EngagementOwner(continuous=reason in ("soft_stop", "max_passes"))
+    owner.current_allowed = False
+    if reason == "soft_stop":
+      owner.job["job_status"] = "SCHEDULED_FOR_STOP"
+    elif reason == "max_passes":
+      owner.job["job_pass"] = MAX_CONTINUOUS_PASSES
+    else:
+      owner.r1fs.values["worker-report"].update(engagement_halt=reason)
+    owner.job["workers"]["node-b"] = {"finished": True, "report_cid": "worker-report", **node_b}
+    finalization.maybe_finalize_pass(owner)
+    self.assertEqual(len(owner.archives), 1)
+    stub = {**owner.archives[0], "job_cid": "QmArchive"}
+    answer = stop_confirmation(stub, {}, owner.time())
+    return stub["stop_info"]["reason"], answer.get("stop_confirmed"), answer.get("stop_unconfirmed_nodes")
+
+  def test_a_job_archived_after_every_node_stopped_reads_confirmed(self):
+    for reason in ("engagement_expired", "engagement_revoked", "soft_stop", "max_passes"):
+      with self.subTest(reason=reason):
+        self.assertEqual(self._archived(reason), (reason, True, []))
+
+  def test_a_node_that_has_not_confirmed_is_named_in_the_archive(self):
+    # The mark older code wrote when it served a stop, before its threads exited.
+    for reason in ("engagement_expired", "soft_stop", "max_passes"):
+      with self.subTest(reason=reason):
+        self.assertEqual(self._archived(reason, canceled=True, report_cid=None), (reason, False, ["node-b"]))
 
 
 if __name__ == "__main__":
