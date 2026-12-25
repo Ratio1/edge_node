@@ -9,7 +9,7 @@ Transition matrix (new anchors per path; event / item codes, `p` parent, `d` doc
 |---------------------------------------------------|------------------------------------------------------|
 | activate_tenant, first contract                   | 1/1 c_1 (p); 1/3 and 1/4 for its two slots (d)       |
 | create_engagement, direct                         | 1/2 (p); 1/7 other, 1/6 consent, 1/7 agreement (d)   |
-| activate_engagement_draft (signed + generated)    | 1/2 (p, pack hash inside); the generated pack: none  |
+| activate_engagement_draft (signed + generated)    | 1/2 (p, sent as the signed pack's SHA-256)           |
 | activate_tenant_contract, amendment + one move    | 1/1 c_2 (p); 1/2 new engagement; 3/2 old (revoke)    |
 | amendment refused (engagements_to_move)           | none                                                 |
 | suspend, resume (x2), revoke, stop-all            | 4/2, 5/2, 4/2, 5/2, 3/2, 4/2: one each, depends_on   |
@@ -18,6 +18,8 @@ Transition matrix (new anchors per path; event / item codes, `p` parent, `d` doc
 | replay of any call above                          | none                                                 |
 | draft save, sign, generate                        | none                                                 |
 """
+import base64
+import hashlib
 import json
 import threading
 import time
@@ -42,7 +44,7 @@ from .asset_fixture import pick
 from .signed_pdf_fixture import signed_variant
 from .test_engagement_drafts import SCHEDULE_PDF
 from .test_supporting_documents import PNG_A, PNG_B, PNG_C, _SupportingCase, b64
-from .test_tenant_contracts import SHARED_A, SHARED_C
+from .test_tenant_contracts import SHARED_A, SHARED_C, SIGNED_2
 from .test_tenant_drafts import TENANCY_HKEY, ok, refused
 
 PLUGIN = "extensions.business.cybersec.red_mesh.pentester_api_01"
@@ -149,6 +151,24 @@ class _AnchorCase(_SupportingCase):
 
 
 class TestActivationAnchors(_AnchorCase):
+  def test_the_contract_and_engagement_activations_send_the_sha256_of_their_stored_signed_files(self):
+    tenant_id = self.plain_tenant()
+    draft_id = self.ready_child(tenant_id)
+    ok(self, self.plugin.activate_engagement_draft(self.actor, draft_id))
+    engagement_id = "en_" + draft_id[4:]
+    sink = FakeAnchorSink()
+    drain(self.plugin, sink)
+    stored = lambda ref: hashlib.sha256(base64.b64decode(self.documents.get(ref)["content_b64"])).hexdigest()
+    documents = self.repo.get("engagement", tenant_id, engagement_id)["documents"]
+    [pack] = [document for document in documents if document["title"] == engagement_drafts.SIGNED_PACK_TITLE]
+    for event_key, ref in (("%s:c_1:activated:1" % tenant_id, self.tenant_row(tenant_id)["contract"]["ref"]),
+                           ("%s:%s:activated:1" % (tenant_id, engagement_id), pack["ref"])):
+      row = self.outbox(tenant_id)[event_key]
+      self.assertEqual(row["hash"], stored(ref), event_key)
+      self.assertIn(row["hash"], sink.sends)
+      self.assertNotIn(row["body_hash"], sink.sends)
+      self.assertEqual(self.body(tenant_id, event_key)["payload"]["document_sha256"], row["hash"])
+
   def test_an_activation_whose_anchor_write_is_not_confirmed_answers_503_and_the_retry_writes_it(self):
     draft_id = self.ready_without_admin(nodes=[SHARED_A])
     request_id = str(uuid4())
@@ -239,7 +259,9 @@ class TestActivationAnchors(_AnchorCase):
     new_id = next(row["engagement_id"] for row in self.repo.list_engagements(tenant_id) if row["engagement_id"] != old_id)
     self.assertEqual(self.delta(tenant_id, before), sorted([
       (ACTIVATED, CONTRACT, "c_2"), (ACTIVATED, ENGAGEMENT, new_id), (REVOKED, ENGAGEMENT, old_id)]))
-    self.assertEqual(self.body(tenant_id, "%s:c_2:activated:2" % tenant_id)["payload"]["version"], 2)
+    amendment = self.body(tenant_id, "%s:c_2:activated:2" % tenant_id)["payload"]
+    self.assertEqual(amendment["version"], 2)
+    self.assertEqual(self.hash_of(tenant_id, "%s:c_2:activated:2" % tenant_id), hashlib.sha256(SIGNED_2).hexdigest())
     self.assertEqual(self.body(tenant_id, "%s:%s:revoked:1" % (tenant_id, old_id))["payload"],
                      {"depends_on": self.hash_of(tenant_id, old_key)})
     again = self.anchored(tenant_id)
